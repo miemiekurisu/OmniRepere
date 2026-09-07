@@ -1,0 +1,410 @@
+//! Shared SearchBackend contract tests (AGENTS.md §19). Every backend runs
+//! the same suite: the in-memory reference definition and the Tantivy 0.26
+//! candidate must agree on semantics (match/no-match, Top-K discipline,
+//! filters, boosts ordering).
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use ps_search::ObjectId;
+use ps_search::backend::{
+    FieldFilter, IndexOp, LexicalError, LexicalField, LexicalRequest, MAX_TOP_K, SearchBackend,
+    SearchDoc,
+};
+use ps_search::memory_backend::MemoryBackend;
+use ps_search::tantivy_backend::TantivyBackend;
+
+fn unique_test_dir(name: &str) -> PathBuf {
+    let run = format!(
+        "{name}-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos()
+    );
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("_tmp")
+        .join("tests")
+        .join("ps-search")
+        .join(run);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn doc(id: u64, fields: &[(LexicalField, String)]) -> SearchDoc {
+    SearchDoc {
+        object_id: ObjectId(id),
+        fields: fields.iter().cloned().collect(),
+    }
+}
+
+fn request(query: &str, top_k: usize) -> LexicalRequest {
+    LexicalRequest {
+        query: query.to_string(),
+        top_k,
+        boosts: HashMap::new(),
+        filters: Vec::new(),
+    }
+}
+
+// ---------- generic suite (run for every backend) ----------
+
+fn empty_index_yields_no_hits<B: SearchBackend>(open: fn(&Path) -> Result<B, LexicalError>) {
+    let backend = open(&unique_test_dir("s-empty")).unwrap();
+    let result = backend.search(&request("anything", 10)).unwrap();
+    assert!(result.hits.is_empty());
+    assert_eq!(backend.stats().unwrap().doc_count, 0);
+}
+
+fn one_doc_exact_name_and_body_and_path<B: SearchBackend>(
+    open: fn(&Path) -> Result<B, LexicalError>,
+) {
+    let backend = open(&unique_test_dir("s-one")).unwrap();
+    backend
+        .apply_batch(&[IndexOp::Upsert(doc(
+            1,
+            &[
+                (LexicalField::Name, "meeting_notes.txt".into()),
+                (LexicalField::Path, "D:/docs/work".into()),
+                (LexicalField::Body, "quarterly planning details".into()),
+            ],
+        ))])
+        .unwrap();
+    for q in ["meeting", "notes", "quarterly", "docs work"] {
+        let result = backend.search(&request(q, 10)).unwrap();
+        assert_eq!(result.hits.len(), 1, "query {q} must hit");
+        assert_eq!(result.hits[0].object_id, ObjectId(1));
+    }
+    let miss = backend.search(&request("finance", 10)).unwrap();
+    assert!(miss.hits.is_empty());
+}
+
+fn many_docs_topk_cap_and_ordering<B: SearchBackend>(open: fn(&Path) -> Result<B, LexicalError>) {
+    let backend = open(&unique_test_dir("s-many")).unwrap();
+    let mut ops = Vec::new();
+    for i in 0..500u64 {
+        ops.push(IndexOp::Upsert(doc(
+            i,
+            &[
+                (LexicalField::Name, format!("invoice_{i}.pdf")),
+                (LexicalField::Body, "total amount".into()),
+            ],
+        )));
+    }
+    backend.apply_batch(&ops).unwrap();
+    assert_eq!(backend.stats().unwrap().doc_count, 500);
+    for k in [1usize, 10, 100, MAX_TOP_K] {
+        let result = backend.search(&request("invoice", k)).unwrap();
+        assert!(result.hits.len() <= k);
+    }
+    let result = backend.search(&request("amount", 50)).unwrap();
+    assert_eq!(result.hits.len(), 50);
+    for pair in result.hits.windows(2) {
+        assert!(
+            pair[0].score >= pair[1].score,
+            "scores not weakly descending"
+        );
+    }
+    assert!(backend.search(&request("invoice", MAX_TOP_K + 1)).is_err());
+    assert!(
+        backend
+            .search(&request("invoice", 0))
+            .unwrap()
+            .hits
+            .is_empty()
+    );
+}
+
+fn prefix_matches<B: SearchBackend>(open: fn(&Path) -> Result<B, LexicalError>) {
+    let backend = open(&unique_test_dir("s-prefix")).unwrap();
+    backend
+        .apply_batch(&[IndexOp::Upsert(doc(
+            3,
+            &[(LexicalField::Name, "presentation.pptx".into())],
+        ))])
+        .unwrap();
+    for q in ["pres", "pre", "p"] {
+        let result = backend.search(&request(q, 10)).unwrap();
+        assert_eq!(result.hits.len(), 1, "prefix {q} must hit");
+    }
+}
+
+fn phrase_requires_contiguous_text<B: SearchBackend>(open: fn(&Path) -> Result<B, LexicalError>) {
+    let backend = open(&unique_test_dir("s-phrase")).unwrap();
+    backend
+        .apply_batch(&[
+            IndexOp::Upsert(doc(
+                10,
+                &[(LexicalField::Body, "attack the dark tower".into())],
+            )),
+            IndexOp::Upsert(doc(11, &[(LexicalField::Body, "dark tower attack".into())])),
+        ])
+        .unwrap();
+    let result = backend.search(&request("attack the dark", 10)).unwrap();
+    let ids: Vec<_> = result.hits.iter().map(|h| h.object_id).collect();
+    assert!(ids.contains(&ObjectId(10)));
+    assert!(!ids.contains(&ObjectId(11)));
+}
+
+fn chinese_terms_hit<B: SearchBackend>(open: fn(&Path) -> Result<B, LexicalError>) {
+    let backend = open(&unique_test_dir("s-chinese")).unwrap();
+    backend
+        .apply_batch(&[
+            IndexOp::Upsert(doc(20, &[(LexicalField::Name, "摩托车比赛.txt".into())])),
+            IndexOp::Upsert(doc(
+                21,
+                &[(LexicalField::Body, " стандартный текст".into())],
+            )),
+        ])
+        .unwrap();
+    let result = backend.search(&request("摩托", 10)).unwrap();
+    let ids: Vec<_> = result.hits.iter().map(|h| h.object_id).collect();
+    assert!(ids.contains(&ObjectId(20)));
+    let cyrillic = backend.search(&request("стандартный", 10)).unwrap();
+    assert!(cyrillic.hits.iter().any(|h| h.object_id == ObjectId(21)));
+}
+
+fn field_boost_orders_results<B: SearchBackend>(open: fn(&Path) -> Result<B, LexicalError>) {
+    let backend = open(&unique_test_dir("s-boost")).unwrap();
+    backend
+        .apply_batch(&[
+            IndexOp::Upsert(doc(
+                30,
+                &[
+                    (LexicalField::Name, "report".into()),
+                    (LexicalField::Body, "annual report report text".into()),
+                ],
+            )),
+            IndexOp::Upsert(doc(
+                31,
+                &[
+                    (LexicalField::Name, "unrelated".into()),
+                    (LexicalField::Body, "report".into()),
+                ],
+            )),
+        ])
+        .unwrap();
+    let mut boosts = HashMap::new();
+    boosts.insert(LexicalField::Name, 5.0f64);
+    let req = LexicalRequest {
+        query: "report".into(),
+        top_k: 10,
+        boosts,
+        filters: Vec::new(),
+    };
+    let result = backend.search(&req).unwrap();
+    assert_eq!(result.hits.len(), 2);
+    assert_eq!(result.hits[0].object_id, ObjectId(30));
+    assert_eq!(result.hits[1].object_id, ObjectId(31));
+}
+
+fn filters_cut_candidates<B: SearchBackend>(open: fn(&Path) -> Result<B, LexicalError>) {
+    let backend = open(&unique_test_dir("s-filter")).unwrap();
+    backend
+        .apply_batch(&[
+            IndexOp::Upsert(doc(
+                40,
+                &[
+                    (LexicalField::Name, "photo.jpg".into()),
+                    (LexicalField::Extension, "jpg".into()),
+                ],
+            )),
+            IndexOp::Upsert(doc(
+                41,
+                &[
+                    (LexicalField::Name, "photo.png".into()),
+                    (LexicalField::Extension, "png".into()),
+                ],
+            )),
+        ])
+        .unwrap();
+    let req = LexicalRequest {
+        query: "photo".into(),
+        top_k: 10,
+        boosts: HashMap::new(),
+        filters: vec![FieldFilter {
+            field: LexicalField::Extension,
+            value: "png".into(),
+        }],
+    };
+    let result = backend.search(&req).unwrap();
+    assert_eq!(result.hits.len(), 1);
+    assert_eq!(result.hits[0].object_id, ObjectId(41));
+}
+
+fn update_delete_reinsert_roundtrip<B: SearchBackend>(open: fn(&Path) -> Result<B, LexicalError>) {
+    let backend = open(&unique_test_dir("s-udr")).unwrap();
+    backend
+        .apply_batch(&[IndexOp::Upsert(doc(
+            50,
+            &[(LexicalField::Name, "old_name.txt".into())],
+        ))])
+        .unwrap();
+    assert_eq!(
+        backend.search(&request("old_name", 10)).unwrap().hits.len(),
+        1
+    );
+    backend
+        .apply_batch(&[IndexOp::Upsert(doc(
+            50,
+            &[(LexicalField::Name, "new_name.txt".into())],
+        ))])
+        .unwrap();
+    let after = backend.search(&request("old_name", 10)).unwrap();
+    assert_eq!(after.hits.len(), 0, "upsert replaces content");
+    backend
+        .apply_batch(&[IndexOp::Delete(ObjectId(50))])
+        .unwrap();
+    assert_eq!(
+        backend.search(&request("new_name", 10)).unwrap().hits.len(),
+        0
+    );
+    backend
+        .apply_batch(&[IndexOp::Upsert(doc(
+            50,
+            &[(LexicalField::Name, "back.txt".into())],
+        ))])
+        .unwrap();
+    let back = backend.search(&request("back", 10)).unwrap();
+    assert_eq!(back.hits.len(), 1);
+    backend
+        .apply_batch(&[IndexOp::Delete(ObjectId(99_999))])
+        .unwrap();
+}
+
+fn batch_too_large_rejected<B: SearchBackend>(open: fn(&Path) -> Result<B, LexicalError>) {
+    let backend = open(&unique_test_dir("s-batch")).unwrap();
+    let ops = vec![IndexOp::Delete(ObjectId(1)); 10_001];
+    assert!(matches!(
+        backend.apply_batch(&ops),
+        Err(LexicalError::BatchTooLarge(_))
+    ));
+}
+
+fn query_caps_upheld<B: SearchBackend>(open: fn(&Path) -> Result<B, LexicalError>) {
+    let backend = open(&unique_test_dir("s-caps")).unwrap();
+    let huge = "a".repeat(4097);
+    assert!(matches!(
+        backend.search(&request(&huge, 10)),
+        Err(LexicalError::QueryTooLong(4097))
+    ));
+    let ok = "a".repeat(4096);
+    assert!(backend.search(&request(&ok, 10)).is_ok());
+}
+
+fn empty_query_matches_nothing<B: SearchBackend>(open: fn(&Path) -> Result<B, LexicalError>) {
+    let backend = open(&unique_test_dir("s-emptyq")).unwrap();
+    backend
+        .apply_batch(&[IndexOp::Upsert(doc(
+            60,
+            &[(LexicalField::Name, "whatever.txt".into())],
+        ))])
+        .unwrap();
+    assert!(backend.search(&request("", 10)).unwrap().hits.is_empty());
+}
+
+fn common_and_rare_terms<B: SearchBackend>(open: fn(&Path) -> Result<B, LexicalError>) {
+    let backend = open(&unique_test_dir("s-terms")).unwrap();
+    let mut ops = Vec::new();
+    for i in 0..100u64 {
+        ops.push(IndexOp::Upsert(doc(
+            100 + i,
+            &[(
+                LexicalField::Body,
+                format!("shared token special_token_{i}"),
+            )],
+        )));
+    }
+    backend.apply_batch(&ops).unwrap();
+    assert_eq!(
+        backend
+            .search(&request("shared", 10_000))
+            .unwrap()
+            .hits
+            .len(),
+        100
+    );
+    let rare = backend.search(&request("special_token_77", 10)).unwrap();
+    assert_eq!(rare.hits.len(), 1);
+    assert_eq!(rare.hits[0].object_id, ObjectId(177));
+}
+
+// ---------- per-backend wrappers (contract macro result) ----------
+
+macro_rules! contract_suite {
+    ($backend:ty, $prefix:ident) => {
+        mod $prefix {
+            use super::*;
+
+            #[test]
+            fn empty_index_yields_no_hits() {
+                super::empty_index_yields_no_hits::<$backend>(<$backend>::open);
+            }
+
+            #[test]
+            fn one_doc_exact_name_and_body_and_path() {
+                super::one_doc_exact_name_and_body_and_path::<$backend>(<$backend>::open);
+            }
+
+            #[test]
+            fn many_docs_topk_cap_and_ordering() {
+                super::many_docs_topk_cap_and_ordering::<$backend>(<$backend>::open);
+            }
+
+            #[test]
+            fn prefix_matches() {
+                super::prefix_matches::<$backend>(<$backend>::open);
+            }
+
+            #[test]
+            fn phrase_requires_contiguous_text() {
+                super::phrase_requires_contiguous_text::<$backend>(<$backend>::open);
+            }
+
+            #[test]
+            fn chinese_terms_hit() {
+                super::chinese_terms_hit::<$backend>(<$backend>::open);
+            }
+
+            #[test]
+            fn field_boost_orders_results() {
+                super::field_boost_orders_results::<$backend>(<$backend>::open);
+            }
+
+            #[test]
+            fn filters_cut_candidates() {
+                super::filters_cut_candidates::<$backend>(<$backend>::open);
+            }
+
+            #[test]
+            fn update_delete_reinsert_roundtrip() {
+                super::update_delete_reinsert_roundtrip::<$backend>(<$backend>::open);
+            }
+
+            #[test]
+            fn batch_too_large_rejected() {
+                super::batch_too_large_rejected::<$backend>(<$backend>::open);
+            }
+
+            #[test]
+            fn query_caps_upheld() {
+                super::query_caps_upheld::<$backend>(<$backend>::open);
+            }
+
+            #[test]
+            fn empty_query_matches_nothing() {
+                super::empty_query_matches_nothing::<$backend>(<$backend>::open);
+            }
+
+            #[test]
+            fn common_and_rare_terms() {
+                super::common_and_rare_terms::<$backend>(<$backend>::open);
+            }
+        }
+    };
+}
+
+contract_suite!(MemoryBackend, memory_backend_contract);
+contract_suite!(TantivyBackend, tantivy_backend_contract);

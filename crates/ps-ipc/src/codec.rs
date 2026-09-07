@@ -1,0 +1,321 @@
+use std::io::{self, Read, Write};
+
+pub const MAGIC: [u8; 4] = *b"PSIP";
+pub const PROTOCOL_MAJOR: u16 = 0;
+pub const PROTOCOL_MINOR: u16 = 1;
+
+const SIZE_PREFIX_LEN: usize = 4;
+const SIZE_MAJOR_MINOR: usize = 4;
+const SIZE_MESSAGE_TYPE: usize = 2;
+const SIZE_REQUEST_ID: usize = 8;
+const SIZE_PAYLOAD_LEN: usize = 4;
+pub const HEADER_LEN: usize =
+    SIZE_PREFIX_LEN + SIZE_MAJOR_MINOR + SIZE_MESSAGE_TYPE + SIZE_REQUEST_ID + SIZE_PAYLOAD_LEN;
+
+/// Hard cap on a single frame payload; guards against corrupt/hostile peers
+/// triggering huge allocations.
+pub const MAX_PAYLOAD_LEN: u32 = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    pub message_type: u16,
+    pub request_id: u64,
+    pub payload: Vec<u8>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum IpcError {
+    #[error("io error: {0}")]
+    Io(#[from] io::Error),
+    #[error("connection closed by peer")]
+    ConnectionClosed,
+    #[error("bad frame magic")]
+    BadMagic,
+    #[error("unsupported protocol version {0}.{1}")]
+    VersionMismatch(u16, u16),
+    #[error("frame payload too large: {0}")]
+    FrameTooLarge(u32),
+    #[error("payload decode error: {0}")]
+    Decode(#[from] postcard::Error),
+    #[error("payload encode error: {0}")]
+    Encode(postcard::Error),
+    #[error("message type mismatch: expected {expected}, got {actual}")]
+    MessageTypeMismatch { expected: u16, actual: u16 },
+    #[error("invalid endpoint name: {0}")]
+    EndpointName(String),
+    #[error("server connection limit reached")]
+    ConnectionLimit,
+    #[error("stale response id: expected {expected}, got {actual}")]
+    StaleResponse { expected: u64, actual: u64 },
+    #[error("security descriptor error: {0}")]
+    SecurityDescriptor(String),
+}
+
+/// Writes one framed message: header + payload, all little-endian.
+///
+/// Layout: magic(4) | major(2) | minor(2) | message_type(2) | request_id(8) | payload_len(4)
+pub fn write_frame<W: Write>(
+    w: &mut W,
+    message_type: u16,
+    request_id: u64,
+    payload: &[u8],
+) -> Result<(), IpcError> {
+    let payload_len =
+        u32::try_from(payload.len()).map_err(|_| IpcError::FrameTooLarge(u32::MAX))?;
+    if payload_len > MAX_PAYLOAD_LEN {
+        return Err(IpcError::FrameTooLarge(payload_len));
+    }
+    let mut header = [0u8; HEADER_LEN];
+    header[..4].copy_from_slice(&MAGIC);
+    header[4..6].copy_from_slice(&PROTOCOL_MAJOR.to_le_bytes());
+    header[6..8].copy_from_slice(&PROTOCOL_MINOR.to_le_bytes());
+    header[8..10].copy_from_slice(&message_type.to_le_bytes());
+    header[10..18].copy_from_slice(&request_id.to_le_bytes());
+    header[18..22].copy_from_slice(&payload_len.to_le_bytes());
+    w.write_all(&header)?;
+    w.write_all(payload)?;
+    w.flush()?;
+    Ok(())
+}
+
+enum FillOutcome {
+    Complete,
+    CleanEof,
+}
+
+/// Fills `buf` entirely. Returns `CleanEof` only when zero bytes were read
+/// before EOF (client closed without starting a frame).
+fn fill_exact<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<FillOutcome, IpcError> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match r.read(&mut buf[filled..]) {
+            Ok(0) => {
+                if filled == 0 {
+                    return Ok(FillOutcome::CleanEof);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "partial frame header/body",
+                )
+                .into());
+            }
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(FillOutcome::Complete)
+}
+
+/// Reads one framed message. `Ok(None)` means the peer closed cleanly between
+/// frames.
+pub fn read_frame<R: Read>(r: &mut R) -> Result<Option<Frame>, IpcError> {
+    let mut header = [0u8; HEADER_LEN];
+    match fill_exact(r, &mut header)? {
+        FillOutcome::CleanEof => return Ok(None),
+        FillOutcome::Complete => {}
+    }
+
+    if header[..4] != MAGIC {
+        return Err(IpcError::BadMagic);
+    }
+    let major = u16::from_le_bytes([header[4], header[5]]);
+    let minor = u16::from_le_bytes([header[6], header[7]]);
+    if major != PROTOCOL_MAJOR {
+        return Err(IpcError::VersionMismatch(major, minor));
+    }
+    let message_type = u16::from_le_bytes([header[8], header[9]]);
+    let request_id = u64::from_le_bytes(header[10..18].try_into().expect("8-byte slice"));
+    let payload_len = u32::from_le_bytes([header[18], header[19], header[20], header[21]]);
+    if payload_len > MAX_PAYLOAD_LEN {
+        return Err(IpcError::FrameTooLarge(payload_len));
+    }
+
+    let mut payload = vec![0u8; payload_len as usize];
+    match fill_exact(r, &mut payload)? {
+        FillOutcome::CleanEof => {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof inside payload").into());
+        }
+        FillOutcome::Complete => {}
+    }
+
+    Ok(Some(Frame {
+        message_type,
+        request_id,
+        payload,
+    }))
+}
+
+pub fn encode_message<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, IpcError> {
+    postcard::to_allocvec(value).map_err(IpcError::Encode)
+}
+
+pub fn decode_message<T: serde::de::DeserializeOwned>(payload: &[u8]) -> Result<T, IpcError> {
+    postcard::from_bytes(payload).map_err(IpcError::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::messages::{MSG_PING, MSG_STATUS, Request};
+
+    #[test]
+    fn frame_roundtrip() {
+        let mut buf = Vec::new();
+        write_frame(&mut buf, 7, 42, b"hello").unwrap();
+        assert_eq!(buf.len(), HEADER_LEN + 5);
+        let frame = read_frame(&mut buf.as_slice()).unwrap().unwrap();
+        assert_eq!(frame.message_type, 7);
+        assert_eq!(frame.request_id, 42);
+        assert_eq!(frame.payload, b"hello");
+    }
+
+    #[test]
+    fn frame_empty_payload_roundtrip() {
+        let mut buf = Vec::new();
+        write_frame(&mut buf, 0, 0, b"").unwrap();
+        let frame = read_frame(&mut buf.as_slice()).unwrap().unwrap();
+        assert_eq!(frame.payload, Vec::<u8>::new());
+        assert_eq!(frame.request_id, 0);
+    }
+
+    #[test]
+    fn multi_frames_in_one_buffer() {
+        let mut buf = Vec::new();
+        write_frame(&mut buf, 1, 1, b"a").unwrap();
+        write_frame(&mut buf, 2, 2, b"bb").unwrap();
+        let mut slice = buf.as_slice();
+        let f1 = read_frame(&mut slice).unwrap().unwrap();
+        let f2 = read_frame(&mut slice).unwrap().unwrap();
+        assert_eq!(f1.payload, b"a");
+        assert_eq!(f2.payload, b"bb");
+        assert!(read_frame(&mut slice).unwrap().is_none());
+    }
+
+    #[test]
+    fn clean_eof_between_frames_returns_none() {
+        let buf: Vec<u8> = Vec::new();
+        assert!(read_frame(&mut buf.as_slice()).unwrap().is_none());
+    }
+
+    #[test]
+    fn partial_header_eof_is_error() {
+        let buf = vec![b'P'];
+        assert!(read_frame(&mut buf.as_slice()).is_err());
+    }
+
+    #[test]
+    fn bad_magic_is_rejected() {
+        let mut buf = Vec::new();
+        write_frame(&mut buf, 1, 1, b"").unwrap();
+        buf[0] = b'X';
+        assert!(matches!(
+            read_frame(&mut buf.as_slice()),
+            Err(IpcError::BadMagic)
+        ));
+    }
+
+    #[test]
+    fn protocol_major_mismatch_is_rejected() {
+        let mut buf = Vec::new();
+        write_frame(&mut buf, 1, 1, b"").unwrap();
+        buf[4] = 99;
+        assert!(matches!(
+            read_frame(&mut buf.as_slice()),
+            Err(IpcError::VersionMismatch(99, PROTOCOL_MINOR))
+        ));
+    }
+
+    // Golden wire vectors: the exact byte sequence is part of the frozen wire
+    // format (§8.3.1 little-endian contract). Any change here requires
+    // ADR-IPC-WIRE-002 and a protocol_major bump.
+    #[test]
+    fn golden_wire_vector_header_bytes() {
+        let mut buf = Vec::new();
+        write_frame(&mut buf, MSG_PING, 0x0102_0304_0506_0708, &[0xAA, 0xBB]).unwrap();
+        assert_eq!(
+            buf,
+            vec![
+                b'P', b'S', b'I', b'P', // magic
+                0x00, 0x00, // protocol_major = 0, little-endian
+                0x01, 0x00, // protocol_minor = 1, little-endian
+                0x01, 0x00, // message_type = 1 (PING), little-endian
+                0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // request_id, LE
+                0x02, 0x00, 0x00, 0x00, // payload_length = 2, LE
+                0xAA, 0xBB, // payload
+            ]
+        );
+    }
+
+    #[test]
+    fn golden_wire_vector_message_encoding() {
+        let payload = encode_message(&Request::Ping {
+            client_version: "v9".into(),
+        })
+        .unwrap();
+        assert_eq!(payload, vec![0x00, 0x02, b'v', b'9']);
+    }
+
+    #[test]
+    fn golden_wire_vector_max_le_saturation() {
+        // request_id = u64::MAX, payload = empty: verifies LE encoding of the
+        // saturating boundary value.
+        let mut buf = Vec::new();
+        write_frame(&mut buf, MSG_STATUS, u64::MAX, b"").unwrap();
+        assert_eq!(
+            &buf[10..18],
+            &[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+        );
+        assert_eq!(&buf[18..22], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn minor_version_mismatch_is_accepted() {
+        let mut buf = Vec::new();
+        write_frame(&mut buf, 1, 1, b"ok").unwrap();
+        buf[6] = (PROTOCOL_MINOR as u8).wrapping_add(9);
+        let frame = read_frame(&mut buf.as_slice()).unwrap().unwrap();
+        assert_eq!(frame.payload, b"ok");
+    }
+
+    #[test]
+    fn oversized_declared_payload_is_rejected() {
+        let mut buf = Vec::new();
+        write_frame(&mut buf, 1, 1, b"").unwrap();
+        for (i, b) in (MAX_PAYLOAD_LEN + 1).to_le_bytes().iter().enumerate() {
+            buf[18 + i] = *b;
+        }
+        assert!(matches!(
+            read_frame(&mut buf.as_slice()),
+            Err(IpcError::FrameTooLarge(_))
+        ));
+    }
+
+    #[test]
+    fn eof_inside_payload_is_error() {
+        let mut buf = Vec::new();
+        write_frame(&mut buf, 1, 1, b"abcd").unwrap();
+        buf.truncate(HEADER_LEN + 2);
+        assert!(read_frame(&mut buf.as_slice()).is_err());
+    }
+
+    #[test]
+    fn payload_at_hard_cap_roundtrips() {
+        let payload = vec![0u8; usize::try_from(MAX_PAYLOAD_LEN).unwrap()];
+        let mut buf = Vec::new();
+        write_frame(&mut buf, 1, 1, &payload).unwrap();
+        let mut slice = buf.as_slice();
+        let frame = read_frame(&mut slice).unwrap().unwrap();
+        assert_eq!(frame.payload.len(), payload.len());
+    }
+
+    #[test]
+    fn payload_over_hard_cap_rejected_on_write() {
+        let payload = vec![0u8; usize::try_from(MAX_PAYLOAD_LEN).unwrap() + 1];
+        let mut buf = Vec::new();
+        assert!(matches!(
+            write_frame(&mut buf, 1, 1, &payload),
+            Err(IpcError::FrameTooLarge(_))
+        ));
+    }
+}

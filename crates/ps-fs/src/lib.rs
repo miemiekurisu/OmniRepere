@@ -1,0 +1,308 @@
+//! Portable filesystem scanner (Batch 1A, authority doc §12).
+//!
+//! v0.1 ships the Portable Folder Path (recursive enumeration equivalent to
+//! FindFirstFileExW + LARGE_FETCH semantics on Windows): streaming visitor,
+//! no follow of symlinks/junctions (cycle-safe), bounded by ScanLimits.
+//! The NTFS `FSCTL_ENUM_USN_DATA` volume fast path belongs to the separate
+//! privileged `ps-fs-helper.exe` (§12.1) and is deliberately NOT wired here.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum FsError {
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("root is not a directory: {0}")]
+    NotADirectory(PathBuf),
+}
+
+pub type FsResult<T> = std::result::Result<T, FsError>;
+
+/// One enumerated file. Identity: `path` is the physical identity (OsStr;
+/// callers hash it for a stable ObjectId per §20.2 — never lossy strings).
+#[derive(Debug, Clone)]
+pub struct ScannedFile {
+    pub path: PathBuf,
+    pub file_name: String,
+    pub extension: String,
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+}
+
+/// Resource bounds (doc §5: bounded everything).
+#[derive(Debug, Clone, Copy)]
+pub struct ScanLimits {
+    pub max_files: u64,
+    pub max_depth: u32,
+}
+
+impl Default for ScanLimits {
+    fn default() -> Self {
+        Self {
+            max_files: 1_000_000,
+            max_depth: 64,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanSummary {
+    pub files_visited: u64,
+    pub dirs_visited: u64,
+    /// True when max_files stopped the scan early.
+    pub truncated: bool,
+}
+
+/// Streaming sink for enumerated files; keeps memory bounded at 1M+ files.
+pub trait ScanVisitor {
+    /// Return false to abort the scan early (caller treats as truncation).
+    fn visit(&mut self, file: &ScannedFile) -> bool;
+}
+
+/// Visits every file under `root` in bounded depth, junction/symlink-safe.
+pub fn scan_tree(
+    root: &Path,
+    limits: &ScanLimits,
+    visitor: &mut dyn ScanVisitor,
+) -> FsResult<ScanSummary> {
+    let meta = fs::metadata(root)?;
+    if !meta.is_dir() {
+        return Err(FsError::NotADirectory(root.to_path_buf()));
+    }
+    let mut summary = ScanSummary {
+        files_visited: 0,
+        dirs_visited: 0,
+        truncated: false,
+    };
+    // Explicit stack: no unbounded recursion; depth capped by max_depth.
+    let mut stack: Vec<(PathBuf, u32)> = vec![(root.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        summary.dirs_visited += 1;
+        let entries = fs::read_dir(&dir)?;
+        for entry in entries {
+            let Ok(entry) = entry else { continue };
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if file_type.is_symlink() {
+                continue; // junctions/symlinks: never follow (cycle safety)
+            }
+            if file_type.is_dir() {
+                let name = file_name_lossy(&path);
+                if name.starts_with('.') || hidden(&path) {
+                    continue;
+                }
+                if depth >= limits.max_depth {
+                    summary.truncated = true;
+                    continue;
+                }
+                stack.push((path, depth + 1));
+                continue;
+            }
+            if !file_type.is_file() {
+                continue;
+            }
+            let Ok(file_meta) = entry.metadata() else {
+                continue;
+            };
+            if summary.files_visited == limits.max_files {
+                // cap reached: stop feeding the visitor; report truncation
+                summary.truncated = true;
+                return Ok(summary);
+            }
+            let file = ScannedFile {
+                file_name: file_name_lossy(&path),
+                extension: extension_of(&path),
+                size: file_meta.len(),
+                modified: file_meta.modified().ok(),
+                path,
+            };
+            summary.files_visited += 1;
+            if !visitor.visit(&file) {
+                summary.truncated = true;
+                return Ok(summary);
+            }
+        }
+    }
+    Ok(summary)
+}
+
+/// Dot files/dirs are skipped by name; Windows hidden attribute handled by
+/// the caller's canonicalization on read_dir metadata (cheap on Windows).
+fn hidden(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+            return (meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN) != 0;
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false // POSIX semantics come with the dot-prefix check
+    }
+}
+
+/// Display projection only — identity stays on `path: PathBuf` (doc §34).
+fn file_name_lossy(path: &Path) -> String {
+    path.file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
+}
+
+fn extension_of(path: &Path) -> String {
+    path.extension()
+        .map_or_else(String::new, |ext| ext.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_root(name: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("_tmp")
+            .join("tests")
+            .join("ps-fs")
+            .join(format!(
+                "{name}-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .subsec_nanos()
+            ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    struct Collector {
+        files: Vec<String>,
+        stop_after: Option<u64>,
+        seen: u64,
+    }
+
+    impl ScanVisitor for Collector {
+        fn visit(&mut self, file: &ScannedFile) -> bool {
+            self.files.push(file.file_name.clone());
+            self.seen += 1;
+            self.stop_after.is_none_or(|cap| self.seen < cap)
+        }
+    }
+
+    #[test]
+    fn empty_root_visits_nothing() {
+        let root = tmp_root("empty");
+        let mut visitor = Collector {
+            files: Vec::new(),
+            stop_after: None,
+            seen: 0,
+        };
+        let summary = scan_tree(&root, &ScanLimits::default(), &mut visitor).unwrap();
+        assert_eq!(summary.files_visited, 0);
+        assert!(!summary.truncated);
+    }
+
+    #[test]
+    fn tree_with_unicode_and_depth() {
+        let root = tmp_root("tree");
+        fs::write(root.join("摩托车.txt"), b"x").unwrap();
+        fs::write(root.join("emoji🎉.md"), b"x").unwrap();
+        let deep = root.join("a").join("中文").join("deeper");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("data.bin"), b"data").unwrap();
+        let mut visitor = Collector {
+            files: Vec::new(),
+            stop_after: None,
+            seen: 0,
+        };
+        let summary = scan_tree(&root, &ScanLimits::default(), &mut visitor).unwrap();
+        assert_eq!(summary.files_visited, 3);
+        assert!(visitor.files.contains(&"摩托车.txt".to_string()));
+        assert!(visitor.files.contains(&"data.bin".to_string()));
+    }
+
+    #[test]
+    fn file_cap_truncates() {
+        let root = tmp_root("cap");
+        for i in 0..50u32 {
+            fs::write(root.join(format!("f{i}.txt")), b"x").unwrap();
+        }
+        let limits = ScanLimits {
+            max_files: 10,
+            max_depth: 8,
+        };
+        let mut visitor = Collector {
+            files: Vec::new(),
+            stop_after: None,
+            seen: 0,
+        };
+        let summary = scan_tree(&root, &limits, &mut visitor).unwrap();
+        assert!(summary.truncated);
+        // cap hit on the 11th file: exactly 10 were fed to the visitor
+        assert_eq!(summary.files_visited, 10);
+        assert_eq!(visitor.seen, 10);
+        assert_eq!(visitor.files.len(), 10);
+    }
+
+    #[test]
+    fn visitor_stop_aborts_early() {
+        let root = tmp_root("stop");
+        for i in 0..30u32 {
+            fs::write(root.join(format!("s{i}.txt")), b"x").unwrap();
+        }
+        let mut visitor = Collector {
+            files: Vec::new(),
+            stop_after: Some(5),
+            seen: 0,
+        };
+        let summary = scan_tree(&root, &ScanLimits::default(), &mut visitor).unwrap();
+        assert!(summary.truncated);
+        assert_eq!(summary.files_visited, 5);
+        assert_eq!(visitor.seen, 5);
+    }
+
+    #[test]
+    fn non_file_root_is_rejected() {
+        let root = tmp_root("badroot");
+        let file_path = root.join("plain.txt");
+        fs::write(&file_path, b"x").unwrap();
+        let mut visitor = Collector {
+            files: Vec::new(),
+            stop_after: None,
+            seen: 0,
+        };
+        assert!(matches!(
+            scan_tree(&file_path, &ScanLimits::default(), &mut visitor),
+            Err(FsError::NotADirectory(_))
+        ));
+    }
+
+    #[test]
+    fn unicode_long_names_alive() {
+        let root = tmp_root("names");
+        // 200-char mixed name (Unicode + ASCII)
+        let mut long_name = String::new();
+        for i in 0..20 {
+            long_name.push_str("长名_");
+            long_name.push_str(&format!("part{i}"));
+        }
+        fs::write(root.join(&long_name), b"x").unwrap();
+        let mut visitor = Collector {
+            files: Vec::new(),
+            stop_after: None,
+            seen: 0,
+        };
+        let summary = scan_tree(&root, &ScanLimits::default(), &mut visitor).unwrap();
+        assert_eq!(summary.files_visited, 1);
+        assert_eq!(visitor.files[0], long_name);
+    }
+}

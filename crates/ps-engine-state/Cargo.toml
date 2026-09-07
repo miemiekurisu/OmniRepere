@@ -1,0 +1,10 @@
+[package]
+name = "ps-engine-state"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+crc32fast = "1"
+redb = "4"
+thiserror.workspace = true

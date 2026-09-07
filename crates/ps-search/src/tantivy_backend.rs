@@ -1,0 +1,396 @@
+//! Tantivy-backed SearchBackend — Candidate A of the Batch 0E bake-off.
+//!
+//! Field layout (authority doc §20.2):
+//! - `name`/`path`: simple word tokenizer (phrase-capable), stored
+//! - `name_n`/`path_n`: ngram(1..=8) tokenizer (prefix/substring-capable)
+//! - `extension`: raw single-term filter field, stored
+//! - `body`: simple word tokenizer, index-only (large text lives in TextStore)
+//!
+//! Query routing:
+//! - single token → Should(term(simple), term(ngram)) per field
+//! - latin multi-token → PhraseQuery over simple fields (contiguous words)
+//! - non-ASCII (CJK/cyrillic) in query → concatenated substring TermQuery
+//!   over ngram fields (loose match; locked in ADR-SEARCH-001)
+//! - filters always AND onto the main query
+//! - top_k == 0 or empty query → empty result without touching the engine
+
+use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use tantivy::collector::TopDocs;
+use tantivy::query::{BooleanQuery, BoostQuery, Occur, PhraseQuery, Query, TermQuery};
+use tantivy::schema::{
+    IndexRecordOption, NumericOptions, Schema, SchemaBuilder, TextFieldIndexing, TextOptions,
+    Value as _,
+};
+use tantivy::tokenizer::{
+    LowerCaser, NgramTokenizer, RemoveLongFilter, SimpleTokenizer, TextAnalyzer,
+};
+use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, Term};
+
+use crate::backend::{
+    CommitToken, CompactBudget, IndexOp, LexicalError, LexicalField, LexicalHit, LexicalRequest,
+    LexicalResult, LexicalTopK, MAX_BATCH_OPS, MAX_TOP_K, SearchBackend, SearchDoc, SearchStats,
+};
+use crate::memory_backend::tokenize;
+use crate::{ObjectId, SegmentId};
+
+fn engine_error(err: impl std::fmt::Display) -> LexicalError {
+    LexicalError::Backend(err.to_string())
+}
+
+fn simple_analyzer() -> TextAnalyzer {
+    TextAnalyzer::builder(SimpleTokenizer::default())
+        .filter(RemoveLongFilter::limit(64))
+        .filter(LowerCaser)
+        .build()
+}
+
+fn register_tokenizers(index: &Index) {
+    index.tokenizers().register("ps_simple", simple_analyzer());
+    // all_ngrams errs only when min > max; 1 <= 8 is a compile-time fact
+    if let Ok(ngrams) = NgramTokenizer::all_ngrams(1, 8) {
+        index.tokenizers().register("ps_ngram", ngrams);
+    }
+}
+
+struct SchemaHolder {
+    object_id: tantivy::schema::Field,
+    name: tantivy::schema::Field,
+    name_n: tantivy::schema::Field,
+    path: tantivy::schema::Field,
+    path_n: tantivy::schema::Field,
+    extension: tantivy::schema::Field,
+    body: tantivy::schema::Field,
+}
+
+fn build_schema() -> (Schema, SchemaHolder) {
+    let word_indexing = TextFieldIndexing::default()
+        .set_tokenizer("ps_simple")
+        .set_index_option(IndexRecordOption::WithFreqsAndPositions);
+    let ngram_indexing = TextFieldIndexing::default()
+        .set_tokenizer("ps_ngram")
+        .set_index_option(IndexRecordOption::WithFreqsAndPositions);
+    let raw_indexing = TextFieldIndexing::default()
+        .set_tokenizer("raw")
+        .set_index_option(IndexRecordOption::Basic);
+    let numeric: NumericOptions = NumericOptions::default().set_indexed().set_stored();
+    let stored_text: TextOptions = TextOptions::default()
+        .set_stored()
+        .set_indexing_options(word_indexing.clone());
+    let plain_text: TextOptions =
+        TextOptions::default().set_indexing_options(word_indexing.clone());
+    let ngram_text: TextOptions = TextOptions::default().set_indexing_options(ngram_indexing);
+    let string_stored: TextOptions = TextOptions::default()
+        .set_stored()
+        .set_indexing_options(raw_indexing);
+    let mut builder = SchemaBuilder::default();
+    let object_id = builder.add_u64_field("object_id", numeric);
+    let name = builder.add_text_field("name", stored_text.clone());
+    let name_n = builder.add_text_field("name_n", ngram_text.clone());
+    let path = builder.add_text_field("path", stored_text.clone());
+    let path_n = builder.add_text_field("path_n", ngram_text);
+    let extension = builder.add_text_field("extension", string_stored);
+    let body = builder.add_text_field("body", plain_text);
+    (
+        builder.build(),
+        SchemaHolder {
+            object_id,
+            name,
+            name_n,
+            path,
+            path_n,
+            extension,
+            body,
+        },
+    )
+}
+
+pub struct TantivyBackend {
+    schema: SchemaHolder,
+    writer: Mutex<IndexWriter>,
+    reader: IndexReader,
+    generation: AtomicU64,
+}
+
+impl SchemaHolder {
+    /// (word field, ngram flank field) for a contract field.
+    fn pair(&self, field: LexicalField) -> (tantivy::schema::Field, tantivy::schema::Field) {
+        match field {
+            LexicalField::Name => (self.name, self.name_n),
+            LexicalField::Path => (self.path, self.path_n),
+            LexicalField::Extension => (self.extension, self.extension),
+            LexicalField::Body => (self.body, self.body),
+        }
+    }
+}
+
+fn term_of(field: tantivy::schema::Field, text: &str) -> Term {
+    Term::from_field_text(field, text)
+}
+
+fn term_query(field: tantivy::schema::Field, text: &str) -> Box<dyn Query> {
+    Box::new(TermQuery::new(
+        term_of(field, text),
+        IndexRecordOption::WithFreqs,
+    ))
+}
+
+fn phrase_query(field: tantivy::schema::Field, tokens: &[String]) -> Box<dyn Query> {
+    Box::new(PhraseQuery::new(
+        tokens.iter().map(|tk| term_of(field, tk)).collect(),
+    ))
+}
+
+fn has_non_ascii(tokens: &[String]) -> bool {
+    tokens.iter().any(|tk| !tk.is_ascii())
+}
+
+/// Per-field OR clause with the caller's boost folded in. Clause respects
+/// per-field capabilities: Extension is a raw single-term filter (no
+/// phrase/positions); Body is word-level only; Name/Path have dual simple
+/// (phrase-capable) + ngram (substring/prefix) fields.
+fn field_clause(
+    schema: &SchemaHolder,
+    request: &LexicalRequest,
+    field: LexicalField,
+    tokens: &[String],
+) -> Option<(Occur, Box<dyn Query>)> {
+    let (word_field, ngram_field) = schema.pair(field);
+    let boost = request.boosts.get(&field).copied().unwrap_or(1.0);
+    let inner: Box<dyn Query> = match tokens.len() {
+        1 => match field {
+            LexicalField::Extension => term_query(word_field, &tokens[0]),
+            LexicalField::Body => term_query(word_field, &tokens[0]),
+            LexicalField::Name | LexicalField::Path => Box::new(BooleanQuery::new(vec![
+                (Occur::Should, term_query(word_field, &tokens[0])),
+                (Occur::Should, term_query(ngram_field, &tokens[0])),
+            ]
+                as Vec<(Occur, Box<dyn Query>)>)),
+        },
+        _ if has_non_ascii(tokens) => {
+            // Loose substring rule (ADR-SEARCH-001): concatenated tokens
+            // over the ngram flank; full-word fields use the concat term.
+            let concat = tokens.concat();
+            match field {
+                LexicalField::Extension => return None, // raw field, no CJK words
+                LexicalField::Body => term_query(word_field, &concat),
+                LexicalField::Name | LexicalField::Path => Box::new(BooleanQuery::new(vec![
+                    (Occur::Should, term_query(ngram_field, &concat)),
+                    (Occur::Should, term_query(word_field, &concat)),
+                ]
+                    as Vec<(Occur, Box<dyn Query>)>)),
+            }
+        }
+        _ => match field {
+            // contiguous word phrase only on phrase-capable fields
+            LexicalField::Extension => return None,
+            LexicalField::Name | LexicalField::Path | LexicalField::Body => {
+                phrase_query(word_field, tokens)
+            }
+        },
+    };
+    Some((
+        Occur::Should,
+        Box::new(BoostQuery::new(inner, boost as f32)),
+    ))
+}
+
+/// (main OR-clause) AND (filters)
+fn root_query(
+    schema: &SchemaHolder,
+    request: &LexicalRequest,
+    tokens: &[String],
+) -> Option<Box<dyn Query>> {
+    let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+    for field in [
+        LexicalField::Name,
+        LexicalField::Path,
+        LexicalField::Extension,
+        LexicalField::Body,
+    ] {
+        if let Some(clause) = field_clause(schema, request, field, tokens) {
+            clauses.push(clause);
+        }
+    }
+    if clauses.is_empty() {
+        return None;
+    }
+    let main = BooleanQuery::new(clauses);
+    let mut root: Vec<(Occur, Box<dyn Query>)> = vec![(Occur::Must, Box::new(main))];
+    for filter in &request.filters {
+        let (field, _) = schema.pair(filter.field);
+        root.push((Occur::Must, term_query(field, &filter.value)));
+    }
+    Some(Box::new(BooleanQuery::new(root)))
+}
+
+fn build_document(schema: &SchemaHolder, doc_data: &SearchDoc) -> tantivy::TantivyDocument {
+    let mut document = tantivy::TantivyDocument::default();
+    document.add_u64(schema.object_id, doc_data.object_id.0);
+    for (field, value) in &doc_data.fields {
+        match field {
+            LexicalField::Name => {
+                document.add_text(schema.name, value);
+                document.add_text(schema.name_n, value);
+            }
+            LexicalField::Path => {
+                document.add_text(schema.path, value);
+                document.add_text(schema.path_n, value);
+            }
+            LexicalField::Extension => {
+                document.add_text(schema.extension, value);
+            }
+            LexicalField::Body => {
+                document.add_text(schema.body, value);
+            }
+        }
+    }
+    document
+}
+
+impl SearchBackend for TantivyBackend {
+    fn open(dir: &Path) -> LexicalResult<Self> {
+        let (schema, holder) = build_schema();
+        let index = Index::open_or_create(
+            tantivy::directory::MmapDirectory::open(dir).map_err(engine_error)?,
+            schema,
+        )
+        .map_err(engine_error)?;
+        register_tokenizers(&index);
+        let writer = index.writer(24 * 1024 * 1024).map_err(engine_error)?;
+        let reader = index
+            .reader_builder()
+            .reload_policy(ReloadPolicy::Manual)
+            .try_into()
+            .map_err(engine_error)?;
+        Ok(Self {
+            schema: holder,
+            writer: Mutex::new(writer),
+            reader,
+            generation: AtomicU64::new(1),
+        })
+    }
+
+    fn apply_batch(&self, ops: &[IndexOp]) -> LexicalResult<CommitToken> {
+        if ops.len() > MAX_BATCH_OPS {
+            return Err(LexicalError::BatchTooLarge(ops.len()));
+        }
+        let mut writer = self
+            .writer
+            .lock()
+            .map_err(|_| LexicalError::Backend("tantivy writer lock poisoned".into()))?;
+        for op in ops {
+            match op {
+                IndexOp::Upsert(doc_data) => {
+                    writer.delete_term(Term::from_field_u64(
+                        self.schema.object_id,
+                        doc_data.object_id.0,
+                    ));
+                    writer
+                        .add_document(build_document(&self.schema, doc_data))
+                        .map_err(engine_error)?;
+                }
+                IndexOp::Delete(object_id) => {
+                    writer.delete_term(Term::from_field_u64(self.schema.object_id, object_id.0));
+                }
+            }
+        }
+        writer.commit().map_err(engine_error)?;
+        Ok(CommitToken::new(
+            self.generation
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_add(1),
+        ))
+    }
+
+    fn search(&self, request: &LexicalRequest) -> LexicalResult<LexicalTopK> {
+        request.validate()?;
+        let empty: Vec<LexicalHit> = Vec::new();
+        if request.top_k == 0 || request.top_k > MAX_TOP_K {
+            // validate() already rejected K > MAX; K == 0 is contract-empty
+            return Ok(LexicalTopK {
+                generation_id: self.generation.load(Ordering::Relaxed),
+                hits: empty,
+            });
+        }
+        let tokens = tokenize(&request.query);
+        if tokens.is_empty() {
+            return Ok(LexicalTopK {
+                generation_id: self.generation.load(Ordering::Relaxed),
+                hits: empty,
+            });
+        }
+        self.reader.reload().map_err(engine_error)?;
+        let searcher = self.reader.searcher();
+        let Some(root) = root_query(&self.schema, request, &tokens) else {
+            return Ok(LexicalTopK {
+                generation_id: self.generation.load(Ordering::Relaxed),
+                hits: empty,
+            });
+        };
+        let results = searcher
+            .search(&root, &TopDocs::with_limit(request.top_k).order_by_score())
+            .map_err(engine_error)?;
+        let hits = results
+            .into_iter()
+            .map(|(score, address)| {
+                let stored = searcher
+                    .doc::<tantivy::TantivyDocument>(address)
+                    .map_err(engine_error)?;
+                let id = stored
+                    .get_first(self.schema.object_id)
+                    .and_then(|value| value.as_u64())
+                    .ok_or_else(|| {
+                        LexicalError::Backend("missing object_id in indexed doc".into())
+                    })?;
+                let name = stored
+                    .get_first(self.schema.name)
+                    .and_then(|value| value.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let path = stored
+                    .get_first(self.schema.path)
+                    .and_then(|value| value.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                Ok(LexicalHit {
+                    object_id: ObjectId(id),
+                    score: f64::from(score),
+                    matched: Vec::new(),
+                    name,
+                    path,
+                })
+            })
+            .collect::<LexicalResult<Vec<LexicalHit>>>()?;
+        Ok(LexicalTopK {
+            generation_id: self.generation.load(Ordering::Relaxed),
+            hits,
+        })
+    }
+
+    fn reload(&self) -> LexicalResult<()> {
+        self.reader.reload().map_err(engine_error)?;
+        Ok(())
+    }
+
+    fn compact(&self, _budget: CompactBudget) -> LexicalResult<()> {
+        // tantivy runs its default merge policy on background threads after
+        // each commit; explicit budgeted merge control is a 0F/Phase-1 task.
+        Ok(())
+    }
+
+    fn stats(&self) -> LexicalResult<SearchStats> {
+        self.reader.reload().map_err(engine_error)?;
+        let searcher = self.reader.searcher();
+        Ok(SearchStats {
+            doc_count: searcher.num_docs(),
+            segment_count: u64::try_from(searcher.segment_readers().len()).unwrap_or(u64::MAX),
+            segments: (0..searcher.segment_readers().len())
+                .map(|ord| SegmentId(u64::try_from(ord).unwrap_or(u64::MAX)))
+                .collect(),
+            generation_id: self.generation.load(Ordering::Relaxed),
+        })
+    }
+}

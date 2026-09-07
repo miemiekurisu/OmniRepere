@@ -1,0 +1,16 @@
+[package]
+name = "ps-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ps"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+ps-config.workspace = true
+ps-engine.workspace = true
+ps-ipc.workspace = true

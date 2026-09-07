@@ -1,0 +1,12 @@
+[package]
+name = "ps-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ps-ipc.workspace = true
+ps-search.workspace = true
+ps-business.workspace = true
+ps-fs.workspace = true
+tracing.workspace = true

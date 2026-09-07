@@ -1,0 +1,6638 @@
+# Personal Search Engine
+# 唯一权威架构设计与开发路线
+
+**文档版本：v1.3**  
+**状态：Authoritative / 唯一权威基线（搜索内核与 EngineState 实现须经 Phase 0 Bake-off 冻结）**  
+**日期：2026-09-07**  
+**目标平台：Windows / macOS / Linux**  
+**主要实现语言：Rust**  
+**主要开发环境：Linux 无桌面开发环境（Backend Engine / daemon / CLI / Benchmark）+ Windows 桌面环境（GUI / 系统集成）；正式产品在 Windows / macOS / Linux 均提供 GUI**
+
+---
+
+## 0. 文档定位
+
+本文是 Personal Search Engine 后续研发的唯一权威架构基线。
+
+后续代码、PoC、组件替换、模型升级、性能优化均以本文为准。出现新的客观证据或本项目 Benchmark 结果时，通过 Architecture Decision Record（ADR）修改本文，禁止在业务代码中形成平行架构。
+
+本文覆盖：
+
+- 桌面进程模型；
+- 前后端严格分离与 Backend-only 开发模式；
+- Linux 无桌面开发模式与 Linux Desktop GUI 正式发布模式；
+- Windows/macOS/Linux 文件变化感知；
+- NTFS/APFS/ext4/Btrfs/网络文件系统差异；
+- 本地磁盘、HDD、SSD、NAS、移动盘调度；
+- SQLite/FTS/向量检索；
+- 文档、图片、音频、视频索引；
+- 内容身份与跨格式去重；
+- 模型与推理运行时；
+- GUI、IPC；
+- 资源治理；
+- 许可证和商业发布；
+- 分阶段开发路线；
+- 性能 SLA；
+- Benchmark 和组件淘汰机制。
+
+---
+
+# 1. 产品目标
+
+Personal Search Engine 的核心目标：
+
+> **让用户通过自己还记得的“内容特征”，找到已经忘记文件名、路径、格式、时间甚至来源的个人内容。**
+
+目标数据范围：
+
+```text
+Local Files
+├── filename / path / metadata
+├── PDF / Office / EPUB / HTML / Markdown / text
+├── photos / screenshots / illustrations
+├── audio / music
+├── movies / videos
+└── archives / supported containers
+
+Personal Knowledge
+├── bookmarks
+├── saved webpages
+├── selected webpage text
+├── quick notes
+├── random notes
+└── search / access history
+
+Derived Corpus
+├── extracted text
+├── OCR
+├── ASR
+├── image embeddings
+├── video segment embeddings
+├── fingerprints
+├── duplicate/content identity
+├── face clusters (optional)
+└── ranking signals
+```
+
+典型检索场景：
+
+1. **10TB 电影库**
+
+   ```text
+   “有部摩托车飙车的电影，帮我找一下”
+   “有部讲机器人的动画片”
+   ```
+
+2. **数万份 PDF / 小说**
+
+   ```text
+   “有本关于击败恶魔的小说”
+   “里面有一张恶魔图”
+   ```
+
+3. **TB 级照片**
+
+   ```text
+   “找张可以用在海报上的旅游生活照”
+   ```
+
+4. **跨格式内容身份**
+
+   ```text
+   同一专辑：
+   WAV / FLAC / ALAC / single-FLAC+CUE / split tracks
+
+   同一影片：
+   4K REMUX / H265 / H264 / 不同文件名 / 加字幕 / 去片头
+
+   同一照片：
+   RAW / JPEG / resized / compressed / edited
+   ```
+
+---
+
+# 2. 全局工程原则
+
+## 2.1 优先级
+
+所有技术决策按以下顺序优化：
+
+```text
+1. 查询响应速度
+2. 检索 Recall / 排序质量
+3. 后台索引吞吐
+4. 用户前台无感
+5. 稳定性与可恢复性
+6. CPU / I/O 单位资源收益
+7. 依赖和维护复杂度
+8. 安装体积
+```
+
+安装体积属于二级指标。
+
+当一个更大的模型或运行时能够显著改善：
+
+- query latency；
+- indexing throughput；
+- Recall@20 / Recall@50；
+- CPU-hours/TB；
+
+且没有明显增加常驻负担，可以采用更大的组件。
+
+## 2.2 组件准入原则
+
+任何新组件必须回答：
+
+```text
+它解决什么当前缺口？
+当前实现的实测瓶颈是什么？
+新增后 Recall 提升多少？
+新增后延迟下降多少？
+新增多少 RAM？
+新增多少 CPU？
+新增多少 I/O？
+新增多少运行时依赖？
+许可证是否支持商业发布？
+是否可以按需关闭？
+```
+
+缺少明确收益证据时维持现有实现。
+
+## 2.3 证据等级
+
+### A — 可进入正式基线
+
+满足至少：
+
+- 功能可直接验证；
+- 许可证明确；
+- 有独立/可复现证据，或已经通过本项目 Benchmark；
+- 商业发布不存在已知阻断。
+
+### B — PoC 候选
+
+- 功能、接口、许可证基本明确；
+- 性能主要来自项目方材料；
+- 尚未通过本项目统一 Benchmark。
+
+### C — 研发假设
+
+- 技术路径合理；
+- 需要本项目实测、量化或工程实现。
+
+### X — 默认排除
+
+包括：
+
+- 商业权重许可不清；
+- 强 copyleft 与目标发布方式冲突；
+- 需要额外常驻服务器且收益不足；
+- 大量依赖换取很小收益；
+- 已有更轻方案覆盖主要需求。
+
+---
+
+# 3. 从现有桌面搜索产品吸收的设计原则
+
+本项目不复制某一个产品，吸收已经被长期实践验证的架构模式。
+
+## 3.1 Everything
+
+Everything 在 NTFS 上利用 USN Journal 维护变化索引。
+
+可吸收的设计：
+
+```text
+Filesystem-native fast path
++
+persistent change cursor
++
+startup catch-up
+```
+
+本项目扩展到：
+
+- 内容全文；
+- 多媒体；
+- 语义；
+- ContentIdentity。
+
+参考：[S01][S02]。
+
+## 3.2 Spotlight
+
+Spotlight 的核心模式：
+
+```text
+background extraction
+→ persistent metadata index
+→ query searches index
+```
+
+这一结构直接验证：查询阶段应搜索已完成索引，文件解析留在后台。
+
+参考：[S03][S04]。
+
+## 3.3 Recoll
+
+Recoll 把索引拆成多个阶段：
+
+```text
+filesystem walk
+→ conversion/extraction
+→ text processing
+→ index update
+```
+
+并支持增量索引、OCR、语音转文本、移动盘。
+
+本项目采用相同的流水线思想，并进一步增加：
+
+- 有界队列；
+- 优先级；
+- ContentIdentity；
+- 多模态；
+- 自适应资源治理。
+
+参考：[S05][S06]。
+
+## 3.4 Baloo
+
+Baloo 当前采用 session-wide 后台 indexer，并把 metadata extractor 设计为插件。
+
+本项目采用：
+
+```text
+persistent daemon
++
+parser/plugin boundary
+```
+
+参考：[S07]。
+
+---
+
+# 4. 唯一总体架构
+
+## 4.1 核心结论
+
+正式架构固定为四个彼此解耦的数据与执行域：
+
+```text
+1. Business Plane
+2. Engine State Plane
+3. Lexical Search Plane
+4. Semantic Search Plane
+```
+
+### Business Plane
+
+SQLite 仅承担本地应用业务信息：
+
+```text
+notes
+bookmarks
+collections
+schedule
+saved queries
+UI settings
+user preferences
+manual tags
+business-side history
+source-root configuration
+```
+
+这些数据由用户显式创建、修改或配置，属于应用业务数据。
+
+### Engine State Plane
+
+搜索引擎运行需要的非业务状态使用独立轻量 EngineState：
+
+```text
+watcher cursor
+scan cursor
+volume identity
+retry/failure state
+parser/model version
+content-identity maps
+pending/background checkpoints
+index generation metadata
+resource-governor state
+```
+
+正式候选优先采用：
+
+```text
+redb
+```
+
+原因来自可核验事实：
+
+- pure Rust；
+- ACID；
+- MVCC；
+- crash-safe；
+- MIT OR Apache-2.0；
+- 当前稳定维护并声明稳定文件格式。
+
+它不进入查询热路径。最终是否采用 redb，通过 Phase 0 的 `EngineState Bake-off` 与更简单的 append-only journal 方案比较后冻结。
+
+### Lexical Search Plane
+
+文件名、路径、标题、正文、OCR、ASR、标签投影、时间/类型过滤等真正的搜索数据进入专用 SearchBackend：
+
+```text
+ObjectIndex
+ContentIndex
+```
+
+查询逻辑采用 Lucene/Solr 式：
+
+```text
+term dictionary
+inverted postings
+BM25
+field weighting
+Top-K collector
+dynamic pruning / Block-WAND-like path where backend supports
+phrase
+prefix
+bounded fuzzy
+fast fields / doc values equivalent
+immutable segments
+merge
+mmap / OS page cache
+```
+
+SQLite 不参与全文、文件名、路径或内容检索的首屏查询。
+
+### Semantic Search Plane
+
+语义向量采用独立 `VectorIndex`：
+
+```text
+text
+image
+video scene
+audio
+```
+
+Lexical 与 Vector 在 QueryCoordinator 下并行执行，再进行 bounded Top-K fusion。
+
+---
+
+## 4.2 完整结构
+
+```text
+┌──────────────────────────────────────────────────────────────────────┐
+│                           Frontend Clients                           │
+│                                                                      │
+│   ps-gui                  ps-cli                 browser bridge      │
+│   Win/macOS/Linux         all platforms          short-lived         │
+│   lightweight Rust GUI    terminal/API           native messaging    │
+└──────────────┬─────────────────┬────────────────────┬────────────────┘
+               │                 │                    │
+               └─────────────────┴────────────────────┘
+                                 │
+                        Stable Local IPC Protocol
+                                 │
+┌────────────────────────────────▼─────────────────────────────────────┐
+│                        personal-searchd                              │
+│                    thin persistent process host                     │
+│                                 │                                    │
+│                                 ▼                                    │
+│                          ┌──────────────┐                             │
+│                          │  ps-engine   │                             │
+│                          │ Rust backend │                             │
+│                          └──────┬───────┘                             │
+│                                 │                                    │
+│      ┌──────────────────────────┼───────────────────────────────┐     │
+│      ▼                          ▼                               ▼     │
+│ QueryCoordinator          ProgressiveIndexer             File Engine │
+│                                                                       │
+│ ┌────────────────┐       ┌────────────────────┐        ┌───────────┐ │
+│ │ QueryGovernor  │       │ Resource Governor  │        │ scanners  │ │
+│ │ thread budget  │       │ bounded workers    │        │ watchers  │ │
+│ │ channel fanout │       │ I/O budgeting      │        │ reconcile │ │
+│ └───────┬────────┘       └─────────┬──────────┘        └─────┬─────┘ │
+│         │                          │                         │       │
+│   ┌─────┼─────────────┐            │                         │       │
+│   ▼     ▼             ▼            ▼                         ▼       │
+│ Object Content      Vector     parsers/models            EngineState │
+│ Search  Search      Search                               / Identity  │
+└────┬─────┬────────────┬───────────────────────────────────────┬──────┘
+     │     │            │                                       │
+     ▼     ▼            ▼                                       ▼
+┌────────┐ ┌──────────┐ ┌─────────────┐                  ┌─────────────┐
+│object  │ │content   │ │vector stores│                  │engine.redb  │
+│index   │ │index     │ │mmap / ANN   │                  │or journal   │
+└────────┘ └────┬─────┘ └─────────────┘                  └─────────────┘
+                │
+          ┌─────▼──────┐
+          │ textstore  │
+          │ compressed │
+          └────────────┘
+
+               Business-side, off search hot path
+                           │
+                           ▼
+                    ┌─────────────┐
+                    │ business.db │
+                    │   SQLite    │
+                    └─────────────┘
+```
+
+---
+
+## 4.3 Backend-first 开发模式
+
+Linux 开发机器可以没有桌面环境，只构建：
+
+```text
+ps-engine
+ps-daemon
+ps-cli
+ps-bench
+```
+
+即可完成：
+
+- native filesystem scanner；
+- watcher；
+- reconciliation；
+- EngineState；
+- search-engine indexing；
+- lexical query；
+- vector query；
+- parallel fusion；
+- parser；
+- model inference；
+- resource governor；
+- crash recovery；
+- benchmark。
+
+正式产品在：
+
+```text
+Windows
+macOS
+Linux
+```
+
+均提供同一个 `ps-gui`。
+
+GUI 与 Backend 只通过协议耦合。
+
+---
+
+## 4.4 `ps-engine` 是核心产品单元
+
+`personal-searchd` 只负责：
+
+```text
+process lifetime
+IPC listener
+user-session integration
+Engine bootstrap
+graceful shutdown
+logging/tracing
+```
+
+以下全部位于 `ps-engine` 或其下层 crate：
+
+```text
+filesystem
+search
+indexing
+ranking
+ContentIdentity
+model
+resource governor
+recovery
+```
+
+---
+
+## 4.5 搜索数据的最终 authority
+
+对本地文件和可重新生成内容：
+
+```text
+Raw filesystem / source data
+        │
+        ▼
+Search Index Projection
+```
+
+源文件是原始事实来源。
+
+SearchBackend 的索引文件是：
+
+> **运行期检索权威投影**
+
+当搜索索引损坏，可以从文件系统和业务数据重新构建。
+
+业务数据自身仍由 SQLite 持久化。
+
+EngineState 只提供：
+
+```text
+incremental cursor
+checkpoint
+identity lookup
+failure/retry
+```
+
+不承担大规模全文查询。
+
+---
+
+## 4.6 前后端严格边界
+
+GUI 禁止直接访问：
+
+```text
+business.db
+engine.redb
+object index
+content index
+vector files
+model files
+watcher
+parser
+```
+
+所有搜索与状态经 Backend Protocol。
+
+这使得：
+
+```text
+Linux backend-only development
+Windows GUI development
+macOS integration
+third-party client
+TUI
+```
+
+都能复用同一 Engine。
+
+# 5. 进程模型
+
+## 5.1 `personal-searchd`
+
+唯一常驻后台进程。
+
+职责：
+
+- 文件变化感知；
+- 初始扫描；
+- 增量扫描；
+- 索引；
+- 后台模型推理；
+- 搜索服务；
+- 数据库；
+- ContentIdentity；
+- 缓存；
+- 资源治理。
+
+### Windows
+
+优先使用 per-user logon autostart，默认不安装高权限 Windows Service。
+
+NTFS USN/MFT 快路径如果确实需要额外权限，采用单独最小辅助程序：
+
+```text
+ps-fs-helper.exe
+```
+
+辅助程序只提供：
+
+```text
+read volume metadata
+read USN records
+enumerate supported file records
+```
+
+helper 的统一命名与职责边界（NTFS MFT 枚举、USN Journal、卷元数据以及其他需要特殊权限的 filesystem fast path 是否纳入）由 Phase 1 的 Windows Fast Path ADR 冻结；名称随职责边界确定，不先于职责固定。 helper 名称统一为 `ps-fs-helper.exe`，`ps-usn-helper` 命名废弃。
+
+主 daemon 长期以普通用户权限运行。
+
+### macOS
+
+使用 `LaunchAgent`。
+
+### Linux Desktop / 正式产品
+
+Linux 是正式桌面平台，与 Windows/macOS 同样提供 `ps-gui`。
+
+daemon 优先由：
+
+```text
+systemd --user
+```
+
+管理。
+
+没有 systemd 时：
+
+```text
+XDG autostart / manual daemon
+```
+
+GUI：
+
+```text
+ps-gui
+→ Wayland/X11
+→ local IPC
+→ personal-searchd
+```
+
+### Linux 无桌面开发模式
+
+这是**开发/CI运行方式**，不是产品功能裁剪版：
+
+```bash
+personal-searchd --config ...
+ps search ...
+ps benchmark ...
+```
+
+此模式用于：
+
+- 后端开发；
+- 自动化测试；
+- 大规模索引测试；
+- 模型 CPU benchmark；
+- 文件系统测试；
+- 服务器/远程开发机。
+
+它与 Linux Desktop 使用完全相同的 Backend Engine、数据库和协议。
+
+## 5.2 `ps-gui`
+
+按需启动。
+
+职责：
+
+- Launcher；
+- 搜索输入；
+- 流式结果；
+- Preview；
+- Settings；
+- Index status；
+- Duplicate/version details；
+- Notes / bookmarks。
+
+GUI 退出不影响 daemon。
+
+## 5.3 `ps-cli`
+
+复用完整查询和管理 API：
+
+```text
+ps search
+ps status
+ps add-root
+ps reindex
+ps pause
+ps benchmark
+ps doctor
+```
+
+Linux 无桌面开发环境主要依赖 CLI 和 Backend API；Linux 正式桌面版本同时提供完整 GUI。
+
+---
+
+# 6. Rust Workspace
+
+```text
+personal-search/
+│
+├── Cargo.toml
+├── Cargo.lock
+├── ARCHITECTURE.md
+├── THIRD_PARTY.md
+├── MODEL_BOM.json
+├── ADR/
+│
+├── crates/
+│   ├── ps-engine/          # Backend facade / orchestration
+│   ├── ps-domain/
+│   ├── ps-config/
+│   ├── ps-business/        # SQLite business plane only
+│   ├── ps-engine-state/    # redb/journal abstraction
+│   ├── ps-search/          # SearchBackend + QueryCoordinator
+│   ├── ps-search-tantivy/  # Phase-0 candidate adapter
+│   ├── ps-vector/
+│   ├── ps-indexer/
+│   ├── ps-fs/
+│   ├── ps-dedupe/
+│   ├── ps-parser-core/
+│   ├── ps-parser-text/
+│   ├── ps-parser-office/
+│   ├── ps-parser-pdf/
+│   ├── ps-media/
+│   ├── ps-model/
+│   ├── ps-ipc/
+│   ├── ps-platform/
+│   └── ps-bench/
+│
+├── apps/
+│   ├── ps-daemon/
+│   ├── ps-cli/
+│   ├── ps-gui/
+│   ├── ps-native-bridge/
+│   └── ps-fs-helper/         # Windows optional
+│
+└── models/
+    ├── manifest/
+    └── converters/
+```
+
+Cargo feature：
+
+```text
+gui
+semantic
+ocr
+media
+asr
+face
+pdfium
+windows-usn
+wayland-portal
+deep-index
+```
+
+Backend-only build 必须能够完全排除 GUI、windowing、font、Wayland/X11/Win32 desktop UI 依赖；Linux Desktop release 则正常编译同一 `ps-gui`。
+
+---
+
+# 7. GUI 唯一基线
+
+## 7.1 选择
+
+**egui + eframe + glow**
+
+许可：
+
+```text
+MIT OR Apache-2.0
+```
+
+参考：[S08][S09]。
+
+## 7.2 构建要求
+
+默认关闭：
+
+```text
+wgpu
+default_fonts
+unused web features
+inspection
+```
+
+开启：
+
+```text
+glow
+x11      # Linux X11 package
+wayland  # Linux Wayland package
+```
+
+`eframe` 官方文档明确支持 `glow` renderer，并指出相较默认 wgpu 可以明显降低 binary size；本项目最终仍以自己的启动/RSS Benchmark 决定 release feature 集合。[S09]
+
+## 7.3 字体
+
+不把大型 CJK 字体打进 binary。
+
+运行时发现系统字体：
+
+### Windows
+
+```text
+Microsoft YaHei UI
+Segoe UI
+system fallback
+```
+
+### macOS
+
+```text
+PingFang SC
+SF Pro
+system fallback
+```
+
+### Linux
+
+```text
+fontconfig
+Noto Sans CJK if installed
+system fallback
+```
+
+必要时提供可选字体包，核心程序保持系统字体优先。
+
+## 7.4 全局快捷键
+
+### Windows
+
+使用 Win32 `RegisterHotKey` 快路径。
+
+### macOS
+
+使用原生 global hotkey adapter。
+
+### Linux X11
+
+X11 global shortcut adapter。
+
+### Linux Wayland
+
+使用 XDG Desktop Portal `GlobalShortcuts`。
+
+官方 portal 已提供跨 compositor 的全局快捷键 session API。[S10]
+
+Rust 可通过 `ashpd` 调用，该 crate 为 Rust wrapper、MIT。[S11]
+
+Wayland portal 仅存在于 GUI 进程，daemon 不引入 D-Bus/async portal runtime。
+
+---
+
+# 7A. 前后端接口契约
+
+## 7A.1 前端无状态原则
+
+GUI 不承担索引状态的权威保存。
+
+GUI 可以缓存：
+
+```text
+current query
+visible results
+preview cache
+UI preferences
+```
+
+权威状态均由 Backend 保存。
+
+因此 GUI 可以随时：
+
+```text
+crash
+restart
+upgrade
+```
+
+而不会破坏索引任务。
+
+## 7A.2 Backend API 能力域
+
+统一 API 分成：
+
+```text
+Search API
+Catalog API
+Index API
+Source API
+Note/Bookmark API
+Status API
+Config API
+Preview API
+Admin/Diagnostics API
+```
+
+例如：
+
+```text
+search(query, filters, cursor)
+cancel_search(request_id)
+get_item(id)
+get_preview(id)
+open_target(id)
+add_source(path)
+pause_indexing()
+resume_indexing()
+get_index_status()
+```
+
+## 7A.3 流式搜索
+
+搜索协议必须天然支持：
+
+```text
+initial lexical result
+→ semantic merge
+→ async refinement
+```
+
+前端通过稳定 `result_id/content_id` 更新分数和排序，避免整页结果不断重建。
+
+## 7A.4 协议版本
+
+IPC protocol 独立于 GUI 版本：
+
+```text
+protocol_major
+protocol_minor
+capabilities[]
+```
+
+这样可以支持：
+
+- CLI 与 GUI 同时连接；
+- Backend 单独升级；
+- 后续第三方前端；
+- 开源插件/客户端。
+
+---
+
+# 8. IPC
+
+## 8.1 唯一架构
+
+```text
+Windows
+→ Named Pipe
+
+Unix/macOS
+→ Unix local socket
+```
+
+应用层使用 `interprocess` 的 local socket abstraction。
+
+它在 Windows 使用 Named Pipe、Unix 使用本地 socket，绕开 TCP 网络栈。[S12]
+
+## 8.2 默认不使用
+
+```text
+localhost HTTP
+REST server
+gRPC
+WebSocket
+Tokio-based daemon-wide runtime
+```
+
+## 8.3 协议
+
+```text
+FrameHeader {
+    magic
+    protocol_version
+    message_type
+    request_id
+    payload_length
+}
+
+payload
+→ compact binary serialization
+```
+
+### 8.3.1 Wire Format 冻结（协议级约束）
+
+IPC 帧的所有定宽整数字段统一采用小端字节序：
+
+```text
+magic             原始字节，不编码整数
+protocol_major    u16 LE
+protocol_minor    u16 LE
+message_type      u16 LE
+request_id        u64 LE
+payload_length    u32 LE
+```
+
+payload 序列化 codec（及 codec 的版本/配置，例如 integer encoding、enum encoding、length encoding）属于 wire format 的一部分，与端序一同冻结。
+
+跨三平台的协议测试必须包含固定 golden wire vectors：以硬编码字节序列断言真实编码输出，防止端序或 codec 被静默改变。
+
+任何端序或 codec 变更必须通过新的 IPC Wire Format ADR。
+
+必须支持：
+
+```text
+SearchStart
+SearchBatch
+SearchRefine
+SearchEnd
+CancelSearch
+Status
+IndexControl
+Config
+```
+
+第一屏结果以 batch 方式立即返回。
+
+## 8.4 IPC 安全
+
+Unix：
+
+```text
+socket permission = 0600
+```
+
+Windows：
+
+```text
+Named Pipe DACL = current user
+```
+
+不监听 TCP port。
+
+---
+
+# 9. Daemon 并发模型
+
+Daemon 采用：
+
+> **单进程 + 多个明确职责线程池 + bounded queues**
+
+默认不引入全局 async runtime。
+
+```text
+Watcher Thread(s)
+        │
+        ▼
+Event Normalizer
+        │
+        ▼
+Priority Scheduler
+        │
+ ┌──────┼───────────────┐
+ ▼      ▼               ▼
+IO      Parser          Model
+Pool    Pool            Pool
+ │       │               │
+ └───────┴──────┬────────┘
+                ▼
+          Single DB Writer
+```
+
+额外：
+
+```text
+IPC accept/query workers
+Query high-priority executor
+Resource Governor
+Checkpoint/Maintenance worker
+```
+
+## 9.1 Bounded Queue
+
+所有后台队列必须有容量上限。
+
+文件变化高峰允许：
+
+```text
+coalesce
+drop redundant MODIFY
+mark root NEED_RECONCILE
+```
+
+确保文件变化风暴无法导致无限内存增长。
+
+## 9.2 优先级
+
+```text
+P0  用户 query / IPC
+P1  用户正在查看的 candidate refinement
+P2  新建/刚修改文件的 metadata + text
+P3  normal background indexing
+P4  OCR / vision / ASR
+P5  cold-library enhancement
+```
+
+P0 永远不会等待 P4/P5。
+
+---
+
+# 10. 文件身份模型
+
+路径不承担文件唯一身份职责。
+
+数据模型：
+
+```text
+Asset
+└── physical filesystem object
+
+PathAlias
+└── one or more current paths
+
+Content
+└── logical content identity
+
+Segment
+└── searchable unit inside content
+```
+
+## 10.1 Windows
+
+文件身份优先：
+
+```text
+VolumeSerialNumber
++
+FILE_ID_128
+```
+
+Microsoft 文档明确说明该组合可以在一台计算机上唯一识别一个文件。[S13]
+
+因此：
+
+- rename 不创建新 Asset；
+- hard link 可以落到同一 Asset；
+- path 只作为 PathAlias。
+
+## 10.2 Linux
+
+基础身份：
+
+```text
+filesystem/device identity
++
+inode
+```
+
+`inode` 只在单个 filesystem 内唯一。[S14]
+
+新内核可额外使用：
+
+```text
+statx mount id
+subvolume id
+```
+
+加强 mount/subvolume 识别。[S15]
+
+## 10.3 macOS
+
+采用：
+
+```text
+volume identity
++
+inode/file id
+```
+
+APFS clone 仍视为不同 Asset。
+
+APFS clone 可以共享底层 blocks，并在修改后产生独立数据。[S16]
+
+ContentIdentity 通过内容 fingerprint 决定，避免把 block-sharing 与内容身份混在一起。
+
+---
+
+# 11. 文件变化感知
+
+统一接口：
+
+```rust
+trait ChangeSource {
+    fn start(...);
+    fn cursor(...);
+    fn reconcile_needed(...);
+}
+```
+
+每个平台采用原生快路径。
+
+---
+
+# 12. Windows 文件扫描与变化感知
+
+Windows 正式实现两条路径：
+
+```text
+Fast Volume Path
++
+Portable Folder Path
+```
+
+## 12.1 NTFS Fast Volume Path
+
+### Initial enumeration
+
+优先使用：
+
+```text
+FSCTL_ENUM_USN_DATA
+```
+
+Microsoft 文档明确说明该 API 可枚举 USN/MFT records。
+
+用途：
+
+```text
+full-volume initial object enumeration
+file reference number
+incremental cursor bootstrap
+```
+
+这吸收 Everything 的核心经验：
+
+```text
+MFT-style enumeration
++
+USN Journal incremental monitoring
+```
+
+Fast Path 可以放入最小权限 helper：
+
+```text
+ps-fs-helper.exe
+```
+
+主 daemon 保持普通用户权限。
+
+### Incremental changes
+
+```text
+FSCTL_READ_USN_JOURNAL
+```
+
+保存：
+
+```text
+journal id
+next USN
+volume identity
+```
+
+daemon crash/restart 后从 cursor catch-up。
+
+### ReFS
+
+Microsoft 提供 ReFS 对应的 MFT_ENUM_DATA_V1 / USN record 版本。
+
+能力检测后启用。
+
+---
+
+## 12.2 Portable Folder Path
+
+用于：
+
+```text
+FAT/exFAT
+unsupported volume
+folder-only indexing
+network share
+no helper/no privilege
+```
+
+目录枚举：
+
+```text
+FindFirstFileExW
++
+FIND_FIRST_EX_LARGE_FETCH when supported
+```
+
+微软文档明确说明 `FIND_FIRST_EX_LARGE_FETCH` 使用更大的目录查询 buffer 来提高 find 操作性能。
+
+实时变化：
+
+```text
+ReadDirectoryChangesW
+```
+
+使用 overlapped/asynchronous I/O。
+
+---
+
+## 12.3 Watcher overflow
+
+任何实时 watcher 都被定义为：
+
+```text
+fast hint
+```
+
+持久正确性来自：
+
+```text
+USN catch-up
+or
+reconciliation scan
+```
+
+当：
+
+```text
+ERROR_NOTIFY_ENUM_DIR
+buffer overflow
+journal reset/id changed
+volume remount
+```
+
+发生时，标记 root：
+
+```text
+NEEDS_RECONCILE
+```
+
+---
+
+## 12.4 Windows File Identity
+
+优先：
+
+```text
+VolumeSerialNumber
++
+FILE_ID_128
+```
+
+路径只是 searchable alias。
+
+因此 rename：
+
+```text
+update Object doc
+```
+
+而不是创建新逻辑文件。
+
+---
+
+# 13. macOS 文件扫描与变化感知
+
+## 13.1 Initial enumeration
+
+优先测试：
+
+```text
+getattrlistbulk()
+```
+
+Darwin/XNU 文档明确说明该系统调用可以：
+
+> 一次迭代多个目录项并批量返回请求的文件属性。
+
+这比：
+
+```text
+readdir
++
+per-file stat
+```
+
+更适合作为 APFS 本地盘的快速扫描候选。
+
+正式 adapter：
+
+```text
+MacBulkScanner
+```
+
+需要请求最小属性集合：
+
+```text
+name
+object/file id where available
+type
+size
+mtime
+flags needed by indexer
+```
+
+避免为了首扫读取无关属性。
+
+如果 filesystem/attribute 不支持：
+
+```text
+fallback readdir/getattrlist
+```
+
+---
+
+## 13.2 Incremental
+
+使用：
+
+```text
+FSEvents
+```
+
+保存：
+
+```text
+event id
+root identity
+```
+
+Apple 文档明确要求在：
+
+```text
+KernelDropped
+UserDropped
+MustScanSubDirs
+```
+
+情况下重新扫描对应路径。
+
+---
+
+## 13.3 Dataless / Cloud files
+
+Apple 技术说明明确提醒应用避免无意 materialize dataless files。
+
+因此：
+
+```text
+metadata indexing
+```
+
+不触发云端文件实体下载。
+
+需要正文时：
+
+```text
+placeholder detected
+→ deferred content job
+→ user policy
+```
+
+---
+
+## 13.4 APFS
+
+需要正确处理：
+
+```text
+clone
+COW
+snapshot-visible paths
+case-sensitive / case-insensitive volumes
+```
+
+APFS clone 中两个文件仍是独立 Object。
+
+ContentIdentity 再决定是否属于同一 Content。
+
+---
+
+# 14. Linux 文件扫描与变化感知
+
+## 14.1 Initial directory enumeration
+
+Linux 快路径基于：
+
+```text
+readdir/getdents64 semantics
+```
+
+`getdents64` 一次返回多个 directory entries，并带：
+
+```text
+inode
+name
+d_type where filesystem supplies it
+```
+
+对于：
+
+```text
+ext4
+Btrfs
+```
+
+等常见文件系统，`d_type` 经常可用。
+
+当 `d_type != DT_UNKNOWN`：
+
+```text
+避免为了判断 file/dir 再做一次 stat
+```
+
+需要 size/mtime/file identity 等属性时调用：
+
+```text
+statx()
+```
+
+只请求需要的 mask。
+
+`statx` 还可以提供：
+
+```text
+mount id
+birth time when supported
+subvolume id on supported new kernels/filesystems
+```
+
+这对 mount/subvolume identity 有价值。
+
+## 14.2 Implementation policy
+
+第一实现优先使用稳定 Rust/std/libc 封装。
+
+只有 profiler 证明 syscall/metadata overhead 成为首扫瓶颈时，再实现更底层的批量 `getdents64` scanner。
+
+避免为了理论性能过早增加 unsafe syscall parser。
+
+---
+
+## 14.3 Incremental
+
+使用：
+
+```text
+inotify
+```
+
+必须处理：
+
+```text
+IN_Q_OVERFLOW
+max_user_watches
+max_queued_events
+new subdirectories
+unmount
+rename pairing
+```
+
+Linux man page明确指出 event queue 可能 overflow，健壮应用需要重建相应缓存/状态。
+
+---
+
+## 14.4 Filesystem differences
+
+### ext4
+
+本地普通目录树：
+
+```text
+inotify
+inode identity
+d_type usually available
+```
+
+### Btrfs
+
+额外处理：
+
+```text
+subvolume
+reflink
+COW
+mount/subvolume identity
+```
+
+Btrfs reflink 产生共享 blocks、逻辑上独立文件。
+
+### XFS
+
+采用通用 inode/statx/inotify 路径。
+
+### NFS / SMB / FUSE
+
+远端变化可能绕过本机 watcher。
+
+因此：
+
+```text
+watch event = optimization
+scheduled reconciliation = correctness path
+```
+
+---
+
+## 14.5 Linux watch resource
+
+daemon 启动时读取：
+
+```text
+/proc/sys/fs/inotify/max_user_watches
+/proc/sys/fs/inotify/max_queued_events
+```
+
+根据 root规模估算需求。
+
+资源不足：
+
+```text
+do not silently fail
+→ switch affected root to hybrid/poll mode
+→ surface diagnostic
+```
+
+# 15. 通用 watcher fallback
+
+Rust `notify` 作为通用 fallback/快速开发层。
+
+它当前支持：
+
+- Windows；
+- macOS；
+- Linux；
+- polling fallback；
+
+并公开列出网络文件系统和大目录相关 caveat。[S21]
+
+正式高性能路径仍保留平台原生 adapter。
+
+---
+
+# 16. 磁盘与源类型
+
+每个 SourceRoot 启动时分类：
+
+```text
+LocalSSD
+LocalHDD
+Network
+Removable
+CloudPlaceholder
+Unknown
+```
+
+## 16.1 Linux
+
+可读取：
+
+```text
+/sys/block/.../queue/rotational
+```
+
+Linux kernel 文档明确提供该字段判断 rotational/non-rotational。[S22]
+
+## 16.2 Source Profile
+
+### SSD
+
+允许：
+
+```text
+metadata scan concurrency: medium/high
+parser concurrency: adaptive
+random small reads: acceptable
+```
+
+### HDD
+
+```text
+1 dominant reader
+sequential traversal
+minimum random seek
+large media files grouped
+```
+
+### NAS / network
+
+```text
+1–2 readers
+aggressive batching
+longer retry
+offline aware
+reconcile polling
+```
+
+### Removable
+
+```text
+volume identity
+suspend index jobs on unmount
+retain catalog
+resume when same volume returns
+```
+
+---
+
+# 17. 索引与业务数据存储位置
+
+## 17.1 默认目录
+
+所有搜索引擎索引默认位于本机快速磁盘：
+
+```text
+app-data/
+├── business/
+│   └── business.db
+│
+├── engine/
+│   ├── state/
+│   │   └── engine.redb        # candidate; Phase 0 freeze
+│   │
+│   ├── object/
+│   │   └── generation_xxxx/
+│   │
+│   ├── content/
+│   │   └── generation_xxxx/
+│   │
+│   ├── vectors/
+│   ├── textstore/
+│   └── manifests/
+│
+└── cache/
+    ├── thumbnails/
+    └── transient/
+```
+
+源数据即使位于：
+
+```text
+HDD
+USB
+NAS
+SMB
+NFS
+```
+
+搜索索引仍优先落本机 SSD/NVMe。
+
+搜索索引不放网络文件系统。
+
+---
+
+# 18. Business Plane：SQLite 的唯一职责
+
+SQLite 只保存应用业务数据。
+
+建议唯一文件：
+
+```text
+business.db
+```
+
+内容：
+
+```text
+notes
+bookmarks
+collections
+schedule
+saved queries
+UI settings
+user preferences
+manual tags
+source-root user configuration
+explicit user labels
+business-side access history
+```
+
+SQLite 不保存：
+
+```text
+百万文件 catalog
+全文 postings
+OCR/ASR正文索引
+搜索 segment
+search merge state
+watcher event queue
+vector index
+```
+
+## 18.1 搜索业务数据
+
+用户创建的：
+
+```text
+note
+bookmark
+manual tag
+collection title
+```
+
+如果需要被搜索，则通过 `BusinessProjector` 投影进 ObjectIndex / ContentIndex。
+
+查询阶段读取搜索索引。
+
+用户真正打开、编辑业务对象时再访问 SQLite。
+
+因此：
+
+```text
+Business truth
+→ SQLite
+
+Search projection
+→ SearchBackend
+```
+
+---
+
+# 19. Engine State Plane
+
+## 19.1 目的
+
+搜索引擎仍需要少量：
+
+```text
+watcher cursors
+scan checkpoints
+volume IDs
+content identity lookup
+retry state
+parser/model versions
+index generation pointers
+background progress
+```
+
+这些状态具有：
+
+```text
+point lookup
+small range scan
+batch write
+crash recovery
+```
+
+特征。
+
+它们不适合进入倒排索引，也不属于应用业务 SQL。
+
+## 19.2 Production Candidate A：redb
+
+当前优先候选：
+
+```text
+redb
+```
+
+可核验属性：
+
+```text
+pure Rust
+ACID
+MVCC
+concurrent readers + writer
+copy-on-write B+tree
+stable/maintained
+MIT OR Apache-2.0
+```
+
+没有额外 server、GC runtime 或 C++ runtime。
+
+Phase 0 只需要验证本项目实际 workload：
+
+```text
+startup
+point read
+batched write
+1M/10M identity entries
+disk bytes
+RSS
+crash recovery
+compaction behaviour
+```
+
+## 19.3 Candidate B：append-only Journal + Snapshot
+
+为了确保没有引入不必要组件，同时实现一个最小对照：
+
+```text
+state.snapshot
+state.wal
+```
+
+WAL 为：
+
+```text
+length
+type
+sequence
+payload
+CRC
+```
+
+周期：
+
+```text
+replay
+→ atomic snapshot
+→ rotate WAL
+```
+
+它只覆盖：
+
+```text
+cursor/checkpoint/small state
+```
+
+ContentIdentity 大表如果需要大规模点查，则 journal 方案需要额外索引，复杂度会快速增加。
+
+因此预计：
+
+```text
+small state only → journal可能更轻
+large identity map → redb更合理
+```
+
+最终由 `ADR-STATE-001` 冻结。
+
+## 19.4 不采用 LSM 作为默认 State
+
+Fjall 等 LSM 引擎功能完整，但本场景 EngineState 以 point read、低写入和少量 batch 为主。
+
+LSM 的：
+
+```text
+memtable
+SST
+background compaction
+```
+
+会增加另一个后台维护系统。
+
+它保留为出现高随机写 workload 后的候选，不进入初始基线。
+
+---
+
+# 20. Search Plane：搜索索引自己管理文件与内容
+
+SearchBackend 直接持有：
+
+```text
+file/object metadata
+path
+filename
+title
+extension
+mtime
+size
+kind
+root
+tags projection
+content text
+OCR
+ASR
+segment locator
+content identity group
+ranking fields
+```
+
+文件与内容搜索不需要 SQL JOIN。
+
+## 20.1 SearchBackend contract
+
+```rust
+pub trait SearchBackend: Send + Sync {
+    fn open(...) -> Result<Self>;
+    fn apply_batch(&self, ops: &[IndexOp]) -> Result<CommitToken>;
+    fn search(&self, request: &LexicalRequest) -> Result<LexicalTopK>;
+    fn reload(&self) -> Result<()>;
+    fn compact(&self, budget: CompactBudget) -> Result<()>;
+    fn stats(&self) -> Result<SearchStats>;
+}
+```
+
+业务层不依赖 Tantivy/Xapian/Groonga 的私有 API。
+
+## 20.2 Stable IDs
+
+每个文件/内容/Segment 使用稳定 ID：
+
+```text
+ObjectId
+ContentId
+SegmentId
+```
+
+更新采用：
+
+```text
+delete old stable-id doc
++
+add current version
+```
+
+搜索引擎内部 DocId 视为临时 segment-local ID，禁止暴露到业务层。
+
+---
+
+# 21. Search Engine Bake-off
+
+## 21.1 Candidate A：Tantivy
+
+当前综合匹配度最高的候选：
+
+```text
+Rust native
+embedded
+MIT
+mmap
+immutable segments
+BM25
+fast fields
+compressed store
+custom tokenizer
+incremental indexing
+merge policy
+BlockWAND-capable pruning path
+Windows/macOS/Linux
+```
+
+Tantivy 0.26.1 当前源码能够直接配置：
+
+```text
+index worker threads
+memory budget per indexing thread
+merge threads
+reader doc-store cache
+search executor
+merge policy
+```
+
+并明确给出：
+
+```text
+minimum writer memory per thread ≈ 15 MB
+maximum writer threads = 8
+queue bound = 10,000 docs
+```
+
+这些是 API/源码事实，只用于证明资源可约束。
+
+性能仍由本项目 Benchmark 决定。
+
+### Tantivy 已知架构限制
+
+当前多线程 search 的实现主要按 segment 分任务。
+
+当索引已经 merge 成单一大 segment：
+
+```text
+segment-level parallelism
+```
+
+无法进一步拆分该 segment。
+
+官方源码还提醒：给一个 query 增加线程通常降低 latency，但可能伤害总体 throughput。
+
+因此本项目的 QueryGovernor 不会简单启用“CPU数=搜索线程数”。
+
+## 21.2 Candidate B：Xapian
+
+优点：
+
+```text
+成熟 C++ embedded library
+GPL-2.0-or-later
+BM25/BM25+
+incremental database
+single writer / multiple readers
+长期 IR 工程经验
+```
+
+成本：
+
+```text
+C++ FFI
+native runtime/package
+Rust binding maintenance
+```
+
+在 GPLv3 产品下许可证可组合。
+
+必须用相同 corpus 与 Tantivy 正面对比。
+
+## 21.3 Candidate C：Groonga
+
+优点：
+
+```text
+embedded C API
+LGPL-2.1-or-later
+inverted index
+tokenizer infrastructure
+```
+
+重点验证：
+
+```text
+Chinese workload
+Top-K
+memory
+Windows/macOS packaging
+Rust FFI
+```
+
+## 21.4 Reference：Apache Lucene 10.x
+
+Lucene 是算法与工程参考：
+
+```text
+BlockTree term dictionary
+postings
+Impacts
+min competitive score
+TopScoreDocCollector
+DocValues
+MMapDirectory
+concurrent leaf search
+TieredMergePolicy
+HNSW
+```
+
+Lucene 10.5 的 `IndexSearcher` 可以将 leaves 划分成 slices 并发搜索；TopScoreDocCollectorManager 共享 minimum competitive score；ImpactsDISI 利用 impacts 跳过不具竞争力的文档。
+
+这些机制直接影响本项目搜索内核设计。
+
+Java/JVM 开销使 Lucene 默认只作为 reference。
+
+如果真实测试中 Lucene 的优势足够大，再进行 JVM 总成本 ADR。
+
+## 21.5 Reference：Bleve / Manticore / SQLite FTS5
+
+用途：
+
+```text
+performance sanity check
+ranking comparison
+feature comparison
+```
+
+它们不作为默认桌面内核。
+
+---
+
+# 22. 搜索索引生命周期
+
+## 22.1 Immutable Segment
+
+正式 SearchBackend 必须具备或模拟：
+
+```text
+append/flush
+immutable searchable segments
+delete/tombstone
+background merge
+atomic commit point
+reader snapshot
+```
+
+这套结构有三个直接收益：
+
+1. 查询不与随机写锁竞争；
+2. 旧 reader 可以继续安全使用旧 segment；
+3. merge 可以后台生成新 segment 后再切换。
+
+## 22.2 Generation
+
+```text
+object/
+├── generation_0041/
+├── generation_0042/
+└── CURRENT
+
+content/
+├── generation_0015/
+├── generation_0016/
+└── CURRENT
+```
+
+重大：
+
+```text
+schema
+codec
+backend
+model
+tokenizer
+```
+
+升级采用：
+
+```text
+old generation serving
+→ build new generation
+→ validate
+→ atomic switch
+→ warm reader
+→ release old generation
+→ GC
+```
+
+避免版本升级造成长时间不可搜索。
+
+## 22.3 Commit 频率分离
+
+`ObjectIndex` 和 `ContentIndex` 使用不同 freshness policy。
+
+### ObjectIndex
+
+文件名/路径体验优先：
+
+```text
+short commit latency
+small batches allowed
+```
+
+### ContentIndex
+
+正文吞吐和 merge 成本优先：
+
+```text
+larger batch
+longer commit window
+```
+
+参数全部由 benchmark 冻结。
+
+## 22.4 Recent Overlay Gate
+
+如果 ObjectIndex 高频 commit 导致：
+
+```text
+segment explosion
+merge write amplification
+```
+
+Phase 1 可以增加 bounded `RecentObjectOverlay`：
+
+```text
+recent create/rename/delete
+→ tiny in-memory overlay
+→ queried in parallel with disk index
+→ batch-flushed to persistent ObjectIndex
+```
+
+overlay 必须硬限制：
+
+```text
+max items
+max bytes
+max age
+```
+
+只有实测证明需要才实现。
+
+# 23. 基础数据模型
+
+搜索域核心概念：
+
+```text
+Volume
+SourceRoot
+Object
+Content
+Segment
+Derivative
+Fingerprint
+ContentIdentity
+```
+
+业务域核心概念：
+
+```text
+Note
+Bookmark
+Collection
+Schedule
+SavedQuery
+UserTag
+Preference
+```
+
+两个域通过稳定 ID 关联。
+
+---
+
+## 23.1 Object
+
+代表可定位的文件/网页快照/业务对象。
+
+搜索字段：
+
+```text
+object_id
+content_id
+volume_id
+file_identity
+filename
+path
+extension
+kind
+size
+mtime
+root_id
+manual_tag_projection
+identity_group
+```
+
+搜索 index 里保留首屏所需最小字段。
+
+---
+
+## 23.2 Content
+
+代表逻辑内容。
+
+多个 Object 可以对应同一 Content：
+
+```text
+same movie in different encodes
+same image in different compression
+same document in PDF/EPUB/TXT
+```
+
+---
+
+## 23.3 Segment
+
+真正的内容检索单位。
+
+### Document
+
+```text
+chapter
+section
+page
+paragraph/chunk
+illustration
+```
+
+### Video
+
+```text
+movie
+scene
+shot
+time range
+subtitle range
+ASR range
+```
+
+### Audio
+
+```text
+track
+chapter
+time range
+```
+
+---
+
+## 23.4 Derivative
+
+```text
+OCR
+ASR
+embedding
+thumbnail
+fingerprint
+quality feature
+```
+
+Derivative metadata记录：
+
+```text
+producer
+version
+model_hash
+source_version
+created_at
+```
+
+具体大型向量/文本存入对应 Search Store。
+
+---
+
+## 23.5 Business projection
+
+例如：
+
+```text
+SQLite Note
+```
+
+被索引时生成：
+
+```text
+Object document
++
+Content/Segment documents
+```
+
+索引丢失后可从 SQLite 重建。
+
+查询时不需要先访问 SQLite。
+
+# 24. Progressive Compiler
+
+整个系统按“编译个人内容”的方式工作。
+
+```text
+RAW
+ ↓
+Metadata
+ ↓
+Identity
+ ↓
+Cheap Parsing
+ ↓
+Lexical Index
+ ↓
+Classic Features
+ ↓
+Semantic Features
+ ↓
+Deep Features
+```
+
+每一步：
+
+- 可恢复；
+- 可暂停；
+- 可版本化；
+- 可单独失效；
+- 可重新计算。
+
+---
+
+# 25. 初次扫描
+
+初次安装时禁止立即对全盘执行：
+
+```text
+full hash
+OCR
+ASR
+Vision
+Video decode
+```
+
+第一阶段只做：
+
+```text
+path
+file identity
+size
+mtime
+type
+basic metadata
+```
+
+用户应该很快获得：
+
+```text
+filename/path search
+```
+
+然后后台继续深化。
+
+---
+
+# 26. 一次读取原则
+
+10TB 视频等大文件索引的核心优化：
+
+> **一次顺序解码尽量 fan-out 生成多个派生特征。**
+
+```text
+Video file
+     │
+     ▼
+single sequential demux/decode
+     │
+     ├── metadata
+     ├── subtitle
+     ├── audio stream
+     │     ├── fingerprint
+     │     ├── VAD
+     │     └── ASR
+     │
+     └── video frames
+           ├── scene detect
+           ├── keyframes
+           ├── perceptual hash
+           ├── visual embedding
+           └── OCR candidate
+```
+
+严禁因为新增一个 feature 就重新读取整部影片。
+
+---
+
+# 27. 文档解析路线
+
+优先顺序：
+
+```text
+native structured extraction
+→ simple parser
+→ optional rendering
+→ OCR
+```
+
+## 27.1 Plaintext / Markdown / HTML
+
+Rust 原生解析。
+
+## 27.2 DOCX / PPTX / EPUB
+
+本质上是 ZIP + XML。
+
+使用 Rust：
+
+```text
+zip
+quick-xml
+```
+
+提取：
+
+- paragraphs；
+- headings；
+- slides；
+- notes；
+- embedded images。
+
+## 27.3 XLSX
+
+采用 Rust parser（例如 calamine 类方案），正式冻结前做许可证和大文件 Benchmark。
+
+## 27.4 Legacy Office
+
+`.doc/.xls/.ppt` 第一版不在核心 parser 内大量自研。
+
+可选 adapter：
+
+- Windows IFilter；
+- installed LibreOffice；
+- external converter plugin。
+
+插件失败不能影响 daemon。
+
+---
+
+# 28. PDF
+
+## 28.1 第一层
+
+`lopdf`：
+
+- Rust；
+- MIT；
+- 可解析 PDF object stream。[S31]
+
+适合：
+
+- metadata；
+- embedded text；
+- embedded objects；
+- 普通电子 PDF。
+
+注意：它高层 Document 会在内存中持有文档对象，大 PDF 必须设置文件大小和内存 guard。[S31]
+
+## 28.2 第二层
+
+需要页面渲染时：
+
+```text
+PDFium
++
+pdfium-render
+```
+
+PDFium 使用 BSD-style / bundled third-party licenses；`pdfium-render` MIT/Apache-2.0。[S32][S33]
+
+用于：
+
+```text
+scanned page render
+page image
+OCR source
+```
+
+---
+
+# 29. 图片 Pipeline
+
+阶段 2：
+
+```text
+metadata
+EXIF
+dimensions
+orientation normalize
+thumbnail
+blur
+sharpness
+exposure
+perceptual hash
+```
+
+阶段 3：
+
+```text
+image embedding
+OCR
+optional face
+```
+
+## 29.1 Thumbnail
+
+只保存有限尺寸，例如：
+
+```text
+256 / 384 px class
+```
+
+采用 compressed cache。
+
+原图从源文件读取。
+
+缓存：
+
+```text
+bounded LRU
+```
+
+禁止永久为数百万照片保留多个预览尺寸。
+
+---
+
+# 30. 音频
+
+优先 Rust：
+
+```text
+Symphonia
+```
+
+它是 pure Rust 音频 demux/metadata/decode library，支持 AAC、ALAC、FLAC、MP3、MP4、MKV、OGG、WAV 等，许可证 MPL-2.0。[S34]
+
+用于：
+
+- metadata；
+- PCM；
+- lossless canonical hash；
+- ASR input；
+- fingerprint input。
+
+---
+
+# 31. 视频
+
+Rust 当前缺少覆盖商业媒体格式且同样成熟的完整纯 Rust 视频解码栈。
+
+因此定义：
+
+```rust
+trait MediaBackend
+```
+
+## 31.1 v0.x / 开发基线
+
+动态 FFmpeg backend。
+
+要求：
+
+- LGPL-only build；
+- 禁止无意识启用 GPL codec/library；
+- THIRD_PARTY 中记录 configure flags；
+- 商业发布前执行 codec patent review。
+
+## 31.2 未来发行优化
+
+可以增加平台 backend：
+
+```text
+Windows Media Foundation
+macOS AVFoundation
+Linux FFmpeg
+```
+
+只有本项目 Benchmark 证明：
+
+```text
+启动
+吞吐
+功耗
+部署
+许可
+```
+
+存在明确综合收益后实施。
+
+---
+
+# 32. 内容身份与去重
+
+用户前台只需要轻量提示：
+
+```text
+“另有 3 个相似版本”
+```
+
+内部保存更详细 evidence。
+
+## 32.1 第一级：物理同一文件
+
+文件 ID 相同：
+
+```text
+hard link
+rename
+```
+
+直接归一。
+
+## 32.2 第二级：精确内容
+
+候选生成：
+
+```text
+same size
++
+partial blocks
+```
+
+候选确认：
+
+```text
+BLAKE3 full hash
+```
+
+BLAKE3 官方实现提供 CC0 OR Apache-2.0 许可。[S35]
+
+禁止首次扫描就给 10TB 全盘做 full hash。
+
+## 32.3 图片近重复
+
+采用：
+
+```text
+normalized pixel hash
++
+pHash/PDQ
+```
+
+Meta ThreatExchange/PDQ 采用 BSD license。[S36]
+
+语义 embedding 只作为困难样本辅助。
+
+## 32.4 Lossless 音频
+
+```text
+decode
+→ canonical PCM
+→ hash
+```
+
+WAV / FLAC / ALAC 可以由解码后内容确认。
+
+## 32.5 有损音频
+
+第一阶段：
+
+```text
+duration
+metadata
+PCM feature/fingerprint candidate
+```
+
+Chromaprint 可作为后续候选。其代码/依赖许可组合需要在商业构建前单独审计，因此不作为 v0 核心硬依赖。
+
+## 32.6 视频
+
+```text
+duration
++
+audio fingerprint
++
+scene keyframe perceptual hashes
++
+timeline alignment
+```
+
+可以识别：
+
+- re-encode；
+- resize；
+- 去片头；
+- 加字幕；
+- 黑边；
+- 部分剪裁；
+- 大比例相同内容。
+
+不同剪辑版保存 overlap metadata，不自动执行删除。
+
+---
+
+# 33. ContentIdentity 对搜索和索引的价值
+
+用途：
+
+```text
+1. 搜索结果折叠
+2. 避免深索引重复计算
+3. 不同格式共享语义
+4. 识别版本关系
+```
+
+例如：
+
+```text
+4K REMUX
+H265
+720p
+```
+
+确认高度相同后：
+
+```text
+ASR / semantic / scene features
+```
+
+可从 canonical content 继承。
+
+只对差异片段补算。
+
+---
+
+# 34. 极低延迟 Query Architecture
+
+目标：
+
+> **搜索引擎式 Top-K 检索，GUI 只等待有竞争力的前几个结果。**
+
+Search hot path 完全避开业务 SQLite。
+
+```text
+GUI keystroke
+      │
+      ▼
+IPC query generation
+      │
+      ▼
+QueryCoordinator
+      │
+      ├──────────────┬──────────────────┐
+      ▼              ▼                  ▼
+ Object lexical   Content lexical   Semantic/vector
+      │              │                  │
+ postings         postings            ANN/exact
+ prefix terms     BM25/pruning          │
+ fast filters     phrase/filter         │
+      │              │                  │
+      └─────── bounded Top-K channels ──┘
+                     │
+                     ▼
+                  Fusion
+                     │
+             ContentIdentity fold
+                     │
+                     ▼
+                FIRST BATCH
+                     │
+          ┌──────────┴──────────┐
+          ▼                     ▼
+       snippets           query-specific
+       Top-N only          refinement
+          │                     │
+          └──────────┬──────────┘
+                     ▼
+                update batch
+```
+
+---
+
+## 34.1 Query generation
+
+每次用户输入变化产生：
+
+```text
+generation_id
+```
+
+例如：
+
+```text
+Q100 "ro"
+Q101 "rob"
+Q102 "robot"
+```
+
+Q102到达后：
+
+```text
+Q100/Q101 results = stale
+```
+
+stale结果不再发送 GUI。
+
+对于高成本：
+
+```text
+fuzzy
+regex
+semantic rerank
+```
+
+增加 cooperative deadline/candidate cap。
+
+---
+
+## 34.2 不计算无意义的精确总命中数
+
+Web 搜索式交互真正需要：
+
+```text
+Top 20 / Top 50
+```
+
+Lucene 当前 Collector API 明确允许设置 `totalHitsThreshold`；精确统计更大的 hit count 会增加处理成本。
+
+因此 UI 默认：
+
+```text
+不展示精确 total count
+```
+
+或只展示：
+
+```text
+1000+
+```
+
+后台不为了一个显示数字遍历全部 matches。
+
+---
+
+# 35. Search Index Design
+
+## 35.1 ObjectIndex
+
+目标：
+
+> **文件/对象级极高速 launcher 搜索。**
+
+一条 document 对应一个 searchable Object。
+
+字段分层：
+
+### Postings fields
+
+```text
+filename_exact
+filename_terms
+filename_prefix
+title_terms
+title_prefix
+path_tokens
+manual_tags_projection
+```
+
+### Fast/column fields
+
+```text
+kind
+extension
+mtime
+size
+root_id
+volume_id
+favorite_projection
+content_id
+```
+
+### Minimal stored fields
+
+```text
+object_id
+content_id
+display_name
+display_path
+kind
+mtime
+preview_key
+```
+
+首屏不访问 SQLite。
+
+---
+
+## 35.2 ContentIndex
+
+一条 document 对应一个 Segment：
+
+```text
+segment_id
+content_id
+object_id
+title
+heading
+body
+OCR
+ASR
+kind
+page
+timestamp
+root
+mtime
+```
+
+正文主要：
+
+```text
+INDEXED
+```
+
+避免把大文本重复 STORED。
+
+---
+
+## 35.3 TextStore
+
+snippet / preview正文独立保存：
+
+```text
+textstore/
+```
+
+设计：
+
+```text
+append-only compressed blocks
+segment_id → block/offset
+bounded block cache
+```
+
+候选压缩：
+
+```text
+LZ4
+Zstd low level
+```
+
+选择依据：
+
+```text
+snippet latency
+disk bytes
+CPU
+```
+
+只读取：
+
+```text
+Top 10–20
+```
+
+---
+
+# 36. Lucene/Solr 可吸收的核心检索算法
+
+## 36.1 Inverted Index
+
+每个 term 对应 postings：
+
+```text
+term
+→ doc ids
+→ term freq
+→ positions when needed
+```
+
+避免扫描全部 documents。
+
+---
+
+## 36.2 BM25
+
+正文与标题 lexical rank 使用 BM25 基线。
+
+字段权重由独立字段 query 组合：
+
+```text
+filename
+title
+heading
+body
+OCR
+ASR
+```
+
+具体 boost 由 benchmark 学习/调参。
+
+---
+
+## 36.3 Dynamic pruning / Block-Max family
+
+Lucene 的 `Impacts` / `ImpactsDISI` 允许 scorer 根据：
+
+```text
+max possible score
++
+current min competitive score
+```
+
+跳过不可能进入 Top-K 的 docs。
+
+Tantivy 的 `Weight::for_each_pruning` 明确预留 BlockWAND 等 pruning 优化路径。
+
+本项目只要求：
+
+> production backend 必须在常见 OR/多 term Top-K 查询中具备可验证的动态 pruning 或提供同级性能。
+
+具体算法实现由 backend 决定。
+
+---
+
+## 36.4 Top-K priority collection
+
+各通道只返回：
+
+```text
+K
+```
+
+个候选。
+
+默认不建立：
+
+```text
+all hits Vec
+```
+
+Fusion 也使用 bounded heap / fixed candidate vector。
+
+---
+
+## 36.5 Rare-term / conjunction planning
+
+AND query：
+
+```text
+rare postings
+→ drive intersection
+```
+
+由 backend query optimizer处理。
+
+自定义 QueryAnalyzer 只负责识别：
+
+```text
+exact
+prefix
+phrase
+fuzzy fallback
+media semantic
+filters
+```
+
+不复制 Lucene 内部成熟 postings planner。
+
+---
+
+# 37. Prefix、Fuzzy、Phrase 与路径
+
+## 37.1 Prefix
+
+即时 Launcher 最重要的优化：
+
+```text
+index-time prefix terms
+```
+
+例如：
+
+```text
+photoshop
+→ ph
+→ pho
+→ phot
+→ photo
+...
+```
+
+Tantivy提供 `NgramTokenizer::prefix_only()` 这一能力。
+
+这样大量 prefix 输入可以转换成普通 posting term query，避免在 query time 做大范围 automaton expansion。
+
+### 控制索引膨胀
+
+只对：
+
+```text
+filename
+title
+```
+
+建立 prefix field。
+
+最大 prefix长度有限制。
+
+长 query 直接走 normal term/exact。
+
+---
+
+## 37.2 Substring path
+
+路径 substring 可以用专门：
+
+```text
+path ngram
+```
+
+字段。
+
+范围必须控制，例如：
+
+```text
+3-gram
+```
+
+只对 normalized path 建立。
+
+是否启用全 path trigram，依据：
+
+```text
+index size
+p95
+real usage
+```
+
+Benchmark Gate。
+
+---
+
+## 37.3 Fuzzy
+
+只作为 fallback：
+
+```text
+normal search
+→ weak/zero result
+→ fuzzy
+```
+
+硬限制：
+
+```text
+edit distance
+expanded terms
+candidate docs
+fields
+deadline
+```
+
+---
+
+## 37.4 Phrase
+
+有明确：
+
+```text
+quote
+or
+high-confidence phrase intent
+```
+
+时启用 positions。
+
+正文是否保存 term positions 按 field 决定：
+
+```text
+body      yes if phrase value proven
+filename  unnecessary
+```
+
+降低 postings size。
+
+---
+
+# 38. 资源约束下的并行检索
+
+多线程用于降低单用户 latency。
+
+线程数由统一 `QueryGovernor` 分配。
+
+## 38.1 并行层次
+
+优先顺序：
+
+### Level 1 — Channel Parallelism
+
+```text
+ObjectIndex
+ContentIndex
+VectorIndex
+```
+
+不同通道并行。
+
+这是默认优先策略，因为：
+
+- 通道数据结构独立；
+- 几乎没有共享 mutable state；
+- 能让 lexical/vector 同时推进；
+- 便于硬限制总线程。
+
+### Level 2 — Segment Parallelism
+
+如果当前只运行一个大型 lexical channel，且有足够 CPU budget：
+
+```text
+one index
+→ multiple immutable segments
+→ parallel segment search
+→ merge Top-K
+```
+
+Lucene 当前按 leaf slices 支持并发。
+
+Tantivy当前 multithread search主要按 segment拆分。
+
+### Level 3 — Intra-segment
+
+首版不自研。
+
+production backend自身支持时使用其实现。
+
+---
+
+## 38.2 禁止嵌套无限并发
+
+禁止：
+
+```text
+3 outer channels
+×
+4 segment threads
++
+4 vector threads
+=
+20 runnable workers
+```
+
+QueryCoordinator使用：
+
+```text
+SearchThreadBudget
+```
+
+所有通道领取 token。
+
+---
+
+## 38.3 初始 CPU policy
+
+以下是工程初始 profile，需要 `ps-bench` 冻结：
+
+```text
+physical cores <= 4
+→ query budget 2
+
+physical cores 5–8
+→ query budget 3–4
+
+physical cores > 8
+→ desktop default still cap around 4
+```
+
+搜索属于单用户交互任务。
+
+超过一定线程数通常产生：
+
+```text
+cache contention
+scheduler overhead
+lower system responsiveness
+```
+
+因此默认不会“有多少核开多少”。
+
+---
+
+## 38.4 Adaptive plan examples
+
+### Filename/path query
+
+```text
+ObjectIndex = 1 thread
+other channels = not started
+```
+
+### Normal document query
+
+```text
+ObjectIndex  = 1
+ContentIndex = 1–2
+```
+
+### Semantic query
+
+```text
+Object lexical = 1
+Content lexical = 1
+Vector          = 1
+```
+
+### Pure deep content query
+
+如果只运行 Content：
+
+```text
+Content segment search = available query budget
+```
+
+---
+
+## 38.5 Background work yields to query
+
+Query开始：
+
+```text
+ResourceGovernor
+→ stop dispatching new background CPU tasks
+→ reduce parser/model concurrency
+→ block large merge start
+```
+
+当前小任务允许完成。
+
+索引/模型线程不使用 QueryPool。
+
+---
+
+# 38A. Search Memory Architecture
+
+核心原则：
+
+> **heap有硬上限；大索引通过 mmap/OS page cache；cache均按 bytes 管理。**
+
+## 38A.1 mmap
+
+Tantivy 的 `MmapDirectory` 直接基于文件 mmap。
+
+Unix还可以设置：
+
+```text
+MADV_NORMAL
+MADV_RANDOM
+MADV_SEQUENTIAL
+MADV_WILLNEED
+```
+
+查询索引一般先测试：
+
+```text
+Normal vs Random
+```
+
+merge/顺序扫描类 workload 可以测试：
+
+```text
+Sequential
+```
+
+结果由 Linux/macOS实际 page-fault benchmark 决定。
+
+禁止全索引主动 `WillNeed`，避免一次性推高 resident pages。
+
+---
+
+## 38A.2 Reader cache
+
+Tantivy reader 的 doc-store cache block数量可配置，默认当前为 100 blocks。
+
+由于本项目把大正文放独立 TextStore：
+
+```text
+search stored fields very small
+```
+
+release profile从较小 cache开始 benchmark。
+
+---
+
+## 38A.3 Heap hard limits
+
+每类 cache必须：
+
+```text
+max_bytes
+```
+
+包括：
+
+```text
+snippet
+thumbnail
+query result
+prefix/fuzzy expansion
+identity lookup cache
+model sessions
+```
+
+初始阶段不启用大 query cache。
+
+先依赖：
+
+```text
+term dictionary
+postings compression
+OS page cache
+```
+
+只有命中率测试证明收益后再增加 query cache。
+
+---
+
+# 38B. Index Writer 与 Backpressure
+
+Tantivy当前 writer API事实：
+
+```text
+minimum memory per writer thread ≈ 15MB
+max worker threads = 8
+pipeline queue bound = 10,000 docs
+```
+
+本项目初始设置更保守：
+
+### Balanced
+
+```text
+writer threads = 1
+writer arena   = 32–64MiB candidate
+merge threads  = 1
+```
+
+### Initial bulk index
+
+```text
+writer threads <= 2
+total writer arena hard cap
+merge threads = 1
+```
+
+所有上游 parser queue 有界。
+
+SearchBackend写入落后时：
+
+```text
+parser
+→ backpressure
+```
+
+不会无限缓存 documents。
+
+---
+
+# 38C. Merge / Compaction
+
+## 38C.1 为什么必须治理
+
+segment search引擎依靠后台 merge：
+
+```text
+small immutable segments
+→ larger segments
+```
+
+收益：
+
+```text
+减少query fanout
+回收delete
+提升压缩
+```
+
+成本：
+
+```text
+disk reads
+disk writes
+temporary free space
+CPU
+page cache pollution
+```
+
+---
+
+## 38C.2 策略
+
+桌面默认：
+
+```text
+merge concurrency = 1
+```
+
+只有：
+
+```text
+AC
+idle
+sufficient free disk
+no foreground query pressure
+```
+
+时允许 large merge。
+
+---
+
+## 38C.3 merge policy benchmark
+
+Lucene `TieredMergePolicy` 使用 segment budget 和 merge cost 来避免无意义 cascade merge。
+
+Tantivy当前 `LogMergePolicy` 按相近 document count 的 level 选择 segments，并可配置：
+
+```text
+min segments
+max docs before merge
+min layer size
+level factor
+delete ratio
+```
+
+Phase 0 必须测试：
+
+```text
+Tantivy default Log
+custom tuned Log
+backend-native policy
+```
+
+不直接照搬默认值。
+
+---
+
+## 38C.4 Segment 数与并行的平衡
+
+过多小 segments：
+
+```text
+query fanout↑
+file handles/mmap↑
+merge debt↑
+```
+
+单一巨大 segment：
+
+```text
+Tantivy segment-level query parallelism↓
+```
+
+所以目标不是“merge到1个segment”。
+
+`ps-bench` 要在：
+
+```text
+segment count
+segment size
+query p95
+merge write amplification
+```
+
+之间寻找最佳点。
+
+---
+
+## 38C.5 Windows mmap GC
+
+Tantivy源码明确处理 Windows 的特性：
+
+```text
+mapped file cannot be deleted until mapping released
+```
+
+因此 Windows free-space guard更保守。
+
+旧 reader释放后再执行 GC。
+
+---
+
+# 38D. 查询结果流与 GUI 极限速度
+
+## 38D.1 Streaming batches
+
+Backend Protocol：
+
+```text
+SearchStart
+SearchBatch
+SearchUpdate
+SearchEnd
+```
+
+GUI无需等待全部 channels。
+
+可用结果达到 minimum batch 就发送。
+
+---
+
+## 38D.2 Stable UI
+
+结果使用：
+
+```text
+content_id/object_id
+```
+
+作为稳定 key。
+
+后续 rerank：
+
+```text
+update rank/score
+```
+
+而不是销毁整个列表。
+
+---
+
+## 38D.3 Virtual list
+
+egui 当前 `ScrollArea::show_rows` 支持只渲染可见 rows。
+
+搜索结果列表必须使用 virtual rows。
+
+即使：
+
+```text
+1000 candidates
+```
+
+也只布局当前 viewport。
+
+---
+
+## 38D.4 Event-driven repaint
+
+egui支持：
+
+```text
+request_repaint
+request_repaint_after
+```
+
+并可从 UI 外线程唤醒 eframe event loop。
+
+正式 GUI：
+
+```text
+hidden/idle
+→ no continuous redraw
+```
+
+收到：
+
+```text
+keyboard
+IPC SearchBatch
+animation
+```
+
+才 repaint。
+
+目标：
+
+```text
+idle CPU ≈ scheduler noise only
+```
+
+具体数值由平台 benchmark确认。
+
+---
+
+## 38D.5 GUI residency
+
+两种模式都保留 PoC：
+
+### Fast Launcher
+
+```text
+GUI process resident
+window pre-created / hidden
+```
+
+优势：
+
+```text
+hotkey→visible latency最低
+```
+
+### Eco
+
+```text
+daemon resident
+GUI on-demand
+```
+
+优势：
+
+```text
+idle RAM更低
+```
+
+Phase 1 Windows/Linux/macOS分别测：
+
+```text
+cold start
+hot show
+idle RSS
+idle CPU
+```
+
+默认模式由综合得分决定。
+
+# 39. 模型总体策略
+
+顺序：
+
+```text
+应用
+→ 经典算法
+→ 成熟开源可商用模型
+→ optional high-cost model
+→ self-trained only after proven gap
+```
+
+v1.0 目标：
+
+> **0 个自研基础模型。**
+
+---
+
+# 40. 通用推理运行时
+
+主候选：
+
+> **ONNX Runtime CPU**
+
+理由：
+
+- MIT；
+- 广泛 operator coverage；
+- Windows/macOS/Linux；
+- 可以 reduced-operator custom build。[S38][S39]
+
+正式模型冻结后构建 reduced ORT。
+
+## 40.1 推理引擎竞争规则
+
+以下可以 Benchmark：
+
+```text
+ONNX Runtime
+OpenVINO
+RTen / tract
+```
+
+只有当第二 runtime 在实际模型上带来足够大的：
+
+```text
+throughput gain
+latency gain
+```
+
+才加入 release。
+
+OpenVINO Apache-2.0，可作为 Intel accelerator 候选。[S40]
+
+---
+
+# 41. Text Semantic Model
+
+第一候选：
+
+```text
+BAAI bge-small-zh-v1.5
+```
+
+官方模型卡：
+
+- 24M params；
+- MIT；
+- 明确允许 released models 免费商业使用。[S41]
+
+需要本项目 Benchmark：
+
+```text
+Chinese fuzzy query Recall@20/50
+short-query CPU p50/p95
+memory
+```
+
+模型进入查询热路径后必须 warm。
+
+---
+
+# 42. OCR
+
+第一候选：
+
+```text
+PP-OCRv5 mobile ONNX
+```
+
+官方模型 artifact 采用 Apache-2.0。[S42]
+
+实现：
+
+```text
+Rust preprocess
+→ ORT
+→ Rust postprocess
+```
+
+不携带 Python/Paddle Runtime。
+
+OCR 只属于后台索引/候选 refinement。
+
+---
+
+# 43. VAD
+
+第一候选：
+
+```text
+Silero VAD ONNX
+```
+
+MIT。[S43]
+
+用于跳过大量静音，提高 ASR 有效吞吐。
+
+---
+
+# 44. ASR
+
+第一候选：
+
+```text
+Whisper tiny
+Whisper base
+```
+
+OpenAI 官方明确：
+
+```text
+code + model weights = MIT
+```
+
+[S44]
+
+运行时比较：
+
+```text
+whisper.cpp
+ORT-export if viable
+other commercial-clean CPU runtime
+```
+
+目标指标：
+
+```text
+Chinese Search Recall
+RTF
+CPU-hours/video-hour
+RSS
+```
+
+选择 tiny/base 由本项目 Benchmark 决定。
+
+---
+
+# 45. Cross-modal Vision
+
+这是 v1 最大技术 Gate。
+
+候选：
+
+```text
+TinyCLIP
+SigLIP/SigLIP2 quality reference
+other clearly licensed compact CLIP family
+```
+
+TinyCLIP 项目代码 MIT，官方提供极小 8M vision + 3M text checkpoint 架构，但 checkpoint 的训练数据和再分发链仍需要模型级审计。[S45]
+
+SigLIP2 官方模型可作为质量参考，但 base 规模较大。
+
+正式 production vision model 必须同时满足：
+
+```text
+1. 权重允许商业使用
+2. 权重允许随软件分发，或允许用户下载
+3. training provenance 风险可接受
+4. CPU throughput 可接受
+5. 场景 Recall 达标
+```
+
+在这些条件确认前，模型包保持可替换。
+
+---
+
+# 46. 视频语义
+
+默认不引入 Video Transformer。
+
+首版使用：
+
+```text
+scene cut
+keyframes
+vision embedding
+motion statistics
+subtitle
+ASR
+```
+
+查询：
+
+```text
+“摩托车飙车”
+```
+
+使用：
+
+```text
+motorcycle visual similarity
++
+road visual evidence
++
+motion
++
+subtitle/ASR
+```
+
+融合。
+
+只有真实 benchmark 表明高层动作 Recall 无法接受，再测试 temporal/video model。
+
+---
+
+# 47. 海报照片场景
+
+查询：
+
+```text
+“适合海报的旅游生活照”
+```
+
+分解：
+
+```text
+semantic:
+travel / lifestyle / photo
+
+traditional:
+resolution
+aspect
+sharpness
+exposure
+saliency
+negative space
+subject position
+
+optional:
+face/person
+```
+
+排序采用传统特征 + semantic score。
+
+第一版不单独增加 aesthetic neural model。
+
+---
+
+# 48. Query-time 二次识别
+
+首屏返回后，可以：
+
+```text
+Top 20–100
+→ query-specific analysis
+→ update scores
+```
+
+例如：
+
+```text
+“人物别太大”
+→ only Top 100 run person bbox
+
+“摩托车”
+→ only uncertain Top 50 run detector
+
+“右侧留白”
+→ only Top 100 run saliency/layout
+```
+
+这些 feature 如果长期频繁使用：
+
+```text
+promote to persistent derivative
+```
+
+形成 adaptive indexing。
+
+---
+
+# 49. Resource Governor
+
+Resource Governor 同时管理：
+
+```text
+query
+index writer
+merge
+filesystem scan
+parser
+OCR
+ASR
+vision
+thumbnail
+network source
+```
+
+查询线程拥有最高资源优先级。
+
+---
+
+## 49.1 输入信号
+
+```text
+foreground query active
+GUI interaction
+CPU utilization
+available memory / memory pressure
+battery / AC
+thermal state when available
+source device type
+index device type
+disk busy / queue signal where available
+network source status
+media playback / user activity
+```
+
+---
+
+## 49.2 四种模式
+
+```text
+Paused
+Eco
+Balanced
+Aggressive
+```
+
+### Paused
+
+```text
+watcher active
+query active
+background parsing/index enhancement paused
+```
+
+### Eco
+
+```text
+metadata incremental only
+small commits
+no heavy OCR/ASR/Vision
+large merge postponed
+```
+
+### Balanced
+
+默认。
+
+```text
+bounded parse
+bounded writer
+one merge
+semantic when idle
+```
+
+### Aggressive
+
+用户显式选择，适合：
+
+```text
+initial index
+AC power
+desktop workstation
+```
+
+仍然遵守 hard memory/thread limit。
+
+---
+
+## 49.3 CPU pool separation
+
+固定逻辑池：
+
+```text
+QueryPool
+IOPool
+ParserPool
+ModelPool
+MaintenancePool
+```
+
+QueryPool：
+
+```text
+never borrowed by background tasks
+```
+
+Background pool 不可动态扩张到全 CPU。
+
+---
+
+## 49.4 OS 调度策略
+
+平台 adapter 可设置后台工作优先级：
+
+### Windows
+
+后台线程使用低于前台 query 的 thread priority；I/O 使用可控后台优先级机制时需单独验证。
+
+### macOS
+
+后台 parser/model 工作映射到适当 QoS class；UI/query保持交互级别。
+
+### Linux
+
+后台 maintenance 可以使用：
+
+```text
+nice
+ioprio where available/appropriate
+```
+
+这些平台机制只作为辅助。
+
+真正资源上限仍由应用自身：
+
+```text
+worker count
+queue length
+bytes
+batch
+```
+
+控制。
+
+---
+
+## 49.5 Query preemption policy
+
+用户输入 query：
+
+```text
+1. stop dispatching P3/P4/P5 work
+2. refuse starting new large merge
+3. release available CPU tokens to QueryPool
+4. lower next model batch size
+```
+
+当前已经进行的大型不可中断 I/O 应在设计上拆成小 chunk，以便快速 yield。
+
+---
+
+## 49.6 磁盘感知
+
+### Search index SSD
+
+可以执行：
+
+```text
+mmap query
+small incremental writes
+```
+
+大型 merge在 idle窗口。
+
+### Source HDD
+
+只允许：
+
+```text
+one dominant sequential reader
+```
+
+避免 parser/vision 多线程让磁头随机寻道。
+
+### NAS
+
+默认：
+
+```text
+1–2 bounded readers
+```
+
+查询完全使用本地 index，不等待 NAS。
+
+# 50. 推理线程治理
+
+ORT/ASR 内部线程数必须由 daemon Governor 统一配置。
+
+禁止出现：
+
+```text
+4 model workers
+×
+each ORT 8 threads
+=
+32 runnable threads
+```
+
+造成 oversubscription。
+
+每个 model session 记录：
+
+```text
+intra_op_threads
+inter_op_threads
+batch_size
+```
+
+Governor 根据系统实时状态调整 worker 数量。
+
+---
+
+# 51. 模型加载策略
+
+常驻：
+
+```text
+只有真正处于 query hot path 的 text encoder
+```
+
+Lazy：
+
+```text
+OCR
+vision image encoder
+ASR
+face
+optional detector
+```
+
+内存压力发生时：
+
+```text
+LRU unload model sessions
+```
+
+---
+
+# 52. 缓存
+
+缓存分：
+
+```text
+Query cache
+Thumbnail cache
+Decoded metadata cache
+Model session cache
+Keyframe cache
+```
+
+全部有硬预算。
+
+## 52.1 Derived Cache
+
+大媒体长期保留：
+
+```text
+hash
+embedding
+timestamps
+text
+small thumbnail/keyframe
+```
+
+不长期保留：
+
+```text
+decoded raw frames
+PCM
+full-size temporary render
+```
+
+---
+
+# 53. 网络盘
+
+网络源必须具备：
+
+```text
+offline state
+retry backoff
+budgeted reconcile
+low concurrency
+```
+
+用户搜索时继续展示已经存在的 index。
+
+结果标识：
+
+```text
+source currently offline
+```
+
+索引不会因 NAS 暂时离线而删除所有内容。
+
+---
+
+# 54. APFS / Btrfs Clone 与 Dedup
+
+APFS clone 与 Btrfs reflink 都可以共享底层 extent。[S16][S46]
+
+系统处理：
+
+```text
+Asset A != Asset B
+```
+
+直到 content fingerprint 判断内容关系。
+
+这可以避免：
+
+- clone 修改后错误合并；
+- COW 文件版本混淆。
+
+---
+
+# 55. Symlink / Junction / Mount
+
+默认：
+
+```text
+do not recursively follow arbitrary symlinks
+```
+
+用户可以显式加入目标 root。
+
+跟随时维护：
+
+```text
+visited physical file/directory identity
+```
+
+避免 loop。
+
+Windows junction / Unix bind mount 同样按 physical/source identity 处理。
+
+---
+
+# 56. 权限与隐私
+
+默认只索引当前用户可读取内容。
+
+错误：
+
+```text
+PermissionDenied
+```
+
+记录轻量状态，不反复高频 retry。
+
+企业后续可以加入 ACL-aware 模式。
+
+---
+
+# 57. 浏览器收藏与网页
+
+Phase 1 就提供：
+
+```text
+Native Messaging bridge
+```
+
+browser extension 负责：
+
+```text
+URL
+title
+selection
+DOM-readable text
+bookmark metadata
+```
+
+`ps-native-bridge` 是短生命周期程序，通过 IPC 发给 daemon。
+
+网页永久 snapshot 在后续阶段加入。
+
+---
+
+# 58. 安全边界
+
+任何 parser 处理不可信文件。
+
+策略：
+
+```text
+input size limit
+decompression limit
+recursion depth limit
+timeout
+memory budget
+```
+
+高风险外部 parser 后续可以运行在独立 sandbox worker。
+
+核心 daemon 不能因为一个损坏 PDF/媒体文件崩溃。
+
+---
+
+# 59. Parser Failure Model
+
+每个 job：
+
+```text
+Pending
+Running
+Done
+Retryable
+PermanentFailure
+Stale
+```
+
+保存：
+
+```text
+parser_version
+error_class
+retry_after
+attempt_count
+```
+
+升级 parser 后可以只重试：
+
+```text
+old-version failures
+```
+
+---
+
+# 60. 项目许可证与商业发布策略
+
+## 60.1 收费与 GPL
+
+GPL 本身允许收费分发。
+
+因此：
+
+```text
+GPL
++
+paid binaries
++
+paid support
++
+paid sync/service
++
+enterprise deployment/support
+```
+
+可以共存。
+
+GPL 对收到程序副本的用户赋予重新分发、修改等权利；发布二进制时需要按相应 GPL 条款提供对应源代码。
+
+## 60.2 当前首选项目许可证
+
+**首选：GPL-3.0-or-later**
+
+最终公开发布前由专业法律审查确认。
+
+技术理由：
+
+1. 强 copyleft符合完整开源核心方向；
+2. GPLv3允许商业收费；
+3. Apache License 2.0 与 GPLv3兼容；
+4. MIT/BSD/Public Domain组件可组合；
+5. LGPL-2.1+组件可在遵守相应条款下组合；
+6. GPLv2-or-later组件可选择 GPLv3条款进入组合。
+
+## 60.3 GPLv2-only
+
+GPLv2-only 不作为当前首选。
+
+关键技术限制：
+
+> Apache License 2.0 与 GPLv2-only 存在兼容问题，而本项目候选中存在大量 Apache-2.0 组件。
+
+例如：
+
+```text
+OpenVINO
+Lucene
+Bleve
+部分模型/工具
+```
+
+采用 GPLv3 可以减少这类组合限制。
+
+## 60.4 AGPLv3
+
+未来如果形成：
+
+```text
+network server
+hosted enterprise search
+multi-user remote engine
+```
+
+可以单独评估 AGPLv3。
+
+当前产品核心首先是本地桌面 daemon + local IPC，因此 GPLv3 已提供足够强的 copyleft 基线。
+
+## 60.5 双许可
+
+如果未来希望：
+
+```text
+GPL community
++
+proprietary OEM/commercial exception
+```
+
+需要尽早解决版权归属：
+
+```text
+CLA
+copyright assignment
+or
+commercial-license grant
+```
+
+因为引入无法重新许可的第三方 GPL 代码以后，不能单方面把第三方部分变成专有许可。
+
+当前商业模式不依赖闭源 enterprise core，因此双许可不是 v1 必需条件。
+
+---
+
+# 61. 组件许可证扩大后的候选池
+
+GPLv3方向允许重新考虑成熟 copyleft组件。
+
+## Search
+
+```text
+Tantivy       MIT                 candidate
+Xapian        GPL-2.0-or-later   candidate
+Groonga       LGPL-2.1-or-later  candidate
+Lucene        Apache-2.0         reference/candidate gate
+Bleve         Apache-2.0         reference
+Manticore     GPL-3.0-or-later   server/reference
+```
+
+## Parser / media
+
+可以纳入 GPL/LGPL 候选，但仍执行：
+
+```text
+performance
+footprint
+cross-platform
+maintenance
+security
+```
+
+统一 Gate。
+
+采用 GPL 不代表优先选更重组件。
+
+性能/复杂度收益仍是第一技术标准。
+
+---
+
+# 62. Release License Governance
+
+每个 release 必须生成：
+
+```text
+SBOM
+Cargo.lock
+THIRD_PARTY.md
+MODEL_BOM.json
+native-library manifest
+license texts
+source-offer/source-delivery package where required
+```
+
+自动化：
+
+```text
+cargo deny
+cargo audit
+SBOM generator
+native dependency scanner
+model license scanner
+```
+
+CI 检查：
+
+```text
+denied licenses
+unknown licenses
+license file missing
+binary native deps changed
+model hash changed
+```
+
+## 62.1 模型许可证独立
+
+项目代码采用 GPLv3不会改变第三方模型权重许可证。
+
+每个模型必须记录：
+
+```text
+code_license
+weight_license
+commercial_allowed
+redistribution_allowed
+training_data note
+source
+SHA256
+```
+
+GPL compatible code ≠ model weight automatically commercial-safe。
+
+## 62.2 Codec
+
+媒体 codec 除版权许可证外，还可能存在：
+
+```text
+patent
+royalty
+territory
+distribution
+```
+
+问题。
+
+因此 FFmpeg/系统 codec 仍需单独进行商业发布审查。
+
+# 63. Benchmark 基线
+
+## 63.1 x86 最低高阶基线
+
+至少固定一台：
+
+```text
+Intel 11th Gen
+4C/8T or 6C/12T
+16GB RAM
+NVMe
+No discrete GPU
+```
+
+建议长期保留：
+
+```text
+i5-1135G7 class
++
+i5-11400 class
+```
+
+## 63.2 Windows/Linux
+
+尽量在同一 x86 硬件双系统或同级机器比较：
+
+```text
+filesystem watcher
+SQLite
+model runtime
+GUI/daemon
+```
+
+## 63.3 macOS
+
+至少：
+
+```text
+Apple Silicon M1/M2 baseline
+```
+
+用于：
+
+- compatibility；
+- FSEvents；
+- APFS；
+- GUI；
+- model runtime。
+
+---
+
+# 64. Benchmark 指标
+
+所有组件最终只认可本项目数据。
+
+## Query
+
+```text
+p50
+p95
+p99
+first result
+complete Top-20
+```
+
+## Quality
+
+```text
+Recall@20
+Recall@50
+MRR
+NDCG where useful
+```
+
+## Index
+
+```text
+files/s
+pages/s
+photos/s
+video RTF
+CPU-hours/TB
+GB read/TB source
+```
+
+## Runtime
+
+```text
+idle CPU
+idle RSS
+peak RSS
+threads
+disk writes
+WAL size
+```
+
+## Storage
+
+```text
+index bytes/source GB
+vector bytes/item
+thumbnail cache
+write amplification
+```
+
+---
+
+# 65. 场景 Benchmark
+
+## Movie-100
+
+```text
+100–300 movies
+100+ fuzzy queries
+```
+
+包括：
+
+```text
+vehicle/action
+robot/animation
+special character
+dialogue
+scene
+```
+
+## Novel-10K
+
+```text
+10,000+ PDF/EPUB/TXT
+100+ plot/image queries
+```
+
+## Photo-200K
+
+```text
+200,000+ photos
+natural-language queries
+poster suitability
+near duplicates
+burst sequences
+```
+
+## Identity Corpus
+
+人工构造：
+
+```text
+same files
+hard links
+re-encodes
+cropped images
+lossless audio formats
+lossy formats
+video trims
+different cuts
+```
+
+---
+
+# 66. 分期与分批开发总览
+
+整个工程严格执行：
+
+> **Phase → Batch → Exit Gate → ADR**
+
+复杂能力只有在上一阶段实际测出缺口后进入主线。
+
+```text
+Phase 0  Core Measurement / Storage / Search Bake-off
+Phase 1  Ultra-fast File & Text Search Product
+Phase 2  Classic Content Identity & Rich Parsing
+Phase 3  Mature Open Semantic Models
+Phase 4  TB-scale Multimedia
+Phase 5  Optional High-cost Deep Index
+Phase 6  Self-trained Model only if proven necessary
+```
+
+---
+
+# 67. Phase 0 — Core Measurement / Search Kernel
+
+目标：
+
+> **在写大量业务功能前，冻结真正决定性能的存储、搜索、线程和恢复架构。**
+
+## Batch 0A — Workspace / Backend Skeleton
+
+实现：
+
+```text
+ps-engine
+ps-daemon
+ps-cli
+ps-bench
+ps-domain
+ps-ipc
+tracing
+config
+```
+
+要求：
+
+```text
+Linux no-display build
+Windows build
+macOS build
+```
+
+GUI完全不是 backend依赖。
+
+### Gate 0A
+
+- CI 三平台；
+- daemon空跑；
+- IPC roundtrip benchmark；
+- thread/RSS baseline。
+
+---
+
+## Batch 0B — Business Plane
+
+实现：
+
+```text
+business.db
+notes
+bookmarks
+collections
+schedule
+settings
+source-root configuration
+```
+
+只实现业务 SQL。
+
+### Gate 0B
+
+- migration；
+- crash recovery；
+- backup/restore；
+- business DB与SearchBackend零耦合。
+
+---
+
+## Batch 0C — EngineState Bake-off
+
+实现统一：
+
+```rust
+trait EngineStateStore
+```
+
+比较：
+
+```text
+redb
+append-only journal + snapshot
+```
+
+数据：
+
+```text
+1M identity/cursor records
+10M synthetic identity records where needed
+```
+
+测试：
+
+```text
+point read
+batch write
+range scan
+startup
+RSS
+disk bytes
+kill -9 recovery
+Windows/Linux
+```
+
+输出：
+
+```text
+ADR-STATE-001
+```
+
+---
+
+## Batch 0D — SearchBackend Contract
+
+实现：
+
+```text
+Object schema
+Content schema
+stable IDs
+Top-K result types
+SearchBackend trait
+generation directory
+textstore interface
+```
+
+禁止业务层直接引用具体 engine types。
+
+---
+
+## Batch 0E — Search Engine Bake-off
+
+正式比较：
+
+```text
+Tantivy
+Xapian
+Groonga
+```
+
+Reference：
+
+```text
+Lucene 10.x
+Bleve
+SQLite FTS5
+Manticore where useful
+```
+
+Corpus：
+
+```text
+Object-1M
+Content-10M
+```
+
+Query mix：
+
+```text
+exact filename
+prefix
+path
+Chinese terms
+common term
+rare term
+AND
+OR
+phrase
+field boost
+filter
+fuzzy fallback
+Top20
+Top100
+```
+
+系统指标：
+
+```text
+warm p50/p95/p99
+cold query
+CPU/query
+private RSS
+mapped resident
+page faults
+index size
+writer throughput
+commit
+reload
+segment count
+merge bytes
+merge CPU
+peak free-space need
+kill/recovery
+```
+
+### Gate 0E
+
+输出：
+
+```text
+ADR-SEARCH-001
+```
+
+冻结 production SearchBackend。
+
+当前集成首选仍是 Tantivy；这个优先级来自 Rust-native/embedded/可控资源和功能匹配，性能排名只认 Bake-off。
+
+---
+
+## Batch 0F — Query Parallelism Bake-off
+
+固定同一 production candidate，测试：
+
+```text
+single-thread lexical
+channel-parallel
+segment-parallel
+channel + bounded segment parallel
+```
+
+CPU：
+
+```text
+4C
+6C
+8C+
+```
+
+输出：
+
+```text
+ADR-QUERY-001
+```
+
+冻结 QueryGovernor 默认策略。
+
+---
+
+# 68. Phase 1 — Ultra-fast File & Text Search Product
+
+目标：
+
+> **先形成一款纯本地、无AI依赖、搜索体验达到专业桌面搜索引擎级别的产品。**
+
+## Batch 1A — Native Fast Scanner
+
+Windows：
+
+```text
+FSCTL_ENUM_USN_DATA Fast Path
+FindFirstFileExW fallback
+```
+
+macOS：
+
+```text
+getattrlistbulk candidate
+fallback directory APIs
+```
+
+Linux：
+
+```text
+readdir/getdents semantics
+statx minimal metadata
+```
+
+### Gate
+
+在：
+
+```text
+100k
+1M
+```
+
+文件树测试：
+
+```text
+files/s
+CPU
+metadata syscalls/file
+RSS
+```
+
+---
+
+## Batch 1B — Watcher + Reconcile
+
+实现：
+
+```text
+Windows USN / ReadDirectoryChangesW
+macOS FSEvents
+Linux inotify
+network periodic reconcile
+```
+
+模拟：
+
+```text
+queue overflow
+journal reset
+daemon offline 24h
+root rename
+mount/unmount
+100k event storm
+```
+
+---
+
+## Batch 1C — ObjectIndex
+
+完成：
+
+```text
+filename
+path
+prefix
+type
+mtime
+size
+root
+Top-K
+filters
+```
+
+要求首屏数据全部来自 index stored fields。
+
+---
+
+## Batch 1D — ContentIndex
+
+先做成熟结构化 parser：
+
+```text
+txt
+md
+html
+docx
+pptx
+xlsx
+epub
+born-digital PDF
+```
+
+正文：
+
+```text
+inverted index
++
+textstore
+```
+
+---
+
+## Batch 1E — QueryCoordinator
+
+实现：
+
+```text
+query generation
+channel fanout
+bounded Top-K
+fusion
+cancellation/stale discard
+deadline
+```
+
+---
+
+## Batch 1F — CLI Product
+
+Linux无桌面环境此时已经能够完整运行：
+
+```text
+scan
+watch
+index
+search
+recovery
+benchmark
+```
+
+---
+
+## Batch 1G — Cross-platform GUI
+
+GUI：
+
+```text
+Windows
+Linux
+macOS
+```
+
+首选：
+
+```text
+egui/eframe
+```
+
+原因：
+
+- Rust 原生主栈；
+- 当前持续维护；
+- Win/macOS/Linux；
+- 可事件驱动 repaint；
+- `show_rows` 可虚拟化大结果列表；
+- MIT/Apache-2.0，与GPLv3兼容。
+
+Slint 进入 GUI challenger：
+
+```text
+GPLv3 compatible
+retained/declarative
+```
+
+但其 software renderer 当前文档对 western text 有限制，中文桌面产品需要其它 renderer；正式替换必须通过 GUI benchmark。
+
+### GUI Gate
+
+三平台测：
+
+```text
+resident idle RSS
+idle CPU
+cold start
+hotkey→visible p95
+query→first paint p95
+1000 result virtual list
+rapid typing
+resize
+DPI
+Chinese IME
+```
+
+输出：
+
+```text
+ADR-GUI-001
+```
+
+---
+
+## Phase 1 Exit Gate
+
+必须形成可发布的：
+
+```text
+File Search
+Full-text Search
+Notes/Bookmarks Search
+Incremental Index
+Cross-platform GUI
+CLI
+```
+
+且满足正式性能门槛。
+
+---
+
+# 69. Phase 2 — Classic Content Identity & Rich Parsing
+
+目标：
+
+> 使用传统算法降低重复索引成本，扩展内容格式。
+
+## Batch 2A
+
+```text
+physical file identity
+rename/hardlink
+BLAKE3 candidate confirmation
+```
+
+## Batch 2B
+
+```text
+text normalization
+shingle
+MinHash/SimHash
+```
+
+## Batch 2C
+
+```text
+image EXIF
+pHash/PDQ
+thumbnail
+sharpness/exposure
+```
+
+## Batch 2D
+
+```text
+audio metadata
+Symphonia
+lossless PCM identity
+```
+
+## Batch 2E
+
+```text
+video metadata
+subtitle
+scene cut
+keyframe
+motion
+audio fingerprint candidate
+timeline alignment
+```
+
+## Batch 2F
+
+```text
+ContentIdentity
+variant collapse
+derived feature reuse
+```
+
+### Exit
+
+- identity precision/recall corpus；
+- duplicate-aware search；
+- no automatic destructive delete；
+- CPU-hours saved measured。
+
+---
+
+# 70. Phase 3 — Mature Open Semantic Models
+
+目标：
+
+> 现成、可商用、CPU可运行模型补语义 Recall。
+
+## Batch 3A — Runtime Bake-off
+
+实际模型比较：
+
+```text
+ONNX Runtime
+OpenVINO
+tract/RTen when viable
+```
+
+冻结：
+
+```text
+generic runtime
+thread profile
+model-session cache
+```
+
+## Batch 3B — Text Semantic
+
+首选 PoC：
+
+```text
+BGE-small-zh-v1.5
+```
+
+## Batch 3C — Vector Backend
+
+先：
+
+```text
+FlatExact
+```
+
+建立 ground truth。
+
+再比较：
+
+```text
+HNSW candidates
+SQLite Vec1
+USearch
+```
+
+只认本项目 Recall/latency/RSS。
+
+## Batch 3D
+
+```text
+PP-OCR candidate
+```
+
+## Batch 3E
+
+```text
+Silero VAD
+Whisper tiny/base
+```
+
+## Batch 3F
+
+Cross-modal vision：
+
+```text
+licensed compact CLIP-family
+TinyCLIP research candidate
+SigLIP quality reference
+```
+
+### Exit
+
+所有默认 model：
+
+```text
+code license
+weight license
+redistribution
+CPU benchmark
+Recall benchmark
+Model BOM
+```
+
+完整。
+
+---
+
+# 71. Phase 4 — TB-scale Multimedia
+
+## Batch 4A — Photo scale
+
+```text
+100k→1M→multi-million photo
+vision batching
+vector index
+dedupe
+poster features
+```
+
+## Batch 4B — Video scale
+
+```text
+single sequential demux/decode
+scene/keyframe
+subtitle
+ASR
+vision
+fingerprint
+```
+
+严格一次读取 fan-out。
+
+## Batch 4C — Hierarchical Search
+
+```text
+Book → Chapter → Chunk
+Movie → Scene → Shot
+```
+
+降低全局细粒度索引规模。
+
+## Batch 4D — Adaptive Refinement
+
+```text
+Top-K
+→ query-specific cheap classifier/CV
+→ rerank
+```
+
+高频有效特征再 materialize。
+
+---
+
+# 72. Phase 5 — Optional High-cost Deep Index
+
+候选：
+
+```text
+large vision
+large ASR
+video temporal model
+VLM
+LLM
+GPU
+remote model
+```
+
+统一要求：
+
+```text
+optional
+background
+disable-able
+resource-governed
+same Derivative contract
+```
+
+---
+
+# 73. Phase 6 — Self-trained Model Gate
+
+默认：
+
+```text
+0 custom model
+```
+
+任何自研训练提案先证明：
+
+```text
+existing open commercial models fail
+rules fail
+fusion fail
+rerank fail
+business impact material
+```
+
+通过后才启动。
+
+最可能的候选仍是：
+
+```text
+personal-memory cross-modal retrieval
+```
+
+如果 Phase 4 已满足目标，Phase 6 保持空阶段。
+
+# 74. Windows 开发重点
+
+Windows 是 GUI / integration 主要环境。
+
+优先完成：
+
+```text
+egui launcher
+RegisterHotKey
+Named Pipe
+NTFS FileId
+ReadDirectoryChangesW
+USN PoC
+Shell open/reveal
+file icon/thumbnail integration
+Task Scheduler/logon autostart
+```
+
+---
+
+# 75. Linux 开发与发布重点
+
+Linux 同时承担两个角色：
+
+### Backend 开发环境
+
+大量日常开发机器可以没有 display server。
+
+必须能够只构建和运行：
+
+```text
+ps-engine
+ps-daemon
+ps-cli
+ps-bench
+```
+
+Backend crate graph 不得依赖：
+
+```text
+egui
+eframe
+winit
+X11
+Wayland GUI
+desktop fonts
+windowing APIs
+```
+
+核心验证：
+
+```text
+daemon standalone
+inotify
+mount detection
+storage class
+SQLite/FTS
+vector
+parser
+model runtime CPU
+benchmark automation
+IPC protocol
+```
+
+### Linux Desktop 正式产品
+
+正式 release 额外提供：
+
+```text
+ps-gui
+```
+
+并支持：
+
+```text
+Wayland
+X11
+global shortcut portal/X11 adapter
+open/reveal
+system tray when enabled
+system fonts
+desktop autostart
+```
+
+Linux GUI 与 Windows/macOS GUI 共享同一前端 crate 和 Backend protocol。
+
+---
+
+# 76. macOS 开发重点
+
+在核心稳定后集中完成：
+
+```text
+FSEvents
+APFS identity
+LaunchAgent
+egui
+global hotkey
+Finder reveal/open
+system font
+sandbox/signing/notarization
+```
+
+---
+
+# 77. 性能失败时的升级顺序
+
+## FTS 慢
+
+```text
+query/schema/index tuning
+→ FTS5 detail/prefix optimization
+→ Tantivy Benchmark
+```
+
+## Vector 慢
+
+```text
+hierarchical filter
+→ quantization
+→ ANN benchmark
+→ Vec1/hnsw
+```
+
+## Vision indexing 慢
+
+```text
+fewer keyframes
+→ batching
+→ lighter licensed model
+→ OpenVINO benchmark
+→ GPU optional
+```
+
+## ASR 慢
+
+```text
+subtitle first
+→ VAD
+→ tiny/base model choice
+→ batch/runtime benchmark
+→ GPU optional
+```
+
+## Disk I/O 高
+
+```text
+dedupe before deep index
+→ one-pass fan-out
+→ source drive governor
+→ batch/sequential traversal
+```
+
+---
+
+# 78. 禁止的早期复杂化
+
+v1 默认禁止引入：
+
+```text
+Elasticsearch
+Lucene/JVM
+Redis
+Neo4j
+server vector DB
+Python daemon
+Electron
+Tauri/WebView GUI
+LLM required path
+VLM required path
+multiple generic inference runtimes
+always-on GPU dependency
+```
+
+PoC 可以隔离测试，正式进入架构必须通过 ADR。
+
+---
+
+# 79. 核心性能哲学
+
+```text
+Search reads indexes.
+Indexing reads content.
+Deep analysis is optional.
+Query refinement only sees Top-K.
+```
+
+TB 级内容规模主要影响后台编译时间。
+
+查询规模取决于：
+
+```text
+index size
+candidate strategy
+hierarchy
+ANN
+```
+
+因此查询可以保持毫秒级目标。
+
+---
+
+# 80. 最终唯一技术基线
+
+架构职责已经冻结；带 `Bake-off` 的具体实现通过对应 ADR 后冻结。
+
+| 层 | v1.3 权威基线 |
+|---|---|
+| Language | Rust |
+| Backend Core | `ps-engine`, completely GUI-independent |
+| Daemon | thin persistent per-user `personal-searchd` |
+| Frontend | separate client via local IPC |
+| Desktop GUI | egui/eframe primary candidate; Win/macOS/Linux |
+| Backend-only development | fully supported on Linux without display server |
+| Business persistence | **SQLite/rusqlite only for notes/bookmarks/collections/schedule/settings/business data** |
+| Engine State API | `EngineStateStore` |
+| Engine State implementation | **Phase 0 bake-off: redb priority vs minimal journal+snapshot** |
+| Search persistence | dedicated search-engine index files; no SQLite hot-path search |
+| Lexical API | `SearchBackend` |
+| Lexical production implementation | **Phase 0 bake-off: Tantivy priority; Xapian/Groonga challengers** |
+| Lucene | algorithm/performance reference |
+| Object Search | dedicated `ObjectIndex` |
+| Content Search | dedicated `ContentIndex` |
+| Search text body | inverted index + separate bounded compressed `textstore` |
+| Search IDs | stable ObjectId / ContentId / SegmentId |
+| Search update model | delete/upsert stable ID + immutable segments + commit point |
+| Search upgrade | generation build → validate → atomic switch |
+| Prefix | dedicated index-time prefix fields |
+| Path substring | bounded n-gram, benchmark-gated |
+| Fuzzy | fallback only with strict expansion/deadline caps |
+| Phrase | intent/quoted query only where useful |
+| Lexical rank | BM25 + field weighting + Top-K dynamic pruning where backend supports |
+| Hit counting | approximate/lower-bound after threshold; exact global count not required for UI |
+| Query concurrency | `QueryGovernor` + global `SearchThreadBudget` |
+| Default parallelism priority | channel parallelism → bounded segment/leaf parallelism |
+| Search result | streaming bounded Top-K batches |
+| GUI list | virtualized rows + event-driven repaint |
+| Vector API | independent `VectorIndex` |
+| Vector ground truth | FlatExact |
+| Production ANN | Phase 3 benchmark-gated |
+| File scan Windows | NTFS USN/MFT fast path; `FindFirstFileExW` fallback |
+| File watch Windows | USN Journal + `ReadDirectoryChangesW` + reconcile |
+| File scan macOS | `getattrlistbulk` candidate fast path |
+| File watch macOS | FSEvents + reconcile |
+| File scan Linux | readdir/getdents semantics + selective `statx` |
+| File watch Linux | inotify + reconcile |
+| Network filesystems | watchers treated as hints; scheduled reconcile is correctness path |
+| Source HDD | one dominant sequential reader |
+| Source NAS | bounded 1–2 readers default |
+| Search-index disk | local SSD/NVMe preferred |
+| Index memory | bounded writer arenas, bounded queues, mmap/page cache |
+| Merge | one background merge stream default + free-space/resource guard |
+| Exact hash | BLAKE3 |
+| Image perceptual | PDQ/pHash |
+| PDF | lopdf + optional PDFium |
+| Audio | Symphonia |
+| Video | `MediaBackend`; controlled FFmpeg development baseline |
+| Generic inference | Phase 3 bake-off; ORT priority candidate |
+| Text semantic | BGE-small-zh-v1.5 PoC |
+| OCR | PP-OCRv5 mobile PoC |
+| VAD | Silero PoC |
+| ASR | Whisper tiny/base PoC |
+| Vision semantic | license + CPU + Recall gate |
+| Self-trained models | zero by default |
+| Project license | **GPL-3.0-or-later preferred; legal review before public release** |
+
+## 80.1 四类持久化的职责边界
+
+```text
+business.db
+→ user-created application/business data only
+
+engine state
+→ cursor / checkpoint / identity / retry / generation metadata
+
+object.idx + content.idx + textstore
+→ lexical search
+
+vector stores
+→ semantic search
+```
+
+任何新持久化组件需要证明无法由这四层之一合理承担。
+
+## 80.2 Search hot path
+
+正式禁止首屏执行：
+
+```text
+SQLite full-text query
+SQLite LIKE path scan
+large SQL JOIN
+full result materialization
+exact huge hit count
+OCR
+ASR
+video decode
+large model rerank
+```
+
+正式首屏：
+
+```text
+IPC
+→ QueryCoordinator
+→ parallel bounded indexes
+→ Top-K fusion
+→ stream GUI
+```
+
+## 80.3 性能优先级
+
+```text
+1. query p95/p99
+2. first-paint latency
+3. Recall / ranking quality
+4. private RSS / resident page pressure
+5. CPU/query
+6. indexing throughput
+7. background I/O and write amplification
+8. artifact size
+```
+
+制品体积保持二线指标。
+
+# 81. ADR 机制
+
+以下变化必须有 ADR：
+
+```text
+ADR-STATE-001     EngineState implementation
+ADR-SEARCH-001    production lexical SearchBackend
+ADR-QUERY-001     query parallelism / SearchThreadBudget
+ADR-IPC-WIRE-001  IPC wire format（endian / payload codec / golden wire vectors）
+ADR-GUI-001       final GUI runtime profile/toolkit
+ADR-VECTOR-001    production VectorIndex
+ADR-RUNTIME-001   generic model runtime
+```
+
+后续任何：
+
+```text
+replace SearchBackend
+add second persistent search engine
+add graph database
+add LSM state store
+add second generic inference runtime
+change GUI toolkit
+change IPC
+add mandatory model
+add privileged system service
+change core license
+```
+
+都必须新增 ADR。
+
+每份 ADR至少包含：
+
+```text
+problem
+baseline
+candidate
+same-hardware benchmark
+quality change
+p50/p95/p99
+CPU
+private RSS
+mapped/resident memory
+disk footprint
+write amplification
+failure/recovery
+cross-platform impact
+license impact
+maintenance impact
+rollback plan
+```
+
+项目方宣传 benchmark 可以记录为背景资料，不能替代同硬件验证。
+
+# 82. 第一批实际开发任务
+
+唯一推荐起步顺序：
+
+## Batch 0A — Backend skeleton
+
+```text
+workspace
+ps-engine
+ps-daemon
+ps-cli
+ps-bench
+IPC
+logging
+CI
+```
+
+## Batch 0B — Business Plane
+
+```text
+business.db
+notes/bookmarks/collections/schedule/settings
+```
+
+## Batch 0C — Engine State Bake-off
+
+```text
+EngineStateStore trait
+redb adapter
+journal+snapshot adapter
+ADR-STATE-001
+```
+
+## Batch 0D — Search Contract
+
+```text
+ObjectId/ContentId/SegmentId
+SearchBackend
+ObjectIndex schema
+ContentIndex schema
+TextStore
+generation layout
+```
+
+## Batch 0E — Search Kernel Bake-off
+
+```text
+Tantivy
+Xapian
+Groonga
+```
+
+reference：
+
+```text
+Lucene
+Bleve
+SQLite FTS5
+Manticore
+```
+
+输出：
+
+```text
+ADR-SEARCH-001
+```
+
+## Batch 0F — Parallel Query Bake-off
+
+```text
+single thread
+channel parallel
+segment/leaf parallel
+bounded combined
+```
+
+输出：
+
+```text
+ADR-QUERY-001
+```
+
+只有 Phase 0 全部完成后，才开始大量文件格式和 GUI 业务开发。
+
+随后 Phase 1：
+
+```text
+1A Native Fast Scanner
+1B Watchers/Reconcile
+1C ObjectIndex
+1D ContentIndex + TextStore
+1E QueryCoordinator
+1F CLI Product
+1G Cross-platform GUI
+```
+
+这使 Linux 无桌面开发环境可以先把：
+
+```text
+filesystem
+index
+search
+state
+recovery
+parallelism
+benchmark
+```
+
+全部做稳，再进入 Windows 主导的 GUI/集成阶段。
+
+# 83. v0.1 应该交付什么
+
+v0.1 对应 Phase 1 完成。
+
+必须具备：
+
+```text
+Windows/macOS/Linux Backend Engine
+Windows/macOS/Linux GUI build
+Linux backend-only development/run mode
+persistent daemon
+native incremental file watching
+native/optimized initial scanning
+real SearchBackend
+ObjectIndex
+ContentIndex
+TextStore
+filename/path search
+full-text search
+notes/bookmarks search projection
+parallel bounded QueryCoordinator
+CLI
+fast launcher
+crash/reconcile recovery
+```
+
+v0.1 可以完全没有：
+
+```text
+OCR
+ASR
+Vision semantic
+LLM
+VLM
+custom model
+```
+
+发布价值来自：
+
+> 高速文件 + 内容搜索本身。
+
+---
+
+# 84. v0.5 应该交付什么
+
+v0.5 对应 Phase 2 + Phase 3 的成熟能力子集：
+
+```text
+ContentIdentity
+exact/near duplicate
+rich PDF/Office parsing
+photo basic indexing
+text semantic
+OCR
+optional ASR
+initial cross-modal photo semantic if license/CPU Gate passed
+Resource Governor mature profile
+macOS/Linux/Windows integration parity
+```
+
+所有模型仍是可关闭模块。
+
+---
+
+# 85. v1.0 应该交付什么
+
+```text
+Windows/macOS/Linux stable GUI
+stable daemon/backend
+fast Object/Content search
+notes/bookmarks/schedule business plane
+browser capture
+documents
+PDF
+photos
+audio
+movies
+ContentIdentity
+text semantic
+image semantic
+OCR
+ASR
+hierarchical multimedia retrieval
+parallel bounded lexical/vector search
+query refinement
+generation migration
+EngineState recovery
+SBOM
+Model BOM
+GPL source-delivery compliance
+commercial-clear default model pack
+```
+
+v1.0仍以：
+
+```text
+CPU-only baseline fully usable
+GPU optional acceleration
+```
+
+为正式要求。
+
+# 86. 最终验收原则
+
+v1.0 发布前必须同时满足：
+
+### Function
+
+真实场景能够完成：
+
+```text
+摩托车飙车电影
+机器人动画
+恶魔小说/插图
+海报旅游照
+跨格式 duplicate
+```
+
+### Performance
+
+在固定 baseline CPU 上满足正式 SLA 或提供明确降级策略。
+
+### Resource
+
+前台 query 不受后台 deep indexing 明显影响。
+
+### Recovery
+
+任意时刻 kill daemon 后：
+
+```text
+restart
+resume
+recover
+```
+
+### Commercial
+
+所有打包组件：
+
+```text
+code license
+weight license
+redistribution
+SBOM
+Model BOM
+```
+
+通过审查。
+
+---
+
+# 87. 证据与参考资料
+
+> 下列资料用于证明 API、架构事实、许可证或组件能力。任何项目方自报性能均不作为本项目最终性能承诺。正式速度由 `ps-bench` 固定硬件实测。
+
+### 文件系统 / OS
+
+**[S01] Microsoft — USN Journal**  
+https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/fsutil-usn
+
+**[S02] voidtools Everything — NTFS/USN options**  
+https://www.voidtools.com/en-us/support/everything/options/
+
+**[S03] Apple — Spotlight architecture**  
+https://developer.apple.com/library/archive/documentation/Carbon/Conceptual/MetadataIntro/Concepts/HowDoesItWork.html
+
+**[S04] Apple — Spotlight local index**  
+https://support.apple.com/102321
+
+**[S05] Recoll — Indexing**  
+https://www.recoll.org/usermanual/webhelp/docs/RCL.INDEXING.html
+
+**[S06] Recoll — Architecture/Xapian overview**  
+https://recoll.org/usermanual/webhelp/docs/RCL.INTRODUCTION.RECOLL.html
+
+**[S07] KDE Baloo**  
+https://github.com/KDE/baloo
+
+**[S13] Microsoft FILE_ID_INFO**  
+https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_id_info
+
+**[S14] Linux inode(7)**  
+https://man7.org/linux/man-pages/man7/inode.7.html
+
+**[S15] Linux statx(2)**  
+https://man7.org/linux/man-pages/man2/statx.2.html
+
+**[S16] Apple — About APFS**  
+https://developer.apple.com/documentation/foundation/about-apple-file-system
+
+**[S17] Microsoft ReadDirectoryChangesW**  
+https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-readdirectorychangesw
+
+**[S18] Apple FSEvents**  
+https://developer.apple.com/library/archive/documentation/Darwin/Conceptual/FSEvents_ProgGuide/UsingtheFSEventsFramework/UsingtheFSEventsFramework.html
+
+**[S19] Linux inotify(7)**  
+https://man7.org/linux/man-pages/man7/inotify.7.html
+
+**[S20] Linux fanotify(7)**  
+https://man7.org/linux/man-pages/man7/fanotify.7.html
+
+**[S21] notify-rs**  
+https://github.com/notify-rs/notify
+
+**[S22] Linux block queue rotational flag**  
+https://www.kernel.org/doc/html/v5.9/block/queue-sysfs.html
+
+**[S46] Btrfs Reflink**  
+https://btrfs.readthedocs.io/en/stable/Reflink.html
+
+### GUI / IPC
+
+**[S08] egui license/repository**  
+https://github.com/emilk/egui
+
+**[S09] eframe feature flags**  
+https://docs.rs/eframe/latest/eframe/
+
+**[S10] XDG GlobalShortcuts Portal**  
+https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.GlobalShortcuts.html
+
+**[S11] ashpd**  
+https://github.com/bilelmoussaoui/ashpd
+
+**[S12] interprocess**  
+https://docs.rs/interprocess/latest/interprocess/
+
+### Storage / Search
+
+**[S23] SQLite WAL**  
+https://www.sqlite.org/wal.html
+
+**[S24] rusqlite licensing**  
+https://github.com/rusqlite/rusqlite/blob/master/README.md
+
+**[S25] SQLite FTS5**  
+https://www.sqlite.org/fts5.html
+
+**[S26] jieba-rs**  
+https://github.com/messense/jieba-rs
+
+**[S27] Tantivy**  
+https://github.com/quickwit-oss/tantivy
+
+**[S28] Xapian commercial-license FAQ**  
+https://trac.xapian.org/wiki/FAQ/CommercialLicence
+
+**[S29] Apache Lucene**  
+https://github.com/apache/lucene
+
+**[S30] Meilisearch licenses**  
+https://github.com/meilisearch/meilisearch
+
+**[S37] SQLite Vec1**  
+https://sqlite.org/vec1/doc/trunk/doc/vec1.md
+
+### Parsing / Media / Dedupe
+
+**[S31] lopdf**  
+https://github.com/J-F-Liu/lopdf
+
+**[S32] PDFium license**  
+https://github.com/chromium/pdfium/blob/main/LICENSE
+
+**[S33] pdfium-render license**  
+https://github.com/ajrcarey/pdfium-render/blob/master/LICENSE.md
+
+**[S34] Symphonia**  
+https://github.com/pdeljanov/Symphonia
+
+**[S35] BLAKE3**  
+https://github.com/BLAKE3-team/BLAKE3
+
+**[S36] Meta ThreatExchange / PDQ**  
+https://github.com/facebook/ThreatExchange
+
+### Models / Runtime
+
+**[S38] ONNX Runtime reduced operator build**  
+https://onnxruntime.ai/docs/build/custom.html
+
+**[S39] ONNX Runtime repository/license**  
+https://github.com/microsoft/onnxruntime
+
+**[S40] OpenVINO**  
+https://github.com/openvinotoolkit/openvino
+
+**[S41] BGE-small-zh-v1.5**  
+https://huggingface.co/BAAI/bge-small-zh-v1.5
+
+**[S42] PP-OCRv5 mobile recognition model**  
+https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_rec
+
+**[S43] Silero VAD**  
+https://github.com/snakers4/silero-vad
+
+**[S44] OpenAI Whisper**  
+https://github.com/openai/whisper
+
+**[S45] Microsoft TinyCLIP**  
+https://github.com/microsoft/Cream/tree/main/TinyCLIP
+
+---
+
+
+## 87A. 搜索引擎与许可证参考
+
+**[S47] GNU GPL FAQ — Charging money / commercial distribution**  
+https://www.gnu.org/licenses/gpl-faq.html
+
+**[S48] GNU GPLv3 compatibility guide — Apache License 2.0**  
+https://www.gnu.org/licenses/quick-guide-gplv3.html
+
+**[S49] GNU license compatibility**  
+https://www.gnu.org/licenses/license-compatibility.html
+
+**[S50] Tantivy**  
+https://github.com/quickwit-oss/tantivy
+
+**[S51] Xapian Project — GPL v2+ / current releases**  
+https://xapian.org/
+
+**[S52] Xapian BM25**  
+https://xapian.org/docs/bm25.html
+
+**[S53] Xapian database overview**  
+https://xapian.org/docs/overview.html
+
+**[S54] Groonga embedded C API / LGPL-2.1+**  
+https://groonga.org/docs/reference/api/
+
+**[S55] Groonga inverted index/tokenizer**  
+https://groonga.org/docs/characteristic.html
+
+**[S56] Apache Lucene**  
+https://lucene.apache.org/core/
+
+**[S57] Bleve**  
+https://github.com/blevesearch/bleve
+
+**[S58] Manticore Search — GPLv3-or-later**  
+https://github.com/manticoresoftware/manticoresearch
+
+**[S59] Sphinx licensing/current distribution**  
+https://sphinxsearch.com/downloads/
+
+
+
+## 87B. v1.3 底层搜索、状态、文件系统与 GUI 关键参考
+
+### 搜索内核
+
+**[S60] Tantivy 0.26.1 — IndexWriter API**  
+https://docs.rs/tantivy/latest/tantivy/indexer/struct.IndexWriter.html
+
+**[S61] Tantivy 0.26.1 — IndexWriter resource bounds/source**  
+https://docs.rs/tantivy/latest/src/tantivy/indexer/index_writer.rs.html
+
+**[S62] Tantivy — Searcher multithread implementation**  
+https://docs.rs/tantivy/latest/src/tantivy/core/searcher.rs.html
+
+**[S63] Tantivy — MmapDirectory**  
+https://docs.rs/tantivy/latest/tantivy/directory/struct.MmapDirectory.html
+
+**[S64] Tantivy — pruning query API**  
+https://docs.rs/tantivy/latest/tantivy/query/trait.Weight.html
+
+**[S65] Tantivy — NgramTokenizer**  
+https://docs.rs/tantivy/latest/tantivy/tokenizer/struct.NgramTokenizer.html
+
+**[S66] Tantivy — LogMergePolicy**  
+https://docs.rs/tantivy/latest/tantivy/indexer/struct.LogMergePolicy.html
+
+**[S67] Apache Lucene 10.5 — search package / Top-K collectors**  
+https://lucene.apache.org/core/10_5_0/core/org/apache/lucene/search/package-summary.html
+
+**[S68] Apache Lucene — IndexSearcher parallel leaf/partition model**  
+https://lucene.apache.org/core/10_0_0/core/org/apache/lucene/search/IndexSearcher.html
+
+**[S69] Apache Lucene — ImpactsDISI / minimum competitive score pruning**  
+https://lucene.apache.org/core/10_3_0/core/org/apache/lucene/search/ImpactsDISI.html
+
+**[S70] Apache Lucene 10.5 — TopFieldCollectorManager / totalHitsThreshold**  
+https://lucene.apache.org/core/10_5_0/core/org/apache/lucene/search/TopFieldCollectorManager.html
+
+**[S71] Apache Lucene — TieredMergePolicy**  
+https://lucene.apache.org/core/10_5_0/core/org/apache/lucene/index/TieredMergePolicy.html
+
+**[S72] Xapian — BM25 weighting**  
+https://xapian.org/docs/bm25.html
+
+### Engine State
+
+**[S73] redb 4.x — status/features/license metadata**  
+https://docs.rs/crate/redb/latest
+
+**[S74] redb design — MVCC / B+tree / copy-on-write**  
+https://github.com/cberner/redb/blob/master/docs/design.md
+
+### Windows filesystem
+
+**[S75] Microsoft — FSCTL_ENUM_USN_DATA**  
+https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-fsctl_enum_usn_data
+
+**[S76] Microsoft — MFT_ENUM_DATA_V0**  
+https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-mft_enum_data_v0
+
+**[S77] Microsoft — FSCTL_READ_USN_JOURNAL**  
+https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-fsctl_read_usn_journal
+
+**[S78] Microsoft — FindFirstFileExW**  
+https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-findfirstfileexw
+
+### macOS filesystem
+
+**[S79] Apple/XNU — getattrlistbulk**  
+https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/getattrlistbulk.2.html
+
+**[S80] Apple — File System Events Programming Guide**  
+https://developer.apple.com/library/archive/documentation/Darwin/Conceptual/FSEvents_ProgGuide/UsingtheFSEventsFramework/UsingtheFSEventsFramework.html
+
+**[S81] Apple — Avoiding unnecessary materialization of dataless files**  
+https://developer.apple.com/documentation/technotes/tn3150-getting-ready-for-dataless-files
+
+### Linux filesystem
+
+**[S82] Linux man-pages — getdents64(2)**  
+https://man7.org/linux/man-pages/man2/getdents64.2.html
+
+**[S83] Linux man-pages — statx(2)**  
+https://man7.org/linux/man-pages/man2/statx.2.html
+
+**[S84] Linux man-pages — inotify(7)**  
+https://man7.org/linux/man-pages/man7/inotify.7.html
+
+### GUI
+
+**[S85] egui — ScrollArea::show_rows virtualized rows**  
+https://docs.rs/egui/latest/egui/containers/scroll_area/struct.ScrollArea.html
+
+**[S86] egui — request_repaint / event wake-up**  
+https://docs.rs/egui/latest/egui/struct.Ui.html
+
+**[S87] eframe**  
+https://docs.rs/eframe/latest/eframe/
+
+### 证据解释
+
+上述文档用于证明：
+
+```text
+API existence
+algorithm/data-structure availability
+resource-control knobs
+platform semantics
+license/status facts
+```
+
+它们不构成本项目的性能数字。
+
+最终：
+
+```text
+query p50/p95/p99
+scan files/s
+writer docs/s
+merge write amplification
+RSS
+page faults
+CPU/query
+```
+
+一律由 `ps-bench` 在固定硬件上产生。
+
+# 88. 最终一句架构定义
+
+> **Personal Search Engine 是一个 Rust 实现的跨平台、本地优先、搜索引擎式个人语料检索系统：`ps-engine` 与 GUI 完全解耦；`personal-searchd` 常驻完成原生文件变化感知、渐进式建库和后台维护；SQLite 只保存 notes、schedule、bookmarks、collections、settings 等应用业务数据；轻量 EngineState 保存 watcher/scan/identity/checkpoint；专用 SearchBackend 以倒排索引、BM25、Top-K 动态剪枝、prefix/phrase/filter 和不可变 segment 承担文件与内容检索；独立 VectorIndex 承担语义检索；Object、Content、Vector 多通道在统一线程预算内并行；大索引依靠 mmap/OS page cache，heap、cache、writer、queue、merge、模型和 I/O 均有硬资源边界；Windows、macOS、Linux 共享同一后端协议和轻量 GUI。**
+
+---
+
+**本文 v1.3 取代 v1.2，自此作为唯一权威架构基线。**

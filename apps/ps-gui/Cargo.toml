@@ -1,0 +1,11 @@
+[package]
+name = "ps-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ps-ipc.workspace = true
+ps-config.workspace = true
+eframe.workspace = true
