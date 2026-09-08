@@ -66,9 +66,7 @@ impl<'a, B: SearchBackend> IndexIngestVisitor<'a, B> {
                 Err(e) => {
                     last_err = Some(e.to_string());
                     if attempt < RETRY_ATTEMPTS {
-                        std::thread::sleep(Duration::from_millis(
-                            RETRY_BACKOFF_BASE_MS << attempt,
-                        ));
+                        std::thread::sleep(Duration::from_millis(RETRY_BACKOFF_BASE_MS << attempt));
                     }
                 }
             }

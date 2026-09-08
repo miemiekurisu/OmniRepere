@@ -32,6 +32,7 @@ fn upsert(id: u64) -> IndexOp {
     fields.insert(LexicalField::Body, String::new());
     IndexOp::Upsert(SearchDoc {
         object_id: ps_search::ObjectId(id),
+        parent_object_id: None,
         fields,
     })
 }
