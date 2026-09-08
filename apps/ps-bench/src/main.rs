@@ -49,6 +49,9 @@ enum Command {
         /// Poll interval seconds for PollWith watching.
         #[arg(long, default_value_t = 10)]
         poll_interval_secs: u64,
+        /// Network/slow mount watching (no per-scan content hashing).
+        #[arg(long, default_value_t = false)]
+        slow_mount: bool,
         /// Sampling period seconds.
         #[arg(long, default_value_t = 10)]
         sample_secs: u64,
@@ -71,6 +74,18 @@ enum Command {
         /// Cap of listed candidates per extension bucket.
         #[arg(long, default_value_t = 4000)]
         bucket_cap: usize,
+    },
+    /// Recall probe: open an existing engine data dir and run queries,
+    /// printing hits (object_id, kind, name, path). Read-only.
+    Search {
+        /// Engine data directory (must already contain an indexed state).
+        #[arg(long)]
+        data_dir: std::path::PathBuf,
+        /// Queries, semicolon-separated (CJK-safe).
+        #[arg(long, value_delimiter = ';')]
+        queries: Vec<String>,
+        #[arg(long, default_value_t = 10)]
+        top_k: usize,
     },
 }
 
@@ -499,6 +514,7 @@ fn main() -> anyhow::Result<()> {
             roots,
             data_dir,
             poll_interval_secs,
+            slow_mount,
             sample_secs,
             converge_secs,
             walk_probe,
@@ -506,6 +522,7 @@ fn main() -> anyhow::Result<()> {
             &roots,
             &data_dir,
             poll_interval_secs,
+            slow_mount,
             sample_secs,
             converge_secs,
             walk_probe.as_deref(),
@@ -515,7 +532,48 @@ fn main() -> anyhow::Result<()> {
             per_ext,
             bucket_cap,
         } => run_parse_check(&roots, per_ext, bucket_cap),
+        Command::Search {
+            data_dir,
+            queries,
+            top_k,
+        } => run_search(&data_dir, &queries, top_k),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Search scenario: recall probe over an existing indexed data dir
+// ---------------------------------------------------------------------------
+
+fn run_search(data_dir: &std::path::Path, queries: &[String], top_k: usize) -> anyhow::Result<()> {
+    let engine =
+        ps_engine::Engine::open(data_dir).map_err(|e| anyhow::anyhow!("engine open: {e}"))?;
+    for query in queries {
+        let started = std::time::Instant::now();
+        let response = engine.handle(ps_ipc::Request::Search {
+            query: query.clone(),
+            top_k,
+        });
+        match response {
+            ps_ipc::Response::SearchFound { hits, .. } => {
+                println!(
+                    "search query={query:?} hits={} ms={:.1}",
+                    hits.len(),
+                    started.elapsed().as_secs_f64() * 1000.0
+                );
+                for hit in hits.iter().take(5) {
+                    println!(
+                        "  hit object_id={} kind={} name={:?} path={:?}",
+                        hit.object_id, hit.kind, hit.name, hit.path
+                    );
+                }
+            }
+            ps_ipc::Response::Error { message } => {
+                println!("search query={query:?} error={message}")
+            }
+            other => println!("search query={query:?} unexpected={other:?}"),
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -713,6 +771,7 @@ fn run_ingest(
     roots: &[String],
     data_dir: &std::path::Path,
     poll_interval_secs: u64,
+    slow_mount: bool,
     sample_secs: u64,
     converge_secs: u64,
     walk_probe: Option<&str>,
@@ -736,7 +795,11 @@ fn run_ingest(
         std::sync::Arc::clone(&engine),
         ps_engine::IndexServiceConfig {
             tick: std::time::Duration::from_millis(200),
-            watch: ps_fs::WatchMode::PollWith(std::time::Duration::from_secs(poll_interval_secs)),
+            watch: if slow_mount {
+                ps_fs::WatchMode::PollSlow(std::time::Duration::from_secs(poll_interval_secs))
+            } else {
+                ps_fs::WatchMode::PollWith(std::time::Duration::from_secs(poll_interval_secs))
+            },
             queue_cap: 65_536,
             indexer: ps_engine::indexer::IndexerConfig::default(),
         },
