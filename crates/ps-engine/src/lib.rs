@@ -1,21 +1,60 @@
-//! ps-engine: engine-side orchestration. Owns the ObjectIndex (Tantivy),
-//! business notes projection, and the bounded request dispatch surface used
-//! by daemon/CLI/GUI (authority doc §33/§34).
+//! ps-engine: engine-side orchestration (authority doc §33/§34). Owns the
+//! ObjectIndex + ContentIndex projections, the business-plane bridge for
+//! notes/bookmarks/roots, and the bounded request dispatch surface used by
+//! daemon/CLI/GUI. Business SQLite stays the single truth for user-created
+//! data; the search planes here are rebuildable projections.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
 use std::time::Instant;
 
-use ps_ipc::{PROTOCOL_MAJOR, PROTOCOL_MINOR, Request, Response, SearchHit};
-use ps_search::backend::{IndexOp, LexicalField, LexicalRequest};
-use ps_search::{QueryCoordinator, QueryGovernor, SearchBackend, SearchDoc, TantivyBackend};
+use ps_fs::{ChangeSource, WatchEventKind as FsWatchEventKind, WatchMode};
 
+use ps_ipc::{
+    IndexAction, IndexStatus, PROTOCOL_MAJOR, PROTOCOL_MINOR, Request, Response, RootInfo,
+    RootStatus, SearchHit,
+};
+use ps_search::backend::MAX_BATCH_OPS;
+use ps_search::{
+    FileTextStore, IndexOp, LexicalField, LexicalRequest, ObjectId, QueryCoordinator,
+    QueryGovernor, SearchBackend, SearchDoc, TantivyBackend, TextStore,
+};
+
+pub mod content;
+pub mod indexer;
+pub mod office;
 pub mod service;
+pub mod state;
+pub mod test_support;
+
+pub use content::{ContentLimits, PARSER_VERSION, supported_extensions};
+pub use indexer::{Indexer, IndexerConfig, MAX_SEGMENTS_PER_FILE, seg_doc_id};
+pub use office::OFFICE_FORMATS;
+pub use service::{IndexService, IndexServiceConfig};
+pub use state::{FileRecord, RootState, STATE_VERSION};
 
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Hard TextStore budget, shared across every root (doc §37/§52). Bodies
+/// beyond budget are still token-searchable in the inverted index.
+const TEXTSTORE_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
+/// Per-root pump batch ceiling (events moved per wakeup).
+const PUMP_BATCH: usize = 256;
+/// Pump flush cadence when the queue is quiet: bounded idle wakeups keep
+/// reconcile-flag propagation deterministic (no unbounded blocking wait).
+const PUMP_WAKEUP: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// Marker disambiguates note object-ids from file object-ids.
+/// Marker disambiguates note ids from file ids inside ObjectId space.
 const NOTE_ID_PREFIX: u64 = 0x4E65_7465_0000_0000; // "Nete"
+/// Marker for bookmark ids (distinct high-bits band).
+const BOOKMARK_ID_PREFIX: u64 = 0x426F_6F6B_0000_0000; // "Book"
+/// Bounded stale-segment delete range for note updates/deletes; a 256 KiB
+/// note yields at most ~220 chunks of 1.2 KiB, so 512 is a safe cap.
+const MAX_NOTE_SEGMENTS: usize = 512;
+const NOTE_CHUNK_CHARS: usize = 1_200;
 
 /// Stable ObjectId derivation from a physical path (doc §34: identity is the
 /// physical path, hashed over raw OsStr bytes — never a lossy display string).
@@ -36,9 +75,16 @@ pub fn note_object_id(note_id: i64) -> u64 {
     NOTE_ID_PREFIX | u64::try_from(note_id).unwrap_or(u64::MAX)
 }
 
+#[must_use]
+pub fn bookmark_object_id(bookmark_id: i64) -> u64 {
+    BOOKMARK_ID_PREFIX | u64::try_from(bookmark_id).unwrap_or(u64::MAX)
+}
+
 const fn kind_of(object_id: u64) -> &'static str {
     if object_id & NOTE_ID_PREFIX == NOTE_ID_PREFIX {
         "note"
+    } else if object_id & BOOKMARK_ID_PREFIX == BOOKMARK_ID_PREFIX {
+        "bookmark"
     } else {
         "file"
     }
@@ -46,9 +92,30 @@ const fn kind_of(object_id: u64) -> &'static str {
 
 pub struct Engine {
     started: Instant,
-    coordinator: QueryCoordinator<TantivyBackend>,
+    data_dir: PathBuf,
+    object: QueryCoordinator<TantivyBackend>,
+    content: QueryCoordinator<TantivyBackend>,
     business_path: PathBuf,
+    state: Arc<dyn ps_engine_state::EngineStateStore>,
+    textstore: Arc<dyn TextStore>,
+    /// Per-root runtime registry; mutated by register/unregister, read by
+    /// status handlers and the index-service tick.
+    indexers: Mutex<HashMap<u64, RootRuntime>>,
+    paused: AtomicBool,
 }
+
+/// Everything a live root owns: incremental indexer, optional watcher and
+/// its pump thread. The pump keeps events → pending coalescing flowing
+/// without any registry locks (rows are bounded per root, doc §52).
+struct RootRuntime {
+    indexer: Arc<Indexer<TantivyBackend, TantivyBackend>>,
+    watcher: Option<ChangeSource>,
+    pump: Option<JoinHandle<()>>,
+}
+
+/// (root_id, planner) pairs for the maintenance loop: watchdogs must never
+/// hold the registry lock.
+type RuntimeSnapshots = Vec<(u64, Arc<Indexer<TantivyBackend, TantivyBackend>>)>;
 
 impl std::fmt::Debug for Engine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -62,16 +129,39 @@ impl std::fmt::Debug for Engine {
 impl Engine {
     /// Opens (creating as needed) the engine planes under `data_dir`.
     pub fn open(data_dir: &Path) -> Result<Self, String> {
-        let index_dir = data_dir.join("object-index");
-        let business_path = data_dir.join("business").join("business.db");
-        std::fs::create_dir_all(&index_dir).map_err(|e| e.to_string())?;
-        std::fs::create_dir_all(data_dir.join("business")).map_err(|e| e.to_string())?;
-        let backend = TantivyBackend::open(&index_dir).map_err(|e| e.to_string())?;
-        let coordinator = QueryCoordinator::new(backend, QueryGovernor::conservative())?;
+        let object_dir = data_dir.join("object-index");
+        let content_dir = data_dir.join("content-index");
+        let business_dir = data_dir.join("business");
+        std::fs::create_dir_all(&object_dir).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&content_dir).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&business_dir).map_err(|e| e.to_string())?;
+        let object_backend = TantivyBackend::open(&object_dir).map_err(|e| e.to_string())?;
+        let content_backend = TantivyBackend::open(&content_dir).map_err(|e| e.to_string())?;
+        let object = QueryCoordinator::new(object_backend, QueryGovernor::conservative())
+            .map_err(|e| e.to_string())?;
+        let content = QueryCoordinator::new(content_backend, QueryGovernor::conservative())
+            .map_err(|e| e.to_string())?;
+        let state: Arc<dyn ps_engine_state::EngineStateStore> = Arc::from(
+            ps_engine_state::open_state_store(
+                ps_engine_state::StateBackend::Redb,
+                &data_dir.join("engine-state"),
+            )
+            .map_err(|e| e.to_string())?,
+        );
+        let textstore: Arc<dyn TextStore> = Arc::new(
+            FileTextStore::open(data_dir.join("textstore"), TEXTSTORE_BUDGET_BYTES)
+                .map_err(|e| e.to_string())?,
+        );
         let engine = Self {
             started: Instant::now(),
-            coordinator,
-            business_path,
+            data_dir: data_dir.to_path_buf(),
+            object,
+            content,
+            business_path: business_dir.join("business.db"),
+            state,
+            textstore,
+            indexers: Mutex::new(HashMap::new()),
+            paused: AtomicBool::new(false),
         };
         engine.reload_notes()?;
         Ok(engine)
@@ -92,82 +182,377 @@ impl Engine {
         self.started.elapsed().as_secs()
     }
 
-    fn note_doc(note_id: i64, title: &str, body: &str) -> SearchDoc {
+    // ---- projection helpers ----
+
+    fn object_fields(
+        name: &str,
+        path: &str,
+        ext: &str,
+        body: &str,
+    ) -> HashMap<LexicalField, String> {
         let mut fields = HashMap::with_capacity(4);
-        fields.insert(LexicalField::Name, title.to_owned());
+        fields.insert(LexicalField::Name, name.to_owned());
+        fields.insert(LexicalField::Path, path.to_owned());
+        fields.insert(LexicalField::Extension, ext.to_owned());
         fields.insert(LexicalField::Body, body.to_owned());
-        fields.insert(LexicalField::Path, "notes://".to_owned());
-        fields.insert(LexicalField::Extension, String::new());
-        SearchDoc {
-            object_id: ps_search::ObjectId(note_object_id(note_id)),
-            fields,
-        }
+        fields
     }
 
+    fn note_docs(note_id: i64, title: &str, body: &str) -> (IndexOp, Vec<IndexOp>) {
+        let note_obj = ObjectId(note_object_id(note_id));
+        let object_doc = SearchDoc {
+            object_id: note_obj,
+            parent_object_id: None,
+            fields: Self::object_fields(title, "notes://", "", ""),
+        };
+        let segments = content::chunk_paragraphs(&format!("{title}\n{body}"), NOTE_CHUNK_CHARS)
+            .into_iter()
+            .take(MAX_NOTE_SEGMENTS);
+        let mut content_ops = Vec::new();
+        for (seg_no, segment) in segments.enumerate() {
+            let seg_no = u64::try_from(seg_no).unwrap_or(u64::MAX);
+            content_ops.push(IndexOp::Upsert(SearchDoc {
+                object_id: ObjectId(seg_doc_id(note_obj.0, seg_no)),
+                parent_object_id: Some(note_obj),
+                fields: Self::object_fields(title, "notes://", "", &segment),
+            }));
+        }
+        (IndexOp::Upsert(object_doc), content_ops)
+    }
+
+    fn delete_note_ops(note_id: i64) -> (IndexOp, Vec<IndexOp>) {
+        let note_obj = note_object_id(note_id);
+        (
+            IndexOp::Delete(ObjectId(note_obj)),
+            stale_note_segment_deletes(note_obj),
+        )
+    }
+
+    fn bookmark_doc(bookmark_id: i64, title: &str, url: &str, note: &str) -> IndexOp {
+        let mut fields = Self::object_fields(title, url, "", note);
+        // the URL is the anchor line; body carries the personal annotation
+        fields.insert(LexicalField::Body, note.to_owned());
+        IndexOp::Upsert(SearchDoc {
+            object_id: ObjectId(bookmark_object_id(bookmark_id)),
+            parent_object_id: None,
+            fields,
+        })
+    }
+
+    /// Reloads the business truth into the search projection at startup.
     fn reload_notes(&self) -> Result<(), String> {
         let store =
             ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
-        let notes = store.list_notes().map_err(|e| e.to_string())?;
-        let ops: Vec<IndexOp> = notes
-            .iter()
-            .map(|note| IndexOp::Upsert(Self::note_doc(note.id, &note.title, &note.body)))
-            .collect();
-        if !ops.is_empty() {
-            let chunk = 2_000;
-            for batch in ops.chunks(chunk) {
-                self.coordinator
-                    .backend()
-                    .apply_batch(batch)
-                    .map_err(|e| e.to_string())?;
-            }
+        let mut obj_ops: Vec<IndexOp> = Vec::new();
+        let mut content_ops: Vec<IndexOp> = Vec::new();
+        for note in store.list_notes().map_err(|e| e.to_string())? {
+            let (object_op, seg_ops) = Self::note_docs(note.id, &note.title, &note.body);
+            obj_ops.push(object_op);
+            content_ops.extend(seg_ops);
         }
+        for bookmark in store.list_bookmarks().map_err(|e| e.to_string())? {
+            obj_ops.push(Self::bookmark_doc(
+                bookmark.id,
+                &bookmark.title,
+                &bookmark.url,
+                &bookmark.note,
+            ));
+        }
+        apply_chunked(self.object.backend(), &obj_ops, "object index reload")?;
+        apply_chunked(self.content.backend(), &content_ops, "content index reload")?;
         Ok(())
     }
 
     fn scan_root(&self, root: &str) -> Result<u64, String> {
         let root_path = PathBuf::from(root);
-        let mut ingest = service::IndexIngestVisitor::new(self.coordinator.backend());
+        let mut ingest = service::IndexIngestVisitor::new(self.object.backend());
         let summary = ps_fs::scan_tree(&root_path, &ps_fs::ScanLimits::default(), &mut ingest)
             .map_err(|e| e.to_string())?;
         ingest.flush().map_err(|e| e.to_string())?;
+        if ingest.failed() {
+            return Err("object plane apply failed mid-scan".to_owned());
+        }
         Ok(summary.files_visited)
     }
 
-    fn search(&self, query: &str, top_k: usize) -> Result<Vec<SearchHit>, String> {
-        let mut boosts = HashMap::new();
-        boosts.insert(LexicalField::Name, 5.0f64);
-        let request = LexicalRequest {
+    /// Fan-out search (doc §34.4): object hits first, then content hits
+    /// folded to their parent file; dedupe stable ids; weak score-sorted.
+    fn search(&self, query: &str, top_k: usize) -> Result<(u64, Vec<SearchHit>), String> {
+        let mut object_boosts = HashMap::with_capacity(2);
+        object_boosts.insert(LexicalField::Name, 5.0f64);
+        object_boosts.insert(LexicalField::Path, 2.0f64);
+        let mut content_boosts = HashMap::with_capacity(2);
+        content_boosts.insert(LexicalField::Name, 1.0f64);
+        content_boosts.insert(LexicalField::Body, 1.0f64);
+        let object_request = LexicalRequest {
             query: query.to_owned(),
             top_k,
-            boosts,
+            boosts: object_boosts,
             filters: Vec::new(),
         };
-        let result = self
-            .coordinator
-            .execute(&request)
+        let content_request = LexicalRequest {
+            query: query.to_owned(),
+            top_k,
+            boosts: content_boosts,
+            filters: Vec::new(),
+        };
+        let object_result = self
+            .object
+            .execute(&object_request)
             .map_err(|e| e.to_string())?;
-        Ok(result
-            .hits
+        let content_result = self
+            .content
+            .execute(&content_request)
+            .map_err(|e| e.to_string())?;
+
+        let mut merged: Vec<(u64, (f64, String, String, bool))> = Vec::new();
+        for hit in &object_result.hits {
+            merged.push((
+                hit.object_id.0,
+                (hit.score, hit.name.clone(), hit.path.clone(), true),
+            ));
+        }
+        for hit in &content_result.hits {
+            let parent = hit.parent.unwrap_or(hit.object_id);
+            if merged.iter().any(|(existing, _)| *existing == parent.0) {
+                continue;
+            }
+            // parent-weight slightly under object hits of equal score
+            merged.push((
+                parent.0,
+                (hit.score * 0.99, hit.name.clone(), hit.path.clone(), true),
+            ));
+        }
+        merged.sort_by(|a, b| {
+            b.1.0
+                .partial_cmp(&a.1.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        merged.truncate(top_k);
+        let generation = object_result
+            .generation_id
+            .max(content_result.generation_id);
+        let hits = merged
             .into_iter()
-            .map(|hit| SearchHit {
-                object_id: hit.object_id.0,
-                score: hit.score,
-                kind: kind_of(hit.object_id.0).to_owned(),
-                name: hit.name,
-                path: hit.path,
+            .map(|(object_id, (score, name, path, _))| SearchHit {
+                object_id,
+                score,
+                kind: kind_of(object_id).to_owned(),
+                name,
+                path,
             })
-            .collect())
+            .collect();
+        Ok((generation, hits))
     }
 
     fn put_note(&self, title: &str, body: &str) -> Result<i64, String> {
         let store =
             ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
         let note_id = store.add_note(title, body).map_err(|e| e.to_string())?;
-        self.coordinator
-            .backend()
-            .apply_batch(&[IndexOp::Upsert(Self::note_doc(note_id, title, body))])
-            .map_err(|e| e.to_string())?;
+        let (object_op, content_ops) = Self::note_docs(note_id, title, body);
+        apply_chunked(self.object.backend(), &[object_op], "object index put note")?;
+        apply_chunked(
+            self.content.backend(),
+            &content_ops,
+            "content index put note",
+        )?;
         Ok(note_id)
+    }
+
+    fn update_note(&self, note_id: i64, title: &str, body: &str) -> Result<bool, String> {
+        let store =
+            ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
+        let changed = store
+            .update_note(note_id, title, body)
+            .map_err(|e| e.to_string())?;
+        if changed {
+            let (object_op, content_ops) = Self::note_docs(note_id, title, body);
+            // bounded stale-segment cleanup, then the fresh projection
+            let (_, stale_content) = Self::delete_note_ops(note_id);
+            let mut merged_content: Vec<IndexOp> =
+                Vec::with_capacity(stale_content.len() + content_ops.len());
+            merged_content.extend(stale_content);
+            merged_content.extend(content_ops);
+            apply_chunked(
+                self.object.backend(),
+                &[object_op],
+                "object index update note",
+            )?;
+            apply_chunked(
+                self.content.backend(),
+                &merged_content,
+                "content index update note",
+            )?;
+        }
+        Ok(changed)
+    }
+
+    fn delete_note(&self, note_id: i64) -> Result<bool, String> {
+        let store =
+            ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
+        let changed = store.delete_note(note_id).map_err(|e| e.to_string())?;
+        if changed {
+            let (object_op, content_ops) = Self::delete_note_ops(note_id);
+            apply_chunked(
+                self.object.backend(),
+                &[object_op],
+                "object index delete note",
+            )?;
+            apply_chunked(
+                self.content.backend(),
+                &content_ops,
+                "content index delete note",
+            )?;
+        }
+        Ok(changed)
+    }
+
+    fn put_bookmark(&self, title: &str, url: &str, note: &str) -> Result<i64, String> {
+        let store =
+            ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
+        let bookmark_id = store
+            .add_bookmark(title, url, note)
+            .map_err(|e| e.to_string())?;
+        apply_chunked(
+            self.object.backend(),
+            &[Self::bookmark_doc(bookmark_id, title, url, note)],
+            "object index put bookmark",
+        )?;
+        Ok(bookmark_id)
+    }
+
+    fn delete_bookmark(&self, bookmark_id: i64) -> Result<bool, String> {
+        let store =
+            ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
+        let changed = store
+            .delete_bookmark(bookmark_id)
+            .map_err(|e| e.to_string())?;
+        if changed {
+            apply_chunked(
+                self.object.backend(),
+                &[IndexOp::Delete(ObjectId(bookmark_object_id(bookmark_id)))],
+                "object index delete bookmark",
+            )?;
+        }
+        Ok(changed)
+    }
+
+    fn add_root(&self, root: &str, label: &str) -> Result<i64, String> {
+        let store =
+            ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
+        let root_id = store
+            .add_source_root(root, label)
+            .map_err(|e| e.to_string())?;
+        let root_id_u = u64::try_from(root_id).unwrap_or(u64::MAX);
+        state::state_set_root(
+            self.state.as_ref(),
+            root_id_u,
+            RootState {
+                needs_reconcile: true,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(root_id)
+    }
+
+    fn remove_root(&self, root_id: i64) -> Result<bool, String> {
+        let store =
+            ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
+        let removed = store
+            .remove_source_root(root_id)
+            .map_err(|e| e.to_string())?;
+        if removed {
+            let root_id_u = u64::try_from(root_id).unwrap_or(u64::MAX);
+            self.unregister_root(root_id_u)?;
+            let purged = self.purge_root_docs(root_id_u)?;
+            tracing::info!(
+                root = root_id,
+                purged,
+                "root removed; indexed rows and docs purged"
+            );
+        }
+        Ok(removed)
+    }
+
+    fn set_root(&self, root_id: i64, enabled: bool) -> Result<bool, String> {
+        let store =
+            ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
+        store
+            .set_source_root_enabled(root_id, enabled)
+            .map_err(|e| e.to_string())
+    }
+
+    fn list_roots(&self) -> Result<Vec<RootInfo>, String> {
+        let store =
+            ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
+        let roots = store
+            .list_source_roots()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|root| RootInfo {
+                id: root.id,
+                path: root.path,
+                label: root.label,
+                enabled: root.enabled,
+            })
+            .collect();
+        Ok(roots)
+    }
+
+    fn index_status(&self) -> Result<IndexStatus, String> {
+        let store =
+            ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
+        let registry = self
+            .indexers
+            .lock()
+            .map_err(|_| "indexer registry poisoned".to_string())?;
+        let mut roots = Vec::new();
+        for root in store.list_source_roots().map_err(|e| e.to_string())? {
+            let root_id_u = u64::try_from(root.id).unwrap_or(u64::MAX);
+            let (needs_reconcile, indexed_files, watcher_alive) = match registry.get(&root_id_u) {
+                Some(runtime) => (
+                    runtime.indexer.needs_reconcile(),
+                    runtime.indexer.indexed_files(),
+                    runtime.watcher.is_some(),
+                ),
+                None => {
+                    let flag = state::state_get_root(self.state.as_ref(), root_id_u)
+                        .map_err(|e| e.to_string())?
+                        .is_some_and(|flag| flag.needs_reconcile);
+                    (flag, 0, false)
+                }
+            };
+            roots.push(RootStatus {
+                id: root.id,
+                path: root.path,
+                enabled: root.enabled,
+                needs_reconcile,
+                indexed_files,
+                watcher_alive,
+            });
+        }
+        let pending_changes: usize = registry
+            .values()
+            .map(|runtime| runtime.indexer.pending_len())
+            .sum();
+        let object_docs = self
+            .object
+            .backend()
+            .stats()
+            .map_or(0, |stats| stats.doc_count);
+        let content_docs = self
+            .content
+            .backend()
+            .stats()
+            .map_or(0, |stats| stats.doc_count);
+        Ok(IndexStatus {
+            roots,
+            object_docs,
+            content_docs,
+            pending_changes: u64::try_from(pending_changes).unwrap_or(u64::MAX),
+            paused: self.paused.load(Ordering::SeqCst),
+        })
     }
 
     #[must_use]
@@ -195,14 +580,7 @@ impl Engine {
                 Response::Bye
             }
             Request::Search { query, top_k } => match self.search(&query, top_k) {
-                Ok(hits) => Response::SearchFound {
-                    generation: self
-                        .coordinator
-                        .backend()
-                        .stats()
-                        .map_or(0, |stats| stats.generation_id),
-                    hits,
-                },
+                Ok((generation, hits)) => Response::SearchFound { generation, hits },
                 Err(e) => Response::Error { message: e },
             },
             Request::ScanRoot { root } => match self.scan_root(&root) {
@@ -213,6 +591,572 @@ impl Engine {
                 Ok(id) => Response::NoteStored { id },
                 Err(e) => Response::Error { message: e },
             },
+            Request::UpdateNote { id, title, body } => match self.update_note(id, &title, &body) {
+                Ok(true) => Response::Ack {
+                    message: format!("note {id} updated"),
+                },
+                Ok(false) => Response::Error {
+                    message: format!("note {id} not found"),
+                },
+                Err(e) => Response::Error { message: e },
+            },
+            Request::DeleteNote { id } => match self.delete_note(id) {
+                Ok(true) => Response::Ack {
+                    message: format!("note {id} deleted"),
+                },
+                Ok(false) => Response::Error {
+                    message: format!("note {id} not found"),
+                },
+                Err(e) => Response::Error { message: e },
+            },
+            Request::PutBookmark { title, url, note } => {
+                match self.put_bookmark(&title, &url, &note) {
+                    Ok(id) => Response::NoteStored { id },
+                    Err(e) => Response::Error { message: e },
+                }
+            }
+            Request::DeleteBookmark { id } => match self.delete_bookmark(id) {
+                Ok(true) => Response::Ack {
+                    message: format!("bookmark {id} deleted"),
+                },
+                Ok(false) => Response::Error {
+                    message: format!("bookmark {id} not found"),
+                },
+                Err(e) => Response::Error { message: e },
+            },
+            Request::AddRoot { root, label } => match self.add_root(&root, &label) {
+                Ok(id) => Response::Ack {
+                    message: format!("root {id} added; reconciliation scheduled"),
+                },
+                Err(e) => Response::Error { message: e },
+            },
+            Request::ListRoots => match self.list_roots() {
+                Ok(roots) => Response::RootList { roots },
+                Err(e) => Response::Error { message: e },
+            },
+            Request::RemoveRoot { id } => match self.remove_root(id) {
+                Ok(true) => Response::Ack {
+                    message: format!("root {id} removed"),
+                },
+                Ok(false) => Response::Error {
+                    message: format!("root {id} not found"),
+                },
+                Err(e) => Response::Error { message: e },
+            },
+            Request::SetRoot { id, enabled } => match self.set_root(id, enabled) {
+                Ok(true) => Response::Ack {
+                    message: format!("root {id} enabled={enabled}"),
+                },
+                Ok(false) => Response::Error {
+                    message: format!("root {id} not found"),
+                },
+                Err(e) => Response::Error { message: e },
+            },
+            Request::IndexControl { action } => match action {
+                IndexAction::Pause => {
+                    self.paused.store(true, Ordering::SeqCst);
+                    Response::Ack {
+                        message: "indexing paused".to_owned(),
+                    }
+                }
+                IndexAction::Resume => {
+                    self.paused.store(false, Ordering::SeqCst);
+                    Response::Ack {
+                        message: "indexing resumed".to_owned(),
+                    }
+                }
+            },
+            Request::IndexStatus => match self.index_status() {
+                Ok(status) => Response::IndexInfo { status },
+                Err(e) => Response::Error { message: e },
+            },
         }
     }
+}
+
+/// Backend-bounded batch apply (doc §52): slices oversized op vectors.
+fn apply_chunked<B: SearchBackend>(
+    backend: &B,
+    ops: &[IndexOp],
+    label: &'static str,
+) -> Result<(), String> {
+    for chunk in ops.chunks(MAX_BATCH_OPS) {
+        if chunk.is_empty() {
+            continue;
+        }
+        backend
+            .apply_batch(chunk)
+            .map_err(|e| format!("{label}: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Bounded stale-segment deletes for note bookkeeping (up to MAX_NOTE_SEGMENTS).
+fn stale_note_segment_deletes(note_obj: u64) -> Vec<IndexOp> {
+    (0..MAX_NOTE_SEGMENTS)
+        .map(|seg_no| {
+            IndexOp::Delete(ObjectId(seg_doc_id(
+                note_obj,
+                u64::try_from(seg_no).unwrap_or(u64::MAX),
+            )))
+        })
+        .collect()
+}
+
+impl Engine {
+    /// True while indexing is paused (IndexControl::Pause).
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    /// Snapshot of live root ids (for the index-service registry diff).
+    pub(crate) fn registered_roots(&self) -> Result<Vec<u64>, String> {
+        let registry = self
+            .indexers
+            .lock()
+            .map_err(|_| "indexer registry poisoned".to_string())?;
+        Ok(registry.keys().copied().collect())
+    }
+
+    /// Clones the live indexers for tick processing; the registry lock is
+    /// held only for the duration of the clone sweep.
+    pub(crate) fn runtime_snapshot(&self) -> Result<RuntimeSnapshots, String> {
+        let registry = self
+            .indexers
+            .lock()
+            .map_err(|_| "indexer registry poisoned".to_string())?;
+        Ok(registry
+            .iter()
+            .map(|(root_id, runtime)| (*root_id, Arc::clone(&runtime.indexer)))
+            .collect())
+    }
+
+    /// Registers one root: reconciling indexer + watcher + pump thread.
+    /// Idempotent per root id; a watcher failure degrades to reconcile-only
+    /// mode (the maintenance tick re-derives everything from the scan).
+    pub fn register_root(
+        &self,
+        root_id: u64,
+        root_path: PathBuf,
+        watch: WatchMode,
+        queue_cap: usize,
+        root_config: indexer::IndexerConfig,
+    ) -> Result<(), String> {
+        // Phase 1 (registry lock held, bounded): insert the placeholder
+        // runtime so duplicate calls converge and ticks can already
+        // reconcile. Never build the watcher here — a poll watcher's start
+        // does a full tree walk, which on CIFS/NFS takes minutes and would
+        // hold the registry hostage against IndexStatus/search.
+        let indexer = {
+            let mut registry = self
+                .indexers
+                .lock()
+                .map_err(|_| "indexer registry poisoned".to_string())?;
+            if registry.contains_key(&root_id) {
+                return Ok(());
+            }
+            let indexer = Arc::new(Indexer::new(
+                root_id,
+                root_path.clone(),
+                self.object.shared(),
+                self.content.shared(),
+                Arc::clone(&self.state),
+                Arc::clone(&self.textstore),
+                root_config,
+            ));
+            indexer.mark_needs_reconcile();
+            registry.insert(
+                root_id,
+                RootRuntime {
+                    indexer: Arc::clone(&indexer),
+                    watcher: None,
+                    pump: None,
+                },
+            );
+            indexer
+        };
+
+        // Phase 2 (no lock held): watcher start + pump spawn.
+        let (mut watcher, watch_backend) = match ChangeSource::start(&root_path, watch, queue_cap) {
+            Ok((source, backend)) => (Some(source), backend),
+            Err(e) => {
+                tracing::warn!(
+                    root = root_id,
+                    path = %root_path.display(),
+                    error = %e,
+                    "watcher unavailable; degrade to reconcile-only mode"
+                );
+                (None, "none")
+            }
+        };
+
+        let mut pump: Option<JoinHandle<()>> = None;
+        if let Some(source) = watcher.as_ref() {
+            let event_queue = Arc::clone(source.queue());
+            let reconcile = source.reconcile_flag();
+            let pump_indexer = Arc::clone(&indexer);
+            match std::thread::Builder::new()
+                .name(format!("ps-index-pump-{root_id}"))
+                .spawn(move || pump_loop(event_queue, reconcile, pump_indexer))
+            {
+                Ok(handle) => pump = Some(handle),
+                Err(e) => {
+                    tracing::warn!(root = root_id, error = %e, "pump spawn failed");
+                    // a bound queue nobody drains would stall semantics:
+                    // tear the watcher down; reconcile-only mode remains
+                    if let Some(mut source) = watcher.take() {
+                        source.stop();
+                    }
+                }
+            }
+        }
+
+        // Phase 3 (registry lock held, bounded): attach. If the root was
+        // unregistered while we were building, drop the watcher — the
+        // root is gone and nothing leaks.
+        let mut registry = self
+            .indexers
+            .lock()
+            .map_err(|_| "indexer registry poisoned".to_string())?;
+        if let Some(runtime) = registry.get_mut(&root_id) {
+            runtime.watcher = watcher;
+            runtime.pump = pump;
+            tracing::info!(root = root_id, path = %root_path.display(), watch = watch_backend, "root registered");
+        } else {
+            drop(registry);
+            if let Some(mut source) = watcher {
+                source.stop();
+            }
+            tracing::info!(
+                root = root_id,
+                "root vanished during registration; watcher discarded"
+            );
+        }
+        Ok(())
+    }
+
+    /// Stops watcher + pump for a root (idempotent). The indexer plane of
+    /// the root is NOT purged here — explicit flows (remove-root) decide.
+    pub fn unregister_root(&self, root_id: u64) -> Result<bool, String> {
+        let mut registry = self
+            .indexers
+            .lock()
+            .map_err(|_| "indexer registry poisoned".to_string())?;
+        let Some(mut runtime) = registry.remove(&root_id) else {
+            return Ok(false);
+        };
+        drop(registry);
+        if let Some(mut watcher) = runtime.watcher.take() {
+            watcher.stop();
+        }
+        if let Some(handle) = runtime.pump.take() {
+            let _ = handle.join();
+        }
+        tracing::info!(root = root_id, "root unregistered");
+        Ok(true)
+    }
+
+    /// Stops watcher + pump threads and flushes the registry.
+    pub fn shutdown_indexers(&self) -> Result<(), String> {
+        for root_id in self.registered_roots()? {
+            self.unregister_root(root_id)?;
+        }
+        Ok(())
+    }
+
+    /// Drops every indexed artifact of a root: docs, bodies, state rows.
+    pub(crate) fn purge_root_docs(&self, root_id: u64) -> Result<u64, String> {
+        let purger = Indexer::new(
+            root_id,
+            self.data_dir.clone(),
+            self.object.shared(),
+            self.content.shared(),
+            Arc::clone(&self.state),
+            Arc::clone(&self.textstore),
+            IndexerConfig::default(),
+        );
+        purger.purge()
+    }
+}
+
+/// Pump thread body: drains the bounded watcher queue into the indexer's
+/// pending map. Exits when the queue is closed and drained. Wakes at least
+/// every PUMP_WOKE_EVERY so watcher-side reconcile requests (notify errors,
+/// dropped events) propagate even when no events flow (doc §12.2).
+fn pump_loop(
+    event_queue: Arc<ps_fs::BoundedQueue<ps_fs::WatchEvent>>,
+    reconcile: Arc<std::sync::atomic::AtomicBool>,
+    indexer: Arc<Indexer<TantivyBackend, TantivyBackend>>,
+) {
+    loop {
+        let batch = event_queue.take_batch_timeout(PUMP_BATCH, PUMP_WAKEUP);
+        let mut pending: Vec<(PathBuf, indexer::PendingKind)> = Vec::with_capacity(batch.len());
+        for event in batch {
+            pending.push((
+                event.path,
+                match event.kind {
+                    FsWatchEventKind::Create | FsWatchEventKind::Modify => {
+                        indexer::PendingKind::Touch
+                    }
+                    FsWatchEventKind::Remove => indexer::PendingKind::Gone,
+                },
+            ));
+        }
+        indexer.enqueue(&pending);
+        if reconcile.swap(false, Ordering::SeqCst) {
+            indexer.mark_needs_reconcile();
+        }
+        if pending.is_empty() && event_queue.is_closed() {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::tmp_dir;
+    use crate::timed_test;
+    use ps_ipc::IndexStatus;
+
+    fn make_engine(name: &str) -> Engine {
+        let dir = tmp_dir("ps-engine", name);
+        Engine::open(&dir).expect("engine opens")
+    }
+
+    fn expect_hits(response: Response) -> Vec<SearchHit> {
+        match response {
+            Response::SearchFound { hits, .. } => hits,
+            other => panic!("expected hits, got {other:?}"),
+        }
+    }
+
+    fn message_of(response: Response) -> String {
+        match response {
+            Response::Ack { message } | Response::Error { message } => message,
+            other => format!("{other:?}"),
+        }
+    }
+
+    timed_test!(search_reaches_object_and_content_planes, 60, {
+        let engine = make_engine("search-fanout");
+        let corpus = tmp_dir("ps-engine", "search-fanout-corpus");
+        std::fs::write(
+            corpus.join("摩托车手册.txt"),
+            "ENGINE BRAKE GUIDE 需要".as_bytes(),
+        )
+        .expect("corpus write");
+
+        let scan = engine.handle(Request::ScanRoot {
+            root: corpus.to_string_lossy().into_owned(),
+        });
+        assert!(
+            matches!(scan, Response::ScanDone { files: 1, .. }),
+            "{scan:?}"
+        );
+
+        let _ = engine.handle(Request::PutNote {
+            title: "比赛纪录".into(),
+            body: "摩托车赛道记录".into(),
+        });
+        // Body field is word-level (ADR-SEARCH-001): a CJK body hit requires
+        // the query to equal a full token run inside the segment.
+        let hits = expect_hits(engine.handle(Request::Search {
+            query: "摩托车赛道记录".into(),
+            top_k: 10,
+        }));
+        assert_all_kinds(&hits);
+        assert!(hits.iter().any(|hit| hit.kind == "note"), "{hits:?}");
+
+        // object-name plane: ngram flank substring over file names
+        let hits = expect_hits(engine.handle(Request::Search {
+            query: "手册".into(),
+            top_k: 10,
+        }));
+        assert!(hits.iter().any(|hit| hit.kind == "file"), "{hits:?}");
+
+        // content-body plane for files still needs the indexer-driven
+        // reconcile (Batch 1C service): ScanRoot is object-plane-only.
+        // FTD body folding itself is covered in the indexer unit suite
+        // (content_hits + parent folding) — deep "brake" stays empty here.
+        let deep = expect_hits(engine.handle(Request::Search {
+            query: "brake".into(),
+            top_k: 10,
+        }));
+        assert!(deep.is_empty(), "no file bodies indexed yet: {deep:?}");
+    });
+
+    fn assert_all_kinds(hits: &[SearchHit]) {
+        for hit in hits {
+            assert!(
+                matches!(hit.kind.as_str(), "note" | "bookmark" | "file"),
+                "unknown kind {}",
+                hit.kind
+            );
+        }
+    }
+
+    timed_test!(note_lifecycle_through_wire, 60, {
+        let engine = make_engine("note-lifecycle");
+        let create = engine.handle(Request::PutNote {
+            title: "initial".into(),
+            body: "original body".into(),
+        });
+        let id = match create {
+            Response::NoteStored { id } => id,
+            other => panic!("{other:?}"),
+        };
+        assert!(
+            message_of(engine.handle(Request::UpdateNote {
+                id,
+                title: "摩托车重命名".into(),
+                body: "updated engine".into(),
+            }))
+            .contains("updated")
+        );
+
+        let hits = expect_hits(engine.handle(Request::Search {
+            query: "摩托车重命名".into(),
+            top_k: 10,
+        }));
+        assert!(hits.iter().any(|hit| hit.object_id == note_object_id(id)));
+
+        assert!(message_of(engine.handle(Request::DeleteNote { id })).contains("deleted"));
+        assert!(message_of(engine.handle(Request::DeleteNote { id })).contains("not found"));
+        assert!(
+            expect_hits(engine.handle(Request::Search {
+                query: "摩托车重命名".into(),
+                top_k: 10,
+            }))
+            .iter()
+            .all(|hit| hit.object_id != note_object_id(id))
+        );
+    });
+
+    timed_test!(bookmarks_project_into_index, 60, {
+        let engine = make_engine("bookmarks");
+        let create = engine.handle(Request::PutBookmark {
+            title: "rust docs".into(),
+            url: "https://doc.rust-lang.org".into(),
+            note: "engine notes".into(),
+        });
+        let id = match create {
+            Response::NoteStored { id } => id,
+            other => panic!("{other:?}"),
+        };
+        let hits = expect_hits(engine.handle(Request::Search {
+            query: "rust".into(),
+            top_k: 10,
+        }));
+        assert!(hits.iter().any(|hit| hit.kind == "bookmark"), "{hits:?}");
+
+        assert!(message_of(engine.handle(Request::DeleteBookmark { id })).contains("deleted"));
+        assert!(
+            expect_hits(engine.handle(Request::Search {
+                query: "rust".into(),
+                top_k: 10,
+            }))
+            .iter()
+            .all(|hit| hit.kind != "bookmark")
+        );
+    });
+
+    timed_test!(roots_wire_surface_round_trip, 60, {
+        let engine = make_engine("roots");
+        let corpus = tmp_dir("ps-engine", "roots-corpus");
+        std::fs::create_dir_all(&corpus).unwrap();
+
+        let ack = engine.handle(Request::AddRoot {
+            root: corpus.to_string_lossy().into_owned(),
+            label: "测试根".into(),
+        });
+        let ack_message = message_of(ack.clone());
+        assert!(ack_message.contains("root 1 added"), "{ack:?}");
+
+        let list = engine.handle(Request::ListRoots);
+        let Response::RootList { roots } = list else {
+            panic!("{list:?}")
+        };
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].label, "测试根");
+        assert!(roots[0].enabled);
+        assert_eq!(roots[0].path, corpus.to_string_lossy());
+
+        assert!(
+            message_of(engine.handle(Request::SetRoot {
+                id: 1,
+                enabled: false
+            }))
+            .contains("enabled=false")
+        );
+        assert!(
+            message_of(engine.handle(Request::SetRoot {
+                id: 999,
+                enabled: false
+            }))
+            .contains("not found")
+        );
+        assert!(message_of(engine.handle(Request::RemoveRoot { id: 1 })).contains("removed"));
+        assert!(message_of(engine.handle(Request::RemoveRoot { id: 1 })).contains("not found"));
+
+        let Response::RootList { roots } = engine.handle(Request::ListRoots) else {
+            panic!("list failed")
+        };
+        assert!(roots.is_empty());
+    });
+
+    timed_test!(index_status_surface_reports_planes, 60, {
+        let engine = make_engine("index-status");
+        let status = match engine.handle(Request::IndexStatus) {
+            Response::IndexInfo { status } => status,
+            other => panic!("{other:?}"),
+        };
+        let IndexStatus {
+            roots,
+            object_docs,
+            content_docs,
+            pending_changes,
+            paused,
+        } = status;
+        assert!(roots.is_empty());
+        assert_eq!(object_docs, 0);
+        assert_eq!(content_docs, 0);
+        assert_eq!(pending_changes, 0);
+        assert!(!paused);
+        drop(engine.handle(Request::IndexControl {
+            action: IndexAction::Pause,
+        }));
+        let status = match engine.handle(Request::IndexStatus) {
+            Response::IndexInfo { status } => status,
+            other => panic!("{other:?}"),
+        };
+        assert!(status.paused);
+    });
+
+    timed_test!(restart_reloads_business_projection, 60, {
+        let dir = tmp_dir("ps-engine", "restart");
+        {
+            let engine = Engine::open(&dir).expect("open");
+            let _ = engine.handle(Request::PutNote {
+                title: "永续".into(),
+                body: "starts fresh".into(),
+            });
+        } // engine dropped: real restart
+        let engine = Engine::open(&dir).expect("reopen");
+        let hits = expect_hits(engine.handle(Request::Search {
+            query: "永续".into(),
+            top_k: 10,
+        }));
+        assert!(hits.iter().any(|hit| hit.kind == "note"), "{hits:?}");
+    });
+
+    timed_test!(validation_surfaced_as_error, 5, {
+        let engine = make_engine("validation");
+        let response = engine.handle(Request::Search {
+            query: String::new(),
+            top_k: 10,
+        });
+        assert!(matches!(response, Response::Error { .. }));
+    });
 }

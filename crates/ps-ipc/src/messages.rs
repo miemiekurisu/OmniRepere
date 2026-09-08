@@ -15,12 +15,37 @@ pub const MSG_SCAN_REPLY: u16 = 10;
 pub const MSG_PUT_NOTE: u16 = 11;
 pub const MSG_NOTE_REPLY: u16 = 12;
 pub const MSG_ERROR: u16 = 13;
+// Batch 1B/1C/1F: root management, incremental index control, business
+// projection lifecycle. New entries only; existing values frozen.
+pub const MSG_UPDATE_NOTE: u16 = 14;
+pub const MSG_DELETE_NOTE: u16 = 15;
+pub const MSG_PUT_BOOKMARK: u16 = 16;
+pub const MSG_DELETE_BOOKMARK: u16 = 17;
+pub const MSG_ADD_ROOT: u16 = 18;
+pub const MSG_LIST_ROOTS: u16 = 19;
+pub const MSG_REMOVE_ROOT: u16 = 20;
+pub const MSG_SET_ROOT: u16 = 21;
+pub const MSG_INDEX_CONTROL: u16 = 22;
+pub const MSG_INDEX_STATUS: u16 = 23;
+pub const MSG_ACK: u16 = 24;
+pub const MSG_ROOT_LIST: u16 = 25;
 
 /// Hard caps enforced by both ends (bounded resources, doc §6).
 pub const MAX_QUERY_LEN: usize = 4096;
 pub const MAX_TOP_K: usize = 10_000;
 pub const MAX_PATH_LEN: usize = 32_767;
 pub const MAX_NOTE_BODY: usize = 256 * 1024;
+pub const MAX_LABEL_LEN: usize = 256;
+pub const MAX_URL_LEN: usize = 8_192;
+pub const MAX_ROOTS: usize = 1_024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IndexAction {
+    /// Stop applying background changes; events still coalesce (bounded).
+    Pause,
+    /// Resume: reconcile flagged roots, then drain pending changes.
+    Resume,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchHit {
@@ -32,13 +57,82 @@ pub struct SearchHit {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RootInfo {
+    pub id: i64,
+    pub path: String,
+    pub label: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RootStatus {
+    pub id: i64,
+    pub path: String,
+    pub enabled: bool,
+    pub needs_reconcile: bool,
+    pub indexed_files: u64,
+    pub watcher_alive: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IndexStatus {
+    pub roots: Vec<RootStatus>,
+    pub object_docs: u64,
+    pub content_docs: u64,
+    pub pending_changes: u64,
+    pub paused: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Request {
-    Ping { client_version: String },
+    Ping {
+        client_version: String,
+    },
     Status,
     Shutdown,
-    Search { query: String, top_k: usize },
-    ScanRoot { root: String },
-    PutNote { title: String, body: String },
+    Search {
+        query: String,
+        top_k: usize,
+    },
+    ScanRoot {
+        root: String,
+    },
+    PutNote {
+        title: String,
+        body: String,
+    },
+    UpdateNote {
+        id: i64,
+        title: String,
+        body: String,
+    },
+    DeleteNote {
+        id: i64,
+    },
+    PutBookmark {
+        title: String,
+        url: String,
+        note: String,
+    },
+    DeleteBookmark {
+        id: i64,
+    },
+    AddRoot {
+        root: String,
+        label: String,
+    },
+    ListRoots,
+    RemoveRoot {
+        id: i64,
+    },
+    SetRoot {
+        id: i64,
+        enabled: bool,
+    },
+    IndexControl {
+        action: IndexAction,
+    },
+    IndexStatus,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -67,6 +161,16 @@ pub enum Response {
     Error {
         message: String,
     },
+    /// Generic success reply for control-plane mutations.
+    Ack {
+        message: String,
+    },
+    RootList {
+        roots: Vec<RootInfo>,
+    },
+    IndexInfo {
+        status: IndexStatus,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,48 +179,90 @@ pub enum RequestValidationError {
     TopKTooLarge(usize),
     PathTooLong(usize),
     NoteTooLarge(usize),
+    LabelTooLong(usize),
+    UrlTooLong(usize),
     EmptyQuery,
     EmptyPath,
     EmptyTitle,
+    EmptyUrl,
 }
 
 impl Request {
     /// Bounded-resource validation every gateway must enforce.
     pub fn validate(&self) -> Result<(), RequestValidationError> {
+        use RequestValidationError::*;
         match self {
-            Request::Ping { .. } | Request::Status | Request::Shutdown => Ok(()),
+            Request::Ping { .. }
+            | Request::Status
+            | Request::Shutdown
+            | Request::ListRoots
+            | Request::IndexStatus => Ok(()),
             Request::Search { query, top_k } => {
                 if query.is_empty() {
-                    return Err(RequestValidationError::EmptyQuery);
+                    return Err(EmptyQuery);
                 }
                 if query.len() > MAX_QUERY_LEN {
-                    return Err(RequestValidationError::QueryTooLong(query.len()));
+                    return Err(QueryTooLong(query.len()));
                 }
                 if *top_k == 0 || *top_k > MAX_TOP_K {
-                    return Err(RequestValidationError::TopKTooLarge(*top_k));
+                    return Err(TopKTooLarge(*top_k));
                 }
                 Ok(())
             }
-            Request::ScanRoot { root } => {
-                if root.is_empty() {
-                    return Err(RequestValidationError::EmptyPath);
-                }
-                if root.len() > MAX_PATH_LEN {
-                    return Err(RequestValidationError::PathTooLong(root.len()));
-                }
-                Ok(())
-            }
+            Request::ScanRoot { root } => validate_path(root),
             Request::PutNote { title, body } => {
                 if title.is_empty() {
-                    return Err(RequestValidationError::EmptyTitle);
+                    return Err(EmptyTitle);
                 }
                 if body.len() > MAX_NOTE_BODY {
-                    return Err(RequestValidationError::NoteTooLarge(body.len()));
+                    return Err(NoteTooLarge(body.len()));
                 }
+                Ok(())
+            }
+            Request::UpdateNote { title, body, .. } => {
+                if title.is_empty() {
+                    return Err(EmptyTitle);
+                }
+                if body.len() > MAX_NOTE_BODY {
+                    return Err(NoteTooLarge(body.len()));
+                }
+                Ok(())
+            }
+            Request::DeleteNote { .. } | Request::DeleteBookmark { .. } => Ok(()),
+            Request::PutBookmark { title, url, .. } => {
+                if title.is_empty() {
+                    return Err(EmptyTitle);
+                }
+                if url.is_empty() {
+                    return Err(EmptyUrl);
+                }
+                if url.len() > MAX_URL_LEN {
+                    return Err(UrlTooLong(url.len()));
+                }
+                Ok(())
+            }
+            Request::AddRoot { root, label } => {
+                validate_path(root)?;
+                if label.len() > MAX_LABEL_LEN {
+                    return Err(LabelTooLong(label.len()));
+                }
+                Ok(())
+            }
+            Request::RemoveRoot { .. } | Request::SetRoot { .. } | Request::IndexControl { .. } => {
                 Ok(())
             }
         }
     }
+}
+
+fn validate_path(root: &str) -> Result<(), RequestValidationError> {
+    if root.is_empty() {
+        return Err(RequestValidationError::EmptyPath);
+    }
+    if root.len() > MAX_PATH_LEN {
+        return Err(RequestValidationError::PathTooLong(root.len()));
+    }
+    Ok(())
 }
 
 pub fn message_type_of_request(request: &Request) -> u16 {
@@ -127,6 +273,16 @@ pub fn message_type_of_request(request: &Request) -> u16 {
         Request::Search { .. } => MSG_SEARCH,
         Request::ScanRoot { .. } => MSG_SCAN_ROOT,
         Request::PutNote { .. } => MSG_PUT_NOTE,
+        Request::UpdateNote { .. } => MSG_UPDATE_NOTE,
+        Request::DeleteNote { .. } => MSG_DELETE_NOTE,
+        Request::PutBookmark { .. } => MSG_PUT_BOOKMARK,
+        Request::DeleteBookmark { .. } => MSG_DELETE_BOOKMARK,
+        Request::AddRoot { .. } => MSG_ADD_ROOT,
+        Request::ListRoots => MSG_LIST_ROOTS,
+        Request::RemoveRoot { .. } => MSG_REMOVE_ROOT,
+        Request::SetRoot { .. } => MSG_SET_ROOT,
+        Request::IndexControl { .. } => MSG_INDEX_CONTROL,
+        Request::IndexStatus => MSG_INDEX_STATUS,
     }
 }
 
@@ -139,6 +295,9 @@ pub fn message_type_of_response(response: &Response) -> u16 {
         Response::ScanDone { .. } => MSG_SCAN_REPLY,
         Response::NoteStored { .. } => MSG_NOTE_REPLY,
         Response::Error { .. } => MSG_ERROR,
+        Response::Ack { .. } => MSG_ACK,
+        Response::RootList { .. } => MSG_ROOT_LIST,
+        Response::IndexInfo { .. } => MSG_INDEX_STATUS,
     }
 }
 
@@ -150,6 +309,16 @@ pub fn expected_response_type(request: &Request) -> u16 {
         Request::Search { .. } => MSG_SEARCH_REPLY,
         Request::ScanRoot { .. } => MSG_SCAN_REPLY,
         Request::PutNote { .. } => MSG_NOTE_REPLY,
+        Request::UpdateNote { .. } => MSG_ACK,
+        Request::DeleteNote { .. } => MSG_ACK,
+        Request::PutBookmark { .. } => MSG_ACK,
+        Request::DeleteBookmark { .. } => MSG_ACK,
+        Request::AddRoot { .. } => MSG_ACK,
+        Request::ListRoots => MSG_ROOT_LIST,
+        Request::RemoveRoot { .. } => MSG_ACK,
+        Request::SetRoot { .. } => MSG_ACK,
+        Request::IndexControl { .. } => MSG_ACK,
+        Request::IndexStatus => MSG_INDEX_STATUS,
     }
 }
 
@@ -273,6 +442,130 @@ mod tests {
             Request::PutNote {
                 title: String::new(),
                 body: "b".into()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn new_message_types_are_distinct_stable_values() {
+        for (left, right) in (MSG_PING..=MSG_ROOT_LIST).zip((MSG_PING + 1)..=MSG_ROOT_LIST) {
+            assert_ne!(left, right);
+        }
+        assert_eq!(
+            message_type_of_request(&Request::IndexStatus),
+            MSG_INDEX_STATUS
+        );
+        assert_eq!(
+            message_type_of_request(&Request::IndexControl {
+                action: IndexAction::Pause
+            }),
+            MSG_INDEX_CONTROL
+        );
+        assert_eq!(
+            message_type_of_response(&Response::Ack {
+                message: "ok".into()
+            }),
+            MSG_ACK
+        );
+        assert_eq!(
+            expected_response_type(&Request::UpdateNote {
+                id: 1,
+                title: "t".into(),
+                body: String::new()
+            }),
+            MSG_ACK
+        );
+    }
+
+    #[test]
+    fn control_plane_roundtrips() {
+        let req = Request::AddRoot {
+            root: "/home/user/books".into(),
+            label: "books".into(),
+        };
+        let req_back: Request =
+            postcard::from_bytes(&postcard::to_allocvec(&req).unwrap()).unwrap();
+        assert_eq!(req_back, req);
+
+        let resp = Response::IndexInfo {
+            status: IndexStatus {
+                roots: vec![RootStatus {
+                    id: 1,
+                    path: "/home/user/books".into(),
+                    enabled: true,
+                    needs_reconcile: false,
+                    indexed_files: 99,
+                    watcher_alive: true,
+                }],
+                object_docs: 99,
+                content_docs: 300,
+                pending_changes: 5,
+                paused: false,
+            },
+        };
+        let resp_back: Response =
+            postcard::from_bytes(&postcard::to_allocvec(&resp).unwrap()).unwrap();
+        assert_eq!(resp_back, resp);
+    }
+
+    #[test]
+    fn control_plane_validation_bounds() {
+        // AddRoot label boundary: MAX_LABEL_LEN ok, +1 rejected
+        let base = Request::AddRoot {
+            root: "/x".into(),
+            label: String::new(),
+        };
+        assert!(base.validate().is_ok());
+        let long_ok = Request::AddRoot {
+            root: "/x".into(),
+            label: "l".repeat(MAX_LABEL_LEN),
+        };
+        assert!(long_ok.validate().is_ok());
+        let long_bad = Request::AddRoot {
+            root: "/x".into(),
+            label: "l".repeat(MAX_LABEL_LEN + 1),
+        };
+        assert!(matches!(
+            long_bad.validate(),
+            Err(RequestValidationError::LabelTooLong(_))
+        ));
+        // bookmark url boundary + empty title/url
+        assert!(
+            Request::PutBookmark {
+                title: "t".into(),
+                url: "u".repeat(MAX_URL_LEN),
+                note: String::new()
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            Request::PutBookmark {
+                title: "t".into(),
+                url: "u".repeat(MAX_URL_LEN + 1),
+                note: String::new()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Request::PutBookmark {
+                title: String::new(),
+                url: "u".into(),
+                note: String::new()
+            }
+            .validate()
+            .is_err()
+        );
+        // delete/update note ids validate vacuously (id magnitude is caller's)
+        assert!(Request::DeleteNote { id: -1 }.validate().is_ok());
+        // empty path on ScanRoot/AddRoot both rejected
+        assert!(
+            Request::AddRoot {
+                root: String::new(),
+                label: "l".into()
             }
             .validate()
             .is_err()

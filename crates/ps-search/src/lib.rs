@@ -11,6 +11,7 @@ pub mod generation;
 pub mod memory_backend;
 pub mod tantivy_backend;
 pub mod textstore;
+pub mod textstore_file;
 
 pub use backend::{
     CommitToken, CompactBudget, IndexOp, LexicalError, LexicalField, LexicalHit, LexicalRequest,
@@ -21,6 +22,7 @@ pub use coordinator::{QueryCoordinator, QueryGovernor};
 pub use generation::{GenerationKind, GenerationLayout};
 pub use tantivy_backend::TantivyBackend;
 pub use textstore::{InMemoryTextStore, TextStore};
+pub use textstore_file::FileTextStore;
 
 /// Stable business-facing identity of a searchable file/object.
 ///

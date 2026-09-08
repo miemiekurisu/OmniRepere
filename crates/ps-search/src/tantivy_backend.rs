@@ -57,6 +57,7 @@ fn register_tokenizers(index: &Index) {
 
 struct SchemaHolder {
     object_id: tantivy::schema::Field,
+    parent_id: tantivy::schema::Field,
     name: tantivy::schema::Field,
     name_n: tantivy::schema::Field,
     path: tantivy::schema::Field,
@@ -86,7 +87,10 @@ fn build_schema() -> (Schema, SchemaHolder) {
         .set_stored()
         .set_indexing_options(raw_indexing);
     let mut builder = SchemaBuilder::default();
-    let object_id = builder.add_u64_field("object_id", numeric);
+    let object_id = builder.add_u64_field("object_id", numeric.clone());
+    // parent_id: owning object for content-segment docs; stored for hit
+    // folding, indexed only for completeness of delete-free semantics.
+    let parent_id = builder.add_u64_field("parent_id", numeric.clone());
     let name = builder.add_text_field("name", stored_text.clone());
     let name_n = builder.add_text_field("name_n", ngram_text.clone());
     let path = builder.add_text_field("path", stored_text.clone());
@@ -97,6 +101,7 @@ fn build_schema() -> (Schema, SchemaHolder) {
         builder.build(),
         SchemaHolder {
             object_id,
+            parent_id,
             name,
             name_n,
             path,
@@ -229,6 +234,9 @@ fn root_query(
 fn build_document(schema: &SchemaHolder, doc_data: &SearchDoc) -> tantivy::TantivyDocument {
     let mut document = tantivy::TantivyDocument::default();
     document.add_u64(schema.object_id, doc_data.object_id.0);
+    if let Some(parent) = doc_data.parent_object_id {
+        document.add_u64(schema.parent_id, parent.0);
+    }
     for (field, value) in &doc_data.fields {
         match field {
             LexicalField::Name => {
@@ -355,8 +363,13 @@ impl SearchBackend for TantivyBackend {
                     .and_then(|value| value.as_str())
                     .unwrap_or_default()
                     .to_string();
+                let parent = stored
+                    .get_first(self.schema.parent_id)
+                    .and_then(|value| value.as_u64())
+                    .map(ObjectId);
                 Ok(LexicalHit {
                     object_id: ObjectId(id),
+                    parent,
                     score: f64::from(score),
                     matched: Vec::new(),
                     name,

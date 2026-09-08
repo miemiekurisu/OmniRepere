@@ -11,8 +11,12 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+ps-engine.workspace = true
+ps-fs.workspace = true
 ps-ipc.workspace = true
 ps-engine-state.workspace = true
+tracing-subscriber.workspace = true
+tracing.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.60", features = [

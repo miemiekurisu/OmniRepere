@@ -1,0 +1,503 @@
+//! File change awareness (authority doc §11/§14/§15).
+//!
+//! Every realtime watcher is a *hint*: correctness comes from reconciliation
+//! scans. This module provides the uniform `ChangeSource` surface on top of
+//! `notify` (inotify on Linux, ReadDirectoryChangesW on Windows, FSEvents on
+//! macOS) plus a deterministic `Poll` mode for tests and watch-budget
+//! fallback. Events are normalized into create/modify/remove with Linux
+//! rename pairing folded to remove+create.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use notify::{PollWatcher, RecommendedWatcher, Watcher};
+
+use crate::queue::BoundedQueue;
+
+/// Linux inotify budget (doc §14.5): read without failing silently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InotifyLimits {
+    pub max_user_watches: u64,
+    pub max_queued_events: u64,
+}
+
+#[cfg(target_os = "linux")]
+pub fn inotify_limits() -> Option<InotifyLimits> {
+    let read = |file: &str| -> Option<u64> {
+        let text = std::fs::read_to_string(file).ok()?;
+        let value: u64 = text.trim().parse().ok()?;
+        Some(value)
+    };
+    Some(InotifyLimits {
+        max_user_watches: read("/proc/sys/fs/inotify/max_user_watches")?,
+        max_queued_events: read("/proc/sys/fs/inotify/max_queued_events")?,
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn inotify_limits() -> Option<InotifyLimits> {
+    None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchEventKind {
+    /// Appears as a live file (create or rename-in or first modify observed).
+    Create,
+    /// Content/metadata touched; upserts are idempotent so Create-Modify
+    /// collapsing is safe at the consumer.
+    Modify,
+    /// Gone from the tree (delete or rename-out).
+    Remove,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchEvent {
+    pub path: PathBuf,
+    pub kind: WatchEventKind,
+}
+
+/// Watch implementation strategy. `Native` = notify's platform watcher;
+/// `Poll` = directory polling, deterministic and dependency-free semantics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchMode {
+    Native,
+    Poll,
+    /// Poll interval for `Poll` mode.
+    PollWith(Duration),
+}
+
+/// Raw watch event from notify, normalized. `reconcile` covers any failure
+/// mode that would silently drop events (watcher errors, queue overflow is
+/// handled by the caller-side queue policy).
+fn normalize_event(event: &notify::Event, out: &mut Vec<WatchEvent>) {
+    use notify::event::*;
+    match &event.kind {
+        EventKind::Create(_) => {
+            for path in &event.paths {
+                out.push(WatchEvent {
+                    path: path.clone(),
+                    kind: WatchEventKind::Create,
+                });
+            }
+        }
+        EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
+            for path in &event.paths {
+                out.push(WatchEvent {
+                    path: path.clone(),
+                    kind: WatchEventKind::Remove,
+                });
+            }
+        }
+        EventKind::Modify(ModifyKind::Name(RenameMode::Both)) if event.paths.len() >= 2 => {
+            out.push(WatchEvent {
+                path: event.paths[0].clone(),
+                kind: WatchEventKind::Remove,
+            });
+            out.push(WatchEvent {
+                path: event.paths[1].clone(),
+                kind: WatchEventKind::Create,
+            });
+        }
+        EventKind::Modify(_) => {
+            for path in &event.paths {
+                out.push(WatchEvent {
+                    path: path.clone(),
+                    kind: WatchEventKind::Modify,
+                });
+            }
+        }
+        EventKind::Remove(_) => {
+            for path in &event.paths {
+                out.push(WatchEvent {
+                    path: path.clone(),
+                    kind: WatchEventKind::Remove,
+                });
+            }
+        }
+        // Access(atime etc.), Any and Other carry no index-relevant info.
+        EventKind::Access(_) | EventKind::Any | EventKind::Other => {}
+    }
+}
+
+/// True when the path resolves inside a hidden directory (dot-prefixed any
+/// component) AND is not the root itself. The scanner skips hidden
+/// directories, so events for their contents are noise.
+pub fn hidden_below_root(root: &Path, path: &Path) -> bool {
+    path.strip_prefix(root).is_ok_and(|rel| {
+        rel.components().any(|c| {
+            c.as_os_str()
+                .to_str()
+                .is_some_and(|s| s.starts_with('.') && s != ".." && s != ".")
+        })
+    })
+}
+
+/// A running watcher: sink for normalized events plus failure signaling.
+pub struct ChangeSource {
+    queue: Arc<BoundedQueue<WatchEvent>>,
+    reconcile_needed: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    watcher_holder: Option<JoinHandle<()>>,
+}
+
+impl ChangeSource {
+    /// Starts watching `root` (recursive). Native mode falls back to polling
+    /// when the OS watcher cannot be created (e.g. inotify watch budget) and
+    /// raises the reconcile flag so the engine does not silently miss events.
+    pub fn start(
+        root: &Path,
+        mode: WatchMode,
+        queue_cap: usize,
+    ) -> Result<(Self, &'static str), crate::FsError> {
+        let queue = Arc::new(BoundedQueue::new(queue_cap));
+        let reconcile = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let native_or_poll = |mode| -> notify::Result<PollWatcher> {
+            let queue = Arc::clone(&queue);
+            let reconcile = Arc::clone(&reconcile);
+            notify::PollWatcher::new(
+                move |event: notify::Result<notify::Event>| {
+                    if let Ok(event) = event {
+                        let mut normalized = Vec::new();
+                        normalize_event(&event, &mut normalized);
+                        for item in normalized {
+                            let _ = queue.push_timeout(item, Duration::from_millis(100));
+                        }
+                    } else {
+                        reconcile.store(true, Ordering::SeqCst);
+                    }
+                },
+                // compare_contents is mandatory for poll mode: notify only
+                // compares mtimes at SECOND resolution, so a content rewrite
+                // inside the same wall-clock second would otherwise be
+                // silently lost forever (no event, no reconcile signal).
+                // The hash reads the first 512 bytes per file, bounded.
+                notify::Config::default()
+                    .with_poll_interval(poll_interval(mode))
+                    .with_compare_contents(true),
+            )
+        };
+        let (mut watcher, backend_name): (Box<dyn Watcher + Send>, &'static str) = match mode {
+            WatchMode::Native => {
+                match native_watcher(&queue, &reconcile) {
+                    Ok(w) => (Box::new(w), "native"),
+                    Err(_) => {
+                        // budget/OS failure: degrade to poll and make it
+                        // discoverable — reconcile flag + backend name.
+                        reconcile.store(true, Ordering::SeqCst);
+                        match native_or_poll(mode) {
+                            Ok(w) => (Box::new(w), "native-failed-to-poll"),
+                            Err(e) => return Err(crate::FsError::from(e)),
+                        }
+                    }
+                }
+            }
+            WatchMode::Poll | WatchMode::PollWith(_) => match native_or_poll(mode) {
+                Ok(w) => (Box::new(w), "poll"),
+                Err(e) => return Err(crate::FsError::from(e)),
+            },
+        };
+        watcher
+            .watch(root, notify::RecursiveMode::Recursive)
+            .map_err(crate::FsError::from)?;
+        let holder_stop = Arc::clone(&stop);
+        let holder = std::thread::Builder::new()
+            .name(format!("ps-watcher-{}", root.display()))
+            .spawn(move || {
+                // Lifetime holder: notify delivers events on its own
+                // threads; dropping the watcher unregisters all watches.
+                while !holder_stop.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                drop(watcher);
+            })
+            .map_err(crate::FsError::from)?;
+        Ok((
+            Self {
+                queue,
+                reconcile_needed: reconcile,
+                stop,
+                watcher_holder: Some(holder),
+            },
+            backend_name,
+        ))
+    }
+
+    pub fn queue(&self) -> &Arc<BoundedQueue<WatchEvent>> {
+        &self.queue
+    }
+
+    /// Query and clear the one-shot reconcile request flag.
+    pub fn take_reconcile_needed(&self) -> bool {
+        self.reconcile_needed.swap(false, Ordering::SeqCst)
+    }
+
+    /// Clones the reconcile flag so a dedicated pump thread can watch for
+    /// watcher-side failures (budget, OS errors) without touching `&self`.
+    #[must_use]
+    pub fn reconcile_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.reconcile_needed)
+    }
+
+    /// Sets the reconcile flag (used by tests and overflow handlers).
+    pub fn request_reconcile(&self) {
+        self.reconcile_needed.store(true, Ordering::SeqCst);
+    }
+
+    /// Stops the watcher and joins its holder thread.
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.queue.close();
+        if let Some(handle) = self.watcher_holder.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn native_watcher(
+    queue: &Arc<BoundedQueue<WatchEvent>>,
+    reconcile: &Arc<AtomicBool>,
+) -> notify::Result<RecommendedWatcher> {
+    let queue = Arc::clone(queue);
+    let reconcile = Arc::clone(reconcile);
+    notify::recommended_watcher(move |event: notify::Result<notify::Event>| match event {
+        Ok(event) => {
+            let mut normalized = Vec::new();
+            normalize_event(&event, &mut normalized);
+            for item in normalized {
+                let _ = queue.push_timeout(item, Duration::from_millis(100));
+            }
+        }
+        Err(_) => reconcile.store(true, Ordering::SeqCst),
+    })
+}
+
+fn poll_interval(mode: WatchMode) -> Duration {
+    match mode {
+        WatchMode::PollWith(interval) => interval,
+        _ => Duration::from_secs(2),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::queue::BoundedQueue;
+    use notify::EventKind;
+    use notify::event::CreateKind;
+    use notify::event::DataChange;
+    use notify::event::ModifyKind;
+
+    fn tmp_dir(name: &str) -> PathBuf {
+        let run = format!(
+            "{name}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        );
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("_tmp")
+            .join("tests")
+            .join("ps-fs-watch")
+            .join(run);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn normalize_kinds() {
+        let mut out = Vec::new();
+        normalize_event(
+            &notify::Event::new(EventKind::Create(CreateKind::Any)).add_path(PathBuf::from("/a")),
+            &mut out,
+        );
+        normalize_event(
+            &notify::Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
+                .add_path(PathBuf::from("/b")),
+            &mut out,
+        );
+        normalize_event(
+            &notify::Event::new(EventKind::Remove(notify::event::RemoveKind::Any))
+                .add_path(PathBuf::from("/c")),
+            &mut out,
+        );
+        normalize_event(
+            &notify::Event::new(EventKind::Access(notify::event::AccessKind::Close(
+                notify::event::AccessMode::Read,
+            )))
+            .add_path(PathBuf::from("/d")),
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            vec![
+                WatchEvent {
+                    path: PathBuf::from("/a"),
+                    kind: WatchEventKind::Create
+                },
+                WatchEvent {
+                    path: PathBuf::from("/b"),
+                    kind: WatchEventKind::Modify
+                },
+                WatchEvent {
+                    path: PathBuf::from("/c"),
+                    kind: WatchEventKind::Remove
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn rename_pair_becomes_remove_and_create() {
+        let mut out = Vec::new();
+        let mut event = notify::Event::new(EventKind::Modify(ModifyKind::Name(
+            notify::event::RenameMode::Both,
+        )));
+        event.paths = vec![PathBuf::from("/old"), PathBuf::from("/new")];
+        normalize_event(&event, &mut out);
+        assert_eq!(
+            out,
+            vec![
+                WatchEvent {
+                    path: PathBuf::from("/old"),
+                    kind: WatchEventKind::Remove
+                },
+                WatchEvent {
+                    path: PathBuf::from("/new"),
+                    kind: WatchEventKind::Create
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn rename_from_only_is_remove() {
+        let mut out = Vec::new();
+        normalize_event(
+            &notify::Event::new(EventKind::Modify(ModifyKind::Name(
+                notify::event::RenameMode::From,
+            )))
+            .add_path(PathBuf::from("/old")),
+            &mut out,
+        );
+        assert_eq!(
+            out[0].kind,
+            WatchEventKind::Remove,
+            "rename source must tombstone the old path"
+        );
+    }
+
+    #[test]
+    fn hidden_below_root_component_checks() {
+        let root = PathBuf::from("/data");
+        assert!(!hidden_below_root(&root, &root));
+        assert!(!hidden_below_root(&root, &root.join("visible.txt")));
+        assert!(hidden_below_root(&root, &root.join(".config").join("x")));
+        assert!(hidden_below_root(
+            &root,
+            &root.join("sub").join(".git").join("y")
+        ));
+        // parent-ish names don't hide
+        assert!(!hidden_below_root(
+            &root,
+            &root.join("..").join("elsewhere")
+        ));
+    }
+
+    #[test]
+    fn push_overflow_requests_reconcile() {
+        let queue = Arc::new(BoundedQueue::new(1));
+        let reconcile = Arc::new(AtomicBool::new(false));
+        let sink = normalize_event;
+        let mut event = notify::Event::new(EventKind::Create(CreateKind::Any));
+        event.paths = vec![PathBuf::from("/1"), PathBuf::from("/2")];
+        let mut out = Vec::new();
+        sink(&event, &mut out);
+        // first push ok, second hits the cap+timeout → caller flags reconcile
+        assert!(queue.push_timeout(out.remove(0), Duration::ZERO).is_ok());
+        let overflow = out.pop().unwrap();
+        match queue.push_timeout(overflow, Duration::ZERO) {
+            Err(_) => reconcile.store(true, Ordering::SeqCst),
+            Ok(_) => panic!("cap-1 queue must reject the second push"),
+        }
+        assert!(reconcile.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn poll_watcher_reports_file_changes() {
+        let root = tmp_dir("poll");
+        let (mut source, backend) = ChangeSource::start(&root, WatchMode::Poll, 64).unwrap();
+        assert_eq!(backend, "poll");
+        let file = root.join("note.txt");
+        std::fs::write(&file, b"v1").unwrap();
+        wait_for(&source, Duration::from_secs(5), |events| {
+            events
+                .iter()
+                .any(|e| e.path == file && e.kind != WatchEventKind::Remove)
+        });
+        std::fs::remove_file(&file).unwrap();
+        wait_for(&source, Duration::from_secs(5), |events| {
+            events
+                .iter()
+                .any(|e| e.path == file && e.kind == WatchEventKind::Remove)
+        });
+        assert!(!source.take_reconcile_needed());
+        source.stop();
+        assert!(source.watcher_holder.is_none(), "stop joins the holder");
+    }
+
+    fn wait_for(source: &ChangeSource, timeout: Duration, pred: impl Fn(&[WatchEvent]) -> bool) {
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            let batch = source.queue().try_take_batch(64);
+            if pred(&batch) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("watch event condition not met within {timeout:?}");
+    }
+
+    /// Same-size rewrite of an existing file must surface as a Modify event:
+    /// content churn without layout or length changes is a realistic edit
+    /// pattern (compilers, editors with atomic saves, log rotation). The
+    /// rewrite runs immediately after the create event was observed, so both
+    /// snapshots land in the SAME wall-clock second — this is exactly the
+    /// blind spot of second-resolution metadata comparisons and the reason
+    /// poll mode runs with compare_contents enabled.
+    #[test]
+    fn poll_watcher_reports_same_second_content_change() {
+        let root = tmp_dir("poll-modify");
+        let (mut source, _) =
+            ChangeSource::start(&root, WatchMode::PollWith(Duration::from_millis(80)), 64).unwrap();
+        let file = root.join("novel.txt");
+        std::fs::write(&file, b"brandnew word").unwrap();
+        wait_for(&source, Duration::from_secs(5), |events| {
+            events
+                .iter()
+                .any(|e| e.path == file && e.kind != WatchEventKind::Remove)
+        });
+        // rewrite within the same second as the previous scan snapshot
+        std::fs::write(&file, b"replaced text").unwrap();
+        wait_for(&source, Duration::from_secs(5), |events| {
+            events
+                .iter()
+                .any(|e| e.path == file && e.kind == WatchEventKind::Modify)
+        });
+        source.stop();
+    }
+
+    #[test]
+    fn stop_is_idempotent_after_stopped() {
+        let root = tmp_dir("stop");
+        let (mut source, _) = ChangeSource::start(&root, WatchMode::Poll, 8).unwrap();
+        source.stop();
+        source.stop();
+    }
+}

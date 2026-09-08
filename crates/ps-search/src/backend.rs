@@ -34,10 +34,25 @@ pub enum LexicalError {
 pub type LexicalResult<T> = std::result::Result<T, LexicalError>;
 
 /// One searchable document snapshot: upsert replaces the whole doc.
+///
+/// `object_id` is the doc's own stable identity; for content-segment docs
+/// `parent_object_id` records the owning file/business object so hits fold
+/// back to it (doc §35.2). `None` means the doc is its own object.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchDoc {
     pub object_id: ObjectId,
+    pub parent_object_id: Option<ObjectId>,
     pub fields: HashMap<LexicalField, String>,
+}
+
+impl SearchDoc {
+    pub fn new(object_id: ObjectId, fields: HashMap<LexicalField, String>) -> Self {
+        Self {
+            object_id,
+            parent_object_id: None,
+            fields,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -66,6 +81,8 @@ pub struct LexicalRequest {
 #[derive(Debug, Clone)]
 pub struct LexicalHit {
     pub object_id: ObjectId,
+    /// Owning object for content-segment docs; identity for folding (§34).
+    pub parent: Option<ObjectId>,
     pub score: f64,
     /// Fields whose text actually matched this hit.
     pub matched: Vec<LexicalField>,

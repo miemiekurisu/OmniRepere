@@ -17,6 +17,13 @@ pub const MAX_CONNECTIONS: usize = 32;
 pub type SharedHandler = Arc<dyn Fn(Request) -> Response + Send + Sync>;
 
 pub fn bind_checked(endpoint_name: &str) -> Result<Listener, IpcError> {
+    // Linux abstract sockets accept an empty local name; guard here so a
+    // misconfigured endpoint never binds an anonymous socket.
+    if endpoint_name.is_empty() {
+        return Err(IpcError::EndpointName(
+            "endpoint name must not be empty".into(),
+        ));
+    }
     let name = endpoint_name
         .to_ns_name::<GenericNamespaced>()
         .map_err(|e| IpcError::EndpointName(format!("{endpoint_name}: {e}")))?;
@@ -202,6 +209,33 @@ mod tests {
             Request::ScanRoot { root, .. } => Response::ScanDone { files: 0, root },
             Request::PutNote { .. } => Response::NoteStored { id: 0 },
             Request::Shutdown => Response::Bye,
+            Request::UpdateNote { .. }
+            | Request::DeleteNote { .. }
+            | Request::PutBookmark { .. }
+            | Request::DeleteBookmark { .. }
+            | Request::AddRoot { .. }
+            | Request::RemoveRoot { .. }
+            | Request::SetRoot { .. }
+            | Request::IndexControl { .. } => Response::Ack {
+                message: "mock".into(),
+            },
+            Request::ListRoots => Response::RootList {
+                roots: vec![crate::messages::RootInfo {
+                    id: 1,
+                    path: "/tmp/mock".into(),
+                    label: "mock".into(),
+                    enabled: true,
+                }],
+            },
+            Request::IndexStatus => Response::IndexInfo {
+                status: crate::messages::IndexStatus {
+                    roots: vec![],
+                    object_docs: 0,
+                    content_docs: 0,
+                    pending_changes: 0,
+                    paused: false,
+                },
+            },
         }
     }
 

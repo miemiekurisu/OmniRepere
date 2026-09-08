@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
 use anyhow::Context;
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use ps_engine::Engine;
+use ps_engine::IndexService;
 use ps_ipc::{Response, ServerShutdown, serve_until};
 
 fn init_tracing() {
@@ -39,11 +40,16 @@ fn main() -> anyhow::Result<()> {
         business_schema = ps_business::SCHEMA_VERSION,
         "personal-searchd starting"
     );
+    // Batch 1C maintenance plane: business-truth ↔ registry reconciliation,
+    // per-root watchers and incremental indexing run here so request
+    // handlers stay lock-light (doc §11/§52).
+    let mut service = IndexService::start(Arc::clone(&engine));
     let shutdown_for_handler = Arc::clone(&shutdown);
+    let engine_for_handler = Arc::clone(&engine);
     let result = serve_until(
         &config.ipc.endpoint_name,
         move |request| {
-            let response = engine.handle(request);
+            let response = engine_for_handler.handle(request);
             if matches!(response, Response::Bye) {
                 info!("shutdown request accepted; draining ipc server");
                 shutdown_for_handler.stop();
@@ -52,6 +58,13 @@ fn main() -> anyhow::Result<()> {
         },
         &shutdown,
     );
+    service.stop();
+    if let Err(e) = engine.shutdown_indexers() {
+        warn!(
+            error = %e,
+            "indexer teardown finished with errors; state flags stay persisted"
+        );
+    }
     match result {
         Ok(()) => {
             info!("personal-searchd stopped");

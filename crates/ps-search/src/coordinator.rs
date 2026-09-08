@@ -93,6 +93,12 @@ impl<B: SearchBackend> QueryCoordinator<B> {
         &self.backend
     }
 
+    /// Clones the internally shared backend handle, so one process keeps
+    /// exactly one reader/writer across coordinator and indexer planes.
+    pub fn shared(&self) -> Arc<B> {
+        Arc::clone(&self.backend)
+    }
+
     /// Executes one lexical query under the governor budget.
     pub fn execute(&self, request: &LexicalRequest) -> LexicalResult<LexicalTopK> {
         let _slot = self.slots.acquire();
@@ -126,6 +132,7 @@ mod tests {
         backend
             .apply_batch(&[crate::backend::IndexOp::Upsert(SearchDoc {
                 object_id: ObjectId(1),
+                parent_object_id: None,
                 fields: {
                     let mut f = HashMap::new();
                     f.insert(LexicalField::Name, "coordinator_demo".to_string());

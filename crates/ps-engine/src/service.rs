@@ -1,11 +1,20 @@
-//! Scan → ObjectIndex ingestion (Batch 1A/1C bridge).
+//! Batch 1A/1C bridge services.
 //!
-//! Streams scanner output into `apply_batch` chunks so memory stays bounded
-//! for 1M-file roots (no O(n) doc buffering).
+//! `IndexIngestVisitor`: streaming scanner → backend batches (used by
+//! `Engine::scan_root`). `IndexService`: the daemon-side maintenance plane
+//! driving per-root watchers and incremental indexing (Batch 1B/1C, doc
+//! §11/§12/§52): one loop thread reconciles business-truth roots with the
+//! engine registry, then ticks every live indexer via `process_pending`
+//! (which routes through `reconcile` whenever a reconcile source is set).
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
-use ps_fs::{ScanVisitor, ScannedFile};
+use crate::Engine;
+use ps_fs::{ScanVisitor, ScannedFile, WatchMode};
 use ps_search::backend::{IndexOp, LexicalField, SearchBackend, SearchDoc};
 
 const INGEST_CHUNK: usize = 2_000;
@@ -14,6 +23,10 @@ pub struct IndexIngestVisitor<'a, B: SearchBackend> {
     backend: &'a B,
     pending: Vec<IndexOp>,
     files_seen: u64,
+    /// Any mid-scan flush failure stops the scan via `visit` -> false and
+    /// flags here so the caller can surface an error instead of reporting
+    /// a partial scan as complete.
+    failed: bool,
 }
 
 impl<'a, B: SearchBackend> IndexIngestVisitor<'a, B> {
@@ -22,7 +35,13 @@ impl<'a, B: SearchBackend> IndexIngestVisitor<'a, B> {
             backend,
             pending: Vec::with_capacity(INGEST_CHUNK),
             files_seen: 0,
+            failed: false,
         }
+    }
+
+    /// True when a mid-scan batch apply failed and the scan stopped early.
+    pub fn failed(&self) -> bool {
+        self.failed
     }
 
     pub fn flush(&mut self) -> Result<(), ps_search::backend::LexicalError> {
@@ -46,141 +65,467 @@ impl<B: SearchBackend> ScanVisitor for IndexIngestVisitor<'_, B> {
             LexicalField::Body,
             String::new(), // content search lands with ContentIndex (1D)
         );
-        self.pending.push(IndexOp::Upsert(SearchDoc {
+        let doc = SearchDoc {
             object_id: ps_search::ObjectId(crate::path_object_id(&file.path)),
+            parent_object_id: None,
             fields,
-        }));
+        };
+        self.pending.push(IndexOp::Upsert(doc));
         self.files_seen += 1;
         if self.pending.len() >= INGEST_CHUNK {
-            self.flush().is_ok()
+            match self.flush() {
+                Ok(()) => true,
+                Err(_) => {
+                    self.failed = true;
+                    false
+                }
+            }
         } else {
             true
         }
     }
 }
 
+/// Knobs for the maintenance loop. All bounded (doc §6/§52).
+#[derive(Debug, Clone, Copy)]
+pub struct IndexServiceConfig {
+    /// Maintenance loop period: registry reconciliation + indexer ticks.
+    pub tick: Duration,
+    /// Watch strategy handed to every registered root.
+    pub watch: WatchMode,
+    /// Per-root watcher queue cap (drop-new + reconcile on overflow).
+    pub queue_cap: usize,
+    /// Per-root indexer policy (debounce windows, reconcile cadence,
+    /// scan/content budgets).
+    pub indexer: crate::indexer::IndexerConfig,
+}
+
+impl Default for IndexServiceConfig {
+    fn default() -> Self {
+        Self {
+            tick: Duration::from_millis(200),
+            watch: WatchMode::Native,
+            queue_cap: 8_192,
+            indexer: crate::indexer::IndexerConfig::default(),
+        }
+    }
+}
+
+/// Runs the daemon-side indexing loop on one dedicated thread.
+pub struct IndexService {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl IndexService {
+    /// Starts with defaults (200 ms tick, native watcher, 8k queue cap).
+    pub fn start(engine: Arc<Engine>) -> Self {
+        Self::start_with(engine, IndexServiceConfig::default())
+    }
+
+    pub fn start_with(engine: Arc<Engine>, config: IndexServiceConfig) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let stop = Arc::clone(&stop);
+            match std::thread::Builder::new()
+                .name("ps-index-service".into())
+                .spawn(move || maintenance_loop(engine, config, stop))
+            {
+                Ok(handle) => Some(handle),
+                // engine stays functional without the loop: callers handle
+                // a None thread same as a stopped service
+                Err(e) => {
+                    tracing::error!(error = %e, "index service thread spawn failed");
+                    None
+                }
+            }
+        };
+        Self { stop, thread }
+    }
+
+    /// Stops the loop thread. Does NOT unregister roots: shutdown paths call
+    /// `Engine::shutdown_indexers` explicitly after the loop is joined.
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn maintenance_loop(engine: Arc<crate::Engine>, config: IndexServiceConfig, stop: Arc<AtomicBool>) {
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        if !engine.is_paused() {
+            registry_step(&engine, &config);
+            tick_step(&engine);
+        }
+        std::thread::sleep(config.tick);
+    }
+}
+
+/// Brings business truth (enabled roots) and the engine registry in line:
+/// register missing enabled roots, unregister those gone or disabled.
+/// Registration failures are bounded retries (next tick), never panics.
+fn registry_step(engine: &Arc<crate::Engine>, config: &IndexServiceConfig) {
+    let roots = match engine.list_roots() {
+        Ok(roots) => roots,
+        Err(e) => {
+            // transient (store lock/IO): skip this tick, retry with backoff
+            tracing::warn!(error = %e, "business roots unavailable; skipping registry step");
+            return;
+        }
+    };
+    let mut wanted: std::collections::HashMap<u64, String> = HashMap::with_capacity(roots.len());
+    for root in roots {
+        if !root.enabled {
+            continue;
+        }
+        let root_id = u64::try_from(root.id).unwrap_or(u64::MAX);
+        wanted.insert(root_id, root.path.clone());
+    }
+    for root_id in engine.registered_roots().unwrap_or_default() {
+        if !wanted.contains_key(&root_id)
+            && let Err(e) = engine.unregister_root(root_id)
+        {
+            tracing::warn!(root = root_id, error = %e, "unregister failed");
+        }
+    }
+    for (root_id, path) in wanted {
+        if let Err(e) = engine.register_root(
+            root_id,
+            std::path::PathBuf::from(&path),
+            config.watch,
+            config.queue_cap,
+            config.indexer,
+        ) {
+            tracing::warn!(root = root_id, path = %path, error = %e, "root registration deferred");
+        }
+    }
+}
+
+/// One bounded pass over every live indexer. `process_pending` routes into
+/// a full reconcile whenever any reconcile source (overflow, watcher loss,
+/// persisted flag) is set, so this single call is enough per root.
+fn tick_step(engine: &Arc<crate::Engine>) {
+    for (root_id, indexer) in match engine.runtime_snapshot() {
+        Ok(fetched) => fetched,
+        Err(e) => {
+            tracing::warn!(error = %e, "indexer snapshot failed");
+            return;
+        }
+    } {
+        if let Err(e) = indexer.process_pending() {
+            tracing::warn!(root = root_id, error = %e, "indexer pass failed; retrying next tick");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use crate::{Engine, path_object_id};
-    use ps_ipc::{Request, Response};
-    use std::fs;
-    use std::path::PathBuf;
+    use super::*;
+    use crate::test_support::tmp_dir;
+    use crate::timed_test;
+    use ps_ipc::{Request, Response, RootStatus, SearchHit};
+    use std::time::Instant;
 
-    fn tmp_engine(name: &str) -> (Engine, PathBuf) {
-        let data = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("_tmp")
-            .join("tests")
-            .join("ps-engine")
-            .join(format!(
-                "{name}-{}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .subsec_nanos()
-            ));
-        fs::create_dir_all(&data).unwrap();
-        let engine = Engine::open(&data).unwrap();
-        (engine, data)
+    fn make_engine(name: &str) -> Arc<Engine> {
+        let dir = tmp_dir("ps-engine", name);
+        Arc::new(Engine::open(&dir).expect("engine opens"))
     }
 
-    #[test]
-    fn scan_then_search_files_and_notes() {
-        let (engine, _dir) = tmp_engine("scan-search");
-        let corpus = data_tmp();
-        fs::write(corpus.join("报表摩托车.xlsx"), b"x").unwrap();
-        fs::create_dir_all(corpus.join("sub 电梯")).unwrap();
-        fs::write(corpus.join("sub 电梯").join("readme.md"), b"x").unwrap();
-
-        let response = engine.handle(Request::ScanRoot {
-            root: corpus.to_string_lossy().into_owned(),
-        });
-        let files = match response {
-            Response::ScanDone { files, .. } => files,
-            other => panic!("{other:?}"),
-        };
-        assert_eq!(files, 2);
-
-        let note = engine.handle(Request::PutNote {
-            title: "摩托车比赛笔记".into(),
-            body: "关于摩托车比赛的记录".into(),
-        });
-        let Response::NoteStored { id: 1 } = note else {
-            panic!("{note:?}")
-        };
-
-        // numeric: hit note + indexed file
-        let hits = expect_hits(engine.handle(Request::Search {
-            query: "摩托车".into(),
-            top_k: 10,
-        }));
-        assert!(hits.iter().any(|h| h.kind == "note"));
-        assert!(hits.iter().any(|h| h.name.contains("报表摩托车.xlsx")));
-
-        // path phrase: subfolder file reachable
-        let hits = expect_hits(engine.handle(Request::Search {
-            query: "readme".into(),
-            top_k: 5,
-        }));
-        assert!(hits.iter().any(|h| h.name == "readme.md"));
-
-        // empty/invalid requests rejected through the wire surface
-        let empty = engine.handle(Request::Search {
-            query: String::new(),
-            top_k: 5,
-        });
-        assert!(matches!(empty, Response::Error { .. }));
-    }
-
-    #[test]
-    fn stable_ids_across_rescan() {
-        let (engine, _dir) = tmp_engine("stable-ids");
-        let corpus = data_tmp();
-        fs::write(corpus.join("alpha.txt"), b"a").unwrap();
-        let _scanned = engine.handle(Request::ScanRoot {
-            root: corpus.to_string_lossy().into_owned(),
-        });
-        let first = expect_hits(engine.handle(Request::Search {
-            query: "alpha".into(),
-            top_k: 5,
-        }));
-        let id_first = first[0].object_id;
-        assert_eq!(id_first, path_object_id(&corpus.join("alpha.txt")));
-        // rescan: same path → upsert with same id, no duplicates
-        let _scanned = engine.handle(Request::ScanRoot {
-            root: corpus.to_string_lossy().into_owned(),
-        });
-        let second = expect_hits(engine.handle(Request::Search {
-            query: "alpha".into(),
-            top_k: 5,
-        }));
-        assert_eq!(second.len(), 1);
-        assert_eq!(second[0].object_id, id_first);
-    }
-
-    fn expect_hits(response: Response) -> Vec<ps_ipc::SearchHit> {
-        match response {
-            Response::SearchFound { hits, .. } => hits,
-            other => panic!("expected hits, got {other:?}"),
+    fn make_config(watch: WatchMode) -> IndexServiceConfig {
+        IndexServiceConfig {
+            tick: Duration::from_millis(40),
+            watch,
+            queue_cap: 1_024,
+            // tight debounce windows keep the convergence waits short and
+            // deterministic inside the watchdog budget (timed_test 8s cap)
+            indexer: crate::indexer::IndexerConfig {
+                debounce_quiet: Duration::from_millis(120),
+                debounce_max: Duration::from_millis(300),
+                reconcile_cadence: Duration::from_secs(65),
+                ..crate::indexer::IndexerConfig::default()
+            },
         }
     }
 
-    fn data_tmp() -> PathBuf {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("_tmp")
-            .join("tests")
-            .join("ps-engine-corpus")
-            .join(format!(
-                "{}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .subsec_nanos()
-            ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    fn poll_until<T>(label: &str, secs: u64, mut probe: impl FnMut() -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        loop {
+            if let Some(value) = probe() {
+                return value;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "condition not reached before deadline: {label}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
+
+    fn add_root(engine: &Engine, corpus: &std::path::Path, label: &str) -> i64 {
+        let ack = engine.handle(Request::AddRoot {
+            root: corpus.to_string_lossy().into_owned(),
+            label: label.to_owned(),
+        });
+        match ack {
+            Response::Ack { message } => message
+                .split_whitespace()
+                .nth(1)
+                .and_then(|word| word.parse::<i64>().ok())
+                .unwrap_or_else(|| panic!("no root id in {message:?}")),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn search_hits(engine: &Engine, query: &str) -> Vec<SearchHit> {
+        match engine.handle(Request::Search {
+            query: query.to_owned(),
+            top_k: 10,
+        }) {
+            Response::SearchFound { hits, .. } => hits,
+            other => panic!("search failed: {other:?}"),
+        }
+    }
+
+    fn root_status(engine: &Engine, id: i64) -> Option<RootStatus> {
+        match engine.handle(Request::IndexStatus) {
+            Response::IndexInfo { status } => status.roots.into_iter().find(|root| root.id == id),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn wait_status(
+        label: &str,
+        engine: &Engine,
+        root_id: i64,
+        secs: u64,
+        cond: impl Fn(&RootStatus) -> bool,
+    ) -> RootStatus {
+        poll_until(label, secs, || {
+            root_status(engine, root_id).filter(|status| cond(status))
+        })
+    }
+
+    timed_test!(service_registers_and_indexes_enabled_root, 30, {
+        let engine = make_engine("service-basic");
+        let corpus = tmp_dir("ps-engine", "service-basic-corpus");
+        std::fs::write(corpus.join("hello.txt"), "greetings body words").unwrap();
+        let root_id = add_root(&engine, &corpus, "basic");
+
+        let mut service = IndexService::start_with(
+            Arc::clone(&engine),
+            make_config(WatchMode::PollWith(Duration::from_millis(80))),
+        );
+        let status = wait_status(
+            "initial reconcile indexes 1 file",
+            &engine,
+            root_id,
+            20,
+            |status| status.indexed_files == 1,
+        );
+        assert!(status.watcher_alive, "{status:?}");
+        // needs_reconcile may legitimately re-arm at any moment from
+        // watcher-side io-error events; settle within a bounded window
+        // instead of racing the flag release exactly once
+        let settled = wait_status(
+            "reconcile flag clears after clean pass",
+            &engine,
+            root_id,
+            5,
+            |status| !status.needs_reconcile,
+        );
+        assert!(!settled.needs_reconcile);
+        service.stop();
+    });
+
+    timed_test!(create_modify_delete_converge_through_service, 60, {
+        let engine = make_engine("service-cmd");
+        let corpus = tmp_dir("ps-engine", "service-cmd-corpus");
+        std::fs::write(corpus.join("alpha.txt"), "seed text".as_bytes()).unwrap();
+        let root_id = add_root(&engine, &corpus, "cmd");
+
+        let mut service = IndexService::start_with(
+            Arc::clone(&engine),
+            make_config(WatchMode::PollWith(Duration::from_millis(80))),
+        );
+        wait_status(
+            "initial reconcile indexes 1 file",
+            &engine,
+            root_id,
+            30,
+            |status| status.indexed_files == 1,
+        );
+
+        // create
+        std::fs::write(corpus.join("novel.txt"), "brandnew word".as_bytes()).unwrap();
+        wait_status(
+            "create converges indexed_files == 2",
+            &engine,
+            root_id,
+            30,
+            |status| status.indexed_files == 2,
+        );
+        let indexed = poll_until("brandnew becomes searchable", 30, || {
+            let hits = search_hits(&engine, "brandnew");
+            (!hits.is_empty()).then_some(hits)
+        });
+        assert!(
+            indexed.iter().any(|hit| hit.name.contains("novel")),
+            "create became searchable: {indexed:?}"
+        );
+
+        // modify: the old body token disappears, the new one appears.
+        // The rewrite deliberately lands fast (well under one second of the
+        // create event): regressions to second-resolution change detection
+        // must be caught here, not only in ps-fs watcher unit tests.
+        std::fs::write(corpus.join("novel.txt"), "replaced text".as_bytes()).unwrap();
+        poll_until("brandnew disappears after modify", 30, || {
+            let hits = search_hits(&engine, "brandnew");
+            hits.is_empty().then_some(())
+        });
+        let replaced = poll_until("replaced becomes searchable", 30, || {
+            let hits = search_hits(&engine, "replaced");
+            (!hits.is_empty()).then_some(hits)
+        });
+        assert!(
+            replaced.iter().any(|hit| hit.name.contains("novel")),
+            "modify became searchable: {replaced:?}"
+        );
+
+        // delete (Gone)
+        std::fs::remove_file(corpus.join("novel.txt")).unwrap();
+        wait_status(
+            "delete converges indexed_files == 1",
+            &engine,
+            root_id,
+            30,
+            |status| status.indexed_files == 1,
+        );
+        service.stop();
+    });
+
+    timed_test!(pause_freezes_and_resume_drains, 60, {
+        let engine = make_engine("service-pause");
+        let corpus = tmp_dir("ps-engine", "service-pause-corpus");
+        let _corpus = std::fs::create_dir_all(&corpus);
+        let root_id = add_root(&engine, &corpus, "pause");
+
+        let mut service = IndexService::start_with(
+            Arc::clone(&engine),
+            make_config(WatchMode::PollWith(Duration::from_millis(60))),
+        );
+        // settle: the empty root converges once
+        wait_status(
+            "empty root reconciles once",
+            &engine,
+            root_id,
+            20,
+            |status| !status.needs_reconcile,
+        );
+
+        let _ = engine.handle(Request::IndexControl {
+            action: ps_ipc::IndexAction::Pause,
+        });
+
+        std::fs::write(corpus.join("frozen.txt"), "hold body".as_bytes()).unwrap();
+        for _ in 0..4 {
+            std::thread::sleep(Duration::from_millis(150));
+            assert!(
+                root_status(&engine, root_id).unwrap().indexed_files == 0,
+                "paused service must not index"
+            );
+        }
+
+        let _ = engine.handle(Request::IndexControl {
+            action: ps_ipc::IndexAction::Resume,
+        });
+        wait_status(
+            "resume drains paused create",
+            &engine,
+            root_id,
+            30,
+            |status| status.indexed_files == 1,
+        );
+        service.stop();
+    });
+
+    timed_test!(remove_root_purges_docs_state_and_registry, 60, {
+        let engine = make_engine("service-remove");
+        let corpus = tmp_dir("ps-engine", "service-remove-corpus");
+        std::fs::write(corpus.join("victim.txt"), "doomed body".as_bytes()).unwrap();
+        let root_id = add_root(&engine, &corpus, "remove");
+
+        let mut service = IndexService::start_with(
+            Arc::clone(&engine),
+            make_config(WatchMode::PollWith(Duration::from_millis(60))),
+        );
+        wait_status("victim indexed", &engine, root_id, 30, |status| {
+            status.indexed_files == 1
+        });
+        assert!(!search_hits(&engine, "doomed").is_empty());
+
+        let _ = engine.handle(Request::RemoveRoot { id: root_id });
+        poll_until("doomed purged from search", 30, || {
+            search_hits(&engine, "doomed").is_empty().then_some(())
+        });
+        match engine.handle(Request::ListRoots) {
+            Response::RootList { roots } => assert!(roots.is_empty(), "{roots:?}"),
+            other => panic!("{other:?}"),
+        }
+        service.stop();
+    });
+
+    timed_test!(disabled_root_unregisters_but_keeps_data, 60, {
+        let engine = make_engine("service-disable");
+        let corpus = tmp_dir("ps-engine", "service-disable-corpus");
+        std::fs::write(corpus.join("kept.txt"), "persist body".as_bytes()).unwrap();
+        let root_id = add_root(&engine, &corpus, "disable");
+
+        let mut service = IndexService::start_with(
+            Arc::clone(&engine),
+            make_config(WatchMode::PollWith(Duration::from_millis(60))),
+        );
+        wait_status(
+            "kept indexed before disable",
+            &engine,
+            root_id,
+            30,
+            |status| status.indexed_files == 1,
+        );
+
+        let _ = engine.handle(Request::SetRoot {
+            id: root_id,
+            enabled: false,
+        });
+        let status = wait_status(
+            "watcher torn down after disable",
+            &engine,
+            root_id,
+            20,
+            |status| !status.watcher_alive,
+        );
+        assert!(!status.watcher_alive);
+        assert!(
+            !search_hits(&engine, "persist").is_empty(),
+            "unregister keeps indexed data"
+        );
+        service.stop();
+    });
+
+    timed_test!(legacy_scanroot_still_streams_object_plane, 60, {
+        let engine = make_engine("legacy-scan");
+        let corpus = tmp_dir("ps-engine", "legacy-scan-corpus");
+        std::fs::write(corpus.join("报表摩托车.xlsx"), b"x").unwrap();
+        let response = engine.handle(Request::ScanRoot {
+            root: corpus.to_string_lossy().into_owned(),
+        });
+        assert!(
+            matches!(response, Response::ScanDone { files: 1, .. }),
+            "{response:?}"
+        );
+    });
 }

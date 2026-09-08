@@ -36,6 +36,42 @@ enum Command {
         #[arg(long, default_value_t = false)]
         child_crash: bool,
     },
+    /// Real-filesystem ingest: register roots, run the IndexService, sample
+    /// throughput + CPU/RSS/IO until all roots converge. PollWith watching
+    /// (mandatory for CIFS/NFS where inotify is unreliable).
+    Ingest {
+        /// Comma-separated root paths to index recursively.
+        #[arg(long, value_delimiter = ',')]
+        roots: Vec<String>,
+        /// Engine state/index data directory.
+        #[arg(long)]
+        data_dir: std::path::PathBuf,
+        /// Poll interval seconds for PollWith watching.
+        #[arg(long, default_value_t = 10)]
+        poll_interval_secs: u64,
+        /// Sampling period seconds.
+        #[arg(long, default_value_t = 10)]
+        sample_secs: u64,
+        /// Convergence cap seconds; report runs anyway.
+        #[arg(long, default_value_t = 86_400)]
+        converge_secs: u64,
+        /// Optional additional scan of one root path (bounded walk report).
+        #[arg(long)]
+        walk_probe: Option<String>,
+    },
+    /// Compatibility sampling: walk roots and run the real extractor on a
+    /// strided sample per interesting extension; report ok/err/truncated.
+    ParseCheck {
+        /// Comma-separated root paths to walk.
+        #[arg(long, value_delimiter = ',')]
+        roots: Vec<String>,
+        /// Sample size per extension bucket.
+        #[arg(long, default_value_t = 30)]
+        per_ext: usize,
+        /// Cap of listed candidates per extension bucket.
+        #[arg(long, default_value_t = 4000)]
+        bucket_cap: usize,
+    },
 }
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug)]
@@ -67,7 +103,18 @@ fn handler(request: Request) -> ps_ipc::Response {
         Request::Search { .. } => ps_ipc::Response::Error {
             message: String::from("unsupported for bench"),
         },
-        Request::ScanRoot { .. } | Request::PutNote { .. } => ps_ipc::Response::Error {
+        Request::ScanRoot { .. }
+        | Request::PutNote { .. }
+        | Request::UpdateNote { .. }
+        | Request::DeleteNote { .. }
+        | Request::PutBookmark { .. }
+        | Request::DeleteBookmark { .. }
+        | Request::AddRoot { .. }
+        | Request::ListRoots
+        | Request::RemoveRoot { .. }
+        | Request::SetRoot { .. }
+        | Request::IndexControl { .. }
+        | Request::IndexStatus => ps_ipc::Response::Error {
             message: String::from("unsupported for bench"),
         },
         Request::Shutdown => ps_ipc::Response::Bye,
@@ -105,7 +152,7 @@ fn read_proc_status_vmrss() -> Option<u64> {
     for line in status.lines() {
         if let Some(rest) = line.strip_prefix("VmRSS:") {
             // e.g. "    1234 kB"
-            let value: u64 = rest.trim().split_whitespace().next()?.parse().ok()?;
+            let value: u64 = rest.split_whitespace().next()?.parse().ok()?;
             return Some(value * 1024);
         }
     }
@@ -448,5 +495,388 @@ fn main() -> anyhow::Result<()> {
                 run_state(backend, records, value_len)
             }
         }
+        Command::Ingest {
+            roots,
+            data_dir,
+            poll_interval_secs,
+            sample_secs,
+            converge_secs,
+            walk_probe,
+        } => run_ingest(
+            &roots,
+            &data_dir,
+            poll_interval_secs,
+            sample_secs,
+            converge_secs,
+            walk_probe.as_deref(),
+        ),
+        Command::ParseCheck {
+            roots,
+            per_ext,
+            bucket_cap,
+        } => run_parse_check(&roots, per_ext, bucket_cap),
     }
+}
+
+// ---------------------------------------------------------------------------
+// ParseCheck scenario: real-extractor compatibility sampling
+// ---------------------------------------------------------------------------
+
+/// Extensions the parse check actively extracts. Everything else is
+/// object-only by design (report-only).
+const PARSE_CHECK_EXTS: [&str; 8] = ["docx", "pptx", "xlsx", "txt", "md", "log", "htm", "html"];
+
+struct BucketListing {
+    paths: Vec<String>,
+    dropped: usize,
+}
+
+struct ListingVisitor<'a> {
+    total: &'a mut u64,
+    buckets: &'a mut std::collections::HashMap<&'static str, BucketListing>,
+    object_only: &'a mut std::collections::HashMap<String, u64>,
+    bucket_cap: usize,
+}
+
+impl ps_fs::ScanVisitor for ListingVisitor<'_> {
+    fn visit(&mut self, file: &ps_fs::ScannedFile) -> bool {
+        *self.total += 1;
+        let name = file.path.file_name().map_or_else(String::new, |n| {
+            std::path::Path::new(n).to_string_lossy().into_owned()
+        });
+        let ext = name
+            .rsplit('.')
+            .next()
+            .filter(|e| e.len() != name.len())
+            .map_or(String::from("(noext)"), |e| e.to_ascii_lowercase());
+        match PARSE_CHECK_EXTS.iter().find(|ex| **ex == ext) {
+            Some(ext) => {
+                let bucket = self.buckets.get_mut(ext).expect("bucket exists");
+                if bucket.paths.len() < self.bucket_cap {
+                    bucket
+                        .paths
+                        .push(file.path.clone().to_string_lossy().into_owned());
+                } else {
+                    bucket.dropped += 1;
+                }
+            }
+            None => {
+                *self.object_only.entry(ext).or_default() += 1;
+            }
+        }
+        true
+    }
+}
+
+fn run_parse_check(roots: &[String], per_ext: usize, bucket_cap: usize) -> anyhow::Result<()> {
+    let mut buckets: std::collections::HashMap<&'static str, BucketListing> = PARSE_CHECK_EXTS
+        .iter()
+        .map(|&ext| {
+            (
+                ext,
+                BucketListing {
+                    paths: Vec::new(),
+                    dropped: 0,
+                },
+            )
+        })
+        .collect();
+    let mut object_only: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    let mut total = 0u64;
+
+    for root in roots {
+        let limits = ps_fs::ScanLimits::default();
+        let mut visitor = ListingVisitor {
+            total: &mut total,
+            buckets: &mut buckets,
+            object_only: &mut object_only,
+            bucket_cap,
+        };
+        let _ = ps_fs::scan_tree(std::path::Path::new(root), &limits, &mut visitor)
+            .map_err(|e| eprintln!("scan {root} error: {e}"));
+    }
+    println!("parsecheck phase=files total={total}");
+
+    for ext in PARSE_CHECK_EXTS {
+        let candidates = buckets[ext].paths.len();
+        if candidates == 0 {
+            println!("parsecheck phase=ext ext={ext} sampled=0 (bucket empty)");
+            continue;
+        }
+        let stride = (candidates / per_ext).max(1);
+        let mut ok = 0usize;
+        let mut err = 0usize;
+        let mut truncated = 0usize;
+        let mut chars_sum = 0u64;
+        let mut errors: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let limits = ps_engine::ContentLimits {
+            max_file_bytes: 25 * 1024 * 1024,
+            chunk_chars: 512,
+        };
+        let mut sampled = 0usize;
+        for path in (0..candidates).step_by(stride).take(per_ext) {
+            let path = &buckets[ext].paths[path];
+            match ps_engine::content::extract(std::path::Path::new(path), ext, &limits) {
+                Ok(result) => {
+                    ok += 1;
+                    truncated += usize::from(result.truncated);
+                    chars_sum += result.segments.iter().map(String::len).sum::<usize>() as u64;
+                }
+                Err(e) => {
+                    err += 1;
+                    let key = e.to_string().split(": ").next().unwrap_or("?").to_owned();
+                    *errors.entry(key).or_default() += 1;
+                }
+            }
+            sampled += 1;
+        }
+        let avg_chars = if ok > 0 { chars_sum / ok as u64 } else { 0 };
+        let mut error_lines = String::new();
+        for (key, count) in errors {
+            error_lines.push_str(&format!(" {key}x{count}"));
+        }
+        println!(
+            "parsecheck phase=ext ext={ext} listed={} dropped_bucket={} sampled={sampled} ok={ok} err={err} truncated={truncated} avg_chars={avg_chars}{error_lines}",
+            candidates, buckets[ext].dropped
+        );
+    }
+    let mut object_lines = String::new();
+    for (ext, count) in &object_only {
+        object_lines.push_str(&format!(" {ext}x{count}"));
+    }
+    println!("parsecheck phase=object-only{object_lines}");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Ingest scenario: real-filesystem speed/stability/correctness probe
+// ---------------------------------------------------------------------------
+
+fn tracing_subscriber_init() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+}
+
+fn proc_stat_cpu_secs() -> anyhow::Result<f64> {
+    let stat = std::fs::read_to_string("/proc/self/stat")?;
+    // fields after the second: utime=14 stime=15 (1-indexed, field 3 is state)
+    let after_comm = stat.rsplit(')').next().unwrap_or("");
+    let fields: Vec<&str> = after_comm.split_whitespace().collect();
+    // after ")" rsplit leaves " state ..." so utime is field index 12, stime 13
+    let utime: f64 = fields
+        .get(12)
+        .copied()
+        .unwrap_or("0")
+        .parse()
+        .unwrap_or(0.0);
+    let stime: f64 = fields
+        .get(13)
+        .copied()
+        .unwrap_or("0")
+        .parse()
+        .unwrap_or(0.0);
+    Ok((utime + stime) / 100.0)
+}
+
+fn proc_rss_bytes() -> anyhow::Result<u64> {
+    let status = std::fs::read_to_string("/proc/self/status")?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kb: u64 = rest
+                .split_whitespace()
+                .next()
+                .unwrap_or("0")
+                .parse()
+                .unwrap_or(0);
+            return Ok(kb * 1024);
+        }
+    }
+    Ok(0)
+}
+
+fn proc_io_bytes() -> anyhow::Result<(u64, u64)> {
+    let io = std::fs::read_to_string("/proc/self/io")?;
+    let mut read = 0;
+    let mut write = 0;
+    for line in io.lines() {
+        if let Some(rest) = line.strip_prefix("read_bytes:") {
+            read = rest.trim().parse().unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("write_bytes:") {
+            write = rest.trim().parse().unwrap_or(0);
+        }
+    }
+    Ok((read, write))
+}
+
+fn run_ingest(
+    roots: &[String],
+    data_dir: &std::path::Path,
+    poll_interval_secs: u64,
+    sample_secs: u64,
+    converge_secs: u64,
+    walk_probe: Option<&str>,
+) -> anyhow::Result<()> {
+    for path in roots {
+        let meta =
+            std::fs::metadata(path).with_context(|| format!("root path unreadable: {path}"))?;
+        anyhow::ensure!(meta.is_dir(), "root is not a directory: {path}");
+    }
+    std::fs::create_dir_all(data_dir).context("create data_dir")?;
+    // ingest measures cold-start throughput; an existing engine state at
+    // data_dir would silently resume a previous run
+    std::fs::remove_dir_all(data_dir).context("reset data_dir")?;
+    std::fs::create_dir_all(data_dir).context("recreate data_dir")?;
+
+    let engine = std::sync::Arc::new(
+        ps_engine::Engine::open(data_dir).map_err(|e| anyhow::anyhow!("engine open: {e}"))?,
+    );
+    tracing_subscriber_init();
+    let mut service = ps_engine::IndexService::start_with(
+        std::sync::Arc::clone(&engine),
+        ps_engine::IndexServiceConfig {
+            tick: std::time::Duration::from_millis(200),
+            watch: ps_fs::WatchMode::PollWith(std::time::Duration::from_secs(poll_interval_secs)),
+            queue_cap: 65_536,
+            indexer: ps_engine::indexer::IndexerConfig::default(),
+        },
+    );
+
+    let started = std::time::Instant::now();
+    for path in roots {
+        match engine.handle(ps_ipc::Request::AddRoot {
+            root: path.clone(),
+            label: String::from("ingest"),
+        }) {
+            ps_ipc::Response::Ack { .. } => {
+                println!("ingest phase=add-root path={path}");
+            }
+            ps_ipc::Response::Error { message } => {
+                anyhow::bail!("add root {path}: {message}");
+            }
+            other => anyhow::bail!("unexpected add-root response: {other:?}"),
+        }
+    }
+    println!(
+        "ingest phase=start roots={} poll={}s",
+        roots.len(),
+        poll_interval_secs
+    );
+
+    let deadline = started + std::time::Duration::from_secs(converge_secs);
+    let mut sample_no: u64 = 0;
+    let mut last_total: Option<u64> = None;
+    let mut stable_ticks: u32 = 0;
+    let mut peak_rss: u64 = 0;
+    let mut converged_at: Option<std::time::Duration> = None;
+    loop {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(sample_secs));
+        let status = match engine.handle(ps_ipc::Request::IndexStatus) {
+            ps_ipc::Response::IndexInfo { status } => status,
+            other => anyhow::bail!("unexpected status response: {other:?}"),
+        };
+        let total_files: u64 = status.roots.iter().map(|root| root.indexed_files).sum();
+        let elapsed = started.elapsed().as_secs_f64();
+        let rss = proc_rss_bytes().unwrap_or(0);
+        peak_rss = peak_rss.max(rss);
+        let cpu = proc_stat_cpu_secs().unwrap_or(0.0);
+        let (ior, iow) = proc_io_bytes().unwrap_or((0, 0));
+        println!(
+            "ingest phase=sample t={:.0}s files={} object_docs={} content_docs={} pending={} rss={rss} cpu_s={cpu:.1} io_r={ior} io_w={iow} rate={}f/s",
+            elapsed,
+            total_files,
+            status.object_docs,
+            status.content_docs,
+            status.pending_changes,
+            if elapsed > 0.0 {
+                total_files as f64 / elapsed
+            } else {
+                0.0
+            },
+        );
+        for root in &status.roots {
+            println!(
+                "ingest phase=root id={} files={} needs_reconcile={} watcher={}",
+                root.id, root.indexed_files, root.needs_reconcile, root.watcher_alive
+            );
+        }
+        let settled = !status.paused
+            && status.pending_changes == 0
+            && status
+                .roots
+                .iter()
+                .all(|root| root.enabled && !root.needs_reconcile);
+        stable_ticks = if settled && last_total == Some(total_files) {
+            stable_ticks + 1
+        } else {
+            0
+        };
+        last_total = Some(total_files);
+        if stable_ticks >= 2 {
+            converged_at = Some(started.elapsed());
+            break;
+        }
+        sample_no += 1;
+    }
+    let _ = sample_no;
+
+    let final_status = match engine.handle(ps_ipc::Request::IndexStatus) {
+        ps_ipc::Response::IndexInfo { status } => status,
+        other => anyhow::bail!("unexpected status response: {other:?}"),
+    };
+    let total_files: u64 = final_status
+        .roots
+        .iter()
+        .map(|root| root.indexed_files)
+        .sum();
+    let elapsed = started.elapsed().as_secs_f64();
+    let cpu = proc_stat_cpu_secs().unwrap_or(0.0);
+    let (ior, iow) = proc_io_bytes().unwrap_or((0, 0));
+    println!(
+        "ingest phase=final converged={} elapsed_s={:.1} files={} object_docs={} content_docs={} pending={} rate={}f/s cpu_s={cpu:.1} cpu_per_1k_files={:.2} rss_final={} rss_peak={} io_r={ior} io_w={iow}",
+        converged_at.is_some(),
+        elapsed,
+        total_files,
+        final_status.object_docs,
+        final_status.content_docs,
+        final_status.pending_changes,
+        if elapsed > 0.0 {
+            total_files as f64 / elapsed
+        } else {
+            0.0
+        },
+        if total_files > 0 {
+            cpu * 1000.0 / total_files as f64
+        } else {
+            0.0
+        },
+        proc_rss_bytes().unwrap_or(0),
+        peak_rss,
+    );
+
+    // Recall probe: every root path proves the object plane holds the
+    // exact root string via its own id key; full-document recall is
+    // covered by a separate parse-check scenario.
+    if let Some(probe) = walk_probe {
+        let started = std::time::Instant::now();
+        let response = engine.handle(ps_ipc::Request::ScanRoot { root: probe.into() });
+        match response {
+            ps_ipc::Response::ScanDone { files, .. } => println!(
+                "ingest phase=walk-probe path={probe} count={files} ms={:.0}",
+                started.elapsed().as_millis()
+            ),
+            ps_ipc::Response::Error { message } => {
+                println!("ingest phase=walk-probe path={probe} error={message}");
+            }
+            _ => {}
+        }
+    }
+
+    service.stop();
+    let _ = engine.handle(ps_ipc::Request::Shutdown);
+    Ok(())
 }

@@ -154,6 +154,7 @@ impl SearchBackend for MemoryBackend {
                 let (score, matched) = Self::matches(doc_data, request)?;
                 Some(LexicalHit {
                     object_id: *id,
+                    parent: doc_data.parent_object_id,
                     score,
                     matched,
                     name: doc_data

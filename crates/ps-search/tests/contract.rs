@@ -36,6 +36,7 @@ fn unique_test_dir(name: &str) -> PathBuf {
 fn doc(id: u64, fields: &[(LexicalField, String)]) -> SearchDoc {
     SearchDoc {
         object_id: ObjectId(id),
+        parent_object_id: None,
         fields: fields.iter().cloned().collect(),
     }
 }

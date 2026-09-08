@@ -1,10 +1,21 @@
-//! Portable filesystem scanner (Batch 1A, authority doc §12).
+//! Portable filesystem access (Batch 1A/1B, authority doc §12-§15).
 //!
-//! v0.1 ships the Portable Folder Path (recursive enumeration equivalent to
-//! FindFirstFileExW + LARGE_FETCH semantics on Windows): streaming visitor,
-//! no follow of symlinks/junctions (cycle-safe), bounded by ScanLimits.
-//! The NTFS `FSCTL_ENUM_USN_DATA` volume fast path belongs to the separate
-//! privileged `ps-fs-helper.exe` (§12.1) and is deliberately NOT wired here.
+//! - `scan_tree`: streaming recursive enumeration, junction/symlink-safe,
+//!   bounded by ScanLimits. The NTFS `FSCTL_ENUM_USN_DATA` volume fast path
+//!   belongs to the separate privileged `ps-fs-helper.exe` (§12.1) and is
+//!   deliberately NOT wired here.
+//! - `queue`: bounded MPSC queue with hard caps (doc §9.1).
+//! - `watcher`: normalized change events (doc §11); watchers are hints,
+//!   reconciliation is the correctness path.
+
+mod queue;
+mod watcher;
+
+pub use queue::{BoundedQueue, PushTimeout};
+pub use watcher::{
+    ChangeSource, InotifyLimits, WatchEvent, WatchEventKind, WatchMode, hidden_below_root,
+    inotify_limits,
+};
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,6 +27,8 @@ use thiserror::Error;
 pub enum FsError {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("watcher error: {0}")]
+    Watcher(#[from] notify::Error),
     #[error("root is not a directory: {0}")]
     NotADirectory(PathBuf),
 }
@@ -92,9 +105,14 @@ pub fn scan_tree(
             if file_type.is_symlink() {
                 continue; // junctions/symlinks: never follow (cycle safety)
             }
+            let file_name = file_name_lossy(&path);
+            // hidden dirs AND files are skipped wholesale (privacy default);
+            // the watcher applies the same rule so both stay consistent.
+            if file_name.starts_with('.') {
+                continue;
+            }
             if file_type.is_dir() {
-                let name = file_name_lossy(&path);
-                if name.starts_with('.') || hidden(&path) {
+                if hidden(&path) {
                     continue;
                 }
                 if depth >= limits.max_depth {
@@ -116,7 +134,7 @@ pub fn scan_tree(
                 return Ok(summary);
             }
             let file = ScannedFile {
-                file_name: file_name_lossy(&path),
+                file_name,
                 extension: extension_of(&path),
                 size: file_meta.len(),
                 modified: file_meta.modified().ok(),

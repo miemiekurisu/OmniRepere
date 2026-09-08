@@ -1,0 +1,1559 @@
+//! Indexer (Batch 1B/1C/1D bridge): per-root incremental indexing against
+//! the ObjectIndex + ContentIndex with EngineState-tracked diffing.
+//!
+//! Correctness model (authority doc §4.5/§12.3/§14.3):
+//! - source filesystem is the truth; the index is a rebuildable projection;
+//! - realtime watch events are hints (coalesced, bounded, droppable);
+//! - every lossy situation (queue overflow, watcher loss, cap truncation)
+//!   marks `needs_reconcile`, and a merge-join reconciliation against the
+//!   sorted EngineState prefix restores consistency;
+//! - upsert/delete use stable ids, so an aborted pass converges on rerun:
+//!   the index may lead or lag the state by at most one applied batch, and
+//!   the next pass re-derives the same deterministic plan from the state.
+//!
+//! Resource bounds (doc §6): pending map capped (drop → reconcile),
+//! in-flight ops capped (backend batch caps enforced per apply), in-flight
+//! extracted bytes capped, segments per file capped, and per-reconcile
+//! memory proportional to ScanLimits.max_files row tuples (~60 B each).
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
+
+use ps_engine_state::{EngineStateStore, StateError};
+use ps_search::backend::{IndexOp, LexicalField, MAX_BATCH_OPS, SearchBackend, SearchDoc};
+use ps_search::{ContentId, ObjectId, TextStore};
+
+use crate::content::PARSER_VERSION;
+use crate::content::{ContentLimits, ext_supported, extract};
+use crate::path_object_id;
+use crate::state::{
+    FileRecord, RootState, STATE_VERSION, file_key, file_prefix_end, state_get, state_get_root,
+    state_set_root,
+};
+
+pub const DEFAULT_INGEST_CHUNK_OPS: usize = 2_000;
+pub const DEFAULT_EXTRACT_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+/// Per-file segment cap: bounds one file's index footprint and keeps a
+/// single file's ops comfortably below the backend batch cap.
+pub const MAX_SEGMENTS_PER_FILE: usize = 4_096;
+/// Merge-join joins the sorted state prefix in bounded chunks; memory stays
+/// around rows × (17-byte key + 28-byte value + tuple overhead).
+const DIFF_CHUNK_ROWS: usize = 65_536;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingKind {
+    /// Create/modify: re-stat and upsert.
+    Touch,
+    /// Delete/rename-out: remove from index and state.
+    Gone,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReconcileReport {
+    pub files_seen: u64,
+    pub upserted: u64,
+    pub deleted: u64,
+    /// Scan cap hit: tree larger than ScanLimits.max_files.
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ScanRow {
+    object_id: u64,
+    size: u64,
+    mtime_ms: u64,
+}
+
+#[derive(Debug)]
+struct PlanUpsert {
+    path: PathBuf,
+    object_id: u64,
+    size: u64,
+    mtime_ms: u64,
+    old: Option<FileRecord>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PlanRemove {
+    object_id: u64,
+    /// Old segment count, known at plan time (state row or prior record).
+    seg_count: u32,
+}
+
+#[derive(Debug)]
+struct Diff {
+    upserts: Vec<PlanUpsert>,
+    removes: Vec<PlanRemove>,
+}
+
+/// What an upsert decided for the file's out-of-index body (TextStore).
+enum TextOutcome {
+    /// Fresh body to store.
+    Put(Vec<u8>),
+    /// Body superseded/removed: file no longer extractable or emitted no text.
+    Remove,
+    /// Nothing was ever stored for this file.
+    Nothing,
+}
+
+#[derive(Default)]
+struct Pending {
+    map: HashMap<PathBuf, PendingEntry>,
+    overflow: bool,
+}
+
+/// One coalesced path entry with its change-history timestamps. The
+/// debounce policy keys off these values: an entry becomes due when it has
+/// stayed quiet for `debounce_quiet`, or has been pending longer than
+/// `debounce_max` (starvation bound). Coalescing keeps memory at one entry
+/// per distinct path, whatever the burst rate.
+#[derive(Debug)]
+struct PendingEntry {
+    kind: PendingKind,
+    first_seen: std::time::Instant,
+    last_seen: std::time::Instant,
+    touches: u64,
+}
+
+// Debounce/reconcile floors (doc §27: bounded everything — production
+// sanity; tests reach short values through the for-test helpers).
+const MIN_DEBOUNCE_QUIET: std::time::Duration = std::time::Duration::from_millis(50);
+const MAX_DEBOUNCE_QUIET: std::time::Duration = std::time::Duration::from_secs(600);
+const MIN_RECONCILE_CADENCE: std::time::Duration = std::time::Duration::from_secs(60);
+const MAX_DEBOUNCE_MAX: std::time::Duration = std::time::Duration::from_secs(3_600);
+
+#[derive(Debug, Clone, Copy)]
+pub struct IndexerConfig {
+    pub scan: ps_fs::ScanLimits,
+    pub content: ContentLimits,
+    /// Hard cap on coalesced pending entries per root.
+    pub max_pending: usize,
+    /// Apply-batch flush threshold (IndexOp items across both backends).
+    pub ingest_chunk_ops: usize,
+    /// In-flight extracted-bytes flush threshold.
+    pub extract_budget_bytes: u64,
+    /// Per-file quiet window: a changed file is re-indexed only after it
+    /// stopped changing for this long (or when the max-wait bound hits).
+    pub debounce_quiet: std::time::Duration,
+    /// Starvation bound: a continuously-changing file is re-indexed at
+    /// least this often.
+    pub debounce_max: std::time::Duration,
+    /// Periodic convergence sweep: a full reconcile runs at least this
+    /// often even with no watcher complaints (bounded catch-up for events
+    /// the watcher itself can never see — NFS attr cache, quota moves).
+    pub reconcile_cadence: std::time::Duration,
+}
+
+impl Default for IndexerConfig {
+    fn default() -> Self {
+        Self {
+            scan: ps_fs::ScanLimits::default(),
+            content: ContentLimits {
+                max_file_bytes: 25 * 1024 * 1024,
+                chunk_chars: 1_200,
+            },
+            max_pending: 50_000,
+            ingest_chunk_ops: DEFAULT_INGEST_CHUNK_OPS,
+            extract_budget_bytes: DEFAULT_EXTRACT_BUDGET_BYTES,
+            debounce_quiet: std::time::Duration::from_secs(3),
+            debounce_max: std::time::Duration::from_secs(30),
+            reconcile_cadence: std::time::Duration::from_secs(3_600),
+        }
+    }
+}
+
+pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
+    root_id: u64,
+    root_path: PathBuf,
+    object_backend: Arc<OB>,
+    content_backend: Arc<CB>,
+    state: Arc<dyn EngineStateStore>,
+    textstore: Arc<dyn TextStore>,
+    config: IndexerConfig,
+    pending: Mutex<Pending>,
+    reconcile_requested: AtomicBool,
+    indexed_files: AtomicU64,
+    extract_errors: AtomicU64,
+    last_reconcile: Mutex<std::time::Instant>,
+    // Test-only sweep trigger; layout differs under cfg(test) by design.
+    #[cfg(test)]
+    sweep_forced: std::sync::atomic::AtomicBool,
+}
+
+impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
+    /// Clamps mis-declared configs to safe bounds (`max_pending`, batch
+    /// quantum) instead of trusting callers.
+    pub fn new(
+        root_id: u64,
+        root_path: PathBuf,
+        object_backend: Arc<OB>,
+        content_backend: Arc<CB>,
+        state: Arc<dyn EngineStateStore>,
+        textstore: Arc<dyn TextStore>,
+        config: IndexerConfig,
+    ) -> Self {
+        Self {
+            root_id,
+            root_path,
+            object_backend,
+            content_backend,
+            state,
+            textstore,
+            config: IndexerConfig {
+                scan: config.scan,
+                content: config.content,
+                max_pending: config.max_pending.max(1),
+                ingest_chunk_ops: config.ingest_chunk_ops.clamp(1, MAX_BATCH_OPS),
+                extract_budget_bytes: config.extract_budget_bytes,
+                debounce_quiet: config
+                    .debounce_quiet
+                    .clamp(MIN_DEBOUNCE_QUIET, MAX_DEBOUNCE_QUIET),
+                // max must not be shorter than quiet, or the starvation
+                // bound would fire before the quiet window closes
+                debounce_max: config
+                    .debounce_max
+                    .clamp(config.debounce_quiet, MAX_DEBOUNCE_MAX),
+                reconcile_cadence: config.reconcile_cadence.clamp(
+                    MIN_RECONCILE_CADENCE,
+                    std::time::Duration::from_secs(86_400),
+                ),
+            },
+            pending: Mutex::new(Pending::default()),
+            reconcile_requested: AtomicBool::new(false),
+            indexed_files: AtomicU64::new(0),
+            extract_errors: AtomicU64::new(0),
+            last_reconcile: Mutex::new(std::time::Instant::now()),
+            #[cfg(test)]
+            sweep_forced: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    pub fn root_id(&self) -> u64 {
+        self.root_id
+    }
+
+    pub fn root_path(&self) -> &Path {
+        &self.root_path
+    }
+
+    pub fn indexed_files(&self) -> u64 {
+        self.indexed_files.load(Ordering::Relaxed)
+    }
+
+    /// Files whose extraction failed (unreadable etc.) since process start.
+    pub fn extract_errors(&self) -> u64 {
+        self.extract_errors.load(Ordering::Relaxed)
+    }
+
+    pub fn pending_len(&self) -> usize {
+        self.pending.lock().map_or(0, |p| p.map.len())
+    }
+
+    pub fn pending_overflow(&self) -> bool {
+        self.pending.lock().is_ok_and(|p| p.overflow)
+    }
+
+    /// Marks a full reconciliation for the next maintenance pass.
+    pub fn mark_needs_reconcile(&self) {
+        self.reconcile_requested.store(true, Ordering::SeqCst);
+    }
+
+    /// True when the next pass must reconcile first: pending-map overflow,
+    /// an explicit request, the persisted root flag (overflow may persist
+    /// across restarts, doc §12.3), or the periodic convergence sweep
+    /// cadence. Observing consumes nothing; `reconcile` clears the flag
+    /// sources, `process_pending` routes to reconcile.
+    pub fn needs_reconcile(&self) -> bool {
+        if self.pending.lock().is_ok_and(|p| p.overflow) {
+            return true;
+        }
+        if self.reconcile_requested.load(Ordering::SeqCst) {
+            return true;
+        }
+        #[cfg(test)]
+        if self.sweep_forced.load(Ordering::SeqCst) {
+            return true;
+        }
+        if let Ok(last) = self.last_reconcile.lock()
+            && std::time::Instant::now().duration_since(*last) >= self.config.reconcile_cadence
+        {
+            return true;
+        }
+        state_get_root(self.state.as_ref(), self.root_id)
+            .ok()
+            .flatten()
+            .is_some_and(|root| root.needs_reconcile)
+    }
+
+    /// Removes everything this root ever indexed: object docs, content
+    /// segment docs, TextStore bodies, and the per-file state rows. Used for
+    /// remove-root flows; the caller must unregister any live watcher/pump
+    /// first so no racing pass resurrects rows.
+    pub fn purge(&self) -> Result<u64, String> {
+        let mut scan = ChunkedScan::new(self.state.as_ref(), self.root_id, DIFF_CHUNK_ROWS)
+            .map_err(|e| format!("engine state purge scan: {e}"))?;
+        let mut removes: Vec<PlanRemove> = Vec::new();
+        while let Ok(Some((object_id, record))) = scan.next() {
+            removes.push(PlanRemove {
+                object_id,
+                seg_count: record.seg_count,
+            });
+        }
+        let purged = u64::try_from(removes.len()).unwrap_or(u64::MAX);
+        self.apply_removes(&removes)
+            .map_err(|e| format!("purge removes failed: {e}"))?;
+        self.indexed_files.store(0, Ordering::Relaxed);
+        if let Err(e) = state_set_root(
+            self.state.as_ref(),
+            self.root_id,
+            RootState {
+                needs_reconcile: false,
+            },
+        ) {
+            return Err(format!("clear reconcile flag failed: {e}"));
+        }
+        Ok(purged)
+    }
+
+    /// Registers normalized watcher events. Outside-root and hidden paths
+    /// drop; overflow drops NEW events and marks reconcile (doc §9.1).
+    pub fn enqueue(&self, events: &[(PathBuf, PendingKind)]) {
+        if events.is_empty() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let mut pending = self.pending.lock().expect("pending lock poisoned");
+        for (path, kind) in events {
+            if !path.starts_with(&self.root_path) || ps_fs::hidden_below_root(&self.root_path, path)
+            {
+                continue;
+            }
+            if pending.map.len() >= self.config.max_pending {
+                pending.overflow = true;
+                break;
+            }
+            pending
+                .map
+                .entry(path.clone())
+                .and_modify(|existing| {
+                    // Latest observed state wins: a later Gone deletes a
+                    // pending Touch, a later Touch resurrects a pending
+                    // Gone (file came back). The final plan re-stats the
+                    // path, so transient reorderings resolve to truth.
+                    existing.kind = *kind;
+                    existing.last_seen = now;
+                    existing.touches = existing.touches.saturating_add(1);
+                })
+                .or_insert(PendingEntry {
+                    kind: *kind,
+                    first_seen: now,
+                    last_seen: now,
+                    touches: 1,
+                });
+        }
+    }
+
+    /// Test/exercise helper: snapshot and clear the pending map.
+    pub fn drain_pending_for_test(&self) -> Vec<(PathBuf, PendingKind)> {
+        self.pending.lock().map_or_else(
+            |_| Vec::new(),
+            |mut pending| {
+                pending
+                    .map
+                    .drain()
+                    .map(|(path, entry)| (path, entry.kind))
+                    .collect()
+            },
+        )
+    }
+
+    /// Test helper: makes the periodic cadence sweep due immediately next
+    /// pass. Uptime-independent (flag instead of instant back-dating, which
+    /// would silently no-op on freshly booted CI machines).
+    #[cfg(test)]
+    pub fn force_reconcile_due_for_test(&self) {
+        self.sweep_forced
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Full reconcile: streaming scan → sort → merge-join with the sorted
+    /// EngineState prefix → bounded batched applies. Consumes the runtime
+    /// reconcile sources on start; the persisted flag clears only when the
+    /// whole pass succeeded.
+    pub fn reconcile(&self) -> Result<ReconcileReport, String> {
+        self.reconcile_requested.store(false, Ordering::SeqCst);
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.overflow = false;
+        }
+
+        let mut rows: Vec<(ScanRow, PathBuf)> = Vec::new();
+        let mut truncated = false;
+        {
+            let mut visitor = RowVisitor { rows: &mut rows };
+            match ps_fs::scan_tree(&self.root_path, &self.config.scan, &mut visitor) {
+                Ok(summary) => truncated = summary.truncated,
+                // vanished/replaced root: empty scan; the merge-join
+                // tombstones every tracked file below it
+                Err(ps_fs::FsError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(ps_fs::FsError::NotADirectory(_)) => {}
+                Err(e) => return Err(format!("reconcile scan failed: {e}")),
+            }
+        }
+        rows.sort_unstable_by_key(|(row, _)| row.object_id);
+
+        let (diff, deleted) = self
+            .diff_against_state(&rows)
+            .map_err(|e| format!("engine state diff failed: {e}"))?;
+        self.apply_removes(&diff.removes)
+            .map_err(|e| format!("apply removes failed: {e}"))?;
+        let upserted = self
+            .apply_upserts(diff.upserts.into_iter())
+            .map_err(|e| format!("apply upserts failed: {e}"))?;
+
+        self.indexed_files.store(
+            u64::try_from(rows.len()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        match state_get_root(self.state.as_ref(), self.root_id) {
+            Ok(Some(root)) if root.needs_reconcile => {
+                state_set_root(
+                    self.state.as_ref(),
+                    self.root_id,
+                    RootState {
+                        needs_reconcile: false,
+                    },
+                )
+                .map_err(|e| format!("clear reconcile flag failed: {e}"))?;
+            }
+            Ok(_) => {}
+            Err(e) => return Err(format!("engine state: {e}")),
+        }
+        // Cadence re-arm happens only after a fully successful pass: a
+        // failed reconcile retries via the flags/route above instead of
+        // silently restarting the sweep window (doc §12.3).
+        if let Ok(mut last) = self.last_reconcile.lock() {
+            *last = std::time::Instant::now();
+        }
+        #[cfg(test)]
+        self.sweep_forced
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        Ok(ReconcileReport {
+            files_seen: u64::try_from(rows.len()).unwrap_or(u64::MAX),
+            upserted,
+            deleted,
+            truncated,
+        })
+    }
+
+    /// Drains and applies coalesced pending changes; returns processed
+    /// file count (removes+upserts). Any reconcile-source condition routes
+    /// the whole pass through `reconcile` instead (doc §12.3): pending
+    /// hints fold into it because it re-stats everything under the root.
+    pub fn process_pending(&self) -> Result<u64, String> {
+        if self.needs_reconcile() {
+            let report = self.reconcile()?;
+            return Ok(report.upserted + report.deleted);
+        }
+        let now = std::time::Instant::now();
+        let drained: Vec<(PathBuf, PendingKind)> = {
+            let mut pending = self
+                .pending
+                .lock()
+                .map_err(|_| "pending lock poisoned".to_string())?;
+            // Debounce policy: only entries whose path has been quiet at
+            // least `debounce_quiet`, or that have been pending longer than
+            // `debounce_max`, get planned this pass — a burst of edits to
+            // one file converges to ONE index pass, not one per event.
+            let due: Vec<PathBuf> = pending
+                .map
+                .iter()
+                .filter(|(_, entry)| {
+                    now.duration_since(entry.last_seen) >= self.config.debounce_quiet
+                        || now.duration_since(entry.first_seen) >= self.config.debounce_max
+                })
+                .map(|(path, _)| path.clone())
+                .collect();
+            due.into_iter()
+                .filter_map(|path| pending.map.remove(&path).map(|entry| (path, entry.kind)))
+                .collect()
+        };
+        if drained.is_empty() {
+            return Ok(0);
+        }
+        let mut upserts: Vec<PlanUpsert> = Vec::new();
+        let mut removes: Vec<PlanRemove> = Vec::new();
+        self.plan_from_events(drained, &mut upserts, &mut removes)?;
+        let upsert_count = u64::try_from(upserts.len()).unwrap_or(u64::MAX);
+        // Counter truth: only upserts NEW to this root add files. A modify
+        // of an already-indexed path reupserts but must not inflate the
+        // summary count; removes always shrink it. A following reconcile
+        // resyncs the counter to the exact scan-row total anyway.
+        let new_files = u64::try_from(upserts.iter().filter(|plan| plan.old.is_none()).count())
+            .unwrap_or(u64::MAX);
+        let remove_count = u64::try_from(removes.len()).unwrap_or(u64::MAX);
+        self.apply_removes(&removes)
+            .map_err(|e| format!("apply removes failed: {e}"))?;
+        self.apply_upserts(upserts.into_iter())
+            .map_err(|e| format!("apply upserts failed: {e}"))?;
+        let current = self.indexed_files.load(Ordering::Relaxed);
+        self.indexed_files.store(
+            current
+                .saturating_add(new_files)
+                .saturating_sub(remove_count),
+            Ordering::Relaxed,
+        );
+        Ok(upsert_count + remove_count)
+    }
+
+    /// Turns drained events into apply plans. Touch on a directory or a
+    /// vanished path marks reconcile and takes no row-level action: Unix
+    /// directory renames never re-emit children events, and stat misses
+    /// race with later events (doc §14.3).
+    fn plan_from_events(
+        &self,
+        drained: Vec<(PathBuf, PendingKind)>,
+        upserts: &mut Vec<PlanUpsert>,
+        removes: &mut Vec<PlanRemove>,
+    ) -> Result<(), String> {
+        for (path, kind) in drained {
+            let object_id = path_object_id(&path);
+            match kind {
+                PendingKind::Gone => {
+                    let old = self
+                        .state_record(object_id)
+                        .map_err(|e| format!("engine state: {e}"))?;
+                    removes.push(PlanRemove {
+                        object_id,
+                        seg_count: old.map_or(0, |r| r.seg_count),
+                    });
+                }
+                PendingKind::Touch => match stat_file(&path) {
+                    Some(FileStat::File { size, mtime_ms }) => {
+                        let old = self
+                            .state_record(object_id)
+                            .map_err(|e| format!("engine state: {e}"))?;
+                        if old.as_ref().is_some_and(|r| r.is_fresh(size, mtime_ms)) {
+                            continue;
+                        }
+                        upserts.push(PlanUpsert {
+                            path,
+                            object_id,
+                            size,
+                            mtime_ms,
+                            old,
+                        });
+                    }
+                    Some(FileStat::Directory) | Some(FileStat::Other) | None => {
+                        self.mark_needs_reconcile();
+                    }
+                },
+            }
+        }
+        Ok(())
+    }
+
+    fn state_record(&self, object_id: u64) -> Result<Option<FileRecord>, StateError> {
+        state_get(self.state.as_ref(), self.root_id, object_id)
+    }
+
+    /// Merge-join: scan rows (sorted ascending by object id) against the
+    /// sorted per-root EngineState prefix — O(n), chunked state reads,
+    /// bounded by DIFF_CHUNK_ROWS rows in memory. Returns the plan and the
+    /// tombstone count.
+    fn diff_against_state(&self, rows: &[(ScanRow, PathBuf)]) -> Result<(Diff, u64), StateError> {
+        let mut diff = Diff {
+            upserts: Vec::new(),
+            removes: Vec::new(),
+        };
+        let mut deleted: u64 = 0;
+        let mut scan = ChunkedScan::new(self.state.as_ref(), self.root_id, DIFF_CHUNK_ROWS)?;
+        let mut state = scan.next()?;
+        for (row, path) in rows {
+            // tombstone every state row strictly before this scan row
+            while let Some((obj, rec)) = state {
+                if obj < row.object_id {
+                    diff.removes.push(PlanRemove {
+                        object_id: obj,
+                        seg_count: rec.seg_count,
+                    });
+                    deleted += 1;
+                    state = scan.next()?;
+                } else {
+                    break;
+                }
+            }
+            if matches!(&state, Some((obj, _)) if *obj == row.object_id) {
+                if let Some((_, rec)) = state {
+                    if !rec.is_fresh(row.size, row.mtime_ms) {
+                        diff.upserts.push(PlanUpsert {
+                            path: path.clone(),
+                            object_id: row.object_id,
+                            size: row.size,
+                            mtime_ms: row.mtime_ms,
+                            old: Some(rec),
+                        });
+                    }
+                    state = scan.next()?;
+                }
+                continue;
+            }
+            // scan row with no state row: the state lags the filesystem
+            diff.upserts.push(PlanUpsert {
+                path: path.clone(),
+                object_id: row.object_id,
+                size: row.size,
+                mtime_ms: row.mtime_ms,
+                old: None,
+            });
+        }
+        while let Some((obj, rec)) = state {
+            diff.removes.push(PlanRemove {
+                object_id: obj,
+                seg_count: rec.seg_count,
+            });
+            deleted += 1;
+            state = scan.next()?;
+        }
+        Ok((diff, deleted))
+    }
+
+    /// Applies upsert plans in bounded batches: object ops → content ops →
+    /// textstore writes → state rows. State follows the index; the index
+    /// applies the same deterministic plan on rerun after any crash.
+    fn apply_upserts<I: Iterator<Item = PlanUpsert>>(&self, upserts: I) -> Result<u64, String> {
+        let mut obj_ops: Vec<IndexOp> = Vec::new();
+        let mut content_ops: Vec<IndexOp> = Vec::new();
+        let mut state_rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut text_ops: Vec<(ContentId, TextOutcome)> = Vec::new();
+        let mut in_flight_bytes: u64 = 0;
+        let mut applied = 0u64;
+        for plan in upserts {
+            let (object_doc, file_ops, text, record) = self.build_file_docs(&plan);
+            applied += 1;
+            obj_ops.push(IndexOp::Upsert(object_doc));
+            content_ops.extend(file_ops);
+            if let TextOutcome::Put(body) = &text {
+                in_flight_bytes =
+                    in_flight_bytes.saturating_add(u64::try_from(body.len()).unwrap_or(u64::MAX));
+            }
+            text_ops.push((ContentId(plan.object_id), text));
+            state_rows.push((
+                file_key(self.root_id, plan.object_id),
+                record.encode().to_vec(),
+            ));
+            if obj_ops.len() >= self.config.ingest_chunk_ops
+                || content_ops.len() >= self.config.ingest_chunk_ops
+                || in_flight_bytes >= self.config.extract_budget_bytes
+            {
+                self.flush(
+                    &mut obj_ops,
+                    &mut content_ops,
+                    &mut state_rows,
+                    &mut text_ops,
+                )?;
+            }
+        }
+        self.flush(
+            &mut obj_ops,
+            &mut content_ops,
+            &mut state_rows,
+            &mut text_ops,
+        )?;
+        Ok(applied)
+    }
+
+    /// One upsert's full doc plan: object metadata doc, content-segment ops
+    /// (stale deletes first, then fresh segment upserts), the TextOutcome,
+    /// and the follow-up FileRecord.
+    fn build_file_docs(
+        &self,
+        plan: &PlanUpsert,
+    ) -> (SearchDoc, Vec<IndexOp>, TextOutcome, FileRecord) {
+        let display_path: String = plan.path.to_string_lossy().into_owned();
+        let file_name = plan
+            .path
+            .file_name()
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+        let ext = path_extension(&plan.path);
+
+        let mut fields = HashMap::with_capacity(4);
+        fields.insert(LexicalField::Name, file_name.clone());
+        fields.insert(LexicalField::Path, display_path.clone());
+        fields.insert(LexicalField::Extension, ext.clone());
+        fields.insert(LexicalField::Body, String::new());
+        let object_doc = SearchDoc {
+            object_id: ObjectId(plan.object_id),
+            parent_object_id: None,
+            fields,
+        };
+
+        let old = plan.old.unwrap_or(FileRecord::ZERO);
+        let old_seg_count = u64::from(old.seg_count);
+
+        let mut content_ops: Vec<IndexOp> = Vec::new();
+        // stale segment docs first, capped by MAX_SEGMENTS_PER_FILE so a
+        // corrupt state value can never mint a huge delete range
+        let stale_end = old_seg_count.min(u64::try_from(MAX_SEGMENTS_PER_FILE).unwrap_or(u64::MAX));
+        for seg_no in 0..stale_end {
+            content_ops.push(IndexOp::Delete(ObjectId(seg_doc_id(
+                plan.object_id,
+                seg_no,
+            ))));
+        }
+
+        let metadata_record = |seg_count: u32| FileRecord {
+            size: plan.size,
+            mtime_ms: plan.mtime_ms,
+            content_ver: STATE_VERSION,
+            parser_ver: PARSER_VERSION,
+            seg_count,
+        };
+        if !ext_supported(&ext) {
+            // binary/unknown kind: object-metadata only; drop any stale body
+            let text = if old_seg_count > 0 {
+                TextOutcome::Remove
+            } else {
+                TextOutcome::Nothing
+            };
+            return (object_doc, content_ops, text, metadata_record(0));
+        }
+
+        let extracted = match extract(&plan.path, &ext, &self.config.content) {
+            Ok(extracted) => extracted,
+            Err(e) => {
+                self.extract_errors.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(path = %plan.path.display(), error = %e, "extract failed");
+                // degrade to metadata-only doc; the TextStore body must go
+                // too when one existed before
+                let text = if old_seg_count > 0 {
+                    TextOutcome::Remove
+                } else {
+                    TextOutcome::Nothing
+                };
+                return (object_doc, content_ops, text, metadata_record(0));
+            }
+        };
+
+        let capped = extracted.segments.len().min(MAX_SEGMENTS_PER_FILE);
+        let mut body: Option<Vec<u8>> = None;
+        if capped > 0 {
+            for (seg_no, segment) in extracted.segments.iter().take(capped).enumerate() {
+                let seg_no = u64::try_from(seg_no).unwrap_or(u64::MAX);
+                let mut seg_fields = HashMap::with_capacity(4);
+                seg_fields.insert(LexicalField::Name, file_name.clone());
+                seg_fields.insert(LexicalField::Path, display_path.clone());
+                seg_fields.insert(LexicalField::Extension, ext.clone());
+                seg_fields.insert(LexicalField::Body, segment.clone());
+                content_ops.push(IndexOp::Upsert(SearchDoc {
+                    object_id: ObjectId(seg_doc_id(plan.object_id, seg_no)),
+                    parent_object_id: Some(ObjectId(plan.object_id)),
+                    fields: seg_fields,
+                }));
+            }
+            body = Some(extracted.segments[..capped].join("\n").into_bytes());
+        }
+        let text = match body {
+            Some(bytes) if !bytes.is_empty() => TextOutcome::Put(bytes),
+            _ if old_seg_count > 0 => TextOutcome::Remove,
+            _ => TextOutcome::Nothing,
+        };
+        (
+            object_doc,
+            content_ops,
+            text,
+            metadata_record(u32::try_from(capped).unwrap_or(u32::MAX)),
+        )
+    }
+
+    fn flush(
+        &self,
+        obj_ops: &mut Vec<IndexOp>,
+        content_ops: &mut Vec<IndexOp>,
+        state_rows: &mut Vec<(Vec<u8>, Vec<u8>)>,
+        text_ops: &mut Vec<(ContentId, TextOutcome)>,
+    ) -> Result<(), String> {
+        apply_bounded(self.object_backend.as_ref(), obj_ops, "object index")?;
+        apply_bounded(self.content_backend.as_ref(), content_ops, "content index")?;
+        for (id, outcome) in text_ops.drain(..) {
+            match outcome {
+                TextOutcome::Put(body) => {
+                    // Full-budget is a policy outcome, not a failure; the
+                    // chunked inverted index still carries every token.
+                    if let Err(e) = self.textstore.put(id, &body) {
+                        tracing::debug!(content = %id.0, error = %e, "textstore put skipped");
+                    }
+                }
+                TextOutcome::Remove => {
+                    if let Err(e) = self.textstore.delete(id) {
+                        tracing::debug!(content = %id.0, error = %e, "textstore delete skipped");
+                    }
+                }
+                TextOutcome::Nothing => {}
+            }
+        }
+        if !state_rows.is_empty() {
+            self.state
+                .put_batch(state_rows)
+                .map_err(|e| format!("engine state apply: {e}"))?;
+        }
+        obj_ops.clear();
+        content_ops.clear();
+        state_rows.clear();
+        Ok(())
+    }
+
+    /// Applies removals in bounded batches: object Delete → content segment
+    /// Deletes → textstore Delete → state remove.
+    fn apply_removes(&self, removes: &[PlanRemove]) -> Result<(), String> {
+        let chunk = self.config.ingest_chunk_ops.max(4);
+        for block in removes.chunks(chunk) {
+            let mut obj_ops: Vec<IndexOp> = Vec::with_capacity(block.len());
+            let mut content_ops: Vec<IndexOp> = Vec::new();
+            let mut state_keys: Vec<Vec<u8>> = Vec::with_capacity(block.len());
+            for plan in block {
+                obj_ops.push(IndexOp::Delete(ObjectId(plan.object_id)));
+                let stale = plan
+                    .seg_count
+                    .min(u32::try_from(MAX_SEGMENTS_PER_FILE).unwrap_or(u32::MAX));
+                for seg_no in 0..u64::from(stale) {
+                    content_ops.push(IndexOp::Delete(ObjectId(seg_doc_id(
+                        plan.object_id,
+                        seg_no,
+                    ))));
+                }
+                if stale > 0
+                    && let Err(e) = self.textstore.delete(ContentId(plan.object_id))
+                {
+                    tracing::debug!(
+                        content = %plan.object_id,
+                        error = %e,
+                        "textstore delete skipped"
+                    );
+                }
+                state_keys.push(file_key(self.root_id, plan.object_id));
+            }
+            apply_bounded(self.object_backend.as_ref(), &obj_ops, "object index")?;
+            apply_bounded(self.content_backend.as_ref(), &content_ops, "content index")?;
+            self.state
+                .remove_batch(&state_keys)
+                .map_err(|e| format!("engine state remove: {e}"))?;
+        }
+        Ok(())
+    }
+}
+
+/// Slices into backend-batch-sized windows so accumulated op vectors can
+/// never collide with MAX_BATCH_OPS (doc §52; the caller accumulates in
+/// chunk quanta — this is the second line of defense).
+fn apply_bounded(
+    backend: &dyn SearchBackend,
+    ops: &[IndexOp],
+    label: &'static str,
+) -> Result<(), String> {
+    for window in ops.chunks(MAX_BATCH_OPS) {
+        backend
+            .apply_batch(window)
+            .map_err(|e| format!("{label}: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Stable segment-doc identity: keyed by (file object id, segment no) so a
+/// rescan reproduces identical ids and upserts replace in place.
+#[must_use]
+pub fn seg_doc_id(object_id: u64, seg_no: u64) -> u64 {
+    let mut hash: u64 = 0x27d4_eb2f_1656_67c5 ^ object_id.rotate_left(17);
+    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    hash ^= seg_no.rotate_left(31);
+    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    hash ^ (hash >> 31)
+}
+
+/// Chunked exclusive-end scan of one root's `b'o' + be64(root)` file keys,
+/// decoded to (object_id, FileRecord) in ascending order. One refill is in
+/// memory at a time; `done` latches once a short chunk proves the range end.
+struct ChunkedScan<'a> {
+    store: &'a dyn EngineStateStore,
+    root: u64,
+    end: Vec<u8>,
+    next_start: u64,
+    buf: Vec<(Vec<u8>, Vec<u8>)>,
+    idx: usize,
+    chunk_rows: usize,
+    done: bool,
+}
+
+impl<'a> ChunkedScan<'a> {
+    fn new(
+        store: &'a dyn EngineStateStore,
+        root: u64,
+        chunk_rows: usize,
+    ) -> Result<Self, StateError> {
+        Ok(Self {
+            store,
+            root,
+            end: file_prefix_end(root),
+            next_start: 0,
+            buf: Vec::new(),
+            idx: 0,
+            chunk_rows,
+            done: false,
+        })
+    }
+
+    /// Next (object_id, record) in ascending key order, `None` at end.
+    fn next(&mut self) -> Result<Option<(u64, FileRecord)>, StateError> {
+        if self.idx >= self.buf.len() && !self.done {
+            self.refill()?;
+        }
+        if self.idx >= self.buf.len() {
+            return Ok(None);
+        }
+        let (key, value) = &self.buf[self.idx];
+        let record = FileRecord::decode(value)?;
+        let object_id = u64::from_be_bytes(
+            key[9..17]
+                .try_into()
+                .map_err(|_| StateError::Corrupt("file key truncated".into()))?,
+        );
+        self.idx += 1;
+        Ok(Some((object_id, record)))
+    }
+
+    fn refill(&mut self) -> Result<(), StateError> {
+        let start = file_key(self.root, self.next_start);
+        self.buf = self.store.scan_range(&start, &self.end, self.chunk_rows)?;
+        self.idx = 0;
+        if let Some((last_key, _)) = self.buf.last() {
+            let last_obj = u64::from_be_bytes(
+                last_key[9..17]
+                    .try_into()
+                    .map_err(|_| StateError::Corrupt("file key truncated".into()))?,
+            );
+            self.next_start = last_obj.saturating_add(1);
+        }
+        if self.buf.len() < self.chunk_rows {
+            self.done = true;
+        }
+        Ok(())
+    }
+}
+
+enum FileStat {
+    File { size: u64, mtime_ms: u64 },
+    Directory,
+    Other,
+}
+
+/// `symlink_metadata` keeps parity with the scanner: symlinks never index,
+/// hence `Other` (no follow, no potential escape out of the root).
+fn stat_file(path: &Path) -> Option<FileStat> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    let file_type = meta.file_type();
+    if file_type.is_symlink() {
+        return Some(FileStat::Other);
+    }
+    if file_type.is_dir() {
+        return Some(FileStat::Directory);
+    }
+    if !file_type.is_file() {
+        return Some(FileStat::Other);
+    }
+    Some(FileStat::File {
+        size: meta.len(),
+        mtime_ms: mtime_ms(meta.modified().ok()),
+    })
+}
+
+fn mtime_ms(modified: Option<SystemTime>) -> u64 {
+    modified
+        .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+fn path_extension(path: &Path) -> String {
+    path.extension()
+        .map_or_else(String::new, |ext| ext.to_string_lossy().into_owned())
+}
+
+/// Streaming merge-join feed: pushes (object_id, size, mtime, path) rows,
+/// bounded by the scan's own max_files cap (scan_tree stops feeding there).
+struct RowVisitor<'a> {
+    rows: &'a mut Vec<(ScanRow, PathBuf)>,
+}
+
+impl ps_fs::ScanVisitor for RowVisitor<'_> {
+    fn visit(&mut self, file: &ps_fs::ScannedFile) -> bool {
+        self.rows.push((
+            ScanRow {
+                object_id: path_object_id(&file.path),
+                size: file.size,
+                mtime_ms: mtime_ms(file.modified),
+            },
+            file.path.clone(),
+        ));
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::tmp_dir;
+    use crate::timed_test;
+    use ps_engine_state::{StateBackend, open_state_store};
+    use ps_search::backend::LexicalRequest;
+    use ps_search::memory_backend::MemoryBackend;
+    use ps_search::{FileTextStore, LexicalHit};
+
+    type ObjBackend = MemoryBackend;
+    type ContentBackend = MemoryBackend;
+
+    fn make_indexer(name: &str, root: &Path) -> Indexer<ObjBackend, ContentBackend> {
+        make_indexer_with(
+            name,
+            root,
+            IndexerConfig {
+                debounce_quiet: std::time::Duration::from_millis(50),
+                debounce_max: std::time::Duration::from_millis(200),
+                ..IndexerConfig::default()
+            },
+        )
+    }
+
+    /// Lets the debounce quiet window lapse so enqueued entries are due.
+    fn wait_quiet() {
+        std::thread::sleep(std::time::Duration::from_millis(90));
+    }
+
+    fn make_indexer_with(
+        name: &str,
+        root: &Path,
+        config: IndexerConfig,
+    ) -> Indexer<ObjBackend, ContentBackend> {
+        let dir = tmp_dir("ps-engine", name);
+        let store = open_state_store(StateBackend::Redb, &dir).expect("state store opens");
+        let textstore: Arc<dyn TextStore> =
+            Arc::new(FileTextStore::open(dir.join("textstore"), 64 * 1024 * 1024).expect("ts"));
+        Indexer::new(
+            1,
+            root.to_path_buf(),
+            Arc::new(ObjBackend::open(Path::new(":memory:")).expect("object backend")),
+            Arc::new(ContentBackend::open(Path::new(":memory:")).expect("content backend")),
+            Arc::from(store),
+            textstore,
+            config,
+        )
+    }
+
+    fn write_file(root: &Path, name: &str, body: impl AsRef<[u8]>) -> PathBuf {
+        let path = root.join(name);
+        std::fs::write(&path, body.as_ref()).expect("file write");
+        path
+    }
+
+    fn object_query(
+        indexer: &Indexer<ObjBackend, ContentBackend>,
+        q: &str,
+        k: usize,
+    ) -> Vec<LexicalHit> {
+        let request = LexicalRequest {
+            query: q.to_owned(),
+            top_k: k,
+            boosts: HashMap::new(),
+            filters: Vec::new(),
+        };
+        indexer
+            .object_backend
+            .search(&request)
+            .expect("object search")
+            .hits
+    }
+
+    fn content_hits(indexer: &Indexer<ObjBackend, ContentBackend>, q: &str, k: usize) -> Vec<u64> {
+        let request = LexicalRequest {
+            query: q.to_owned(),
+            top_k: k,
+            boosts: HashMap::new(),
+            filters: Vec::new(),
+        };
+        indexer
+            .content_backend
+            .search(&request)
+            .expect("content search")
+            .hits
+            .into_iter()
+            .map(|hit| hit.object_id.0)
+            .collect()
+    }
+
+    fn state_file_count(indexer: &Indexer<ObjBackend, ContentBackend>) -> usize {
+        let mut total = 0usize;
+        let mut cursor = 0u64;
+        let end = file_prefix_end(1);
+        loop {
+            let rows = indexer
+                .state
+                .scan_range(&file_key(1, cursor), &end, 1_000)
+                .expect("state scan");
+            let Some((last_key, _)) = rows.last() else {
+                break;
+            };
+            total += rows.len();
+            let last_obj = u64::from_be_bytes(last_key[9..17].try_into().expect("key"));
+            cursor = last_obj.saturating_add(1);
+            if rows.len() < 1_000 {
+                break;
+            }
+        }
+        total
+    }
+
+    timed_test!(seg_doc_id_is_deterministic_per_pair, 5, {
+        let first = seg_doc_id(7, 0);
+        assert_eq!(first, seg_doc_id(7, 0));
+        assert_ne!(first, seg_doc_id(7, 1));
+        assert_ne!(first, seg_doc_id(8, 0));
+        assert_ne!(seg_doc_id(u64::MAX, u64::MAX), seg_doc_id(u64::MAX, 0));
+        assert_ne!(seg_doc_id(0, 0), seg_doc_id(0, 1));
+    });
+
+    timed_test!(enqueue_drops_outside_and_hidden_then_coalesces, 5, {
+        let root = tmp_dir("enqueue", "root");
+        let child = root.join("child.txt");
+        let outside = root.with_file_name("elsewhere-file.txt");
+
+        let indexer = make_indexer("enqueue", &root);
+        indexer.enqueue(&[]);
+        assert_eq!(indexer.pending_len(), 0);
+
+        indexer.enqueue(&[
+            (child.clone(), PendingKind::Touch),
+            (outside.clone(), PendingKind::Touch),
+            (child.clone(), PendingKind::Gone),
+        ]);
+        assert_eq!(
+            indexer.pending_len(),
+            1,
+            "outside-root drops; last event kind stands"
+        );
+        assert_eq!(
+            indexer.drain_pending_for_test(),
+            vec![(child, PendingKind::Gone)]
+        );
+    });
+
+    timed_test!(debounce_collapses_edit_burst_into_one_pass, 10, {
+        let root = tmp_dir("debounce-burst", "root");
+        let path = write_file(&root, "typing.txt", "draft");
+        let indexer = make_indexer("debounce-burst", &root);
+
+        // rapid burst: 12 edits inside the quiet window (last_seen keeps
+        // sliding), coalesce to a single entry whose kind stays Touch
+        for i in 0..12 {
+            std::fs::write(&path, format!("draft {i}")).unwrap();
+            indexer.enqueue(&[(path.clone(), PendingKind::Touch)]);
+        }
+        assert_eq!(indexer.pending_len(), 1, "same path coalesces");
+        // not due: quiet window still open
+        assert_eq!(indexer.process_pending().unwrap(), 0);
+        wait_quiet();
+        // one pass, one upsert
+        assert_eq!(indexer.process_pending().unwrap(), 1);
+        assert_eq!(state_file_count(&indexer), 1);
+        assert!(
+            !content_hits(&indexer, "draft 11", 10).is_empty(),
+            "latest content indexed"
+        );
+        // empty map after applies
+        assert_eq!(indexer.pending_len(), 0);
+    });
+
+    timed_test!(debounce_max_bounds_starvation, 10, {
+        // quiet stays open (events keep sliding last_seen) but max-wait
+        // forces at-least-once indexing while the file keeps changing:
+        // 60ms event cadence < quiet window; every enqueue re-arms quiet,
+        // so only the debounce_max bound (200ms) can fire
+        let root = tmp_dir("debounce-max", "root");
+        let path = write_file(&root, "live.txt", "v0");
+        let indexer = make_indexer("debounce-max", &root);
+
+        let mut observed = 0u64;
+        for i in 0..8 {
+            std::fs::write(&path, format!("v{i}")).unwrap();
+            indexer.enqueue(&[(path.clone(), PendingKind::Touch)]);
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            observed += indexer.process_pending().unwrap();
+        }
+        assert!(observed >= 1, "starvation bound must apply, got {observed}");
+        assert!(
+            observed <= 8,
+            "bound must not fire per event, got {observed}"
+        );
+        let _ = indexer.process_pending().unwrap();
+        assert!(state_file_count(&indexer) >= 1);
+    });
+
+    timed_test!(reconcile_cadence_sweeps_without_events, 10, {
+        let root = tmp_dir("cadence", "root");
+        write_file(&root, "seed.txt", "seed content");
+        let indexer = make_indexer("cadence", &root);
+        // first pass: registered roots carry the startup reconcile flag
+        // (register_root marks it) — seed binds through reconcile
+        indexer.mark_needs_reconcile();
+        assert_eq!(indexer.process_pending().unwrap(), 1);
+        assert_eq!(state_file_count(&indexer), 1);
+        // remove the seed WITHOUT any watcher event: only the periodic
+        // sweep can notice
+        std::fs::remove_file(root.join("seed.txt")).unwrap();
+        indexer.force_reconcile_due_for_test();
+        let processed = indexer.process_pending().unwrap();
+        assert!(
+            processed >= 1,
+            "cadence sweep tombstones, processed={processed}"
+        );
+        assert_eq!(state_file_count(&indexer), 0);
+    });
+
+    timed_test!(enqueue_overflow_marks_reconcile, 5, {
+        let root = tmp_dir("overflow", "root");
+        write_file(&root, "one.txt", b"first");
+        write_file(&root, "two.txt", b"second");
+        write_file(&root, "three.txt", b"third");
+        let indexer = make_indexer_with(
+            "overflow",
+            &root,
+            IndexerConfig {
+                max_pending: 2,
+                ..IndexerConfig::default()
+            },
+        );
+        indexer.enqueue(&[
+            (root.join("one.txt"), PendingKind::Touch),
+            (root.join("two.txt"), PendingKind::Gone),
+            (root.join("three.txt"), PendingKind::Touch),
+        ]);
+        assert!(indexer.pending_overflow(), "overflow drops new events");
+        assert_eq!(indexer.pending_len(), 2);
+        // reconcile route restores full consistency over all 3 files
+        let processed = indexer.process_pending().expect("pass works");
+        assert_eq!(processed, 3);
+        assert!(!indexer.pending_overflow(), "overflow consumed");
+        assert_eq!(state_file_count(&indexer), 3);
+        // ran as reconcile, so the drop-shadowed three.txt is indexed too
+        assert_eq!(object_query(&indexer, "three", 10).len(), 1);
+    });
+
+    timed_test!(process_pending_reports_reconcile, 5, {
+        let root = tmp_dir("pending-report", "root");
+        let indexer = make_indexer("pending-report", &root);
+        indexer.mark_needs_reconcile();
+        let processed = indexer.process_pending().expect("pass works");
+        assert_eq!(processed, 0, "empty root converges via reconcile");
+    });
+
+    timed_test!(reconcile_new_root_binds_all_three_planes, 30, {
+        let root = tmp_dir("reconcile-new", "root");
+        write_file(&root, "alpha.txt", "alpha beta gamma text");
+        write_file(&root, "zeta.md", "second file body");
+        let indexer = make_indexer("reconcile-new", &root);
+
+        let report = indexer.reconcile().expect("first reconcile");
+        assert_eq!(report.files_seen, 2);
+        assert_eq!(report.upserted, 2);
+        assert_eq!(report.deleted, 0);
+        assert!(!report.truncated);
+        assert_eq!(indexer.indexed_files(), 2);
+
+        // object plane: metadata searchable, stable id from path
+        let path = root.join("alpha.txt");
+        let obj_id = path_object_id(&path);
+        let hits = object_query(&indexer, "alpha", 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].object_id.0, obj_id);
+        assert!(hits[0].parent.is_none());
+        assert_eq!(hits[0].name, "alpha.txt");
+
+        // content plane: segment docs fold to the parent file
+        let segs = content_hits(&indexer, "gamma", 10);
+        assert_eq!(segs.len(), 1);
+        let request = LexicalRequest {
+            query: "gamma".into(),
+            top_k: 10,
+            boosts: HashMap::new(),
+            filters: Vec::new(),
+        };
+        let hit = &indexer.content_backend.search(&request).unwrap().hits[0];
+        assert_eq!(hit.parent, Some(ObjectId(obj_id)));
+
+        // TextStore carries the joined body
+        let body = indexer.textstore.get(ContentId(obj_id)).expect("body");
+        assert_eq!(std::str::from_utf8(&body).unwrap(), "alpha beta gamma text");
+
+        // engine state: one FileRecord with fresh flags and correct count
+        assert_eq!(state_file_count(&indexer), 2);
+        let record = indexer.state_record(obj_id).expect("state read").unwrap();
+        assert!(record.is_fresh(record.size, record.mtime_ms));
+        assert_eq!(record.size, u64::try_from(body.len()).unwrap());
+    });
+
+    timed_test!(reconcile_rerun_is_idempotent, 30, {
+        let root = tmp_dir("reconcile-idem", "root");
+        write_file(&root, "stable.txt", "nothing changed");
+        let indexer = make_indexer("reconcile-idem", &root);
+        let first = indexer.reconcile().expect("first");
+        assert_eq!(first.upserted, 1);
+        let second = indexer.reconcile().expect("second");
+        assert_eq!(second.upserted, 0, "fresh skip");
+        assert_eq!(second.deleted, 0);
+        assert_eq!(state_file_count(&indexer), 1);
+    });
+
+    timed_test!(reconcile_tombstones_removed_files_everywhere, 30, {
+        let root = tmp_dir("reconcile-gone", "root");
+        let path = write_file(&root, "doomed.txt", "vanish soon");
+        write_file(&root, "stable.txt", "keep me");
+        let indexer = make_indexer("reconcile-gone", &root);
+        indexer.reconcile().unwrap();
+        let doomed_id = path_object_id(&path);
+
+        std::fs::remove_file(&path).unwrap();
+        let report = indexer.reconcile().unwrap();
+        assert_eq!(report.deleted, 1);
+        assert_eq!(report.upserted, 0);
+
+        assert!(
+            object_query(&indexer, "doomed", 10).is_empty(),
+            "object doc removed"
+        );
+        assert!(
+            content_hits(&indexer, "vanish", 10).is_empty(),
+            "segments removed"
+        );
+        assert!(
+            !indexer.textstore.exists(ContentId(doomed_id)).unwrap(),
+            "body removed"
+        );
+        assert_eq!(state_file_count(&indexer), 1, "state row removed");
+    });
+
+    timed_test!(
+        reconcile_tombstone_content_when_file_renamed_to_binary_ext,
+        30,
+        {
+            let root = tmp_dir("reconcile-demote", "root");
+            let path = write_file(&root, "demoted.txt", "was text once");
+            let indexer = make_indexer("reconcile-demote", &root);
+            indexer.reconcile().unwrap();
+            let obj_id = path_object_id(&path);
+            assert!(!content_hits(&indexer, "once", 10).is_empty());
+
+            // rename txt -> bin: new index rows for a binary kind; the old
+            // text body + old segments must disappear
+            let renamed = root.join("demoted.bin");
+            std::fs::rename(&path, &renamed).unwrap();
+            let report = indexer.reconcile().unwrap();
+            assert_eq!(report.deleted, 1); // old path object
+            assert_eq!(report.upserted, 1); // new path object
+            assert_eq!(object_query(&indexer, "demoted", 10).len(), 1);
+            assert!(
+                content_hits(&indexer, "once", 10).is_empty(),
+                "stale segments gone"
+            );
+            assert!(
+                !indexer.textstore.exists(ContentId(obj_id)).unwrap(),
+                "stale body gone"
+            );
+        }
+    );
+
+    timed_test!(reconcile_reextracts_when_only_mtime_changes, 30, {
+        let root = tmp_dir("reconcile-mtime", "root");
+        let path = write_file(&root, "touched.txt", "untouched text");
+        let indexer = make_indexer("reconcile-mtime", &root);
+        indexer.reconcile().unwrap();
+        let obj_id = path_object_id(&path);
+
+        // forge a state bump: same size, same content_ver, later mtime
+        let old = indexer.state_record(obj_id).expect("state read").unwrap();
+        let forged = FileRecord {
+            mtime_ms: old.mtime_ms.saturating_add(1),
+            ..old
+        };
+        indexer
+            .state
+            .put_batch(&[(file_key(1, obj_id), forged.encode().to_vec())])
+            .expect("forge record");
+        // second reconcile sees the stale record and re-extracts
+        let report = indexer.reconcile().unwrap();
+        assert_eq!(report.upserted, 1, "mtime-only change still reworks");
+        let after = indexer.state_record(obj_id).expect("state read").unwrap();
+        assert!(
+            after.is_fresh(after.size, after.mtime_ms),
+            "record re-anchored to the real file stat"
+        );
+        assert_eq!(
+            after.mtime_ms, old.mtime_ms,
+            "real mtime, not the forged one"
+        );
+    });
+
+    timed_test!(binary_extension_indexes_object_doc_without_segments, 30, {
+        let root = tmp_dir("reconcile-binary", "root");
+        write_file(&root, "photo.bin", [0u8, 1, 2, 3, 0xff, 0xfe, 0xfd, 0x7f]);
+        let indexer = make_indexer("reconcile-binary", &root);
+        let report = indexer.reconcile().unwrap();
+        assert_eq!(report.upserted, 1);
+
+        assert_eq!(object_query(&indexer, "photo", 10).len(), 1);
+        let backend_stats = indexer.content_backend.stats().unwrap();
+        assert_eq!(backend_stats.doc_count, 0, "no segment docs for binaries");
+    });
+
+    timed_test!(segment_cap_truncates_and_textstore_joins_capped, 30, {
+        let root = tmp_dir("reconcile-cap", "root");
+        // every paragraph is exactly chunk_chars long: one segment per line
+        let mut payload = String::with_capacity(7 * 5_000);
+        for idx in 0..5_000 {
+            payload.push_str(&format!("pg{idx:04}"));
+            payload.push('\n');
+        }
+        let path = write_file(&root, "huge.txt", payload.as_bytes());
+        let indexer = make_indexer_with(
+            "reconcile-cap",
+            &root,
+            IndexerConfig {
+                content: ContentLimits {
+                    max_file_bytes: 64 * 1024,
+                    chunk_chars: 6,
+                },
+                ..IndexerConfig::default()
+            },
+        );
+        let report = indexer.reconcile().unwrap();
+        assert_eq!(report.upserted, 1);
+
+        let obj_id = path_object_id(&path);
+        let record = indexer.state_record(obj_id).expect("state read").unwrap();
+        assert_eq!(
+            usize::try_from(record.seg_count).unwrap_or(0),
+            MAX_SEGMENTS_PER_FILE,
+            "segment docs capped"
+        );
+        let body = indexer.textstore.get(ContentId(obj_id)).expect("body");
+        let joined = std::str::from_utf8(&body).unwrap();
+        assert_eq!(joined.split('\n').count(), MAX_SEGMENTS_PER_FILE);
+        assert!(joined.len() < payload.len(), "body capped with segments");
+        // first MAX segments retained, in order
+        assert!(joined.starts_with("pg0000\npg0001\n"));
+    });
+
+    timed_test!(extraction_truncation_stills_indexes_bounded_prefix, 30, {
+        let root = tmp_dir("reconcile-trunc", "root");
+        let big = "x".repeat(4_096);
+        let path = write_file(&root, "big.log", big.as_bytes());
+        let indexer = make_indexer_with(
+            "reconcile-trunc",
+            &root,
+            IndexerConfig {
+                content: ContentLimits {
+                    max_file_bytes: 64,
+                    chunk_chars: 32,
+                },
+                ..IndexerConfig::default()
+            },
+        );
+        let report = indexer.reconcile().unwrap();
+        assert_eq!(report.upserted, 1);
+
+        let obj_id = path_object_id(&path);
+        let record = indexer.state_record(obj_id).expect("state read").unwrap();
+        let body = indexer.textstore.get(ContentId(obj_id)).expect("body");
+        // 64 truncated bytes split into two 32-char chunks joined by '\n'
+        assert_eq!(
+            std::str::from_utf8(&body).expect("utf8").len(),
+            65,
+            "bounded body"
+        );
+        assert!(record.is_fresh(record.size, record.mtime_ms));
+        assert_eq!(record.seg_count, 2, "two bounded chunks");
+    });
+
+    timed_test!(pending_touch_then_gone_converges_like_reconcile, 30, {
+        let root = tmp_dir("pending-flow", "root");
+        let path = write_file(&root, "lifecycle.txt", "alpha omega");
+        let indexer = make_indexer("pending-flow", &root);
+        let obj_id = path_object_id(&path);
+
+        indexer.enqueue(&[(path.clone(), PendingKind::Touch)]);
+        wait_quiet();
+        assert_eq!(indexer.process_pending().unwrap(), 1);
+        assert_eq!(state_file_count(&indexer), 1);
+        assert!(!content_hits(&indexer, "omega", 10).is_empty());
+
+        // unchanged Touch is a no-op (fresh check)
+        indexer.enqueue(&[(path.clone(), PendingKind::Touch)]);
+        wait_quiet();
+        assert_eq!(indexer.process_pending().unwrap(), 0);
+
+        // delete: Gone removes every plane
+        std::fs::remove_file(&path).unwrap();
+        indexer.enqueue(&[(path.clone(), PendingKind::Gone)]);
+        wait_quiet();
+        assert_eq!(indexer.process_pending().unwrap(), 1);
+        assert_eq!(state_file_count(&indexer), 0);
+        assert!(content_hits(&indexer, "omega", 10).is_empty());
+        assert!(!indexer.textstore.exists(ContentId(obj_id)).unwrap());
+
+        // recreate at the same path: Touch again, fresh index
+        write_file(&root, "lifecycle.txt", "rebirth");
+        indexer.enqueue(&[(path, PendingKind::Touch)]);
+        wait_quiet();
+        assert_eq!(indexer.process_pending().unwrap(), 1);
+        assert_eq!(state_file_count(&indexer), 1);
+        assert!(!content_hits(&indexer, "rebirth", 10).is_empty());
+    });
+
+    timed_test!(persisted_reconcile_flag_cleared_after_success, 30, {
+        let root = tmp_dir("reconcile-flag", "root");
+        write_file(&root, "witness.txt", "flag test");
+        let indexer = make_indexer("reconcile-flag", &root);
+        let store = &indexer.state;
+        store
+            .put_batch(&[(crate::state::root_key(1).to_vec(), vec![1])])
+            .unwrap();
+        assert!(
+            state_get_root(store.as_ref(), 1)
+                .unwrap()
+                .unwrap()
+                .needs_reconcile
+        );
+        let report = indexer.reconcile().unwrap();
+        assert_eq!(report.upserted, 1);
+        assert!(
+            !state_get_root(store.as_ref(), 1)
+                .unwrap()
+                .unwrap()
+                .needs_reconcile
+        );
+    });
+
+    timed_test!(reconcile_on_missing_root_tombstones_all_files, 30, {
+        let root = tmp_dir("reconcile-missing", "root");
+        write_file(&root, "start.txt", "first");
+        let indexer = make_indexer("reconcile-missing", &root);
+        indexer.reconcile().unwrap();
+        assert_eq!(state_file_count(&indexer), 1);
+
+        std::fs::remove_dir_all(&root).unwrap();
+        let report = indexer.reconcile().unwrap();
+        assert_eq!(report.files_seen, 0);
+        assert_eq!(report.deleted, 1);
+        assert_eq!(state_file_count(&indexer), 0);
+        assert_eq!(indexer.indexed_files(), 0);
+    });
+}

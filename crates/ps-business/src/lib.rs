@@ -398,6 +398,13 @@ impl BusinessStore {
         Ok(changed > 0)
     }
 
+    pub fn remove_source_root(&self, id: i64) -> Result<bool> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM source_roots WHERE id = ?1", [id])?;
+        Ok(changed > 0)
+    }
+
     // ---- backup ----
 
     /// Consistent snapshot into `target_file` while the store stays usable
@@ -584,6 +591,10 @@ mod tests {
         assert!(store.set_source_root_enabled(id, false).unwrap());
         assert!(!store.list_source_roots().unwrap()[0].enabled);
         assert!(!store.set_source_root_enabled(id + 999, false).unwrap());
+        assert!(!store.remove_source_root(id + 999).unwrap());
+        assert!(store.remove_source_root(id).unwrap());
+        assert!(!store.remove_source_root(id).unwrap());
+        assert!(store.list_source_roots().unwrap().is_empty());
     }
 
     #[test]

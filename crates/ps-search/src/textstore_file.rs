@@ -1,0 +1,268 @@
+//! File-backed TextStore (authority doc §35.3): extracted bodies live
+//! out-of-index in `textstore/` as one compressed/inline file per content id,
+//! sharded by id byte. Hard byte budget (doc §37/§52); accounting rebuilds by
+//! scanning shards on open, so a killed daemon recomputes usage exactly.
+//! Writes are tmp-file + rename: crash leaves either the old or no record.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use super::ContentId;
+use super::textstore::{TextResult, TextStore, TextStoreError};
+
+const SHARD_DIRS: u32 = 256;
+const FILE_SUFFIX: &str = "bin";
+
+struct Inner {
+    used: u64,
+}
+
+pub struct FileTextStore {
+    root: PathBuf,
+    max_bytes: u64,
+    inner: Mutex<Inner>,
+}
+
+impl FileTextStore {
+    /// Opens (or creates) the store directory and recomputes accounting.
+    /// Stale tmp files from crashed writes are dropped.
+    pub fn open(dir: impl Into<PathBuf>, max_bytes: u64) -> TextResult<Self> {
+        let root = dir.into();
+        fs::create_dir_all(&root).map_err(TextStoreError::from_io)?;
+        let mut used = 0u64;
+        for shard in shard_entries(&root)? {
+            for entry in dir_entries(&shard)? {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.ends_with(".tmp") {
+                    // crashed rename leftover: never a valid record
+                    let _ = fs::remove_file(entry.path());
+                    continue;
+                }
+                if !name.ends_with(FILE_SUFFIX) {
+                    continue;
+                }
+                let meta = entry.metadata().map_err(TextStoreError::from_io)?;
+                used += meta.len();
+            }
+        }
+        Ok(Self {
+            root,
+            max_bytes,
+            inner: Mutex::new(Inner { used }),
+        })
+    }
+
+    fn path_of(&self, id: ContentId) -> (PathBuf, PathBuf) {
+        let shard = (id.0 % u64::from(SHARD_DIRS)) as u32;
+        let dir = self.root.join(format!("{shard:02x}"));
+        let file = dir.join(format!("{:016x}.{FILE_SUFFIX}", id.0));
+        (dir, file)
+    }
+}
+
+fn shard_entries(root: &Path) -> TextResult<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(root).map_err(TextStoreError::from_io)? {
+        let entry = entry.map_err(TextStoreError::from_io)?;
+        if entry.file_type().map_err(TextStoreError::from_io)?.is_dir() {
+            out.push(entry.path());
+        }
+    }
+    Ok(out)
+}
+
+fn dir_entries(dir: &Path) -> TextResult<Vec<fs::DirEntry>> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir).map_err(TextStoreError::from_io)? {
+        out.push(entry.map_err(TextStoreError::from_io)?);
+    }
+    Ok(out)
+}
+
+impl TextStore for FileTextStore {
+    fn put(&self, id: ContentId, body: &[u8]) -> TextResult<()> {
+        let len = u64::try_from(body.len())
+            .map_err(|_| TextStoreError::Other("body length exceeds u64".into()))?;
+        let mut inner = self.inner.lock().map_err(|_| TextStoreError::poisoned())?;
+        let prior = used_of_file(&self.path_of(id).1);
+        let needed = inner
+            .used
+            .checked_sub(prior)
+            .and_then(|rest| rest.checked_add(len));
+        let Some(needed) = needed else {
+            return Err(TextStoreError::Other("usage accounting overflow".into()));
+        };
+        if needed > self.max_bytes {
+            return Err(TextStoreError::Full {
+                needed,
+                available: self.max_bytes.saturating_sub(inner.used),
+            });
+        }
+        let (dir, file) = self.path_of(id);
+        fs::create_dir_all(&dir).map_err(TextStoreError::from_io)?;
+        let tmp = dir.join(format!("{:016x}.{FILE_SUFFIX}.tmp", id.0));
+        {
+            let mut out = fs::File::create(&tmp).map_err(TextStoreError::from_io)?;
+            std::io::Write::write_all(&mut out, body).map_err(TextStoreError::from_io)?;
+            out.sync_all().map_err(TextStoreError::from_io)?;
+        }
+        fs::rename(&tmp, &file).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            TextStoreError::from_io(e)
+        })?;
+        // commit point: the renamed file is now authoritative
+        inner.used = needed;
+        Ok(())
+    }
+
+    fn get(&self, id: ContentId) -> TextResult<Vec<u8>> {
+        let (_, file) = self.path_of(id);
+        match fs::read(&file) {
+            Ok(data) => Ok(data),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(TextStoreError::NotFound(id)),
+            Err(e) => Err(TextStoreError::from_io(e)),
+        }
+    }
+
+    fn delete(&self, id: ContentId) -> TextResult<()> {
+        let (_, file) = self.path_of(id);
+        let prior = used_of_file(&file);
+        match fs::remove_file(&file) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(TextStoreError::from_io(e)),
+        }
+        let mut inner = self.inner.lock().map_err(|_| TextStoreError::poisoned())?;
+        inner.used = inner.used.saturating_sub(prior);
+        Ok(())
+    }
+
+    fn exists(&self, id: ContentId) -> TextResult<bool> {
+        let (_, file) = self.path_of(id);
+        file.try_exists().map_err(TextStoreError::from_io)
+    }
+
+    fn used_bytes(&self) -> u64 {
+        self.inner.lock().map_or(u64::MAX, |inner| inner.used)
+    }
+
+    fn max_bytes(&self) -> u64 {
+        self.max_bytes
+    }
+}
+
+fn used_of_file(file: &Path) -> u64 {
+    file.metadata().map_or(0, |m| m.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::textstore::TextStore;
+    use std::path::PathBuf;
+
+    fn tmp_dir(name: &str) -> PathBuf {
+        let run = format!(
+            "{name}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        );
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("_tmp")
+            .join("tests")
+            .join("ps-search-textstore")
+            .join(run);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn put_get_delete_roundtrip() {
+        let dir = tmp_dir("roundtrip");
+        let store = FileTextStore::open(&dir, 1024).unwrap();
+        let id = ContentId(7);
+        assert!(!store.exists(id).unwrap());
+        store.put(id, b"hello body").unwrap();
+        assert!(store.exists(id).unwrap());
+        assert_eq!(store.get(id).unwrap(), b"hello body");
+        assert_eq!(store.used_bytes(), 10);
+        store.delete(id).unwrap();
+        assert!(!store.exists(id).unwrap());
+        assert!(store.get(id).is_err());
+    }
+
+    #[test]
+    fn budget_bounds_enforced() {
+        let dir = tmp_dir("budget");
+        let store = FileTextStore::open(&dir, 8).unwrap();
+        store.put(ContentId(1), b"12345678").unwrap();
+        assert!(matches!(
+            store.put(ContentId(2), b"9"),
+            Err(TextStoreError::Full { .. })
+        ));
+        store.delete(ContentId(1)).unwrap();
+        store.put(ContentId(2), b"9").unwrap();
+        store.put(ContentId(2), b"12345678").unwrap();
+        assert_eq!(store.used_bytes(), 8, "replacement accounting is exact");
+        // oversized single body cannot exceed the whole budget
+        let fresh = FileTextStore::open(tmp_dir("budget2"), 4).unwrap();
+        assert!(matches!(
+            fresh.put(ContentId(3), b"12345"),
+            Err(TextStoreError::Full { .. })
+        ));
+    }
+
+    #[test]
+    fn accounting_survives_restart() {
+        let dir = tmp_dir("restart");
+        {
+            let store = FileTextStore::open(&dir, 4096).unwrap();
+            store.put(ContentId(100), b"body-100").unwrap();
+            store.put(ContentId(200), b"body-200-plus").unwrap();
+        }
+        // reopen recomputes from disk, tmp artifacts cleaned
+        fs::write(
+            dir.join("64")
+                .join(format!("{:016x}.{}.tmp", 999, FILE_SUFFIX)),
+            b"crash",
+        )
+        .unwrap();
+        let store = FileTextStore::open(&dir, 4096).unwrap();
+        assert_eq!(store.used_bytes(), 8 + 13);
+        assert!(store.exists(ContentId(100)).unwrap());
+        assert_eq!(store.get(ContentId(200)).unwrap(), b"body-200-plus");
+        assert!(!store.exists(ContentId(999)).unwrap(), "tmp removed");
+    }
+
+    #[test]
+    fn delete_missing_is_ok() {
+        let store = FileTextStore::open(tmp_dir("delmiss"), 10).unwrap();
+        store.delete(ContentId(4_242)).unwrap();
+        assert_eq!(store.used_bytes(), 0);
+    }
+
+    #[test]
+    fn thousand_ids_shard_into_many_dirs() {
+        let dir = tmp_dir("shards");
+        let store = FileTextStore::open(&dir, 64 * 1024).unwrap();
+        for (i, payload) in (0..300u64)
+            .map(|i| (i, format!("payload-{i}")))
+            .collect::<Vec<_>>()
+        {
+            store.put(ContentId(i), payload.as_bytes()).unwrap();
+        }
+        let expected: u64 = (0..300u64)
+            .map(|i| format!("payload-{i}").len() as u64)
+            .sum();
+        assert_eq!(store.used_bytes(), expected);
+        // spot-check across shard boundaries
+        assert_eq!(store.get(ContentId(0)).unwrap(), b"payload-0");
+        assert_eq!(store.get(ContentId(255)).unwrap(), b"payload-255");
+        assert_eq!(store.get(ContentId(256)).unwrap(), b"payload-256");
+    }
+}

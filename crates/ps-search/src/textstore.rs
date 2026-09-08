@@ -21,6 +21,16 @@ pub enum TextStoreError {
 
 pub type TextResult<T> = std::result::Result<T, TextStoreError>;
 
+impl TextStoreError {
+    pub(crate) fn from_io(err: std::io::Error) -> Self {
+        Self::Other(err.to_string())
+    }
+
+    pub(crate) fn poisoned() -> Self {
+        Self::Other("text store lock poisoned".into())
+    }
+}
+
 /// Hard byte budget keeper: caches/stores must declare a max (doc §37).
 pub trait TextStore: Send + Sync {
     fn put(&self, id: ContentId, body: &[u8]) -> TextResult<()>;

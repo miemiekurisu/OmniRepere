@@ -139,6 +139,18 @@ impl eframe::App for App {
                 Response::Bye => {
                     self.status_text = "daemon stopping…".into();
                 }
+                Response::Ack { message } => {
+                    self.status_text = format!("ack: {message}");
+                }
+                Response::RootList { roots } => {
+                    self.status_text = format!("{} roots configured", roots.len());
+                }
+                Response::IndexInfo { status } => {
+                    self.status_text = format!(
+                        "index: {} object docs, {} content docs, paused={}",
+                        status.object_docs, status.content_docs, status.paused
+                    );
+                }
             }
         }
         egui::CentralPanel::default().show(ui, |ui| {

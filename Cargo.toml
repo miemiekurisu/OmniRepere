@@ -31,6 +31,8 @@ toml = "0.9"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4", features = ["derive"] }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+crc32fast = { version = "1.5", default-features = false, features = ["std"] }
 
 ps-domain = { path = "crates/ps-domain" }
 ps-config = { path = "crates/ps-config" }
