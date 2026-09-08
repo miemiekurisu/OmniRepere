@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -111,6 +111,19 @@ struct RootRuntime {
     indexer: Arc<Indexer<TantivyBackend, TantivyBackend>>,
     watcher: Option<ChangeSource>,
     pump: Option<JoinHandle<()>>,
+    /// True while the async attach thread is still running (watcher start
+    /// includes a full-tree scan on poll backends).
+    attaching: bool,
+}
+
+/// Concurrent attach scans allowed (bounded threads; cold start over slow
+/// mounts cannot stack unbounded CIFS readers).
+const MAX_ATTACH_THREADS: usize = 4;
+
+/// Attach-concurrency gate; process-wide by design (one engine per daemon).
+fn attach_gate() -> &'static AtomicUsize {
+    static GATE: std::sync::OnceLock<AtomicUsize> = std::sync::OnceLock::new();
+    GATE.get_or_init(|| AtomicUsize::new(0))
 }
 
 /// (root_id, planner) pairs for the maintenance loop: watchdogs must never
@@ -736,7 +749,7 @@ impl Engine {
     /// Idempotent per root id; a watcher failure degrades to reconcile-only
     /// mode (the maintenance tick re-derives everything from the scan).
     pub fn register_root(
-        &self,
+        self: &Arc<Self>,
         root_id: u64,
         root_path: PathBuf,
         watch: WatchMode,
@@ -753,85 +766,146 @@ impl Engine {
                 .indexers
                 .lock()
                 .map_err(|_| "indexer registry poisoned".to_string())?;
-            if registry.contains_key(&root_id) {
-                return Ok(());
-            }
-            let indexer = Arc::new(Indexer::new(
-                root_id,
-                root_path.clone(),
-                self.object.shared(),
-                self.content.shared(),
-                Arc::clone(&self.state),
-                Arc::clone(&self.textstore),
-                root_config,
-            ));
-            indexer.mark_needs_reconcile();
-            registry.insert(
-                root_id,
-                RootRuntime {
-                    indexer: Arc::clone(&indexer),
-                    watcher: None,
-                    pump: None,
-                },
-            );
-            indexer
-        };
-
-        // Phase 2 (no lock held): watcher start + pump spawn.
-        let (mut watcher, watch_backend) = match ChangeSource::start(&root_path, watch, queue_cap) {
-            Ok((source, backend)) => (Some(source), backend),
-            Err(e) => {
-                tracing::warn!(
-                    root = root_id,
-                    path = %root_path.display(),
-                    error = %e,
-                    "watcher unavailable; degrade to reconcile-only mode"
+            if let Some(existing) = registry.get(&root_id) {
+                // idempotent, or retry when an earlier attach attempt was
+                // gate-blocked and left the placeholder without a watcher
+                if existing.attaching || existing.watcher.is_some() {
+                    return Ok(());
+                }
+                Arc::clone(&existing.indexer)
+            } else {
+                let indexer = Arc::new(Indexer::new(
+                    root_id,
+                    root_path.clone(),
+                    self.object.shared(),
+                    self.content.shared(),
+                    Arc::clone(&self.state),
+                    Arc::clone(&self.textstore),
+                    root_config,
+                ));
+                indexer.mark_needs_reconcile();
+                registry.insert(
+                    root_id,
+                    RootRuntime {
+                        indexer: Arc::clone(&indexer),
+                        watcher: None,
+                        pump: None,
+                        attaching: false,
+                    },
                 );
-                (None, "none")
+                indexer
             }
         };
 
-        let mut pump: Option<JoinHandle<()>> = None;
-        if let Some(source) = watcher.as_ref() {
-            let event_queue = Arc::clone(source.queue());
-            let reconcile = source.reconcile_flag();
-            let pump_indexer = Arc::clone(&indexer);
-            match std::thread::Builder::new()
-                .name(format!("ps-index-pump-{root_id}"))
-                .spawn(move || pump_loop(event_queue, reconcile, pump_indexer))
-            {
-                Ok(handle) => pump = Some(handle),
-                Err(e) => {
-                    tracing::warn!(root = root_id, error = %e, "pump spawn failed");
-                    // a bound queue nobody drains would stall semantics:
-                    // tear the watcher down; reconcile-only mode remains
-                    if let Some(mut source) = watcher.take() {
-                        source.stop();
+        // Phase 2 (no lock held, async): watcher START spells a FULL TREE
+        // WALK on poll backends — on CIFS that is minutes per root. Doing
+        // it inline starved the whole maintenance loop (IndexStatus, ticks,
+        // other roots' reconciles): ship it to a bounded attach thread.
+        // The gate caps concurrent attach scans so an N-root cold start
+        // cannot stack unbounded CIFS readers either.
+        let gate = attach_gate();
+        if gate.fetch_add(1, Ordering::SeqCst) >= MAX_ATTACH_THREADS {
+            gate.fetch_sub(1, Ordering::SeqCst);
+            return Ok(()); // placeholder stays; registry_step retries next tick
+        }
+        let attach_path = root_path.clone();
+        let attach_root_id = root_id;
+        let attach_watch = watch;
+        let attach_queue_cap = queue_cap;
+        let indexer_for_attach = Arc::clone(&indexer);
+        let engine_shared = Arc::downgrade(self);
+        let spawn_result = std::thread::Builder::new()
+            .name(format!("ps-index-attach-{root_id}"))
+            .spawn(move || {
+                let engine = match engine_shared.upgrade() {
+                    Some(engine) => engine,
+                    None => {
+                        gate.fetch_sub(1, Ordering::SeqCst);
+                        return;
+                    }
+                };
+                let (mut watcher, watch_backend) =
+                    match ChangeSource::start(&attach_path, attach_watch, attach_queue_cap) {
+                        Ok((source, backend)) => (Some(source), backend),
+                        Err(e) => {
+                            tracing::warn!(
+                                root = attach_root_id,
+                                path = %attach_path.display(),
+                                error = %e,
+                                "watcher unavailable; degrade to reconcile-only mode"
+                            );
+                            (None, "none")
+                        }
+                    };
+
+                let mut pump: Option<JoinHandle<()>> = None;
+                if let Some(source) = watcher.as_ref() {
+                    let event_queue = Arc::clone(source.queue());
+                    let reconcile = source.reconcile_flag();
+                    match std::thread::Builder::new()
+                        .name(format!("ps-index-pump-{attach_root_id}"))
+                        .spawn(move || pump_loop(event_queue, reconcile, indexer_for_attach))
+                    {
+                        Ok(handle) => pump = Some(handle),
+                        Err(e) => {
+                            tracing::warn!(root = attach_root_id, error = %e, "pump spawn failed");
+                            if let Some(mut source) = watcher.take() {
+                                source.stop();
+                            }
+                        }
                     }
                 }
-            }
-        }
 
-        // Phase 3 (registry lock held, bounded): attach. If the root was
-        // unregistered while we were building, drop the watcher — the
-        // root is gone and nothing leaks.
-        let mut registry = self
-            .indexers
-            .lock()
-            .map_err(|_| "indexer registry poisoned".to_string())?;
-        if let Some(runtime) = registry.get_mut(&root_id) {
-            runtime.watcher = watcher;
-            runtime.pump = pump;
-            tracing::info!(root = root_id, path = %root_path.display(), watch = watch_backend, "root registered");
-        } else {
-            drop(registry);
-            if let Some(mut source) = watcher {
-                source.stop();
-            }
-            tracing::info!(
+                // Phase 3 (registry lock held, bounded): attach. If the
+                // root was unregistered while we were building, drop the
+                // watcher — the root is gone and nothing leaks.
+                let mut registry = match engine.indexers.lock() {
+                    Ok(registry) => registry,
+                    Err(_) => {
+                        if let Some(mut source) = watcher {
+                            source.stop();
+                        }
+                        gate.fetch_sub(1, Ordering::SeqCst);
+                        return;
+                    }
+                };
+                if let Some(runtime) = registry.get_mut(&attach_root_id) {
+                    runtime.watcher = watcher;
+                    runtime.pump = pump;
+                    runtime.attaching = false;
+                    tracing::info!(
+                        root = attach_root_id,
+                        path = %attach_path.display(),
+                        watch = watch_backend,
+                        "root registered"
+                    );
+                } else {
+                    drop(registry);
+                    if let Some(mut source) = watcher {
+                        source.stop();
+                    }
+                    tracing::info!(
+                        root = attach_root_id,
+                        "root vanished during registration; watcher discarded"
+                    );
+                }
+                gate.fetch_sub(1, Ordering::SeqCst);
+            });
+        if spawn_result.is_err() {
+            tracing::warn!(
                 root = root_id,
-                "root vanished during registration; watcher discarded"
+                "attach thread spawn failed; retrying next tick"
             );
+            gate.fetch_sub(1, Ordering::SeqCst);
+            return Ok(());
+        }
+        // The attach thread owns phase 3; flipping the flag before
+        // returning prevents registry_step retries from stacking duplicate
+        // attach threads while a scan is still in flight.
+        if let Ok(mut registry) = self.indexers.lock()
+            && let Some(runtime) = registry.get_mut(&root_id)
+        {
+            runtime.attaching = true;
         }
         Ok(())
     }

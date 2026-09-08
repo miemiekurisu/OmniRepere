@@ -65,8 +65,15 @@ pub struct WatchEvent {
 pub enum WatchMode {
     Native,
     Poll,
-    /// Poll interval for `Poll` mode.
+    /// Poll interval for `Poll` mode. Local-fast storage: mtime collisions
+    /// at second resolution are papered over by content hashing per scan.
     PollWith(Duration),
+    /// Slow mounts (CIFS/SMB/NFS, 10⁵+ file trees): full-tree stats cost
+    /// minutes, so content hashing per scan is network suicide — hash OFF.
+    /// Same-wall-clock-second rewrites that second-resolution mtimes miss
+    /// are the accepted trade-off; the indexer's periodic reconcile sweep
+    /// is the corrective loop for them (doc §12 periodic convergence).
+    PollSlow(Duration),
 }
 
 /// Raw watch event from notify, normalized. `reconcile` covers any failure
@@ -158,28 +165,33 @@ impl ChangeSource {
         let native_or_poll = |mode| -> notify::Result<PollWatcher> {
             let queue = Arc::clone(&queue);
             let reconcile = Arc::clone(&reconcile);
-            notify::PollWatcher::new(
-                move |event: notify::Result<notify::Event>| {
-                    if let Ok(event) = event {
-                        let mut normalized = Vec::new();
-                        normalize_event(&event, &mut normalized);
-                        for item in normalized {
-                            let _ = queue.push_timeout(item, Duration::from_millis(100));
-                        }
-                    } else {
-                        reconcile.store(true, Ordering::SeqCst);
+            // compare_contents matters on FAST local storage: notify only
+            // compares mtimes at SECOND resolution, so a content rewrite
+            // inside the same wall-clock second would otherwise be
+            // silently lost forever (no event, no reconcile signal). The
+            // hash reads per-file bytes, bounded by notify's own policy —
+            // but per-scan whole-tree reads are prohibitive on network
+            // mounts, hence the PollSlow split (see WatchMode docs).
+            let compare = !matches!(mode, WatchMode::PollSlow(_));
+            let sink = move |event: notify::Result<notify::Event>| {
+                if let Ok(event) = event {
+                    let mut normalized = Vec::new();
+                    normalize_event(&event, &mut normalized);
+                    for item in normalized {
+                        let _ = queue.push_timeout(item, Duration::from_millis(100));
                     }
-                },
-                // compare_contents is mandatory for poll mode: notify only
-                // compares mtimes at SECOND resolution, so a content rewrite
-                // inside the same wall-clock second would otherwise be
-                // silently lost forever (no event, no reconcile signal).
-                // The hash reads the first 512 bytes per file, bounded.
+                } else {
+                    reconcile.store(true, Ordering::SeqCst);
+                }
+            };
+            PollWatcher::new(
+                sink,
                 notify::Config::default()
                     .with_poll_interval(poll_interval(mode))
-                    .with_compare_contents(true),
+                    .with_compare_contents(compare),
             )
         };
+
         let (mut watcher, backend_name): (Box<dyn Watcher + Send>, &'static str) = match mode {
             WatchMode::Native => {
                 match native_watcher(&queue, &reconcile) {
@@ -195,10 +207,12 @@ impl ChangeSource {
                     }
                 }
             }
-            WatchMode::Poll | WatchMode::PollWith(_) => match native_or_poll(mode) {
-                Ok(w) => (Box::new(w), "poll"),
-                Err(e) => return Err(crate::FsError::from(e)),
-            },
+            WatchMode::Poll | WatchMode::PollWith(_) | WatchMode::PollSlow(_) => {
+                match native_or_poll(mode) {
+                    Ok(w) => (Box::new(w), "poll"),
+                    Err(e) => return Err(crate::FsError::from(e)),
+                }
+            }
         };
         watcher
             .watch(root, notify::RecursiveMode::Recursive)
@@ -277,7 +291,7 @@ fn native_watcher(
 
 fn poll_interval(mode: WatchMode) -> Duration {
     match mode {
-        WatchMode::PollWith(interval) => interval,
+        WatchMode::PollWith(interval) | WatchMode::PollSlow(interval) => interval,
         _ => Duration::from_secs(2),
     }
 }
