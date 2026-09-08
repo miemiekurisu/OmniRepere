@@ -38,7 +38,9 @@ impl Connection {
         )?;
         let frame = read_frame(&mut self.stream)?.ok_or(IpcError::ConnectionClosed)?;
         let actual = frame.message_type;
-        if actual != expected_reply_type {
+        // MSG_ERROR is an allowed reply for any request type; the decoded
+        // Response::Error carries the rejection reason for the caller.
+        if actual != expected_reply_type && actual != crate::messages::MSG_ERROR {
             return Err(IpcError::MessageTypeMismatch {
                 expected: expected_reply_type,
                 actual,

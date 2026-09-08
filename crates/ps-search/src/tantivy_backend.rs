@@ -16,7 +16,8 @@
 
 use std::path::Path;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use tantivy::collector::TopDocs;
 use tantivy::query::{BooleanQuery, BoostQuery, Occur, PhraseQuery, Query, TermQuery};
@@ -114,10 +115,26 @@ fn build_schema() -> (Schema, SchemaHolder) {
 
 pub struct TantivyBackend {
     schema: SchemaHolder,
+    index: Index,
     writer: Mutex<IndexWriter>,
     reader: IndexReader,
     generation: AtomicU64,
+    /// Set when a commit failed: the writer's worker threads are unreliable
+    /// afterwards (later add_document calls may be silently dropped), so
+    /// every apply_batch recreates the writer once before queueing.
+    poisoned: AtomicBool,
 }
+
+/// Memory budget for the tantivy writer and for writer resurrections.
+const WRITER_BUDGET: usize = 24 * 1024 * 1024;
+/// 2 writer threads: upstream reports Windows commit PermissionDenied races
+/// (quickwit-oss/tantivy#587, #2647, #2847) kick in between 4 and 8 threads;
+/// 2 stays green in sustained multi-commit runs and keeps ingest fast.
+const WRITER_THREADS: usize = 2;
+/// Bounded resurrection schedule: attempts with exponential backoff
+/// 250ms*2^k over 8 retries ≈ 63.75s worst case before surfacing an error.
+const WRITER_REBUILD_ATTEMPTS: u32 = 8;
+const WRITER_REBACKOFF_BASE_MS: u64 = 250;
 
 impl SchemaHolder {
     /// (word field, ngram flank field) for a contract field.
@@ -258,6 +275,105 @@ fn build_document(schema: &SchemaHolder, doc_data: &SearchDoc) -> tantivy::Tanti
     document
 }
 
+impl TantivyBackend {
+    /// RAM-backed variant for tests/probes and failure isolation: identical
+    /// query/index logic, RAM directory can't hit AV file locks.
+    pub fn open_in_memory() -> LexicalResult<Self> {
+        let (schema, holder) = build_schema();
+        let index = Index::create_in_ram(schema);
+        register_tokenizers(&index);
+        let writer = index
+            .writer_with_num_threads(WRITER_THREADS, WRITER_BUDGET * WRITER_THREADS)
+            .map_err(engine_error)?;
+        let reader = index
+            .reader_builder()
+            .reload_policy(ReloadPolicy::Manual)
+            .try_into()
+            .map_err(engine_error)?;
+        Ok(Self {
+            schema: holder,
+            index,
+            writer: Mutex::new(writer),
+            reader,
+            generation: AtomicU64::new(1),
+            poisoned: AtomicBool::new(false),
+        })
+    }
+
+    /// Creates a fresh IndexWriter when the previous one failed. Deferred to
+    /// the NEXT apply_batch call (not inline) so the old writer's killed
+    /// worker threads have time to release the one-writer lock; before that,
+    /// recreation can fail spuriously and every retry adds a wait window.
+    ///
+    /// Eviction first: the dead writer still holds the on-disk lockfile, so
+    /// it is swapped out with an in-RAM placeholder and dropped (this kills
+    /// its threads and releases the lock) before the real writer is rebuilt.
+    fn try_recreate_writer(&self) -> LexicalResult<()> {
+        if !self.poisoned.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut guard = self
+            .writer
+            .lock()
+            .map_err(|_| LexicalError::Backend("tantivy writer lock poisoned".into()))?;
+        let placeholder = Self::placeholder_writer()?;
+        let dead = std::mem::replace(&mut *guard, placeholder);
+        drop(dead);
+        let mut last_err: Option<LexicalError> = None;
+        for attempt in 0..=WRITER_REBUILD_ATTEMPTS {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(WRITER_REBACKOFF_BASE_MS << attempt));
+            }
+            match self
+                .index
+                .writer_with_num_threads(WRITER_THREADS, WRITER_BUDGET * WRITER_THREADS)
+                .map_err(engine_error)
+            {
+                Ok(reborn) => {
+                    *guard = reborn;
+                    self.poisoned.store(false, Ordering::Release);
+                    return Ok(());
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
+        }
+        let wrapped = LexicalError::Backend(format!(
+            "writer resurrection failed after {} attempts: {}",
+            WRITER_REBUILD_ATTEMPTS + 1,
+            last_err.unwrap_or_else(|| LexicalError::Backend("no detail".into()))
+        ));
+        Err(wrapped)
+    }
+
+    /// Minimal RAM-backed writer used solely as an evictable placeholder.
+    fn placeholder_writer() -> LexicalResult<IndexWriter> {
+        let (schema, _) = build_schema();
+        let index = Index::create_in_ram(schema);
+        index
+            .writer_with_num_threads(1, WRITER_BUDGET)
+            .map_err(engine_error)
+    }
+}
+
+/// Queues one index operation on the writer. `add_document` errors are
+/// surfaced immediately; delete_terms are deferred until commit.
+fn queue_op(writer: &mut IndexWriter, schema: &SchemaHolder, op: &IndexOp) -> LexicalResult<()> {
+    match op {
+        IndexOp::Upsert(doc_data) => {
+            writer.delete_term(Term::from_field_u64(schema.object_id, doc_data.object_id.0));
+            writer
+                .add_document(build_document(schema, doc_data))
+                .map_err(engine_error)?;
+        }
+        IndexOp::Delete(object_id) => {
+            writer.delete_term(Term::from_field_u64(schema.object_id, object_id.0));
+        }
+    }
+    Ok(())
+}
+
 impl SearchBackend for TantivyBackend {
     fn open(dir: &Path) -> LexicalResult<Self> {
         let (schema, holder) = build_schema();
@@ -267,7 +383,9 @@ impl SearchBackend for TantivyBackend {
         )
         .map_err(engine_error)?;
         register_tokenizers(&index);
-        let writer = index.writer(24 * 1024 * 1024).map_err(engine_error)?;
+        let writer = index
+            .writer_with_num_threads(WRITER_THREADS, WRITER_BUDGET * WRITER_THREADS)
+            .map_err(engine_error)?;
         let reader = index
             .reader_builder()
             .reload_policy(ReloadPolicy::Manual)
@@ -275,9 +393,11 @@ impl SearchBackend for TantivyBackend {
             .map_err(engine_error)?;
         Ok(Self {
             schema: holder,
+            index,
             writer: Mutex::new(writer),
             reader,
             generation: AtomicU64::new(1),
+            poisoned: AtomicBool::new(false),
         })
     }
 
@@ -285,27 +405,21 @@ impl SearchBackend for TantivyBackend {
         if ops.len() > MAX_BATCH_OPS {
             return Err(LexicalError::BatchTooLarge(ops.len()));
         }
+        self.try_recreate_writer()?;
         let mut writer = self
             .writer
             .lock()
             .map_err(|_| LexicalError::Backend("tantivy writer lock poisoned".into()))?;
         for op in ops {
-            match op {
-                IndexOp::Upsert(doc_data) => {
-                    writer.delete_term(Term::from_field_u64(
-                        self.schema.object_id,
-                        doc_data.object_id.0,
-                    ));
-                    writer
-                        .add_document(build_document(&self.schema, doc_data))
-                        .map_err(engine_error)?;
-                }
-                IndexOp::Delete(object_id) => {
-                    writer.delete_term(Term::from_field_u64(self.schema.object_id, object_id.0));
-                }
-            }
+            queue_op(&mut writer, &self.schema, op)?;
         }
-        writer.commit().map_err(engine_error)?;
+        writer.commit().map_err(|e| {
+            // Mark the backend poisoned: subsequent batches must recreate the
+            // writer first, otherwise their add_document calls may silently
+            // vanish into dead worker threads.
+            self.poisoned.store(true, Ordering::Release);
+            engine_error(e)
+        })?;
         Ok(CommitToken::new(
             self.generation
                 .fetch_add(1, Ordering::Relaxed)

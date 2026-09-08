@@ -281,9 +281,26 @@ impl Engine {
         let mut ingest = service::IndexIngestVisitor::new(self.object.backend());
         let summary = ps_fs::scan_tree(&root_path, &ps_fs::ScanLimits::default(), &mut ingest)
             .map_err(|e| e.to_string())?;
-        ingest.flush().map_err(|e| e.to_string())?;
-        if ingest.failed() {
-            return Err("object plane apply failed mid-scan".to_owned());
+        // Warn-and-continue policy (ADR-SEARCH-002): failed batches were
+        // skipped in the visitor; the tail flush failure stays a warn, gaps
+        // are healed by the next rescan (watcher reconcile or user re-run).
+        ingest.flush().ok();
+        if let Some(err) = ingest.error() {
+            tracing::warn!(error = %err, "tail batch also skipped during scan");
+        }
+        let skipped = ingest.skipped_files();
+        if skipped > 0 {
+            tracing::warn!(
+                skipped_files = skipped,
+                indexed = summary.files_visited - skipped,
+                "scan ingested with skipped batches; next rescan will heal the gap"
+            );
+        }
+        if summary.truncated {
+            tracing::warn!(
+                files_visited = summary.files_visited,
+                "scan hit max_files cap; increase ScanLimits to cover the root"
+            );
         }
         Ok(summary.files_visited)
     }

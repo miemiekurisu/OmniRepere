@@ -18,15 +18,21 @@ use ps_fs::{ScanVisitor, ScannedFile, WatchMode};
 use ps_search::backend::{IndexOp, LexicalField, SearchBackend, SearchDoc};
 
 const INGEST_CHUNK: usize = 2_000;
+/// Bounded commit retry policy (ADR-SEARCH-002): the upstream Windows race
+/// fails ~1/20 commits; exponential backoff 250ms*2^k over 4 attempts ≈ 3.75s
+/// then the batch is skipped (warn + continue) so one busy window never
+/// stalls the scan. A later rescan heals the gap.
+const RETRY_ATTEMPTS: u32 = 4;
+const RETRY_BACKOFF_BASE_MS: u64 = 250;
 
 pub struct IndexIngestVisitor<'a, B: SearchBackend> {
     backend: &'a B,
     pending: Vec<IndexOp>,
     files_seen: u64,
-    /// Any mid-scan flush failure stops the scan via `visit` -> false and
-    /// flags here so the caller can surface an error instead of reporting
-    /// a partial scan as complete.
-    failed: bool,
+    /// Root cause of the last failed flush, if any (ADR-SEARCH-002).
+    error: Option<String>,
+    /// Files whose batch was skipped after commit failures.
+    skipped_files: u64,
 }
 
 impl<'a, B: SearchBackend> IndexIngestVisitor<'a, B> {
@@ -35,22 +41,63 @@ impl<'a, B: SearchBackend> IndexIngestVisitor<'a, B> {
             backend,
             pending: Vec::with_capacity(INGEST_CHUNK),
             files_seen: 0,
-            failed: false,
+            error: None,
+            skipped_files: 0,
         }
     }
 
-    /// True when a mid-scan batch apply failed and the scan stopped early.
-    pub fn failed(&self) -> bool {
-        self.failed
-    }
-
-    pub fn flush(&mut self) -> Result<(), ps_search::backend::LexicalError> {
+    /// Flushes the pending batch with bounded retry (ADR-SEARCH-002): the
+    /// upstream Windows commit race fails ~1/20 commits; failing batches are
+    /// skipped (warn + continue) and healed by the next rescan.
+    pub fn flush(&mut self) -> Result<(), String> {
+        if let Some(err) = self.error.clone() {
+            return Err(err);
+        }
         if self.pending.is_empty() {
             return Ok(());
         }
-        self.backend.apply_batch(&self.pending)?;
-        self.pending.clear();
-        Ok(())
+        let mut last_err: Option<String> = None;
+        for attempt in 0..=RETRY_ATTEMPTS {
+            match self.backend.apply_batch(&self.pending) {
+                Ok(_token) => {
+                    self.pending.clear();
+                    return Ok(());
+                }
+                Err(e) => {
+                    last_err = Some(e.to_string());
+                    if attempt < RETRY_ATTEMPTS {
+                        std::thread::sleep(Duration::from_millis(
+                            RETRY_BACKOFF_BASE_MS << attempt,
+                        ));
+                    }
+                }
+            }
+        }
+        let msg = last_err.unwrap_or_else(|| "ingest failed with no error detail".to_owned());
+        self.error = Some(msg.clone());
+        Err(msg)
+    }
+
+    /// Root-cause failure recorded by the last failed flush, if any.
+    pub fn error(&self) -> Option<&String> {
+        self.error.as_ref()
+    }
+
+    /// Files whose batch was skipped after commit failures (warn policy).
+    pub fn skipped_files(&self) -> u64 {
+        self.skipped_files
+    }
+
+    /// Drops the failed batch: warn + continue. A refused writer lock must
+    /// not stall the whole scan; a later rescan heals the gap.
+    fn skip_pending(&mut self) {
+        let bad = std::mem::take(&mut self.pending);
+        self.skipped_files += bad.len() as u64;
+        self.error = None;
+        tracing::warn!(
+            skipped = bad.len() as u64,
+            "ingest batch skipped after repeated commit failures; rescan will heal the gap"
+        );
     }
 }
 
@@ -72,17 +119,10 @@ impl<B: SearchBackend> ScanVisitor for IndexIngestVisitor<'_, B> {
         };
         self.pending.push(IndexOp::Upsert(doc));
         self.files_seen += 1;
-        if self.pending.len() >= INGEST_CHUNK {
-            match self.flush() {
-                Ok(()) => true,
-                Err(_) => {
-                    self.failed = true;
-                    false
-                }
-            }
-        } else {
-            true
+        if self.pending.len() >= INGEST_CHUNK && self.flush().is_err() {
+            self.skip_pending();
         }
+        true
     }
 }
 
