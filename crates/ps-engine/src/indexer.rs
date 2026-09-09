@@ -150,6 +150,8 @@ pub struct IndexerConfig {
     pub hash_max_file_bytes: u64,
     /// Batch 2C photo metrics (header + bounded decode + pHash) on/off.
     pub photo_metrics: bool,
+    /// Batch 2D audio facts (probe-only) on/off.
+    pub audio_metadata: bool,
 }
 
 impl Default for IndexerConfig {
@@ -168,6 +170,7 @@ impl Default for IndexerConfig {
             reconcile_cadence: std::time::Duration::from_secs(3_600),
             hash_max_file_bytes: crate::identity::HASH_CAP_DEFAULT,
             photo_metrics: true,
+            audio_metadata: true,
         }
     }
 }
@@ -231,6 +234,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 ),
                 hash_max_file_bytes: config.hash_max_file_bytes,
                 photo_metrics: config.photo_metrics,
+                audio_metadata: config.audio_metadata,
             },
             pending: Mutex::new(Pending::default()),
             reconcile_requested: AtomicBool::new(false),
@@ -592,6 +596,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             path: path_bytes.clone(),
             sim_hash: None,
             photo: None,
+            audio: None,
         };
         if let Some((dev, ino)) = crate::identity::physical_identity_of_path(&plan.path) {
             record.dev = dev;
@@ -612,6 +617,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                             path,
                             sim_hash: stored_sim,
                             photo: stored_photo,
+                            audio: stored_audio,
                         }),
                         Some(old_record),
                     ) => {
@@ -625,6 +631,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                                 record.hash = Some(stored);
                                 record.sim_hash = stored_sim;
                                 record.photo = stored_photo;
+                                record.audio = stored_audio;
                                 true
                             }
                     }
@@ -666,6 +673,35 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     }
                     Err(e) => {
                         tracing::debug!(path = %plan.path.display(), error = %e, "photo metrics skipped");
+                    }
+                }
+            }
+        }
+        if self.config.audio_metadata {
+            let ext = path_extension(&plan.path);
+            if ps_media::audio::is_audio_ext(&ext) {
+                match ps_media::audio::audio_info(&plan.path) {
+                    Ok(info) => {
+                        let header = info.header.unwrap_or_default();
+                        record.audio = Some(crate::identity::TailAudio {
+                            duration_ms: header.duration_ms,
+                            sample_rate: header.sample_rate,
+                            channels: header.channels,
+                            bit_depth: header.bit_depth,
+                            lossless: header.lossless,
+                            codec: crate::identity::codec_from_name(header.codec),
+                            title: info.tags.title,
+                            artist: info.tags.artist,
+                            album: info.tags.album,
+                            genre: info.tags.genre,
+                            date: info.tags.date,
+                            year: info.tags.year,
+                            track: info.tags.track,
+                            disc: info.tags.disc,
+                        });
+                    }
+                    Err(e) => {
+                        tracing::debug!(path = %plan.path.display(), error = %e, "audio probe skipped");
                     }
                 }
             }
@@ -2015,5 +2051,104 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             identity_of(&indexer, &text).unwrap().photo.is_none(),
             "txt rows stay photo-free"
         );
+    });
+
+    fn wav_fixture() -> Vec<u8> {
+        let sample_rate = 8000u32;
+        let samples: Vec<i16> = (0..40i32).map(|i| i.wrapping_mul(317) as i16).collect();
+        let data_bytes = (samples.len() * 2) as u32;
+        let mut out = Vec::with_capacity(44 + data_bytes as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36u32 + data_bytes).to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_bytes.to_le_bytes());
+        for s in samples {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out
+    }
+
+    timed_test!(audio_probe_lands_and_corrupt_degrades, 30, {
+        let root = tmp_dir("identity-audio", "root");
+        let good = write_file(&root, "tone.wav", wav_fixture());
+        let bad = write_file(&root, "broken.mp3", [7u8; 256]);
+        let indexer = make_indexer("identity-audio", &root);
+        indexer.enqueue(&[
+            (good.clone(), PendingKind::Touch),
+            (bad.clone(), PendingKind::Touch),
+        ]);
+        wait_quiet();
+        assert_eq!(indexer.process_pending().unwrap(), 2);
+
+        let good_rec = identity_of(&indexer, &good).unwrap();
+        let audio = good_rec.audio.expect("wav attaches audio tail");
+        assert_eq!(audio.sample_rate, 8000);
+        assert_eq!(audio.channels, 1);
+        assert_eq!(audio.bit_depth, Some(16));
+        assert!(audio.lossless);
+        assert_eq!(audio.codec, Some(crate::identity::AudioCodec::PcmSigned));
+        assert_eq!(audio.duration_ms, Some(5));
+
+        // mp3 replaced with garbage: probe unreadable, row must still exist
+        let bad_rec = identity_of(&indexer, &bad).unwrap();
+        assert!(
+            bad_rec.audio.is_none(),
+            "corrupt media chip degrades to a plain row"
+        );
+        assert!(
+            crate::identity::should_hash(256, 64 * 1024),
+            "garbage still hashes (byte identity intact)"
+        );
+
+        // txt row must skip audio entirely
+        let text = write_file(&root, "note.txt", "plain text");
+        indexer.enqueue(&[(text.clone(), PendingKind::Touch)]);
+        wait_quiet();
+        assert_eq!(indexer.process_pending().unwrap(), 1);
+        assert!(identity_of(&indexer, &text).unwrap().audio.is_none());
+    });
+
+    timed_test!(audio_tail_roundtrip_via_store, 30, {
+        use crate::identity::{AudioCodec, TailAudio, audio_codec_from_byte, audio_codec_to_byte};
+        let tail = TailAudio {
+            duration_ms: Some(91_000),
+            sample_rate: 44_100,
+            channels: 2,
+            bit_depth: Some(16),
+            lossless: true,
+            codec: Some(AudioCodec::Flac),
+            title: Some("浦島太郎".to_owned()),
+            artist: Some("Abbé Yuan".to_owned()),
+            album: None,
+            genre: Some("J-Rock".to_owned()),
+            date: None,
+            year: Some(2007),
+            track: Some(3),
+            disc: None,
+        };
+        assert_eq!(audio_codec_to_byte(Some(AudioCodec::Flac)), 5);
+        assert_eq!(audio_codec_from_byte(5), Some(AudioCodec::Flac));
+        assert_eq!(audio_codec_from_byte(0), None);
+        assert_eq!(audio_codec_from_byte(200), None);
+        let encoded = tail.encode();
+        let decoded = TailAudio::decode(&encoded).expect("own codec must round-trip");
+        assert_eq!(tail, decoded);
+
+        // truncated payload must always surface a closed-range error
+        for cut in [0, 3, 9, encoded.len().saturating_sub(1)] {
+            assert!(
+                TailAudio::decode(&encoded[..cut]).is_err(),
+                "cut at {cut} must not decode silently"
+            );
+        }
     });
 }

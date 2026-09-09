@@ -54,6 +54,7 @@ const FLAG_HASH: u8 = 1;
 const TAIL_SIMHASH: u8 = 2;
 /// Photo-tail presence byte (batch 2C): phash + dims + sharp/exposure.
 const TAIL_PHOTO: u8 = 3;
+const TAIL_AUDIO: u8 = 4;
 
 /// One file's physical + content identity.
 ///
@@ -78,6 +79,8 @@ pub struct IdentityRecord {
     /// Batch 2C photo metrics tail (None for non-photo objects or when
     /// header/metrics failed).
     pub photo: Option<TailPhoto>,
+    /// Batch 2D audio facts tail (variable length, tag+len framed).
+    pub audio: Option<TailAudio>,
 }
 
 impl IdentityRecord {
@@ -89,6 +92,7 @@ impl IdentityRecord {
         path: Vec::new(),
         sim_hash: None,
         photo: None,
+        audio: None,
     };
 
     pub fn encode(&self) -> Vec<u8> {
@@ -113,6 +117,12 @@ impl IdentityRecord {
         if let Some(photo) = self.photo {
             out.push(TAIL_PHOTO);
             out.extend_from_slice(&photo.encode());
+        }
+        if let Some(audio) = &self.audio {
+            out.push(TAIL_AUDIO);
+            let payload = audio.encode();
+            out.extend_from_slice(&u16::try_from(payload.len()).unwrap_or(0).to_le_bytes());
+            out.extend_from_slice(&payload);
         }
         out
     }
@@ -169,6 +179,23 @@ impl IdentityRecord {
         } else {
             None
         };
+        let audio = if rest.first() == Some(&TAIL_AUDIO) {
+            if rest.len() < 3 {
+                return Err(StateError::Corrupt(
+                    "identity audio tail length missing".into(),
+                ));
+            }
+            let payload_len = u16::from_le_bytes(rest[1..3].try_into().expect("02")) as usize;
+            let block = 3 + payload_len;
+            if rest.len() < block {
+                return Err(StateError::Corrupt("identity audio tail truncated".into()));
+            }
+            let tail = TailAudio::decode(&rest[3..block]);
+            rest = &rest[block..];
+            Some(tail)
+        } else {
+            None
+        };
         if !rest.is_empty() {
             return Err(StateError::Corrupt("identity trailing bytes".into()));
         }
@@ -179,6 +206,7 @@ impl IdentityRecord {
             path,
             sim_hash,
             photo,
+            audio: audio.transpose()?,
         })
     }
 }
@@ -231,12 +259,251 @@ impl TailPhoto {
     }
 }
 
+/// Batch 2D audio tail: probe-only container facts (variable length,
+/// mask-gated fields; always reads back in a closed range scan).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TailAudio {
+    pub duration_ms: Option<u64>,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub bit_depth: Option<u16>,
+    pub lossless: bool,
+    pub codec: Option<AudioCodec>,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub genre: Option<String>,
+    pub date: Option<String>,
+    pub year: Option<u16>,
+    pub track: Option<u16>,
+    pub disc: Option<u16>,
+}
+
+/// Enumerated codec names (stable u8 wire codes; 0 = unknown).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AudioCodec {
+    PcmSigned,
+    PcmUnsigned,
+    PcmF32,
+    PcmF64,
+    Flac,
+    Alac,
+    Vorbis,
+    Opus,
+    Mp3,
+    Aac,
+}
+
+pub const AUDIO_CODEC_TABLE: [Option<AudioCodec>; 11] = [
+    None,
+    Some(AudioCodec::PcmSigned),
+    Some(AudioCodec::PcmUnsigned),
+    Some(AudioCodec::PcmF32),
+    Some(AudioCodec::PcmF64),
+    Some(AudioCodec::Flac),
+    Some(AudioCodec::Alac),
+    Some(AudioCodec::Vorbis),
+    Some(AudioCodec::Opus),
+    Some(AudioCodec::Mp3),
+    Some(AudioCodec::Aac),
+];
+
+#[must_use]
+pub fn audio_codec_to_byte(codec: Option<AudioCodec>) -> u8 {
+    AUDIO_CODEC_TABLE
+        .iter()
+        .position(|c| *c == codec)
+        .and_then(|i| u8::try_from(i).ok())
+        .unwrap_or(0)
+}
+
+#[must_use]
+pub fn audio_codec_from_byte(byte: u8) -> Option<AudioCodec> {
+    AUDIO_CODEC_TABLE.get(usize::from(byte)).copied().flatten()
+}
+
+/// Map a symphonia codec name onto the stable wire code (None -> 0).
+#[must_use]
+pub fn codec_from_name(name: Option<&str>) -> Option<AudioCodec> {
+    match name {
+        Some("pcm/s") | Some("pcm") | Some("pcm_s16le") => Some(AudioCodec::PcmSigned),
+        Some("pcm/u") => Some(AudioCodec::PcmUnsigned),
+        Some("pcm/f32") => Some(AudioCodec::PcmF32),
+        Some("pcm/f64") => Some(AudioCodec::PcmF64),
+        Some("flac") => Some(AudioCodec::Flac),
+        Some("alac") => Some(AudioCodec::Alac),
+        Some("vorbis") => Some(AudioCodec::Vorbis),
+        Some("opus") => Some(AudioCodec::Opus),
+        Some("mp3") | Some("mp1") | Some("mp2") => Some(AudioCodec::Mp3),
+        Some("aac") => Some(AudioCodec::Aac),
+        Some(_) | None => audio_codec_from_byte(0),
+    }
+}
+
+/// Presence bits inside the audio tail payload.
+const AUD_HAS_DURATION: u16 = 1 << 0;
+const AUD_HAS_BIT_DEPTH: u16 = 1 << 1;
+const AUD_HAS_TITLE: u16 = 1 << 2;
+const AUD_HAS_ARTIST: u16 = 1 << 3;
+const AUD_HAS_ALBUM: u16 = 1 << 4;
+const AUD_HAS_GENRE: u16 = 1 << 5;
+const AUD_HAS_DATE: u16 = 1 << 6;
+const AUD_HAS_YEAR: u16 = 1 << 7;
+const AUD_HAS_TRACK: u16 = 1 << 8;
+const AUD_HAS_DISC: u16 = 1 << 9;
+const AUD_LOSSLESS: u16 = 1 << 10;
+
+impl TailAudio {
+    fn mask(&self) -> u16 {
+        let mut mask = 0u16;
+        if self.duration_ms.is_some() {
+            mask |= AUD_HAS_DURATION;
+        }
+        if self.bit_depth.is_some() {
+            mask |= AUD_HAS_BIT_DEPTH;
+        }
+        if self.title.is_some() {
+            mask |= AUD_HAS_TITLE;
+        }
+        if self.artist.is_some() {
+            mask |= AUD_HAS_ARTIST;
+        }
+        if self.album.is_some() {
+            mask |= AUD_HAS_ALBUM;
+        }
+        if self.genre.is_some() {
+            mask |= AUD_HAS_GENRE;
+        }
+        if self.date.is_some() {
+            mask |= AUD_HAS_DATE;
+        }
+        if self.year.is_some() {
+            mask |= AUD_HAS_YEAR;
+        }
+        if self.track.is_some() {
+            mask |= AUD_HAS_TRACK;
+        }
+        if self.disc.is_some() {
+            mask |= AUD_HAS_DISC;
+        }
+        if self.lossless {
+            mask |= AUD_LOSSLESS;
+        }
+        mask
+    }
+
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(2 + 4 + 2 + 1 + 8 + 2 + 4 * 16);
+        out.extend_from_slice(&self.mask().to_le_bytes());
+        out.extend_from_slice(&self.sample_rate.to_le_bytes());
+        out.extend_from_slice(&self.channels.to_le_bytes());
+        out.push(audio_codec_to_byte(self.codec));
+        if let Some(ms) = self.duration_ms {
+            out.extend_from_slice(&ms.to_le_bytes());
+        }
+        if let Some(bits) = self.bit_depth {
+            out.extend_from_slice(&bits.to_le_bytes());
+        }
+        for value in [
+            self.title.as_deref(),
+            self.artist.as_deref(),
+            self.album.as_deref(),
+            self.genre.as_deref(),
+            self.date.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let len = u16::try_from(value.len()).unwrap_or(0);
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&value.as_bytes()[..usize::from(len)]);
+        }
+        if let Some(year) = self.year {
+            out.extend_from_slice(&year.to_le_bytes());
+        }
+        if let Some(track) = self.track {
+            out.extend_from_slice(&track.to_le_bytes());
+        }
+        if let Some(disc) = self.disc {
+            out.extend_from_slice(&disc.to_le_bytes());
+        }
+        out
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> StateResult<Self> {
+        if bytes.len() < 9 {
+            return Err(StateError::Corrupt("audio tail truncated".into()));
+        }
+        let mask = u16::from_le_bytes(bytes[0..2].try_into().expect("02"));
+        let sample_rate = u32::from_le_bytes(bytes[2..6].try_into().expect("04"));
+        let channels = u16::from_le_bytes(bytes[6..8].try_into().expect("02"));
+        let codec = audio_codec_from_byte(bytes[8]).filter(|_| bytes[8] != 0);
+        let mut rest = &bytes[9..];
+        let mut take = |n: usize| -> StateResult<&[u8]> {
+            if rest.len() < n {
+                return Err(StateError::Corrupt("audio tail field truncated".into()));
+            }
+            let taken = &rest[..n];
+            rest = &rest[n..];
+            Ok(taken)
+        };
+        let mut out = Self {
+            sample_rate,
+            channels,
+            codec,
+            lossless: mask & AUD_LOSSLESS != 0,
+            ..Self::default()
+        };
+        if mask & AUD_HAS_DURATION != 0 {
+            let field = take(8)?;
+            out.duration_ms = Some(u64::from_le_bytes(field.try_into().expect("08")));
+        }
+        if mask & AUD_HAS_BIT_DEPTH != 0 {
+            let field = take(2)?;
+            out.bit_depth = Some(u16::from_le_bytes(field.try_into().expect("02")));
+        }
+        // Strings decode in encode order; each presence bit consumes one
+        // length-prefixed field. Per-bit, not per-slot, so mixed mask
+        // patterns stay closed-range decoded.
+        for (bit, dest) in [
+            (AUD_HAS_TITLE, &mut out.title),
+            (AUD_HAS_ARTIST, &mut out.artist),
+            (AUD_HAS_ALBUM, &mut out.album),
+            (AUD_HAS_GENRE, &mut out.genre),
+            (AUD_HAS_DATE, &mut out.date),
+        ] {
+            if mask & bit != 0 {
+                let len_field = take(2)?;
+                let len = u16::from_le_bytes(len_field.try_into().expect("02"));
+                let field = take(usize::from(len))?;
+                let value = String::from_utf8_lossy(field).into_owned();
+                *dest = Some(value);
+            }
+        }
+        if mask & AUD_HAS_YEAR != 0 {
+            let field = take(2)?;
+            out.year = Some(u16::from_le_bytes(field.try_into().expect("02")));
+        }
+        if mask & AUD_HAS_TRACK != 0 {
+            let field = take(2)?;
+            out.track = Some(u16::from_le_bytes(field.try_into().expect("02")));
+        }
+        if mask & AUD_HAS_DISC != 0 {
+            let field = take(2)?;
+            out.disc = Some(u16::from_le_bytes(field.try_into().expect("02")));
+        }
+        if !rest.is_empty() {
+            return Err(StateError::Corrupt("audio tail trailing bytes".into()));
+        }
+        Ok(out)
+    }
+}
 /// Clamp a configured cap into the accepted range.
 #[must_use]
 pub fn hash_cap_clamped(cap: u64) -> u64 {
     cap.clamp(HASH_CAP_MIN, HASH_CAP_MAX)
 }
-
 /// Hashing policy: zero-byte files are skipped (size 0 already is their
 /// identity); files above the cap skip; cap 0 disables hashing entirely.
 #[must_use]
@@ -507,6 +774,7 @@ mod tests {
             path: path.to_vec(),
             sim_hash: None,
             photo: None,
+            audio: None,
         }
     }
 
@@ -519,6 +787,7 @@ mod tests {
             path: b"/x/\xFF\x01".to_vec(),
             sim_hash: Some(u64::MAX),
             photo: None,
+            audio: None,
         };
         let bytes = rec.encode();
         assert_eq!(bytes.len(), 16 + 1 + 32 + 2 + 5 + 9);
@@ -548,6 +817,7 @@ mod tests {
             path: b"ab".to_vec(),
             sim_hash: None,
             photo: None,
+            audio: None,
         };
         let bytes = rec.encode();
         assert_eq!(bytes.len(), 53);
