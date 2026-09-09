@@ -281,6 +281,10 @@ mod tests {
                     paused: false,
                 },
             },
+            Request::Duplicates { .. } => Response::DuplicateList {
+                generation: 0,
+                hits: vec![],
+            },
         }
     }
 

@@ -41,7 +41,7 @@ pub const DEFAULT_EXTRACT_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_SEGMENTS_PER_FILE: usize = 4_096;
 /// Merge-join joins the sorted state prefix in bounded chunks; memory stays
 /// around rows × (17-byte key + 28-byte value + tuple overhead).
-const DIFF_CHUNK_ROWS: usize = 65_536;
+pub const DIFF_CHUNK_ROWS: usize = 65_536;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PendingKind {
@@ -145,6 +145,9 @@ pub struct IndexerConfig {
     /// often even with no watcher complaints (bounded catch-up for events
     /// the watcher itself can never see — NFS attr cache, quota moves).
     pub reconcile_cadence: std::time::Duration,
+    /// Full-content BLAKE3 cap: files above this size keep size+mtime
+    /// identity only (clamped by `identity::hash_cap_clamped`).
+    pub hash_max_file_bytes: u64,
 }
 
 impl Default for IndexerConfig {
@@ -161,6 +164,7 @@ impl Default for IndexerConfig {
             debounce_quiet: std::time::Duration::from_secs(3),
             debounce_max: std::time::Duration::from_secs(30),
             reconcile_cadence: std::time::Duration::from_secs(3_600),
+            hash_max_file_bytes: crate::identity::HASH_CAP_DEFAULT,
         }
     }
 }
@@ -178,6 +182,8 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     indexed_files: AtomicU64,
     extract_errors: AtomicU64,
     last_reconcile: Mutex<std::time::Instant>,
+    /// Reused BLAKE3 scratch (one allocation across the whole apply pass).
+    hash_buf: std::sync::Mutex<Vec<u8>>,
     // Test-only sweep trigger; layout differs under cfg(test) by design.
     #[cfg(test)]
     sweep_forced: std::sync::atomic::AtomicBool,
@@ -220,12 +226,14 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     MIN_RECONCILE_CADENCE,
                     std::time::Duration::from_secs(86_400),
                 ),
+                hash_max_file_bytes: config.hash_max_file_bytes,
             },
             pending: Mutex::new(Pending::default()),
             reconcile_requested: AtomicBool::new(false),
             indexed_files: AtomicU64::new(0),
             extract_errors: AtomicU64::new(0),
             last_reconcile: Mutex::new(std::time::Instant::now()),
+            hash_buf: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
             sweep_forced: std::sync::atomic::AtomicBool::new(false),
         }
@@ -296,7 +304,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         let mut scan = ChunkedScan::new(self.state.as_ref(), self.root_id, DIFF_CHUNK_ROWS)
             .map_err(|e| format!("engine state purge scan: {e}"))?;
         let mut removes: Vec<PlanRemove> = Vec::new();
-        while let Ok(Some((object_id, record))) = scan.next() {
+        while let Ok(Some((object_id, record))) = scan.next_row() {
             removes.push(PlanRemove {
                 object_id,
                 seg_count: record.seg_count,
@@ -559,6 +567,75 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         state_get(self.state.as_ref(), self.root_id, object_id)
     }
 
+    /// Identity-plane row for one upsert: physical identity (dev/ino where
+    /// the platform provides stable ids), current path projection, and the
+    /// BLAKE3 digest confirmed via full read when in range. The stored
+    /// digest is REUSED (CPU-hours saved on renames/hardlink twins and
+    /// stat-identical re-upserts) only when dev/ino/path AND the previous
+    /// size+mtime all agree; otherwise the file is re-read fully.
+    fn identity_row(&self, plan: &PlanUpsert, old: Option<&FileRecord>) -> (Vec<u8>, Vec<u8>) {
+        let cap = crate::identity::hash_cap_clamped(self.config.hash_max_file_bytes);
+        let path_bytes = plan.path.as_os_str().as_encoded_bytes().to_vec();
+        let mut record = crate::identity::IdentityRecord {
+            dev: 0,
+            ino: 0,
+            hash: None,
+            path: path_bytes.clone(),
+        };
+        if let Some((dev, ino)) = crate::identity::physical_identity_of_path(&plan.path) {
+            record.dev = dev;
+            record.ino = ino;
+        }
+        if crate::identity::should_hash(plan.size, cap) {
+            let reuse = match crate::identity::identity_get(
+                self.state.as_ref(),
+                self.root_id,
+                plan.object_id,
+            ) {
+                Ok(old_identity) => match (old_identity, old) {
+                    (
+                        Some(crate::identity::IdentityRecord {
+                            dev,
+                            ino,
+                            hash: Some(stored),
+                            path,
+                        }),
+                        Some(old_record),
+                    ) => {
+                        dev != 0
+                            && dev == record.dev
+                            && ino == record.ino
+                            && *path == path_bytes
+                            && old_record.size == plan.size
+                            && old_record.mtime_ms == plan.mtime_ms
+                            && {
+                                record.hash = Some(stored);
+                                true
+                            }
+                    }
+                    _ => false,
+                },
+                Err(e) => {
+                    tracing::debug!(root = self.root_id, error = %e, "identity reuse read skipped");
+                    false
+                }
+            };
+            if !reuse {
+                let mut buf = self.hash_buf.lock().unwrap_or_else(|e| e.into_inner());
+                match crate::identity::content_hash_into(&plan.path, &mut buf) {
+                    Ok(digest) => record.hash = Some(digest),
+                    Err(e) => {
+                        tracing::debug!(path = %plan.path.display(), error = %e, "hash skipped");
+                    }
+                }
+            }
+        }
+        (
+            crate::identity::identity_key(self.root_id, plan.object_id),
+            record.encode(),
+        )
+    }
+
     /// Merge-join: scan rows (sorted ascending by object id) against the
     /// sorted per-root EngineState prefix — O(n), chunked state reads,
     /// bounded by DIFF_CHUNK_ROWS rows in memory. Returns the plan and the
@@ -570,7 +647,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         };
         let mut deleted: u64 = 0;
         let mut scan = ChunkedScan::new(self.state.as_ref(), self.root_id, DIFF_CHUNK_ROWS)?;
-        let mut state = scan.next()?;
+        let mut state = scan.next_row()?;
         for (row, path) in rows {
             // tombstone every state row strictly before this scan row
             while let Some((obj, rec)) = state {
@@ -580,7 +657,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         seg_count: rec.seg_count,
                     });
                     deleted += 1;
-                    state = scan.next()?;
+                    state = scan.next_row()?;
                 } else {
                     break;
                 }
@@ -596,7 +673,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                             old: Some(rec),
                         });
                     }
-                    state = scan.next()?;
+                    state = scan.next_row()?;
                 }
                 continue;
             }
@@ -615,7 +692,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 seg_count: rec.seg_count,
             });
             deleted += 1;
-            state = scan.next()?;
+            state = scan.next_row()?;
         }
         Ok((diff, deleted))
     }
@@ -644,6 +721,8 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 file_key(self.root_id, plan.object_id),
                 record.encode().to_vec(),
             ));
+            let (id_key, id_record) = self.identity_row(&plan, plan.old.as_ref());
+            state_rows.push((id_key, id_record));
             if obj_ops.len() >= self.config.ingest_chunk_ops
                 || content_ops.len() >= self.config.ingest_chunk_ops
                 || in_flight_bytes >= self.config.extract_budget_bytes
@@ -834,6 +913,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     );
                 }
                 state_keys.push(file_key(self.root_id, plan.object_id));
+                state_keys.push(crate::identity::identity_key(self.root_id, plan.object_id));
             }
             apply_bounded(self.object_backend.as_ref(), &obj_ops, "object index")?;
             apply_bounded(self.content_backend.as_ref(), &content_ops, "content index")?;
@@ -905,7 +985,9 @@ impl<'a> ChunkedScan<'a> {
     }
 
     /// Next (object_id, record) in ascending key order, `None` at end.
-    fn next(&mut self) -> Result<Option<(u64, FileRecord)>, StateError> {
+    /// clippy: iterator-like but not `Iterator`; `next_row` keeps the scan
+    /// API honest without dropping the trait-confusion warning.
+    fn next_row(&mut self) -> Result<Option<(u64, FileRecord)>, StateError> {
         if self.idx >= self.buf.len() && !self.done {
             self.refill()?;
         }
@@ -1555,5 +1637,242 @@ mod tests {
         assert_eq!(report.deleted, 1);
         assert_eq!(state_file_count(&indexer), 0);
         assert_eq!(indexer.indexed_files(), 0);
+    });
+
+    // ---- Batch 2A: identity plane through the real apply pipeline ----
+
+    /// Non-zero (dev, ino) on unix; zero identity on platforms without a
+    /// stable file id (windows v1: §12.4).
+    fn expect_real_physical() -> bool {
+        #[cfg(unix)]
+        {
+            true
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    fn identity_of(
+        indexer: &Indexer<ObjBackend, ContentBackend>,
+        path: &Path,
+    ) -> Option<crate::identity::IdentityRecord> {
+        crate::identity::identity_get(
+            indexer.state.as_ref(),
+            indexer.root_id(),
+            path_object_id(path),
+        )
+        .unwrap()
+    }
+
+    timed_test!(upsert_writes_confirmed_identity_row, 30, {
+        let root = tmp_dir("identity-basic", "root");
+        let path = write_file(&root, "kept.txt", "identity payload here");
+        let indexer = make_indexer("identity-basic", &root);
+        indexer.enqueue(&[(path.clone(), PendingKind::Touch)]);
+        wait_quiet();
+        assert_eq!(indexer.process_pending().unwrap(), 1);
+
+        let rec = identity_of(&indexer, &path).expect("identity row written");
+        if expect_real_physical() {
+            assert!(rec.dev != 0, "unix volume id recorded");
+            assert!(rec.ino != 0, "unix inode recorded");
+        } else {
+            assert_eq!(rec.ino, 0, "platform without file ids stores zero");
+        }
+        assert_eq!(rec.path, path.as_os_str().as_encoded_bytes());
+        let expected = crate::identity::content_hash(&path).unwrap();
+        assert_eq!(rec.hash, Some(expected), "digest confirmed via full read");
+
+        // object unchanged → no second pass, row stays
+        indexer.enqueue(&[(path.clone(), PendingKind::Touch)]);
+        wait_quiet();
+        assert_eq!(indexer.process_pending().unwrap(), 0);
+        assert_eq!(identity_of(&indexer, &path).unwrap().hash, Some(expected));
+    });
+
+    timed_test!(gone_removes_identity_row, 30, {
+        let root = tmp_dir("identity-gone", "root");
+        let path = write_file(&root, "doomed.txt", "die another day");
+        let indexer = make_indexer("identity-gone", &root);
+        indexer.enqueue(&[(path.clone(), PendingKind::Touch)]);
+        wait_quiet();
+        assert_eq!(indexer.process_pending().unwrap(), 1);
+        assert!(identity_of(&indexer, &path).is_some());
+
+        std::fs::remove_file(&path).unwrap();
+        indexer.enqueue(&[(path.clone(), PendingKind::Gone)]);
+        wait_quiet();
+        assert_eq!(indexer.process_pending().unwrap(), 1);
+        assert!(identity_of(&indexer, &path).is_none(), "row dropped");
+    });
+
+    timed_test!(identity_obeys_cap_and_empty_file_policy, 30, {
+        let root = tmp_dir("identity-cap", "root");
+        let empty = write_file(&root, "empty.txt", "");
+        let big = write_file(&root, "big.bin", [0u8; 70_000]);
+        let small = write_file(&root, "small.txt", "within every cap");
+        let indexer = make_indexer_with(
+            "identity-cap",
+            &root,
+            IndexerConfig {
+                debounce_quiet: std::time::Duration::from_millis(50),
+                debounce_max: std::time::Duration::from_millis(200),
+                // clamped to HASH_CAP_MIN (64 KiB): big.bin is above it
+                hash_max_file_bytes: 1,
+                ..IndexerConfig::default()
+            },
+        );
+        indexer.enqueue(&[
+            (empty.clone(), PendingKind::Touch),
+            (big.clone(), PendingKind::Touch),
+            (small.clone(), PendingKind::Touch),
+        ]);
+        wait_quiet();
+        assert_eq!(indexer.process_pending().unwrap(), 3);
+
+        let empty_rec = identity_of(&indexer, &empty).unwrap();
+        assert_eq!(empty_rec.hash, None, "zero-byte content: size is identity");
+        let big_rec = identity_of(&indexer, &big).unwrap();
+        assert_eq!(big_rec.hash, None, "above cap: skipped");
+        let small_rec = identity_of(&indexer, &small).unwrap();
+        assert!(
+            small_rec.hash.is_some(),
+            "below cap: full-read confirmation"
+        );
+    });
+
+    timed_test!(hardlink_twin_content_identity, 30, {
+        let root = tmp_dir("identity-link", "root");
+        let a = write_file(&root, "twin.txt", "twin payload bytes");
+        let b = root.join("twin-link.txt");
+        if !expect_real_physical() {
+            // windows has no stable ids yet: content identity still works
+            std::fs::copy(&a, &b).expect("copy twin");
+        } else {
+            std::fs::hard_link(&a, &b).expect("hard link twin");
+        }
+        let indexer = make_indexer("identity-link", &root);
+        indexer.enqueue(&[
+            (a.clone(), PendingKind::Touch),
+            (b.clone(), PendingKind::Touch),
+        ]);
+        wait_quiet();
+        assert_eq!(indexer.process_pending().unwrap(), 2);
+
+        let rec_a = identity_of(&indexer, &a).unwrap();
+        let rec_b = identity_of(&indexer, &b).unwrap();
+        assert_eq!(
+            rec_a.hash, rec_b.hash,
+            "same content → same confirmed digest"
+        );
+        if expect_real_physical() {
+            assert_eq!(rec_a.ino, rec_b.ino, "hardlink twins share inode");
+            assert_ne!(rec_a.path, rec_b.path);
+            let dups = crate::identity::duplicates_of(
+                indexer.state.as_ref(),
+                indexer.root_id(),
+                path_object_id(&a),
+                10,
+                64,
+            )
+            .unwrap();
+            assert_eq!(dups.len(), 1, "only the twin matches");
+            assert_eq!(dups[0].0, path_object_id(&b));
+        }
+    });
+
+    timed_test!(identity_digest_reused_for_stat_identical_upsert, 30, {
+        let root = tmp_dir("identity-reuse", "root");
+        let path = write_file(&root, "sticky.txt", "reused digest payload");
+        let indexer = make_indexer("identity-reuse", &root);
+        indexer.enqueue(&[(path.clone(), PendingKind::Touch)]);
+        wait_quiet();
+        assert_eq!(indexer.process_pending().unwrap(), 1);
+        let first = identity_of(&indexer, &path).unwrap().hash;
+
+        // Forge a state whose parser version is stale but whose size+mtime
+        // still match the on-disk file: the follow-up upsert must reuse the
+        // stored digest (no second full read) because dev/ino/path/stat all
+        // agree with the last confirmed pass.
+        let store = &indexer.state;
+        let mut forged = state_get(store.as_ref(), indexer.root_id(), path_object_id(&path))
+            .unwrap()
+            .unwrap();
+        forged.parser_ver = crate::content::PARSER_VERSION + 1;
+        store
+            .put_batch(&[(
+                file_key(indexer.root_id(), path_object_id(&path)),
+                forged.encode().to_vec(),
+            )])
+            .unwrap();
+        indexer.enqueue(&[(path.clone(), PendingKind::Touch)]);
+        wait_quiet();
+        assert_eq!(indexer.process_pending().unwrap(), 1);
+        let second = identity_of(&indexer, &path).unwrap();
+        assert_eq!(second.hash, first, "digest reused, no rehash");
+    });
+
+    timed_test!(stat_change_rebuilds_identity_digest, 30, {
+        let root = tmp_dir("identity-rehash", "root");
+        let path = write_file(&root, "mutate.txt", "before mutation");
+        let indexer = make_indexer("identity-rehash", &root);
+        indexer.enqueue(&[(path.clone(), PendingKind::Touch)]);
+        wait_quiet();
+        assert_eq!(indexer.process_pending().unwrap(), 1);
+        let first = identity_of(&indexer, &path).unwrap().hash;
+
+        // new content (size differs) → full re-read, new digest
+        std::fs::write(&path, "after mutation, longer payload").unwrap();
+        indexer.enqueue(&[(path.clone(), PendingKind::Touch)]);
+        wait_quiet();
+        assert_eq!(indexer.process_pending().unwrap(), 1);
+        let second = identity_of(&indexer, &path).unwrap();
+        assert_ne!(second.hash, first, "changed content rehashes");
+        assert_eq!(
+            second.hash,
+            Some(crate::identity::content_hash(&path).unwrap()),
+            "digest matches new content"
+        );
+    });
+
+    timed_test!(duplicates_endpoint_backed_by_identity_rows, 30, {
+        let root = tmp_dir("identity-dup", "root");
+        let a = write_file(&root, "dup-a.txt", "shared payload AABBCC");
+        let b = write_file(&root, "dup-b.txt", "shared payload AABBCC");
+        let c = write_file(&root, "solo.txt", "other content entirely");
+        let indexer = make_indexer("identity-dup", &root);
+        indexer.enqueue(&[
+            (a.clone(), PendingKind::Touch),
+            (b.clone(), PendingKind::Touch),
+            (c.clone(), PendingKind::Touch),
+        ]);
+        wait_quiet();
+        assert_eq!(indexer.process_pending().unwrap(), 3);
+
+        let dups = crate::identity::duplicates_of(
+            indexer.state.as_ref(),
+            indexer.root_id(),
+            path_object_id(&a),
+            10,
+            2,
+        )
+        .unwrap();
+        assert_eq!(dups.len(), 1);
+        assert_eq!(dups[0].0, path_object_id(&b));
+        assert!(identity_of(&indexer, &c).unwrap().hash.is_some());
+        // solo object has no twins
+        assert!(
+            crate::identity::duplicates_of(
+                indexer.state.as_ref(),
+                indexer.root_id(),
+                path_object_id(&c),
+                10,
+                2,
+            )
+            .unwrap()
+            .is_empty()
+        );
     });
 }

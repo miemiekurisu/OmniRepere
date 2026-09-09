@@ -151,6 +151,8 @@ impl eframe::App for App {
                         status.object_docs, status.content_docs, status.paused
                     );
                 }
+                // GUI never requests duplicates; workers ignore the answer
+                Response::DuplicateList { .. } => {}
             }
         }
         egui::CentralPanel::default().show(ui, |ui| {

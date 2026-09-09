@@ -44,6 +44,13 @@ enum Command {
     /// Report per-root incremental index status (files, reconcile flags,
     /// watcher liveness, doc counts, pending queue).
     IndexStatus,
+    /// List confirmed duplicate files of one indexed object (BLAKE3 identity).
+    Duplicates {
+        root_id: u64,
+        object_id: u64,
+        /// Row cap; defaults to a modest 100.
+        top_k: Option<usize>,
+    },
     /// Invalidate all scratch/index planes and reconcile from scratch.
     Pause,
     /// Resume background indexing after a pause.
@@ -183,6 +190,19 @@ fn run(cli: Cli) -> anyhow::Result<String> {
             Response::IndexInfo { status } => Ok(format_index_status(&status)),
             _ => bail!("unexpected response to index-status"),
         },
+        Command::Duplicates {
+            root_id,
+            object_id,
+            top_k,
+        } => match conn.request(Request::Duplicates {
+            root_id,
+            object_id,
+            top_k: top_k.unwrap_or(100),
+        })? {
+            Response::DuplicateList { hits, .. } => Ok(format_duplicates(&hits)),
+            Response::Error { message } => bail!("duplicates rejected: {message}"),
+            _ => bail!("unexpected response to duplicates"),
+        },
         Command::Pause => match conn.request(Request::IndexControl {
             action: ps_ipc::IndexAction::Pause,
         })? {
@@ -227,6 +247,20 @@ fn format_index_status(status: &ps_ipc::IndexStatus) -> String {
             if root.watcher_alive { "up" } else { "--" },
             root.indexed_files,
             root.path
+        ));
+    }
+    out
+}
+
+fn format_duplicates(hits: &[ps_ipc::SearchHit]) -> String {
+    if hits.is_empty() {
+        return "no confirmed duplicates\n".to_owned();
+    }
+    let mut out = format!("duplicates n={}\n", hits.len());
+    for hit in hits {
+        out.push_str(&format!(
+            "obj={} name={} path={}\n",
+            hit.object_id, hit.name, hit.path
         ));
     }
     out
@@ -301,5 +335,21 @@ mod tests {
             text.contains("#3 \u{21bb}yes \u{1F916}-- files=41997 path=/sync/tax"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn format_duplicates_lists_twin_paths() {
+        let hits = vec![ps_ipc::SearchHit {
+            object_id: 99,
+            score: 0.0,
+            kind: "duplicate".into(),
+            name: "dup-b.txt".into(),
+            path: "/data/dup-b.txt".into(),
+        }];
+        let text = format_duplicates(&hits);
+        assert!(text.contains("duplicates n=1"), "{text}");
+        assert!(text.contains("obj=99 name=dup-b.txt"), "{text}");
+        // empty answer is an explicit sentence, not silence
+        assert_eq!(format_duplicates(&[]), "no confirmed duplicates\n");
     }
 }

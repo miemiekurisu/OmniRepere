@@ -129,6 +129,7 @@ fn handler(request: Request) -> ps_ipc::Response {
         | Request::RemoveRoot { .. }
         | Request::SetRoot { .. }
         | Request::IndexControl { .. }
+        | Request::Duplicates { .. }
         | Request::IndexStatus => ps_ipc::Response::Error {
             message: String::from("unsupported for bench"),
         },

@@ -25,6 +25,7 @@ use ps_search::{
 };
 
 pub mod content;
+pub mod identity;
 pub mod indexer;
 pub mod office;
 pub mod service;
@@ -32,6 +33,10 @@ pub mod state;
 pub mod test_support;
 
 pub use content::{ContentLimits, PARSER_VERSION, supported_extensions};
+pub use identity::{
+    HASH_CAP_DEFAULT, HASH_CAP_MAX, HASH_CAP_MIN, IdentityRecord, content_hash, duplicates_of,
+    hash_cap_clamped, identity_get, should_hash,
+};
 pub use indexer::{Indexer, IndexerConfig, MAX_SEGMENTS_PER_FILE, seg_doc_id};
 pub use office::OFFICE_FORMATS;
 pub use service::{IndexService, IndexServiceConfig};
@@ -513,6 +518,52 @@ impl Engine {
             .map_err(|e| e.to_string())
     }
 
+    /// Batch 2A duplicates: confirm-twins of an object from the identity
+    /// plane, bounded by top_k, generation-stamped like search.
+    fn duplicates(
+        &self,
+        root_id: u64,
+        object_id: u64,
+        top_k: usize,
+    ) -> Result<(u64, Vec<SearchHit>), String> {
+        let top_k = top_k.clamp(1, 10_000);
+        let chunks = identity::duplicates_of(
+            self.state.as_ref(),
+            root_id,
+            object_id,
+            top_k,
+            indexer::DIFF_CHUNK_ROWS,
+        )
+        .map_err(|e| e.to_string())?;
+        let generation = self
+            .object
+            .backend()
+            .stats()
+            .map_or(0, |stats| stats.generation_id);
+        let hits = chunks
+            .into_iter()
+            .map(|(candidate, _ino, path)| {
+                // bytes round-trip: stored via OsStr::as_encoded_bytes, so
+                // the unchecked reconstruction is sound by construction
+                // SAFETY: the bytes were stored verbatim from
+                // OsStr::as_encoded_bytes in identity_row, so the
+                // reconstruction is an exact round-trip on every platform
+                // by construction.
+                let os = Path::new(unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(&path) });
+                SearchHit {
+                    object_id: candidate,
+                    score: 0.0,
+                    kind: "duplicate".to_owned(),
+                    name: os
+                        .file_name()
+                        .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+                    path: os.to_string_lossy().into_owned(),
+                }
+            })
+            .collect();
+        Ok((generation, hits))
+    }
+
     fn list_roots(&self) -> Result<Vec<RootInfo>, String> {
         let store =
             ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
@@ -698,6 +749,14 @@ impl Engine {
             },
             Request::IndexStatus => match self.index_status() {
                 Ok(status) => Response::IndexInfo { status },
+                Err(e) => Response::Error { message: e },
+            },
+            Request::Duplicates {
+                root_id,
+                object_id,
+                top_k,
+            } => match self.duplicates(root_id, object_id, top_k) {
+                Ok((generation, hits)) => Response::DuplicateList { generation, hits },
                 Err(e) => Response::Error { message: e },
             },
         }

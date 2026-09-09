@@ -1,0 +1,579 @@
+//! Batch 2A identity plane (authority doc §69): physical file identity and
+//! BLAKE3 content confirmation on a dedicated EngineState keyspace.
+//!
+//! Key layout (byte-sorted, root then object — mirrors the `b'o'` plane):
+//! ```text
+//! identity:  b'x' + u64_be(root_id) + u64_be(object_id) -> IdentityRecord
+//! ```
+//!
+//! Record layout (little-endian, self-describing lengths):
+//! ```text
+//! dev u64, ino u64, flags u8, hash [u8;32] | absent, path len u16, path
+//! ```
+//!
+//! Design notes (evidence: size-first partitioning then full-hash
+//! confirmation is the production dedup pipeline shape; head/tail
+//! prehashing only pays off when a bulk scanner must avoid full reads,
+//! which our upsert already does):
+//! - files at or below the configured cap are FULLY hashed at upsert time,
+//!   so a stored digest is always a confirmed identity, not a hint;
+//! - oversized and zero-byte files skip hashing (zero-byte content is
+//!   fully described by its size; oversized files keep size+mtime identity
+//!   until batch 2C/2E attach cheaper media features);
+//! - the raw `io::copy` path is avoided because its 8 KiB intermediate
+//!   buffer cannot fill BLAKE3's SIMD lanes; we hash through a
+//!   caller-provided scratch buffer (one allocation per apply pass).
+
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+
+use blake3::Hasher;
+use ps_engine_state::{EngineStateStore, Result as StateResult, StateError};
+
+pub type Hash = [u8; 32];
+
+/// Identity plane key prefix (byte-sorted: root then object).
+const IDENTITY_PREFIX: u8 = b'x';
+
+/// Full-hash cap bounds (bytes). The cap never degrades below `MIN` so a
+/// misconfiguration cannot turn "confirmed" digests into prefix digests.
+pub const HASH_CAP_MIN: u64 = 64 * 1024;
+pub const HASH_CAP_MAX: u64 = 2 * 1024 * 1024 * 1024;
+pub const HASH_CAP_DEFAULT: u64 = 64 * 1024 * 1024;
+
+/// Read chunk sized so BLAKE3 keeps its SIMD lanes fed; the scratch buffer
+/// is reused across every upsert in the pass.
+const HASH_BUF_LEN: usize = 256 * 1024;
+
+/// Hash-presence flag bit (flags byte).
+const FLAG_HASH: u8 = 1;
+
+/// One file's physical + content identity.
+///
+/// The path is the projectable form of the object's location at write
+/// time; identity consumers (batch 2F grouping) read it directly without
+/// a second index. Windows stores dev=ino=0 until the USN fast path
+/// (authority doc §12.4) supplies stable file ids.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityRecord {
+    /// Unix volume id (`st_dev`); 0 when the platform has no stable id yet.
+    pub dev: u64,
+    /// Inode number; rename/hardlink recognition on the same volume.
+    pub ino: u64,
+    /// BLAKE3 digest when the content was confirmed under the cap.
+    pub hash: Option<Hash>,
+    /// OS-form path projection (bytes preserved, not always valid UTF-8).
+    pub path: Vec<u8>,
+}
+
+impl IdentityRecord {
+    /// Neutral record: identity unknown.
+    pub const ZERO: IdentityRecord = IdentityRecord {
+        dev: 0,
+        ino: 0,
+        hash: None,
+        path: Vec::new(),
+    };
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(17 + 32 + 2 + self.path.len());
+        out.extend_from_slice(&self.dev.to_le_bytes());
+        out.extend_from_slice(&self.ino.to_le_bytes());
+        let mut flags = 0u8;
+        if self.hash.is_some() {
+            flags |= FLAG_HASH;
+        }
+        out.push(flags);
+        if let Some(hash) = &self.hash {
+            out.extend_from_slice(hash);
+        }
+        let path_len = u16::try_from(self.path.len()).unwrap_or(0);
+        out.extend_from_slice(&path_len.to_le_bytes());
+        out.extend_from_slice(&self.path[..path_len as usize]);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> StateResult<Self> {
+        if bytes.len() < 19 {
+            return Err(StateError::Corrupt("identity record truncated".into()));
+        }
+        let dev = u64::from_le_bytes(bytes[0..8].try_into().expect("08"));
+        let ino = u64::from_le_bytes(bytes[8..16].try_into().expect("08"));
+        let flags = bytes[16];
+        let mut rest = &bytes[17..];
+        let hash = if flags & FLAG_HASH != 0 {
+            if rest.len() < 32 {
+                return Err(StateError::Corrupt("identity hash truncated".into()));
+            }
+            let mut hash = [0u8; 32];
+            hash.copy_from_slice(&rest[..32]);
+            rest = &rest[32..];
+            Some(hash)
+        } else {
+            None
+        };
+        if rest.len() < 2 {
+            return Err(StateError::Corrupt("identity path length missing".into()));
+        }
+        let path_len = u16::from_le_bytes(rest[..2].try_into().expect("02")) as usize;
+        rest = &rest[2..];
+        if rest.len() < path_len {
+            return Err(StateError::Corrupt("identity path truncated".into()));
+        }
+        Ok(Self {
+            dev,
+            ino,
+            hash,
+            path: rest[..path_len].to_vec(),
+        })
+    }
+}
+
+/// Clamp a configured cap into the accepted range.
+#[must_use]
+pub fn hash_cap_clamped(cap: u64) -> u64 {
+    cap.clamp(HASH_CAP_MIN, HASH_CAP_MAX)
+}
+
+/// Hashing policy: zero-byte files are skipped (size 0 already is their
+/// identity); files above the cap skip; cap 0 disables hashing entirely.
+#[must_use]
+pub fn should_hash(size: u64, cap: u64) -> bool {
+    cap > 0 && size > 0 && size <= cap
+}
+
+#[derive(Debug)]
+pub enum HashError {
+    Open(std::io::Error),
+    Read(std::io::Error),
+}
+
+impl core::fmt::Display for HashError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            HashError::Open(e) => write!(f, "open for hash: {e}"),
+            HashError::Read(e) => write!(f, "read for hash: {e}"),
+        }
+    }
+}
+
+/// BLAKE3 of a whole file, streamed through `buf` (reused scratch, grown
+/// once to the chunk size and never shrunk). The cap policy produces
+/// `None` digests at the caller, so this treats only IO failure as an
+/// error; a file rewritten mid-read yields whatever bytes arrived, and the
+/// next reconcile recomputes because mtime moved.
+pub fn content_hash_into(path: &Path, buf: &mut Vec<u8>) -> Result<Hash, HashError> {
+    let mut file = File::open(path).map_err(HashError::Open)?;
+    if buf.is_empty() {
+        buf.resize(HASH_BUF_LEN, 0);
+    }
+    let mut hasher = Hasher::new();
+    loop {
+        let n = file.read(buf).map_err(HashError::Read)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let mut digest = [0u8; 32];
+    digest.copy_from_slice(hasher.finalize().as_bytes());
+    Ok(digest)
+}
+
+/// Allocating convenience wrapper (tests, one-shot tools).
+pub fn content_hash(path: &Path) -> Result<Hash, HashError> {
+    let mut buf = Vec::with_capacity(HASH_BUF_LEN);
+    content_hash_into(path, &mut buf)
+}
+
+#[cfg(unix)]
+#[must_use]
+pub fn physical_identity(md: &std::fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((md.dev(), md.ino()))
+}
+
+#[cfg(windows)]
+#[must_use]
+pub fn physical_identity(_md: &std::fs::Metadata) -> Option<(u64, u64)> {
+    // §10.2/§12.4: stable Windows NTFS file ids land with the USN
+    // fast-volume path; v1 keeps size+mtime identity there.
+    None
+}
+
+/// One-stat convenience: physical identity straight from a path.
+pub fn physical_identity_of_path(path: &Path) -> Option<(u64, u64)> {
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|md| physical_identity(&md))
+}
+
+/// Identity plane write key for one file.
+pub fn identity_key(root_id: u64, object_id: u64) -> Vec<u8> {
+    let mut key = Vec::with_capacity(17);
+    key.push(IDENTITY_PREFIX);
+    key.extend_from_slice(&root_id.to_be_bytes());
+    key.extend_from_slice(&object_id.to_be_bytes());
+    key
+}
+
+/// Exclusive end bound of a root's identity keys (`b'x' + be(root+1)`).
+pub fn identity_prefix_end(root_id: u64) -> Vec<u8> {
+    let mut key = Vec::with_capacity(9);
+    key.push(IDENTITY_PREFIX);
+    key.extend_from_slice(&(root_id.saturating_add(1)).to_be_bytes());
+    key
+}
+
+pub fn identity_get(
+    store: &dyn EngineStateStore,
+    root_id: u64,
+    object_id: u64,
+) -> StateResult<Option<IdentityRecord>> {
+    match store.get(&identity_key(root_id, object_id))? {
+        Some(bytes) => IdentityRecord::decode(&bytes).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Removes one root's whole identity plane (root-removal parity with the
+/// `b'o'` plane purge); chunked deletes bound memory and reruns restart
+/// from the advanced cursor.
+pub fn identity_remove_root(store: &dyn EngineStateStore, root_id: u64) -> StateResult<()> {
+    const SCAN_CHUNK: usize = 4_096;
+    let start = identity_key(root_id, 0);
+    let end = identity_prefix_end(root_id);
+    let mut cursor = start;
+    while cursor < end {
+        let rows = store.scan_range(&cursor, &end, SCAN_CHUNK)?;
+        if rows.is_empty() {
+            break;
+        }
+        let keys: Vec<Vec<u8>> = rows.iter().map(|(k, _)| k.clone()).collect();
+        store.remove_batch(&keys)?;
+        cursor = capacity_next(keys.last().expect("non-empty keys"));
+    }
+    Ok(())
+}
+
+/// Lexicographic successor of a scan key, exclusive.
+fn capacity_next(key: &[u8]) -> Vec<u8> {
+    let mut next = key.to_vec();
+    for byte in next.iter_mut().rev() {
+        if *byte == u8::MAX {
+            *byte = 0;
+        } else {
+            *byte += 1;
+            return next;
+        }
+    }
+    // all-0xFF key: widen so strictly-after holds
+    next.push(0);
+    next
+}
+
+/// Chunked scan of a root's identity rows, ascending by object id. One
+/// chunk refill (plus its decode) is in memory at a time; `exhausted`
+/// latches once a short chunk proves the range end.
+pub struct IdentityScan<'a> {
+    store: &'a dyn EngineStateStore,
+    end: Vec<u8>,
+    cursor: Vec<u8>,
+    chunk: usize,
+    queue: std::collections::VecDeque<(u64, IdentityRecord)>,
+    exhausted: bool,
+}
+
+impl<'a> IdentityScan<'a> {
+    pub fn new(store: &'a dyn EngineStateStore, root_id: u64, chunk: usize) -> Self {
+        Self {
+            store,
+            end: identity_prefix_end(root_id),
+            cursor: identity_key(root_id, 0),
+            chunk,
+            queue: std::collections::VecDeque::new(),
+            exhausted: false,
+        }
+    }
+
+    /// Next row, or None when the plane is exhausted. Named `next_row`
+    /// (not `Iterator::next`) so the API stays honestly explicit.
+    pub fn next_row(&mut self) -> StateResult<Option<(u64, IdentityRecord)>> {
+        if let Some(row) = self.queue.pop_front() {
+            return Ok(Some(row));
+        }
+        if self.exhausted {
+            return Ok(None);
+        }
+        let rows = self.store.scan_range(&self.cursor, &self.end, self.chunk)?;
+        if rows.is_empty() {
+            self.exhausted = true;
+            return Ok(None);
+        }
+        let last_raw = rows.last().map(|(k, _)| k.clone()).expect("non-empty");
+        for (key, value) in rows {
+            let mut be = [0u8; 8];
+            be.copy_from_slice(&key[key.len() - 8..]);
+            let record = IdentityRecord::decode(&value)?;
+            self.queue.push_back((u64::from_be_bytes(be), record));
+        }
+        self.cursor = capacity_next(&last_raw);
+        if self.queue.len() < self.chunk {
+            self.exhausted = true;
+        }
+        Ok(self.queue.pop_front())
+    }
+}
+
+/// Duplicates-of-one-object query (batch 2A consumer; batch 2F layers
+/// grouping on top). Cross-volume content matches are a batch-2F
+/// question; when dev is known on both sides they must share the volume
+/// to claim duplicate identity, and an unknown dev (0) degrades to
+/// hash-only matching.
+pub fn duplicates_of(
+    store: &dyn EngineStateStore,
+    root_id: u64,
+    object_id: u64,
+    top_k: usize,
+    chunk: usize,
+) -> StateResult<Vec<(u64, u64, Vec<u8>)>> {
+    if top_k == 0 {
+        return Ok(Vec::new());
+    }
+    let Some(IdentityRecord {
+        dev: mine_dev,
+        hash: Some(mine_hash),
+        ..
+    }) = identity_get(store, root_id, object_id)?
+    else {
+        return Ok(Vec::new());
+    };
+    let mut found = Vec::new();
+    let mut scan = IdentityScan::new(store, root_id, chunk);
+    while found.len() < top_k {
+        let Some((obj, rec)) = scan.next_row()? else {
+            break;
+        };
+        if obj == object_id {
+            continue;
+        }
+        if rec.dev != 0 && mine_dev != 0 && rec.dev != mine_dev {
+            continue;
+        }
+        if rec.hash.as_ref().is_some_and(|h| *h == mine_hash) {
+            found.push((obj, rec.ino, rec.path));
+        }
+    }
+    Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ps_engine_state::{StateBackend, open_state_store};
+    use std::path::PathBuf;
+
+    fn tmp_dir(name: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("_tmp")
+            .join("tests")
+            .join("ps-engine-identity")
+            .join(format!(
+                "{name}-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .subsec_nanos()
+            ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn put(store: &dyn EngineStateStore, root: u64, obj: u64, rec: &IdentityRecord) {
+        store
+            .put_batch(&[(identity_key(root, obj), rec.encode())])
+            .unwrap();
+    }
+
+    fn make(dev: u64, ino: u64, hash: Option<Hash>, path: &[u8]) -> IdentityRecord {
+        IdentityRecord {
+            dev,
+            ino,
+            hash,
+            path: path.to_vec(),
+        }
+    }
+
+    #[test]
+    fn record_roundtrip_with_and_without_hash() {
+        let rec = IdentityRecord {
+            dev: u64::MAX,
+            ino: u64::MAX,
+            hash: Some([7u8; 32]),
+            path: b"/x/\xFF\x01".to_vec(),
+        };
+        let bytes = rec.encode();
+        assert_eq!(bytes.len(), 16 + 1 + 32 + 2 + 5);
+        assert_eq!(IdentityRecord::decode(&bytes).unwrap(), rec);
+        let no_hash = IdentityRecord::ZERO;
+        let bytes = no_hash.encode();
+        assert_eq!(bytes.len(), 19);
+        assert_eq!(IdentityRecord::decode(&bytes).unwrap(), no_hash);
+    }
+
+    #[test]
+    fn record_decode_rejects_truncated() {
+        let rec = IdentityRecord {
+            dev: 1,
+            ino: 2,
+            hash: Some([1; 32]),
+            path: b"ab".to_vec(),
+        };
+        let bytes = rec.encode();
+        assert_eq!(bytes.len(), 53);
+        for cut in [0, 8, 16, 17, 18, 19, 33, 49] {
+            assert!(
+                IdentityRecord::decode(&bytes[..cut]).is_err(),
+                "truncate at {cut} must fail"
+            );
+        }
+        assert!(IdentityRecord::decode(&bytes).is_ok());
+        // declared path longer than stored bytes
+        let mut bad = bytes.clone();
+        bad.truncate(50);
+        assert!(IdentityRecord::decode(&bad).is_err());
+        // hash flagged but digest cut off
+        let mut no_path = make(1, 2, Some([3; 32]), b"");
+        no_path.path = Vec::new();
+        let mut bytes2 = no_path.encode();
+        bytes2.truncate(49);
+        assert!(IdentityRecord::decode(&bytes2).is_err());
+    }
+
+    #[test]
+    fn cap_clamped_into_bounds() {
+        assert_eq!(hash_cap_clamped(0), HASH_CAP_MIN);
+        assert_eq!(hash_cap_clamped(1), HASH_CAP_MIN);
+        assert_eq!(hash_cap_clamped(HASH_CAP_MIN - 1), HASH_CAP_MIN);
+        assert_eq!(hash_cap_clamped(HASH_CAP_MIN), HASH_CAP_MIN);
+        assert_eq!(hash_cap_clamped(HASH_CAP_MIN + 1), HASH_CAP_MIN + 1);
+        assert_eq!(hash_cap_clamped(HASH_CAP_MAX), HASH_CAP_MAX);
+        assert_eq!(hash_cap_clamped(HASH_CAP_MAX + 1), HASH_CAP_MAX);
+        assert_eq!(hash_cap_clamped(u64::MAX), HASH_CAP_MAX);
+    }
+
+    #[test]
+    fn should_hash_policy_edges() {
+        assert!(!should_hash(0, HASH_CAP_MAX));
+        assert!(!should_hash(1, 0));
+        assert!(should_hash(1, HASH_CAP_MIN));
+        assert!(!should_hash(HASH_CAP_MIN + 1, HASH_CAP_MIN));
+        assert!(
+            should_hash(HASH_CAP_MIN - 1, HASH_CAP_MIN),
+            "unclamped call"
+        );
+        assert!(should_hash(HASH_CAP_DEFAULT, HASH_CAP_DEFAULT));
+        assert!(!should_hash(HASH_CAP_DEFAULT + 1, HASH_CAP_DEFAULT));
+    }
+
+    #[test]
+    fn identity_scan_orders_and_isolates_roots_debug() {
+        let dir = tmp_dir("scan");
+        let store = open_state_store(StateBackend::Redb, &dir).unwrap();
+        put(store.as_ref(), 1, 9, &make(1, 11, Some([1; 32]), b"/a"));
+        put(store.as_ref(), 1, 2, &make(1, 12, None, b"/b"));
+        put(store.as_ref(), 2, 0, &make(1, 13, Some([1; 32]), b"/c"));
+        put(
+            store.as_ref(),
+            1,
+            u64::MAX,
+            &make(1, 14, Some([2; 32]), b"/d"),
+        );
+
+        let mut scan = IdentityScan::new(store.as_ref(), 1, 2);
+        let mut seen = Vec::new();
+        while let Some((obj, _)) = scan.next_row().unwrap() {
+            seen.push(obj);
+        }
+        assert_eq!(seen, vec![2, 9, u64::MAX]);
+
+        let mut scan2 = IdentityScan::new(store.as_ref(), 2, 1);
+        assert_eq!(scan2.next_row().unwrap().unwrap().0, 0);
+        assert!(scan2.next_row().unwrap().is_none());
+    }
+
+    #[test]
+    fn duplicates_of_groups_same_hash_and_shared_dev() {
+        let dir = tmp_dir("dup");
+        let store = open_state_store(StateBackend::Redb, &dir).unwrap();
+        put(store.as_ref(), 1, 100, &make(5, 1, Some([9; 32]), b"/a"));
+        put(
+            store.as_ref(),
+            1,
+            101,
+            &make(5, 2, Some([9; 32]), b"/a-copy"),
+        );
+        put(
+            store.as_ref(),
+            1,
+            102,
+            &make(7, 3, Some([9; 32]), b"/other-vol"),
+        );
+        put(
+            store.as_ref(),
+            1,
+            103,
+            &make(5, 4, Some([8; 32]), b"/different"),
+        );
+        put(store.as_ref(), 1, 104, &make(5, 5, None, b"/unhashed"));
+
+        let dups = duplicates_of(store.as_ref(), 1, 100, 10, 2).unwrap();
+        assert_eq!(dups, vec![(101u64, 2u64, b"/a-copy".to_vec())]);
+
+        assert!(
+            duplicates_of(store.as_ref(), 1, 100, 0, 2)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            duplicates_of(store.as_ref(), 1, 104, 10, 2)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            duplicates_of(store.as_ref(), 1, 999, 10, 2)
+                .unwrap()
+                .is_empty()
+        );
+
+        // hardlink twins: same ino, found via content hash either way
+        put(store.as_ref(), 2, 200, &make(5, 6, Some([9; 32]), b"/b"));
+        put(
+            store.as_ref(),
+            2,
+            201,
+            &make(5, 6, Some([9; 32]), b"/b-link"),
+        );
+        let dups2 = duplicates_of(store.as_ref(), 2, 200, 10, 16).unwrap();
+        assert_eq!(dups2, vec![(201u64, 6u64, b"/b-link".to_vec())]);
+    }
+
+    #[test]
+    fn remove_root_sweep_hits_only_that_root() {
+        let dir = tmp_dir("sweep");
+        let store = open_state_store(StateBackend::Redb, &dir).unwrap();
+        put(store.as_ref(), 3, 1, &IdentityRecord::ZERO);
+        put(store.as_ref(), 3, 2, &IdentityRecord::ZERO);
+        put(store.as_ref(), 4, 1, &IdentityRecord::ZERO);
+        identity_remove_root(store.as_ref(), 3).unwrap();
+        assert!(identity_get(store.as_ref(), 3, 1).unwrap().is_none());
+        assert!(identity_get(store.as_ref(), 3, 2).unwrap().is_none());
+        assert!(identity_get(store.as_ref(), 4, 1).unwrap().is_some());
+        // idempotent re-run
+        identity_remove_root(store.as_ref(), 3).unwrap();
+        assert!(identity_get(store.as_ref(), 3, 1).unwrap().is_none());
+    }
+}

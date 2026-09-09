@@ -29,6 +29,8 @@ pub const MSG_INDEX_CONTROL: u16 = 22;
 pub const MSG_INDEX_STATUS: u16 = 23;
 pub const MSG_ACK: u16 = 24;
 pub const MSG_ROOT_LIST: u16 = 25;
+pub const MSG_DUPLICATES: u16 = 26;
+pub const MSG_DUPLICATE_LIST: u16 = 27;
 
 /// Hard caps enforced by both ends (bounded resources, doc §6).
 pub const MAX_QUERY_LEN: usize = 4096;
@@ -133,6 +135,13 @@ pub enum Request {
         action: IndexAction,
     },
     IndexStatus,
+    /// Batch 2A: confirmed-duplicate files of one indexed object, resolved
+    /// from the identity plane (BLAKE3 digests, same-volume preference).
+    Duplicates {
+        root_id: u64,
+        object_id: u64,
+        top_k: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -170,6 +179,11 @@ pub enum Response {
     },
     IndexInfo {
         status: IndexStatus,
+    },
+    /// Duplicates answer, one hit per confirmed twin (batch 2A).
+    DuplicateList {
+        generation: u64,
+        hits: Vec<SearchHit>,
     },
 }
 
@@ -251,6 +265,15 @@ impl Request {
             Request::RemoveRoot { .. } | Request::SetRoot { .. } | Request::IndexControl { .. } => {
                 Ok(())
             }
+            Request::Duplicates { root_id, top_k, .. } => {
+                if *root_id == 0 {
+                    return Err(EmptyPath);
+                }
+                if *top_k == 0 || *top_k > MAX_TOP_K {
+                    return Err(TopKTooLarge(*top_k));
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -283,6 +306,7 @@ pub fn message_type_of_request(request: &Request) -> u16 {
         Request::SetRoot { .. } => MSG_SET_ROOT,
         Request::IndexControl { .. } => MSG_INDEX_CONTROL,
         Request::IndexStatus => MSG_INDEX_STATUS,
+        Request::Duplicates { .. } => MSG_DUPLICATES,
     }
 }
 
@@ -298,6 +322,7 @@ pub fn message_type_of_response(response: &Response) -> u16 {
         Response::Ack { .. } => MSG_ACK,
         Response::RootList { .. } => MSG_ROOT_LIST,
         Response::IndexInfo { .. } => MSG_INDEX_STATUS,
+        Response::DuplicateList { .. } => MSG_DUPLICATE_LIST,
     }
 }
 
@@ -319,6 +344,7 @@ pub fn expected_response_type(request: &Request) -> u16 {
         Request::SetRoot { .. } => MSG_ACK,
         Request::IndexControl { .. } => MSG_ACK,
         Request::IndexStatus => MSG_INDEX_STATUS,
+        Request::Duplicates { .. } => MSG_DUPLICATE_LIST,
     }
 }
 
