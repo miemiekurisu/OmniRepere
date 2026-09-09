@@ -292,6 +292,10 @@ mod tests {
                 generation: 0,
                 hits: vec![],
             },
+            Request::PhotoDupes { .. } => Response::PhotoDupesList {
+                generation: 0,
+                hits: vec![],
+            },
         }
     }
 

@@ -155,6 +155,7 @@ impl eframe::App for App {
                 Response::DuplicateList { .. } => {}
                 Response::SimilarList { .. } => {}
                 Response::PhotoSimilarList { .. } => {}
+                Response::PhotoDupesList { .. } => {}
             }
         }
         egui::CentralPanel::default().show(ui, |ui| {

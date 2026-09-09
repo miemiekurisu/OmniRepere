@@ -35,6 +35,8 @@ pub const MSG_SIMILAR_TO: u16 = 28;
 pub const MSG_SIMILAR_LIST: u16 = 29;
 pub const MSG_PHOTO_SIMILAR: u16 = 30;
 pub const MSG_PHOTO_SIMILAR_LIST: u16 = 31;
+pub const MSG_PHOTO_DUPES: u16 = 32;
+pub const MSG_PHOTO_DUPES_LIST: u16 = 33;
 
 /// Hard caps enforced by both ends (bounded resources, doc §6).
 pub const MAX_QUERY_LEN: usize = 4096;
@@ -81,6 +83,11 @@ pub struct RootStatus {
     /// Entries skipped this session because the OS refused access. The
     /// daemon logs ACL advice; CLI renders a user-facing hint when > 0.
     pub permission_denied_skipped: u64,
+    /// Session-cumulative BLAKE3 digest reuses (identity unchanged);
+    /// each reuse saves one file-read hash cost.
+    pub hash_reuses: u64,
+    /// Session-cumulative BLAKE3 digest computes (new/changed content).
+    pub hash_computes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -161,6 +168,12 @@ pub enum Request {
         object_id: u64,
         top_k: usize,
     },
+    /// Batch 2C follow-up: all visually-similar photo pairs in one root
+    /// plane, distance ascending (bounded row scan; engine-side cap).
+    PhotoDupes {
+        root_id: u64,
+        top_k: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -211,6 +224,12 @@ pub enum Response {
     },
     /// Photo answer, one hit per phash-neighbour (batch 2C).
     PhotoSimilarList {
+        generation: u64,
+        hits: Vec<SearchHit>,
+    },
+    /// Photo-dupe answer, one hit per similar pair; `score` carries the
+    /// hamming distance of the pair (smaller = more similar).
+    PhotoDupesList {
         generation: u64,
         hits: Vec<SearchHit>,
     },
@@ -296,7 +315,8 @@ impl Request {
             }
             Request::Duplicates { root_id, top_k, .. }
             | Request::SimilarTo { root_id, top_k, .. }
-            | Request::PhotoSimilar { root_id, top_k, .. } => {
+            | Request::PhotoSimilar { root_id, top_k, .. }
+            | Request::PhotoDupes { root_id, top_k } => {
                 if *root_id == 0 {
                     return Err(EmptyPath);
                 }
@@ -340,6 +360,7 @@ pub fn message_type_of_request(request: &Request) -> u16 {
         Request::Duplicates { .. } => MSG_DUPLICATES,
         Request::SimilarTo { .. } => MSG_SIMILAR_TO,
         Request::PhotoSimilar { .. } => MSG_PHOTO_SIMILAR,
+        Request::PhotoDupes { .. } => MSG_PHOTO_DUPES,
     }
 }
 
@@ -358,6 +379,7 @@ pub fn message_type_of_response(response: &Response) -> u16 {
         Response::DuplicateList { .. } => MSG_DUPLICATE_LIST,
         Response::SimilarList { .. } => MSG_SIMILAR_LIST,
         Response::PhotoSimilarList { .. } => MSG_PHOTO_SIMILAR_LIST,
+        Response::PhotoDupesList { .. } => MSG_PHOTO_DUPES_LIST,
     }
 }
 
@@ -382,6 +404,7 @@ pub fn expected_response_type(request: &Request) -> u16 {
         Request::Duplicates { .. } => MSG_DUPLICATE_LIST,
         Request::SimilarTo { .. } => MSG_SIMILAR_LIST,
         Request::PhotoSimilar { .. } => MSG_PHOTO_SIMILAR_LIST,
+        Request::PhotoDupes { .. } => MSG_PHOTO_DUPES_LIST,
     }
 }
 
@@ -433,6 +456,83 @@ mod tests {
         let bytes = postcard::to_allocvec(&resp).unwrap();
         let back: Response = postcard::from_bytes(&bytes).unwrap();
         assert_eq!(back, resp);
+    }
+
+    #[test]
+    fn photo_dupes_wire_roundtrip_and_validation() {
+        let req = Request::PhotoDupes {
+            root_id: 7,
+            top_k: 25,
+        };
+        assert_eq!(message_type_of_request(&req), MSG_PHOTO_DUPES);
+        assert_eq!(expected_response_type(&req), MSG_PHOTO_DUPES_LIST);
+        let bytes = postcard::to_allocvec(&req).unwrap();
+        assert_eq!(postcard::from_bytes::<Request>(&bytes).unwrap(), req);
+
+        let resp = Response::PhotoDupesList {
+            generation: 9,
+            hits: vec![SearchHit {
+                object_id: 1,
+                score: 4.0,
+                kind: "photo-dupes".into(),
+                name: "a.jpg".into(),
+                path: "E:/a.jpg".into(),
+            }],
+        };
+        assert_eq!(message_type_of_response(&resp), MSG_PHOTO_DUPES_LIST);
+        let bytes = postcard::to_allocvec(&resp).unwrap();
+        assert_eq!(postcard::from_bytes::<Response>(&bytes).unwrap(), resp);
+
+        // bounded-resource edges: k=0 and k>cap reject, root_id=0 rejects
+        assert!(matches!(
+            Request::PhotoDupes {
+                root_id: 1,
+                top_k: 0
+            }
+            .validate(),
+            Err(RequestValidationError::TopKTooLarge(0))
+        ));
+        assert!(
+            Request::PhotoDupes {
+                root_id: 1,
+                top_k: MAX_TOP_K + 1
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Request::PhotoDupes {
+                root_id: 0,
+                top_k: 10
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Request::PhotoDupes {
+                root_id: 1,
+                top_k: 1
+            }
+            .validate()
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn root_status_hash_stats_roundtrip() {
+        let status = RootStatus {
+            id: 3,
+            path: "/p".into(),
+            enabled: true,
+            needs_reconcile: false,
+            indexed_files: 5,
+            watcher_alive: true,
+            permission_denied_skipped: 2,
+            hash_reuses: 11,
+            hash_computes: u64::MAX,
+        };
+        let bytes = postcard::to_allocvec(&status).unwrap();
+        assert_eq!(postcard::from_bytes::<RootStatus>(&bytes).unwrap(), status);
     }
 
     #[test]
@@ -562,6 +662,8 @@ mod tests {
                     indexed_files: 99,
                     watcher_alive: true,
                     permission_denied_skipped: 0,
+                    hash_reuses: 0,
+                    hash_computes: 0,
                 }],
                 object_docs: 99,
                 content_docs: 300,

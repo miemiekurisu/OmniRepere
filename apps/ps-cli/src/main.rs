@@ -113,6 +113,13 @@ enum Command {
         /// Row cap; defaults to a modest 100.
         top_k: Option<usize>,
     },
+    /// List all visually-similar photo pairs of one root plane
+    /// (pHash 64-bit, distance ascending; pair score as [score] column).
+    PhotoDupes {
+        root_id: u64,
+        /// Pair cap; defaults to a modest 200.
+        top_k: Option<usize>,
+    },
     /// Invalidate all scratch/index planes and reconcile from scratch.
     Pause,
     /// Resume background indexing after a pause.
@@ -294,6 +301,16 @@ fn run(cli: Cli) -> anyhow::Result<String> {
             Response::Error { message } => bail!("photo-similar rejected: {message}"),
             _ => bail!("unexpected response to photo-similar"),
         },
+        Command::PhotoDupes { root_id, top_k } => {
+            match conn.request(Request::PhotoDupes {
+                root_id,
+                top_k: top_k.unwrap_or(200),
+            })? {
+                Response::PhotoDupesList { hits, .. } => Ok(format_photo_dupes(&hits)),
+                Response::Error { message } => bail!("photo-dupes rejected: {message}"),
+                _ => bail!("unexpected response to photo-dupes"),
+            }
+        }
         Command::Pause => match conn.request(Request::IndexControl {
             action: ps_ipc::IndexAction::Pause,
         })? {
@@ -337,12 +354,14 @@ fn format_index_status(status: &ps_ipc::IndexStatus) -> String {
         .sum();
     for root in &status.roots {
         out.push_str(&format!(
-            "#{} \u{21bb}{} \u{1F916}{} files={} denied={} path={}\n",
+            "#{} \u{21bb}{} \u{1F916}{} files={} denied={} hashes={}c/{}r path={}\n",
             root.id,
             if root.needs_reconcile { "yes" } else { "no" },
             if root.watcher_alive { "up" } else { "--" },
             root.indexed_files,
             root.permission_denied_skipped,
+            root.hash_computes,
+            root.hash_reuses,
             root.path
         ));
     }
@@ -379,6 +398,25 @@ fn format_duplicates(hits: &[ps_ipc::SearchHit], label: &str) -> String {
             "obj={} name={} path={}\n",
             hit.object_id, hit.name, hit.path
         ));
+    }
+    out
+}
+
+/// Pair hits arrive flattened (score = pair distance): one line per half,
+/// grouped so a pair reads as A/B on consecutive lines.
+fn format_photo_dupes(hits: &[ps_ipc::SearchHit]) -> String {
+    let pairs = hits.len() / 2;
+    if pairs == 0 {
+        return "no suspected photo duplicates\n".to_owned();
+    }
+    let mut out = format!("photo-dupes pairs={pairs}\n");
+    for chunk in hits.chunks(2) {
+        if let [a, b] = chunk {
+            out.push_str(&format!(
+                "d={:.0} {}  <->  {}\n      {}  <->  {}\n",
+                a.score, a.name, b.name, a.path, b.path
+            ));
+        }
     }
     out
 }
@@ -440,6 +478,8 @@ mod tests {
                 indexed_files: 41_997,
                 watcher_alive: false,
                 permission_denied_skipped: 7,
+                hash_reuses: 12,
+                hash_computes: 34,
             }],
             object_docs: 41_997,
             content_docs: 100_000,
@@ -450,7 +490,9 @@ mod tests {
         assert!(text.contains("paused=true"), "{text}");
         assert!(text.contains("pending=12"), "{text}");
         assert!(
-            text.contains("#3 \u{21bb}yes \u{1F916}-- files=41997 denied=7 path=/sync/tax"),
+            text.contains(
+                "#3 \u{21bb}yes \u{1F916}-- files=41997 denied=7 hashes=34c/12r path=/sync/tax"
+            ),
             "{text}"
         );
         assert!(text.contains("denied=7"), "{text}");
@@ -469,6 +511,8 @@ mod tests {
                 indexed_files: 5,
                 watcher_alive: true,
                 permission_denied_skipped: 0,
+                hash_reuses: 0,
+                hash_computes: 0,
             }],
             object_docs: 5,
             content_docs: 5,
@@ -498,5 +542,30 @@ mod tests {
             "no confirmed duplicates\n"
         );
         assert_eq!(format_duplicates(&[], "similar"), "no confirmed similar\n");
+    }
+
+    #[test]
+    fn format_photo_dupes_pairs_and_flattened_halves() {
+        let hit = |id: u64, score: f64, name: &str, path: &str| ps_ipc::SearchHit {
+            object_id: id,
+            score,
+            kind: "photo-dupes".into(),
+            name: name.into(),
+            path: path.into(),
+        };
+        let hits = vec![
+            hit(1, 0.0, "a.jpg", "/p/a.jpg"),
+            hit(2, 0.0, "b.jpg", "/p/b.jpg"),
+            hit(3, 4.0, "c.jpg", "/p/c.jpg"),
+            hit(4, 4.0, "d.jpg", "/p/d.jpg"),
+        ];
+        let text = format_photo_dupes(&hits);
+        assert!(text.contains("photo-dupes pairs=2"), "{text}");
+        assert!(text.contains("d=0 a.jpg  <->  b.jpg"), "{text}");
+        assert!(text.contains("d=4 c.jpg  <->  d.jpg"), "{text}");
+        assert!(text.contains("/p/c.jpg  <->  /p/d.jpg"), "{text}");
+        // odd halves (server contract violation) never panic, stay silent
+        let odd = vec![hit(1, 0.0, "a.jpg", "/p/a.jpg")];
+        assert_eq!(format_photo_dupes(&odd), "no suspected photo duplicates\n");
     }
 }

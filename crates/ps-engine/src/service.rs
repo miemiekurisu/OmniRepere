@@ -256,7 +256,12 @@ fn tick_step(engine: &Arc<crate::Engine>) {
         }
     } {
         if let Err(e) = indexer.process_pending() {
-            tracing::warn!(root = root_id, error = %e, "indexer pass failed; retrying next tick");
+            // A failed pass may have skipped batches (commit races, io
+            // errors). Marking reconcile turns the NEXT tick into a full
+            // rescan so a skipped modify can never leave the index stale
+            // until the cadence timer fires (doc §24 recovery).
+            indexer.mark_needs_reconcile();
+            tracing::warn!(root = root_id, error = %e, "indexer pass failed; reconcile re-armed");
         }
     }
 }

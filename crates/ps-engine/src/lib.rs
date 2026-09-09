@@ -126,6 +126,13 @@ struct RootRuntime {
 /// mounts cannot stack unbounded CIFS readers).
 const MAX_ATTACH_THREADS: usize = 4;
 
+/// Hard row cap for the whole-plane pair scan (O(rows²) pair budget);
+/// beyond this the query refuses with a ResourceLimit-style error.
+const PHOTO_DUPES_MAX_ROWS: usize = 20_000;
+/// Hard candidate-pair cap inside the answer assembly loop; data-driven
+/// defence against corpora stuffed with near-identical photos.
+const PHOTO_DUPES_MAX_PAIRS: usize = 50_000;
+
 /// Attach-concurrency gate; process-wide by design (one engine per daemon).
 fn attach_gate() -> &'static AtomicUsize {
     static GATE: std::sync::OnceLock<AtomicUsize> = std::sync::OnceLock::new();
@@ -625,6 +632,96 @@ impl Engine {
         Ok((generation, hits))
     }
 
+    /// Batch 2C: all visually-similar photo pairs within one root plane,
+    /// unordered pair dedupe, distance ascending. Two-phase bounded scan:
+    /// row harvest caps at `max_rows` (the O(rows²) pair budget stays
+    /// fixed at machine-query scale), then pairwise hamming within
+    /// SIMHASH_HAMMING_MAX; the pair list itself caps at top_k hits. Each
+    /// pair is flattened into two hits (score = pair distance) so one
+    /// command answers "what are all the likely photo duplicates?".
+    fn photo_dupes(
+        &self,
+        root_id: u64,
+        top_k: usize,
+        max_rows: usize,
+    ) -> Result<(u64, Vec<SearchHit>), String> {
+        let top_k = top_k.clamp(1, 10_000);
+        // Harvest phase: identity plane rows that carry a pHash tail.
+        let mut scan =
+            identity::IdentityScan::new(self.state.as_ref(), root_id, indexer::DIFF_CHUNK_ROWS);
+        let mut rows: Vec<(u64, Vec<u8>, u64)> = Vec::new();
+        while let Some((candidate, rec)) = scan.next_row().map_err(|e| e.to_string())? {
+            let Some(photo) = rec.photo else { continue };
+            // phash 0 means decode was refused at ingest; it is still a real
+            // hash value and would falsely match other refused decodes.
+            if photo.phash == 0 {
+                continue;
+            }
+            rows.push((candidate, rec.path, photo.phash));
+            if rows.len() >= max_rows {
+                return Err(format!(
+                    "photo plane exceeds {max_rows} rows; \
+                     pair scan refused, use per-object photo-similar queries"
+                ));
+            }
+        }
+        // Pair phase: unordered pairs hamming <= SIMHASH_HAMMING_MAX.
+        // Hard candidate cap protects the answer buffer from adversarial
+        // corpora (tens of thousands of near-identical photos would blow
+        // the pair set); the refusal text points at the per-object query.
+        let mut pairs: Vec<(u32, usize, usize)> = Vec::new();
+        for i in 0..rows.len() {
+            for j in (i + 1)..rows.len() {
+                let distance = crate::text_fp::SimHash(Some(rows[i].2))
+                    .hamming(crate::text_fp::SimHash(Some(rows[j].2)));
+                if distance.is_some_and(|d| d <= crate::text_fp::SIMHASH_HAMMING_MAX) {
+                    pairs.push((distance.unwrap_or(0), i, j));
+                    if pairs.len() >= PHOTO_DUPES_MAX_PAIRS {
+                        return Err(format!(
+                            "pair budget of {PHOTO_DUPES_MAX_PAIRS} exhausted; \
+                             this root has too many near-duplicate photos, \
+                             use per-object photo-similar queries"
+                        ));
+                    }
+                }
+            }
+        }
+        pairs.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        pairs.truncate(top_k);
+        let generation = self
+            .object
+            .backend()
+            .stats()
+            .map_or(0, |stats| stats.generation_id);
+        let hits = pairs
+            .into_iter()
+            .flat_map(|(distance, i, j)| {
+                let grouped = [(rows[i].clone(), distance), (rows[j].clone(), distance)];
+                grouped.into_iter().map(move |(row, distance)| {
+                    let (id, path) = (row.0, row.1);
+                    // SAFETY: bytes stored verbatim from OsStr::as_encoded_bytes
+                    // in identity_row; exact round-trip on every platform.
+                    let os =
+                        Path::new(unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(&path) });
+                    SearchHit {
+                        object_id: id,
+                        score: f64::from(distance),
+                        kind: "photo-dupes".to_owned(),
+                        name: os
+                            .file_name()
+                            .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+                        path: os.to_string_lossy().into_owned(),
+                    }
+                })
+            })
+            .collect();
+        Ok((generation, hits))
+    }
+
     /// Batch 2B near-duplicates: same-root identity plane scan by 64-bit
     /// SimHash hamming distance (SIMHASH_HAMMING_MAX), bounded by top_k.
     fn similar_to(
@@ -711,21 +808,23 @@ impl Engine {
         let mut roots = Vec::new();
         for root in store.list_source_roots().map_err(|e| e.to_string())? {
             let root_id_u = u64::try_from(root.id).unwrap_or(u64::MAX);
-            let (needs_reconcile, indexed_files, watcher_alive, permission_skipped) =
+            let (needs_reconcile, indexed_files, watcher_alive, permission_skipped, hash_stats) =
                 match registry.get(&root_id_u) {
                     Some(runtime) => (
                         runtime.indexer.needs_reconcile(),
                         runtime.indexer.indexed_files(),
                         runtime.watcher.is_some(),
                         runtime.indexer.permission_denied_skipped(),
+                        Some(runtime.indexer.hash_reuse_stats()),
                     ),
                     None => {
                         let flag = state::state_get_root(self.state.as_ref(), root_id_u)
                             .map_err(|e| e.to_string())?
                             .is_some_and(|flag| flag.needs_reconcile);
-                        (flag, 0, false, 0)
+                        (flag, 0, false, 0, None)
                     }
                 };
+            let (hash_reuses, hash_computes) = hash_stats.unwrap_or((0, 0));
             roots.push(RootStatus {
                 id: root.id,
                 path: root.path,
@@ -734,6 +833,8 @@ impl Engine {
                 indexed_files,
                 watcher_alive,
                 permission_denied_skipped: permission_skipped,
+                hash_reuses,
+                hash_computes,
             });
         }
         let pending_changes: usize = registry
@@ -898,6 +999,12 @@ impl Engine {
                 Ok((generation, hits)) => Response::PhotoSimilarList { generation, hits },
                 Err(e) => Response::Error { message: e },
             },
+            Request::PhotoDupes { root_id, top_k } => {
+                match self.photo_dupes(root_id, top_k, PHOTO_DUPES_MAX_ROWS) {
+                    Ok((generation, hits)) => Response::PhotoDupesList { generation, hits },
+                    Err(e) => Response::Error { message: e },
+                }
+            }
         }
     }
 }
@@ -1438,6 +1545,145 @@ mod tests {
             top_k: 10,
         }));
         assert!(hits.iter().any(|hit| hit.kind == "note"), "{hits:?}");
+    });
+
+    /// Identity-plane rows backing the photo_dupes tests: direct state
+    /// writes (same crate) bypass the indexer pipeline on purpose — the
+    /// pipeline itself is covered in the indexer unit suite.
+    fn put_photo_row(
+        state: &Arc<dyn ps_engine_state::EngineStateStore>,
+        root_id: u64,
+        object_id: u64,
+        name: &[u8],
+        photo: Option<identity::TailPhoto>,
+    ) {
+        let record = identity::IdentityRecord {
+            dev: 1,
+            ino: object_id,
+            hash: None,
+            path: name.to_vec(),
+            sim_hash: None,
+            photo,
+            audio: None,
+            video: None,
+        };
+        state
+            .put_batch(&[(identity::identity_key(root_id, object_id), record.encode())])
+            .expect("identity row write");
+    }
+
+    fn photo_tail(phash: u64) -> identity::TailPhoto {
+        identity::TailPhoto {
+            phash,
+            width: 640,
+            height: 480,
+            sharpness: 1,
+            exposure: 2,
+            orientation: 1,
+        }
+    }
+
+    fn expect_photo_dupes(response: Response) -> Vec<SearchHit> {
+        match response {
+            Response::PhotoDupesList { hits, .. } => hits,
+            other => panic!("expected photo dupes, got {other:?}"),
+        }
+    }
+
+    timed_test!(photo_dupes_groups_distinct_pairs_sorted, 5, {
+        let engine = make_engine("photo-dupes");
+        // A and DUP share phash (dist 0); A/B dist 1 and B/DUP dist 1; C is
+        // far; a record without a photo tail and a refused-decode phash
+        // row stay out.
+        for (obj, name, tail) in [
+            (1, "a.jpg", Some(photo_tail(0x0000_0000_0000_0001))),
+            (2, "b.jpg", Some(photo_tail(0x0000_0000_0000_0003))),
+            (3, "c.jpg", Some(photo_tail(0xFFFF_FFFF_FFFF_FF00))),
+            (4, "noface.txt", None),
+            (5, "refused.jpg", Some(photo_tail(0))),
+            (6, "dup.jpg", Some(photo_tail(0x0000_0000_0000_0001))),
+        ] {
+            put_photo_row(&engine.state, 1, obj, name.as_bytes(), tail);
+        }
+        // Not this root: must not leak into root-1 answers.
+        put_photo_row(
+            &engine.state,
+            2,
+            7,
+            b"elsewhere.jpg",
+            Some(photo_tail(0x0000_0000_0000_0001)),
+        );
+
+        let hits = expect_photo_dupes(engine.handle(Request::PhotoDupes {
+            root_id: 1,
+            top_k: 200,
+        }));
+        // sorted: (a,dup)=0, then dist-1 pairs (a,b),(b,dup): 3 pairs
+        assert_eq!(hits.len(), 6, "{hits:?}");
+        assert_eq!(hits[0].name, "a.jpg");
+        assert_eq!(hits[0].score, 0.0, "{hits:?}");
+        assert_eq!(hits[1].name, "dup.jpg");
+        assert!(hits.iter().all(|hit| hit.kind == "photo-dupes"));
+        assert!(
+            hits.iter().all(|hit| hit.name != "c.jpg"
+                && hit.name != "elsewhere.jpg"
+                && hit.name != "refused.jpg"
+                && hit.name != "noface.txt"),
+            "{hits:?}"
+        );
+
+        // top_k caps pair count, halves included: k=1 -> exactly 2 hits
+        let capped = expect_photo_dupes(engine.handle(Request::PhotoDupes {
+            root_id: 1,
+            top_k: 1,
+        }));
+        assert_eq!(capped.len(), 2, "{capped:?}");
+        assert_eq!(capped[0].score, 0.0, "{capped:?}");
+
+        // K=0 rejected by validation before any plane work.
+        match engine.handle(Request::PhotoDupes {
+            root_id: 1,
+            top_k: 0,
+        }) {
+            Response::Error { .. } => {}
+            other => panic!("k=0 must reject, got {other:?}"),
+        }
+
+        // Row-cap refusal surfaces as an Error message (ResourceLimit).
+        match engine.photo_dupes(1, 2, 2) {
+            Err(msg) => assert!(msg.contains("rows"), "{msg}"),
+            Ok((_, payload)) => panic!("expected cap refusal, got {} hits", payload.len()),
+        }
+    });
+
+    timed_test!(photo_dupes_pair_budget_refuses_garbage_corpus, 5, {
+        // 320 identical phashes -> C(320,2)=51120 pairs overshoots the 50k
+        // budget, the scan must refuse with the per-object pointer message
+        let engine = make_engine("photo-dupes-budget");
+        for obj in 0..320 {
+            put_photo_row(
+                &engine.state,
+                1,
+                obj,
+                format!("same-{obj}.jpg").as_bytes(),
+                Some(photo_tail(7)),
+            );
+        }
+        match engine.photo_dupes(1, 200, 10_000) {
+            Err(msg) => {
+                assert!(msg.contains("pair budget"), "{msg}");
+            }
+            Ok((_, payload)) => panic!("expected budget refusal, got {} hits", payload.len()),
+        }
+    });
+
+    timed_test!(photo_dupes_empty_plane_is_empty_answer, 5, {
+        let engine = make_engine("photo-dupes-empty");
+        let hits = expect_photo_dupes(engine.handle(Request::PhotoDupes {
+            root_id: 7,
+            top_k: 10,
+        }));
+        assert!(hits.is_empty(), "{hits:?}");
     });
 
     timed_test!(validation_surfaced_as_error, 5, {
