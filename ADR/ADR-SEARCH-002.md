@@ -46,3 +46,35 @@ filepath: "<random>.term|.pos|.fieldnorm..." }
 
 - 跟踪 upstreham #2847（RwLock scope 修复方案待上游合入）。
 - Engine→backend 热替换或 daemon 自恢复后重新评估。
+
+## 2026-09-09 增补：vendored persist-retry patch（决定性补强）
+
+### 上游新证据（2026-07-28 调查评论）
+- 在 0.26.0-dev 上 14 轮 280 commits 复现失败 0 次；且源码审计表明
+  `register_file_as_managed` 的 `meta_wlock` 实际持锁跨越
+  `save_managed_paths`，且所有 `Index` clone 共享同一 `RwLock`——
+  #2847 原始"锁外保存"机制描述在现行 main 上不成立。
+- 结论：上游短期无修复（issue Open、无 assignee、无关联 PR），
+  根因窗口极窄且与该描述不符，等待无意义。
+
+### 补强活动（本仓库）
+1. **vendored patch**：third_party/tantivy-0.26.1（registry 原样拷贝 +
+   单点补丁）。`mmap_directory::atomic_write` 是盘上一切原子写
+   （.managed.json / .meta.json / GC 更新）的合流点：
+   `NamedTempFile::persist` = MoveFileExW 对同一目录并发 rename 可返回
+   ERROR_ACCESS_DENIED。补丁对 PermissionDenied 有界重试 3 次 ×40ms
+   指数退避，其余错误原样透传；RAM 路径无 rename，不受影响。
+2. **workspace 接线**：`[patch.crates-io] tantivy = { path = ... }`；
+   Cargo.lock 已指本地（无 checksum）。升级 tantivy 必须同步重证该
+   patch（ADR-SEARCH-002 本节为一个 commit 内的 re-audit 提醒）。
+3. **回归测试**：patch 内单元测试
+   `atomic_write_retries_persist_while_target_denied`——windows
+   share_mode(0) 独占持锁制造 deny 窗口，持锁释放后 retry 必须推出。
+4. **错误**：vendored crate 自带测试 gc_while_mmapped 在 Windows 失败，
+   未 patch 原版同样失败（上游既有问题，与本 patch 无关，已对照验证）。
+
+### 后果
+- commit 竞争失败率 ~1/20 → 目标 ~0（重试窗口覆盖冲突窗 ~120ms）；
+  即便超出窗口仍有第一层 bounded-retry/skip + reconcile re-arm 兜底。
+- RAM 面偶发失败（本机 workspace test 偶发面向 note_lifecycle 等非
+  commit 错误面孔）与该 patch 无关，继续以 observation + 上游跟踪处理。

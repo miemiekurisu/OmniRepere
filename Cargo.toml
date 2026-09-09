@@ -50,5 +50,16 @@ ps-engine-state = { path = "crates/ps-engine-state" }
 ps-search = { path = "crates/ps-search" }
 ps-fs = { path = "crates/ps-fs" }
 
+# Vendored tantivy with a Windows persist-retry patch on the single
+# mmap atomic_write funnel (third_party/tantivy-0.26.1): MoveFileExW
+# intermittently fails with ERROR_ACCESS_DENIED when concurrent commit
+# and merge/GC Windows rename calls collide (quickwit-oss/tantivy
+# #2847/#2647/#587 — still open upstream). Three bounded retries on
+# PermissionDenied; otherwise byte-identical to the registry crate.
+# Re-run `cargo update -p tantivy` ONLY with an ADR-SEARCH-002 addendum
+# re-auditing the patch against the next upstream release.
+[patch.crates-io]
+tantivy = { path = "third_party/tantivy-0.26.1" }
+
 [profile.release]
 lto = "thin"
