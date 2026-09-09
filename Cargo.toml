@@ -11,6 +11,7 @@ members = [
     "crates/ps-engine-state",
     "crates/ps-model",
     "crates/ps-vectors",
+    "crates/ps-vectors-bench",
     "crates/ps-search",
     "apps/ps-daemon",
     "apps/ps-cli",
