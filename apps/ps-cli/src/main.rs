@@ -4,6 +4,54 @@ use clap::{Parser, Subcommand};
 use ps_engine::Engine;
 use ps_ipc::{Request, Response};
 
+/// Hex or decimal object id (`0x…`, `#…`, or decimal), matching the
+/// `#hex` ids the search output prints.
+#[derive(Copy, Clone, Debug)]
+struct ObjectKey(u64);
+
+#[derive(Debug)]
+struct ObjectKeyParse(String);
+
+impl std::fmt::Display for ObjectKeyParse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for ObjectKeyParse {}
+
+impl std::str::FromStr for ObjectKey {
+    type Err = ObjectKeyParse;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::parse(text).map_err(ObjectKeyParse)
+    }
+}
+
+impl ObjectKey {
+    fn parse(text: &str) -> Result<Self, String> {
+        let trimmed = text.trim();
+        let hex_digits = trimmed
+            .trim_start_matches("0x")
+            .trim_start_matches("0X")
+            .trim_start_matches('#');
+        if hex_digits.len() != trimmed.len() {
+            u64::from_str_radix(hex_digits, 16)
+                .map(Self)
+                .map_err(|e| format!("invalid object id {text:?}: {e}"))
+        } else {
+            trimmed
+                .parse::<u64>()
+                .map(Self)
+                .map_err(|e| format!("invalid object id {text:?}: {e}"))
+        }
+    }
+
+    fn value(&self) -> u64 {
+        self.0
+    }
+}
+
 #[derive(Parser)]
 #[command(name = "ps", about = "Personal Search CLI", version)]
 struct Cli {
@@ -47,21 +95,21 @@ enum Command {
     /// List confirmed duplicate files of one indexed object (BLAKE3 identity).
     Duplicates {
         root_id: u64,
-        object_id: u64,
+        object_id: ObjectKey,
         /// Row cap; defaults to a modest 100.
         top_k: Option<usize>,
     },
     /// List near-duplicate texts of one indexed object (SimHash 64-bit).
     SimilarTo {
         root_id: u64,
-        object_id: u64,
+        object_id: ObjectKey,
         /// Row cap; defaults to a modest 100.
         top_k: Option<usize>,
     },
     /// List visually similar photos of one indexed object (pHash 64-bit).
     PhotoSimilar {
         root_id: u64,
-        object_id: u64,
+        object_id: ObjectKey,
         /// Row cap; defaults to a modest 100.
         top_k: Option<usize>,
     },
@@ -139,8 +187,9 @@ fn run(cli: Cli) -> anyhow::Result<String> {
                     let mut out = format!("generation={generation} n={}\n", hits.len());
                     for hit in hits {
                         out.push_str(&format!(
-                            "[{}] {:>8.4} {}\n      {}\n",
+                            "[{}] #{:x} {:>8.4} {}\n      {}\n",
                             hit.kind,
+                            hit.object_id,
                             hit.score,
                             hit.name.replace('\n', " "),
                             hit.path.replace('\n', " "),
@@ -210,7 +259,7 @@ fn run(cli: Cli) -> anyhow::Result<String> {
             top_k,
         } => match conn.request(Request::Duplicates {
             root_id,
-            object_id,
+            object_id: object_id.value(),
             top_k: top_k.unwrap_or(100),
         })? {
             Response::DuplicateList { hits, .. } => Ok(format_duplicates(&hits, "duplicates")),
@@ -223,7 +272,7 @@ fn run(cli: Cli) -> anyhow::Result<String> {
             top_k,
         } => match conn.request(Request::SimilarTo {
             root_id,
-            object_id,
+            object_id: object_id.value(),
             top_k: top_k.unwrap_or(100),
         })? {
             Response::SimilarList { hits, .. } => Ok(format_duplicates(&hits, "similar")),
@@ -236,7 +285,7 @@ fn run(cli: Cli) -> anyhow::Result<String> {
             top_k,
         } => match conn.request(Request::PhotoSimilar {
             root_id,
-            object_id,
+            object_id: object_id.value(),
             top_k: top_k.unwrap_or(100),
         })? {
             Response::PhotoSimilarList { hits, .. } => {
