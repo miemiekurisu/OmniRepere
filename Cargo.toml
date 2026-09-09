@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/ps-domain",
     "crates/ps-config",
+    "crates/ps-exec",
     "crates/ps-ipc",
     "crates/ps-engine",
     "crates/ps-media",
@@ -42,6 +43,7 @@ symphonia = { version = "0.6.1", default-features = false, features = ["opt-simd
 
 ps-domain = { path = "crates/ps-domain" }
 ps-config = { path = "crates/ps-config" }
+ps-exec = { path = "crates/ps-exec" }
 ps-ipc = { path = "crates/ps-ipc" }
 ps-engine = { path = "crates/ps-engine" }
 ps-media = { path = "crates/ps-media" }

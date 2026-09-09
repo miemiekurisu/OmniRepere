@@ -20,7 +20,7 @@ use ps_ipc::{
 };
 use ps_search::backend::MAX_BATCH_OPS;
 use ps_search::{
-    FileTextStore, IndexOp, LexicalField, LexicalRequest, ObjectId, QueryCoordinator,
+    FileTextStore, IndexOp, LexicalField, LexicalRequest, LexicalTopK, ObjectId, QueryCoordinator,
     QueryGovernor, SearchBackend, SearchDoc, TantivyBackend, TextStore,
 };
 
@@ -99,8 +99,8 @@ const fn kind_of(object_id: u64) -> &'static str {
 pub struct Engine {
     started: Instant,
     data_dir: PathBuf,
-    object: QueryCoordinator<TantivyBackend>,
-    content: QueryCoordinator<TantivyBackend>,
+    object: Arc<QueryCoordinator<TantivyBackend>>,
+    content: Arc<QueryCoordinator<TantivyBackend>>,
     business_path: PathBuf,
     state: Arc<dyn ps_engine_state::EngineStateStore>,
     textstore: Arc<dyn TextStore>,
@@ -163,10 +163,14 @@ impl Engine {
         std::fs::create_dir_all(&business_dir).map_err(|e| e.to_string())?;
         let object_backend = TantivyBackend::open(&object_dir).map_err(|e| e.to_string())?;
         let content_backend = TantivyBackend::open(&content_dir).map_err(|e| e.to_string())?;
-        let object = QueryCoordinator::new(object_backend, QueryGovernor::conservative())
-            .map_err(|e| e.to_string())?;
-        let content = QueryCoordinator::new(content_backend, QueryGovernor::conservative())
-            .map_err(|e| e.to_string())?;
+        let object = Arc::new(
+            QueryCoordinator::new(object_backend, QueryGovernor::conservative())
+                .map_err(|e| e.to_string())?,
+        );
+        let content = Arc::new(
+            QueryCoordinator::new(content_backend, QueryGovernor::conservative())
+                .map_err(|e| e.to_string())?,
+        );
         let state: Arc<dyn ps_engine_state::EngineStateStore> = Arc::from(
             ps_engine_state::open_state_store(
                 ps_engine_state::StateBackend::Redb,
@@ -327,6 +331,16 @@ impl Engine {
         let mut content_boosts = HashMap::with_capacity(2);
         content_boosts.insert(LexicalField::Name, 1.0f64);
         content_boosts.insert(LexicalField::Body, 1.0f64);
+        let run = |coordinator: &Arc<QueryCoordinator<TantivyBackend>>,
+                   request: LexicalRequest|
+         -> Result<LexicalTopK, String> {
+            ps_search::deadline::run_with_deadline(ps_search::deadline::QUERY_DEADLINE_MS, {
+                let coordinator = Arc::clone(coordinator);
+                move || coordinator.execute(&request)
+            })
+            .map_err(|e| e.to_string())
+            .and_then(|outcome| outcome.map_err(|e| e.to_string()))
+        };
         let object_request = LexicalRequest {
             query: query.to_owned(),
             top_k,
@@ -339,14 +353,8 @@ impl Engine {
             boosts: content_boosts,
             filters: Vec::new(),
         };
-        let object_result = self
-            .object
-            .execute(&object_request)
-            .map_err(|e| e.to_string())?;
-        let content_result = self
-            .content
-            .execute(&content_request)
-            .map_err(|e| e.to_string())?;
+        let object_result = run(&self.object, object_request)?;
+        let content_result = run(&self.content, content_request)?;
 
         let mut merged: Vec<(u64, (f64, String, String, bool))> = Vec::new();
         for hit in &object_result.hits {

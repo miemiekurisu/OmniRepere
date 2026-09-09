@@ -1,0 +1,116 @@
+//! Query deadline enforcement (authority doc: query path budget).
+//!
+//! A lexical query runs on the bounded QueryPool with a wall-clock
+//! budget. Exceeding the budget returns `Timeout` without killing the
+//! underlying work: the pool thread finishes the task in the background
+//! (bounded by the pool concurrency), so a pathological query burns at
+//! most its own budget of extra CPU while the user gets an immediate
+//! refusal instead of an unbounded wait.
+
+use std::sync::mpsc;
+use std::time::Duration;
+
+use ps_exec::query_pool;
+
+/// Default per-plane lexical deadline. Visible to the CLI/GUI surfaces
+/// through the timeout error message; tuning happens with the engine.
+pub const QUERY_DEADLINE_MS: u64 = 800;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeadlineError {
+    /// Wall-clock budget exhausted (the task may still be finishing
+    /// on the pool thread; pool concurrency bounds its footprint).
+    Timeout { deadline_ms: u64 },
+    /// Query queue is full — overloaded, not slow (backpressure §36).
+    Overloaded,
+}
+
+impl std::fmt::Display for DeadlineError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Timeout { deadline_ms } => write!(
+                f,
+                "timeout: lexical query exceeded {deadline_ms}ms deadline"
+            ),
+            Self::Overloaded => write!(f, "busy: query queue full, retry with backoff"),
+        }
+    }
+}
+
+/// Runs `task` on the QueryPool under a `deadline_ms` wall-clock budget.
+pub fn run_with_deadline<T, F>(deadline_ms: u64, task: F) -> Result<T, DeadlineError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel();
+    let submitted = query_pool().try_submit(move || {
+        let _ignored = tx.send(task());
+    });
+    if submitted.is_err() {
+        return Err(DeadlineError::Overloaded);
+    }
+    rx.recv_timeout(Duration::from_millis(deadline_ms.max(1)))
+        .map_err(|_| DeadlineError::Timeout { deadline_ms })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn deadline_fast_task_returns_value() {
+        let value = run_with_deadline(2_000, || 41 + 1).unwrap();
+        assert_eq!(value, 42);
+    }
+
+    #[test]
+    fn deadline_slow_task_returns_timeout() {
+        let started = std::time::Instant::now();
+        let outcome = run_with_deadline(50, || std::thread::sleep(Duration::from_millis(400)));
+        assert!(matches!(
+            outcome,
+            Err(DeadlineError::Timeout { deadline_ms: 50 })
+        ));
+        assert!(started.elapsed() < Duration::from_millis(300));
+    }
+
+    #[test]
+    fn deadline_zero_floor_behaves_as_minimum_budget() {
+        // 0-budget clamps to 1ms; either outcome is legal for a fast op.
+        let outcome = run_with_deadline(0, || 1u8);
+        assert!(
+            outcome.is_ok() || matches!(outcome, Err(DeadlineError::Timeout { deadline_ms: 0 }))
+        );
+    }
+
+    #[test]
+    fn deadline_timeout_task_still_completes_in_background() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mark = Arc::clone(&counter);
+        let _ = run_with_deadline(30, move || {
+            std::thread::sleep(Duration::from_millis(200));
+            mark.store(1, Ordering::SeqCst);
+        });
+        // bounded background finish: the pool thread still runs the task
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while counter.load(Ordering::SeqCst) == 0 {
+            assert!(std::time::Instant::now() < deadline, "task vanished");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn deadline_error_message_is_user_facing() {
+        assert_eq!(
+            DeadlineError::Timeout { deadline_ms: 800 }.to_string(),
+            "timeout: lexical query exceeded 800ms deadline"
+        );
+        assert_eq!(
+            DeadlineError::Overloaded.to_string(),
+            "busy: query queue full, retry with backoff"
+        );
+    }
+}

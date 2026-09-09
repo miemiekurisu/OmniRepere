@@ -7,6 +7,7 @@
 
 pub mod backend;
 pub mod coordinator;
+pub mod deadline;
 pub mod generation;
 pub mod memory_backend;
 pub mod tantivy_backend;
