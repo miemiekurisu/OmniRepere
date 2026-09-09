@@ -711,19 +711,21 @@ impl Engine {
         let mut roots = Vec::new();
         for root in store.list_source_roots().map_err(|e| e.to_string())? {
             let root_id_u = u64::try_from(root.id).unwrap_or(u64::MAX);
-            let (needs_reconcile, indexed_files, watcher_alive) = match registry.get(&root_id_u) {
-                Some(runtime) => (
-                    runtime.indexer.needs_reconcile(),
-                    runtime.indexer.indexed_files(),
-                    runtime.watcher.is_some(),
-                ),
-                None => {
-                    let flag = state::state_get_root(self.state.as_ref(), root_id_u)
-                        .map_err(|e| e.to_string())?
-                        .is_some_and(|flag| flag.needs_reconcile);
-                    (flag, 0, false)
-                }
-            };
+            let (needs_reconcile, indexed_files, watcher_alive, permission_skipped) =
+                match registry.get(&root_id_u) {
+                    Some(runtime) => (
+                        runtime.indexer.needs_reconcile(),
+                        runtime.indexer.indexed_files(),
+                        runtime.watcher.is_some(),
+                        runtime.indexer.permission_denied_skipped(),
+                    ),
+                    None => {
+                        let flag = state::state_get_root(self.state.as_ref(), root_id_u)
+                            .map_err(|e| e.to_string())?
+                            .is_some_and(|flag| flag.needs_reconcile);
+                        (flag, 0, false, 0)
+                    }
+                };
             roots.push(RootStatus {
                 id: root.id,
                 path: root.path,
@@ -731,6 +733,7 @@ impl Engine {
                 needs_reconcile,
                 indexed_files,
                 watcher_alive,
+                permission_denied_skipped: permission_skipped,
             });
         }
         let pending_changes: usize = registry

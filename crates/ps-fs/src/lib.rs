@@ -68,6 +68,18 @@ pub struct ScanSummary {
     pub dirs_visited: u64,
     /// True when max_files stopped the scan early.
     pub truncated: bool,
+    /// Directories or entries skipped because the OS refused access
+    /// (Linux `EACCES`/`EPERM`, Windows `ERROR_ACCESS_DENIED`). The scan
+    /// keeps going; callers surface this count to the user instead of
+    /// silently dropping a subtree (DevNotes: PermissionDenied UX).
+    pub permission_denied: u64,
+}
+
+/// True when `err` is an OS-level access denial (not sharing violations /
+/// transient states, which stay errors). Per DevNotes Windows mapping:
+/// `os error 5` maps to PermissionDenied, `os error 32` must NOT.
+pub fn is_permission_denied(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
 }
 
 /// Streaming sink for enumerated files; keeps memory bounded at 1M+ files.
@@ -90,12 +102,22 @@ pub fn scan_tree(
         files_visited: 0,
         dirs_visited: 0,
         truncated: false,
+        permission_denied: 0,
     };
     // Explicit stack: no unbounded recursion; depth capped by max_depth.
     let mut stack: Vec<(PathBuf, u32)> = vec![(root.to_path_buf(), 0)];
     while let Some((dir, depth)) = stack.pop() {
         summary.dirs_visited += 1;
-        let entries = fs::read_dir(&dir)?;
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            // read-only mounts and denied ACLs must not kill the whole
+            // scan: skip the subtree, count it, let the UI advise the user
+            Err(err) if is_permission_denied(&err) => {
+                summary.permission_denied += 1;
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        };
         for entry in entries {
             let Ok(entry) = entry else { continue };
             let Ok(file_type) = entry.file_type() else {
@@ -125,8 +147,15 @@ pub fn scan_tree(
             if !file_type.is_file() {
                 continue;
             }
-            let Ok(file_meta) = entry.metadata() else {
-                continue;
+            let file_meta = match entry.metadata() {
+                Ok(meta) => meta,
+                // access denied on the entry itself: counted, others stay
+                // silent because they are transient races (unlinked mid-scan)
+                Err(err) if is_permission_denied(&err) => {
+                    summary.permission_denied += 1;
+                    continue;
+                }
+                Err(_) => continue,
             };
             if summary.files_visited == limits.max_files {
                 // cap reached: stop feeding the visitor; report truncation

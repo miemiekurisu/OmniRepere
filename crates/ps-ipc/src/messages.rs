@@ -78,6 +78,9 @@ pub struct RootStatus {
     pub needs_reconcile: bool,
     pub indexed_files: u64,
     pub watcher_alive: bool,
+    /// Entries skipped this session because the OS refused access. The
+    /// daemon logs ACL advice; CLI renders a user-facing hint when > 0.
+    pub permission_denied_skipped: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -558,6 +561,7 @@ mod tests {
                     needs_reconcile: false,
                     indexed_files: 99,
                     watcher_alive: true,
+                    permission_denied_skipped: 0,
                 }],
                 object_docs: 99,
                 content_docs: 300,

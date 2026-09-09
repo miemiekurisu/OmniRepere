@@ -48,12 +48,8 @@ fn main() {
         eprintln!("usage: media_sample <photo|audio|video> <dir> [limit]");
         std::process::exit(2);
     };
-    let dir =
-        PathBuf::from(args.get(2).cloned().unwrap_or_else(|| ".".into()));
-    let limit: usize = args
-        .get(3)
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(40);
+    let dir = PathBuf::from(args.get(2).cloned().unwrap_or_else(|| ".".into()));
+    let limit: usize = args.get(3).and_then(|v| v.parse().ok()).unwrap_or(40);
 
     #[derive(Default)]
     struct Stats {
@@ -95,8 +91,7 @@ fn main() {
                                 m.header.width,
                                 m.header.height,
                                 m.header.width.max(m.header.height),
-                                u64::from(m.header.width)
-                                    * u64::from(m.header.height)
+                                u64::from(m.header.width) * u64::from(m.header.height)
                             );
                         }
                         let slot = per_ext.entry(ext).or_default();
@@ -109,19 +104,30 @@ fn main() {
                     }
                 }
             }
-            println!("photo: ok={ok} featured(phash)={featured} err={err} avg_ms={avg} errs={kinds:?}",
+            println!(
+                "photo: ok={ok} featured(phash)={featured} err={err} avg_ms={avg} errs={kinds:?}",
                 ok = st.ok,
                 featured = st.featured,
                 err = st.err,
-                avg = if st.ok > 0 { st.millis / st.ok as u128 } else { 0 },
+                avg = if st.ok > 0 {
+                    st.millis / st.ok as u128
+                } else {
+                    0
+                },
                 kinds = st.error_kinds,
             );
             for (ext, (total, count)) in per_ext {
-                println!("  ext {ext}: n={count} avg_ms={}", if count > 0 { total / count as u128 } else { 0 });
+                println!(
+                    "  ext {ext}: n={count} avg_ms={}",
+                    if count > 0 { total / count as u128 } else { 0 }
+                );
             }
         }
         "audio" => {
-            let exts = ["flac", "wav", "mp3", "ogg", "oga", "opus", "m4a", "aiff", "aif", "mka", "aac", "caf", "dsf"];
+            let exts = [
+                "flac", "wav", "mp3", "ogg", "oga", "opus", "m4a", "aiff", "aif", "mka", "aac",
+                "caf", "dsf",
+            ];
             let mut st = Stats::default();
             for path in collect(&dir, &exts, limit) {
                 let t0 = Instant::now();
@@ -139,16 +145,24 @@ fn main() {
                     }),
                 }
             }
-            println!("audio: ok={ok} headered={featured} err={err} avg_ms={avg} errs={kinds:?}",
+            println!(
+                "audio: ok={ok} headered={featured} err={err} avg_ms={avg} errs={kinds:?}",
                 ok = st.ok,
                 featured = st.featured,
                 err = st.err,
-                avg = if st.ok > 0 { st.millis / st.ok as u128 } else { 0 },
+                avg = if st.ok > 0 {
+                    st.millis / st.ok as u128
+                } else {
+                    0
+                },
                 kinds = st.error_kinds,
             );
         }
         "video" => {
-            let exts = ["mp4", "mkv", "mov", "avi", "webm", "m4v", "flv", "wmv", "mpg", "mpeg", "ts", "m2ts"];
+            let exts = [
+                "mp4", "mkv", "mov", "avi", "webm", "m4v", "flv", "wmv", "mpg", "mpeg", "ts",
+                "m2ts",
+            ];
             let Some(backend) = ps_media::video::FfprobeBackend::discover() else {
                 eprintln!("no ffprobe on this system");
                 std::process::exit(3);
@@ -174,11 +188,16 @@ fn main() {
                     }),
                 }
             }
-            println!("video: ok={ok} with_subs={with_subs} err={err} avg_ms={avg} errs={kinds:?}",
+            println!(
+                "video: ok={ok} with_subs={with_subs} err={err} avg_ms={avg} errs={kinds:?}",
                 ok = st.ok,
                 with_subs = with_subs,
                 err = st.err,
-                avg = if st.ok > 0 { st.millis / st.ok as u128 } else { 0 },
+                avg = if st.ok > 0 {
+                    st.millis / st.ok as u128
+                } else {
+                    0
+                },
                 kinds = st.error_kinds,
             );
         }

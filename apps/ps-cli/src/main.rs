@@ -330,17 +330,43 @@ fn format_index_status(status: &ps_ipc::IndexStatus) -> String {
         "index paused={} object_docs={} content_docs={} pending={}\n",
         status.paused, status.object_docs, status.content_docs, status.pending_changes
     );
+    let total_denied: u64 = status
+        .roots
+        .iter()
+        .map(|root| root.permission_denied_skipped)
+        .sum();
     for root in &status.roots {
         out.push_str(&format!(
-            "#{} \u{21bb}{} \u{1F916}{} files={} path={}\n",
+            "#{} \u{21bb}{} \u{1F916}{} files={} denied={} path={}\n",
             root.id,
             if root.needs_reconcile { "yes" } else { "no" },
             if root.watcher_alive { "up" } else { "--" },
             root.indexed_files,
+            root.permission_denied_skipped,
             root.path
         ));
     }
+    if total_denied > 0 {
+        out.push_str(&format!(
+            "permission: {total_denied} entries skipped (session total).\n\
+             \u{26D4} {fix_hint}\n",
+            fix_hint = permission_fix_hint()
+        ));
+    }
     out
+}
+
+/// Per-platform privilege advice (DevNotes_PermissionDenied.md).
+fn permission_fix_hint() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "需要管理员权限:请以管理员身份重新运行 personal-searchd, \
+         或在资源管理器中为目标目录授予读/写 ACL。"
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        "当前用户无权访问这些目录:chown/chmod 授权或检查挂载权限后重试。"
+    }
 }
 
 fn format_duplicates(hits: &[ps_ipc::SearchHit], label: &str) -> String {
@@ -413,6 +439,7 @@ mod tests {
                 needs_reconcile: true,
                 indexed_files: 41_997,
                 watcher_alive: false,
+                permission_denied_skipped: 7,
             }],
             object_docs: 41_997,
             content_docs: 100_000,
@@ -423,9 +450,34 @@ mod tests {
         assert!(text.contains("paused=true"), "{text}");
         assert!(text.contains("pending=12"), "{text}");
         assert!(
-            text.contains("#3 \u{21bb}yes \u{1F916}-- files=41997 path=/sync/tax"),
+            text.contains("#3 \u{21bb}yes \u{1F916}-- files=41997 denied=7 path=/sync/tax"),
             "{text}"
         );
+        assert!(text.contains("denied=7"), "{text}");
+        assert!(text.contains("permission: 7 entries skipped"), "{text}");
+        assert!(text.contains(permission_fix_hint()), "{text}");
+    }
+
+    #[test]
+    fn format_index_status_zero_denied_has_no_hint() {
+        let status = ps_ipc::IndexStatus {
+            roots: vec![RootStatus {
+                id: 3,
+                path: "/sync/tax".into(),
+                enabled: true,
+                needs_reconcile: false,
+                indexed_files: 5,
+                watcher_alive: true,
+                permission_denied_skipped: 0,
+            }],
+            object_docs: 5,
+            content_docs: 5,
+            pending_changes: 0,
+            paused: false,
+        };
+        let text = format_index_status(&status);
+        assert!(text.contains("denied=0"), "{text}");
+        assert!(!text.contains("permission:"), "{text}");
     }
 
     #[test]

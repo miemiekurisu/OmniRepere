@@ -202,7 +202,10 @@ impl ChangeSource {
                                 continue;
                             };
                             let _ = queue.push_timeout(
-                                WatchEvent { path, kind: item.kind },
+                                WatchEvent {
+                                    path,
+                                    kind: item.kind,
+                                },
                                 Duration::from_millis(100),
                             );
                         }
@@ -213,42 +216,40 @@ impl ChangeSource {
             }
         };
 
-        let (mut watcher, backend_name): (Box<dyn Watcher + Send>, &'static str) =
-            match mode {
-                WatchMode::Native => {
-                    match native_watcher(sink_factory()) {
-                        Ok(w) => (Box::new(w) as Box<dyn Watcher + Send>, "native"),
-                        Err(_) => {
-                            // budget/OS failure: degrade to poll and make it
-                            // discoverable — reconcile flag + backend name.
-                            reconcile.store(true, Ordering::SeqCst);
-                            let compare =
-                                !matches!(mode, WatchMode::PollSlow(_));
-                            match PollWatcher::new(
-                                sink_factory(),
-                                notify::Config::default()
-                                    .with_poll_interval(poll_interval(mode))
-                                    .with_compare_contents(compare),
-                            ) {
-                                Ok(w) => (Box::new(w), "native-failed-to-poll"),
-                                Err(e) => return Err(crate::FsError::from(e)),
-                            }
+        let (mut watcher, backend_name): (Box<dyn Watcher + Send>, &'static str) = match mode {
+            WatchMode::Native => {
+                match native_watcher(sink_factory()) {
+                    Ok(w) => (Box::new(w) as Box<dyn Watcher + Send>, "native"),
+                    Err(_) => {
+                        // budget/OS failure: degrade to poll and make it
+                        // discoverable — reconcile flag + backend name.
+                        reconcile.store(true, Ordering::SeqCst);
+                        let compare = !matches!(mode, WatchMode::PollSlow(_));
+                        match PollWatcher::new(
+                            sink_factory(),
+                            notify::Config::default()
+                                .with_poll_interval(poll_interval(mode))
+                                .with_compare_contents(compare),
+                        ) {
+                            Ok(w) => (Box::new(w), "native-failed-to-poll"),
+                            Err(e) => return Err(crate::FsError::from(e)),
                         }
                     }
                 }
-                WatchMode::Poll | WatchMode::PollWith(_) | WatchMode::PollSlow(_) => {
-                    let compare = !matches!(mode, WatchMode::PollSlow(_));
-                    match PollWatcher::new(
-                        sink_factory(),
-                        notify::Config::default()
-                            .with_poll_interval(poll_interval(mode))
-                            .with_compare_contents(compare),
-                    ) {
-                        Ok(w) => (Box::new(w), "poll"),
-                        Err(e) => return Err(crate::FsError::from(e)),
-                    }
+            }
+            WatchMode::Poll | WatchMode::PollWith(_) | WatchMode::PollSlow(_) => {
+                let compare = !matches!(mode, WatchMode::PollSlow(_));
+                match PollWatcher::new(
+                    sink_factory(),
+                    notify::Config::default()
+                        .with_poll_interval(poll_interval(mode))
+                        .with_compare_contents(compare),
+                ) {
+                    Ok(w) => (Box::new(w), "poll"),
+                    Err(e) => return Err(crate::FsError::from(e)),
                 }
-            };
+            }
+        };
         watcher
             .watch(&watch_root, notify::RecursiveMode::Recursive)
             .map_err(crate::FsError::from)?;
@@ -503,8 +504,13 @@ mod tests {
                 .unwrap()
                 .subsec_nanos()
         );
-        let rel_root =
-            PathBuf::from("..").join("..").join("..").join("_tmp").join("tests").join("ps-fs-watch").join(&run);
+        let rel_root = PathBuf::from("..")
+            .join("..")
+            .join("..")
+            .join("_tmp")
+            .join("tests")
+            .join("ps-fs-watch")
+            .join(&run);
         std::fs::create_dir_all(&rel_root).unwrap();
         let (mut source, _) = ChangeSource::start(&rel_root, WatchMode::Native, 64).unwrap();
         let file = rel_root.join("note.txt");
@@ -515,7 +521,11 @@ mod tests {
                 .any(|e| e.path == file && e.kind != WatchEventKind::Remove)
         });
         assert!(
-            source.queue().try_take_batch(64).iter().all(|e| e.path.starts_with(&rel_root)),
+            source
+                .queue()
+                .try_take_batch(64)
+                .iter()
+                .all(|e| e.path.starts_with(&rel_root)),
             "every event must be anchored at the caller's root spelling"
         );
         assert!(!source.take_reconcile_needed());

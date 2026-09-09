@@ -58,6 +58,9 @@ pub struct ReconcileReport {
     pub deleted: u64,
     /// Scan cap hit: tree larger than ScanLimits.max_files.
     pub truncated: bool,
+    /// Entries the OS refused access on this pass (added to the session
+    /// counter; surfaced through RootStatus so the user can fix ACLs).
+    pub permission_denied: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -194,6 +197,9 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     /// BLAKE3 digest (physical identity hold) vs recomputed one.
     hash_reuses: AtomicU64,
     hash_computes: AtomicU64,
+    /// Session-cumulative count of entries skipped for OS access denial.
+    /// Not persisted:peats on restart, which the CLI hints make explicit.
+    permission_denied: AtomicU64,
     last_reconcile: Mutex<std::time::Instant>,
     /// Reused BLAKE3 scratch (one allocation across the whole apply pass).
     hash_buf: std::sync::Mutex<Vec<u8>>,
@@ -253,6 +259,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             extract_errors: AtomicU64::new(0),
             hash_reuses: AtomicU64::new(0),
             hash_computes: AtomicU64::new(0),
+            permission_denied: AtomicU64::new(0),
             last_reconcile: Mutex::new(std::time::Instant::now()),
             hash_buf: std::sync::Mutex::new(Vec::new()),
             video_backend: if config.video_metadata {
@@ -290,6 +297,12 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             self.hash_reuses.load(Ordering::Relaxed),
             self.hash_computes.load(Ordering::Relaxed),
         )
+    }
+
+    /// Session-cumulative entries skipped because the OS refused access
+    /// (scan dirs + per-entry stats grouped in one number; see scan_tree).
+    pub fn permission_denied_skipped(&self) -> u64 {
+        self.permission_denied.load(Ordering::Relaxed)
     }
 
     pub fn pending_len(&self) -> usize {
@@ -435,10 +448,24 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
 
         let mut rows: Vec<(ScanRow, PathBuf)> = Vec::new();
         let mut truncated = false;
+        let mut permission_denied = 0u64;
         {
             let mut visitor = RowVisitor { rows: &mut rows };
             match ps_fs::scan_tree(&self.root_path, &self.config.scan, &mut visitor) {
-                Ok(summary) => truncated = summary.truncated,
+                Ok(summary) => {
+                    truncated = summary.truncated;
+                    permission_denied = summary.permission_denied;
+                    if permission_denied > 0 {
+                        self.permission_denied
+                            .fetch_add(permission_denied, Ordering::Relaxed);
+                        tracing::warn!(
+                            root = self.root_id,
+                            skipped = permission_denied,
+                            path = %self.root_path.display(),
+                            "permission denied entries skipped; fix ACLs or run elevated (Windows: admin daemon)"
+                        );
+                    }
+                }
                 // vanished/replaced root: empty scan; the merge-join
                 // tombstones every tracked file below it
                 Err(ps_fs::FsError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -489,6 +516,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             upserted,
             deleted,
             truncated,
+            permission_denied,
         })
     }
 
@@ -1476,6 +1504,39 @@ mod tests {
         // ran as reconcile, so the drop-shadowed three.txt is indexed too
         assert_eq!(object_query(&indexer, "three", 10).len(), 1);
     });
+
+    // DevNotes_PermissionDenied: a 0o000 subdir is a *counted, skipped*
+    // subtree, not a scan kill. The report carries the per-pass figure and
+    // the session counter accumulates across passes.
+    #[cfg(unix)]
+    timed_test!(
+        reconcile_counts_permission_denied_subtree_and_continues,
+        10,
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let root = tmp_dir("denied", "root");
+            write_file(&root, "open.txt", "reachable body words");
+            let locked = root.join("locked");
+            std::fs::create_dir(&locked).unwrap();
+            write_file(&locked, "hidden.txt", "no-pass body words");
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let indexer = make_indexer("denied", &root);
+
+            let report = indexer.reconcile().expect("scan keeps going past denial");
+            assert_eq!(report.permission_denied, 1, "{report:?}");
+            assert_eq!(indexer.permission_denied_skipped(), 1);
+            assert_eq!(report.files_seen, 1, "open.txt still indexed");
+            assert_eq!(indexer.indexed_files(), 1);
+
+            // a second pass accumulates the session counter
+            let report = indexer.reconcile().expect("second pass");
+            assert_eq!(report.permission_denied, 1);
+            assert_eq!(indexer.permission_denied_skipped(), 2);
+
+            // restore so the _tmp run dir stays removable
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    );
 
     timed_test!(process_pending_reports_reconcile, 5, {
         let root = tmp_dir("pending-report", "root");
