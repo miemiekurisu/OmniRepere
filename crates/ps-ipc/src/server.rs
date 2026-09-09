@@ -4,7 +4,6 @@ use std::thread;
 
 use interprocess::local_socket::{
     GenericNamespaced, Listener, ListenerOptions, Stream, ToNsName as _, traits::Listener as _,
-    traits::StreamCommon as _,
 };
 use tracing::debug;
 

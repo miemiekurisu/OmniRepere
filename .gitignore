@@ -1,3 +1,4 @@
 /target/
 /_tmp/
 /.codegraph/
+**/_tmp/

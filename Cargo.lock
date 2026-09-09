@@ -3258,6 +3258,7 @@ dependencies = [
  "serde",
  "thiserror 2.0.20",
  "tracing",
+ "widestring",
  "windows-sys 0.60.2",
 ]
 

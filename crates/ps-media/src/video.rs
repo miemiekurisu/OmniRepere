@@ -105,11 +105,19 @@ impl FfprobeBackend {
     /// Discover an ffprobe binary: `PATH` then fixed system locations.
     /// Cold cost only — callers store the backend once per daemon.
     pub fn discover() -> Option<Self> {
+        // Windows needs the .exe suffix in the candidate path; Unix is bare.
+        const NAMES: &[&str] = if cfg!(windows) {
+            &["ffprobe.exe", "ffprobe"]
+        } else {
+            &["ffprobe"]
+        };
         if let Some(path) = std::env::var_os("PATH") {
             for dir in std::env::split_paths(&path) {
-                let candidate = dir.join("ffprobe");
-                if is_executable(&candidate) {
-                    return Some(Self { binary: candidate });
+                for name in NAMES {
+                    let candidate = dir.join(name);
+                    if is_executable(&candidate) {
+                        return Some(Self { binary: candidate });
+                    }
                 }
             }
         }
@@ -166,11 +174,18 @@ impl MediaBackend for FfprobeBackend {
 }
 
 fn is_executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    path.is_file()
-        && std::fs::metadata(path)
-            .map(|m| m.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.is_file()
+            && std::fs::metadata(path)
+                .map(|m| m.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
 }
 
 /// Parse the bounded JSON blob into a `VideoProbe` (defensive: every
