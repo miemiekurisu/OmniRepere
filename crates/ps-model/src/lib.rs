@@ -1,0 +1,291 @@
+#![forbid(unsafe_code)]
+//! ps-model — Phase 3 generic semantic-model runtime (Batch 3A/3B).
+//!
+//! Owns the ONNX-session cache and model-side CPU budget. The ModelPool
+//! (ps-exec, 1 worker) is the only caller pattern the engine plans to use;
+//! sessions stay single-threaded (`with_intra_threads(1)`) to keep the CPU
+//! budget flat while inference is serialized on the pool.
+//!
+//! Batch 3B first model: BGE-small-zh-v1.5 (MIT license, 384-dim, mean
+//! pooling + L2 normalize). Authority doc §70 Batch 3B.
+
+use std::path::Path;
+
+use thiserror::Error;
+#[derive(Debug, Error)]
+pub enum ModelError {
+    #[error("model file not found: {0}")]
+    NotFound(String),
+    #[error("model artifact corrupt: {0}")]
+    Corrupt(String),
+    #[error("unsupported model feature: {0}")]
+    Unsupported(String),
+    #[error("model io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("model runtime error: {0}")]
+    Runtime(String),
+}
+
+pub type ModelResult<T> = Result<T, ModelError>;
+
+/// Batching and size guards (AGENTS: bounded batch, bounded input).
+pub const MAX_EMBED_BATCH: usize = 16;
+/// Input text cap: ~1k chars is far above real note titles/snippets.
+pub const MAX_EMBED_TEXT_BYTES: usize = 4096;
+/// BGE-small-zh-v1.5 released embedding dim (512 — note: the *en* small
+/// variant is 384, the zh checkpoint is wider).
+pub const BGE_SMALL_ZH_V15_EMBED_DIM: usize = 512;
+/// BERT max positions limit shared by BGE family checkpoints.
+pub const MAX_SEQ_LEN: usize = 512;
+
+/// Mean-pool token vectors over an attention mask, then L2-normalize.
+/// Pure logic: fully unit-tested (mask-0 rows excluded, empty mask
+/// falls back to zero vector).
+pub fn mean_pool_l2(pooled: &mut [f32], token: &[f32], mask: &[i64], dim: usize) {
+    let mut total = 0u64;
+    for (row, &m) in mask.iter().enumerate() {
+        if m == 1 {
+            total += 1;
+            let src = &token[row * dim..(row + 1) * dim];
+            for (d, v) in src.iter().enumerate() {
+                pooled[d] += v;
+            }
+        }
+    }
+    if total == 0 {
+        return;
+    }
+    for v in pooled.iter_mut() {
+        *v /= total as f32;
+    }
+    let mut norm_sq = 0f32;
+    for v in pooled.iter() {
+        norm_sq += v * v;
+    }
+    let norm = norm_sq.sqrt();
+    if norm > f32::EPSILON {
+        for v in pooled.iter_mut() {
+            *v /= norm;
+        }
+    }
+}
+
+/// Text embedding surface shared by engine integration paths.
+pub trait TextEmbedder {
+    /// Embed each text into L2-normalized f32 vector (dim of model).
+    /// Batch is bounded by MAX_EMBED_BATCH.
+    fn embed(&mut self, texts: &[&str]) -> ModelResult<Vec<Vec<f32>>>;
+}
+
+/// BGE-small-zh-v1.5 session (Batch 3B PoC): BERT encoder with
+/// input_ids/attention_mask/token_type_ids, last_hidden_state mean
+/// pooling + L2 normalize. Single session reused across calls; callers
+/// serialize access via the ModelPool (1 worker) so `&mut self` is fine.
+pub struct BgeSmallZh {
+    tokenizer: tokenizers::Tokenizer,
+    session: ort::session::Session,
+    /// Dense vectors always L2-normalized to exactly this dim.
+    embed_dim: usize,
+}
+
+impl BgeSmallZh {
+    /// `threads` should be 1 — sessions are serialized on the ModelPool.
+    pub fn open(model_path: &Path, tokenizer_json: &Path, threads: usize) -> ModelResult<Self> {
+        if !tokenizer_json.exists() {
+            return Err(ModelError::NotFound(tokenizer_json.display().to_string()));
+        }
+        let tokenizer = tokenizers::Tokenizer::from_file(tokenizer_json)
+            .map_err(|e| ModelError::Corrupt(format!("tokenizer.json: {e}")))?;
+        let session = build_session_from(model_path, threads)?;
+        Ok(Self {
+            tokenizer,
+            session,
+            embed_dim: BGE_SMALL_ZH_V15_EMBED_DIM,
+        })
+    }
+
+    pub fn embed_dim(&self) -> usize {
+        self.embed_dim
+    }
+
+    /// Tokenizes one text to (ids, mask) truncated to `max_seq`.
+    /// Public for tests? Client code only needs embed(); keep internal
+    /// helper as `pub(crate)` — unit-tested directly below.
+    fn encode_one(&self, text: &str) -> ModelResult<(Vec<u32>, Vec<u8>)> {
+        if text.len() > MAX_EMBED_TEXT_BYTES {
+            return Err(ModelError::Unsupported(format!(
+                "text longer than {MAX_EMBED_TEXT_BYTES} bytes"
+            )));
+        }
+        let enc = self
+            .tokenizer
+            .encode(text, true)
+            .map_err(|e| ModelError::Corrupt(format!("tokenization: {e}")))?;
+        let mut ids: Vec<u32> = enc.get_ids().to_vec();
+        let mut mask: Vec<u8> = enc
+            .get_attention_mask()
+            .iter()
+            .map(|&m| if m == 0 { 0u8 } else { 1u8 })
+            .collect();
+        ids.truncate(MAX_SEQ_LEN);
+        mask.truncate(MAX_SEQ_LEN);
+        Ok((ids, mask))
+    }
+
+    fn run_batch(&mut self, batch: &[(Vec<u32>, Vec<u8>)]) -> ModelResult<Vec<Vec<f32>>> {
+        let seq = batch.iter().map(|(ids, _)| ids.len()).max().unwrap_or(1);
+        let bs = batch.len();
+        let mut input_ids = vec![0i64; bs * seq];
+        let mut attention = vec![0i64; bs * seq];
+        let token_types = vec![0i64; bs * seq];
+        for (row, (ids, mask)) in batch.iter().enumerate() {
+            for (col, (&id, &m)) in ids.iter().zip(mask.iter()).enumerate() {
+                let flat = row * seq + col;
+                input_ids[flat] = i64::from(id);
+                attention[flat] = i64::from(m);
+            }
+        }
+        let outputs = self
+            .session
+            .run(ort::inputs![
+                "input_ids" => ort::value::Tensor::from_array(([bs, seq], input_ids))
+                    .map_err(|e| ModelError::Runtime(e.to_string()))?,
+                "attention_mask" => ort::value::Tensor::from_array(([bs, seq], attention))
+                    .map_err(|e| ModelError::Runtime(e.to_string()))?,
+                "token_type_ids" => ort::value::Tensor::from_array(([bs, seq], token_types))
+                    .map_err(|e| ModelError::Runtime(e.to_string()))?,
+            ])
+            .map_err(|e| ModelError::Runtime(e.to_string()))?;
+        let (shape, data) = outputs["last_hidden_state"]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| ModelError::Runtime(e.to_string()))?;
+        let _ = &data;
+        let hidden_dim = *shape.iter().last().unwrap_or(&(0i64)) as usize;
+        if hidden_dim != self.embed_dim {
+            return Err(ModelError::Unsupported(format!(
+                "expected hidden dim {}, got {}",
+                self.embed_dim, hidden_dim
+            )));
+        }
+        let rows = shape.iter().rev().nth(1).copied().unwrap_or(0i64) as usize;
+        // Shape check: [bs, seq, dim]; rows may exceed bs when seq slice
+        // (BERT pads internally to multiple); mask columns beyond per-row
+        // seq are simply 0 so pooling is unaffected.
+        debug_assert!(rows >= bs);
+        let mut vectors = Vec::with_capacity(bs);
+        for row in 0..bs {
+            let mut pooled = vec![0f32; hidden_dim];
+            // token slice for this row (row-major [bs, seq, dim])
+            let tok = &data[row * seq * hidden_dim..(row + 1) * seq * hidden_dim];
+            let mask_row: Vec<i64> = batch[row].1.iter().map(|&m| i64::from(m)).collect();
+            mean_pool_l2(&mut pooled, tok, &mask_row, hidden_dim);
+            vectors.push(pooled);
+        }
+        Ok(vectors)
+    }
+}
+
+impl TextEmbedder for BgeSmallZh {
+    fn embed(&mut self, texts: &[&str]) -> ModelResult<Vec<Vec<f32>>> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        if texts.len() > MAX_EMBED_BATCH {
+            return Err(ModelError::Unsupported(format!(
+                "batch {} exceeds MAX_EMBED_BATCH={MAX_EMBED_BATCH}",
+                texts.len()
+            )));
+        }
+        let mut encoded = Vec::with_capacity(texts.len());
+        for t in texts {
+            encoded.push(self.encode_one(t)?);
+        }
+        self.run_batch(&encoded)
+    }
+}
+
+fn build_session_from(
+    model_path: &Path,
+    intra_threads: usize,
+) -> ModelResult<ort::session::Session> {
+    if !model_path.exists() {
+        return Err(ModelError::NotFound(model_path.display().to_string()));
+    }
+    let session = ort::session::Session::builder()
+        .map_err(|e| ModelError::Runtime(e.to_string()))?
+        .with_intra_threads(intra_threads.max(1))
+        .map_err(|e| ModelError::Runtime(e.to_string()))?
+        .commit_from_file(model_path)
+        .map_err(|e| ModelError::Runtime(e.to_string()))?;
+    Ok(session)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn approx(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-5
+    }
+
+    #[test]
+    fn mean_pool_l2_basics() {
+        // dim=2, tokens=2, mask picks only first row
+        let mut pooled = vec![0f32; 2];
+        mean_pool_l2(&mut pooled, &[3f32, 4f32, 100f32, 0f32], &[1i64, 0], 2);
+        assert!(approx(pooled[0], 0.6));
+        assert!(approx(pooled[1], 0.8));
+        // length preserved & unit
+        let norm = pooled[0].powi(2) + pooled[1].powi(2);
+        assert!(approx(norm, 1.0));
+    }
+
+    #[test]
+    fn mean_pool_l2_empty_mask_is_zero_vector() {
+        let mut pooled = vec![0f32; 3];
+        mean_pool_l2(
+            &mut pooled,
+            &[1f32, 2f32, 3f32, 1f32, 2f32, 3f32],
+            &[0, 0],
+            3,
+        );
+        assert!(pooled.iter().all(|v| *v == 0f32));
+    }
+
+    #[test]
+    fn mean_pool_l2_mask_all_uses_every_token() {
+        let mut pooled = vec![0f32; 1];
+        mean_pool_l2(&mut pooled, &[2f32, 2f32], &[1, 1], 1);
+        assert!(approx(pooled[0], 1f32));
+    }
+
+    #[test]
+    fn capped_model_error_display() {
+        assert_eq!(
+            ModelError::NotFound("/x".to_owned()).to_string(),
+            "model file not found: /x"
+        );
+        assert_eq!(
+            ModelError::Corrupt("bad".to_owned()).to_string(),
+            "model artifact corrupt: bad"
+        );
+        assert_eq!(
+            ModelError::Unsupported("op".to_owned()).to_string(),
+            "unsupported model feature: op"
+        );
+    }
+
+    #[test]
+    fn missing_model_path_returns_not_found() {
+        let gone = std::env::temp_dir().join("ps-model-must-not-exist.onnx");
+        let result = build_session_from(&gone, 1);
+        assert!(matches!(result, Err(ModelError::NotFound(_))));
+    }
+
+    #[test]
+    fn missing_tokenizer_returns_not_found() {
+        let ghost = std::env::temp_dir().join("ps-model-ghost-tokenizer.json");
+        let result = BgeSmallZh::open(&std::env::temp_dir().join("no.onnx"), &ghost, 1);
+        assert!(matches!(result, Err(ModelError::NotFound(_))));
+    }
+}

@@ -9,6 +9,7 @@ members = [
     "crates/ps-media",
     "crates/ps-business",
     "crates/ps-engine-state",
+    "crates/ps-model",
     "crates/ps-search",
     "apps/ps-daemon",
     "apps/ps-cli",
