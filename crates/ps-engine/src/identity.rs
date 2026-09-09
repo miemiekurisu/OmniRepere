@@ -189,23 +189,6 @@ impl IdentityRecord {
         } else {
             None
         };
-        let video = if rest.first() == Some(&TAIL_VIDEO) {
-            if rest.len() < 3 {
-                return Err(StateError::Corrupt(
-                    "identity video tail length missing".into(),
-                ));
-            }
-            let payload_len = u16::from_le_bytes(rest[1..3].try_into().expect("02")) as usize;
-            let block = 3 + payload_len;
-            if rest.len() < block {
-                return Err(StateError::Corrupt("identity video tail truncated".into()));
-            }
-            let tail = TailVideo::decode(&rest[3..block]);
-            rest = &rest[block..];
-            Some(tail)
-        } else {
-            None
-        };
         let audio = if rest.first() == Some(&TAIL_AUDIO) {
             if rest.len() < 3 {
                 return Err(StateError::Corrupt(
@@ -218,6 +201,23 @@ impl IdentityRecord {
                 return Err(StateError::Corrupt("identity audio tail truncated".into()));
             }
             let tail = TailAudio::decode(&rest[3..block]);
+            rest = &rest[block..];
+            Some(tail)
+        } else {
+            None
+        };
+        let video = if rest.first() == Some(&TAIL_VIDEO) {
+            if rest.len() < 3 {
+                return Err(StateError::Corrupt(
+                    "identity video tail length missing".into(),
+                ));
+            }
+            let payload_len = u16::from_le_bytes(rest[1..3].try_into().expect("02")) as usize;
+            let block = 3 + payload_len;
+            if rest.len() < block {
+                return Err(StateError::Corrupt("identity video tail truncated".into()));
+            }
+            let tail = TailVideo::decode(&rest[3..block]);
             rest = &rest[block..];
             Some(tail)
         } else {
@@ -1027,6 +1027,55 @@ mod tests {
         assert_eq!(rec.sim_hash, None);
         assert_eq!(rec.hash, None);
         assert_eq!(rec.path, b"");
+    }
+
+    /// Regression: the encoder appends tail blocks in a fixed order
+    /// (sim, photo, audio, video); the decoder must read them in the SAME
+    /// order or a record carrying BOTH audio+video (possible once the ext
+    /// gates ever overlap, e.g. mkv re-gating) fails as Corrupt.
+    #[test]
+    fn record_with_audio_and_video_tail_roundtrips_in_decoder_order() {
+        let rec = IdentityRecord {
+            dev: 3,
+            ino: 5,
+            hash: None,
+            path: b"a.mkv".to_vec(),
+            sim_hash: Some(0xA55A_5AA5_A55A_5AA5),
+            photo: None,
+            audio: Some(TailAudio {
+                duration_ms: Some(123_456),
+                sample_rate: 48_000,
+                channels: 2,
+                ..TailAudio::default()
+            }),
+            video: Some(TailVideo {
+                duration_ms: Some(123_456),
+                width: 1920,
+                height: 1080,
+                ..TailVideo::default()
+            }),
+        };
+        let bytes = rec.encode();
+        let decoded = IdentityRecord::decode(&bytes).unwrap();
+        assert_eq!(decoded, rec);
+        // structural wire-order probe: fixed head = dev8+ino8+flags1
+        // (no hash) + path_len2 + path; tails follow in the fixed
+        // order sim → audio → video, each framed payload being u16-length
+        let head = 16 + 1 + 2 + rec.path.len();
+        assert_eq!(bytes[head], TAIL_SIMHASH, "sim tail first");
+        let audio_at = head + 9; // sim tail = 1 tag + 8B value
+        assert_eq!(bytes[audio_at], TAIL_AUDIO, "audio second");
+        let audio_len =
+            u16::from_le_bytes(bytes[audio_at + 1..audio_at + 3].try_into().unwrap()) as usize;
+        let video_at = audio_at + 3 + audio_len;
+        assert_eq!(bytes[video_at], TAIL_VIDEO, "video last");
+        let video_len =
+            u16::from_le_bytes(bytes[video_at + 1..video_at + 3].try_into().unwrap()) as usize;
+        assert_eq!(
+            video_at + 3 + video_len,
+            bytes.len(),
+            "video tail ends record"
+        );
     }
 
     #[test]
