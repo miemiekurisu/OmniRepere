@@ -1,0 +1,4 @@
+//! ps-media (batch 2C+): bounded media pipelines (photo metrics, later
+//! audio/video metadata per doc §30/§31). Pure parking lot for bounded,
+//! restartable feature passes; format bounds live next to each parser.
+pub mod photo;

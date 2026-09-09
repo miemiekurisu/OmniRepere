@@ -289,6 +289,10 @@ mod tests {
                 generation: 0,
                 hits: vec![],
             },
+            Request::PhotoSimilar { .. } => Response::PhotoSimilarList {
+                generation: 0,
+                hits: vec![],
+            },
         }
     }
 

@@ -154,6 +154,7 @@ impl eframe::App for App {
                 // GUI never requests duplicates; workers ignore the answer
                 Response::DuplicateList { .. } => {}
                 Response::SimilarList { .. } => {}
+                Response::PhotoSimilarList { .. } => {}
             }
         }
         egui::CentralPanel::default().show(ui, |ui| {

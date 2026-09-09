@@ -5,6 +5,7 @@ members = [
     "crates/ps-config",
     "crates/ps-ipc",
     "crates/ps-engine",
+    "crates/ps-media",
     "crates/ps-business",
     "crates/ps-engine-state",
     "crates/ps-search",
@@ -40,6 +41,7 @@ ps-domain = { path = "crates/ps-domain" }
 ps-config = { path = "crates/ps-config" }
 ps-ipc = { path = "crates/ps-ipc" }
 ps-engine = { path = "crates/ps-engine" }
+ps-media = { path = "crates/ps-media" }
 ps-business = { path = "crates/ps-business" }
 ps-engine-state = { path = "crates/ps-engine-state" }
 ps-search = { path = "crates/ps-search" }

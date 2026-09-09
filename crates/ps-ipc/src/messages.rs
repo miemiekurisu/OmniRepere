@@ -33,6 +33,8 @@ pub const MSG_DUPLICATES: u16 = 26;
 pub const MSG_DUPLICATE_LIST: u16 = 27;
 pub const MSG_SIMILAR_TO: u16 = 28;
 pub const MSG_SIMILAR_LIST: u16 = 29;
+pub const MSG_PHOTO_SIMILAR: u16 = 30;
+pub const MSG_PHOTO_SIMILAR_LIST: u16 = 31;
 
 /// Hard caps enforced by both ends (bounded resources, doc §6).
 pub const MAX_QUERY_LEN: usize = 4096;
@@ -150,6 +152,12 @@ pub enum Request {
         object_id: u64,
         top_k: usize,
     },
+    /// Batch 2C: visually similar photos by 64-bit pHash hamming distance.
+    PhotoSimilar {
+        root_id: u64,
+        object_id: u64,
+        top_k: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -195,6 +203,11 @@ pub enum Response {
     },
     /// Similar answer, one hit per simhash-neighbour (batch 2B).
     SimilarList {
+        generation: u64,
+        hits: Vec<SearchHit>,
+    },
+    /// Photo answer, one hit per phash-neighbour (batch 2C).
+    PhotoSimilarList {
         generation: u64,
         hits: Vec<SearchHit>,
     },
@@ -279,7 +292,8 @@ impl Request {
                 Ok(())
             }
             Request::Duplicates { root_id, top_k, .. }
-            | Request::SimilarTo { root_id, top_k, .. } => {
+            | Request::SimilarTo { root_id, top_k, .. }
+            | Request::PhotoSimilar { root_id, top_k, .. } => {
                 if *root_id == 0 {
                     return Err(EmptyPath);
                 }
@@ -322,6 +336,7 @@ pub fn message_type_of_request(request: &Request) -> u16 {
         Request::IndexStatus => MSG_INDEX_STATUS,
         Request::Duplicates { .. } => MSG_DUPLICATES,
         Request::SimilarTo { .. } => MSG_SIMILAR_TO,
+        Request::PhotoSimilar { .. } => MSG_PHOTO_SIMILAR,
     }
 }
 
@@ -339,6 +354,7 @@ pub fn message_type_of_response(response: &Response) -> u16 {
         Response::IndexInfo { .. } => MSG_INDEX_STATUS,
         Response::DuplicateList { .. } => MSG_DUPLICATE_LIST,
         Response::SimilarList { .. } => MSG_SIMILAR_LIST,
+        Response::PhotoSimilarList { .. } => MSG_PHOTO_SIMILAR_LIST,
     }
 }
 
@@ -362,6 +378,7 @@ pub fn expected_response_type(request: &Request) -> u16 {
         Request::IndexStatus => MSG_INDEX_STATUS,
         Request::Duplicates { .. } => MSG_DUPLICATE_LIST,
         Request::SimilarTo { .. } => MSG_SIMILAR_LIST,
+        Request::PhotoSimilar { .. } => MSG_PHOTO_SIMILAR_LIST,
     }
 }
 

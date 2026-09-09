@@ -148,6 +148,8 @@ pub struct IndexerConfig {
     /// Full-content BLAKE3 cap: files above this size keep size+mtime
     /// identity only (clamped by `identity::hash_cap_clamped`).
     pub hash_max_file_bytes: u64,
+    /// Batch 2C photo metrics (header + bounded decode + pHash) on/off.
+    pub photo_metrics: bool,
 }
 
 impl Default for IndexerConfig {
@@ -165,6 +167,7 @@ impl Default for IndexerConfig {
             debounce_max: std::time::Duration::from_secs(30),
             reconcile_cadence: std::time::Duration::from_secs(3_600),
             hash_max_file_bytes: crate::identity::HASH_CAP_DEFAULT,
+            photo_metrics: true,
         }
     }
 }
@@ -227,6 +230,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     std::time::Duration::from_secs(86_400),
                 ),
                 hash_max_file_bytes: config.hash_max_file_bytes,
+                photo_metrics: config.photo_metrics,
             },
             pending: Mutex::new(Pending::default()),
             reconcile_requested: AtomicBool::new(false),
@@ -587,6 +591,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             hash: None,
             path: path_bytes.clone(),
             sim_hash: None,
+            photo: None,
         };
         if let Some((dev, ino)) = crate::identity::physical_identity_of_path(&plan.path) {
             record.dev = dev;
@@ -606,6 +611,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                             hash: Some(stored),
                             path,
                             sim_hash: stored_sim,
+                            photo: stored_photo,
                         }),
                         Some(old_record),
                     ) => {
@@ -618,6 +624,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                             && {
                                 record.hash = Some(stored);
                                 record.sim_hash = stored_sim;
+                                record.photo = stored_photo;
                                 true
                             }
                     }
@@ -639,10 +646,29 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             }
         }
         if let Some(body) = body {
-            // Simulation ≥ §69 2B: fingerprint over the body the extract
-            // pass already produced (no extra read); lossy per doc §30-32
-            // never-panic policy for non-UTF8 bodies.
+            // Batch 2B: fingerprint over the body the extract pass already
+            // produced (no extra read); lossy never panics for non-UTF8.
             record.sim_hash = crate::text_fp::simhash(&String::from_utf8_lossy(body)).0;
+        }
+        if self.config.photo_metrics {
+            let ext = path_extension(&plan.path);
+            if ps_media::photo::is_photo_ext(&ext) {
+                match ps_media::photo::photo_metrics(&plan.path) {
+                    Ok(metrics) => {
+                        record.photo = Some(crate::identity::TailPhoto {
+                            phash: metrics.phash.unwrap_or(0),
+                            width: metrics.header.width,
+                            height: metrics.header.height,
+                            sharpness: metrics.sharpness.unwrap_or(0),
+                            exposure: metrics.exposure.unwrap_or(0),
+                            orientation: metrics.header.orientation,
+                        });
+                    }
+                    Err(e) => {
+                        tracing::debug!(path = %plan.path.display(), error = %e, "photo metrics skipped");
+                    }
+                }
+            }
         }
         (
             crate::identity::identity_key(self.root_id, plan.object_id),
@@ -1945,4 +1971,49 @@ schrodinger eigenvalue operator matrix hamiltonian unitary observable \
     const LONG_TEST_BODY_UNRELATED: &str = "marinate chicken thighs soy garlic ginger sesame \
 spring onion charcoal grill twelve minutes rest five minutes slicing thin serve with \
 rice pickled cucumber kimchi side dish broth noodles baguette";
+
+    timed_test!(photo_metrics_lands_and_photo_similar_groups, 30, {
+        let root = tmp_dir("identity-photo", "root");
+        // red-ish gradient vs warm flat differs in pHash bits
+        let a = root.join("photo-a.jpg");
+        let b = root.join("photo-b.jpg");
+        let make = |path: &Path, hue: u8| {
+            use ps_media::photo::test_image;
+            let rgb = test_image(48, 48, hue);
+            rgb.save_with_format(path, ps_media::photo::format_of_ext("jpg"))
+                .unwrap();
+        };
+        make(&a, 200);
+        std::fs::copy(&a, &b).unwrap(); // duplicate twin (byte identical)
+        let indexer = make_indexer("identity-photo", &root);
+        indexer.enqueue(&[
+            (a.clone(), PendingKind::Touch),
+            (b.clone(), PendingKind::Touch),
+        ]);
+        wait_quiet();
+        assert_eq!(indexer.process_pending().unwrap(), 2);
+
+        let rec_a = identity_of(&indexer, &a).unwrap();
+        let photo_a = rec_a.photo.expect("photo metrics on .jpg");
+        assert_eq!(photo_a.width, 48);
+        assert_eq!(photo_a.height, 48);
+        assert!(photo_a.phash != 0, "pHash computed for real jpeg");
+
+        let rec_b = identity_of(&indexer, &b).unwrap();
+        let photo_b = rec_b.photo.unwrap();
+        assert_eq!(
+            photo_a.phash, photo_b.phash,
+            "byte-identical twins hash identically"
+        );
+
+        // the marker file (txt) must NOT claim photo tail
+        let text = write_file(&root, "note.txt", "not a photo");
+        indexer.enqueue(&[(text.clone(), PendingKind::Touch)]);
+        wait_quiet();
+        assert_eq!(indexer.process_pending().unwrap(), 1);
+        assert!(
+            identity_of(&indexer, &text).unwrap().photo.is_none(),
+            "txt rows stay photo-free"
+        );
+    });
 }

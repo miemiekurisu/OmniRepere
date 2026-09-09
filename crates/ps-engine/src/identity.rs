@@ -52,6 +52,8 @@ const HASH_BUF_LEN: usize = 256 * 1024;
 const FLAG_HASH: u8 = 1;
 /// Simhash-tail presence byte value (batch 2B backward-compatible tail).
 const TAIL_SIMHASH: u8 = 2;
+/// Photo-tail presence byte (batch 2C): phash + dims + sharp/exposure.
+const TAIL_PHOTO: u8 = 3;
 
 /// One file's physical + content identity.
 ///
@@ -73,6 +75,9 @@ pub struct IdentityRecord {
     /// content-less/failed objects). Stored as a backward-compatible tail
     /// so rows from older ingests still decode.
     pub sim_hash: Option<u64>,
+    /// Batch 2C photo metrics tail (None for non-photo objects or when
+    /// header/metrics failed).
+    pub photo: Option<TailPhoto>,
 }
 
 impl IdentityRecord {
@@ -83,6 +88,7 @@ impl IdentityRecord {
         hash: None,
         path: Vec::new(),
         sim_hash: None,
+        photo: None,
     };
 
     pub fn encode(&self) -> Vec<u8> {
@@ -103,6 +109,10 @@ impl IdentityRecord {
         if let Some(sim_hash) = self.sim_hash {
             out.push(TAIL_SIMHASH);
             out.extend_from_slice(&sim_hash.to_le_bytes());
+        }
+        if let Some(photo) = self.photo {
+            out.push(TAIL_PHOTO);
+            out.extend_from_slice(&photo.encode());
         }
         out
     }
@@ -144,17 +154,80 @@ impl IdentityRecord {
             }
             let mut value = [0u8; 8];
             value.copy_from_slice(&rest[1..9]);
+            rest = &rest[9..];
             Some(u64::from_le_bytes(value))
         } else {
             None
         };
+        let photo = if rest.first() == Some(&TAIL_PHOTO) {
+            if rest.len() < 1 + PHOTO_TAIL_BYTES {
+                return Err(StateError::Corrupt("identity photo tail truncated".into()));
+            }
+            let tail = TailPhoto::decode(&rest[1..1 + PHOTO_TAIL_BYTES]);
+            rest = &rest[1 + PHOTO_TAIL_BYTES..];
+            Some(tail)
+        } else {
+            None
+        };
+        if !rest.is_empty() {
+            return Err(StateError::Corrupt("identity trailing bytes".into()));
+        }
         Ok(Self {
             dev,
             ino,
             hash,
             path,
             sim_hash,
+            photo,
         })
+    }
+}
+
+/// Batch 2C identity tail: photo metrics snapshot (19 bytes fixed).
+/// Byte length of the fixed photo tail (phash8 + dims8 + 3 scalars).
+const PHOTO_TAIL_BYTES: usize = 19;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TailPhoto {
+    /// 64-bit DCT pHash (0 when the head passed but decode was refused).
+    pub phash: u64,
+    pub width: u32,
+    pub height: u32,
+    /// Laplacian variance band 0..=100 (0 when decode was refused).
+    pub sharpness: u8,
+    /// mean luma 0..=255 (0 when decode was refused).
+    pub exposure: u8,
+    /// EXIF orientation 1..=8 (0 unknown; header-grade, no decode).
+    pub orientation: u8,
+}
+
+impl TailPhoto {
+    pub fn encode(&self) -> [u8; PHOTO_TAIL_BYTES] {
+        let mut out = [0u8; PHOTO_TAIL_BYTES];
+        out[0..8].copy_from_slice(&self.phash.to_le_bytes());
+        out[8..12].copy_from_slice(&self.width.to_le_bytes());
+        out[12..16].copy_from_slice(&self.height.to_le_bytes());
+        out[16] = self.sharpness;
+        out[17] = self.exposure;
+        out[18] = self.orientation;
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Self {
+        let mut out = Self::default();
+        let mut value = [0u8; 8];
+        value.copy_from_slice(&bytes[0..8]);
+        out.phash = u64::from_le_bytes(value);
+        let mut dims = [0u8; 4];
+        dims.copy_from_slice(&bytes[8..12]);
+        out.width = u32::from_le_bytes(dims);
+        let mut dims = [0u8; 4];
+        dims.copy_from_slice(&bytes[12..16]);
+        out.height = u32::from_le_bytes(dims);
+        out.sharpness = bytes.get(16).copied().unwrap_or(0);
+        out.exposure = bytes.get(17).copied().unwrap_or(0);
+        out.orientation = bytes.get(18).copied().unwrap_or(0);
+        out
     }
 }
 
@@ -433,6 +506,7 @@ mod tests {
             hash,
             path: path.to_vec(),
             sim_hash: None,
+            photo: None,
         }
     }
 
@@ -444,6 +518,7 @@ mod tests {
             hash: Some([7u8; 32]),
             path: b"/x/\xFF\x01".to_vec(),
             sim_hash: Some(u64::MAX),
+            photo: None,
         };
         let bytes = rec.encode();
         assert_eq!(bytes.len(), 16 + 1 + 32 + 2 + 5 + 9);
@@ -472,6 +547,7 @@ mod tests {
             hash: Some([1; 32]),
             path: b"ab".to_vec(),
             sim_hash: None,
+            photo: None,
         };
         let bytes = rec.encode();
         assert_eq!(bytes.len(), 53);

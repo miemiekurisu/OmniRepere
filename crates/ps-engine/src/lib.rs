@@ -565,6 +565,66 @@ impl Engine {
         Ok((generation, hits))
     }
 
+    /// Batch 2C photo-neighbours: shared-root plane scan, pHash hamming
+    /// distance at or below PHASH_HAMMING_MAX; identical hit mapping to
+    /// the text neighbour path (kind marks the discriminator).
+    fn photo_similar(
+        &self,
+        root_id: u64,
+        object_id: u64,
+        top_k: usize,
+    ) -> Result<(u64, Vec<SearchHit>), String> {
+        let top_k = top_k.clamp(1, 10_000);
+        let mine = identity::identity_get(self.state.as_ref(), root_id, object_id)
+            .map_err(|e| e.to_string())?;
+        let Some(mine_phash) = mine.and_then(|rec| rec.photo).map(|p| p.phash) else {
+            return Ok((0, Vec::new()));
+        };
+        let mut found = Vec::new();
+        let mut scan =
+            identity::IdentityScan::new(self.state.as_ref(), root_id, indexer::DIFF_CHUNK_ROWS);
+        while found.len() < top_k {
+            let Some((candidate, rec)) = scan.next_row().map_err(|e| e.to_string())? else {
+                break;
+            };
+            if candidate == object_id {
+                continue;
+            }
+            let Some(photo) = rec.photo else {
+                continue;
+            };
+            let distance = crate::text_fp::SimHash(Some(mine_phash))
+                .hamming(crate::text_fp::SimHash(Some(photo.phash)));
+            if distance.is_some_and(|d| d <= crate::text_fp::SIMHASH_HAMMING_MAX) {
+                found.push(rec);
+            }
+        }
+        let generation = self
+            .object
+            .backend()
+            .stats()
+            .map_or(0, |stats| stats.generation_id);
+        let hits = found
+            .into_iter()
+            .map(|rec| {
+                // SAFETY: bytes stored verbatim from OsStr::as_encoded_bytes
+                // in identity_row; exact round-trip on every platform.
+                let os =
+                    Path::new(unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(&rec.path) });
+                SearchHit {
+                    object_id: path_object_id(os),
+                    score: 0.0,
+                    kind: "photo-similar".to_owned(),
+                    name: os
+                        .file_name()
+                        .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+                    path: os.to_string_lossy().into_owned(),
+                }
+            })
+            .collect();
+        Ok((generation, hits))
+    }
+
     /// Batch 2B near-duplicates: same-root identity plane scan by 64-bit
     /// SimHash hamming distance (SIMHASH_HAMMING_MAX), bounded by top_k.
     fn similar_to(
@@ -825,6 +885,14 @@ impl Engine {
                 top_k,
             } => match self.similar_to(root_id, object_id, top_k) {
                 Ok((generation, hits)) => Response::SimilarList { generation, hits },
+                Err(e) => Response::Error { message: e },
+            },
+            Request::PhotoSimilar {
+                root_id,
+                object_id,
+                top_k,
+            } => match self.photo_similar(root_id, object_id, top_k) {
+                Ok((generation, hits)) => Response::PhotoSimilarList { generation, hits },
                 Err(e) => Response::Error { message: e },
             },
         }

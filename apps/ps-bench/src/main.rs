@@ -131,6 +131,7 @@ fn handler(request: Request) -> ps_ipc::Response {
         | Request::IndexControl { .. }
         | Request::Duplicates { .. }
         | Request::SimilarTo { .. }
+        | Request::PhotoSimilar { .. }
         | Request::IndexStatus => ps_ipc::Response::Error {
             message: String::from("unsupported for bench"),
         },

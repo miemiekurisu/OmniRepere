@@ -58,6 +58,13 @@ enum Command {
         /// Row cap; defaults to a modest 100.
         top_k: Option<usize>,
     },
+    /// List visually similar photos of one indexed object (pHash 64-bit).
+    PhotoSimilar {
+        root_id: u64,
+        object_id: u64,
+        /// Row cap; defaults to a modest 100.
+        top_k: Option<usize>,
+    },
     /// Invalidate all scratch/index planes and reconcile from scratch.
     Pause,
     /// Resume background indexing after a pause.
@@ -222,6 +229,21 @@ fn run(cli: Cli) -> anyhow::Result<String> {
             Response::SimilarList { hits, .. } => Ok(format_duplicates(&hits, "similar")),
             Response::Error { message } => bail!("similar-to rejected: {message}"),
             _ => bail!("unexpected response to similar-to"),
+        },
+        Command::PhotoSimilar {
+            root_id,
+            object_id,
+            top_k,
+        } => match conn.request(Request::PhotoSimilar {
+            root_id,
+            object_id,
+            top_k: top_k.unwrap_or(100),
+        })? {
+            Response::PhotoSimilarList { hits, .. } => {
+                Ok(format_duplicates(&hits, "photo-similar"))
+            }
+            Response::Error { message } => bail!("photo-similar rejected: {message}"),
+            _ => bail!("unexpected response to photo-similar"),
         },
         Command::Pause => match conn.request(Request::IndexControl {
             action: ps_ipc::IndexAction::Pause,
