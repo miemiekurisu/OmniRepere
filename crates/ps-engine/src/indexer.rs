@@ -190,6 +190,10 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     reconcile_requested: AtomicBool,
     indexed_files: AtomicU64,
     extract_errors: AtomicU64,
+    /// Batch 2F CPU-hours accounting: how many upserts reused the stored
+    /// BLAKE3 digest (physical identity hold) vs recomputed one.
+    hash_reuses: AtomicU64,
+    hash_computes: AtomicU64,
     last_reconcile: Mutex<std::time::Instant>,
     /// Reused BLAKE3 scratch (one allocation across the whole apply pass).
     hash_buf: std::sync::Mutex<Vec<u8>>,
@@ -247,6 +251,8 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             reconcile_requested: AtomicBool::new(false),
             indexed_files: AtomicU64::new(0),
             extract_errors: AtomicU64::new(0),
+            hash_reuses: AtomicU64::new(0),
+            hash_computes: AtomicU64::new(0),
             last_reconcile: Mutex::new(std::time::Instant::now()),
             hash_buf: std::sync::Mutex::new(Vec::new()),
             video_backend: if config.video_metadata {
@@ -274,6 +280,16 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// Files whose extraction failed (unreadable etc.) since process start.
     pub fn extract_errors(&self) -> u64 {
         self.extract_errors.load(Ordering::Relaxed)
+    }
+
+    /// Batch 2F: (digest reuses, digest computes) — the CPU-hours-saved
+    /// figure is reuses × one file-read hash cost (saved), computes ×
+    /// same (spent). Relative split drives the re-plan policy.
+    pub fn hash_reuse_stats(&self) -> (u64, u64) {
+        (
+            self.hash_reuses.load(Ordering::Relaxed),
+            self.hash_computes.load(Ordering::Relaxed),
+        )
     }
 
     pub fn pending_len(&self) -> usize {
@@ -647,6 +663,8 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                                 record.photo = stored_photo;
                                 record.audio = stored_audio;
                                 record.video = stored_video;
+                                self.hash_reuses
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 true
                             }
                     }
@@ -660,7 +678,11 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             if !reuse {
                 let mut buf = self.hash_buf.lock().unwrap_or_else(|e| e.into_inner());
                 match crate::identity::content_hash_into(&plan.path, &mut buf) {
-                    Ok(digest) => record.hash = Some(digest),
+                    Ok(digest) => {
+                        record.hash = Some(digest);
+                        self.hash_computes
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     Err(e) => {
                         tracing::debug!(path = %plan.path.display(), error = %e, "hash skipped");
                     }
