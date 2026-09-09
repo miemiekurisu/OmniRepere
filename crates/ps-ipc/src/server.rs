@@ -285,6 +285,10 @@ mod tests {
                 generation: 0,
                 hits: vec![],
             },
+            Request::SimilarTo { .. } => Response::SimilarList {
+                generation: 0,
+                hits: vec![],
+            },
         }
     }
 

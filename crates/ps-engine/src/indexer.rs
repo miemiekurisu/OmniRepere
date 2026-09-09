@@ -573,7 +573,12 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// digest is REUSED (CPU-hours saved on renames/hardlink twins and
     /// stat-identical re-upserts) only when dev/ino/path AND the previous
     /// size+mtime all agree; otherwise the file is re-read fully.
-    fn identity_row(&self, plan: &PlanUpsert, old: Option<&FileRecord>) -> (Vec<u8>, Vec<u8>) {
+    fn identity_row(
+        &self,
+        plan: &PlanUpsert,
+        old: Option<&FileRecord>,
+        body: Option<&[u8]>,
+    ) -> (Vec<u8>, Vec<u8>) {
         let cap = crate::identity::hash_cap_clamped(self.config.hash_max_file_bytes);
         let path_bytes = plan.path.as_os_str().as_encoded_bytes().to_vec();
         let mut record = crate::identity::IdentityRecord {
@@ -581,6 +586,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             ino: 0,
             hash: None,
             path: path_bytes.clone(),
+            sim_hash: None,
         };
         if let Some((dev, ino)) = crate::identity::physical_identity_of_path(&plan.path) {
             record.dev = dev;
@@ -599,6 +605,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                             ino,
                             hash: Some(stored),
                             path,
+                            sim_hash: stored_sim,
                         }),
                         Some(old_record),
                     ) => {
@@ -610,6 +617,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                             && old_record.mtime_ms == plan.mtime_ms
                             && {
                                 record.hash = Some(stored);
+                                record.sim_hash = stored_sim;
                                 true
                             }
                     }
@@ -629,6 +637,12 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     }
                 }
             }
+        }
+        if let Some(body) = body {
+            // Simulation ≥ §69 2B: fingerprint over the body the extract
+            // pass already produced (no extra read); lossy per doc §30-32
+            // never-panic policy for non-UTF8 bodies.
+            record.sim_hash = crate::text_fp::simhash(&String::from_utf8_lossy(body)).0;
         }
         (
             crate::identity::identity_key(self.root_id, plan.object_id),
@@ -708,7 +722,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         let mut in_flight_bytes: u64 = 0;
         let mut applied = 0u64;
         for plan in upserts {
-            let (object_doc, file_ops, text, record) = self.build_file_docs(&plan);
+            let (object_doc, file_ops, text, record, body) = self.build_file_docs(&plan);
             applied += 1;
             obj_ops.push(IndexOp::Upsert(object_doc));
             content_ops.extend(file_ops);
@@ -721,7 +735,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 file_key(self.root_id, plan.object_id),
                 record.encode().to_vec(),
             ));
-            let (id_key, id_record) = self.identity_row(&plan, plan.old.as_ref());
+            let (id_key, id_record) = self.identity_row(&plan, plan.old.as_ref(), body.as_deref());
             state_rows.push((id_key, id_record));
             if obj_ops.len() >= self.config.ingest_chunk_ops
                 || content_ops.len() >= self.config.ingest_chunk_ops
@@ -750,7 +764,13 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     fn build_file_docs(
         &self,
         plan: &PlanUpsert,
-    ) -> (SearchDoc, Vec<IndexOp>, TextOutcome, FileRecord) {
+    ) -> (
+        SearchDoc,
+        Vec<IndexOp>,
+        TextOutcome,
+        FileRecord,
+        Option<Vec<u8>>,
+    ) {
         let display_path: String = plan.path.to_string_lossy().into_owned();
         let file_name = plan
             .path
@@ -797,7 +817,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             } else {
                 TextOutcome::Nothing
             };
-            return (object_doc, content_ops, text, metadata_record(0));
+            return (object_doc, content_ops, text, metadata_record(0), None);
         }
 
         let extracted = match extract(&plan.path, &ext, &self.config.content) {
@@ -812,7 +832,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 } else {
                     TextOutcome::Nothing
                 };
-                return (object_doc, content_ops, text, metadata_record(0));
+                return (object_doc, content_ops, text, metadata_record(0), None);
             }
         };
 
@@ -834,8 +854,8 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             }
             body = Some(extracted.segments[..capped].join("\n").into_bytes());
         }
-        let text = match body {
-            Some(bytes) if !bytes.is_empty() => TextOutcome::Put(bytes),
+        let text = match &body {
+            Some(bytes) if !bytes.is_empty() => TextOutcome::Put(bytes.clone()),
             _ if old_seg_count > 0 => TextOutcome::Remove,
             _ => TextOutcome::Nothing,
         };
@@ -844,6 +864,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             content_ops,
             text,
             metadata_record(u32::try_from(capped).unwrap_or(u32::MAX)),
+            body,
         )
     }
 
@@ -1875,4 +1896,53 @@ mod tests {
             .is_empty()
         );
     });
+
+    timed_test!(simhash_fingerprint_lands_on_identity_rows, 30, {
+        let root = tmp_dir("identity-simhash", "root");
+        let a = write_file(&root, "essay-a.txt", LONG_TEST_BODY);
+        let b = write_file(&root, "essay-b.txt", LONG_TEST_BODY_EDIT);
+        let c = write_file(&root, "essay-c.txt", LONG_TEST_BODY_UNRELATED);
+        let indexer = make_indexer("identity-simhash", &root);
+        indexer.enqueue(&[
+            (a.clone(), PendingKind::Touch),
+            (b.clone(), PendingKind::Touch),
+            (c.clone(), PendingKind::Touch),
+        ]);
+        wait_quiet();
+        assert_eq!(indexer.process_pending().unwrap(), 3);
+
+        let rec_a = identity_of(&indexer, &a).unwrap();
+        let rec_b = identity_of(&indexer, &b).unwrap();
+        let rec_c = identity_of(&indexer, &c).unwrap();
+        assert!(
+            rec_a.sim_hash.is_some(),
+            "extracted body yields fingerprint"
+        );
+        let distance = crate::text_fp::SimHash(rec_a.sim_hash)
+            .hamming(crate::text_fp::SimHash(rec_b.sim_hash));
+        assert!(
+            distance.is_some_and(|d| d <= crate::text_fp::SIMHASH_HAMMING_MAX),
+            "tiny edit stays near: {distance:?}"
+        );
+        let far = crate::text_fp::SimHash(rec_a.sim_hash)
+            .hamming(crate::text_fp::SimHash(rec_c.sim_hash));
+        assert!(
+            far.is_none_or(|d| d > crate::text_fp::SIMHASH_HAMMING_MAX),
+            "unrelated text far: {far:?}"
+        );
+    });
+
+    const LONG_TEST_BODY: &str = "quantum physics energy particles electron spin measurement \
+laboratory experiment photon momentum wavefunction collapse bohr heisenberg \
+schrodinger eigenvalue operator matrix hamiltonian unitary observable \
+抱歉门限犹豫稿纸实验群早饭地平线问卷教程附录实验室笔记本";
+
+    const LONG_TEST_BODY_EDIT: &str = "quantum physics energy particles electron spin measurement \
+laboratory experiment photon momentum wavefunction collapse bohr heisenberg \
+schrodinger eigenvalue operator matrix hamiltonian unitary observable \
+抱歉门限犹豫稿纸实验群早饭地平线问卷教程附录实验室笔记本ety啊";
+
+    const LONG_TEST_BODY_UNRELATED: &str = "marinate chicken thighs soy garlic ginger sesame \
+spring onion charcoal grill twelve minutes rest five minutes slicing thin serve with \
+rice pickled cucumber kimchi side dish broth noodles baguette";
 }

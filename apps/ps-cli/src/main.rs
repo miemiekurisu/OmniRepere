@@ -51,6 +51,13 @@ enum Command {
         /// Row cap; defaults to a modest 100.
         top_k: Option<usize>,
     },
+    /// List near-duplicate texts of one indexed object (SimHash 64-bit).
+    SimilarTo {
+        root_id: u64,
+        object_id: u64,
+        /// Row cap; defaults to a modest 100.
+        top_k: Option<usize>,
+    },
     /// Invalidate all scratch/index planes and reconcile from scratch.
     Pause,
     /// Resume background indexing after a pause.
@@ -199,9 +206,22 @@ fn run(cli: Cli) -> anyhow::Result<String> {
             object_id,
             top_k: top_k.unwrap_or(100),
         })? {
-            Response::DuplicateList { hits, .. } => Ok(format_duplicates(&hits)),
+            Response::DuplicateList { hits, .. } => Ok(format_duplicates(&hits, "duplicates")),
             Response::Error { message } => bail!("duplicates rejected: {message}"),
             _ => bail!("unexpected response to duplicates"),
+        },
+        Command::SimilarTo {
+            root_id,
+            object_id,
+            top_k,
+        } => match conn.request(Request::SimilarTo {
+            root_id,
+            object_id,
+            top_k: top_k.unwrap_or(100),
+        })? {
+            Response::SimilarList { hits, .. } => Ok(format_duplicates(&hits, "similar")),
+            Response::Error { message } => bail!("similar-to rejected: {message}"),
+            _ => bail!("unexpected response to similar-to"),
         },
         Command::Pause => match conn.request(Request::IndexControl {
             action: ps_ipc::IndexAction::Pause,
@@ -252,11 +272,11 @@ fn format_index_status(status: &ps_ipc::IndexStatus) -> String {
     out
 }
 
-fn format_duplicates(hits: &[ps_ipc::SearchHit]) -> String {
+fn format_duplicates(hits: &[ps_ipc::SearchHit], label: &str) -> String {
     if hits.is_empty() {
-        return "no confirmed duplicates\n".to_owned();
+        return format!("no confirmed {label}\n");
     }
-    let mut out = format!("duplicates n={}\n", hits.len());
+    let mut out = format!("{label} n={}\n", hits.len());
     for hit in hits {
         out.push_str(&format!(
             "obj={} name={} path={}\n",
@@ -346,10 +366,14 @@ mod tests {
             name: "dup-b.txt".into(),
             path: "/data/dup-b.txt".into(),
         }];
-        let text = format_duplicates(&hits);
+        let text = format_duplicates(&hits, "duplicates");
         assert!(text.contains("duplicates n=1"), "{text}");
         assert!(text.contains("obj=99 name=dup-b.txt"), "{text}");
         // empty answer is an explicit sentence, not silence
-        assert_eq!(format_duplicates(&[]), "no confirmed duplicates\n");
+        assert_eq!(
+            format_duplicates(&[], "duplicates"),
+            "no confirmed duplicates\n"
+        );
+        assert_eq!(format_duplicates(&[], "similar"), "no confirmed similar\n");
     }
 }

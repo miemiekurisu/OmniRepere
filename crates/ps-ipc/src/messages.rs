@@ -31,6 +31,8 @@ pub const MSG_ACK: u16 = 24;
 pub const MSG_ROOT_LIST: u16 = 25;
 pub const MSG_DUPLICATES: u16 = 26;
 pub const MSG_DUPLICATE_LIST: u16 = 27;
+pub const MSG_SIMILAR_TO: u16 = 28;
+pub const MSG_SIMILAR_LIST: u16 = 29;
 
 /// Hard caps enforced by both ends (bounded resources, doc §6).
 pub const MAX_QUERY_LEN: usize = 4096;
@@ -142,6 +144,12 @@ pub enum Request {
         object_id: u64,
         top_k: usize,
     },
+    /// Batch 2B: near-duplicate texts by 64-bit SimHash hamming distance.
+    SimilarTo {
+        root_id: u64,
+        object_id: u64,
+        top_k: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -182,6 +190,11 @@ pub enum Response {
     },
     /// Duplicates answer, one hit per confirmed twin (batch 2A).
     DuplicateList {
+        generation: u64,
+        hits: Vec<SearchHit>,
+    },
+    /// Similar answer, one hit per simhash-neighbour (batch 2B).
+    SimilarList {
         generation: u64,
         hits: Vec<SearchHit>,
     },
@@ -265,7 +278,8 @@ impl Request {
             Request::RemoveRoot { .. } | Request::SetRoot { .. } | Request::IndexControl { .. } => {
                 Ok(())
             }
-            Request::Duplicates { root_id, top_k, .. } => {
+            Request::Duplicates { root_id, top_k, .. }
+            | Request::SimilarTo { root_id, top_k, .. } => {
                 if *root_id == 0 {
                     return Err(EmptyPath);
                 }
@@ -307,6 +321,7 @@ pub fn message_type_of_request(request: &Request) -> u16 {
         Request::IndexControl { .. } => MSG_INDEX_CONTROL,
         Request::IndexStatus => MSG_INDEX_STATUS,
         Request::Duplicates { .. } => MSG_DUPLICATES,
+        Request::SimilarTo { .. } => MSG_SIMILAR_TO,
     }
 }
 
@@ -323,6 +338,7 @@ pub fn message_type_of_response(response: &Response) -> u16 {
         Response::RootList { .. } => MSG_ROOT_LIST,
         Response::IndexInfo { .. } => MSG_INDEX_STATUS,
         Response::DuplicateList { .. } => MSG_DUPLICATE_LIST,
+        Response::SimilarList { .. } => MSG_SIMILAR_LIST,
     }
 }
 
@@ -345,6 +361,7 @@ pub fn expected_response_type(request: &Request) -> u16 {
         Request::IndexControl { .. } => MSG_ACK,
         Request::IndexStatus => MSG_INDEX_STATUS,
         Request::Duplicates { .. } => MSG_DUPLICATE_LIST,
+        Request::SimilarTo { .. } => MSG_SIMILAR_LIST,
     }
 }
 

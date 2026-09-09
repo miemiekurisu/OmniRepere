@@ -8,7 +8,9 @@
 //!
 //! Record layout (little-endian, self-describing lengths):
 //! ```text
-//! dev u64, ino u64, flags u8, hash [u8;32] | absent, path len u16, path
+//! dev u64, ino u64, flags u8, hash [u8;32] | absent, path len u16, path,
+//! simhash tail? [present u8, value u64] — batch 2B appends this tail, so
+//! rows written before it still decode (missing tail = no digest).
 //! ```
 //!
 //! Design notes (evidence: size-first partitioning then full-hash
@@ -48,6 +50,8 @@ const HASH_BUF_LEN: usize = 256 * 1024;
 
 /// Hash-presence flag bit (flags byte).
 const FLAG_HASH: u8 = 1;
+/// Simhash-tail presence byte value (batch 2B backward-compatible tail).
+const TAIL_SIMHASH: u8 = 2;
 
 /// One file's physical + content identity.
 ///
@@ -65,6 +69,10 @@ pub struct IdentityRecord {
     pub hash: Option<Hash>,
     /// OS-form path projection (bytes preserved, not always valid UTF-8).
     pub path: Vec<u8>,
+    /// 64-bit SimHash of the extracted body (batch 2B; None for
+    /// content-less/failed objects). Stored as a backward-compatible tail
+    /// so rows from older ingests still decode.
+    pub sim_hash: Option<u64>,
 }
 
 impl IdentityRecord {
@@ -74,6 +82,7 @@ impl IdentityRecord {
         ino: 0,
         hash: None,
         path: Vec::new(),
+        sim_hash: None,
     };
 
     pub fn encode(&self) -> Vec<u8> {
@@ -91,6 +100,10 @@ impl IdentityRecord {
         let path_len = u16::try_from(self.path.len()).unwrap_or(0);
         out.extend_from_slice(&path_len.to_le_bytes());
         out.extend_from_slice(&self.path[..path_len as usize]);
+        if let Some(sim_hash) = self.sim_hash {
+            out.push(TAIL_SIMHASH);
+            out.extend_from_slice(&sim_hash.to_le_bytes());
+        }
         out
     }
 
@@ -121,11 +134,26 @@ impl IdentityRecord {
         if rest.len() < path_len {
             return Err(StateError::Corrupt("identity path truncated".into()));
         }
+        let path = rest[..path_len].to_vec();
+        rest = &rest[path_len..];
+        let sim_hash = if rest.first() == Some(&TAIL_SIMHASH) {
+            if rest.len() < 9 {
+                return Err(StateError::Corrupt(
+                    "identity simhash tail truncated".into(),
+                ));
+            }
+            let mut value = [0u8; 8];
+            value.copy_from_slice(&rest[1..9]);
+            Some(u64::from_le_bytes(value))
+        } else {
+            None
+        };
         Ok(Self {
             dev,
             ino,
             hash,
-            path: rest[..path_len].to_vec(),
+            path,
+            sim_hash,
         })
     }
 }
@@ -404,6 +432,7 @@ mod tests {
             ino,
             hash,
             path: path.to_vec(),
+            sim_hash: None,
         }
     }
 
@@ -414,14 +443,25 @@ mod tests {
             ino: u64::MAX,
             hash: Some([7u8; 32]),
             path: b"/x/\xFF\x01".to_vec(),
+            sim_hash: Some(u64::MAX),
         };
         let bytes = rec.encode();
-        assert_eq!(bytes.len(), 16 + 1 + 32 + 2 + 5);
+        assert_eq!(bytes.len(), 16 + 1 + 32 + 2 + 5 + 9);
         assert_eq!(IdentityRecord::decode(&bytes).unwrap(), rec);
         let no_hash = IdentityRecord::ZERO;
         let bytes = no_hash.encode();
         assert_eq!(bytes.len(), 19);
         assert_eq!(IdentityRecord::decode(&bytes).unwrap(), no_hash);
+    }
+
+    #[test]
+    fn legacy_record_without_tail_roundtrips() {
+        // pre-2B row: tail absent -> sim_hash None, decode identical shape
+        let legacy = [1u8, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let rec = IdentityRecord::decode(&legacy).unwrap();
+        assert_eq!(rec.sim_hash, None);
+        assert_eq!(rec.hash, None);
+        assert_eq!(rec.path, b"");
     }
 
     #[test]
@@ -431,6 +471,7 @@ mod tests {
             ino: 2,
             hash: Some([1; 32]),
             path: b"ab".to_vec(),
+            sim_hash: None,
         };
         let bytes = rec.encode();
         assert_eq!(bytes.len(), 53);

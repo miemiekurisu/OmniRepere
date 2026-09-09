@@ -31,6 +31,7 @@ pub mod office;
 pub mod service;
 pub mod state;
 pub mod test_support;
+pub mod text_fp;
 
 pub use content::{ContentLimits, PARSER_VERSION, supported_extensions};
 pub use identity::{
@@ -564,6 +565,65 @@ impl Engine {
         Ok((generation, hits))
     }
 
+    /// Batch 2B near-duplicates: same-root identity plane scan by 64-bit
+    /// SimHash hamming distance (SIMHASH_HAMMING_MAX), bounded by top_k.
+    fn similar_to(
+        &self,
+        root_id: u64,
+        object_id: u64,
+        top_k: usize,
+    ) -> Result<(u64, Vec<SearchHit>), String> {
+        let top_k = top_k.clamp(1, 10_000);
+        let mine = identity::identity_get(self.state.as_ref(), root_id, object_id)
+            .map_err(|e| e.to_string())?;
+        let Some(mine_hash) = mine.and_then(|rec| rec.sim_hash) else {
+            return Ok((0, Vec::new()));
+        };
+        let mut found = Vec::new();
+        let mut scan =
+            identity::IdentityScan::new(self.state.as_ref(), root_id, indexer::DIFF_CHUNK_ROWS);
+        while found.len() < top_k {
+            let Some((candidate, rec)) = scan.next_row().map_err(|e| e.to_string())? else {
+                break;
+            };
+            if candidate == object_id {
+                continue;
+            }
+            let Some(sim_hash) = rec.sim_hash else {
+                continue;
+            };
+            let distance = crate::text_fp::SimHash(Some(mine_hash))
+                .hamming(crate::text_fp::SimHash(Some(sim_hash)));
+            if distance.is_some_and(|d| d <= crate::text_fp::SIMHASH_HAMMING_MAX) {
+                found.push(rec);
+            }
+        }
+        let generation = self
+            .object
+            .backend()
+            .stats()
+            .map_or(0, |stats| stats.generation_id);
+        let hits = found
+            .into_iter()
+            .map(|rec| {
+                // SAFETY: bytes stored verbatim from OsStr::as_encoded_bytes
+                // in identity_row; exact round-trip on every platform.
+                let os =
+                    Path::new(unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(&rec.path) });
+                SearchHit {
+                    object_id: path_object_id(os),
+                    score: 0.0,
+                    kind: "similar".to_owned(),
+                    name: os
+                        .file_name()
+                        .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+                    path: os.to_string_lossy().into_owned(),
+                }
+            })
+            .collect();
+        Ok((generation, hits))
+    }
+
     fn list_roots(&self) -> Result<Vec<RootInfo>, String> {
         let store =
             ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
@@ -757,6 +817,14 @@ impl Engine {
                 top_k,
             } => match self.duplicates(root_id, object_id, top_k) {
                 Ok((generation, hits)) => Response::DuplicateList { generation, hits },
+                Err(e) => Response::Error { message: e },
+            },
+            Request::SimilarTo {
+                root_id,
+                object_id,
+                top_k,
+            } => match self.similar_to(root_id, object_id, top_k) {
+                Ok((generation, hits)) => Response::SimilarList { generation, hits },
                 Err(e) => Response::Error { message: e },
             },
         }
