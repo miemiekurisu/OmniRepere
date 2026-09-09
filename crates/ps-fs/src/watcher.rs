@@ -154,68 +154,103 @@ impl ChangeSource {
     /// Starts watching `root` (recursive). Native mode falls back to polling
     /// when the OS watcher cannot be created (e.g. inotify watch budget) and
     /// raises the reconcile flag so the engine does not silently miss events.
+    ///
+    /// The watch is opened on the *canonicalized* root because backends
+    /// deliver absolute event paths regardless of how the root was spelled
+    /// (a relative `_x/probes` root still yields `/home/me/_x/probes/…`
+    /// events on Linux inotify). Event paths are then re-anchored back to
+    /// the caller's root form so consumers can filter with the same
+    /// spelling they scan/index with.
     pub fn start(
         root: &Path,
         mode: WatchMode,
         queue_cap: usize,
     ) -> Result<(Self, &'static str), crate::FsError> {
+        let watch_root = root.canonicalize().map_err(crate::FsError::Io)?;
         let queue = Arc::new(BoundedQueue::new(queue_cap));
         let reconcile = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
-        let native_or_poll = |mode| -> notify::Result<PollWatcher> {
+        // Backend-normalized event paths are absolute regardless of how the
+        // root was spelled (Linux inotify yields /home/…/root/… for a
+        // relative `_x` root); re-anchor into the caller's spelling so
+        // indexer filters (starts_with) and scan paths agree.
+        let sink_factory = {
             let queue = Arc::clone(&queue);
             let reconcile = Arc::clone(&reconcile);
-            // compare_contents matters on FAST local storage: notify only
-            // compares mtimes at SECOND resolution, so a content rewrite
-            // inside the same wall-clock second would otherwise be
-            // silently lost forever (no event, no reconcile signal). The
-            // hash reads per-file bytes, bounded by notify's own policy —
-            // but per-scan whole-tree reads are prohibitive on network
-            // mounts, hence the PollSlow split (see WatchMode docs).
-            let compare = !matches!(mode, WatchMode::PollSlow(_));
-            let sink = move |event: notify::Result<notify::Event>| {
-                if let Ok(event) = event {
-                    let mut normalized = Vec::new();
-                    normalize_event(&event, &mut normalized);
-                    for item in normalized {
-                        let _ = queue.push_timeout(item, Duration::from_millis(100));
+            let anchor = root.to_path_buf();
+            let watch_root = watch_root.clone();
+            move || {
+                let queue = Arc::clone(&queue);
+                let reconcile = Arc::clone(&reconcile);
+                let anchor = anchor.clone();
+                let watch_root = watch_root.clone();
+                move |event: notify::Result<notify::Event>| {
+                    if let Ok(event) = event {
+                        let mut normalized = Vec::new();
+                        normalize_event(&event, &mut normalized);
+                        for item in normalized {
+                            let Some(path) = item
+                                .path
+                                .strip_prefix(&watch_root)
+                                .ok()
+                                .map(|rel| anchor.join(rel))
+                            else {
+                                // events escaping the canonical root (bind
+                                // remap, raced rename across roots) carry no
+                                // anchor — force reconcile; the scan decides
+                                reconcile.store(true, Ordering::SeqCst);
+                                continue;
+                            };
+                            let _ = queue.push_timeout(
+                                WatchEvent { path, kind: item.kind },
+                                Duration::from_millis(100),
+                            );
+                        }
+                    } else {
+                        reconcile.store(true, Ordering::SeqCst);
                     }
-                } else {
-                    reconcile.store(true, Ordering::SeqCst);
                 }
-            };
-            PollWatcher::new(
-                sink,
-                notify::Config::default()
-                    .with_poll_interval(poll_interval(mode))
-                    .with_compare_contents(compare),
-            )
+            }
         };
 
-        let (mut watcher, backend_name): (Box<dyn Watcher + Send>, &'static str) = match mode {
-            WatchMode::Native => {
-                match native_watcher(&queue, &reconcile) {
-                    Ok(w) => (Box::new(w), "native"),
-                    Err(_) => {
-                        // budget/OS failure: degrade to poll and make it
-                        // discoverable — reconcile flag + backend name.
-                        reconcile.store(true, Ordering::SeqCst);
-                        match native_or_poll(mode) {
-                            Ok(w) => (Box::new(w), "native-failed-to-poll"),
-                            Err(e) => return Err(crate::FsError::from(e)),
+        let (mut watcher, backend_name): (Box<dyn Watcher + Send>, &'static str) =
+            match mode {
+                WatchMode::Native => {
+                    match native_watcher(sink_factory()) {
+                        Ok(w) => (Box::new(w) as Box<dyn Watcher + Send>, "native"),
+                        Err(_) => {
+                            // budget/OS failure: degrade to poll and make it
+                            // discoverable — reconcile flag + backend name.
+                            reconcile.store(true, Ordering::SeqCst);
+                            let compare =
+                                !matches!(mode, WatchMode::PollSlow(_));
+                            match PollWatcher::new(
+                                sink_factory(),
+                                notify::Config::default()
+                                    .with_poll_interval(poll_interval(mode))
+                                    .with_compare_contents(compare),
+                            ) {
+                                Ok(w) => (Box::new(w), "native-failed-to-poll"),
+                                Err(e) => return Err(crate::FsError::from(e)),
+                            }
                         }
                     }
                 }
-            }
-            WatchMode::Poll | WatchMode::PollWith(_) | WatchMode::PollSlow(_) => {
-                match native_or_poll(mode) {
-                    Ok(w) => (Box::new(w), "poll"),
-                    Err(e) => return Err(crate::FsError::from(e)),
+                WatchMode::Poll | WatchMode::PollWith(_) | WatchMode::PollSlow(_) => {
+                    let compare = !matches!(mode, WatchMode::PollSlow(_));
+                    match PollWatcher::new(
+                        sink_factory(),
+                        notify::Config::default()
+                            .with_poll_interval(poll_interval(mode))
+                            .with_compare_contents(compare),
+                    ) {
+                        Ok(w) => (Box::new(w), "poll"),
+                        Err(e) => return Err(crate::FsError::from(e)),
+                    }
                 }
-            }
-        };
+            };
         watcher
-            .watch(root, notify::RecursiveMode::Recursive)
+            .watch(&watch_root, notify::RecursiveMode::Recursive)
             .map_err(crate::FsError::from)?;
         let holder_stop = Arc::clone(&stop);
         let holder = std::thread::Builder::new()
@@ -272,21 +307,9 @@ impl ChangeSource {
 }
 
 fn native_watcher(
-    queue: &Arc<BoundedQueue<WatchEvent>>,
-    reconcile: &Arc<AtomicBool>,
+    sink: impl Fn(notify::Result<notify::Event>) + Send + 'static,
 ) -> notify::Result<RecommendedWatcher> {
-    let queue = Arc::clone(queue);
-    let reconcile = Arc::clone(reconcile);
-    notify::recommended_watcher(move |event: notify::Result<notify::Event>| match event {
-        Ok(event) => {
-            let mut normalized = Vec::new();
-            normalize_event(&event, &mut normalized);
-            for item in normalized {
-                let _ = queue.push_timeout(item, Duration::from_millis(100));
-            }
-        }
-        Err(_) => reconcile.store(true, Ordering::SeqCst),
-    })
+    notify::recommended_watcher(sink)
 }
 
 fn poll_interval(mode: WatchMode) -> Duration {
@@ -464,6 +487,39 @@ mod tests {
         assert!(!source.take_reconcile_needed());
         source.stop();
         assert!(source.watcher_holder.is_none(), "stop joins the holder");
+    }
+
+    /// Regression: a *relative* root must still surface events under the
+    /// caller's spelling. Backends return absolute paths even for relative
+    /// roots (Linux inotify normalize), so without re-anchoring every
+    /// event's `path` escapes `starts_with(root)` filters downstream and
+    /// the engine silently drops the file until the cadence sweep.
+    #[test]
+    fn native_watcher_reanchors_relative_root_events() {
+        let run = format!(
+            "rel-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        );
+        let rel_root =
+            PathBuf::from("..").join("..").join("..").join("_tmp").join("tests").join("ps-fs-watch").join(&run);
+        std::fs::create_dir_all(&rel_root).unwrap();
+        let (mut source, _) = ChangeSource::start(&rel_root, WatchMode::Native, 64).unwrap();
+        let file = rel_root.join("note.txt");
+        std::fs::write(&file, b"relative root trial body").unwrap();
+        wait_for(&source, Duration::from_secs(8), |events| {
+            events
+                .iter()
+                .any(|e| e.path == file && e.kind != WatchEventKind::Remove)
+        });
+        assert!(
+            source.queue().try_take_batch(64).iter().all(|e| e.path.starts_with(&rel_root)),
+            "every event must be anchored at the caller's root spelling"
+        );
+        assert!(!source.take_reconcile_needed());
+        source.stop();
     }
 
     fn wait_for(source: &ChangeSource, timeout: Duration, pred: impl Fn(&[WatchEvent]) -> bool) {

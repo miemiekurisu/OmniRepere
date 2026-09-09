@@ -12,7 +12,10 @@ use image::{DynamicImage, ImageFormat};
 
 /// Refuse decoded planes above this pixel count (RGB ~37 MiB per plane;
 /// decode is skipped, metrics stay absent) — bounded allocation guard.
-pub const PHOTO_DECODE_MAX_PIXELS: u64 = 12_000_000;
+/// Raise from 12MP: real-library survey (_tmp/phase2-smoke corpus walk)
+/// showed the dominant camera tier is 4608x3456 = 15.9MP; decode peak is
+/// bounded to one sequential RGB plane (~46 MiB) per upsert.
+pub const PHOTO_DECODE_MAX_PIXELS: u64 = 16_320_000;
 /// Refuse header dimensions above these on either axis.
 pub const PHOTO_DECODE_MAX_AXIS: u32 = 8_192;
 
