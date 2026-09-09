@@ -43,8 +43,22 @@ where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
+    run_with_deadline_on(query_pool(), deadline_ms, task)
+}
+
+/// Same deadline discipline on an explicit logical pool (e.g. ModelPool
+/// for vector-plane inference; ADR-EXEC-001 keeps thread families apart).
+pub fn run_with_deadline_on<T, F>(
+    pool: &'static ps_exec::BoundedPool,
+    deadline_ms: u64,
+    task: F,
+) -> Result<T, DeadlineError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
     let (tx, rx) = mpsc::channel();
-    let submitted = query_pool().try_submit(move || {
+    let submitted = pool.try_submit(move || {
         let _ignored = tx.send(task());
     });
     if submitted.is_err() {

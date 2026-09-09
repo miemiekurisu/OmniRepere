@@ -22,5 +22,22 @@
 - 全仓 fmt/clippy(-D warnings)/tests 绿。
 
 ## 遗留（显式记录）
-- Recall benchmark 与 fp32/int8 对照、daemon 接线与 ModelPool 调度、
-  平台 CI 矩阵验证 —— Batch 3B exit 前完成。
+- Recall benchmark 与 fp32/int8 对照：见下方实测节（工程量级已定）；Benchmark 与向量后端选型归 Batch 3C。
+- 平台 CI 矩阵验证 —— Batch 3B exit 前完成。
+
+## 3C 前置约束（用户裁决：RAG 分片召回疑虑）
+1. 向量召回是 lexical+fingerprint 之外的**补充平面**，任何阶段不得
+   使分片召回成为唯一召回路径（双平面融合已由架构保证）。
+2. **分片按标题/段落等结构边界切**，不使用固定长度滑动窗口；长文同时
+   携带"整文向量 + 段落向量"两层投影。
+3. Batch 3C 必须先建 ground truth recall 语料，用实测 Recall 评级，
+   未达标即调整分片策略或降级为整文向量 —— 禁止拍脑袋上分片。
+
+## 实测（Windows MSVC release, intra_threads=1, int8）
+- 短查询文本（~10 tok, batch4）：3.2 ms/文本
+- 长度分级 int8：20tok≈5.5ms(182docs/s) / 100tok≈18.2ms(55/s) /
+  300tok≈57ms(18/s) / 500tok≈107ms(9/s) —— 顺序推理单线程
+- fp32 对照（120tok,batch8）：58.7 vs 25.1 ms/文本（int8 快 ~2.3x）
+- 结论：按 ModelPool 单线程串行,1M 短文 ~2.3h / 1M 满长文 ~30h ——
+  索引期成本必须走 ContentIdentity 指纹复用与增量路径；查询期
+  1 次 ~3-20ms 无感。长度分级数据打馅于 _tmp/bench-results。

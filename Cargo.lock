@@ -3506,10 +3506,13 @@ dependencies = [
  "flate2",
  "ps-business",
  "ps-engine-state",
+ "ps-exec",
  "ps-fs",
  "ps-ipc",
  "ps-media",
+ "ps-model",
  "ps-search",
+ "ps-vectors",
  "thiserror 2.0.20",
  "tracing",
 ]
@@ -3584,6 +3587,13 @@ version = "0.1.0"
 dependencies = [
  "ps-exec",
  "tantivy",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "ps-vectors"
+version = "0.1.0"
+dependencies = [
  "thiserror 2.0.20",
 ]
 

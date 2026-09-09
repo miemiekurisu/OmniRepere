@@ -138,3 +138,72 @@ fn bge_throughput_smoke() {
         rounds
     );
 }
+
+#[test]
+fn bge_length_graded_bench() {
+    // Speed scales linearly with token count on BERT-style encoders.
+    // Query texts (~10 tok) are cheap; document texts up to the 512
+    // cap dominate indexing cost. Graded corpus: 20/100/300/500 tok.
+    let Some(mut bge) = open_session() else {
+        eprintln!("skip: model artifacts missing");
+        return;
+    };
+    for tokens in [20usize, 100, 300, 500] {
+        // Chinese ~1 token/char; pad with varied filler to avoid
+        // tokenizer merging identical repeats.
+        let base = "日常生活里常见的词语罗列出来测试编码速度水火雷电山石田土人口手";
+        let mut text = String::new();
+        while text.chars().count() < tokens {
+            text.push_str(base);
+            let _ = text.len();
+            text.push_str(&text.len().to_string());
+        }
+        let texts = vec![text.as_str(); 8];
+        bge.embed(&texts).expect("embed"); // warmup
+        let started = std::time::Instant::now();
+        let rounds = 4;
+        for _ in 0..rounds {
+            bge.embed(&texts).expect("embed");
+        }
+        let per = started.elapsed().as_secs_f64() * 1000.0 / (rounds * 8) as f64;
+        eprintln!(
+            "[~{tokens} tok] {per:.2} ms/text -> {:.0} docs/s",
+            1000.0 / per
+        );
+    }
+}
+
+#[test]
+fn bge_fp32_vs_int8_bench() {
+    let root =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../_tmp/downloads/bge-small-zh-v1.5");
+    let fp32 = root.join("onnx_model.onnx");
+    let tokz = root.join("tokenizer.json");
+    let Some(mut int8) = open_session() else {
+        eprintln!("skip: model artifacts missing");
+        return;
+    };
+    if !fp32.exists() {
+        eprintln!("skip: fp32 artifact missing");
+        return;
+    }
+    let mut f32_session = BgeSmallZh::open(&fp32, &tokz, 1).expect("fp32 open");
+    let base = "日常生活里常见的词语罗列出来测试编码速度水火雷电山石田土人口手";
+    let mut medium = String::new();
+    while medium.chars().count() < 120 {
+        medium.push_str(base);
+        medium.push_str(&medium.len().to_string());
+    }
+    let texts = vec![medium.as_str(); 8];
+    let started = std::time::Instant::now();
+    f32_session.embed(&texts).expect("fp32 embed");
+    let fp32_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let started = std::time::Instant::now();
+    int8.embed(&texts).expect("int8 embed");
+    let int8_ms = started.elapsed().as_secs_f64() * 1000.0;
+    eprintln!(
+        "[~120 tok batch8] fp32 {:.2} ms/text, int8 {:.2} ms/text",
+        fp32_ms / 8.0,
+        int8_ms / 8.0
+    );
+}

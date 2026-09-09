@@ -10,6 +10,7 @@ members = [
     "crates/ps-business",
     "crates/ps-engine-state",
     "crates/ps-model",
+    "crates/ps-vectors",
     "crates/ps-search",
     "apps/ps-daemon",
     "apps/ps-cli",
@@ -50,6 +51,8 @@ ps-engine = { path = "crates/ps-engine" }
 ps-media = { path = "crates/ps-media" }
 ps-business = { path = "crates/ps-business" }
 ps-engine-state = { path = "crates/ps-engine-state" }
+ps-model = { path = "crates/ps-model" }
+ps-vectors = { path = "crates/ps-vectors" }
 ps-search = { path = "crates/ps-search" }
 ps-fs = { path = "crates/ps-fs" }
 

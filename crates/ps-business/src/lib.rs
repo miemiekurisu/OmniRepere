@@ -196,6 +196,22 @@ impl BusinessStore {
             .map_err(BusinessError::from)
     }
 
+    pub fn get_note(&self, id: i64) -> Result<Option<Note>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, title, body, created_at_ms, updated_at_ms FROM notes WHERE id = ?1",
+        )?;
+        let mut rows = stmt.query_map([id], |row| {
+            Ok(Note {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                body: row.get(2)?,
+                created_at_ms: row.get(3)?,
+                updated_at_ms: row.get(4)?,
+            })
+        })?;
+        rows.next().transpose().map_err(BusinessError::from)
+    }
+
     pub fn update_note(&self, id: i64, title: &str, body: &str) -> Result<bool> {
         validate_non_empty("note title", title)?;
         let now = Self::now_ms();
@@ -239,6 +255,23 @@ impl BusinessStore {
         })?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(BusinessError::from)
+    }
+
+    pub fn get_bookmark(&self, id: i64) -> Result<Option<Bookmark>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, title, url, note, created_at_ms, updated_at_ms FROM bookmarks WHERE id = ?1",
+        )?;
+        let mut rows = stmt.query_map([id], |row| {
+            Ok(Bookmark {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                url: row.get(2)?,
+                note: row.get(3)?,
+                created_at_ms: row.get(4)?,
+                updated_at_ms: row.get(5)?,
+            })
+        })?;
+        rows.next().transpose().map_err(BusinessError::from)
     }
 
     pub fn delete_bookmark(&self, id: i64) -> Result<bool> {

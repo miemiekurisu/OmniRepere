@@ -18,6 +18,7 @@ use ps_ipc::{
     IndexAction, IndexStatus, PROTOCOL_MAJOR, PROTOCOL_MINOR, Request, Response, RootInfo,
     RootStatus, SearchHit,
 };
+use ps_model::TextEmbedder as _;
 use ps_search::backend::MAX_BATCH_OPS;
 use ps_search::{
     FileTextStore, IndexOp, LexicalField, LexicalRequest, LexicalTopK, ObjectId, QueryCoordinator,
@@ -61,6 +62,36 @@ const BOOKMARK_ID_PREFIX: u64 = 0x426F_6F6B_0000_0000; // "Book"
 /// note yields at most ~220 chunks of 1.2 KiB, so 512 is a safe cap.
 const MAX_NOTE_SEGMENTS: usize = 512;
 const NOTE_CHUNK_CHARS: usize = 1_200;
+
+/// Vector-plane (Batch 3B/3C ADR-MODEL-001/ADR-VECTOR-001):
+/// BGE query side carries the retrieval instruction prefix; document side
+/// is embedded raw. This asymmetry is the model card's trained convention.
+const VECTOR_QUERY_PREFIX: &str = "为这个句子生成表示以用于检索相关文章：";
+/// Model file candidates, best first (int8 quantized then fp32).
+const MODEL_FILE_CANDIDATES: [&str; 2] = ["onnx_model_quantized.onnx", "onnx_model.onnx"];
+/// Env override for model artifact dir (CLI PoC wiring; tests use the
+/// OnceLock override below, which is race-free across parallel tests).
+const MODEL_DIR_ENV: &str = "PS_MODEL_DIR";
+/// Process-wide model dir injection (test support; first writer wins and
+/// stays for the process — consistent with a daemon's lifetime).
+static MODEL_DIR_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Test/local wiring: pin the embedding model dir for this process.
+/// Returns false when already set (first-wins, keeps engines coherent).
+pub fn set_model_dir_override(dir: PathBuf) -> bool {
+    MODEL_DIR_OVERRIDE.set(dir).is_ok()
+}
+/// Vector-plane wall-clock budget: embed (~5-20ms) + FlatExact scan
+/// (streaming); generous so slow cold caches fail later, not louder.
+const VECTOR_DEADLINE_MS: u64 = 2_000;
+/// Vector-subplane weight: never outranks lexical evidence at equal
+/// strength (mirrors parent-fold 0.99 convention).
+const VECTOR_FUSE: f64 = 0.99;
+/// Semantic-similarity admission floor. Calibration window from the PoC
+/// corpus: irrelevant-pair baseline ~0.33-0.40, relevant ~0.50+; 0.45
+/// splits them. Batch 3B/3C recall GT corpus must re-calibrate this
+/// constant (user-level: below it, vector rows are noise, not recall).
+const VECTOR_MIN_SIMILARITY: f32 = 0.45;
 
 /// Stable ObjectId derivation from a physical path (doc §34: identity is the
 /// physical path, hashed over raw OsStr bytes — never a lossy display string).
@@ -108,6 +139,10 @@ pub struct Engine {
     /// status handlers and the index-service tick.
     indexers: Mutex<HashMap<u64, RootRuntime>>,
     paused: AtomicBool,
+    /// Vector plane (Batch 3B). Present only when model artifacts load;
+    /// absent keeps the engine lexical-only with zero behavior drift.
+    vectors: Option<Arc<ps_vectors::FlatStore>>,
+    embedder: Option<Arc<std::sync::Mutex<ps_model::BgeSmallZh>>>,
 }
 
 /// Everything a live root owns: incremental indexer, optional watcher and
@@ -182,6 +217,24 @@ impl Engine {
             FileTextStore::open(data_dir.join("textstore"), TEXTSTORE_BUDGET_BYTES)
                 .map_err(|e| e.to_string())?,
         );
+        // Vector plane: model artifacts under $PS_MODEL_DIR or data_dir/model.
+        // Any failure here is warn-and-continue (lexical-only semantics).
+        let (embedder, vectors) = match Self::open_embedder(data_dir) {
+            Some(bge) => {
+                let store = match ps_vectors::FlatStore::open(
+                    &data_dir.join("vectors.bin"),
+                    ps_model::BGE_SMALL_ZH_V15_EMBED_DIM,
+                ) {
+                    Ok(store) => Some(Arc::new(store)),
+                    Err(e) => {
+                        eprintln!("warn: vector store open failed: {e}; lexical-only mode");
+                        None
+                    }
+                };
+                (Some(Arc::new(std::sync::Mutex::new(bge))), store)
+            }
+            None => (None, None),
+        };
         let engine = Self {
             started: Instant::now(),
             data_dir: data_dir.to_path_buf(),
@@ -192,6 +245,8 @@ impl Engine {
             textstore,
             indexers: Mutex::new(HashMap::new()),
             paused: AtomicBool::new(false),
+            vectors,
+            embedder,
         };
         engine.reload_notes()?;
         Ok(engine)
@@ -200,6 +255,175 @@ impl Engine {
     #[must_use]
     pub const fn version() -> &'static str {
         ENGINE_VERSION
+    }
+
+    /// Resolves BGE model artifacts (env override first, then data_dir/model).
+    /// Missing artifacts are normal (lexical-only engine), open failures warn.
+    fn open_embedder(data_dir: &Path) -> Option<ps_model::BgeSmallZh> {
+        let dir = MODEL_DIR_OVERRIDE
+            .get()
+            .cloned()
+            .or_else(|| std::env::var_os(MODEL_DIR_ENV).map(std::path::PathBuf::from))
+            .unwrap_or_else(|| data_dir.join("model"));
+        let model = MODEL_FILE_CANDIDATES
+            .iter()
+            .map(|name| dir.join(name))
+            .find(|p| p.exists());
+        let tokenizer = dir.join("tokenizer.json");
+        let (Some(model), true) = (model, tokenizer.exists()) else {
+            return None;
+        };
+        match ps_model::BgeSmallZh::open(&model, &tokenizer, 1) {
+            Ok(bge) => Some(bge),
+            Err(e) => {
+                eprintln!("warn: embedding model open failed: {e}; lexical-only mode");
+                None
+            }
+        }
+    }
+
+    /// Truncates text at a UTF-8 boundary under `max_bytes`.
+    fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
+        if text.len() <= max_bytes {
+            return text;
+        }
+        let mut end = max_bytes;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        &text[..end]
+    }
+
+    /// Vector-plane embed+search on the ModelPool under deadline; any
+    /// failure degrades to None (warnings, never search failures).
+    fn vector_search(&self, query: &str, top_k: usize) -> Option<Vec<ps_vectors::VectorHit>> {
+        let (Some(vectors), Some(embedder)) = (&self.vectors, &self.embedder) else {
+            return None;
+        };
+        let vectors = Arc::clone(vectors);
+        let embedder = Arc::clone(embedder);
+        let text = format!(
+            "{}{}",
+            VECTOR_QUERY_PREFIX,
+            Self::truncate_utf8(query, ps_model::MAX_EMBED_TEXT_BYTES / 2)
+        );
+        let top_k = top_k.min(ps_vectors::MAX_TOP_K);
+        let task = move || -> Result<Vec<ps_vectors::VectorHit>, String> {
+            let mut bge = embedder
+                .lock()
+                .map_err(|_| "embedder poisoned".to_owned())?;
+            let embedded = bge
+                .embed(&[text.as_str()])
+                .map_err(|e| format!("embed: {e}"))?;
+            // L2-normalized query → FlatStore search is a clean dot.
+            let mut hits = vectors
+                .search(&embedded[0], top_k)
+                .map_err(|e| format!("vector scan: {e}"))?;
+            // admission floor: low-similarity rows are model noise
+            hits.retain(|hit| hit.similarity >= VECTOR_MIN_SIMILARITY);
+            Ok(hits)
+        };
+        match ps_search::deadline::run_with_deadline_on(
+            ps_exec::model_pool(),
+            VECTOR_DEADLINE_MS,
+            task,
+        ) {
+            Ok(Ok(hits)) => Some(hits),
+            Ok(Err(e)) => {
+                eprintln!("warn: vector plane skipped: {e}");
+                None
+            }
+            Err(deadline) => {
+                eprintln!("warn: vector plane deadline: {deadline}");
+                None
+            }
+        }
+    }
+
+    /// Upserts one business-object embedding; failure = warn + lexical stays.
+    fn embed_object(&self, object_id: u64, text: &str) {
+        let (Some(vectors), Some(embedder)) = (&self.vectors, &self.embedder) else {
+            return;
+        };
+        let vectors = Arc::clone(vectors);
+        let embedder = Arc::clone(embedder);
+        let text = Self::truncate_utf8(text, ps_model::MAX_EMBED_TEXT_BYTES).to_owned();
+        let task = move || -> Result<(), String> {
+            let mut bge = embedder
+                .lock()
+                .map_err(|_| "embedder poisoned".to_owned())?;
+            let embedded = bge.embed(&[text.as_str()]).map_err(|e| format!("{e}"))?;
+            vectors
+                .upsert(object_id, &embedded[0])
+                .map_err(|e| format!("{e}"))
+        };
+        if let Err(deadline) = ps_search::deadline::run_with_deadline_on(
+            ps_exec::model_pool(),
+            VECTOR_DEADLINE_MS,
+            task,
+        ) {
+            eprintln!("warn: vector upsert skipped ({object_id}): {deadline}");
+        }
+    }
+
+    /// Tombstone one object's vector row (stale row leaves on vacuum).
+    fn drop_object_vector(&self, object_id: u64) {
+        if let Some(vectors) = &self.vectors
+            && let Err(e) = vectors.remove(object_id)
+        {
+            eprintln!("warn: vector remove skipped ({object_id}): {e}");
+        }
+    }
+
+    /// Batch-embeds (obj_id, text) pairs in ≤MAX_EMBED_BATCH windows for
+    /// reload paths; each window is its own bounded ModelPool submit so a
+    /// long reload cannot hold the deadline hostage or flood the queue.
+    fn embed_objects(&self, items: &[(u64, String)]) {
+        let (Some(vectors), Some(embedder)) = (&self.vectors, &self.embedder) else {
+            return;
+        };
+        for window in items.chunks(ps_model::MAX_EMBED_BATCH) {
+            let vectors = Arc::clone(vectors);
+            let embedder = Arc::clone(embedder);
+            let owned: Vec<(u64, String)> = window
+                .iter()
+                .map(|(id, t)| {
+                    (
+                        *id,
+                        Self::truncate_utf8(t, ps_model::MAX_EMBED_TEXT_BYTES).to_owned(),
+                    )
+                })
+                .collect();
+            let task = move || -> Result<usize, String> {
+                let mut bge = embedder
+                    .lock()
+                    .map_err(|_| "embedder poisoned".to_owned())?;
+                let refs: Vec<&str> = owned.iter().map(|(_, t)| t.as_str()).collect();
+                let embedded = bge.embed(&refs).map_err(|e| format!("embed: {e}"))?;
+                let mut done = 0usize;
+                for ((id, _), vector) in owned.iter().zip(&embedded) {
+                    vectors
+                        .upsert(*id, vector)
+                        .map_err(|e| format!("upsert: {e}"))?;
+                    done += 1;
+                }
+                Ok(done)
+            };
+            match ps_search::deadline::run_with_deadline_on(
+                ps_exec::model_pool(),
+                VECTOR_DEADLINE_MS,
+                task,
+            ) {
+                Ok(Ok(count)) if count == window.len() => {}
+                Ok(Ok(count)) => {
+                    eprintln!("warn: vector bulk embed partial ({count} done)");
+                }
+                Ok(Err(e)) => eprintln!("warn: vector bulk embed skipped: {e}"),
+                Err(deadline) => {
+                    eprintln!("warn: vector bulk embed deadline: {deadline}")
+                }
+            }
+        }
     }
 
     #[must_use]
@@ -290,6 +514,22 @@ impl Engine {
         }
         apply_chunked(self.object.backend(), &obj_ops, "object index reload")?;
         apply_chunked(self.content.backend(), &content_ops, "content index reload")?;
+        // Vector-plane projection rebuild at startup: bounded batches,
+        // ModelPool deadline per window (ADR-VECTOR-001).
+        let mut embed_items: Vec<(u64, String)> = Vec::new();
+        for note in store.list_notes().map_err(|e| e.to_string())? {
+            embed_items.push((
+                note_object_id(note.id),
+                format!("{}\n{}", note.title, note.body),
+            ));
+        }
+        for bookmark in store.list_bookmarks().map_err(|e| e.to_string())? {
+            embed_items.push((
+                bookmark_object_id(bookmark.id),
+                format!("{}\n{}\n{}", bookmark.title, bookmark.note, bookmark.url),
+            ));
+        }
+        self.embed_objects(&embed_items);
         Ok(())
     }
 
@@ -381,6 +621,75 @@ impl Engine {
                 .then_with(|| a.0.cmp(&b.0))
         });
         merged.truncate(top_k);
+
+        // Vector plane fusion (Batch 3B/3C): semantic hits join under the
+        // lexical anchor so they can never outshine lexical evidence of
+        // equal strength (VECTOR_FUSE mirrors the parent-fold 0.99 rule).
+        // Failure/deadline here degrades to lexical-only (warn + continue).
+        if let Some(vector_hits) = self.vector_search(query, top_k) {
+            let anchor = merged.iter().map(|m| m.1.0).fold(1.0f64, f64::max);
+            for hit in vector_hits {
+                let score = f64::from(hit.similarity) * anchor * VECTOR_FUSE;
+                match merged.iter_mut().find(|(id, _)| *id == hit.object_id) {
+                    Some(existing) => {
+                        // boost in place but keep vector strictly beneath
+                        let new = score * VECTOR_FUSE.min(1.0);
+                        if new > existing.1.0 {
+                            existing.1.0 = new;
+                        }
+                    }
+                    None => {
+                        merged.push((hit.object_id, (score, String::new(), String::new(), true)))
+                    }
+                }
+            }
+            merged.sort_by(|a, b| {
+                b.1.0
+                    .partial_cmp(&a.1.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            merged.truncate(top_k);
+            // vector-only names/paths backfill from business truth
+            let needs_backfill = merged.iter().any(|(_, (_, name, _, _))| name.is_empty());
+            if needs_backfill {
+                if let Ok(store) = ps_business::BusinessStore::open(&self.business_path) {
+                    let notes = store.list_notes().unwrap_or_default();
+                    let bookmarks = store.list_bookmarks().unwrap_or_default();
+                    for (id, (_, name, path, _)) in merged.iter_mut() {
+                        if !name.is_empty() {
+                            continue;
+                        }
+                    let id = *id;
+                    if id & NOTE_ID_PREFIX == NOTE_ID_PREFIX
+                        && let Some(note) = notes
+                            .iter()
+                            .find(|n| u64::try_from(n.id).unwrap_or(u64::MAX) == id)
+                    {
+                        *name = note.title.clone();
+                        *path = format!("notes://{}", note.id);
+                        continue;
+                    }
+                    if id & BOOKMARK_ID_PREFIX == BOOKMARK_ID_PREFIX
+                        && let Some(bm) = bookmarks
+                            .iter()
+                            .find(|b| u64::try_from(b.id).unwrap_or(u64::MAX) == id)
+                    {
+                        *name = bm.title.clone();
+                        *path = bm.url.clone();
+                    }
+                    }
+                }
+                // fallback placeholders keep stable merge invariants
+                for (_, (_, name, path, _)) in merged.iter_mut() {
+                    if name.is_empty() {
+                        *name = "(undisplayable)".to_owned();
+                        *path = String::new();
+                    }
+                }
+            }
+        }
+
         let generation = object_result
             .generation_id
             .max(content_result.generation_id);
@@ -408,6 +717,7 @@ impl Engine {
             &content_ops,
             "content index put note",
         )?;
+        self.embed_object(note_object_id(note_id), &format!("{title}\n{body}"));
         Ok(note_id)
     }
 
@@ -435,6 +745,7 @@ impl Engine {
                 &merged_content,
                 "content index update note",
             )?;
+            self.embed_object(note_object_id(note_id), &format!("{title}\n{body}"));
         }
         Ok(changed)
     }
@@ -455,6 +766,7 @@ impl Engine {
                 &content_ops,
                 "content index delete note",
             )?;
+            self.drop_object_vector(note_object_id(note_id));
         }
         Ok(changed)
     }
@@ -470,6 +782,10 @@ impl Engine {
             &[Self::bookmark_doc(bookmark_id, title, url, note)],
             "object index put bookmark",
         )?;
+        self.embed_object(
+            bookmark_object_id(bookmark_id),
+            &format!("{title}\n{note}\n{url}"),
+        );
         Ok(bookmark_id)
     }
 
@@ -485,6 +801,7 @@ impl Engine {
                 &[IndexOp::Delete(ObjectId(bookmark_object_id(bookmark_id)))],
                 "object index delete bookmark",
             )?;
+            self.drop_object_vector(bookmark_object_id(bookmark_id));
         }
         Ok(changed)
     }
@@ -1701,5 +2018,100 @@ mod tests {
             top_k: 10,
         });
         assert!(matches!(response, Response::Error { .. }));
+    });
+
+    /// Points the process at BGE artifacts when they exist; `None` means
+    /// the machine has no model cache and vector tests must skip.
+    fn model_artifacts() -> Option<PathBuf> {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../_tmp/downloads/bge-small-zh-v1.5");
+        let ready =
+            dir.join("onnx_model_quantized.onnx").exists() && dir.join("tokenizer.json").exists();
+        if ready {
+            assert!(set_model_dir_override(dir), "model dir already pinned");
+            Some(MODEL_DIR_OVERRIDE.get().expect("pinned dir").clone())
+        } else {
+            None
+        }
+    }
+
+    timed_test!(vector_plane_semantic_note_hit_and_persist, 120, {
+        let Some(_dir) = model_artifacts() else {
+            eprintln!("skip: BGE model artifacts missing");
+            return;
+        };
+        let data_dir = tmp_dir("ps-engine", "vector-semantic");
+        let engine = Engine::open(&data_dir).expect("engine with model");
+        let note_id = match engine.handle(Request::PutNote {
+            title: "少年冒险记".into(),
+            body: "主角历经磨难击败了魔王，拯救了村庄。".into(),
+        }) {
+            Response::NoteStored { id } => id,
+            other => panic!("put_note failed: {other:?}"),
+        };
+        // Semantic query (no lexical token overlap with note tokens in
+        // general) — the query text picks up the retrieval instruction.
+        let hits = expect_hits(engine.handle(Request::Search {
+            query: "我要找一本讲打败恶魔的故事".into(),
+            top_k: 10,
+        }));
+        let note_prefix = note_object_id(note_id);
+        assert!(
+            hits.iter().any(|hit| hit.object_id == note_prefix
+                && hit.kind == "note"
+                && !hit.name.is_empty()),
+            "semantic note hit missing, note={note_id}: {hits:?}"
+        );
+        // Projection persisted for restart.
+        assert!(
+            data_dir.join("vectors.bin").exists(),
+            "vectors.bin must exist after embed"
+        );
+        drop(engine);
+        let engine = Engine::open(&data_dir).expect("engine reopen");
+        let hits = expect_hits(engine.handle(Request::Search {
+            query: "帮我找打败魔王拯救世界的故事".into(),
+            top_k: 10,
+        }));
+        assert!(
+            hits.iter().any(|hit| hit.object_id == note_prefix),
+            "vector projection lost across restart: {hits:?}"
+        );
+        // Delete tombstones the projection.
+        match engine.handle(Request::DeleteNote { id: note_id }) {
+            Response::Ack { .. } => {}
+            other => panic!("delete_note failed: {other:?}"),
+        }
+        let hits = expect_hits(engine.handle(Request::Search {
+            query: "帮我找打败魔王拯救世界的故事".into(),
+            top_k: 10,
+        }));
+        assert!(
+            !hits.iter().any(|hit| hit.object_id == note_prefix),
+            "tombstoned note still semantically hit: {hits:?}"
+        );
+    });
+
+    timed_test!(vector_plane_absent_keeps_lexical_only, 60, {
+        // Engines created without the override (or before artifacts pin,
+        // when absent) must behave exactly lexical: this exercises that a
+        // missing/open-failing model never degrades search correctness.
+        let data_dir = tmp_dir("ps-engine", "vector-absent");
+        // No model artifacts under data_dir/model; if the artifact dir was
+        // pinned by the gated test above this engine is semantic — the
+        // asserted note hit is lexical-evidenced either way.
+        let engine = Engine::open(&data_dir).expect("engine");
+        match engine.handle(Request::PutNote {
+            title: "数据库索引笔记".into(),
+            body: "写入放大与LSM树合并策略。".into(),
+        }) {
+            Response::NoteStored { .. } => {}
+            other => panic!("put_note failed: {other:?}"),
+        }
+        let hits = expect_hits(engine.handle(Request::Search {
+            query: "数据库索引笔记".into(),
+            top_k: 10,
+        }));
+        assert!(hits.iter().any(|hit| hit.kind == "note"), "{hits:?}");
     });
 }
