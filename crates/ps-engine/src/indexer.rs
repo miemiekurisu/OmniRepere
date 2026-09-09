@@ -152,6 +152,8 @@ pub struct IndexerConfig {
     pub photo_metrics: bool,
     /// Batch 2D audio facts (probe-only) on/off.
     pub audio_metadata: bool,
+    /// Batch 2E video facts (ffprobe child per file) on/off.
+    pub video_metadata: bool,
 }
 
 impl Default for IndexerConfig {
@@ -171,6 +173,7 @@ impl Default for IndexerConfig {
             hash_max_file_bytes: crate::identity::HASH_CAP_DEFAULT,
             photo_metrics: true,
             audio_metadata: true,
+            video_metadata: true,
         }
     }
 }
@@ -190,6 +193,9 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     last_reconcile: Mutex<std::time::Instant>,
     /// Reused BLAKE3 scratch (one allocation across the whole apply pass).
     hash_buf: std::sync::Mutex<Vec<u8>>,
+    /// Batch 2E: ffprobe backend discovered once at construction; `None`
+    /// means this system lacks it and video rows degrade video-free.
+    video_backend: Option<ps_media::video::FfprobeBackend>,
     // Test-only sweep trigger; layout differs under cfg(test) by design.
     #[cfg(test)]
     sweep_forced: std::sync::atomic::AtomicBool,
@@ -235,6 +241,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 hash_max_file_bytes: config.hash_max_file_bytes,
                 photo_metrics: config.photo_metrics,
                 audio_metadata: config.audio_metadata,
+                video_metadata: config.video_metadata,
             },
             pending: Mutex::new(Pending::default()),
             reconcile_requested: AtomicBool::new(false),
@@ -242,6 +249,11 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             extract_errors: AtomicU64::new(0),
             last_reconcile: Mutex::new(std::time::Instant::now()),
             hash_buf: std::sync::Mutex::new(Vec::new()),
+            video_backend: if config.video_metadata {
+                ps_media::video::FfprobeBackend::discover()
+            } else {
+                None
+            },
             #[cfg(test)]
             sweep_forced: std::sync::atomic::AtomicBool::new(false),
         }
@@ -597,6 +609,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             sim_hash: None,
             photo: None,
             audio: None,
+            video: None,
         };
         if let Some((dev, ino)) = crate::identity::physical_identity_of_path(&plan.path) {
             record.dev = dev;
@@ -618,6 +631,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                             sim_hash: stored_sim,
                             photo: stored_photo,
                             audio: stored_audio,
+                            video: stored_video,
                         }),
                         Some(old_record),
                     ) => {
@@ -632,6 +646,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                                 record.sim_hash = stored_sim;
                                 record.photo = stored_photo;
                                 record.audio = stored_audio;
+                                record.video = stored_video;
                                 true
                             }
                     }
@@ -702,6 +717,33 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     }
                     Err(e) => {
                         tracing::debug!(path = %plan.path.display(), error = %e, "audio probe skipped");
+                    }
+                }
+            }
+        }
+        if let Some(backend) = &self.video_backend {
+            let ext = path_extension(&plan.path);
+            if ps_media::video::is_video_ext(&ext) {
+                match ps_media::video::MediaBackend::probe(backend, &plan.path) {
+                    Ok(probe) => {
+                        record.video = Some(crate::identity::TailVideo {
+                            duration_ms: probe.duration_ms,
+                            width: probe.width,
+                            height: probe.height,
+                            nb_frames: probe.nb_frames,
+                            bitrate_bps: probe.bitrate_bps,
+                            rotation_deg: probe.rotation_deg,
+                            video_streams: probe.video_streams,
+                            audio_streams: probe.audio_streams,
+                            audio_sample_rate: probe.audio_sample_rate,
+                            codec: crate::identity::video_codec_from_name(
+                                probe.video_codec.as_deref(),
+                            ),
+                            subtitle_langs: probe.subtitle_langs,
+                        });
+                    }
+                    Err(e) => {
+                        tracing::debug!(path = %plan.path.display(), error = %e, "video probe skipped");
                     }
                 }
             }
@@ -2116,6 +2158,95 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         assert_eq!(indexer.process_pending().unwrap(), 1);
         assert!(identity_of(&indexer, &text).unwrap().audio.is_none());
     });
+
+    timed_test!(video_probe_lands_via_ffprobe_backend, 60, {
+        // real mp4 only when ffmpeg can synthesize one (dev env guarantee:
+        // both test suites and ffprobe harness use lavfi)
+        let root = tmp_dir("identity-video", "root");
+        let out = root.join("clip.mp4");
+        let ok = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=1:size=64x64:rate=10",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=duration=1:frequency=440",
+                "-c:v",
+                "libx264",
+                "-c:a",
+                "aac",
+                "-shortest",
+                "-y",
+            ])
+            .arg(&out)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        let Some(_) = ok.then_some(()) else { return };
+
+        let indexer = make_indexer("identity-video", &root);
+        indexer.enqueue(&[(out.clone(), PendingKind::Touch)]);
+        wait_quiet();
+        assert_eq!(indexer.process_pending().unwrap(), 1);
+        if crates_ps_media_backend_missing() {
+            return;
+        }
+        let rec = identity_of(&indexer, &out).unwrap();
+        let video = rec.video.expect("ffprobe-backed tail on real mp4");
+        assert_eq!(video.video_streams, 1);
+        assert!(video.audio_streams >= 1);
+        assert!(video.width > 0 && video.height > 0);
+        assert_eq!(video.codec, Some(crate::identity::VideoCodec::H264));
+        assert!(video.duration_ms.unwrap_or(0) >= 900);
+
+        // garbage container: probe unreadable, row degrades video-free
+        let bad = write_file(&root, "bad.webm", *b"\0garbage");
+        indexer.enqueue(&[(bad.clone(), PendingKind::Touch)]);
+        wait_quiet();
+        assert_eq!(indexer.process_pending().unwrap(), 1);
+        assert!(identity_of(&indexer, &bad).unwrap().video.is_none());
+    });
+
+    timed_test!(video_tail_roundtrip_via_store_codec, 30, {
+        use crate::identity::{TailVideo, VideoCodec, video_codec_from_byte, video_codec_to_byte};
+        let tail = TailVideo {
+            duration_ms: Some(1_485_000),
+            width: 3840,
+            height: 1632,
+            nb_frames: Some(222_750),
+            bitrate_bps: Some(8_500_000),
+            rotation_deg: 270,
+            video_streams: 1,
+            audio_streams: 2,
+            audio_sample_rate: 48_000,
+            codec: Some(VideoCodec::H265),
+            subtitle_langs: vec!["jpn".to_owned(), "eng".to_owned()],
+        };
+        assert_eq!(video_codec_to_byte(Some(VideoCodec::H265)), 2);
+        assert_eq!(video_codec_from_byte(2), Some(VideoCodec::H265));
+        assert_eq!(video_codec_from_byte(0), None);
+        assert_eq!(video_codec_from_byte(9), None);
+        let encoded = tail.encode();
+        let decoded = TailVideo::decode(&encoded).expect("own codec must round-trip");
+        assert_eq!(tail, decoded);
+        for cut in [0, 5, 11, encoded.len().saturating_sub(1)] {
+            assert!(
+                TailVideo::decode(&encoded[..cut]).is_err(),
+                "cut at {cut} must not decode silently"
+            );
+        }
+    });
+
+    fn crates_ps_media_backend_missing() -> bool {
+        ps_media::video::FfprobeBackend::discover().is_none()
+    }
 
     timed_test!(audio_tail_roundtrip_via_store, 30, {
         use crate::identity::{AudioCodec, TailAudio, audio_codec_from_byte, audio_codec_to_byte};

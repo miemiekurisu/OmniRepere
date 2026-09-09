@@ -36,6 +36,7 @@ clap = { version = "4", features = ["derive"] }
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 crc32fast = { version = "1.5", default-features = false, features = ["std"] }
 blake3 = "1.8.7"
+serde_json = "1"
 symphonia = { version = "0.6.1", default-features = false, features = ["opt-simd", "all-meta", "flac", "mkv", "ogg", "pcm", "vorbis", "wav", "isomp4", "aac", "alac", "mpa", "aiff", "caf", "adpcm"] }
 
 ps-domain = { path = "crates/ps-domain" }

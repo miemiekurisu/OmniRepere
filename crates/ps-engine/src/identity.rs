@@ -55,6 +55,7 @@ const TAIL_SIMHASH: u8 = 2;
 /// Photo-tail presence byte (batch 2C): phash + dims + sharp/exposure.
 const TAIL_PHOTO: u8 = 3;
 const TAIL_AUDIO: u8 = 4;
+const TAIL_VIDEO: u8 = 5;
 
 /// One file's physical + content identity.
 ///
@@ -81,6 +82,8 @@ pub struct IdentityRecord {
     pub photo: Option<TailPhoto>,
     /// Batch 2D audio facts tail (variable length, tag+len framed).
     pub audio: Option<TailAudio>,
+    /// Batch 2E video facts tail (mask-coded, fixed + variable parts).
+    pub video: Option<TailVideo>,
 }
 
 impl IdentityRecord {
@@ -93,6 +96,7 @@ impl IdentityRecord {
         sim_hash: None,
         photo: None,
         audio: None,
+        video: None,
     };
 
     pub fn encode(&self) -> Vec<u8> {
@@ -121,6 +125,12 @@ impl IdentityRecord {
         if let Some(audio) = &self.audio {
             out.push(TAIL_AUDIO);
             let payload = audio.encode();
+            out.extend_from_slice(&u16::try_from(payload.len()).unwrap_or(0).to_le_bytes());
+            out.extend_from_slice(&payload);
+        }
+        if let Some(video) = &self.video {
+            out.push(TAIL_VIDEO);
+            let payload = video.encode();
             out.extend_from_slice(&u16::try_from(payload.len()).unwrap_or(0).to_le_bytes());
             out.extend_from_slice(&payload);
         }
@@ -179,6 +189,23 @@ impl IdentityRecord {
         } else {
             None
         };
+        let video = if rest.first() == Some(&TAIL_VIDEO) {
+            if rest.len() < 3 {
+                return Err(StateError::Corrupt(
+                    "identity video tail length missing".into(),
+                ));
+            }
+            let payload_len = u16::from_le_bytes(rest[1..3].try_into().expect("02")) as usize;
+            let block = 3 + payload_len;
+            if rest.len() < block {
+                return Err(StateError::Corrupt("identity video tail truncated".into()));
+            }
+            let tail = TailVideo::decode(&rest[3..block]);
+            rest = &rest[block..];
+            Some(tail)
+        } else {
+            None
+        };
         let audio = if rest.first() == Some(&TAIL_AUDIO) {
             if rest.len() < 3 {
                 return Err(StateError::Corrupt(
@@ -207,6 +234,7 @@ impl IdentityRecord {
             sim_hash,
             photo,
             audio: audio.transpose()?,
+            video: video.transpose()?,
         })
     }
 }
@@ -499,6 +527,197 @@ impl TailAudio {
         Ok(out)
     }
 }
+/// Batch 2E video tail: fixed layout (no strings) — compact and fully
+/// closed-range decode; langs are utf-8 joined with commas (languages
+/// are ASCII3/BCP-47 stubs; embedded subtitle sets are small).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TailVideo {
+    pub duration_ms: Option<u64>,
+    pub width: u32,
+    pub height: u32,
+    pub nb_frames: Option<u64>,
+    pub bitrate_bps: Option<u64>,
+    pub rotation_deg: u16,
+    pub video_streams: u16,
+    pub audio_streams: u16,
+    pub audio_sample_rate: u32,
+    pub codec: Option<VideoCodec>,
+    pub subtitle_langs: Vec<String>,
+}
+
+/// Enumerated container codecs (stable u8; 0 = unknown).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum VideoCodec {
+    H264,
+    H265,
+    Av1,
+    Vp8,
+    Vp9,
+    Mpeg2,
+    Mpeg4,
+    Mjpeg,
+}
+
+pub const VIDEO_CODEC_TABLE: [Option<VideoCodec>; 9] = [
+    None,
+    Some(VideoCodec::H264),
+    Some(VideoCodec::H265),
+    Some(VideoCodec::Av1),
+    Some(VideoCodec::Vp8),
+    Some(VideoCodec::Vp9),
+    Some(VideoCodec::Mpeg2),
+    Some(VideoCodec::Mpeg4),
+    Some(VideoCodec::Mjpeg),
+];
+
+#[must_use]
+pub fn video_codec_to_byte(codec: Option<VideoCodec>) -> u8 {
+    VIDEO_CODEC_TABLE
+        .iter()
+        .position(|c| *c == codec)
+        .and_then(|i| u8::try_from(i).ok())
+        .unwrap_or(0)
+}
+
+#[must_use]
+pub fn video_codec_from_byte(byte: u8) -> Option<VideoCodec> {
+    VIDEO_CODEC_TABLE.get(usize::from(byte)).copied().flatten()
+}
+
+/// Map an ffprobe `codec_name` onto the stable wire code.
+#[must_use]
+pub fn video_codec_from_name(name: Option<&str>) -> Option<VideoCodec> {
+    match name {
+        Some("h264") => Some(VideoCodec::H264),
+        Some("h265") | Some("hevc") => Some(VideoCodec::H265),
+        Some("av1") => Some(VideoCodec::Av1),
+        Some("vp8") => Some(VideoCodec::Vp8),
+        Some("vp9") => Some(VideoCodec::Vp9),
+        Some("mpeg2video") => Some(VideoCodec::Mpeg2),
+        Some("mpeg4") => Some(VideoCodec::Mpeg4),
+        Some("mjpeg") => Some(VideoCodec::Mjpeg),
+        _ => None,
+    }
+}
+
+const VID_HAS_DURATION: u8 = 1 << 0;
+const VID_HAS_NB_FRAMES: u8 = 1 << 1;
+const VID_HAS_BITRATE: u8 = 1 << 2;
+const VID_HAS_ROTATION: u8 = 1 << 3;
+const VID_FRAME_LANGS: u8 = 1 << 5;
+
+impl TailVideo {
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let mut mask = 0u8;
+        if self.duration_ms.is_some() {
+            mask |= VID_HAS_DURATION;
+        }
+        if self.nb_frames.is_some() {
+            mask |= VID_HAS_NB_FRAMES;
+        }
+        if self.bitrate_bps.is_some() {
+            mask |= VID_HAS_BITRATE;
+        }
+        if self.rotation_deg != 0 {
+            mask |= VID_HAS_ROTATION;
+        }
+        if !self.subtitle_langs.is_empty() {
+            mask |= VID_FRAME_LANGS;
+        }
+        let mut out = Vec::with_capacity(9 + 8 + 8 + 8 + 24 + 64);
+        out.push(mask);
+        out.extend_from_slice(&self.width.to_le_bytes());
+        out.extend_from_slice(&self.height.to_le_bytes());
+        out.extend_from_slice(&self.video_streams.to_le_bytes());
+        out.extend_from_slice(&self.audio_streams.to_le_bytes());
+        out.extend_from_slice(&self.audio_sample_rate.to_le_bytes());
+        out.push(video_codec_to_byte(self.codec));
+        if let Some(ms) = self.duration_ms {
+            out.extend_from_slice(&ms.to_le_bytes());
+        }
+        if let Some(frames) = self.nb_frames {
+            out.extend_from_slice(&frames.to_le_bytes());
+        }
+        if let Some(bitrate) = self.bitrate_bps {
+            out.extend_from_slice(&bitrate.to_le_bytes());
+        }
+        if self.rotation_deg != 0 {
+            // u16: rotations may exceed 255 (270/345 live in the wild)
+            out.extend_from_slice(&self.rotation_deg.to_le_bytes());
+        }
+        if !self.subtitle_langs.is_empty() {
+            let joined = self.subtitle_langs.join(",");
+            let len = u16::try_from(joined.len()).unwrap_or(0);
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(joined.as_bytes());
+        }
+        out
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> StateResult<Self> {
+        if bytes.len() < 11 {
+            return Err(StateError::Corrupt("video tail truncated".into()));
+        }
+        let mask = bytes[0];
+        let width = u32::from_le_bytes(bytes[1..5].try_into().expect("04"));
+        let height = u32::from_le_bytes(bytes[5..9].try_into().expect("04"));
+        let video_streams = u16::from_le_bytes(bytes[9..11].try_into().expect("02"));
+        let mut rest = &bytes[11..];
+        let mut take = |n: usize| -> StateResult<&[u8]> {
+            if rest.len() < n {
+                return Err(StateError::Corrupt("video tail field truncated".into()));
+            }
+            let taken = &rest[..n];
+            rest = &rest[n..];
+            Ok(taken)
+        };
+        let audio_streams = u16::from_le_bytes(take(2)?.try_into().expect("02"));
+        let audio_sample_rate = u32::from_le_bytes(take(4)?.try_into().expect("04"));
+        let codec_byte = take(1)?[0];
+        let mut out = Self {
+            width,
+            height,
+            video_streams,
+            audio_streams,
+            audio_sample_rate,
+            codec: video_codec_from_byte(codec_byte).filter(|_| codec_byte != 0),
+            ..Self::default()
+        };
+        if mask & VID_HAS_DURATION != 0 {
+            let field = take(8)?;
+            out.duration_ms = Some(u64::from_le_bytes(field.try_into().expect("08")));
+        }
+        if mask & VID_HAS_NB_FRAMES != 0 {
+            let field = take(8)?;
+            out.nb_frames = Some(u64::from_le_bytes(field.try_into().expect("08")));
+        }
+        if mask & VID_HAS_BITRATE != 0 {
+            let field = take(8)?;
+            out.bitrate_bps = Some(u64::from_le_bytes(field.try_into().expect("08")));
+        }
+        if mask & VID_HAS_ROTATION != 0 {
+            let field = take(2)?;
+            out.rotation_deg = u16::from_le_bytes(field.try_into().expect("02"));
+        }
+        if mask & VID_FRAME_LANGS != 0 {
+            let len_field = take(2)?;
+            let len = u16::from_le_bytes(len_field.try_into().expect("02"));
+            let field = take(usize::from(len))?;
+            let joined = String::from_utf8_lossy(field).into_owned();
+            out.subtitle_langs = joined
+                .split(',')
+                .filter(|l| !l.is_empty())
+                .map(str::to_owned)
+                .collect();
+        }
+        if !rest.is_empty() {
+            return Err(StateError::Corrupt("video tail trailing bytes".into()));
+        }
+        Ok(out)
+    }
+}
+
 /// Clamp a configured cap into the accepted range.
 #[must_use]
 pub fn hash_cap_clamped(cap: u64) -> u64 {
@@ -775,6 +994,7 @@ mod tests {
             sim_hash: None,
             photo: None,
             audio: None,
+            video: None,
         }
     }
 
@@ -788,6 +1008,7 @@ mod tests {
             sim_hash: Some(u64::MAX),
             photo: None,
             audio: None,
+            video: None,
         };
         let bytes = rec.encode();
         assert_eq!(bytes.len(), 16 + 1 + 32 + 2 + 5 + 9);
@@ -818,6 +1039,7 @@ mod tests {
             sim_hash: None,
             photo: None,
             audio: None,
+            video: None,
         };
         let bytes = rec.encode();
         assert_eq!(bytes.len(), 53);
