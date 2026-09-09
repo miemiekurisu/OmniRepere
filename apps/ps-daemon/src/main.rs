@@ -4,13 +4,42 @@ use anyhow::Context;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-use ps_engine::Engine;
-use ps_engine::IndexService;
+use ps_engine::indexer::IndexerConfig;
+use ps_engine::service::IndexServiceConfig;
+use ps_engine::{Engine, IndexService};
 use ps_ipc::{Response, ServerShutdown, serve_until};
+
+use ps_config::{IndexConfig, WatchPolicy};
+use ps_fs::WatchMode;
 
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
+}
+
+/// Config → engine policy mapping. Clamps are already applied by ps-config;
+/// this is the single place engines learn about file configs.
+fn index_service_config(index: &IndexConfig) -> IndexServiceConfig {
+    let watch = match index.watch {
+        WatchPolicy::Auto => WatchMode::Native,
+        WatchPolicy::Poll => {
+            WatchMode::PollWith(std::time::Duration::from_secs(index.poll_interval_secs))
+        }
+        WatchPolicy::Slow => {
+            WatchMode::PollSlow(std::time::Duration::from_secs(index.poll_interval_secs))
+        }
+    };
+    IndexServiceConfig {
+        tick: std::time::Duration::from_millis(index.tick_ms),
+        watch,
+        queue_cap: index.queue_cap,
+        indexer: IndexerConfig {
+            debounce_quiet: std::time::Duration::from_millis(index.debounce_quiet_ms),
+            debounce_max: std::time::Duration::from_millis(index.debounce_max_ms),
+            reconcile_cadence: std::time::Duration::from_secs(index.reconcile_cadence_secs),
+            ..IndexerConfig::default()
+        },
+    }
 }
 
 fn main() -> anyhow::Result<()> {
@@ -42,8 +71,10 @@ fn main() -> anyhow::Result<()> {
     );
     // Batch 1C maintenance plane: business-truth ↔ registry reconciliation,
     // per-root watchers and incremental indexing run here so request
-    // handlers stay lock-light (doc §11/§52).
-    let mut service = IndexService::start(Arc::clone(&engine));
+    // handlers stay lock-light (doc §11/§52). Policy comes from `[index]`
+    // in the config file; clamped bounds live in ps-config.
+    let mut service =
+        IndexService::start_with(Arc::clone(&engine), index_service_config(&config.index));
     let shutdown_for_handler = Arc::clone(&shutdown);
     let engine_for_handler = Arc::clone(&engine);
     let result = serve_until(

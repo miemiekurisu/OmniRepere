@@ -5,12 +5,14 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+interprocess.workspace = true
 postcard.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-interprocess.workspace = true
-widestring = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.60", features = [

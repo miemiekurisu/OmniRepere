@@ -5,10 +5,48 @@ use serde::Deserialize;
 pub const DEFAULT_ENDPOINT_NAME: &str = "personal-searchd.sock";
 pub const MAX_ENDPOINT_NAME_LEN: usize = 200;
 
+/// Index-plane bounds (single source of truth; daemon/CLI map onto these).
+pub const MIN_QUEUE_CAP: usize = 64;
+pub const MAX_QUEUE_CAP: usize = 1_048_576;
+pub const MIN_TICK_MS: u64 = 20;
+pub const MAX_TICK_MS: u64 = 5_000;
+pub const MIN_POLL_INTERVAL_SECS: u64 = 1;
+pub const MAX_POLL_INTERVAL_SECS: u64 = 86_400;
+pub const MIN_DEBOUNCE_QUIET_MS: u64 = 50;
+pub const MAX_DEBOUNCE_QUIET_MS: u64 = 600_000;
+pub const MIN_DEBOUNCE_MAX_MS: u64 = 100;
+pub const MAX_DEBOUNCE_MAX_MS: u64 = 3_600_000;
+pub const MIN_RECONCILE_CADENCE_SECS: u64 = 60;
+pub const MAX_RECONCILE_CADENCE_SECS: u64 = 86_400;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WatchPolicy {
+    /// Platform native watcher (inotify/FSEvents/USJ); falls back to
+    /// reconcile-only when the OS budget forbids it.
+    #[default]
+    Auto,
+    /// Local-fast polling with per-scan content hashing (small trees).
+    Poll,
+    /// Network/slow mounts: stats only, no per-scan hashing; the periodic
+    /// reconcile sweep covers second-resolution mtime collisions.
+    Slow,
+}
+
+impl std::fmt::Display for WatchPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WatchPolicy::Auto => f.write_str("auto"),
+            WatchPolicy::Poll => f.write_str("poll"),
+            WatchPolicy::Slow => f.write_str("slow"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub ipc: IpcConfig,
     pub data: DataConfig,
+    pub index: IndexConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +60,39 @@ pub struct DataConfig {
     pub data_dir: PathBuf,
 }
 
+/// Index-plane policy (authority doc §6/§27: bounded everything).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexConfig {
+    /// Watch strategy for every root.
+    pub watch: WatchPolicy,
+    /// Poll interval for Poll/Slow policies.
+    pub poll_interval_secs: u64,
+    /// Per-root watcher event-queue bound.
+    pub queue_cap: usize,
+    /// Index maintenance tick period.
+    pub tick_ms: u64,
+    /// Per-file quiet window before re-indexing.
+    pub debounce_quiet_ms: u64,
+    /// Starvation bound for continuously-changing files.
+    pub debounce_max_ms: u64,
+    /// Periodic full reconcile cadence.
+    pub reconcile_cadence_secs: u64,
+}
+
+impl Default for IndexConfig {
+    fn default() -> Self {
+        Self {
+            watch: WatchPolicy::Auto,
+            poll_interval_secs: 600,
+            queue_cap: 8_192,
+            tick_ms: 200,
+            debounce_quiet_ms: 3_000,
+            debounce_max_ms: 30_000,
+            reconcile_cadence_secs: 3_600,
+        }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -31,6 +102,7 @@ impl Default for Config {
             data: DataConfig {
                 data_dir: PathBuf::from("data"),
             },
+            index: IndexConfig::default(),
         }
     }
 }
@@ -52,6 +124,8 @@ struct FileConfig {
     ipc: FileIpc,
     #[serde(default)]
     data: FileData,
+    #[serde(default)]
+    index: FileIndex,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -64,6 +138,18 @@ struct FileIpc {
 #[serde(deny_unknown_fields)]
 struct FileData {
     data_dir: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileIndex {
+    watch: Option<String>,
+    poll_interval_secs: Option<u64>,
+    queue_cap: Option<u64>,
+    tick_ms: Option<u64>,
+    debounce_quiet_ms: Option<u64>,
+    debounce_max_ms: Option<u64>,
+    reconcile_cadence_secs: Option<u64>,
 }
 
 impl Config {
@@ -105,10 +191,64 @@ impl Config {
             }
             Some(dir) => PathBuf::from(dir),
         };
+        let index = Self::parse_index(file.index)?;
         Ok(Self {
             ipc: IpcConfig { endpoint_name },
             data: DataConfig { data_dir },
+            index,
         })
+    }
+
+    /// Parse + clamp the [index] section. Values outside bounds are clamped
+    /// (never rejected): a hot-swap of daily-use configs should degrade to
+    /// bounded behavior, not refuse to boot; unknown extremes are config
+    /// mistakes, not user data errors.
+    fn parse_index(file: FileIndex) -> Result<IndexConfig, ConfigError> {
+        let mut cfg = IndexConfig::default();
+        if let Some(watch) = &file.watch {
+            cfg.watch = match watch.as_str() {
+                "auto" | "native" => WatchPolicy::Auto,
+                "poll" => WatchPolicy::Poll,
+                "slow" => WatchPolicy::Slow,
+                other => {
+                    return Err(ConfigError::Validation(format!(
+                        "index.watch must be auto|poll|slow, got '{other}'"
+                    )));
+                }
+            };
+        }
+        let interval = file
+            .poll_interval_secs
+            .unwrap_or(cfg.poll_interval_secs)
+            .clamp(MIN_POLL_INTERVAL_SECS, MAX_POLL_INTERVAL_SECS);
+        cfg.poll_interval_secs = interval;
+        cfg.queue_cap = usize::try_from(
+            file.queue_cap
+                .unwrap_or(cfg.queue_cap as u64)
+                .clamp(MIN_QUEUE_CAP as u64, MAX_QUEUE_CAP as u64),
+        )
+        .unwrap_or(cfg.queue_cap);
+        cfg.tick_ms = file
+            .tick_ms
+            .unwrap_or(cfg.tick_ms)
+            .clamp(MIN_TICK_MS, MAX_TICK_MS);
+        cfg.debounce_quiet_ms = file
+            .debounce_quiet_ms
+            .unwrap_or(cfg.debounce_quiet_ms)
+            .clamp(MIN_DEBOUNCE_QUIET_MS, MAX_DEBOUNCE_QUIET_MS);
+        let slack_floor = cfg.debounce_quiet_ms.max(MIN_DEBOUNCE_MAX_MS);
+        // Starvation bound: raise to at least the quiet window (an over-
+        // clamped default would turn every quiet lapse into a max-trigger);
+        // never force it *down* to quiet — the default 30 s stays 30 s.
+        cfg.debounce_max_ms = file
+            .debounce_max_ms
+            .unwrap_or(cfg.debounce_max_ms)
+            .clamp(slack_floor, MAX_DEBOUNCE_MAX_MS.max(slack_floor));
+        cfg.reconcile_cadence_secs = file
+            .reconcile_cadence_secs
+            .unwrap_or(cfg.reconcile_cadence_secs)
+            .clamp(MIN_RECONCILE_CADENCE_SECS, MAX_RECONCILE_CADENCE_SECS);
+        Ok(cfg)
     }
 }
 
@@ -197,5 +337,83 @@ mod tests {
     fn parse_min_and_max_endpoint_boundary() {
         let one = "[ipc]\nendpoint_name = \"a\"\n";
         assert_eq!(Config::parse(one).unwrap().ipc.endpoint_name, "a");
+    }
+
+    #[test]
+    fn index_defaults_match_policy() {
+        let cfg = Config::parse("").unwrap().index;
+        let default = IndexConfig::default();
+        assert_eq!(cfg, default);
+    }
+
+    #[test]
+    fn index_overrides_and_watch_mapping() {
+        let raw = concat!(
+            "[index]\n",
+            "watch = \"slow\"\n",
+            "poll_interval_secs = 300\n",
+            "queue_cap = 65536\n",
+            "tick_ms = 100\n",
+            "debounce_quiet_ms = 1000\n",
+            "debounce_max_ms = 5000\n",
+            "reconcile_cadence_secs = 7200\n",
+        );
+        let cfg = Config::parse(raw).unwrap().index;
+        assert_eq!(cfg.watch, WatchPolicy::Slow);
+        assert_eq!(cfg.poll_interval_secs, 300);
+        assert_eq!(cfg.queue_cap, 65_536);
+        assert_eq!(cfg.tick_ms, 100);
+        assert_eq!(cfg.debounce_quiet_ms, 1_000);
+        assert_eq!(cfg.debounce_max_ms, 5_000);
+        assert_eq!(cfg.reconcile_cadence_secs, 7_200);
+    }
+
+    #[test]
+    fn index_invalid_watch_rejected() {
+        assert!(matches!(
+            Config::parse("[index]\nwatch = \"x\"\n"),
+            Err(ConfigError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn index_out_of_range_values_clamped() {
+        let raw = concat!(
+            "[index]\n",
+            "poll_interval_secs = 999999999\n", // above max → max
+            "queue_cap = 1\n",                  // below min → min
+            "tick_ms = 0\n",                    // below min → min
+            "reconcile_cadence_secs = 1\n",     // below min → min
+        );
+        let cfg = Config::parse(raw).unwrap().index;
+        assert_eq!(cfg.poll_interval_secs, MAX_POLL_INTERVAL_SECS);
+        assert_eq!(cfg.queue_cap, MIN_QUEUE_CAP);
+        assert_eq!(cfg.tick_ms, MIN_TICK_MS);
+        assert_eq!(cfg.reconcile_cadence_secs, MIN_RECONCILE_CADENCE_SECS);
+    }
+
+    #[test]
+    fn index_debounce_max_below_quiet_is_raised() {
+        let raw = "[index]\ndebounce_quiet_ms = 6000\ndebounce_max_ms = 500\n";
+        let cfg = Config::parse(raw).unwrap().index;
+        assert_eq!(cfg.debounce_max_ms, 6_000);
+    }
+
+    #[test]
+    fn index_debounce_default_survives_quiet_tweak() {
+        // default 30 s must not be clamped down to a small quiet window
+        let cfg = Config::parse("[index]\ndebounce_quiet_ms = 200\n")
+            .unwrap()
+            .index;
+        assert_eq!(cfg.debounce_quiet_ms, 200);
+        assert_eq!(cfg.debounce_max_ms, 30_000);
+    }
+
+    #[test]
+    fn index_unknown_field_rejected() {
+        assert!(matches!(
+            Config::parse("[index]\nbogus = 1\n"),
+            Err(ConfigError::Parse(_))
+        ));
     }
 }

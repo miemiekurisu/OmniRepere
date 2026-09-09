@@ -4,6 +4,7 @@ use std::thread;
 
 use interprocess::local_socket::{
     GenericNamespaced, Listener, ListenerOptions, Stream, ToNsName as _, traits::Listener as _,
+    traits::StreamCommon as _,
 };
 use tracing::debug;
 
@@ -115,6 +116,14 @@ where
             debug!("dummy shutdown connection drained; ipc server stopping");
             return Ok(());
         }
+        if let Err(e) = peer_identity_check(&stream) {
+            debug!(error = %e, "rejected cross-user ipc connection");
+            drop(stream);
+            // Don't spin on a connection storm: a rejected peer cannot send
+            // anything, so a hot loop would just burn accept/poll cycles.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            continue;
+        }
         if active.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
             debug!("connection limit reached; dropping incoming connection");
             drop(stream);
@@ -136,7 +145,43 @@ where
 /// Accepts one connection from a caller-owned listener. Re-exported so
 /// dependent applications do not need a direct interprocess dependency.
 pub fn accept_one(listener: &Listener) -> Result<Stream, IpcError> {
-    listener.accept().map_err(IpcError::from)
+    let stream = listener.accept().map_err(IpcError::from)?;
+    peer_identity_check(&stream)?;
+    Ok(stream)
+}
+
+/// Unix boundary (authority-doc §8.4 peer identity; the Unix counterpart to
+/// the Windows DACL): abstract/local sockets carry no filesystem permission
+/// bits, so every accepted connection must prove same-identity — the
+/// connecting uid must equal the daemon's effective uid. A root daemon
+/// additionally accepts root peers (service-to-service calls). Everything
+/// else is dropped BEFORE any byte is read: an attacker gains no frames,
+/// no codec surface, nothing.
+#[cfg(unix)]
+fn peer_identity_check(stream: &Stream) -> Result<(), IpcError> {
+    let creds = stream
+        .peer_creds()
+        .map_err(|e| IpcError::PeerDenied(format!("peer_creds unavailable: {e}")))?;
+    let Some(peer_euid) = creds.euid() else {
+        return Err(IpcError::PeerDenied(
+            "platform does not expose peer euid; boundary cannot be enforced".into(),
+        ));
+    };
+    // SAFETY: geteuid is a stateless syscall wrapper; no preconditions.
+    let daemon_euid = unsafe { libc::geteuid() };
+    if peer_euid == daemon_euid || (daemon_euid == 0 && peer_euid == 0) {
+        return Ok(());
+    }
+    Err(IpcError::PeerDenied(format!(
+        "peer uid {peer_euid} != daemon euid {daemon_euid}"
+    )))
+}
+
+#[cfg(windows)]
+fn peer_identity_check(_stream: &Stream) -> Result<(), IpcError> {
+    // Named pipe ACL (win_sec) already restricts the endpoint to the
+    // creating user; per-stream re-check would be redundant plumbing.
+    Ok(())
 }
 
 /// Handles one framed request/response session until the client disconnects

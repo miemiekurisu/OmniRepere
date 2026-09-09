@@ -36,6 +36,34 @@ enum Command {
         #[arg(allow_hyphen_values = true, trailing_var_arg = true)]
         body: Option<String>,
     },
+    /// Manage indexed source roots.
+    Roots {
+        #[command(subcommand)]
+        action: RootsAction,
+    },
+    /// Report per-root incremental index status (files, reconcile flags,
+    /// watcher liveness, doc counts, pending queue).
+    IndexStatus,
+    /// Invalidate all scratch/index planes and reconcile from scratch.
+    Pause,
+    /// Resume background indexing after a pause.
+    Resume,
+}
+
+#[derive(Subcommand)]
+enum RootsAction {
+    /// Register a recursive source root for background indexing.
+    Add {
+        root: String,
+        /// Optional human label; defaults to the last path component.
+        label: Option<String>,
+    },
+    /// List registered roots with their reconciliation state.
+    List,
+    /// Unregister a root and purge every indexed artifact of it.
+    Remove { id: i64 },
+    /// Enable (true) or disable (false) an existing root.
+    Set { id: i64, enabled: bool },
 }
 
 fn endpoint_from_cli(config_path: Option<&str>) -> anyhow::Result<String> {
@@ -118,7 +146,90 @@ fn run(cli: Cli) -> anyhow::Result<String> {
                 _ => bail!("unexpected response to note"),
             }
         }
+        Command::Roots { action } => match action {
+            RootsAction::Add { root, label } => {
+                let label = label.unwrap_or_else(|| {
+                    std::path::Path::new(&root)
+                        .file_name()
+                        .map_or_else(|| root.clone(), |n| n.to_string_lossy().into_owned())
+                });
+                match conn.request(Request::AddRoot {
+                    root: root.clone(),
+                    label,
+                })? {
+                    Response::Ack { message } => Ok(message),
+                    Response::Error { message } => bail!("add-root rejected: {message}"),
+                    _ => bail!("unexpected response to add-root"),
+                }
+            }
+            RootsAction::List => match conn.request(Request::ListRoots)? {
+                Response::RootList { roots } => Ok(format_roots(&roots)),
+                _ => bail!("unexpected response to list-roots"),
+            },
+            RootsAction::Remove { id } => match conn.request(Request::RemoveRoot { id })? {
+                Response::Ack { message } => Ok(message),
+                Response::Error { message } => bail!("remove-root rejected: {message}"),
+                _ => bail!("unexpected response to remove-root"),
+            },
+            RootsAction::Set { id, enabled } => {
+                match conn.request(Request::SetRoot { id, enabled })? {
+                    Response::Ack { message } => Ok(message),
+                    Response::Error { message } => bail!("set-root rejected: {message}"),
+                    _ => bail!("unexpected response to set-root"),
+                }
+            }
+        },
+        Command::IndexStatus => match conn.request(Request::IndexStatus)? {
+            Response::IndexInfo { status } => Ok(format_index_status(&status)),
+            _ => bail!("unexpected response to index-status"),
+        },
+        Command::Pause => match conn.request(Request::IndexControl {
+            action: ps_ipc::IndexAction::Pause,
+        })? {
+            Response::Ack { message } => Ok(message),
+            Response::Error { message } => bail!("pause rejected: {message}"),
+            _ => bail!("unexpected response to pause"),
+        },
+        Command::Resume => match conn.request(Request::IndexControl {
+            action: ps_ipc::IndexAction::Resume,
+        })? {
+            Response::Ack { message } => Ok(message),
+            Response::Error { message } => bail!("resume rejected: {message}"),
+            _ => bail!("unexpected response to resume"),
+        },
     }
+}
+
+fn format_roots(roots: &[ps_ipc::RootInfo]) -> String {
+    let mut out = format!("roots n={}\n", roots.len());
+    for root in roots {
+        out.push_str(&format!(
+            "#{} enabled={} path={} label={}\n",
+            root.id,
+            if root.enabled { "yes" } else { "no" },
+            root.path,
+            root.label
+        ));
+    }
+    out
+}
+
+fn format_index_status(status: &ps_ipc::IndexStatus) -> String {
+    let mut out = format!(
+        "index paused={} object_docs={} content_docs={} pending={}\n",
+        status.paused, status.object_docs, status.content_docs, status.pending_changes
+    );
+    for root in &status.roots {
+        out.push_str(&format!(
+            "#{} \u{21bb}{} \u{1F916}{} files={} path={}\n",
+            root.id,
+            if root.needs_reconcile { "yes" } else { "no" },
+            if root.watcher_alive { "up" } else { "--" },
+            root.indexed_files,
+            root.path
+        ));
+    }
+    out
 }
 
 fn main() {
@@ -129,5 +240,66 @@ fn main() {
             eprintln!("error: {e:#}");
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ps_ipc::RootStatus;
+
+    #[test]
+    fn format_roots_lists_every_root() {
+        let roots = vec![
+            ps_ipc::RootInfo {
+                id: 1,
+                path: "/data/books".into(),
+                label: "books".into(),
+                enabled: true,
+            },
+            ps_ipc::RootInfo {
+                id: 2,
+                path: String::new(),
+                label: String::new(),
+                enabled: false,
+            },
+        ];
+        let text = format_roots(&roots);
+        assert!(text.contains("roots n=2"), "{text}");
+        assert!(
+            text.contains("#1 enabled=yes path=/data/books label=books"),
+            "{text}"
+        );
+        assert!(text.contains("#2 enabled=no"), "{text}");
+    }
+
+    #[test]
+    fn format_roots_empty_is_single_header() {
+        assert_eq!(format_roots(&[]), "roots n=0\n");
+    }
+
+    #[test]
+    fn format_index_status_prints_flags_and_counts() {
+        let status = ps_ipc::IndexStatus {
+            roots: vec![RootStatus {
+                id: 3,
+                path: "/sync/tax".into(),
+                enabled: true,
+                needs_reconcile: true,
+                indexed_files: 41_997,
+                watcher_alive: false,
+            }],
+            object_docs: 41_997,
+            content_docs: 100_000,
+            pending_changes: 12,
+            paused: true,
+        };
+        let text = format_index_status(&status);
+        assert!(text.contains("paused=true"), "{text}");
+        assert!(text.contains("pending=12"), "{text}");
+        assert!(
+            text.contains("#3 \u{21bb}yes \u{1F916}-- files=41997 path=/sync/tax"),
+            "{text}"
+        );
     }
 }

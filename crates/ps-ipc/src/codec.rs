@@ -49,6 +49,8 @@ pub enum IpcError {
     StaleResponse { expected: u64, actual: u64 },
     #[error("security descriptor error: {0}")]
     SecurityDescriptor(String),
+    #[error("peer user not permitted: {0}")]
+    PeerDenied(String),
 }
 
 /// Writes one framed message: header + payload, all little-endian.

@@ -3131,6 +3131,7 @@ dependencies = [
  "ps-business",
  "ps-config",
  "ps-engine",
+ "ps-fs",
  "ps-ipc",
  "tracing",
  "tracing-subscriber",
@@ -3187,11 +3188,11 @@ name = "ps-ipc"
 version = "0.1.0"
 dependencies = [
  "interprocess",
+ "libc",
  "postcard",
  "serde",
  "thiserror 2.0.20",
  "tracing",
- "widestring",
  "windows-sys 0.60.2",
 ]
 
