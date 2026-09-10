@@ -57,15 +57,45 @@
 | usearch 2.26.2(Cos/F32,M32,eadd320/es512) | 197 | 5.4 | 0.81 | cxx/cmake 链路 |
 | sqlite-vec 0.1.9 | 未跑通 0.1.10-alpha 的磁盘打包，0.1.9 FFI 装配后待复跑 | — | — | — |
 
-**决定**：
-1. **FlatExact 保留为 Batch 3C/3D 生产后端**。业务向量实体是 note/bookmark
-   （本期规模千级），35ms p50 的查询延迟完全在 800ms query deadline 内；
-   ANN 候选的构建成本（分钟级/5 万条）在 daemon 的 ModelPool 单写入下
-   不可承受，且 recall@10 不达 0.95（lattice：512d 随机语料本身是 ANN
-   困难面；1M+ 实体量级到达前不换）。
-2. bench 候选代码**保留在 `ps-vectors-bench`（feature 门）**，作为升级
-   泵（后续如果规模到 10⁵+ 实体且 FlatExact p50 越阈值，先复跑本基准）。
-3. 阈值 0.45 仍待 GT 校准（见 follow-up）。
+**决定（2026-09-10 复议后收紧）**：
+1. **FlatExact 是生产后端；ANN 路线整体 defer。** 采用性能 Gate 表达式
+   而非实体规模常数：
+   ```
+   ANN eligible ⇔
+     FlatExact 真实 p95 / CPU-per-query 超出 SLA(800ms query deadline 的一部分)
+     AND 真实语料 recall@10 ≥ 0.95（理想 0.98）
+     AND build/update 成本可接受（后台 MaintenancePool 可承担）
+     AND RAM/磁盘预算可接受
+   ```
+   "1M vectors" 仅是允许重新评估 ANN 的起点，不是自动切换常数。
+2. **基准语料分三族**（当前 50k×512D LCG 均匀随机低估 HNSW/USearch
+   recall 的原因 = 高维距离集中：random-512 是图索引的 adversarial 面，
+   独立对照也把 uniformly random 标记为 worst case）：
+   - A. RealEmbedding（真实 BGE/CLIP/视觉向量）→ **唯一产品准入依据**；
+   - B. ClusteredSynthetic（可控密度/簇/噪声）→ 算法调参；
+   - C. Random512 → adversarial stress，只看退化行为，不强求 0.95。
+   上表 recall<0.95 因此降级为 Stress 观察值，不再是淘汰依据。
+3. **Pool 分工边界（预防性约束；当前🎉无代码变更）**：
+   - ModelPool = 纯模型计算（embedding）；
+   - 向量文件 append = 写路径直写（当前实现）或未来的 VectorStore Writer；
+   - ANN bulk build/rebuild/compact（若未来走 Base ANN + Exact Delta）
+     只能在 MaintenancePool，绝不进 ModelPool/QueryPool。
+4. **Base ANN + Exact Delta（Gate 通过后唯一可考虑的结构）**：immutable
+   ANN base generation N + Exact Delta append 区，查询双路并行 Top-K
+   merge；删除走 tombstone bitset（重建时清理），修改 = tombstone + 追加
+   Delta；delta 水位（如 >50k 或 >base×5%）触发后台 generation rebuild +
+   校验 + 原子切换，全程不阻塞查询/写入。
+5. **3C 路线细化为顺序切片**：
+   - 3C-1 FlatExact FP32 → production（✅ 本 ADR 前 7 行）
+   - 3C-2 FlatExact 热路径优化（SIMD dot + map 借用/无 clone + 栈行缓冲
+     + bounded parallel scan 实验）
+   - 3C-3 FP16/INT8 Flat 实验（quantized brute-force：INT8 512B/vector
+     vs FP32 2KB/vector；有量化误差但无 ANN 图损失，量测后可选）
+   - 3C-4 modality 分区（Text/Image/Video 向量分 store，缩小候选集）
+   - 3C-5 规模 × 真实语料 → ANN bake-off（Gate 判定）
+   - 3C-6 仅当 Gate 通过 → Base ANN + Exact Delta
+6. bench 候选代码保留在 `ps-vectors-bench`（feature 门）作为未来复评
+   的现成泵；阈值 0.45 仍待 GT 校准（follow-up）。
 
 ## Follow-ups
 - [ ] sqlite-vec 把 0.1.9 初始化跑通后补测（打包问题已记录）；
