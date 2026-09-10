@@ -19,6 +19,7 @@ flate2.workspace = true
 crc32fast.workspace = true
 blake3.workspace = true
 ps-media.workspace = true
+ps-asr = { path = "../ps-asr" }
 
 [dev-dependencies]
 ps-media = { workspace = true, features = ["test-support"] }

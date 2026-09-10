@@ -44,6 +44,7 @@ pub const MAX_SEGMENTS_PER_FILE: usize = 4_096;
 /// Merge-join joins the sorted state prefix in bounded chunks; memory stays
 /// around rows × (17-byte key + 28-byte value + tuple overhead).
 pub const DIFF_CHUNK_ROWS: usize = 65_536;
+use crate::{MIN_SPEECH_WINDOW_SAMPLES, SPEECH_DECODE_CAP_SAMPLES, SPEECH_WINDOW_SAMPLES_CAP};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PendingKind {
@@ -163,6 +164,10 @@ pub struct IndexerConfig {
     /// engine handed in a ModelPlane with a live OCR session; photos
     /// degrade to metadata-only otherwise.
     pub ocr: bool,
+    /// Batch 3E speech lane on/off (VAD gates the audio; Dolphin yields
+    /// transcript text). Plane absence still gates when artifacts are
+    /// missing or the SHERPA runtime is absent.
+    pub speech_index: bool,
     /// Photo-OCR line confidence floor: lines below are noise reads.
     pub ocr_min_line_conf: f32,
     /// User ruling (2026-09-10): a photo whose whole OCR text is shorter
@@ -190,6 +195,7 @@ impl Default for IndexerConfig {
             audio_metadata: true,
             video_metadata: true,
             ocr: true,
+            speech_index: true,
             // Calibration floor (ADR-MODEL-002): real content lines read at
             // 0.945+ after rescue; decor/det-noise lines sit below 0.9.
             ocr_min_line_conf: 0.5,
@@ -231,6 +237,11 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     /// 3D OCR fault counter: session/decode failures degrade a photo to
     /// metadata-only, this counts them (bounded visibility for status).
     ocr_errors: AtomicU64,
+    /// Batch 3E speech lane (VAD + Dolphin-CTC); `None` keeps audio files
+    /// metadata-only with zero session cost (artifacts absent or gated).
+    speech: Option<Arc<crate::SpeechPlane>>,
+    /// 3E speech fault counter (decode/vad/asr degrades).
+    speech_errors: AtomicU64,
     // Test-only sweep trigger; layout differs under cfg(test) by design.
     #[cfg(test)]
     sweep_forced: std::sync::atomic::AtomicBool,
@@ -251,6 +262,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         textstore: Arc<dyn TextStore>,
         config: IndexerConfig,
         models: Option<Arc<crate::ModelPlane>>,
+        speech: Option<Arc<crate::SpeechPlane>>,
     ) -> Self {
         Self {
             root_id,
@@ -285,6 +297,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 // chain instead — NaN floors normalize to 0.0, >1 floors
                 // read nothing, negatives read everything.
                 ocr: config.ocr,
+                speech_index: config.speech_index,
                 // NaN must become 0.0, not stay NaN like clamp would leave it
                 #[allow(clippy::manual_clamp)]
                 ocr_min_line_conf: config.ocr_min_line_conf.max(0.0).min(1.0),
@@ -305,6 +318,8 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 None
             },
             models,
+            speech,
+            speech_errors: AtomicU64::new(0),
             ocr_errors: AtomicU64::new(0),
             #[cfg(test)]
             sweep_forced: std::sync::atomic::AtomicBool::new(false),
@@ -332,6 +347,11 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// process start. Successful-but-zero-line reads are not errors.
     pub fn ocr_errors(&self) -> u64 {
         self.ocr_errors.load(Ordering::Relaxed)
+    }
+
+    /// Batch 3E: speech lane fault counter (decode/vad/asr degrades).
+    pub fn speech_errors(&self) -> u64 {
+        self.speech_errors.load(Ordering::Relaxed)
     }
 
     /// Batch 2F: (digest reuses, digest computes) — the CPU-hours-saved
@@ -1024,6 +1044,21 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     true,
                 );
             }
+            // 3E speech lane (ADR-MODEL-004): audio files transcribe the
+            // VAD-gated head 60s into ASR-window segments. No vector feed
+            // yet — audio vectors ride the same economics review as
+            // full-file text vectors.
+            if let Some(segments) = self.speech_segments(&ext, &plan.path) {
+                return self.segment_docs_tail(
+                    plan,
+                    &object_doc,
+                    &mut content_ops,
+                    &metadata_record,
+                    old_seg_count,
+                    &segments,
+                    false,
+                );
+            }
             // binary/unknown kind: object-metadata only; drop any stale body
             let text = if old_seg_count > 0 {
                 TextOutcome::Remove
@@ -1196,6 +1231,105 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         } else {
             text_lines
         }
+    }
+
+    /// Batch 3E speech lane: decode (bounded 60s @16 kHz mono) → VAD
+    /// segments → per-window Dolphin transcripts, one segment string per
+    /// ASR window. Any decode/scan/transcribe failure degrades the file to
+    /// metadata-only and bumps `speech_errors`; not-audio or a missing
+    /// plane answers `None` so the caller falls through untouched.
+    /// Silence-only audio stays metadata-only (`Some(vec![])`).
+    fn speech_segments(&self, ext: &str, path: &Path) -> Option<Vec<String>> {
+        let plane = self.speech.as_ref()?;
+        if !self.config.speech_index || !ps_media::audio::is_audio_ext(ext) {
+            return None;
+        }
+        let fail = |at: &str, err: String| {
+            self.speech_errors.fetch_add(1, Ordering::Relaxed);
+            tracing::debug!(path = %path.display(), at, error = %err, "speech lane skipped");
+        };
+        let decoded = match ps_media::audio::decode_to_mono_f32(
+            path,
+            ps_model::vad::VAD_SAMPLE_RATE,
+            SPEECH_DECODE_CAP_SAMPLES,
+        ) {
+            Ok(decoded) => decoded,
+            Err(e) => {
+                fail("decode", e.to_string());
+                return Some(Vec::new());
+            }
+        };
+        if decoded.samples.is_empty() {
+            return Some(Vec::new());
+        }
+        let ranges: Vec<(usize, usize)> = {
+            let mut vad = match plane.vad.lock() {
+                Ok(guard) => guard,
+                Err(_) => {
+                    fail("vad-lock", "vad poisoned".into());
+                    return Some(Vec::new());
+                }
+            };
+            match vad.scan(&decoded.samples) {
+                Ok(segs) if segs.is_empty() => {
+                    // VAD silent (pure-music head without clear speech
+                    // activity): still transcribe the decoded head so
+                    // sung lyrics stay reachable.
+                    vec![(0, decoded.samples.len())]
+                }
+                Ok(segs) => segs.iter().map(|s| (s.start, s.end)).collect(),
+                Err(e) => {
+                    fail("vad-scan", e);
+                    return Some(Vec::new());
+                }
+            }
+        };
+        let windows = Self::speech_windows_for(&ranges, SPEECH_WINDOW_SAMPLES_CAP);
+        let mut segments: Vec<String> = Vec::with_capacity(windows.len());
+        for (start, end) in windows {
+            match plane.asr.transcribe(
+                &decoded.samples[start..end],
+                ps_model::vad::VAD_SAMPLE_RATE as i32,
+            ) {
+                Ok(text) if !text.text.trim().is_empty() => {
+                    segments.push(text.text.trim().to_owned());
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    fail("asr", e.to_string());
+                    // keep whatever earlier windows produced
+                }
+            }
+        }
+        Some(segments)
+    }
+
+    /// Pure window planner (testable without models): VAD sample ranges in
+    /// ascending order become ASR windows not exceeding `max_window`
+    /// (ps-asr validator budget). Oversized ranges split at the cap; a
+    /// sub-1s remainder folds into the previous slice instead of minting
+    /// a stub window.
+    pub(crate) fn speech_windows_for(
+        ranges: &[(usize, usize)],
+        max_window: usize,
+    ) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        for (start, end) in ranges.iter().copied() {
+            if end <= start {
+                continue;
+            }
+            let mut cursor = start;
+            while cursor < end {
+                let raw_end = cursor.saturating_add(max_window).min(end);
+                let mut win_end = raw_end;
+                if end > win_end && end - win_end < MIN_SPEECH_WINDOW_SAMPLES {
+                    win_end = end;
+                }
+                out.push((cursor, win_end));
+                cursor = win_end;
+            }
+        }
+        out
     }
 
     /// Embeds one file body into the shared FlatStore (object-level row).
@@ -1509,6 +1643,42 @@ mod tests {
             textstore,
             config,
             None,
+            None,
+        )
+    }
+
+    /// Speech lane test indexer: real backends, injected fake planes so no
+    /// model artifacts are needed for unit coverage.
+    fn make_speech_indexer(
+        name: &str,
+        root: &Path,
+        speech_index: bool,
+        vad: Vec<ps_model::vad::VadSegment>,
+        asr: std::sync::Arc<dyn ps_asr::AsrBackend>,
+    ) -> Indexer<ObjBackend, ContentBackend> {
+        let dir = tmp_dir("speech-plane", name);
+        let store = open_state_store(StateBackend::Redb, &dir).expect("state");
+        let textstore: Arc<dyn TextStore> =
+            Arc::new(FileTextStore::open(dir.join("textstore"), 64 * 1024 * 1024).expect("ts"));
+        let plane = crate::SpeechPlane {
+            vad: std::sync::Mutex::new(Box::new(FakeVad { segs: vad })),
+            asr,
+        };
+        Indexer::new(
+            1,
+            root.to_path_buf(),
+            Arc::new(ObjBackend::open(Path::new(":memory:")).expect("object backend")),
+            Arc::new(ContentBackend::open(Path::new(":memory:")).expect("content backend")),
+            Arc::from(store),
+            textstore,
+            IndexerConfig {
+                debounce_quiet: std::time::Duration::from_millis(50),
+                debounce_max: std::time::Duration::from_millis(200),
+                speech_index,
+                ..IndexerConfig::default()
+            },
+            None,
+            Some(std::sync::Arc::new(plane)),
         )
     }
 
@@ -2665,6 +2835,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
                 ..IndexerConfig::default()
             },
             Some(Arc::clone(&plane)),
+            None,
         );
         Some((indexer, plane))
     }
@@ -2869,5 +3040,322 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         let vectors = _plane.vectors.len();
         assert_eq!(vectors, 0, "no vector row without OCR text");
         assert_eq!(indexer.ocr_errors(), 0);
+    });
+
+    // ---- Batch 3E speech lane ----
+
+    struct FakeVad {
+        segs: Vec<ps_model::vad::VadSegment>,
+    }
+    impl crate::VadBackend for FakeVad {
+        fn scan(&mut self, _samples: &[f32]) -> Result<Vec<ps_model::vad::VadSegment>, String> {
+            Ok(self.segs.clone())
+        }
+    }
+
+    /// Deterministic fake backend: fixed text per window (counter suffix),
+    /// optional failure from the Nth window, records seen window sizes.
+    struct FakeAsr {
+        text: String,
+        fail_from: usize,
+        windows_seen: std::sync::Mutex<Vec<usize>>,
+    }
+    impl ps_asr::AsrBackend for FakeAsr {
+        fn transcribe(&self, samples: &[f32], _rate: i32) -> ps_asr::AsrResult<ps_asr::AsrText> {
+            let mut seen = self.windows_seen.lock().expect("fake mutex");
+            let n = seen.len();
+            seen.push(samples.len());
+            drop(seen);
+            if n >= self.fail_from {
+                return Err(ps_asr::AsrError::PermanentIo("fake failure".into()));
+            }
+            let suffix = n;
+            Ok(ps_asr::AsrText {
+                text: format!("{}窗口{}", self.text, suffix),
+                lang: "zh".into(),
+                tokens: Vec::new(),
+            })
+        }
+        fn available(&self) -> bool {
+            true
+        }
+    }
+    impl FakeAsr {
+        fn ok(text: &str) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                text: text.to_owned(),
+                fail_from: usize::MAX,
+                windows_seen: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+        fn fail_after(text: &str, n: usize) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                text: text.to_owned(),
+                fail_from: n,
+                windows_seen: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+        fn windows(&self) -> Vec<usize> {
+            self.windows_seen.lock().expect("fake mutex").clone()
+        }
+    }
+
+    /// Minimal 16 kHz mono PCM16 WAV for the decode front-end.
+    fn speech_wav(root: &Path, name: &str, samples: &[i16]) -> PathBuf {
+        let data_bytes = samples.len() * 2;
+        let mut out = Vec::with_capacity(44 + data_bytes);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&u32::try_from(36 + data_bytes).unwrap().to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&16_000u32.to_le_bytes());
+        out.extend_from_slice(&32_000u32.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&u32::try_from(data_bytes).unwrap().to_le_bytes());
+        for s in samples {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        let path = root.join(name);
+        std::fs::write(&path, out).expect("wav write");
+        path
+    }
+
+    fn fake_vad_scale(v: &std::sync::Arc<FakeAsr>) -> Vec<usize> {
+        v.windows()
+    }
+
+    #[test]
+    fn speech_windows_split_oversized_ranges() {
+        let got = Indexer::<ObjBackend, ContentBackend>::speech_windows_for(
+            &[(0, SPEECH_WINDOW_SAMPLES_CAP + 40_000)],
+            SPEECH_WINDOW_SAMPLES_CAP,
+        );
+        assert_eq!(
+            got,
+            vec![
+                (0, SPEECH_WINDOW_SAMPLES_CAP),
+                (
+                    SPEECH_WINDOW_SAMPLES_CAP,
+                    SPEECH_WINDOW_SAMPLES_CAP + 40_000
+                )
+            ]
+        );
+    }
+
+    #[test]
+    fn speech_windows_fold_sub_second_remainder() {
+        // remainder 12k < 16k folds into the first slice
+        let got = Indexer::<ObjBackend, ContentBackend>::speech_windows_for(
+            &[(1_000, SPEECH_WINDOW_SAMPLES_CAP + 12_000)],
+            SPEECH_WINDOW_SAMPLES_CAP,
+        );
+        assert_eq!(got, vec![(1_000, SPEECH_WINDOW_SAMPLES_CAP + 12_000)]);
+    }
+
+    #[test]
+    fn speech_windows_skip_empty_ranges_variadic() {
+        let got = Indexer::<ObjBackend, ContentBackend>::speech_windows_for(
+            &[(5, 4), (0, 0), (100, 100 + MIN_SPEECH_WINDOW_SAMPLES)],
+            SPEECH_WINDOW_SAMPLES_CAP,
+        );
+        // degenerate ranges skipped; the live range fits one window
+        assert_eq!(got, vec![(100, 100 + MIN_SPEECH_WINDOW_SAMPLES)]);
+    }
+
+    #[test]
+    fn speech_windows_empty_input_yields_none() {
+        assert!(
+            Indexer::<ObjBackend, ContentBackend>::speech_windows_for(
+                &[],
+                SPEECH_WINDOW_SAMPLES_CAP
+            )
+            .is_empty()
+        );
+    }
+
+    timed_test!(speech_lane_transcribes_full_file_when_vad_silent, 10, {
+        let root = tmp_dir("speech-full", "root");
+        let asr = FakeAsr::ok("歌词");
+        // 2s audio, VAD says nothing (pure music semantics)
+        let samples = vec![0i16; 2 * 16_000];
+        let wav = speech_wav(&root, "tone.wav", &samples);
+        let indexer = make_speech_indexer("speech-full", &root, true, Vec::new(), asr.clone());
+        indexer.reconcile().expect("reconcile");
+        let hits = content_hits(&indexer, "歌词", 10);
+        assert_eq!(hits.len(), 1, "transcript became a content segment");
+        // full-length single window (decoded == 32k samples? 2s = 32k)
+        assert_eq!(fake_vad_scale(&asr), vec![32_000]);
+        assert_eq!(indexer.speech_errors(), 0);
+        assert!(wav.is_file());
+    });
+
+    timed_test!(speech_lane_split_by_vad_segments, 10, {
+        let root = tmp_dir("speech-segs", "root");
+        let asr = FakeAsr::ok("段");
+        let samples = vec![10i16; 4 * 16_000];
+        let wav = speech_wav(&root, "song.wav", &samples);
+        let indexer = make_speech_indexer(
+            "speech-segs",
+            &root,
+            true,
+            vec![
+                ps_model::vad::VadSegment {
+                    start: 0,
+                    end: 16_000,
+                },
+                ps_model::vad::VadSegment {
+                    start: 32_000,
+                    end: 64_000,
+                },
+            ],
+            asr.clone(),
+        );
+        indexer.reconcile().expect("reconcile");
+        // two windows -> two content segments with the same body text
+        let hits = content_hits(&indexer, "段", 10);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(fake_vad_scale(&asr), vec![16_000, 32_000]);
+        assert!(wav.is_file());
+    });
+
+    timed_test!(speech_lane_gated_when_disabled, 10, {
+        let root = tmp_dir("speech-off", "root");
+        let asr = FakeAsr::ok("停");
+        let samples = vec![3i16; 2 * 16_000];
+        speech_wav(&root, "quiet.wav", &samples);
+        let indexer = make_speech_indexer("speech-off", &root, false, Vec::new(), asr.clone());
+        indexer.reconcile().expect("reconcile");
+        assert!(content_hits(&indexer, "停", 4).is_empty());
+        // the backend must never have been consulted
+        assert!(asr.windows().is_empty());
+        assert_eq!(indexer.speech_errors(), 0);
+    });
+
+    timed_test!(speech_lane_degrades_on_corrupt_wav, 10, {
+        let root = tmp_dir("speech-bad", "root");
+        let bad = root.join("bad.flac");
+        std::fs::write(&bad, vec![0u8; 200]).expect("junk");
+        let indexer = make_speech_indexer("speech-bad", &root, true, Vec::new(), FakeAsr::ok("x"));
+        indexer.reconcile().expect("reconcile");
+        let stats = indexer.content_backend.stats().unwrap();
+        assert_eq!(stats.doc_count, 0, "corrupt audio stays metadata-only");
+        assert_eq!(indexer.speech_errors(), 1);
+    });
+
+    timed_test!(speech_lane_tolerates_late_asr_failure, 10, {
+        let root = tmp_dir("speech-asrerr", "root");
+        let asr = FakeAsr::fail_after("首窗", 1);
+        let samples = vec![5i16; 3 * 16_000 - 100];
+        speech_wav(&root, "noise.wav", &samples);
+        let indexer = make_speech_indexer(
+            "speech-asrerr",
+            &root,
+            true,
+            vec![
+                ps_model::vad::VadSegment {
+                    start: 0,
+                    end: 16_000,
+                },
+                ps_model::vad::VadSegment {
+                    start: 20_000,
+                    end: 47_900,
+                },
+            ],
+            asr,
+        );
+        indexer.reconcile().expect("reconcile");
+        // first window's transcript survives; failure counts once
+        assert_eq!(content_hits(&indexer, "首窗", 10).len(), 1);
+        assert_eq!(indexer.speech_errors(), 1);
+    });
+
+    // ---- 3E real-artifact scenario (dolphin + silero present) ----
+
+    /// Real SpeechPlane from dev artifacts; None skips the caller.
+    fn real_speech_plane() -> Option<std::sync::Arc<crate::SpeechPlane>> {
+        let silero_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../_tmp/downloads/silero-vad");
+        let vad_file = ["onnx_model.onnx", "onnx_model_quantized.onnx"]
+            .iter()
+            .map(|n| silero_dir.join(n))
+            .find(|p| p.exists())?;
+        let dol_dir = std::env::var_os("PS_ASR_DOLPHIN_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+                    "../../_tmp/downloads/dolphin-sherpa/model/\
+                     sherpa-onnx-dolphin-base-ctc-multi-lang-int8-2025-04-02",
+                )
+            });
+        let dll = std::env::var_os("SHERPA_ONNX_DLL_DIR").map(std::path::PathBuf::from)?;
+        let vad = ps_model::vad::SileroVad::open(&vad_file, 1).ok()?;
+        let backend = ps_asr::DolphinBackend::new(ps_asr::DolphinConfig {
+            model_onnx: dol_dir.join("model.int8.onnx"),
+            tokens_txt: dol_dir.join("tokens.txt"),
+            lib_dir: Some(dll),
+            num_threads: 2,
+        })
+        .ok()?;
+        Some(std::sync::Arc::new(crate::SpeechPlane {
+            vad: std::sync::Mutex::new(Box::new(SileroVadTestAdapter(vad))),
+            asr: std::sync::Arc::new(backend),
+        }))
+    }
+
+    /// Production adapter type is private in lib.rs; test-local mirror.
+    struct SileroVadTestAdapter(ps_model::vad::SileroVad);
+    impl crate::VadBackend for SileroVadTestAdapter {
+        fn scan(&mut self, samples: &[f32]) -> Result<Vec<ps_model::vad::VadSegment>, String> {
+            self.0.scan(samples).map_err(|e| e.to_string())
+        }
+    }
+
+    // Doc §12.1 business scenario: a real song slice becomes reachable by
+    // lyric keyword through decode -> VAD -> Dolphin -> content index.
+    timed_test!(real_song_lyrics_reachable_via_speech_lane, 120, {
+        let Some(plane) = real_speech_plane() else {
+            eprintln!("skip: silero/dolphin/SHERPA artifacts missing");
+            return;
+        };
+        let song =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../_tmp/dolphin-test/song60s.wav");
+        if !song.is_file() {
+            eprintln!("skip: song slice not present");
+            return;
+        }
+        let root = tmp_dir("speech-real", "root");
+        let slice = root.join("slice.wav");
+        std::fs::copy(&song, &slice).expect("copy slice");
+        let dir = tmp_dir("speech-real", "stores");
+        let store = open_state_store(StateBackend::Redb, &dir).expect("state");
+        let textstore: Arc<dyn TextStore> =
+            Arc::new(FileTextStore::open(dir.join("textstore"), 64 * 1024 * 1024).expect("ts"));
+        let indexer = Indexer::new(
+            1,
+            root.clone(),
+            Arc::new(ObjBackend::open(Path::new(":memory:")).expect("object backend")),
+            Arc::new(ContentBackend::open(Path::new(":memory:")).expect("content backend")),
+            Arc::from(store),
+            textstore,
+            IndexerConfig::default(),
+            None,
+            Some(plane),
+        );
+        indexer.reconcile().expect("reconcile");
+        let probes = ["沉默", "影子", "属于", "爱"];
+        let found = probes
+            .iter()
+            .filter(|kw| !content_hits(&indexer, kw, 5).is_empty())
+            .count();
+        assert!(
+            found >= 1,
+            "no lyric keyword of {probes:?} reachable via speech lane"
+        );
+        assert_eq!(indexer.speech_errors(), 0);
     });
 }

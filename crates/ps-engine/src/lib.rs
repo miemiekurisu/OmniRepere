@@ -100,6 +100,17 @@ const OCR_DET_FILE: &str = "ch_PP-OCRv4_det_infer.onnx";
 const OCR_CLS_FILE: &str = "ch_ppocr_mobile_v2.0_cls.onnx";
 const OCR_REC_FILE: &str = "ch_PP-OCRv4_rec_infer.onnx";
 const OCR_DICT_FILE: &str = "ppocr_keys_v1.txt";
+
+/// Batch 3E speech-lane envs and artifact names (ADR-MODEL-004).
+/// `PS_ASR=0` turns the whole speech plane off, mirroring PS_OCR.
+const ASR_GATE_ENV: &str = "PS_ASR";
+/// Env override for the Dolphin pack dir (tests pin the sherpa dump).
+const DOLPHIN_DIR_ENV: &str = "PS_ASR_DOLPHIN_DIR";
+/// SHERPA-onnx shared library dir: required by design (runtimes are never
+/// bundled, ADR-DIST-001): the loader stays discovery-only, no dll, no lane.
+const SHERPA_LIB_DIR_ENV: &str = "SHERPA_ONNX_DLL_DIR";
+/// Silero VAD artifact candidates under `model/silero/` (fp32 first).
+const VAD_FILE_CANDIDATES: [&str; 2] = ["onnx_model.onnx", "onnx_model_quantized.onnx"];
 /// CPU-busy throttle bands the user ruled (2026-09-10: 闲时 4,忙时让路):
 /// ≥70% busy → single-thread tier (yield to other heavy apps), 35..70%
 /// → 2-thread tier, <35% (or unknown) → 4-thread tier. Windows span
@@ -266,6 +277,41 @@ pub struct ModelPlane {
     pub vectors: Arc<ps_vectors::FlatStore>,
 }
 
+/// VAD facade (Batch 3E, per the platform-facade rule): the engine speaks
+/// to scan-only segment classes and never to silero/onnx internals, so
+/// tests and future backends substitute freely. `samples` are mono f32 in
+/// the decode-front-end clock (16 kHz).
+pub trait VadBackend: Send {
+    /// Returns speech ranges (start..end, sample-clock, non-overlapping,
+    /// ascending) or a structured message on a failed scan.
+    fn scan(&mut self, samples: &[f32]) -> Result<Vec<ps_model::vad::VadSegment>, String>;
+}
+
+/// Production adapter: silero VAD session behind the facade.
+struct SileroVadAdapter(ps_model::vad::SileroVad);
+
+impl VadBackend for SileroVadAdapter {
+    fn scan(&mut self, samples: &[f32]) -> Result<Vec<ps_model::vad::VadSegment>, String> {
+        self.0.scan(samples).map_err(|e| e.to_string())
+    }
+}
+
+/// Speech lane plane (Batch 3E): VAD facade + Dolphin-CTC backend, both
+/// absent-safe (whole engine runs without models when artifacts or the
+/// SHERPA runtime are missing).
+pub struct SpeechPlane {
+    pub vad: std::sync::Mutex<Box<dyn VadBackend>>,
+    pub asr: std::sync::Arc<dyn ps_asr::AsrBackend>,
+}
+
+/// Batch 3E speech-lane budgets, tied to the ps-asr validator window
+/// (960_000 samples = 60 s @16 kHz) and to ps-media's decode cap.
+pub(crate) const SPEECH_DECODE_CAP_SAMPLES: usize = 60 * 16_000;
+/// Per-call ASR window ceiling with a small tap headroom below MAX_SAMPLES.
+pub(crate) const SPEECH_WINDOW_SAMPLES_CAP: usize = 958_000;
+/// Sub-millisecond stub windows get folded instead of transcribed.
+pub(crate) const MIN_SPEECH_WINDOW_SAMPLES: usize = 16_000;
+
 /// Tests pin the OCR artifact dir for this process.
 /// Returns false when already set (first-wins).
 pub fn set_ocr_dir_override(dir: PathBuf) -> bool {
@@ -341,6 +387,8 @@ pub struct Engine {
     /// Present only when BGE artifacts load; OCR inside is optional and
     /// gated separately (PS_OCR gate / artifact presence).
     models: Option<Arc<ModelPlane>>,
+    /// Batch 3E speech lane; absent keeps audio files metadata-only.
+    speech: Option<Arc<SpeechPlane>>,
 }
 
 /// Everything a live root owns: incremental indexer, optional watcher and
@@ -461,6 +509,7 @@ impl Engine {
             })),
             _ => None,
         };
+        let speech = Self::open_speech(data_dir);
         let engine = Self {
             started: Instant::now(),
             data_dir: data_dir.to_path_buf(),
@@ -474,6 +523,7 @@ impl Engine {
             vectors,
             embedder,
             models,
+            speech,
         };
         engine.reload_notes()?;
         Ok(engine)
@@ -537,6 +587,64 @@ impl Engine {
             return None;
         };
         Some(tiers)
+    }
+
+    /// Resolves the speech lane (Batch 3E, ADR-MODEL-004). Returns `None`
+    /// when: `PS_ASR=0` gate, silero/dolphin artifacts absent (normal for
+    /// new installs), or the SHERPA runtime dir is missing — all warn-free
+    /// skips except plan-form open failures, which warn once.
+    /// Artifact dirs: `$PS_MODEL_DIR`/`data_dir/model` per doc loader
+    /// order; VAD candidates under `model/silero/`, Dolphin under
+    /// `model/dolphin/` or `$PS_ASR_DOLPHIN_DIR`.
+    fn open_speech(data_dir: &Path) -> Option<Arc<SpeechPlane>> {
+        if std::env::var_os(ASR_GATE_ENV).is_some_and(|v| v == "0") {
+            return None;
+        }
+        let model_dir = MODEL_DIR_OVERRIDE
+            .get()
+            .cloned()
+            .or_else(|| std::env::var_os(MODEL_DIR_ENV).map(std::path::PathBuf::from))
+            .unwrap_or_else(|| data_dir.join("model"));
+        let vad_file = VAD_FILE_CANDIDATES
+            .iter()
+            .map(|name| model_dir.join("silero").join(name))
+            .find(|p| p.exists())?;
+        let dolphin_dir = std::env::var_os(DOLPHIN_DIR_ENV)
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| model_dir.join("dolphin"));
+        let dolphin_model = dolphin_dir.join("model.int8.onnx");
+        let dolphin_tokens = dolphin_dir.join("tokens.txt");
+        if !(dolphin_model.exists() && dolphin_tokens.exists()) {
+            return None;
+        }
+        let lib_dir = std::env::var_os(SHERPA_LIB_DIR_ENV)
+            .map(std::path::PathBuf::from)
+            .filter(|dir| dir.join("sherpa-onnx-c-api.dll").exists())?;
+        let vad_session = match ps_model::vad::SileroVad::open(&vad_file, 1) {
+            Ok(session) => SileroVadAdapter(session),
+            Err(e) => {
+                eprintln!("warn: silero VAD open failed: {e}; speech lane off");
+                return None;
+            }
+        };
+        let backend = match ps_asr::DolphinBackend::new(ps_asr::DolphinConfig {
+            model_onnx: dolphin_model,
+            tokens_txt: dolphin_tokens,
+            lib_dir: Some(lib_dir),
+            // Evidence-based index profile (ADR-MODEL-004): 1→2 scales,
+            // 3+ stalls without gains.
+            num_threads: 2,
+        }) {
+            Ok(backend) => backend,
+            Err(e) => {
+                eprintln!("warn: dolphin ASR open failed: {e}; speech lane off");
+                return None;
+            }
+        };
+        Some(Arc::new(SpeechPlane {
+            vad: std::sync::Mutex::new(Box::new(vad_session)),
+            asr: Arc::new(backend),
+        }))
     }
 
     /// Vector-plane embed+search on the ModelPool under deadline; any
@@ -1684,6 +1792,7 @@ impl Engine {
                     Arc::clone(&self.textstore),
                     root_config,
                     self.models.clone(),
+                    self.speech.as_ref().map(std::sync::Arc::clone),
                 ));
                 indexer.mark_needs_reconcile();
                 registry.insert(
@@ -1851,6 +1960,7 @@ impl Engine {
             Arc::clone(&self.state),
             Arc::clone(&self.textstore),
             IndexerConfig::default(),
+            None,
             None,
         );
         purger.purge()

@@ -3821,6 +3821,7 @@ dependencies = [
  "blake3",
  "crc32fast",
  "flate2",
+ "ps-asr",
  "ps-business",
  "ps-engine-state",
  "ps-exec",
