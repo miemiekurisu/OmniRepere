@@ -257,7 +257,14 @@ fn main() {
                     path.file_name()
                         .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
                 );
-                has_text.push(!bodies.last().cloned().unwrap_or_default().is_empty());
+                // mirror the engine admission gate (ocr_min_body_chars=15):
+                // sub-threshold photos are metadata-only in the real engine
+                has_text.push(
+                    bodies
+                        .last()
+                        .map(|b| b.chars().count() >= 15)
+                        .unwrap_or(false),
+                );
             }
         }
         if !warm {

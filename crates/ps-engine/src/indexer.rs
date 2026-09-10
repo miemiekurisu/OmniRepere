@@ -165,6 +165,10 @@ pub struct IndexerConfig {
     pub ocr: bool,
     /// Photo-OCR line confidence floor: lines below are noise reads.
     pub ocr_min_line_conf: f32,
+    /// User ruling (2026-09-10): a photo whose whole OCR text is shorter
+    /// than this carries no searchable content (screenshots of time stamps
+    /// and UI traces) and stays metadata-only. 0 disables the filter.
+    pub ocr_min_body_chars: usize,
 }
 
 impl Default for IndexerConfig {
@@ -189,6 +193,9 @@ impl Default for IndexerConfig {
             // Calibration floor (ADR-MODEL-002): real content lines read at
             // 0.945+ after rescue; decor/det-noise lines sit below 0.9.
             ocr_min_line_conf: 0.5,
+            // Sampled library evidence: ≤7-char photos are UI traces only,
+            // 19+ chars carry real captions — 15 sits in the empty band.
+            ocr_min_body_chars: 15,
         }
     }
 }
@@ -281,6 +288,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 // NaN must become 0.0, not stay NaN like clamp would leave it
                 #[allow(clippy::manual_clamp)]
                 ocr_min_line_conf: config.ocr_min_line_conf.max(0.0).min(1.0),
+                ocr_min_body_chars: config.ocr_min_body_chars,
             },
             pending: Mutex::new(Pending::default()),
             reconcile_requested: AtomicBool::new(false),
@@ -1158,14 +1166,36 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 return Some(Vec::new());
             }
         };
-        let floor = self.config.ocr_min_line_conf;
-        let out: Vec<String> = lines
+        Some(Self::ocr_body_admitted(
+            &lines,
+            self.config.ocr_min_line_conf,
+            self.config.ocr_min_body_chars,
+        ))
+    }
+
+    /// Pure admission gate (testable without models): joins conf-floor
+    /// lines; photos whose WHOLE image carries fewer than `min_chars`
+    /// effective characters are time-stamp/UI-trace noise per user ruling
+    /// (2026-09-10): they stay metadata-only (empty vec = no segments, no
+    /// vector row; not an ocr error). Sampled evidence landed the floor in
+    /// the empty band (≤7 chars = trace noise, ≥19 = real short captions).
+    pub(crate) fn ocr_body_admitted(
+        lines: &[(ps_model::ocr::TextBox, ps_model::ocr::OcrLine)],
+        floor: f32,
+        min_chars: usize,
+    ) -> Vec<String> {
+        let text_lines: Vec<String> = lines
             .iter()
             .filter(|(_, line)| line.conf >= floor)
             .map(|(_, line)| line.text.trim().to_owned())
             .filter(|text| !text.is_empty())
             .collect();
-        Some(out)
+        let total: usize = text_lines.iter().map(|t| t.chars().count()).sum();
+        if total < min_chars {
+            Vec::new()
+        } else {
+            text_lines
+        }
     }
 
     /// Embeds one file body into the shared FlatStore (object-level row).
@@ -2646,6 +2676,79 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         std::fs::copy(sample, &photo).expect("sample copy");
         photo
     }
+
+    fn ocrl(text: &str, conf: f32) -> (ps_model::ocr::TextBox, ps_model::ocr::OcrLine) {
+        (
+            ps_model::ocr::TextBox {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 1.0,
+                y1: 1.0,
+                corners: [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+            },
+            ps_model::ocr::OcrLine {
+                text: text.to_owned(),
+                conf,
+            },
+        )
+    }
+
+    timed_test!(ocr_body_admission_gates_short_and_low_conf_photos, 5, {
+        // long content passes untouched
+        let lines = [ocrl("梅希雅的发言记录", 0.97), ocrl("Pand9land.net", 0.95)];
+        let got = crate::indexer::Indexer::<ObjBackend, ContentBackend>::ocr_body_admitted(
+            &lines, 0.5, 15,
+        );
+        assert_eq!(
+            got,
+            vec!["梅希雅的发言记录".to_owned(), "Pand9land.net".to_owned()]
+        );
+
+        // whole-image text below floor: UI trace photo (user ruling) —
+        // one "8" at high conf still yields zero admitted lines
+        let single = [ocrl("8", 0.98)];
+        assert!(
+            Indexer::<ObjBackend, ContentBackend>::ocr_body_admitted(&single, 0.5, 15).is_empty()
+        );
+
+        // boundary drill at exactly min_chars ±1 ("甲方的发言" = 5 chars)
+        let pair_14 = [ocrl("甲方的发言01234567", 0.9), ocrl("x", 0.9)];
+        let pair_15 = [ocrl("甲方的发言0123456789", 0.9)];
+        assert!(
+            Indexer::<ObjBackend, ContentBackend>::ocr_body_admitted(&pair_14, 0.5, 15).is_empty()
+        );
+        assert_eq!(
+            Indexer::<ObjBackend, ContentBackend>::ocr_body_admitted(&pair_15, 0.5, 15).len(),
+            1
+        );
+        // total chars DO count across lines (two lines of 8+7 = 15 admitted)
+        let split = [ocrl("甲方的发言0123", 0.9), ocrl("甲方的发言56", 0.9)];
+        assert_eq!(
+            Indexer::<ObjBackend, ContentBackend>::ocr_body_admitted(&split, 0.5, 15).len(),
+            2
+        );
+
+        // low-conf lines are dropped before counting
+        let mut low = [ocrl("甲方的发言01234567890", 0.4)];
+        assert!(Indexer::<ObjBackend, ContentBackend>::ocr_body_admitted(&low, 0.5, 15).is_empty());
+        low[0].1.conf = 0.5; // floor is inclusive
+        assert_eq!(
+            Indexer::<ObjBackend, ContentBackend>::ocr_body_admitted(&low, 0.5, 15).len(),
+            1
+        );
+
+        // NaN conf floor reads nothing (conf >= NaN is false for all)
+        assert!(
+            Indexer::<ObjBackend, ContentBackend>::ocr_body_admitted(&low, f32::NAN, 0).is_empty()
+        );
+
+        // min_chars = 0 disables the filter entirely (still conf-gated)
+        let keep = Indexer::<ObjBackend, ContentBackend>::ocr_body_admitted(&single, 0.5, 0);
+        assert_eq!(keep, vec!["8".to_owned()]);
+
+        // empty input stays empty
+        assert!(Indexer::<ObjBackend, ContentBackend>::ocr_body_admitted(&[], 0.5, 0).is_empty());
+    });
 
     timed_test!(photo_ocr_text_becomes_lexical_segments_and_body, 120, {
         let root = tmp_dir("ocr-plane", "root");
