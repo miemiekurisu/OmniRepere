@@ -204,6 +204,12 @@ impl TextEmbedder for BgeSmallZh {
     }
 }
 
+pub mod ocr;
+
+pub use ocr::{
+    OcrError, OcrResult, PaddleOcr, PaddleOcrDet, PaddleOcrRec, TextBox, cc_boxes, det_input_dims,
+};
+
 fn build_session_from(
     model_path: &Path,
     intra_threads: usize,
@@ -221,7 +227,23 @@ fn build_session_from(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    /// Per-test scratch dir under the repo `_tmp` (AGENTS §15); each call
+    /// appends a fresh nanosecond suffix so reruns never collide.
+    pub(super) fn model_test_dir(prefix: &str) -> std::path::PathBuf {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../_tmp/tests/ps-model")
+            .join(format!(
+                "{prefix}-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock")
+                    .as_nanos()
+            ));
+        std::fs::create_dir_all(&dir).expect("create _tmp test dir");
+        dir
+    }
+
     use super::*;
 
     fn approx(a: f32, b: f32) -> bool {
