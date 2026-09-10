@@ -218,11 +218,11 @@ mod sqlvec {
     pub fn install() -> Result<(), String> {
         let init = sqlite_vec::sqlite3_vec_init;
         let raw: rusqlite::auto_extension::RawAutoExtension =
-            // SAFETY: signature-equivalent reinterpretation: sqlite_vec's
-            // exported sqlite3_vec_init is (db, errmsg, api_routines)->int,
-            // exactly the RawAutoExtension shape; it is a leaked process
-            // lifetime C entry designed for sqlite3_auto_extension.
-            unsafe { std::mem::transmute(init as usize) };
+            // SAFETY: crate-recommended wiring (sqlite-vec's own lib.rs
+            // tests do exactly this): the compiled sqlite3_vec_init has
+            // the RawAutoExtension shape and is a leaked process-lifetime
+            // C entry designed for sqlite3_auto_extension.
+            unsafe { std::mem::transmute(init as *const ()) };
         unsafe { rusqlite::ffi::sqlite3_auto_extension(Some(raw)) };
         Ok(())
     }

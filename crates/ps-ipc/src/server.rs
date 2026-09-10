@@ -5,6 +5,11 @@ use std::thread;
 use interprocess::local_socket::{
     GenericNamespaced, Listener, ListenerOptions, Stream, ToNsName as _, traits::Listener as _,
 };
+// peer_creds lives on `StreamCommon` (interprocess's sealed common trait);
+// without the trait in scope Linux builds lose the method resolution that
+// the Windows build got via its own cfg wiring.
+#[cfg(unix)]
+use interprocess::local_socket::traits::StreamCommon as _;
 use tracing::debug;
 
 use crate::codec::{Frame, IpcError, decode_message, encode_message, read_frame, write_frame};

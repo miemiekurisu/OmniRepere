@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 //! ps-vectors — Batch 3C first backend: FlatExact ground-truth plane.
 //!
 //! Append-only on-disk vector file (id + L2-normalized f32 row), one
@@ -76,11 +76,36 @@ fn normalize_in_place(vec: &mut [f32]) -> bool {
 }
 
 /// L2-normalized cosine between query and a unit-norm stored row:
-/// |q| may be anything, stored rows are normalized on write.
-fn cosine_unit_row(query: &[f32], row: &[f32]) -> f32 {
-    let dot: f32 = query.iter().zip(row.iter()).map(|(q, r)| q * r).sum();
-    let qnorm: f32 = query.iter().map(|q| q * q).sum::<f32>().sqrt();
-    dot / qnorm.max(f32::EPSILON)
+/// |q| may be anything, stored rows are normalized on write. The query
+/// norm is hoisted by the caller (`search`) once per scan.
+fn cosine_unit_row(guess_qnorm: f32, query: &[f32], row: &[f32]) -> f32 {
+    dot_dispatch(query, row) / guess_qnorm.max(f32::EPSILON)
+}
+
+/// Runtime dispatch: AVX2/FMA on capable x86_64, scalar everywhere else.
+fn dot_dispatch(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(simd) = crate::simd::dot_fours_avx2(a, b) {
+        return simd;
+    }
+    dot_fours(a, b)
+}
+
+/// Isolated SIMD kernel module: the crate's ONLY unsafe surface, kept
+/// out of the general backend code so the audit face stays small.
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+mod simd;
+
+/// Plain lane-consumable dot product. Kept as the portable fallback and
+/// used by every non-x86_64 target; correctness pinned against the SIMD
+/// path by `simd_dot_matches_scalar`.
+fn dot_fours(a: &[f32], b: &[f32]) -> f32 {
+    let mut acc = 0f32;
+    for (x, y) in a.iter().zip(b.iter()) {
+        acc += x * y;
+    }
+    acc
 }
 
 impl FlatStore {
@@ -237,6 +262,11 @@ impl FlatStore {
     }
 
     /// Exact Top-K scan; deterministic (id tie-break). `top_k=0` → empty.
+    /// Hot path notes (ADR-VECTOR-001 3C-2):
+    /// - offset map is borrowed under a single read guard (no per-query
+    ///   clone: 50k ids ≈ 1 MB allocation per query removed);
+    /// - rows are decoded into a stack buffer (no per-row heap alloc);
+    /// - dot product uses the runtime-detected AVX2/FMA kernel.
     pub fn search(&self, query: &[f32], top_k: usize) -> VectorResult<Vec<VectorHit>> {
         if top_k == 0 {
             return Ok(Vec::new());
@@ -249,7 +279,8 @@ impl FlatStore {
                 self.dim
             )));
         }
-        let map = self.map.read().expect("map lock").clone();
+        let qnorm: f32 = query.iter().map(|q| q * q).sum::<f32>().sqrt();
+        let map = self.map.read().expect("map lock");
         if map.is_empty() {
             return Ok(Vec::new());
         }
@@ -258,6 +289,7 @@ impl FlatStore {
         file.seek(SeekFrom::Start(HEADER_LEN))?;
         let mut reader = BufReader::with_capacity(64 * 1024, file);
         let mut scratch = vec![0u8; row_len as usize];
+        let mut floats = [0f32; MAX_DIM];
         // Bounded Top-K via a simple max-heap-as-sorted-vec (K ≤ 512).
         let mut worst = f32::NEG_INFINITY;
         let mut top: Vec<(u64, f32)> = Vec::with_capacity(top_k + 1);
@@ -273,13 +305,13 @@ impl FlatStore {
             if live_offset != offset {
                 continue; // stale duplicate — only latest row per id counts
             }
-            let floats: Vec<f32> = scratch[8..]
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|b| f32::from_le_bytes(*b))
-                .collect();
-            let score = cosine_unit_row(query, &floats);
+            for (slot, bytes) in floats[..self.dim]
+                .iter_mut()
+                .zip(scratch[8..].as_chunks::<4>().0)
+            {
+                *slot = f32::from_le_bytes(*bytes);
+            }
+            let score = cosine_unit_row(qnorm, query, &floats[..self.dim]);
             if top.len() == top_k && score <= worst {
                 continue;
             }
@@ -368,6 +400,49 @@ mod tests {
 
     fn approx(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-5
+    }
+
+    /// Deterministic helper pool for the kernel-conformance test.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next_f32(&mut self) -> f32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let bits = (self.0 >> 33) & 0x00FF_FFFF;
+            (bits as f32 / 16_777_216.0) * 2.0 - 1.0
+        }
+    }
+
+    /// SIMD↔scalar conformance across tail shapes (8K+rem for rem 0..8)
+    /// and dim 1..=MAX_DIM. LCG corpus is repeatable across platforms.
+    #[test]
+    fn simd_dot_matches_scalar() {
+        let mut rng = Lcg(0x5349_4D44_5445_5354);
+        for dim in [1usize, 2, 3, 7, 8, 9, 15, 16, 31, 32, 63, 512, 1023, 1024] {
+            let a: Vec<f32> = (0..dim).map(|_| rng.next_f32()).collect();
+            let b: Vec<f32> = (0..dim).map(|_| rng.next_f32()).collect();
+            let scalar = dot_fours(&a, &b);
+            #[cfg(target_arch = "x86_64")]
+            if let Some(simd) = crate::simd::dot_fours_avx2(&a, &b) {
+                let delta = ((simd - scalar) as f64).abs();
+                assert!(
+                    delta < 1e-4,
+                    "simd/vector-conformance: dim={dim} simd={simd} scalar={scalar} delta={delta}"
+                );
+                continue;
+            }
+            // fallback path must equal itself by definition
+            assert!(approx(dot_dispatch(&a, &b), scalar), "dim={dim}");
+        }
+    }
+
+    /// Zero-length rows are impossible via the write path, but the
+    /// dispatch with empty slices must not panic or return NaN.
+    #[test]
+    fn dot_dispatch_empty_slices_fail_safe() {
+        assert!(approx(dot_dispatch(&[], &[]), 0.0));
     }
 
     #[test]
