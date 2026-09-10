@@ -660,24 +660,24 @@ impl Engine {
                         if !name.is_empty() {
                             continue;
                         }
-                    let id = *id;
-                    if id & NOTE_ID_PREFIX == NOTE_ID_PREFIX
-                        && let Some(note) = notes
-                            .iter()
-                            .find(|n| u64::try_from(n.id).unwrap_or(u64::MAX) == id)
-                    {
-                        *name = note.title.clone();
-                        *path = format!("notes://{}", note.id);
-                        continue;
-                    }
-                    if id & BOOKMARK_ID_PREFIX == BOOKMARK_ID_PREFIX
-                        && let Some(bm) = bookmarks
-                            .iter()
-                            .find(|b| u64::try_from(b.id).unwrap_or(u64::MAX) == id)
-                    {
-                        *name = bm.title.clone();
-                        *path = bm.url.clone();
-                    }
+                        let id = *id;
+                        if id & NOTE_ID_PREFIX == NOTE_ID_PREFIX
+                            && let Some(note) = notes
+                                .iter()
+                                .find(|n| u64::try_from(n.id).unwrap_or(u64::MAX) == id)
+                        {
+                            *name = note.title.clone();
+                            *path = format!("notes://{}", note.id);
+                            continue;
+                        }
+                        if id & BOOKMARK_ID_PREFIX == BOOKMARK_ID_PREFIX
+                            && let Some(bm) = bookmarks
+                                .iter()
+                                .find(|b| u64::try_from(b.id).unwrap_or(u64::MAX) == id)
+                        {
+                            *name = bm.title.clone();
+                            *path = bm.url.clone();
+                        }
                     }
                 }
                 // fallback placeholders keep stable merge invariants
