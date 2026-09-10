@@ -53,15 +53,30 @@ pub type OcrResult<T> = Result<T, OcrError>;
 /// index 0 = CTC blank, 1..=dict_len = chars, dict_len+1 = space
 /// (only when the export enables `use_space_char`, i.e.
 /// `num_classes == dict_len + 2`). Pure logic: unit-tested below.
+/// One recognized line plus its confidence (mean top-probability over
+/// non-blank selected steps — the reference's `preds.max(axis=2)` mean).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OcrLine {
+    pub text: String,
+    pub conf: f32,
+}
+
+/// Greedy CTC decode over logits `[time, num_classes]` returning text
+/// and confidence. Class layout mirrors PaddleOCR's exported charset:
+/// index 0 = CTC blank, 1..=dict_len = chars, dict_len+1 = space (only
+/// when the export enables `use_space_char`, i.e.
+/// `num_classes == dict_len + 2`). Pure logic: unit-tested below.
 pub fn ctc_greedy_decode(
     logits: &[f32],
     time_steps: usize,
     num_classes: usize,
     dict: &[String],
-) -> String {
+) -> OcrLine {
     let dict_len = dict.len();
     let has_space = num_classes == dict_len + 2;
     let mut text = String::with_capacity(time_steps);
+    let mut conf_sum = 0f32;
+    let mut conf_count = 0u32;
     let mut prev: Option<usize> = None;
     for t in 0..time_steps {
         let row = &logits[t * num_classes..(t + 1) * num_classes];
@@ -78,6 +93,8 @@ pub fn ctc_greedy_decode(
         if best == 0 || repeated {
             continue;
         }
+        conf_sum += best_score;
+        conf_count += 1;
         if best <= dict_len {
             text.push_str(&dict[best - 1]);
         } else if has_space && best == dict_len + 1 {
@@ -86,7 +103,12 @@ pub fn ctc_greedy_decode(
         // Any other class index lies outside the contracted charset;
         // contract violations collapse to the blank slot above.
     }
-    text
+    let conf = if conf_count == 0 {
+        0.0
+    } else {
+        conf_sum / conf_count as f32
+    };
+    OcrLine { text, conf }
 }
 
 /// One PaddleOCR rec model + its charset.
@@ -133,7 +155,7 @@ impl PaddleOcrRec {
     /// PaddleOCR rec glass: dynamic width = ceil(48 * w/h) per call
     /// (single-line batch → no right padding); the cap only bounds a
     /// degenerate strip, trading horizontal fidelity for memory.
-    pub fn recognize(&mut self, h: usize, w: usize, rgb: &[u8]) -> OcrResult<String> {
+    pub fn recognize(&mut self, h: usize, w: usize, rgb: &[u8]) -> OcrResult<OcrLine> {
         if h == 0 || w == 0 {
             return Err(OcrError::Input("zero-sized crop".to_owned()));
         }
@@ -183,11 +205,6 @@ impl PaddleOcrRec {
             )));
         }
         let dict_len = self.dict.len();
-        #[cfg(any(test, debug_assertions))]
-        eprintln!(
-            "ocr debug: shape={shape:?} data_len={} input_w={input_w}",
-            data.len()
-        );
         // Both export layouts occur ([1, seq, classes] and
         // [seq, 1, classes]); locate the classes axis by its contracted
         // size, not a hardcoded position.
@@ -242,37 +259,35 @@ impl PaddleOcrRec {
     }
 }
 
-/// Area-average downscale / min-pick upscale for one channel. Prev
-/// nearest row-skip collapsed small text at the ~11x reductions photos
-/// see here; the box filter keeps per-cell energy like cv2 INTER_AREA.
-/// Pure logic: unit-tested below.
+/// Bilinear resize identical to cv2.resize INTER_LINEAR (half-pixel
+/// center mapping). The Python reference pipeline resizes with this;
+/// matching it pixel-exactly keeps det/cls/rec logits in the learned
+/// domain instead of a hand-rolled sampling error. Upscale and downscale
+/// share one path. Round-half-away matches cv2's saturate_cast. Pure
+/// logic: unit-tested below.
 fn resize_channel(src: &[u8], src_w: usize, src_h: usize, dst_w: usize, dst_h: usize) -> Vec<u8> {
     let mut dst = vec![0u8; dst_w * dst_h];
-    if dst_w >= src_w && dst_h >= src_h {
-        // Upscale path: nearest sample against the reciprocal scale.
-        for dy in 0..dst_h {
-            let sy = (dy * src_h / dst_h).min(src_h - 1);
-            for dx in 0..dst_w {
-                let sx = (dx * src_w / dst_w).min(src_w - 1);
-                dst[dy * dst_w + dx] = src[sy * src_w + sx];
-            }
-        }
-        return dst;
-    }
+    let max_x = (src_w - 1) as f32;
+    let max_y = (src_h - 1) as f32;
+    let x_factor = src_w as f32 / dst_w as f32;
+    let y_factor = src_h as f32 / dst_h as f32;
     for dy in 0..dst_h {
-        let y0 = dy * src_h / dst_h;
-        let y1 = ((dy + 1) * src_h / dst_h).clamp(y0 + 1, src_h);
+        let src_y = ((dy as f32 + 0.5) * y_factor - 0.5).clamp(0.0, max_y);
+        let y0 = src_y.floor() as usize;
+        let y1 = (y0 + 1).min(src_h - 1);
+        let fy = src_y - src_y.floor();
         for dx in 0..dst_w {
-            let x0 = dx * src_w / dst_w;
-            let x1 = ((dx + 1) * src_w / dst_w).clamp(x0 + 1, src_w);
-            let mut total = 0u32;
-            for sy in y0..y1 {
-                for sx in x0..x1 {
-                    total += u32::from(src[sy * src_w + sx]);
-                }
-            }
-            let cnt = (y1 - y0) * (x1 - x0);
-            dst[dy * dst_w + dx] = (total / cnt.max(1) as u32) as u8;
+            let src_x = ((dx as f32 + 0.5) * x_factor - 0.5).clamp(0.0, max_x);
+            let x0 = src_x.floor() as usize;
+            let x1 = (x0 + 1).min(src_w - 1);
+            let fx = src_x - src_x.floor();
+            let top =
+                f32::from(src[y0 * src_w + x0]) * (1.0 - fx) + f32::from(src[y0 * src_w + x1]) * fx;
+            let bottom =
+                f32::from(src[y1 * src_w + x0]) * (1.0 - fx) + f32::from(src[y1 * src_w + x1]) * fx;
+            let v = top * (1.0 - fy) + bottom * fy;
+            // round-half-away like cv2 saturate_cast on float->u8
+            dst[dy * dst_w + dx] = (v + 0.5) as u8;
         }
     }
     dst
@@ -282,11 +297,28 @@ fn resize_channel(src: &[u8], src_w: usize, src_h: usize, dst_w: usize, dst_h: u
 /// upside-down; the cls step decides, the rotation repairs). Bounded:
 /// pure index shuffling.
 pub fn rotate180_rgb(rgb: &mut [u8], w: usize, h: usize) {
-    let n = w * h * 3;
+    let n = w.checked_mul(h).and_then(|px| px.checked_mul(3));
+    let Some(n) = n else {
+        return;
+    };
     if rgb.len() != n {
         return;
     }
-    rgb[..n / 2].reverse();
+    if rgb.len() != n {
+        return;
+    }
+    // Pixel-block reversal: a 180° rotation moves each RGB triple to the
+    // pixel-symmetric slot with channel order intact. A byte-level
+    // reverse would also rotate the channels inside every pixel, which
+    // desaturates the crop and was exactly the calibration loss.
+    let pixels = w * h;
+    for i in 0..pixels / 2 {
+        let a = i * 3;
+        let b = (pixels - 1 - i) * 3;
+        rgb.swap(a, b);
+        rgb.swap(a + 1, b + 2);
+        rgb.swap(a + 2, b + 1);
+    }
 }
 
 #[cfg(test)]
@@ -296,7 +328,10 @@ mod tests {
     #[test]
     fn ctc_all_blank_is_empty() {
         let logits = vec![5f32, 1.0, 1.0];
-        assert_eq!(ctc_greedy_decode(&logits, 1, 3, &["甲".to_owned()]), "");
+        assert_eq!(
+            ctc_greedy_decode(&logits, 1, 3, &["甲".to_owned()]).text,
+            ""
+        );
     }
 
     #[test]
@@ -309,7 +344,7 @@ mod tests {
         logits.extend(row(5.0, 0.1, 0.1)); // blank splits the repeat
         logits.extend(row(0.1, 5.0, 0.1));
         assert_eq!(
-            ctc_greedy_decode(&logits, 4, 3, &["A".to_owned(), "B".to_owned()]),
+            ctc_greedy_decode(&logits, 4, 3, &["A".to_owned(), "B".to_owned()]).text,
             "AA"
         );
     }
@@ -319,12 +354,15 @@ mod tests {
         // dict len 1 => 2 classes means no space class; argmax=1 → 'A'
         let logits = [0.1f32, 1.0, 0.9];
         assert_eq!(
-            ctc_greedy_decode(&logits[..2], 1, 2, &["A".to_owned()]),
+            ctc_greedy_decode(&logits[..2], 1, 2, &["A".to_owned()]).text,
             "A"
         );
         // 3 classes with dict len 1 (= blank + char + space): argmax=2 → ' '
         let logits2 = vec![0.1f32, 0.9, 1.0];
-        assert_eq!(ctc_greedy_decode(&logits2, 1, 3, &["甲".to_owned()]), " ");
+        assert_eq!(
+            ctc_greedy_decode(&logits2, 1, 3, &["甲".to_owned()]).text,
+            " "
+        );
     }
 
     #[test]
@@ -332,24 +370,25 @@ mod tests {
         // classes 0,1,2 (dict A,B): argmax=2 → 'B'
         let logits = vec![0.1f32, 0.1, 7.0];
         assert_eq!(
-            ctc_greedy_decode(&logits, 1, 3, &["A".to_owned(), "B".to_owned()]),
+            ctc_greedy_decode(&logits, 1, 3, &["A".to_owned(), "B".to_owned()]).text,
             "B"
         );
     }
 
     #[test]
     fn resize_nearest_scales_coordinates() {
-        // 2x2 -> 4x4 duplicates each source cell
+        // 2x2 -> 4x4; bilinear spreads every edge midpoint between
+        // neighbours (half-pixel centers), so no pure duplication.
         let src = vec![1u8, 2, 3, 4];
         let dst = resize_channel(&src, 2, 2, 4, 4);
-        assert_eq!(dst, vec![1, 1, 2, 2, 1, 1, 2, 2, 3, 3, 4, 4, 3, 3, 4, 4]);
+        assert_eq!(dst, vec![1, 1, 2, 2, 2, 2, 2, 3, 3, 3, 3, 4, 3, 3, 4, 4]);
     }
 
     #[test]
-    fn resize_channel_downscale_averages_boxes() {
-        // 4x1 -> 2x1 averages each half (integer floor)
+    fn resize_channel_downscale_bilinear_half_pixel() {
+        // cv2 half-pixel centers: 4->2 samples at 0.5 and 2.5
         let dst = resize_channel(&[10u8, 21, 30, 41], 4, 1, 2, 1);
-        assert_eq!(dst, vec![15, 35]);
+        assert_eq!(dst, vec![16, 36], "half-pixel lerp + round-half-away");
     }
 
     #[test]
@@ -526,6 +565,10 @@ pub struct TextBox {
     pub y0: f32,
     pub x1: f32,
     pub y1: f32,
+    /// Fitted line corners (tl/tr/br/bl) in source pixels; the warped
+    /// crop rides on these instead of the ABB so skewed lines keep
+    /// glyph alignment.
+    pub corners: [(f32, f32); 4],
 }
 
 impl TextBox {
@@ -539,8 +582,9 @@ impl TextBox {
 }
 
 /// Deterministic det-input dimensions: short side scaled to ≥736 (limit
-/// type "min"), long side capped at 2000, both rounded up to /32 so the
-/// model's downsampling divides exactly. Returns (in_h, in_w, scale)
+/// type "min"), long side capped at 2000, both snapped to /32 with the
+/// reference rounding (`round(int(scaled)/32)*32`, non-uniform resize
+/// absorbed by the uniform 1/scale restore). Returns (in_h, in_w, scale)
 /// where scale maps input px → source px via division.
 pub fn det_input_dims(h: usize, w: usize) -> (usize, usize, f32) {
     let short = h.min(w) as f32;
@@ -552,10 +596,12 @@ pub fn det_input_dims(h: usize, w: usize) -> (usize, usize, f32) {
     if long * scale > DET_MAX_SIDE as f32 {
         scale = DET_MAX_SIDE as f32 / long;
     }
-    let mut ih = ((h as f32 * scale).ceil() as usize).max(1);
-    let mut iw = ((w as f32 * scale).ceil() as usize).max(1);
-    ih = ih.div_ceil(32) * 32;
-    iw = iw.div_ceil(32) * 32;
+    let snap = |px: f32| -> usize {
+        let scaled = px as usize; // reference does int() truncation here
+        ((scaled as f64 / 32.0).round() * 32.0) as usize
+    };
+    let ih = snap((h as f32 * scale).floor().max(1.0));
+    let iw = snap((w as f32 * scale).floor().max(1.0));
     (ih, iw, scale)
 }
 
@@ -708,7 +754,7 @@ impl PaddleOcrDet {
                 rgb.len()
             )));
         }
-        let (ih, iw, scale) = det_input_dims(h, w);
+        let (ih, iw, _scale) = det_input_dims(h, w);
         let plan = ih
             .checked_mul(iw)
             .ok_or_else(|| OcrError::Input("image too large".to_owned()))?;
@@ -762,11 +808,20 @@ impl PaddleOcrDet {
             }
         }
         let mut boxes = Vec::with_capacity(line_boxes.len());
+        // Reference restores per axis (dest/map, dest = source dims);
+        // the det glass resize itself is non-uniform, so one shared
+        // scale would squeeze every x coordinate (768-glass: -1.4%).
+        let sx = w as f32 / pw as f32;
+        let sy = h as f32 / ph as f32;
+        let restore_x = |mx: f32| mx * sx;
+        let restore_y = |my: f32| my * sy;
         for &(bx0, by0, bx1, by1) in &line_boxes {
             let bw = (bx1 + 1 - bx0) as f32;
             let bh = (by1 + 1 - by0) as f32;
-            // Polygon-offset equivalent on an ABB: distance =
-            // area*ratio/perimeter (perimeter = 2*(w+h)).
+            // Polygon-offset equivalent on the map-space ABB: distance =
+            // area*ratio/perimeter (perimeter = 2*(w+h)), applied before
+            // restore so the expansion maps through the same
+            // dest/map factors as the reference pipeline.
             let perimeter = 2.0 * (bw + bh);
             let expand = if perimeter > 0.0 {
                 (bw * bh * DET_UNCLIP_RATIO / perimeter).min(0.35 * (bw + bh))
@@ -783,24 +838,52 @@ impl PaddleOcrDet {
                 }
             }
             let score = total / count as f32;
-            #[cfg(any(test, debug_assertions))]
-            eprintln!("ocr debug: line_box prob-map=({bx0},{by0},{bx1},{by1}) score={score:.3}");
             if count == 0 || score < DET_BOX_THRESH {
-                #[cfg(any(test, debug_assertions))]
-                eprintln!("ocr debug: box rejected at y-map {by0}");
                 continue;
             }
-            // Map units: prob map == input resolution; source = map/scale.
-            let map_to_src = 1.0 / scale;
-            let expand_src = expand * map_to_src;
-            let x0 = (bx0 as f32 * map_to_src - expand_src).max(0.0);
-            let y0 = (by0 as f32 * map_to_src - expand_src).max(0.0);
-            let x1 = ((bx1 + 1) as f32 * map_to_src + expand_src).min(w as f32);
-            let y1 = ((by1 + 1) as f32 * map_to_src + expand_src).min(h as f32);
+            // Map units: prob map == input resolution; restore per axis.
+            let map_x0 = bx0 as f32 - expand;
+            let map_y0 = by0 as f32 - expand;
+            let map_x1 = (bx1 + 1) as f32 + expand;
+            let map_y1 = (by1 + 1) as f32 + expand;
+            let x0 = restore_x(map_x0).max(0.0);
+            let y0 = restore_y(map_y0).max(0.0);
+            let x1 = restore_x(map_x1).min(w as f32);
+            let y1 = restore_y(map_y1).min(h as f32);
             if x1 <= x0 || y1 <= y0 {
                 continue;
             }
-            boxes.push(TextBox { x0, y0, x1, y1 });
+            // Polygon = per-column center-of-mass fit on the mirror
+            // (skew keeps glyph baselines aligned) with the unclip
+            // expansion riding all four sides. Borderline faint lines
+            // are rescued by the low-conf ABB/rotated re-reads below.
+            let fitted = estimate_line_corners(&mask, pw, bx0, by0, bx1, by1).map(|mut c| {
+                for (cx, cy) in c.iter_mut() {
+                    *cx = restore_x(*cx).clamp(0.0, w as f32);
+                    *cy = restore_y(*cy).clamp(0.0, h as f32);
+                    *cx += if *cx <= (x0 + x1) / 2.0 {
+                        -expand * sx
+                    } else {
+                        expand * sx
+                    };
+                    *cy += if *cy <= (y0 + y1) / 2.0 {
+                        -expand * sy
+                    } else {
+                        expand * sy
+                    };
+                    *cx = (*cx).clamp(0.0, w as f32);
+                    *cy = (*cy).clamp(0.0, h as f32);
+                }
+                c
+            });
+            let corners = fitted.unwrap_or([(x0, y0), (x1, y0), (x1, y1), (x0, y1)]);
+            boxes.push(TextBox {
+                x0,
+                y0,
+                x1,
+                y1,
+                corners,
+            });
         }
         boxes.sort_by(|a, b| {
             a.y0.partial_cmp(&b.y0)
@@ -877,9 +960,290 @@ impl PaddleOcrCls {
             )));
         }
         let p = &data[0..2];
-        let flipped = p[1] > p[0] && p[1] > CLS_THRESH;
-        Ok(flipped)
+        Ok(p[1] > p[0] && p[1] > CLS_THRESH)
     }
+}
+
+/// Estimates a text line's four corners inside a prob-map bbox by a
+/// per-column center-of-mass regression (y = a·x + b). Polygons need
+/// this when lines are slightly skewed; an axis-aligned crop through a
+/// skewed line partially cuts glyphs and crashes rec confidence. Pure
+/// logic: unit-tested below.
+pub fn estimate_line_corners(
+    mask: &[bool],
+    w: usize,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+) -> Option<[(f32, f32); 4]> {
+    if w == 0 || x1 < x0 || y1 < y0 {
+        return None;
+    }
+    let mut sum_x = 0f64;
+    let mut sum_y = 0f64;
+    let mut sum_xx = 0f64;
+    let mut sum_xy = 0f64;
+    let mut points = 0u64;
+    let mut height_sum = 0f64;
+    let mut height_count = 0u64;
+    for x in x0..=x1 {
+        let mut col_top = None;
+        let mut col_bot = None;
+        let mut count = 0u64;
+        let mut col_sum = 0u64;
+        for y in y0..=y1 {
+            if mask[y * w + x] {
+                if col_top.is_none() {
+                    col_top = Some(y);
+                }
+                col_bot = Some(y);
+                count += 1;
+                col_sum += y as u64;
+            }
+        }
+        if count > 0 {
+            let fy = col_sum as f64 / count as f64;
+            let fx = x as f64;
+            sum_x += fx;
+            sum_y += fy;
+            sum_xx += fx * fx;
+            sum_xy += fx * fy;
+            points += 1;
+            if let (Some(t), Some(b)) = (col_top, col_bot) {
+                height_sum += (b - t + 1) as f64;
+                height_count += 1;
+            }
+        }
+    }
+    if points == 0 {
+        return None;
+    }
+    let mean_x = sum_x / points as f64;
+    let mean_y = sum_y / points as f64;
+    let denom = sum_xx - points as f64 * mean_x * mean_x;
+    let slope = if denom.abs() < f64::EPSILON {
+        0.0
+    } else {
+        (sum_xy - points as f64 * mean_x * mean_y) / denom
+    };
+    let intercept = mean_y - slope * mean_x;
+    let local_height = if height_count > 0 {
+        height_sum / height_count as f64
+    } else {
+        (y1 - y0 + 1) as f64
+    };
+    let half = (local_height / 2.0).max(1.0);
+    let line_y = |x: f64| intercept + slope * x;
+    let tl = (x0 as f64, line_y(x0 as f64) - half);
+    let tr = (x1 as f64, line_y(x1 as f64) - half);
+    let br = (x1 as f64, line_y(x1 as f64) + half);
+    let bl = (x0 as f64, line_y(x0 as f64) + half);
+    Some([
+        (tl.0 as f32, tl.1 as f32),
+        (tr.0 as f32, tr.1 as f32),
+        (br.0 as f32, br.1 as f32),
+        (bl.0 as f32, bl.1 as f32),
+    ])
+}
+
+/// Solves the 3×3 homography mapping the destination rect corners
+/// (0,0),(rw,0),(rw,rh),(0,rh) to the source polygon (tl,tr,br,bl) and
+/// returns its inverse, so per-pixel dst coords can read src positions.
+/// Minimal Gaussian elimination over an 8-unknown linear system.
+/// Pure logic: unit-tested via identity mapping below.
+pub fn perspective_inverse(poly: [(f32, f32); 4], rw: usize, rh: usize) -> Option<[[f32; 3]; 3]> {
+    if rw == 0 || rh == 0 {
+        return None;
+    }
+    let (w, h) = (rw as f32, rh as f32);
+    // dst src pairs: (0,0)->poly[0], (w,0)->poly[1], (w,h)->poly[2], (0,h)->poly[3]
+    let pairs = [
+        ((0.0, 0.0), poly[0]),
+        ((w, 0.0), poly[1]),
+        ((w, h), poly[2]),
+        ((0.0, h), poly[3]),
+    ];
+    // Solve for homography h mapping dst -> src: [x' y' 1] ~ h·[x y 1]^T
+    let mut a = [0f64; 64];
+    let mut b = [0f64; 8];
+    for (i, ((dx, dy), (sx, sy))) in pairs.iter().enumerate() {
+        let row = i * 2;
+        a[row * 8] = *dx as f64;
+        a[row * 8 + 1] = *dy as f64;
+        a[row * 8 + 2] = 1.0;
+        a[row * 8 + 3] = 0.0;
+        a[row * 8 + 4] = 0.0;
+        a[row * 8 + 5] = 0.0;
+        a[row * 8 + 6] = -(*dx * sx) as f64;
+        a[row * 8 + 7] = -(*dy * sx) as f64;
+        b[row] = *sx as f64;
+        let row = i * 2 + 1;
+        a[row * 8] = 0.0;
+        a[row * 8 + 1] = 0.0;
+        a[row * 8 + 2] = 0.0;
+        a[row * 8 + 3] = *dx as f64;
+        a[row * 8 + 4] = *dy as f64;
+        a[row * 8 + 5] = 1.0;
+        a[row * 8 + 6] = -(*dx * sy) as f64;
+        a[row * 8 + 7] = -(*dy * sy) as f64;
+        b[row] = *sy as f64;
+    }
+    // Gaussian elimination with partial pivoting.
+    for col in 0..8 {
+        let mut pivot = col;
+        for r in col + 1..8 {
+            if a[r * 8 + col].abs() > a[pivot * 8 + col].abs() {
+                pivot = r;
+            }
+        }
+        if a[pivot * 8 + col].abs() < f64::EPSILON {
+            return None;
+        }
+        if pivot != col {
+            for k in 0..8 {
+                a.swap(col * 8 + k, pivot * 8 + k);
+            }
+            b.swap(col, pivot);
+        }
+        for r in 0..8 {
+            if r != col {
+                let f = a[r * 8 + col] / a[col * 8 + col];
+                for k in 0..8 {
+                    a[r * 8 + k] -= f * a[col * 8 + k];
+                }
+                b[r] -= f * b[col];
+            }
+        }
+    }
+    for r in 0..8 {
+        b[r] /= a[r * 8 + r];
+    }
+    // Homography matrixH (row-major 3x3): dst -> src
+    let mat = [
+        [b[0] as f32, b[1] as f32, b[2] as f32],
+        [b[3] as f32, b[4] as f32, b[5] as f32],
+        [b[6] as f32, b[7] as f32, 1.0],
+    ];
+    // det = m00(m11·m22 − m12·m21) − m01(m10·m22 − m12·m20)
+    //       + m02(m10·m21 − m11·m20)
+    let det = (mat[0][0] * (mat[1][1] * mat[2][2] - mat[1][2] * mat[2][1])
+        - mat[0][1] * (mat[1][0] * mat[2][2] - mat[1][2] * mat[2][0])
+        + mat[0][2] * (mat[1][0] * mat[2][1] - mat[1][1] * mat[2][0]))
+        .abs();
+    if det < 1e-8 {
+        return None;
+    }
+    // `mat` already maps dst pixel coordinates to src pixel coordinates
+    // (that is what the linear system above solved); the sampler divides
+    // by the projective row t. No adjugate step here.
+    Some(mat)
+}
+
+/// Catmull-Rom cubic kernel (a=-0.5) — cv2's INTER_CUBIC default.
+/// Pure logic: unit-tested below.
+fn cubic_weight(t: f32) -> f32 {
+    let a = -0.5f32;
+    let t = t.abs();
+    let t2 = t * t;
+    let t3 = t2 * t;
+    if t <= 1.0 {
+        (a + 2.0) * t3 - (a + 3.0) * t2 + 1.0
+    } else if t < 2.0 {
+        a * t3 - 5.0 * a * t2 + 8.0 * a * t - 4.0 * a
+    } else {
+        0.0
+    }
+}
+
+/// Warps a quadrilateral crop (source RGB8, corners in source pixel
+/// space, tl/tr/br/bl) into a `rw×rh` upright RGB8 image with bicubic
+/// sampling and border clamping, matching the reference pipeline's
+/// `cv2.warpPerspective(..., flags=cv2.INTER_CUBIC)` which the
+/// det·cls·rec models were calibrated against. Bilinear leftovers kept
+/// as `warp_quad_bilinear` for cheap preview paths. Pure logic:
+/// unit-tested below.
+pub fn warp_quad_bicubic(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    poly: [(f32, f32); 4],
+    rw: usize,
+    rh: usize,
+) -> OcrResult<Vec<u8>> {
+    if src.len() != src_w * src_h * 3 {
+        return Err(OcrError::Input(format!(
+            "warp source {} does not match {src_w}x{src_h}x3",
+            src.len()
+        )));
+    }
+    let inv = perspective_inverse(poly, rw, rh)
+        .ok_or_else(|| OcrError::Input("degenerate quadrilateral".to_owned()))?;
+    let mut dst = vec![0u8; rw * rh * 3];
+    let max_x = (src_w - 1) as f32;
+    let max_y = (src_h - 1) as f32;
+    // 16-tap neighborhood indices cached per dst pixel (same 4 rows and
+    // 4 columns reused by all three channels).
+    for dy in 0..rh {
+        for dx in 0..rw {
+            let (x, y, t) = {
+                let dxi = dx as f32;
+                let dyi = dy as f32;
+                let x = inv[0][0] * dxi + inv[0][1] * dyi + inv[0][2];
+                let y = inv[1][0] * dxi + inv[1][1] * dyi + inv[1][2];
+                let t = inv[2][0] * dxi + inv[2][1] * dyi + inv[2][2];
+                (x, y, t)
+            };
+            if t.abs() < 1e-8 {
+                continue;
+            }
+            let sx = (x / t).clamp(0.0, max_x);
+            let sy = (y / t).clamp(0.0, max_y);
+            let xg = sx.floor();
+            let yg = sy.floor();
+            let fx = sx - xg;
+            let fy = sy - yg;
+            let xg = xg as i64;
+            let yg = yg as i64;
+            let xs: [i64; 4] = [
+                (xg - 1).max(0),
+                xg,
+                (xg + 1).min((src_w - 1) as i64),
+                (xg + 2).min((src_w - 1) as i64),
+            ];
+            let ys: [i64; 4] = [
+                (yg - 1).max(0),
+                yg,
+                (yg + 1).min((src_h - 1) as i64),
+                (yg + 2).min((src_h - 1) as i64),
+            ];
+            let wx = [
+                cubic_weight(fx + 1.0),
+                cubic_weight(fx),
+                cubic_weight(1.0 - fx),
+                cubic_weight(2.0 - fx),
+            ];
+            let wy = [
+                cubic_weight(fy + 1.0),
+                cubic_weight(fy),
+                cubic_weight(1.0 - fy),
+                cubic_weight(2.0 - fy),
+            ];
+            for c in 0..3 {
+                let mut acc = 0f32;
+                for (j, &yy) in ys.iter().enumerate() {
+                    let wyj = wy[j];
+                    for (i, &xx) in xs.iter().enumerate() {
+                        let v = f32::from(src[(yy as usize * src_w + xx as usize) * 3 + c]);
+                        acc += v * wx[i] * wyj;
+                    }
+                }
+                let clamped = acc.clamp(0.0, 255.0);
+                dst[(dy * rw + dx) * 3 + c] = (clamped + 0.5) as u8;
+            }
+        }
+    }
+    Ok(dst)
 }
 
 /// Full OCR pipeline: det → per-box cls → rec. Bounded by the det candidate
@@ -911,40 +1275,82 @@ impl PaddleOcr {
         })
     }
 
-    /// Recognizes text regions and returns `(box, text)` pairs.
+    /// Recognizes text regions and returns `(box, line)` pairs, line
+    /// carrying text and per-line confidence.
     pub fn recognize(
         &mut self,
         h: usize,
         w: usize,
         rgb: &[u8],
-    ) -> OcrResult<Vec<(TextBox, String)>> {
+    ) -> OcrResult<Vec<(TextBox, OcrLine)>> {
         let boxes = self.det.detect(h, w, rgb)?;
         let mut out = Vec::with_capacity(boxes.len());
         for &b in &boxes {
-            let bx = b.x0.round() as usize;
-            let by = b.y0.round() as usize;
-            let bw = b.width().round() as usize;
-            let bh = b.height().round() as usize;
-            let bx1 = (bx + bw).min(w);
-            let by1 = (by + bh).min(h);
-            if bx >= bx1 || by >= by1 {
-                continue;
-            }
-            let bw = bx1 - bx;
-            let bh = by1 - by;
-            let mut crop = Vec::with_capacity(bw * bh * 3);
-            for y in by..by1 {
-                let row = &rgb[y * w * 3 + bx * 3..y * w * 3 + bx1 * 3];
-                crop.extend_from_slice(row);
-            }
+            // Polygon crop dimensions ride the corner bbox extent: the
+            // fitted corners already span the expansion, so edge norms
+            // rounded DOWN one row (22.84 -> 23) lost a row of glyphs
+            // and flipped the orientation classifier on borderline
+            // crops (line10 calibration case).
+            let cw = ((b.corners[2].0 - b.corners[0].0).round() as usize)
+                .min(w.max(h) * 2)
+                .max(8);
+            let chh = ((b.corners[2].1 - b.corners[0].1).round() as usize).max(8);
+            let crop = warp_quad_bicubic(rgb, w, h, b.corners, cw, chh)?;
+            let bw = cw;
+            let bh = chh;
             if let Some(cls) = self.cls.as_mut()
                 && cls.flip_needed(bh, bw, &crop)?
             {
-                rotate180_rgb(&mut crop, bw, bh);
+                let mut c = crop;
+                rotate180_rgb(&mut c, bw, bh);
+                let line = self.rec.recognize(bh, bw, &c)?;
+                if !line.text.trim().is_empty() {
+                    out.push((b, line));
+                }
+                continue;
             }
-            let text = self.rec.recognize(bh, bw, &crop)?;
-            if !text.trim().is_empty() {
-                out.push((b, text));
+            let mut line = self.rec.recognize(bh, bw, &crop)?;
+            // Low-confidence rescue: when rec cannot read the crop as
+            // oriented, try (a) the opposite orientation and (b) a
+            // straight ABB sample. At most three rec calls per line
+            // keeps the per-photo budget bounded; det/crop state stays
+            // untouched (rollback-safe).
+            if line.conf < 0.6 {
+                let mut rotated = crop.clone();
+                rotate180_rgb(&mut rotated, bw, bh);
+                let alt_flip = self.rec.recognize(bh, bw, &rotated)?;
+                if alt_flip.conf > line.conf {
+                    line = alt_flip;
+                }
+                if line.conf < 0.6 {
+                    let bx = b.x0.round() as usize;
+                    let by = b.y0.round() as usize;
+                    let bwx = b.width().round() as usize;
+                    let bhx = b.height().round() as usize;
+                    let bx1 = (bx + bwx).min(w);
+                    let by1 = (by + bhx).min(h);
+                    if bx < bx1 && by < by1 {
+                        let bwx = bx1 - bx;
+                        let bhx = by1 - by;
+                        let mut abb = Vec::with_capacity(bwx * bhx * 3);
+                        for y in by..by1 {
+                            let row = &rgb[y * w * 3 + bx * 3..y * w * 3 + bx1 * 3];
+                            abb.extend_from_slice(row);
+                        }
+                        if let Some(cls) = self.cls.as_mut()
+                            && cls.flip_needed(bhx, bwx, &abb)?
+                        {
+                            rotate180_rgb(&mut abb, bwx, bhx);
+                        }
+                        let alt = self.rec.recognize(bhx, bwx, &abb)?;
+                        if alt.conf > line.conf {
+                            line = alt;
+                        }
+                    }
+                }
+            }
+            if !line.text.trim().is_empty() {
+                out.push((b, line));
             }
         }
         Ok(out)

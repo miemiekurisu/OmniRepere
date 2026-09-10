@@ -207,7 +207,9 @@ impl TextEmbedder for BgeSmallZh {
 pub mod ocr;
 
 pub use ocr::{
-    OcrError, OcrResult, PaddleOcr, PaddleOcrDet, PaddleOcrRec, TextBox, cc_boxes, det_input_dims,
+    OcrError, OcrLine, OcrResult, PaddleOcr, PaddleOcrCls, PaddleOcrDet, PaddleOcrRec, TextBox,
+    cc_boxes, det_input_dims, estimate_line_corners, perspective_inverse, rotate180_rgb,
+    warp_quad_bicubic,
 };
 
 fn build_session_from(

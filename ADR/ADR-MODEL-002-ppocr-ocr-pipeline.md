@@ -72,3 +72,35 @@ engine(rec-only)             det
 - 集成 ocr_poc:4(det band/pipeline 语义关键词/全 utf-8/determinism;artifact-gated skip)
 - workspace total:326 tests 绿;clippy -D warnings 0;fmt 一致;
 - Line-level audit:_tmp/audit/ps-model/20260910-070000-3d-ppocr-det-cls-rec.md
+
+## 校准 Slice(2026-09-10 追记,本节取代 §质量路线 1)
+
+**结果:12/12 行 mean_conf 0.969 / min_conf 0.941**(断言 ≥0.90/≥0.85);
+`rec_on_reference`(python 参考 11 框逐行)ours=0.945–0.998 vs 参考 0.957–0.999;
+rec 双向 dump 校准(postcls 4 + line11)≥0.9 达标。
+
+### 根因修正(全部带取证)
+1. **det 玻璃公式**:参考 = `round(int(scaled)/32)*32` 双端(样本 = **768×736**;此前
+   ceil→800×736 在玻璃右界产生 >0.3 伪影列,所有 box 右缘被拉到图像 564 界)。
+2. **map→src 还原 per-axis**(`×w/iw, ×h/ih`):玻璃 resize 本身非均匀
+   (564→768 = ×1.3617;y ×1.3809),统一 scale 会把所有 x 挤 −1.4%(参考的
+   x1≈556 一致收敛正是该语义)。
+3. **unclip 在 map 空间**:`d = w·h·ratio/perim` 对 map-space ABB 计算,±d 对称
+   外扩(mask 边缘→d,clone ClipperOffset 等效),再 per-axis 还原。
+4. **warp 双三次**:cv2 `INTER_CUBIC`(Catmull-Rom a=−0.5,边界 clamp)替代双线性;
+   与 python 裁剪 mean|diff| 3.9→**1.34**(max 20),消除 cls 半像素敏感误判
+   (底线 cls p1 0.263→0.936)。
+5. **crop 尺寸 = corner bbox extent(round)**:edge-norm round 会丢一行
+   (22.84→23)使临界 crop 翻 cls 判定。
+6. **det dims 单元重测**:round 语义测试更新(边界 ±1 值)。
+
+### 鲁棒兜底(资源有界)
+- 低 conf(<0.6)行:180° 反向重读 + ABB 直切取高,**每行 ≤3 次 rec**;
+  det/裁剪决策不被回滚状态污染。
+- 边界脆性(校准观察:同内容 ±0.8px 内 cls 判定可在 0.22↔0.93 摆动)由
+  兜底吸收,不再几何 pixel-hunting。
+
+### 实测速写(单线程 release,564×533,旧测)
+- 全管线 ~250–760ms/张区间级=初步;完整分阶段速度报告见
+  `_tmp/bench-results/ocr-photo-3d.md`(50 张确定性采样,det/cls/rec 分解,
+  p50/p95),喂给后续"模型识别取舍"决策。
