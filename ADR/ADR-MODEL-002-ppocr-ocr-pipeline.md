@@ -104,3 +104,40 @@ rec 双向 dump 校准(postcls 4 + line11)≥0.9 达标。
 - 全管线 ~250–760ms/张区间级=初步;完整分阶段速度报告见
   `_tmp/bench-results/ocr-photo-3d.md`(50 张确定性采样,det/cls/rec 分解,
   p50/p95),喂给后续"模型识别取舍"决策。
+
+## 接线 Slice(2026-09-10 追记,7e3e254,3D 路线 2/3 完成)
+
+### 表面
+- **引擎级 `ModelPlane`**(ps-engine/lib.rs):`{ocr: Option<Mutex<PaddleOcr>>`,
+  `bge: Arc<Mutex<BgeSmallZh>>`,`vectors: Arc<FlatStore>}`;每引擎一份,
+  单会话单飞(BGE 与查询通道共享同一互斥)。
+- **门**:engine::open 时 `PS_OCR=0` 关闭;工件缺失/config 失败 = fail-closed
+  (warn 一次 + photo 保持 metadata-only,不 panic)。工件解析优先级:
+  `PS_OCR_MODEL_DIR` env > `data_dir/model/ppocr`(禁止 cwd 相对)。
+  四件套(det/cls/rec/keys)全在才开 cls(质量必需,翻转行依赖)。
+- **indexer photo lane**:`!ext_supported && is_photo_ext && ocr` →
+  `ps_media::photo::photo_rgb_frame`(有界解码,cap 16.32M px)>recognize>
+  conf-floor(默认 0.5,NaN 安全归 0;校准实读 0.945-0.998)>行=segment>
+  seg docs + TextStore body + **object 级向量行**(BGE embed,≤MAX_EMBED_TEXT_BYTES)。
+- **严格收敛**:向量行仅 photo lane(`vector_feed` 显式旗标);文本文件
+  向量化是独立决策(经济性不同),本 slice 不放行。
+- **线程面**:embed inline 于 ingest lane(≤~30ms/张,无跨池扇出);OCR
+  解码+推理 inline 于该 lane,互相被 Mutex 单飞,_PENDING 有界,可恢复。
+- **计数面**:`ocr_errors`(decode/session 失败计数,零读不算错)+ getter。
+
+### Tests(物证门控,三真实:OCR 会话/BGE/FlatStore)
+- `photo_ocr_text_becomes_lexical_segments_and_body`:sample1.jpg 复制入 root>
+  reconcile>seg_count≥1>token(最高 conf 行)content 命中且 parent 折回照片对象。
+- `photo_ocr_body_lands_object_vector_row`:同 body 自相似查询命中该 object
+  行且 similarity ≥0.95。
+- `photo_ocr_absent_degrades_to_metadata_only`:plane 在而 session 无 →
+  seg=0/no body/no vector 行/0 ocr_errors(旧二进制语义不变)。
+
+### 逐行审计
+`_tmp/audit/ps-engine/20260910-090000-3d-photo-ocr-wiring.md`
+(5 issues 修复:文本文件向量走火收口、cwd 相对路径、SearchDoc clone、
+Option::zip move、NaN clamp;剩余风险:大量照片根的导入时长,速度报告定)。
+
+### 后续(3D 路线 3/3)
+完整分阶段速度报告(50 张确定性采样,det/cls/rec/decode 分解,p50/p95,
+`_tmp/bench-results/ocr-photo-3d.md`)→ 交用户决定模型识别取舍矩阵。
