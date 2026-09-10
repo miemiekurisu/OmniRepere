@@ -3519,4 +3519,84 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         assert_eq!(idx_b.speech_errors(), 0);
         let _ = asr.total_windows();
     });
+    // Doc §12.2 + ADR-MODEL-004 3E exit: real-speech recall corpus.
+    // Three audio kinds indexed together; recall verified through content
+    // search against per-file ground-truth bands:
+    //   song slice (singing; GT keyword union 沉默/寂寞/眼泪/彼此 from the
+    //   2026-09-10 CLI evidence), reference spoken zh wav (windows must
+    //   appear), 30s digital silence (must stay metadata-only, 0 faults).
+    timed_test!(speech_recall_corpus_song_spoken_silence, 180, {
+        let Some(plane) = real_speech_plane() else {
+            eprintln!("skip: silero/dolphin/SHERPA artifacts missing");
+            return;
+        };
+        let song =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../_tmp/dolphin-test/song60s.wav");
+        let spoken_dir = std::env::var_os("PS_ASR_DOLPHIN_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+                    "../../_tmp/downloads/dolphin-sherpa/model/^
+                     sherpa-onnx-dolphin-base-ctc-multi-lang-int8-2025-04-02",
+                )
+            });
+        let spoken = spoken_dir.join("test_wavs").join("0.wav");
+        if !(song.is_file() && spoken.is_file()) {
+            eprintln!("skip: corpus sources missing");
+            return;
+        }
+        let root = tmp_dir("speech-recall", "root");
+        let dir = tmp_dir("speech-recall", "stores");
+        let store = open_state_store(StateBackend::Redb, &dir).expect("state");
+        let textstore: Arc<dyn TextStore> =
+            Arc::new(FileTextStore::open(dir.join("textstore"), 64 * 1024 * 1024).expect("ts"));
+        let indexer = Indexer::new(
+            1,
+            root.clone(),
+            Arc::new(ObjBackend::open(Path::new(":memory:")).expect("object backend")),
+            Arc::new(ContentBackend::open(Path::new(":memory:")).expect("content backend")),
+            Arc::from(store),
+            textstore,
+            IndexerConfig::default(),
+            None,
+            Some(plane),
+        );
+        std::fs::copy(&song, root.join("song.wav")).expect("song copy");
+        std::fs::copy(&spoken, root.join("spoken.wav")).expect("spoken copy");
+        speech_wav(&root, "quiet30.wav", &vec![0i16; 30 * 16_000]);
+        indexer.reconcile().expect("reconcile");
+        assert_eq!(indexer.speech_errors(), 0, "corpus must be fault-free");
+
+        // sung lyrics reachable (CER-tolerant union)
+        let found = ["沉默", "寂寞", "眼泪", "彼此"]
+            .iter()
+            .filter(|kw| !content_hits(&indexer, kw, 10).is_empty())
+            .count();
+        assert!(found >= 1, "song recall failed: keywords unreachable");
+
+        // spoken reference contributes windows too: per-file seg counts
+        let song_obj = path_object_id(&root.join("song.wav"));
+        let spoken_obj = path_object_id(&root.join("spoken.wav"));
+        let song_segs = indexer
+            .state_record(song_obj)
+            .expect("record")
+            .unwrap()
+            .seg_count;
+        let spoken_segs = indexer
+            .state_record(spoken_obj)
+            .expect("record")
+            .unwrap()
+            .seg_count;
+        assert!(
+            song_segs >= 10,
+            "song window floor: {song_segs} (evidence ~14)"
+        );
+        assert!(spoken_segs >= 1, "spoken wav produced no transcript");
+
+        // digital silence stays metadata-only: no content segment docs
+        let quiet = root.join("quiet30.wav");
+        let quiet_obj = path_object_id(&quiet);
+        let record = indexer.state_record(quiet_obj).expect("record").unwrap();
+        assert_eq!(record.seg_count, 0, "silence never mints segments");
+    });
 }

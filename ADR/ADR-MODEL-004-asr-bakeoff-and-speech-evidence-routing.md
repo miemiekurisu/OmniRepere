@@ -137,3 +137,32 @@ trait AsrBackend: Send + Sync {
   - 集成 5/5 绿（0.wav 中文参考 + 60s 真歌 + 结构化错误 + 子进程
     边界）；单测 7/7 绿（config bands / utterance bounds / wav 解析
     边界）。工程审计 `_tmp/audit/ps-asr/20260910.md`。
+
+## 9. Batch 3E exit 证据（2026-09-10 追记，工程完成时写入）
+
+- **切片落位**：
+  - 3E-3a：`ps-media::audio::decode_to_mono_f32`（symphonia 流式解码
+    → 单声道均值 → 线性 16k 重采样 → cap 60s；等率精确直通、末帧
+    hold、坏包预算 64 连发、中途变速停止）。commit `eee2e8d`。
+  - 3E-3b：engine speech lane —— `VadBackend` 门面（平台门面规则）+
+    `SpeechPlane { vad Mutex, asr Arc }` + `open_speech` 装载
+    （PS_ASR=0 门 / 工件缺席 = lane 关，零会话成本）+ content 检索
+    segment docs。commit `69bffc0`。
+- **性能（doc §13，固定机 Windows x64）**：
+  - 批量 10 × 60s 真歌片 RL: wall 19.39s / 600s 音频 → **lane RTF
+    0.0323**（完全链路 decode+VAD+ASR，139 segment docs；单模型
+    front-end 证据 0.053 之上提速来自 warm cache）。
+  - 并发：2 root indexer × 2 线程共享一 plane，8/8 窗口恰一次，0
+    fault，join 边界证明无死锁（fake-plane contension 注入 8ms）。
+  - 检索：真歌 slice 经全链路后歌词关键词（沉默/寂寞/眼泪/彼此
+    union ≥1）内容索引可达；spoken 参考件 ≥1 均成功；30s 数字静音
+    保持 metadata-only 且 0 故障（负样本）。
+- **测试落幅**：ps-engine 117 lib tests + 2 真件 scenario +
+  rtf-smoke（10×60s）；ps-asr 集成 6/6；ps-media 24/24。
+- **track 级语言缓存评估（§5 A/B，3E 内处置）**：Dolphin c-api 每
+  窗自带 LID（AsrText.lang）；3E 窗口粒度小（VAD 段），跨窗抖动未
+  实测出影响（ song/spoken 语料 lang 均 zh）；track 级缓存权益留
+  4B bake-off 窗口再议（Moonshine/SenseVoice 对比时统一评估）。
+- **已知限额（非 solving gap）**：opus 解码缺席（symphonia 特性集）
+  → Unreadable 降级；ffmpeg bootstrap = ADR-DIST-001；线性重采样
+  非整数比混叠为 ASR/VAD 特征级可接受（文档化）。
