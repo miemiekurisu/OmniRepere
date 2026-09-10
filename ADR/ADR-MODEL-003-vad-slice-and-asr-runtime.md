@@ -19,7 +19,13 @@
 - 权威文档对应：§43 VAD 全量契约满足；针孔式落位（0 新系统依赖，
   ort/tokenizers 复用 3B 引入）。
 
-## 2. ASR 裁决：ORT-export 分支关闭，走 whisper.cpp
+## 2. ASR 裁决：ORT-export 分支关闭 → whisper.cpp（后被 ADR-MODEL-004 修订）
+
+**2026-09-10 追记：本节主路线已被 ADR-MODEL-004 取代**——Whisper（含
+whisper.cpp）降为 fallback/reference；主候选 = Dolphin-base（sherpa-onnx
+runtime），bake-off 扩容与字幕优先路由见 ADR-MODEL-004。本节保留
+ORT-export 关闭的证据（自回归解码 CPU 不 viable——该结论同样支撑
+Dolphin 必须实测 CTC 路径的 CPU 表现，以及指标族扩展的必要性）。
 
 权威文档 §44 原文预留三分支：`whisper.cpp` / `ORT-export if viable` /
 其它 commercial-clean CPU runtime。
