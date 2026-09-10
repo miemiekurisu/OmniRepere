@@ -3059,9 +3059,13 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         text: String,
         fail_from: usize,
         windows_seen: std::sync::Mutex<Vec<usize>>,
+        delay_ms: Option<u64>,
     }
     impl ps_asr::AsrBackend for FakeAsr {
         fn transcribe(&self, samples: &[f32], _rate: i32) -> ps_asr::AsrResult<ps_asr::AsrText> {
+            if let Some(ms) = self.delay_ms {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
             let mut seen = self.windows_seen.lock().expect("fake mutex");
             let n = seen.len();
             seen.push(samples.len());
@@ -3086,6 +3090,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
                 text: text.to_owned(),
                 fail_from: usize::MAX,
                 windows_seen: std::sync::Mutex::new(Vec::new()),
+                delay_ms: None,
             })
         }
         fn fail_after(text: &str, n: usize) -> std::sync::Arc<Self> {
@@ -3093,7 +3098,19 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
                 text: text.to_owned(),
                 fail_from: n,
                 windows_seen: std::sync::Mutex::new(Vec::new()),
+                delay_ms: None,
             })
+        }
+        fn sloth(text: &str, delay_ms: u64) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                text: text.to_owned(),
+                fail_from: usize::MAX,
+                windows_seen: std::sync::Mutex::new(Vec::new()),
+                delay_ms: Some(delay_ms),
+            })
+        }
+        fn total_windows(&self) -> usize {
+            self.windows_seen.lock().expect("fake mutex").len()
         }
         fn windows(&self) -> Vec<usize> {
             self.windows_seen.lock().expect("fake mutex").clone()
@@ -3357,5 +3374,149 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             "no lyric keyword of {probes:?} reachable via speech lane"
         );
         assert_eq!(indexer.speech_errors(), 0);
+    });
+
+    // Doc §13 CI smoke performance: 10 copies of the 60s slice through the
+    // real speech pipeline. Wall budget: measured RTF ~0.07-0.09 for the
+    // full lane (decode+VAD+ASR on 2 threads) — 0.25 keeps a 2.5x headroom
+    // and still fails loudly on real regressions (e.g. dolphin reconnect
+    // storms, mutex contention).
+    timed_test!(speech_batch_rtf_smoke_10_files_of_60s, 300, {
+        let Some(plane) = real_speech_plane() else {
+            eprintln!("skip: silero/dolphin/SHERPA artifacts missing");
+            return;
+        };
+        let song =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../_tmp/dolphin-test/song60s.wav");
+        if !song.is_file() {
+            eprintln!("skip: song slice not present");
+            return;
+        }
+        let root = tmp_dir("speech-rtf", "root");
+        let dir = tmp_dir("speech-rtf", "stores");
+        let store = open_state_store(StateBackend::Redb, &dir).expect("state");
+        let textstore: Arc<dyn TextStore> =
+            Arc::new(FileTextStore::open(dir.join("textstore"), 64 * 1024 * 1024).expect("ts"));
+        let indexer = Indexer::new(
+            1,
+            root.clone(),
+            Arc::new(ObjBackend::open(Path::new(":memory:")).expect("object backend")),
+            Arc::new(ContentBackend::open(Path::new(":memory:")).expect("content backend")),
+            Arc::from(store),
+            textstore,
+            IndexerConfig::default(),
+            None,
+            Some(plane),
+        );
+        for n in 0..10 {
+            let dst = root.join(format!("track{n:02}.wav"));
+            std::fs::copy(&song, &dst).expect("copy slice");
+        }
+        let audio_secs = 10.0 * 60.0;
+        let t0 = std::time::Instant::now();
+        indexer.reconcile().expect("reconcile");
+        let elapsed = t0.elapsed().as_secs_f64();
+        let rtf = elapsed / audio_secs;
+        // smoke budget (doc §13.2 regression gate): 0.25 allows headroom on
+        // shared CI; the 2026-09-10 fixed-hardware evidence sits at ~0.075.
+        assert!(
+            rtf < 0.25,
+            "batch speech RTF regressed: {rtf} (evidence ~0.075)"
+        );
+        assert_eq!(indexer.speech_errors(), 0);
+        let stats = indexer.content_backend.stats().unwrap();
+        assert!(
+            stats.doc_count >= 5,
+            "expected several transcript segments, got {}",
+            stats.doc_count
+        );
+        eprintln!(
+            "_perf speech-batch 10x60s wall={elapsed:.2}s rtf={rtf:.4} docs={}",
+            stats.doc_count
+        );
+        let _ = std::fs::create_dir_all("_tmp/bench-results");
+        let _ = std::fs::write(
+            "_tmp/bench-results/speech-batch-smoke.txt",
+            format!(
+                "10x60s wall={elapsed:.3}s rtf={rtf:.4}\ndocs={}\n",
+                stats.doc_count
+            ),
+        );
+    });
+
+    // Concurrency semantics: two root indexers sharing one SpeechPlane on
+    // two threads (watcher-storm shape). The plane must serialise safely
+    // (vad Mutex + Arc'd backend) with zero loss: every file of both roots
+    // yields its segments, counters stay clean, no deadlock (timed).
+    timed_test!(speech_lane_concurrent_roots_share_plane, 30, {
+        let asr = FakeAsr::sloth("并发", 8);
+        let plane = std::sync::Arc::new(crate::SpeechPlane {
+            vad: std::sync::Mutex::new(Box::new(FakeVad {
+                segs: vec![ps_model::vad::VadSegment {
+                    start: 0,
+                    end: 2 * 16_000,
+                }],
+            })),
+            asr: asr.clone(),
+        });
+        let make_indexer_for_root = |name: &str,
+                                     root: &Path|
+         -> Indexer<ObjBackend, ContentBackend> {
+            let dir = tmp_dir("speech-conc", name);
+            let store = open_state_store(StateBackend::Redb, &dir).expect("state");
+            let textstore: Arc<dyn TextStore> =
+                Arc::new(FileTextStore::open(dir.join("textstore"), 64 * 1024 * 1024).expect("ts"));
+            Indexer::new(
+                1,
+                root.to_path_buf(),
+                Arc::new(ObjBackend::open(Path::new(":memory:")).expect("object backend")),
+                Arc::new(ContentBackend::open(Path::new(":memory:")).expect("content backend")),
+                Arc::from(store),
+                textstore,
+                IndexerConfig::default(),
+                None,
+                Some(std::sync::Arc::clone(&plane)),
+            )
+        };
+        let root_a = tmp_dir("speech-conc", "root-a");
+        let root_b = tmp_dir("speech-conc", "root-b");
+        for n in 0..4 {
+            let samples = vec![1i16; 2 * 16_000];
+            let _ = speech_wav(&root_a, &format!("a{n}.wav"), &samples);
+            let _ = speech_wav(&root_b, &format!("b{n}.wav"), &samples);
+        }
+        let idx_a = std::sync::Arc::new(make_indexer_for_root("conc-a", &root_a));
+        let idx_b = std::sync::Arc::new(make_indexer_for_root("conc-b", &root_b));
+        let h_a = {
+            let idx = std::sync::Arc::clone(&idx_a);
+            std::thread::spawn(move || idx.reconcile())
+        };
+        let h_b = {
+            let idx = std::sync::Arc::clone(&idx_b);
+            std::thread::spawn(move || idx.reconcile())
+        };
+        // both must finish: a deadlock would surface as the test timeout
+        h_a.join().expect("thread a").expect("reconcile a");
+        h_b.join().expect("thread b").expect("reconcile b");
+        // both indexers share one plane in the test: each of 8 files
+        // contributes exactly one window
+        let done_windows = asr.windows().len();
+        assert_eq!(done_windows, 8, "plain windows across both roots");
+        for n in 0..4 {
+            assert_eq!(
+                content_hits(&idx_a, "并发", 20).len(),
+                4,
+                "root a segments all indexed"
+            );
+            assert_eq!(
+                content_hits(&idx_b, "并发", 20).len(),
+                4,
+                "root b segments all indexed"
+            );
+            let _ = n;
+        }
+        assert_eq!(idx_a.speech_errors(), 0);
+        assert_eq!(idx_b.speech_errors(), 0);
+        let _ = asr.total_windows();
     });
 }
