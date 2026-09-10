@@ -47,7 +47,7 @@ fn gen_queries() -> Vec<Vec<f32>> {
     (0..QUERIES).map(|_| rng.row()).collect()
 }
 
-fn pct(values: &mut Vec<f64>, q: f64) -> f64 {
+fn pct(values: &mut [f64], q: f64) -> f64 {
     values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let idx = ((values.len() as f64) * q).min(values.len() as f64 - 1.0) as usize;
     values[idx]
@@ -131,26 +131,21 @@ fn hnsw_run(
     use hnsw_rs::prelude::*;
     let started = Instant::now();
     // (max_nb_connection, max_elements, max_layer, ef_construction, metric)
-    let hnsw: Hnsw<f32, DistCosine> =
-        Hnsw::new(32, CORPUS, 16, 200, DistCosine {});
+    let hnsw: Hnsw<f32, DistCosine> = Hnsw::new(32, CORPUS, 16, 200, DistCosine {});
     for (i, row) in corpus.iter().enumerate() {
         hnsw.insert((row.as_slice(), i));
     }
     let build_s = started.elapsed().as_secs_f64();
     // sanity: first query top-3 GT vs hnsw top-3 (distance semantics)
     let probe = hnsw.search(&queries[0], TOP_K, 512);
-    println!(
-        "probe gt_id0={:?} gt_dist={:.4}",
-        gt[0][0],
-        {
-            let q = &queries[0];
-            let r = &corpus[gt[0][0] as usize];
-            let dot: f32 = q.iter().zip(r.iter()).map(|(a, b)| a * b).sum();
-            let na: f32 = q.iter().map(|a| a * a).sum::<f32>().sqrt();
-            let nb: f32 = r.iter().map(|a| a * a).sum::<f32>().sqrt();
-            1f32 - dot / (na * nb)
-        }
-    );
+    println!("probe gt_id0={:?} gt_dist={:.4}", gt[0][0], {
+        let q = &queries[0];
+        let r = &corpus[gt[0][0] as usize];
+        let dot: f32 = q.iter().zip(r.iter()).map(|(a, b)| a * b).sum();
+        let na: f32 = q.iter().map(|a| a * a).sum::<f32>().sqrt();
+        let nb: f32 = r.iter().map(|a| a * a).sum::<f32>().sqrt();
+        1f32 - dot / (na * nb)
+    });
     println!(
         "probe hnsw_top3={:?} dists={:?}",
         probe.iter().take(3).map(|n| n.d_id).collect::<Vec<_>>(),
@@ -175,20 +170,37 @@ fn usearch_run(
     queries: &[Vec<f32>],
     gt: &[Vec<u64>],
 ) -> Result<(f64, Vec<f64>, f64), String> {
+    use usearch::{Index as UIndex, IndexOptions, MetricKind, ScalarKind};
+
     let started = Instant::now();
-    let mut index = usearch::Index::new(&usearch::MetricKind::Cos, DIM as u32)?;
-    index.reserve(CORPUS)?;
+    // 2.26.2 binding: options-based construction; f32 cosine matches the
+    // lexical-plane setup used by the other candidates.
+    // match the hnsw_rs candidate's construction budget (M=32,
+    // ef_construction=200 → expansion_add 320 keeps build minutes-shaped)
+    let options = IndexOptions {
+        dimensions: DIM,
+        metric: MetricKind::Cos,
+        quantization: ScalarKind::F32,
+        connectivity: 32,
+        ..Default::default()
+    };
+    let index = UIndex::new(&options).map_err(|e| e.to_string())?;
+    index.reserve(CORPUS).map_err(|e| e.to_string())?;
+    index.change_expansion_add(320);
     for (i, row) in corpus.iter().enumerate() {
-        index.add(i as u64, row)?;
+        index.add(i as u64, row).map_err(|e| e.to_string())?;
     }
     let build_s = started.elapsed().as_secs_f64();
+    // same search budget as the hnsw candidate (ef_search=512) so the
+    // bake-off compares latency at comparable accuracy targets
+    index.change_expansion_search(512);
     let mut lat = Vec::with_capacity(queries.len());
     let mut ids = Vec::with_capacity(queries.len());
     for q in queries {
         let t = Instant::now();
-        let matches = index.search(q, TOP_K as usize)?;
+        let matches = index.search(q, TOP_K).map_err(|e| e.to_string())?;
         lat.push(t.elapsed().as_secs_f64() * 1000.0);
-        ids.push(matches.iter().map(|m| m.key).collect());
+        ids.push(matches.keys.clone());
     }
     let rec = recall_at_k(gt, &ids);
     Ok((build_s, lat, rec))
@@ -304,9 +316,7 @@ fn main() {
     {
         println!("usearch...");
         match usearch_run(&corpus, &queries, &gt_ids) {
-            Ok((build, lat, rec)) => {
-                out.push(fmt_line("usearch(cos)", build, &lat, Some(rec), 0))
-            }
+            Ok((build, lat, rec)) => out.push(fmt_line("usearch(cos)", build, &lat, Some(rec), 0)),
             Err(e) => out.push(format!("| usearch | FAIL: {e} |")),
         }
     }
@@ -314,9 +324,13 @@ fn main() {
     {
         println!("sqlite-vec...");
         match sqlite_vec_run(&corpus, &queries, &gt_ids) {
-            Ok((build, lat, rec, disk)) => {
-                out.push(fmt_line("sqlite-vec(vec0,KNN)", build, &lat, Some(rec), disk))
-            }
+            Ok((build, lat, rec, disk)) => out.push(fmt_line(
+                "sqlite-vec(vec0,KNN)",
+                build,
+                &lat,
+                Some(rec),
+                disk,
+            )),
             Err(e) => out.push(format!("| sqlite-vec | FAIL: {e} |")),
         }
     }

@@ -46,3 +46,29 @@
   （工程后续：按 tombstone 水位触发）。
 - reload 全量重嵌与既有 lexical reload 同样是启动路径成本；索引 TB 级
   场景的照片/视频向量不在本 ADR 范围（Batch 4A）。
+
+## Batch 3C bake-off 实测（Linux, 50k×512f32, 20q, K=10, seed 固定）
+同语料对照（`ps-vectors-bench`,特征门独立跑）：
+
+| backend | build_s | p50_ms | recall@10 | 备注 |
+|---|---|---|---|---|
+| FlatExact | 0.12（warm）/ ~9.5（cold build 含 98MB 写） | 35.2 | GT | 流式扫描 |
+| hnsw_rs 0.3.4(M32/efc200/ef512) | 327–445 | 14.9 | 0.83–0.86 | build 5–7 分钟 |
+| usearch 2.26.2(Cos/F32,M32,eadd320/es512) | 197 | 5.4 | 0.81 | cxx/cmake 链路 |
+| sqlite-vec 0.1.9 | 未跑通 0.1.10-alpha 的磁盘打包，0.1.9 FFI 装配后待复跑 | — | — | — |
+
+**决定**：
+1. **FlatExact 保留为 Batch 3C/3D 生产后端**。业务向量实体是 note/bookmark
+   （本期规模千级），35ms p50 的查询延迟完全在 800ms query deadline 内；
+   ANN 候选的构建成本（分钟级/5 万条）在 daemon 的 ModelPool 单写入下
+   不可承受，且 recall@10 不达 0.95（lattice：512d 随机语料本身是 ANN
+   困难面；1M+ 实体量级到达前不换）。
+2. bench 候选代码**保留在 `ps-vectors-bench`（feature 门）**，作为升级
+   泵（后续如果规模到 10⁵+ 实体且 FlatExact p50 越阈值，先复跑本基准）。
+3. 阈值 0.45 仍待 GT 校准（见 follow-up）。
+
+## Follow-ups
+- [ ] sqlite-vec 把 0.1.9 初始化跑通后补测（打包问题已记录）；
+- [ ] `VECTOR_MIN_SIMILARITY` 用真实 BGE 向量正/负样本对重校（当前 0.45 是
+      无 GT 窗口中值，PoC 数据 ~0.40 无关/~0.50 相关）；
+- [ ] tombstone 水位触发 auto-vacuum。
