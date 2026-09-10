@@ -360,6 +360,33 @@ pub fn is_photo_ext(ext: &str) -> bool {
     matches!(ext, "jpg" | "jpeg" | "png")
 }
 
+/// Bounded RGB8 decode for the OCR plane (HDR/EXR-style payload never
+/// reaches byte-snap decisions): header guards first (doc §6 decode cap),
+/// then a full decode to rgb8. Errors surface as PhotoError, never panic.
+pub fn photo_rgb_frame(path: &std::path::Path) -> Result<(u32, u32, Vec<u8>), PhotoError> {
+    let header = photo_header(path)?;
+    if header.width == 0
+        || header.height == 0
+        || header.width > PHOTO_DECODE_MAX_AXIS
+        || header.height > PHOTO_DECODE_MAX_AXIS
+        || u64::from(header.width)
+            .checked_mul(u64::from(header.height))
+            .is_none_or(|pixels| pixels > PHOTO_DECODE_MAX_PIXELS)
+    {
+        return Err(PhotoError::TooLarge(
+            u64::from(header.width).saturating_mul(u64::from(header.height)),
+        ));
+    }
+    let img = image::ImageReader::open(path)
+        .map_err(PhotoError::Io)?
+        .with_guessed_format()
+        .map_err(|_| PhotoError::Unsupported)?
+        .decode()
+        .map_err(|_| PhotoError::Unsupported)?;
+    let rgb = img.to_rgb8();
+    Ok((rgb.width(), rgb.height(), rgb.into_raw()))
+}
+
 pub fn format_of_ext(ext: &str) -> ImageFormat {
     match ext {
         "png" => ImageFormat::Png,
@@ -505,5 +532,57 @@ mod tests {
         assert_eq!(m0.header.width, 0);
         assert_eq!(m0.header.height, 9000);
         assert_eq!(m0.phash, None);
+    }
+
+    #[test]
+    fn rgb_frame_decodes_declared_dims() {
+        let dir = tmp_dir("frame");
+        let png = write_png(&dir, "f.png", |x, y| {
+            [
+                u8::try_from(x * 3).unwrap_or(255),
+                111,
+                u8::try_from(y * 7).unwrap_or(255),
+            ]
+        });
+        let (w, h, rgb) = photo_rgb_frame(&png).unwrap();
+        assert_eq!((w, h), (64, 32));
+        assert_eq!(rgb.len(), usize::try_from(64 * 32 * 3).unwrap_or(0));
+        let jpeg = write_jpeg(&dir, "f.jpg", |_, _| [7, 8, 9]);
+        let (wj, hj, rgbj) = photo_rgb_frame(&jpeg).unwrap();
+        assert_eq!((wj, hj), (48, 48));
+        assert_eq!(rgbj.len(), usize::try_from(48 * 48 * 3).unwrap_or(0));
+    }
+
+    #[test]
+    fn rgb_frame_refuses_corrupt_and_oversize() {
+        let dir = tmp_dir("framebad");
+        let corrupt = dir.join("corrupt.jpg");
+        std::fs::write(&corrupt, b"PSOCRACTXR").unwrap();
+        assert!(matches!(
+            photo_rgb_frame(&corrupt),
+            Err(PhotoError::Unsupported)
+        ));
+        // declared 9000×9000 (axis/pixel policy) must be refused before any
+        // decode allocation happens
+        let huge = dir.join("huge.png");
+        let mut bytes = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A].to_vec();
+        bytes.extend_from_slice(&[0, 0, 0, 13]);
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&9000u32.to_be_bytes());
+        bytes.extend_from_slice(&9000u32.to_be_bytes());
+        bytes.extend_from_slice(&[8, 2, 0, 0, 0]);
+        std::fs::write(&huge, &bytes).unwrap();
+        assert!(matches!(
+            photo_rgb_frame(&huge),
+            Err(PhotoError::TooLarge(_))
+        ));
+        let zero = dir.join("zero.png");
+        let mut zbytes = bytes;
+        zbytes[16..20].copy_from_slice(&0u32.to_be_bytes());
+        std::fs::write(&zero, &zbytes).unwrap();
+        assert!(matches!(
+            photo_rgb_frame(&zero),
+            Err(PhotoError::TooLarge(_))
+        ));
     }
 }

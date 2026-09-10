@@ -33,6 +33,8 @@ use crate::state::{
     FileRecord, RootState, STATE_VERSION, file_key, file_prefix_end, state_get, state_get_root,
     state_set_root,
 };
+use crate::truncate_utf8;
+use ps_model::TextEmbedder as _;
 
 pub const DEFAULT_INGEST_CHUNK_OPS: usize = 2_000;
 pub const DEFAULT_EXTRACT_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
@@ -157,6 +159,12 @@ pub struct IndexerConfig {
     pub audio_metadata: bool,
     /// Batch 2E video facts (ffprobe child per file) on/off.
     pub video_metadata: bool,
+    /// 3D photo OCR plane on/off (ADR-MODEL-002). Effective only when the
+    /// engine handed in a ModelPlane with a live OCR session; photos
+    /// degrade to metadata-only otherwise.
+    pub ocr: bool,
+    /// Photo-OCR line confidence floor: lines below are noise reads.
+    pub ocr_min_line_conf: f32,
 }
 
 impl Default for IndexerConfig {
@@ -177,6 +185,10 @@ impl Default for IndexerConfig {
             photo_metrics: true,
             audio_metadata: true,
             video_metadata: true,
+            ocr: true,
+            // Calibration floor (ADR-MODEL-002): real content lines read at
+            // 0.945+ after rescue; decor/det-noise lines sit below 0.9.
+            ocr_min_line_conf: 0.5,
         }
     }
 }
@@ -206,6 +218,12 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     /// Batch 2E: ffprobe backend discovered once at construction; `None`
     /// means this system lacks it and video rows degrade video-free.
     video_backend: Option<ps_media::video::FfprobeBackend>,
+    /// Shared model plane (photo OCR +向量 projection); `None` keeps the
+    /// pre-3D behavior (photos stay metadata-only, zero grab of models).
+    models: Option<Arc<crate::ModelPlane>>,
+    /// 3D OCR fault counter: session/decode failures degrade a photo to
+    /// metadata-only, this counts them (bounded visibility for status).
+    ocr_errors: AtomicU64,
     // Test-only sweep trigger; layout differs under cfg(test) by design.
     #[cfg(test)]
     sweep_forced: std::sync::atomic::AtomicBool,
@@ -213,7 +231,10 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
 
 impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// Clamps mis-declared configs to safe bounds (`max_pending`, batch
-    /// quantum) instead of trusting callers.
+    /// quantum) instead of trusting callers. Arguments are 2 identities, 4
+    /// injected planes, config and the shared model plane — grouping them
+    /// into a struct would only relabel the same wiring at every call site.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         root_id: u64,
         root_path: PathBuf,
@@ -222,6 +243,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         state: Arc<dyn EngineStateStore>,
         textstore: Arc<dyn TextStore>,
         config: IndexerConfig,
+        models: Option<Arc<crate::ModelPlane>>,
     ) -> Self {
         Self {
             root_id,
@@ -252,6 +274,13 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 photo_metrics: config.photo_metrics,
                 audio_metadata: config.audio_metadata,
                 video_metadata: config.video_metadata,
+                // conf floor sanity: f32::clamp keeps NaN, so max/min
+                // chain instead — NaN floors normalize to 0.0, >1 floors
+                // read nothing, negatives read everything.
+                ocr: config.ocr,
+                // NaN must become 0.0, not stay NaN like clamp would leave it
+                #[allow(clippy::manual_clamp)]
+                ocr_min_line_conf: config.ocr_min_line_conf.max(0.0).min(1.0),
             },
             pending: Mutex::new(Pending::default()),
             reconcile_requested: AtomicBool::new(false),
@@ -267,6 +296,8 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             } else {
                 None
             },
+            models,
+            ocr_errors: AtomicU64::new(0),
             #[cfg(test)]
             sweep_forced: std::sync::atomic::AtomicBool::new(false),
         }
@@ -287,6 +318,12 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// Files whose extraction failed (unreadable etc.) since process start.
     pub fn extract_errors(&self) -> u64 {
         self.extract_errors.load(Ordering::Relaxed)
+    }
+
+    /// 3D: photos whose OCR lane degraded (decode/session failures) since
+    /// process start. Successful-but-zero-line reads are not errors.
+    pub fn ocr_errors(&self) -> u64 {
+        self.ocr_errors.load(Ordering::Relaxed)
     }
 
     /// Batch 2F: (digest reuses, digest computes) — the CPU-hours-saved
@@ -965,6 +1002,20 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             seg_count,
         };
         if !ext_supported(&ext) {
+            // 3D photo OCR lane (ADR-MODEL-002): photos leave the binary
+            // class when the OCR session is live — recognized lines
+            // become segments exactly like extracted ones.
+            if let Some(segments) = self.ocr_segments(&ext, &plan.path) {
+                return self.segment_docs_tail(
+                    plan,
+                    &object_doc,
+                    &mut content_ops,
+                    &metadata_record,
+                    old_seg_count,
+                    &segments,
+                    true,
+                );
+            }
             // binary/unknown kind: object-metadata only; drop any stale body
             let text = if old_seg_count > 0 {
                 TextOutcome::Remove
@@ -990,15 +1041,56 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             }
         };
 
-        let capped = extracted.segments.len().min(MAX_SEGMENTS_PER_FILE);
+        self.segment_docs_tail(
+            plan,
+            &object_doc,
+            &mut content_ops,
+            &metadata_record,
+            old_seg_count,
+            &extracted.segments,
+            false,
+        )
+    }
+
+    /// Shared tail for both extraction lanes: caps segments, writes seg
+    /// docs + the TextStore body, and (photo lane only) feeds the vector
+    /// projection. `fields[...]` indexing is safe by invariant: this
+    /// function's caller just built `object_doc` with all four fields.
+    #[allow(clippy::too_many_arguments)]
+    fn segment_docs_tail(
+        &self,
+        plan: &PlanUpsert,
+        object_doc: &SearchDoc,
+        content_ops: &mut Vec<IndexOp>,
+        metadata_record: &impl Fn(u32) -> FileRecord,
+        old_seg_count: u64,
+        segments: &[String],
+        vector_feed: bool,
+    ) -> (
+        SearchDoc,
+        Vec<IndexOp>,
+        TextOutcome,
+        FileRecord,
+        Option<Vec<u8>>,
+    ) {
+        let capped = segments.len().min(MAX_SEGMENTS_PER_FILE);
         let mut body: Option<Vec<u8>> = None;
         if capped > 0 {
-            for (seg_no, segment) in extracted.segments.iter().take(capped).enumerate() {
+            for (seg_no, segment) in segments.iter().take(capped).enumerate() {
                 let seg_no = u64::try_from(seg_no).unwrap_or(u64::MAX);
                 let mut seg_fields = HashMap::with_capacity(4);
-                seg_fields.insert(LexicalField::Name, file_name.clone());
-                seg_fields.insert(LexicalField::Path, display_path.clone());
-                seg_fields.insert(LexicalField::Extension, ext.clone());
+                seg_fields.insert(
+                    LexicalField::Name,
+                    object_doc.fields[&LexicalField::Name].clone(),
+                );
+                seg_fields.insert(
+                    LexicalField::Path,
+                    object_doc.fields[&LexicalField::Path].clone(),
+                );
+                seg_fields.insert(
+                    LexicalField::Extension,
+                    object_doc.fields[&LexicalField::Extension].clone(),
+                );
                 seg_fields.insert(LexicalField::Body, segment.clone());
                 content_ops.push(IndexOp::Upsert(SearchDoc {
                     object_id: ObjectId(seg_doc_id(plan.object_id, seg_no)),
@@ -1006,20 +1098,102 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     fields: seg_fields,
                 }));
             }
-            body = Some(extracted.segments[..capped].join("\n").into_bytes());
+            body = Some(segments[..capped].join("\n").into_bytes());
         }
         let text = match &body {
             Some(bytes) if !bytes.is_empty() => TextOutcome::Put(bytes.clone()),
             _ if old_seg_count > 0 => TextOutcome::Remove,
             _ => TextOutcome::Nothing,
         };
+        // Vector projection rides the same upsert, photo lane only: the
+        // user-scoped slice is OCR'd photo text (file-text vectors are a
+        // separate decision — full-file indexing economics differ).
+        if vector_feed && let (Some(plane), TextOutcome::Put(bytes)) = (&self.models, &text) {
+            self.embed_file_body(plan.object_id, plane, bytes);
+        }
         (
-            object_doc,
-            content_ops,
+            object_doc.clone(),
+            std::mem::take(content_ops),
             text,
             metadata_record(u32::try_from(capped).unwrap_or(u32::MAX)),
             body,
         )
+    }
+
+    /// One photo's OCR text lane: bounded decode → session recognize →
+    /// conf-floor line filter. Any failure degrades to `None` (metadata
+    /// only) and bumps `ocr_errors`; the caller then takes the binary
+    /// fallthrough. Empty-but-successful reads return `Some(vec![])`.
+    fn ocr_segments(&self, ext: &str, path: &Path) -> Option<Vec<String>> {
+        let models = self.models.as_ref()?;
+        let ocr = models.ocr.as_ref()?;
+        if !self.config.ocr || !ps_media::photo::is_photo_ext(ext) {
+            return None;
+        }
+        let frame = match ps_media::photo::photo_rgb_frame(path) {
+            Ok(frame) => frame,
+            Err(e) => {
+                self.ocr_errors.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(path = %path.display(), error = %e, "ocr decode failed");
+                return Some(Vec::new());
+            }
+        };
+        let (w, h, rgb) = frame;
+        let session = ocr
+            .lock()
+            .map_err(|_| self.ocr_errors.fetch_add(1, Ordering::Relaxed));
+        let mut session = match session {
+            Ok(s) => s,
+            Err(_) => return Some(Vec::new()),
+        };
+        let lines = match session.recognize(
+            usize::try_from(h).unwrap_or(0),
+            usize::try_from(w).unwrap_or(0),
+            &rgb,
+        ) {
+            Ok(lines) => lines,
+            Err(e) => {
+                self.ocr_errors.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(path = %path.display(), error = %e, "ocr recognize failed");
+                return Some(Vec::new());
+            }
+        };
+        let floor = self.config.ocr_min_line_conf;
+        let out: Vec<String> = lines
+            .iter()
+            .filter(|(_, line)| line.conf >= floor)
+            .map(|(_, line)| line.text.trim().to_owned())
+            .filter(|text| !text.is_empty())
+            .collect();
+        Some(out)
+    }
+
+    /// Embeds one file body into the shared FlatStore (object-level row).
+    /// Inline on the ingest lane by design: one photo upsert = ≤1 embed
+    /// (~30ms) behind the same single-flight BGE mutex the engine query
+    /// lane uses; a deadline-hopping ModelPool submit would fan the ingest
+    /// lane out across pools for no boundedness gain. Failures degrade to
+    /// debug logs and never block ingest.
+    fn embed_file_body(&self, object_id: u64, plane: &crate::ModelPlane, body: &[u8]) {
+        let text = String::from_utf8_lossy(body);
+        let text = truncate_utf8(text.as_ref(), ps_model::MAX_EMBED_TEXT_BYTES);
+        let emb = (|| -> Result<Vec<f32>, String> {
+            let mut bge = plane.bge.lock().map_err(|_| "bge poisoned".to_owned())?;
+            let refs = std::slice::from_ref(&text);
+            bge.embed(refs)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .next()
+                .ok_or_else(|| "empty embed batch".to_owned())
+        })();
+        if let Err(e) = emb.and_then(|emb| {
+            plane
+                .vectors
+                .upsert(object_id, &emb)
+                .map_err(|e| e.to_string())
+        }) {
+            tracing::debug!(object = object_id, error = %e, "photo text embed/put failed");
+        }
     }
 
     fn flush(
@@ -1304,6 +1478,7 @@ mod tests {
             Arc::from(store),
             textstore,
             config,
+            None,
         )
     }
 
@@ -2364,5 +2539,232 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
                 "cut at {cut} must not decode silently"
             );
         }
+    });
+
+    // ------------------------------------------------------------------
+    // 3D photo-OCR wiring (ADR-MODEL-002): recognized lines become lexical
+    // segments, a TextStore body and one object-level vector row. All
+    // artifact-gated: machines without the model cache skip.
+    // ------------------------------------------------------------------
+    struct Ppocr {
+        det: PathBuf,
+        cls: PathBuf,
+        rec: PathBuf,
+        keys: PathBuf,
+    }
+
+    fn ppocr_artifacts() -> Option<Ppocr> {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../_tmp/downloads/ppocrv4");
+        let det = dir.join("ch_PP-OCRv4_det_infer.onnx");
+        let cls = dir.join("ch_ppocr_mobile_v2.0_cls.onnx");
+        let rec = dir.join("ch_PP-OCRv4_rec_infer.onnx");
+        let keys = dir.join("ppocr_keys_v1.txt");
+        let sample = dir.join("sample1.jpg");
+        let sample_ready = std::fs::read(&sample).is_ok_and(|bytes| !bytes.is_empty());
+        let ready = det.exists() && cls.exists() && rec.exists() && keys.exists() && sample_ready;
+        ready.then_some(Ppocr {
+            det,
+            cls,
+            rec,
+            keys,
+        })
+    }
+
+    fn bge_dir() -> Option<PathBuf> {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../_tmp/downloads/bge-small-zh-v1.5");
+        let ready =
+            dir.join("onnx_model_quantized.onnx").exists() && dir.join("tokenizer.json").exists();
+        ready.then_some(dir)
+    }
+
+    /// Builds an indexer wired to the full model plane and a real FlatStore
+    /// under the test dir. Skips the caller when this machine lacks either
+    /// model artifact set.
+    ///
+    /// `root` is the caller-owned scan root; internal stores live in an
+    /// independent tmp dir.
+    fn make_ocr_indexer(
+        name: &str,
+        root: &Path,
+        ocr_on: bool,
+    ) -> Option<(
+        Indexer<ObjBackend, ContentBackend>,
+        std::sync::Arc<crate::ModelPlane>,
+    )> {
+        use crate::ModelPlane;
+        let pp = ppocr_artifacts()?;
+        let bge = bge_dir()?;
+        let dir = tmp_dir("ocr-plane-stores", name);
+        let ocr = ps_model::PaddleOcr::open(
+            pp.det.as_path(),
+            Some(pp.cls.as_path()),
+            pp.rec.as_path(),
+            pp.keys.as_path(),
+            1,
+        )
+        .ok()?;
+        let bge = ps_model::BgeSmallZh::open(
+            bge.join("onnx_model_quantized.onnx").as_path(),
+            bge.join("tokenizer.json").as_path(),
+            1,
+        )
+        .ok()?;
+        let store = ps_vectors::FlatStore::open(
+            &dir.join("vectors.bin"),
+            ps_model::BGE_SMALL_ZH_V15_EMBED_DIM,
+        )
+        .expect("flat store opens");
+        let plane = Arc::new(ModelPlane {
+            ocr: if ocr_on { Some(Mutex::new(ocr)) } else { None },
+            bge: Arc::new(Mutex::new(bge)),
+            vectors: Arc::new(store),
+        });
+        let indexer = Indexer::new(
+            1,
+            root.to_path_buf(),
+            Arc::new(ObjBackend::open(Path::new(":memory:")).expect("object backend")),
+            Arc::new(ContentBackend::open(Path::new(":memory:")).expect("content backend")),
+            Arc::from(open_state_store(StateBackend::Redb, &dir.join("state")).expect("state")),
+            Arc::new(
+                FileTextStore::open(dir.join("textstore"), 64 * 1024 * 1024).expect("textstore"),
+            ),
+            IndexerConfig {
+                debounce_quiet: std::time::Duration::from_millis(50),
+                debounce_max: std::time::Duration::from_millis(200),
+                ..IndexerConfig::default()
+            },
+            Some(Arc::clone(&plane)),
+        );
+        Some((indexer, plane))
+    }
+
+    fn sample_photo(root: &Path, name: &str) -> PathBuf {
+        let sample = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../_tmp/downloads/ppocrv4/sample1.jpg");
+        let photo = root.join(name);
+        std::fs::copy(sample, &photo).expect("sample copy");
+        photo
+    }
+
+    timed_test!(photo_ocr_text_becomes_lexical_segments_and_body, 120, {
+        let root = tmp_dir("ocr-plane", "root");
+        let Some((indexer, model_plane)) = make_ocr_indexer("ocr-plane", &root, true) else {
+            eprintln!("skip: ppocr/bge artifacts missing");
+            return;
+        };
+        let photo = sample_photo(&root, "paper.jpg");
+        let report = indexer.reconcile().expect("reconcile");
+        assert_eq!(report.upserted, 1, "photo upserted once");
+
+        let obj_id = path_object_id(&photo);
+        let record = indexer.state_record(obj_id).expect("state read").unwrap();
+        assert!(
+            record.seg_count >= 1,
+            "photo must produce OCR segments, got {}",
+            record.seg_count
+        );
+        let body = indexer.textstore.get(ContentId(obj_id)).expect("body read");
+        let body_text = std::str::from_utf8(&body).expect("utf8 body");
+        assert!(body_text.len() > 4, "ocr body extracted: {body_text:?}");
+
+        // A recognizable token from the highest-confidence line must be
+        // lexically searchable in the content plane with parent folding.
+        let (w, h, rgb) = ps_media::photo::photo_rgb_frame(&photo).expect("frame");
+        let mut lines = model_plane
+            .ocr
+            .as_ref()
+            .expect("ocr session present")
+            .lock()
+            .expect("session")
+            .recognize(
+                usize::try_from(h).unwrap_or(0),
+                usize::try_from(w).unwrap_or(0),
+                &rgb,
+            )
+            .expect("recognize");
+        lines.sort_by(|a, b| b.1.conf.total_cmp(&a.1.conf));
+        let best = &lines[0].1.text;
+        let token = best
+            .split_whitespace()
+            .max_by_key(|t| t.chars().filter(|c| c.is_alphanumeric()).count())
+            .unwrap_or(best)
+            .to_owned();
+        assert!(
+            token.chars().any(|c| c.is_alphanumeric()),
+            "token {token:?}"
+        );
+        let hits: Vec<_> = indexer
+            .content_backend
+            .search(&LexicalRequest {
+                query: token.clone(),
+                top_k: 10,
+                boosts: HashMap::new(),
+                filters: Vec::new(),
+            })
+            .expect("content search")
+            .hits;
+        assert!(
+            hits.iter().any(|hit| hit.parent == Some(ObjectId(obj_id))),
+            "ocr line token {token:?} must fold to the photo object: {hits:?}"
+        );
+    });
+
+    timed_test!(photo_ocr_body_lands_object_vector_row, 120, {
+        let root = tmp_dir("ocr-vector", "root");
+        let Some((indexer, model_plane)) = make_ocr_indexer("ocr-vector", &root, true) else {
+            eprintln!("skip: ppocr/bge artifacts missing");
+            return;
+        };
+        let photo = sample_photo(&root, "vector-paper.jpg");
+        indexer.reconcile().expect("reconcile");
+        let obj_id = path_object_id(&photo);
+
+        // The store carries the object row and it is retrievable with a
+        // self-similar query: exact same body text embeds to itself.
+        let body = indexer.textstore.get(ContentId(obj_id)).expect("body");
+        assert!(!body.is_empty(), "ocr body present");
+        let query_text = String::from_utf8_lossy(&body).into_owned();
+        let query_text = truncate_utf8(query_text.as_str(), ps_model::MAX_EMBED_TEXT_BYTES);
+        let qvec = model_plane
+            .bge
+            .lock()
+            .expect("bge")
+            .embed(std::slice::from_ref(&query_text))
+            .expect("embed")
+            .into_iter()
+            .next()
+            .expect("row");
+        let hits = model_plane.vectors.search(&qvec, 1).expect("flat search");
+        assert!(
+            hits.first()
+                .is_some_and(|hit| hit.object_id == obj_id && hit.similarity >= 0.95),
+            "self-similar vector row missing for photo object: {hits:?}"
+        );
+    });
+
+    timed_test!(photo_ocr_absent_degrades_to_metadata_only, 120, {
+        // plane present but ocr session None (gate off/artifacts partial)
+        // must keep photos on the pre-3D binary lane.
+        let root = tmp_dir("ocr-off", "root");
+        let Some((indexer, _plane)) = make_ocr_indexer("ocr-off", &root, false) else {
+            eprintln!("skip: ppocr/bge artifacts missing");
+            return;
+        };
+        let photo = sample_photo(&root, "plain.jpg");
+        indexer.reconcile().expect("reconcile");
+        let obj_id = path_object_id(&photo);
+        let record = indexer.state_record(obj_id).expect("state read").unwrap();
+        assert_eq!(
+            record.seg_count, 0,
+            "ocr-none plane keeps photo metadata-only"
+        );
+        let stats = indexer.content_backend.stats().unwrap();
+        assert_eq!(stats.doc_count, 0, "no segment docs without OCR");
+        let body = indexer.textstore.get(ContentId(obj_id)).unwrap_or_default();
+        assert!(body.is_empty(), "no body without OCR");
+        let vectors = _plane.vectors.len();
+        assert_eq!(vectors, 0, "no vector row without OCR text");
+        assert_eq!(indexer.ocr_errors(), 0);
     });
 }

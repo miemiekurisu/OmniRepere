@@ -81,6 +81,33 @@ static MODEL_DIR_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::n
 pub fn set_model_dir_override(dir: PathBuf) -> bool {
     MODEL_DIR_OVERRIDE.set(dir).is_ok()
 }
+/// OCR gate (ADR-MODEL-002): `PS_OCR=0` turns the photo OCR plane off; any
+/// other value (or unset) keeps it on, subject to artifact presence.
+const OCR_GATE_ENV: &str = "PS_OCR";
+/// Env override for OCR artifact dir (tests pin the ppocrv4 dump).
+const OCR_DIR_ENV: &str = "PS_OCR_MODEL_DIR";
+/// Process-wide OCR dir injection (test support; first writer wins).
+static OCR_DIR_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+/// PP-OCRv4 artifact names (MODEL_BOM.json hashes, ADR-MODEL-002).
+const OCR_DET_FILE: &str = "ch_PP-OCRv4_det_infer.onnx";
+const OCR_CLS_FILE: &str = "ch_ppocr_mobile_v2.0_cls.onnx";
+const OCR_REC_FILE: &str = "ch_PP-OCRv4_rec_infer.onnx";
+const OCR_DICT_FILE: &str = "ppocr_keys_v1.txt";
+
+/// Shared model plane handed to every indexer: the OCR session plus the
+/// BGE/FlatStore pair for the vector projection of OCR'd photo text. Built
+/// once per engine; ps_model sessions are single-threaded (threads=1).
+pub struct ModelPlane {
+    pub ocr: Option<std::sync::Mutex<ps_model::PaddleOcr>>,
+    pub bge: Arc<std::sync::Mutex<ps_model::BgeSmallZh>>,
+    pub vectors: Arc<ps_vectors::FlatStore>,
+}
+
+/// Tests pin the OCR artifact dir for this process.
+/// Returns false when already set (first-wins).
+pub fn set_ocr_dir_override(dir: PathBuf) -> bool {
+    OCR_DIR_OVERRIDE.set(dir).is_ok()
+}
 /// Vector-plane wall-clock budget: embed (~5-20ms) + FlatExact scan
 /// (streaming); generous so slow cold caches fail later, not louder.
 const VECTOR_DEADLINE_MS: u64 = 2_000;
@@ -143,6 +170,10 @@ pub struct Engine {
     /// absent keeps the engine lexical-only with zero behavior drift.
     vectors: Option<Arc<ps_vectors::FlatStore>>,
     embedder: Option<Arc<std::sync::Mutex<ps_model::BgeSmallZh>>>,
+    /// Shared model plane for indexers (photo OCR + file text vectors).
+    /// Present only when BGE artifacts load; OCR inside is optional and
+    /// gated separately (PS_OCR gate / artifact presence).
+    models: Option<Arc<ModelPlane>>,
 }
 
 /// Everything a live root owns: incremental indexer, optional watcher and
@@ -169,6 +200,19 @@ const PHOTO_DUPES_MAX_ROWS: usize = 20_000;
 const PHOTO_DUPES_MAX_PAIRS: usize = 50_000;
 
 /// Attach-concurrency gate; process-wide by design (one engine per daemon).
+/// Truncates text at a UTF-8 boundary under `max_bytes` (shared by the
+/// engine embed lane and the indexer photo-text lane).
+pub(crate) fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 fn attach_gate() -> &'static AtomicUsize {
     static GATE: std::sync::OnceLock<AtomicUsize> = std::sync::OnceLock::new();
     GATE.get_or_init(|| AtomicUsize::new(0))
@@ -219,21 +263,36 @@ impl Engine {
         );
         // Vector plane: model artifacts under $PS_MODEL_DIR or data_dir/model.
         // Any failure here is warn-and-continue (lexical-only semantics).
-        let (embedder, vectors) = match Self::open_embedder(data_dir) {
+        let (embedder, vectors, ocr) = match Self::open_embedder(data_dir) {
             Some(bge) => {
                 let store = match ps_vectors::FlatStore::open(
                     &data_dir.join("vectors.bin"),
                     ps_model::BGE_SMALL_ZH_V15_EMBED_DIM,
                 ) {
-                    Ok(store) => Some(Arc::new(store)),
+                    Ok(store) => Some((Arc::new(store), Self::open_ocr(data_dir))),
                     Err(e) => {
                         eprintln!("warn: vector store open failed: {e}; lexical-only mode");
                         None
                     }
                 };
-                (Some(Arc::new(std::sync::Mutex::new(bge))), store)
+                match store {
+                    Some((store, ocr)) => (
+                        Some(Arc::new(std::sync::Mutex::new(bge))),
+                        Some(Arc::clone(&store)),
+                        ocr,
+                    ),
+                    None => (Some(Arc::new(std::sync::Mutex::new(bge))), None, None),
+                }
             }
-            None => (None, None),
+            None => (None, None, None),
+        };
+        let models = match (embedder.as_ref(), vectors.as_ref()) {
+            (Some(bge), Some(vectors)) => Some(Arc::new(ModelPlane {
+                ocr,
+                bge: Arc::clone(bge),
+                vectors: Arc::clone(vectors),
+            })),
+            _ => None,
         };
         let engine = Self {
             started: Instant::now(),
@@ -247,6 +306,7 @@ impl Engine {
             paused: AtomicBool::new(false),
             vectors,
             embedder,
+            models,
         };
         engine.reload_notes()?;
         Ok(engine)
@@ -282,16 +342,36 @@ impl Engine {
         }
     }
 
-    /// Truncates text at a UTF-8 boundary under `max_bytes`.
-    fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
-        if text.len() <= max_bytes {
-            return text;
+    /// Resolves OCR artifacts (PS_OCR gate first, fail-closed): returns
+    /// `None` when the gate is off (`PS_OCR=0`), when artifacts are absent
+    /// (lexical-only photos, normal) or when a session open failed (warn;
+    /// photos degrade to metadata-only, never panic the daemon). Default
+    /// artifact dir hangs off `data_dir/model/ppocr`, never the cwd.
+    fn open_ocr(data_dir: &Path) -> Option<std::sync::Mutex<ps_model::PaddleOcr>> {
+        if std::env::var_os(OCR_GATE_ENV).is_some_and(|v| v == "0") {
+            return None;
         }
-        let mut end = max_bytes;
-        while end > 0 && !text.is_char_boundary(end) {
-            end -= 1;
+        let dir = OCR_DIR_OVERRIDE
+            .get()
+            .cloned()
+            .or_else(|| std::env::var_os(OCR_DIR_ENV).map(std::path::PathBuf::from))
+            .unwrap_or_else(|| data_dir.join("model").join("ppocr"));
+        let det = dir.join(OCR_DET_FILE);
+        let cls = dir.join(OCR_CLS_FILE);
+        let rec = dir.join(OCR_REC_FILE);
+        let dict = dir.join(OCR_DICT_FILE);
+        // cls is a quality-required piece (upside-down rows, ADR-MODEL-002
+        // calibration): all four artifacts must exist or OCR stays off.
+        if !(det.exists() && cls.exists() && rec.exists() && dict.exists()) {
+            return None;
         }
-        &text[..end]
+        match ps_model::PaddleOcr::open(&det, Some(&cls), &rec, &dict, 1) {
+            Ok(ocr) => Some(std::sync::Mutex::new(ocr)),
+            Err(e) => {
+                eprintln!("warn: ocr model open failed: {e}; photo OCR disabled");
+                None
+            }
+        }
     }
 
     /// Vector-plane embed+search on the ModelPool under deadline; any
@@ -305,7 +385,7 @@ impl Engine {
         let text = format!(
             "{}{}",
             VECTOR_QUERY_PREFIX,
-            Self::truncate_utf8(query, ps_model::MAX_EMBED_TEXT_BYTES / 2)
+            truncate_utf8(query, ps_model::MAX_EMBED_TEXT_BYTES / 2)
         );
         let top_k = top_k.min(ps_vectors::MAX_TOP_K);
         let task = move || -> Result<Vec<ps_vectors::VectorHit>, String> {
@@ -347,7 +427,7 @@ impl Engine {
         };
         let vectors = Arc::clone(vectors);
         let embedder = Arc::clone(embedder);
-        let text = Self::truncate_utf8(text, ps_model::MAX_EMBED_TEXT_BYTES).to_owned();
+        let text = truncate_utf8(text, ps_model::MAX_EMBED_TEXT_BYTES).to_owned();
         let task = move || -> Result<(), String> {
             let mut bge = embedder
                 .lock()
@@ -390,7 +470,7 @@ impl Engine {
                 .map(|(id, t)| {
                     (
                         *id,
-                        Self::truncate_utf8(t, ps_model::MAX_EMBED_TEXT_BYTES).to_owned(),
+                        truncate_utf8(t, ps_model::MAX_EMBED_TEXT_BYTES).to_owned(),
                     )
                 })
                 .collect();
@@ -1429,6 +1509,7 @@ impl Engine {
                     Arc::clone(&self.state),
                     Arc::clone(&self.textstore),
                     root_config,
+                    self.models.clone(),
                 ));
                 indexer.mark_needs_reconcile();
                 registry.insert(
@@ -1596,6 +1677,7 @@ impl Engine {
             Arc::clone(&self.state),
             Arc::clone(&self.textstore),
             IndexerConfig::default(),
+            None,
         );
         purger.purge()
     }
