@@ -13,6 +13,7 @@ members = [
     "crates/ps-vectors",
     "crates/ps-vectors-bench",
     "crates/ps-ocr-bench",
+    "crates/ps-asr",
     "crates/ps-search",
     "apps/ps-daemon",
     "apps/ps-cli",

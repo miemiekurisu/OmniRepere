@@ -3956,39 +3956,62 @@ MIT。[S43]
 
 # 44. ASR
 
-第一候选：
+第一候选（2026-09-10 修订，用户定案，实测见 ADR-MODEL-004）：
 
 ```text
-Whisper tiny
-Whisper base
+Dolphin-base 0.1B
+  40 东部语言 + 22 中文方言
+  Apache-2.0（代码+权重）
+  E-Branchformer encoder + joint CTC-Attention
+  内建 ASR/VAD/segmentation/LID
+  word timestamps（ASR range 结构依赖）
 ```
 
-OpenAI 官方明确：
+运行时（定案）：
 
 ```text
-code + model weights = MIT
+sherpa-onnx（Apache-2.0，Rust/C API，Win/Linux/macOS x64+arm64）
+  默认走 CTC 分支导出（.int8.onnx）
+Whisper tiny（MIT）降为 fallback/reference（whisper.cpp 路线）
+ORT-export 分支关闭：自回归解码在 CPU 不 viable（实测记录见 ADR-MODEL-003 §2）
 ```
 
-[S44]
-
-运行时比较：
+在媒体库实测（Windows x64，2026-09-10 窗口证据）：
 
 ```text
-whisper.cpp
-ORT-export if viable
-other commercial-clean CPU runtime
+中文说话（5.6s clip）RTF ≈ 0.025（2 线程）
+歌曲+伴奏（60s 段）RTF ≈ 0.053（2 线程）
+字级 timestamps 全覆盖；关键词召回可及（subtitle-grade vs search-grade 分界一致）
+peak RSS 175-403MB（随片段长度）
 ```
+
+证据路由（架构级）：
+
+```text
+Video → 有字幕（内嵌/.srt/.ass/.vtt）→ 直接索引字幕证据
+      → 无字幕/空洞 → VAD(Silero) → speech segments → ASR 补洞
+Audio → VAD → speech segments → ASR
+语言路由：字幕语言/元数据/前段语言/文件名/模型自带 LID
+（不默认引入独立 LID 模型；track 级语言状态缓存）
+```
+
+[S44] 保留为 Whisper fallback 的许可引证（OpenAI 官方 code + model weights = MIT；whisper.cpp/ggml = MIT）。
 
 目标指标：
 
 ```text
-Chinese Search Recall
+Audio Search Recall@K（第一质量指标）
+Keyword Recall / Named-entity Recall
+Timestamp accuracy
+WER/CER
 RTF
-CPU-hours/video-hour
-RSS
+CPU-seconds/speech-hour、/video-hour
+peak RSS、model resident RSS
+load/unload latency
+index bytes/media-hour
 ```
 
-选择 tiny/base 由本项目 Benchmark 决定。
+模型族由本项目 Benchmark 决定退化/路由（bake-off 候选定义见 ADR-MODEL-004）。
 
 ---
 
@@ -5533,8 +5556,8 @@ PP-OCR candidate
 ## Batch 3E
 
 ```text
-Silero VAD
-Whisper tiny/base
+Silero VAD（已落地 runtime，见 ADR-MODEL-003）
+Dolphin-base ASR（sherpa-onnx c-api，2026-09-10 进产品线，见 ADR-MODEL-004）
 ```
 
 ## Batch 3F

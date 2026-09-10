@@ -111,3 +111,29 @@ trait AsrBackend: Send + Sync {
 - SenseVoice：模型逐卡核查（未过前不进 BOM）
 - whisper：MIT（沿用）
 - speechbrain voxlingua107：Apache-2.0（暂不引入）
+
+## 8. 进入产品线（2026-09-10 追记，用户裁决）
+
+- **裁决**：Dolphin-base + sherpa-onnx CTC 分支正式进产品线；权威文档
+  §44 / Batch 3E 已按本 ADR 修订（Whisper 降 fallback）。
+- **Windows 实测（sherpa-onnx-offline CLI，2026-09-10）**：
+  - 中文说话 5.6s clip：RTF ≈ 0.025（2 线程）；模型载入 0.43s；
+    16 token timestamps 全覆盖；peak RSS 182MB。
+  - 歌声+伴奏 60s 段（张信哲《一个人沉默》24bit flac→16k mono）：
+    RTF ≈ 0.053；89 字级 timestamps 覆盖全时轴；peak RSS 403MB
+    （60s 特征驻留明显）；检索级关键词（眼泪/寂寞/遗憾/画面/触动）
+    全部在场，唱歌场景存在可预料 CER 混淆（subtitle-grade vs
+    search-grade 分界与 §2 指标族一致）。
+  - 线程缩放饱和快（1→2 线程最优，4 线程持平）→ 索引配置 2 线程。
+- **Crate 落地**：`crates/ps-asr`（本批提交）：
+  - runtime LoadLibraryExW(BIN 特搜索)/dlopen 加载器，无 import-lib
+    绑定；缺失/损坏 runtime = 结构化 `AsrError::{NotFound, Corrupt}`。
+  - 输入面 bounded：validate（文件存在/线程≤4）+ check_bounds
+    （[1600, 960_000] 样本、采样率 [8000,96000]、有限值）先进后出
+    FFI；wav 解析器纯 std、逐字节 bounds-check。
+  - sherpa 侧对 corrupt ONNX 抛 C++ 异常 abort 宿主——按
+    shipped-artifact 契约约束（模型包 sha256=MODEL_BOM 校验，用户
+    媒体永不直接进 c-api）；integration 用子进程隔离验证。
+  - 集成 5/5 绿（0.wav 中文参考 + 60s 真歌 + 结构化错误 + 子进程
+    边界）；单测 7/7 绿（config bands / utterance bounds / wav 解析
+    边界）。工程审计 `_tmp/audit/ps-asr/20260910.md`。

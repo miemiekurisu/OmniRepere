@@ -1,0 +1,50 @@
+{
+  "schema": "MODEL_BOM v1 (ADR-MODEL-004 §7 / AGENTS.md §39)",
+  "entries": [
+    {
+      "name": "bge-small-zh-v1.5",
+      "role": "text embedding (Batch 3B)",
+      "license": "MIT",
+      "files": [
+        "onnx_model.onnx",
+        "onnx_model_quantized.onnx",
+        "tokenizer.json"
+      ],
+      "sha256": "see _tmp/downloads/bge-small-zh-v1.5 mirrors; re-hash at 3F/Phase-3 exit",
+      "source": "hf-mirror.com/BAAI/bge-small-zh-v1.5",
+      "status": "working-cache only; BOM hash pending 3F exit"
+    },
+    {
+      "name": "silero-vad-v5",
+      "role": "voice activity detection (Batch 3E)",
+      "license": "MIT",
+      "files": ["onnx_model.onnx", "onnx_model_quantized.onnx"],
+      "sha256": "pending 3F exit re-hash",
+      "source": "hf-mirror.com/onnx-community/silero-vad",
+      "status": "production runtime wired (ADR-MODEL-003 §1)"
+    },
+    {
+      "name": "dolphin-base-ctc-multi-lang-int8",
+      "role": "offline ASR, CTC branch (Batch 3E/4B, ADR-MODEL-004)",
+      "license": "Apache-2.0 (code + weights; upstream DataoceanAI/Dolphin)",
+      "files": ["model.int8.onnx", "tokens.txt", "README.md"],
+      "sha256": "re-hash at 4B exit",
+      "source": "github.com/k2-fsa/sherpa-onnx release asr-models (2025-04-02 tarball)",
+      "constraint": "shipped-artifact contract: sha256-verified pack, user media never reaches sherpa c-api with unverified files"
+    },
+    {
+      "name": "sherpa-onnx 1.13.7 runtime (c-api)",
+      "role": "ASR/vad/tts serving library (Batch 3E FFI face)",
+      "license": "Apache-2.0",
+      "files": [
+        "sherpa-onnx-c-api.dll",
+        "onnxruntime.dll",
+        "onnxruntime_providers_shared.dll",
+        "include/sherpa-onnx/c-api/c-api.h"
+      ],
+      "sha256": "re-hash at 4B exit (dll × 3 + header)",
+      "source": "github.com/k2-fsa/sherpa-onnx release v1.13.7 win-x64-shared-MD-Release-no-tts",
+      "constraint": "runtime dlopen, structured error on missing/corrupt; abort-on-corrupt-onnx must stay confined to shipped-verified packs (integration test corrupt_onnx_is_confined_to_spawned_process)"
+    }
+  ]
+}

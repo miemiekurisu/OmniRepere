@@ -25,9 +25,7 @@ fn model() -> Option<PathBuf> {
 }
 
 fn encoder() -> Option<(SileroVad, &'static str)> {
-    let Some(path) = model() else {
-        return None;
-    };
+    let path = model()?;
     let variant = if path.to_string_lossy().contains("quantized") {
         "int8"
     } else {
@@ -109,7 +107,7 @@ fn vad_scan_splits_speech_ranges_monotonic() {
         assert!(segment.end > segment.start, "empty segment");
         assert!(
             segment.len() >= VAD_MIN_SEGMENT_SAMPLES
-                || (segment.len() < VAD_MIN_SEGMENT_SAMPLES && segment.len() == 0),
+                || (segment.len() < VAD_MIN_SEGMENT_SAMPLES && segment.is_empty()),
             "floor tie"
         );
         assert!(
