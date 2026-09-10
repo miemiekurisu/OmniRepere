@@ -101,4 +101,8 @@
 - [ ] sqlite-vec 把 0.1.9 初始化跑通后补测（打包问题已记录）；
 - [ ] `VECTOR_MIN_SIMILARITY` 用真实 BGE 向量正/负样本对重校（当前 0.45 是
       无 GT 窗口中值，PoC 数据 ~0.40 无关/~0.50 相关）；
-- [ ] tombstone 水位触发 auto-vacuum。
+- [x] tombstone 水位触发 auto-vacuum（2026-09-10 Windows d47805b 之后的
+      ps-vectors `tombstones()` + ps-engine `VACUUM_TOMBSTONE_THRESHOLD=64`
+      删除路径 inline 重写；语义断言 = 触发过 vacuum + 删除项不可再命中，
+      不承诺退出时零墓碑；`GetSystemTimes` 归属修正 Windows smoke 顺带
+      修复 Threading/FILETIME 签名）。

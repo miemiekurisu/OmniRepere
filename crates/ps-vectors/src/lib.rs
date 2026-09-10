@@ -218,6 +218,20 @@ impl FlatStore {
         self.len() == 0
     }
 
+    /// Rows physically present minus live ids (tombstones + stale
+    /// superseded upserts). One metadata probe + map snapshot — cheap
+    /// enough for the per-remove watermark check (ADR-VECTOR-001).
+    pub fn tombstones(&self) -> usize {
+        let row_len = (8 + 4 * self.dim) as u64;
+        let physical = std::fs::metadata(&self.path)
+            .map(|m| m.len())
+            .ok()
+            .and_then(|len| len.checked_sub(HEADER_LEN))
+            .map(|payload| payload / row_len)
+            .unwrap_or(0) as usize;
+        physical.saturating_sub(self.map.read().expect("map lock").len())
+    }
+
     /// Upserts one bounded, normalized vector row. Rejects all-zero
     /// vectors (no direction → no meaning) and wrong-dim input.
     pub fn upsert(&self, object_id: u64, vector: &[f32]) -> VectorResult<()> {
@@ -574,10 +588,31 @@ mod tests {
         assert!(store.remove(6).expect("remove"));
         assert!(!store.remove(99).expect("remove missing"));
         assert_eq!(store.len(), 1);
+        // physical rows = 3 (v1 stale + v2 live + v6 tombstoned)
+        assert_eq!(store.tombstones(), 2);
         let hits = store.search(&[0.0, 1.0], 8).expect("search");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].object_id, 5);
         assert!(approx(hits[0].similarity, 1.0));
+    }
+
+    #[test]
+    fn tombstones_count_stale_and_tombstoned_rows() {
+        let dir = tmp_dir("tombstones-count");
+        let path = dir.join("vectors.bin");
+        let store = FlatStore::open(&path, 1).expect("open");
+        assert_eq!(store.tombstones(), 0, "fresh store has none");
+        store.upsert(1, &[1.0]).expect("a");
+        store.upsert(2, &[1.0]).expect("b");
+        store
+            .upsert(1, &[0.5])
+            .expect("a overwrite -> one stale row");
+        store.remove(2).expect("tombstone b");
+        // physical rows 3, live ids {1}: 2 tombstone-ish rows
+        assert_eq!(store.tombstones(), 2);
+        store.vacuum().expect("vacuum");
+        assert_eq!(store.tombstones(), 0, "vacuum reclaims all");
+        assert_eq!(store.len(), 1);
     }
 
     #[test]

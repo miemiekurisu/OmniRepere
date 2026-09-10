@@ -282,6 +282,10 @@ const VECTOR_FUSE: f64 = 0.99;
 /// splits them. Batch 3B/3C recall GT corpus must re-calibrate this
 /// constant (user-level: below it, vector rows are noise, not recall).
 const VECTOR_MIN_SIMILARITY: f32 = 0.45;
+/// Tombstone watermark that triggers a vector-file rewrite: bounded by
+/// 64 stale rows (~130KB at dim=512) — small enough to keep the file
+/// compact, big enough that vacuum stays amortized, not per-op.
+const VACUUM_TOMBSTONE_THRESHOLD: usize = 64;
 
 /// Stable ObjectId derivation from a physical path (doc §34: identity is the
 /// physical path, hashed over raw OsStr bytes — never a lossy display string).
@@ -609,10 +613,19 @@ impl Engine {
 
     /// Tombstone one object's vector row (stale row leaves on vacuum).
     fn drop_object_vector(&self, object_id: u64) {
-        if let Some(vectors) = &self.vectors
-            && let Err(e) = vectors.remove(object_id)
-        {
+        let Some(vectors) = &self.vectors else {
+            return;
+        };
+        if let Err(e) = vectors.remove(object_id) {
             eprintln!("warn: vector remove skipped ({object_id}): {e}");
+            return;
+        }
+        // Tombstone watermark: amortize full-file rewrites under the
+        // write path, never per-op (ADR-VECTOR-001 §vacuum).
+        if vectors.tombstones() >= VACUUM_TOMBSTONE_THRESHOLD
+            && let Err(e) = vectors.vacuum()
+        {
+            eprintln!("warn: vector vacuum failed: {e} (will retry next threshold)");
         }
     }
 
@@ -2271,7 +2284,9 @@ mod tests {
         let ready =
             dir.join("onnx_model_quantized.onnx").exists() && dir.join("tokenizer.json").exists();
         if ready {
-            assert!(set_model_dir_override(dir), "model dir already pinned");
+            // First caller wins the OnceLock pin; later callers reuse the
+            // pinned dir (same artifacts path in this harness).
+            let _ = set_model_dir_override(dir);
             Some(MODEL_DIR_OVERRIDE.get().expect("pinned dir").clone())
         } else {
             None
@@ -2354,6 +2369,57 @@ mod tests {
             !hits.iter().any(|hit| hit.object_id == note_prefix),
             "tombstoned note still semantically hit: {hits:?}"
         );
+    });
+
+    timed_test!(vector_vacuum_watermark_reclaims_on_bulk_delete, 240, {
+        let Some(_dir) = model_artifacts() else {
+            eprintln!("skip: BGE model artifacts missing");
+            return;
+        };
+        let data_dir = tmp_dir("ps-engine", "vector-vacuum");
+        let engine = Engine::open(&data_dir).expect("engine opens");
+        let mut ids = Vec::new();
+        for i in 0..70u64 {
+            match engine.handle(Request::PutNote {
+                title: format!("vacuum note {i}"),
+                body: "bulk delete watermark body for vector vacuum test".into(),
+            }) {
+                Response::NoteStored { id } => ids.push(id),
+                other => panic!("put_note {i} failed: {other:?}"),
+            }
+        }
+        let path = data_dir.join("vectors.bin");
+        let row_len = (8 + 4 * ps_model::BGE_SMALL_ZH_V15_EMBED_DIM) as u64;
+        let physical_rows = |len: u64| (len.saturating_sub(16)) / row_len;
+        assert_eq!(
+            physical_rows(std::fs::metadata(&path).expect("vec file").len()),
+            70,
+            "no stale rows before deletes (each note fresh)"
+        );
+        for id in ids {
+            match engine.handle(Request::DeleteNote { id }) {
+                Response::Ack { .. } => {}
+                other => panic!("delete {id} failed: {other:?}"),
+            }
+        }
+        // After 70 tombstones the watermark (64) fired at least once: the
+        // rewrite removed every row not live at its trigger moment, so the
+        // file must end strictly smaller than the no-vacuum size, and no
+        // deleted note may remain searchable.
+        let final_len = std::fs::metadata(&path).expect("vec file").len();
+        assert!(
+            final_len < 16 + 70 * row_len,
+            "watermark vacuum must have rewritten the file: {final_len}"
+        );
+        match engine.handle(Request::Search {
+            query: "bulk body for vector vacuum".into(),
+            top_k: 10,
+        }) {
+            Response::SearchFound { hits, .. } => {
+                assert!(hits.is_empty(), "deleted notes still hit: {hits:?}")
+            }
+            other => panic!("search: {other:?}"),
+        }
     });
 
     timed_test!(vector_plane_absent_keeps_lexical_only, 60, {

@@ -73,23 +73,31 @@ mod imp {
     /// matches the Linux semantics (fraction of wall time all cores were
     /// busy over the sampled window).
     pub fn read_counters() -> Option<(u64, u64)> {
-        let mut idle = 0u64;
-        let mut kernel = 0u64;
-        let mut user = 0u64;
+        use windows_sys::Win32::Foundation::FILETIME;
+        let mut idle = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut kernel = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut user = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
         // SAFETY: plain FFI call with three out-parameters; no invariants
-        // beyond valid native integers. GetSystemTimes (Vista+) fills all
-        // three on success (BOOL != 0).
+        // beyond valid FILETIME addresses. GetSystemTimes (Vista+) fills
+        // all three on success (BOOL != 0). Note: windows-sys 0.60
+        // exports this under System::Threading, not SystemInformation.
         let ok = unsafe {
-            windows_sys::Win32::System::SystemInformation::GetSystemTimes(
-                &mut idle,
-                &mut kernel,
-                &mut user,
-            )
+            windows_sys::Win32::System::Threading::GetSystemTimes(&mut idle, &mut kernel, &mut user)
         };
         if ok == 0 {
             return None;
         }
-        Some((idle, kernel.saturating_add(user)))
+        let ticks = |f: FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
+        Some((ticks(idle), ticks(kernel).saturating_add(ticks(user))))
     }
 
     pub fn cpu_busy_percent(snapshot: &mut Option<(u64, u64)>) -> Option<f32> {
