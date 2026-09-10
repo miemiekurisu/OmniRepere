@@ -165,6 +165,7 @@ fn main() {
     // calibration phase consumes these; ADR-MODEL-002 § VECTOR_MIN_SIMILARITY).
     let mut bodies: Vec<String> = Vec::new();
     let mut has_text: Vec<bool> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
 
     for (run_no, path) in paths.iter().enumerate() {
         let warm = run_no < WARMUP;
@@ -252,7 +253,11 @@ fn main() {
             if !warm {
                 e2e_phase.record(ms);
                 bodies.push(ps_model_ocr_body(&lines));
-                has_text.push(!bodies.last().is_none_or(|b| b.is_empty()));
+                names.push(
+                    path.file_name()
+                        .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+                );
+                has_text.push(!bodies.last().cloned().unwrap_or_default().is_empty());
             }
         }
         if !warm {
@@ -318,7 +323,11 @@ fn main() {
     /// retrieval prefix) vs its own photo body; negatives = same queries vs
     /// every OTHER photo body. This is the exact band VECTOR_MIN_SIMILARITY
     /// gates at search time.
-    fn similarity_calibration(bodies: &[String], has_text: &[bool]) -> Option<String> {
+    fn similarity_calibration(
+        bodies: &[String],
+        has_text: &[bool],
+        names: &[String],
+    ) -> Option<String> {
         let bge_dir = std::path::Path::new("_tmp/downloads/bge-small-zh-v1.5");
         let mut bge = ps_model::BgeSmallZh::open(
             &bge_dir.join("onnx_model_quantized.onnx"),
@@ -389,8 +398,46 @@ fn main() {
         } else {
             "NOT separable — raise floor above neg_max or gate differently".to_owned()
         };
+        // per-photo table + top confusing cross pairs (evidence for the
+        // user request "文件名,我看看"): which photos actually group.
+        let mut photo_table = String::new();
+        for (slot, &full_idx) in idxs.iter().enumerate() {
+            if slot >= embeddings.len() {
+                break;
+            }
+            let body = &bodies[full_idx];
+            let first: String = body.lines().next().unwrap_or("").chars().take(24).collect();
+            photo_table.push_str(&format!(
+                "\n| {} | {} | {} |",
+                names.get(full_idx).map(String::as_str).unwrap_or("?"),
+                first,
+                body.chars().count()
+            ));
+        }
+        let mut pairs: Vec<(f32, usize, usize)> = Vec::new();
+        for (i, q) in query_embs.iter().enumerate() {
+            for (j, d) in embeddings.iter().enumerate() {
+                if i != j {
+                    let sim = cosine(q, d);
+                    if sim >= 0.45 {
+                        pairs.push((sim, i, j));
+                    }
+                }
+            }
+        }
+        pairs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        pairs.truncate(12);
+        let mut pair_table = String::new();
+        for (sim, i, j) in &pairs {
+            pair_table.push_str(&format!(
+                "\n| {:.3} | {}… | {} |",
+                sim,
+                clamp_utf8(&texts[*i], 18),
+                names.get(idxs[*j]).map(String::as_str).unwrap_or("?")
+            ));
+        }
         Some(format!(
-            "### Vector-threshold calibration ({} text photos, query-doc band)\npos min={pos_min:.3} p50={pos_p50:.3}; neg max={neg_max:.3} p95={neg_p95:.3}; separable={sep_ok}\nsuggested VECTOR_MIN_SIMILARITY = {suggested_placeholder}",
+            "### Vector-threshold calibration ({} text photos, query-doc band)\npos min={pos_min:.3} p50={pos_p50:.3}; neg max={neg_max:.3} p95={neg_p95:.3}; separable={sep_ok}\nsuggested VECTOR_MIN_SIMILARITY = {suggested_placeholder}\n\nPhotos used (name | first line | chars):\n| photo | first line | chars |\n|---|---|---|{photo_table}\n\nCross-photo hits at ≥0.45 (query of X → someone else's body):\n| sim | query(first-line-of) | hit photo |\n|---|---|---|{pair_table}",
             embeddings.len(),
             suggested_placeholder = suggested
         ))
@@ -462,7 +509,7 @@ fn main() {
             per_lib_p95 / 3600.0,
         ));
     }
-    if let Some(calib) = similarity_calibration(&bodies, &has_text) {
+    if let Some(calib) = similarity_calibration(&bodies, &has_text, &names) {
         out.push(calib);
     }
     let report = out.join("\n");

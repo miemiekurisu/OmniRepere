@@ -170,7 +170,13 @@ Option::zip move、NaN clamp;剩余风险:大量照片根的导入时长,速度�
 - **VECTOR_MIN_SIMILARITY 照片频带校准:召回面不可分**。16 张有字照片
   query-doc(self=带 BGE 检索指令前缀的自然语言 query,same corpus 引擎
   语义):pos min=0.411(median=0.498),neg max=0.559(p95=0.478),
-  separable=false。解释:数字扫描页类照片在此 BGE 版本下语义群心化
-  (doc-doc cross max 0.794 佐证);面向照片的向量召回在该语料上会产出
-  ~5-8%/query 噪声行,而其语义召回价(>lexical)未证。→ **取舍交用户**
-  (建议见下)。校准工件:`_tmp/bench-results/ocr-photo-3d-similarity.md`。
+  separable=false。解释(证据落档后再看):照片集 = iOS 截图类超短 OCR 文本
+  (1-339 字;首行单字符如「8」「头」「甲方!」),BGE 对几字符的字符串
+  基本是噪声段 — 单字 query 把 cross 带拖到 0.45-0.56;大文本块照片
+  (252-339 字截图)则成命中磁石(8 个他人 query 落其上)。此前
+  "数字扫描页"表述不准,以文件名/文本清单为准。此测量也受 query 模板
+  (首行截 12 字)影响,真实用户整句查询的行为待 GUI 上线实测。→
+  取舍交用户;倾向 C(照片仅 lexical)。证据:`_tmp/bench-results/
+  ocr-photo-3d-similarity.md`(含 16 张照片名/首行/字数与 ≥0.45 交叉对表)。
+  注:电报件截图(91-339 字)有真实语义内容,若用户裁决照片不进向量面,
+  语义检索可由 GUI 半径再评估。
