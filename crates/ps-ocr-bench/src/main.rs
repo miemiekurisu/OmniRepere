@@ -85,6 +85,18 @@ fn main() {
         .get(2)
         .and_then(|c| c.parse().ok())
         .unwrap_or(DEFAULT_COUNT);
+    // ORT intra-op threads per session (1 = previous baseline); the third
+    // CLI arg or PS_OCR_THREADS drives the 1/2/4/8 curve sweep.
+    let threads: usize = args
+        .get(3)
+        .and_then(|v| v.parse().ok())
+        .or_else(|| {
+            std::env::var("PS_OCR_THREADS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+        })
+        .unwrap_or(1)
+        .clamp(1, 8);
     let ocr_dir = std::env::var_os("PS_OCR_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| Path::new("_tmp").join("downloads").join("ppocrv4"));
@@ -96,10 +108,10 @@ fn main() {
     let cls_path = ocr_dir.join("ch_ppocr_mobile_v2.0_cls.onnx");
     let rec_path = ocr_dir.join("ch_PP-OCRv4_rec_infer.onnx");
     let keys_path = ocr_dir.join("ppocr_keys_v1.txt");
-    let mut det = PaddleOcrDet::open(&det_path, 1).expect("det session");
-    let mut cls = PaddleOcrCls::open(&cls_path, 1).expect("cls session");
-    let mut rec = PaddleOcrRec::open(&rec_path, &keys_path, 1).expect("rec session");
-    let mut e2e = PaddleOcr::open(&det_path, Some(&cls_path), &rec_path, &keys_path, 1)
+    let mut det = PaddleOcrDet::open(&det_path, threads).expect("det session");
+    let mut cls = PaddleOcrCls::open(&cls_path, threads).expect("cls session");
+    let mut rec = PaddleOcrRec::open(&rec_path, &keys_path, threads).expect("rec session");
+    let mut e2e = PaddleOcr::open(&det_path, Some(&cls_path), &rec_path, &keys_path, threads)
         .expect("pipeline session");
 
     // ------------------------------------------------------------------

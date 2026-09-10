@@ -86,6 +86,13 @@ pub fn set_model_dir_override(dir: PathBuf) -> bool {
 const OCR_GATE_ENV: &str = "PS_OCR";
 /// Env override for OCR artifact dir (tests pin the ppocrv4 dump).
 const OCR_DIR_ENV: &str = "PS_OCR_MODEL_DIR";
+/// OCR session thread budget (ORT intra-op, ADR-MODEL-002 thread curve):
+/// default 4 keeps OCR fast while leaving cores for queries/maintenance;
+/// `PS_OCR_THREADS=N` overrides, clamped to 1..=8.
+const OCR_THREADS_ENV: &str = "PS_OCR_THREADS";
+/// OCR default: 4 of 28 cores at the bench machine; the 1/2/4/8 sweep
+/// flattened after 4 (e2e p50 624→416→318→280ms), so 4 is the knee.
+const OCR_THREADS_DEFAULT: usize = 4;
 /// Process-wide OCR dir injection (test support; first writer wins).
 static OCR_DIR_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 /// PP-OCRv4 artifact names (MODEL_BOM.json hashes, ADR-MODEL-002).
@@ -365,7 +372,12 @@ impl Engine {
         if !(det.exists() && cls.exists() && rec.exists() && dict.exists()) {
             return None;
         }
-        match ps_model::PaddleOcr::open(&det, Some(&cls), &rec, &dict, 1) {
+        let threads = std::env::var(OCR_THREADS_ENV)
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(OCR_THREADS_DEFAULT)
+            .clamp(1, 8);
+        match ps_model::PaddleOcr::open(&det, Some(&cls), &rec, &dict, threads) {
             Ok(ocr) => Some(std::sync::Mutex::new(ocr)),
             Err(e) => {
                 eprintln!("warn: ocr model open failed: {e}; photo OCR disabled");

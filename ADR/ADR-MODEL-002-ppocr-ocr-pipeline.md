@@ -141,3 +141,10 @@ Option::zip move、NaN clamp;剩余风险:大量照片根的导入时长,速度�
 ### 后续(3D 路线 3/3)
 完整分阶段速度报告(50 张确定性采样,det/cls/rec/decode 分解,p50/p95,
 `_tmp/bench-results/ocr-photo-3d.md`)→ 交用户决定模型识别取舍矩阵。
+
+### 线程决策(2026-09-10 用户裁决后追记)
+- 用户否决降精度换速(1/4 缩解码):照片文字两极分化(截图/书页=高密度长尾,
+  识别质量不可让),解码保持全精度。
+- 引擎默认 ORT threads=4(`PS_OCR_THREADS` 覆盖,clamp 1..=8);实测曲线
+  (28 核机)见 `_tmp/bench-results/ocr-photo-3d.md`:e2e p50 624→416→318→280ms
+  (t1/2/4/8),t4 为拐点;det 423→181ms 受益最大。
