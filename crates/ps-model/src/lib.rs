@@ -205,6 +205,7 @@ impl TextEmbedder for BgeSmallZh {
 }
 
 pub mod ocr;
+pub mod vad;
 
 pub use ocr::{
     OcrError, OcrLine, OcrResult, PaddleOcr, PaddleOcrCls, PaddleOcrDet, PaddleOcrRec, TextBox,
