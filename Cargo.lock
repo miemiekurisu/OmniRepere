@@ -3891,6 +3891,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ps-ocr-bench"
+version = "0.1.0"
+dependencies = [
+ "ps-fs",
+ "ps-media",
+ "ps-model",
+]
+
+[[package]]
 name = "ps-search"
 version = "0.1.0"
 dependencies = [

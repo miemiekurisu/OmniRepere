@@ -1,0 +1,10 @@
+[package]
+name = "ps-ocr-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ps-model.workspace = true
+ps-fs.workspace = true
+ps-media.workspace = true
