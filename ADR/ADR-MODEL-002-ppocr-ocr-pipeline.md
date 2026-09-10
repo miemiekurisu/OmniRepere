@@ -148,3 +148,15 @@ Option::zip move、NaN clamp;剩余风险:大量照片根的导入时长,速度�
 - 引擎默认 ORT threads=4(`PS_OCR_THREADS` 覆盖,clamp 1..=8);实测曲线
   (28 核机)见 `_tmp/bench-results/ocr-photo-3d.md`:e2e p50 624→416→318→280ms
   (t1/2/4/8),t4 为拐点;det 423→181ms 受益最大。
+
+### CPU 忙闲门限(2026-09-10 用户第二次裁决)
+- **闲时 4 /忙时 2 /重负载 1**,判定信号 = 机器 CPU busy 采样(给其他高消耗
+  应用让路;导入 backlog 不算忙)。阈值:≥70% → t1;35–70% → t2;<35% → t4;
+  每张照片开始时采样一次,photo 内不变层。
+- 实现:`ps-exec::cpu_load`(/proc/stat 聚合行解析 + Δbusy;Windows
+  GetSystemTimes kernel 含 idle→(idle, kernel+user) 对齐语义;未知平台
+  None→t4 保守)→ `engine::OcrTiers`:三层会话(t1 启动时验证性预开,
+  fail-closed 门禁不变;t2/t4 惰性开);`TierSession::Dead` 缓存失效层
+  (坏工件不 panic,indexer 该照片 metadata-only);tier 层失败回落 t0 实
+  会话;guard 返回跨 root indexer 并发时仍单飞。
+- OCR_THREADS env 随单会话设计删除;ps-ocr-bench 保留 threads 参数供曲线。

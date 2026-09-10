@@ -89,9 +89,9 @@ const OCR_DIR_ENV: &str = "PS_OCR_MODEL_DIR";
 /// OCR session thread budget (ORT intra-op, ADR-MODEL-002 thread curve):
 /// default 4 keeps OCR fast while leaving cores for queries/maintenance;
 /// `PS_OCR_THREADS=N` overrides, clamped to 1..=8.
-const OCR_THREADS_ENV: &str = "PS_OCR_THREADS";
 /// OCR default: 4 of 28 cores at the bench machine; the 1/2/4/8 sweep
 /// flattened after 4 (e2e p50 624→416→318→280ms), so 4 is the knee.
+/// Retained as the idle-tier width; the busy tiers are 2 and 1 below.
 const OCR_THREADS_DEFAULT: usize = 4;
 /// Process-wide OCR dir injection (test support; first writer wins).
 static OCR_DIR_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -100,12 +100,168 @@ const OCR_DET_FILE: &str = "ch_PP-OCRv4_det_infer.onnx";
 const OCR_CLS_FILE: &str = "ch_ppocr_mobile_v2.0_cls.onnx";
 const OCR_REC_FILE: &str = "ch_PP-OCRv4_rec_infer.onnx";
 const OCR_DICT_FILE: &str = "ppocr_keys_v1.txt";
+/// CPU-busy throttle bands the user ruled (2026-09-10: 闲时 4,忙时让路):
+/// ≥70% busy → single-thread tier (yield to other heavy apps), 35..70%
+/// → 2-thread tier, <35% (or unknown) → 4-thread tier. Windows span
+/// photo-to-photo (~0.3-1s); banded decisions are coarse on purpose.
+const OCR_BUSY_HEAVY: f32 = 0.70;
+const OCR_BUSY_LIGHT: f32 = 0.35;
 
-/// Shared model plane handed to every indexer: the OCR session plus the
-/// BGE/FlatStore pair for the vector projection of OCR'd photo text. Built
-/// once per engine; ps_model sessions are single-threaded (threads=1).
+/// One PP-OCR artifact set; the same set opens per-tier sessions lazily
+/// so a permanently-busy machine never pays idle-tier RAM.
+struct OcrArtifacts {
+    det: PathBuf,
+    cls: PathBuf,
+    rec: PathBuf,
+    dict: PathBuf,
+}
+
+/// Three-tier OCR sessions (threads 1/2/4) with a CPU-busy gate sampled
+/// at each photo start (ADR-MODEL-002 thread-curve record). Tier
+/// sessions open lazily on first use of that load band.
+pub struct OcrTiers {
+    artifacts: OcrArtifacts,
+    last_snapshot: std::sync::Mutex<Option<(u64, u64)>>,
+    tiers: [std::sync::OnceLock<TierSession>; 3],
+}
+
+/// One lazily-opened OCR tier: `Dead` caches a failed open so a broken
+/// artifact degrades to metadata-only reads instead of re-parsing ONNX
+/// on every photo (bounded failure cost, AGENTS §bounded retries).
+enum TierSession {
+    Live(std::sync::Mutex<ps_model::PaddleOcr>),
+    Dead,
+}
+
+impl TierSession {
+    fn guard(&self) -> Option<std::sync::MutexGuard<'_, ps_model::PaddleOcr>> {
+        match self {
+            TierSession::Live(session) => session.lock().ok(),
+            TierSession::Dead => None,
+        }
+    }
+}
+
+impl OcrTiers {
+    /// Test injection: seeds tier 0 with a pre-built session (artifact
+    /// paths empty — heavier tiers would fail open and fall back here).
+    #[doc(hidden)]
+    pub fn for_tests(seed: ps_model::PaddleOcr) -> Self {
+        let tiers = [
+            std::sync::OnceLock::new(),
+            std::sync::OnceLock::new(),
+            std::sync::OnceLock::new(),
+        ];
+        tiers[0]
+            .set(TierSession::Live(std::sync::Mutex::new(seed)))
+            .ok();
+        Self {
+            artifacts: OcrArtifacts {
+                det: PathBuf::new(),
+                cls: PathBuf::new(),
+                rec: PathBuf::new(),
+                dict: PathBuf::new(),
+            },
+            last_snapshot: std::sync::Mutex::new(None),
+            tiers,
+        }
+    }
+
+    /// Opens and validates the artifact set with the threads=1 session at
+    /// engine start: a corrupt ONNX keeps OCR off (fail-closed, as before
+    /// tiers), and the live session seeds tier 0 as the pick fallback.
+    fn open_validated(det: PathBuf, cls: PathBuf, rec: PathBuf, dict: PathBuf) -> Option<Self> {
+        let seed = ps_model::PaddleOcr::open(&det, Some(&cls), &rec, &dict, 1).ok()?;
+        let tiers = [
+            std::sync::OnceLock::new(),
+            std::sync::OnceLock::new(),
+            std::sync::OnceLock::new(),
+        ];
+        tiers[0]
+            .set(TierSession::Live(std::sync::Mutex::new(seed)))
+            .ok()?;
+        Some(Self {
+            artifacts: OcrArtifacts {
+                det,
+                cls,
+                rec,
+                dict,
+            },
+            last_snapshot: std::sync::Mutex::new(None),
+            tiers,
+        })
+    }
+
+    /// Pure tier mapping (kept total): unknown load stays idle-band.
+    /// Band edges include the boundary value: exactly 0.70 busy → tier 1.
+    pub(crate) fn tier_index(busy: Option<f32>) -> usize {
+        match busy {
+            Some(p) if p >= OCR_BUSY_HEAVY => 0, // threads=1, heavy yield
+            Some(p) if p >= OCR_BUSY_LIGHT => 1, // threads=2
+            _ => 2,                              // threads=4, idle or unknown
+        }
+    }
+
+    fn threads_of(idx: usize) -> usize {
+        [1, 2, OCR_THREADS_DEFAULT][idx.min(2)]
+    }
+
+    fn sample_busy(&self) -> Option<f32> {
+        let mut snapshot = self
+            .last_snapshot
+            .lock()
+            .map_err(|_| "ocr throttle poisoned".to_owned())
+            .ok()?;
+        ps_exec::cpu_load::cpu_busy_percent(&mut snapshot)
+    }
+
+    /// Picks the session for one photo: CPU sample at this instant, no
+    /// re-tier mid-photo. A heavier tier that fails to open (mid-life
+    /// artifact swap) degrades to the tier-0 session validated at engine
+    /// start; a poisoned guard degrades to None (caller counts ocr_errors
+    /// and photos go metadata-only that pass). Returning the guard keeps
+    /// OCR single-flight even when several root indexers run in parallel.
+    pub fn pick(&self) -> Option<std::sync::MutexGuard<'_, ps_model::PaddleOcr>> {
+        let idx = Self::tier_index(self.sample_busy()).min(2);
+        if idx != 0 {
+            let cell = self.tiers[idx].get_or_init(|| {
+                let threads = Self::threads_of(idx);
+                match ps_model::PaddleOcr::open(
+                    &self.artifacts.det,
+                    Some(&self.artifacts.cls),
+                    &self.artifacts.rec,
+                    &self.artifacts.dict,
+                    threads,
+                ) {
+                    Ok(session) => TierSession::Live(std::sync::Mutex::new(session)),
+                    Err(e) => {
+                        tracing::debug!(tier = idx, error = %e, "ocr tier open failed");
+                        TierSession::Dead
+                    }
+                }
+            });
+            if let Some(guard) = cell.guard() {
+                return Some(guard);
+            }
+            // Dead tier → validated tier-0 seed (true invariant: seeded
+            // live at engine start and lives with the engine).
+            return self.tiers[0].get().expect("tier-0 seeded at open").guard();
+        }
+        self.tiers[0]
+            .get_or_init(|| {
+                // unreachable in practice (seeded at open); defensive
+                // closure keeps pick total if tiers ever become lazy-only
+                TierSession::Dead
+            })
+            .guard()
+    }
+}
+
+/// Shared model plane handed to every indexer: the tiered OCR sessions
+/// plus the BGE/FlatStore pair for the vector projection of OCR'd photo
+/// text. Built once per engine.
 pub struct ModelPlane {
-    pub ocr: Option<std::sync::Mutex<ps_model::PaddleOcr>>,
+    pub ocr: Option<OcrTiers>,
     pub bge: Arc<std::sync::Mutex<ps_model::BgeSmallZh>>,
     pub vectors: Arc<ps_vectors::FlatStore>,
 }
@@ -354,7 +510,7 @@ impl Engine {
     /// (lexical-only photos, normal) or when a session open failed (warn;
     /// photos degrade to metadata-only, never panic the daemon). Default
     /// artifact dir hangs off `data_dir/model/ppocr`, never the cwd.
-    fn open_ocr(data_dir: &Path) -> Option<std::sync::Mutex<ps_model::PaddleOcr>> {
+    fn open_ocr(data_dir: &Path) -> Option<OcrTiers> {
         if std::env::var_os(OCR_GATE_ENV).is_some_and(|v| v == "0") {
             return None;
         }
@@ -372,18 +528,11 @@ impl Engine {
         if !(det.exists() && cls.exists() && rec.exists() && dict.exists()) {
             return None;
         }
-        let threads = std::env::var(OCR_THREADS_ENV)
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(OCR_THREADS_DEFAULT)
-            .clamp(1, 8);
-        match ps_model::PaddleOcr::open(&det, Some(&cls), &rec, &dict, threads) {
-            Ok(ocr) => Some(std::sync::Mutex::new(ocr)),
-            Err(e) => {
-                eprintln!("warn: ocr model open failed: {e}; photo OCR disabled");
-                None
-            }
-        }
+        let Some(tiers) = OcrTiers::open_validated(det, cls, rec, dict) else {
+            eprintln!("warn: ocr model open failed; photo OCR disabled");
+            return None;
+        };
+        Some(tiers)
     }
 
     /// Vector-plane embed+search on the ModelPool under deadline; any
@@ -2128,6 +2277,27 @@ mod tests {
             None
         }
     }
+
+    timed_test!(ocr_tier_mapping_bands, 5, {
+        // user-ruled bands (2026-09-10): <35% → 4 threads, 35..70% → 2,
+        // ≥70% → 1; boundary values belong to the busier tier.
+        assert_eq!(OcrTiers::tier_index(Some(0.0)), 2);
+        assert_eq!(OcrTiers::tier_index(Some(0.349)), 2);
+        assert_eq!(OcrTiers::tier_index(Some(0.35)), 1);
+        assert_eq!(OcrTiers::tier_index(Some(0.699)), 1);
+        assert_eq!(OcrTiers::tier_index(Some(0.70)), 0);
+        assert_eq!(OcrTiers::tier_index(Some(1.0)), 0);
+        assert_eq!(
+            OcrTiers::tier_index(None),
+            2,
+            "no sample (first photo / unsupported OS) → idle band"
+        );
+        assert_eq!(
+            OcrTiers::tier_index(Some(f32::NAN)),
+            2,
+            "NaN comparisons are false → idle band, never a middle/upper tier"
+        );
+    });
 
     timed_test!(vector_plane_semantic_note_hit_and_persist, 120, {
         let Some(_dir) = model_artifacts() else {

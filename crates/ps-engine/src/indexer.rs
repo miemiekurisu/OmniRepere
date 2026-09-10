@@ -1139,12 +1139,12 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             }
         };
         let (w, h, rgb) = frame;
-        let session = ocr
-            .lock()
-            .map_err(|_| self.ocr_errors.fetch_add(1, Ordering::Relaxed));
-        let mut session = match session {
-            Ok(s) => s,
-            Err(_) => return Some(Vec::new()),
+        // Tier pick samples CPU at this instant (4/2/1 bands, ADR). A
+        // Dead tier falls back to the validated seed inside pick; a
+        // poisoned guard counts as an ocr error and degrades this photo.
+        let Some(mut session) = ocr.pick() else {
+            self.ocr_errors.fetch_add(1, Ordering::Relaxed);
+            return Some(Vec::new());
         };
         let lines = match session.recognize(
             usize::try_from(h).unwrap_or(0),
@@ -2592,7 +2592,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         Indexer<ObjBackend, ContentBackend>,
         std::sync::Arc<crate::ModelPlane>,
     )> {
-        use crate::ModelPlane;
+        use crate::{ModelPlane, OcrTiers};
         let pp = ppocr_artifacts()?;
         let bge = bge_dir()?;
         let dir = tmp_dir("ocr-plane-stores", name);
@@ -2616,7 +2616,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         )
         .expect("flat store opens");
         let plane = Arc::new(ModelPlane {
-            ocr: if ocr_on { Some(Mutex::new(ocr)) } else { None },
+            ocr: ocr_on.then(|| OcrTiers::for_tests(ocr)),
             bge: Arc::new(Mutex::new(bge)),
             vectors: Arc::new(store),
         });
@@ -2675,8 +2675,8 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             .ocr
             .as_ref()
             .expect("ocr session present")
-            .lock()
-            .expect("session")
+            .pick()
+            .expect("tier session")
             .recognize(
                 usize::try_from(h).unwrap_or(0),
                 usize::try_from(w).unwrap_or(0),

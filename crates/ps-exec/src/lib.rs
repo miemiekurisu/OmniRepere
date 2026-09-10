@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
+pub mod cpu_load;
+
 /// Hard quotas for the four logical pools. One process spawns exactly
 /// `threads * 4` service threads at most, regardless of roots/clients.
 #[derive(Debug)]
