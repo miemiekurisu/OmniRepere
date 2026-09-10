@@ -160,3 +160,17 @@ Option::zip move、NaN clamp;剩余风险:大量照片根的导入时长,速度�
   (坏工件不 panic,indexer 该照片 metadata-only);tier 层失败回落 t0 实
   会话;guard 返回跨 root indexer 并发时仍单飞。
 - OCR_THREADS env 随单会话设计删除;ps-ocr-bench 保留 threads 参数供曲线。
+
+### 遗留验证两连(2026-09-10,第三轮)
+- **sqlite-vec 0.1.9 runtime 验证:FAIL,不引入**。同一 GT(FlatExact top-10)
+  下 recall@10 = 0.48(brute force 本应为 1.0);probe 显示 top-1 id 与 GT
+  一致但 distance 语义错乱(cos 0.83 → 返回 16.4,L2² 应 0.34)。FlatExact
+  无准确率缺陷且 p50 17ms vs 15ms 无显著差距 → 决议维持单一 FlatExact。
+  证据:ps-vectors-bench probe 行 runs(写入向量 bake-off 记录)。
+- **VECTOR_MIN_SIMILARITY 照片频带校准:召回面不可分**。16 张有字照片
+  query-doc(self=带 BGE 检索指令前缀的自然语言 query,same corpus 引擎
+  语义):pos min=0.411(median=0.498),neg max=0.559(p95=0.478),
+  separable=false。解释:数字扫描页类照片在此 BGE 版本下语义群心化
+  (doc-doc cross max 0.794 佐证);面向照片的向量召回在该语料上会产出
+  ~5-8%/query 噪声行,而其语义召回价(>lexical)未证。→ **取舍交用户**
+  (建议见下)。校准工件:`_tmp/bench-results/ocr-photo-3d-similarity.md`。

@@ -256,10 +256,14 @@ fn sqlite_vec_run(
     }
     let build_s = started.elapsed().as_secs_f64();
     let mut lat = Vec::with_capacity(queries.len());
-    let mut ids = Vec::with_capacity(queries.len());
+    let mut ids: Vec<Vec<u64>> = Vec::with_capacity(queries.len());
+    let mut probe_ids: Vec<Vec<u64>> = Vec::new();
+    let mut probe_dists: Vec<Vec<f64>> = Vec::new();
     {
         let mut stmt = conn
-            .prepare("SELECT rowid FROM v WHERE embedding MATCH ? ORDER BY distance LIMIT 10")
+            .prepare(
+                "SELECT rowid, distance FROM v WHERE embedding MATCH ? ORDER BY distance LIMIT 10",
+            )
             .map_err(|e| format!("knn prep: {e}"))?;
         for q in queries {
             let mut blob = Vec::with_capacity(DIM * 4);
@@ -268,17 +272,36 @@ fn sqlite_vec_run(
             }
             let t = Instant::now();
             let rows = stmt
-                .query_map([blob], |r| r.get::<_, i64>(0))
+                .query_map([blob], |r| {
+                    Ok((
+                        u64::try_from(r.get::<_, i64>(0)?).unwrap_or(u64::MAX),
+                        r.get::<_, f64>(1)?,
+                    ))
+                })
                 .map_err(|e| format!("knn run: {e}"))?;
-            let row_ids: Vec<u64> = rows
-                .filter_map(|r| r.ok())
-                .map(|id| u64::try_from(id).unwrap_or(u64::MAX))
-                .collect();
+            let row_ids: Vec<(u64, f64)> = rows.filter_map(|r| r.ok()).collect();
             lat.push(t.elapsed().as_secs_f64() * 1000.0);
-            ids.push(row_ids);
+            probe_ids.push(row_ids.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+            probe_dists.push(row_ids.iter().map(|(_, d)| *d).collect::<Vec<_>>());
+            ids.push(row_ids.iter().map(|(id, _)| *id).collect::<Vec<_>>());
         }
     }
     let rec = recall_at_k(gt, &ids);
+    // correctness probe: GT-best distance vs sqlite's returned best
+    {
+        let q = &queries[0][..];
+        let best = &corpus[gt[0][0] as usize];
+        let dot: f32 = q.iter().zip(best.iter()).map(|(a, b)| a * b).sum();
+        let na: f32 = q.iter().map(|a| a * a).sum::<f32>().sqrt();
+        let nb: f32 = best.iter().map(|a| a * a).sum::<f32>().sqrt();
+        println!(
+            "probe gt_id0={:?} gt_dist={:.4}; sqlite_top3_ids={:?} dists={:?}",
+            gt[0][0],
+            1f32 - dot / (na * nb),
+            probe_ids[0].iter().take(3).collect::<Vec<_>>(),
+            probe_dists[0].iter().take(3).collect::<Vec<_>>(),
+        );
+    }
     Ok((build_s, lat, rec, 0))
 }
 

@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use ps_fs::{ScanLimits, ScanVisitor, ScannedFile, scan_tree};
+use ps_model::TextEmbedder as _;
 use ps_model::ocr::PaddleOcr;
 use ps_model::ocr::{PaddleOcrCls, PaddleOcrDet, PaddleOcrRec};
 
@@ -160,6 +161,10 @@ fn main() {
     let mut chars_per_photo = Phase::default();
     let mut measured = 0usize;
     let mut skipped = 0usize;
+    // OCR'd photo bodies + kept-order sampling bookkeeping (similarity
+    // calibration phase consumes these; ADR-MODEL-002 § VECTOR_MIN_SIMILARITY).
+    let mut bodies: Vec<String> = Vec::new();
+    let mut has_text: Vec<bool> = Vec::new();
 
     for (run_no, path) in paths.iter().enumerate() {
         let warm = run_no < WARMUP;
@@ -243,10 +248,11 @@ fn main() {
                 .recognize(h, w, &rgb)
                 .map_err(|e| format!("e2e {} : {e}", path.display()))
                 .expect("recognize");
-            let _ = lines;
             let ms = t.elapsed().as_secs_f64() * 1000.0;
             if !warm {
                 e2e_phase.record(ms);
+                bodies.push(ps_model_ocr_body(&lines));
+                has_text.push(!bodies.last().is_none_or(|b| b.is_empty()));
             }
         }
         if !warm {
@@ -260,6 +266,135 @@ fn main() {
         }
     }
     println!();
+
+    /// Joins an e2e OCR run's lines to the exact TextStore body the indexer
+    /// would persist (conf-floor filtering belongs to the engine; for the
+    /// similarity calibration the raw join matches the vector-row content).
+    fn query_of_body(body: &str) -> String {
+        let first = body.lines().next().unwrap_or(body);
+        let short: String = first.chars().take(12).collect();
+        format!("{BGE_QUERY_PREFIX}帮我找里面有「{short}」的照片")
+    }
+    fn ps_model_ocr_body(lines: &[(ps_model::ocr::TextBox, ps_model::ocr::OcrLine)]) -> String {
+        lines
+            .iter()
+            .filter(|(_, line)| line.conf >= 0.5)
+            .map(|(_, line)| line.text.trim().to_owned())
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// UTF-8-safe byte clamp at `max_bytes` (mirrors engine truncate_utf8).
+    fn clamp_utf8(text: &str, max_bytes: usize) -> &str {
+        if text.len() <= max_bytes {
+            return text;
+        }
+        let mut end = max_bytes;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        &text[..end]
+    }
+
+    /// Cosine similarity helper (same convention as FlatStore).
+    fn cosine(a: &[f32], b: &[f32]) -> f32 {
+        let dot: f32 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
+        let na: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let nb: f32 = b.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if na <= 0.0 || nb <= 0.0 {
+            0.0
+        } else {
+            dot / (na * nb)
+        }
+    }
+
+    /// Query prefix mirrors ps-engine VECTOR_QUERY_PREFIX (BGE card
+    /// convention: queries carry it, documents are embedded raw).
+    const BGE_QUERY_PREFIX: &str = "为这个句子生成表示以用于检索相关文章：";
+
+    /// Similarity calibration over the sampled photo set (gated at ≥8
+    /// text-bearing photos): positives = natural-language query (with the BGE
+    /// retrieval prefix) vs its own photo body; negatives = same queries vs
+    /// every OTHER photo body. This is the exact band VECTOR_MIN_SIMILARITY
+    /// gates at search time.
+    fn similarity_calibration(bodies: &[String], has_text: &[bool]) -> Option<String> {
+        let bge_dir = std::path::Path::new("_tmp/downloads/bge-small-zh-v1.5");
+        let mut bge = ps_model::BgeSmallZh::open(
+            &bge_dir.join("onnx_model_quantized.onnx"),
+            &bge_dir.join("tokenizer.json"),
+            1,
+        )
+        .ok()?;
+        let idxs: Vec<usize> = has_text
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &t)| t.then_some(i))
+            .collect();
+        if idxs.len() < 8 {
+            return None;
+        }
+        // bounded: at most the first 16 text-bearing photos
+        let idxs = &idxs[..idxs.len().min(16)];
+        let half = ps_model::MAX_EMBED_TEXT_BYTES / 2;
+        let texts: Vec<String> = idxs
+            .iter()
+            .map(|&i| clamp_utf8(&bodies[i], half).to_owned())
+            .collect();
+        let embeddings: Vec<Vec<f32>> = texts
+            .iter()
+            .filter_map(|text| {
+                let refs = [text.as_str()];
+                bge.embed(&refs)
+                    .ok()
+                    .and_then(|rows| rows.into_iter().next().filter(|v| !v.is_empty()))
+            })
+            .collect();
+        if embeddings.len() < 2 {
+            return None;
+        }
+        let queries: Vec<String> = texts.iter().map(|t| query_of_body(t)).collect();
+        let query_embs: Vec<Vec<f32>> = queries
+            .iter()
+            .filter_map(|q| {
+                let refs = [q.as_str()];
+                bge.embed(&refs)
+                    .ok()
+                    .and_then(|rows| rows.into_iter().next().filter(|v| !v.is_empty()))
+            })
+            .collect();
+        let mut pos = Vec::new();
+        let mut neg = Vec::new();
+        for (i, q) in query_embs.iter().enumerate() {
+            for (j, d) in embeddings.iter().enumerate() {
+                let sim = cosine(q, d);
+                if i == j {
+                    pos.push(sim);
+                } else {
+                    neg.push(sim);
+                }
+            }
+        }
+        pos.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        neg.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let pos_min = pos.first().copied().unwrap_or(0.0);
+        let pos_p50 = pos[pos.len().saturating_sub(1) / 2];
+        let neg_max = neg.last().copied().unwrap_or(0.0);
+        let neg_p95 =
+            neg[(((neg.len() as f64) * 0.95).round() as usize).min(neg.len().saturating_sub(1))];
+        let sep_ok = pos_min > neg_max;
+        let suggested = if sep_ok {
+            let mid = (pos_min + neg_max) / 2.0;
+            format!("{:.2}", (mid * 100.0).round() / 100.0)
+        } else {
+            "NOT separable — raise floor above neg_max or gate differently".to_owned()
+        };
+        Some(format!(
+            "### Vector-threshold calibration ({} text photos, query-doc band)\npos min={pos_min:.3} p50={pos_p50:.3}; neg max={neg_max:.3} p95={neg_p95:.3}; separable={sep_ok}\nsuggested VECTOR_MIN_SIMILARITY = {suggested_placeholder}",
+            embeddings.len(),
+            suggested_placeholder = suggested
+        ))
+    }
 
     // ------------------------------------------------------------------
     // Warm-stability: the calibrated sample, repeated back-to-back.
@@ -326,6 +461,9 @@ fn main() {
             per_lib / 3600.0,
             per_lib_p95 / 3600.0,
         ));
+    }
+    if let Some(calib) = similarity_calibration(&bodies, &has_text) {
+        out.push(calib);
     }
     let report = out.join("\n");
     println!("{report}");
