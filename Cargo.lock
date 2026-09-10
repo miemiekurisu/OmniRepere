@@ -3883,6 +3883,7 @@ dependencies = [
 name = "ps-model"
 version = "0.1.0"
 dependencies = [
+ "image",
  "ndarray",
  "ort",
  "thiserror 2.0.20",
