@@ -7,3 +7,6 @@ license.workspace = true
 [dependencies]
 windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
 libc = "0.2"
+
+[dev-dependencies]
+ps-media = { path = "../ps-media" }

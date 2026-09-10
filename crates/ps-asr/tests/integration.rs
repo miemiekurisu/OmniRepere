@@ -150,3 +150,49 @@ fn transcribes_real_song_slice_60s() {
     );
     assert!(backend.available());
 }
+
+/// Batch 3E-3a vertical: ps-media decode (real 24-bit FLAC) -> Dolphin.
+/// Need `song.flac` next to the ffmpeg slice (dev artifact from the
+/// 2026-09-10 session), i.e. the raw user file, plus the dolphin pack.
+#[test]
+fn decodes_real_flac_24bit_48k_then_transcribes() {
+    let Some(dol) = dolphin_dir() else {
+        eprintln!("skip: PS_ASR_DOLPHIN_DIR not set");
+        return;
+    };
+    let flac = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../_tmp/dolphin-test/song.flac");
+    if !flac.is_file() {
+        eprintln!("skip: raw flac not present");
+        return;
+    }
+    // 24-bit/48 kHz stereo real song into the usual 16k mono cap.
+    let dec = ps_media::audio::decode_to_mono_f32(&flac, 16_000, 60 * 16_000).expect("decodes");
+    assert_eq!(dec.target_rate, 16_000);
+    assert_eq!(dec.samples.len(), 60 * 16_000, "borrowed 60s fully");
+    assert!(dec.truncated, "song is longer than the 60s cap");
+    assert!(
+        dec.samples.iter().take(16000).any(|s| s.abs() > 1e-4),
+        "stream reads as digital silence"
+    );
+    let backend = DolphinBackend::new(make_cfg(&dol)).expect("backend opens");
+    let out = backend
+        .transcribe(&dec.samples, 16_000)
+        .expect("transcribe");
+    assert!(!out.text.is_empty(), "empty transcript: {out:?}");
+    assert!(
+        out.tokens.len() > 30,
+        "timestamp density: {}",
+        out.tokens.len()
+    );
+    // Pipeline-level probe (Recognition-quality regression is the 3E
+    // exit recall corpus, not this test): with singing-induced CER the
+    // exact keyword set is unstable, so require at least one lyric
+    // keyword plus overall text volume.
+    let probes = ["沉默", "影子", "属于", "故事", "爱的"];
+    let hits = probes.iter().filter(|kw| out.text.contains(**kw)).count();
+    assert!(
+        hits >= 1 && out.text.chars().count() > 40,
+        "expected ≥1 lyric keyword of {probes:?} in: {}",
+        out.text
+    );
+}
