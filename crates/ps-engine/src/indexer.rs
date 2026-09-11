@@ -3160,21 +3160,36 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         let vectors = _plane.vectors.len();
         eprintln!(
             "lane-branch: detector={}",
-            if _plane.det.is_some() { "live" } else { "absent" }
+            if _plane.det.is_some() {
+                "live"
+            } else {
+                "absent"
+            }
         );
         if _plane.det.is_none() {
             // No OCR session, no detector: pre-3F semantics — metadata-only.
             assert_eq!(record.seg_count, 0, "plane-less photo stays metadata-only");
             let stats = indexer.content_backend.stats().unwrap();
             assert_eq!(stats.doc_count, 0, "no segment docs without lanes");
-            assert!(indexer.textstore.get(ContentId(obj_id)).unwrap_or_default().is_empty(), "no body");
+            assert!(
+                indexer
+                    .textstore
+                    .get(ContentId(obj_id))
+                    .unwrap_or_default()
+                    .is_empty(),
+                "no body"
+            );
             assert_eq!(vectors, 0, "no vector row without OCR text");
             assert_eq!(indexer.ocr_errors(), 0);
             assert_eq!(indexer.l1_errors(), 0);
             return;
         }
         // L1 live: photo carries only canonical concept segments.
-        assert!(record.seg_count >= 1, "concept segments present: {}", record.seg_count);
+        assert!(
+            record.seg_count >= 1,
+            "concept segments present: {}",
+            record.seg_count
+        );
         let stats = indexer.content_backend.stats().unwrap();
         assert!(stats.doc_count >= 1, "concept segment docs exist");
         let body = indexer.textstore.get(ContentId(obj_id)).unwrap_or_default();
@@ -3190,10 +3205,19 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
                 (0.5..=1.0).contains(&score),
                 "concept line score in floor..1: {line:?}"
             );
-            assert!(parts.next().is_some_and(|zh| !zh.is_empty()), "zh alias: {line:?}");
-            assert!(parts.next().is_some_and(|en| !en.is_empty()), "en label: {line:?}");
+            assert!(
+                parts.next().is_some_and(|zh| !zh.is_empty()),
+                "zh alias: {line:?}"
+            );
+            assert!(
+                parts.next().is_some_and(|en| !en.is_empty()),
+                "en label: {line:?}"
+            );
         }
-        assert_eq!(vectors, 0, "concepts never ride the calibrated vector plane");
+        assert_eq!(
+            vectors, 0,
+            "concepts never ride the calibrated vector plane"
+        );
         assert_eq!(indexer.ocr_errors(), 0);
         assert_eq!(indexer.l1_errors(), 0);
     });
