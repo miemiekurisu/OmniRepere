@@ -149,6 +149,29 @@ image[1,3,416,416] + scale_factor[1,2] → [100,6]+[1])。
   concept 段落地,无向量行,det absent → 3F 前语义不变)。
 - 后续(§5):concept 独立店(ObjectInformation/IDF)→ L2 深度视觉
   (D-FINE/RTMDet-S/EMB lane)→ 校准与 Sternberg 门槛。
+
+### §4c-w2. L1 真库盘检与闭合类缺口(2026-09-11,Windows 真件实录)
+
+- 环境:Windows 真照片库抽检 8 张(4608×3456 相机 JPEG);PicoDet
+  release/2 线程(含 ORT 初始化摊销)~270ms/张,在 70A §18 预算内;
+  gemma4:12b(chrismac-mini:11434,ollama)作外部视觉判官。
+- 结果:6/8 命中合理(zebra 0.94、bird 0.83/0.67、person 0.79、
+  horse 0.86≈camel;风景照无误报);性能与等产品级可用。
+- **缺口(记录在案,不改本 ADR 既有裁决)**:COCO-80 闭合类导致
+  「最近类错标」——camel→horse(0.86)、leopard→giraffe(0.76);
+  gemma 两轮独立确认 leopard 纹样。判据:高置信≠类正确;L1 分数
+  表达的是「80 类里最像的那类」,不是开放词表语义正确性。
+- 处置方向(供 §5 L2 wiring 时裁决,不动 70A 单价):L1 分数与类
+  id 分离存证(concept 行携带 raw score,不做类级折叠硬承诺);L2
+  embedding lane(EMB-B)做 cross-check 第二读(五点:camel/leopard
+  类内高频误标应被 L2 相似度拉平);L3 VLM 抽检作为纠偏后台任务
+  (非索引主路径, trusting 211s/张 的实测预算);harm band:错标
+  concept 行进 lexical store 属检索噪声(词形存在但语义漂移),
+  不产生假阳性正文行——70A「渐进式深化」框架容忍。
+- 工件与现场:_tmp/downloads/det-bench/picodet_s_416.onnx(BOS
+  third_engine w/后处理版,与 ADR-MODEL-002 sample1.jpg fixture
+  sha256=f7cc21fd… 对拍),判官对话记录 _tmp/bench-results/l1-shanghai-zoo-20260911.md。
+
 ## 5. 后续批次
 
 - DET-A/B(NanoDet-Plus-m-320 vs YOLOX-Nano-416)单独 ADR(pd宝库 Canon
