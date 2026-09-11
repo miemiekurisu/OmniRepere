@@ -212,3 +212,54 @@ image[1,3,416,416] + scale_factor[1,2] → [100,6]+[1])。
   runtime(llama.cpp c-api 或 ORT-GenAI),预算与跨平台策略单列评审。
 - L2 store 工程:待用户裁决后按 EMB-x 选择 wiring(第二 FlatStore、
   photo 检索 lane、Governor 预算、BGE/CLIP 空间严格分离)。
+
+## 6. VLM runtime A/B(2026-09-11 实测,用户要求的 2 栈比选)
+
+候选模型 = Qwen3-VL-2B(HF 卡 Apache-2.0,gguf 与 official onnx
+双生态)。同一张 zoo 图(DSC01003 zebra thumb)+ 同一 prompt 两条
+栈均在 Windows x64 CPU 实跑。
+
+### 栈 A — llama.cpp(mtmd c-api)
+
+- 件:官方 release `llama-b10909-bin-win-cpu-x64.zip`(**17.6MB 自
+  包含**,无外部 dll 链)+ `ggml-org/Qwen3-VL-2B-Instruct-GGUF`
+  Q8_0(1.75GB)+ mmproj Q8(424MB);总 ~2.24GB。
+- 实测:mtmd 图编码 4.7-5.5s/图;单图 cold 进程 wall 21-43s(含
+  load);热进程下 prompt 处理与解码同量级;`n_threads=8` 默认(产
+  品侧需锁 2 thread budget)。
+- 正确性:raising leopard 图答 "A cheetah lying on the ground."
+  (猎豹/花豹同族,与 gemma 判官 leopar d一致)、camel 图 "A group
+  of camels..."、bird 图 "A white crane with black wings..." —
+  三方(stack A/B/gemma)全部闭环。
+- 工程:MIT;c-api = llama.h + mtmd.h(主干持续演进);Rust FFI 与
+  ps-asr 平台门面同构(LoadLibrary + 手写 extern,无 bindgen 硬
+  依赖);模型生态 = GGUF 单文件化;InternVL/Qwen 全系覆盖。
+
+### 栈 B — ORT-GenAI(ort_genai_c)
+
+- 件:官方 release `onnxruntime-genai-0.15.2-win-x64.zip`(**3.1MB
+  仅 genai.dll+头,不捆绑 onnxruntime.dll**)+ onnxruntime
+  1.30.0 wheel 级匹配(版本精确绑定)+ `onnx-community/
+  Qwen3-VL-2B-Instruct-ONNX` cpu-int4-rtn-block-32 bundle
+  (~1.36GB;embedding/text/vision 三 onnx + genai_config)。
+- 实测:load 3.6-4.6s + prompt(vision)6.1-12.3s + 解码 12-20
+  tok/s(0.8-1.5s/答案);热进程比 A 轻得多。
+- 正确性:同一三图与栈 A 逐字对齐(cheetah/camels/crane)。
+- 工程:MIT;c-api surface 完整但**版本漂移大**(0.13→0.15 API 断
+  两次,python binding 连续改 factory);**InternVL 不在
+  supported-now 矩阵**(Qwen language+vision 在列);模型 bundle
+  必须官方 builder 产出(转换需 torch 依赖);Windows 侧还需随包
+  携带精确版本的 onnxruntime.dll(运行时绑定成本)。
+
+### 结论(建议,待用户裁决)
+
+- **栈 A(llama.cpp mtmd c-api)优先**:自包含 17.6MB、无 dll 版
+  本地狱、GGUF 模型面覆盖 Qwen3-VL + InternVL 双候选、c-api 稳
+  定性与 ps-asr 门面模式同构、MIT。
+- 栈 B 收录为后备:热进程吞吐占优(int4 lighter + 更快 decode)、
+  但版本绑定/官方 builder 依赖/InternVL 缺席三项使其不适合作为
+  主 lane;若产品走 Qwen-only 且静态 Windows ML 集成路线,再复评。
+- 共同注意:两栈模型剂量 ≥1.3GB,80A「重模型不阻塞初始索引/按
+  计算收益调度」必须落实为 DeepVisionScheduler 冷加载/卸载 + RSS
+  目标;L3 抽检 lane 全部走 MaintenancePool,不与索引主路径争核。
+
