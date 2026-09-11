@@ -127,6 +127,28 @@ PicoDet-S-416(YOLOX-Nano 作速度锚,NanoDet 退为参考)。
 R@0.35 较 YOLOX +32pt,rare 0.5 同档,图内含完整 NMS — Rust 侧契约最简:
 image[1,3,416,416] + scale_factor[1,2] → [100,6]+[1])。
 质量锚(RTMDet-S)与均衡档(RTMDet-Tiny)作为后续升级候选封存。
+
+### §4c-w1. L1 wiring 落地(2026-09-11,Batch 3F)
+
+- `ps_model::det::PicoDet`:elected-artifact runtime(契约见上,
+  RGB squash 416 CatmullRom + /255 + ImageNet mean/std;scale_factor
+  [416/H,416/W] 图内除法;edge/NaN/label 全 guard;min_score 每调用
+  clamped,无共享状态)。
+- engine:`PS_L1=0` 门 + `PS_L1_MODEL_DIR` 覆盖;工件位
+  data_dir/model/picodet/picodet_s_416.onnx;ModelPlane.det
+  (Mutex,单线程 ModelPool 语义)。
+- photo lane 重构 photo_segments():** 单次解码 → OCR 与 L1 双读**
+  (fan-out per 70A §18);OCR 失败不阻断 L1,反之亦然;concept 段
+  `en zh score`(canonical label + 中文 alias + 分数),每类一条
+  最高分,进 lexical seg-doc/textstore;**向量平面语义零漂移**
+  (embedded bytes = OCR slice only,cap parity)。
+- config:`l1: bool` + `l1_min_score: f32`(NaN-safe clamp);status
+  计数器 `l1_errors()`。
+- 契约测试:ps-model 10 项(含真工件 smoke:0.903/0.690/0.684 与
+  native 基线 Δ<5%)+ engine 双分支 photo_lanes 测试(det live →
+  concept 段落地,无向量行,det absent → 3F 前语义不变)。
+- 后续(§5):concept 独立店(ObjectInformation/IDF)→ L2 深度视觉
+  (D-FINE/RTMDet-S/EMB lane)→ 校准与 Sternberg 门槛。
 ## 5. 后续批次
 
 - DET-A/B(NanoDet-Plus-m-320 vs YOLOX-Nano-416)单独 ADR(pd宝库 Canon

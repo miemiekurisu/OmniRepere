@@ -41,6 +41,9 @@ pub const DEFAULT_EXTRACT_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 /// Per-file segment cap: bounds one file's index footprint and keeps a
 /// single file's ops comfortably below the backend batch cap.
 pub const MAX_SEGMENTS_PER_FILE: usize = 4_096;
+/// L1 concept-plane width: COCO-80 label table (one canonical segment per
+/// admitted class; the highest-scoring det wins the slot).
+const PICO_CLASSES: usize = ps_model::det::PICO_DET_LABELS.len();
 /// Merge-join joins the sorted state prefix in bounded chunks; memory stays
 /// around rows × (17-byte key + 28-byte value + tuple overhead).
 pub const DIFF_CHUNK_ROWS: usize = 65_536;
@@ -174,6 +177,13 @@ pub struct IndexerConfig {
     /// than this carries no searchable content (screenshots of time stamps
     /// and UI traces) and stays metadata-only. 0 disables the filter.
     pub ocr_min_body_chars: usize,
+    /// 3F L1 look-once concept plane on/off (ADR-MODEL-005 §4c). Effective
+    /// only when the engine handed in a ModelPlane with a live PicoDet
+    /// session; photos degrade to metadata-only otherwise.
+    pub l1: bool,
+    /// L1 detection admission floor (bench groove, ADR-MODEL-005 §4c):
+    /// dets below this stay out of the searchable concept segments.
+    pub l1_min_score: f32,
 }
 
 impl Default for IndexerConfig {
@@ -202,6 +212,10 @@ impl Default for IndexerConfig {
             // Sampled library evidence: ≤7-char photos are UI traces only,
             // 19+ chars carry real captions — 15 sits in the empty band.
             ocr_min_body_chars: 15,
+            // 3F L1 look-once plane (ADR-MODEL-005 §4c): on by default,
+            // gated by artifact presence in the engine engine plane.
+            l1: true,
+            l1_min_score: ps_model::det::PICO_DET_MIN_SCORE,
         }
     }
 }
@@ -237,6 +251,9 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     /// 3D OCR fault counter: session/decode failures degrade a photo to
     /// metadata-only, this counts them (bounded visibility for status).
     ocr_errors: AtomicU64,
+    /// 3F L1 fault counter: detector runtime failures degrade the concept
+    /// lane of one photo (OCR lane unaffected).
+    l1_errors: AtomicU64,
     /// Batch 3E speech lane (VAD + Dolphin-CTC); `None` keeps audio files
     /// metadata-only with zero session cost (artifacts absent or gated).
     speech: Option<Arc<crate::SpeechPlane>>,
@@ -302,6 +319,10 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 #[allow(clippy::manual_clamp)]
                 ocr_min_line_conf: config.ocr_min_line_conf.max(0.0).min(1.0),
                 ocr_min_body_chars: config.ocr_min_body_chars,
+                // L1 gate + floor; the same NaN-safe max/min chain.
+                l1: config.l1,
+                #[allow(clippy::manual_clamp)]
+                l1_min_score: config.l1_min_score.max(0.0).min(1.0),
             },
             pending: Mutex::new(Pending::default()),
             reconcile_requested: AtomicBool::new(false),
@@ -321,6 +342,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             speech,
             speech_errors: AtomicU64::new(0),
             ocr_errors: AtomicU64::new(0),
+            l1_errors: AtomicU64::new(0),
             #[cfg(test)]
             sweep_forced: std::sync::atomic::AtomicBool::new(false),
         }
@@ -347,6 +369,12 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// process start. Successful-but-zero-line reads are not errors.
     pub fn ocr_errors(&self) -> u64 {
         self.ocr_errors.load(Ordering::Relaxed)
+    }
+
+    /// 3F: photos whose L1 concept lane failed (decode is shared with
+    /// OCR; only detector runtime/site failures count here).
+    pub fn l1_errors(&self) -> u64 {
+        self.l1_errors.load(Ordering::Relaxed)
     }
 
     /// Batch 3E: speech lane fault counter (decode/vad/asr degrades).
@@ -1030,10 +1058,16 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             seg_count,
         };
         if !ext_supported(&ext) {
-            // 3D photo OCR lane (ADR-MODEL-002): photos leave the binary
-            // class when the OCR session is live — recognized lines
-            // become segments exactly like extracted ones.
-            if let Some(segments) = self.ocr_segments(&ext, &plan.path) {
+            // 3D photo lane (ADR-MODEL-002/#70A): photos leave the binary
+            // class when a model plane is live — OCR lines and L1 concept
+            // aliases both become segments exactly like extracted ones.
+            // Vector feed stays the OCR-text slice only: the photo-text
+            // vector plane is calibrated (ADR-MODEL-002 similarity record)
+            // and concept aliases must not shift it.
+            if let Some((ocr_segs, concept_segs)) = self.photo_segments(&ext, &plan.path) {
+                let mut segments = Vec::with_capacity(ocr_segs.len() + concept_segs.len());
+                segments.extend(ocr_segs.iter().cloned());
+                segments.extend(concept_segs.iter().cloned());
                 return self.segment_docs_tail(
                     plan,
                     &object_doc,
@@ -1041,7 +1075,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     &metadata_record,
                     old_seg_count,
                     &segments,
-                    true,
+                    Some(&ocr_segs),
                 );
             }
             // 3E speech lane (ADR-MODEL-004): audio files transcribe the
@@ -1056,7 +1090,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     &metadata_record,
                     old_seg_count,
                     &segments,
-                    false,
+                    None,
                 );
             }
             // binary/unknown kind: object-metadata only; drop any stale body
@@ -1091,14 +1125,17 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             &metadata_record,
             old_seg_count,
             &extracted.segments,
-            false,
+            None,
         )
     }
 
     /// Shared tail for both extraction lanes: caps segments, writes seg
-    /// docs + the TextStore body, and (photo lane only) feeds the vector
-    /// projection. `fields[...]` indexing is safe by invariant: this
-    /// function's caller just built `object_doc` with all four fields.
+    /// docs + the TextStore body, and feeds the vector projection. Only
+    /// the photo lane passes `Some(ocr_slice)` — the vectors-embedded
+    /// slice — so concept aliases stay out of the calibrated vector
+    /// plane; extract/speech lanes pass `None` (no vector row, history).
+    /// `fields[...]` indexing is safe by invariant: this function's
+    /// caller just built `object_doc` with all four fields.
     #[allow(clippy::too_many_arguments)]
     fn segment_docs_tail(
         &self,
@@ -1108,7 +1145,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         metadata_record: &impl Fn(u32) -> FileRecord,
         old_seg_count: u64,
         segments: &[String],
-        vector_feed: bool,
+        vector_text: Option<&[String]>,
     ) -> (
         SearchDoc,
         Vec<IndexOp>,
@@ -1151,9 +1188,22 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         // Vector projection rides the same upsert, photo lane only: the
         // user-scoped slice is OCR'd photo text (file-text vectors are a
         // separate decision — full-file indexing economics differ).
-        if vector_feed && let (Some(plane), TextOutcome::Put(bytes)) = (&self.models, &text) {
-            self.embed_file_body(plan.object_id, plane, bytes);
+        if let Some(vt) = vector_text
+            && !vt.is_empty()
+            && let (Some(plane), TextOutcome::Put(_)) = (&self.models, &text)
+        {
+            // Cap parity: the embedded photo-text slice must stay what the
+            // TextStore body carried before — the first `capped` segments,
+            // of which the OCR slice is the leading part.
+            let keep = vt.len().min(capped);
+            let joined = vt[..keep].join("\n");
+            if !joined.is_empty() {
+                self.embed_file_body(plan.object_id, plane, joined.as_bytes());
+            }
         }
+        // Some(empty) = photo lane without OCR text (concept-only or
+        // degraded) → deliberately no vector row; None = non-photo lane →
+        // no vector row (extract/speech economics decision unchanged).
         (
             object_doc.clone(),
             std::mem::take(content_ops),
@@ -1163,49 +1213,116 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         )
     }
 
-    /// One photo's OCR text lane: bounded decode → session recognize →
-    /// conf-floor line filter. Any failure degrades to `None` (metadata
-    /// only) and bumps `ocr_errors`; the caller then takes the binary
-    /// fallthrough. Empty-but-successful reads return `Some(vec![])`.
-    fn ocr_segments(&self, ext: &str, path: &Path) -> Option<Vec<String>> {
+    /// One photo's content lane (#70A L0→L1): bounded decode once, then
+    /// two readers — the OCR text lane (ADR-MODEL-002) and the L1 concept
+    /// lane (elected PicoDet, ADR-MODEL-005 §4c). Returns `None` only when
+    /// the photo class is unclaimed (no plane at all / gates both off) so
+    /// the caller falls through untouched; one lane's runtime failure
+    /// degrades just that lane to `Some(vec![])`. Concept segments carry
+    /// `en zh score` search strings; the OCR-failure path keeps L1
+    /// running (lanes are independent).
+    fn photo_segments(&self, ext: &str, path: &Path) -> Option<(Vec<String>, Vec<String>)> {
         let models = self.models.as_ref()?;
-        let ocr = models.ocr.as_ref()?;
-        if !self.config.ocr || !ps_media::photo::is_photo_ext(ext) {
+        let ocr_live = self.config.ocr && models.ocr.is_some();
+        let l1_live = self.config.l1 && models.det.is_some();
+        if !ocr_live && !l1_live {
+            return None;
+        }
+        if !ps_media::photo::is_photo_ext(ext) {
             return None;
         }
         let frame = match ps_media::photo::photo_rgb_frame(path) {
             Ok(frame) => frame,
             Err(e) => {
                 self.ocr_errors.fetch_add(1, Ordering::Relaxed);
-                tracing::debug!(path = %path.display(), error = %e, "ocr decode failed");
-                return Some(Vec::new());
+                tracing::debug!(path = %path.display(), error = %e, "photo decode failed");
+                return Some((Vec::new(), Vec::new()));
             }
         };
         let (w, h, rgb) = frame;
-        // Tier pick samples CPU at this instant (4/2/1 bands, ADR). A
-        // Dead tier falls back to the validated seed inside pick; a
-        // poisoned guard counts as an ocr error and degrades this photo.
-        let Some(mut session) = ocr.pick() else {
-            self.ocr_errors.fetch_add(1, Ordering::Relaxed);
-            return Some(Vec::new());
+        let ocr_segs = if ocr_live {
+            // Tier pick samples CPU at this instant (4/2/1 bands, ADR). A
+            // Dead tier falls back to the validated seed inside pick; a
+            // poisoned guard counts as an ocr error and degrades this
+            // photo's text lane only.
+            let lines = match models.ocr.as_ref().and_then(|ocr| ocr.pick()) {
+                Some(mut session) => {
+                    match session.recognize(
+                        usize::try_from(h).unwrap_or(0),
+                        usize::try_from(w).unwrap_or(0),
+                        &rgb,
+                    ) {
+                        Ok(lines) => Some(lines),
+                        Err(e) => {
+                            self.ocr_errors.fetch_add(1, Ordering::Relaxed);
+                            tracing::debug!(path = %path.display(), error = %e, "ocr recognize failed");
+                            None
+                        }
+                    }
+                }
+                None => {
+                    self.ocr_errors.fetch_add(1, Ordering::Relaxed);
+                    None
+                }
+            };
+            Self::ocr_body_admitted(
+                lines.as_deref().unwrap_or(&[]),
+                self.config.ocr_min_line_conf,
+                self.config.ocr_min_body_chars,
+            )
+        } else {
+            Vec::new()
         };
-        let lines = match session.recognize(
-            usize::try_from(h).unwrap_or(0),
-            usize::try_from(w).unwrap_or(0),
-            &rgb,
-        ) {
-            Ok(lines) => lines,
-            Err(e) => {
-                self.ocr_errors.fetch_add(1, Ordering::Relaxed);
-                tracing::debug!(path = %path.display(), error = %e, "ocr recognize failed");
-                return Some(Vec::new());
+        let concept_segs = if l1_live {
+            self.l1_concepts(w, h, &rgb)
+        } else {
+            Vec::new()
+        };
+        Some((ocr_segs, concept_segs))
+    }
+
+    /// L1 concept lane: run the elected detector and turn admitted dets
+    /// into canonical search segments. Runtime failure bumps `l1_errors`
+    /// and yields no concepts for this photo (never panics the daemon).
+    fn l1_concepts(&self, w: u32, h: u32, rgb: &[u8]) -> Vec<String> {
+        let Some(models) = self.models.as_ref() else {
+            return Vec::new();
+        };
+        let Some(det) = models.det.as_ref() else {
+            return Vec::new();
+        };
+        let mut det = match det.lock() {
+            Ok(det) => det,
+            // A poisoned guard still owns a valid session; recover it.
+            Err(poisoned) => {
+                let e = format!("l1 session poisoned: {poisoned}");
+                self.l1_errors.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(error = %e, "l1 session locked");
+                poisoned.into_inner()
             }
         };
-        Some(Self::ocr_body_admitted(
-            &lines,
-            self.config.ocr_min_line_conf,
-            self.config.ocr_min_body_chars,
-        ))
+        match det.detect(w, h, rgb, self.config.l1_min_score) {
+            Ok(dets) => {
+                // Concept-plane dedupe: one canonical segment per class,
+                // highest score wins (IDF counts live store-side later).
+                let mut best: Vec<Option<&ps_model::det::Det>> = vec![None; PICO_CLASSES];
+                for d in &dets {
+                    let slot = usize::from(d.class).min(PICO_CLASSES - 1);
+                    if best[slot].is_none_or(|b| d.score > b.score) {
+                        best[slot] = Some(d);
+                    }
+                }
+                best.into_iter()
+                    .flatten()
+                    .map(|d| d.concept_display())
+                    .collect()
+            }
+            Err(e) => {
+                self.l1_errors.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(error = %e, "l1 detect failed");
+                Vec::new()
+            }
+        }
     }
 
     /// Pure admission gate (testable without models): joins conf-floor
@@ -2815,10 +2932,12 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             ps_model::BGE_SMALL_ZH_V15_EMBED_DIM,
         )
         .expect("flat store opens");
+        let det = picodet_artifact().and_then(|onnx| ps_model::det::PicoDet::open(&onnx, 1).ok());
         let plane = Arc::new(ModelPlane {
             ocr: ocr_on.then(|| OcrTiers::for_tests(ocr)),
             bge: Arc::new(Mutex::new(bge)),
             vectors: Arc::new(store),
+            det: det.map(std::sync::Mutex::new),
         });
         let indexer = Indexer::new(
             1,
@@ -2846,6 +2965,14 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         let photo = root.join(name);
         std::fs::copy(sample, &photo).expect("sample copy");
         photo
+    }
+
+    /// Elected L1 artifact (ADR-MODEL-005 §4c) when the bake-off dump is
+    /// present; `None` keeps concept-lane tests skip-clean.
+    fn picodet_artifact() -> Option<PathBuf> {
+        let onnx = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../_tmp/downloads/det-bench/picodet_s_416.onnx");
+        onnx.exists().then_some(onnx)
     }
 
     fn ocrl(text: &str, conf: f32) -> (ps_model::ocr::TextBox, ps_model::ocr::OcrLine) {
@@ -3017,9 +3144,10 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         );
     });
 
-    timed_test!(photo_ocr_absent_degrades_to_metadata_only, 120, {
+    timed_test!(photo_lanes_off_degrade_per_plane, 120, {
         // plane present but ocr session None (gate off/artifacts partial)
-        // must keep photos on the pre-3D binary lane.
+        // must degrade the TEXT lane only; when the L1 detector artifact
+        // ships in too (3F), the concept lane keeps photos searchable.
         let root = tmp_dir("ocr-off", "root");
         let Some((indexer, _plane)) = make_ocr_indexer("ocr-off", &root, false) else {
             eprintln!("skip: ppocr/bge artifacts missing");
@@ -3029,17 +3157,45 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         indexer.reconcile().expect("reconcile");
         let obj_id = path_object_id(&photo);
         let record = indexer.state_record(obj_id).expect("state read").unwrap();
-        assert_eq!(
-            record.seg_count, 0,
-            "ocr-none plane keeps photo metadata-only"
-        );
-        let stats = indexer.content_backend.stats().unwrap();
-        assert_eq!(stats.doc_count, 0, "no segment docs without OCR");
-        let body = indexer.textstore.get(ContentId(obj_id)).unwrap_or_default();
-        assert!(body.is_empty(), "no body without OCR");
         let vectors = _plane.vectors.len();
-        assert_eq!(vectors, 0, "no vector row without OCR text");
+        eprintln!(
+            "lane-branch: detector={}",
+            if _plane.det.is_some() { "live" } else { "absent" }
+        );
+        if _plane.det.is_none() {
+            // No OCR session, no detector: pre-3F semantics — metadata-only.
+            assert_eq!(record.seg_count, 0, "plane-less photo stays metadata-only");
+            let stats = indexer.content_backend.stats().unwrap();
+            assert_eq!(stats.doc_count, 0, "no segment docs without lanes");
+            assert!(indexer.textstore.get(ContentId(obj_id)).unwrap_or_default().is_empty(), "no body");
+            assert_eq!(vectors, 0, "no vector row without OCR text");
+            assert_eq!(indexer.ocr_errors(), 0);
+            assert_eq!(indexer.l1_errors(), 0);
+            return;
+        }
+        // L1 live: photo carries only canonical concept segments.
+        assert!(record.seg_count >= 1, "concept segments present: {}", record.seg_count);
+        let stats = indexer.content_backend.stats().unwrap();
+        assert!(stats.doc_count >= 1, "concept segment docs exist");
+        let body = indexer.textstore.get(ContentId(obj_id)).unwrap_or_default();
+        assert!(!body.is_empty(), "concept body present");
+        // Every segment body parses as `en zh score` with score at/above
+        // the configured floor (deterministic contract of the concept lane).
+        let body_text = String::from_utf8_lossy(&body).into_owned();
+        for line in body_text.lines() {
+            let mut parts = line.rsplit(' ');
+            let score = parts.next().unwrap_or("");
+            let score: f32 = score.parse().unwrap_or(-1.0);
+            assert!(
+                (0.5..=1.0).contains(&score),
+                "concept line score in floor..1: {line:?}"
+            );
+            assert!(parts.next().is_some_and(|zh| !zh.is_empty()), "zh alias: {line:?}");
+            assert!(parts.next().is_some_and(|en| !en.is_empty()), "en label: {line:?}");
+        }
+        assert_eq!(vectors, 0, "concepts never ride the calibrated vector plane");
         assert_eq!(indexer.ocr_errors(), 0);
+        assert_eq!(indexer.l1_errors(), 0);
     });
 
     // ---- Batch 3E speech lane ----

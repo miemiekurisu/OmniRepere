@@ -204,6 +204,7 @@ impl TextEmbedder for BgeSmallZh {
     }
 }
 
+pub mod det;
 pub mod ocr;
 pub mod vad;
 

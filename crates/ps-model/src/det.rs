@@ -1,0 +1,596 @@
+//! 70A L1 look-once detector runtime (Batch 3F).
+//!
+//! Elected model per ADR-MODEL-005 §4c (user ruling 2026-09-11):
+//! PicoDet-S-416 — the official PaddleDetection inference graph converted
+//! to ONNX (`picodet_s_416.onnx`, Apache-2.0, 5.0 MB, 4.4 M params,
+//! in-graph MultiClassNMS 0.5 + top-100).
+//!
+//! Contract (bench-verified against the official PaddleDetection
+//! preprocess, ADR-MODEL-005 §4c):
+//! - preproc: RGB squashed to 416x416 (aspect distortion), bicubic,
+//!   /255, ImageNet mean/std ([0.485,0.456,0.406]/[0.229,0.224,0.225]).
+//! - inputs: `image` f32 [1,3,416,416], `scale_factor` f32 [1,2] =
+//!   [416/H_orig, 416/W_orig]; the graph DIVIDES (restores pixel space).
+//! - outputs: `multiclass_nms3_0.tmp_0` f32 [rows,6] =
+//!   [label, score, x1, y1, x2, y2] in ORIGINAL image pixels
+//!   (padded rows carry score 0), `multiclass_nms3_0.tmp_2` [1].
+//!
+//! Bounded by construction: fixed 416 side, session serialized on the
+//! ModelPool (1 intra thread), at most `PICO_DET_MAX_DETS` rows out.
+
+use std::path::Path;
+
+use image::RgbImage;
+use image::imageops::FilterType;
+
+use crate::{ModelError, ModelResult, build_session_from};
+
+/// Fixed graph input side (PicoDet-S-416 was exported at 416).
+pub const PICO_DET_SIDE: usize = 416;
+
+/// Graph posts at most this many rows (MultiClassNMS keep_top_k: 100).
+pub const PICO_DET_MAX_DETS: usize = 100;
+
+/// Default admission floor for the searchable concept plane (ADR-MODEL-005
+/// §4c: bench P@0.35 improves monotonically from 0.25 to 0.35; 0.5 keeps
+/// the panel's precision groove while recall rides the det-graph NMS 0.5
+/// baseline). Engine config can override within [0,1].
+pub const PICO_DET_MIN_SCORE: f32 = 0.5;
+
+/// COCO-80 label names in label-index order. Order fixed by the official
+/// PaddleDetection `infer_cfg.yml` `label_list` (matches the pycocotools
+/// sorted-category order every A/B exporter used).
+pub const PICO_DET_LABELS: [&str; 80] = [
+    "person",
+    "bicycle",
+    "car",
+    "motorcycle",
+    "airplane",
+    "bus",
+    "train",
+    "truck",
+    "boat",
+    "traffic light",
+    "fire hydrant",
+    "stop sign",
+    "parking meter",
+    "bench",
+    "bird",
+    "cat",
+    "dog",
+    "horse",
+    "sheep",
+    "cow",
+    "elephant",
+    "bear",
+    "zebra",
+    "giraffe",
+    "backpack",
+    "umbrella",
+    "handbag",
+    "tie",
+    "suitcase",
+    "frisbee",
+    "skis",
+    "snowboard",
+    "sports ball",
+    "kite",
+    "baseball bat",
+    "baseball glove",
+    "skateboard",
+    "surfboard",
+    "tennis racket",
+    "bottle",
+    "wine glass",
+    "cup",
+    "fork",
+    "knife",
+    "spoon",
+    "bowl",
+    "banana",
+    "apple",
+    "sandwich",
+    "orange",
+    "broccoli",
+    "carrot",
+    "hot dog",
+    "pizza",
+    "donut",
+    "cake",
+    "chair",
+    "couch",
+    "potted plant",
+    "bed",
+    "dining table",
+    "toilet",
+    "tv",
+    "laptop",
+    "mouse",
+    "remote",
+    "keyboard",
+    "cell phone",
+    "microwave",
+    "oven",
+    "toaster",
+    "sink",
+    "refrigerator",
+    "book",
+    "clock",
+    "vase",
+    "scissors",
+    "teddy bear",
+    "hair drier",
+    "toothbrush",
+];
+
+/// 中文 canonical aliases, same index order (Canonical Object Concept,
+/// authority doc §70A: multilingual alias surface for L1 search).
+pub const PICO_DET_LABELS_ZH: [&str; 80] = [
+    "人",
+    "自行车",
+    "汽车",
+    "摩托车",
+    "飞机",
+    "公交车",
+    "火车",
+    "卡车",
+    "船",
+    "红绿灯",
+    "消防栓",
+    "停止标志",
+    "停车计费表",
+    "长椅",
+    "鸟",
+    "猫",
+    "狗",
+    "马",
+    "羊",
+    "牛",
+    "大象",
+    "熊",
+    "斑马",
+    "长颈鹿",
+    "背包",
+    "雨伞",
+    "手提包",
+    "领带",
+    "行李箱",
+    "飞盘",
+    "滑雪板",
+    "单板滑雪",
+    "运动球",
+    "风筝",
+    "棒球棒",
+    "棒球手套",
+    "滑板",
+    "冲浪板",
+    "网球拍",
+    "瓶子",
+    "红酒杯",
+    "杯子",
+    "叉子",
+    "刀",
+    "勺子",
+    "碗",
+    "香蕉",
+    "苹果",
+    "三明治",
+    "橙子",
+    "西兰花",
+    "胡萝卜",
+    "热狗",
+    "披萨",
+    "甜甜圈",
+    "蛋糕",
+    "椅子",
+    "沙发",
+    "盆栽",
+    "床",
+    "餐桌",
+    "马桶",
+    "电视",
+    "笔记本电脑",
+    "鼠标",
+    "遥控器",
+    "键盘",
+    "手机",
+    "微波炉",
+    "烤箱",
+    "烤面包机",
+    "水槽",
+    "冰箱",
+    "书",
+    "时钟",
+    "花瓶",
+    "剪刀",
+    "泰迪熊",
+    "吹风机",
+    "牙刷",
+];
+
+/// One admitted detection (class + confidence + box, original pixel space).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Det {
+    pub class: u8,
+    pub score: f32,
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+}
+
+impl Det {
+    /// Canonical Object Concept id (authority doc §70A): `OBJ_<slug>` of the
+    /// english label, e.g. `OBJ_traffic_light`.
+    #[must_use]
+    pub fn concept_id(&self) -> String {
+        let slug = PICO_DET_LABELS[usize::from(self.class).min(PICO_DET_LABELS.len() - 1)]
+            .to_lowercase()
+            .replace([' ', '-'], "_");
+        format!("OBJ_{slug}")
+    }
+
+    /// Searchable segment body: `en zh score` (score keeps ObjectInformation
+    /// conf into the lexical plane; IDF is a later store-stage decision).
+    #[must_use]
+    pub fn concept_display(&self) -> String {
+        let i = usize::from(self.class).min(PICO_DET_LABELS.len() - 1);
+        format!(
+            "{} {} {:.2}",
+            PICO_DET_LABELS[i], PICO_DET_LABELS_ZH[i], self.score
+        )
+    }
+}
+
+/// PicoDet session wrapper (serialized use; open once per engine).
+pub struct PicoDet {
+    session: ort::session::Session,
+}
+
+impl PicoDet {
+    /// `threads` should be 1 (ModelPool serialization, same as BGE/OCR).
+    pub fn open(model_path: &Path, threads: usize) -> ModelResult<Self> {
+        Ok(Self {
+            session: build_session_from(model_path, threads)?,
+        })
+    }
+
+    /// Detect objects on a decoded RGB frame (w x h pixels, row-major,
+    /// 3 bytes per pixel). `min_score` clamps to [0,1] here so the floor
+    /// stays per-call config (the session is shared across roots; no
+    /// shared, racy state). Returns admitted detections with boxes in
+    /// original pixel space. Any runtime failure surfaces as an error;
+    /// the caller degrades the photo lane, never the daemon.
+    pub fn detect(&mut self, w: u32, h: u32, rgb: &[u8], min_score: f32) -> ModelResult<Vec<Det>> {
+        let (chw, sf) = Self::preprocess(w, h, rgb, PICO_DET_SIDE)?;
+        let steps = self
+            .session
+            .run(ort::inputs![
+                "image" => ort::value::Tensor::from_array((
+                    [1usize, 3, PICO_DET_SIDE, PICO_DET_SIDE],
+                    chw
+                ))
+                .map_err(|e| ModelError::Runtime(e.to_string()))?,
+                "scale_factor" => ort::value::Tensor::from_array(([1usize, 2], sf.to_vec()))
+                    .map_err(|e| ModelError::Runtime(e.to_string()))?,
+            ])
+            .map_err(|e| ModelError::Runtime(e.to_string()))?;
+        let (shape, data) = steps["multiclass_nms3_0.tmp_0"]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| ModelError::Runtime(e.to_string()))?;
+        // rows come from the declared shape [rows, 6] (dynamic top-N); a
+        // shape-less fallback uses the buffer length. Either way, bounded
+        // by PICO_DET_MAX_DETS rows in the graph's own NMS.
+        let rows = shape.iter().rev().nth(1).copied().unwrap_or(0).max(0) as usize;
+        let rows = rows.min(PICO_DET_MAX_DETS);
+        Ok(Self::decode_rows(data, rows, w, h, min_score))
+    }
+
+    /// Pure preproc: squash-resize + normalize into CHW f32 layout, plus
+    /// scale_factor = [416/H, 416/W] (the graph divides to restore pixel
+    /// space; bench-verified semantics, ADR-MODEL-005 §4c).
+    pub(crate) fn preprocess(
+        w: u32,
+        h: u32,
+        rgb: &[u8],
+        side: usize,
+    ) -> ModelResult<(Vec<f32>, [f32; 2])> {
+        if w == 0 || h == 0 {
+            return Err(ModelError::Unsupported("zero-size photo frame".into()));
+        }
+        let pixels = (h as usize)
+            .checked_mul(w as usize)
+            .and_then(|p| p.checked_mul(3))
+            .ok_or_else(|| ModelError::Unsupported("photo frame size overflow".into()))?;
+        if rgb.len() < pixels {
+            return Err(ModelError::Unsupported(format!(
+                "rgb frame truncation: {} bytes for {w}x{h}x3",
+                rgb.len()
+            )));
+        }
+        let img = RgbImage::from_raw(w, h, rgb[..pixels].to_vec())
+            .ok_or_else(|| ModelError::Corrupt("photo frame geometry".into()))?;
+        let squashed =
+            image::imageops::resize(&img, side as u32, side as u32, FilterType::CatmullRom);
+        let mut chw = vec![0f32; 3 * side * side];
+        // /255 + ImageNet mean/std; RGB already (no BGR swap — the official
+        // PaddleDetection preprocess feeds the model RGB).
+        for (px, e) in squashed.pixels().enumerate() {
+            let [r, g, b] = e.0;
+            chw[px] = (f32::from(r) / 255.0 - 0.485) / 0.229;
+            let plane = side * side;
+            chw[plane + px] = (f32::from(g) / 255.0 - 0.456) / 0.224;
+            chw[2 * plane + px] = (f32::from(b) / 255.0 - 0.406) / 0.225;
+        }
+        let sf = [side as f32 / h as f32, side as f32 / w as f32];
+        Ok((chw, sf))
+    }
+
+    /// Pure decode: [label, score, x1, y1, x2, y2] rows in ORIGINAL pixel
+    /// space; padded/zero rows and non-finite fields rejected; label
+    /// bounds-checked; `min_score` clamped to [0,1]; degenerate boxes
+    /// (x0>=x1 swapped) sanitized then dropped when still empty.
+    pub(crate) fn decode_rows(
+        data: &[f32],
+        rows: usize,
+        w: u32,
+        h: u32,
+        min_score: f32,
+    ) -> Vec<Det> {
+        let min_score = min_score.clamp(0.0, 1.0);
+        let wf = w as f32;
+        let hf = h as f32;
+        let mut dets = Vec::new();
+        for row in data.as_chunks::<6>().0.iter().take(rows) {
+            let &[label, score, x1, y1, x2, y2] = row;
+            let ok = label.is_finite()
+                && score.is_finite()
+                && x1.is_finite()
+                && y1.is_finite()
+                && x2.is_finite()
+                && y2.is_finite();
+            if !ok {
+                continue;
+            }
+            if score <= min_score {
+                continue;
+            }
+            let class = usize::try_from(label as i64).unwrap_or(usize::MAX);
+            if class >= PICO_DET_LABELS.len() {
+                continue;
+            }
+            let class = u8::try_from(class).unwrap_or(0);
+            let x0 = x1.min(x2).clamp(0.0, wf);
+            let x_1 = x1.max(x2).clamp(0.0, wf);
+            let y0 = y1.min(y2).clamp(0.0, hf);
+            let y_1 = y1.max(y2).clamp(0.0, hf);
+            if x_1 - x0 <= 0.0 || y_1 - y0 <= 0.0 {
+                continue;
+            }
+            dets.push(Det {
+                class,
+                score,
+                x0,
+                y0,
+                x1: x_1,
+                y1: y_1,
+            });
+        }
+        dets
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(w: u32, h: u32, fill: [u8; 3]) -> (u32, u32, Vec<u8>) {
+        (
+            w,
+            h,
+            fill.iter()
+                .copied()
+                .cycle()
+                .take(w as usize * h as usize * 3)
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn preprocess_zero_size_and_truncation_reject() {
+        assert!(matches!(
+            PicoDet::preprocess(0, 416, &[], 416),
+            Err(ModelError::Unsupported(_))
+        ));
+        assert!(matches!(
+            PicoDet::preprocess(416, 0, &[], 416),
+            Err(ModelError::Unsupported(_))
+        ));
+        assert!(matches!(
+            PicoDet::preprocess(2, 2, &[0u8; 4], 416),
+            Err(ModelError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn preprocess_flat_frame_normalization_constants() {
+        // 416x416 frame of one color: normalized plane hits the fixed value.
+        let (w, h, rgb) = frame(416, 416, [255, 127, 0]);
+        let (chw, sf) = PicoDet::preprocess(w, h, &rgb, 416).unwrap();
+        assert_eq!(chw.len(), 3 * 416 * 416);
+        let want = |v: u8, ch: usize| -> f32 {
+            let m: [f32; 3] = [0.485, 0.456, 0.406];
+            let s: [f32; 3] = [0.229, 0.224, 0.225];
+            (f32::from(v) / 255.0 - m[ch]) / s[ch]
+        };
+        let got = chw[0];
+        assert!(
+            (got - want(255, 0)).abs() < 1e-4,
+            "{got} vs {}",
+            want(255, 0)
+        );
+        let got_g = chw[416 * 416];
+        let got_b = chw[2 * 416 * 416];
+        assert!((got_g - want(127, 1)).abs() < 1e-4);
+        assert!((got_b - want(0, 2)).abs() < 1e-4);
+        // squash with H == W keeps scale_factor == 1
+        sf.iter()
+            .for_each(|&f| assert!((f - 1.0).abs() < 1e-6, "{f}"));
+    }
+
+    #[test]
+    fn preprocess_landscape_scale_factor_axes() {
+        // 832 x 208 (4:1): scale factors must be [416/h, 416/w].
+        let (w, h, rgb) = frame(832, 208, [10, 20, 30]);
+        let (_, sf) = PicoDet::preprocess(w, h, &rgb, 416).unwrap();
+        assert!((sf[0] - 416.0 / 208.0).abs() < 1e-6, "{sf:?}");
+        assert!((sf[1] - 416.0 / 832.0).abs() < 1e-6, "{sf:?}");
+    }
+
+    #[test]
+    fn decode_rows_filters_padding_bad_and_low() {
+        // row pattern: [label, score, x1, y1, x2, y2]
+        let mut data = vec![
+            5.0f32,
+            0.6,
+            10.0,
+            10.0,
+            50.0,
+            40.0, // valid, admitted
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0, // padding row -> dropped
+            2.0,
+            0.3,
+            0.0,
+            0.0,
+            10.0,
+            10.0, // below floor -> dropped
+            99.0,
+            0.9,
+            0.0,
+            0.0,
+            1.0,
+            1.0, // out-of-range label -> dropped
+            3.0,
+            f32::NAN,
+            0.0,
+            0.0,
+            1.0,
+            1.0, // NaN score -> dropped
+            3.0,
+            f32::INFINITY,
+            0.0,
+            0.0,
+            1.0,
+            1.0, // Inf score -> dropped
+            4.0,
+            0.8,
+            60.0,
+            20.0,
+            55.0,
+            45.0, // swapped box -> sanitized
+            4.0,
+            0.8,
+            60.0,
+            20.0,
+            60.0,
+            20.0, // degenerate zero box -> dropped
+        ];
+        let dets = PicoDet::decode_rows(&data, 8, 100, 60, PICO_DET_MIN_SCORE);
+        assert_eq!(dets.len(), 2, "{dets:?}");
+        assert_eq!(dets[0].class, 5);
+        assert_eq!(dets[1].class, 4);
+        assert!((dets[1].x0 - 55.0).abs() < 1e-6); // swap applied
+        // clamp beyond frame
+        data.clear();
+        data.extend_from_slice(&[6.0f32, 0.9, f32::MIN, f32::MIN, f32::MAX, f32::MAX]);
+        let dets = PicoDet::decode_rows(&data, 1, 10, 20, 0.5);
+        assert_eq!(dets.len(), 1);
+        assert_eq!((dets[0].x0, dets[0].x1), (0.0, 10.0));
+        assert_eq!((dets[0].y0, dets[0].y1), (0.0, 20.0));
+        // rows param caps decode (graph declares rows; buffer may exceed)
+        let dets = PicoDet::decode_rows(&data, 0, 10, 20, 0.5);
+        assert!(dets.is_empty());
+    }
+
+    #[test]
+    fn score_floor_clamped_inside_decode() {
+        let row = [5.0f32, 0.6, 10.0, 10.0, 50.0, 40.0];
+        // clamped floors: -3 -> everything admits; 2 (above 1) -> nothing.
+        assert_eq!(PicoDet::decode_rows(&row, 1, 100, 60, -3.0).len(), 1);
+        assert!(PicoDet::decode_rows(&row, 1, 100, 60, 2.0).is_empty());
+    }
+
+    #[test]
+    fn concept_ids_and_display() {
+        let det = Det {
+            class: 9,
+            score: 0.83,
+            x0: 0.0,
+            y0: 0.0,
+            x1: 1.0,
+            y1: 1.0,
+        };
+        assert_eq!(det.concept_id(), "OBJ_traffic_light");
+        assert!(
+            det.concept_display()
+                .starts_with("traffic light 红绿灯 0.83")
+        );
+        let det = Det {
+            class: 79,
+            score: 0.5,
+            x0: 0.0,
+            y0: 0.0,
+            x1: 1.0,
+            y1: 1.0,
+        };
+        assert_eq!(det.concept_id(), "OBJ_toothbrush");
+    }
+
+    /// Contract smoke against the real elected artifact: the COCO bench
+    /// frame `000000000139.jpg` (its native-pipeline baseline was captured
+    /// during the bake-off: top-3 rows at floor 0.5 are tv/chair/chair at
+    /// ~0.903/0.690/0.684; ADR-MODEL-005 §4c). Skips when the artifact is
+    /// absent (CI-clean).
+    #[test]
+    fn model_artifact_contract_smoke() {
+        let artifact = std::path::Path::new("../../_tmp/downloads/det-bench/picodet_s_416.onnx");
+        let Ok(mut det) = PicoDet::open(artifact, 1) else {
+            eprintln!("skip: picodet artifact absent; contract smoke gated");
+            return;
+        };
+        let img_path =
+            std::path::Path::new("../../_tmp/downloads/det-bench/coco/val2017/000000000139.jpg");
+        let Ok(img) = image::open(img_path) else {
+            eprintln!("skip: bench frame absent; contract smoke gated");
+            return;
+        };
+        let img = img.to_rgb8();
+        let (w, h) = (img.width(), img.height());
+        let dets = det.detect(w, h, img.as_raw(), PICO_DET_MIN_SCORE).unwrap();
+        // Bench envelope: 3 dets above the default 0.5 floor; classes and
+        // score ordering match the official-preprocess baseline within a
+        // CatmullRom-vs-CUBIC resize tolerance.
+        assert_eq!(dets.len(), 3, "{dets:?}");
+        assert_eq!(dets[0].class, 62, "{dets:?}");
+        assert_eq!(dets[1].class, 56, "{dets:?}");
+        assert_eq!(dets[2].class, 56, "{dets:?}");
+        let want_scores = [0.903, 0.690, 0.684];
+        for (d, want) in dets.iter().zip(want_scores) {
+            assert!((d.score - want).abs() < 0.05 * want, "{d:?} vs {want}");
+            assert!(d.x0 < d.x1 && d.y0 < d.y1, "{d:?}");
+            assert!(d.x1 <= w as f32 + 2.0 && d.y1 <= h as f32 + 2.0);
+        }
+        // Deterministic re-run: same input -> same output set.
+        let again = det.detect(w, h, img.as_raw(), PICO_DET_MIN_SCORE).unwrap();
+        assert_eq!(dets.len(), again.len());
+        for (a, b) in dets.iter().zip(again.iter()) {
+            assert_eq!(a.class, b.class);
+            assert!((a.score - b.score).abs() < 1e-4);
+        }
+    }
+}

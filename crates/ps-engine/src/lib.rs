@@ -101,6 +101,21 @@ const OCR_CLS_FILE: &str = "ch_ppocr_mobile_v2.0_cls.onnx";
 const OCR_REC_FILE: &str = "ch_PP-OCRv4_rec_infer.onnx";
 const OCR_DICT_FILE: &str = "ppocr_keys_v1.txt";
 
+/// Batch 3F L1 look-once gate (ADR-MODEL-005 §4c, user ruling
+/// 2026-09-11): `PS_L1=0` turns the PicoDet concept plane off; artifact
+/// absence keeps it off silently (photos stay OCR/metadata only).
+const L1_GATE_ENV: &str = "PS_L1";
+/// Env override for the PicoDet artifact dir (tests pin the bench dump).
+const L1_DIR_ENV: &str = "PS_L1_MODEL_DIR";
+/// Elected artifact file (ADR-MODEL-005 §4c): official inference graph,
+/// Apache-2.0, in-graph NMS. One file (no dict/cls sidecars).
+const L1_ONNX_FILE: &str = "picodet_s_416.onnx";
+/// ModelPool-serialized single-thread session (same budget as BGE); the
+/// graph already accounts for decode+NMS so no post-decode CPU to widen.
+const L1_THREADS_DEFAULT: usize = 1;
+/// Process-wide L1 dir injection (test support; first writer wins).
+static L1_DIR_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
 /// Batch 3E speech-lane envs and artifact names (ADR-MODEL-004).
 /// `PS_ASR=0` turns the whole speech plane off, mirroring PS_OCR.
 const ASR_GATE_ENV: &str = "PS_ASR";
@@ -275,6 +290,9 @@ pub struct ModelPlane {
     pub ocr: Option<OcrTiers>,
     pub bge: Arc<std::sync::Mutex<ps_model::BgeSmallZh>>,
     pub vectors: Arc<ps_vectors::FlatStore>,
+    /// 3F L1 look-once detector (elected PicoDet-S-416). `None` keeps
+    /// photos concept-free; session serialized behind the Mutex.
+    pub det: Option<std::sync::Mutex<ps_model::det::PicoDet>>,
 }
 
 /// VAD facade (Batch 3E, per the platform-facade rule): the engine speaks
@@ -502,11 +520,17 @@ impl Engine {
             None => (None, None, None),
         };
         let models = match (embedder.as_ref(), vectors.as_ref()) {
-            (Some(bge), Some(vectors)) => Some(Arc::new(ModelPlane {
-                ocr,
-                bge: Arc::clone(bge),
-                vectors: Arc::clone(vectors),
-            })),
+            (Some(bge), Some(vectors)) => {
+                // L1 loads beside the vector plane but is fail-independent:
+                // a detector open failure costs only the concept lane.
+                let det = Self::open_det(data_dir);
+                Some(Arc::new(ModelPlane {
+                    ocr,
+                    bge: Arc::clone(bge),
+                    vectors: Arc::clone(vectors),
+                    det,
+                }))
+            }
             _ => None,
         };
         let speech = Self::open_speech(data_dir);
@@ -554,6 +578,33 @@ impl Engine {
             Ok(bge) => Some(bge),
             Err(e) => {
                 eprintln!("warn: embedding model open failed: {e}; lexical-only mode");
+                None
+            }
+        }
+    }
+
+    /// Resolves the L1 PicoDet artifact (3F, ADR-MODEL-005 §4c): `PS_L1=0`
+    /// gate failing closed, artifact presence under data_dir/model/picodet
+    /// (or `PS_L1_MODEL_DIR`), warn-and-None on open failure — photos de
+    /// grade to OCR/metadata only, never to a broken daemon. Single-thread
+    /// session like every ModelPool model.
+    fn open_det(data_dir: &Path) -> Option<std::sync::Mutex<ps_model::det::PicoDet>> {
+        if std::env::var_os(L1_GATE_ENV).is_some_and(|v| v == "0") {
+            return None;
+        }
+        let dir = L1_DIR_OVERRIDE
+            .get()
+            .cloned()
+            .or_else(|| std::env::var_os(L1_DIR_ENV).map(std::path::PathBuf::from))
+            .unwrap_or_else(|| data_dir.join("model").join("picodet"));
+        let onnx = dir.join(L1_ONNX_FILE);
+        if !onnx.exists() {
+            return None;
+        }
+        match ps_model::det::PicoDet::open(&onnx, L1_THREADS_DEFAULT) {
+            Ok(det) => Some(std::sync::Mutex::new(det)),
+            Err(e) => {
+                eprintln!("warn: l1 detector open failed: {e}; photo concepts disabled");
                 None
             }
         }
