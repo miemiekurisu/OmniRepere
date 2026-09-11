@@ -122,6 +122,11 @@ PicoDet-S-416(YOLOX-Nano 作速度锚,NanoDet 退为参考)。
   = 效率之星(13ms/5MB,R@0.35 较 YOLOX +32pt)。
 - 提案(待用户裁决):质量锚=RTMDet-S;均衡/默认=RTMDet-Tiny;
   速度优先=YOLOX-Nano 或 PicoDet-S-416;淘汰=D-FINE 全系与 NanoDet。
+
+**用户裁决(2026-09-11):L1 检测器 = PicoDet-S-416(效率优先:5.0MB/13.1ms,
+R@0.35 较 YOLOX +32pt,rare 0.5 同档,图内含完整 NMS — Rust 侧契约最简:
+image[1,3,416,416] + scale_factor[1,2] → [100,6]+[1])。
+质量锚(RTMDet-S)与均衡档(RTMDet-Tiny)作为后续升级候选封存。
 ## 5. 后续批次
 
 - DET-A/B(NanoDet-Plus-m-320 vs YOLOX-Nano-416)单独 ADR(pd宝库 Canon
