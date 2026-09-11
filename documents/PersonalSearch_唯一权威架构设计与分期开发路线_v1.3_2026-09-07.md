@@ -5570,6 +5570,9 @@ TinyCLIP research candidate
 SigLIP quality reference
 ```
 
+> 2026-09-11 用户裁决：Batch 3F 由「图片视觉理解与渐进式深度索引」四层
+> 架构（见下章）接管，本节候选名单降为该章 Embedding A/B 的候选源。
+
 ### Exit
 
 所有默认 model：
@@ -5584,6 +5587,1015 @@ Model BOM
 ```
 
 完整。
+
+---
+
+# 70A. 图片视觉理解与渐进式深度索引
+
+> 2026-09-11 用户裁决并全文收录：Batch 3F 起按本章四层架构开发；
+> 模型 A/B Test 结果（速度/资源/效果）须给出数据，由用户判定产品线模型。
+
+## 1. 设计目标
+
+图片索引采用四级渐进式结构：
+
+```text
+L0  Classic / Metadata
+L1  Lightweight Object Detection
+L2  Deep Multilingual Vision
+L3  Query-time Refinement
+```
+
+核心目标：
+
+```text
+低 CPU 常态运行
+低 RAM 常态驻留
+快速获得基础图片检索能力
+重模型不阻塞初始索引
+重模型按计算收益调度
+支持多语言搜索
+模型可替换
+所有后台计算受 Resource Governor 控制
+```
+
+默认运行状态只要求：
+
+```text
+L0 + L1
+```
+
+L2 可以数小时、数天甚至数周逐步补齐。
+
+## 2. 总体流水线
+
+```text
+                         Image
+                           │
+                           ▼
+                 ┌─────────────────┐
+                 │ L0 Classic      │
+                 │ Metadata        │
+                 │ EXIF / pHash    │
+                 │ quality / OCR   │
+                 └────────┬────────┘
+                          │
+                          ▼
+               ┌──────────────────────┐
+               │ L1 Lightweight DET   │
+               │ ~1M parameter class  │
+               └──────────┬───────────┘
+                          │
+         ┌────────────────┼─────────────────┐
+         ▼                ▼                 ▼
+   ObjectConcepts     Geometry          DET Statistics
+   motorcycle        bbox/count        confidence
+   dog               area/location     complexity
+   car                                  information
+         │                │                 │
+         └────────────────┼─────────────────┘
+                          │
+                         ▼
+                    SearchIndex L1
+                          │
+                          ▼
+                DeepVisionScheduler
+         ┌───────────────┼────────────────┐
+         ▼               ▼                ▼
+      Easy Lane      Complex Lane    Exploration Lane
+          │               │                │
+          └───────────────┼────────────────┘
+                          │
+                          ▼
+                 L2 Deep Vision Model
+                    DET-conditioned
+                          │
+            ┌─────────────┼─────────────┐
+            ▼             ▼             ▼
+        Description   Dense Vector   Semantic Tags
+            │             │             │
+            └─────────────┼─────────────┘
+                          ▼
+                    SearchIndex L2
+                          │
+                          ▼
+              Query-time Top-K Refinement
+```
+
+## 3. L0：无模型/经典视觉层
+
+首次图片入库立即执行：
+
+```text
+format
+width / height
+orientation
+EXIF
+capture time
+GPS if available
+aspect ratio
+sharpness
+blur
+exposure
+pHash / PDQ
+thumbnail
+OCR routing decision
+```
+
+这一层必须非常廉价。
+
+职责：
+
+```text
+基础检索
+重复识别
+图片质量过滤
+后续模型调度依据
+```
+
+OCR只对：
+
+```text
+scan
+document
+screenshot
+poster
+slide
+UI image
+```
+
+等高概率含文本图片优先执行。
+
+## 4. L1：超轻量对象识别
+
+L1 使用固定类别的轻量 object detector。
+
+目标模型级别：
+
+```text
+~0.5M – 5M parameters
+CPU-only
+FP32 preferred
+ONNX/runtime可独立替换
+单 worker
+bounded queue
+```
+
+现阶段不依赖大规模 open-vocabulary detector。
+
+L1 的目标是：
+
+> **快速获得可靠的基础实体证据、空间结构和 Deep Vision 调度特征。**
+
+### 4.1 Canonical Object Concept
+
+Detector 不向索引直接写：
+
+```text
+"person"
+"motorcycle"
+"dog"
+```
+
+而写内部稳定概念：
+
+```text
+OBJ_PERSON
+OBJ_MOTORCYCLE
+OBJ_DOG
+OBJ_CAR
+...
+```
+
+查询层维护多语言 alias：
+
+```text
+OBJ_MOTORCYCLE
+├─ zh: 摩托车 / 摩托 / 机车
+├─ en: motorcycle / motorbike
+├─ ja: バイク / オートバイ
+├─ de: Motorrad
+├─ fr: moto
+└─ ...
+```
+
+因此：
+
+```text
+视觉模型
+→ 与语言无关
+
+Query Analyzer
+→ multilingual text
+→ ConceptId
+```
+
+L1 天然提供多语言基础对象搜索，无需多语言视觉语言模型常驻。
+
+## 5. 平凡对象不删除
+
+例如：
+
+```text
+person
+chair
+table
+```
+
+不得简单丢弃。
+
+它们的 lexical search 权重可以很低，但 geometry 必须保留。
+
+例如：
+
+```text
+OBJ_PERSON
+count = 3
+max_area_ratio = 0.11
+total_area_ratio = 0.22
+centroid_x = 0.31
+```
+
+可以服务：
+
+```text
+没有人的照片
+单人照片
+多人合影
+人物较小
+人物位于左侧
+右侧留白
+```
+
+### 5.1 Object Information Weight
+
+对象搜索价值按 corpus 动态计算。
+
+候选：
+
+$$
+ObjectInformation(c)
+=
+IDF(c)\times Confidence(c)
+$$
+
+其中：
+
+$$
+IDF(c)=
+\log\frac{N+1}{df(c)+1}
+$$
+
+例如图库大量包含：
+
+```text
+person
+chair
+car
+```
+
+这些 concept 自动降低 lexical boost。
+
+稀有：
+
+```text
+motorcycle
+elephant
+airplane
+surfboard
+```
+
+获得更高信息权重。
+
+这比维护固定 `STOP_OBJECTS` 更适合个人图库。
+
+## 6. L1 输出数据
+
+每张图片生成：
+
+```text
+DetectedObject {
+    concept_id
+    confidence
+    bbox_normalized
+    area_ratio
+}
+```
+
+以及聚合字段：
+
+```text
+object_count
+unique_concept_count
+small_object_count
+bbox_overlap
+spatial_entropy
+confidence_entropy
+
+semantic_information_score
+visual_complexity_score
+```
+
+这些数据同时用于：
+
+```text
+SearchIndex
+DeepVisionScheduler
+query-time filtering
+composition analysis
+```
+
+## 7. Visual Complexity
+
+Deep Vision 在运行前先由廉价数据估计图片复杂程度。
+
+候选：
+
+$$
+C =
+w_1N_{object}
++w_2N_{small}
++w_3Overlap
++w_4SpatialEntropy
++w_5ConfidenceEntropy
++w_6OCRLikelihood
+$$
+
+输出归一化：
+
+```text
+0.0 → 极简单
+1.0 → 极复杂
+```
+
+例如：
+
+```text
+dog + person
+主体清晰
+目标较大
+背景简单
+
+C ≈ low
+```
+
+而：
+
+```text
+20 people
+cars
+chairs
+大量小目标
+遮挡严重
+空间分布复杂
+
+C ≈ high
+```
+
+权重必须通过真实照片集校准，初始公式只属于工程候选。
+
+## 8. Deep Vision 调度
+
+禁止简单 FIFO。
+
+正式采用：
+
+> **Cost-aware Priority + Quota Scheduling + Deterministic Exploration + Aging**
+
+目标：
+
+```text
+先快速提升整体深度描述覆盖率
+同时避免复杂图片长期饥饿
+```
+
+### 8.1 三路队列
+
+初始候选比例：
+
+```text
+Easy Lane          60%
+Complex Lane       25%
+Exploration Lane   15%
+```
+
+这些比例进入调度器 A/B Test，不作为永久常数。
+
+### Easy Lane
+
+优先：
+
+```text
+低复杂度
+高质量
+非重复
+尚无 Deep 描述
+预计推理成本低
+```
+
+目的：
+
+> 单位 CPU-hour 获得最多已描述照片。
+
+### Complex Lane
+
+稳定处理：
+
+```text
+多人
+复杂场景
+大量小物体
+遮挡
+街景
+婚礼
+聚会
+市场
+体育比赛
+```
+
+防止复杂数据长期积压。
+
+### Exploration Lane
+
+从未深度处理图片中进行加权随机选择。
+
+目的：
+
+> 防止调度器持续偏向某种“容易图片”。
+
+## 9. Deterministic Exploration
+
+随机调度必须可复现。
+
+推荐：
+
+```text
+jitter =
+hash(ContentId, scheduling_epoch)
+```
+
+例如：
+
+```text
+scheduling_epoch = day
+```
+
+得到：
+
+```text
+同一 epoch
+→ 顺序稳定
+
+下一 epoch
+→ 探索顺序改变
+```
+
+这样可以：
+
+```text
+复现 bug
+稳定 Benchmark
+避免 daemon restart 重洗牌
+长期覆盖长尾样本
+```
+
+## 10. Aging
+
+所有未处理图片持续获得：
+
+```text
+AgeBoost
+```
+
+例如：
+
+$$
+AgeBoost=
+\min\left(
+\frac{wait\_days}{T},
+1
+\right)
+$$
+
+使长期未处理图片最终进入执行队列。
+
+因此调度不会产生永久 starvation。
+
+## 11. Deep Priority
+
+最终调度可以逐步演进成：
+
+$$
+Priority =
+\frac{ExpectedInformationGain}
+{EstimatedComputeCost}
++
+AgeBoost
++
+ExplorationJitter
+$$
+
+其中信息增益可以综合：
+
+```text
+DET information deficiency
+object rarity
+image quality
+OCR coverage
+existing metadata richness
+duplicate state
+existing caption state
+```
+
+例如：
+
+| 图片               | 当前证据      | Deep 预期收益 | 调度           |
+| ---------------- | --------- | --------: | ------------ |
+| person only      | 很低        |         高 | 高            |
+| motorcycle + dog | 中         |         中 | 中            |
+| OCR 已完整截图        | 很高        |         低 | 低            |
+| duplicate        | 可继承       |       接近0 | Skip         |
+| 复杂婚礼             | person×20 |        极高 | Complex lane |
+
+## 12. DET 结果作为 Deep Vision 先验
+
+L2模型允许使用 L1 检测结果作为 **hint**。
+
+输入可以包含：
+
+```text
+Detected hints:
+- 2 persons
+- 1 motorcycle
+- 1 traffic light
+- motorcycle is near image center
+```
+
+然后要求 Deep Model重点补充：
+
+```text
+activity
+relationships
+scene
+event
+environment
+fine-grained semantics
+distinctive details
+```
+
+Detector结果只能作为：
+
+```text
+hint
+```
+
+不能作为 ground truth。
+
+Deep 模型仍应允许修正：
+
+```text
+false positive
+wrong class
+missed object
+```
+
+避免轻模型错误被永久放大。
+
+## 13. ROI 深化
+
+仅 Complex Lane 可以进入 ROI enrichment。
+
+例如：
+
+```text
+Full image
++
+high-value object crop
+```
+
+Detector发现：
+
+```text
+small motorcycle
+rare object
+uncertain high-value class
+```
+
+时，可以补：
+
+```text
+ROI inference
+```
+
+简单图片默认只执行 whole-image inference。
+
+所有 ROI 数量必须有硬上限。
+
+## 14. Deep Vision Cost
+
+调度不简单按“图片张数”计量。
+
+定义：
+
+```text
+Base whole-image inference  = 1.0
+
+important ROI              += cost
+OCR fusion                 += cost
+long description           += cost
+```
+
+Resource Governor提供：
+
+```text
+DeepVisionBudget
+```
+
+例如一个 idle window允许：
+
+```text
+100 cost units
+```
+
+调度器自行选择图片组合。
+
+## 15. L2 模型生命周期
+
+Deep 模型默认：
+
+```text
+不常驻
+```
+
+触发条件：
+
+```text
+system idle
+AC power where applicable
+memory pressure low
+query inactive
+Deep backlog exists
+```
+
+执行：
+
+```text
+load model
+→ process bounded batch
+→ persist result
+→ idle timeout
+→ unload
+```
+
+前台查询出现时：
+
+```text
+stop dispatching new Deep jobs
+```
+
+必要时允许当前短任务完成，然后释放模型。
+
+## 16. 多语言策略
+
+多语言分两层完成。
+
+### 基础对象层
+
+```text
+ConceptId
++
+multilingual dictionary
+```
+
+完全独立于视觉模型语言。
+
+### 深层语义层
+
+使用真正的：
+
+```text
+multilingual image-text embedding
+或
+multilingual VLM
+```
+
+解决：
+
+```text
+婚礼
+节日
+旅行
+气氛
+事件
+动作关系
+艺术风格
+场景语义
+```
+
+## 17. 模型 A/B Test — L1 Lightweight Detector
+
+正式第一轮只比较两条最有价值路线。
+
+| Candidate | 模型                 |        参数 |     FLOPs | 代码许可       | 定位         |
+| --- | ------------------ | --------: | --------: | ---------- | ---------- |
+| **DET-A** | NanoDet-Plus-m 320 | **1.17M** |  **0.9G** | Apache-2.0 | Primary    |
+| **DET-B** | YOLOX-Nano 416     | **0.91M** | **1.08G** | Apache-2.0 | Challenger |
+
+NanoDet官方资料给出的 Plus-m 320 为1.17M参数、0.9G FLOPs；项目本身Apache-2.0，并支持ONNX导出。YOLOX官方仓库同样Apache-2.0，Nano版本约0.91M参数、1.08G FLOPs。这里的项目方延迟数字只作为规格信息，正式性能只认我们的 CPU Benchmark。
+
+PicoDet和RTMDet-tiny保留第二轮候选。PaddleDetection与MMDetection代码均采用Apache-2.0，但任何预训练 checkpoint 仍必须单独进入 Model BOM 做权重与再分发许可核验。
+
+### DET A/B 指标
+
+固定同一真实 Photo Corpus：
+
+```text
+Object Recall
+Object Precision
+
+Rare-object Recall
+small-object Recall
+
+bbox IoU
+count accuracy
+
+image/s
+CPU-ms/image
+CPU time / 100k images
+
+peak RSS
+steady RSS
+cold load
+unload RSS recovery
+
+ONNX model bytes
+runtime working memory
+```
+
+最终产品指标额外增加：
+
+```text
+Object Search Recall@20
+Object Search Recall@50
+```
+
+mAP只作为辅助指标。
+
+### DET Gate
+
+Production detector必须满足：
+
+```text
+1. 商用/再分发许可闭环
+2. CPU background throughput可接受
+3. steady RSS满足轻量级目标
+4. 稀有对象 Recall不发生明显崩塌
+5. Object Search Recall达到业务要求
+6. Windows/macOS/Linux运行稳定
+```
+
+## 18. 模型 A/B Test — Multilingual Dense Vision
+
+Dense image-text embedding属于 Deep Index。
+
+### EMB-A：Google SigLIP multilingual
+
+```text
+google/siglip-base-patch16-256-multilingual
+```
+
+官方模型卡标记 Apache-2.0、约0.4B参数，并明确用于 image-text retrieval / zero-shot classification；训练数据没有做 language filter。它资源占用较高，因此定位为 Deep-only quality candidate。
+
+### EMB-B：Multilingual CLIP
+
+```text
+sentence-transformers/
+clip-ViT-B-32-multilingual-v1
+```
+
+其 multilingual text encoder支持50+种语言，模型卡标记Apache-2.0，文本塔约0.1B参数；图片编码仍使用原始 CLIP image encoder。正式打包前必须把 image encoder 的权重许可链单独审计。
+
+### Embedding A/B 指标
+
+必须采用真正多语言查询：
+
+```text
+Chinese
+English
+Japanese
+Korean
+German
+French
+Spanish
+mixed-language
+```
+
+同一意图应设计多语言等义 query。
+
+指标：
+
+```text
+Recall@10
+Recall@20
+Recall@50
+MRR
+cross-language rank consistency
+
+image-ms
+images/s
+text-query p50/p95
+
+peak RSS
+model resident RSS
+load time
+unload release
+
+embedding dimensions
+VectorStore bytes/image
+```
+
+### Embedding Gate
+
+质量以：
+
+```text
+真实 Personal Photo Search Recall
+```
+
+为第一标准。
+
+模型参数量、ImageNet成绩、公开benchmark都不能替代真实查询集。
+
+## 19. 模型 A/B Test — Deep Image Description
+
+Deep Caption/VLM用于生成：
+
+```text
+caption
+semantic tags
+activity
+relationships
+scene/event
+```
+
+首轮建议：
+
+| Candidate | 模型                   |    规模 | 多语言状态             | 许可         | 定位                       |
+| --- | -------------------- | ----: | ----------------- | ---------- | ---------- |
+| **VLM-A** | InternVL3.5-1B       | ~1.1B | 官方标记 multilingual | Apache-2.0 | **Light Deep candidate** |
+| **VLM-B** | Qwen3-VL-2B-Instruct |   ~2B | 必须在本项目多语言集实测      | Apache-2.0 | Quality challenger       |
+
+InternVL3.5官方模型卡给出约0.3B视觉参数+0.8B语言参数，总量约1.1B，并标记multilingual和Apache-2.0。Qwen3-VL-2B官方checkpoint也采用Apache-2.0，并提供标准 image-text-to-text 推理路径。
+
+### VLM A/B 测试
+
+不能主要测试问答 benchmark。
+
+我们的任务是：
+
+> **生成适合后续搜索的稳定描述。**
+
+Corpus至少覆盖：
+
+```text
+single object
+portrait
+family
+travel
+landscape
+street
+wedding/event
+sports
+dense crowd
+indoor clutter
+screenshots
+documents
+rare objects
+night/blurred photos
+```
+
+语言至少：
+
+```text
+zh
+en
+ja
+de
+es
+```
+
+测：
+
+```text
+Search Recall@20 after caption indexing
+keyword/entity recall
+action recall
+scene/event recall
+hallucinated concept rate
+
+DET conflict rate
+DET correction rate
+
+caption stability
+tokens/image
+
+CPU seconds/image
+peak RSS
+cold load
+batch throughput
+```
+
+最终存入索引的 caption 可以统一规范化成一种 canonical indexing language，同时保留结构化 concept/entity；用户查询仍然允许多语言。
+
+## 20. 调度策略 A/B Test
+
+模型之外，`DeepVisionScheduler` 本身也必须测试。
+
+### Scheduler-A
+
+```text
+Easy-first
++
+Aging
+```
+
+### Scheduler-B
+
+```text
+Easy-first
++
+Complex quota
++
+Deterministic Exploration
++
+Aging
+```
+
+初始 Scheduler-B 配额：
+
+```text
+60% Easy
+25% Complex
+15% Exploration
+```
+
+比较：
+
+```text
+Deep coverage after 1 CPU-hour
+Search Recall gain / CPU-hour
+simple-photo coverage
+complex-photo coverage
+long-tail coverage
+
+median waiting time
+p95 waiting time
+max waiting time
+
+CPU-hours / 100k photos
+```
+
+预期 Production 基线倾向 **Scheduler-B**，但必须由真实图库证明它在接近 Easy-first 吞吐的同时，显著降低复杂图片和长尾图片的 starvation。
+
+## 21. 最终冻结条件
+
+这套视觉架构允许模型持续替换，但四层职责保持稳定：
+
+```text
+L0
+Classic / metadata
+
+L1
+Lightweight Object Detection
+→ always available
+
+L2
+Multilingual Deep Vision
+→ background enrichment
+
+L3
+Query-specific Top-K Refinement
+→ only candidates
+```
+
+最终 Production Stack 只有通过以下全部 Gate 后才能冻结：
+
+```text
+License Gate
+Search Recall Gate
+CPU Gate
+RAM Gate
+Cross-platform Gate
+Background Throughput Gate
+Model Load/Unload Gate
+Scheduler Fairness Gate
+```
+
+其中最高优先级仍然是：
+
+> **真实搜索 Recall / CPU-hour。**
+
+模型公开 benchmark 主要用于筛选候选；最终选择由我们自己的多语言图片检索、对象检索和 Deep Description 场景测试决定。
 
 ---
 
