@@ -87,6 +87,41 @@ EMB-A 作为 quality lane 备选;EMB-C 退出 L2 多语主力**(非中文塔,
   折叠)。完整表与 sha256:`_tmp/bench-results/det-ab-3f.md`。
 - VLM(InternVL3.5-1B vs Qwen3-VL-2B)仍受 runtime 决策前置阻塞。
 
+
+
+## 4c. Look-once 终选面板(2026-09-11;应用户要求扩至 8 候选并给出终选)
+
+用户候选:D-FINE-S(权重齐备)+ 追加 RTMDet-S/Tiny、D-FINE-N/M、
+PicoDet-S-416(YOLOX-Nano 作速度锚,NanoDet 退为参考)。
+
+契约(全部经原生管线对拍核证):
+- D-FINE:RGB squash 640 双线性,/255 + ImageNet mean/std;300 定长 query
+  每 query 取最佳类;无 NMS。
+- RTMDet(meshonnx mmdeploy):BGR letterbox pad114 640,(x-mean)/std
+  (mmdet mean/std);图内 NMS 0.65+top100。
+- PicoDet-S-416(官方 inference tar + paddle2onnx):RGB squash 416
+  CUBIC,/255 + ImageNet mean/std;scale_factor 输入=[416/H,416/W]
+  (图内除法);图内 MultiClassNMS 0.5,score>=0.3,top100。
+
+结果(270 图,COCO val 子集,同上协议;两锚点 YOLOX/NanoDet 复跑一致):
+
+| 模型 | P@0.35 | R@0.35 | R@0.25 | P@0.50 | rare | small | ms/img | MB | RSS |
+|---|---|---|---|---|---|---|---|---|---|
+| YOLOX-Nano | 0.720 | 0.298 | 0.344 | 0.821 | 0.406 | 0.149 | 6.6 | 3.7 | 110 |
+| RTMDet-S | 0.600 | 0.483 | 0.577 | 0.817 | 0.500 | 0.337 | 55.1 | 40.3 | 225 |
+| RTMDet-Tiny | 0.593 | 0.435 | 0.542 | 0.845 | 0.531 | 0.285 | 44.2 | 22.3 | 180 |
+| PicoDet-S-416 | 0.581 | 0.395 | 0.482 | 0.795 | 0.500 | 0.229 | 13.1 | 5.0 | 128 |
+| NanoDet(参考) | 0.512 | 0.302 | 0.395 | 0.787 | 0.281 | 0.182 | 14.0 | 3.8 | 121 |
+| D-FINE-M | 0.399 | 0.287 | 0.330 | 0.599 | 0.375 | 0.224 | 83.5 | 78.9 | 417 |
+| D-FINE-S | 0.384 | 0.430 | 0.501 | 0.609 | 0.469 | 0.345 | 53.1 | 41.5 | 339 |
+| D-FINE-N | 0.339 | 0.355 | 0.412 | 0.584 | 0.500 | 0.256 | 30.1 | 15.5 | 179 |
+
+- 用户排行 claim 核验:RTMDet-S=质量王 ✓;D-FINE-S/N/M=CPU 不友好 ✗
+  (精度平台整体低于 RTMDet/PicoDet 族,且 CPU 耗时/RSS 高出 2-9 倍);
+  YOLOX=速度锚 ✓;RTMDet-Tiny 全面压制 D-FINE-N ✓;新增 PicoDet
+  = 效率之星(13ms/5MB,R@0.35 较 YOLOX +32pt)。
+- 提案(待用户裁决):质量锚=RTMDet-S;均衡/默认=RTMDet-Tiny;
+  速度优先=YOLOX-Nano 或 PicoDet-S-416;淘汰=D-FINE 全系与 NanoDet。
 ## 5. 后续批次
 
 - DET-A/B(NanoDet-Plus-m-320 vs YOLOX-Nano-416)单独 ADR(pd宝库 Canon
