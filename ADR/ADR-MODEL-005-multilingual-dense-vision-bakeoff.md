@@ -25,15 +25,37 @@ L2 (Deep Multilingual Vision) 的稠密图文 embedding 模型在三个候选间
 EMB-A 作为 quality lane 备选;EMB-C 退出 L2 多语主力**(非中文塔,
 但保留为中文向 fallback/L3 候选)。
 
-## 2. 许可核算(License Gate 预核)
+## 2. 许可核算(License Gate 预核;2026-09-11 按卡片+源仓复核,用户要求)
 
-- EMB-A `google/siglip-base-patch16-256-multilingual`:Apache-2.0
-- EMB-B `sentence-transformers/clip-ViT-B-32-multilingual-v1`:Apache-2.0
-  (文本塔 = multilingual DistilBERT,M-BERT 50+ 语言;Dense 768→512
-  rebuffless linear,无 bias,identity 激活 — `2_Dense/model.safetensors`)
-  + `openai/clip-vit-base-patch32`:graph/weights MIT
-- EMB-C `OFA-Sys/chinese-clip-vit-base-patch16`:Apache-2.0
-- 均声明可商用;正式冻结前 Model BOM + 权重 sha256 复核(§Gate)。
+| 件 | Code | Weights | 商用/再分发 | 来源核验点 |
+| --- | --- | --- | --- | --- |
+| EMB-A SigLIP-M (HF 卡) | Apache-2.0 | Apache-2.0 | 允 | HF cardData.license=apache-2.0 |
+| EMB-B 文本塔 (sentence-transformers) | Apache-2.0 | Apache-2.0 | 允 | HF card;Dense(768→512,无bias)附 `2_Dense` |
+| EMB-B 图像塔 (openai/clip-vit-b-32) | MIT | MIT(随仓) | 允 | GitHub repo license=MIT;HF 卡未标 license → 依仓 MIT-LICENSE 覆盖,冻结前按 OpenAI 发布条款终核 |
+| EMB-C Chinese-CLIP | **MIT**(源仓 GitHub license + MIT-LICENSE.txt,含 open_clip 段) | 与仓同族 | 允 | **纠正:此前误记 Apache-2.0** |
+| DET-B YOLOX(代码+官方 ckpt) | Apache-2.0 | Apache-2.0 | 允 | repo license=Apache-2.0(官方 release 权重;第三方归类一致),冻结前按 release 页终核 |
+| DET-A NanoDet(opencv zoo) | Apache-2.0(源仓 RangiLyu/nanodet) | Apache-2.0(zoo) | 允 | repo license=Apache-2.0 |
+| VLM-A InternVL3.5-1B | HF 卡 Apache-2.0(源仓显示 MIT — 以主发布卡为准,冻结时打 BOM 双注) | Apache-2.0 | 允 | HF cardData.license=apache-2.0 |
+| VLM-B Qwen3-VL-2B | Apache-2.0 | Apache-2.0 | 允 | HF card |
+
+- 全部候选许可栈与本项目 GPL-3.0-or-later 单向兼容(Apache-2.0/MIT
+  均可入 GPL 工程;权重作为独立许可数据携带,不被 GPL 传染)。
+
+## 2b. 维护活跃度(用户要求;冻结前持续的维护债评估)
+
+| 仓 | 最后 push | 状态判读 |
+| --- | --- | --- |
+| Megvii YOLOX (DET-B) | 2025-06 | ~15 个月无提交 — 成熟冻结型;架构稳定,演进停步(接受:换型即重走 A+B) |
+| RangiLyu nanodet (DET-A) | 2024-08 | ~2 年无更新 — 同为冻结型 |
+| OFA-Sys Chinese-CLIP (EMB-C) | 2026-03 | 活跃(2022 合入 HF transformers,随 HF 生态维护) |
+| openai/CLIP (EMB-B 图塔) | 2026-03 | 仓活着,但权重自 2021 冻结 — 无演进预期 |
+| HF transformers(SigLIP/ChineseCLIP/M-CLIP日常载装) | 持续 | 生产维护真正在后端 runtime 依赖 tfm/ORT — 高活跃 |
+| OpenGVLab InternVL / Qwen3-VL | 2025-09 / 2026-01 | 双都活跃 |
+
+- 属实风险:**DET 两条线演进已停**(好:无 breaking;坏:无改进)。
+  缓解 = 70A §4 的"runtime 可独立替换"约束(检测器仅接
+  CanonicalObjectConcept 接口);EMB 三条线依赖 HF 生态(活跃),
+  占位维护债低。
 
 ## 3. 工件事实(已导出至 _tmp,sha256 前缀)
 
