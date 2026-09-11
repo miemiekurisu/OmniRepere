@@ -263,3 +263,43 @@ image[1,3,416,416] + scale_factor[1,2] → [100,6]+[1])。
   计算收益调度」必须落实为 DeepVisionScheduler 冷加载/卸载 + RSS
   目标;L3 抽检 lane 全部走 MaintenancePool,不与索引主路径争核。
 
+### 6b. SmolVLM2-256M(OpenVINO INT8 WOQ)实测(2026-09-11 用户指定)
+
+- 工件:`echarlaix/SmolVLM2-256M-Video-Instruct-openvino
+  -8bit-woq-data-free`(optimum-intel/NNCF 导出,252.3MB 总量,
+  WOQ data-free int8;Apache-2.0 系)。同 4 图 zebra 栈对齐测试。
+- **运行时事实(判定性)**:openvino-genai **2025.4→2026.3.1 全系
+  VLMPipeline 注册表不含 smolvlm 类型**(直接 Unsupport)——
+  openvino-genai C 核路径(自家表 0.482s E2E/63.9 tok/s 的口径)
+  目前跑不起来;唯一可跑路径 = optimum-intel
+  (OVModelForVisualCausalLM,transformers v5 驱动,还需
+  torchvision+num2words,且 repo 预处理 config 与 v5.5.4 存在
+  image_processor_type 解析兼容点)。
+- Windows x64 CPU 实测(transformers/optimum 驱动,4 图同一栈):
+  - load 4.35s;**prompt(视觉预处理)0.40-0.55s**(用户表 TTFT
+    0.247s 同量级×2,含 transformers 层开销)
+  - **decode 0.5-1.1 tok/s**(vs 用户表 63.9 tok/s —— 口径差 =
+    genai C 核不可跑,实际只能走 python 驱动)
+  - 每 token 8-9 张答案 3-9 tokens 即 EOS:答案全部正确
+    (zebra/camels/bird/cheetah)但**无细节深度**(1 句 ~4-9 词)
+- 结构对比(同 4 图;2B 栈答案质量显著更深——
+  「crane with black wings on brick path」级 vs SmolVLM
+  「A bird」级)。
+
+| 栈 | 模型 | bundle | load | TTFT(prompt) | decode tok/s | 质量档 |
+|---|---|---|---|---|---|---|
+| OpenVINO optimum | SmolVLM2-256M int8-wOQ | 252MB | 4.4s | 0.40-0.55s | **0.5-1.1** | 单句正确无细节 |
+| llama.cpp | Qwen3-VL-2B Q8 | 2.24GB | ~2s+mtmd 4.7-5.5s | — | ~21-43s/答 cold | 深,细节齐 |
+| ORT-GenAI | Qwen3-VL-2B int4 | 1.38GB | 4s | 6.1-12.3s | 12-20 | 深,细节齐 |
+| genai C 核 | SmolVLM2-256M | — | — | — | — | **不可跑** |
+
+- 判读(不动 §6 结论):SmolVLM2-256M 优点 = 252MB + TTFT 亚秒,
+  适合「超轻类跑批」或用户侧低配行情;作为 L3 主 lane 的两个硬
+  阻 = ①openvino-genai C 核不支持 → Rust 集成只能背 python
+  驱动或自驱 OV C++ API(工程重)②63.9 tok/s 口径未复现,实际
+  python 路径 1 tok/s 单速,答案体量小。FastVLM(IMLR 许可不闭
+  环)维持排除。Florence-2-base-ft(INT8 ONNX,COCO caption 口径)
+  值得下一轮纳入 bake-off;工作单:导出/器面与本项目 Figments 对
+  齐(caption 输出与 query 语义的 gap 需要评估)。
+
+
