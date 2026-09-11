@@ -301,5 +301,24 @@ image[1,3,416,416] + scale_factor[1,2] → [100,6]+[1])。
   环)维持排除。Florence-2-base-ft(INT8 ONNX,COCO caption 口径)
   值得下一轮纳入 bake-off;工作单:导出/器面与本项目 Figments 对
   齐(caption 输出与 query 语义的 gap 需要评估)。
+- **搭配问题澄清(用户质疑 2026-09-11 实锤)**:
+  1. 推理核×权重格式是强绑定:OpenVINO IR(.xml/.bin)跑不了
+     ORT-GenAI;反之 ONNX bundle 跑不了 OV 直接核心。SmolVLM2
+     **没有官方 ONNX 转换工件**(onnx-community 无 repo)→
+     ORT-GenAI 路径没有工件可拉。
+  2. ORT-GenAI 架构白名单实锤(main `src/models/model_type.h`):
+     IsVLM = {fara,gemma3,mistral3,phi3v,qwen2_5_vl,qwen3_vl,
+     qwen3_5,qwen3_5_moe,videochat_flash_qwen} —— **无
+     smolvlm/idefics3/llava**。换核不可行。
+  3. openvino-genai 全系 wheel(2024.4→2026.3.1,py3.14 逐版本 +
+     py3.11 旧版两个 venv 双路验证)均无 smolvlm 类型;
+     2024.4 连 VLMPipeline 都没有。
+  4. 结论:「OpenVINO optimum + SmolVLM2」不是凑错,是**唯一可跑
+     组合**;慢的根因 = optimum-intel 的 transformers python 驱动
+     per-token 循环(256M int8 解码计算量极小,~1 tok/s 必为
+     harness 开销)。Intel 表 63.9 tok/s 属于某个带 smolvlm 支拲
+     的内部/新 genai 版注口径,现存所有公开 wheel 都碰不到 —
+     该口径与「可以出 Rust c-api 产品」的真生态不对齐,出裁
+     决面。
 
 
