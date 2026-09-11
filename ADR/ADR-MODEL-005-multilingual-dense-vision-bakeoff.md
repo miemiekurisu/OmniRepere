@@ -25,8 +25,40 @@ L2 (Deep Multilingual Vision) 的稠密图文 embedding 模型在三个候选间
 EMB-A 作为 quality lane 备选;EMB-C 退出 L2 多语主力**(非中文塔,
 但保留为中文向 fallback/L3 候选)。
 
-## 2. 许可核算(License Gate 预核;2026-09-11 按卡片+源仓复核,用户要求)
+## 1a. EMB-B(M-CLIP) Windows 真库试跑(2026-09-11,用户裁决后)
 
+- 用户裁决:EMB-B = M-CLIP(sentence-transformers
+  `clip-ViT-B-32-multilingual-v1`,即 M-CLIP/M-BERT-Base-ViT-B 全
+  管线 540MB onnx;图塔 = CLIP ViT-B/32)。
+- 工件落位(Windows `_tmp/downloads/emb-b/`):
+  - `mclip_text_st.onnx`(sentence-transformers 官方导出,仅 BERT
+    last_hidden_state;**导出缺口:Pooling + Dense 未 bake**,Rust 侧
+    补 mean-pool(mask)+ Dense 768→512(2_Dense/model.safetensors
+    linear.weight,no bias,Identity act))+ tokenizer.json。
+  - `clip_vision.onnx`(Xenova CLIP ViT-B/32 vision,契约 = shortest
+    224 resize + center crop + /255 + CLIP mean/std,输入
+    pixel_values[1,3,224,224] → 512)。
+- 真库连读验证(上海野生动物园 7 张,与 §4c-w2 同景):
+  - **L1 闭合类错标被 M-CLIP 拉回**:camel 图(top 骆驼 0.301,L1
+    horse 0.86)、leopard 豹(top 豹 0.275,L1 giraffe 0.76)——
+    §4c-w2 cross-check 假设正面命中 2/3。
+  - 风景照(L1 无概念)被 房子 0.225 补回语义。
+  - bird 图 top 鸟 0.266 ✓。
+  - zebra 图 top 长颈鹿 0.262 与 gemma 判官相左(zebra 0.247 第 3);
+    判别力弱点暴露。
+- 观察结论(product shaping,不改裁决):M-CLIP 中文词检索可用,
+  词间 cos 差 ~1-4pt、前 2-3 名常有换序;适合作为「模糊召回层」,
+  精确类确信不达 stereotype 级;L2 FlatStore wiring 后仍需
+  top-k→重排/门槛设计(ADR §18 xlang 0.700 对应的瓶颈)。
+- 缺口(3F-L2 wiring 时处理):
+  1. sentence-transformers onnx 官方导出不含 pooling+Dense——
+     生产 Rust runtime 要么手写 mean-pool+Dense(已实证),要么把
+     Dense 常量折叠进 onnx(导出脚本处理)。
+  2. 图塔输入尺寸/mean-std 与 M-CLIP 对齐验证(官方 preprocess =
+     224 shortest + center crop,已按此实现)。
+
+
+## 2. 许可核算(License Gate 预核;2026-09-11 按卡片+源仓复核,用户要求)
 | 件 | Code | Weights | 商用/再分发 | 来源核验点 |
 | --- | --- | --- | --- | --- |
 | EMB-A SigLIP-M (HF 卡) | Apache-2.0 | Apache-2.0 | 允 | HF cardData.license=apache-2.0 |
