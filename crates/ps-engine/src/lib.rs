@@ -958,6 +958,13 @@ impl Engine {
         if let Some(err) = ingest.error() {
             tracing::warn!(error = %err, "tail batch also skipped during scan");
         }
+        // The quick belt only fills Name/Path/Extension (name searchability
+        // within one scan round). The full multi-lane pipeline (content
+        // chunks, OCR, L1 concepts, speech, vector plane) lives on the
+        // registered per-root Indexer driven by the maintenance tick, so a
+        // manual scan must arm it too (doc §24: every path converges to the
+        // reconcile sweep — the scan button is just another trigger).
+        self.arm_full_pipeline(root);
         let skipped = ingest.skipped_files();
         if skipped > 0 {
             tracing::warn!(
@@ -977,6 +984,117 @@ impl Engine {
 
     /// Fan-out search (doc §34.4): object hits first, then content hits
     /// folded to their parent file; dedupe stable ids; weak score-sorted.
+    /// Forced full rescan lever (`IndexAction::RescanAll`): drops every
+    /// per-root state row so the next reconcile treats all files as new,
+    /// and arms reconcile on each root. Bounded: chunked row scan/removal
+    /// only; the heavy re-extraction lives in the maintenance ticks.
+    fn rescan_all(&self) -> Result<usize, String> {
+        let roots = self.list_roots()?;
+        for info in &roots {
+            let root_id = u64::try_from(info.id).unwrap_or(u64::MAX);
+            let mut removed_total: usize = 0;
+            loop {
+                let chunk = self
+                    .state
+                    .scan_range(
+                        &state::file_key(root_id, 0),
+                        &state::file_prefix_end(root_id),
+                        1_000,
+                    )
+                    .map_err(|e| format!("rescan scan: {e}"))?;
+                if chunk.is_empty() {
+                    break;
+                }
+                removed_total = removed_total.saturating_add(chunk.len());
+                if removed_total > 1_000_000 {
+                    return Err(format!(
+                        "rescan aborted: root {} state rows exceed 1M cap",
+                        info.id
+                    ));
+                }
+                let keys: Vec<Vec<u8>> = chunk.into_iter().map(|(k, _)| k).collect();
+                self.state
+                    .remove_batch(&keys)
+                    .map_err(|e| format!("rescan remove: {e}"))?;
+            }
+            if let Err(e) = state::state_set_root(
+                self.state.as_ref(),
+                root_id,
+                state::RootState {
+                    needs_reconcile: true,
+                },
+            ) {
+                return Err(format!("rescan arm flag: {e}"));
+            }
+            if let Ok(fetched) = self.runtime_snapshot()
+                && let Some((_, indexer)) = fetched.iter().find(|(id, _)| *id == root_id)
+            {
+                indexer.mark_needs_reconcile();
+            }
+            tracing::info!(root = info.id, "rescan armed; state rows cleared");
+        }
+        Ok(roots.len())
+    }
+
+    /// Arms the full multi-lane pipeline for `root` after a manual scan:
+    /// registers it as a source root when absent (idempotent business
+    /// truth) and sets the persisted needs-reconcile flag so the next
+    /// maintenance tick runs the registered Indexer's reconcile sweep
+    /// (content chunks, OCR, L1, speech, vector plane).
+    fn arm_full_pipeline(&self, root: &str) {
+        let normalized = root.trim();
+        let label = std::path::Path::new(normalized)
+            .file_name()
+            .map_or_else(|| normalized.to_owned(), |n| n.to_string_lossy().into_owned());
+        let known = match self.list_roots() {
+            Ok(roots) => roots,
+            Err(e) => {
+                tracing::warn!(error = %e, "scan arm: list roots failed");
+                return;
+            }
+        };
+        let existing = known
+            .iter()
+            .find(|r| r.path.eq_ignore_ascii_case(normalized));
+        let Some(info) = existing else {
+            match self.add_root(normalized, &label) {
+                Ok(id) => tracing::info!(
+                    root = id,
+                    path = %normalized,
+                    "scan auto-registered root; full-lane reconcile scheduled"
+                ),
+                Err(e) => {
+                    tracing::warn!(root = %normalized, error = %e, "scan arm: auto-register failed")
+                }
+            }
+            return;
+        };
+        if !info.enabled {
+            tracing::warn!(
+                root = info.id,
+                "scan armed on disabled root; indexing stays off until enabled"
+            );
+        }
+        let root_id = u64::try_from(info.id).unwrap_or(u64::MAX);
+        // The persisted flag arms a not-yet-built runtime; a live indexer
+        // arms immediately too (a flag alone would wait a full registry
+        // build cycle otherwise).
+        if let Err(e) = state::state_set_root(
+            self.state.as_ref(),
+            root_id,
+            state::RootState {
+                needs_reconcile: true,
+            },
+        ) {
+            tracing::warn!(root = info.id, error = %e, "scan arm: reconcile flag failed");
+        }
+        if let Ok(fetched) = self.runtime_snapshot()
+            && let Some((_, indexer)) = fetched.iter().find(|(id, _)| *id == root_id)
+        {
+            indexer.mark_needs_reconcile();
+        }
+    }
+
     fn search(&self, query: &str, top_k: usize) -> Result<(u64, Vec<SearchHit>), String> {
         let mut object_boosts = HashMap::with_capacity(2);
         object_boosts.insert(LexicalField::Name, 5.0f64);
@@ -1708,6 +1826,14 @@ impl Engine {
                         message: "indexing resumed".to_owned(),
                     }
                 }
+                IndexAction::RescanAll => match self.rescan_all() {
+                    Ok(n) => Response::Ack {
+                        message: format!(
+                            "rescan armed for {n} roots; re-extraction runs in background ticks"
+                        ),
+                    },
+                    Err(e) => Response::Error { message: e },
+                },
             },
             Request::IndexStatus => match self.index_status() {
                 Ok(status) => Response::IndexInfo { status },

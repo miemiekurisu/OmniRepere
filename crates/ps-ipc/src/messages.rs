@@ -53,6 +53,12 @@ pub enum IndexAction {
     Pause,
     /// Resume: reconcile flagged roots, then drain pending changes.
     Resume,
+    /// Forced full rescan (test/diag lever): drops every per-root state
+    /// row (cache) and arms reconcile, so every file re-runs the full
+    /// extraction pipeline (content, OCR/L1, speech, vector) on the next
+    /// maintenance ticks. Heavy by design; bounded work happens in the
+    /// background, never inside the IPC handler.
+    RescanAll,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

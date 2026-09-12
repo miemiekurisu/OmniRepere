@@ -390,6 +390,15 @@ impl eframe::App for App {
                         self.send(Request::ScanRoot { root });
                     }
                 }
+                if ui
+                    .button("Rescan all (re-extract)")
+                    .on_hover_text("Drop cached per-file state and re-run the full extraction pipeline on every root (test lever).")
+                    .clicked()
+                {
+                    self.send(Request::IndexControl {
+                        action: ps_ipc::IndexAction::RescanAll,
+                    });
+                }
             });
         });
     }

@@ -92,6 +92,9 @@ enum Command {
     /// Report per-root incremental index status (files, reconcile flags,
     /// watcher liveness, doc counts, pending queue).
     IndexStatus,
+    /// Force a full rescan of every root (drops cached per-file state so
+    /// the whole extraction pipeline re-runs; test/diag lever).
+    Reindex,
     /// List confirmed duplicate files of one indexed object (BLAKE3 identity).
     Duplicates {
         root_id: u64,
@@ -259,6 +262,13 @@ fn run(cli: Cli) -> anyhow::Result<String> {
         Command::IndexStatus => match conn.request(Request::IndexStatus)? {
             Response::IndexInfo { status } => Ok(format_index_status(&status)),
             _ => bail!("unexpected response to index-status"),
+        },
+        Command::Reindex => match conn.request(Request::IndexControl {
+            action: ps_ipc::IndexAction::RescanAll,
+        })? {
+            Response::Ack { message } => Ok(message),
+            Response::Error { message } => bail!("reindex rejected: {message}"),
+            _ => bail!("unexpected response to reindex"),
         },
         Command::Duplicates {
             root_id,
