@@ -1,0 +1,19 @@
+[package]
+name = "ps-indexd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "personal-indexd"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+ps-business.workspace = true
+ps-config.workspace = true
+ps-engine.workspace = true
+ps-fs.workspace = true
+ps-ipc.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

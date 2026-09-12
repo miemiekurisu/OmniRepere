@@ -45,6 +45,10 @@ pub use service::{IndexService, IndexServiceConfig};
 pub use state::{FileRecord, RootState, STATE_VERSION};
 
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Cross-process endpoint of the ingest process (ADR-EXEC-002). The
+/// query daemon forwards the single-writer request family here; both
+/// binaries share this constant so a config drift can't split topology.
+pub const INDEXD_ENDPOINT: &str = "personal-indexd";
 /// Hard TextStore budget, shared across every root (doc §37/§52). Bodies
 /// beyond budget are still token-searchable in the inverted index.
 const TEXTSTORE_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
@@ -303,6 +307,43 @@ pub struct ModelPlane {
     /// 3F L1 look-once detector (elected PicoDet-S-416). `None` keeps
     /// photos concept-free; session serialized behind the Mutex.
     pub det: Option<std::sync::Mutex<ps_model::det::PicoDet>>,
+}
+
+/// Query-plane stand-in (ADR-EXEC-002): EngineState is single-writer in
+/// the ingest process. Mutations fail loudly (the query daemon forwards
+/// them); read-shaped probes answer empty so search-family requests
+/// degrade gracefully instead of poisoning a lane.
+struct EmptyState;
+
+impl ps_engine_state::EngineStateStore for EmptyState {
+    fn get(&self, _key: &[u8]) -> ps_engine_state::Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
+    fn put_batch(&self, _batch: &[(Vec<u8>, Vec<u8>)]) -> ps_engine_state::Result<()> {
+        Err(ps_engine_state::StateError::Other(
+            "query plane holds no EngineState; forward mutations to the ingest process".to_owned(),
+        ))
+    }
+
+    fn remove_batch(&self, _keys: &[Vec<u8>]) -> ps_engine_state::Result<()> {
+        Err(ps_engine_state::StateError::Other(
+            "query plane holds no EngineState; forward mutations to the ingest process".to_owned(),
+        ))
+    }
+
+    fn scan_range(
+        &self,
+        _start: &[u8],
+        _end: &[u8],
+        _max_items: usize,
+    ) -> ps_engine_state::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        Ok(Vec::new())
+    }
+
+    fn entry_count(&self) -> ps_engine_state::Result<u64> {
+        Ok(0)
+    }
 }
 
 /// VAD facade (Batch 3E, per the platform-facade rule): the engine speaks
@@ -566,6 +607,78 @@ impl Engine {
     #[must_use]
     pub const fn version() -> &'static str {
         ENGINE_VERSION
+    }
+
+    /// Query mirror (ADR-EXEC-002): a search-family engine without any
+    /// ingest machinery. Read-only tantivy mirrors (no writer, no
+    /// meta.lock race with the ingest process), the query-side BGE
+    /// session, and the vector file in read-only mode. EngineState stays
+    /// the ingest process's single-writer domain — a loud-fail stand-in
+    /// sits here so state-backed requests surface an unmistakable error
+    /// (the query daemon forwards those to the ingest process). Note and
+    /// bookmark CRUD also forwards: its index projection writes the very
+    /// planes this process may only read.
+    pub fn open_query_plane(data_dir: &Path) -> Result<Self, String> {
+        let object_dir = data_dir.join("object-index");
+        let content_dir = data_dir.join("content-index");
+        let business_dir = data_dir.join("business");
+        let object_backend =
+            TantivyBackend::open_read_only(&object_dir).map_err(|e| e.to_string())?;
+        let content_backend =
+            TantivyBackend::open_read_only(&content_dir).map_err(|e| e.to_string())?;
+        let object = Arc::new(
+            QueryCoordinator::new(object_backend, QueryGovernor::conservative())
+                .map_err(|e| e.to_string())?,
+        );
+        let content = Arc::new(
+            QueryCoordinator::new(content_backend, QueryGovernor::conservative())
+                .map_err(|e| e.to_string())?,
+        );
+        // Business store stays renderable from the query side (list/read);
+        // the SQLite file is shared with the ingest process which writes
+        // note truth. SQLite read-mostly openings here; WAL-less.
+        if !business_dir.exists() {
+            std::fs::create_dir_all(&business_dir).map_err(|e| e.to_string())?;
+        }
+        // Query-side BGE embeds the QUERY text only; the vector mirror
+        // file is scanned read-only (torn tail = owner's next commit).
+        let embedder =
+            Self::open_embedder(data_dir).map(|bge| Arc::new(std::sync::Mutex::new(bge)));
+        let vectors = match ps_vectors::FlatStore::open_read_only(
+            &data_dir.join("vectors.bin"),
+            ps_model::BGE_SMALL_ZH_V15_EMBED_DIM,
+        ) {
+            Ok(store) => Some(Arc::new(store)),
+            Err(e) => {
+                eprintln!("warn: vector mirror open failed: {e}; lexical-only query plane");
+                None
+            }
+        };
+        let models = match (embedder.as_ref(), vectors.as_ref()) {
+            (Some(bge), Some(vectors)) => Some(Arc::new(ModelPlane {
+                ocr: None,
+                bge: Arc::clone(bge),
+                vectors: Arc::clone(vectors),
+                det: None,
+            })),
+            _ => None,
+        };
+        let engine = Self {
+            started: Instant::now(),
+            data_dir: data_dir.to_path_buf(),
+            object,
+            content,
+            business_path: business_dir.join("business.db"),
+            state: Arc::new(EmptyState),
+            textstore: Arc::new(ps_search::InMemoryTextStore::new(1)),
+            indexers: Mutex::new(HashMap::new()),
+            paused: AtomicBool::new(false),
+            vectors,
+            embedder,
+            models,
+            speech: None,
+        };
+        Ok(engine)
     }
 
     /// Resolves BGE model artifacts (env override first, then data_dir/model).
@@ -999,6 +1112,21 @@ impl Engine {
     /// and arms reconcile on each root. Bounded: chunked row scan/removal
     /// only; the heavy re-extraction lives in the maintenance ticks.
     fn rescan_all(&self) -> Result<usize, String> {
+        // Whole-plane rebuild contract: a reindex means FROM SCRATCH.
+        // Stale rows of former eras must not survive as ghosts, so the
+        // lexical planes purge atomically and the vector matrix truncates
+        // BEFORE the per-root arm. One bounded pass; failures warn + give
+        // up on that plane (dirty-read tolerance; the next rescan heals).
+        for (plane, coordinator) in [("object", &self.object), ("content", &self.content)] {
+            if let Err(e) = coordinator.backend().delete_all_documents() {
+                eprintln!("warn: rescan {plane}-plane purge failed: {e} (re-run rescan to heal)");
+            }
+        }
+        if let Some(vectors) = &self.vectors
+            && let Err(e) = vectors.truncate_all()
+        {
+            eprintln!("warn: rescan vector-plane truncate failed: {e} (re-run rescan to heal)");
+        }
         let roots = self.list_roots()?;
         for info in &roots {
             let root_id = u64::try_from(info.id).unwrap_or(u64::MAX);
@@ -1204,18 +1332,15 @@ impl Engine {
                         }
                         let id = *id;
                         if id & NOTE_ID_PREFIX == NOTE_ID_PREFIX
-                            && let Some(note) = notes
-                                .iter()
-                                .find(|n| u64::try_from(n.id).unwrap_or(u64::MAX) == id)
+                            && let Some(note) = notes.iter().find(|n| note_object_id(n.id) == id)
                         {
                             *name = note.title.clone();
                             *path = format!("notes://{}", note.id);
                             continue;
                         }
                         if id & BOOKMARK_ID_PREFIX == BOOKMARK_ID_PREFIX
-                            && let Some(bm) = bookmarks
-                                .iter()
-                                .find(|b| u64::try_from(b.id).unwrap_or(u64::MAX) == id)
+                            && let Some(bm) =
+                                bookmarks.iter().find(|b| bookmark_object_id(b.id) == id)
                         {
                             *name = bm.title.clone();
                             *path = bm.url.clone();
@@ -1248,13 +1373,12 @@ impl Engine {
                             .unwrap_or_default();
                     }
                 }
-                // fallback placeholders keep stable merge invariants
-                for (_, (_, name, path, _)) in merged.iter_mut() {
-                    if name.is_empty() {
-                        *name = "(undisplayable)".to_owned();
-                        *path = String::new();
-                    }
-                }
+                // Ghost policy: a vector-only id that resolves to NOTHING
+                // (no business truth, no object doc) is a stale row from a
+                // purged plane — dropping it keeps the result list honest
+                // instead of showing "(undisplayable)" placeholders.
+                merged.retain(|(_, (_, name, _, _))| !name.is_empty());
+                merged.truncate(top_k);
             }
         }
 

@@ -1,0 +1,95 @@
+use std::sync::Arc;
+
+use anyhow::Context;
+use tracing::info;
+use tracing_subscriber::EnvFilter;
+
+use ps_engine::{Engine, INDEXD_ENDPOINT};
+use ps_ipc::{Request, Response, ServerShutdown, serve_until};
+
+fn init_tracing() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    tracing_subscriber::fmt().with_env_filter(filter).init();
+}
+
+fn main() -> anyhow::Result<()> {
+    init_tracing();
+    let config = ps_config::Config::load(
+        std::env::args_os()
+            .nth(1)
+            .map(std::path::PathBuf::from)
+            .as_deref(),
+    )
+    .context("load config")?;
+    // Query mirror: opens read-only tantivy mirrors + the query-side BGE
+    // session. Ingest process absent? Dirty-read semantics (ADR-EXEC-002
+    // §2): whatever the last commit produced is queryable.
+    let engine = Arc::new(
+        Engine::open_query_plane(&config.data.data_dir)
+            .map_err(|e| anyhow::anyhow!("open query plane: {e}"))
+            .context("open query plane")?,
+    );
+    info!(
+        version = Engine::version(),
+        endpoint = %config.ipc.endpoint_name,
+        indexd_endpoint = %INDEXD_ENDPOINT,
+        data_dir = %config.data.data_dir.display(),
+        "personal-queryd starting (query/process split per ADR-EXEC-002)"
+    );
+    let shutdown = Arc::new(ServerShutdown::for_endpoint(&config.ipc.endpoint_name));
+    let engine_for_handler = Arc::clone(&engine);
+    let shutdown_for_handler = Arc::clone(&shutdown);
+    let result = serve_until(
+        &config.ipc.endpoint_name,
+        move |request| {
+            match &request {
+                // Read family: served from the local mirror (unconditional
+                // query priority, ADR-EXEC-002 §3).
+                Request::Ping { .. } | Request::Status | Request::Search { .. } => {
+                    engine_for_handler.handle(request)
+                }
+                Request::Shutdown => {
+                    // forward then stop: the ingest process tears down too
+                    trust_forward_then_stop(&Request::Shutdown);
+                    info!("shutdown request accepted; draining ipc server");
+                    shutdown_for_handler.stop();
+                    Response::Bye
+                }
+                // Everything else is the ingest process's single-writer
+                // domain (roots, notes CRUD + their index/vector
+                // projection, identity states, control actions).
+                _ => forward(request),
+            }
+        },
+        &shutdown,
+    );
+    match result {
+        Ok(()) => {
+            info!("personal-queryd stopped");
+            Ok(())
+        }
+        Err(e) => anyhow::bail!("ipc server failed: {e}"),
+    }
+}
+
+fn trust_forward_then_stop(request: &Request) {
+    if let Ok(mut conn) = ps_ipc::Connection::connect(INDEXD_ENDPOINT) {
+        let _ = conn.request(request.clone());
+    }
+}
+
+/// One bounded cross-process hop per forwarded call (mutations are rare;
+/// no connection pooling = no stale-handle semantics to design for).
+fn forward(request: Request) -> Response {
+    match ps_ipc::Connection::connect(INDEXD_ENDPOINT) {
+        Ok(mut conn) => match conn.request(request) {
+            Ok(response) => response,
+            Err(e) => Response::Error {
+                message: format!("ingest process unavailable: {e}"),
+            },
+        },
+        Err(e) => Response::Error {
+            message: format!("ingest process not running: {e}"),
+        },
+    }
+}

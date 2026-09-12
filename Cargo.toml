@@ -16,6 +16,8 @@ members = [
     "crates/ps-asr",
     "crates/ps-search",
     "apps/ps-daemon",
+    "apps/ps-queryd",
+    "apps/ps-indexd",
     "apps/ps-cli",
     "apps/ps-gui",
     "apps/ps-bench",

@@ -1,0 +1,17 @@
+[package]
+name = "ps-queryd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "personal-queryd"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+ps-config.workspace = true
+ps-engine.workspace = true
+ps-ipc.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

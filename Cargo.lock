@@ -4345,6 +4345,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ps-indexd"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ps-business",
+ "ps-config",
+ "ps-engine",
+ "ps-fs",
+ "ps-ipc",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "ps-ipc"
 version = "0.1.0"
 dependencies = [
@@ -4387,6 +4401,18 @@ dependencies = [
  "ps-fs",
  "ps-media",
  "ps-model",
+]
+
+[[package]]
+name = "ps-queryd"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ps-config",
+ "ps-engine",
+ "ps-ipc",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

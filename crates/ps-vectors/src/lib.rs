@@ -209,6 +209,74 @@ impl FlatStore {
         self.dim
     }
 
+    /// Cross-process read mirror (ADR-EXEC-002): validates the header,
+    /// builds the id map WITHOUT truncating torn tails (the ingest owner
+    /// appends concurrently; a torn final row is skipped, dirty-read
+    /// semantics per ADR). Any write on this handle fails at OS level.
+    pub fn open_read_only(path: &Path, dim: usize) -> VectorResult<Self> {
+        if dim == 0 || dim > MAX_DIM {
+            return Err(VectorError::Unsupported(format!(
+                "dim {dim} outside 1..={MAX_DIM}"
+            )));
+        }
+        let mut header = [0u8; 8];
+        let mut rest = [0u8; 8];
+        {
+            let mut file = File::open(path).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    VectorError::NotFound(path.display().to_string())
+                } else {
+                    VectorError::Io(e)
+                }
+            })?;
+            file.read_exact(&mut header)
+                .map_err(|e| VectorError::Corrupt(format!("short header: {e}")))?;
+            file.read_exact(&mut rest)
+                .map_err(|e| VectorError::Corrupt(format!("short header: {e}")))?;
+        }
+        if header != MAGIC {
+            return Err(VectorError::Corrupt("magic mismatch".to_owned()));
+        }
+        let stored_dim = usize::try_from(u32::from_le_bytes(
+            rest[..4]
+                .try_into()
+                .map_err(|_| VectorError::Corrupt("dim bytes".to_owned()))?,
+        ))
+        .unwrap_or(0);
+        if stored_dim != dim {
+            return Err(VectorError::Corrupt(format!(
+                "dim mismatch: file {stored_dim}, requested {dim}"
+            )));
+        }
+        let map = Self::scan_map_read_only(path, dim)?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            dim,
+            map: RwLock::new(map),
+            write_lock: Mutex::new(()),
+        })
+    }
+
+    /// Map over fully-readable rows; a torn (mid-append) tail is skipped
+    /// silently — the owner's next commit makes it visible.
+    fn scan_map_read_only(path: &Path, dim: usize) -> VectorResult<HashMap<u64, u64>> {
+        let row_len = (8 + 4 * dim) as u64;
+        let mut file = File::open(path)?;
+        file.seek(SeekFrom::Start(HEADER_LEN))?;
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        let mut scratch = vec![0u8; row_len as usize];
+        let mut map = HashMap::new();
+        let mut offset = HEADER_LEN;
+        while reader.read_exact(&mut scratch).is_ok() {
+            let id = u64::from_le_bytes(scratch[0..8].try_into().expect("row id slice"));
+            if id != 0 {
+                map.insert(id, offset);
+            }
+            offset += row_len;
+        }
+        Ok(map)
+    }
+
     pub fn len(&self) -> usize {
         self.map.read().expect("map lock").len()
     }
@@ -393,6 +461,29 @@ impl FlatStore {
         std::fs::rename(&tmp, &self.path)?;
         let removed_rows = ((len - HEADER_LEN) / row_len) as usize;
         Ok(removed_rows.saturating_sub(map.len()))
+    }
+
+    /// Full rebuild lever (`rescan_all`): discards every row in one
+    /// header-only rewrite. Bounded: 16-byte tmp file + rename, no scan.
+    /// The caller re-embeds everything it wants afterwards.
+    pub fn truncate_all(&self) -> VectorResult<usize> {
+        let _guard = self.write_lock.lock().expect("write lock");
+        let removed = self.len();
+        let tmp = self.path.with_extension("bin.tmp");
+        {
+            let mut dst = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp)?;
+            dst.write_all(&MAGIC)?;
+            dst.write_all(&(self.dim as u32).to_le_bytes())?;
+            dst.write_all(&0u32.to_le_bytes())?;
+            dst.flush()?;
+        }
+        std::fs::rename(&tmp, &self.path)?;
+        self.map.write().expect("map lock").clear();
+        Ok(removed)
     }
 }
 

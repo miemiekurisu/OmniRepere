@@ -175,7 +175,7 @@ fn build_schema() -> (Schema, SchemaHolder) {
 pub struct TantivyBackend {
     schema: SchemaHolder,
     index: Index,
-    writer: Mutex<IndexWriter>,
+    writer: Option<Mutex<IndexWriter>>,
     reader: IndexReader,
     generation: AtomicU64,
     /// Set when a commit failed: the writer's worker threads are unreliable
@@ -356,11 +356,61 @@ impl TantivyBackend {
         Ok(Self {
             schema: holder,
             index,
-            writer: Mutex::new(writer),
+            writer: Some(Mutex::new(writer)),
             reader,
             generation: AtomicU64::new(1),
             poisoned: AtomicBool::new(false),
         })
+    }
+
+    /// Cross-process read mirror (ADR-EXEC-002): opens the index WITHOUT a
+    /// writer — no meta.lock contention with the ingest process. Search
+    /// and get already reload the reader per call, so snapshots follow the
+    /// ingest process's commits; dirty/stale reads are the accepted
+    /// semantics. Fails on schema mismatch like a normal open.
+    pub fn open_read_only(dir: &Path) -> LexicalResult<Self> {
+        let (_schema, holder) = build_schema();
+        let index =
+            Index::open(tantivy::directory::MmapDirectory::open(dir).map_err(engine_error)?)
+                .map_err(engine_error)?;
+        register_tokenizers(&index);
+        let reader = index
+            .reader_builder()
+            .reload_policy(ReloadPolicy::Manual)
+            .try_into()
+            .map_err(engine_error)?;
+        Ok(Self {
+            schema: holder,
+            index,
+            writer: None,
+            reader,
+            generation: AtomicU64::new(1),
+            poisoned: AtomicBool::new(false),
+        })
+    }
+
+    /// Full-rebuild lever (`rescan_all`): purges every doc atomically
+    /// (delete-all + commit) so eras of removed roots/paths can't survive
+    /// a reindex as ghosts. Read-only mirrors reject, mirroring apply_batch.
+    pub fn delete_all_documents(&self) -> LexicalResult<CommitToken> {
+        let guard = self
+            .writer
+            .as_ref()
+            .ok_or_else(|| LexicalError::Backend("read-only backend cannot delete all".into()))?;
+        self.try_recreate_writer()?;
+        let mut writer = guard
+            .lock()
+            .map_err(|_| LexicalError::Backend("tantivy writer lock poisoned".into()))?;
+        writer.delete_all_documents().map_err(engine_error)?;
+        writer.commit().map_err(|e| {
+            self.poisoned.store(true, Ordering::Release);
+            engine_error(e)
+        })?;
+        Ok(CommitToken::new(
+            self.generation
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_add(1),
+        ))
     }
 
     /// Creates a fresh IndexWriter when the previous one failed. Deferred to
@@ -377,6 +427,8 @@ impl TantivyBackend {
         }
         let mut guard = self
             .writer
+            .as_ref()
+            .ok_or_else(|| LexicalError::Backend("read-only backend has no writer".into()))?
             .lock()
             .map_err(|_| LexicalError::Backend("tantivy writer lock poisoned".into()))?;
         let placeholder = Self::placeholder_writer()?;
@@ -457,7 +509,7 @@ impl SearchBackend for TantivyBackend {
         Ok(Self {
             schema: holder,
             index,
-            writer: Mutex::new(writer),
+            writer: Some(Mutex::new(writer)),
             reader,
             generation: AtomicU64::new(1),
             poisoned: AtomicBool::new(false),
@@ -465,12 +517,15 @@ impl SearchBackend for TantivyBackend {
     }
 
     fn apply_batch(&self, ops: &[IndexOp]) -> LexicalResult<CommitToken> {
+        let guard = self
+            .writer
+            .as_ref()
+            .ok_or_else(|| LexicalError::Backend("read-only backend cannot apply writes".into()))?;
         if ops.len() > MAX_BATCH_OPS {
             return Err(LexicalError::BatchTooLarge(ops.len()));
         }
         self.try_recreate_writer()?;
-        let mut writer = self
-            .writer
+        let mut writer = guard
             .lock()
             .map_err(|_| LexicalError::Backend("tantivy writer lock poisoned".into()))?;
         for op in ops {
