@@ -23,9 +23,44 @@ fn main() -> anyhow::Result<()> {
     eframe::run_native(
         "personal-search-gui",
         options,
-        Box::new(move |_cc| Ok(Box::new(App::new(endpoint)))),
+        Box::new(move |cc| {
+            install_system_cjk_fonts(&cc.egui_ctx);
+            Ok(Box::new(App::new(endpoint)))
+        }),
     )
     .map_err(|e| anyhow::anyhow!("eframe: {e}"))
+}
+
+/// egui's bundled fonts have no CJK glyphs; UI text must render the user
+/// language, so load one system font that does. Per-OS candidates, first
+/// match wins; missing fonts degrade to the bundled set (ASCII-only UI).
+fn install_system_cjk_fonts(ctx: &egui::Context) {
+    let candidates: &[&str] = &[
+        // Windows: Microsoft YaHei (Vista+), SimSun fallback.
+        r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\simsun.ttc",
+        r"C:\Windows\Fonts\simhei.ttf",
+        // macOS: PingFang ships with the OS.
+        "/System/Library/Fonts/PingFang.ttc",
+        // Linux: distro-dependent; several common locations.
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    ];
+    let Some(bytes) = candidates.iter().find_map(|p| std::fs::read(p).ok()) else {
+        eprintln!("ps-gui: no system CJK font found; CJK query text will render blank");
+        return;
+    };
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "system-cjk".to_owned(),
+        egui::FontData::from_owned(bytes).into(),
+    );
+    // Appended, not prepended: latin glyphs stay on the bundled font, CJK
+    // falls through to the system font (egui walks the list per glyph).
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        fonts.families.entry(family).or_default().push("system-cjk".to_owned());
+    }
+    ctx.set_fonts(fonts);
 }
 
 type IpcJob = (Request, mpsc::Sender<Response>);
