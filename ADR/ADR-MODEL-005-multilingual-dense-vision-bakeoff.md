@@ -321,4 +321,27 @@ image[1,3,416,416] + scale_factor[1,2] → [100,6]+[1])。
      该口径与「可以出 Rust c-api 产品」的真生态不对齐,出裁
      决面。
 
+### 6c. **裁决:DeepVision lane 基准 = Qwen3.5-0.8B Q8_0(2026-09-11 用户拍板)**
+
+- 工件:unsloth 量化,`_tmp/downloads/vlm-lamacpp/`:
+  `Qwen3.5-0.8B-Q8_0.gguf`(812MB)+ `mmproj-F16.gguf`(205MB),
+  合 1.02GB;**Apache-2.0**(Qwen3.5 官方模型卡确认)。
+- llama-server 热进程实测(同 4 图动物园,单句 prompt):
+  - 首图(kv 预热)TTFT 2.87s/E2E 3.15s
+  - 稳态:**TTFT 0.14-0.15s,E2E 0.2-0.74s/图**
+  - 质量≈2B:zebra/camels/crane 全对,cheetah→leopard(豹族,
+    与所有栈口径一致);输出完整句,深度同级 2B
+- 横排(热进程):vs 2B Q8 快 ~25×(质量同级);vs SmolVLM2 快
+  (其 prompt 0.40-0.55s + 1 tok/s 解码),且输出完整句非残句;
+  SmolVLM2-256M 保留纸面候选(252MB,等 genai C 核支持)。
+- **硬约束(产品路径必须执行)**:
+  1. **`chat_template_kwargs.enable_thinking=false` 必须
+     默认关**——Qwen3.5 默认吃思考 token,不关则输出全进
+     reasoning_content 且预算被吞(max_tokens 极小时 content 空)
+  2. temperature=0,max_tokens 上限按 lane 配置
+- 运行时:栈 A(llama.cpp)不变——mtmd/服务器两形态都支持此
+  权重;胶水层形态在 L3 wiring 时定(c-api vs llama-server 子
+  进程,见 ps-vlm 工作单)。
+- 残留风险:样本仅 4 图,进候选后跑大样(动物园 8 图 + 风景)
+  再固化质量结论;thinking 关闭路径需在 Rust 集成测试锁定。
 
