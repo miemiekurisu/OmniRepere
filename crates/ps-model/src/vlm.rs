@@ -1,0 +1,877 @@
+//! ps-model::vlm — DeepVision lane face: engine-swappable VLM captions
+//! (ADR-MODEL-005 §6 runtime bake-off, §6c elected weights).
+//!
+//! Decoupling contract: callers depend only on the [`VlmDescriber`] trait;
+//! concrete engines join through [`VlmEngineKind`] (llama.cpp
+//! `llama-server` subprocess today; c-api / ORT-GenAI lanes may be added
+//! without any caller change). Everything here is bounded: image bytes,
+//! prompt, response size, spawn retries, startup and request deadlines.
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, ChildStderr, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+
+use crate::{ModelError, ModelResult};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+/// Caption prompt size guard (prompt text, not file bodies).
+pub const MAX_PROMPT_BYTES: usize = 2048;
+/// Encoded photo guard: the deep-vision lane runs on downsized frames;
+/// a raw camera export must never reach the server.
+pub const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+/// Caption body cap (max_new_tokens already bounds it; this catches a
+/// runaway/misconfigured server).
+pub const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+/// Wire cap (status line + headers + chunked framing overhead included).
+const MAX_WIRE_BYTES: usize = 2 * 1024 * 1024;
+/// Generation budget; Qwen3.5 with thinking disabled fits well below.
+pub const MAX_NEW_TOKENS_CAP: u32 = 128;
+/// llama-server intra-op thread clamp (MaintenancePool lane).
+pub const MAX_SERVER_THREADS: u32 = 8;
+/// Context budget clamps (8192 is ample for one photo plus caption).
+pub const MIN_CTX_TOKENS: u32 = 1024;
+pub const MAX_CTX_TOKENS: u32 = 32_768;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const READ_POLL: Duration = Duration::from_millis(250);
+const HEALTH_POLL: Duration = Duration::from_millis(300);
+/// Bounded stderr tail kept for startup-failure diagnostics.
+const STDERR_TAIL_BYTES: usize = 8192;
+const STARTUP_DEADLINE_SECS: u64 = 90;
+const REQUEST_DEADLINE_SECS: u64 = 120;
+
+/// Default caption prompt (matching the elected §6c measurements).
+pub const DEFAULT_CAPTION_PROMPT: &str =
+    "What is the main subject of this photo? One short sentence.";
+
+/// DeepVision lane face. Engines hold session/runtime state, so use is
+/// `&mut self`; callers serialize through the ModelPool exactly like the
+/// OCR/BGE sessions.
+pub trait VlmDescriber: Send {
+    /// One caption for one bounded JPEG frame. Returns the trimmed
+    /// answer; any engine/runtime failure is a structured error (the
+    /// lane degrades, the daemon never dies).
+    fn describe(&mut self, image_jpeg: &[u8], prompt: &str) -> ModelResult<String>;
+    /// Engine identity (logs only, not business logic).
+    fn engine_name(&self) -> &'static str;
+    /// Liveness probe; `false` marks the engine run-down for cleanup.
+    fn ready(&mut self) -> bool;
+    /// Explicit engine shutdown (DeepVisionScheduler unloads). Idempotent;
+    /// after `stop`, `describe` errs and `ready` is false. Drop is only
+    /// the fallback path.
+    fn stop(&mut self);
+}
+
+/// llama.cpp `llama-server` subprocess engine configuration.
+#[derive(Debug, Clone)]
+pub struct LlamaServerConfig {
+    pub exe: PathBuf,
+    pub model: PathBuf,
+    pub mmproj: PathBuf,
+    pub threads: u32,
+    pub ctx_tokens: u32,
+    pub max_new_tokens: u32,
+    pub startup_deadline_secs: u64,
+    pub request_deadline_secs: u64,
+}
+
+impl Default for LlamaServerConfig {
+    fn default() -> Self {
+        Self {
+            exe: PathBuf::from("llama-server"),
+            model: PathBuf::new(),
+            mmproj: PathBuf::new(),
+            threads: 2,
+            ctx_tokens: 8192,
+            max_new_tokens: 48,
+            startup_deadline_secs: STARTUP_DEADLINE_SECS,
+            request_deadline_secs: REQUEST_DEADLINE_SECS,
+        }
+    }
+}
+
+impl LlamaServerConfig {
+    pub fn validate(&self) -> ModelResult<()> {
+        for (label, path) in [
+            ("exe", &self.exe),
+            ("model", &self.model),
+            ("mmproj", &self.mmproj),
+        ] {
+            if !path.is_file() {
+                return Err(ModelError::NotFound(format!(
+                    "vlm {label}: {}",
+                    path.display()
+                )));
+            }
+        }
+        if self.threads == 0 || self.threads > MAX_SERVER_THREADS {
+            return Err(ModelError::ResourceLimit(format!(
+                "vlm server threads {} outside 1..={MAX_SERVER_THREADS}",
+                self.threads
+            )));
+        }
+        if !(MIN_CTX_TOKENS..=MAX_CTX_TOKENS).contains(&self.ctx_tokens) {
+            return Err(ModelError::ResourceLimit(format!(
+                "vlm ctx {} outside {MIN_CTX_TOKENS}..={MAX_CTX_TOKENS}",
+                self.ctx_tokens
+            )));
+        }
+        if self.max_new_tokens == 0 || self.max_new_tokens > MAX_NEW_TOKENS_CAP {
+            return Err(ModelError::ResourceLimit(format!(
+                "vlm max_new_tokens {} outside 1..={MAX_NEW_TOKENS_CAP}",
+                self.max_new_tokens
+            )));
+        }
+        if self.startup_deadline_secs == 0 || self.request_deadline_secs == 0 {
+            return Err(ModelError::Unsupported("vlm zero deadline".into()));
+        }
+        Ok(())
+    }
+}
+
+/// Engine choices for the DeepVision lane. New engines attach here; the
+/// trait surface is the only thing callers ever see.
+#[derive(Debug, Clone)]
+pub enum VlmEngineKind {
+    LlamaServer(LlamaServerConfig),
+}
+
+/// Open the configured engine. Failure before any child exists is config
+/// validation; startup failure carries the capped stderr tail.
+pub fn open_vlm(kind: VlmEngineKind) -> ModelResult<Box<dyn VlmDescriber + Send>> {
+    match kind {
+        VlmEngineKind::LlamaServer(cfg) => {
+            cfg.validate()?;
+            Ok(Box::new(LlamaServerDescriber::spawn(cfg)?))
+        }
+    }
+}
+
+/// llama.cpp `llama-server` engine: self-contained subprocess plus a
+/// minimal HTTP/1.1 client (`Connection: close`; no runtime dependency
+/// beyond `serde_json` for the OpenAI wire format).
+struct LlamaServerDescriber {
+    child: Option<Child>,
+    port: u16,
+    cfg: LlamaServerConfig,
+}
+
+// Windows-only: keep the child out of console windows when spawned from
+// a GUI process. Public std API, no unsafe; the flag is meaningless on
+// other platforms, so the cfg keeps behavior per-platform explicit.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// OpenAI chat-completions body for one photo caption. §6c hard
+/// constraint: Qwen3.5 defaults drain the budget into thinking tokens,
+/// so `enable_thinking=false` is pinned here, not configurable.
+fn llama_chat_body(max_new_tokens: u32, image_b64: &str, prompt: &str) -> serde_json::Value {
+    serde_json::json!({
+        "messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{image_b64}")}},
+            {"type": "text", "text": prompt},
+        ]}],
+        "max_tokens": max_new_tokens,
+        "temperature": 0.0,
+        "stream": false,
+        "chat_template_kwargs": {"enable_thinking": false},
+    })
+}
+
+impl LlamaServerDescriber {
+    fn spawn(cfg: LlamaServerConfig) -> ModelResult<Self> {
+        let stderr_tail = Arc::new(Mutex::new(Vec::new()));
+        let mut last_err = "llama-server spawn exhausted retries".to_owned();
+        for _attempt in 0..3 {
+            let Some(port) = free_port() else {
+                last_err = "no free TCP port".to_owned();
+                continue;
+            };
+            let mut cmd = Command::new(&cfg.exe);
+            cmd.arg("-m")
+                .arg(&cfg.model)
+                .arg("--mmproj")
+                .arg(&cfg.mmproj)
+                .arg("--port")
+                .arg(port.to_string())
+                .arg("--host")
+                .arg("127.0.0.1")
+                .arg("-t")
+                .arg(cfg.threads.to_string())
+                .arg("-c")
+                .arg(cfg.ctx_tokens.to_string())
+                .arg("--no-webui")
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
+            #[cfg(windows)]
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            match cmd.spawn() {
+                Ok(mut child) => {
+                    drain_pipe(child.stderr.take(), Arc::clone(&stderr_tail));
+                    let startup = wait_healthy(port, cfg.startup_deadline_secs);
+                    if let Err(e) = startup {
+                        kill_child(&mut Some(child));
+                        last_err = format!("llama-server startup failed: {e}");
+                        continue;
+                    }
+                    return Ok(Self {
+                        child: Some(child),
+                        port,
+                        cfg,
+                    });
+                }
+                Err(e) => last_err = format!("llama-server spawn: {e}"),
+            }
+        }
+        Err(ModelError::Runtime(format!(
+            "{last_err}; stderr tail: {}",
+            tail_snapshot(&stderr_tail)
+        )))
+    }
+}
+
+impl VlmDescriber for LlamaServerDescriber {
+    fn describe(&mut self, image_jpeg: &[u8], prompt: &str) -> ModelResult<String> {
+        if image_jpeg.is_empty() {
+            return Err(ModelError::Unsupported("empty vlm image".into()));
+        }
+        if image_jpeg.len() > MAX_IMAGE_BYTES {
+            return Err(ModelError::ResourceLimit(format!(
+                "vlm image {} > {} bytes",
+                image_jpeg.len(),
+                MAX_IMAGE_BYTES
+            )));
+        }
+        if prompt.is_empty() {
+            return Err(ModelError::Unsupported("empty vlm prompt".into()));
+        }
+        if prompt.len() > MAX_PROMPT_BYTES {
+            return Err(ModelError::ResourceLimit(format!(
+                "vlm prompt {} > {} bytes",
+                prompt.len(),
+                MAX_PROMPT_BYTES
+            )));
+        }
+        if self.child.is_none() {
+            return Err(ModelError::Runtime("vlm server already down".into()));
+        }
+        let b64 = to_base64(image_jpeg);
+        let body = llama_chat_body(self.cfg.max_new_tokens, &b64, prompt).to_string();
+        let (status, resp) = http_request(
+            self.port,
+            "POST",
+            "/v1/chat/completions",
+            Some(&body),
+            Duration::from_secs(self.cfg.request_deadline_secs),
+        )?;
+        if status != 200 {
+            return Err(ModelError::Runtime(format!(
+                "vlm server status {status}: {}",
+                String::from_utf8_lossy(&resp[..resp.len().min(256)])
+            )));
+        }
+        extract_caption(&resp)
+    }
+
+    fn engine_name(&self) -> &'static str {
+        "llama-server"
+    }
+
+    fn ready(&mut self) -> bool {
+        health_ok(self.port)
+    }
+
+    fn stop(&mut self) {
+        kill_child(&mut self.child);
+    }
+}
+
+impl Drop for LlamaServerDescriber {
+    fn drop(&mut self) {
+        kill_child(&mut self.child);
+    }
+}
+
+fn kill_child(child: &mut Option<Child>) {
+    if let Some(mut c) = child.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+}
+
+fn tail_snapshot(tail: &Arc<Mutex<Vec<u8>>>) -> String {
+    match tail.lock() {
+        Ok(buf) => String::from_utf8_lossy(buf.as_slice()).to_string(),
+        Err(_) => "stderr tail poisoned".to_owned(),
+    }
+}
+
+/// Dedicated stderr drainer: exits on EOF (kill exits the child), keeps
+/// only the last [`STDERR_TAIL_BYTES`] bytes for failure diagnostics.
+fn drain_pipe(pipe: Option<ChildStderr>, tail: Arc<Mutex<Vec<u8>>>) {
+    let Some(mut pipe) = pipe else { return };
+    let _ = std::thread::Builder::new()
+        .name("vlm-server-stderr".to_owned())
+        .spawn(move || {
+            let mut buf = [0u8; 512];
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if let Ok(mut t) = tail.lock() {
+                            t.extend_from_slice(&buf[..n]);
+                            let excess = t.len().saturating_sub(STDERR_TAIL_BYTES);
+                            t.drain(..excess);
+                        }
+                    }
+                }
+            }
+        });
+}
+
+fn free_port() -> Option<u16> {
+    TcpListener::bind("127.0.0.1:0")
+        .ok()?
+        .local_addr()
+        .ok()
+        .map(|a| a.port())
+}
+
+fn wait_healthy(port: u16, deadline_secs: u64) -> ModelResult<()> {
+    let start = Instant::now();
+    loop {
+        if health_ok(port) {
+            return Ok(());
+        }
+        if start.elapsed() >= Duration::from_secs(deadline_secs) {
+            return Err(ModelError::Timeout(format!(
+                "llama-server /health not ok within {deadline_secs}s"
+            )));
+        }
+        std::thread::sleep(HEALTH_POLL);
+    }
+}
+
+fn health_ok(port: u16) -> bool {
+    matches!(
+        http_request(port, "GET", "/health", None, Duration::from_secs(3)),
+        Ok((200, ref body)) if body.windows(2).any(|w| w == b"ok")
+    )
+}
+
+/// Minimal HTTP/1.1 one-shot client: `Connection: close`, bounded read
+/// loop with deadline polling (WouldBlock/TimedOut keep cancellation
+/// responsive instead of a silent blocking read).
+fn http_request(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    deadline: Duration,
+) -> ModelResult<(u16, Vec<u8>)> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
+        .map_err(|e| ModelError::Runtime(format!("vlm connect: {e}")))?;
+    let _ = stream.set_read_timeout(Some(READ_POLL));
+    // Bounded write too: a wedged server must abort the request instead
+    // of holding a 40+ MB base64 body write open forever.
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let head = match body {
+        Some(b) => format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            b.len()
+        ),
+        None => format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+        ),
+    };
+    stream
+        .write_all(head.as_bytes())
+        .and_then(|()| match body {
+            Some(b) => stream.write_all(b.as_bytes()),
+            None => Ok(()),
+        })
+        .and_then(|()| stream.flush())
+        .map_err(|e| ModelError::Runtime(format!("vlm write: {e}")))?;
+    let start = Instant::now();
+    let mut raw = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if raw.len().saturating_add(n) > MAX_WIRE_BYTES {
+                    return Err(ModelError::ResourceLimit(format!(
+                        "vlm wire > {MAX_WIRE_BYTES} bytes"
+                    )));
+                }
+                raw.extend_from_slice(&chunk[..n]);
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                if start.elapsed() >= deadline {
+                    return Err(ModelError::Timeout(format!(
+                        "vlm response exceeded {deadline:?}"
+                    )));
+                }
+            }
+            Err(e) => return Err(ModelError::Runtime(format!("vlm read: {e}"))),
+        }
+    }
+    parse_http_response(&raw)
+}
+
+fn parse_http_response(raw: &[u8]) -> ModelResult<(u16, Vec<u8>)> {
+    let head_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| ModelError::Corrupt("vlm http: no header terminator".into()))?;
+    let (head, rest) = raw.split_at(head_end);
+    let body = &rest[4..];
+    let status_line: Vec<u8> = head.iter().copied().take_while(|&b| b != b'\r').collect();
+    let status_line = std::str::from_utf8(&status_line)
+        .map_err(|_| ModelError::Corrupt("vlm http: status line not utf8".into()))?;
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| ModelError::Corrupt(format!("vlm http status: {status_line}")))?;
+    let headers = String::from_utf8_lossy(head).to_ascii_lowercase();
+    if headers.contains("transfer-encoding:") && headers.contains("chunked") {
+        return chunked_decode(body, MAX_RESPONSE_BYTES).map(|b| (status, b));
+    }
+    if let Some(idx) = headers.find("content-length:") {
+        let digits = headers[idx..]
+            .split(['\r', '\n'])
+            .next()
+            .and_then(|l| l.strip_prefix("content-length:"))
+            .map(str::trim)
+            .ok_or_else(|| ModelError::Corrupt("vlm http: bad content-length".into()))?;
+        let len: usize = digits
+            .parse()
+            .map_err(|_| ModelError::Corrupt("vlm http: bad content-length".into()))?;
+        if len > MAX_RESPONSE_BYTES {
+            return Err(ModelError::ResourceLimit(format!(
+                "vlm http content-length {len} > {MAX_RESPONSE_BYTES}"
+            )));
+        }
+        if body.len() < len {
+            return Err(ModelError::Corrupt(
+                "vlm http: truncated body vs content-length".into(),
+            ));
+        }
+        return Ok((status, body[..len].to_vec()));
+    }
+    // Connection: close — the remainder is the body.
+    if body.len() > MAX_RESPONSE_BYTES {
+        return Err(ModelError::ResourceLimit(format!(
+            "vlm http body > {MAX_RESPONSE_BYTES} bytes"
+        )));
+    }
+    Ok((status, body.to_vec()))
+}
+
+/// Hex-radix `chunked` size header line: `1000` or `1000;ext=…`.
+fn parse_chunk_size(line: &str) -> ModelResult<usize> {
+    usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16)
+        .map_err(|_| ModelError::Corrupt("vlm http: bad chunk size".into()))
+}
+
+fn chunked_decode(body: &[u8], cap: usize) -> ModelResult<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let Some(cr) = body[pos..].iter().position(|&b| b == b'\r') else {
+            return Err(ModelError::Corrupt("vlm http: truncated chunk size".into()));
+        };
+        let size_line = std::str::from_utf8(&body[pos..pos + cr])
+            .map_err(|_| ModelError::Corrupt("vlm http: chunk size not utf8".into()))?;
+        let size = parse_chunk_size(size_line)?;
+        if size == 0 {
+            return Ok(out);
+        }
+        if out.len() + size > cap {
+            return Err(ModelError::ResourceLimit(format!(
+                "vlm http: chunked body > {cap}"
+            )));
+        }
+        pos += cr + 2; // skip \r\n after the size line
+        if body.len() < pos + size {
+            return Err(ModelError::Corrupt("vlm http: truncated chunk data".into()));
+        }
+        out.extend_from_slice(&body[pos..pos + size]);
+        pos += size;
+        if body.len() < pos + 2 || &body[pos..pos + 2] != b"\r\n" {
+            return Err(ModelError::Corrupt(
+                "vlm http: missing chunk terminator".into(),
+            ));
+        }
+        pos += 2;
+    }
+}
+
+/// Minimal base64 (standard alphabet, RFC 4648; server input only).
+fn to_base64(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+// --- OpenAI response shape ---
+
+#[derive(Deserialize)]
+struct ChatCompletions {
+    choices: Vec<ChatChoice>,
+}
+
+#[derive(Deserialize)]
+struct ChatChoice {
+    message: ChatMessage,
+}
+
+#[derive(Deserialize)]
+struct ChatMessage {
+    content: Option<String>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
+}
+
+fn extract_caption(resp: &[u8]) -> ModelResult<String> {
+    let parsed: ChatCompletions = serde_json::from_slice(resp)
+        .map_err(|e| ModelError::Corrupt(format!("vlm response json: {e}")))?;
+    let msg = parsed
+        .choices
+        .into_iter()
+        .next()
+        .map(|c| c.message)
+        .ok_or_else(|| ModelError::Corrupt("vlm response: no choices".into()))?;
+    let content = msg.content.unwrap_or_default().trim().to_owned();
+    if content.is_empty() {
+        if msg.reasoning_content.is_some() {
+            // Fail loud: ADR-MODEL-005 §6c requires the thinking path off.
+            return Err(ModelError::Unsupported(
+                "vlm thinking path active; enable_thinking=false not honored".into(),
+            ));
+        }
+        return Err(ModelError::Corrupt("vlm response: empty content".into()));
+    }
+    if content.len() > 64 * 1024 {
+        return Err(ModelError::ResourceLimit("vlm caption > 64KiB".into()));
+    }
+    Ok(content)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // --- base64 ---
+
+    #[test]
+    fn base64_empty_is_empty() {
+        assert_eq!(to_base64(b""), "");
+    }
+
+    #[test]
+    fn base64_matches_rfc4648_vectors() {
+        assert_eq!(to_base64(b"f"), "Zg==");
+        assert_eq!(to_base64(b"fo"), "Zm8=");
+        assert_eq!(to_base64(b"foo"), "Zm9v");
+        assert_eq!(to_base64(b"foob"), "Zm9vYg==");
+        assert_eq!(to_base64(b"fooba"), "Zm9vYmE=");
+        assert_eq!(to_base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    // --- chunk size ---
+
+    #[test]
+    fn chunk_size_plain_ext_and_reject() {
+        assert_eq!(parse_chunk_size("A").unwrap(), 10);
+        assert_eq!(parse_chunk_size("ff").unwrap(), 255);
+        assert_eq!(parse_chunk_size("10;ext=1").unwrap(), 16);
+        assert!(matches!(
+            parse_chunk_size("zz"),
+            Err(ModelError::Corrupt(_))
+        ));
+    }
+
+    // --- chunked decode ---
+
+    fn chunk_frame(frames: &[(usize, &[u8])]) -> Vec<u8> {
+        let mut v = Vec::new();
+        for (size, data) in frames {
+            v.extend_from_slice(format!("{size:x}\r\n").as_bytes());
+            v.extend_from_slice(data);
+            v.extend_from_slice(b"\r\n");
+        }
+        v.extend_from_slice(b"0\r\n\r\n");
+        v
+    }
+
+    #[test]
+    fn chunked_single_multi_and_empty_frames_ok() {
+        assert_eq!(
+            chunked_decode(&chunk_frame(&[(3, b"abc")]), 16).unwrap(),
+            b"abc"
+        );
+        let multi = chunk_frame(&[(2, b"ab"), (1, b"c")]);
+        assert_eq!(chunked_decode(&multi, 16).unwrap(), b"abc");
+        assert_eq!(chunked_decode(b"0\r\n\r\n", 16).unwrap(), b"");
+    }
+
+    #[test]
+    fn chunked_rejects_truncated_oversize_badsize_framing() {
+        let full = chunk_frame(&[(3, b"abc")]);
+        assert!(matches!(
+            chunked_decode(&full[..full.len() - 5], 16),
+            Err(ModelError::Corrupt(_))
+        ));
+        assert!(matches!(
+            chunked_decode(&chunk_frame(&[(9, b"abc")]), 4),
+            Err(ModelError::ResourceLimit(_))
+        ));
+        assert!(matches!(
+            chunked_decode(b"zz\r\nabc\r\n0\r\n\r\n", 16),
+            Err(ModelError::Corrupt(_))
+        ));
+        // Declared size longer than the data breaks the terminator.
+        assert!(matches!(
+            chunked_decode(&chunk_frame(&[(3, b"abcd")]), 64),
+            Err(ModelError::Corrupt(_))
+        ));
+        // Missing terminator between size line and data is corrupt too.
+        assert!(matches!(
+            chunked_decode(b"3\rabc\r\n0\r\n\r\n", 16),
+            Err(ModelError::Corrupt(_))
+        ));
+    }
+
+    // --- http parse ---
+
+    fn http_frame(status_line: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
+        let mut v = Vec::from(status_line.as_bytes());
+        v.extend_from_slice(b"\r\n");
+        for (k, val) in headers {
+            v.extend_from_slice(format!("{k}: {val}\r\n").as_bytes());
+        }
+        v.extend_from_slice(b"\r\n");
+        v.extend_from_slice(body);
+        v
+    }
+
+    #[test]
+    fn http_content_length_ok_truncated_bound() {
+        let ok = http_frame("HTTP/1.1 200 OK", &[("Content-Length", "3")], b"abc");
+        assert_eq!(parse_http_response(&ok).unwrap(), (200, b"abc".to_vec()));
+        let truncated = http_frame("HTTP/1.1 200 OK", &[("Content-Length", "9")], b"abc");
+        assert!(matches!(
+            parse_http_response(&truncated),
+            Err(ModelError::Corrupt(_))
+        ));
+        let over = http_frame("HTTP/1.1 200 OK", &[("Content-Length", "2097153")], b"abc");
+        assert!(matches!(
+            parse_http_response(&over),
+            Err(ModelError::ResourceLimit(_))
+        ));
+    }
+
+    #[test]
+    fn http_chunked_ok_and_error_status_passes_through() {
+        let chunked = http_frame(
+            "HTTP/1.1 200 OK",
+            &[("Transfer-Encoding", "chunked")],
+            &chunk_frame(&[(2, b"hi")]),
+        );
+        assert_eq!(
+            parse_http_response(&chunked).unwrap(),
+            (200, b"hi".to_vec())
+        );
+        let err = http_frame(
+            "HTTP/1.1 500 Oops",
+            &[("Content-Length", "7")],
+            b"everything",
+        );
+        assert_eq!(
+            parse_http_response(&err).unwrap(),
+            (500, b"everyth".to_vec())
+        );
+    }
+
+    #[test]
+    fn http_missing_terminator_is_corrupt() {
+        assert!(matches!(
+            parse_http_response(b"HTTP/1.1 200 OK\r\nContent-Length: 0"),
+            Err(ModelError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn http_chunked_data_over_cap_is_resource_limit() {
+        let size = MAX_RESPONSE_BYTES + 1;
+        let mut wire = http_frame("HTTP/1.1 200 OK", &[("Transfer-Encoding", "chunked")], &[]);
+        wire.extend_from_slice(format!("{size:x}\r\n").as_bytes());
+        wire.extend_from_slice(&[0u8; 16]);
+        wire.extend_from_slice(b"\r\n0\r\n\r\n");
+        assert!(matches!(
+            parse_http_response(&wire),
+            Err(ModelError::ResourceLimit(_))
+        ));
+    }
+
+    // --- caption extraction ---
+
+    const ZEBRA_OK: &[u8] =
+        br#"{"choices":[{"message":{"role":"assistant","content":"A zebra on gravel.\n"}}]}"#;
+
+    #[test]
+    fn caption_ok_trims_content() {
+        assert_eq!(extract_caption(ZEBRA_OK).unwrap(), "A zebra on gravel.");
+    }
+
+    #[test]
+    fn caption_missing_content_field_is_empty_content() {
+        let body = br#"{"choices":[{"message":{"role":"assistant"}}]}"#;
+        assert!(matches!(extract_caption(body), Err(ModelError::Corrupt(_))));
+    }
+
+    #[test]
+    fn caption_reasoning_only_fails_loud() {
+        let body = br#"{"choices":[{"message":{"content":"","reasoning_content":"thought"}}]}"#;
+        assert!(matches!(
+            extract_caption(body),
+            Err(ModelError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn caption_garbage_and_no_choices_corrupt() {
+        assert!(matches!(
+            extract_caption(b"not json"),
+            Err(ModelError::Corrupt(_))
+        ));
+        assert!(matches!(
+            extract_caption(br#"{"choices":[]}"#),
+            Err(ModelError::Corrupt(_))
+        ));
+    }
+
+    // --- request body shape (§6c hard constraint) ---
+
+    #[test]
+    fn chat_body_pins_thinking_off_and_stream_off() {
+        let body = llama_chat_body(48, "f00d", "What is it?");
+        assert_eq!(body["stream"], serde_json::json!(false));
+        assert_eq!(body["temperature"], serde_json::json!(0.0));
+        assert_eq!(
+            body["chat_template_kwargs"]["enable_thinking"],
+            serde_json::json!(false)
+        );
+        assert_eq!(body["max_tokens"], serde_json::json!(48));
+        assert_eq!(body["messages"][0]["role"], serde_json::json!("user"));
+        assert_eq!(
+            body["messages"][0]["content"][0]["image_url"]["url"],
+            serde_json::json!("data:image/jpeg;base64,f00d")
+        );
+    }
+
+    // --- config validation ---
+
+    fn file_like_cfg() -> LlamaServerConfig {
+        let mut cfg = LlamaServerConfig::default();
+        let marker = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        cfg.exe = marker.clone();
+        cfg.model = marker;
+        cfg.mmproj = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
+        cfg
+    }
+
+    #[test]
+    fn config_validate_paths_and_bounds() {
+        assert!(matches!(
+            LlamaServerConfig::default().validate(),
+            Err(ModelError::NotFound(_))
+        ));
+        let mut cfg = file_like_cfg();
+        assert!(cfg.validate().is_ok());
+        for threads in [0, MAX_SERVER_THREADS + 1] {
+            cfg.threads = threads;
+            assert!(matches!(cfg.validate(), Err(ModelError::ResourceLimit(_))));
+        }
+        cfg.threads = 1;
+        for ctx in [MIN_CTX_TOKENS - 1, MAX_CTX_TOKENS + 1] {
+            cfg.ctx_tokens = ctx;
+            assert!(matches!(cfg.validate(), Err(ModelError::ResourceLimit(_))));
+        }
+        cfg.ctx_tokens = 8192;
+        cfg.max_new_tokens = 0;
+        assert!(matches!(cfg.validate(), Err(ModelError::ResourceLimit(_))));
+        cfg.max_new_tokens = MAX_NEW_TOKENS_CAP;
+        assert!(cfg.validate().is_ok());
+        cfg.max_new_tokens = MAX_NEW_TOKENS_CAP + 1;
+        assert!(matches!(cfg.validate(), Err(ModelError::ResourceLimit(_))));
+        cfg.max_new_tokens = 1;
+        assert!(cfg.validate().is_ok());
+        cfg.startup_deadline_secs = 0;
+        assert!(matches!(cfg.validate(), Err(ModelError::Unsupported(_))));
+    }
+
+    // --- describe input bounds (validation before any spawn/io) ---
+
+    #[test]
+    fn describe_bounds_reject_before_server_touch() {
+        let cfg = file_like_cfg();
+        let mut d: Box<dyn VlmDescriber> = Box::new(LlamaServerDescriber {
+            child: None,
+            port: 1,
+            cfg: cfg.clone(),
+        });
+        assert!(matches!(
+            d.describe(b"", "p"),
+            Err(ModelError::Unsupported(_))
+        ));
+        let big = vec![0u8; MAX_IMAGE_BYTES + 1];
+        assert!(matches!(
+            d.describe(&big, "p"),
+            Err(ModelError::ResourceLimit(_))
+        ));
+        assert!(matches!(
+            d.describe(b"x", ""),
+            Err(ModelError::Unsupported(_))
+        ));
+        let big_prompt = " ".repeat(MAX_PROMPT_BYTES + 1);
+        assert!(matches!(
+            d.describe(b"x", &big_prompt),
+            Err(ModelError::ResourceLimit(_))
+        ));
+        // child: None short-circuits before any bound work.
+        assert!(matches!(d.describe(b"x", "p"), Err(ModelError::Runtime(_))));
+        let ready = d.ready();
+        assert!(!ready, "no server on port 1");
+    }
+}

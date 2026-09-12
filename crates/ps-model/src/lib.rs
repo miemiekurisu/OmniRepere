@@ -20,6 +20,10 @@ pub enum ModelError {
     Corrupt(String),
     #[error("unsupported model feature: {0}")]
     Unsupported(String),
+    #[error("model timeout: {0}")]
+    Timeout(String),
+    #[error("model resource limit exceeded: {0}")]
+    ResourceLimit(String),
     #[error("model io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("model runtime error: {0}")]
@@ -207,6 +211,9 @@ impl TextEmbedder for BgeSmallZh {
 pub mod det;
 pub mod ocr;
 pub mod vad;
+pub mod vlm;
+
+pub use vlm::{DEFAULT_CAPTION_PROMPT, LlamaServerConfig, VlmDescriber, VlmEngineKind, open_vlm};
 
 pub use ocr::{
     OcrError, OcrLine, OcrResult, PaddleOcr, PaddleOcrCls, PaddleOcrDet, PaddleOcrRec, TextBox,
