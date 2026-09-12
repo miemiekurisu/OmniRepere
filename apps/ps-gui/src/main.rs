@@ -10,6 +10,8 @@ use std::sync::mpsc;
 
 use eframe::egui;
 use ps_ipc::{Request, Response, SearchHit};
+use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
+use tray_icon::{TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 fn main() -> anyhow::Result<()> {
     let config = ps_config::Config::load(None)?;
@@ -20,15 +22,74 @@ fn main() -> anyhow::Result<()> {
         ..Default::default()
     };
     let endpoint = config.ipc.endpoint_name;
+    // Tray on the main thread (Windows Shell_NotificationIcon contract);
+    // failure degrades to a plain window, never a crash-on-start.
+    let tray_state = match build_tray() {
+        Ok((tray, show_id, quit_id)) => Some((tray, show_id, quit_id)),
+        Err(e) => {
+            eprintln!("ps-gui: tray unavailable ({e}); running as plain window");
+            None
+        }
+    };
     eframe::run_native(
         "personal-search-gui",
         options,
         Box::new(move |cc| {
             install_system_cjk_fonts(&cc.egui_ctx);
-            Ok(Box::new(App::new(endpoint)))
+            let egui_ctx = cc.egui_ctx.clone();
+            // Unused sentinels keep types uniform when the tray is absent.
+            let (tray, show_id, quit_id) = tray_state
+                .map_or((None, MenuId::from("noop-show"), MenuId::from("noop-quit")), |(t, s, q)| (Some(t), s, q));
+            Ok(Box::new(App::new(
+                endpoint, egui_ctx, tray, show_id, quit_id,
+            )))
         }),
     )
     .map_err(|e| anyhow::anyhow!("eframe: {e}"))
+}
+
+fn build_tray() -> anyhow::Result<(TrayIcon, MenuId, MenuId)> {
+    let menu = Menu::new();
+    let show_item = MenuItem::new("Show / Hide", true, None);
+    let quit_item = MenuItem::new("Quit", true, None);
+    menu
+        .append_items(&[&show_item, &quit_item])
+        .map_err(|e| anyhow::anyhow!("tray menu: {e}"))?;
+    let icon = tray_icon::Icon::from_rgba(tray_icon_rgba(32), 32, 32)
+        .map_err(|e| anyhow::anyhow!("tray icon: {e}"))?;
+    let tray = TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_tooltip("Personal Search")
+        .with_icon(icon)
+        .build()
+        .map_err(|e| anyhow::anyhow!("tray build: {e}"))?;
+    Ok((tray, show_item.id().clone(), quit_item.id().clone()))
+}
+
+/// Procedural lens icon (no binary asset, license-free): blue disc with a
+/// white ring, transparent corners.
+fn tray_icon_rgba(side: usize) -> Vec<u8> {
+    let mut rgba = Vec::with_capacity(side * side * 4);
+    let center = (side - 1) as f32 / 2.0;
+    for y in 0..side {
+        for x in 0..side {
+            let dx = x as f32 - center;
+            let dy = y as f32 - center;
+            let r = (dx * dx + dy * dy).sqrt();
+            let rgba8: [u8; 4] = if r <= 14.0 {
+                [16, 132, 255, 255]
+            } else if r <= 15.5 {
+                [16, 132, 255, 128]
+            } else {
+                [0, 0, 0, 0]
+            };
+            // White ring at mid radius reads as a "lens" at tray size.
+            let ring = (r - 8.5).abs() < 1.4;
+            let px = if ring { [255, 255, 255, 235] } else { rgba8 };
+            rgba.extend_from_slice(&px);
+        }
+    }
+    rgba
 }
 
 /// egui's bundled fonts have no CJK glyphs; UI text must render the user
@@ -116,10 +177,26 @@ struct App {
     response_tx: mpsc::Sender<Response>,
     response_rx: mpsc::Receiver<Response>,
     ipc_tx: mpsc::Sender<IpcJob>,
+    // Tray residency (§38D.5 Fast-Launcher groundwork): close hides, the
+    // tray finds the window again, Quit is the only real exit.
+    egui_ctx: egui::Context,
+    /// Ownership only: dropping `TrayIcon` removes the shell icon. There
+    /// is intentionally no other read on this side of the boundary.
+    #[allow(dead_code)]
+    tray: Option<TrayIcon>,
+    tray_show_id: MenuId,
+    tray_quit_id: MenuId,
+    quit_requested: bool,
 }
 
 impl App {
-    fn new(endpoint: String) -> Self {
+    fn new(
+        endpoint: String,
+        egui_ctx: egui::Context,
+        tray: Option<TrayIcon>,
+        tray_show_id: MenuId,
+        tray_quit_id: MenuId,
+    ) -> Self {
         let (response_tx, response_rx) = mpsc::channel();
         let (ipc_tx, ipc_rx) = mpsc::channel();
         spawn_ipc_worker(endpoint, ipc_rx);
@@ -134,11 +211,46 @@ impl App {
             response_tx,
             response_rx,
             ipc_tx,
+            egui_ctx,
+            tray,
+            tray_show_id,
+            tray_quit_id,
+            quit_requested: false,
         }
     }
 
     fn send(&mut self, request: Request) {
         let _ = self.ipc_tx.send((request, self.response_tx.clone()));
+    }
+
+    fn show_window(&self) {
+        self.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        self.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    /// Non-blocking tray pumps; runs every frame so hidden-window events
+    /// still land (frames continue via request_repaint_after).
+    fn poll_tray(&mut self) {
+        while let Ok(ev) = MenuEvent::receiver().try_recv() {
+            if ev.id == self.tray_show_id {
+                self.show_window();
+            } else if ev.id == self.tray_quit_id {
+                self.quit_requested = true;
+                self.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+        while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
+            if matches!(
+                ev,
+                TrayIconEvent::Click {
+                    button: tray_icon::MouseButton::Left,
+                    button_state: tray_icon::MouseButtonState::Up,
+                    ..
+                } | TrayIconEvent::DoubleClick { .. }
+            ) {
+                self.show_window();
+            }
+        }
     }
 }
 
@@ -146,6 +258,20 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        self.poll_tray();
+
+        // Close-to-tray (§38D.5): intercept the X button every frame —
+        // the window hides, the process stays resident with its tray
+        // glyph as the visible "alive" indicator; the tray Quit menu is
+        // the only real exit.
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if self.quit_requested {
+                // fall through: the close completes, the app exits
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
+        }
 
         while let Ok(response) = self.response_rx.try_recv() {
             match response {

@@ -9,3 +9,4 @@ anyhow.workspace = true
 ps-ipc.workspace = true
 ps-config.workspace = true
 eframe.workspace = true
+tray-icon = "0.25.0"
