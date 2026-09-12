@@ -8,7 +8,7 @@
 //! fixed-size digests/metrics.
 
 use image::imageops::thumbnail;
-use image::{DynamicImage, ImageFormat};
+use image::{DynamicImage, ImageFormat, RgbImage};
 
 /// Refuse decoded planes above this pixel count (RGB ~37 MiB per plane;
 /// decode is skipped, metrics stay absent) — bounded allocation guard.
@@ -268,6 +268,26 @@ pub fn photo_metrics(path: &std::path::Path) -> Result<PhotoMetrics, PhotoError>
 /// Pure pipeline over a decoded image (tests drive this directly).
 #[must_use]
 pub fn photo_metrics_of(img: &DynamicImage, header: PhotoHeader) -> PhotoMetrics {
+    // Bounded pre-scale (user directive 2026-09-12: low resolution first for
+    // speed). Both summaries are thumbnail-resolution statistics: the pHash
+    // DCT runs on a 32x32 gray grid and sharpness/exposure fold to u8 —
+    // full-res luma conversion spends ~60-100ms per 12MP photo to feed a
+    // 32x32 target. Pre-scaling once at <=512 axis cuts that to a few ms;
+    // sub-pixel differences against the historical full-res path are
+    // invalidated through TailPhoto::metrics_ver (identity reuse gate).
+    let scale_axis = 512u32;
+    if img.width() > scale_axis || img.height() > scale_axis {
+        let small = img.thumbnail(scale_axis, scale_axis);
+        let gray32 = thumbnail(&small.to_luma8(), 32, 32);
+        let phash = dct_phash(&gray32);
+        let (sharpness, exposure) = sharpness_exposure(&gray32);
+        return PhotoMetrics {
+            header,
+            phash: Some(phash),
+            sharpness: Some(sharpness),
+            exposure: Some(exposure),
+        };
+    }
     let gray32 = thumbnail(&img.to_luma8(), 32, 32);
     let phash = dct_phash(&gray32);
     let (sharpness, exposure) = sharpness_exposure(&gray32);
@@ -385,6 +405,66 @@ pub fn photo_rgb_frame(path: &std::path::Path) -> Result<(u32, u32, Vec<u8>), Ph
         .map_err(|_| PhotoError::Unsupported)?;
     let rgb = img.to_rgb8();
     Ok((rgb.width(), rgb.height(), rgb.into_raw()))
+}
+
+/// Self-contained photo pipeline (perf ruling 2026-09-12): one struct owns
+/// the bounded decode, the shared RGB frame, and every shrink step. Engine
+/// code passes this opaque value between the content lanes and the
+/// identity-metrics step — all downscale/crop/filter math stays inside
+/// ps-media, so a pipeline change never spreads across crates.
+#[must_use]
+pub struct PhotoFrame {
+    width: u32,
+    height: u32,
+    rgb: Vec<u8>,
+}
+
+impl PhotoFrame {
+    /// Bounded decode (header guards → full rgb8). Same caps as
+    /// [`photo_rgb_frame`]: axis/area guards run BEFORE allocation from a
+    /// corrupt/malicious header.
+    pub fn decode(path: &std::path::Path) -> Result<Self, PhotoError> {
+        let (width, height, rgb) = photo_rgb_frame(path)?;
+        Ok(Self { width, height, rgb })
+    }
+
+    /// Shared-frame view for the model lanes: (w, h, rgb8). `rgb.len() ==
+    /// w*h*3` by construction (decode invariant).
+    #[must_use]
+    pub fn parts(&self) -> (u32, u32, &[u8]) {
+        (self.width, self.height, &self.rgb)
+    }
+
+    #[must_use]
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    #[must_use]
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    #[must_use]
+    pub fn rgb(&self) -> &[u8] {
+        &self.rgb
+    }
+
+    /// Dimension-preserved identity summary, one handed decode: keeps the
+    /// frame's own dims (no re-open of the encoded file). Bounded threshold
+    /// math and the 32×32 thumbnail live inside [`photo_metrics_of`].
+    #[must_use]
+    pub fn into_metrics(self) -> Option<PhotoMetrics> {
+        let Self { width, height, rgb } = self;
+        RgbImage::from_raw(width, height, rgb).map(|raw| {
+            let header = PhotoHeader {
+                width,
+                height,
+                orientation: 0,
+            };
+            photo_metrics_of(&DynamicImage::ImageRgb8(raw), header)
+        })
+    }
 }
 
 pub fn format_of_ext(ext: &str) -> ImageFormat {
@@ -584,5 +664,45 @@ mod tests {
             photo_rgb_frame(&zero),
             Err(PhotoError::TooLarge(_))
         ));
+    }
+
+    #[test]
+    fn frame_pipeline_parts_and_metrics() {
+        let dir = tmp_dir("pipeline");
+        let jpg = write_jpeg(&dir, "p.jpg", |x, y| {
+            [
+                u8::try_from(x * 5).unwrap_or(255),
+                u8::try_from(y * 9).unwrap_or(255),
+                44,
+            ]
+        });
+        let frame = PhotoFrame::decode(&jpg).expect("decode");
+        assert_eq!(frame.parts().0, 48);
+        assert_eq!(frame.parts().2.len(), 48 * 48 * 3);
+        let metrics = frame.into_metrics().expect("metrics");
+        assert_eq!(metrics.header.width, 48);
+        assert!(metrics.phash.is_some());
+        assert!(metrics.sharpness.is_some());
+
+        // huge declared headers are refused BEFORE allocation by decode()
+        let dir2 = tmp_dir("pipeline-bad");
+        let huge = dir2.join("huge.jpg");
+        let mut bytes = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A].to_vec();
+        bytes.extend_from_slice(&[0, 0, 0, 13]);
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&9000u32.to_be_bytes());
+        bytes.extend_from_slice(&9000u32.to_be_bytes());
+        bytes.extend_from_slice(&[8, 2, 0, 0, 0]);
+        std::fs::write(&huge, &bytes).unwrap();
+        assert!(matches!(
+            PhotoFrame::decode(&huge),
+            Err(PhotoError::TooLarge(_))
+        ));
+
+        // corrupt payload never panics
+        let dir3 = tmp_dir("pipeline-corrupt");
+        let corrupt = dir3.join("c.jpg");
+        std::fs::write(&corrupt, b"PSOCRACTXR").unwrap();
+        assert!(PhotoFrame::decode(&corrupt).is_err());
     }
 }

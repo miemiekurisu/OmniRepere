@@ -48,8 +48,65 @@ fn simple_analyzer() -> TextAnalyzer {
         .build()
 }
 
+/// Body tokenizer: literally the reference contract (`memory_backend::
+/// tokenize_spans`) — ASCII word runs + one token per CJK char. CJK runs
+/// must index per-char or phrase queries over zh content can never match
+/// (`zebra 斑马 0.87` → tokens [zebra][斑][马][0][87]).
+#[derive(Clone, Default)]
+struct ListNodeTokenizer;
+
+struct ListNodeTokenStream {
+    tokens: Vec<(String, usize, usize)>,
+    position: usize,
+    index: usize,
+    token: tantivy::tokenizer::Token,
+}
+
+impl tantivy::tokenizer::Tokenizer for ListNodeTokenizer {
+    type TokenStream<'a> = ListNodeTokenStream;
+    fn token_stream<'a>(&mut self, text: &'a str) -> Self::TokenStream<'a> {
+        ListNodeTokenStream {
+            tokens: crate::memory_backend::tokenize_spans(text),
+            position: 0,
+            index: 0,
+            token: tantivy::tokenizer::Token::default(),
+        }
+    }
+}
+
+impl tantivy::tokenizer::TokenStream for ListNodeTokenStream {
+    fn advance(&mut self) -> bool {
+        if self.index >= self.tokens.len() {
+            return false;
+        }
+        let (text, from, to) = &self.tokens[self.index];
+        self.token.position = self.position;
+        self.position += 1;
+        self.token.offset_from = *from;
+        self.token.offset_to = *to;
+        self.token.text.clear();
+        self.token.text.push_str(text);
+        self.index += 1;
+        true
+    }
+
+    fn token(&self) -> &tantivy::tokenizer::Token {
+        &self.token
+    }
+
+    fn token_mut(&mut self) -> &mut tantivy::tokenizer::Token {
+        &mut self.token
+    }
+}
+
 fn register_tokenizers(index: &Index) {
     index.tokenizers().register("ps_simple", simple_analyzer());
+    index.tokenizers().register(
+        "ps_body",
+        TextAnalyzer::builder(ListNodeTokenizer)
+            .filter(RemoveLongFilter::limit(64))
+            .build(),
+    );
     // all_ngrams errs only when min > max; 1 <= 8 is a compile-time fact
     if let Ok(ngrams) = NgramTokenizer::all_ngrams(1, 8) {
         index.tokenizers().register("ps_ngram", ngrams);
@@ -77,12 +134,14 @@ fn build_schema() -> (Schema, SchemaHolder) {
     let raw_indexing = TextFieldIndexing::default()
         .set_tokenizer("raw")
         .set_index_option(IndexRecordOption::Basic);
+    let body_indexing = TextFieldIndexing::default()
+        .set_tokenizer("ps_body")
+        .set_index_option(IndexRecordOption::WithFreqsAndPositions);
     let numeric: NumericOptions = NumericOptions::default().set_indexed().set_stored();
     let stored_text: TextOptions = TextOptions::default()
         .set_stored()
         .set_indexing_options(word_indexing.clone());
-    let plain_text: TextOptions =
-        TextOptions::default().set_indexing_options(word_indexing.clone());
+    let body_text: TextOptions = TextOptions::default().set_indexing_options(body_indexing.clone());
     let ngram_text: TextOptions = TextOptions::default().set_indexing_options(ngram_indexing);
     let string_stored: TextOptions = TextOptions::default()
         .set_stored()
@@ -97,7 +156,7 @@ fn build_schema() -> (Schema, SchemaHolder) {
     let path = builder.add_text_field("path", stored_text.clone());
     let path_n = builder.add_text_field("path_n", ngram_text);
     let extension = builder.add_text_field("extension", string_stored);
-    let body = builder.add_text_field("body", plain_text);
+    let body = builder.add_text_field("body", body_text);
     (
         builder.build(),
         SchemaHolder {
@@ -193,16 +252,20 @@ fn field_clause(
         },
         _ if has_non_ascii(tokens) => {
             // Loose substring rule (ADR-SEARCH-001): concatenated tokens
-            // over the ngram flank; full-word fields use the concat term.
-            let concat = tokens.concat();
+            // over the ngram flank; body indexes per-CJK-char tokens, so
+            // the phrase keeps char adjacency and matches substrings the
+            // way the reference contract does.
             match field {
                 LexicalField::Extension => return None, // raw field, no CJK words
-                LexicalField::Body => term_query(word_field, &concat),
-                LexicalField::Name | LexicalField::Path => Box::new(BooleanQuery::new(vec![
-                    (Occur::Should, term_query(ngram_field, &concat)),
-                    (Occur::Should, term_query(word_field, &concat)),
-                ]
-                    as Vec<(Occur, Box<dyn Query>)>)),
+                LexicalField::Body => phrase_query(word_field, tokens),
+                LexicalField::Name | LexicalField::Path => {
+                    let concat = tokens.concat();
+                    Box::new(BooleanQuery::new(vec![
+                        (Occur::Should, term_query(ngram_field, &concat)),
+                        (Occur::Should, term_query(word_field, &concat)),
+                    ]
+                        as Vec<(Occur, Box<dyn Query>)>))
+                }
             }
         }
         _ => match field {
@@ -495,6 +558,52 @@ impl SearchBackend for TantivyBackend {
             generation_id: self.generation.load(Ordering::Relaxed),
             hits,
         })
+    }
+
+    fn get(&self, object_id: ObjectId) -> LexicalResult<Option<SearchDoc>> {
+        self.reader.reload().map_err(engine_error)?;
+        let searcher = self.reader.searcher();
+        let term = Term::from_field_u64(self.schema.object_id, object_id.0);
+        let query = TermQuery::new(term, IndexRecordOption::Basic);
+        let top = searcher
+            .search(&query, &TopDocs::with_limit(1).order_by_score())
+            .map_err(engine_error)?;
+        let Some((_, address)) = top.into_iter().next() else {
+            return Ok(None);
+        };
+        let stored = searcher
+            .doc::<tantivy::TantivyDocument>(address)
+            .map_err(engine_error)?;
+        let field = |id: tantivy::schema::Field| {
+            stored
+                .get_first(id)
+                .and_then(|value| value.as_str())
+                .unwrap_or_default()
+                .to_string()
+        };
+        let body = field(self.schema.body);
+        Ok(Some(SearchDoc {
+            object_id,
+            parent_object_id: stored
+                .get_first(self.schema.parent_id)
+                .and_then(|value| value.as_u64())
+                .map(ObjectId),
+            fields: [
+                (LexicalField::Name, field(self.schema.name)),
+                (LexicalField::Path, field(self.schema.path)),
+                (
+                    LexicalField::Extension,
+                    stored
+                        .get_first(self.schema.extension)
+                        .and_then(|value| value.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                ),
+                (LexicalField::Body, body),
+            ]
+            .into_iter()
+            .collect(),
+        }))
     }
 
     fn reload(&self) -> LexicalResult<()> {

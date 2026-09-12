@@ -115,6 +115,27 @@ fn main() {
     let mut e2e = PaddleOcr::open(&det_path, Some(&cls_path), &rec_path, &keys_path, threads)
         .expect("pipeline session");
 
+    // Engine-lane neighbors (ADR-MODEL-005): identity photo metrics runs on
+    // the SAME file (second full decode) and the L1 concept detector rides
+    // the shared frame. Timed here so per-stage bottlenecks are measured on
+    // one machine under one sample policy (user directive 2026-09-12).
+    let metrics_phase_cost_skip = std::env::var_os("PS_BENCH_SKIP_METRICS").is_some();
+    let l1_path = std::env::var_os("PS_L1_MODEL_DIR")
+        .map(|d| PathBuf::from(d).join("picodet_s_416.onnx"))
+        .unwrap_or_else(|| PathBuf::from("_tmp/downloads/det-bench/picodet_s_416.onnx"));
+    let mut l1 = ps_model::det::PicoDet::open(&l1_path, 1)
+        .map_err(|e| format!("l1 {e}"))
+        .ok();
+    let bge_dir = std::env::var_os("PS_BGE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("_tmp/downloads/bge-small-zh-v1.5"));
+    let mut bge = ps_model::BgeSmallZh::open(
+        &bge_dir.join("onnx_model_quantized.onnx"),
+        &bge_dir.join("tokenizer.json"),
+        1,
+    )
+    .ok();
+
     // ------------------------------------------------------------------
     // Deterministic library sample: full extension-filtered walk (bounded
     // depth via ps-fs), sorted by path, even stride of `count` entries.
@@ -152,6 +173,9 @@ fn main() {
     // Phased timings (warmup first files discarded).
     // ------------------------------------------------------------------
     let mut decode = Phase::default();
+    let mut metrics_phase = Phase::default();
+    let mut l1_phase = Phase::default();
+    let mut bge_phase = Phase::default();
     let mut warp_phase = Phase::default();
     let mut det_phase = Phase::default();
     let mut cls_phase = Phase::default();
@@ -180,6 +204,22 @@ fn main() {
             };
             if !warm {
                 decode.record(ms);
+                // metrics lane as the engine runs it today: a SECOND full
+                // decode of the same file + full-res pHash/sharpness image
+                if !metrics_phase_cost_skip {
+                    let t = Instant::now();
+                    let _ = ps_media::photo::photo_metrics(path);
+                    metrics_phase.record(t.elapsed().as_secs_f64() * 1000.0);
+                }
+                if let Some(det_session) = l1.as_mut() {
+                    let t = Instant::now();
+                    let detected =
+                        det_session.detect(h, w, &rgb, ps_model::det::PICO_DET_MIN_SCORE);
+                    match detected {
+                        Ok(_dets) => l1_phase.record(t.elapsed().as_secs_f64() * 1000.0),
+                        Err(_) => l1_phase.record(-1.0),
+                    }
+                }
             }
             (w, h, rgb)
         };
@@ -265,6 +305,16 @@ fn main() {
                         .map(|b| b.chars().count() >= 15)
                         .unwrap_or(false),
                 );
+                // BGE embed of the OCR body mirrors the engine's vector feed
+                if let (Some(embedder), true) =
+                    (bge.as_mut(), has_text.last().copied().unwrap_or(false))
+                {
+                    let t = Instant::now();
+                    let body = bodies[bodies.len() - 1].clone();
+                    let refs = [body.as_str()];
+                    let _ = embedder.embed(&refs);
+                    bge_phase.record(t.elapsed().as_secs_f64() * 1000.0);
+                }
             }
         }
         if !warm {
@@ -482,7 +532,13 @@ fn main() {
     out.push("| phase | p50_ms | p95_ms | mean_ms |".to_owned());
     out.push("|---|---|---|---|".to_owned());
     for (name, phase) in [
-        ("decode(rgb_frame)", &mut decode),
+        ("decode(rgb_frame #1)", &mut decode),
+        (
+            "photo_metrics(decode #2 + pHash/sharp FULL-res)",
+            &mut metrics_phase,
+        ),
+        ("l1_picodet(shared frame, full-res rgb)", &mut l1_phase),
+        ("bge_embed(ocr body)", &mut bge_phase),
         ("det", &mut det_phase),
         ("warp(Σcrops)", &mut warp_phase),
         ("cls(Σcrops, no rescue)", &mut cls_phase),

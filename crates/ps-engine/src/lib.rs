@@ -93,6 +93,12 @@ const OCR_DIR_ENV: &str = "PS_OCR_MODEL_DIR";
 /// flattened after 4 (e2e p50 624→416→318→280ms), so 4 is the knee.
 /// Retained as the idle-tier width; the busy tiers are 2 and 1 below.
 const OCR_THREADS_DEFAULT: usize = 4;
+/// Large ingest batches hint the OCR pick to prefer the idle-band session:
+/// the churn itself drives the machine busy, so the CPU-band sampler would
+/// otherwise pin mass indexing to threads=1 (bench: det 1447ms @t1 → 870ms
+/// @t4). Cleared by the batch guard on drop; watcher trickle re-arms by
+/// size (<OCR_BATCH_MIN = band sampling only).
+static OCR_BATCH_MODE: AtomicBool = AtomicBool::new(false);
 /// Process-wide OCR dir injection (test support; first writer wins).
 static OCR_DIR_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 /// PP-OCRv4 artifact names (MODEL_BOM.json hashes, ADR-MODEL-002).
@@ -248,7 +254,11 @@ impl OcrTiers {
     /// and photos go metadata-only that pass). Returning the guard keeps
     /// OCR single-flight even when several root indexers run in parallel.
     pub fn pick(&self) -> Option<std::sync::MutexGuard<'_, ps_model::PaddleOcr>> {
-        let idx = Self::tier_index(self.sample_busy()).min(2);
+        let idx = if OCR_BATCH_MODE.load(Ordering::Relaxed) {
+            2
+        } else {
+            Self::tier_index(self.sample_busy()).min(2)
+        };
         if idx != 0 {
             let cell = self.tiers[idx].get_or_init(|| {
                 let threads = Self::threads_of(idx);
@@ -1043,9 +1053,10 @@ impl Engine {
     /// (content chunks, OCR, L1, speech, vector plane).
     fn arm_full_pipeline(&self, root: &str) {
         let normalized = root.trim();
-        let label = std::path::Path::new(normalized)
-            .file_name()
-            .map_or_else(|| normalized.to_owned(), |n| n.to_string_lossy().into_owned());
+        let label = std::path::Path::new(normalized).file_name().map_or_else(
+            || normalized.to_owned(),
+            |n| n.to_string_lossy().into_owned(),
+        );
         let known = match self.list_roots() {
             Ok(roots) => roots,
             Err(e) => {
@@ -1209,6 +1220,32 @@ impl Engine {
                             *name = bm.title.clone();
                             *path = bm.url.clone();
                         }
+                    }
+                }
+                // file rows: one bounded point lookup per unknown id; the
+                // object plane stores name/path for every indexed file
+                for (id, (_, name, path, _)) in merged.iter_mut() {
+                    if !name.is_empty() {
+                        continue;
+                    }
+                    let id = *id;
+                    if id & NOTE_ID_PREFIX == NOTE_ID_PREFIX
+                        || id & BOOKMARK_ID_PREFIX == BOOKMARK_ID_PREFIX
+                    {
+                        continue;
+                    }
+                    if let Ok(Some(doc)) = self.object.backend().get(ObjectId(id)) {
+                        *name = doc
+                            .fields
+                            .get(&LexicalField::Name)
+                            .cloned()
+                            .filter(|n| !n.is_empty())
+                            .unwrap_or_else(|| "(undisplayable)".to_string());
+                        *path = doc
+                            .fields
+                            .get(&LexicalField::Path)
+                            .cloned()
+                            .unwrap_or_default();
                     }
                 }
                 // fallback placeholders keep stable merge invariants
@@ -2448,6 +2485,7 @@ mod tests {
             sharpness: 1,
             exposure: 2,
             orientation: 1,
+            metrics_ver: identity::TailPhoto::METRICS_VERSION,
         }
     }
 

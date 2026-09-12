@@ -38,8 +38,10 @@ fn main() -> anyhow::Result<()> {
             install_system_cjk_fonts(&cc.egui_ctx);
             let egui_ctx = cc.egui_ctx.clone();
             // Unused sentinels keep types uniform when the tray is absent.
-            let (tray, show_id, quit_id) = tray_state
-                .map_or((None, MenuId::from("noop-show"), MenuId::from("noop-quit")), |(t, s, q)| (Some(t), s, q));
+            let (tray, show_id, quit_id) = tray_state.map_or(
+                (None, MenuId::from("noop-show"), MenuId::from("noop-quit")),
+                |(t, s, q)| (Some(t), s, q),
+            );
             Ok(Box::new(App::new(
                 endpoint, egui_ctx, tray, show_id, quit_id,
             )))
@@ -52,8 +54,7 @@ fn build_tray() -> anyhow::Result<(TrayIcon, MenuId, MenuId)> {
     let menu = Menu::new();
     let show_item = MenuItem::new("Show / Hide", true, None);
     let quit_item = MenuItem::new("Quit", true, None);
-    menu
-        .append_items(&[&show_item, &quit_item])
+    menu.append_items(&[&show_item, &quit_item])
         .map_err(|e| anyhow::anyhow!("tray menu: {e}"))?;
     let icon = tray_icon::Icon::from_rgba(tray_icon_rgba(32), 32, 32)
         .map_err(|e| anyhow::anyhow!("tray icon: {e}"))?;
@@ -119,7 +120,11 @@ fn install_system_cjk_fonts(ctx: &egui::Context) {
     // Appended, not prepended: latin glyphs stay on the bundled font, CJK
     // falls through to the system font (egui walks the list per glyph).
     for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-        fonts.families.entry(family).or_default().push("system-cjk".to_owned());
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .push("system-cjk".to_owned());
     }
     ctx.set_fonts(fonts);
 }
@@ -224,8 +229,10 @@ impl App {
     }
 
     fn show_window(&self) {
-        self.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        self.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        self.egui_ctx
+            .send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        self.egui_ctx
+            .send_viewport_cmd(egui::ViewportCommand::Focus);
     }
 
     /// Non-blocking tray pumps; runs every frame so hidden-window events
@@ -236,7 +243,8 @@ impl App {
                 self.show_window();
             } else if ev.id == self.tray_quit_id {
                 self.quit_requested = true;
-                self.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                self.egui_ctx
+                    .send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
         while let Ok(ev) = TrayIconEvent::receiver().try_recv() {

@@ -255,9 +255,17 @@ pub struct TailPhoto {
     pub exposure: u8,
     /// EXIF orientation 1..=8 (0 unknown; header-grade, no decode).
     pub orientation: u8,
+    /// Metrics-method version (see METRICS_VERSION); 0 decodes legacy rows.
+    pub metrics_ver: u8,
 }
 
 impl TailPhoto {
+    /// Metrics-method version (nibble 5-7 of the orientation byte): bumped
+    /// when the phash/sharpness scaling method changes so legacy tails fail
+    /// the identity-reuse gate and recompute under the current method
+    /// (v1 = historical full-res path, v2 = <=512-axis pre-scale).
+    pub const METRICS_VERSION: u8 = 2;
+
     pub fn encode(&self) -> [u8; PHOTO_TAIL_BYTES] {
         let mut out = [0u8; PHOTO_TAIL_BYTES];
         out[0..8].copy_from_slice(&self.phash.to_le_bytes());
@@ -265,7 +273,7 @@ impl TailPhoto {
         out[12..16].copy_from_slice(&self.height.to_le_bytes());
         out[16] = self.sharpness;
         out[17] = self.exposure;
-        out[18] = self.orientation;
+        out[18] = (self.orientation & 0x0F) | (self.metrics_ver << 4);
         out
     }
 
@@ -282,7 +290,8 @@ impl TailPhoto {
         out.height = u32::from_le_bytes(dims);
         out.sharpness = bytes.get(16).copied().unwrap_or(0);
         out.exposure = bytes.get(17).copied().unwrap_or(0);
-        out.orientation = bytes.get(18).copied().unwrap_or(0);
+        out.orientation = bytes.get(18).map_or(0, |b| b & 0x0F);
+        out.metrics_ver = bytes.get(18).map_or(0, |b| b >> 4);
         out
     }
 }
@@ -1027,6 +1036,52 @@ mod tests {
         assert_eq!(rec.sim_hash, None);
         assert_eq!(rec.hash, None);
         assert_eq!(rec.path, b"");
+    }
+
+    /// Metrics-version gate: the photo tail's page packs orientation
+    /// (low nibble) + method version (high nibble). Round-trip preserves
+    /// both, and a legacy row (version nibble cleared in storage) decodes
+    /// with ver 0 while orientation survives, so the reuse gate treats it
+    /// as "must recompute".
+    #[test]
+    fn photo_tail_metrics_version_roundtrips_and_legacies_decode_zero() {
+        let rec = IdentityRecord {
+            dev: 1,
+            ino: 2,
+            hash: None,
+            path: b"p.jpg".to_vec(),
+            sim_hash: None,
+            photo: Some(TailPhoto {
+                phash: 0x0123_4567_89AB_CDEF,
+                width: 4032,
+                height: 3024,
+                sharpness: 77,
+                exposure: 128,
+                orientation: 8,
+                metrics_ver: TailPhoto::METRICS_VERSION,
+            }),
+            audio: None,
+            video: None,
+        };
+        let bytes = rec.encode();
+        assert_eq!(
+            IdentityRecord::decode(&bytes).unwrap().photo,
+            rec.photo,
+            "full round-trip keeps photo tail"
+        );
+
+        // simulate legacy storage: the photo tail sits at the END of the
+        // buffer with its `1` tail-type marker before it; the orientation
+        // byte is the tail's byte 18 (offset tail_start + 18)
+        let mut legacy = bytes;
+        let nib = legacy.len() - 19 + 18;
+        legacy[nib] &= 0x0F;
+        let photo = IdentityRecord::decode(&legacy)
+            .unwrap()
+            .photo
+            .expect("tail decodes");
+        assert_eq!(photo.metrics_ver, 0, "version nibble cleared -> 0");
+        assert_eq!(photo.orientation, 8, "orientation nibble untouched");
     }
 
     /// Regression: the encoder appends tail blocks in a fixed order

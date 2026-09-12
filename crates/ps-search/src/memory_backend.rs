@@ -27,23 +27,40 @@ struct State {
 /// define contract semantics deterministically (engines may differ in scoring
 /// details, not in match/no-match).
 pub fn tokenize(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
+    tokenize_spans(text)
+        .into_iter()
+        .map(|(token, _, _)| token)
+        .collect()
+}
+
+/// `tokenize` plus byte spans, one shared driver so the tantivy body
+/// tokenizer and the reference semantics can never drift apart.
+/// Span = byte range of the original run/char (before lowercasing).
+pub fn tokenize_spans(text: &str) -> Vec<(String, usize, usize)> {
+    let mut out: Vec<(String, usize, usize)> = Vec::new();
     let mut current = String::new();
-    for ch in text.chars() {
+    let mut current_start = 0usize;
+    for (offset, ch) in text.char_indices() {
         if ch.is_ascii_alphanumeric() {
+            if current.is_empty() {
+                current_start = offset;
+            }
             current.push(ch.to_lowercase().next().unwrap_or(ch));
         } else {
             if !current.is_empty() {
-                out.push(std::mem::take(&mut current));
+                out.push((std::mem::take(&mut current), current_start, offset));
             }
+            let size = ch.len_utf8();
             // non-ASCII alphanumeric (CJK etc.) becomes a standalone token
             if ch.is_alphanumeric() {
-                out.push(ch.to_lowercase().next().unwrap_or(ch).to_string());
+                let lower = ch.to_lowercase().next().unwrap_or(ch).to_string();
+                out.push((lower, offset, offset + size));
             }
         }
     }
     if !current.is_empty() {
-        out.push(current);
+        let end = text.len();
+        out.push((current, current_start, end));
     }
     out
 }
@@ -191,6 +208,14 @@ impl SearchBackend for MemoryBackend {
     fn compact(&self, _budget: CompactBudget) -> LexicalResult<()> {
         // Reference backend has no segments; vacuously compacted.
         Ok(())
+    }
+
+    fn get(&self, object_id: ObjectId) -> LexicalResult<Option<SearchDoc>> {
+        let state = self
+            .state
+            .read()
+            .map_err(|_| LexicalError::Backend("backend lock poisoned".into()))?;
+        Ok(state.docs.get(&object_id).cloned())
     }
 
     fn stats(&self) -> LexicalResult<SearchStats> {

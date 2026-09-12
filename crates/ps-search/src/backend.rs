@@ -158,6 +158,11 @@ pub trait SearchBackend: Send + Sync {
     /// Ordered Top-K lexical query; bounded by request caps.
     fn search(&self, request: &LexicalRequest) -> LexicalResult<LexicalTopK>;
 
+    /// Single point lookup by stable id (display-projection backfill for
+    /// non-lexical lanes such as the vector fusion). Bounded: one doc or
+    /// `None`; segment docs return their stored fields + parent id.
+    fn get(&self, object_id: ObjectId) -> LexicalResult<Option<SearchDoc>>;
+
     /// Re-loads committed state after external generation switch.
     fn reload(&self) -> LexicalResult<()>;
 

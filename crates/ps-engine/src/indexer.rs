@@ -38,6 +38,21 @@ use ps_model::TextEmbedder as _;
 
 pub const DEFAULT_INGEST_CHUNK_OPS: usize = 2_000;
 pub const DEFAULT_EXTRACT_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+/// Upsert plans before an apply_upserts pass counts as mass indexing for
+/// the OCR tier hint (see OcrBatchGuard).
+const OCR_BATCH_MIN: usize = 32;
+/// Lazy batch-size probe: the first OCR_BATCH_MIN plans of an upsert pass
+/// raise the OCR idle-band hint (mass ingest = use the 4-thread session);
+/// the drop path always clears it, including error returns, so the band
+/// sampler re-takes over after the pass. Watcher trickle passes stay
+/// under the threshold and keep CPU-banded yielding.
+struct OcrBatchGuard;
+
+impl Drop for OcrBatchGuard {
+    fn drop(&mut self) {
+        crate::OCR_BATCH_MODE.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 /// Per-file segment cap: bounds one file's index footprint and keeps a
 /// single file's ops comfortably below the backend batch cap.
 pub const MAX_SEGMENTS_PER_FILE: usize = 4_096;
@@ -735,6 +750,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         plan: &PlanUpsert,
         old: Option<&FileRecord>,
         body: Option<&[u8]>,
+        photo_frame: Option<ps_media::photo::PhotoFrame>,
     ) -> (Vec<u8>, Vec<u8>) {
         let cap = crate::identity::hash_cap_clamped(self.config.hash_max_file_bytes);
         let path_bytes = plan.path.as_os_str().as_encoded_bytes().to_vec();
@@ -778,6 +794,13 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                             && *path == path_bytes
                             && old_record.size == plan.size
                             && old_record.mtime_ms == plan.mtime_ms
+                            // metrics-method gate: legacy/pre-v2 photo tails
+                            // must recompute under the current method
+                            && stored_photo
+                                .as_ref()
+                                .is_none_or(|p| {
+                                    p.metrics_ver == crate::identity::TailPhoto::METRICS_VERSION
+                                })
                             && {
                                 record.hash = Some(stored);
                                 record.sim_hash = stored_sim;
@@ -818,8 +841,16 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         if self.config.photo_metrics {
             let ext = path_extension(&plan.path);
             if ps_media::photo::is_photo_ext(&ext) {
-                match ps_media::photo::photo_metrics(&plan.path) {
-                    Ok(metrics) => {
+                // Shared-decode path (perf ruling 2026-09-12): reuse the
+                // frame the content lanes already decoded; fall back to
+                // photo_metrics (own decode) when no frame exists — e.g.
+                // lanes disabled or the build path crashed.
+                let metrics = match photo_frame {
+                    Some(frame) => frame.into_metrics(),
+                    None => ps_media::photo::photo_metrics(&plan.path).ok(),
+                };
+                match metrics {
+                    Some(metrics) => {
                         record.photo = Some(crate::identity::TailPhoto {
                             phash: metrics.phash.unwrap_or(0),
                             width: metrics.header.width,
@@ -827,10 +858,11 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                             sharpness: metrics.sharpness.unwrap_or(0),
                             exposure: metrics.exposure.unwrap_or(0),
                             orientation: metrics.header.orientation,
+                            metrics_ver: crate::identity::TailPhoto::METRICS_VERSION,
                         });
                     }
-                    Err(e) => {
-                        tracing::debug!(path = %plan.path.display(), error = %e, "photo metrics skipped");
+                    None => {
+                        tracing::debug!(path = %plan.path.display(), "photo metrics skipped");
                     }
                 }
             }
@@ -962,6 +994,8 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// textstore writes → state rows. State follows the index; the index
     /// applies the same deterministic plan on rerun after any crash.
     fn apply_upserts<I: Iterator<Item = PlanUpsert>>(&self, upserts: I) -> Result<u64, String> {
+        let _ocr_batch_end = OcrBatchGuard;
+        let mut seen = 0usize;
         let mut obj_ops: Vec<IndexOp> = Vec::new();
         let mut content_ops: Vec<IndexOp> = Vec::new();
         let mut state_rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
@@ -969,7 +1003,12 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         let mut in_flight_bytes: u64 = 0;
         let mut applied = 0u64;
         for plan in upserts {
-            let (object_doc, file_ops, text, record, body) = self.build_file_docs(&plan);
+            seen += 1;
+            if seen == OCR_BATCH_MIN {
+                crate::OCR_BATCH_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            let (object_doc, file_ops, text, record, body, photo_frame) =
+                self.build_file_docs(&plan);
             applied += 1;
             obj_ops.push(IndexOp::Upsert(object_doc));
             content_ops.extend(file_ops);
@@ -982,7 +1021,8 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 file_key(self.root_id, plan.object_id),
                 record.encode().to_vec(),
             ));
-            let (id_key, id_record) = self.identity_row(&plan, plan.old.as_ref(), body.as_deref());
+            let (id_key, id_record) =
+                self.identity_row(&plan, plan.old.as_ref(), body.as_deref(), photo_frame);
             state_rows.push((id_key, id_record));
             if obj_ops.len() >= self.config.ingest_chunk_ops
                 || content_ops.len() >= self.config.ingest_chunk_ops
@@ -1008,6 +1048,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// One upsert's full doc plan: object metadata doc, content-segment ops
     /// (stale deletes first, then fresh segment upserts), the TextOutcome,
     /// and the follow-up FileRecord.
+    #[allow(clippy::type_complexity)]
     fn build_file_docs(
         &self,
         plan: &PlanUpsert,
@@ -1017,6 +1058,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         TextOutcome,
         FileRecord,
         Option<Vec<u8>>,
+        Option<ps_media::photo::PhotoFrame>,
     ) {
         let display_path: String = plan.path.to_string_lossy().into_owned();
         let file_name = plan
@@ -1064,18 +1106,77 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             // Vector feed stays the OCR-text slice only: the photo-text
             // vector plane is calibrated (ADR-MODEL-002 similarity record)
             // and concept aliases must not shift it.
-            if let Some((ocr_segs, concept_segs)) = self.photo_segments(&ext, &plan.path) {
-                let mut segments = Vec::with_capacity(ocr_segs.len() + concept_segs.len());
-                segments.extend(ocr_segs.iter().cloned());
-                segments.extend(concept_segs.iter().cloned());
-                return self.segment_docs_tail(
-                    plan,
-                    &object_doc,
-                    &mut content_ops,
-                    &metadata_record,
-                    old_seg_count,
-                    &segments,
-                    Some(&ocr_segs),
+            // One decode per photo (perf ruling 2026-09-12): the
+            // self-contained pipeline struct is decoded here once and
+            // shared by BOTH the photo lanes and the identity-metrics step
+            // below; a decode failure degrades to a metadata-only photo
+            // (same as the old lanes path).
+            if ps_media::photo::is_photo_ext(&ext) {
+                let rgb_frame = match ps_media::photo::PhotoFrame::decode(&plan.path) {
+                    Ok(frame) => Some(frame),
+                    Err(e) => {
+                        let lanes_live = self.models.as_ref().is_some_and(|m| {
+                            (self.config.ocr && m.ocr.is_some())
+                                || (self.config.l1 && m.det.is_some())
+                        });
+                        if lanes_live {
+                            self.ocr_errors.fetch_add(1, Ordering::Relaxed);
+                        }
+                        tracing::debug!(
+                            path = %plan.path.display(),
+                            error = %e,
+                            "photo decode failed"
+                        );
+                        None
+                    }
+                };
+                if let Some(frame) = &rgb_frame {
+                    let (ocr_segs, concept_segs) = self.photo_segments(&ext, frame);
+                    if !(ocr_segs.is_empty() && concept_segs.is_empty()) {
+                        let mut segments = Vec::with_capacity(ocr_segs.len() + concept_segs.len());
+                        segments.extend(ocr_segs.iter().cloned());
+                        segments.extend(concept_segs.iter().cloned());
+                        let out = self.segment_docs_tail(
+                            plan,
+                            &object_doc,
+                            &mut content_ops,
+                            &metadata_record,
+                            old_seg_count,
+                            &segments,
+                            Some(&ocr_segs),
+                        );
+                        return (out.0, out.1, out.2, out.3, out.4, rgb_frame);
+                    }
+                    // photo lane produced no segments (no text, gates
+                    // off): the object doc + identity photo tail still
+                    // carry the shared frame
+                    let text = if old_seg_count > 0 {
+                        TextOutcome::Remove
+                    } else {
+                        TextOutcome::Nothing
+                    };
+                    return (
+                        object_doc,
+                        content_ops,
+                        text,
+                        metadata_record(0),
+                        None,
+                        rgb_frame,
+                    );
+                }
+                // photo decode failed: fall through to metadata-only
+                let text = if old_seg_count > 0 {
+                    TextOutcome::Remove
+                } else {
+                    TextOutcome::Nothing
+                };
+                return (
+                    object_doc,
+                    content_ops,
+                    text,
+                    metadata_record(0),
+                    None,
+                    None,
                 );
             }
             // 3E speech lane (ADR-MODEL-004): audio files transcribe the
@@ -1083,7 +1184,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             // yet — audio vectors ride the same economics review as
             // full-file text vectors.
             if let Some(segments) = self.speech_segments(&ext, &plan.path) {
-                return self.segment_docs_tail(
+                let out = self.segment_docs_tail(
                     plan,
                     &object_doc,
                     &mut content_ops,
@@ -1092,6 +1193,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     &segments,
                     None,
                 );
+                return (out.0, out.1, out.2, out.3, out.4, None);
             }
             // binary/unknown kind: object-metadata only; drop any stale body
             let text = if old_seg_count > 0 {
@@ -1099,9 +1201,15 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             } else {
                 TextOutcome::Nothing
             };
-            return (object_doc, content_ops, text, metadata_record(0), None);
+            return (
+                object_doc,
+                content_ops,
+                text,
+                metadata_record(0),
+                None,
+                None,
+            );
         }
-
         let extracted = match extract(&plan.path, &ext, &self.config.content) {
             Ok(extracted) => extracted,
             Err(e) => {
@@ -1114,11 +1222,18 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 } else {
                     TextOutcome::Nothing
                 };
-                return (object_doc, content_ops, text, metadata_record(0), None);
+                return (
+                    object_doc,
+                    content_ops,
+                    text,
+                    metadata_record(0),
+                    None,
+                    None,
+                );
             }
         };
 
-        self.segment_docs_tail(
+        let out = self.segment_docs_tail(
             plan,
             &object_doc,
             &mut content_ops,
@@ -1126,7 +1241,8 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             old_seg_count,
             &extracted.segments,
             None,
-        )
+        );
+        (out.0, out.1, out.2, out.3, out.4, None)
     }
 
     /// Shared tail for both extraction lanes: caps segments, writes seg
@@ -1213,33 +1329,27 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         )
     }
 
-    /// One photo's content lane (#70A L0→L1): bounded decode once, then
-    /// two readers — the OCR text lane (ADR-MODEL-002) and the L1 concept
-    /// lane (elected PicoDet, ADR-MODEL-005 §4c). Returns `None` only when
-    /// the photo class is unclaimed (no plane at all / gates both off) so
-    /// the caller falls through untouched; one lane's runtime failure
-    /// degrades just that lane to `Some(vec![])`. Concept segments carry
-    /// `en zh score` search strings; the OCR-failure path keeps L1
-    /// running (lanes are independent).
-    fn photo_segments(&self, ext: &str, path: &Path) -> Option<(Vec<String>, Vec<String>)> {
-        let models = self.models.as_ref()?;
+    /// One photo's content lane (#70A L0→L1): the caller decodes ONCE and
+    /// passes the shared RGB frame; two readers — the OCR text lane
+    /// (ADR-MODEL-002) and the L1 concept lane (elected PicoDet,
+    /// ADR-MODEL-005 §4c). One lane's runtime failure degrades just that
+    /// lane to empty; concept segments carry `en zh score` search strings.
+    /// Returns `(ocr_segments, concept_segments)`; both empty when no
+    /// plane output exists (caller writes object doc + identity tail only).
+    fn photo_segments(
+        &self,
+        ext: &str,
+        frame: &ps_media::photo::PhotoFrame,
+    ) -> (Vec<String>, Vec<String>) {
+        let Some(models) = self.models.as_ref() else {
+            return (Vec::new(), Vec::new());
+        };
         let ocr_live = self.config.ocr && models.ocr.is_some();
         let l1_live = self.config.l1 && models.det.is_some();
-        if !ocr_live && !l1_live {
-            return None;
+        if !ocr_live && !l1_live || !ps_media::photo::is_photo_ext(ext) {
+            return (Vec::new(), Vec::new());
         }
-        if !ps_media::photo::is_photo_ext(ext) {
-            return None;
-        }
-        let frame = match ps_media::photo::photo_rgb_frame(path) {
-            Ok(frame) => frame,
-            Err(e) => {
-                self.ocr_errors.fetch_add(1, Ordering::Relaxed);
-                tracing::debug!(path = %path.display(), error = %e, "photo decode failed");
-                return Some((Vec::new(), Vec::new()));
-            }
-        };
-        let (w, h, rgb) = frame;
+        let (w, h, rgb) = (frame.width(), frame.height(), frame.rgb());
         let ocr_segs = if ocr_live {
             // Tier pick samples CPU at this instant (4/2/1 bands, ADR). A
             // Dead tier falls back to the validated seed inside pick; a
@@ -1250,12 +1360,12 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     match session.recognize(
                         usize::try_from(h).unwrap_or(0),
                         usize::try_from(w).unwrap_or(0),
-                        &rgb,
+                        rgb,
                     ) {
                         Ok(lines) => Some(lines),
                         Err(e) => {
                             self.ocr_errors.fetch_add(1, Ordering::Relaxed);
-                            tracing::debug!(path = %path.display(), error = %e, "ocr recognize failed");
+                            tracing::debug!(error = %e, "ocr recognize failed");
                             None
                         }
                     }
@@ -1274,11 +1384,11 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             Vec::new()
         };
         let concept_segs = if l1_live {
-            self.l1_concepts(w, h, &rgb)
+            self.l1_concepts(w, h, rgb)
         } else {
             Vec::new()
         };
-        Some((ocr_segs, concept_segs))
+        (ocr_segs, concept_segs)
     }
 
     /// L1 concept lane: run the elected detector and turn admitted dets
@@ -1688,8 +1798,15 @@ fn mtime_ms(modified: Option<SystemTime>) -> u64 {
 }
 
 fn path_extension(path: &Path) -> String {
-    path.extension()
-        .map_or_else(String::new, |ext| ext.to_string_lossy().into_owned())
+    // Media gates (is_photo_ext/is_audio_ext/is_video_ext) and the
+    // searchable Extension field match lowercase lists, while real-world
+    // extensions carry case freely (DSLR: DSC00916.JPG; case-insensitive
+    // filesystems treat .JPG/.jpg as the same type). Normalize once here so
+    // every downstream decision (photo/OCR/L1 route, phash lane, Extension
+    // filter) is cross-platform and cross-case consistent.
+    path.extension().map_or_else(String::new, |ext| {
+        ext.to_string_lossy().to_ascii_lowercase()
+    })
 }
 
 /// Streaming merge-join feed: pushes (object_id, size, mtime, path) rows,
@@ -2963,7 +3080,12 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         let sample = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../_tmp/downloads/ppocrv4/sample1.jpg");
         let photo = root.join(name);
-        std::fs::copy(sample, &photo).expect("sample copy");
+        // Byte-write create (NOT fs::copy): Windows CopyFileExW resolves the
+        // target case-insensitively, so a PLAIN.JPG request would silently
+        // overwrite an existing plain.jpg entry instead of minting one with
+        // a fresh case — the uppercase regression then never materializes.
+        std::fs::write(&photo, std::fs::read(&sample).expect("sample read"))
+            .expect("sample create");
         photo
     }
 
@@ -3190,6 +3312,39 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             "concept segments present: {}",
             record.seg_count
         );
+        // Uppercase extensions route identically (DSLR DSC*.JPG regression):
+        // the media gates are lowercase tables, so the extension must be
+        // normalized before the dispatch — otherwise photos silently lose
+        // OCR/L1/vector metrics on case-preserving stores (NTFS, ext4).
+        // A separate root bleeds NTFS case-insensitive name collision
+        // (plain.jpg and PLAIN.JPG cannot coexist via plain Win32 calls).
+        let root_up = tmp_dir("ocr-off-up", "root");
+        let Some((up_indexer, _)) = make_ocr_indexer("ocr-off-up", &root_up, false) else {
+            return;
+        };
+        let _upper = sample_photo(&root_up, "PLAIN.JPG");
+        let report = up_indexer.reconcile().expect("uppercase ext reconcile");
+        assert!(
+            report.upserted >= 1,
+            "uppercase .JPG must be scanned (files_seen={}, upserted={})",
+            report.files_seen,
+            report.upserted
+        );
+        let upper_id = path_object_id(&root_up.join("PLAIN.JPG"));
+        let upper_record = up_indexer
+            .state_record(upper_id)
+            .expect("state read")
+            .expect("state row present");
+        assert!(
+            upper_record.seg_count >= 1,
+            "uppercase .JPG must carry concept segments too: {}",
+            upper_record.seg_count
+        );
+        let body_up = up_indexer
+            .textstore
+            .get(ContentId(upper_id))
+            .unwrap_or_default();
+        assert!(!body_up.is_empty(), "uppercase .JPG concept body present");
         let stats = indexer.content_backend.stats().unwrap();
         assert!(stats.doc_count >= 1, "concept segment docs exist");
         let body = indexer.textstore.get(ContentId(obj_id)).unwrap_or_default();
