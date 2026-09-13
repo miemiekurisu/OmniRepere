@@ -9,7 +9,12 @@ name = "ps_uat"
 path = "src/lib.rs"
 test = false
 
-[dependencies]
+# Whole-tree process termination wrapper per OS: Job Object on Windows,
+# process-group leader on POSIX. Same UAT Drop contract on both (see lib.rs).
+[target.'cfg(windows)'.dependencies]
 process-wrap = { version = "10.0", default-features = false, features = ["std", "job-object"] }
+
+[target.'cfg(unix)'.dependencies]
+process-wrap = { version = "10.0", default-features = false, features = ["std", "process-group"] }
 ps-config = { path = "../ps-config" }
 ps-ipc = { path = "../ps-ipc" }

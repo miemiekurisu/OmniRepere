@@ -1,15 +1,35 @@
 //! Process-tree-safe daemon harness (ADR-EXEC-002 UAT): spawns the real
 //! `personal-indexd` + `personal-queryd` release binaries and owns their
-//! lifecycle the Windows-native way — Job Object assignment with explicit
-//! `terminate_job` in Drop, so the whole daemon tree (and any descendant
-//! it ever spawns) dies on every path, including test panics. No shell
-//! orchestration ever waits on descendants again.
+//! lifecycle the os-native way — whole-tree termination assignment
+//! (`tree_kill!()` → Job Object on Windows / process-group leader on POSIX)
+//! with explicit kill+wait in Drop, so the whole daemon tree (and any
+//! descendant it ever spawns) dies on every path, including test panics.
+//! No shell orchestration ever waits on descendants again.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use process_wrap::std::{ChildWrapper, CommandWrap, JobObject};
+#[cfg(windows)]
+use process_wrap::std::JobObject;
+#[cfg(unix)]
+use process_wrap::std::ProcessGroup;
+use process_wrap::std::{ChildWrapper, CommandWrap};
 use ps_ipc::{Connection, Request, Response};
+
+/// Expands to the per-OS `ProcessWrapper` value realizing the UAT
+/// whole-tree-kill contract: Windows assigns a Job Object (Drop start_kill
+/// → `TerminateJobObject` covers the entire tree), POSIX makes the child a
+/// process-group leader (`start_kill` → `killpg(SIGKILL)` covers every
+/// member of the group). Same Drop semantics both platforms.
+macro_rules! tree_kill {
+    () => {{
+        #[cfg(windows)]
+        let wrapper = JobObject;
+        #[cfg(not(windows))]
+        let wrapper = ProcessGroup::leader();
+        wrapper
+    }};
+}
 
 /// External query endpoint (queryd) — the name the daemon family serves.
 pub const QUERY_ENDPOINT: &str = "personal-searchd.sock";
@@ -125,7 +145,7 @@ pub fn spawn_pair(data_dir: &Path) -> Result<Daemons, String> {
         inject_model_env(cmd);
         inject_l2_env(cmd);
     })
-    .wrap(JobObject)
+    .wrap(tree_kill!())
     .spawn()
     .map_err(|e| format!("spawn personal-indexd: {e}"))?;
     let indexd_pid = indexd_cmd.id();
@@ -136,7 +156,7 @@ pub fn spawn_pair(data_dir: &Path) -> Result<Daemons, String> {
         inject_model_env(cmd);
         inject_l2_env(cmd);
     })
-    .wrap(JobObject)
+    .wrap(tree_kill!())
     .spawn()
     .map_err(|e| format!("spawn personal-queryd: {e}"))?;
     let queryd_pid = queryd_cmd.id();
@@ -175,7 +195,7 @@ pub fn spawn_indexd(
         inject_model_env(cmd);
         inject_l2_env(cmd);
     })
-    .wrap(JobObject)
+    .wrap(tree_kill!())
     .spawn()
     .map_err(|e| format!("spawn personal-indexd (restart): {e}"))?;
     Ok(cmd_wrap)
