@@ -431,6 +431,19 @@ impl PhotoFrame {
         Ok(Self { width, height, rgb })
     }
 
+    /// Construction from already-decoded bytes (frame-extractor callers):
+    /// the only invariant restated is the rgb layout (w*h*3); axis/area
+    /// caps belong to the caller, which owns the decode policy.
+    pub fn from_parts(width: u32, height: u32, rgb: Vec<u8>) -> Result<Self, PhotoError> {
+        let expected = u64::from(width)
+            .saturating_mul(u64::from(height))
+            .saturating_mul(3);
+        if width == 0 || height == 0 || rgb.len() as u64 != expected {
+            return Err(PhotoError::Unsupported);
+        }
+        Ok(Self { width, height, rgb })
+    }
+
     /// Shared-frame view for the model lanes: (w, h, rgb8). `rgb.len() ==
     /// w*h*3` by construction (decode invariant).
     #[must_use]

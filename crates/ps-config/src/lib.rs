@@ -81,6 +81,9 @@ pub struct IndexConfig {
     /// default run state is L0+L1: L2 stays off unless this flag (or the
     /// `PS_L2` env lever) enables it, and artifacts gate at the engine.
     pub l2: bool,
+    /// 4B-2 video keyframe lane on/off. Default on — the lane still
+    /// requires live models + the dynamic ffmpeg binary to actually run.
+    pub video_frames: bool,
 }
 
 impl Default for IndexConfig {
@@ -94,6 +97,7 @@ impl Default for IndexConfig {
             debounce_max_ms: 30_000,
             reconcile_cadence_secs: 3_600,
             l2: false,
+            video_frames: true,
         }
     }
 }
@@ -158,6 +162,10 @@ struct FileIndex {
     /// L2 DeepVision caption plane (ADR-MODEL-005 §70A); artifacts still
     /// gate at the engine (absent → lane off regardless).
     l2: Option<bool>,
+    /// 4B-2 keyframe lane (doc §72): video files get bounded keyframe
+    /// samples fed through the photo pipeline. Artifacts (ffmpeg) still
+    /// gate at the engine.
+    video_frames: Option<bool>,
 }
 
 impl Config {
@@ -257,6 +265,7 @@ impl Config {
             .unwrap_or(cfg.reconcile_cadence_secs)
             .clamp(MIN_RECONCILE_CADENCE_SECS, MAX_RECONCILE_CADENCE_SECS);
         cfg.l2 = file.l2.unwrap_or(cfg.l2);
+        cfg.video_frames = file.video_frames.unwrap_or(cfg.video_frames);
         Ok(cfg)
     }
 }
@@ -301,10 +310,19 @@ mod tests {
 
     #[test]
     fn parse_l2_flag_true_and_false() {
-        let on = Config::parse("[index]\nl2 = true\n").unwrap();
-        let off = Config::parse("[index]\nl2 = false\n").unwrap();
-        assert!(on.index.l2);
-        assert!(!off.index.l2);
+        let cfg = Config::parse("[index]\nl2 = true\n").unwrap();
+        assert!(cfg.index.l2);
+        let cfg = Config::parse("[index]\nl2 = false\n").unwrap();
+        assert!(!cfg.index.l2);
+    }
+
+    #[test]
+    fn parse_video_frames_flag_defaults_on_and_off() {
+        assert!(defaults().index.video_frames, "video frames default on");
+        let cfg = Config::parse("[index]\nvideo_frames = false\n").unwrap();
+        assert!(!cfg.index.video_frames);
+        let cfg = Config::parse("[index]\nvideo_frames = true\n").unwrap();
+        assert!(cfg.index.video_frames);
     }
 
     #[test]

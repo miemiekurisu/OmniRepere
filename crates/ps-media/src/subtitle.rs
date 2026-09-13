@@ -267,7 +267,7 @@ pub fn dialogue_segments(lines: &[String], max_chars: usize) -> Vec<String> {
 /// discovery/test layers legitimately build such paths (Env join ..\..),
 /// so every spawn uses a cheap lexical normalization — no fs round-trip,
 /// no verbatim `\\?\` churn.
-fn lexically_normalized(video: &Path) -> PathBuf {
+pub(crate) fn lexically_normalized(video: &Path) -> PathBuf {
     use std::path::Component;
     let mut normalized = PathBuf::with_capacity(video.as_os_str().len());
     for component in video.components() {

@@ -226,6 +226,10 @@ pub struct IndexerConfig {
     /// default — sidecars are free reads; the embedded extractor only
     /// runs when an ffmpeg binary is discoverable.
     pub subtitle_index: bool,
+    /// 4B-2 keyframe lane (doc §72): a bounded keyframe sample of every
+    /// video flows through the photo pipeline (OCR/L1/L2). On by default;
+    /// effective only with live models + a discoverable ffmpeg binary.
+    pub video_frames: bool,
 }
 
 impl Default for IndexerConfig {
@@ -264,6 +268,9 @@ impl Default for IndexerConfig {
             // 4B-1 subtitle-first video evidence (doc §72): on by
             // default; the embedded half self-gates on ffmpeg presence.
             subtitle_index: true,
+            // 4B-2 keyframe photo-pipeline sample (doc §72): on by
+            // default; self-gates on live models + ffmpeg presence.
+            video_frames: true,
         }
     }
 }
@@ -310,6 +317,11 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     subtitle_backend: Option<ps_media::subtitle::FfmpegSubtitleBackend>,
     /// 4B-1 fault counter (sidecar budget/unreadable + embedded failures).
     subtitle_errors: AtomicU64,
+    /// 4B-2 fault counter (extract/decode/deadline degrades).
+    frame_errors: AtomicU64,
+    /// 4B-2 bounded keyframe extractor, discovered once at construction
+    /// (`None` = lane unavailable; videos degrade subtitle/facts-only).
+    frames_backend: Option<ps_media::frames::FfmpegFrames>,
     /// Batch 3E speech lane (VAD + Dolphin-CTC); `None` keeps audio files
     /// metadata-only with zero session cost (artifacts absent or gated).
     speech: Option<Arc<crate::SpeechPlane>>,
@@ -381,6 +393,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 l1_min_score: config.l1_min_score.max(0.0).min(1.0),
                 l2: config.l2,
                 subtitle_index: config.subtitle_index,
+                video_frames: config.video_frames,
             },
             pending: Mutex::new(Pending::default()),
             reconcile_requested: AtomicBool::new(false),
@@ -410,6 +423,14 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             l1_errors: AtomicU64::new(0),
             l2_errors: AtomicU64::new(0),
             subtitle_errors: AtomicU64::new(0),
+            // 4B-2: bounded keyframe extractor; absent keeps videos
+            // subtitle/facts-only (same silent-capability contract).
+            frames_backend: if config.video_frames {
+                ps_media::frames::FfmpegFrames::discover()
+            } else {
+                None
+            },
+            frame_errors: AtomicU64::new(0),
             #[cfg(test)]
             sweep_forced: std::sync::atomic::AtomicBool::new(false),
         }
@@ -452,6 +473,11 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// Batch 4B-1: subtitle lane fault counter (budget/unreadable degrades).
     pub fn subtitle_errors(&self) -> u64 {
         self.subtitle_errors.load(Ordering::Relaxed)
+    }
+
+    /// Batch 4B-2: keyframe lane fault counter (extract/decode degrades).
+    pub fn frame_errors(&self) -> u64 {
+        self.frame_errors.load(Ordering::Relaxed)
     }
 
     /// Batch 2F: (digest reuses, digest computes) — the CPU-hours-saved
@@ -1256,22 +1282,41 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 );
                 return (out.0, out.1, out.2, out.3, out.4, None);
             }
-            // 4B-1 subtitle lane (doc §72): sidecar first (free read),
-            // embedded stream copy second (dynamic ffmpeg, bounded pump).
-            // Reaching the arm marks the video subtitle-sourced — even a
-            // budget failure is terminal for the text route (metadata
-            // only, exact old path), not a fall-through to binary rules.
-            if let Some(segments) = self.subtitle_segments(&ext, &plan.path) {
-                let out = self.segment_docs_tail(
-                    plan,
-                    &object_doc,
-                    &mut content_ops,
-                    &metadata_record,
-                    old_seg_count,
-                    &segments,
-                    None,
-                );
-                return (out.0, out.1, out.2, out.3, out.4, None);
+            // 4B-1/4B-2 video lanes (doc §72): subtitle text first (free
+            // read), then the bounded keyframe sample through the shared
+            // photo pipeline. Either lane ENGAGED marks this upsert final
+            // for the text route — including a budget-failed (empty)
+            // outcome, exact old-path semantics; the binary arm runs only
+            // when both lanes stayed disengaged.
+            {
+                let mut segments: Vec<String> = Vec::new();
+                let mut engaged = false;
+                let mut vector_text: Option<Vec<String>> = None;
+                if let Some(sub) = self.subtitle_segments(&ext, &plan.path) {
+                    engaged = true;
+                    segments.extend(sub);
+                }
+                if let Some((frame_segs, frame_ocr)) =
+                    self.frame_segments_with_ocr(&ext, &plan.path)
+                {
+                    engaged = true;
+                    if !frame_ocr.is_empty() {
+                        vector_text = Some(frame_ocr);
+                    }
+                    segments.extend(frame_segs);
+                }
+                if engaged {
+                    let out = self.segment_docs_tail(
+                        plan,
+                        &object_doc,
+                        &mut content_ops,
+                        &metadata_record,
+                        old_seg_count,
+                        &segments,
+                        vector_text.as_deref(),
+                    );
+                    return (out.0, out.1, out.2, out.3, out.4, None);
+                }
             }
             // binary/unknown kind: object-metadata only; drop any stale body
             let text = if old_seg_count > 0 {
@@ -1419,13 +1464,27 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         ext: &str,
         frame: &ps_media::photo::PhotoFrame,
     ) -> (Vec<String>, Vec<String>, Vec<String>) {
+        if !ps_media::photo::is_photo_ext(ext) {
+            return (Vec::new(), Vec::new(), Vec::new());
+        }
+        self.photo_frame_pipeline(frame)
+    }
+
+    /// Model pipeline shared by photos and video keyframes (4B-2): the
+    /// ext gate belongs to the caller. OCR segments carry the calibrated
+    /// vector slice; concept aliases and L2 captions never do (ADR
+    /// calibration record). All lanes degrade to empty on failure.
+    fn photo_frame_pipeline(
+        &self,
+        frame: &ps_media::photo::PhotoFrame,
+    ) -> (Vec<String>, Vec<String>, Vec<String>) {
         let Some(models) = self.models.as_ref() else {
             return (Vec::new(), Vec::new(), Vec::new());
         };
         let ocr_live = self.config.ocr && models.ocr.is_some();
         let l1_live = self.config.l1 && models.det.is_some();
         let l2_live = self.config.l2 && models.vlm.is_some();
-        if (!ocr_live && !l1_live && !l2_live) || !ps_media::photo::is_photo_ext(ext) {
+        if !ocr_live && !l1_live && !l2_live {
             return (Vec::new(), Vec::new(), Vec::new());
         }
         let (w, h, rgb) = (frame.width(), frame.height(), frame.rgb());
@@ -1468,7 +1527,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             Vec::new()
         };
         let caption_segs = if l2_live {
-            self.l2_caption(ext, frame)
+            self.l2_caption(frame)
         } else {
             Vec::new()
         };
@@ -1479,17 +1538,15 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// of the already-decoded frame (no second file decode) into the lazy
     /// VLM session; the trimmed answer becomes ONE searchable segment.
     /// Degrades per-photo on any failure (never panics the daemon); the
-    /// caption does NOT join the calibrated OCR-text vector feed.
-    fn l2_caption(&self, ext: &str, frame: &ps_media::photo::PhotoFrame) -> Vec<String> {
+    /// caption does NOT join the calibrated OCR-text vector feed. The
+    /// photo-vs-frame gate belongs to the caller.
+    fn l2_caption(&self, frame: &ps_media::photo::PhotoFrame) -> Vec<String> {
         let Some(models) = self.models.as_ref() else {
             return Vec::new();
         };
         let Some(plane) = models.vlm.as_ref() else {
             return Vec::new();
         };
-        if !ps_media::photo::is_photo_ext(ext) {
-            return Vec::new();
-        }
         let Some(session) = plane.session() else {
             // Gate off / artifacts absent / spawn failed: memoized plane
             // state — no per-photo retry storm.
@@ -1722,6 +1779,73 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             &lines,
             self.config.content.chunk_chars,
         ))
+    }
+
+    /// 4B-2 keyframe lane (doc §72): a bounded keyframe sample of the
+    /// video flows through the SHARED photo pipeline (OCR text + L1
+    /// concepts + gated L2 captions — one decode per frame inside
+    /// ps-media). Returns `None` when the lane is disengaged (gate off /
+    /// no live models / no ffmpeg binary) so the caller can fall through;
+    /// engaged runs always answer `Some((segments, ocr_lines))` — the
+    /// bundle keeps the calibrated vector feed populated exclusively
+    /// with OCR text, never concept aliases or captions. Extraction or
+    /// (metadata-only terminal), never a panic.
+    fn frame_segments_with_ocr(
+        &self,
+        ext: &str,
+        path: &Path,
+    ) -> Option<(Vec<String>, Vec<String>)> {
+        if !self.config.video_frames || !ps_media::video::is_video_ext(ext) {
+            return None;
+        }
+        let models_live = self.models.as_ref().is_some_and(|models| {
+            (self.config.ocr && models.ocr.is_some())
+                || (self.config.l1 && models.det.is_some())
+                || (self.config.l2 && models.vlm.is_some())
+        });
+        if !models_live {
+            return None;
+        }
+        let backend = self.frames_backend.as_ref()?;
+        let frames = match backend.keyframes(path, ps_media::frames::VIDEO_FRAMES_MAX) {
+            Ok(frames) => frames,
+            Err(e) => {
+                self.frame_errors.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(path = %path.display(), error = %e, "keyframe extract degraded");
+                return Some((Vec::new(), Vec::new()));
+            }
+        };
+        let mut segments: Vec<String> = Vec::new();
+        let mut ocr_lines: Vec<String> = Vec::new();
+        for frame in &frames {
+            // bounded decode: the caps mirror the photo header guards
+            let decoded = match ps_media::frames::decode_rgb_frame(
+                &frame.jpeg,
+                ps_media::photo::PHOTO_DECODE_MAX_PIXELS,
+                ps_media::photo::PHOTO_DECODE_MAX_AXIS,
+            ) {
+                Ok(decoded) => decoded,
+                Err(e) => {
+                    self.frame_errors.fetch_add(1, Ordering::Relaxed);
+                    tracing::debug!(error = %e, "keyframe decode degraded");
+                    continue;
+                }
+            };
+            let (ocr_segs, concept_segs, caption_segs) = self.photo_frame_pipeline(&decoded);
+            if !ocr_segs.is_empty() {
+                ocr_lines.extend(ocr_segs.iter().cloned());
+            }
+            segments.extend(ocr_segs);
+            segments.extend(concept_segs);
+            segments.extend(caption_segs);
+            // bounded total output (tail caps the doc count, but the
+            // buffer itself stays bounded too)
+            if segments.len() >= MAX_SEGMENTS_PER_FILE {
+                segments.truncate(MAX_SEGMENTS_PER_FILE);
+                break;
+            }
+        }
+        Some((segments, ocr_lines))
     }
 
     /// Pure window planner (testable without models): VAD sample ranges in
@@ -4067,8 +4191,72 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         );
     });
 
-    // ---- 3E real-artifact scenario (dolphin + silero present) ----
+    // ---- 4B-2 keyframe lane ----
 
+    timed_test!(frame_lane_disengaged_without_models, 10, {
+        // models: None → frame lane must report None; the video falls to
+        // the binary/metadata arm (probe facts still land separately).
+        let root = tmp_dir("frames-off", "root");
+        write_file(&root, "video.mkv", vec![0u8; 64]);
+        let indexer = make_indexer("frames-off", &root);
+        indexer.reconcile().expect("reconcile");
+        let obj = path_object_id(&root.join("video.mkv"));
+        let record = indexer.state_record(obj).expect("record").unwrap();
+        assert_eq!(record.seg_count, 0, "no models → no frame segments");
+        assert_eq!(indexer.frame_errors(), 0);
+    });
+
+    // Real-model keyframe pipeline against the user-managed real video
+    // (testfile_but_nocommit, READ-ONLY). The anime ships hard subs; the
+    // contract is structural: an engaged run must not panic, must stay
+    // inside the wall budget, and must produce either frame-derived
+    // segments (OCR picked up sub text somewhere) or a clean empty
+    // engaged outcome with zero lane faults.
+    timed_test!(frame_lane_real_video_pipeline_structural, 120, {
+        use std::fs::read_dir;
+        let staging = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testfile_but_nocommit");
+        let Some(video) = read_dir(&staging).ok().and_then(|entries| {
+            entries
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .find(|path| {
+                    matches!(
+                        path.extension().and_then(|ext| ext.to_str()),
+                        Some("mp4" | "mkv" | "webm" | "mov" | "avi" | "ts")
+                    )
+                })
+        }) else {
+            eprintln!("skip: no real-video artifact in testfile_but_nocommit/");
+            return;
+        };
+        let root = tmp_dir("frames-real", "root");
+        std::fs::copy(&video, root.join(video.file_name().expect("name"))).expect("copy");
+        let Some((indexer, _plane)) = make_ocr_indexer("frames-real", &root, true, false, None)
+        else {
+            eprintln!("skip: ppocr/bge artifacts missing");
+            return;
+        };
+        let started = std::time::Instant::now();
+        indexer.reconcile().expect("reconcile");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(90),
+            "keyframe pipeline must stay inside a bounded wall budget"
+        );
+        assert_eq!(indexer.frame_errors(), 0, "real pipeline must be clean");
+        let video_obj = path_object_id(&root.join(video.file_name().expect("name")));
+        let record = indexer.state_record(video_obj).expect("record").unwrap();
+        eprintln!(
+            "_perf video-keyframes 8-frame lane seg_count={} wall={:.2}s",
+            record.seg_count,
+            started.elapsed().as_secs_f64()
+        );
+        // Structural bound: ≤ the doc cap; both outcomes (with or without
+        // readable frame text) flow through the same engaged terminal.
+        assert!(
+            u64::from(record.seg_count) <= u64::try_from(MAX_SEGMENTS_PER_FILE).unwrap_or(u64::MAX)
+        );
+    });
+
+    // ---- 3E real-artifact scenario (dolphin + silero present) ----
     /// Real SpeechPlane from dev artifacts; None skips the caller.
     fn real_speech_plane() -> Option<std::sync::Arc<crate::SpeechPlane>> {
         let silero_dir =

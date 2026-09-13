@@ -55,6 +55,7 @@ fn index_service_config(index: &IndexConfig) -> IndexServiceConfig {
             debounce_max: std::time::Duration::from_millis(index.debounce_max_ms),
             reconcile_cadence: std::time::Duration::from_secs(index.reconcile_cadence_secs),
             l2: l2_enabled(index.l2),
+            video_frames: index.video_frames,
             ..IndexerConfig::default()
         },
     }
