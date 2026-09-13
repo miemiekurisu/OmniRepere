@@ -1,0 +1,15 @@
+[package]
+name = "ps-uat"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "ps_uat"
+path = "src/lib.rs"
+test = false
+
+[dependencies]
+process-wrap = { version = "10.0", default-features = false, features = ["std", "job-object"] }
+ps-config = { path = "../ps-config" }
+ps-ipc = { path = "../ps-ipc" }

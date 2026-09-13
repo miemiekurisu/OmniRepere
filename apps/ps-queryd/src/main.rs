@@ -4,7 +4,7 @@ use anyhow::Context;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
-use ps_engine::{Engine, INDEXD_ENDPOINT};
+use ps_engine::{Engine, indexd_endpoint};
 use ps_ipc::{Request, Response, ServerShutdown, serve_until};
 
 fn init_tracing() {
@@ -32,7 +32,7 @@ fn main() -> anyhow::Result<()> {
     info!(
         version = Engine::version(),
         endpoint = %config.ipc.endpoint_name,
-        indexd_endpoint = %INDEXD_ENDPOINT,
+        indexd_endpoint = indexd_endpoint(),
         data_dir = %config.data.data_dir.display(),
         "personal-queryd starting (query/process split per ADR-EXEC-002)"
     );
@@ -73,7 +73,7 @@ fn main() -> anyhow::Result<()> {
 }
 
 fn trust_forward_then_stop(request: &Request) {
-    if let Ok(mut conn) = ps_ipc::Connection::connect(INDEXD_ENDPOINT) {
+    if let Ok(mut conn) = ps_ipc::Connection::connect(&indexd_endpoint()) {
         let _ = conn.request(request.clone());
     }
 }
@@ -81,7 +81,7 @@ fn trust_forward_then_stop(request: &Request) {
 /// One bounded cross-process hop per forwarded call (mutations are rare;
 /// no connection pooling = no stale-handle semantics to design for).
 fn forward(request: Request) -> Response {
-    match ps_ipc::Connection::connect(INDEXD_ENDPOINT) {
+    match ps_ipc::Connection::connect(&indexd_endpoint()) {
         Ok(mut conn) => match conn.request(request) {
             Ok(response) => response,
             Err(e) => Response::Error {

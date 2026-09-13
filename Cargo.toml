@@ -21,6 +21,8 @@ members = [
     "apps/ps-cli",
     "apps/ps-gui",
     "apps/ps-bench",
+    "crates/ps-uat",
+    "xtask",
 ]
 
 [workspace.package]

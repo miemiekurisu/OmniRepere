@@ -48,7 +48,20 @@ pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Cross-process endpoint of the ingest process (ADR-EXEC-002). The
 /// query daemon forwards the single-writer request family here; both
 /// binaries share this constant so a config drift can't split topology.
+/// Tests/parallel UAT runs may override the whole endpoint via the
+/// `PS_INDEXD_ENDPOINT` env var (process-wide OnceLock, first read wins).
 pub const INDEXD_ENDPOINT: &str = "personal-indexd";
+
+static INDEXD_ENDPOINT_CELL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+#[must_use]
+pub fn indexd_endpoint() -> String {
+    String::from(INDEXD_ENDPOINT_CELL.get_or_init(|| {
+        std::env::var("PS_INDEXD_ENDPOINT")
+            .ok()
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| INDEXD_ENDPOINT.to_owned())
+    }))
+}
 /// Hard TextStore budget, shared across every root (doc §37/§52). Bodies
 /// beyond budget are still token-searchable in the inverted index.
 const TEXTSTORE_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
@@ -719,6 +732,10 @@ impl Engine {
             .get()
             .cloned()
             .or_else(|| std::env::var_os(L1_DIR_ENV).map(std::path::PathBuf::from))
+            .or_else(|| {
+                std::env::var_os(MODEL_DIR_ENV)
+                    .map(|root| std::path::PathBuf::from(root).join("picodet"))
+            })
             .unwrap_or_else(|| data_dir.join("model").join("picodet"));
         let onnx = dir.join(L1_ONNX_FILE);
         if !onnx.exists() {
@@ -746,6 +763,10 @@ impl Engine {
             .get()
             .cloned()
             .or_else(|| std::env::var_os(OCR_DIR_ENV).map(std::path::PathBuf::from))
+            .or_else(|| {
+                std::env::var_os(MODEL_DIR_ENV)
+                    .map(|root| std::path::PathBuf::from(root).join("ppocr"))
+            })
             .unwrap_or_else(|| data_dir.join("model").join("ppocr"));
         let det = dir.join(OCR_DET_FILE);
         let cls = dir.join(OCR_CLS_FILE);

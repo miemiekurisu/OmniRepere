@@ -1,0 +1,27 @@
+# cargo-nextest profiles (Windows-first, per the 2026-09-13 harness ruling:
+# process-tree lifecycle belongs to JobObject-managed runners, never to
+# Start-Process -Wait shells).
+[profile.default]
+fail-fast = false
+
+# test taking longer than `period` is slow; `terminate-after` consecutive
+# periods force-terminate the test's ENTIRE process tree (Windows Job
+# Object semantics).
+slow-timeout = { period = "30s", terminate-after = 3 }
+
+# test exited but descendants still hold stdout/stderr -> leak = failure.
+leak-timeout = { period = "500ms", result = "fail" }
+
+# absolute ceiling for the whole run
+global-timeout = "15m"
+
+[profile.ci]
+inherits = "default"
+fail-fast = false
+global-timeout = "30m"
+
+# E2E spawns real daemons (indexd/queryd + IPC); give them generous but
+# bounded time with tree termination on overrun.
+[[profile.default.overrides]]
+filter = 'test(e2e_)'
+slow-timeout = { period = "90s", terminate-after = 3 }

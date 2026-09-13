@@ -58,10 +58,10 @@ fn main() -> anyhow::Result<()> {
             .map_err(|e| anyhow::anyhow!("open engine planes: {e}"))
             .context("open engine planes")?,
     );
-    let shutdown = Arc::new(ServerShutdown::for_endpoint(ps_engine::INDEXD_ENDPOINT));
+    let shutdown = Arc::new(ServerShutdown::for_endpoint(&ps_engine::indexd_endpoint()));
     info!(
         version = Engine::version(),
-        endpoint = ps_engine::INDEXD_ENDPOINT,
+        endpoint = ps_engine::indexd_endpoint(),
         data_dir = %config.data.data_dir.display(),
         "personal-indexd starting (ingest process per ADR-EXEC-002)"
     );
@@ -70,7 +70,7 @@ fn main() -> anyhow::Result<()> {
     let shutdown_for_handler = Arc::clone(&shutdown);
     let engine_for_handler = Arc::clone(&engine);
     let result = serve_until(
-        ps_engine::INDEXD_ENDPOINT,
+        &ps_engine::indexd_endpoint(),
         move |request| {
             let response = engine_for_handler.handle(request);
             if matches!(response, Response::Bye) {
