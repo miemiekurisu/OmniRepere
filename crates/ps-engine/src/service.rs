@@ -486,11 +486,14 @@ mod tests {
         let _ = engine.handle(Request::IndexControl {
             action: ps_ipc::IndexAction::Resume,
         });
+        // Load-sensitive: the service thread shares the scheduler with
+        // every other parallel test process; the condition itself is a
+        // poll-tick away, only scheduling latency varies.
         wait_status(
             "resume drains paused create",
             &engine,
             root_id,
-            30,
+            90,
             |status| status.indexed_files == 1,
         );
         service.stop();

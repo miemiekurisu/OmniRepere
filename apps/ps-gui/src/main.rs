@@ -334,6 +334,7 @@ impl eframe::App for App {
                 Response::SimilarList { .. } => {}
                 Response::PhotoSimilarList { .. } => {}
                 Response::PhotoDupesList { .. } => {}
+                Response::VideoSimilarList { .. } => {}
             }
         }
         egui::CentralPanel::default().show(ui, |ui| {

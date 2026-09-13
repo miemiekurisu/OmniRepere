@@ -123,6 +123,14 @@ enum Command {
         /// Pair cap; defaults to a modest 200.
         top_k: Option<usize>,
     },
+    /// List videos sharing scene-keyframe pHashes with one indexed object
+    /// (best keyframe-pair hamming distance as the score column).
+    VideoSimilar {
+        root_id: u64,
+        object_id: ObjectKey,
+        /// Row cap; defaults to a modest 100.
+        top_k: Option<usize>,
+    },
     /// Invalidate all scratch/index planes and reconcile from scratch.
     Pause,
     /// Resume background indexing after a pause.
@@ -321,6 +329,21 @@ fn run(cli: Cli) -> anyhow::Result<String> {
                 _ => bail!("unexpected response to photo-dupes"),
             }
         }
+        Command::VideoSimilar {
+            root_id,
+            object_id,
+            top_k,
+        } => match conn.request(Request::VideoSimilar {
+            root_id,
+            object_id: object_id.value(),
+            top_k: top_k.unwrap_or(100),
+        })? {
+            Response::VideoSimilarList { hits, .. } => {
+                Ok(format_duplicates(&hits, "video-similar"))
+            }
+            Response::Error { message } => bail!("video-similar rejected: {message}"),
+            _ => bail!("unexpected response to video-similar"),
+        },
         Command::Pause => match conn.request(Request::IndexControl {
             action: ps_ipc::IndexAction::Pause,
         })? {

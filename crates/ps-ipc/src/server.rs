@@ -301,6 +301,10 @@ mod tests {
                 generation: 0,
                 hits: vec![],
             },
+            Request::VideoSimilar { .. } => Response::VideoSimilarList {
+                generation: 0,
+                hits: vec![],
+            },
         }
     }
 

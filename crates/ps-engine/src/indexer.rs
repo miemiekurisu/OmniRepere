@@ -855,6 +855,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         old: Option<&FileRecord>,
         body: Option<&[u8]>,
         photo_frame: Option<ps_media::photo::PhotoFrame>,
+        video_phashes: Option<&[u64]>,
     ) -> (Vec<u8>, Vec<u8>) {
         let cap = crate::identity::hash_cap_clamped(self.config.hash_max_file_bytes);
         let path_bytes = plan.path.as_os_str().as_encoded_bytes().to_vec();
@@ -1019,6 +1020,15 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                                 probe.video_codec.as_deref(),
                             ),
                             subtitle_langs: probe.subtitle_langs,
+                            // capped at the wire encoder, but trim here so
+                            // the in-memory record never exceeds the cap
+                            phashes: video_phashes.map_or_else(Vec::new, |hashes| {
+                                hashes
+                                    .iter()
+                                    .copied()
+                                    .take(crate::identity::VIDEO_PHASHES_MAX)
+                                    .collect()
+                            }),
                         });
                     }
                     Err(e) => {
@@ -1111,7 +1121,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             if seen == OCR_BATCH_MIN {
                 crate::OCR_BATCH_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
             }
-            let (object_doc, file_ops, text, record, body, photo_frame) =
+            let (object_doc, file_ops, text, record, body, photo_frame, video_phashes) =
                 self.build_file_docs(&plan);
             applied += 1;
             obj_ops.push(IndexOp::Upsert(object_doc));
@@ -1125,8 +1135,13 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 file_key(self.root_id, plan.object_id),
                 record.encode().to_vec(),
             ));
-            let (id_key, id_record) =
-                self.identity_row(&plan, plan.old.as_ref(), body.as_deref(), photo_frame);
+            let (id_key, id_record) = self.identity_row(
+                &plan,
+                plan.old.as_ref(),
+                body.as_deref(),
+                photo_frame,
+                video_phashes.as_deref(),
+            );
             state_rows.push((id_key, id_record));
             if obj_ops.len() >= self.config.ingest_chunk_ops
                 || content_ops.len() >= self.config.ingest_chunk_ops
@@ -1163,6 +1178,10 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         FileRecord,
         Option<Vec<u8>>,
         Option<ps_media::photo::PhotoFrame>,
+        // 4B-3 video pHash tail evidence — `Some` exactly when the keyframe
+        // sample engaged (config on, ffmpeg present, video ext; empty vec
+        // on extraction/decode failure), `None` for all other kinds.
+        Option<Vec<u64>>,
     ) {
         let display_path: String = plan.path.to_string_lossy().into_owned();
         let file_name = plan
@@ -1253,7 +1272,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                             &segments,
                             Some(&ocr_segs),
                         );
-                        return (out.0, out.1, out.2, out.3, out.4, rgb_frame);
+                        return (out.0, out.1, out.2, out.3, out.4, rgb_frame, None);
                     }
                     // photo lane produced no segments (no text, gates
                     // off): the object doc + identity photo tail still
@@ -1270,6 +1289,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         metadata_record(0),
                         None,
                         rgb_frame,
+                        None,
                     );
                 }
                 // photo decode failed: fall through to metadata-only
@@ -1283,6 +1303,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     content_ops,
                     text,
                     metadata_record(0),
+                    None,
                     None,
                     None,
                 );
@@ -1302,7 +1323,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         &segments,
                         None,
                     );
-                    return (out.0, out.1, out.2, out.3, out.4, None);
+                    return (out.0, out.1, out.2, out.3, out.4, None, None);
                 }
                 // Speech lane disengaged: audio degrades metadata-only
                 // (same rules the binary arm applies below).
@@ -1318,6 +1339,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     metadata_record(0),
                     None,
                     None,
+                    None,
                 );
             }
             // Video routing (doc §72, user ruling 2026-09-13): embedded
@@ -1331,6 +1353,11 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             // semantics; the binary arm runs only when every lane stayed
             // disengaged.
             if ps_media::video::is_video_ext(&ext) {
+                // 4B-3: ONE bounded keyframe sample feeds BOTH the visual
+                // text lane (L1/L2 concepts — engaged only with those
+                // models live) and the identity pHash tail (always, no
+                // extra extraction when both routes want the frames).
+                let keyframes = self.video_keyframe_sample(&ext, &plan.path);
                 let mut segments: Vec<String> = Vec::new();
                 let mut engaged = false;
                 let mut subtitle_won = false;
@@ -1341,7 +1368,10 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         segments.extend(sub);
                     }
                 }
-                if let Some(frame_segs) = self.frame_segments(&ext, &plan.path) {
+                if let Some(frame_segs) = keyframes
+                    .as_ref()
+                    .and_then(|frames| self.frame_text_segments(frames))
+                {
                     engaged = true;
                     segments.extend(frame_segs);
                 }
@@ -1359,8 +1389,33 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         &segments,
                         None,
                     );
-                    return (out.0, out.1, out.2, out.3, out.4, None);
+                    return (
+                        out.0,
+                        out.1,
+                        out.2,
+                        out.3,
+                        out.4,
+                        None,
+                        Self::phashes_of(keyframes),
+                    );
                 }
+                // Extraction ran but no text lane engaged: the identity
+                // tail still carries the pHash evidence; the metadata-only
+                // terminal below closes this upsert.
+                let text = if old_seg_count > 0 {
+                    TextOutcome::Remove
+                } else {
+                    TextOutcome::Nothing
+                };
+                return (
+                    object_doc,
+                    content_ops,
+                    text,
+                    metadata_record(0),
+                    None,
+                    None,
+                    Self::phashes_of(keyframes),
+                );
             }
             // binary/unknown kind: object-metadata only; drop any stale body
             let text = if old_seg_count > 0 {
@@ -1373,6 +1428,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 content_ops,
                 text,
                 metadata_record(0),
+                None,
                 None,
                 None,
             );
@@ -1396,6 +1452,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     metadata_record(0),
                     None,
                     None,
+                    None,
                 );
             }
         };
@@ -1409,7 +1466,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             &extracted.segments,
             None,
         );
-        (out.0, out.1, out.2, out.3, out.4, None)
+        (out.0, out.1, out.2, out.3, out.4, None, None)
     }
 
     /// Shared tail for both extraction lanes: caps segments, writes seg
@@ -1850,22 +1907,39 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         ))
     }
 
-    /// 4B-2 keyframe lane (doc §72): a bounded keyframe sample of the
-    /// video flows through the visual part of the shared photo pipeline
-    /// (L1 concepts + gated L2 captions — one decode per frame inside
-    /// ps-media). User ruling 2026-09-13: NO frame OCR — on-screen text
-    /// belongs to the embedded-subtitle lane (4B-1) or the audio ASR
-    /// lane (4B-4); hard subtitles defeat low-res keyframe OCR anyway,
-    /// so scanning frames for text is not worth its cost.
-    /// Returns `None` when the lane is disengaged (gate off / no live
-    /// visual models / no ffmpeg binary) so the caller can fall through;
-    /// engaged runs always answer `Some(segments)`. Extraction or decode
-    /// problems degrade structurally (empty `Some` = metadata-only
-    /// terminal), never a panic.
-    fn frame_segments(&self, ext: &str, path: &Path) -> Option<Vec<String>> {
+    /// 4B-3 keyframe sample: `Some(frames)` when the extractor engaged
+    /// (config on, video ext, ffmpeg present); `Some(vec![])` marks a
+    /// structurally degraded run (extraction failure), `None` = lane
+    /// disengaged (caller falls through). Failure paths count into
+    /// `frame_errors` exactly like the pre-refactor lane.
+    fn video_keyframe_sample(
+        &self,
+        ext: &str,
+        path: &Path,
+    ) -> Option<Vec<ps_media::frames::FrameJpeg>> {
         if !self.config.video_frames || !ps_media::video::is_video_ext(ext) {
             return None;
         }
+        let backend = self.frames_backend.as_ref()?;
+        match backend.keyframes(path, ps_media::frames::VIDEO_FRAMES_MAX) {
+            Ok(frames) => Some(frames),
+            Err(e) => {
+                self.frame_errors.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(path = %path.display(), error = %e, "keyframe extract degraded");
+                Some(Vec::new())
+            }
+        }
+    }
+
+    /// Visual text lane over a pre-extracted keyframe sample (4B-3
+    /// refactor: extraction is shared with the identity pHash tail — ONE
+    /// ffmpeg pass per video). User ruling 2026-09-13: NO frame OCR —
+    /// on-screen text belongs to the embedded-subtitle lane (4B-1) or the
+    /// audio ASR lane (4B-4); hard subtitles defeat low-res keyframe OCR
+    /// anyway. `None` = no live visual models (caller falls through);
+    /// engaged runs answer `Some(segments)`, decode problems degrade
+    /// per-frame, never panic.
+    fn frame_text_segments(&self, frames: &[ps_media::frames::FrameJpeg]) -> Option<Vec<String>> {
         // Frames engage only for the visual lanes — OCR lives in the
         // subtitle/ASR/text lanes.
         let models_live = self.models.as_ref().is_some_and(|models| {
@@ -1874,17 +1948,8 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         if !models_live {
             return None;
         }
-        let backend = self.frames_backend.as_ref()?;
-        let frames = match backend.keyframes(path, ps_media::frames::VIDEO_FRAMES_MAX) {
-            Ok(frames) => frames,
-            Err(e) => {
-                self.frame_errors.fetch_add(1, Ordering::Relaxed);
-                tracing::debug!(path = %path.display(), error = %e, "keyframe extract degraded");
-                return Some(Vec::new());
-            }
-        };
         let mut segments: Vec<String> = Vec::new();
-        for frame in &frames {
+        for frame in frames {
             // bounded decode: the caps mirror the photo header guards
             let decoded = match ps_media::frames::decode_rgb_frame(
                 &frame.jpeg,
@@ -1910,6 +1975,28 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             }
         }
         Some(segments)
+    }
+
+    /// 4B-3: pHash per decoded keyframe; decode-refused frames (oversize,
+    /// corrupt) yield no entry and stay silent — identity evidence is
+    /// best-effort and never blocks the upsert.
+    fn phashes_of(frames: Option<Vec<ps_media::frames::FrameJpeg>>) -> Option<Vec<u64>> {
+        frames.map(|frames| {
+            frames
+                .iter()
+                .filter_map(|frame| {
+                    ps_media::frames::decode_rgb_frame(
+                        &frame.jpeg,
+                        ps_media::photo::PHOTO_DECODE_MAX_PIXELS,
+                        ps_media::photo::PHOTO_DECODE_MAX_AXIS,
+                    )
+                    .ok()
+                    .and_then(|decoded| decoded.into_metrics())
+                    .and_then(|metrics| metrics.phash)
+                    .filter(|phash| *phash != 0)
+                })
+                .collect()
+        })
     }
 
     /// Pure window planner (testable without models): VAD sample ranges in
@@ -3301,6 +3388,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             audio_sample_rate: 48_000,
             codec: Some(VideoCodec::H265),
             subtitle_langs: vec!["jpn".to_owned(), "eng".to_owned()],
+            phashes: vec![0xAAAA_BBBB_CCCC_DDDD],
         };
         assert_eq!(video_codec_to_byte(Some(VideoCodec::H265)), 2);
         assert_eq!(video_codec_from_byte(2), Some(VideoCodec::H265));
@@ -4255,11 +4343,13 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         );
     });
 
-    // ---- 4B-2 keyframe lane ----
+    // ---- 4B-2/4B-3 keyframe lanes ----
 
-    timed_test!(frame_lane_disengaged_without_models, 10, {
-        // models: None → frame lane must report None; the video falls to
-        // the binary/metadata arm (probe facts still land separately).
+    timed_test!(frame_extraction_independent_of_models, 10, {
+        // models: None → the visual TEXT lane must stay silent (seg_count
+        // 0), but the 4B-3 identity pHash evidence still attempts the
+        // bounded extraction; junk bytes fail structurally (1 frame_error,
+        // metadata-only terminal, never a panic).
         let root = tmp_dir("frames-off", "root");
         write_file(&root, "video.mkv", vec![0u8; 64]);
         let indexer = make_indexer("frames-off", &root);
@@ -4267,7 +4357,11 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         let obj = path_object_id(&root.join("video.mkv"));
         let record = indexer.state_record(obj).expect("record").unwrap();
         assert_eq!(record.seg_count, 0, "no models → no frame segments");
-        assert_eq!(indexer.frame_errors(), 0);
+        assert_eq!(
+            indexer.frame_errors(),
+            1,
+            "identity evidence extraction still attempted; junk fails structured"
+        );
     });
 
     // Real-model keyframe pipeline against the user-managed real video
@@ -4317,6 +4411,95 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         // readable frame text) flow through the same engaged terminal.
         assert!(
             u64::from(record.seg_count) <= u64::try_from(MAX_SEGMENTS_PER_FILE).unwrap_or(u64::MAX)
+        );
+    });
+
+    // ---- 4B-3 video phash evidence ----
+
+    // A synthetic mp4 flows through the bounded keyframe sample and its
+    // pHashes land on the identity video tail (identity is independent of
+    // the visual model lanes — a bare indexer must still collect them).
+    timed_test!(video_keyframe_phashes_lands_on_identity_tail, 30, {
+        let Some(binary) = ps_media::track::discover_binary() else {
+            eprintln!("skip: ffmpeg absent");
+            return;
+        };
+        let dir = tmp_dir("vphash", "gen");
+        let mp4 = dir.join("scene.mp4");
+        let mux = std::process::Command::new(&binary)
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=1:size=64x64:rate=5",
+            ])
+            .args(["-c:v", "libx264", "-y"])
+            .arg(&mp4)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("mux");
+        assert!(
+            mux.status.success(),
+            "scene mux: {}",
+            String::from_utf8_lossy(&mux.stderr)
+        );
+        let indexer = make_indexer("vphash", &dir);
+        indexer.reconcile().expect("reconcile");
+        let identity = identity_of(&indexer, &mp4).expect("identity row");
+        let tail = identity.video.expect("video tail (ffprobe + keyframes)");
+        assert!(
+            !tail.phashes.is_empty() && tail.phashes.len() <= 8,
+            "bounded phash evidence: {:?}",
+            tail.phashes
+        );
+        assert!(tail.phashes.iter().all(|p| *p != 0));
+        eprintln!("_perf video-phash synth hashes={:016x}..", tail.phashes[0]);
+
+        // Reconcile again unchanged: the stat-identical reuse gate keeps
+        // the tail (no second extraction) — same phashes, same record.
+        indexer.reconcile().expect("reconcile 2");
+        let again = identity_of(&indexer, &mp4).expect("identity row 2");
+        assert_eq!(again.video.expect("tail 2").phashes, tail.phashes);
+    });
+
+    // ReaL artifact probe: the user video must surface real keyframe
+    // pHashes (evidence the synth path proves shape, the real path proves
+    // reachability through actual encoders/containers).
+    timed_test!(video_keyframe_phashes_real_artifact, 120, {
+        use std::fs::read_dir;
+        let staging = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testfile_but_nocommit");
+        let Some(video) = read_dir(&staging).ok().and_then(|entries| {
+            entries
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .find(|path| {
+                    matches!(
+                        path.extension().and_then(|ext| ext.to_str()),
+                        Some("mp4" | "mkv" | "webm" | "mov" | "avi" | "ts")
+                    )
+                })
+        }) else {
+            eprintln!("skip: no real-video artifact in testfile_but_nocommit/");
+            return;
+        };
+        let root = tmp_dir("vphash-real", "root");
+        std::fs::copy(&video, root.join(video.file_name().expect("name"))).expect("copy");
+        let indexer = make_indexer("vphash-real", &root);
+        let started = std::time::Instant::now();
+        indexer.reconcile().expect("reconcile");
+        let identity = identity_of(&indexer, &root.join(video.file_name().expect("name")))
+            .expect("identity row");
+        let tail = identity.video.expect("real video tail");
+        eprintln!(
+            "_perf video-phash real hashes={} wall={:.2}s head={:016x}",
+            tail.phashes.len(),
+            started.elapsed().as_secs_f64(),
+            tail.phashes.first().copied().unwrap_or(0)
+        );
+        assert!(
+            !tail.phashes.is_empty(),
+            "real video yields keyframe hashes"
         );
     });
 

@@ -552,7 +552,16 @@ pub struct TailVideo {
     pub audio_sample_rate: u32,
     pub codec: Option<VideoCodec>,
     pub subtitle_langs: Vec<String>,
+    /// 4B-3 scene-keyframe perceptual hashes (scene pHash-sample; zero when
+    /// the extractor was disengaged). Two video releases of the same
+    /// content replay (mostly) the same scenes, so SOME keyframe pair
+    /// matches even when encoders diverge elsewhere. Decode-refused frames
+    /// (phash 0) are dropped at ingest.
+    pub phashes: Vec<u64>,
 }
+
+/// Hard cap on stored video phashes (matches the keyframe sample size).
+pub const VIDEO_PHASHES_MAX: usize = 8;
 
 /// Enumerated container codecs (stable u8; 0 = unknown).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -615,6 +624,8 @@ const VID_HAS_NB_FRAMES: u8 = 1 << 1;
 const VID_HAS_BITRATE: u8 = 1 << 2;
 const VID_HAS_ROTATION: u8 = 1 << 3;
 const VID_FRAME_LANGS: u8 = 1 << 5;
+/// 4B-3: appended LAST so older readers keep decoding rows pre-dating it.
+const VID_HAS_PHASHES: u8 = 1 << 6;
 
 impl TailVideo {
     pub(crate) fn encode(&self) -> Vec<u8> {
@@ -633,6 +644,9 @@ impl TailVideo {
         }
         if !self.subtitle_langs.is_empty() {
             mask |= VID_FRAME_LANGS;
+        }
+        if !self.phashes.is_empty() {
+            mask |= VID_HAS_PHASHES;
         }
         let mut out = Vec::with_capacity(9 + 8 + 8 + 8 + 24 + 64);
         out.push(mask);
@@ -660,6 +674,14 @@ impl TailVideo {
             let len = u16::try_from(joined.len()).unwrap_or(0);
             out.extend_from_slice(&len.to_le_bytes());
             out.extend_from_slice(joined.as_bytes());
+        }
+        if !self.phashes.is_empty() {
+            let count = self.phashes.len().min(VIDEO_PHASHES_MAX);
+            // u8 count: the cap is 8, a count byte can never overflow here.
+            out.push(u8::try_from(count).unwrap_or(0));
+            for phash in &self.phashes[..count] {
+                out.extend_from_slice(&phash.to_le_bytes());
+            }
         }
         out
     }
@@ -718,6 +740,20 @@ impl TailVideo {
                 .split(',')
                 .filter(|l| !l.is_empty())
                 .map(str::to_owned)
+                .collect();
+        }
+        if mask & VID_HAS_PHASHES != 0 {
+            let count = usize::from(take(1)?[0]);
+            // count bytes must be a whole run of u64s inside the cap
+            if count > VIDEO_PHASHES_MAX {
+                return Err(StateError::Corrupt("video phash count exceeds cap".into()));
+            }
+            let plain = take(count * 8)?;
+            out.phashes = plain
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|b| u64::from_le_bytes(*b))
                 .collect();
         }
         if !rest.is_empty() {
@@ -1107,12 +1143,42 @@ mod tests {
                 duration_ms: Some(123_456),
                 width: 1920,
                 height: 1080,
+                phashes: vec![0x0102_0304_0506_0708, 0x1122_3344_5566_7788],
                 ..TailVideo::default()
             }),
         };
         let bytes = rec.encode();
         let decoded = IdentityRecord::decode(&bytes).unwrap();
         assert_eq!(decoded, rec);
+        // explicit phash tail round-trip through the mask bit
+        assert_eq!(decoded.video.as_ref().expect("video").phashes.len(), 2);
+
+        // cap enforcement + appended-last wire order: the phash block sits
+        // after the langs block inside the video tail
+        let overcap = TailVideo {
+            phashes: (0..=u64::try_from(VIDEO_PHASHES_MAX).unwrap_or(0) + 1).collect::<Vec<_>>(),
+            ..TailVideo::default()
+        };
+        let enc = overcap.encode();
+        // fixed head 18 + count byte + 8 capped u64 blocks
+        assert_eq!(enc.len(), 18 + 1 + 8 * VIDEO_PHASHES_MAX);
+        let dec = IdentityRecord::decode(
+            &IdentityRecord {
+                dev: 1,
+                ino: 2,
+                hash: None,
+                path: b"v.mkv".to_vec(),
+                sim_hash: None,
+                photo: None,
+                audio: None,
+                video: Some(overcap),
+            }
+            .encode(),
+        )
+        .unwrap()
+        .video
+        .expect("tail");
+        assert_eq!(dec.phashes.len(), VIDEO_PHASHES_MAX, "capped at encode");
         // structural wire-order probe: fixed head = dev8+ino8+flags1
         // (no hash) + path_len2 + path; tails follow in the fixed
         // order sim → audio → video, each framed payload being u16-length

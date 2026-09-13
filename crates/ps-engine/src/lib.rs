@@ -1871,6 +1871,93 @@ impl Engine {
         Ok((generation, hits))
     }
 
+    /// 4B-3 video neighbours: shared-root plane scan over tail `phashes`;
+    /// a candidate matches when ANY of its keyframe pHashes is within
+    /// SIMHASH_HAMMING_MAX of ANY of the probe's (`r×c` best-pair match —
+    /// same content re-encoded keeps most of its scenes, keypoints differ
+    /// between releases elsewhere). Hit score = the best pair distance.
+    /// Hash-free candidates and the probe row itself are skipped; kills
+    /// the whole read once `top_k` neighbours are found.
+    fn video_similar(
+        &self,
+        root_id: u64,
+        object_id: u64,
+        top_k: usize,
+    ) -> Result<(u64, Vec<SearchHit>), String> {
+        let top_k = top_k.clamp(1, 10_000);
+        let mine = identity::identity_get(self.state.as_ref(), root_id, object_id)
+            .map_err(|e| e.to_string())?;
+        let mine_phashes: Vec<u64> = mine
+            .and_then(|rec| rec.video)
+            .map(|v| v.phashes)
+            .unwrap_or_default();
+        if mine_phashes.is_empty() {
+            return Ok((0, Vec::new()));
+        }
+        // bound the crossing: a cap'd probe tail × candidate tail both
+        // hold at most VIDEO_PHASHES_MAX entries (identity encoder), so
+        // the pair walk is at most 8×8 hamming comparisons per candidate.
+        let distance_of = |a: u64, b: u64| -> Option<u32> {
+            crate::text_fp::SimHash(Some(a)).hamming(crate::text_fp::SimHash(Some(b)))
+        };
+        let mut found: Vec<(u32, identity::IdentityRecord)> = Vec::new();
+        let mut scan =
+            identity::IdentityScan::new(self.state.as_ref(), root_id, indexer::DIFF_CHUNK_ROWS);
+        while found.len() < top_k {
+            let Some((candidate, rec)) = scan.next_row().map_err(|e| e.to_string())? else {
+                break;
+            };
+            if candidate == object_id {
+                continue;
+            }
+            let Some(video) = rec.video.as_ref() else {
+                continue;
+            };
+            if video.phashes.is_empty() {
+                continue;
+            }
+            let best = mine_phashes
+                .iter()
+                .filter_map(|a| {
+                    video
+                        .phashes
+                        .iter()
+                        .filter_map(|b| distance_of(*a, *b))
+                        .min()
+                })
+                .min();
+            if let Some(best) = best
+                && best <= crate::text_fp::SIMHASH_HAMMING_MAX
+            {
+                found.push((best, rec));
+            }
+        }
+        let generation = self
+            .object
+            .backend()
+            .stats()
+            .map_or(0, |stats| stats.generation_id);
+        let hits = found
+            .into_iter()
+            .map(|(distance, rec)| {
+                // SAFETY: bytes stored verbatim from OsStr::as_encoded_bytes
+                // in identity_row; exact round-trip on every platform.
+                let os =
+                    Path::new(unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(&rec.path) });
+                SearchHit {
+                    object_id: path_object_id(os),
+                    score: f64::from(distance),
+                    kind: "video-similar".to_owned(),
+                    name: os
+                        .file_name()
+                        .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+                    path: os.to_string_lossy().into_owned(),
+                }
+            })
+            .collect();
+        Ok((generation, hits))
+    }
+
     /// Batch 2C: all visually-similar photo pairs within one root plane,
     /// unordered pair dedupe, distance ascending. Two-phase bounded scan:
     /// row harvest caps at `max_rows` (the O(rows²) pair budget stays
@@ -2252,6 +2339,14 @@ impl Engine {
                     Err(e) => Response::Error { message: e },
                 }
             }
+            Request::VideoSimilar {
+                root_id,
+                object_id,
+                top_k,
+            } => match self.video_similar(root_id, object_id, top_k) {
+                Ok((generation, hits)) => Response::VideoSimilarList { generation, hits },
+                Err(e) => Response::Error { message: e },
+            },
         }
     }
 }
@@ -2822,6 +2917,75 @@ mod tests {
             .put_batch(&[(identity::identity_key(root_id, object_id), record.encode())])
             .expect("identity row write");
     }
+
+    /// 4B-3 video rows: per-object scene-keyframe pHashes into the video
+    /// tail (direct state writes; pipeline covered in indexer tests).
+    fn put_video_row(
+        state: &Arc<dyn ps_engine_state::EngineStateStore>,
+        root_id: u64,
+        object_id: u64,
+        name: &[u8],
+        phashes: Vec<u64>,
+    ) {
+        let record = identity::IdentityRecord {
+            dev: 1,
+            ino: object_id,
+            hash: None,
+            path: name.to_vec(),
+            sim_hash: None,
+            photo: None,
+            audio: None,
+            video: Some(identity::TailVideo {
+                phashes,
+                ..identity::TailVideo::default()
+            }),
+        };
+        state
+            .put_batch(&[(identity::identity_key(root_id, object_id), record.encode())])
+            .expect("identity row write");
+    }
+
+    timed_test!(video_similar_best_pair_matches_caps_and_edges, 5, {
+        use ps_ipc::{Request, Response};
+        let engine = Engine::open(&tmp_dir("vid-similar", "root")).expect("open");
+        // probe (id 9): scene hashes [A, B]; twin copy keeps [A, B]; a
+        // re-encode diverges the second keyframe → best pair stays A==A;
+        // unrelated content and a hash-free tail never match.
+        const A: u64 = 0x0000_0000_00FF_00FF;
+        const B: u64 = 0x0F0F_0F0F_F0F0_F0F0;
+        const OTHER: u64 = 0xE2A7_C3C5_A1B1_FFFE;
+        put_video_row(&engine.state, 1, 9, b"probe.mkv", vec![A, B]);
+        put_video_row(&engine.state, 1, 11, b"twin.mkv", vec![A, B]);
+        // re-encode diverges BOTH keyframes slightly → best-pair distance
+        // is 2 (A vs A^3), not 0 (no exact scene match survives)
+        put_video_row(&engine.state, 1, 12, b"re-encode.mkv", vec![A ^ 3, B ^ 7]);
+        put_video_row(&engine.state, 1, 13, b"other.mkv", vec![OTHER]);
+        put_video_row(&engine.state, 1, 14, b"nophash.mkv", Vec::new());
+        let hits = match engine.handle(Request::VideoSimilar {
+            root_id: 1,
+            object_id: 9,
+            top_k: 10,
+        }) {
+            Response::VideoSimilarList { hits, .. } => hits,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert_eq!(hits[0].name, "twin.mkv", "{hits:?}");
+        assert_eq!(hits[0].score, 0.0);
+        assert_eq!(hits[1].name, "re-encode.mkv");
+        assert_eq!(hits[1].score, 2.0, "{hits:?}");
+        assert_eq!(hits[0].kind, "video-similar");
+        // no probe tail → empty answer, no scan
+        let empty = match engine.handle(Request::VideoSimilar {
+            root_id: 1,
+            object_id: 13,
+            top_k: 5,
+        }) {
+            Response::VideoSimilarList { hits, .. } => hits,
+            other => panic!("{other:?}"),
+        };
+        assert!(empty.is_empty());
+    });
 
     fn photo_tail(phash: u64) -> identity::TailPhoto {
         identity::TailPhoto {

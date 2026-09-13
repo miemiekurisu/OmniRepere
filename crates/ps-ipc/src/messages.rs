@@ -37,6 +37,8 @@ pub const MSG_PHOTO_SIMILAR: u16 = 30;
 pub const MSG_PHOTO_SIMILAR_LIST: u16 = 31;
 pub const MSG_PHOTO_DUPES: u16 = 32;
 pub const MSG_PHOTO_DUPES_LIST: u16 = 33;
+pub const MSG_VIDEO_SIMILAR: u16 = 34;
+pub const MSG_VIDEO_SIMILAR_LIST: u16 = 35;
 
 /// Hard caps enforced by both ends (bounded resources, doc §6).
 pub const MAX_QUERY_LEN: usize = 4096;
@@ -180,6 +182,13 @@ pub enum Request {
         root_id: u64,
         top_k: usize,
     },
+    /// 4B-3: videos sharing scene-keyframe pHashes in one root plane
+    /// (best matching keyframe pair, distance = the best-pair hamming).
+    VideoSimilar {
+        root_id: u64,
+        object_id: u64,
+        top_k: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -236,6 +245,12 @@ pub enum Response {
     /// Photo-dupe answer, one hit per similar pair; `score` carries the
     /// hamming distance of the pair (smaller = more similar).
     PhotoDupesList {
+        generation: u64,
+        hits: Vec<SearchHit>,
+    },
+    /// 4B-3 video answer: one hit per scene-keyframe phash-neighbour,
+    /// `score` = the best matched keyframe-pair hamming distance.
+    VideoSimilarList {
         generation: u64,
         hits: Vec<SearchHit>,
     },
@@ -322,7 +337,8 @@ impl Request {
             Request::Duplicates { root_id, top_k, .. }
             | Request::SimilarTo { root_id, top_k, .. }
             | Request::PhotoSimilar { root_id, top_k, .. }
-            | Request::PhotoDupes { root_id, top_k } => {
+            | Request::PhotoDupes { root_id, top_k }
+            | Request::VideoSimilar { root_id, top_k, .. } => {
                 if *root_id == 0 {
                     return Err(EmptyPath);
                 }
@@ -367,6 +383,7 @@ pub fn message_type_of_request(request: &Request) -> u16 {
         Request::SimilarTo { .. } => MSG_SIMILAR_TO,
         Request::PhotoSimilar { .. } => MSG_PHOTO_SIMILAR,
         Request::PhotoDupes { .. } => MSG_PHOTO_DUPES,
+        Request::VideoSimilar { .. } => MSG_VIDEO_SIMILAR,
     }
 }
 
@@ -386,6 +403,7 @@ pub fn message_type_of_response(response: &Response) -> u16 {
         Response::SimilarList { .. } => MSG_SIMILAR_LIST,
         Response::PhotoSimilarList { .. } => MSG_PHOTO_SIMILAR_LIST,
         Response::PhotoDupesList { .. } => MSG_PHOTO_DUPES_LIST,
+        Response::VideoSimilarList { .. } => MSG_VIDEO_SIMILAR_LIST,
     }
 }
 
@@ -411,6 +429,7 @@ pub fn expected_response_type(request: &Request) -> u16 {
         Request::SimilarTo { .. } => MSG_SIMILAR_LIST,
         Request::PhotoSimilar { .. } => MSG_PHOTO_SIMILAR_LIST,
         Request::PhotoDupes { .. } => MSG_PHOTO_DUPES_LIST,
+        Request::VideoSimilar { .. } => MSG_VIDEO_SIMILAR_LIST,
     }
 }
 
@@ -488,6 +507,50 @@ mod tests {
         assert_eq!(message_type_of_response(&resp), MSG_PHOTO_DUPES_LIST);
         let bytes = postcard::to_allocvec(&resp).unwrap();
         assert_eq!(postcard::from_bytes::<Response>(&bytes).unwrap(), resp);
+
+        // 4B-3 video-similar: distinct message ids, wire round trip and
+        // the same bounded-resource edges as the other identity lanes.
+        let req = Request::VideoSimilar {
+            root_id: 7,
+            object_id: 3,
+            top_k: 25,
+        };
+        assert_eq!(message_type_of_request(&req), MSG_VIDEO_SIMILAR);
+        assert_eq!(expected_response_type(&req), MSG_VIDEO_SIMILAR_LIST);
+        let bytes = postcard::to_allocvec(&req).unwrap();
+        assert_eq!(postcard::from_bytes::<Request>(&bytes).unwrap(), req);
+        let resp = Response::VideoSimilarList {
+            generation: 9,
+            hits: vec![SearchHit {
+                object_id: 2,
+                score: 6.0,
+                kind: "video-similar".into(),
+                name: "b.mkv".into(),
+                path: "E:/b.mkv".into(),
+            }],
+        };
+        assert_eq!(message_type_of_response(&resp), MSG_VIDEO_SIMILAR_LIST);
+        let bytes = postcard::to_allocvec(&resp).unwrap();
+        assert_eq!(postcard::from_bytes::<Response>(&bytes).unwrap(), resp);
+        for bad in [
+            Request::VideoSimilar {
+                root_id: 1,
+                object_id: 2,
+                top_k: 0,
+            },
+            Request::VideoSimilar {
+                root_id: 1,
+                object_id: 2,
+                top_k: usize::MAX,
+            },
+            Request::VideoSimilar {
+                root_id: 0,
+                object_id: 2,
+                top_k: 5,
+            },
+        ] {
+            assert!(bad.validate().is_err());
+        }
 
         // bounded-resource edges: k=0 and k>cap reject, root_id=0 rejects
         assert!(matches!(
