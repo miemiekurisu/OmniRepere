@@ -2688,6 +2688,19 @@ trait MediaBackend
 - THIRD_PARTY 中记录 configure flags；
 - 商业发布前执行 codec patent review。
 
+### 31.1.1 用户侧 FFmpeg 安装策略（2026-09-13 记录）
+
+FFmpeg 是动态探测的外部能力（PATH 轻量发现 + 每能力独立子命令），**不是硬依赖**——
+缺失时对应 lane 自动关闭（视频 facts / 内封字幕），其余索引照常。
+
+安装分发要求：
+
+- 安装器/首次运行向导应提示下载 FFmpeg（引导到官方来源或内置镜像下载到
+  `PS_MODEL_DIR` 同级的受控目录），全程用户可见、用户可拒绝；
+- 检测逻辑与运行时 discovery 一致（同一 probe 路径），避免"装了但没启用"；
+- 下载产物归 `_tmp/downloads/` 同级策略管理（正式安装期为安装目录的自有
+  `ffmpeg/` 子目录），不打入主制品（不 redistribution 绑定，license 归用户）。
+
 ## 31.2 未来发行优化
 
 可以增加平台 backend：

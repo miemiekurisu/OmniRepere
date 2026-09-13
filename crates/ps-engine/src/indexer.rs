@@ -221,6 +221,11 @@ pub struct IndexerConfig {
     /// never enabling this lane on the initial critical path without a
     /// deliberate config.
     pub l2: bool,
+    /// 4B-1 subtitle lane (doc §72 "subtitle first"): sidecar + embedded
+    /// subtitle text becomes the searchable evidence for videos. On by
+    /// default — sidecars are free reads; the embedded extractor only
+    /// runs when an ffmpeg binary is discoverable.
+    pub subtitle_index: bool,
 }
 
 impl Default for IndexerConfig {
@@ -256,6 +261,9 @@ impl Default for IndexerConfig {
             // L2 DeepVision (#70A): off by default — the default run
             // state is L0+L1; opt in via [index].l2 or the PS_L2 env.
             l2: false,
+            // 4B-1 subtitle-first video evidence (doc §72): on by
+            // default; the embedded half self-gates on ffmpeg presence.
+            subtitle_index: true,
         }
     }
 }
@@ -297,6 +305,11 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     /// 3F L2 fault counter: VLM describe failures degrade the caption
     /// lane of one photo (OCR/L1 lanes unaffected).
     l2_errors: AtomicU64,
+    /// 4B-1 embedded subtitle extractor, discovered once at construction
+    /// (`None` = unreachable embedded lane; sidecars never needed it).
+    subtitle_backend: Option<ps_media::subtitle::FfmpegSubtitleBackend>,
+    /// 4B-1 fault counter (sidecar budget/unreadable + embedded failures).
+    subtitle_errors: AtomicU64,
     /// Batch 3E speech lane (VAD + Dolphin-CTC); `None` keeps audio files
     /// metadata-only with zero session cost (artifacts absent or gated).
     speech: Option<Arc<crate::SpeechPlane>>,
@@ -367,6 +380,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 #[allow(clippy::manual_clamp)]
                 l1_min_score: config.l1_min_score.max(0.0).min(1.0),
                 l2: config.l2,
+                subtitle_index: config.subtitle_index,
             },
             pending: Mutex::new(Pending::default()),
             reconcile_requested: AtomicBool::new(false),
@@ -382,12 +396,20 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             } else {
                 None
             },
+            // 4B-1: dynamic ffmpeg extractor for embedded subtitle tracks
+            // (stream copy, capped stdout); absent keeps videos sidecar-only.
+            subtitle_backend: if config.subtitle_index {
+                ps_media::subtitle::FfmpegSubtitleBackend::discover()
+            } else {
+                None
+            },
             models,
             speech,
             speech_errors: AtomicU64::new(0),
             ocr_errors: AtomicU64::new(0),
             l1_errors: AtomicU64::new(0),
             l2_errors: AtomicU64::new(0),
+            subtitle_errors: AtomicU64::new(0),
             #[cfg(test)]
             sweep_forced: std::sync::atomic::AtomicBool::new(false),
         }
@@ -425,6 +447,11 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// Batch 3E: speech lane fault counter (decode/vad/asr degrades).
     pub fn speech_errors(&self) -> u64 {
         self.speech_errors.load(Ordering::Relaxed)
+    }
+
+    /// Batch 4B-1: subtitle lane fault counter (budget/unreadable degrades).
+    pub fn subtitle_errors(&self) -> u64 {
+        self.subtitle_errors.load(Ordering::Relaxed)
     }
 
     /// Batch 2F: (digest reuses, digest computes) — the CPU-hours-saved
@@ -1229,6 +1256,23 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 );
                 return (out.0, out.1, out.2, out.3, out.4, None);
             }
+            // 4B-1 subtitle lane (doc §72): sidecar first (free read),
+            // embedded stream copy second (dynamic ffmpeg, bounded pump).
+            // Reaching the arm marks the video subtitle-sourced — even a
+            // budget failure is terminal for the text route (metadata
+            // only, exact old path), not a fall-through to binary rules.
+            if let Some(segments) = self.subtitle_segments(&ext, &plan.path) {
+                let out = self.segment_docs_tail(
+                    plan,
+                    &object_doc,
+                    &mut content_ops,
+                    &metadata_record,
+                    old_seg_count,
+                    &segments,
+                    None,
+                );
+                return (out.0, out.1, out.2, out.3, out.4, None);
+            }
             // binary/unknown kind: object-metadata only; drop any stale body
             let text = if old_seg_count > 0 {
                 TextOutcome::Remove
@@ -1625,6 +1669,59 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             }
         }
         Some(segments)
+    }
+
+    /// 4B-1 subtitle lane: `Some(segments)` marks the video handled by
+    /// the subtitle route (sidecar found OR ffmpeg extractor reachable
+    /// AND the ext is video); `None` = no subtitle evidence path exists
+    /// (caller keeps binary-arm metadata-only rules). The dialogue text
+    /// is chunked at the same `chunk_chars` the text pipeline uses, so
+    /// segment granularity stays uniform across lanes. Every failure
+    /// degrades the video to an empty segment list — never a panic, and
+    /// never a duplicate route (mutating family decision stays terminal
+    /// for this upsert).
+    fn subtitle_segments(&self, ext: &str, path: &Path) -> Option<Vec<String>> {
+        if !self.config.subtitle_index || !ps_media::video::is_video_ext(ext) {
+            return None;
+        }
+        use ps_media::subtitle::SubtitleError;
+        let fail = |kind: &str, err: String| {
+            self.subtitle_errors.fetch_add(1, Ordering::Relaxed);
+            tracing::debug!(path = %path.display(), kind, error = %err, "subtitle lane degraded");
+        };
+        let lines = match ps_media::subtitle::read_sidecar_lines(
+            path,
+            ps_media::subtitle::SUBTITLE_TEXT_BUDGET_BYTES,
+        ) {
+            Some(Ok(lines)) => lines,
+            Some(Err(
+                err
+                @ (SubtitleError::Oversize | SubtitleError::Unreadable | SubtitleError::Missing),
+            )) => {
+                fail("sidecar", err.to_string());
+                Vec::new()
+            }
+            None => {
+                // No sidecar: the embedded route needs BOTH the lane gate
+                // and a discovered ffmpeg binary. Absent binary is a
+                // silent capability, not an error condition.
+                let backend = self.subtitle_backend.as_ref()?;
+                match backend.embedded_lines(path) {
+                    Ok(lines) => lines,
+                    Err(e) => {
+                        fail("embedded", e.to_string());
+                        Vec::new()
+                    }
+                }
+            }
+        };
+        if lines.is_empty() {
+            return Some(Vec::new());
+        }
+        Some(ps_media::subtitle::dialogue_segments(
+            &lines,
+            self.config.content.chunk_chars,
+        ))
     }
 
     /// Pure window planner (testable without models): VAD sample ranges in
@@ -3873,6 +3970,101 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         // first window's transcript survives; failure counts once
         assert_eq!(content_hits(&indexer, "首窗", 10).len(), 1);
         assert_eq!(indexer.speech_errors(), 1);
+    });
+
+    // ---- 4B-1 subtitle lane ----
+
+    timed_test!(subtitle_sidecar_flows_to_content_search, 15, {
+        let root = tmp_dir("subtitle-on", "root");
+        // video body content is irrelevant when the sidecar owns dialogue
+        write_file(&root, "movie.mkv", vec![0u8; 64]);
+        write_file(
+            &root,
+            "movie.srt",
+            "1\r\n00:00:01,000 --> 00:00:02,000\r\n<i>大象</i>在夜里靠近珊瑚礁\r\n\r\n2\r\n00:00:02,500 --> 00:00:03,000\r\n潜到海底看发光的东西\r\n",
+        );
+        let indexer = make_indexer("subtitle-sidecar", &root);
+        indexer.reconcile().expect("reconcile");
+        let hits = content_hits(&indexer, "珊瑚礁", 10);
+        assert_eq!(hits.len(), 1, "sidecar dialogue became content");
+        assert_eq!(indexer.subtitle_errors(), 0);
+    });
+
+    timed_test!(subtitle_oversize_sidecar_degrades_without_panic, 10, {
+        let root = tmp_dir("subtitle-over", "root");
+        write_file(&root, "clip.mkv", vec![0u8; 64]);
+        // over SUBTITLE_TEXT_BUDGET_BYTES (512 KiB): structured degrade,
+        // video survives metadata-only
+        write_file(&root, "clip.srt", "斑马".repeat(400_000));
+        let indexer = make_indexer("subtitle-over", &root);
+        indexer.reconcile().expect("reconcile");
+        assert_eq!(indexer.subtitle_errors(), 1);
+        assert!(
+            content_hits(&indexer, "斑马", 4).is_empty(),
+            "oversize dialogue is discarded, never partially searchable"
+        );
+    });
+
+    timed_test!(subtitle_gate_off_keeps_videos_metadata_only, 10, {
+        let root = tmp_dir("subtitle-off", "root");
+        write_file(&root, "quiet.mkv", vec![0u8; 64]);
+        write_file(
+            &root,
+            "quiet.srt",
+            "1\r\n00:00:01,000 --> 00:00:02,000\r\n鲨鱼不在这里\r\n",
+        );
+        let dir = tmp_dir("subtitle-off", "store");
+        let store = open_state_store(StateBackend::Redb, &dir).expect("state");
+        let textstore: Arc<dyn TextStore> =
+            Arc::new(FileTextStore::open(dir.join("textstore"), 64 * 1024 * 1024).expect("ts"));
+        let indexer = Indexer::new(
+            1,
+            root.to_path_buf(),
+            Arc::new(ObjBackend::open(Path::new(":memory:")).expect("object")),
+            Arc::new(ContentBackend::open(Path::new(":memory:")).expect("content")),
+            Arc::from(store),
+            textstore,
+            IndexerConfig {
+                debounce_quiet: std::time::Duration::from_millis(50),
+                debounce_max: std::time::Duration::from_millis(200),
+                subtitle_index: false,
+                ..IndexerConfig::default()
+            },
+            None,
+            None,
+        );
+        indexer.reconcile().expect("reconcile");
+        assert!(
+            content_hits(&indexer, "鲨鱼", 4).is_empty(),
+            "gated lane must not index sidecar text"
+        );
+        assert_eq!(indexer.subtitle_errors(), 0);
+    });
+
+    // Embedded lane uses the real ffmpeg; skip when the binary is absent.
+    timed_test!(subtitle_no_sidecar_without_ffmpeg_degrades, 15, {
+        let Some(_) = ps_media::subtitle::FfmpegSubtitleBackend::discover() else {
+            eprintln!("skip: ffmpeg absent");
+            return;
+        };
+        let root = tmp_dir("subtitle-embedded", "root");
+        // garbage bytes: ffmpeg refuses the container → structured Unreadable
+        write_file(
+            &root,
+            "junk.mkv",
+            vec![0x4a, 0xd3, 0x77, 0x9a, 0x00, 0x00, 0x03, 0xc5],
+        );
+        let indexer = make_indexer("subtitle-embedded", &root);
+        indexer.reconcile().expect("reconcile");
+        assert_eq!(
+            indexer.subtitle_errors(),
+            1,
+            "junk containers fail structurally"
+        );
+        assert!(
+            content_hits(&indexer, "anything", 2).is_empty(),
+            "failed extraction leaves zero content segments"
+        );
     });
 
     // ---- 3E real-artifact scenario (dolphin + silero present) ----

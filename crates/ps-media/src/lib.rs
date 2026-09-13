@@ -3,4 +3,5 @@
 //! restartable feature passes; format bounds live next to each parser.
 pub mod audio;
 pub mod photo;
+pub mod subtitle;
 pub mod video;
