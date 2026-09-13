@@ -55,6 +55,7 @@ fn index_service_config(index: &IndexConfig) -> IndexServiceConfig {
             reconcile_cadence: std::time::Duration::from_secs(index.reconcile_cadence_secs),
             l2: index.l2 || matches!(std::env::var(ps_engine::L2_GATE_ENV).as_deref(), Ok("1")),
             video_frames: index.video_frames,
+            video_asr_seconds: index.video_asr_seconds,
             ..IndexerConfig::default()
         },
     }

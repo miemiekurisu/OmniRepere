@@ -2701,6 +2701,22 @@ FFmpeg 是动态探测的外部能力（PATH 轻量发现 + 每能力独立子�
 - 下载产物归 `_tmp/downloads/` 同级策略管理（正式安装期为安装目录的自有
   `ffmpeg/` 子目录），不打入主制品（不 redistribution 绑定，license 归用户）。
 
+### 31.1.2 License 裁定（2026-09-13，来源 ffmpeg.org/legal + LICENSE.md）
+
+- 许可分界在 configure 标志：默认 LGPL-2.1+；`--enable-gpl`（x264/x265/
+  libpostproc/GPL filters）或 `--enable-nonfree` 才改变整体许可。
+- 本项目功能集（h264/aac 解码、mjpeg 编码、ffprobe facts、srt/f32le/
+  image2pipe mux）全部为内置 LGPL 组件；生产路径**不含** x264
+  （`libx264` 仅存在于测试 fixture 的合成编码中）。
+- 集成形态 = **子进程 spawn 独立 exe**：分发法上是聚合独立程序，不构成
+  LGPL 意义上的 linking；若随安装器分发二进制，必须选 **LGPL build**
+  （BtbN `win64-lgpl-shared` 一类；gyan essentials 含 libx264 为 GPL，
+  禁止进制品或安装器下载链）。
+- 进程隔离是正确性边界（§23：损坏文件不得杀 daemon）：**不接受**
+  in-process 替代（libav FFI 直接链接）。唯一重开条件是 §72 一次
+  demux fan-out 出现实测性能压力——届时按 §29 FFI 规范立专项、
+  重做 license 检查（届时才需要完整 LGPL linking checklist）。
+
 ## 31.2 未来发行优化
 
 可以增加平台 backend：

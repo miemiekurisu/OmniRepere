@@ -2,6 +2,8 @@
 //! audio/video metadata per doc §30/§31). Pure parking lot for bounded,
 //! restartable feature passes; format bounds live next to each parser.
 pub mod audio;
+pub mod frames;
 pub mod photo;
 pub mod subtitle;
+pub mod track;
 pub mod video;

@@ -18,6 +18,8 @@ pub const MIN_DEBOUNCE_MAX_MS: u64 = 100;
 pub const MAX_DEBOUNCE_MAX_MS: u64 = 3_600_000;
 pub const MIN_RECONCILE_CADENCE_SECS: u64 = 60;
 pub const MAX_RECONCILE_CADENCE_SECS: u64 = 86_400;
+/// 4B-4 track ASR ceiling (aligns with the engine clamp: 1 h).
+pub const MAX_VIDEO_ASR_SECONDS: u64 = 3_600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WatchPolicy {
@@ -84,6 +86,9 @@ pub struct IndexConfig {
     /// 4B-2 video keyframe lane on/off. Default on — the lane still
     /// requires live models + the dynamic ffmpeg binary to actually run.
     pub video_frames: bool,
+    /// 4B-4 video-track ASR head budget (seconds), 0 = route off.
+    /// 24-min episodes keep their first 10 minutes by default.
+    pub video_asr_seconds: u64,
 }
 
 impl Default for IndexConfig {
@@ -98,6 +103,7 @@ impl Default for IndexConfig {
             reconcile_cadence_secs: 3_600,
             l2: false,
             video_frames: true,
+            video_asr_seconds: 600,
         }
     }
 }
@@ -166,6 +172,8 @@ struct FileIndex {
     /// samples fed through the photo pipeline. Artifacts (ffmpeg) still
     /// gate at the engine.
     video_frames: Option<bool>,
+    /// 4B-4 video-track ASR head budget (seconds). 0 disables the route.
+    video_asr_seconds: Option<u64>,
 }
 
 impl Config {
@@ -266,6 +274,10 @@ impl Config {
             .clamp(MIN_RECONCILE_CADENCE_SECS, MAX_RECONCILE_CADENCE_SECS);
         cfg.l2 = file.l2.unwrap_or(cfg.l2);
         cfg.video_frames = file.video_frames.unwrap_or(cfg.video_frames);
+        cfg.video_asr_seconds = file
+            .video_asr_seconds
+            .unwrap_or(cfg.video_asr_seconds)
+            .clamp(0, MAX_VIDEO_ASR_SECONDS);
         Ok(cfg)
     }
 }
@@ -323,6 +335,20 @@ mod tests {
         assert!(!cfg.index.video_frames);
         let cfg = Config::parse("[index]\nvideo_frames = true\n").unwrap();
         assert!(cfg.index.video_frames);
+    }
+
+    #[test]
+    fn parse_video_asr_seconds_defaults_caps_and_off() {
+        assert_eq!(defaults().index.video_asr_seconds, 600);
+        let cfg = Config::parse("[index]\nvideo_asr_seconds = 30\n").unwrap();
+        assert_eq!(cfg.index.video_asr_seconds, 30);
+        let cfg = Config::parse("[index]\nvideo_asr_seconds = 0\n").unwrap();
+        assert_eq!(cfg.index.video_asr_seconds, 0, "0 disables the route");
+        let cfg = Config::parse("[index]\nvideo_asr_seconds = 999_999\n").unwrap();
+        assert_eq!(
+            cfg.index.video_asr_seconds, 3_600,
+            "config above ceiling clamps down"
+        );
     }
 
     #[test]

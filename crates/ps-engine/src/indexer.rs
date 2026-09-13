@@ -230,6 +230,10 @@ pub struct IndexerConfig {
     /// video flows through the photo pipeline (OCR/L1/L2). On by default;
     /// effective only with live models + a discoverable ffmpeg binary.
     pub video_frames: bool,
+    /// 4B-4 video-track knob (doc §72): ASR decodes at most this many
+    /// seconds of a video's first audio track. 0 disables the video
+    /// speech route entirely (music/audio files unaffected).
+    pub video_asr_seconds: u64,
 }
 
 impl Default for IndexerConfig {
@@ -271,6 +275,9 @@ impl Default for IndexerConfig {
             // 4B-2 keyframe photo-pipeline sample (doc §72): on by
             // default; self-gates on live models + ffmpeg presence.
             video_frames: true,
+            // 4B-4 video-track ASR head budget (doc §72): 10 min by
+            // default; 0 disables the route.
+            video_asr_seconds: ps_media::track::TRACK_MAX_SECONDS_DEFAULT,
         }
     }
 }
@@ -322,6 +329,9 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     /// 4B-2 bounded keyframe extractor, discovered once at construction
     /// (`None` = lane unavailable; videos degrade subtitle/facts-only).
     frames_backend: Option<ps_media::frames::FfmpegFrames>,
+    /// 4B-4 video audio-track ASR: the ffmpeg binary used for bounded
+    /// track demux (`None` = videos keep metadata-only speech route).
+    video_track_binary: Option<PathBuf>,
     /// Batch 3E speech lane (VAD + Dolphin-CTC); `None` keeps audio files
     /// metadata-only with zero session cost (artifacts absent or gated).
     speech: Option<Arc<crate::SpeechPlane>>,
@@ -394,6 +404,10 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 l2: config.l2,
                 subtitle_index: config.subtitle_index,
                 video_frames: config.video_frames,
+                // 4B-4: hard ceiling clamps config, 0 stays a legal "off"
+                video_asr_seconds: config
+                    .video_asr_seconds
+                    .min(ps_media::track::TRACK_MAX_SECONDS_CEILING),
             },
             pending: Mutex::new(Pending::default()),
             reconcile_requested: AtomicBool::new(false),
@@ -431,6 +445,13 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 None
             },
             frame_errors: AtomicU64::new(0),
+            // 4B-4: binary for bounded video-track decodes; a shared
+            // discovery with the other ffmpeg lanes keeps cold cost low.
+            video_track_binary: if config.speech_index && config.video_asr_seconds > 0 {
+                ps_media::track::discover_binary()
+            } else {
+                None
+            },
             #[cfg(test)]
             sweep_forced: std::sync::atomic::AtomicBool::new(false),
         }
@@ -1657,33 +1678,51 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         }
     }
 
-    /// Batch 3E speech lane: decode (bounded 60s @16 kHz mono) → VAD
-    /// segments → per-window Dolphin transcripts, one segment string per
-    /// ASR window. Any decode/scan/transcribe failure degrades the file to
-    /// metadata-only and bumps `speech_errors`; not-audio or a missing
-    /// plane answers `None` so the caller falls through untouched.
+    /// Batch 3E speech lane: decode (bounded 60s @16 kHz mono audio files;
+    /// 4B-4: ffmpeg track demux capped by `video_asr_seconds` for videos)
+    /// → VAD segments → per-window Dolphin transcripts, one segment string
+    /// per ASR window. Any decode/scan/transcribe failure degrades the
+    /// file to metadata-only and bumps `speech_errors`; not-audio/video
+    /// or a missing plane answers `None` so the caller falls through.
     /// Silence-only audio stays metadata-only (`Some(vec![])`).
     fn speech_segments(&self, ext: &str, path: &Path) -> Option<Vec<String>> {
         let plane = self.speech.as_ref()?;
-        if !self.config.speech_index || !ps_media::audio::is_audio_ext(ext) {
+        if !self.config.speech_index {
             return None;
         }
         let fail = |at: &str, err: String| {
             self.speech_errors.fetch_add(1, Ordering::Relaxed);
             tracing::debug!(path = %path.display(), at, error = %err, "speech lane skipped");
         };
-        let decoded = match ps_media::audio::decode_to_mono_f32(
-            path,
-            ps_model::vad::VAD_SAMPLE_RATE,
-            SPEECH_DECODE_CAP_SAMPLES,
-        ) {
-            Ok(decoded) => decoded,
-            Err(e) => {
-                fail("decode", e.to_string());
-                return Some(Vec::new());
+        let samples: Vec<f32> = if ps_media::audio::is_audio_ext(ext) {
+            match ps_media::audio::decode_to_mono_f32(
+                path,
+                ps_model::vad::VAD_SAMPLE_RATE,
+                SPEECH_DECODE_CAP_SAMPLES,
+            ) {
+                Ok(decoded) => decoded.samples,
+                Err(e) => {
+                    fail("decode", e.to_string());
+                    return Some(Vec::new());
+                }
             }
+        } else if ps_media::video::is_video_ext(ext) {
+            let secs = self.config.video_asr_seconds;
+            if secs == 0 {
+                return None;
+            }
+            let binary = self.video_track_binary.as_ref()?;
+            match ps_media::track::audio_track_f32(path, binary, 0, secs) {
+                Ok(track) => track.samples,
+                Err(e) => {
+                    fail("track", e.to_string());
+                    return Some(Vec::new());
+                }
+            }
+        } else {
+            return None;
         };
-        if decoded.samples.is_empty() {
+        if samples.is_empty() {
             return Some(Vec::new());
         }
         let ranges: Vec<(usize, usize)> = {
@@ -1694,12 +1733,12 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     return Some(Vec::new());
                 }
             };
-            match vad.scan(&decoded.samples) {
+            match vad.scan(&samples) {
                 Ok(segs) if segs.is_empty() => {
                     // VAD silent (pure-music head without clear speech
                     // activity): still transcribe the decoded head so
                     // sung lyrics stay reachable.
-                    vec![(0, decoded.samples.len())]
+                    vec![(0, samples.len())]
                 }
                 Ok(segs) => segs.iter().map(|s| (s.start, s.end)).collect(),
                 Err(e) => {
@@ -1711,10 +1750,10 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         let windows = Self::speech_windows_for(&ranges, SPEECH_WINDOW_SAMPLES_CAP);
         let mut segments: Vec<String> = Vec::with_capacity(windows.len());
         for (start, end) in windows {
-            match plane.asr.transcribe(
-                &decoded.samples[start..end],
-                ps_model::vad::VAD_SAMPLE_RATE as i32,
-            ) {
+            match plane
+                .asr
+                .transcribe(&samples[start..end], ps_model::vad::VAD_SAMPLE_RATE as i32)
+            {
                 Ok(text) if !text.text.trim().is_empty() => {
                     segments.push(text.text.trim().to_owned());
                 }
@@ -4253,6 +4292,214 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         // readable frame text) flow through the same engaged terminal.
         assert!(
             u64::from(record.seg_count) <= u64::try_from(MAX_SEGMENTS_PER_FILE).unwrap_or(u64::MAX)
+        );
+    });
+
+    // ---- 4B-4 video-track ASR ----
+
+    // 1-3s mp4 with a real (ffmpeg-synthed) audio track: the speech lane
+    // must demux the track through the bounded pump and route it into
+    // the SAME VAD-ASR machinery as audio files.
+    timed_test!(video_track_flows_through_speech_machinery, 30, {
+        let Some(binary) = ps_media::track::discover_binary() else {
+            eprintln!("skip: ffmpeg absent");
+            return;
+        };
+        let dir = tmp_dir("vtrack-synth", "gen");
+        let mp4 = dir.join("tone.mp4");
+        let mux = std::process::Command::new(&binary)
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=2",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=2:size=32x32:rate=5",
+            ])
+            .args([
+                "-map", "1:v", "-map", "0:a", "-c:a", "aac", "-c:v", "libx264", "-y",
+            ])
+            .arg(&mp4)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("mux");
+        assert!(
+            mux.status.success(),
+            "tone mux: {}",
+            String::from_utf8_lossy(&mux.stderr)
+        );
+        let asr = FakeAsr::ok("台词");
+        let indexer = make_speech_indexer("vtrack-synth", &dir, true, Vec::new(), asr.clone());
+        let report = indexer.reconcile().expect("reconcile");
+        assert_eq!(report.upserted, 1);
+        assert_eq!(
+            content_hits(&indexer, "台词", 5).len(),
+            1,
+            "track became content"
+        );
+        assert_eq!(indexer.speech_errors(), 0);
+        assert_eq!(asr.windows().len(), 1);
+    });
+
+    timed_test!(video_track_gate_zero_keeps_videos_quiet, 15, {
+        let Some(binary) = ps_media::track::discover_binary() else {
+            eprintln!("skip: ffmpeg absent");
+            return;
+        };
+        let dir = tmp_dir("vtrack-off", "gen");
+        let mp4 = dir.join("tone.mp4");
+        let mux = std::process::Command::new(&binary)
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=2",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=2:size=32x32:rate=5",
+            ])
+            .args([
+                "-map", "1:v", "-map", "0:a", "-c:a", "aac", "-c:v", "libx264", "-y",
+            ])
+            .arg(&mp4)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("mux");
+        assert!(mux.status.success());
+        let dir_store = tmp_dir("vtrack-off", "store");
+        let store = open_state_store(StateBackend::Redb, &dir_store).expect("state");
+        let textstore: Arc<dyn TextStore> = Arc::new(
+            FileTextStore::open(dir_store.join("textstore"), 64 * 1024 * 1024).expect("ts"),
+        );
+        let indexer = Indexer::new(
+            1,
+            dir.clone(),
+            Arc::new(ObjBackend::open(Path::new(":memory:")).expect("object")),
+            Arc::new(ContentBackend::open(Path::new(":memory:")).expect("content")),
+            Arc::from(store),
+            textstore,
+            IndexerConfig {
+                debounce_quiet: std::time::Duration::from_millis(50),
+                debounce_max: std::time::Duration::from_millis(200),
+                video_asr_seconds: 0,
+                ..IndexerConfig::default()
+            },
+            None,
+            None,
+        );
+        indexer.reconcile().expect("reconcile");
+        assert_eq!(indexer.speech_errors(), 0, "gated route never faulted");
+    });
+
+    // Real Dolphin + user artifact (READ-ONLY staging): a 30s head slice
+    // through the actual VAD+CTC stack. Structural contract: engaged,
+    // fault-free (VAD/CTC tolerate music/BGM), bounded wall.
+    timed_test!(video_track_real_dolphin_head_slice, 180, {
+        use std::fs::read_dir;
+        let Some(plane) = real_speech_plane() else {
+            eprintln!("skip: silero/dolphin/SHERPA artifacts missing");
+            return;
+        };
+        let staging = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testfile_but_nocommit");
+        let Some(video) = read_dir(&staging).ok().and_then(|entries| {
+            entries
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .find(|path| {
+                    matches!(
+                        path.extension().and_then(|ext| ext.to_str()),
+                        Some("mp4" | "mkv" | "webm" | "mov" | "avi" | "ts")
+                    )
+                })
+        }) else {
+            eprintln!("skip: no real-video artifact in testfile_but_nocommit/");
+            return;
+        };
+        let root = tmp_dir("vtrack-real", "root");
+        std::fs::copy(&video, root.join(video.file_name().expect("name"))).expect("copy");
+        let dir = tmp_dir("vtrack-real", "stores");
+        let store = open_state_store(StateBackend::Redb, &dir).expect("state");
+        let textstore: Arc<dyn TextStore> =
+            Arc::new(FileTextStore::open(dir.join("textstore"), 64 * 1024 * 1024).expect("ts"));
+        let plref = Arc::clone(&plane);
+        let indexer = Indexer::new(
+            1,
+            root.clone(),
+            Arc::new(ObjBackend::open(Path::new(":memory:")).expect("object backend")),
+            Arc::new(ContentBackend::open(Path::new(":memory:")).expect("content backend")),
+            Arc::from(store),
+            textstore,
+            IndexerConfig {
+                debounce_quiet: std::time::Duration::from_millis(50),
+                debounce_max: std::time::Duration::from_millis(200),
+                video_asr_seconds: 30,
+                ..IndexerConfig::default()
+            },
+            None,
+            Some(plref),
+        );
+        let started = std::time::Instant::now();
+        indexer.reconcile().expect("reconcile");
+        let wall = started.elapsed().as_secs_f64();
+        assert!(
+            wall < 60.0,
+            "30s head slice must stay bounded: {:.1}s",
+            wall
+        );
+        assert_eq!(indexer.speech_errors(), 0, "real track must decode clean");
+        let obj = path_object_id(&root.join(video.file_name().expect("name")));
+        let record = indexer.state_record(obj).expect("record").unwrap();
+        eprintln!(
+            "_perf video-track-asr head30s wall={wall:.2}s segs={}",
+            record.seg_count
+        );
+        // Structural only: the head slice may legitimately be music/pres
+        // (this episode opens on an instrumental OP) — zero transcript
+        // windows is a valid engaged outcome, not a fault.
+
+        // Direct mid-episode probe (2min in): dialogue very likely — the
+        // REAL ASR quality gate for Japanese anime speech.
+        let Some(binary) = ps_media::track::discover_binary() else {
+            eprintln!("skip: ffmpeg absent");
+            return;
+        };
+        let mid = ps_media::track::audio_track_f32(
+            &root.join(video.file_name().expect("name")),
+            &binary,
+            120,
+            30,
+        )
+        .expect("mid-episode track");
+        let mut vad = plane.vad.lock().expect("vad");
+        let segs = vad.scan(&mid.samples).expect("vad scan");
+        drop(vad);
+        eprintln!("_perf video-track-asr mid30s vad_windows={}", segs.len());
+        let mut transcript = String::new();
+        for (start, end) in segs.iter().map(|s| (s.start, s.end)) {
+            let out = plane
+                .asr
+                .transcribe(
+                    &mid.samples[start..end],
+                    ps_model::vad::VAD_SAMPLE_RATE as i32,
+                )
+                .expect("asr transcribe");
+            transcript.push_str(out.text.trim());
+            transcript.push(' ');
+        }
+        eprintln!(
+            "_perf video-track-asr mid30s chars={} text_head={:?}",
+            transcript.trim().chars().count(),
+            transcript.trim().chars().take(40).collect::<String>()
+        );
+        assert!(
+            !transcript.trim().is_empty(),
+            "mid-episode dialogue must produce some transcript"
         );
     });
 

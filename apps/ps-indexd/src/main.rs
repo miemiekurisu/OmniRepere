@@ -56,6 +56,7 @@ fn index_service_config(index: &IndexConfig) -> IndexServiceConfig {
             reconcile_cadence: std::time::Duration::from_secs(index.reconcile_cadence_secs),
             l2: l2_enabled(index.l2),
             video_frames: index.video_frames,
+            video_asr_seconds: index.video_asr_seconds,
             ..IndexerConfig::default()
         },
     }
