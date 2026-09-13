@@ -1244,6 +1244,72 @@ mod tests {
         assert_eq!(hash_cap_clamped(u64::MAX), HASH_CAP_MAX);
     }
 
+    // ---- perf smoke (doc §64: identity-plane codec cost) ----
+
+    /// Nearest-rank percentile over a mutable sample (indexer/engine
+    /// test twins exist; this module measures the wire codec itself).
+    fn percentile(values: &mut [f64], p_pct: u32) -> f64 {
+        assert!(!values.is_empty(), "percentile of empty sample");
+        assert!(p_pct <= 100, "percentile must stay in 0..=100");
+        values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let rank = (usize::try_from(p_pct).unwrap_or(0) * values.len()).div_ceil(100);
+        values[rank.saturating_sub(1)]
+    }
+
+    // TailVideo wire codec: 2000 full encode+decode roundtrips of an
+    // 8-phash tail (the 4B-3 realistic worst size). This cost sits on
+    // every video upsert AND every plane-scan row decode (video_similar).
+    // Budget covers 2x the recorded 2026-09-13 baseline so codec
+    // regressions trip before they matter at 1M-row planes.
+    #[test]
+    fn perf_tailvideo_codec_roundtrip_percentiles() {
+        let tail = TailVideo {
+            duration_ms: Some(1_485_000),
+            width: 1920,
+            height: 1080,
+            nb_frames: Some(222_750),
+            bitrate_bps: Some(8_500_000),
+            rotation_deg: 270,
+            video_streams: 1,
+            audio_streams: 2,
+            audio_sample_rate: 48_000,
+            codec: Some(VideoCodec::H265),
+            subtitle_langs: vec!["jpn".into(), "eng".into()],
+            phashes: (1..=VIDEO_PHASHES_MAX as u64).collect::<Vec<_>>(),
+        };
+        let bytes = tail.encode();
+        assert_eq!(TailVideo::decode(&bytes).expect("valid tail"), tail);
+        let runs = 2_000usize;
+        let mut walls: Vec<f64> = Vec::with_capacity(runs);
+        for _ in 0..runs {
+            let started = std::time::Instant::now();
+            let encoded = tail.encode();
+            let decoded = TailVideo::decode(&encoded).expect("roundtrip");
+            walls.push(started.elapsed().as_secs_f64() * 1_000_000.0);
+            assert_eq!(decoded, tail);
+        }
+        let p50 = percentile(&mut walls.clone(), 50);
+        let p95 = percentile(&mut walls, 95);
+        eprintln!("_perf tailvideo-codec p50={p50:.2}us p95={p95:.2}us");
+        assert!(
+            p95 <= 100.0,
+            "TailVideo codec regressed: p95 {p95:.2}us > 100us budget"
+        );
+        let dir =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../_tmp/bench-results");
+        if std::fs::create_dir_all(&dir).is_ok() {
+            let _ = std::fs::write(
+                dir.join("tailvideo-codec.md"),
+                format!(
+                    "# TailVideo wire codec (18-field tail, {VIDEO_PHASHES_MAX} phashes; \
+                     {runs} roundtrips, DEBUG build)\n\n\
+                     - p50: {p50:.2}us\n\
+                     - p95: {p95:.2}us (budget <= 100us)\n"
+                ),
+            );
+        }
+    }
+
     #[test]
     fn should_hash_policy_edges() {
         assert!(!should_hash(0, HASH_CAP_MAX));

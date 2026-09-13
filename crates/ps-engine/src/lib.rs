@@ -2987,6 +2987,98 @@ mod tests {
         assert!(empty.is_empty());
     });
 
+    // ---- video-lane perf smoke (doc §64: query-side budgets) ----
+
+    /// Nearest-rank percentile (mirrors the indexer test helper; duplicated
+    /// because the engine tests sit in a separate module tree).
+    fn percentile(values: &mut [f64], p_pct: u32) -> f64 {
+        assert!(!values.is_empty(), "percentile of empty sample");
+        assert!(p_pct <= 100, "percentile must stay in 0..=100");
+        values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let rank = (usize::try_from(p_pct).unwrap_or(0) * values.len()).div_ceil(100);
+        values[rank.saturating_sub(1)]
+    }
+
+    /// Report writer (same artifact policy as the indexer smoke suite).
+    fn perf_record(test: &str, summary: String) {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../_tmp/bench-results");
+        if std::fs::create_dir_all(&dir).is_ok() {
+            let _ = std::fs::write(dir.join(format!("{test}.md")), summary);
+        }
+    }
+
+    // video_similar is a plane-scan query: O(identity rows) per call. The
+    // 1000-row plane closes in well under 10ms single-run; the budget adds
+    // parallel-load headroom. Percentiles ARE the doc §64 query contract.
+    timed_test!(perf_video_similar_scan_percentiles, 60, {
+        use ps_ipc::{Request, Response};
+        let engine = Engine::open(&tmp_dir("perf-vscan", "root")).expect("open");
+        const ROWS: u64 = 1_000;
+        const BLOCK: u64 = 100;
+        // deterministic pseudo-scene hashes; ~1 in 8 rows carry a "twin"
+        // of the probe's primary keyframe so the best-pair path runs hot
+        const PROBE_A: u64 = 0x0000_DEAD_0000_BEEF;
+        for chunk_start in (1..=ROWS).step_by(BLOCK as usize) {
+            let mut rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(BLOCK as usize);
+            for id in chunk_start..chunk_start + BLOCK {
+                let scene_a = if id % 8 == 0 { PROBE_A } else { PROBE_A ^ id };
+                let record = identity::IdentityRecord {
+                    dev: 1,
+                    ino: id,
+                    hash: None,
+                    path: format!("video{id}.mkv").into_bytes(),
+                    sim_hash: None,
+                    photo: None,
+                    audio: None,
+                    video: Some(identity::TailVideo {
+                        phashes: vec![scene_a, (scene_a << 3) | 1],
+                        ..identity::TailVideo::default()
+                    }),
+                };
+                rows.push((identity::identity_key(1, id), record.encode()));
+            }
+            engine.state.put_batch(&rows).expect("identity rows");
+        }
+        put_video_row(&engine.state, 1, ROWS + 1, b"probe.mkv", vec![PROBE_A, 7]);
+        let mut walls: Vec<f64> = Vec::with_capacity(25);
+        let mut matched = 0usize;
+        for _ in 0..25 {
+            let started = std::time::Instant::now();
+            let response = engine.handle(Request::VideoSimilar {
+                root_id: 1,
+                object_id: ROWS + 1,
+                top_k: 10,
+            });
+            walls.push(started.elapsed().as_secs_f64() * 1000.0);
+            match response {
+                Response::VideoSimilarList { hits, .. } => {
+                    assert_eq!(hits.len(), 10, "top_k island full: {hits:?}");
+                    matched += 1;
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(matched, 25);
+        let p50 = percentile(&mut walls.clone(), 50);
+        let p95 = percentile(&mut walls.clone(), 95);
+        let p99 = percentile(&mut walls, 99);
+        eprintln!("_perf video-similar p50={p50:.2}ms p95={p95:.2}ms p99={p99:.2}ms");
+        assert!(
+            p95 <= 50.0,
+            "video-similar plane scan regressed: p95 {p95:.2}ms > 50ms budget (1000 rows)"
+        );
+        perf_record(
+            "video-similar-scan",
+            format!(
+                "# video_similar plane scan ({ROWS} rows, 25 queries, DEBUG build)\n\n\
+                 - p50: {p50:.2}ms\n\
+                 - p95: {p95:.2}ms (budget <= 50ms)\n\
+                 - p99: {p99:.2}ms\n\
+                 - doc §64 query contract: single-plane identity scan, top_k bounded\n"
+            ),
+        );
+    });
+
     fn photo_tail(phash: u64) -> identity::TailPhoto {
         identity::TailPhoto {
             phash,

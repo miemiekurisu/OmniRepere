@@ -4503,6 +4503,165 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         );
     });
 
+    // ---- video-lane perf smoke (doc §64: index + query budgets) ----
+
+    /// Nearest-rank percentile of a mutable sample; the vector is sorted
+    /// in place. `p_pct` is 0..=100; the rank is `ceil(p/100 * n)` (1-based)
+    /// — the canonical nearest-rank definition, never an interpolation.
+    fn percentile(values: &mut [f64], p_pct: u32) -> f64 {
+        assert!(!values.is_empty(), "percentile of empty sample");
+        assert!(p_pct <= 100, "percentile must stay in 0..=100");
+        values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let rank = (usize::try_from(p_pct).unwrap_or(0) * values.len()).div_ceil(100);
+        values[rank.saturating_sub(1)]
+    }
+
+    #[test]
+    fn percentile_nearest_rank_bounds_and_panics() {
+        assert_eq!(percentile(&mut [7.0], 50), 7.0);
+        assert_eq!(percentile(&mut [7.0], 0), 7.0);
+        assert_eq!(percentile(&mut [7.0], 100), 7.0);
+        // 1..=9: rank(50) = ceil(0.5*9) = 5 -> the middle, order-invariant
+        let mut ascending: Vec<f64> = (1..=9).map(f64::from).collect();
+        let mut descending: Vec<f64> = (1..=9).rev().map(f64::from).collect();
+        assert_eq!(percentile(&mut ascending, 50), 5.0);
+        assert_eq!(percentile(&mut descending, 50), 5.0);
+        // 0-based index 18 of the 20-sample run is the nearest-rank p95
+        let mut twenty: Vec<f64> = (0..20).map(f64::from).collect();
+        assert_eq!(percentile(&mut twenty, 95), 18.0);
+        // min at p=0, max at p=100, out-of-range p panics
+        let mut span: Vec<f64> = vec![3.0, 1.0, 2.0];
+        assert_eq!(percentile(&mut span, 0), 1.0);
+        assert_eq!(percentile(&mut span, 100), 3.0);
+        let mut empty: Vec<f64> = Vec::new();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            percentile(&mut empty, 50);
+        }))
+        .is_err();
+        assert!(caught, "empty sample must panic");
+        let mut values = vec![1.0f64];
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            percentile(&mut values, 101);
+        }))
+        .is_err();
+        assert!(caught, "p>100 must panic");
+    }
+
+    /// Report writer: every perf smoke test drops a self-contained markdown
+    /// snippet into `_tmp/bench-results/` (wipeable; the raw wall numbers
+    /// are recomputed on every rerun). Failures never block the writer.
+    fn perf_record(test: &str, summary: String) {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../_tmp/bench-results");
+        if std::fs::create_dir_all(&dir).is_ok() {
+            let _ = std::fs::write(dir.join(format!("{test}.md")), summary);
+        }
+    }
+
+    // E2E ingest throughput for video-plan lanes (ffprobe + keyframe pHash
+    // + identity): doc §64 `files/s` for the video subset. Budget picked
+    // from the 2026-09-13 baseline (~1s per synth video incl. two ffmpeg
+    // child spawns); the assertion is the regression gate, the recorded
+    // number is the working baseline.
+    timed_test!(perf_video_upsert_throughput_smoke, 300, {
+        let Some(binary) = ps_media::track::discover_binary() else {
+            eprintln!("skip: ffmpeg absent");
+            return;
+        };
+        let dir = tmp_dir("perf-vupsert", "root");
+        for n in 0..20 {
+            let mp4 = dir.join(format!("scene{n}.mp4"));
+            let mux = std::process::Command::new(&binary)
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc=duration=1:size=64x64:rate=5",
+                ])
+                .args(["-c:v", "libx264", "-y"])
+                .arg(&mp4)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .expect("mux");
+            assert!(mux.status.success(), "mux {n}");
+        }
+        let indexer = make_indexer("perf-vupsert", &dir);
+        let started = std::time::Instant::now();
+        indexer.reconcile().expect("reconcile");
+        let wall = started.elapsed().as_secs_f64();
+        let files_per_sec = f64::from(20u32) / wall.max(f64::EPSILON);
+        eprintln!("_perf video-upsert files/s={files_per_sec:.2} wall={wall:.2}s");
+        assert!(
+            files_per_sec >= 0.3,
+            "video ingest regressed below 0.3 files/s: {files_per_sec:.2}"
+        );
+        perf_record(
+            "video-upsert-throughput",
+            format!(
+                "# video upsert throughput (synth mp4 x20, DEBUG build)\n\n\
+                 - files/s: {files_per_sec:.2} (budget >= 0.30)\n\
+                 - wall total: {wall:.2}s\n\
+                 - dominated by ffprobe+ffmpeg child spawns; machine-load caveat\n"
+            ),
+        );
+    });
+
+    // Subtitle sidecar lane parse throughput: the ingest path a video
+    // with an .srt sidecar runs even when subtitles win the text route.
+    timed_test!(perf_subtitle_sidecar_parse_smoke, 60, {
+        let dir = tmp_dir("perf-subs", "root");
+        let path = dir.join("sample.srt");
+        let mut body = String::with_capacity(220_000);
+        for i in 0..2_000u32 {
+            srt_event_push(&mut body, i);
+        }
+        std::fs::write(&path, &body).expect("sidecar");
+        let mut walls: Vec<f64> = Vec::with_capacity(30);
+        for _ in 0..30 {
+            let started = std::time::Instant::now();
+            let bytes = std::fs::read(&path).expect("read");
+            let lines = ps_media::subtitle::parse_srt(&bytes);
+            assert!(!lines.is_empty());
+            let segments = ps_media::subtitle::dialogue_segments(
+                &lines,
+                crate::indexer::IndexerConfig::default().content.chunk_chars,
+            );
+            assert!(!segments.is_empty());
+            walls.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        let p50 = percentile(&mut walls.clone(), 50);
+        let p95 = percentile(&mut walls, 95);
+        eprintln!("_perf subtitle-sidecar p50={p50:.2}ms p95={p95:.2}ms");
+        // Debug-build gate (tests run unoptimized; release parses ~10x
+        // faster). Budget = 2x the 2026-09-13 recorded p95 (~90ms) so
+        // parallel-load variance stays green while a 2x wall-clock
+        // regression still trips it.
+        assert!(
+            p95 <= 200.0,
+            "sidecar lane p95 {p95:.2}ms > 200ms debug budget"
+        );
+        perf_record(
+            "subtitle-sidecar-parse",
+            format!(
+                "# subtitle sidecar parse (2000 events, 30 runs, DEBUG build)\n\n\
+                 - p50: {p50:.2}ms\n\
+                 - p95: {p95:.2}ms (debug budget <= 200ms = 2x baseline)\n\
+                 - release expectation: ~10x faster; nightly release runs re-baseline\n"
+            ),
+        );
+    });
+
+    fn srt_event_push(body: &mut String, i: u32) {
+        use core::fmt::Write as _;
+        body.write_fmt(format_args!(
+            "{i}\n00:00:{:02},000 --> 00:00:{:02},400\ndevotion line {i} sobre el tiempo\n\n",
+            (i % 60),
+            (i % 60) + 1
+        ))
+        .expect("format string write");
+    }
+
     // ---- 4B-4 video-track ASR ----
 
     // 1-3s mp4 with a real (ffmpeg-synthed) audio track: the speech lane
@@ -4705,6 +4864,42 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             transcript.trim().chars().count(),
             transcript.trim().chars().take(40).collect::<String>()
         );
+        if let Some(binary) = ps_media::track::discover_binary() {
+            // Perf smoke (doc §64 video RTF): decode (+VAD transcribe) of
+            // the same 30s window timed end to end. KEEPS the extraction
+            // cost composed so the number reflects what ingest pays.
+            let started = std::time::Instant::now();
+            let track = ps_media::track::audio_track_f32(
+                &root.join(video.file_name().expect("name")),
+                &binary,
+                120,
+                30,
+            )
+            .expect("mid-episode track");
+            let vad_wall;
+            {
+                let mut vad = plane.vad.lock().expect("vad");
+                let segs = vad.scan(&track.samples).expect("vad scan");
+                vad_wall = segs.len();
+                drop(vad);
+            }
+            let mid_wall = started.elapsed().as_secs_f64();
+            let rtf = mid_wall / 30.0;
+            eprintln!("_perf video-track-asr rtf={rtf:.3} wall={mid_wall:.2}s windows={vad_wall}");
+            assert!(
+                rtf <= 0.5,
+                "video track RTF regressed: {rtf:.3} > 0.5 budget"
+            );
+            perf_record(
+                "video-track-asr-rtf",
+                format!(
+                    "# video track ASR RTF (30s real-artifact window, DEBUG build)\n\n\
+                     - RTF: {rtf:.3} (budget <= 0.5; decode+vad+{vad_wall} windows)\n\
+                     - wall: {mid_wall:.2}s\n\
+                     - model: Dolphin base CTC multi-lang int8 (ADR-MODEL-004)\n"
+                ),
+            );
+        }
         assert!(
             !transcript.trim().is_empty(),
             "mid-episode dialogue must produce some transcript"
