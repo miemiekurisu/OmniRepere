@@ -107,9 +107,14 @@ fn register_tokenizers(index: &Index) {
             .filter(RemoveLongFilter::limit(64))
             .build(),
     );
-    // all_ngrams errs only when min > max; 1 <= 8 is a compile-time fact
+    // all_ngrams errs only when min > max; 1 <= 8 is a compile-time fact.
+    // LowerCaser matches the query-side tokenize() contract: mixed-case
+    // names ("TV26") must be found by lowercase substring queries.
     if let Ok(ngrams) = NgramTokenizer::all_ngrams(1, 8) {
-        index.tokenizers().register("ps_ngram", ngrams);
+        index.tokenizers().register(
+            "ps_ngram",
+            TextAnalyzer::builder(ngrams).filter(LowerCaser).build(),
+        );
     }
 }
 

@@ -306,6 +306,27 @@ fn empty_query_matches_nothing<B: SearchBackend>(open: fn(&Path) -> Result<B, Le
     assert!(backend.search(&request("", 10)).unwrap().hits.is_empty());
 }
 
+/// Mixed-case file names must match lowercase (and same-case) substring
+/// queries: query-side tokenize() lowercases, so the ngram flank must be
+/// case-folded at index time too (real-corpus regression: name "…TV26.mp4"
+/// was invisible to "tv26" before the ngram LowerCaser fix).
+fn mixed_case_name_substring_matches<B: SearchBackend>(open: fn(&Path) -> Result<B, LexicalError>) {
+    let backend = open(&unique_test_dir("s-case")).unwrap();
+    backend
+        .apply_batch(&[IndexOp::Upsert(doc(
+            7,
+            &[(LexicalField::Name, "梅雪热播TV26.mp4".into())],
+        ))])
+        .unwrap();
+    for q in ["tv26", "TV26", "tv2", "T"] {
+        let result = backend.search(&request(q, 10)).unwrap();
+        assert_eq!(result.hits.len(), 1, "case-insensitive {q} must hit");
+        assert_eq!(result.hits[0].object_id.0, 7);
+    }
+    // non-substring must still stay out
+    assert!(backend.search(&request("tv7", 10)).unwrap().hits.is_empty());
+}
+
 fn common_and_rare_terms<B: SearchBackend>(open: fn(&Path) -> Result<B, LexicalError>) {
     let backend = open(&unique_test_dir("s-terms")).unwrap();
     let mut ops = Vec::new();
@@ -357,6 +378,11 @@ macro_rules! contract_suite {
             #[test]
             fn prefix_matches() {
                 super::prefix_matches::<$backend>(<$backend>::open);
+            }
+
+            #[test]
+            fn mixed_case_name_substring_matches() {
+                super::mixed_case_name_substring_matches::<$backend>(<$backend>::open);
             }
 
             #[test]
