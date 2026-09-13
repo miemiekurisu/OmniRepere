@@ -63,6 +63,8 @@ pub enum PhotoError {
     Skipped,
     /// Decoded-plane policies exceeded.
     TooLarge(u64),
+    /// A constructive step failed (re-encode etc.) with a structured cause.
+    Encode(String),
 }
 
 impl core::fmt::Display for PhotoError {
@@ -74,6 +76,7 @@ impl core::fmt::Display for PhotoError {
             PhotoError::TooLarge(pixels) => {
                 write!(f, "photo decode refused: {pixels} pixels above policy")
             }
+            PhotoError::Encode(cause) => write!(f, "photo encode failed: {cause}"),
         }
     }
 }
@@ -474,6 +477,48 @@ pub fn format_of_ext(ext: &str) -> ImageFormat {
     }
 }
 
+/// Bounded JPEG re-encode of a decoded frame for model consumers (L2
+/// DeepVision input, #70A): thumbnail to `max_side` on the long edge
+/// (aspect preserved via `imageops::thumbnail`, already the project's
+/// downscale primitive) then JPEG at `quality` (1..=100, clamped). The
+/// output allocation is bounded by the thumbnail dimensions; a frame
+/// whose layout fails to wrap rgb bytes degrades to a `PhotoError`
+/// rather than encoding anyway.
+pub fn frame_jpeg_bounded(
+    frame: &PhotoFrame,
+    max_side: u32,
+    quality: u8,
+) -> Result<Vec<u8>, PhotoError> {
+    let quality = quality.clamp(1, 100);
+    let max_side = max_side.max(1);
+    let Some(raw) = RgbImage::from_raw(frame.width(), frame.height(), frame.rgb().to_vec()) else {
+        return Err(PhotoError::Encode(
+            "frame rgb layout does not wrap its dimensions".into(),
+        ));
+    };
+    // Downscale only: a frame already within the cap re-encodes as-is
+    // (no upscale — model inputs never get enlarged).
+    let (w, h) = (frame.width(), frame.height());
+    let thumb = if w.max(h) <= max_side {
+        raw
+    } else {
+        let scale = f64::from(max_side) / f64::from(w.max(h));
+        let tw = ((f64::from(w) * scale).round() as u32).max(1);
+        let th = ((f64::from(h) * scale).round() as u32).max(1);
+        thumbnail(&raw, tw, th)
+    };
+    let mut bytes = Vec::new();
+
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(
+        std::io::Cursor::new(&mut bytes),
+        quality,
+    );
+    match encoder.encode_image(&thumb) {
+        Ok(()) => Ok(bytes),
+        Err(e) => Err(PhotoError::Encode(format!("jpeg re-encode failed: {e}"))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -512,6 +557,55 @@ mod tests {
         let path = dir.join(name);
         rgb.save_with_format(&path, ImageFormat::Jpeg).unwrap();
         path
+    }
+
+    #[test]
+    fn frame_jpeg_bounded_aspect_and_caps() {
+        let dir = tmp_dir("frame-jpeg");
+        // long-edge landscape 1600×400 → thumbnail keeps aspect ≤ 512.
+        let mut rgb = RgbImage::new(1600, 400);
+        for (x, y, px) in rgb.enumerate_pixels_mut() {
+            let level = ((x + y) % 256) as u8;
+            *px = image::Rgb([level, 40, level / 2]);
+        }
+        let path = dir.join("wide.jpg");
+        rgb.save_with_format(&path, ImageFormat::Jpeg).unwrap();
+        let frame = PhotoFrame::decode(&path).expect("wide frame decodes");
+        let bytes = frame_jpeg_bounded(&frame, 512, 85).expect("bounded encode");
+        let decoded = image::ImageReader::new(std::io::Cursor::new(&bytes[..]))
+            .with_guessed_format()
+            .unwrap()
+            .decode()
+            .expect("re-encoded jpeg decodes");
+        let (w, h) = (decoded.width(), decoded.height());
+        assert!(
+            w <= 512 && h <= 512,
+            "thumbnail caps the long edge ({w}×{h})"
+        );
+        assert_eq!(
+            w * 400,
+            h * 1600,
+            "aspect preserved by the bounded thumbnail"
+        );
+        // tiny frame short-circuits resize (no upscale) and still encodes
+        let small = dir.join("tiny.jpg");
+        let mut tiny_rgb = RgbImage::new(4, 3);
+        tiny_rgb.put_pixel(1, 1, image::Rgb([9, 200, 40]));
+        tiny_rgb
+            .save_with_format(&small, ImageFormat::Jpeg)
+            .unwrap();
+        let tiny_frame = PhotoFrame::decode(&small).expect("tiny frame decodes");
+        let tiny_bytes = frame_jpeg_bounded(&tiny_frame, 512, 85).expect("tiny encodes");
+        let tiny_out = image::ImageReader::new(std::io::Cursor::new(&tiny_bytes[..]))
+            .with_guessed_format()
+            .unwrap()
+            .decode()
+            .unwrap();
+        assert_eq!((tiny_out.width(), tiny_out.height()), (4, 3));
+        // absurd quality clamps into the legal band instead of erroring
+        let clamped = frame_jpeg_bounded(&frame, 64, 0);
+        let clamped2 = frame_jpeg_bounded(&frame, 64, 255);
+        assert!(clamped.is_ok() && clamped2.is_ok());
     }
 
     fn write_png(

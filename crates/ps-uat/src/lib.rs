@@ -74,6 +74,21 @@ fn inject_model_env(cmd: &mut std::process::Command) {
     }
 }
 
+/// L2 DeepVision passthrough for gated E2E scenarios: when
+/// `PS_UAT_L2_DIR` is set (points at the vlm-lamacpp artifact dir, with
+/// llama-server + gguf + mmproj), children get `PS_L2=1` +
+/// `PS_L2_MODEL_DIR` so the ingest lane really runs the VLM. Scenarios
+/// whose artifacts are absent leave this unset → VLM never spawns, so
+/// the scenario set stays green everywhere.
+fn inject_l2_env(cmd: &mut std::process::Command) {
+    if let Some(dir) = std::env::var_os("PS_UAT_L2_DIR")
+        && !dir.is_empty()
+    {
+        cmd.env("PS_L2", "1");
+        cmd.env("PS_L2_MODEL_DIR", dir);
+    }
+}
+
 /// Spawns the real daemon pair bound to `data_dir` and blocks (bounded)
 /// until the query endpoint answers a Ping. Dropping the guard kills the
 /// whole tree.
@@ -108,6 +123,7 @@ pub fn spawn_pair(data_dir: &Path) -> Result<Daemons, String> {
         cmd.arg(data_dir.join("uat.toml"));
         cmd.env("PS_INDEXD_ENDPOINT", &index_endpoint);
         inject_model_env(cmd);
+        inject_l2_env(cmd);
     })
     .wrap(JobObject)
     .spawn()
@@ -118,6 +134,7 @@ pub fn spawn_pair(data_dir: &Path) -> Result<Daemons, String> {
         cmd.arg(data_dir.join("uat.toml"));
         cmd.env("PS_INDEXD_ENDPOINT", &index_endpoint);
         inject_model_env(cmd);
+        inject_l2_env(cmd);
     })
     .wrap(JobObject)
     .spawn()
@@ -156,6 +173,7 @@ pub fn spawn_indexd(
         cmd.arg(data_dir.join("uat.toml"));
         cmd.env("PS_INDEXD_ENDPOINT", indexd_endpoint);
         inject_model_env(cmd);
+        inject_l2_env(cmd);
     })
     .wrap(JobObject)
     .spawn()

@@ -12,6 +12,22 @@ use ps_ipc::{Response, ServerShutdown, serve_until};
 use ps_config::{IndexConfig, WatchPolicy};
 use ps_fs::WatchMode;
 
+/// Fail-closed on an explicit-but-missing config path (same contract as
+/// the split daemons): a silent default would materialize a relative
+/// CWD `data/` index tree.
+fn load_config() -> anyhow::Result<ps_config::Config> {
+    let path = std::env::args_os().nth(1).map(std::path::PathBuf::from);
+    if let Some(path) = &path
+        && !path.try_exists().unwrap_or(false)
+    {
+        anyhow::bail!(
+            "config file not found: {} (daemon refuses to fall back to a CWD-relative data dir)",
+            path.display()
+        );
+    }
+    ps_config::Config::load(path.as_deref()).context("load config")
+}
+
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
@@ -37,6 +53,7 @@ fn index_service_config(index: &IndexConfig) -> IndexServiceConfig {
             debounce_quiet: std::time::Duration::from_millis(index.debounce_quiet_ms),
             debounce_max: std::time::Duration::from_millis(index.debounce_max_ms),
             reconcile_cadence: std::time::Duration::from_secs(index.reconcile_cadence_secs),
+            l2: index.l2 || matches!(std::env::var(ps_engine::L2_GATE_ENV).as_deref(), Ok("1")),
             ..IndexerConfig::default()
         },
     }
@@ -44,13 +61,7 @@ fn index_service_config(index: &IndexConfig) -> IndexServiceConfig {
 
 fn main() -> anyhow::Result<()> {
     init_tracing();
-    let config = ps_config::Config::load(
-        std::env::args_os()
-            .nth(1)
-            .map(std::path::PathBuf::from)
-            .as_deref(),
-    )
-    .context("load config")?;
+    let config = load_config()?;
     let engine = std::sync::Arc::new(
         Engine::open(&config.data.data_dir)
             .map_err(|e| anyhow::anyhow!("open engine planes: {e}"))

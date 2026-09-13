@@ -215,6 +215,78 @@ fn e2e_indexd_restart_recovery() {
     let _ = restarted.wait();
 }
 
+/// Scenario 5 (L2 DeepVision lanes, ADR-MODEL-005 §70A): artifact-gated
+/// real pipeline — opt in by setting `PS_UAT_L2_DIR` to the vlm-lamacpp
+/// artifact dir (nextest env). The whole pair runs with `PS_L2=1`, the
+/// ingest lane produces one VLM caption content-doc per photo (the
+/// no-L2 baseline lands 2 content docs over this 2-fixture corpus), and
+/// searching the caption corpus still answers with real display names.
+#[test]
+fn e2e_l2_caption_pipeline() {
+    let Some(l2_dir) = std::env::var_os("PS_UAT_L2_DIR").filter(|d| !d.is_empty()) else {
+        eprintln!("skip: PS_UAT_L2_DIR not set (vlm artifacts unavailable)");
+        return;
+    };
+    let dir = std::path::PathBuf::from(&l2_dir);
+    let server_exes = [
+        dir.join("llama-server.exe"),
+        dir.join("bin").join("llama-server.exe"),
+        dir.join("llama-server"),
+        dir.join("bin").join("llama-server"),
+    ];
+    if !server_exes.iter().any(|p| p.is_file()) {
+        eprintln!("skip: llama-server binary absent in PS_UAT_L2_DIR");
+        return;
+    }
+    let data_dir = uat_root("l2-caption");
+    let daemons = spawn_pair(&data_dir).expect("spawn pair with L2 env");
+    assert_ne!(
+        daemons.indexd_pid, daemons.queryd_pid,
+        "two distinct processes"
+    );
+
+    let root_abs = fixture_photo_dir();
+    let response = request(&daemons.query_endpoint, Duration::from_secs(10), || {
+        Request::AddRoot {
+            root: root_abs.to_string_lossy().into_owned(),
+            label: "l2-caption".to_owned(),
+        }
+    })
+    .expect("AddRoot reaches indexd via the queryd forward");
+    assert!(
+        matches!(response, Response::Ack { .. }),
+        "AddRoot ack, got {response:?}"
+    );
+
+    // Full pipeline incl. the L2 describe per photo: bounded but generous
+    // (cold llama-server start + 2 captions inside 90s+120s windows).
+    wait_converged(&daemons.query_endpoint, Duration::from_secs(90)).expect("pipeline converges");
+    let status = wait_docs(&daemons.query_endpoint, 4, Duration::from_secs(180))
+        .expect("pipeline (OCR + BGE + VLM) lands all docs");
+    assert_eq!(status.object_docs, 2, "two photos → two object docs");
+    assert!(
+        status.content_docs >= 4,
+        "the no-L2 baseline is 2 content docs; L2 adds one caption doc per photo: {status:?}"
+    );
+
+    let response = request(&daemons.query_endpoint, Duration::from_secs(20), || {
+        Request::Search {
+            query: "斑马".to_owned(),
+            top_k: 10,
+        }
+    })
+    .expect("search responds");
+    let Response::SearchFound { hits, .. } = response else {
+        panic!("search must return SearchFound, got {response:?}");
+    };
+    assert!(!hits.is_empty(), "斑马 must hit: hits={hits:?}");
+    assert!(
+        hits.iter()
+            .all(|hit| !hit.name.is_empty() && hit.name != "(undisplayable)"),
+        "every hit must display a real name (ghost policy): hits={hits:?}"
+    );
+}
+
 /// Scenario hypothesis-check: the harness cleanup provably terminates the
 /// whole tree (no orphaned daemons outlive the guard).
 #[test]

@@ -56,6 +56,20 @@ impl Drop for OcrBatchGuard {
 /// Per-file segment cap: bounds one file's index footprint and keeps a
 /// single file's ops comfortably below the backend batch cap.
 pub const MAX_SEGMENTS_PER_FILE: usize = 4_096;
+/// L2 caption input bound (ADR-MODEL-005 §5 VLM bench geometry): long-edge
+/// 512 keeps each describe near the warm E2E curve; the frame is encoded
+/// once per photo, decoded exactly once upstream.
+const L2_JPEG_MAX_SIDE: u32 = 512;
+/// JPEG quality for the caption input (85 ≈ visually lossless for the
+/// 512px thumb; visual quality steering stays here, not at call sites).
+const L2_JPEG_QUALITY: u8 = 85;
+/// Caption admission cap: VLMs must not win an unbounded segment; 720
+/// bytes ≈ 240 CJK chars at the engine-wide UTF-8 truncation point.
+const L2_CAPTION_MAX_BYTES: usize = 720;
+/// Caption prompt (ADR-MODEL-005 §70A search-grade wording): one sentence,
+/// main subject + scene, no text transcription (OCR owns text), no preamble.
+const L2_CAPTION_PROMPT: &str =
+    "用一句简短的中文描述这张照片的主要内容与场景；不要转写图中的文字，不要任何前缀或解释。";
 /// L1 concept-plane width: COCO-80 label table (one canonical segment per
 /// admitted class; the highest-scoring det wins the slot).
 const PICO_CLASSES: usize = ps_model::det::PICO_DET_LABELS.len();
@@ -199,6 +213,14 @@ pub struct IndexerConfig {
     /// L1 detection admission floor (bench groove, ADR-MODEL-005 §4c):
     /// dets below this stay out of the searchable concept segments.
     pub l1_min_score: f32,
+    /// 3F L2 DeepVision caption plane (ADR-MODEL-005 §70A): one VLM
+    /// caption segment per photo. Off by default (default run state is
+    /// L0+L1); effective only when the engine handed in a ModelPlane
+    /// with a live (or spawnable) VLM plane. The VLM subprocess is the
+    /// most expensive lane — respect the DeepVisionBudget contract by
+    /// never enabling this lane on the initial critical path without a
+    /// deliberate config.
+    pub l2: bool,
 }
 
 impl Default for IndexerConfig {
@@ -231,6 +253,9 @@ impl Default for IndexerConfig {
             // gated by artifact presence in the engine engine plane.
             l1: true,
             l1_min_score: ps_model::det::PICO_DET_MIN_SCORE,
+            // L2 DeepVision (#70A): off by default — the default run
+            // state is L0+L1; opt in via [index].l2 or the PS_L2 env.
+            l2: false,
         }
     }
 }
@@ -269,6 +294,9 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     /// 3F L1 fault counter: detector runtime failures degrade the concept
     /// lane of one photo (OCR lane unaffected).
     l1_errors: AtomicU64,
+    /// 3F L2 fault counter: VLM describe failures degrade the caption
+    /// lane of one photo (OCR/L1 lanes unaffected).
+    l2_errors: AtomicU64,
     /// Batch 3E speech lane (VAD + Dolphin-CTC); `None` keeps audio files
     /// metadata-only with zero session cost (artifacts absent or gated).
     speech: Option<Arc<crate::SpeechPlane>>,
@@ -338,6 +366,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 l1: config.l1,
                 #[allow(clippy::manual_clamp)]
                 l1_min_score: config.l1_min_score.max(0.0).min(1.0),
+                l2: config.l2,
             },
             pending: Mutex::new(Pending::default()),
             reconcile_requested: AtomicBool::new(false),
@@ -358,6 +387,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             speech_errors: AtomicU64::new(0),
             ocr_errors: AtomicU64::new(0),
             l1_errors: AtomicU64::new(0),
+            l2_errors: AtomicU64::new(0),
             #[cfg(test)]
             sweep_forced: std::sync::atomic::AtomicBool::new(false),
         }
@@ -1131,11 +1161,15 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     }
                 };
                 if let Some(frame) = &rgb_frame {
-                    let (ocr_segs, concept_segs) = self.photo_segments(&ext, frame);
-                    if !(ocr_segs.is_empty() && concept_segs.is_empty()) {
-                        let mut segments = Vec::with_capacity(ocr_segs.len() + concept_segs.len());
+                    let (ocr_segs, concept_segs, caption_segs) = self.photo_segments(&ext, frame);
+                    if !(ocr_segs.is_empty() && concept_segs.is_empty() && caption_segs.is_empty())
+                    {
+                        let mut segments = Vec::with_capacity(
+                            ocr_segs.len() + concept_segs.len() + caption_segs.len(),
+                        );
                         segments.extend(ocr_segs.iter().cloned());
                         segments.extend(concept_segs.iter().cloned());
+                        segments.extend(caption_segs.iter().cloned());
                         let out = self.segment_docs_tail(
                             plan,
                             &object_doc,
@@ -1340,14 +1374,15 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         &self,
         ext: &str,
         frame: &ps_media::photo::PhotoFrame,
-    ) -> (Vec<String>, Vec<String>) {
+    ) -> (Vec<String>, Vec<String>, Vec<String>) {
         let Some(models) = self.models.as_ref() else {
-            return (Vec::new(), Vec::new());
+            return (Vec::new(), Vec::new(), Vec::new());
         };
         let ocr_live = self.config.ocr && models.ocr.is_some();
         let l1_live = self.config.l1 && models.det.is_some();
-        if !ocr_live && !l1_live || !ps_media::photo::is_photo_ext(ext) {
-            return (Vec::new(), Vec::new());
+        let l2_live = self.config.l2 && models.vlm.is_some();
+        if (!ocr_live && !l1_live && !l2_live) || !ps_media::photo::is_photo_ext(ext) {
+            return (Vec::new(), Vec::new(), Vec::new());
         }
         let (w, h, rgb) = (frame.width(), frame.height(), frame.rgb());
         let ocr_segs = if ocr_live {
@@ -1388,7 +1423,68 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         } else {
             Vec::new()
         };
-        (ocr_segs, concept_segs)
+        let caption_segs = if l2_live {
+            self.l2_caption(ext, frame)
+        } else {
+            Vec::new()
+        };
+        (ocr_segs, concept_segs, caption_segs)
+    }
+
+    /// L2 DeepVision caption lane (ADR-MODEL-005 §70A): one bounded JPEG
+    /// of the already-decoded frame (no second file decode) into the lazy
+    /// VLM session; the trimmed answer becomes ONE searchable segment.
+    /// Degrades per-photo on any failure (never panics the daemon); the
+    /// caption does NOT join the calibrated OCR-text vector feed.
+    fn l2_caption(&self, ext: &str, frame: &ps_media::photo::PhotoFrame) -> Vec<String> {
+        let Some(models) = self.models.as_ref() else {
+            return Vec::new();
+        };
+        let Some(plane) = models.vlm.as_ref() else {
+            return Vec::new();
+        };
+        if !ps_media::photo::is_photo_ext(ext) {
+            return Vec::new();
+        }
+        let Some(session) = plane.session() else {
+            // Gate off / artifacts absent / spawn failed: memoized plane
+            // state — no per-photo retry storm.
+            return Vec::new();
+        };
+        let jpeg =
+            match ps_media::photo::frame_jpeg_bounded(frame, L2_JPEG_MAX_SIDE, L2_JPEG_QUALITY) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    self.l2_errors.fetch_add(1, Ordering::Relaxed);
+                    tracing::debug!(error = %e, "l2 jpeg encode failed");
+                    return Vec::new();
+                }
+            };
+        let mut describer = match session.lock() {
+            Ok(describer) => describer,
+            Err(poisoned) => {
+                self.l2_errors.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(error = %poisoned, "l2 session poisoned");
+                poisoned.into_inner()
+            }
+        };
+        match describer.describe(&jpeg, L2_CAPTION_PROMPT) {
+            Ok(caption) => {
+                let trimmed = caption.trim();
+                if trimmed.is_empty() {
+                    // A model that answers nothing yields no segment (not
+                    // an error — greedy(header-only) engines may stall).
+                    Vec::new()
+                } else {
+                    vec![crate::truncate_utf8(trimmed, L2_CAPTION_MAX_BYTES).to_owned()]
+                }
+            }
+            Err(e) => {
+                self.l2_errors.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(error = %e, "l2 describe failed");
+                Vec::new()
+            }
+        }
     }
 
     /// L1 concept lane: run the elected detector and turn admitted dets
@@ -3018,10 +3114,158 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
     ///
     /// `root` is the caller-owned scan root; internal stores live in an
     /// independent tmp dir.
+    /// Stub describer: one fake engine for the L2 caption lane — counts
+    /// describe() calls per process and either answers a fixed caption or
+    /// fails with a structured runtime error. No subprocess, deterministic.
+    struct FakeVlm {
+        calls: std::sync::atomic::AtomicU64,
+        fail: bool,
+    }
+
+    impl FakeVlm {
+        #[allow(dead_code)]
+        fn new(fail: bool) -> Self {
+            Self {
+                calls: std::sync::atomic::AtomicU64::new(0),
+                fail,
+            }
+        }
+    }
+
+    impl ps_model::vlm::VlmDescriber for FakeVlm {
+        fn describe(&mut self, image_jpeg: &[u8], _prompt: &str) -> ps_model::ModelResult<String> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            assert!(
+                !image_jpeg.is_empty(),
+                "caption input must carry jpeg bytes"
+            );
+            if self.fail {
+                Err(ps_model::ModelError::Runtime(
+                    "fake vlm harness failure".into(),
+                ))
+            } else {
+                Ok("三只斑马在草地上奔跑".to_owned())
+            }
+        }
+        fn engine_name(&self) -> &'static str {
+            "fake-vlm"
+        }
+        fn ready(&mut self) -> bool {
+            true
+        }
+        fn stop(&mut self) {}
+    }
+
+    /// Small test photo frame (real decode; the caption lane takes the
+    /// frame once and re-encodes internally).
+    fn small_photo_frame() -> ps_media::photo::PhotoFrame {
+        let dir = tmp_dir("l2-caption", "frame-gen");
+        let path = dir.join("frame.jpg");
+        use ps_media::photo::test_image;
+        test_image(64, 48, 190)
+            .save_with_format(&path, ps_media::photo::format_of_ext("jpg"))
+            .expect("test jpeg encodes");
+        ps_media::photo::PhotoFrame::decode(&path).expect("test jpeg decodes")
+    }
+
+    // The whole L2 caption-lane contract, sequential in one test so the
+    // process-wide `set_vlm_override` slot never races other tests:
+    // gate off → zero VLM touches; gate on → caption flows; stub error →
+    // photo degrades caption-free; memoized failure → no respawn loop.
+    timed_test!(l2_caption_lane_gates_flows_and_degrades, 30, {
+        use crate::indexer::L2_CAPTION_MAX_BYTES;
+
+        let root = tmp_dir("l2-caption", "root");
+        let frame = small_photo_frame();
+
+        // The engine slot receives the shared stub; only this test owns it.
+        let stub_fail = Box::new(FakeVlm::new(false));
+        assert!(
+            crate::set_vlm_override(stub_fail),
+            "this test is the only L2-stub consumer in the binary"
+        );
+
+        // Phase 1 — config gate off: the lane never even asks the plane,
+        // so the stub must stay untouched.
+        {
+            let Some((indexer, _plane)) = make_ocr_indexer(
+                "l2-off",
+                &root,
+                false,
+                false,
+                Some(Arc::new(crate::VlmPlane::new())),
+            ) else {
+                panic!("disableable harness: this test needs no real artifacts");
+            };
+            let (ocr, concept, caption) = indexer.photo_segments("jpg", &frame);
+            assert!(ocr.is_empty() && concept.is_empty() && caption.is_empty());
+        }
+
+        // Phase 2 — gate on, healthy stub: one caption segment flows,
+        // byte-capped to the engine-wide truncation point.
+        {
+            let Some((indexer, _plane)) = make_ocr_indexer(
+                "l2-on",
+                &root,
+                false,
+                true,
+                Some(Arc::new(crate::VlmPlane::new())),
+            ) else {
+                panic!("disableable harness: this test needs no real artifacts");
+            };
+            let (_, _, caption) = indexer.photo_segments("jpg", &frame);
+            assert_eq!(caption, vec!["三只斑马在草地上奔跑".to_owned()]);
+
+            // Non-photo extension: lane is photo-only even when live.
+            let (_, _, caption_png) = indexer.photo_segments("txt", &frame);
+            assert!(caption_png.is_empty());
+        }
+
+        // Phase 3 — stub failure: the photo degrades caption-free; the
+        // OCR/L1 lanes (`None` here) are structurally unaffected.
+        // Replace the override with the failing stub AFTER phase 2 took
+        // the healthy one out of the slot.
+        assert!(crate::set_vlm_override(Box::new(FakeVlm::new(true))));
+        {
+            let failing_plane = Arc::new(crate::VlmPlane::new());
+            let Some((indexer, _)) = make_ocr_indexer(
+                "l2-err",
+                &root,
+                false,
+                true,
+                Some(Arc::clone(&failing_plane)),
+            ) else {
+                panic!("disableable harness: this test needs no real artifacts");
+            };
+            let (_, _, caption) = indexer.photo_segments("jpg", &frame);
+            assert!(caption.is_empty(), "error stub must yield no caption");
+
+            // The stub session itself spawned fine — describe failures do
+            // not tear the session down and must not re-spawn it.
+            let first = failing_plane.session();
+            let second = failing_plane.session();
+            assert!(first.is_some(), "stub session survives describe failures");
+            assert!(
+                first.zip(second).is_some_and(|(a, b)| Arc::ptr_eq(&a, &b)),
+                "no respawn loop after describe failures"
+            );
+        }
+
+        // Byte cap: a caption at the truncation boundary stays on a char
+        // boundary and never exceeds the cap.
+        let long_caption = "斑马".repeat(400);
+        let capped = crate::truncate_utf8(&long_caption, L2_CAPTION_MAX_BYTES);
+        assert!(capped.len() <= L2_CAPTION_MAX_BYTES);
+        assert!(capped.is_char_boundary(capped.len()));
+    });
+
     fn make_ocr_indexer(
         name: &str,
         root: &Path,
         ocr_on: bool,
+        l2_on: bool,
+        vlm_plane: Option<std::sync::Arc<crate::VlmPlane>>,
     ) -> Option<(
         Indexer<ObjBackend, ContentBackend>,
         std::sync::Arc<crate::ModelPlane>,
@@ -3055,6 +3299,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             bge: Arc::new(Mutex::new(bge)),
             vectors: Arc::new(store),
             det: det.map(std::sync::Mutex::new),
+            vlm: vlm_plane,
         });
         let indexer = Indexer::new(
             1,
@@ -3068,6 +3313,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             IndexerConfig {
                 debounce_quiet: std::time::Duration::from_millis(50),
                 debounce_max: std::time::Duration::from_millis(200),
+                l2: l2_on,
                 ..IndexerConfig::default()
             },
             Some(Arc::clone(&plane)),
@@ -3172,7 +3418,8 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
 
     timed_test!(photo_ocr_text_becomes_lexical_segments_and_body, 120, {
         let root = tmp_dir("ocr-plane", "root");
-        let Some((indexer, model_plane)) = make_ocr_indexer("ocr-plane", &root, true) else {
+        let Some((indexer, model_plane)) = make_ocr_indexer("ocr-plane", &root, true, false, None)
+        else {
             eprintln!("skip: ppocr/bge artifacts missing");
             return;
         };
@@ -3235,7 +3482,8 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
 
     timed_test!(photo_ocr_body_lands_object_vector_row, 120, {
         let root = tmp_dir("ocr-vector", "root");
-        let Some((indexer, model_plane)) = make_ocr_indexer("ocr-vector", &root, true) else {
+        let Some((indexer, model_plane)) = make_ocr_indexer("ocr-vector", &root, true, false, None)
+        else {
             eprintln!("skip: ppocr/bge artifacts missing");
             return;
         };
@@ -3271,7 +3519,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         // must degrade the TEXT lane only; when the L1 detector artifact
         // ships in too (3F), the concept lane keeps photos searchable.
         let root = tmp_dir("ocr-off", "root");
-        let Some((indexer, _plane)) = make_ocr_indexer("ocr-off", &root, false) else {
+        let Some((indexer, _plane)) = make_ocr_indexer("ocr-off", &root, false, false, None) else {
             eprintln!("skip: ppocr/bge artifacts missing");
             return;
         };
@@ -3319,7 +3567,8 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         // A separate root bleeds NTFS case-insensitive name collision
         // (plain.jpg and PLAIN.JPG cannot coexist via plain Win32 calls).
         let root_up = tmp_dir("ocr-off-up", "root");
-        let Some((up_indexer, _)) = make_ocr_indexer("ocr-off-up", &root_up, false) else {
+        let Some((up_indexer, _)) = make_ocr_indexer("ocr-off-up", &root_up, false, false, None)
+        else {
             return;
         };
         let _upper = sample_photo(&root_up, "PLAIN.JPG");

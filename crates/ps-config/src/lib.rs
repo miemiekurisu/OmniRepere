@@ -77,6 +77,10 @@ pub struct IndexConfig {
     pub debounce_max_ms: u64,
     /// Periodic full reconcile cadence.
     pub reconcile_cadence_secs: u64,
+    /// 3F L2 DeepVision caption plane on/off (ADR-MODEL-005 §70A). The
+    /// default run state is L0+L1: L2 stays off unless this flag (or the
+    /// `PS_L2` env lever) enables it, and artifacts gate at the engine.
+    pub l2: bool,
 }
 
 impl Default for IndexConfig {
@@ -89,6 +93,7 @@ impl Default for IndexConfig {
             debounce_quiet_ms: 3_000,
             debounce_max_ms: 30_000,
             reconcile_cadence_secs: 3_600,
+            l2: false,
         }
     }
 }
@@ -150,6 +155,9 @@ struct FileIndex {
     debounce_quiet_ms: Option<u64>,
     debounce_max_ms: Option<u64>,
     reconcile_cadence_secs: Option<u64>,
+    /// L2 DeepVision caption plane (ADR-MODEL-005 §70A); artifacts still
+    /// gate at the engine (absent → lane off regardless).
+    l2: Option<bool>,
 }
 
 impl Config {
@@ -248,6 +256,7 @@ impl Config {
             .reconcile_cadence_secs
             .unwrap_or(cfg.reconcile_cadence_secs)
             .clamp(MIN_RECONCILE_CADENCE_SECS, MAX_RECONCILE_CADENCE_SECS);
+        cfg.l2 = file.l2.unwrap_or(cfg.l2);
         Ok(cfg)
     }
 }
@@ -282,6 +291,20 @@ mod tests {
             .unwrap();
         assert_eq!(cfg.ipc.endpoint_name, "foo");
         assert_eq!(cfg.data.data_dir, PathBuf::from("D:/idx"));
+    }
+
+    #[test]
+    fn parse_l2_flag_absent_defaults_off() {
+        let cfg = Config::parse("[data]\ndata_dir = \"D:/idx\"\n").unwrap();
+        assert!(!cfg.index.l2);
+    }
+
+    #[test]
+    fn parse_l2_flag_true_and_false() {
+        let on = Config::parse("[index]\nl2 = true\n").unwrap();
+        let off = Config::parse("[index]\nl2 = false\n").unwrap();
+        assert!(on.index.l2);
+        assert!(!off.index.l2);
     }
 
     #[test]

@@ -103,6 +103,15 @@ pub fn set_model_dir_override(dir: PathBuf) -> bool {
 const OCR_GATE_ENV: &str = "PS_OCR";
 /// Env override for OCR artifact dir (tests pin the ppocrv4 dump).
 const OCR_DIR_ENV: &str = "PS_OCR_MODEL_DIR";
+/// L2 DeepVision lever (ADR-MODEL-005 §70A): the VLM subprocess only ever
+/// spawns when `PS_L2=1` (or the config-file [index].l2 flag routes through
+/// the daemon mapping). Absent/unset = default run state L0+L1, zero VLM
+/// cost — heavy models never load merely because artifacts exist.
+pub const L2_GATE_ENV: &str = "PS_L2";
+/// Env override for the L2 artifact dir containing `llama-server(.exe)`,
+/// the text model gguf and the mmproj gguf. Default: `model/vlm` under the
+/// artifact root (PS_MODEL_DIR / data_dir/model).
+pub const L2_DIR_ENV: &str = "PS_L2_MODEL_DIR";
 /// OCR session thread budget (ORT intra-op, ADR-MODEL-002 thread curve):
 /// default 4 keeps OCR fast while leaving cores for queries/maintenance;
 /// `PS_OCR_THREADS=N` overrides, clamped to 1..=8.
@@ -320,6 +329,192 @@ pub struct ModelPlane {
     /// 3F L1 look-once detector (elected PicoDet-S-416). `None` keeps
     /// photos concept-free; session serialized behind the Mutex.
     pub det: Option<std::sync::Mutex<ps_model::det::PicoDet>>,
+    /// 3F L2 DeepVision plane (ADR-MODEL-005 §70A): lazy VLM session —
+    /// the `llama-server` subprocess spawns on the FIRST caption ask
+    /// (never merely because artifacts exist), failures memoize so a
+    /// broken artifact dir cannot hot-loop spawns. `None` (query plane)
+    /// keeps the lane unreachable.
+    pub vlm: Option<Arc<VlmPlane>>,
+}
+
+/// Serialized VLM session handle: one subprocess engine per engine
+/// (ModelPool discipline); describes serialize behind the mutex.
+pub type VlmSession = Arc<std::sync::Mutex<Box<dyn ps_model::vlm::VlmDescriber + Send>>>;
+
+/// Lazily-spawned serialized VLM session plane. One subprocess engine per
+/// engine (ModelPool discipline); describes serialize behind the inner
+/// mutex; the spawn attempt happens once per engine lifetime.
+pub struct VlmPlane {
+    session: std::sync::Mutex<Option<VlmSession>>,
+    spawn_attempted: AtomicBool,
+}
+
+impl Default for VlmPlane {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VlmPlane {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            session: std::sync::Mutex::new(None),
+            spawn_attempted: AtomicBool::new(false),
+        }
+    }
+
+    /// Returns the live session, spawning once on first request. `None`
+    /// when: gate off (`PS_L2` unset), artifacts absent/invalid, engine
+    /// startup failed — all memoized for the engine's lifetime.
+    pub fn session(&self) -> Option<VlmSession> {
+        if let Some(live) = self
+            .session
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            return Some(Arc::clone(live));
+        }
+        if self
+            .spawn_attempted
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return None;
+        }
+        let mut guard = self.session.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(live) = guard.as_ref() {
+            return Some(Arc::clone(live));
+        }
+        if self
+            .spawn_attempted
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return None;
+        }
+        self.spawn_attempted
+            .store(true, std::sync::atomic::Ordering::Release);
+        match open_vlm_session() {
+            Some(describer) => {
+                let arc: VlmSession = Arc::new(std::sync::Mutex::new(describer));
+                *guard = Some(Arc::clone(&arc));
+                Some(arc)
+            }
+            None => None,
+        }
+    }
+}
+
+impl std::fmt::Debug for VlmPlane {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VlmPlane")
+            .field("spawned", &self.spawn_attempted)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Test wiring: inject a describer stub, bypassing the subprocess and
+/// the `PS_L2` gate (first-wins like the model-dir override). `take()`
+/// hands the stub out exactly once per process.
+static VLM_OVERRIDE: std::sync::Mutex<Option<Box<dyn ps_model::vlm::VlmDescriber + Send>>> =
+    std::sync::Mutex::new(None);
+pub fn set_vlm_override(describer: Box<dyn ps_model::vlm::VlmDescriber + Send>) -> bool {
+    let mut slot = VLM_OVERRIDE.lock().unwrap_or_else(|p| p.into_inner());
+    if slot.is_none() {
+        *slot = Some(describer);
+        true
+    } else {
+        false
+    }
+}
+
+/// Resolves and opens the L2 engine once. The override stub wins; then
+/// the gate must be armed (`PS_L2=1`); then artifact resolution:
+/// `PS_L2_MODEL_DIR` first, else `model/vlm` under the artifact root.
+fn open_vlm_session() -> Option<Box<dyn ps_model::vlm::VlmDescriber + Send>> {
+    // Test stub wins and takes over the engine slot; a cell swap is
+    // exact-once (set None back so a second engine in this process gets
+    // its own resolution path).
+    if let Some(stub) = VLM_OVERRIDE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take()
+    {
+        return Some(stub);
+    }
+    if !std::env::var_os(L2_GATE_ENV).is_some_and(|v| v == "1") {
+        return None;
+    }
+    let root: Option<PathBuf> = {
+        let env_dir = std::env::var_os(MODEL_DIR_ENV).map(std::path::PathBuf::from);
+        match env_dir {
+            Some(dir) => Some(dir),
+            None => MODEL_DIR_OVERRIDE.get().cloned(),
+        }
+    };
+    let dir = std::env::var_os(L2_DIR_ENV)
+        .map(std::path::PathBuf::from)
+        .or_else(|| root.map(|path| path.join("vlm")))?;
+    // Layout tolerance: llama-server may live at the dir root or under a
+    // bin/ subdir (upstream release bundles both shapes).
+    let exe_names: [&str; 2] = if cfg!(windows) {
+        ["llama-server.exe", "bin/llama-server.exe"]
+    } else {
+        ["llama-server", "bin/llama-server"]
+    };
+    let exe = exe_names
+        .iter()
+        .map(|name| dir.join(name))
+        .find(|candidate| candidate.is_file())?;
+    let (model, mmproj) = read_gguf_pair(&dir)?;
+    let cfg = ps_model::vlm::LlamaServerConfig {
+        exe,
+        model,
+        mmproj,
+        ..ps_model::vlm::LlamaServerConfig::default()
+    };
+    match ps_model::vlm::open_vlm(ps_model::vlm::VlmEngineKind::LlamaServer(cfg)) {
+        Ok(describer) => {
+            eprintln!("info: l2 deep vision engine opened");
+            Some(describer)
+        }
+        Err(e) => {
+            eprintln!("warn: l2 deep vision open failed: {e}; caption lane disabled");
+            None
+        }
+    }
+}
+
+/// Picks (text-model, mmproj) from a flat artifact dir: prefer the
+/// ADR-MODEL-005 baseline (Qwen3.5-0.8B + mmproj-F16), fall back to any
+/// deterministic candidate naming so future model swaps need no code.
+fn read_gguf_pair(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let mut entries: Vec<String> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    let mmproj = entries
+        .iter()
+        .find(|name| name.starts_with("mmproj-F16"))
+        .or_else(|| entries.iter().find(|name| name.starts_with("mmproj")))
+        .map(|name| dir.join(name))?;
+    let non_mmproj: Vec<&String> = entries
+        .iter()
+        .filter(|name| name.to_ascii_lowercase().ends_with(".gguf"))
+        .collect();
+    let pick = |needle: &str| {
+        non_mmproj
+            .iter()
+            .find(|name| name.to_ascii_lowercase().contains(needle))
+            .map(|name| dir.join(name))
+    };
+    let model = pick("qwen3.5-0.8b")
+        .or_else(|| pick("qwen3-vl"))
+        .or_else(|| pick("qwen"))
+        .or_else(|| non_mmproj.first().map(|name| dir.join(name)))?;
+    Some((model, mmproj))
 }
 
 /// Query-plane stand-in (ADR-EXEC-002): EngineState is single-writer in
@@ -593,6 +788,10 @@ impl Engine {
                     bge: Arc::clone(bge),
                     vectors: Arc::clone(vectors),
                     det,
+                    // Ingest plane: the lazy VLM session is reachable; the
+                    // sandbox spawns only when the L2 lever + artifacts
+                    // resolve (VlmPlane::session contract).
+                    vlm: Some(Arc::new(VlmPlane::new())),
                 }))
             }
             _ => None,
@@ -673,6 +872,8 @@ impl Engine {
                 bge: Arc::clone(bge),
                 vectors: Arc::clone(vectors),
                 det: None,
+                // Query plane never spawns the ingest-side VLM engine.
+                vlm: None,
             })),
             _ => None,
         };

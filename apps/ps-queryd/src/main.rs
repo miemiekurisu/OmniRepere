@@ -12,15 +12,25 @@ fn init_tracing() {
     tracing_subscriber::fmt().with_env_filter(filter).init();
 }
 
+/// Fail-closed on an explicit-but-missing config path: a silent default
+/// fallback would point the query mirror at a CWD-relative `data/` tree
+/// and quietly mirror the wrong index (UAT spill class of bug).
+fn load_config() -> anyhow::Result<ps_config::Config> {
+    let path = std::env::args_os().nth(1).map(std::path::PathBuf::from);
+    if let Some(path) = &path
+        && !path.try_exists().unwrap_or(false)
+    {
+        anyhow::bail!(
+            "config file not found: {} (query daemon refuses to fall back to a CWD-relative data dir)",
+            path.display()
+        );
+    }
+    ps_config::Config::load(path.as_deref()).context("load config")
+}
+
 fn main() -> anyhow::Result<()> {
     init_tracing();
-    let config = ps_config::Config::load(
-        std::env::args_os()
-            .nth(1)
-            .map(std::path::PathBuf::from)
-            .as_deref(),
-    )
-    .context("load config")?;
+    let config = load_config()?;
     // Query mirror: opens read-only tantivy mirrors + the query-side BGE
     // session. Ingest process absent? Dirty-read semantics (ADR-EXEC-002
     // §2): whatever the last commit produced is queryable.

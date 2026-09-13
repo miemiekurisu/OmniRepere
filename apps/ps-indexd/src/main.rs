@@ -12,6 +12,23 @@ use ps_ipc::{Response, ServerShutdown, serve_until};
 use ps_config::{IndexConfig, WatchPolicy};
 use ps_fs::WatchMode;
 
+/// Config loading, fail-closed on an explicit-but-missing config path:
+/// silently falling back to the default config would materialize a
+/// relative `data/` index tree in the CWD (repo pollution, UAT spill
+/// class of bug). Tests always pass an absolute path that exists.
+fn engine_config() -> anyhow::Result<ps_config::Config> {
+    let path = std::env::args_os().nth(1).map(std::path::PathBuf::from);
+    if let Some(path) = &path
+        && !path.try_exists().unwrap_or(false)
+    {
+        anyhow::bail!(
+            "config file not found: {} (config paths must exist; engine refuses to fall back to a CWD-relative data dir)",
+            path.display()
+        );
+    }
+    ps_config::Config::load(path.as_deref()).context("load config")
+}
+
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
@@ -37,20 +54,22 @@ fn index_service_config(index: &IndexConfig) -> IndexServiceConfig {
             debounce_quiet: std::time::Duration::from_millis(index.debounce_quiet_ms),
             debounce_max: std::time::Duration::from_millis(index.debounce_max_ms),
             reconcile_cadence: std::time::Duration::from_secs(index.reconcile_cadence_secs),
+            l2: l2_enabled(index.l2),
             ..IndexerConfig::default()
         },
     }
 }
 
+/// L2 lever composition (ADR-MODEL-005 §70A): config flag OR the process
+/// env (`PS_L2=1`). The VLM engine stays lazy either way — artifacts and
+/// the plane's spawn-once contract gate the actual subprocess.
+fn l2_enabled(config_flag: bool) -> bool {
+    config_flag || matches!(std::env::var(ps_engine::L2_GATE_ENV).as_deref(), Ok("1"))
+}
+
 fn main() -> anyhow::Result<()> {
     init_tracing();
-    let config = ps_config::Config::load(
-        std::env::args_os()
-            .nth(1)
-            .map(std::path::PathBuf::from)
-            .as_deref(),
-    )
-    .context("load config")?;
+    let config = engine_config()?;
     // Full writer engine: tantivy writers, EngineState single-writer,
     // model planes for the ingest lanes (ADR-EXEC-002).
     let engine = std::sync::Arc::new(

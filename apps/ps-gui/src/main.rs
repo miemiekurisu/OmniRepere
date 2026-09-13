@@ -14,7 +14,16 @@ use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 fn main() -> anyhow::Result<()> {
-    let config = ps_config::Config::load(None)?;
+    // Optional explicit config path (same fail-closed contract as the
+    // daemons): `ps-gui [config.toml]`. Without it the default config is
+    // used — the GUI carries no data authority either way.
+    let config_path = std::env::args_os().nth(1).map(std::path::PathBuf::from);
+    if let Some(path) = &config_path
+        && !path.try_exists().unwrap_or(false)
+    {
+        anyhow::bail!("config file not found: {}", path.display());
+    }
+    let config = ps_config::Config::load(config_path.as_deref())?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Personal Search")
