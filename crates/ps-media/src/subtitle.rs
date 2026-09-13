@@ -639,4 +639,39 @@ mod tests {
             Err(SubtitleError::Unreadable),
         );
     }
+
+    /// Real-video smoke (user-supplied artifact, gitignored): the fixture
+    /// ships no subtitle track, so extraction must end structured — never
+    /// hang, never panic, and finish well inside the ingest budget. When a
+    /// subbed artifact replaces it the assertion stays green (Ok(empty) or
+    /// Ok(lines) both pass); only an unbounded/panicking run can fail this.
+    #[test]
+    fn embedded_lines_real_video_artifact_degrades_structured() {
+        let artifact = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("_tmp/tests/ps-media/video-ffprobe")
+            .join("吸血姬美夕TV26.mp4");
+        if !artifact.is_file() {
+            eprintln!("skip: real-video artifact absent");
+            return;
+        }
+        let Some(backend) = FfmpegSubtitleBackend::discover() else {
+            eprintln!("skip: ffmpeg absent");
+            return;
+        };
+        let started = std::time::Instant::now();
+        let outcome = backend.embedded_lines(&artifact);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "no-subtitle artifact must fail fast (stream-copy route)"
+        );
+        match outcome {
+            Err(SubtitleError::Unreadable) => {} // current fixture: no subtitle stream
+            Ok(lines) => assert!(
+                lines.len() <= SUBTITLE_TEXT_BUDGET_BYTES / 8,
+                "line count stays bounded: {}",
+                lines.len()
+            ),
+            Err(other) => panic!("structured errors only, got: {other:?}"),
+        }
+    }
 }
