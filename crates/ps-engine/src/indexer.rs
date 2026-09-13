@@ -1287,44 +1287,67 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     None,
                 );
             }
-            // 3E speech lane (ADR-MODEL-004): audio files transcribe the
+            // 3E speech lane (ADR-MODEL-004): AUDIO files transcribe the
             // VAD-gated head 60s into ASR-window segments. No vector feed
             // yet — audio vectors ride the same economics review as
             // full-file text vectors.
-            if let Some(segments) = self.speech_segments(&ext, &plan.path) {
-                let out = self.segment_docs_tail(
-                    plan,
-                    &object_doc,
-                    &mut content_ops,
-                    &metadata_record,
-                    old_seg_count,
-                    &segments,
+            if ps_media::audio::is_audio_ext(&ext) {
+                if let Some(segments) = self.speech_segments(&ext, &plan.path) {
+                    let out = self.segment_docs_tail(
+                        plan,
+                        &object_doc,
+                        &mut content_ops,
+                        &metadata_record,
+                        old_seg_count,
+                        &segments,
+                        None,
+                    );
+                    return (out.0, out.1, out.2, out.3, out.4, None);
+                }
+                // Speech lane disengaged: audio degrades metadata-only
+                // (same rules the binary arm applies below).
+                let text = if old_seg_count > 0 {
+                    TextOutcome::Remove
+                } else {
+                    TextOutcome::Nothing
+                };
+                return (
+                    object_doc,
+                    content_ops,
+                    text,
+                    metadata_record(0),
+                    None,
                     None,
                 );
-                return (out.0, out.1, out.2, out.3, out.4, None);
             }
-            // 4B-1/4B-2 video lanes (doc §72): subtitle text first (free
-            // read), then the bounded keyframe sample through the shared
-            // photo pipeline. Either lane ENGAGED marks this upsert final
-            // for the text route — including a budget-failed (empty)
-            // outcome, exact old-path semantics; the binary arm runs only
-            // when both lanes stayed disengaged.
-            {
+            // Video routing (doc §72, user ruling 2026-09-13): embedded
+            // subtitles WIN the text route for free; only when no
+            // subtitle text came home does the bounded audio-track ASR
+            // tail engage ("有字幕索字幕，无字幕靠 ASR"). The keyframe
+            // lane adds L1/L2 visual segments in parallel — NO frame
+            // OCR (screen text is the subtitle/ASR lanes' job). Either
+            // ENGAGED lane marks this upsert final for the text route —
+            // including a degraded (empty) outcome, exact old-path
+            // semantics; the binary arm runs only when every lane stayed
+            // disengaged.
+            if ps_media::video::is_video_ext(&ext) {
                 let mut segments: Vec<String> = Vec::new();
                 let mut engaged = false;
-                let mut vector_text: Option<Vec<String>> = None;
+                let mut subtitle_won = false;
                 if let Some(sub) = self.subtitle_segments(&ext, &plan.path) {
                     engaged = true;
-                    segments.extend(sub);
-                }
-                if let Some((frame_segs, frame_ocr)) =
-                    self.frame_segments_with_ocr(&ext, &plan.path)
-                {
-                    engaged = true;
-                    if !frame_ocr.is_empty() {
-                        vector_text = Some(frame_ocr);
+                    if !sub.is_empty() {
+                        subtitle_won = true;
+                        segments.extend(sub);
                     }
+                }
+                if let Some(frame_segs) = self.frame_segments(&ext, &plan.path) {
+                    engaged = true;
                     segments.extend(frame_segs);
+                }
+                if !subtitle_won && let Some(speech) = self.speech_segments(&ext, &plan.path) {
+                    engaged = true;
+                    segments.extend(speech);
                 }
                 if engaged {
                     let out = self.segment_docs_tail(
@@ -1334,7 +1357,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         &metadata_record,
                         old_seg_count,
                         &segments,
-                        vector_text.as_deref(),
+                        None,
                     );
                     return (out.0, out.1, out.2, out.3, out.4, None);
                 }
@@ -1488,21 +1511,28 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         if !ps_media::photo::is_photo_ext(ext) {
             return (Vec::new(), Vec::new(), Vec::new());
         }
-        self.photo_frame_pipeline(frame)
+        self.photo_frame_pipeline(frame, true)
     }
 
     /// Model pipeline shared by photos and video keyframes (4B-2): the
     /// ext gate belongs to the caller. OCR segments carry the calibrated
     /// vector slice; concept aliases and L2 captions never do (ADR
     /// calibration record). All lanes degrade to empty on failure.
+    ///
+    /// `with_ocr: false` = the video-keyframe route (user ruling
+    /// 2026-09-13): on-screen text comes from the embedded-subtitle lane
+    /// (4B-1) or the audio ASR lane (4B-4); frame OCR is not worth its
+    /// decode cost (hard subtitles defeat low-res keyframe OCR anyway),
+    /// so frames only contribute L1 concepts + L2 captions.
     fn photo_frame_pipeline(
         &self,
         frame: &ps_media::photo::PhotoFrame,
+        with_ocr: bool,
     ) -> (Vec<String>, Vec<String>, Vec<String>) {
         let Some(models) = self.models.as_ref() else {
             return (Vec::new(), Vec::new(), Vec::new());
         };
-        let ocr_live = self.config.ocr && models.ocr.is_some();
+        let ocr_live = with_ocr && self.config.ocr && models.ocr.is_some();
         let l1_live = self.config.l1 && models.det.is_some();
         let l2_live = self.config.l2 && models.vlm.is_some();
         if !ocr_live && !l1_live && !l2_live {
@@ -1821,26 +1851,25 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     }
 
     /// 4B-2 keyframe lane (doc §72): a bounded keyframe sample of the
-    /// video flows through the SHARED photo pipeline (OCR text + L1
-    /// concepts + gated L2 captions — one decode per frame inside
-    /// ps-media). Returns `None` when the lane is disengaged (gate off /
-    /// no live models / no ffmpeg binary) so the caller can fall through;
-    /// engaged runs always answer `Some((segments, ocr_lines))` — the
-    /// bundle keeps the calibrated vector feed populated exclusively
-    /// with OCR text, never concept aliases or captions. Extraction or
-    /// (metadata-only terminal), never a panic.
-    fn frame_segments_with_ocr(
-        &self,
-        ext: &str,
-        path: &Path,
-    ) -> Option<(Vec<String>, Vec<String>)> {
+    /// video flows through the visual part of the shared photo pipeline
+    /// (L1 concepts + gated L2 captions — one decode per frame inside
+    /// ps-media). User ruling 2026-09-13: NO frame OCR — on-screen text
+    /// belongs to the embedded-subtitle lane (4B-1) or the audio ASR
+    /// lane (4B-4); hard subtitles defeat low-res keyframe OCR anyway,
+    /// so scanning frames for text is not worth its cost.
+    /// Returns `None` when the lane is disengaged (gate off / no live
+    /// visual models / no ffmpeg binary) so the caller can fall through;
+    /// engaged runs always answer `Some(segments)`. Extraction or decode
+    /// problems degrade structurally (empty `Some` = metadata-only
+    /// terminal), never a panic.
+    fn frame_segments(&self, ext: &str, path: &Path) -> Option<Vec<String>> {
         if !self.config.video_frames || !ps_media::video::is_video_ext(ext) {
             return None;
         }
+        // Frames engage only for the visual lanes — OCR lives in the
+        // subtitle/ASR/text lanes.
         let models_live = self.models.as_ref().is_some_and(|models| {
-            (self.config.ocr && models.ocr.is_some())
-                || (self.config.l1 && models.det.is_some())
-                || (self.config.l2 && models.vlm.is_some())
+            (self.config.l1 && models.det.is_some()) || (self.config.l2 && models.vlm.is_some())
         });
         if !models_live {
             return None;
@@ -1851,11 +1880,10 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             Err(e) => {
                 self.frame_errors.fetch_add(1, Ordering::Relaxed);
                 tracing::debug!(path = %path.display(), error = %e, "keyframe extract degraded");
-                return Some((Vec::new(), Vec::new()));
+                return Some(Vec::new());
             }
         };
         let mut segments: Vec<String> = Vec::new();
-        let mut ocr_lines: Vec<String> = Vec::new();
         for frame in &frames {
             // bounded decode: the caps mirror the photo header guards
             let decoded = match ps_media::frames::decode_rgb_frame(
@@ -1870,11 +1898,8 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     continue;
                 }
             };
-            let (ocr_segs, concept_segs, caption_segs) = self.photo_frame_pipeline(&decoded);
-            if !ocr_segs.is_empty() {
-                ocr_lines.extend(ocr_segs.iter().cloned());
-            }
-            segments.extend(ocr_segs);
+            let (ocr_segs, concept_segs, caption_segs) = self.photo_frame_pipeline(&decoded, false);
+            debug_assert!(ocr_segs.is_empty());
             segments.extend(concept_segs);
             segments.extend(caption_segs);
             // bounded total output (tail caps the doc count, but the
@@ -1884,7 +1909,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 break;
             }
         }
-        Some((segments, ocr_lines))
+        Some(segments)
     }
 
     /// Pure window planner (testable without models): VAD sample ranges in
