@@ -287,10 +287,16 @@ mod tests {
     use super::*;
 
     fn tmp_root(name: &str) -> PathBuf {
+        // Per-GENERATION fixture dirs: never remove_dir_all a fixed shared
+        // path (a user-supplied artifact once lived in a shared dir and a
+        // verify run wiped it — regression guard against that class of bug).
+        let run_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
         let base = "_tmp/tests/ps-media";
         let _ = std::fs::create_dir_all(base);
-        let path = std::path::Path::new(base).join(name);
-        let _ = std::fs::remove_dir_all(&path);
+        let path = std::path::Path::new(base).join(format!("{name}-{run_id}"));
         std::fs::create_dir_all(&path).unwrap();
         path
     }

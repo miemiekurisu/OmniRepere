@@ -640,20 +640,32 @@ mod tests {
         );
     }
 
-    /// Real-video smoke (user-supplied artifact, gitignored): the fixture
-    /// ships no subtitle track, so extraction must end structured — never
-    /// hang, never panic, and finish well inside the ingest budget. When a
-    /// subbed artifact replaces it the assertion stays green (Ok(empty) or
-    /// Ok(lines) both pass); only an unbounded/panicking run can fail this.
+    /// Real-video smoke. Fixtures live in the user-managed
+    /// `testfile_but_nocommit/` staging dir (gitignored, NEVER touched or
+    /// cleaned by tests) — a prior wipe accident against a shared test
+    /// fixture dir cost a user-supplied file, so tests only read here.
+    /// The artifact in place ships no subtitle track, so extraction must
+    /// end structured — never hang, never panic, and finish fast. When a
+    /// subbed artifact replaces it, Ok(lines) passes the same contract.
     #[test]
     fn embedded_lines_real_video_artifact_degrades_structured() {
-        let artifact = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("_tmp/tests/ps-media/video-ffprobe")
-            .join("吸血姬美夕TV26.mp4");
-        if !artifact.is_file() {
-            eprintln!("skip: real-video artifact absent");
+        use std::fs::read_dir;
+        let staging = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testfile_but_nocommit");
+        let artifact = match read_dir(&staging) {
+            Ok(entries) => entries
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .find(|path| {
+                    matches!(
+                        path.extension().and_then(|ext| ext.to_str()),
+                        Some("mp4" | "mkv" | "webm" | "mov" | "avi" | "ts")
+                    )
+                }),
+            Err(_) => None,
+        };
+        let Some(artifact) = artifact else {
+            eprintln!("skip: no real-video artifact in testfile_but_nocommit/");
             return;
-        }
+        };
         let Some(backend) = FfmpegSubtitleBackend::discover() else {
             eprintln!("skip: ffmpeg absent");
             return;

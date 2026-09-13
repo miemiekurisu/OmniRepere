@@ -566,10 +566,15 @@ mod tests {
     }
 
     fn tmp_root(name: &str) -> std::path::PathBuf {
+        // Per-generation fixture dirs (no fixed-path remove_dir_all — see
+        // the same guard in video.rs tests).
+        let run_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
         let base = "_tmp/tests/ps-media";
         let _ = std::fs::create_dir_all(base);
-        let path = std::path::Path::new(base).join(name);
-        let _ = std::fs::remove_dir_all(&path);
+        let path = std::path::Path::new(base).join(format!("{name}-{run_id}"));
         std::fs::create_dir_all(&path).unwrap();
         path
     }
