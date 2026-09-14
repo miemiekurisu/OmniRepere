@@ -28,6 +28,7 @@ use ps_search::{
 pub mod content;
 pub mod identity;
 pub mod indexer;
+pub mod name_codec;
 pub mod office;
 pub mod service;
 pub mod state;

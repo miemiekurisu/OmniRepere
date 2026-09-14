@@ -1184,17 +1184,25 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         Option<Vec<u64>>,
     ) {
         let display_path: String = plan.path.to_string_lossy().into_owned();
-        let file_name = plan
-            .path
-            .file_name()
-            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+        let file_name_os = plan.path.file_name();
+        let file_name =
+            file_name_os.map_or_else(String::new, |name| name.to_string_lossy().into_owned());
         let ext = path_extension(&plan.path);
+        // Non-UTF-8 filename recall (name_codec): raw-byte OS names decode
+        // into readable text only if some native encoder accepts them; the
+        // variants ride the lexical body so display and the query path stay
+        // untouched. UTF-8 names pay a zero-allocation check and get none.
+        let name_variants = file_name_os.map_or_else(Vec::new, |name| {
+            super::name_codec::name_text_variants(name.as_encoded_bytes())
+        });
 
         let mut fields = HashMap::with_capacity(4);
         fields.insert(LexicalField::Name, file_name.clone());
         fields.insert(LexicalField::Path, display_path.clone());
         fields.insert(LexicalField::Extension, ext.clone());
-        fields.insert(LexicalField::Body, String::new());
+        // Retrieval-only body asset of the OBJECT doc: decoded filename
+        // variants. Display (stored `name`) and identity never include it.
+        fields.insert(LexicalField::Body, name_variants.join(" "));
         let object_doc = SearchDoc {
             object_id: ObjectId(plan.object_id),
             parent_object_id: None,
@@ -2621,6 +2629,50 @@ mod tests {
         indexer.mark_needs_reconcile();
         let processed = indexer.process_pending().expect("pass works");
         assert_eq!(processed, 0, "empty root converges via reconcile");
+    });
+
+    // Non-UTF-8 filename recall (name_codec §2026-09-14): a GBK raw-byte
+    // filename is unreadable after the mandated lossy projection, so the
+    // decoded reading rides the lexical BODY asset of the object doc —
+    // display (stored name) and identity (raw bytes → object id) untouched.
+    // Windows is out of scope by construction: NTFS names are native UTF-16
+    // and never non-UTF-8 bytes, so the fixture only exists on unix.
+    #[cfg(unix)]
+    timed_test!(non_utf8_filename_chinese_recall, 20, {
+        use std::os::unix::ffi::OsStringExt;
+
+        let root = tmp_dir("name-variants", "root");
+        // "吸血姬美夕TV26.mp4" in GBK — the real-corpus inventory bytes.
+        let gbk_name = std::ffi::OsString::from_vec(vec![
+            0xce, 0xfc, 0xd1, 0xaa, 0xbc, 0xa7, 0xc3, 0xc0, 0xcf, 0xa6, 0x54, 0x56, 0x32, 0x36,
+            0x2e, 0x6d, 0x70, 0x34,
+        ]);
+        let gbk_path = root.join(&gbk_name);
+        std::fs::write(&gbk_path, b"mp4 body").expect("gbk-named file write");
+        write_file(&root, "平凡.txt", "utf8 name file");
+        let indexer = make_indexer("name-variants", &root);
+        let report = indexer.reconcile().expect("reconcile indexes both");
+        assert_eq!(report.files_seen, 2);
+        assert_eq!(indexer.indexed_files(), 2);
+
+        // The GBK name's Chinese reading must recall via the body variant.
+        let hits = object_query(&indexer, "吸血姬", 10);
+        assert_eq!(hits.len(), 1, "Chinese query must hit the GBK-named file");
+        // Display stays the lossy projection only (replacement chars, no
+        // decoded text leak); identity stayed on the raw-byte object id.
+        assert!(hits[0].name.contains('\u{fffd}'));
+        assert!(!hits[0].name.contains("吸血姬"));
+        assert!(hits[0].name.ends_with("TV26.mp4"));
+        assert_eq!(hits[0].object_id.0, path_object_id(&gbk_path));
+
+        // Query path unchanged otherwise: same-case and ASCII partial hits
+        // keep working off the name/path fields.
+        assert_eq!(object_query(&indexer, "tv26", 10).len(), 1);
+        assert_eq!(object_query(&indexer, "平凡", 10).len(), 1);
+        let utf8_hits = object_query(&indexer, "平凡", 10);
+        assert!(utf8_hits[0].name.ends_with(".txt"));
+        // Unrelated Chinese text matches nothing (no variant noise).
+        assert!(object_query(&indexer, "不存在词", 10).is_empty());
     });
 
     timed_test!(reconcile_new_root_binds_all_three_planes, 30, {
