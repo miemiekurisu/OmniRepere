@@ -91,10 +91,68 @@ mod loader {
         }
 
         fn sym(&self, name: &[u8]) -> *mut core::ffi::c_void {
-            use std::ffi::CString;
-            let cs = CString::new(name).ok()?;
-            unsafe { libc::dlsym(self.handle, cs.as_ptr()) }
+            // The macro supplies the name with a trailing NUL byte, so
+            // dlsym takes the bytes as-is. A name with an interior NUL or
+            // a missing trailing NUL collapses to a null pointer, which
+            // the caller's null-check reports as a miss, never a panic.
+            if name.is_empty()
+                || name[..name.len() - 1].contains(&0)
+                || name[name.len() - 1] != 0
+            {
+                return std::ptr::null_mut();
+            }
+            // SAFETY: dlsym only reads the byte string (guaranteed
+            // single-NUL-terminated above) and the handle is a live
+            // library from a successful dlopen in `load`.
+            unsafe { libc::dlsym(self.handle, name.as_ptr() as *const libc::c_char) }
         }
+    }
+}
+
+#[cfg(all(test, not(windows), with_sherpa))]
+mod tests {
+    use super::{loader::UnixLib, LibHandle};
+    use std::path::PathBuf;
+
+    #[test]
+    fn unix_sym_interior_nul_collapses_to_null() {
+        let dir = std::env::var_os("SHERPA_ONNX_DLL_DIR").map(PathBuf::from);
+        let Some(dir) = dir.filter(|dir| dir.join("libsherpa-onnx-c-api.so").is_file()) else {
+            eprintln!("skip: SHERPA_ONNX_DLL_DIR not set with a live .so");
+            return;
+        };
+        let lib = UnixLib::load(Some(&dir)).expect("load real c-api so");
+        assert!(
+            lib.sym(b"impossible\0symbol").is_null(),
+            "interior-NUL name must collapse to a null pointer"
+        );
+        assert!(
+            lib.sym(b"no-trailing-nul").is_null(),
+            "unterminated name must collapse to a null pointer"
+        );
+        assert!(
+            lib.sym(b"__no_such_sherpa_symbol_xyz__\0").is_null(),
+            "unknown symbol must miss as null"
+        );
+        assert!(
+            !lib.sym(b"SherpaOnnxCreateOfflineRecognizer\0").is_null(),
+            "a real export must resolve through the macro byte contract"
+        );
+    }
+
+    #[test]
+    fn unix_load_missing_dir_is_structured_error() {
+        let bogus = std::env::temp_dir().join("no-such-sherpa-dir-xyz");
+        assert!(UnixLib::load(Some(&bogus)).is_err());
+    }
+
+    #[test]
+    fn unix_load_none_falls_back_to_system_lookup() {
+        // dir=None means plain dlopen("libsherpa-onnx-c-api.so") against
+        // the system loader path; healthy outcome is only Ok when the
+        // runtime is really on the system path, so both outcomes are
+        // structured and non-panicking — load errors stay mapped.
+        let _ = UnixLib::load(None);
     }
 }
 

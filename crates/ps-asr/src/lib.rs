@@ -157,6 +157,29 @@ mod tests {
     }
 
     #[test]
+    fn error_display_maps_every_variant() {
+        // All five variants route through Display; the labels are part
+        // of the log contract (§31) — changing wording is an audit item.
+        assert_eq!(
+            AsrError::NotFound("x".into()).to_string(),
+            "asr not found: x"
+        );
+        assert_eq!(AsrError::Corrupt("x".into()).to_string(), "asr corrupt: x");
+        assert_eq!(
+            AsrError::PermanentIo("x".into()).to_string(),
+            "asr permanent io: x"
+        );
+        assert_eq!(
+            AsrError::Unsupported("x".into()).to_string(),
+            "asr unsupported: x"
+        );
+        assert_eq!(
+            AsrError::ResourceLimit("x".into()).to_string(),
+            "asr resource limit: x"
+        );
+    }
+
+    #[test]
     fn config_validation_bands() {
         let dir = tmp_path("bands");
         let model = dir.join("model.int8.onnx");
