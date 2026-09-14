@@ -83,6 +83,11 @@ pub struct IndexConfig {
     /// default run state is L0+L1: L2 stays off unless this flag (or the
     /// `PS_L2` env lever) enables it, and artifacts gate at the engine.
     pub l2: bool,
+    /// 3F L2-CLIP image embedding lane on/off (ADR-MODEL-005 §1a elected
+    /// M-CLIP). Default off: the lane writes to its own aligned vector
+    /// store but the similarity gate needs real-corpus calibration before
+    /// running at scale; artifacts + `PS_L2_CLIP` gate at the engine.
+    pub l2_clip: bool,
     /// 4B-2 video keyframe lane on/off. Default on — the lane still
     /// requires live models + the dynamic ffmpeg binary to actually run.
     pub video_frames: bool,
@@ -102,6 +107,7 @@ impl Default for IndexConfig {
             debounce_max_ms: 30_000,
             reconcile_cadence_secs: 3_600,
             l2: false,
+            l2_clip: false,
             video_frames: true,
             video_asr_seconds: 600,
         }

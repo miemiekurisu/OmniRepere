@@ -149,6 +149,44 @@ const L1_THREADS_DEFAULT: usize = 1;
 /// Process-wide L1 dir injection (test support; first writer wins).
 static L1_DIR_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
+/// Batch 3F L2-CLIP gate (ADR-MODEL-005 §1a, elected EMB-B): `PS_L2_CLIP=0`
+/// turns the M-CLIP+ViT image embedding lane off; artifact absence keeps
+/// it off silently. The lane ALSO needs `l2_clip` in IndexerConfig (default
+/// off until the similarity gate is calibrated on real corpora, unlike L1
+/// whose bench groove precedes wiring).
+pub const L2_CLIP_GATE_ENV: &str = "PS_L2_CLIP";
+/// Env override for the CLIP artifact dir holding `text_tower.onnx`
+/// (M-CLIP, pooling+Dense baked) + `vision_tower.onnx` (ViT-B/32 +
+/// projection baked) + `tokenizer.json` (XLM-R). Default: `model/clip`
+/// under the artifact root, or `PS_CLIP_MODEL_DIR`.
+const L2_CLIP_DIR_ENV: &str = "PS_CLIP_MODEL_DIR";
+/// Graph contract (verified): text tower out `text_embeds` [batch,512]
+/// pooling+Dense baked; vision tower out `image_embeds` [1,512]; BOTH
+/// un-normalized — the runtime L2-normalizes (cosine = clean dot).
+const L2_CLIP_TEXT_FILE: &str = "text_tower.onnx";
+const L2_CLIP_VISION_FILE: &str = "vision_tower.onnx";
+const L2_CLIP_TOKENIZER_FILE: &str = "tokenizer.json";
+/// ModelPool-serialized single-thread sessions (same budget as BGE/L1);
+/// the 540MB text tower pays its load once per engine open.
+const L2_CLIP_THREADS_DEFAULT: usize = 1;
+/// Process-wide CLIP dir injection (test support; first writer wins).
+static L2_CLIP_DIR_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+/// CLIP similarity admission floor, NOT the calibrated gate (0.45 does not
+/// port across CLIP families, ADR §1a): merely keeps noise rows out of
+/// fusion; real thresholds land after the dedicated calibration slice.
+const CLIP_MIN_SIMILARITY: f32 = 0.12;
+
+/// L2-CLIP dual-tower plane: query-side text tower + ingest-side image
+/// tower over one aligned 512-dim store (`image-vectors.bin`), distinct
+/// from the BGE lexical-text space by construction and file. The image
+/// tower is ingest-only: the QueryMirror opens `image: None` (one less
+/// 351MB session in the query process) and never mints rows.
+pub struct ClipPlane {
+    pub text: std::sync::Mutex<ps_model::clip::ClipTextTower>,
+    pub image: Option<std::sync::Mutex<ps_model::clip::ClipImageTower>>,
+    pub image_vectors: Arc<ps_vectors::FlatStore>,
+}
+
 /// Batch 3E speech-lane envs and artifact names (ADR-MODEL-004).
 /// `PS_ASR=0` turns the whole speech plane off, mirroring PS_OCR.
 const ASR_GATE_ENV: &str = "PS_ASR";
@@ -336,6 +374,11 @@ pub struct ModelPlane {
     /// broken artifact dir cannot hot-loop spawns. `None` (query plane)
     /// keeps the lane unreachable.
     pub vlm: Option<Arc<VlmPlane>>,
+    /// 3F L2-CLIP dense-vision embedding lane (ADR-MODEL-005 §1a elected
+    /// M-CLIP): `None` keeps photos out of the second vector store; the
+    /// aligned image/text space has its own file and MUST NOT mix with
+    /// the BGE lexical-text space.
+    pub clip: Option<Arc<ClipPlane>>,
 }
 
 /// Serialized VLM session handle: one subprocess engine per engine
@@ -784,6 +827,10 @@ impl Engine {
                 // L1 loads beside the vector plane but is fail-independent:
                 // a detector open failure costs only the concept lane.
                 let det = Self::open_det(data_dir);
+                // L2-CLIP dual tower (elected M-CLIP, ADR §1a) loads beside
+                // the vector plane, fail-independent as well; its second
+                // store never shares a file with the BGE space.
+                let clip = Self::open_clip(data_dir, true);
                 Some(Arc::new(ModelPlane {
                     ocr,
                     bge: Arc::clone(bge),
@@ -793,6 +840,7 @@ impl Engine {
                     // sandbox spawns only when the L2 lever + artifacts
                     // resolve (VlmPlane::session contract).
                     vlm: Some(Arc::new(VlmPlane::new())),
+                    clip: clip.map(Arc::new),
                 }))
             }
             _ => None,
@@ -868,14 +916,23 @@ impl Engine {
             }
         };
         let models = match (embedder.as_ref(), vectors.as_ref()) {
-            (Some(bge), Some(vectors)) => Some(Arc::new(ModelPlane {
-                ocr: None,
-                bge: Arc::clone(bge),
-                vectors: Arc::clone(vectors),
-                det: None,
-                // Query plane never spawns the ingest-side VLM engine.
-                vlm: None,
-            })),
+            (Some(bge), Some(vectors)) => {
+                // Query mirror opens the CLIP text tower + read-only image
+                // store; the ingest-side vision tower stays out (351MB).
+                let clip = Self::open_clip(data_dir, false).map(|mut plane| {
+                    plane.image_vectors = vectors.clone();
+                    plane
+                });
+                Some(Arc::new(ModelPlane {
+                    ocr: None,
+                    bge: Arc::clone(bge),
+                    vectors: Arc::clone(vectors),
+                    det: None,
+                    // Query plane never spawns the ingest-side VLM engine.
+                    vlm: None,
+                    clip: clip.map(Arc::new),
+                }))
+            }
             _ => None,
         };
         let engine = Self {
@@ -993,6 +1050,78 @@ impl Engine {
     /// Artifact dirs: `$PS_MODEL_DIR`/`data_dir/model` per doc loader
     /// order; VAD candidates under `model/silero/`, Dolphin under
     /// `model/dolphin/` or `$PS_ASR_DOLPHIN_DIR`.
+    /// Resolves the L2-CLIP plane (ADR-MODEL-005 §1a elected M-CLIP):
+    /// `PS_L2_CLIP=0` fails closed; artifacts under `PS_CLIP_MODEL_DIR`
+    /// (or `model/clip` under the artifact root / data_dir). Any missing
+    /// file keeps the plane `None` silently — BGE-live photos degrade to
+    /// the lexical planes only, never to a broken daemon. Second vector
+    /// store opens beside the BGE one (`image-vectors.bin`, same dim, a
+    /// different space — file separation is the ONLY sharing boundary).
+    fn open_clip(data_dir: &Path, with_vision: bool) -> Option<ClipPlane> {
+        if std::env::var_os(L2_CLIP_GATE_ENV).is_some_and(|v| v == "0") {
+            return None;
+        }
+        let dir = L2_CLIP_DIR_OVERRIDE
+            .get()
+            .cloned()
+            .or_else(|| std::env::var_os(L2_CLIP_DIR_ENV).map(std::path::PathBuf::from))
+            .or_else(|| {
+                std::env::var_os(MODEL_DIR_ENV)
+                    .map(|root| std::path::PathBuf::from(root).join("clip"))
+            })
+            .unwrap_or_else(|| data_dir.join("model").join("clip"));
+        let text_onnx = dir.join(L2_CLIP_TEXT_FILE);
+        let vision_onnx = dir.join(L2_CLIP_VISION_FILE);
+        let tokenizer = dir.join(L2_CLIP_TOKENIZER_FILE);
+        if !(text_onnx.exists() && vision_onnx.exists() && tokenizer.exists()) {
+            return None;
+        }
+        let text = match ps_model::clip::ClipTextTower::open(
+            &text_onnx,
+            &tokenizer,
+            L2_CLIP_THREADS_DEFAULT,
+        ) {
+            Ok(text) => text,
+            Err(e) => {
+                eprintln!("warn: m-clip text tower open failed: {e}; image recall disabled");
+                return None;
+            }
+        };
+        // The vision tower stays out of the QueryMirror: identical recall
+        // comes from the SAME read-only store, one fewer 351MB session.
+        let image = if with_vision {
+            match ps_model::clip::ClipImageTower::open(&vision_onnx, L2_CLIP_THREADS_DEFAULT) {
+                Ok(image) => Some(std::sync::Mutex::new(image)),
+                Err(e) => {
+                    eprintln!("warn: clip vision tower open failed: {e}; image recall disabled");
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
+        match ps_vectors::FlatStore::open(
+            &data_dir.join("image-vectors.bin"),
+            ps_model::clip::CLIP_EMBED_DIM,
+        ) {
+            Ok(image_vectors) => Some(ClipPlane {
+                text: std::sync::Mutex::new(text),
+                image,
+                image_vectors: Arc::new(image_vectors),
+            }),
+            Err(e) => {
+                eprintln!("warn: image vector store open failed: {e}; image recall disabled");
+                None
+            }
+        }
+    }
+
+    /// Test/local wiring: pin the CLIP artifact dir for this process
+    /// (first-wins, keeps engines coherent like the other overrides).
+    pub fn set_clip_dir_override(dir: PathBuf) -> bool {
+        L2_CLIP_DIR_OVERRIDE.set(dir).is_ok()
+    }
+
     fn open_speech(data_dir: &Path) -> Option<Arc<SpeechPlane>> {
         if std::env::var_os(ASR_GATE_ENV).is_some_and(|v| v == "0") {
             return None;
@@ -1042,6 +1171,52 @@ impl Engine {
             vad: std::sync::Mutex::new(Box::new(vad_session)),
             asr: Arc::new(backend),
         }))
+    }
+
+    /// L2-CLIP image recall (elected M-CLIP, ADR-MODEL-005 §1a): embed the
+    /// query with the text tower (no retrieval prefix — zero-shot training
+    /// shape), scan the aligned image store, floor-gate the noise rows.
+    /// Deadline discipline matches the BGE plane; any failure degrades to
+    /// None (lexical planes carry the answer).
+    fn clip_image_search(&self, query: &str, top_k: usize) -> Option<Vec<ps_vectors::VectorHit>> {
+        let models = self.models.as_ref()?;
+        let clip = models.clip.as_ref()?;
+        let clip = Arc::clone(clip);
+        let text = truncate_utf8(query, ps_model::MAX_EMBED_TEXT_BYTES / 2).to_owned();
+        let top_k = top_k.min(ps_vectors::MAX_TOP_K);
+        let task = move || -> Result<Vec<ps_vectors::VectorHit>, String> {
+            let mut text_tower = clip
+                .text
+                .lock()
+                .map_err(|_| "clip text tower poisoned".to_owned())?;
+            let embedded = text_tower
+                .embed(std::slice::from_ref(&text.as_str()))
+                .map_err(|e| format!("clip text embed: {e}"))?;
+            // L2-normalized query → image store search is a clean dot.
+            let mut hits = clip
+                .image_vectors
+                .search(&embedded[0], top_k)
+                .map_err(|e| format!("image vector scan: {e}"))?;
+            // admission floor is NOT the calibrated gate (ADR §1a): the
+            // real thresholds land after the dedicated calibration slice.
+            hits.retain(|hit| hit.similarity >= CLIP_MIN_SIMILARITY);
+            Ok(hits)
+        };
+        match ps_search::deadline::run_with_deadline_on(
+            ps_exec::model_pool(),
+            VECTOR_DEADLINE_MS,
+            task,
+        ) {
+            Ok(Ok(hits)) => Some(hits),
+            Ok(Err(e)) => {
+                eprintln!("warn: image vector plane skipped: {e}");
+                None
+            }
+            Err(deadline) => {
+                eprintln!("warn: image vector plane deadline: {deadline}");
+                None
+            }
+        }
     }
 
     /// Vector-plane embed+search on the ModelPool under deadline; any
@@ -1543,66 +1718,94 @@ impl Engine {
                     .then_with(|| a.0.cmp(&b.0))
             });
             merged.truncate(top_k);
-            // vector-only names/paths backfill from business truth
-            let needs_backfill = merged.iter().any(|(_, (_, name, _, _))| name.is_empty());
-            if needs_backfill {
-                if let Ok(store) = ps_business::BusinessStore::open(&self.business_path) {
-                    let notes = store.list_notes().unwrap_or_default();
-                    let bookmarks = store.list_bookmarks().unwrap_or_default();
-                    for (id, (_, name, path, _)) in merged.iter_mut() {
-                        if !name.is_empty() {
-                            continue;
-                        }
-                        let id = *id;
-                        if id & NOTE_ID_PREFIX == NOTE_ID_PREFIX
-                            && let Some(note) = notes.iter().find(|n| note_object_id(n.id) == id)
-                        {
-                            *name = note.title.clone();
-                            *path = format!("notes://{}", note.id);
-                            continue;
-                        }
-                        if id & BOOKMARK_ID_PREFIX == BOOKMARK_ID_PREFIX
-                            && let Some(bm) =
-                                bookmarks.iter().find(|b| bookmark_object_id(b.id) == id)
-                        {
-                            *name = bm.title.clone();
-                            *path = bm.url.clone();
+        }
+        // L2-CLIP image fusion (elected M-CLIP, ADR §1a): image-hit scores
+        // live on a different similarity scale than BGE's, so under the
+        // SAME anchor×VECTOR_FUSE rule they fold in as recall widening
+        // only — order discipline, not score competition (0.45 does not
+        // port across CLIP families; dedicated calibration follows).
+        if let Some(image_hits) = self.clip_image_search(query, top_k) {
+            let anchor = merged.iter().map(|m| m.1.0).fold(1.0f64, f64::max);
+            for hit in image_hits {
+                let score = f64::from(hit.similarity) * anchor * VECTOR_FUSE;
+                match merged.iter_mut().find(|(id, _)| *id == hit.object_id) {
+                    Some(existing) => {
+                        let new = score * VECTOR_FUSE.min(1.0);
+                        if new > existing.1.0 {
+                            existing.1.0 = new;
                         }
                     }
+                    None => {
+                        merged.push((hit.object_id, (score, String::new(), String::new(), true)))
+                    }
                 }
-                // file rows: one bounded point lookup per unknown id; the
-                // object plane stores name/path for every indexed file
+            }
+            merged.sort_by(|a, b| {
+                b.1.0
+                    .partial_cmp(&a.1.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            merged.truncate(top_k);
+        }
+        // vector-only names/paths backfill from business truth
+        let needs_backfill = merged.iter().any(|(_, (_, name, _, _))| name.is_empty());
+        if needs_backfill {
+            if let Ok(store) = ps_business::BusinessStore::open(&self.business_path) {
+                let notes = store.list_notes().unwrap_or_default();
+                let bookmarks = store.list_bookmarks().unwrap_or_default();
                 for (id, (_, name, path, _)) in merged.iter_mut() {
                     if !name.is_empty() {
                         continue;
                     }
                     let id = *id;
                     if id & NOTE_ID_PREFIX == NOTE_ID_PREFIX
-                        || id & BOOKMARK_ID_PREFIX == BOOKMARK_ID_PREFIX
+                        && let Some(note) = notes.iter().find(|n| note_object_id(n.id) == id)
                     {
+                        *name = note.title.clone();
+                        *path = format!("notes://{}", note.id);
                         continue;
                     }
-                    if let Ok(Some(doc)) = self.object.backend().get(ObjectId(id)) {
-                        *name = doc
-                            .fields
-                            .get(&LexicalField::Name)
-                            .cloned()
-                            .filter(|n| !n.is_empty())
-                            .unwrap_or_else(|| "(undisplayable)".to_string());
-                        *path = doc
-                            .fields
-                            .get(&LexicalField::Path)
-                            .cloned()
-                            .unwrap_or_default();
+                    if id & BOOKMARK_ID_PREFIX == BOOKMARK_ID_PREFIX
+                        && let Some(bm) = bookmarks.iter().find(|b| bookmark_object_id(b.id) == id)
+                    {
+                        *name = bm.title.clone();
+                        *path = bm.url.clone();
                     }
                 }
-                // Ghost policy: a vector-only id that resolves to NOTHING
-                // (no business truth, no object doc) is a stale row from a
-                // purged plane — dropping it keeps the result list honest
-                // instead of showing "(undisplayable)" placeholders.
-                merged.retain(|(_, (_, name, _, _))| !name.is_empty());
-                merged.truncate(top_k);
             }
+            // file rows: one bounded point lookup per unknown id; the
+            // object plane stores name/path for every indexed file
+            for (id, (_, name, path, _)) in merged.iter_mut() {
+                if !name.is_empty() {
+                    continue;
+                }
+                let id = *id;
+                if id & NOTE_ID_PREFIX == NOTE_ID_PREFIX
+                    || id & BOOKMARK_ID_PREFIX == BOOKMARK_ID_PREFIX
+                {
+                    continue;
+                }
+                if let Ok(Some(doc)) = self.object.backend().get(ObjectId(id)) {
+                    *name = doc
+                        .fields
+                        .get(&LexicalField::Name)
+                        .cloned()
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| "(undisplayable)".to_string());
+                    *path = doc
+                        .fields
+                        .get(&LexicalField::Path)
+                        .cloned()
+                        .unwrap_or_default();
+                }
+            }
+            // Ghost policy: a vector-only id that resolves to NOTHING
+            // (no business truth, no object doc) is a stale row from a
+            // purged plane — dropping it keeps the result list honest
+            // instead of showing "(undisplayable)" placeholders.
+            merged.retain(|(_, (_, name, _, _))| !name.is_empty());
+            merged.truncate(top_k);
         }
 
         let generation = object_result

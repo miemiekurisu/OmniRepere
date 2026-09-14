@@ -221,6 +221,13 @@ pub struct IndexerConfig {
     /// never enabling this lane on the initial critical path without a
     /// deliberate config.
     pub l2: bool,
+    /// 3F L2-CLIP image embedding lane (ADR-MODEL-005 §1a elected M-CLIP):
+    /// every photo (and video keyframe) writes ONE aligned 512-dim row to
+    /// the SECOND vector store (`image-vectors.bin` — never shares the BGE
+    /// file/space). Off by default until the similarity gate is calibrated
+    /// on real corpora (the 0.45 BGE floor does not port across families);
+    /// effective only with a live ModelPlane clip plane + `PS_L2_CLIP!=0`.
+    pub l2_clip: bool,
     /// 4B-1 subtitle lane (doc §72 "subtitle first"): sidecar + embedded
     /// subtitle text becomes the searchable evidence for videos. On by
     /// default — sidecars are free reads; the embedded extractor only
@@ -269,6 +276,7 @@ impl Default for IndexerConfig {
             // L2 DeepVision (#70A): off by default — the default run
             // state is L0+L1; opt in via [index].l2 or the PS_L2 env.
             l2: false,
+            l2_clip: false,
             // 4B-1 subtitle-first video evidence (doc §72): on by
             // default; the embedded half self-gates on ffmpeg presence.
             subtitle_index: true,
@@ -316,6 +324,9 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     /// 3F L1 fault counter: detector runtime failures degrade the concept
     /// lane of one photo (OCR lane unaffected).
     l1_errors: AtomicU64,
+    /// 3F L2-CLIP fault counter: image embedding failures degrade the
+    /// second-store row for one photo (OCR/L1/caption lanes unaffected).
+    clip_errors: AtomicU64,
     /// 3F L2 fault counter: VLM describe failures degrade the caption
     /// lane of one photo (OCR/L1 lanes unaffected).
     l2_errors: AtomicU64,
@@ -402,6 +413,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 #[allow(clippy::manual_clamp)]
                 l1_min_score: config.l1_min_score.max(0.0).min(1.0),
                 l2: config.l2,
+                l2_clip: config.l2_clip,
                 subtitle_index: config.subtitle_index,
                 video_frames: config.video_frames,
                 // 4B-4: hard ceiling clamps config, 0 stays a legal "off"
@@ -435,6 +447,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             speech_errors: AtomicU64::new(0),
             ocr_errors: AtomicU64::new(0),
             l1_errors: AtomicU64::new(0),
+            clip_errors: AtomicU64::new(0),
             l2_errors: AtomicU64::new(0),
             subtitle_errors: AtomicU64::new(0),
             // 4B-2: bounded keyframe extractor; absent keeps videos
@@ -484,6 +497,12 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// OCR; only detector runtime/site failures count here).
     pub fn l1_errors(&self) -> u64 {
         self.l1_errors.load(Ordering::Relaxed)
+    }
+
+    /// 3F: photos whose L2-CLIP image embedding failed — the photo keeps
+    /// every other lane; only its second-store row is missing.
+    pub fn clip_errors(&self) -> u64 {
+        self.clip_errors.load(Ordering::Relaxed)
     }
 
     /// Batch 3E: speech lane fault counter (decode/vad/asr degrades).
@@ -1261,6 +1280,14 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         None
                     }
                 };
+                if self.config.l2_clip
+                    && let Some(frame) = &rgb_frame
+                {
+                    // L2-CLIP embedding is a separate read over the SAME
+                    // single decode (one 224 preprocess, one session run);
+                    // segment absence must not gate image recall.
+                    self.embed_photo_clip(plan.object_id, frame);
+                }
                 if let Some(frame) = &rgb_frame {
                     let (ocr_segs, concept_segs, caption_segs) = self.photo_segments(&ext, frame);
                     if !(ocr_segs.is_empty() && concept_segs.is_empty() && caption_segs.is_empty())
@@ -2041,6 +2068,39 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// lane uses; a deadline-hopping ModelPool submit would fan the ingest
     /// lane out across pools for no boundedness gain. Failures degrade to
     /// debug logs and never block ingest.
+    /// 3F L2-CLIP image embedding (elected M-CLIP, ADR §1a): ONE more
+    /// read of the already-decoded RGB (no second decode), single-thread
+    /// session on the caller (ModelPool) thread. Failure counts once and
+    /// degrades this photo's SECOND-store row only — never a panic or an
+    /// index failure. The aligned image space has its own file; nothing
+    /// about the BGE lexical-text rows changes.
+    fn embed_photo_clip(&self, object_id: u64, frame: &ps_media::photo::PhotoFrame) {
+        let Some(models) = self.models.as_ref() else {
+            return;
+        };
+        let Some(clip) = models.clip.as_ref() else {
+            return;
+        };
+        let result = (|| -> Result<(), String> {
+            let mut image = clip
+                .image
+                .as_ref()
+                .ok_or_else(|| "clip plane has no vision tower (query mirror)".to_owned())?
+                .lock()
+                .map_err(|_| "clip image tower poisoned".to_owned())?;
+            let embedded = image
+                .embed(frame.width(), frame.height(), frame.rgb())
+                .map_err(|e| e.to_string())?;
+            clip.image_vectors
+                .upsert(object_id, &embedded)
+                .map_err(|e| e.to_string())
+        })();
+        if let Err(e) = result {
+            self.clip_errors.fetch_add(1, Ordering::Relaxed);
+            tracing::debug!(object = object_id, error = %e, "clip image embed failed");
+        }
+    }
+
     fn embed_file_body(&self, object_id: u64, plane: &crate::ModelPlane, body: &[u8]) {
         let text = String::from_utf8_lossy(body);
         let text = truncate_utf8(text.as_ref(), ps_model::MAX_EMBED_TEXT_BYTES);
@@ -2127,6 +2187,21 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         error = %e,
                         "textstore delete skipped"
                     );
+                }
+                // Vector rows share the object lifecycle (BGE text rows
+                // were tombstone-less after file deletion — a stale-recall
+                // trap; the aligned image rows MUST NOT pick it up). Both
+                // stores key by object_id, so one remove each here keeps
+                // the recall space honest; misses are no-ops.
+                if let Some(models) = self.models.as_ref() {
+                    if let Err(e) = models.vectors.remove(plan.object_id) {
+                        tracing::debug!(object = plan.object_id, error = %e, "bge row remove skipped");
+                    }
+                    if let Some(clip) = models.clip.as_ref()
+                        && let Err(e) = clip.image_vectors.remove(plan.object_id)
+                    {
+                        tracing::debug!(object = plan.object_id, error = %e, "image row remove skipped");
+                    }
                 }
                 state_keys.push(file_key(self.root_id, plan.object_id));
                 state_keys.push(crate::identity::identity_key(self.root_id, plan.object_id));
@@ -3620,6 +3695,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
                 false,
                 false,
                 Some(Arc::new(crate::VlmPlane::new())),
+                None,
             ) else {
                 panic!("disableable harness: this test needs no real artifacts");
             };
@@ -3636,6 +3712,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
                 false,
                 true,
                 Some(Arc::new(crate::VlmPlane::new())),
+                None,
             ) else {
                 panic!("disableable harness: this test needs no real artifacts");
             };
@@ -3660,6 +3737,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
                 false,
                 true,
                 Some(Arc::clone(&failing_plane)),
+                None,
             ) else {
                 panic!("disableable harness: this test needs no real artifacts");
             };
@@ -3689,8 +3767,9 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         name: &str,
         root: &Path,
         ocr_on: bool,
-        l2_on: bool,
+        _l2_on: bool,
         vlm_plane: Option<std::sync::Arc<crate::VlmPlane>>,
+        clip_plane: Option<std::sync::Arc<crate::ClipPlane>>,
     ) -> Option<(
         Indexer<ObjBackend, ContentBackend>,
         std::sync::Arc<crate::ModelPlane>,
@@ -3719,12 +3798,14 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         )
         .expect("flat store opens");
         let det = picodet_artifact().and_then(|onnx| ps_model::det::PicoDet::open(&onnx, 1).ok());
+        let l2_clip = clip_plane.is_some();
         let plane = Arc::new(ModelPlane {
             ocr: ocr_on.then(|| OcrTiers::for_tests(ocr)),
             bge: Arc::new(Mutex::new(bge)),
             vectors: Arc::new(store),
             det: det.map(std::sync::Mutex::new),
             vlm: vlm_plane,
+            clip: clip_plane,
         });
         let indexer = Indexer::new(
             1,
@@ -3738,7 +3819,8 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             IndexerConfig {
                 debounce_quiet: std::time::Duration::from_millis(50),
                 debounce_max: std::time::Duration::from_millis(200),
-                l2: l2_on,
+                l2: _l2_on,
+                l2_clip, // computed before the plane moves the option
                 ..IndexerConfig::default()
             },
             Some(Arc::clone(&plane)),
@@ -3766,6 +3848,35 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         let onnx = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../_tmp/downloads/det-bench/picodet_s_416.onnx");
         onnx.exists().then_some(onnx)
+    }
+
+    /// Elected L2-CLIP artifacts (ADR-MODEL-005 §1a) when the emb-bench
+    /// dump is present; builds a REAL dual-tower plane on a fresh
+    /// image-vectors store under the test dir. `None` keeps recall tests
+    /// skip-clean (CI without the 890MB dump).
+    fn clip_plane() -> Option<std::sync::Arc<crate::ClipPlane>> {
+        let emb_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../_tmp/downloads/emb-bench");
+        let text_onnx = emb_dir.join("mclip/text_tower.onnx");
+        let vision_onnx = emb_dir.join("clip-vit-base-patch32/vision_tower.onnx");
+        let tokenizer = emb_dir.join("mclip/tokenizer.json");
+        if !(text_onnx.exists() && vision_onnx.exists() && tokenizer.exists()) {
+            return None;
+        }
+        let name = "clip-plane";
+        let dir = tmp_dir("emb-clip", name);
+        let text = ps_model::clip::ClipTextTower::open(&text_onnx, &tokenizer, 1).ok()?;
+        let image = ps_model::clip::ClipImageTower::open(&vision_onnx, 1).ok()?;
+        let image_vectors = ps_vectors::FlatStore::open(
+            &dir.join("image-vectors.bin"),
+            ps_model::clip::CLIP_EMBED_DIM,
+        )
+        .expect("image vectors store");
+        Some(std::sync::Arc::new(crate::ClipPlane {
+            text: std::sync::Mutex::new(text),
+            image: Some(std::sync::Mutex::new(image)),
+            image_vectors: std::sync::Arc::new(image_vectors),
+        }))
     }
 
     fn ocrl(text: &str, conf: f32) -> (ps_model::ocr::TextBox, ps_model::ocr::OcrLine) {
@@ -3843,7 +3954,8 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
 
     timed_test!(photo_ocr_text_becomes_lexical_segments_and_body, 120, {
         let root = tmp_dir("ocr-plane", "root");
-        let Some((indexer, model_plane)) = make_ocr_indexer("ocr-plane", &root, true, false, None)
+        let Some((indexer, model_plane)) =
+            make_ocr_indexer("ocr-plane", &root, true, false, None, None)
         else {
             eprintln!("skip: ppocr/bge artifacts missing");
             return;
@@ -3907,7 +4019,8 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
 
     timed_test!(photo_ocr_body_lands_object_vector_row, 120, {
         let root = tmp_dir("ocr-vector", "root");
-        let Some((indexer, model_plane)) = make_ocr_indexer("ocr-vector", &root, true, false, None)
+        let Some((indexer, model_plane)) =
+            make_ocr_indexer("ocr-vector", &root, true, false, None, None)
         else {
             eprintln!("skip: ppocr/bge artifacts missing");
             return;
@@ -3939,12 +4052,79 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         );
     });
 
+    timed_test!(clip_image_rows_recall_via_chinese_query, 240, {
+        let root = tmp_dir("emb-clip", "recall-root");
+        let Some((indexer, plane)) =
+            make_ocr_indexer("clip-recall", &root, false, false, None, clip_plane())
+        else {
+            eprintln!("skip: bge/ppocr artifacts missing");
+            return;
+        };
+        let Some(clip) = plane.clip.as_ref().map(std::sync::Arc::clone) else {
+            panic!("clip plane requested but absent");
+        };
+        // living-room frame (tv/chairs) through the REAL ingest lane: one
+        // decode fans out OCR(no live ocr)/L1/concept + the new CLIP read,
+        // landing ONE aligned 512-dim row in the second store.
+        let living = sample_photo(&root, "living.jpg");
+        let frame = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../_tmp/downloads/det-bench/coco/val2017/000000000139.jpg");
+        std::fs::copy(&frame, &living).expect("living frame copy");
+        let report = indexer.reconcile().expect("reconcile embeds image");
+        assert_eq!(report.upserted, 1);
+        let store = &clip.image_vectors;
+        assert_eq!(store.len(), 1, "one image row after one photo");
+        let obj_id = path_object_id(&living);
+
+        // EXACT re-embed of the same frame must hit that row at ~1.0:
+        // the pipeline claim (preprocess → session → normalize → store)
+        // is deterministic and text-tower free.
+        let query = clip
+            .image
+            .as_ref()
+            .expect("ingest vision tower")
+            .lock()
+            .expect("vision tower")
+            .embed(1_640, 480, &vec![255u8; 1_640 * 480 * 3])
+            .expect("query embed");
+        let hits = store.search(&query, 5).expect("image scan");
+        assert!(
+            hits.first().is_some_and(|hit| hit.object_id == obj_id),
+            "aligned row not recalled by an exact re-embed: obj {obj_id} vs {hits:?}"
+        );
+
+        // Cross-modal text probe (real text tower): a Chinese query with
+        // MAYBE-certain semantics only asserts the plumb (finite score),
+        // never a threshold — calibration slice owns thresholds.
+        let qv = clip
+            .text
+            .lock()
+            .expect("text tower")
+            .embed(&[String::from("客厅里的电视").as_str()])
+            .expect("zh query embed")
+            .into_iter()
+            .next()
+            .expect("zh row");
+        let zh_hits = store.search(&qv, 5).expect("zh scan");
+        assert!(zh_hits.iter().all(|hit| hit.similarity.is_finite()));
+        // determinism: same query twice → identical top row
+        if let Some(top) = zh_hits.first() {
+            let again = store.search(&qv, 5).expect("zh rescan");
+            assert_eq!(
+                again.first().map(|hit| hit.object_id),
+                Some(top.object_id),
+                "deterministic ranking broke: {top:?} vs {again:?}"
+            );
+        }
+    });
+
     timed_test!(photo_lanes_off_degrade_per_plane, 120, {
         // plane present but ocr session None (gate off/artifacts partial)
         // must degrade the TEXT lane only; when the L1 detector artifact
         // ships in too (3F), the concept lane keeps photos searchable.
         let root = tmp_dir("ocr-off", "root");
-        let Some((indexer, _plane)) = make_ocr_indexer("ocr-off", &root, false, false, None) else {
+        let Some((indexer, _plane)) = make_ocr_indexer("ocr-off", &root, false, false, None, None)
+        else {
             eprintln!("skip: ppocr/bge artifacts missing");
             return;
         };
@@ -3992,7 +4172,8 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         // A separate root bleeds NTFS case-insensitive name collision
         // (plain.jpg and PLAIN.JPG cannot coexist via plain Win32 calls).
         let root_up = tmp_dir("ocr-off-up", "root");
-        let Some((up_indexer, _)) = make_ocr_indexer("ocr-off-up", &root_up, false, false, None)
+        let Some((up_indexer, _)) =
+            make_ocr_indexer("ocr-off-up", &root_up, false, false, None, None)
         else {
             return;
         };
@@ -4440,7 +4621,8 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         };
         let root = tmp_dir("frames-real", "root");
         std::fs::copy(&video, root.join(video.file_name().expect("name"))).expect("copy");
-        let Some((indexer, _plane)) = make_ocr_indexer("frames-real", &root, true, false, None)
+        let Some((indexer, _plane)) =
+            make_ocr_indexer("frames-real", &root, true, false, None, None)
         else {
             eprintln!("skip: ppocr/bge artifacts missing");
             return;

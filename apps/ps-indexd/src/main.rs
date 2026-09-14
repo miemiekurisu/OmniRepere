@@ -55,6 +55,7 @@ fn index_service_config(index: &IndexConfig) -> IndexServiceConfig {
             debounce_max: std::time::Duration::from_millis(index.debounce_max_ms),
             reconcile_cadence: std::time::Duration::from_secs(index.reconcile_cadence_secs),
             l2: l2_enabled(index.l2),
+            l2_clip: l2_clip_enabled(index.l2_clip),
             video_frames: index.video_frames,
             video_asr_seconds: index.video_asr_seconds,
             ..IndexerConfig::default()
@@ -67,6 +68,17 @@ fn index_service_config(index: &IndexConfig) -> IndexServiceConfig {
 /// the plane's spawn-once contract gate the actual subprocess.
 fn l2_enabled(config_flag: bool) -> bool {
     config_flag || matches!(std::env::var(ps_engine::L2_GATE_ENV).as_deref(), Ok("1"))
+}
+
+/// L2-CLIP lever (ADR-MODEL-005 §1a elected M-CLIP): config flag OR the
+/// process env (`PS_L2_CLIP=1`); `PS_L2_CLIP=0` on the engine open path
+/// still fails closed (artifacts gate stays the second wall).
+fn l2_clip_enabled(config_flag: bool) -> bool {
+    config_flag
+        || matches!(
+            std::env::var(ps_engine::L2_CLIP_GATE_ENV).as_deref(),
+            Ok("1")
+        )
 }
 
 fn main() -> anyhow::Result<()> {
