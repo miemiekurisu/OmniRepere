@@ -174,6 +174,9 @@ struct FileIndex {
     /// L2 DeepVision caption plane (ADR-MODEL-005 §70A); artifacts still
     /// gate at the engine (absent → lane off regardless).
     l2: Option<bool>,
+    /// 3F L2-CLIP image embedding lane (ADR-MODEL-005 §1a elected
+    /// M-CLIP); artifacts still gate at the engine.
+    l2_clip: Option<bool>,
     /// 4B-2 keyframe lane (doc §72): video files get bounded keyframe
     /// samples fed through the photo pipeline. Artifacts (ffmpeg) still
     /// gate at the engine.
@@ -279,6 +282,7 @@ impl Config {
             .unwrap_or(cfg.reconcile_cadence_secs)
             .clamp(MIN_RECONCILE_CADENCE_SECS, MAX_RECONCILE_CADENCE_SECS);
         cfg.l2 = file.l2.unwrap_or(cfg.l2);
+        cfg.l2_clip = file.l2_clip.unwrap_or(cfg.l2_clip);
         cfg.video_frames = file.video_frames.unwrap_or(cfg.video_frames);
         cfg.video_asr_seconds = file
             .video_asr_seconds
