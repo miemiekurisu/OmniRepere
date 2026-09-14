@@ -4605,7 +4605,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
     // engaged outcome with zero lane faults.
     timed_test!(frame_lane_real_video_pipeline_structural, 120, {
         use std::fs::read_dir;
-        let staging = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testfile_but_nocommit");
+        let staging = video_staging_dir();
         let Some(video) = read_dir(&staging).ok().and_then(|entries| {
             entries
                 .filter_map(|entry| entry.ok().map(|entry| entry.path()))
@@ -4703,7 +4703,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
     // reachability through actual encoders/containers).
     timed_test!(video_keyframe_phashes_real_artifact, 120, {
         use std::fs::read_dir;
-        let staging = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testfile_but_nocommit");
+        let staging = video_staging_dir();
         let Some(video) = read_dir(&staging).ok().and_then(|entries| {
             entries
                 .filter_map(|entry| entry.ok().map(|entry| entry.path()))
@@ -4779,6 +4779,17 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         }))
         .is_err();
         assert!(caught, "p>100 must panic");
+    }
+
+    /// Resolution order for the real-artifact video probes: `PS_VIDEO_STAGING`
+    /// (absolute dir; lets the TDD suite grade arbitrary user libraries such
+    /// as “电影2”) wins, else the repo-local read-only default.
+    fn video_staging_dir() -> PathBuf {
+        std::env::var_os("PS_VIDEO_STAGING")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testfile_but_nocommit")
+            })
     }
 
     /// Report writer: every perf smoke test drops a self-contained markdown
@@ -5008,7 +5019,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             eprintln!("skip: silero/dolphin/SHERPA artifacts missing");
             return;
         };
-        let staging = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testfile_but_nocommit");
+        let staging = video_staging_dir();
         let Some(video) = read_dir(&staging).ok().and_then(|entries| {
             entries
                 .filter_map(|entry| entry.ok().map(|entry| entry.path()))
