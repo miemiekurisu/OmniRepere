@@ -351,24 +351,13 @@ pub fn chunk_paragraphs(text: &str, chunk_chars: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::timed_test;
     use std::fs;
     use std::path::PathBuf;
 
     fn tmp_file(name: &str, content: &[u8]) -> PathBuf {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("_tmp")
-            .join("tests")
-            .join("ps-engine-content")
-            .join(format!(
-                "{name}-{}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .subsec_nanos()
-            ));
-        fs::create_dir_all(&dir).unwrap();
+        // shared runner: registered for the timed_test! RunDrainer wipe.
+        let dir = crate::test_support::tmp_dir("ps-engine-content", name);
         let file = dir.join(name);
         fs::write(&file, content).unwrap();
         file
@@ -381,18 +370,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn txt_small_roundtrip() {
+    timed_test!(txt_small_roundtrip, 30, {
         // paragraphs coalesce with single-space joins; blank lines separate
         let file = tmp_file("plain.txt", b"alpha beta\ngamma delta\ngamma");
         let got = extract(&file, "txt", &limits(1024, 200)).unwrap();
         assert_eq!(got.segments.len(), 1);
         assert!(!got.truncated);
         assert_eq!(got.segments[0], "alpha beta gamma delta gamma".to_string());
-    }
+    });
 
-    #[test]
-    fn html_structures_and_entities() {
+    timed_test!(html_structures_and_entities, 30, {
         let page = "<html>
              <head><style>.x{color:red}</style></head>
              <body>
@@ -412,10 +399,9 @@ mod tests {
         assert!(!all.contains("alert"), "script swallowed: {all}");
         assert!(!all.contains("color:red"), "style swallowed: {all}");
         assert!(!all.contains("hidden comment"), "comment dropped: {all}");
-    }
+    });
 
-    #[test]
-    fn oversize_file_is_truncated_not_failed() {
+    timed_test!(oversize_file_is_truncated_not_failed, 30, {
         let big = vec![b'a'; 1_024];
         let file = tmp_file("big.log", &big);
         let got = extract(
@@ -429,31 +415,27 @@ mod tests {
         .unwrap();
         assert!(got.truncated);
         assert!(got.segments.iter().all(|s| s.chars().count() <= 200));
-    }
+    });
 
-    #[test]
-    fn non_utf8_accepted_with_lossy_text() {
+    timed_test!(non_utf8_accepted_with_lossy_text, 30, {
         let file = tmp_file("bin.md", b"a\xffb\xfe beta");
         let got = extract(&file, "md", &limits(1024, 50)).unwrap();
         assert!(got.segments[0].contains("beta"));
         assert!(!got.truncated);
-    }
+    });
 
-    #[test]
-    fn empty_file_yields_no_segments() {
+    timed_test!(empty_file_yields_no_segments, 30, {
         let file = tmp_file("empty.txt", b"");
         let got = extract(&file, "txt", &limits(1024, 200)).unwrap();
         assert!(got.segments.is_empty());
-    }
+    });
 
-    #[test]
-    fn missing_file_is_error_not_panic() {
+    timed_test!(missing_file_is_error_not_panic, 30, {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         assert!(extract(&dir.join("_no_such_.txt"), "txt", &limits(10, 1)).is_err());
-    }
+    });
 
-    #[test]
-    fn chunking_caps_and_paragraph_integrity() {
+    timed_test!(chunking_caps_and_paragraph_integrity, 30, {
         // one long paragraph hard-splits at the cap; short ones stay intact
         let long = "x".repeat(500);
         let text = format!("{long}\n\n尾部短句");
@@ -461,10 +443,9 @@ mod tests {
         assert!(chunks.iter().all(|c| c.chars().count() <= 200));
         assert!(chunks.iter().any(|c| c.ends_with("尾部短句")));
         assert_eq!(chunks.concat().chars().filter(|c| *c == 'x').count(), 500);
-    }
+    });
 
-    #[test]
-    fn chunking_char_boundary_is_respected() {
+    timed_test!(chunking_char_boundary_is_respected, 30, {
         let text = "旗".repeat(90);
         let chunks = chunk_paragraphs(&text, 50);
         assert!(chunks.iter().all(|c| c.chars().count() <= 50));
@@ -473,23 +454,21 @@ mod tests {
             90,
             "no unicode loss at boundaries"
         );
-    }
+    });
 
-    #[test]
-    fn unsupported_ext_passthrough_still_text() {
+    timed_test!(unsupported_ext_passthrough_still_text, 30, {
         let file = tmp_file("raw.nfo", b"plain text works");
         let got = extract(&file, "nfo", &limits(64, 32)).unwrap();
         assert_eq!(got.segments, vec!["plain text works".to_string()]);
         assert!(!ext_supported("nfo"));
         assert!(ext_supported("TXT") && ext_supported("Html"));
-    }
+    });
 
-    #[test]
-    fn zero_chunk_chars_rejected() {
+    timed_test!(zero_chunk_chars_rejected, 30, {
         let file = tmp_file("zero.txt", b"x");
         assert!(matches!(
             extract(&file, "txt", &limits(64, 0)),
             Err(ContentError::Config(_))
         ));
-    }
+    });
 }

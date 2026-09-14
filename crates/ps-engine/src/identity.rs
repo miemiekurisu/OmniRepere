@@ -1003,25 +1003,13 @@ pub fn duplicates_of(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::timed_test;
     use ps_engine_state::{StateBackend, open_state_store};
     use std::path::PathBuf;
 
     fn tmp_dir(name: &str) -> PathBuf {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("_tmp")
-            .join("tests")
-            .join("ps-engine-identity")
-            .join(format!(
-                "{name}-{}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .subsec_nanos()
-            ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        // shared runner: registered for the timed_test! RunDrainer wipe.
+        crate::test_support::tmp_dir("ps-engine-identity", name)
     }
 
     fn put(store: &dyn EngineStateStore, root: u64, obj: u64, rec: &IdentityRecord) {
@@ -1043,8 +1031,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn record_roundtrip_with_and_without_hash() {
+    timed_test!(record_roundtrip_with_and_without_hash, 30, {
         let rec = IdentityRecord {
             dev: u64::MAX,
             ino: u64::MAX,
@@ -1062,145 +1049,150 @@ mod tests {
         let bytes = no_hash.encode();
         assert_eq!(bytes.len(), 19);
         assert_eq!(IdentityRecord::decode(&bytes).unwrap(), no_hash);
-    }
+    });
 
-    #[test]
-    fn legacy_record_without_tail_roundtrips() {
+    timed_test!(legacy_record_without_tail_roundtrips, 30, {
         // pre-2B row: tail absent -> sim_hash None, decode identical shape
         let legacy = [1u8, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         let rec = IdentityRecord::decode(&legacy).unwrap();
         assert_eq!(rec.sim_hash, None);
         assert_eq!(rec.hash, None);
         assert_eq!(rec.path, b"");
-    }
+    });
 
-    /// Metrics-version gate: the photo tail's page packs orientation
-    /// (low nibble) + method version (high nibble). Round-trip preserves
-    /// both, and a legacy row (version nibble cleared in storage) decodes
-    /// with ver 0 while orientation survives, so the reuse gate treats it
-    /// as "must recompute".
-    #[test]
-    fn photo_tail_metrics_version_roundtrips_and_legacies_decode_zero() {
-        let rec = IdentityRecord {
-            dev: 1,
-            ino: 2,
-            hash: None,
-            path: b"p.jpg".to_vec(),
-            sim_hash: None,
-            photo: Some(TailPhoto {
-                phash: 0x0123_4567_89AB_CDEF,
-                width: 4032,
-                height: 3024,
-                sharpness: 77,
-                exposure: 128,
-                orientation: 8,
-                metrics_ver: TailPhoto::METRICS_VERSION,
-            }),
-            audio: None,
-            video: None,
-        };
-        let bytes = rec.encode();
-        assert_eq!(
-            IdentityRecord::decode(&bytes).unwrap().photo,
-            rec.photo,
-            "full round-trip keeps photo tail"
-        );
-
-        // simulate legacy storage: the photo tail sits at the END of the
-        // buffer with its `1` tail-type marker before it; the orientation
-        // byte is the tail's byte 18 (offset tail_start + 18)
-        let mut legacy = bytes;
-        let nib = legacy.len() - 19 + 18;
-        legacy[nib] &= 0x0F;
-        let photo = IdentityRecord::decode(&legacy)
-            .unwrap()
-            .photo
-            .expect("tail decodes");
-        assert_eq!(photo.metrics_ver, 0, "version nibble cleared -> 0");
-        assert_eq!(photo.orientation, 8, "orientation nibble untouched");
-    }
-
-    /// Regression: the encoder appends tail blocks in a fixed order
-    /// (sim, photo, audio, video); the decoder must read them in the SAME
-    /// order or a record carrying BOTH audio+video (possible once the ext
-    /// gates ever overlap, e.g. mkv re-gating) fails as Corrupt.
-    #[test]
-    fn record_with_audio_and_video_tail_roundtrips_in_decoder_order() {
-        let rec = IdentityRecord {
-            dev: 3,
-            ino: 5,
-            hash: None,
-            path: b"a.mkv".to_vec(),
-            sim_hash: Some(0xA55A_5AA5_A55A_5AA5),
-            photo: None,
-            audio: Some(TailAudio {
-                duration_ms: Some(123_456),
-                sample_rate: 48_000,
-                channels: 2,
-                ..TailAudio::default()
-            }),
-            video: Some(TailVideo {
-                duration_ms: Some(123_456),
-                width: 1920,
-                height: 1080,
-                phashes: vec![0x0102_0304_0506_0708, 0x1122_3344_5566_7788],
-                ..TailVideo::default()
-            }),
-        };
-        let bytes = rec.encode();
-        let decoded = IdentityRecord::decode(&bytes).unwrap();
-        assert_eq!(decoded, rec);
-        // explicit phash tail round-trip through the mask bit
-        assert_eq!(decoded.video.as_ref().expect("video").phashes.len(), 2);
-
-        // cap enforcement + appended-last wire order: the phash block sits
-        // after the langs block inside the video tail
-        let overcap = TailVideo {
-            phashes: (0..=u64::try_from(VIDEO_PHASHES_MAX).unwrap_or(0) + 1).collect::<Vec<_>>(),
-            ..TailVideo::default()
-        };
-        let enc = overcap.encode();
-        // fixed head 18 + count byte + 8 capped u64 blocks
-        assert_eq!(enc.len(), 18 + 1 + 8 * VIDEO_PHASHES_MAX);
-        let dec = IdentityRecord::decode(
-            &IdentityRecord {
+    // Metrics-version gate: the photo tail's page packs orientation
+    // (low nibble) + method version (high nibble). Round-trip preserves
+    // both, and a legacy row (version nibble cleared in storage) decodes
+    // with ver 0 while orientation survives, so the reuse gate treats it
+    // as "must recompute".
+    timed_test!(
+        photo_tail_metrics_version_roundtrips_and_legacies_decode_zero,
+        30,
+        {
+            let rec = IdentityRecord {
                 dev: 1,
                 ino: 2,
                 hash: None,
-                path: b"v.mkv".to_vec(),
+                path: b"p.jpg".to_vec(),
                 sim_hash: None,
-                photo: None,
+                photo: Some(TailPhoto {
+                    phash: 0x0123_4567_89AB_CDEF,
+                    width: 4032,
+                    height: 3024,
+                    sharpness: 77,
+                    exposure: 128,
+                    orientation: 8,
+                    metrics_ver: TailPhoto::METRICS_VERSION,
+                }),
                 audio: None,
-                video: Some(overcap),
-            }
-            .encode(),
-        )
-        .unwrap()
-        .video
-        .expect("tail");
-        assert_eq!(dec.phashes.len(), VIDEO_PHASHES_MAX, "capped at encode");
-        // structural wire-order probe: fixed head = dev8+ino8+flags1
-        // (no hash) + path_len2 + path; tails follow in the fixed
-        // order sim → audio → video, each framed payload being u16-length
-        let head = 16 + 1 + 2 + rec.path.len();
-        assert_eq!(bytes[head], TAIL_SIMHASH, "sim tail first");
-        let audio_at = head + 9; // sim tail = 1 tag + 8B value
-        assert_eq!(bytes[audio_at], TAIL_AUDIO, "audio second");
-        let audio_len =
-            u16::from_le_bytes(bytes[audio_at + 1..audio_at + 3].try_into().unwrap()) as usize;
-        let video_at = audio_at + 3 + audio_len;
-        assert_eq!(bytes[video_at], TAIL_VIDEO, "video last");
-        let video_len =
-            u16::from_le_bytes(bytes[video_at + 1..video_at + 3].try_into().unwrap()) as usize;
-        assert_eq!(
-            video_at + 3 + video_len,
-            bytes.len(),
-            "video tail ends record"
-        );
-    }
+                video: None,
+            };
+            let bytes = rec.encode();
+            assert_eq!(
+                IdentityRecord::decode(&bytes).unwrap().photo,
+                rec.photo,
+                "full round-trip keeps photo tail"
+            );
 
-    #[test]
-    fn record_decode_rejects_truncated() {
+            // simulate legacy storage: the photo tail sits at the END of the
+            // buffer with its `1` tail-type marker before it; the orientation
+            // byte is the tail's byte 18 (offset tail_start + 18)
+            let mut legacy = bytes;
+            let nib = legacy.len() - 19 + 18;
+            legacy[nib] &= 0x0F;
+            let photo = IdentityRecord::decode(&legacy)
+                .unwrap()
+                .photo
+                .expect("tail decodes");
+            assert_eq!(photo.metrics_ver, 0, "version nibble cleared -> 0");
+            assert_eq!(photo.orientation, 8, "orientation nibble untouched");
+        }
+    );
+
+    // Regression: the encoder appends tail blocks in a fixed order
+    // (sim, photo, audio, video); the decoder must read them in the SAME
+    // order or a record carrying BOTH audio+video (possible once the ext
+    // gates ever overlap, e.g. mkv re-gating) fails as Corrupt.
+    timed_test!(
+        record_with_audio_and_video_tail_roundtrips_in_decoder_order,
+        30,
+        {
+            let rec = IdentityRecord {
+                dev: 3,
+                ino: 5,
+                hash: None,
+                path: b"a.mkv".to_vec(),
+                sim_hash: Some(0xA55A_5AA5_A55A_5AA5),
+                photo: None,
+                audio: Some(TailAudio {
+                    duration_ms: Some(123_456),
+                    sample_rate: 48_000,
+                    channels: 2,
+                    ..TailAudio::default()
+                }),
+                video: Some(TailVideo {
+                    duration_ms: Some(123_456),
+                    width: 1920,
+                    height: 1080,
+                    phashes: vec![0x0102_0304_0506_0708, 0x1122_3344_5566_7788],
+                    ..TailVideo::default()
+                }),
+            };
+            let bytes = rec.encode();
+            let decoded = IdentityRecord::decode(&bytes).unwrap();
+            assert_eq!(decoded, rec);
+            // explicit phash tail round-trip through the mask bit
+            assert_eq!(decoded.video.as_ref().expect("video").phashes.len(), 2);
+
+            // cap enforcement + appended-last wire order: the phash block sits
+            // after the langs block inside the video tail
+            let overcap = TailVideo {
+                phashes: (0..=u64::try_from(VIDEO_PHASHES_MAX).unwrap_or(0) + 1)
+                    .collect::<Vec<_>>(),
+                ..TailVideo::default()
+            };
+            let enc = overcap.encode();
+            // fixed head 18 + count byte + 8 capped u64 blocks
+            assert_eq!(enc.len(), 18 + 1 + 8 * VIDEO_PHASHES_MAX);
+            let dec = IdentityRecord::decode(
+                &IdentityRecord {
+                    dev: 1,
+                    ino: 2,
+                    hash: None,
+                    path: b"v.mkv".to_vec(),
+                    sim_hash: None,
+                    photo: None,
+                    audio: None,
+                    video: Some(overcap),
+                }
+                .encode(),
+            )
+            .unwrap()
+            .video
+            .expect("tail");
+            assert_eq!(dec.phashes.len(), VIDEO_PHASHES_MAX, "capped at encode");
+            // structural wire-order probe: fixed head = dev8+ino8+flags1
+            // (no hash) + path_len2 + path; tails follow in the fixed
+            // order sim → audio → video, each framed payload being u16-length
+            let head = 16 + 1 + 2 + rec.path.len();
+            assert_eq!(bytes[head], TAIL_SIMHASH, "sim tail first");
+            let audio_at = head + 9; // sim tail = 1 tag + 8B value
+            assert_eq!(bytes[audio_at], TAIL_AUDIO, "audio second");
+            let audio_len =
+                u16::from_le_bytes(bytes[audio_at + 1..audio_at + 3].try_into().unwrap()) as usize;
+            let video_at = audio_at + 3 + audio_len;
+            assert_eq!(bytes[video_at], TAIL_VIDEO, "video last");
+            let video_len =
+                u16::from_le_bytes(bytes[video_at + 1..video_at + 3].try_into().unwrap()) as usize;
+            assert_eq!(
+                video_at + 3 + video_len,
+                bytes.len(),
+                "video tail ends record"
+            );
+        }
+    );
+
+    timed_test!(record_decode_rejects_truncated, 30, {
         let rec = IdentityRecord {
             dev: 1,
             ino: 2,
@@ -1230,10 +1222,9 @@ mod tests {
         let mut bytes2 = no_path.encode();
         bytes2.truncate(49);
         assert!(IdentityRecord::decode(&bytes2).is_err());
-    }
+    });
 
-    #[test]
-    fn cap_clamped_into_bounds() {
+    timed_test!(cap_clamped_into_bounds, 30, {
         assert_eq!(hash_cap_clamped(0), HASH_CAP_MIN);
         assert_eq!(hash_cap_clamped(1), HASH_CAP_MIN);
         assert_eq!(hash_cap_clamped(HASH_CAP_MIN - 1), HASH_CAP_MIN);
@@ -1242,7 +1233,7 @@ mod tests {
         assert_eq!(hash_cap_clamped(HASH_CAP_MAX), HASH_CAP_MAX);
         assert_eq!(hash_cap_clamped(HASH_CAP_MAX + 1), HASH_CAP_MAX);
         assert_eq!(hash_cap_clamped(u64::MAX), HASH_CAP_MAX);
-    }
+    });
 
     // ---- perf smoke (doc §64: identity-plane codec cost) ----
 
@@ -1261,8 +1252,7 @@ mod tests {
     // every video upsert AND every plane-scan row decode (video_similar).
     // Budget covers 2x the recorded 2026-09-13 baseline so codec
     // regressions trip before they matter at 1M-row planes.
-    #[test]
-    fn perf_tailvideo_codec_roundtrip_percentiles() {
+    timed_test!(perf_tailvideo_codec_roundtrip_percentiles, 30, {
         let tail = TailVideo {
             duration_ms: Some(1_485_000),
             width: 1920,
@@ -1308,10 +1298,9 @@ mod tests {
                 ),
             );
         }
-    }
+    });
 
-    #[test]
-    fn should_hash_policy_edges() {
+    timed_test!(should_hash_policy_edges, 30, {
         assert!(!should_hash(0, HASH_CAP_MAX));
         assert!(!should_hash(1, 0));
         assert!(should_hash(1, HASH_CAP_MIN));
@@ -1322,10 +1311,9 @@ mod tests {
         );
         assert!(should_hash(HASH_CAP_DEFAULT, HASH_CAP_DEFAULT));
         assert!(!should_hash(HASH_CAP_DEFAULT + 1, HASH_CAP_DEFAULT));
-    }
+    });
 
-    #[test]
-    fn identity_scan_orders_and_isolates_roots_debug() {
+    timed_test!(identity_scan_orders_and_isolates_roots_debug, 30, {
         let dir = tmp_dir("scan");
         let store = open_state_store(StateBackend::Redb, &dir).unwrap();
         put(store.as_ref(), 1, 9, &make(1, 11, Some([1; 32]), b"/a"));
@@ -1348,10 +1336,9 @@ mod tests {
         let mut scan2 = IdentityScan::new(store.as_ref(), 2, 1);
         assert_eq!(scan2.next_row().unwrap().unwrap().0, 0);
         assert!(scan2.next_row().unwrap().is_none());
-    }
+    });
 
-    #[test]
-    fn duplicates_of_groups_same_hash_and_shared_dev() {
+    timed_test!(duplicates_of_groups_same_hash_and_shared_dev, 30, {
         let dir = tmp_dir("dup");
         let store = open_state_store(StateBackend::Redb, &dir).unwrap();
         put(store.as_ref(), 1, 100, &make(5, 1, Some([9; 32]), b"/a"));
@@ -1404,10 +1391,9 @@ mod tests {
         );
         let dups2 = duplicates_of(store.as_ref(), 2, 200, 10, 16).unwrap();
         assert_eq!(dups2, vec![(201u64, 6u64, b"/b-link".to_vec())]);
-    }
+    });
 
-    #[test]
-    fn remove_root_sweep_hits_only_that_root() {
+    timed_test!(remove_root_sweep_hits_only_that_root, 30, {
         let dir = tmp_dir("sweep");
         let store = open_state_store(StateBackend::Redb, &dir).unwrap();
         put(store.as_ref(), 3, 1, &IdentityRecord::ZERO);
@@ -1420,5 +1406,5 @@ mod tests {
         // idempotent re-run
         identity_remove_root(store.as_ref(), 3).unwrap();
         assert!(identity_get(store.as_ref(), 3, 1).unwrap().is_none());
-    }
+    });
 }

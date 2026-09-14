@@ -139,30 +139,18 @@ pub fn state_set_root(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::timed_test;
     use ps_engine_state::StateBackend;
     use ps_engine_state::open_state_store;
     use std::path::PathBuf;
 
     fn tmp_dir(name: &str) -> PathBuf {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("_tmp")
-            .join("tests")
-            .join("ps-engine-state")
-            .join(format!(
-                "{name}-{}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .subsec_nanos()
-            ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        // shared runner: registers the dir so `timed_test!`'s RunDrainer
+        // wipes it on success (AGENTS §15.2; no test residue allowed).
+        crate::test_support::tmp_dir("ps-engine-state", name)
     }
 
-    #[test]
-    fn file_record_roundtrip_and_extremes() {
+    timed_test!(file_record_roundtrip_and_extremes, 30, {
         let record = FileRecord {
             size: u64::MAX,
             mtime_ms: u64::MAX,
@@ -186,10 +174,9 @@ mod tests {
         );
         assert!(FileRecord::decode(&bytes[..FILE_RECORD_LEN - 1]).is_err());
         assert!(FileRecord::decode(&[]).is_err());
-    }
+    });
 
-    #[test]
-    fn key_ordering_is_root_then_object() {
+    timed_test!(key_ordering_is_root_then_object, 30, {
         assert!(file_key(1, 9) < file_key(2, 0), "root sorts before object");
         assert!(file_key(1, 1) < file_key(1, 2));
         assert!(file_key(1, u64::MAX) < file_prefix_end(1));
@@ -199,10 +186,9 @@ mod tests {
             file_prefix_end(u64::MAX),
             "saturation never wraps into another root"
         );
-    }
+    });
 
-    #[test]
-    fn root_state_roundtrip_and_empty_treated_unreconciled() {
+    timed_test!(root_state_roundtrip_and_empty_treated_unreconciled, 30, {
         let store = open_state_store(StateBackend::Redb, &tmp_dir("roots")).unwrap();
         assert!(state_get_root(store.as_ref(), 7).unwrap().is_none());
         state_set_root(
@@ -225,5 +211,5 @@ mod tests {
                 .unwrap()
                 .needs_reconcile
         );
-    }
+    });
 }
