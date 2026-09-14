@@ -382,6 +382,16 @@ impl PicoDet {
                 y1: y_1,
             });
         }
+        // Stable cross-platform contract: admitted dets come back sorted
+        // by score descending. The graph's own NMS row order leaks runtime
+        // numerics (Linux vs Windows ort ordering differed on the same
+        // frame); every consumer must see the same order.
+        dets.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.class.cmp(&b.class))
+        });
         dets
     }
 }
@@ -508,9 +518,11 @@ mod tests {
         ];
         let dets = PicoDet::decode_rows(&data, 8, 100, 60, PICO_DET_MIN_SCORE);
         assert_eq!(dets.len(), 2, "{dets:?}");
-        assert_eq!(dets[0].class, 5);
-        assert_eq!(dets[1].class, 4);
-        assert!((dets[1].x0 - 55.0).abs() < 1e-6); // swap applied
+        // sorted score-descending: class 4 (0.8) first, class 5 (0.6) after
+        assert_eq!(dets[0].class, 4);
+        assert_eq!(dets[1].class, 5);
+        assert!((dets[0].x0 - 55.0).abs() < 1e-6); // swap applied
+        assert!((dets[1].x0 - 10.0).abs() < 1e-6);
         // clamp beyond frame
         data.clear();
         data.extend_from_slice(&[6.0f32, 0.9, f32::MIN, f32::MIN, f32::MAX, f32::MAX]);
@@ -521,6 +533,28 @@ mod tests {
         // rows param caps decode (graph declares rows; buffer may exceed)
         let dets = PicoDet::decode_rows(&data, 0, 10, 20, 0.5);
         assert!(dets.is_empty());
+    }
+
+    #[test]
+    fn decode_rows_sorts_score_descending_cross_platform() {
+        // graph NMS row order leaks runtime numerics (Linux/Windows ort
+        // differed on the same frame) — the runtime contract is a sorted
+        // result regardless of row order.
+        let data = [
+            5.0f32, 0.60, 10.0, 10.0, 50.0, 40.0, // row 0: score 0.60
+            3.0f32, 0.95, 2.0, 2.0, 9.0, 8.0, // row 1: winner first anyway
+            5.0f32, 0.75, 60.0, 60.0, 90.0, 80.0, // row 2: middle
+            7.0f32, 0.95, 30.0, 30.0, 70.0, 70.0, // row 3: ties row 1, class asc
+            2.0f32, 0.30, 0.0, 0.0, 4.0, 4.0, // below 0.5 floor
+        ];
+        let dets = PicoDet::decode_rows(&data, 5, 100, 100, PICO_DET_MIN_SCORE);
+        assert_eq!(dets.len(), 4, "{dets:?}");
+        let classes: Vec<u8> = dets.iter().map(|d| d.class).collect();
+        assert_eq!(classes, [3, 7, 5, 5], "{dets:?}");
+        assert!(dets[0].score >= dets[1].score && dets[1].score >= dets[2].score);
+        assert!((dets[0].score - 0.95).abs() < 1e-6);
+        assert!((dets[2].score - 0.75).abs() < 1e-6);
+        assert!((dets[3].score - 0.60).abs() < 1e-6);
     }
 
     #[test]

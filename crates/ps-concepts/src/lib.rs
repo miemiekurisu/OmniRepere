@@ -729,7 +729,6 @@ mod tests {
 
     #[test]
     fn corrupted_by_poisoned_guard_reads_neutral_and_errors() {
-        use std::sync::Mutex;
         let store = ConceptStore::in_memory().expect("store");
         // Take the ledger lock and panic inside it: the guard poisons
         // the Mutex exactly like a sibling thread crash would.

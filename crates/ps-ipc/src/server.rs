@@ -229,6 +229,7 @@ mod tests {
     use crate::Connection;
     use crate::codec::{PROTOCOL_MAJOR, PROTOCOL_MINOR};
     use crate::messages::{MSG_PONG, MSG_STATUS_REPLY};
+    use std::time::Duration;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn unique_endpoint(tag: &str) -> String {
@@ -238,6 +239,24 @@ mod tests {
             .subsec_nanos();
         let pid = std::process::id();
         format!("ps-ipc-{tag}-{pid}-{nanos}")
+    }
+
+    /// Test-side bounded poll: the server thread binds its endpoint
+    /// asynchronously, so a fixed sleep before `connect` races the pipe
+    /// creation under full-load test runners (-j32 Windows flake).
+    fn connect_retried(endpoint: &str, budget: Duration) -> Result<Connection, crate::IpcError> {
+        let deadline = std::time::Instant::now() + budget;
+        loop {
+            match Connection::connect(endpoint) {
+                Ok(conn) => return Ok(conn),
+                Err(e) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                    thread::yield_now();
+                    let _ = &e;
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     fn handle_request(request: Request) -> Response {
@@ -379,7 +398,7 @@ mod tests {
             crate::codec::write_frame(&mut stream, MSG_PONG, 1, &payload).unwrap();
             thread::sleep(std::time::Duration::from_millis(200));
         });
-        let mut conn = Connection::connect(&endpoint).expect("connect");
+        let mut conn = connect_retried(&endpoint, Duration::from_secs(2)).expect("connect");
         let err = conn.request(Request::Status).unwrap_err();
         assert!(matches!(
             err,
@@ -414,8 +433,9 @@ mod tests {
             })
         };
         // Give the listener a moment to bind, then confirm serving works.
-        thread::sleep(std::time::Duration::from_millis(50));
-        let mut conn = Connection::connect(&endpoint).expect("connect");
+        // Fixed sleeps raced the pipe bind under -j32 (NotFound connect);
+        // poll bounded like every daemon spawn path.
+        let mut conn = connect_retried(&endpoint, Duration::from_secs(2)).expect("connect");
         let pong = conn
             .request(Request::Ping {
                 client_version: "pre-shutdown".into(),
