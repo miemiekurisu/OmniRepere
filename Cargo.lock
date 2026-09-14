@@ -4333,6 +4333,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ps-concepts"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "ps-config"
 version = "0.1.0"
 dependencies = [
@@ -4369,6 +4377,7 @@ dependencies = [
  "flate2",
  "ps-asr",
  "ps-business",
+ "ps-concepts",
  "ps-engine-state",
  "ps-exec",
  "ps-fs",

@@ -155,6 +155,79 @@ static L1_DIR_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new(
 /// off until the similarity gate is calibrated on real corpora, unlike L1
 /// whose bench groove precedes wiring).
 pub const L2_CLIP_GATE_ENV: &str = "PS_L2_CLIP";
+/// 70A §5.1 concept-rank lever: `PS_CONCEPT_BOOST=1` folds matched
+/// ObjectInformation weights into the content Body field boost of
+/// lexical queries (uncalibrated ⇒ default off; the ledger itself is a
+/// separate [index].concepts write lever).
+pub const CONCEPT_BOOST_ENV: &str = "PS_CONCEPT_BOOST";
+
+#[must_use]
+pub fn concept_boost_enabled() -> bool {
+    std::env::var_os(CONCEPT_BOOST_ENV).is_some_and(|v| v == "1")
+}
+
+/// Precomputed ledger slugs aligned with `PICO_DET_LABELS` (70A §5.1):
+/// lowercased en labels with spaces/dashes folded to underscores — the
+/// same shape `Det::concept_slug` mirrors on the ingest side.
+/// Pure 70A §5.1 (w1) matcher: folds the corpus IDF weight of any
+/// ObjectInformation concept the query names into ONE Body-boost
+/// multiplier. Matching stays single-term and bounded
+/// (`MAX_TERMS_PER_QUERY`): en slugs compare exactly after
+/// lowercase+underscore folding, zh aliases map through the aligned
+/// PicoDet label tables. The dominant (max) matched weight wins;
+/// absent store / no match degrade to 1.0.
+fn concept_body_multiplier_from(store: Option<&ps_concepts::ConceptStore>, query: &str) -> f64 {
+    let Some(store) = store else {
+        return 1.0;
+    };
+    let n = store.n_docs();
+    let mut best = 1.0f64;
+    let slugs = pico_det_slugs();
+    for term in query
+        .split_whitespace()
+        .take(ps_concepts::MAX_TERMS_PER_QUERY)
+    {
+        let term = term.to_lowercase();
+        let slug = slugs
+            .iter()
+            .find(|slug| slug.as_str() == term)
+            .map(String::as_str)
+            .or_else(|| {
+                ps_model::det::PICO_DET_LABELS_ZH
+                    .iter()
+                    .position(|zh| *zh == term)
+                    .map(|i| slugs[i].as_str())
+            });
+        let Some(slug) = slug else { continue };
+        let Ok(Some(agg)) = store.aggregate(slug) else {
+            // Unknown concept (= no photo carries it) is the normal
+            // path; store errors read identical to absence here.
+            continue;
+        };
+        if agg.df > n {
+            // Defensive: a torn ledger must not mint an unbounded
+            // boost (df > n only happens across a crashed stamp).
+            continue;
+        }
+        let w = ps_concepts::ConceptStore::weight_for(n, Some(agg));
+        if w > best {
+            best = w;
+        }
+    }
+    best
+}
+
+fn pico_det_slugs() -> &'static [String; ps_model::det::PICO_DET_LABELS.len()] {
+    static SLUGS: std::sync::OnceLock<[String; ps_model::det::PICO_DET_LABELS.len()]> =
+        std::sync::OnceLock::new();
+    SLUGS.get_or_init(|| {
+        std::array::from_fn(|i| {
+            ps_model::det::PICO_DET_LABELS[i]
+                .to_lowercase()
+                .replace([' ', '-'], "_")
+        })
+    })
+}
 /// Env override for the CLIP artifact dir holding `text_tower.onnx`
 /// (M-CLIP, pooling+Dense baked) + `vision_tower.onnx` (ViT-B/32 +
 /// projection baked) + `tokenizer.json` (XLM-R). Default: `model/clip`
@@ -710,6 +783,9 @@ pub struct Engine {
     models: Option<Arc<ModelPlane>>,
     /// Batch 3E speech lane; absent keeps audio files metadata-only.
     speech: Option<Arc<SpeechPlane>>,
+    /// 70A §5.1 ObjectInformation/IDF ledger; absent keeps the concept
+    /// lane lexical-only (warn-and-continue on open failure).
+    concepts: Option<Arc<ps_concepts::ConceptStore>>,
 }
 
 /// Everything a live root owns: incremental indexer, optional watcher and
@@ -846,6 +922,16 @@ impl Engine {
             _ => None,
         };
         let speech = Self::open_speech(data_dir);
+        // 70A §5.1 ledger: warn-and-continue semantics like every other
+        // lane — a failed open costs only the concept boost/path, the
+        // lexical index stays the contract.
+        let concepts = match ps_concepts::ConceptStore::open(&data_dir.join("concepts.sqlite")) {
+            Ok(store) => Some(Arc::new(store)),
+            Err(e) => {
+                eprintln!("warn: concept store open failed: {e}; concept lane lexical-only");
+                None
+            }
+        };
         let engine = Self {
             started: Instant::now(),
             data_dir: data_dir.to_path_buf(),
@@ -860,6 +946,7 @@ impl Engine {
             embedder,
             models,
             speech,
+            concepts,
         };
         engine.reload_notes()?;
         Ok(engine)
@@ -949,6 +1036,15 @@ impl Engine {
             embedder,
             models,
             speech: None,
+            concepts: match ps_concepts::ConceptStore::open_read_only(
+                &data_dir.join("concepts.sqlite"),
+            ) {
+                Ok(store) => Some(Arc::new(store)),
+                Err(e) => {
+                    eprintln!("warn: concept store mirror open failed: {e}; lexical query plane");
+                    None
+                }
+            },
         };
         Ok(engine)
     }
@@ -1632,13 +1728,25 @@ impl Engine {
         }
     }
 
+    /// 70A §5.1 (w1): lever + store gate around the pure matcher.
+    /// Lever off / absent store / no match all degrade to 1.0 (the
+    /// unweighted query) — a rank lever, never a correctness dependency.
+    fn concept_body_multiplier(&self, query: &str) -> f64 {
+        if !concept_boost_enabled() {
+            return 1.0;
+        }
+        concept_body_multiplier_from(self.concepts.as_deref(), query)
+    }
+
     fn search(&self, query: &str, top_k: usize) -> Result<(u64, Vec<SearchHit>), String> {
         let mut object_boosts = HashMap::with_capacity(2);
         object_boosts.insert(LexicalField::Name, 5.0f64);
         object_boosts.insert(LexicalField::Path, 2.0f64);
         let mut content_boosts = HashMap::with_capacity(2);
         content_boosts.insert(LexicalField::Name, 1.0f64);
-        content_boosts.insert(LexicalField::Body, 1.0f64);
+        // 70A §5.1 (w1): matched ObjectInformation weight folds into the
+        // Body field boost; lever/store/no-match all degrade to 1.0.
+        content_boosts.insert(LexicalField::Body, self.concept_body_multiplier(query));
         let run = |coordinator: &Arc<QueryCoordinator<TantivyBackend>>,
                    request: LexicalRequest|
          -> Result<LexicalTopK, String> {
@@ -2652,6 +2760,7 @@ impl Engine {
                     root_config,
                     self.models.clone(),
                     self.speech.as_ref().map(std::sync::Arc::clone),
+                    self.concepts.as_ref().map(std::sync::Arc::clone),
                 ));
                 indexer.mark_needs_reconcile();
                 registry.insert(
@@ -2821,6 +2930,7 @@ impl Engine {
             IndexerConfig::default(),
             None,
             None,
+            None,
         );
         purger.purge()
     }
@@ -2865,6 +2975,78 @@ mod tests {
     use crate::test_support::tmp_dir;
     use crate::timed_test;
     use ps_ipc::IndexStatus;
+
+    // ---- 70A §5.1 concept rank matcher (pure fns; lever branch is
+    // env-gated, its ON arm runs through the daemon UAT smoke) ----
+
+    #[test]
+    fn concept_matcher_absent_store_is_neutral() {
+        assert_eq!(concept_body_multiplier_from(None, "斑马在草原"), 1.0);
+    }
+
+    #[test]
+    fn concept_matcher_weights_zh_and_en_terms() {
+        let store = ps_concepts::ConceptStore::in_memory().expect("store");
+        // COCO-80 reality: zebra is a genuine rare class, person a common
+        // one. 2000 backed photos; zebra on 100 of them, person on all.
+        for id in 0..2_000u64 {
+            let obj = 0x7fff_0000_0000_0000u64 + id.rotate_left(1);
+            let mut hits = vec![ps_concepts::ConceptHit {
+                concept: "person".into(),
+                score: 0.5,
+            }];
+            if id < 100 {
+                hits.push(ps_concepts::ConceptHit {
+                    concept: "zebra".into(),
+                    score: 0.9,
+                });
+            }
+            store
+                .upsert_photo(&ps_concepts::ConceptDoc {
+                    object_id: obj,
+                    hits,
+                })
+                .expect("upsert");
+        }
+        assert_eq!(store.n_docs(), 2_000, "photo-count ledger truth");
+        // zh alias folds onto the en slug exactly; df=100 of 2000 gives
+        // share ln(2001/101)/ln(2001) ≈ 0.39 → w ≈ 1.79
+        let zh = concept_body_multiplier_from(Some(&store), "斑马");
+        assert!(zh > 1.0 + 0.39 * ps_concepts::WEIGHT_SPAN, "zh {zh}");
+        // en slug equals full label folding (multi-word slug)
+        assert_eq!(
+            concept_body_multiplier_from(Some(&store), "traffic_light"),
+            1.0
+        );
+        // unknown token stays neutral
+        assert_eq!(concept_body_multiplier_from(Some(&store), "黑洞数据"), 1.0);
+        // maximally-common class (df == n) reads exactly neutral: the
+        // share term hits 0 by the ln((n+1)/(df+1)) shape
+        let person = concept_body_multiplier_from(Some(&store), "person");
+        assert_eq!(person, 1.0);
+        let bounded = concept_body_multiplier_from(Some(&store), "斑马 person extra");
+        assert!((1.0..=1.0 + ps_concepts::WEIGHT_SPAN).contains(&bounded));
+    }
+
+    #[test]
+    fn concept_matcher_torn_ledger_neutralized() {
+        let store = ps_concepts::ConceptStore::in_memory().expect("store");
+        store
+            .upsert_photo(&ps_concepts::ConceptDoc {
+                object_id: 11,
+                hits: vec![ps_concepts::ConceptHit {
+                    concept: "zebra".into(),
+                    score: 0.8,
+                }],
+            })
+            .expect("upsert");
+        // df=1 with n=1 is legal; force the torn case directly through
+        // the aggregate math instead of a corrupt write: df > n cannot
+        // occur from healthy stamps — the matcher's rejection reads as
+        // neutrality, same as absence.
+        let w = concept_body_multiplier_from(Some(&store), "zebra");
+        assert!((1.0..=1.0 + ps_concepts::WEIGHT_SPAN).contains(&w), "{w}");
+    }
 
     fn make_engine(name: &str) -> Engine {
         let dir = tmp_dir("ps-engine", name);

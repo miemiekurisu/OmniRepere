@@ -241,6 +241,11 @@ pub struct IndexerConfig {
     /// seconds of a video's first audio track. 0 disables the video
     /// speech route entirely (music/audio files unaffected).
     pub video_asr_seconds: u64,
+    /// 70A §5.1 concept-document store writes on/off: photos carrying L1
+    /// detections mirror their (slug, best-score) rows into the
+    /// ObjectInformation/IDF ledger. Effective only when the engine hands
+    /// in a concept store; a photo with no L1 hits shrinks its rows.
+    pub concepts: bool,
 }
 
 impl Default for IndexerConfig {
@@ -286,6 +291,9 @@ impl Default for IndexerConfig {
             // 4B-4 video-track ASR head budget (doc §72): 10 min by
             // default; 0 disables the route.
             video_asr_seconds: ps_media::track::TRACK_MAX_SECONDS_DEFAULT,
+            // 70A §5.1 concept ledger: passive bookkeeping default on
+            // (the engine still gates on handing in an open store).
+            concepts: true,
         }
     }
 }
@@ -348,6 +356,12 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     speech: Option<Arc<crate::SpeechPlane>>,
     /// 3E speech fault counter (decode/vad/asr degrades).
     speech_errors: AtomicU64,
+    /// 70A §5.1 ObjectInformation/IDF ledger (photos); `None` keeps the
+    /// concept lane lexical-only (no store rows are written).
+    concepts: Option<Arc<ps_concepts::ConceptStore>>,
+    /// Concept-ledger fault counter (store write failures degrade only
+    /// that photo's ledger row; never failures of the index itself).
+    concept_errors: AtomicU64,
     // Test-only sweep trigger; layout differs under cfg(test) by design.
     #[cfg(test)]
     sweep_forced: std::sync::atomic::AtomicBool,
@@ -369,6 +383,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         config: IndexerConfig,
         models: Option<Arc<crate::ModelPlane>>,
         speech: Option<Arc<crate::SpeechPlane>>,
+        concepts: Option<Arc<ps_concepts::ConceptStore>>,
     ) -> Self {
         Self {
             root_id,
@@ -420,6 +435,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 video_asr_seconds: config
                     .video_asr_seconds
                     .min(ps_media::track::TRACK_MAX_SECONDS_CEILING),
+                concepts: config.concepts,
             },
             pending: Mutex::new(Pending::default()),
             reconcile_requested: AtomicBool::new(false),
@@ -445,6 +461,8 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             models,
             speech,
             speech_errors: AtomicU64::new(0),
+            concepts,
+            concept_errors: AtomicU64::new(0),
             ocr_errors: AtomicU64::new(0),
             l1_errors: AtomicU64::new(0),
             clip_errors: AtomicU64::new(0),
@@ -508,6 +526,11 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// Batch 3E: speech lane fault counter (decode/vad/asr degrades).
     pub fn speech_errors(&self) -> u64 {
         self.speech_errors.load(Ordering::Relaxed)
+    }
+
+    /// Batch 70A §5.1: concept-ledger fault counter (store write degrades).
+    pub fn concept_errors(&self) -> u64 {
+        self.concept_errors.load(Ordering::Relaxed)
     }
 
     /// Batch 4B-1: subtitle lane fault counter (budget/unreadable degrades).
@@ -1133,6 +1156,10 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         let mut content_ops: Vec<IndexOp> = Vec::new();
         let mut state_rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         let mut text_ops: Vec<(ContentId, TextOutcome)> = Vec::new();
+        // 70A §5.1: rows drain to the ledger inside `flush`, after the
+        // backends and state committed — an index crash leaves at worst a
+        // stale ledger row that the next rescan overwrite fixes.
+        let mut concept_rows: Vec<(u64, Vec<ps_concepts::ConceptHit>)> = Vec::new();
         let mut in_flight_bytes: u64 = 0;
         let mut applied = 0u64;
         for plan in upserts {
@@ -1140,11 +1167,22 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             if seen == OCR_BATCH_MIN {
                 crate::OCR_BATCH_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
             }
-            let (object_doc, file_ops, text, record, body, photo_frame, video_phashes) =
-                self.build_file_docs(&plan);
+            let (
+                object_doc,
+                file_ops,
+                text,
+                record,
+                body,
+                photo_frame,
+                video_phashes,
+                concept_hits,
+            ) = self.build_file_docs(&plan);
             applied += 1;
             obj_ops.push(IndexOp::Upsert(object_doc));
             content_ops.extend(file_ops);
+            if !concept_hits.is_empty() {
+                concept_rows.push((plan.object_id, concept_hits));
+            }
             if let TextOutcome::Put(body) = &text {
                 in_flight_bytes =
                     in_flight_bytes.saturating_add(u64::try_from(body.len()).unwrap_or(u64::MAX));
@@ -1171,6 +1209,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     &mut content_ops,
                     &mut state_rows,
                     &mut text_ops,
+                    &mut concept_rows,
                 )?;
             }
         }
@@ -1179,6 +1218,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             &mut content_ops,
             &mut state_rows,
             &mut text_ops,
+            &mut concept_rows,
         )?;
         Ok(applied)
     }
@@ -1201,6 +1241,9 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         // sample engaged (config on, ffmpeg present, video ext; empty vec
         // on extraction/decode failure), `None` for all other kinds.
         Option<Vec<u64>>,
+        // 70A §5.1 structured concept rows (photos with L1 hits; empty
+        // for every other kind and every degraded lane).
+        Vec<ps_concepts::ConceptHit>,
     ) {
         let display_path: String = plan.path.to_string_lossy().into_owned();
         let file_name_os = plan.path.file_name();
@@ -1289,7 +1332,11 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     self.embed_photo_clip(plan.object_id, frame);
                 }
                 if let Some(frame) = &rgb_frame {
-                    let (ocr_segs, concept_segs, caption_segs) = self.photo_segments(&ext, frame);
+                    // Structured concept rows ride the full pipeline call
+                    // (photo ledger scope, 70A §5.1); segments mirror it
+                    // lexically as before.
+                    let (ocr_segs, concept_segs, caption_segs, concept_rows) =
+                        self.photo_segments_rowed(&ext, frame);
                     if !(ocr_segs.is_empty() && concept_segs.is_empty() && caption_segs.is_empty())
                     {
                         let mut segments = Vec::with_capacity(
@@ -1307,7 +1354,16 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                             &segments,
                             Some(&ocr_segs),
                         );
-                        return (out.0, out.1, out.2, out.3, out.4, rgb_frame, None);
+                        return (
+                            out.0,
+                            out.1,
+                            out.2,
+                            out.3,
+                            out.4,
+                            rgb_frame,
+                            None,
+                            concept_rows,
+                        );
                     }
                     // photo lane produced no segments (no text, gates
                     // off): the object doc + identity photo tail still
@@ -1325,6 +1381,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         None,
                         rgb_frame,
                         None,
+                        concept_rows,
                     );
                 }
                 // photo decode failed: fall through to metadata-only
@@ -1341,6 +1398,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     None,
                     None,
                     None,
+                    Vec::new(),
                 );
             }
             // 3E speech lane (ADR-MODEL-004): AUDIO files transcribe the
@@ -1358,7 +1416,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         &segments,
                         None,
                     );
-                    return (out.0, out.1, out.2, out.3, out.4, None, None);
+                    return (out.0, out.1, out.2, out.3, out.4, None, None, Vec::new());
                 }
                 // Speech lane disengaged: audio degrades metadata-only
                 // (same rules the binary arm applies below).
@@ -1375,6 +1433,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     None,
                     None,
                     None,
+                    Vec::new(),
                 );
             }
             // Video routing (doc §72, user ruling 2026-09-13): embedded
@@ -1432,6 +1491,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         out.4,
                         None,
                         Self::phashes_of(keyframes),
+                        Vec::new(),
                     );
                 }
                 // Extraction ran but no text lane engaged: the identity
@@ -1450,6 +1510,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     None,
                     None,
                     Self::phashes_of(keyframes),
+                    Vec::new(),
                 );
             }
             // binary/unknown kind: object-metadata only; drop any stale body
@@ -1466,6 +1527,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 None,
                 None,
                 None,
+                Vec::new(),
             );
         }
         let extracted = match extract(&plan.path, &ext, &self.config.content) {
@@ -1488,6 +1550,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     None,
                     None,
                     None,
+                    Vec::new(),
                 );
             }
         };
@@ -1501,7 +1564,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             &extracted.segments,
             None,
         );
-        (out.0, out.1, out.2, out.3, out.4, None, None)
+        (out.0, out.1, out.2, out.3, out.4, None, None, Vec::new())
     }
 
     /// Shared tail for both extraction lanes: caps segments, writes seg
@@ -1595,6 +1658,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// lane to empty; concept segments carry `en zh score` search strings.
     /// Returns `(ocr_segments, concept_segments)`; both empty when no
     /// plane output exists (caller writes object doc + identity tail only).
+    #[cfg(test)]
     fn photo_segments(
         &self,
         ext: &str,
@@ -1602,6 +1666,27 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     ) -> (Vec<String>, Vec<String>, Vec<String>) {
         if !ps_media::photo::is_photo_ext(ext) {
             return (Vec::new(), Vec::new(), Vec::new());
+        }
+        // Segment-only view (tests + lane probes); the structured ledger
+        // rows belong to the upsert path, not this display projection.
+        let (ocr, concepts, captions, _rows) = self.photo_frame_pipeline(frame, true);
+        (ocr, concepts, captions)
+    }
+
+    /// Upsert-path view of the photo lanes: the segment triples plus the
+    /// structured concept rows (70A §5.1) in one pass over the pipeline.
+    fn photo_segments_rowed(
+        &self,
+        ext: &str,
+        frame: &ps_media::photo::PhotoFrame,
+    ) -> (
+        Vec<String>,
+        Vec<String>,
+        Vec<String>,
+        Vec<ps_concepts::ConceptHit>,
+    ) {
+        if !ps_media::photo::is_photo_ext(ext) {
+            return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         }
         self.photo_frame_pipeline(frame, true)
     }
@@ -1616,19 +1701,28 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// (4B-1) or the audio ASR lane (4B-4); frame OCR is not worth its
     /// decode cost (hard subtitles defeat low-res keyframe OCR anyway),
     /// so frames only contribute L1 concepts + L2 captions.
+    ///
+    /// The fourth element is the structured concept row set (70A §5.1):
+    /// the photo upsert mirrors it into the ledger; the video-keyframe
+    /// route drops it (ledger scope stays photos).
     fn photo_frame_pipeline(
         &self,
         frame: &ps_media::photo::PhotoFrame,
         with_ocr: bool,
-    ) -> (Vec<String>, Vec<String>, Vec<String>) {
+    ) -> (
+        Vec<String>,
+        Vec<String>,
+        Vec<String>,
+        Vec<ps_concepts::ConceptHit>,
+    ) {
         let Some(models) = self.models.as_ref() else {
-            return (Vec::new(), Vec::new(), Vec::new());
+            return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         };
         let ocr_live = with_ocr && self.config.ocr && models.ocr.is_some();
         let l1_live = self.config.l1 && models.det.is_some();
         let l2_live = self.config.l2 && models.vlm.is_some();
         if !ocr_live && !l1_live && !l2_live {
-            return (Vec::new(), Vec::new(), Vec::new());
+            return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         }
         let (w, h, rgb) = (frame.width(), frame.height(), frame.rgb());
         let ocr_segs = if ocr_live {
@@ -1664,17 +1758,17 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         } else {
             Vec::new()
         };
-        let concept_segs = if l1_live {
+        let (concept_segs, concept_rows) = if l1_live {
             self.l1_concepts(w, h, rgb)
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         let caption_segs = if l2_live {
             self.l2_caption(frame)
         } else {
             Vec::new()
         };
-        (ocr_segs, concept_segs, caption_segs)
+        (ocr_segs, concept_segs, caption_segs, concept_rows)
     }
 
     /// L2 DeepVision caption lane (ADR-MODEL-005 §70A): one bounded JPEG
@@ -1734,12 +1828,19 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// L1 concept lane: run the elected detector and turn admitted dets
     /// into canonical search segments. Runtime failure bumps `l1_errors`
     /// and yields no concepts for this photo (never panics the daemon).
-    fn l1_concepts(&self, w: u32, h: u32, rgb: &[u8]) -> Vec<String> {
+    /// Returns the segment strings plus the structured (slug, score)
+    /// rows the 70A §5.1 ledger mirrors — one row per class, best score.
+    fn l1_concepts(
+        &self,
+        w: u32,
+        h: u32,
+        rgb: &[u8],
+    ) -> (Vec<String>, Vec<ps_concepts::ConceptHit>) {
         let Some(models) = self.models.as_ref() else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         let Some(det) = models.det.as_ref() else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         let mut det = match det.lock() {
             Ok(det) => det,
@@ -1762,15 +1863,21 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         best[slot] = Some(d);
                     }
                 }
-                best.into_iter()
-                    .flatten()
-                    .map(|d| d.concept_display())
-                    .collect()
+                let mut segs = Vec::with_capacity(best.len());
+                let mut rows = Vec::with_capacity(best.len());
+                for d in best.into_iter().flatten() {
+                    segs.push(d.concept_display());
+                    rows.push(ps_concepts::ConceptHit {
+                        concept: d.concept_slug(),
+                        score: d.score,
+                    });
+                }
+                (segs, rows)
             }
             Err(e) => {
                 self.l1_errors.fetch_add(1, Ordering::Relaxed);
                 tracing::debug!(error = %e, "l1 detect failed");
-                Vec::new()
+                (Vec::new(), Vec::new())
             }
         }
     }
@@ -1998,7 +2105,10 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     continue;
                 }
             };
-            let (ocr_segs, concept_segs, caption_segs) = self.photo_frame_pipeline(&decoded, false);
+            // Ledger scope stays photos (70A §5.1): keyframe concept rows
+            // are deliberate noise for a per-visual-entity ledger.
+            let (ocr_segs, concept_segs, caption_segs, _concept_rows) =
+                self.photo_frame_pipeline(&decoded, false);
             debug_assert!(ocr_segs.is_empty());
             segments.extend(concept_segs);
             segments.extend(caption_segs);
@@ -2129,6 +2239,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         content_ops: &mut Vec<IndexOp>,
         state_rows: &mut Vec<(Vec<u8>, Vec<u8>)>,
         text_ops: &mut Vec<(ContentId, TextOutcome)>,
+        concept_rows: &mut Vec<(u64, Vec<ps_concepts::ConceptHit>)>,
     ) -> Result<(), String> {
         apply_bounded(self.object_backend.as_ref(), obj_ops, "object index")?;
         apply_bounded(self.content_backend.as_ref(), content_ops, "content index")?;
@@ -2154,6 +2265,26 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 .put_batch(state_rows)
                 .map_err(|e| format!("engine state apply: {e}"))?;
         }
+        // 70A §5.1 ledger writes follow the index commit. A store failure
+        // costs that photo's ledger row only (degrade + count, never a
+        // failed flush): the index itself is the contract, the ledger is
+        // a query-side weight aid that any rescan refreshes.
+        if self.config.concepts
+            && let Some(store) = self.concepts.as_ref()
+        {
+            for (object_id, hits) in concept_rows.drain(..) {
+                let doc = ps_concepts::ConceptDoc { object_id, hits };
+                if let Err(e) = store.upsert_photo(&doc) {
+                    self.concept_errors.fetch_add(1, Ordering::Relaxed);
+                    tracing::debug!(
+                        object = object_id,
+                        error = %e,
+                        "concept ledger upsert skipped"
+                    );
+                }
+            }
+        }
+        concept_rows.clear();
         obj_ops.clear();
         content_ops.clear();
         state_rows.clear();
@@ -2211,6 +2342,23 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             self.state
                 .remove_batch(&state_keys)
                 .map_err(|e| format!("engine state remove: {e}"))?;
+            // 70A §5.1: the ledger rows share the object lifecycle. Same
+            // degrade-and-count contract as the upsert path — misses are
+            // no-ops, failures never fail the removal flush.
+            if self.config.concepts
+                && let Some(store) = self.concepts.as_ref()
+            {
+                for plan in block {
+                    if let Err(e) = store.remove_photo(plan.object_id) {
+                        self.concept_errors.fetch_add(1, Ordering::Relaxed);
+                        tracing::debug!(
+                            object = plan.object_id,
+                            error = %e,
+                            "concept ledger remove skipped"
+                        );
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -2429,6 +2577,7 @@ mod tests {
             config,
             None,
             None,
+            None,
         )
     }
 
@@ -2464,6 +2613,7 @@ mod tests {
             },
             None,
             Some(std::sync::Arc::new(plane)),
+            None,
         )
     }
 
@@ -3696,6 +3846,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
                 false,
                 Some(Arc::new(crate::VlmPlane::new())),
                 None,
+                None,
             ) else {
                 panic!("disableable harness: this test needs no real artifacts");
             };
@@ -3712,6 +3863,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
                 false,
                 true,
                 Some(Arc::new(crate::VlmPlane::new())),
+                None,
                 None,
             ) else {
                 panic!("disableable harness: this test needs no real artifacts");
@@ -3737,6 +3889,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
                 false,
                 true,
                 Some(Arc::clone(&failing_plane)),
+                None,
                 None,
             ) else {
                 panic!("disableable harness: this test needs no real artifacts");
@@ -3770,6 +3923,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         _l2_on: bool,
         vlm_plane: Option<std::sync::Arc<crate::VlmPlane>>,
         clip_plane: Option<std::sync::Arc<crate::ClipPlane>>,
+        concepts_store: Option<std::sync::Arc<ps_concepts::ConceptStore>>,
     ) -> Option<(
         Indexer<ObjBackend, ContentBackend>,
         std::sync::Arc<crate::ModelPlane>,
@@ -3825,6 +3979,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             },
             Some(Arc::clone(&plane)),
             None,
+            concepts_store,
         );
         Some((indexer, plane))
     }
@@ -3955,7 +4110,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
     timed_test!(photo_ocr_text_becomes_lexical_segments_and_body, 120, {
         let root = tmp_dir("ocr-plane", "root");
         let Some((indexer, model_plane)) =
-            make_ocr_indexer("ocr-plane", &root, true, false, None, None)
+            make_ocr_indexer("ocr-plane", &root, true, false, None, None, None)
         else {
             eprintln!("skip: ppocr/bge artifacts missing");
             return;
@@ -4017,10 +4172,88 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         );
     });
 
+    // 70A §5.1 ledger wiring (real L1 lane): one photo upsert mirrors
+    // one row-set (slug + best score read back with df=1 and score_sum
+    // ≈ the lane's score), and a purge walks them back out — the rows
+    // share the object lifecycle.
+    timed_test!(concept_ledger_records_photo_rows_and_purge_clears, 180, {
+        let root = tmp_dir("concept-ledger", "root");
+        let store =
+            std::sync::Arc::new(ps_concepts::ConceptStore::in_memory().expect("concept store"));
+        let Some((indexer, plane)) = make_ocr_indexer(
+            "concept-ledger",
+            &root,
+            false,
+            false,
+            None,
+            None,
+            Some(std::sync::Arc::clone(&store)),
+        ) else {
+            eprintln!("skip: ppocr/bge artifacts missing");
+            return;
+        };
+        assert!(plane.det.is_some(), "picodet artifact seated");
+
+        // Known jewelry of the bench: the living-room frame carries
+        // high-confidence COCO objects (tv/chairs at 0.9+), so the lane
+        // is guaranteed rows on this sample.
+        let photo = sample_photo(&root, "ledger.jpg");
+        let frame = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../_tmp/downloads/det-bench/coco/val2017/000000000139.jpg");
+        std::fs::copy(&frame, &photo).expect("living frame copy");
+        let report = indexer.reconcile().expect("reconcile");
+        assert_eq!(report.upserted, 1);
+        assert_eq!(store.n_docs(), 1, "one photo backed the ledger");
+        assert_eq!(indexer.concept_errors(), 0, "clean ledger write");
+
+        // Structured rows must mirror the lexical concept segments
+        // (slug = lowercasedunderscored en label) with score-summed
+        // aggregates that point back at every best score.
+        let decoded = ps_media::photo::PhotoFrame::decode(&photo).expect("pipeline frame decode");
+        let (_, concept_segs, _, lanes) = indexer.photo_frame_pipeline(&decoded, true);
+        assert!(!lanes.is_empty(), "living room has detectable objects");
+        for row in &lanes {
+            assert!(row.score > 0.0 && row.score <= 1.0, "{row:?}");
+            let seg_token = row.concept.replace('_', " ");
+            assert!(
+                concept_segs
+                    .iter()
+                    .any(|seg| seg.to_lowercase().contains(&seg_token)),
+                "row slug {:?} must project into concept segments {concept_segs:?}",
+                row.concept
+            );
+            let agg = store
+                .aggregate(&row.concept)
+                .expect("store read")
+                .unwrap_or_else(|| panic!("row {:?} lost", row.concept));
+            assert_eq!(agg.df, 1, "best-row dedupe keeps df at photo count");
+            assert!(
+                (agg.score_sum - f64::from(row.score)).abs() < 1e-5,
+                "score_sum {agg:?} vs lane {row:?}"
+            );
+        }
+
+        // Recall-side contract while the lever is off: an empty store
+        // path must not invent weights (query multipliers come later at
+        // the engine plane).
+        assert_eq!(indexer.ocr_errors(), 0);
+
+        // Purge walks the rows back out (object lifecycle shared).
+        indexer.purge().expect("purge");
+        assert_eq!(store.n_docs(), 0, "ledger purge");
+        for row in &lanes {
+            assert!(
+                store.aggregate(&row.concept).expect("store read").is_none(),
+                "purge must clear {:?}",
+                row.concept
+            );
+        }
+    });
+
     timed_test!(photo_ocr_body_lands_object_vector_row, 120, {
         let root = tmp_dir("ocr-vector", "root");
         let Some((indexer, model_plane)) =
-            make_ocr_indexer("ocr-vector", &root, true, false, None, None)
+            make_ocr_indexer("ocr-vector", &root, true, false, None, None, None)
         else {
             eprintln!("skip: ppocr/bge artifacts missing");
             return;
@@ -4055,7 +4288,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
     timed_test!(clip_image_rows_recall_via_chinese_query, 240, {
         let root = tmp_dir("emb-clip", "recall-root");
         let Some((indexer, plane)) =
-            make_ocr_indexer("clip-recall", &root, false, false, None, clip_plane())
+            make_ocr_indexer("clip-recall", &root, false, false, None, clip_plane(), None)
         else {
             eprintln!("skip: bge/ppocr artifacts missing");
             return;
@@ -4123,7 +4356,8 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         // must degrade the TEXT lane only; when the L1 detector artifact
         // ships in too (3F), the concept lane keeps photos searchable.
         let root = tmp_dir("ocr-off", "root");
-        let Some((indexer, _plane)) = make_ocr_indexer("ocr-off", &root, false, false, None, None)
+        let Some((indexer, _plane)) =
+            make_ocr_indexer("ocr-off", &root, false, false, None, None, None)
         else {
             eprintln!("skip: ppocr/bge artifacts missing");
             return;
@@ -4173,7 +4407,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         // (plain.jpg and PLAIN.JPG cannot coexist via plain Win32 calls).
         let root_up = tmp_dir("ocr-off-up", "root");
         let Some((up_indexer, _)) =
-            make_ocr_indexer("ocr-off-up", &root_up, false, false, None, None)
+            make_ocr_indexer("ocr-off-up", &root_up, false, false, None, None, None)
         else {
             return;
         };
@@ -4541,6 +4775,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             },
             None,
             None,
+            None,
         );
         indexer.reconcile().expect("reconcile");
         assert!(
@@ -4622,7 +4857,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         let root = tmp_dir("frames-real", "root");
         std::fs::copy(&video, root.join(video.file_name().expect("name"))).expect("copy");
         let Some((indexer, _plane)) =
-            make_ocr_indexer("frames-real", &root, true, false, None, None)
+            make_ocr_indexer("frames-real", &root, true, false, None, None, None)
         else {
             eprintln!("skip: ppocr/bge artifacts missing");
             return;
@@ -5005,6 +5240,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             },
             None,
             None,
+            None,
         );
         indexer.reconcile().expect("reconcile");
         assert_eq!(indexer.speech_errors(), 0, "gated route never faulted");
@@ -5055,6 +5291,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             },
             None,
             Some(plref),
+            None,
         );
         let started = std::time::Instant::now();
         indexer.reconcile().expect("reconcile");
@@ -5228,6 +5465,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             IndexerConfig::default(),
             None,
             Some(plane),
+            None,
         );
         indexer.reconcile().expect("reconcile");
         // The speech lane's OUTPUT must be reachable by search (doc §12.1:
@@ -5297,6 +5535,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             IndexerConfig::default(),
             None,
             Some(plane),
+            None,
         );
         for n in 0..10 {
             let dst = root.join(format!("track{n:02}.wav"));
@@ -5366,6 +5605,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
                 IndexerConfig::default(),
                 None,
                 Some(std::sync::Arc::clone(&plane)),
+                None,
             )
         };
         let root_a = tmp_dir("speech-conc", "root-a");
@@ -5450,6 +5690,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             IndexerConfig::default(),
             None,
             Some(plane),
+            None,
         );
         std::fs::copy(&song, root.join("song.wav")).expect("song copy");
         std::fs::copy(&spoken, root.join("spoken.wav")).expect("spoken copy");

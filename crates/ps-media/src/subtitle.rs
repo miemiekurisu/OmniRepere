@@ -562,10 +562,22 @@ mod tests {
             "no drive prefix lost: {normalized:?}"
         );
         assert!(!lexically_normalized(Path::new("rel\\..\\b")).is_absolute());
-        assert_eq!(
-            lexically_normalized(Path::new("a\\..\\b")),
-            lexically_normalized(Path::new("b"))
-        );
+        if cfg!(windows) {
+            // Backslash folds lexically ONLY on the platform that defines
+            // it as a separator.
+            assert_eq!(
+                lexically_normalized(Path::new("a\\..\\b")),
+                lexically_normalized(Path::new("b"))
+            );
+        } else {
+            // Unix: a backslash is a legal filename byte; lexical folding
+            // must not reinterpret it (doc §34 — no lossy cross-platform
+            // path identity).
+            assert_eq!(
+                lexically_normalized(Path::new("a\\..\\b")).as_os_str(),
+                std::ffi::OsStr::new("a\\..\\b")
+            );
+        }
     }
 
     fn path_absolutisted(path: &Path) -> bool {

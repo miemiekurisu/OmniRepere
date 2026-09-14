@@ -220,14 +220,20 @@ pub struct Det {
 }
 
 impl Det {
+    /// Ledger-side canonical slug (70A §5.1): lowercase en label with
+    /// spaces and dashes folded to `_` (same shape as `concept_id`,
+    /// without the prefix; the store keys concepts on this form).
+    #[must_use]
+    pub fn concept_slug(&self) -> String {
+        let i = usize::from(self.class).min(PICO_DET_LABELS.len() - 1);
+        PICO_DET_LABELS[i].to_lowercase().replace([' ', '-'], "_")
+    }
+
     /// Canonical Object Concept id (authority doc §70A): `OBJ_<slug>` of the
     /// english label, e.g. `OBJ_traffic_light`.
     #[must_use]
     pub fn concept_id(&self) -> String {
-        let slug = PICO_DET_LABELS[usize::from(self.class).min(PICO_DET_LABELS.len() - 1)]
-            .to_lowercase()
-            .replace([' ', '-'], "_");
-        format!("OBJ_{slug}")
+        format!("OBJ_{}", self.concept_slug())
     }
 
     /// Searchable segment body: `en zh score` (score keeps ObjectInformation

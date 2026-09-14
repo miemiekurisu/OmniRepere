@@ -94,6 +94,11 @@ pub struct IndexConfig {
     /// 4B-4 video-track ASR head budget (seconds), 0 = route off.
     /// 24-min episodes keep their first 10 minutes by default.
     pub video_asr_seconds: u64,
+    /// 70A §5.1 concept document store on/off (ObjectInformation/IDF
+    /// ledger in `data_dir/concepts.sqlite`). Passive bookkeeping by
+    /// default: the store records photo concept hits; the query-side
+    /// boost lever is separately off until calibration.
+    pub concepts: bool,
 }
 
 impl Default for IndexConfig {
@@ -110,6 +115,7 @@ impl Default for IndexConfig {
             l2_clip: false,
             video_frames: true,
             video_asr_seconds: 600,
+            concepts: true,
         }
     }
 }
@@ -183,6 +189,8 @@ struct FileIndex {
     video_frames: Option<bool>,
     /// 4B-4 video-track ASR head budget (seconds). 0 disables the route.
     video_asr_seconds: Option<u64>,
+    /// 70A §5.1 concept store ledger writes on/off.
+    concepts: Option<bool>,
 }
 
 impl Config {
@@ -288,6 +296,7 @@ impl Config {
             .video_asr_seconds
             .unwrap_or(cfg.video_asr_seconds)
             .clamp(0, MAX_VIDEO_ASR_SECONDS);
+        cfg.concepts = file.concepts.unwrap_or(cfg.concepts);
         Ok(cfg)
     }
 }
@@ -345,6 +354,15 @@ mod tests {
         assert!(!cfg.index.video_frames);
         let cfg = Config::parse("[index]\nvideo_frames = true\n").unwrap();
         assert!(cfg.index.video_frames);
+    }
+
+    #[test]
+    fn parse_concepts_flag_defaults_on_and_off() {
+        assert!(defaults().index.concepts, "concept store default on");
+        let cfg = Config::parse("[index]\nconcepts = false\n").unwrap();
+        assert!(!cfg.index.concepts);
+        let cfg = Config::parse("[index]\nconcepts = true\n").unwrap();
+        assert!(cfg.index.concepts);
     }
 
     #[test]

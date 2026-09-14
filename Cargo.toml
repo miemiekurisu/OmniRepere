@@ -8,6 +8,7 @@ members = [
     "crates/ps-engine",
     "crates/ps-media",
     "crates/ps-business",
+    "crates/ps-concepts",
     "crates/ps-engine-state",
     "crates/ps-model",
     "crates/ps-vectors",

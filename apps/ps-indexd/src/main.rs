@@ -58,6 +58,7 @@ fn index_service_config(index: &IndexConfig) -> IndexServiceConfig {
             l2_clip: l2_clip_enabled(index.l2_clip),
             video_frames: index.video_frames,
             video_asr_seconds: index.video_asr_seconds,
+            concepts: index.concepts,
             ..IndexerConfig::default()
         },
     }
