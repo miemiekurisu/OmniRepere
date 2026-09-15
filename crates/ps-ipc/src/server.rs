@@ -41,7 +41,11 @@ pub fn bind_checked(endpoint_name: &str) -> Result<Listener, IpcError> {
         options = crate::win_sec::apply_current_user_dacl(options)
             .map_err(|(_, e)| IpcError::SecurityDescriptor(e.to_string()))?;
     }
-    options.create_sync().map_err(IpcError::from)
+    options.create_sync().map_err(|e| {
+        // Keep the endpoint in the error: a bind collision on a
+        // shared namespace must name WHICH endpoint lost it.
+        IpcError::EndpointName(format!("{endpoint_name}: {e}"))
+    })
 }
 
 /// Shutdown handle for a running server. `stop()` flips the flag and wakes a
@@ -916,5 +920,224 @@ mod tests {
     fn invalid_endpoint_name_is_rejected() {
         // Empty name must not bind.
         assert!(bind_checked("").is_err());
+    }
+
+    // ---- serve_until / serve_forever lifecycle lives here so every
+    // acceptance-loop branch runs against REAL connections --------------
+
+    #[test]
+    fn serve_until_stopped_before_first_accept_returns_ok() {
+        let shutdown = ServerShutdown::for_endpoint("ps-ipc-lifecycle-pre-stop");
+        shutdown.stop();
+        // The flag is checked before the first accept; the dummy wake
+        // connection races harmlessly with the immediate check.
+        let result = serve_until(
+            "ps-ipc-lifecycle-pre-stop",
+            handle_request as fn(Request) -> Vec<Response>,
+            &shutdown,
+        );
+        assert!(result.is_ok(), "pre-stop serve_until must end Ok");
+        assert!(shutdown.is_stopped());
+    }
+
+    #[test]
+    fn serve_until_serves_real_requests_then_shuts_down() {
+        use std::time::Duration;
+        let endpoint = unique_endpoint("lifecycle-serve");
+        let shutdown = Arc::new(ServerShutdown::for_endpoint(&endpoint));
+        let server = {
+            let shutdown = Arc::clone(&shutdown);
+            let endpoint = endpoint.clone();
+            thread::spawn(move || {
+                serve_until(
+                    &endpoint,
+                    handle_request as fn(Request) -> Vec<Response>,
+                    &shutdown,
+                )
+            })
+        };
+        let mut conn =
+            connect_retried(&endpoint, Duration::from_secs(3)).expect("connect after bind");
+        let reply = conn
+            .request(Request::Ping {
+                client_version: "l1".into(),
+            })
+            .expect("request over served connection");
+        assert!(
+            matches!(reply, Response::Pong { .. }),
+            "real request answered through serve_until: {reply:?}"
+        );
+        // Explicit disconnect closes the handler thread cleanly BEFORE
+        // stop(): the worker's tail (active decrement, error log when the
+        // session errored) runs and finishes, no leaked session threads.
+        drop(conn);
+        std::thread::sleep(Duration::from_millis(80));
+        shutdown.stop();
+        shutdown_deadline_guard(server, std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn serve_until_connection_cap_drops_overflow() {
+        use std::time::Duration;
+        let endpoint = unique_endpoint("lifecycle-cap");
+        let shutdown = Arc::new(ServerShutdown::for_endpoint(&endpoint));
+        let server = {
+            let shutdown = Arc::clone(&shutdown);
+            let endpoint = endpoint.clone();
+            thread::spawn(move || {
+                serve_until(
+                    &endpoint,
+                    handle_request as fn(Request) -> Vec<Response>,
+                    &shutdown,
+                )
+            })
+        };
+        // Fill the cap: every connection succeeds and idles open.
+        let mut held = Vec::new();
+        for i in 0..MAX_CONNECTIONS {
+            held.push(
+                connect_retried(&endpoint, Duration::from_secs(5))
+                    .unwrap_or_else(|e| panic!("conn {i}: {e}")),
+            );
+        }
+        // Overflow: accept succeeds, identity passes, but the cap check
+        // drops the stream — the client's request observes closure.
+        let mut overflow =
+            connect_retried(&endpoint, Duration::from_secs(3)).expect("overflow conn");
+        let reply = overflow.request(Request::Ping {
+            client_version: "cap".into(),
+        });
+        assert!(
+            reply.is_err(),
+            "overflow session must NOT be served: {reply:?}"
+        );
+        // Release and shut down; all workers must join within budget.
+        for conn in held.iter_mut() {
+            let _ = conn.request(Request::Ping {
+                client_version: "bye".into(),
+            });
+        }
+        drop(held);
+        std::thread::sleep(Duration::from_millis(80));
+        shutdown.stop();
+        shutdown_deadline_guard(server, std::time::Duration::from_secs(8));
+    }
+
+    #[test]
+    fn serve_until_empty_dummy_session_shuts_down() {
+        // stop() opens a connection and drops it before any frame: the
+        // server treats the empty session as a clean shutdown signal.
+        let endpoint = unique_endpoint("lifecycle-dummy");
+        let shutdown = Arc::new(ServerShutdown::for_endpoint(&endpoint));
+        let server = {
+            let shutdown = Arc::clone(&shutdown);
+            thread::spawn(move || {
+                serve_until(
+                    &endpoint,
+                    handle_request as fn(Request) -> Vec<Response>,
+                    &shutdown,
+                )
+            })
+        };
+        shutdown.stop();
+        shutdown_deadline_guard(server, std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn serve_forever_bind_collision_fails_typed() {
+        // serve_forever's handle is internal (daemon console: process exit),
+        // so its observable failure mode is a bind collision — which ALSO
+        // proves the bind-error branch of serve_until propagates typed.
+        let endpoint = unique_endpoint("lifecycle-forever");
+        let _held = bind_checked(&endpoint).expect("holds the endpoint");
+        let err = serve_forever(&endpoint, handle_request as fn(Request) -> Vec<Response>)
+            .expect_err("second bind on the same endpoint must fail");
+        let err_string = err.to_string();
+        assert!(
+            err_string.contains(&endpoint),
+            "collision error names the endpoint: {err_string}"
+        );
+    }
+
+    #[test]
+    fn connect_retried_budget_exhaustion_fails_structured() {
+        // An endpoint that NEVER binds: every attempt fails until the
+        // budget is out — the loop must exit with the LAST structured
+        // error, never hang and never panic.
+        let endpoint = "ps-ipc-never-bind";
+        let started = std::time::Instant::now();
+        let err = connect_retried(endpoint, Duration::from_millis(120))
+            .expect_err("unbound endpoint cannot be connected to");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "budget is honored: {:?}",
+            started.elapsed()
+        );
+        let err_string = err.to_string();
+        assert!(
+            !err_string.is_empty(),
+            "structured terminal error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn connect_retried_transient_outage_recovers_in_budget() {
+        // Bind AFTER the first attempts already failed: the retry arm
+        // (sleep + re-poll) must recover inside the budget.
+        let endpoint = unique_endpoint("lifecycle-retry");
+        let late = endpoint.clone();
+        let binder = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(120));
+            bind_checked(&late).expect("late bind")
+        });
+        let conn = connect_retried(&endpoint, Duration::from_secs(3)).expect("recovered");
+        drop(conn);
+        binder.join().expect("binder");
+    }
+
+    #[test]
+    fn accept_one_returns_checked_stream() {
+        let endpoint = unique_endpoint("lifecycle-accept-one");
+        let listener = bind_checked(&endpoint).expect("bind");
+        let acceptor = thread::spawn(move || accept_one(&listener).expect("checked accept"));
+        let client = connect_retried(&endpoint, Duration::from_secs(3)).expect("client");
+        let stream = acceptor.join().expect("acceptor thread");
+        drop(stream);
+        drop(client);
+    }
+
+    #[test]
+    fn wrong_frame_type_closes_server_side_session() {
+        use crate::codec::write_frame;
+        use crate::messages::MSG_ERROR;
+        use std::io::Read;
+        let endpoint = unique_endpoint("lifecycle-wrongtype");
+        let listener = bind_checked(&endpoint).expect("bind");
+        thread::spawn(move || {
+            let stream = listener.accept().expect("accept");
+            // Session must END (Err) — mismatch types are protocol abuse.
+            let result = handle_stream(stream, &|request: Request| handle_request(request));
+            assert!(
+                matches!(result, Err(crate::IpcError::MessageTypeMismatch { .. })),
+                "server-side mismatch closes typed: {result:?}"
+            );
+        });
+        // Raw stream client: write a Ping payload under the WRONG message
+        // type (the Connection API would never send this — adversarial
+        // framing does not carry that guard).
+        let mut raw = crate::client::connect_no_check(&endpoint).expect("raw stream");
+        let payload = crate::codec::encode_message(&Request::Ping {
+            client_version: "x".into(),
+        })
+        .expect("encode");
+        write_frame(&mut raw, MSG_ERROR, 1, &payload).expect("write wrong-type frame");
+        // server rejects the type on FIRST frame and tears the session
+        // down — the read half ends with zero response frames.
+        let mut drain = [0u8; 64];
+        let n = raw.read(&mut drain).expect("closed read");
+        assert_eq!(n, 0, "server closed after type mismatch");
+        // and a follow-up write observes the closure
+        let outcome = write_frame(&mut raw, MSG_ERROR, 2, &payload);
+        assert!(outcome.is_err(), "broken pipe after server teardown");
     }
 }

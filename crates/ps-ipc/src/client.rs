@@ -6,6 +6,7 @@ use crate::messages::{
     expected_response_type, message_type_of_request,
 };
 
+#[derive(Debug)]
 pub struct Connection {
     stream: Stream,
     next_request_id: u64,
