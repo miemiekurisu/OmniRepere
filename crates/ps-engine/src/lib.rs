@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -786,6 +786,8 @@ pub struct Engine {
     /// 70A §5.1 ObjectInformation/IDF ledger; absent keeps the concept
     /// lane lexical-only (warn-and-continue on open failure).
     concepts: Option<Arc<ps_concepts::ConceptStore>>,
+    /// §49 ResourceGovernor policy (signals + mode + foreground counter).
+    policy: Arc<ResourcePolicy>,
 }
 
 /// Everything a live root owns: incremental indexer, optional watcher and
@@ -800,9 +802,121 @@ struct RootRuntime {
     attaching: bool,
 }
 
-/// Concurrent attach scans allowed (bounded threads; cold start over slow
-/// mounts cannot stack unbounded CIFS readers).
-const MAX_ATTACH_THREADS: usize = 4;
+/// §49 ResourceGovernor policy holder: cached OS signals + user mode
+/// override + the live foreground-query counter. Refresh happens on the
+/// index-service tick (cheap: one /proc read + two cached OS reads per
+/// 30 s window); decisions are pure functions of the snapshot.
+pub struct ResourcePolicy {
+    /// 0 = auto (signals decide), 1..=4 = Paused/Eco/Balanced/Aggressive.
+    override_mode: AtomicU8,
+    /// In-flight foreground queries (RAII guard in `search`/`stream_search`).
+    foreground_queries: AtomicUsize,
+    /// CPU sampler state (windows delta; owned, no global).
+    cpu_state: std::sync::Mutex<Option<(u64, u64)>>,
+    /// Latest signal snapshot; only the tick refresh writes it.
+    cached: std::sync::Mutex<ps_exec::governor::Signals>,
+}
+
+impl Default for ResourcePolicy {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ResourcePolicy {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            override_mode: AtomicU8::new(0),
+            foreground_queries: AtomicUsize::new(0),
+            cpu_state: std::sync::Mutex::new(None),
+            cached: std::sync::Mutex::new(ps_exec::governor::Signals::idle()),
+        }
+    }
+
+    /// User override (§49.2: Aggressive is reachable ONLY through this);
+    /// `None` returns the tier to signal-driven auto.
+    pub fn set_mode_override(&self, mode: Option<ps_exec::governor::GovernorMode>) {
+        let code = match mode {
+            None => 0,
+            Some(m) => match m {
+                ps_exec::governor::GovernorMode::Paused => 1,
+                ps_exec::governor::GovernorMode::Eco => 2,
+                ps_exec::governor::GovernorMode::Balanced => 3,
+                ps_exec::governor::GovernorMode::Aggressive => 4,
+            },
+        };
+        self.override_mode.store(code, Ordering::SeqCst);
+    }
+
+    /// Refreshes the cached signals: CPU busy over the last tick window,
+    /// battery/AC and available memory (both cached by the platform
+    /// reader cost — read every refresh, they are file/FFI reads).
+    pub fn refresh(&self) {
+        let cpu = {
+            let mut state = self.cpu_state.lock().expect("cpu state");
+            ps_exec::cpu_load::cpu_busy_percent(&mut state)
+        };
+        let next = ps_exec::governor::Signals {
+            cpu_busy: cpu,
+            on_battery: ps_exec::governor::read_on_battery(),
+            mem_available: ps_exec::governor::read_mem_available(),
+            foreground_queries: self.foreground_queries.load(Ordering::SeqCst),
+        };
+        *self.cached.lock().expect("signals") = next;
+    }
+
+    /// Current snapshot with the live foreground count.
+    #[must_use]
+    pub fn signals(&self) -> ps_exec::governor::Signals {
+        let mut signals = *self.cached.lock().expect("signals");
+        signals.foreground_queries = self.foreground_queries.load(Ordering::SeqCst);
+        signals
+    }
+
+    /// Effective mode right now (override wins; auto never upgrades).
+    #[must_use]
+    pub fn current_mode(&self) -> ps_exec::governor::GovernorMode {
+        ps_exec::governor::effective_mode(self.decode_override(), &self.signals())
+    }
+
+    /// Per-pool decision (§49.2/§49.3) from the live snapshot.
+    #[must_use]
+    pub fn decide(&self, pool: ps_exec::governor::Pool) -> ps_exec::governor::Decision {
+        ps_exec::governor::decide(self.current_mode(), &self.signals(), pool)
+    }
+
+    fn decode_override(&self) -> Option<ps_exec::governor::GovernorMode> {
+        match self.override_mode.load(Ordering::SeqCst) {
+            1 => Some(ps_exec::governor::GovernorMode::Paused),
+            2 => Some(ps_exec::governor::GovernorMode::Eco),
+            3 => Some(ps_exec::governor::GovernorMode::Balanced),
+            4 => Some(ps_exec::governor::GovernorMode::Aggressive),
+            _ => None,
+        }
+    }
+}
+
+/// RAII foreground-query marker: background pools defer while any guard
+/// is alive (§49 query top priority).
+pub(crate) struct ForegroundQueryGuard {
+    policy: Arc<ResourcePolicy>,
+}
+
+impl Drop for ForegroundQueryGuard {
+    fn drop(&mut self) {
+        self.policy
+            .foreground_queries
+            .fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub(crate) fn enter_foreground_query(policy: &Arc<ResourcePolicy>) -> ForegroundQueryGuard {
+    policy.foreground_queries.fetch_add(1, Ordering::SeqCst);
+    ForegroundQueryGuard {
+        policy: Arc::clone(policy),
+    }
+}
 
 /// Hard row cap for the whole-plane pair scan (O(rows²) pair budget);
 /// beyond this the query refuses with a ResourceLimit-style error.
@@ -823,11 +937,6 @@ pub(crate) fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &text[..end]
-}
-
-fn attach_gate() -> &'static AtomicUsize {
-    static GATE: std::sync::OnceLock<AtomicUsize> = std::sync::OnceLock::new();
-    GATE.get_or_init(|| AtomicUsize::new(0))
 }
 
 /// (root_id, planner) pairs for the maintenance loop: watchdogs must never
@@ -951,6 +1060,7 @@ impl Engine {
             models,
             speech,
             concepts,
+            policy: Arc::new(ResourcePolicy::new()),
         };
         engine.reload_notes()?;
         Ok(engine)
@@ -1032,6 +1142,7 @@ impl Engine {
             object,
             content,
             business_path: business_dir.join("business.db"),
+            policy: Arc::new(ResourcePolicy::new()),
             state: Arc::new(EmptyState),
             textstore: Arc::new(ps_search::InMemoryTextStore::new(1)),
             indexers: Mutex::new(HashMap::new()),
@@ -1957,6 +2068,9 @@ impl Engine {
     }
 
     fn search(&self, query: &str, top_k: usize) -> Result<(u64, Vec<SearchHit>), String> {
+        // §49: foreground query holds top priority — background pools
+        // defer for the whole query lifetime (guard is RAII).
+        let _fg = enter_foreground_query(&self.policy);
         let (merged, generation) = self.lexical_core(query, top_k)?;
         let merged = self.semantic_fusion(merged, query, top_k);
         let hits = Self::hits_from_merged(merged.into_iter());
@@ -1973,6 +2087,9 @@ impl Engine {
         query: &str,
         top_k: usize,
     ) -> Result<(u64, Vec<SearchHit>, Vec<SearchHit>), String> {
+        // §49: same foreground priority as `search` — the whole stream
+        // (lexical first batch + semantic fusion) runs foreground.
+        let _fg = enter_foreground_query(&self.policy);
         let (merged, generation) = self.lexical_core(query, top_k)?;
         let lexical_hits = Self::hits_from_merged(merged.iter().cloned());
         let fused = self.semantic_fusion(merged, query, top_k);
@@ -2872,26 +2989,22 @@ impl Engine {
         // WALK on poll backends — on CIFS that is minutes per root. Doing
         // it inline starved the whole maintenance loop (IndexStatus, ticks,
         // other roots' reconciles): ship it to a bounded attach thread.
-        // The gate caps concurrent attach scans so an N-root cold start
-        // cannot stack unbounded CIFS readers either.
-        let gate = attach_gate();
-        if gate.fetch_add(1, Ordering::SeqCst) >= MAX_ATTACH_THREADS {
-            gate.fetch_sub(1, Ordering::SeqCst);
-            return Ok(()); // placeholder stays; registry_step retries next tick
-        }
+        // §49.3: attach scans are IO-pool background work with a HARD cap
+        // (2, or 3 under Aggressive); refusal leaves the placeholder so
+        // registry_step retries next tick.
         let attach_path = root_path.clone();
         let attach_root_id = root_id;
         let attach_watch = watch;
         let attach_queue_cap = queue_cap;
         let indexer_for_attach = Arc::clone(&indexer);
         let engine_shared = Arc::downgrade(self);
-        let spawn_result = std::thread::Builder::new()
-            .name(format!("ps-index-attach-{root_id}"))
-            .spawn(move || {
+        let spawn_result = ps_exec::governor::spawn_background(
+            ps_exec::governor::Pool::IO,
+            &format!("attach-{root_id}"),
+            move || {
                 let engine = match engine_shared.upgrade() {
                     Some(engine) => engine,
                     None => {
-                        gate.fetch_sub(1, Ordering::SeqCst);
                         return;
                     }
                 };
@@ -2913,10 +3026,12 @@ impl Engine {
                 if let Some(source) = watcher.as_ref() {
                     let event_queue = Arc::clone(source.queue());
                     let reconcile = source.reconcile_flag();
+                    let policy = Arc::clone(&engine.policy);
                     match std::thread::Builder::new()
                         .name(format!("ps-index-pump-{attach_root_id}"))
-                        .spawn(move || pump_loop(event_queue, reconcile, indexer_for_attach))
-                    {
+                        .spawn(move || {
+                            pump_loop(event_queue, reconcile, indexer_for_attach, policy)
+                        }) {
                         Ok(handle) => pump = Some(handle),
                         Err(e) => {
                             tracing::warn!(root = attach_root_id, error = %e, "pump spawn failed");
@@ -2936,7 +3051,6 @@ impl Engine {
                         if let Some(mut source) = watcher {
                             source.stop();
                         }
-                        gate.fetch_sub(1, Ordering::SeqCst);
                         return;
                     }
                 };
@@ -2960,14 +3074,11 @@ impl Engine {
                         "root vanished during registration; watcher discarded"
                     );
                 }
-                gate.fetch_sub(1, Ordering::SeqCst);
-            });
-        if spawn_result.is_err() {
-            tracing::warn!(
-                root = root_id,
-                "attach thread spawn failed; retrying next tick"
-            );
-            gate.fetch_sub(1, Ordering::SeqCst);
+            },
+        );
+        if spawn_result.is_none() {
+            // pool cap reached (or spawn failed): placeholder stays,
+            // registry_step retries next tick
             return Ok(());
         }
         // The attach thread owns phase 3; flipping the flag before
@@ -3036,8 +3147,19 @@ fn pump_loop(
     event_queue: Arc<ps_fs::BoundedQueue<ps_fs::WatchEvent>>,
     reconcile: Arc<std::sync::atomic::AtomicBool>,
     indexer: Arc<Indexer<TantivyBackend, TantivyBackend>>,
+    policy: Arc<ResourcePolicy>,
 ) {
+    // §49.4 auxiliary priority: pump is background work on every platform
+    // that exposes a knob; the real bound stays the queue caps.
+    let _ = ps_exec::governor::lower_thread_priority();
     loop {
+        // Paused parks the pump: events stay in the BOUNDED queue (the
+        // queue's backpressure is the overload answer, §36) and the
+        // reconcile flag survives until a running pass consumes it.
+        if policy.decide(ps_exec::governor::Pool::Parser) != ps_exec::governor::Decision::Run {
+            std::thread::sleep(PUMP_WAKEUP);
+            continue;
+        }
         let batch = event_queue.take_batch_timeout(PUMP_BATCH, PUMP_WAKEUP);
         let mut pending: Vec<(PathBuf, indexer::PendingKind)> = Vec::with_capacity(batch.len());
         for event in batch {

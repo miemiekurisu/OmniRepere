@@ -248,6 +248,14 @@ fn registry_step(engine: &Arc<crate::Engine>, config: &IndexServiceConfig) {
 /// a full reconcile whenever any reconcile source (overflow, watcher loss,
 /// persisted flag) is set, so this single call is enough per root.
 fn tick_step(engine: &Arc<crate::Engine>) {
+    // §49: refresh the governor's signal snapshot (cheap cached reads) at
+    // the tick cadence; decisions below come from this snapshot.
+    engine.policy.refresh();
+    // Paused parks the parse/index tick entirely (work stays pending in
+    // the bounded queues; Eco still ticks — metadata incremental).
+    if engine.policy.decide(ps_exec::governor::Pool::Parser) != ps_exec::governor::Decision::Run {
+        return;
+    }
     for (root_id, indexer) in match engine.runtime_snapshot() {
         Ok(fetched) => fetched,
         Err(e) => {
@@ -449,6 +457,96 @@ mod tests {
             |status| status.indexed_files == 1,
         );
         service.stop();
+    });
+
+    // ---- §49 ResourceGovernor wiring ------------------------------------
+
+    timed_test!(governor_paused_override_parks_tick_and_resume_drains, 60, {
+        let engine = make_engine("governor-park");
+        let corpus = tmp_dir("ps-engine", "governor-park-corpus");
+        let root_id = add_root(&engine, &corpus, "governor");
+
+        // Override Paused (§49.2: user may park background work). The
+        // registry step keeps running — the root still attaches; the
+        // PARSE tick is what parks.
+        engine
+            .policy
+            .set_mode_override(Some(ps_exec::governor::GovernorMode::Paused));
+        assert_eq!(
+            engine.policy.current_mode(),
+            ps_exec::governor::GovernorMode::Paused
+        );
+
+        let mut service = IndexService::start_with(
+            Arc::clone(&engine),
+            make_config(WatchMode::PollWith(Duration::from_millis(60))),
+        );
+        std::fs::write(corpus.join("parked.txt"), "parked body text".as_bytes()).unwrap();
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(150));
+            assert!(
+                root_status(&engine, root_id).unwrap().indexed_files == 0,
+                "governor Paused parks the parse tick"
+            );
+        }
+
+        // Release to the signal-driven auto tier: the parked work drains.
+        engine.policy.set_mode_override(None);
+        let status = wait_status(
+            "governor resume drains parked files",
+            &engine,
+            root_id,
+            30,
+            |status| status.indexed_files == 1,
+        );
+        assert_eq!(status.indexed_files, 1);
+        service.stop();
+    });
+
+    timed_test!(governor_foreground_query_defers_background_tick, 30, {
+        let engine = make_engine("governor-fg");
+        // The auto tier is Balanced on a signal-less desktop; a live
+        // foreground query must flip background pools to Defer (§49).
+        engine.policy.refresh();
+        assert_eq!(
+            engine.policy.decide(ps_exec::governor::Pool::Parser),
+            ps_exec::governor::Decision::Run,
+            "no foreground query: background may run"
+        );
+        {
+            let _guard = crate::enter_foreground_query(&engine.policy);
+            engine.policy.refresh();
+            assert_eq!(
+                engine.policy.decide(ps_exec::governor::Pool::Parser),
+                ps_exec::governor::Decision::Defer,
+                "live foreground query defers background pools"
+            );
+            // the query pool itself NEVER defers
+            assert_eq!(
+                engine.policy.decide(ps_exec::governor::Pool::Query),
+                ps_exec::governor::Decision::Run
+            );
+        }
+        engine.policy.refresh();
+        assert_eq!(
+            engine.policy.decide(ps_exec::governor::Pool::Parser),
+            ps_exec::governor::Decision::Run,
+            "guard drop releases the deferral"
+        );
+        // aggressive ignores foreground pressure (user's explicit choice)
+        engine
+            .policy
+            .set_mode_override(Some(ps_exec::governor::GovernorMode::Aggressive));
+        {
+            let _guard = crate::enter_foreground_query(&engine.policy);
+            engine.policy.refresh();
+            assert_eq!(
+                engine.policy.decide(ps_exec::governor::Pool::Parser),
+                ps_exec::governor::Decision::Run,
+                "aggressive overrides foreground deferral"
+            );
+        }
+        engine.policy.set_mode_override(None);
     });
 
     timed_test!(pause_freezes_and_resume_drains, 60, {

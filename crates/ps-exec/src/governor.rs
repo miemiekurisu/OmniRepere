@@ -1,0 +1,943 @@
+//! ResourceGovernor (authority doc §49): ONE policy object that decides,
+//! from live system signals, whether background work may run — and never
+//! touches the query pool, which always runs at top priority.
+//!
+//! v1 scope (this module):
+//! - pure decision logic `decide(mode, signals, pool)` across the four
+//!   modes Paused/Eco/Balanced/Aggressive (§49.2) and the five fixed
+//!   logical pools Query/IO/Parser/Model/Maintenance (§49.3);
+//! - REAL signal readers: CPU (see [`crate::cpu_load`]), AC/battery
+//!   (Linux power_supply sysfs / Windows GetSystemPowerStatus), and
+//!   available memory (Linux MemAvailable / Windows GlobalMemoryStatusEx);
+//! - `spawn_background`: fixed per-pool worker caps + auxiliary OS
+//!   priority (Linux `nice`, Windows `SetThreadPriority`) — §49.4 says
+//!   these are AUXILIARY; the real limits are the caps and the caller's
+//!   bounded queues.
+//!
+//! Aggressive is never chosen automatically — the user must opt in
+//! (initial index / AC power / workstation). Automatic downgrade only
+//! moves Balanced → Eco.
+
+use std::fmt;
+
+/// The four resource modes (§49.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GovernorMode {
+    /// Watcher + query live; background parsing/indexing paused.
+    Paused,
+    /// Metadata incremental only; no heavy model lanes; merges postponed.
+    Eco,
+    /// Default: bounded parse, bounded writer, merges allowed.
+    #[default]
+    Balanced,
+    /// User-selected (initial index / AC / workstation); hard caps still apply.
+    Aggressive,
+}
+
+impl fmt::Display for GovernorMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            GovernorMode::Paused => "paused",
+            GovernorMode::Eco => "eco",
+            GovernorMode::Balanced => "balanced",
+            GovernorMode::Aggressive => "aggressive",
+        };
+        f.write_str(name)
+    }
+}
+
+/// Fixed logical pools (§49.3). QueryPool is never borrowed by background
+/// tasks; background pools never dynamically expand to all CPUs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Pool {
+    Query,
+    IO,
+    Parser,
+    Model,
+    Maintenance,
+}
+
+/// What a pool may do right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    /// Work proceeds (within the pool's hard worker cap).
+    Run,
+    /// Not now; the work stays queued (bounded queues absorb the hold).
+    Defer,
+    /// This mode never runs this pool (e.g. model lanes in Eco).
+    Skip,
+}
+
+/// One evaluation snapshot of the input signals (§49.1). `None` fields
+/// mean "the platform did not answer" — decisions must degrade toward
+/// LESS background work, never toward more.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Signals {
+    /// Busy fraction of all cores (0.0-1.0) from the latest sample window;
+    /// `None` until two samples exist or the counters are unreadable.
+    pub cpu_busy: Option<f32>,
+    /// `Some(true)` = on battery and discharging; `None` = desktop/no gauge.
+    pub on_battery: Option<bool>,
+    /// Available RAM bytes; `None` = unknown.
+    pub mem_available: Option<u64>,
+    /// In-flight foreground queries right now (query top priority, §49).
+    pub foreground_queries: usize,
+}
+
+impl Signals {
+    /// Desktop defaults: nothing known, nothing in flight.
+    #[must_use]
+    pub const fn idle() -> Self {
+        Self {
+            cpu_busy: None,
+            on_battery: None,
+            mem_available: None,
+            foreground_queries: 0,
+        }
+    }
+}
+
+/// CPU busy above which the auto tier reads "machine is busy" (one
+/// sampled window in v1; sustained-window hysteresis lands with the
+/// 70A scheduler batch).
+pub const CPU_BUSY_ECO_FLOOR: f32 = 0.90;
+
+/// Model lanes in Balanced run only below this busy fraction
+/// ("semantic when idle", §49.2).
+pub const CPU_BUSY_MODEL_CEILING: f32 = 0.80;
+
+/// Below this much available RAM the machine is under pressure → Eco.
+pub const MEM_PRESSURE_MIN_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Suggests the effective mode from signals. `user_override` wins over
+/// everything; `Aggressive` is only ever reachable through it. The auto
+/// tier starts at Balanced and downgrades to Eco on: discharging battery,
+/// CPU ≥ `CPU_BUSY_ECO_FLOOR`, or available memory under
+/// `MEM_PRESSURE_MIN_BYTES`. Unknown signals never downgrade.
+#[must_use]
+pub fn effective_mode(user_override: Option<GovernorMode>, signals: &Signals) -> GovernorMode {
+    if let Some(mode) = user_override {
+        return mode;
+    }
+    let mut mode = GovernorMode::Balanced;
+    if signals.on_battery == Some(true)
+        || signals
+            .cpu_busy
+            .is_some_and(|cpu| cpu >= CPU_BUSY_ECO_FLOOR)
+        || signals
+            .mem_available
+            .is_some_and(|mem| mem < MEM_PRESSURE_MIN_BYTES)
+    {
+        mode = GovernorMode::Eco;
+    }
+    mode
+}
+
+/// Per-pool decision matrix (§49.2 semantics per mode). Pure.
+///
+/// - `Query` always runs: the query pool is never borrowed or throttled
+///   by background policy.
+/// - A busy foreground query defers background pools in every mode except
+///   Aggressive (query top priority, §49).
+/// - `Paused`: only IO continues (the watcher pump drains its bounded
+///   queue); parser/model/maintenance defer.
+/// - `Eco`: model lanes skip outright; merges defer; parse runs (metadata
+///   incremental is still parse-bound work at small commit sizes).
+/// - `Balanced`: model lanes run only under `CPU_BUSY_MODEL_CEILING`
+///   ("semantic when idle") and never on battery; everything else runs.
+/// - `Aggressive`: everything runs — within the FIXED caps below.
+#[must_use]
+pub fn decide(mode: GovernorMode, signals: &Signals, pool: Pool) -> Decision {
+    if pool == Pool::Query {
+        return Decision::Run;
+    }
+    if mode != GovernorMode::Aggressive && signals.foreground_queries > 0 {
+        return Decision::Defer;
+    }
+    match (mode, pool) {
+        (GovernorMode::Paused, Pool::IO) => Decision::Run,
+        (GovernorMode::Paused, _) => Decision::Defer,
+        (GovernorMode::Eco, Pool::Model) => Decision::Skip,
+        (GovernorMode::Eco, Pool::Maintenance) => Decision::Defer,
+        (GovernorMode::Eco, _) => Decision::Run,
+        (GovernorMode::Balanced, Pool::Model) => {
+            let idle_cpu = signals
+                .cpu_busy
+                .is_none_or(|cpu| cpu < CPU_BUSY_MODEL_CEILING);
+            let mains = signals.on_battery != Some(true);
+            if idle_cpu && mains {
+                Decision::Run
+            } else {
+                Decision::Defer
+            }
+        }
+        (GovernorMode::Balanced, _) => Decision::Run,
+        (GovernorMode::Aggressive, _) => Decision::Run,
+    }
+}
+
+/// Hard per-pool worker caps (§49.3: background pools never expand to all
+/// CPUs — these are app constants, identical across modes except that
+/// Aggressive may widen Parser/IO by one). The Query pool's budget stays
+/// owned by `ps_search::QueryGovernor` (1..=64, default 4) and is NOT
+/// duplicated here.
+#[must_use]
+pub const fn max_workers(pool: Pool, mode: GovernorMode) -> usize {
+    match (pool, mode) {
+        (Pool::IO, GovernorMode::Aggressive) => 3,
+        (Pool::IO, _) => 2,
+        (Pool::Parser, GovernorMode::Aggressive) => 3,
+        (Pool::Parser, _) => 2,
+        (Pool::Model, _) => 1,
+        (Pool::Maintenance, _) => 1,
+        // Query is budgeted by QueryGovernor; this constant only mirrors
+        // the conservative default so callers never read 0.
+        (Pool::Query, _) => 4,
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod imp {
+    /// AC/battery state from `/sys/class/power_supply/*`: `Some(true)` when
+    /// ANY battery-capable supply reports Discharging; `Some(false)` when a
+    /// supply exists but none discharge (AC or charging); `None` when no
+    /// supply exists (desktop) or the sysfs layout is unreadable.
+    pub fn read_on_battery() -> Option<bool> {
+        read_on_battery_from(std::path::Path::new("/sys/class/power_supply"))
+    }
+
+    /// Pure core (testable): scan a sysfs-style power_supply directory.
+    pub(crate) fn read_on_battery_from(dir: &std::path::Path) -> Option<bool> {
+        let entries = std::fs::read_dir(dir).ok()?;
+        let mut saw_supply = false;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = std::fs::read_to_string(path.join("type")) else {
+                continue;
+            };
+            let kind = kind.trim();
+            saw_supply = true;
+            match kind {
+                "Battery" => {
+                    if let Ok(status) = std::fs::read_to_string(path.join("status"))
+                        && status.trim() == "Discharging"
+                    {
+                        return Some(true);
+                    }
+                }
+                "Mains" | "UPS" => return Some(false),
+                _ => {}
+            }
+        }
+        saw_supply.then_some(false)
+    }
+
+    /// `MemAvailable` from /proc/meminfo in bytes; `None` when absent
+    /// (very old kernels) or unreadable.
+    pub fn read_mem_available() -> Option<u64> {
+        read_mem_available_from(&std::fs::read_to_string("/proc/meminfo").ok()?)
+    }
+
+    /// Pure core (testable): parse a /proc/meminfo-style document.
+    pub(crate) fn read_mem_available_from(text: &str) -> Option<u64> {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                let kib: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                return Some(kib.saturating_mul(1024));
+            }
+        }
+        None
+    }
+
+    /// Auxiliary priority (§49.4): nice +5 on the CALLING thread (Linux
+    /// setpriority targets the tid). Unprivileged may only lower priority
+    /// (increase nice) — that is all we ever do, so failure keeps the
+    /// thread at default nice and returns false.
+    pub fn lower_thread_priority() -> bool {
+        // SAFETY: stateless syscall wrapper; nice only ever INCREASES our
+        // own nice value, which unprivileged callers may do.
+        let before = unsafe { libc::nice(5) };
+        before >= 0
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod imp {
+    /// AC/battery via GetSystemPowerStatus: `ACLineStatus == 1` means AC
+    /// online, anything else runs off battery (MSDN). `BatteryFlag 128`
+    /// (no system battery) reports None (desktop). Field list mirrors
+    /// windows-sys 0.60 SYSTEM_POWER_STATUS.
+    pub fn read_on_battery() -> Option<bool> {
+        use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+        const AC_ONLINE: u8 = 1;
+        const NO_BATTERY: u8 = 128;
+        let mut status = SYSTEM_POWER_STATUS {
+            ACLineStatus: 0,
+            BatteryFlag: 0,
+            BatteryLifePercent: 0,
+            SystemStatusFlag: 0,
+            BatteryLifeTime: 0,
+            BatteryFullLifeTime: 0,
+        };
+        // SAFETY: plain FFI with one out-parameter; MSDN contract is a
+        // valid SYSTEM_POWER_STATUS pointer.
+        let ok = unsafe { GetSystemPowerStatus(&mut status) };
+        if ok == 0 {
+            return None;
+        }
+        if status.BatteryFlag == NO_BATTERY {
+            return None;
+        }
+        Some(status.ACLineStatus != AC_ONLINE)
+    }
+
+    /// Available physical memory in bytes via GlobalMemoryStatusEx.
+    pub fn read_mem_available() -> Option<u64> {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut mem = MEMORYSTATUSEX {
+            dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+            dwMemoryLoad: 0,
+            ullTotalPhys: 0,
+            ullAvailPhys: 0,
+            ullTotalPageFile: 0,
+            ullAvailPageFile: 0,
+            ullTotalVirtual: 0,
+            ullAvailVirtual: 0,
+            ullAvailExtendedVirtual: 0,
+        };
+        // SAFETY: FFI out-parameter with dwLength preset per MSDN contract.
+        let ok = unsafe { GlobalMemoryStatusEx(&mut mem) };
+        (ok != 0).then_some(mem.ullAvailPhys)
+    }
+
+    /// Auxiliary priority: BELOW_NORMAL on the calling thread.
+    pub fn lower_thread_priority() -> bool {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        // SAFETY: GetCurrentThread returns a pseudo-handle valid for this
+        // thread; SetThreadPriority has no invariants beyond that handle.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) != 0 }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+mod imp {
+    /// mac pending (QoS classes, §49.4): None keeps the auto tier at
+    /// Balanced — unknown signals never downgrade.
+    pub fn read_on_battery() -> Option<bool> {
+        None
+    }
+
+    pub fn read_mem_available() -> Option<u64> {
+        None
+    }
+
+    pub fn lower_thread_priority() -> bool {
+        false
+    }
+}
+
+pub use imp::{lower_thread_priority, read_mem_available, read_on_battery};
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Live worker count per pool (all modes share one counter per pool —
+/// mode switches change DECISIONS, not the cap ledger).
+fn pool_slot(pool: Pool) -> &'static AtomicUsize {
+    use std::sync::OnceLock;
+    static SLOTS: OnceLock<[AtomicUsize; 5]> = OnceLock::new();
+    let slots = SLOTS.get_or_init(|| {
+        [
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+        ]
+    });
+    match pool {
+        Pool::Query => &slots[0],
+        Pool::IO => &slots[1],
+        Pool::Parser => &slots[2],
+        Pool::Model => &slots[3],
+        Pool::Maintenance => &slots[4],
+    }
+}
+
+/// Live worker count for a pool (tests + diagnostics).
+#[must_use]
+pub fn live_workers(pool: Pool) -> usize {
+    pool_slot(pool).load(Ordering::SeqCst)
+}
+
+/// Spawns one background worker on `pool` (§49.3): refuses (`None`) when
+/// the pool is at its hard cap, runs `job` on a thread named
+/// `ps-{pool}-{name}`, and applies the AUXILIARY OS priority from §49.4
+/// inside the new thread (Linux nice / Windows below-normal). The caps
+/// are the real bound; the priority knob is best-effort.
+///
+/// `Query` is refused here by construction: query work goes through
+/// `ps_search::QueryCoordinator`, never this path (QueryPool is never
+/// borrowed by background tasks).
+pub fn spawn_background<F>(pool: Pool, name: &str, job: F) -> Option<std::thread::JoinHandle<()>>
+where
+    F: FnOnce() + Send + 'static,
+{
+    if pool == Pool::Query {
+        return None;
+    }
+    let slot = pool_slot(pool);
+    let cap = max_workers(pool, GovernorMode::Aggressive);
+    // CAS so concurrent callers cannot overshoot the cap.
+    let mut current = slot.load(Ordering::SeqCst);
+    loop {
+        if current >= cap {
+            return None;
+        }
+        match slot.compare_exchange_weak(current, current + 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => break,
+            Err(observed) => current = observed,
+        }
+    }
+    let thread_name = format!("ps-{pool:?}-{name}").to_lowercase();
+    let result = std::thread::Builder::new()
+        .name(thread_name)
+        .spawn(move || {
+            let _ = lower_thread_priority();
+            job();
+            slot.fetch_sub(1, Ordering::SeqCst);
+        });
+    match result {
+        Ok(handle) => Some(handle),
+        Err(_) => {
+            // Spawn failed: release the slot, surface None.
+            slot.fetch_sub(1, Ordering::SeqCst);
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Serializes tests that claim the cap-1 Maintenance ledger: parallel
+    /// claims would otherwise spuriously refuse each other's spawns.
+    static MAINT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn sig(cpu: Option<f32>, battery: Option<bool>, mem: Option<u64>, fg: usize) -> Signals {
+        Signals {
+            cpu_busy: cpu,
+            on_battery: battery,
+            mem_available: mem,
+            foreground_queries: fg,
+        }
+    }
+
+    // ---- effective_mode: override wins, Aggressive never auto -----------
+
+    #[test]
+    fn user_override_wins_and_aggressive_never_autoselects() {
+        // Aggressive is ONLY the user's move — even under idle signals.
+        assert_eq!(
+            effective_mode(
+                Some(GovernorMode::Aggressive),
+                &sig(None, Some(false), Some(u64::MAX), 0)
+            ),
+            GovernorMode::Aggressive
+        );
+        // A user Paused beats a fully idle machine; a user Aggressive
+        // beats a dying machine.
+        assert_eq!(
+            effective_mode(Some(GovernorMode::Paused), &Signals::idle()),
+            GovernorMode::Paused
+        );
+        assert_eq!(
+            effective_mode(
+                Some(GovernorMode::Aggressive),
+                &sig(Some(1.0), Some(true), Some(0), 8)
+            ),
+            GovernorMode::Aggressive
+        );
+    }
+
+    #[test]
+    fn auto_tier_starts_balanced_and_downgrades_on_each_signal() {
+        // unknown signals → Balanced (never a blind downgrade)
+        assert_eq!(
+            effective_mode(None, &Signals::idle()),
+            GovernorMode::Balanced
+        );
+        // battery discharge → Eco
+        assert_eq!(
+            effective_mode(None, &sig(None, Some(true), None, 0)),
+            GovernorMode::Eco
+        );
+        // charging/AC does NOT downgrade
+        assert_eq!(
+            effective_mode(None, &sig(None, Some(false), None, 0)),
+            GovernorMode::Balanced
+        );
+        // cpu at floor → Eco (boundary: exactly at is Eco)
+        assert_eq!(
+            effective_mode(None, &sig(Some(CPU_BUSY_ECO_FLOOR), None, None, 0)),
+            GovernorMode::Eco
+        );
+        // just under the floor stays Balanced
+        let under = CPU_BUSY_ECO_FLOOR - f32::EPSILON;
+        assert_eq!(
+            effective_mode(None, &sig(Some(under), None, None, 0)),
+            GovernorMode::Balanced
+        );
+        // mem exactly at the floor is fine; 1 byte under is pressure
+        assert_eq!(
+            effective_mode(None, &sig(None, None, Some(MEM_PRESSURE_MIN_BYTES), 0)),
+            GovernorMode::Balanced
+        );
+        assert_eq!(
+            effective_mode(None, &sig(None, None, Some(MEM_PRESSURE_MIN_BYTES - 1), 0)),
+            GovernorMode::Eco
+        );
+        // any single signal suffices; they combine without lifting
+        assert_eq!(
+            effective_mode(None, &sig(Some(1.0), Some(true), Some(0), 0)),
+            GovernorMode::Eco
+        );
+    }
+
+    // ---- decide: the full mode × pool matrix -----------------------------
+
+    #[test]
+    fn query_pool_always_runs_in_every_mode_and_signal() {
+        for mode in [
+            GovernorMode::Paused,
+            GovernorMode::Eco,
+            GovernorMode::Balanced,
+            GovernorMode::Aggressive,
+        ] {
+            for fg in [0usize, 8] {
+                assert_eq!(
+                    decide(mode, &sig(Some(1.0), Some(true), Some(0), fg), Pool::Query),
+                    Decision::Run,
+                    "{mode} fg={fg}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn foreground_queries_defer_background_pools_except_aggressive() {
+        for mode in [
+            GovernorMode::Paused,
+            GovernorMode::Eco,
+            GovernorMode::Balanced,
+        ] {
+            for pool in [Pool::IO, Pool::Parser, Pool::Model, Pool::Maintenance] {
+                assert_eq!(
+                    decide(mode, &sig(None, None, None, 1), pool),
+                    Decision::Defer,
+                    "{mode} fg=1 pool={pool:?}"
+                );
+            }
+        }
+        for pool in [Pool::IO, Pool::Parser, Pool::Model, Pool::Maintenance] {
+            assert_eq!(
+                decide(GovernorMode::Aggressive, &sig(None, None, None, 8), pool),
+                Decision::Run,
+                "aggressive ignores foreground pressure, pool={pool:?}"
+            );
+        }
+        // zero foreground queries never defers by itself
+        assert_eq!(
+            decide(
+                GovernorMode::Balanced,
+                &sig(None, None, None, 0),
+                Pool::Parser
+            ),
+            Decision::Run
+        );
+    }
+
+    #[test]
+    fn paused_runs_only_io() {
+        let idle = Signals::idle();
+        assert_eq!(decide(GovernorMode::Paused, &idle, Pool::IO), Decision::Run);
+        for pool in [Pool::Parser, Pool::Model, Pool::Maintenance] {
+            assert_eq!(decide(GovernorMode::Paused, &idle, pool), Decision::Defer);
+        }
+    }
+
+    #[test]
+    fn eco_skips_model_defers_maintenance_runs_rest() {
+        let idle = Signals::idle();
+        assert_eq!(
+            decide(GovernorMode::Eco, &idle, Pool::Model),
+            Decision::Skip
+        );
+        assert_eq!(
+            decide(GovernorMode::Eco, &idle, Pool::Maintenance),
+            Decision::Defer
+        );
+        assert_eq!(
+            decide(GovernorMode::Eco, &idle, Pool::Parser),
+            Decision::Run
+        );
+        assert_eq!(decide(GovernorMode::Eco, &idle, Pool::IO), Decision::Run);
+    }
+
+    #[test]
+    fn balanced_model_lane_is_idle_and_mains_gated() {
+        // idle machine → run
+        assert_eq!(
+            decide(GovernorMode::Balanced, &Signals::idle(), Pool::Model),
+            Decision::Run
+        );
+        // busy at/over ceiling → defer (boundary: exactly at defers)
+        let busy = sig(Some(CPU_BUSY_MODEL_CEILING), None, None, 0);
+        assert_eq!(
+            decide(GovernorMode::Balanced, &busy, Pool::Model),
+            Decision::Defer
+        );
+        let under = sig(Some(CPU_BUSY_MODEL_CEILING - f32::EPSILON), None, None, 0);
+        assert_eq!(
+            decide(GovernorMode::Balanced, &under, Pool::Model),
+            Decision::Run
+        );
+        // on battery → defer even when idle (Eco handles the harder skip)
+        let batt = sig(Some(0.0), Some(true), None, 0);
+        assert_eq!(
+            decide(GovernorMode::Balanced, &batt, Pool::Model),
+            Decision::Defer
+        );
+        // busy machine keeps parser/IO running in Balanced
+        assert_eq!(
+            decide(GovernorMode::Balanced, &busy, Pool::Parser),
+            Decision::Run
+        );
+        assert_eq!(
+            decide(GovernorMode::Balanced, &busy, Pool::Maintenance),
+            Decision::Run
+        );
+    }
+
+    #[test]
+    fn aggressive_runs_everything_within_caps() {
+        let dying = sig(Some(1.0), Some(true), Some(0), 8);
+        for pool in [Pool::IO, Pool::Parser, Pool::Model, Pool::Maintenance] {
+            assert_eq!(
+                decide(GovernorMode::Aggressive, &dying, pool),
+                Decision::Run,
+                "{pool:?}"
+            );
+        }
+    }
+
+    // ---- caps -------------------------------------------------------------
+
+    #[test]
+    fn hard_caps_stay_small_and_aggressive_widens_only_parser_io() {
+        for mode in [
+            GovernorMode::Paused,
+            GovernorMode::Eco,
+            GovernorMode::Balanced,
+        ] {
+            assert_eq!(max_workers(Pool::IO, mode), 2);
+            assert_eq!(max_workers(Pool::Parser, mode), 2);
+            assert_eq!(max_workers(Pool::Model, mode), 1);
+            assert_eq!(max_workers(Pool::Maintenance, mode), 1);
+        }
+        assert_eq!(max_workers(Pool::IO, GovernorMode::Aggressive), 3);
+        assert_eq!(max_workers(Pool::Parser, GovernorMode::Aggressive), 3);
+        // Model/Maintenance NEVER widen, even aggressive
+        assert_eq!(max_workers(Pool::Model, GovernorMode::Aggressive), 1);
+        assert_eq!(max_workers(Pool::Maintenance, GovernorMode::Aggressive), 1);
+    }
+
+    // ---- spawn_background --------------------------------------------------
+
+    #[test]
+    fn spawn_refuses_query_pool_and_caps_exhaustion() {
+        let _serial = MAINT_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        // QueryPool is never borrowed by background tasks.
+        assert!(spawn_background(Pool::Query, "nope", || {}).is_none());
+        // Drain the Maintenance cap (1): second spawn must refuse.
+        let first = spawn_background(Pool::Maintenance, "one", || {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        })
+        .expect("first maintenance worker");
+        assert_eq!(live_workers(Pool::Maintenance), 1);
+        assert!(
+            spawn_background(Pool::Maintenance, "two", || {}).is_none(),
+            "cap is hard: no second maintenance worker"
+        );
+        first.join().expect("worker finishes");
+        // slot released on completion
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while live_workers(Pool::Maintenance) > 0 {
+            assert!(std::time::Instant::now() < deadline, "slot leak");
+            std::thread::yield_now();
+        }
+        // released slot is spawnable again
+        let again = spawn_background(Pool::Maintenance, "again", || {}).expect("re-spawn");
+        again.join().expect("again finishes");
+    }
+
+    #[test]
+    fn spawned_thread_carries_pool_name() {
+        let _serial = MAINT_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        // Other tests share this pool's ledger, so a cap refusal here is a
+        // legitimate outcome: retry with backoff until a slot frees up.
+        let mut handle = None;
+        for _ in 0..100 {
+            if let Some(joined) = spawn_background(Pool::Maintenance, "probe", || {
+                let name = std::thread::current().name().unwrap_or("").to_owned();
+                assert!(
+                    name.starts_with("ps-maintenance-probe"),
+                    "thread name: {name}"
+                );
+            }) {
+                handle = Some(joined);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        handle.expect("spawn after retries").join().expect("join");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_priority_auxiliary_actually_nices_the_worker() {
+        // getpriority(PRIO_PROCESS, 0) inside a spawned background thread
+        // must read HIGHER (nicer) than the test thread's own nice.
+        let observed = std::sync::Arc::new(std::sync::Mutex::new(None::<i32>));
+        let sink = std::sync::Arc::clone(&observed);
+        let handle = spawn_background(Pool::Parser, "nice-probe", move || {
+            // SAFETY: stateless syscall wrapper reading our own nice.
+            let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+            *sink.lock().expect("sink") = Some(nice);
+        })
+        .expect("spawn");
+        handle.join().expect("join");
+        let worker = observed.lock().expect("sink").expect("read inside worker");
+        // SAFETY: stateless syscall wrapper reading our own nice.
+        let main = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+        assert!(
+            worker > main,
+            "background thread must be NICER: worker={worker} main={main}"
+        );
+    }
+
+    #[test]
+    fn maintenance_ledger_is_visible_during_job_and_drains() {
+        let _serial = MAINT_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        // A sleeping job keeps the ledger nonzero so the drain-wait loop
+        // body executes at least once before the slot releases.
+        let mut handle = None;
+        for _ in 0..100 {
+            if let Some(joined) = spawn_background(Pool::Maintenance, "ledger", || {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }) {
+                handle = Some(joined);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let handle = handle.expect("spawn after retries");
+        let mut seen = false;
+        for _ in 0..200 {
+            if live_workers(Pool::Maintenance) == 1 {
+                seen = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(seen, "live worker must be observable during the job");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while live_workers(Pool::Maintenance) > 0 {
+            assert!(std::time::Instant::now() < deadline, "slot leak");
+            std::thread::yield_now();
+        }
+        handle.join().expect("join");
+        assert_eq!(live_workers(Pool::Maintenance), 0);
+    }
+
+    #[test]
+    fn display_matches_mode_names() {
+        assert_eq!(GovernorMode::Paused.to_string(), "paused");
+        assert_eq!(GovernorMode::Eco.to_string(), "eco");
+        assert_eq!(GovernorMode::Balanced.to_string(), "balanced");
+        assert_eq!(GovernorMode::Aggressive.to_string(), "aggressive");
+    }
+
+    #[test]
+    fn max_workers_covers_query_pool_default() {
+        // Query is budgeted by QueryGovernor; the mirrored constant must
+        // never read as 0 (decision tables rely on a sane default).
+        assert_eq!(max_workers(Pool::Query, GovernorMode::Balanced), 4);
+        assert_eq!(max_workers(Pool::Query, GovernorMode::Aggressive), 4);
+    }
+
+    #[cfg(target_os = "linux")]
+    mod battery_scan {
+        use super::imp::read_on_battery_from;
+        use std::fs;
+        use std::path::Path;
+
+        fn fixture(name: &str) -> std::path::PathBuf {
+            let dir = std::env::temp_dir()
+                .join(format!("ps-governor-battery-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        fn supply(root: &Path, name: &str, kind: &str, status: Option<&str>) {
+            let dir = root.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("type"), format!("{kind}\n")).unwrap();
+            if let Some(status) = status {
+                fs::write(dir.join("status"), format!("{status}\n")).unwrap();
+            }
+        }
+
+        #[test]
+        fn discharging_battery_reports_true() {
+            let dir = fixture("discharging");
+            supply(&dir, "BAT0", "Battery", Some("Discharging"));
+            assert_eq!(read_on_battery_from(&dir), Some(true));
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn charging_battery_reports_false() {
+            let dir = fixture("charging");
+            supply(&dir, "BAT0", "Battery", Some("Charging"));
+            assert_eq!(read_on_battery_from(&dir), Some(false));
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn mains_supply_reports_false() {
+            let dir = fixture("mains");
+            supply(&dir, "AC", "Mains", None);
+            assert_eq!(read_on_battery_from(&dir), Some(false));
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn unreadable_type_entry_is_skipped_not_fatal() {
+            let dir = fixture("skipped");
+            supply(&dir, "BAT0", "Battery", Some("Discharging"));
+            // an entry whose type file is missing must not abort the scan
+            fs::create_dir_all(dir.join("broken")).unwrap();
+            assert_eq!(read_on_battery_from(&dir), Some(true));
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn unknown_type_supply_still_counts_as_present() {
+            let dir = fixture("unknown");
+            supply(&dir, "foo", "Wireless", None);
+            // a supply exists and none of the known ones discharge
+            assert_eq!(read_on_battery_from(&dir), Some(false));
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn empty_directory_is_none() {
+            let dir = fixture("empty");
+            assert_eq!(read_on_battery_from(&dir), None);
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn missing_directory_is_none() {
+            assert_eq!(read_on_battery_from(Path::new("/nonexistent-ps-gov")), None);
+        }
+
+        #[test]
+        fn real_sysfs_read_smoke() {
+            // The real reader must terminate with a definite answer on this
+            // machine (desktop: None or Some(false); laptop on AC: Some(false)).
+            let _ = super::read_on_battery();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn meminfo_parse_variants() {
+        use super::imp::read_mem_available_from;
+        assert_eq!(
+            read_mem_available_from("MemTotal: 1 kB\nMemAvailable:  2048 kB "),
+            Some(2048 * 1024)
+        );
+        assert_eq!(read_mem_available_from("MemTotal: 1 kB\n"), None);
+        assert_eq!(read_mem_available_from("MemAvailable: banana"), None);
+        // huge KiB value saturates instead of overflowing
+        assert_eq!(
+            read_mem_available_from("MemAvailable: 18446744073709551615 kB"),
+            Some(u64::MAX)
+        );
+        // real /proc/meminfo must parse on any modern kernel
+        let real = super::read_mem_available();
+        assert!(real.unwrap_or(0) > 0);
+    }
+
+    #[test]
+    fn model_and_query_slot_arms_are_live() {
+        let handle = spawn_background(Pool::Model, "probe", || {}).expect("model spawn");
+        handle.join().expect("join");
+        assert_eq!(live_workers(Pool::Model), 0, "slot released after job");
+        // Query slot arm via the diagnostics reader
+        assert_eq!(live_workers(Pool::Query), 0);
+    }
+
+    #[test]
+    fn concurrent_spawn_races_cannot_overshoot_cap() {
+        // 12 racers against the Aggressive IO cap (3), barrier-synchronized
+        // so ALL of them load the ledger before any CAS: the losers must
+        // take the CAS-retry arm, and the successful count must never
+        // exceed the cap.
+        let success = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(12));
+        let mut handles = Vec::new();
+        for i in 0..12 {
+            let success = std::sync::Arc::clone(&success);
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                if spawn_background(Pool::IO, &format!("race-{i}"), || {
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                })
+                .is_some()
+                {
+                    success.fetch_add(1, Ordering::SeqCst);
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("racer joins");
+        }
+        assert!(
+            success.load(Ordering::SeqCst) <= 3,
+            "cap must hold under contention"
+        );
+        // wait for jobs to finish, then the ledger must drain to zero
+        let mut drained = false;
+        for _ in 0..300 {
+            if live_workers(Pool::IO) == 0 {
+                drained = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(drained, "io ledger must drain to zero");
+    }
+}
