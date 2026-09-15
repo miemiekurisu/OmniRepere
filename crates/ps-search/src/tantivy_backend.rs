@@ -127,6 +127,7 @@ struct SchemaHolder {
     path_n: tantivy::schema::Field,
     extension: tantivy::schema::Field,
     body: tantivy::schema::Field,
+    section: tantivy::schema::Field,
 }
 
 fn build_schema() -> (Schema, SchemaHolder) {
@@ -161,7 +162,11 @@ fn build_schema() -> (Schema, SchemaHolder) {
     let path = builder.add_text_field("path", stored_text.clone());
     let path_n = builder.add_text_field("path_n", ngram_text);
     let extension = builder.add_text_field("extension", string_stored);
-    let body = builder.add_text_field("body", body_text);
+    let body = builder.add_text_field("body", body_text.clone());
+    // 4C section label (doc §71 "Book → Chapter", "Movie → Scene"):
+    // `chapter-2:初雪` / `scene-3` — word-tokenized, indexed, UNSTORED
+    // (labels are derivable; only hits need them at query time).
+    let section = builder.add_text_field("section", body_text.clone());
     (
         builder.build(),
         SchemaHolder {
@@ -173,8 +178,40 @@ fn build_schema() -> (Schema, SchemaHolder) {
             path_n,
             extension,
             body,
+            section,
         },
     )
+}
+
+/// Open guard (doc §35 ContentIndex schema evolution): Index::open keeps
+/// the STORED meta.json schema while our holder ids come from THIS
+/// build — a mismatch would silently write documents into misaligned
+/// fields. Every holder field must resolve to its own name in the
+/// stored schema (positional schema means identical field order +
+/// count; a pre-4C index lacks `section` and fails this check with a
+/// typed message).
+fn ensure_schema_matches(stored: &Schema, holder: &SchemaHolder) -> LexicalResult<()> {
+    let expectations: [(tantivy::schema::Field, &str); 9] = [
+        (holder.object_id, "object_id"),
+        (holder.parent_id, "parent_id"),
+        (holder.name, "name"),
+        (holder.name_n, "name_n"),
+        (holder.path, "path"),
+        (holder.path_n, "path_n"),
+        (holder.extension, "extension"),
+        (holder.body, "body"),
+        (holder.section, "section"),
+    ];
+    for (field, expected) in expectations {
+        // this tantivy release returns `&str` (panics on unknown field —
+        // holder ids come from THIS build, so the slot always exists)
+        if stored.get_field_name(field) != expected {
+            return Err(LexicalError::Backend(format!(
+                "stored index schema incompatible with this build (expected field `{expected}` at its slot; likely an older search-schema without the 4C `section` field) — rebuild/reindex required"
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub struct TantivyBackend {
@@ -208,6 +245,7 @@ impl SchemaHolder {
             LexicalField::Path => (self.path, self.path_n),
             LexicalField::Extension => (self.extension, self.extension),
             LexicalField::Body => (self.body, self.body),
+            LexicalField::Section => (self.section, self.section),
         }
     }
 }
@@ -248,7 +286,7 @@ fn field_clause(
     let inner: Box<dyn Query> = match tokens.len() {
         1 => match field {
             LexicalField::Extension => term_query(word_field, &tokens[0]),
-            LexicalField::Body => term_query(word_field, &tokens[0]),
+            LexicalField::Body | LexicalField::Section => term_query(word_field, &tokens[0]),
             LexicalField::Name | LexicalField::Path => Box::new(BooleanQuery::new(vec![
                 (Occur::Should, term_query(word_field, &tokens[0])),
                 (Occur::Should, term_query(ngram_field, &tokens[0])),
@@ -262,7 +300,7 @@ fn field_clause(
             // way the reference contract does.
             match field {
                 LexicalField::Extension => return None, // raw field, no CJK words
-                LexicalField::Body => phrase_query(word_field, tokens),
+                LexicalField::Body | LexicalField::Section => phrase_query(word_field, tokens),
                 LexicalField::Name | LexicalField::Path => {
                     let concat = tokens.concat();
                     Box::new(BooleanQuery::new(vec![
@@ -276,9 +314,10 @@ fn field_clause(
         _ => match field {
             // contiguous word phrase only on phrase-capable fields
             LexicalField::Extension => return None,
-            LexicalField::Name | LexicalField::Path | LexicalField::Body => {
-                phrase_query(word_field, tokens)
-            }
+            LexicalField::Name
+            | LexicalField::Path
+            | LexicalField::Body
+            | LexicalField::Section => phrase_query(word_field, tokens),
         },
     };
     Some((
@@ -299,6 +338,7 @@ fn root_query(
         LexicalField::Path,
         LexicalField::Extension,
         LexicalField::Body,
+        LexicalField::Section,
     ] {
         if let Some(clause) = field_clause(schema, request, field, tokens) {
             clauses.push(clause);
@@ -337,6 +377,9 @@ fn build_document(schema: &SchemaHolder, doc_data: &SearchDoc) -> tantivy::Tanti
             }
             LexicalField::Body => {
                 document.add_text(schema.body, value);
+            }
+            LexicalField::Section => {
+                document.add_text(schema.section, value);
             }
         }
     }
@@ -378,6 +421,7 @@ impl TantivyBackend {
         let index =
             Index::open(tantivy::directory::MmapDirectory::open(dir).map_err(engine_error)?)
                 .map_err(engine_error)?;
+        ensure_schema_matches(&index.schema(), &holder)?;
         register_tokenizers(&index);
         let reader = index
             .reader_builder()
@@ -502,6 +546,7 @@ impl SearchBackend for TantivyBackend {
             schema,
         )
         .map_err(engine_error)?;
+        ensure_schema_matches(&index.schema(), &holder)?;
         register_tokenizers(&index);
         let writer = index
             .writer_with_num_threads(WRITER_THREADS, WRITER_BUDGET * WRITER_THREADS)
@@ -688,5 +733,69 @@ impl SearchBackend for TantivyBackend {
                 .collect(),
             generation_id: self.generation.load(Ordering::Relaxed),
         })
+    }
+}
+
+#[cfg(test)]
+mod schema_guard_tests {
+    use super::*;
+    use tantivy::schema::{IndexRecordOption, SchemaBuilder, TextFieldIndexing, TextOptions};
+
+    /// Belt-and-suspenders guard has its own proof: a hand-built schema
+    /// WITHOUT the 4C `section` field must fail ensure_schema_matches
+    /// against this build's holder — tantivy's own open-time check is
+    /// NOT what this function verifies (it fires first in real opens).
+    #[test]
+    fn old_schema_without_section_fails_the_guard_typed() {
+        let old = {
+            let mut builder = SchemaBuilder::default();
+            let word = TextFieldIndexing::default()
+                .set_tokenizer("ps_simple")
+                .set_index_option(IndexRecordOption::WithFreqsAndPositions);
+            let opts = TextOptions::default().set_indexing_options(word);
+            for name in ["name", "path", "extension", "body"] {
+                builder.add_text_field(name, opts.clone());
+            }
+            builder.build()
+        };
+        let (_ours, holder) = build_schema();
+        let err = ensure_schema_matches(&old, &holder)
+            .expect_err("missing section slot must be rejected");
+        assert!(
+            err.to_string().contains("schema incompatible"),
+            "typed guard message: {err}"
+        );
+        assert!(err.to_string().contains("section"), "{err}");
+        // the current build's own schema passes its own holder trivially
+        let (ours, holder) = build_schema();
+        ensure_schema_matches(&ours, &holder).expect("build schema matches itself");
+        // a SHUFFLED-order schema makes slot ids misalign: guard must catch
+        let rotated = {
+            let mut builder = SchemaBuilder::default();
+            let word = TextFieldIndexing::default()
+                .set_tokenizer("ps_simple")
+                .set_index_option(IndexRecordOption::WithFreqsAndPositions);
+            let opts = TextOptions::default().set_indexing_options(word);
+            for name in [
+                "path",
+                "name",
+                "name_n",
+                "path_n",
+                "extension",
+                "body",
+                "section",
+            ] {
+                builder.add_text_field(name, opts.clone());
+            }
+            builder.build()
+        };
+        // same fields but `object_id`/`parent_id` numeric slots missing at
+        // position 0/1 → positional check fails on the FIRST slot
+        let slot_err = ensure_schema_matches(&rotated, &holder)
+            .expect_err("misordered numeric slots must be rejected");
+        assert!(
+            slot_err.to_string().contains("object_id"),
+            "first mismatch calls out the expected slot: {slot_err}"
+        );
     }
 }

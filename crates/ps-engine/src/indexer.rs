@@ -55,6 +55,15 @@ impl Drop for OcrBatchGuard {
 }
 /// Per-file segment cap: bounds one file's index footprint and keeps a
 /// single file's ops comfortably below the backend batch cap.
+/// One lane-produced segment (doc §71 Batch 4C): `text` as today,
+/// `section` the hierarchical label (`chapter-N[:title]`, `scene-N`) or
+/// `""` when the lane is flat (speech windows, OCR crops, photo
+/// concepts — hierarchy starts at the text/video scene layers).
+struct LaneSeg {
+    section: String,
+    text: String,
+}
+
 pub const MAX_SEGMENTS_PER_FILE: usize = 4_096;
 /// L2 caption input bound (ADR-MODEL-005 §5 VLM bench geometry): long-edge
 /// 512 keeps each describe near the warm E2E curve; the frame is encoded
@@ -1342,9 +1351,16 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         let mut segments = Vec::with_capacity(
                             ocr_segs.len() + concept_segs.len() + caption_segs.len(),
                         );
-                        segments.extend(ocr_segs.iter().cloned());
-                        segments.extend(concept_segs.iter().cloned());
-                        segments.extend(caption_segs.iter().cloned());
+                        segments.extend(
+                            ocr_segs
+                                .iter()
+                                .chain(concept_segs.iter())
+                                .chain(caption_segs.iter())
+                                .map(|text| LaneSeg {
+                                    section: String::new(),
+                                    text: text.clone(),
+                                }),
+                        );
                         let out = self.segment_docs_tail(
                             plan,
                             &object_doc,
@@ -1407,13 +1423,20 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             // full-file text vectors.
             if ps_media::audio::is_audio_ext(&ext) {
                 if let Some(segments) = self.speech_segments(&ext, &plan.path) {
+                    let lane: Vec<LaneSeg> = segments
+                        .iter()
+                        .map(|text| LaneSeg {
+                            section: String::new(),
+                            text: text.clone(),
+                        })
+                        .collect();
                     let out = self.segment_docs_tail(
                         plan,
                         &object_doc,
                         &mut content_ops,
                         &metadata_record,
                         old_seg_count,
-                        &segments,
+                        &lane,
                         None,
                     );
                     return (out.0, out.1, out.2, out.3, out.4, None, None, Vec::new());
@@ -1452,14 +1475,20 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 // models live) and the identity pHash tail (always, no
                 // extra extraction when both routes want the frames).
                 let keyframes = self.video_keyframe_sample(&ext, &plan.path);
-                let mut segments: Vec<String> = Vec::new();
+                // 4C: subtitle cues group into SCENES (Movie → Scene);
+                // frame/ASR segments stay flat scenes-wise — no
+                // timestamps on those lanes (honest degrade).
+                let mut segments: Vec<LaneSeg> = Vec::new();
                 let mut engaged = false;
                 let mut subtitle_won = false;
-                if let Some(sub) = self.subtitle_segments(&ext, &plan.path) {
+                if let Some(scenes) = self.subtitle_scenes(&ext, &plan.path) {
                     engaged = true;
-                    if !sub.is_empty() {
+                    if !scenes.is_empty() {
                         subtitle_won = true;
-                        segments.extend(sub);
+                        segments.extend(scenes.iter().map(|scene| LaneSeg {
+                            section: format!("scene-{}", scene.index),
+                            text: scene.text.clone(),
+                        }));
                     }
                 }
                 if let Some(frame_segs) = keyframes
@@ -1467,11 +1496,17 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     .and_then(|frames| self.frame_text_segments(frames))
                 {
                     engaged = true;
-                    segments.extend(frame_segs);
+                    segments.extend(frame_segs.iter().map(|text| LaneSeg {
+                        section: String::new(),
+                        text: text.clone(),
+                    }));
                 }
                 if !subtitle_won && let Some(speech) = self.speech_segments(&ext, &plan.path) {
                     engaged = true;
-                    segments.extend(speech);
+                    segments.extend(speech.iter().map(|text| LaneSeg {
+                        section: String::new(),
+                        text: text.clone(),
+                    }));
                 }
                 if engaged {
                     let out = self.segment_docs_tail(
@@ -1561,7 +1596,20 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             &mut content_ops,
             &metadata_record,
             old_seg_count,
-            &extracted.segments,
+            &extracted
+                .segments
+                .iter()
+                .zip(
+                    extracted
+                        .sections
+                        .iter()
+                        .chain(std::iter::repeat(&String::new())),
+                )
+                .map(|(text, section)| LaneSeg {
+                    section: section.clone(),
+                    text: text.clone(),
+                })
+                .collect::<Vec<_>>(),
             None,
         );
         (out.0, out.1, out.2, out.3, out.4, None, None, Vec::new())
@@ -1582,7 +1630,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         content_ops: &mut Vec<IndexOp>,
         metadata_record: &impl Fn(u32) -> FileRecord,
         old_seg_count: u64,
-        segments: &[String],
+        segments: &[LaneSeg],
         vector_text: Option<&[String]>,
     ) -> (
         SearchDoc,
@@ -1596,7 +1644,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         if capped > 0 {
             for (seg_no, segment) in segments.iter().take(capped).enumerate() {
                 let seg_no = u64::try_from(seg_no).unwrap_or(u64::MAX);
-                let mut seg_fields = HashMap::with_capacity(4);
+                let mut seg_fields = HashMap::with_capacity(5);
                 seg_fields.insert(
                     LexicalField::Name,
                     object_doc.fields[&LexicalField::Name].clone(),
@@ -1609,14 +1657,25 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     LexicalField::Extension,
                     object_doc.fields[&LexicalField::Extension].clone(),
                 );
-                seg_fields.insert(LexicalField::Body, segment.clone());
+                seg_fields.insert(LexicalField::Body, segment.text.clone());
+                // 4C: only hierarchical lanes mint a non-empty label
+                if !segment.section.is_empty() {
+                    seg_fields.insert(LexicalField::Section, segment.section.clone());
+                }
                 content_ops.push(IndexOp::Upsert(SearchDoc {
                     object_id: ObjectId(seg_doc_id(plan.object_id, seg_no)),
                     parent_object_id: Some(ObjectId(plan.object_id)),
                     fields: seg_fields,
                 }));
             }
-            body = Some(segments[..capped].join("\n").into_bytes());
+            body = Some(
+                segments[..capped]
+                    .iter()
+                    .map(|segment| segment.text.clone())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .into_bytes(),
+            );
         }
         let text = match &body {
             Some(bytes) if !bytes.is_empty() => TextOutcome::Put(bytes.clone()),
@@ -1996,29 +2055,27 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         Some(segments)
     }
 
-    /// 4B-1 subtitle lane: `Some(segments)` marks the video handled by
-    /// the subtitle route (sidecar found OR ffmpeg extractor reachable
-    /// AND the ext is video); `None` = no subtitle evidence path exists
-    /// (caller keeps binary-arm metadata-only rules). The dialogue text
-    /// is chunked at the same `chunk_chars` the text pipeline uses, so
-    /// segment granularity stays uniform across lanes. Every failure
-    /// degrades the video to an empty segment list — never a panic, and
+    /// 4B-1 subtitle lane, 4C shape: `Some(scenes)` marks the video
+    /// handled by the subtitle route (sidecar found OR ffmpeg extractor
+    /// reachable AND the ext is video); `None` = no subtitle evidence
+    /// path exists (caller keeps binary-arm metadata-only rules). Timed
+    /// cues group into scenes (doc §71 Batch 4C "Movie → Scene"): a
+    /// dialogue gap ≥ `SCENE_GAP_S` opens the next scene; scene text is
+    /// capped per scene by the media constant with a forced, lossless
+    /// break. Errors degrade to an empty scene list — never a panic,
     /// never a duplicate route (mutating family decision stays terminal
     /// for this upsert).
-    fn subtitle_segments(&self, ext: &str, path: &Path) -> Option<Vec<String>> {
+    fn subtitle_scenes(&self, ext: &str, path: &Path) -> Option<Vec<ps_media::subtitle::SceneSeg>> {
         if !self.config.subtitle_index || !ps_media::video::is_video_ext(ext) {
             return None;
         }
-        use ps_media::subtitle::SubtitleError;
+        use ps_media::subtitle::{SubtitleError, read_sidecar_cues};
         let fail = |kind: &str, err: String| {
             self.subtitle_errors.fetch_add(1, Ordering::Relaxed);
             tracing::debug!(path = %path.display(), kind, error = %err, "subtitle lane degraded");
         };
-        let lines = match ps_media::subtitle::read_sidecar_lines(
-            path,
-            ps_media::subtitle::SUBTITLE_TEXT_BUDGET_BYTES,
-        ) {
-            Some(Ok(lines)) => lines,
+        let cues = match read_sidecar_cues(path, ps_media::subtitle::SUBTITLE_TEXT_BUDGET_BYTES) {
+            Some(Ok(cues)) => cues,
             Some(Err(
                 err
                 @ (SubtitleError::Oversize | SubtitleError::Unreadable | SubtitleError::Missing),
@@ -2031,8 +2088,8 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 // and a discovered ffmpeg binary. Absent binary is a
                 // silent capability, not an error condition.
                 let backend = self.subtitle_backend.as_ref()?;
-                match backend.embedded_lines(path) {
-                    Ok(lines) => lines,
+                match backend.embedded_cues(path) {
+                    Ok(cues) => cues,
                     Err(e) => {
                         fail("embedded", e.to_string());
                         Vec::new()
@@ -2040,12 +2097,14 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 }
             }
         };
-        if lines.is_empty() {
+        if cues.is_empty() {
             return Some(Vec::new());
         }
-        Some(ps_media::subtitle::dialogue_segments(
-            &lines,
-            self.config.content.chunk_chars,
+        Some(ps_media::subtitle::scene_group_cues(
+            &cues,
+            ps_media::subtitle::SCENE_MAX_TEXT_CHARS,
+            ps_media::subtitle::SCENE_GAP_S,
+            ps_media::subtitle::SCENE_MAX_SCENES,
         ))
     }
 
@@ -4816,6 +4875,120 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             content_hits(&indexer, "anything", 2).is_empty(),
             "failed extraction leaves zero content segments"
         );
+    });
+
+    // ---- 4C hierarchical search (Movie → Scene, Book → Chapter) ----
+
+    timed_test!(subtitle_sidecar_scenes_group_by_dialogue_gap, 15, {
+        let root = tmp_dir("scene-group", "root");
+        write_file(&root, "film.mkv", vec![0u8; 64]);
+        // two dialogue blocks >90 s apart → two scenes; scene text is the
+        // gap-grouped cues, and the flat (chunked) minting is replaced.
+        let srt = "1\n00:00:01,000 --> 00:00:02,000\n月亮很圆\n\n\
+                   2\n00:00:02,500 --> 00:00:03,500\n夜晚安静\n\n\
+                   3\n00:03:00,000 --> 00:03:01,000\n机器人在早晨醒来\n\n\
+                   4\n00:03:02,000 --> 00:03:03,000\n它带着 Axe 打扫\n";
+        write_file(&root, "film.srt", srt);
+        let indexer = make_indexer("scene-group", &root);
+        indexer.reconcile().expect("reconcile");
+        assert_eq!(indexer.subtitle_errors(), 0);
+        // scene 1 hits
+        let moon = content_hits(&indexer, "月亮", 10);
+        assert_eq!(moon.len(), 1, "scene-1 text searchable: {moon:?}");
+        let robot = content_hits(&indexer, "机器人", 10);
+        assert_eq!(robot.len(), 1);
+        // structural proof via the segment doc: scene labels present,
+        // parent fold stays intact
+        let obj = path_object_id(&root.join("film.mkv"));
+        let seg0 = indexer
+            .content_backend
+            .get(ObjectId(seg_doc_id(obj, 0)))
+            .expect("get")
+            .expect("scene-0 doc exists");
+        assert_eq!(
+            seg0.fields.get(&LexicalField::Section).map(String::as_str),
+            Some("scene-1"),
+            "{:?}",
+            seg0.fields
+        );
+        assert_eq!(seg0.fields[&LexicalField::Body], "月亮很圆 夜晚安静");
+        assert_eq!(seg0.parent_object_id, Some(ObjectId(obj)));
+        let seg1 = indexer
+            .content_backend
+            .get(ObjectId(seg_doc_id(obj, 1)))
+            .expect("get")
+            .expect("scene-1 doc exists");
+        assert_eq!(seg1.fields[&LexicalField::Section], "scene-2");
+        assert_eq!(
+            seg1.fields[&LexicalField::Body],
+            "机器人在早晨醒来 它带着 Axe 打扫"
+        );
+        // exactly two scenes: no third segment doc with scene text
+        assert!(
+            indexer
+                .content_backend
+                .get(ObjectId(seg_doc_id(obj, 2)))
+                .expect("get")
+                .is_none(),
+            "two dialogue gaps ⇒ two scenes, no trailing mint"
+        );
+    });
+
+    timed_test!(text_markdown_headings_mint_chapter_sections, 15, {
+        let root = tmp_dir("chapter-md", "root");
+        write_file(
+            &root,
+            "book.md",
+            "# 初雪\n雪落无声的一夜\n\n# 转折\n风向彻底变了\n",
+        );
+        let indexer = make_indexer("chapter-md", &root);
+        indexer.reconcile().expect("reconcile");
+        let hits = content_hits(&indexer, "初雪", 10);
+        assert_eq!(hits.len(), 1, "chapter title via section field");
+        let doc = indexer
+            .content_backend
+            .get(ObjectId(hits[0]))
+            .expect("get")
+            .expect("segment doc");
+        assert_eq!(
+            doc.fields.get(&LexicalField::Section).map(String::as_str),
+            Some("chapter-1:初雪")
+        );
+        assert_eq!(doc.fields[&LexicalField::Body], "初雪\n雪落无声的一夜");
+        assert_eq!(
+            doc.parent_object_id,
+            Some(ObjectId(path_object_id(&root.join("book.md"))))
+        );
+        // second chapter searchable under its own label
+        let turn = content_hits(&indexer, "转折", 10);
+        assert_eq!(turn.len(), 1);
+        let doc2 = indexer
+            .content_backend
+            .get(ObjectId(turn[0]))
+            .expect("get")
+            .expect("chapter-2 doc");
+        assert_eq!(doc2.fields[&LexicalField::Section], "chapter-2:转折");
+    });
+
+    timed_test!(text_without_headings_stays_flat_without_section, 10, {
+        let root = tmp_dir("flat-text", "root");
+        write_file(&root, "plain.txt", "just some words\nmore words here\n");
+        let indexer = make_indexer("flat-text", &root);
+        indexer.reconcile().expect("reconcile");
+        let hits = content_hits(&indexer, "words", 10);
+        assert!(!hits.is_empty());
+        for hit in hits {
+            let doc = indexer
+                .content_backend
+                .get(ObjectId(hit))
+                .expect("get")
+                .expect("doc");
+            assert!(
+                !doc.fields.contains_key(&LexicalField::Section),
+                "flat text mints no section labels: {:?}",
+                doc.fields
+            );
+        }
     });
 
     // ---- 4B-2/4B-3 keyframe lanes ----

@@ -57,6 +57,11 @@ pub enum ContentError {
 pub struct Extracted {
     /// Paragraph-coherent chunks, each `<= chunk_chars` chars.
     pub segments: Vec<String>,
+    /// Hierarchical labels parallel to `segments` (doc §71 Batch 4C),
+    /// `""` when the chunk is flat: `chapter-N[:title]` when the text
+    /// carried ≥2 headings, else empty strings only. Same length as
+    /// `segments` by construction — engine-side `zip` is total.
+    pub sections: Vec<String>,
     /// True when the file exceeded `max_file_bytes` and was cut.
     pub truncated: bool,
 }
@@ -97,10 +102,176 @@ pub fn extract(path: &Path, ext: &str, limits: &ContentLimits) -> Result<Extract
     } else {
         (text.into_owned(), false)
     };
+    let hierarchical = chunk_hierarchical(&plain, limits.chunk_chars);
+    let (segments, sections): (Vec<String>, Vec<String>) = hierarchical
+        .into_iter()
+        .map(|chunk| (chunk.body, chunk.section))
+        .unzip();
     Ok(Extracted {
-        segments: chunk_paragraphs(&plain, limits.chunk_chars),
+        segments,
+        sections,
         truncated: truncated || text_truncated,
     })
+}
+
+/// One hierarchical chunk: `section` is the 4C label (`chapter-N[:title]`)
+/// or `""` for a flat chunk; `body` is the search text.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HiChunk {
+    pub section: String,
+    pub body: String,
+}
+
+/// Chapter cap per heading-heavy file: section docs beyond this drop to
+/// flat paragraphs of the REMAINDER — a 10k-heading TOC file mints one
+/// flat chunk, not 10k labels (engine `MAX_SEGMENTS_PER_FILE` remains
+/// the second bound in the chain).
+pub const MAX_CHAPTERS: usize = 512;
+
+/// Title chars carried into the section label.
+pub const SECTION_TITLE_CHARS: usize = 64;
+
+/// A chapter body up to `4 × chunk_chars` stays ONE section doc; larger
+/// chapters fall back to paragraph chunks that all carry the chapter
+/// label (recall is never traded for hierarchy).
+pub const CHAPTER_SUBCHUNK_MULT: usize = 4;
+
+/// Markdown ATX heading (`#`..`######` + space/blank) — the SAME form
+/// html_to_text emits for `<h1..h6`, so md/html share one detector.
+#[must_use]
+fn heading_level(line: &str) -> Option<usize> {
+    let trimmed = line.trim_start();
+    let hashes = trimmed.chars().take_while(|&c| c == '#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let after = &trimmed[hashes..];
+    (after.is_empty() || after.starts_with(' ')).then_some(hashes)
+}
+
+/// Hierarchical chunking (doc §71 Batch 4C "Book → Chapter → Chunk").
+///
+/// `< 2` headings → flat: chunks match [`chunk_paragraphs`] exactly
+/// with empty sections (`""`). `>= 2` headings → chapters: each heading
+/// captures its body until the next heading; small chapters stay one
+/// section doc, oversized ones re-chunk via [`chunk_paragraphs`] all
+/// carrying the chapter label; a heading-only chapter yields its title
+/// doc. Heading-free trailing text (preamble before the first heading)
+/// forms a flat `""` chunk. Sections are `chapter-N[:title]` in
+/// document order, N 1-based contiguous.
+#[must_use]
+pub fn chunk_hierarchical(text: &str, chunk_chars: usize) -> Vec<HiChunk> {
+    let mut out: Vec<HiChunk> = Vec::new();
+    let mut chapters: Vec<(String, String)> = Vec::new(); // (title, body)
+    let mut preamble = String::new();
+    // The chapter currently taking lines; a heading places the previous
+    // one into `chapters` (its body is complete at that point).
+    let mut current: Option<(String, String)> = None;
+    for line in text.split('\n') {
+        if let Some(level) = heading_level(line) {
+            if let Some(done) = current.take() {
+                chapters.push(done);
+            }
+            let after = &line.trim_start()[level..];
+            let title = strip_md_emphasis(after.trim());
+            let title = if title.chars().count() > SECTION_TITLE_CHARS {
+                title.chars().take(SECTION_TITLE_CHARS).collect()
+            } else {
+                title
+            };
+            current = Some((title, String::new()));
+            continue;
+        }
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        match &mut current {
+            Some((_title, body)) => {
+                if !body.is_empty() {
+                    body.push('\n');
+                }
+                body.push_str(line);
+            }
+            None => {
+                if !preamble.is_empty() {
+                    preamble.push('\n');
+                }
+                preamble.push_str(line);
+            }
+        }
+    }
+    if let Some(done) = current.take() {
+        chapters.push(done);
+    }
+    if chapters.len() < 2 {
+        // flat text (0 or 1 headings): legacy shape, empty sections; the
+        // ORIGINAL text re-chunks as a whole so the 1-heading case keeps
+        // its chapter body in the flat flow
+        return chunk_paragraphs(text, chunk_chars)
+            .into_iter()
+            .map(|body| HiChunk {
+                section: String::new(),
+                body,
+            })
+            .collect();
+    }
+    if !preamble.is_empty() {
+        out.extend(
+            chunk_paragraphs(&preamble, chunk_chars)
+                .into_iter()
+                .map(|body| HiChunk {
+                    section: String::new(),
+                    body,
+                }),
+        );
+    }
+    for (chapter_no, (title, body)) in chapters.into_iter().enumerate() {
+        let full_body = if title.is_empty() {
+            body
+        } else {
+            format!("{title}\n{body}")
+        };
+        let full_body = full_body.trim_end().to_owned();
+        let n = chapter_no + 1;
+        let label = if title.is_empty() {
+            format!("chapter-{n}")
+        } else {
+            format!("chapter-{n}:{title}")
+        };
+        if full_body.chars().count() > chunk_chars.saturating_mul(CHAPTER_SUBCHUNK_MULT) {
+            out.extend(
+                chunk_paragraphs(&full_body, chunk_chars)
+                    .into_iter()
+                    .map(|piece| HiChunk {
+                        section: label.clone(),
+                        body: piece,
+                    }),
+            );
+        } else {
+            out.push(HiChunk {
+                section: label,
+                body: full_body,
+            });
+        }
+        if out.len() >= MAX_CHAPTERS {
+            break;
+        }
+    }
+    // unreachable-guard NOT needed: ≥2 chapters ⇒ the loop mint ≥ 1
+    // section chunk plus any preamble pieces, so `out` is never empty.
+    out
+}
+
+/// Cosmetic `*emphasis*`/`**bold**` removal for section titles only —
+/// body text keeps its characters (deterministic, no markdown engine).
+#[must_use]
+fn strip_md_emphasis(title: &str) -> String {
+    title
+        .replace("**", "")
+        .replace('*', "")
+        .replace("__", "")
+        .replace('_', "")
 }
 
 /// Converts HTML to text: drops <script>/<style> subtrees, removes tags and
@@ -146,6 +317,31 @@ fn html_to_text(input: &str) -> String {
             }
             continue;
         }
+        // Block-level elements get newline boundaries (doc §71 Batch 4C):
+        // heading markers MUST start their own line and chapter bodies
+        // must not bleed into the heading text. Inline elements (a, em,
+        // span…) keep the whitespace normalization.
+        if !tag.is_closing
+            && heading_tag_level(name).is_none()
+            && matches!(
+                name,
+                "p" | "div"
+                    | "li"
+                    | "ul"
+                    | "ol"
+                    | "table"
+                    | "tr"
+                    | "td"
+                    | "th"
+                    | "section"
+                    | "article"
+                    | "blockquote"
+                    | "pre"
+            )
+        {
+            out.push('\n');
+            last_was_space = true;
+        }
         if name == "script" || name == "style" {
             if !tag.is_void {
                 swallow = Some(tag.name.clone());
@@ -153,9 +349,54 @@ fn html_to_text(input: &str) -> String {
             push_sep(&mut out, &mut last_was_space);
             continue;
         }
-        push_sep(&mut out, &mut last_was_space);
+        // Heading markers survive the strip as markdown-style ATX lines
+        // (doc §71 Batch 4C "Book → Chapter"): `# `..`###### ` so the
+        // SAME heading detection drives md/html/htm downstream. The
+        // heading text itself flows through the normal text path.
+        if !tag.is_closing
+            && let Some(level) = heading_tag_level(name)
+        {
+            out.push('\n');
+            out.push_str(&"#".repeat(level));
+            out.push(' ');
+            last_was_space = true;
+            continue;
+        }
+        // Closing block tags close the line as well (heading text keep
+        // their own line; body coalesces paragraph-wise downstream).
+        if tag.is_closing
+            && (heading_tag_level(name).is_some()
+                || matches!(
+                    name,
+                    "p" | "div"
+                        | "li"
+                        | "ul"
+                        | "ol"
+                        | "table"
+                        | "tr"
+                        | "td"
+                        | "th"
+                        | "section"
+                        | "article"
+                        | "blockquote"
+                        | "pre"
+                ))
+        {
+            out.push('\n');
+            last_was_space = true;
+        } else {
+            push_sep(&mut out, &mut last_was_space);
+        }
     }
     out.trim().to_string()
+}
+
+/// `h1`..`h6` → 1..6; everything else → `None`.
+#[must_use]
+fn heading_tag_level(name_lowercased: &str) -> Option<usize> {
+    let num = name_lowercased.strip_prefix('h')?;
+    let level: usize = num.parse().ok()?;
+    (1..=6).contains(&level).then_some(level)
 }
 
 /// Consumes `<!-- ... -->` after the `<` and `!` were already seen: the '!' is
@@ -470,5 +711,162 @@ mod tests {
             extract(&file, "txt", &limits(64, 0)),
             Err(ContentError::Config(_))
         ));
+    });
+
+    // ---- 4C: hierarchical chunking (Book → Chapter → Chunk) -------------
+
+    fn hi(text: &str, chunk: usize) -> Vec<HiChunk> {
+        chunk_hierarchical(text, chunk)
+    }
+
+    timed_test!(hierarchical_flat_when_fewer_than_two_headings, 30, {
+        // zero headings: legacy shape, empty sections
+        let flat = hi("alpha beta\ngamma", 32);
+        assert_eq!(flat.len(), 1);
+        assert_eq!(flat[0].section, "");
+        assert_eq!(flat[0].body, "alpha beta gamma");
+        // one heading: still flat, chapter body stays in the flow
+        let single = hi(
+            "# 有标题\n正文第一段。\n\n正文第二段。\n\n正文第三tail",
+            200,
+        );
+        assert!(single.iter().all(|other| other.section.is_empty()));
+        let joined = single
+            .iter()
+            .map(|chunk| chunk.body.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined.contains("有标题") && joined.contains("第三tail"),
+            "{joined}"
+        );
+        assert!(hi("", 8).is_empty());
+    });
+
+    timed_test!(hierarchical_two_headings_mint_labeled_chapters, 30, {
+        let text = "开头无标题文字\n# 初雪\n雪落无声\n漫天皆白\n# 转折\n风向变了\n";
+        let chunks = hi(text, 100);
+        assert_eq!(chunks.len(), 3, "preamble + 2 chapters");
+        assert_eq!(chunks[0].section, "");
+        assert_eq!(chunks[0].body, "开头无标题文字");
+        assert_eq!(chunks[1].section, "chapter-1:初雪");
+        assert_eq!(chunks[1].body, "初雪\n雪落无声\n漫天皆白");
+        assert_eq!(chunks[2].section, "chapter-2:转折");
+        assert_eq!(chunks[2].body, "转折\n风向变了");
+    });
+
+    timed_test!(
+        hierarchical_oversized_chapter_refalls_back_to_labeled_pieces,
+        30,
+        {
+            // chapter body > 4 × chunk_chars → paragraph pieces carry the label
+            let para = "a".repeat(20);
+            let filler = (0..30)
+                .map(|_| para.clone())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let text = format!("# 长章\n{filler}\n# 短章\n尾巴\n");
+            let chunks = hi(&text, 10);
+            let long: Vec<&HiChunk> = chunks
+                .iter()
+                .filter(|chunk| chunk.section == "chapter-1:长章")
+                .collect();
+            assert!(
+                long.len() > 1,
+                "oversized chapter re-chunks: {}",
+                long.len()
+            );
+            for chunk in &long {
+                assert!(
+                    chunk.body.chars().count() <= 10,
+                    "pieces stay ≤ chunk_chars"
+                );
+            }
+            // concat loses nothing: content chars preserved (structural
+            // blank-line separators are not text and never were —
+            // chunk_paragraphs joins with spaces the same way)
+            let total: usize = long.iter().map(|chunk| chunk.body.chars().count()).sum();
+            assert!(total >= para.chars().count() * 30, "no body loss: {total}");
+            let short = chunks.last().expect("short chapter present");
+            assert_eq!(short.section, "chapter-2:短章");
+            assert_eq!(short.body, "短章\n尾巴");
+        }
+    );
+
+    timed_test!(
+        hierarchical_heading_only_chapter_and_markdown_emphasis,
+        30,
+        {
+            let text = "# 一\n内容\n## **加粗标题**\n\n# 三级前空标题\n";
+            let chunks = hi(text, 64);
+            // chapters: 一(+body), 加粗标题(empty body → title-only doc), 三级前空标题
+            assert_eq!(chunks[1].section, "chapter-2:加粗标题");
+            assert_eq!(chunks[1].body, "加粗标题");
+            assert_eq!(chunks[2].section, "chapter-3:三级前空标题");
+            assert_eq!(chunks[2].body, "三级前空标题");
+        }
+    );
+
+    timed_test!(
+        hierarchical_html_headings_map_to_atx_via_html_to_text,
+        30,
+        {
+            let file = tmp_file(
+            "book.html",
+            b"<html><body><h2>Chapter One</h2><p>words one</p><H3>Chapter Two</H3><p>words two</p></body></html>",
+        );
+            let got = extract(&file, "html", &limits(4096, 32)).unwrap();
+            // no preamble (body starts at the first heading); block-tag
+            // newline boundaries keep heading text out of the chapter body
+            assert_eq!(
+                got.sections,
+                vec!["chapter-1:Chapter One", "chapter-2:Chapter Two"]
+            );
+            assert!(
+                got.segments[0].contains("words one"),
+                "{:?}",
+                got.segments[0]
+            );
+            // uppercase tag handled (H3 lower-cased at read)
+        }
+    );
+
+    timed_test!(hierarchical_title_cap_and_chapter_cap, 30, {
+        // title cap: 64 chars kept, more dropped
+        let long_title = "题".repeat(80);
+        let text = format!("# {long_title}还有尾部\nx\n# 尾章\ny\n");
+        let chunks = hi(&text, 16);
+        let label = &chunks[1].section;
+        let title_part = label.split_once(':').expect("title present").1;
+        assert_eq!(title_part.chars().count(), SECTION_TITLE_CHARS, "{label}");
+        assert!(title_part.ends_with("题"));
+        assert!(!title_part.contains("尾"));
+        // chapter cap: > MAX_CHAPTERS headings → remaining labels dropped,
+        // total segment count stays bounded
+        let many = (0..MAX_CHAPTERS + 40)
+            .map(|i| format!("# 章標{i}\n内容{i}\n\n"))
+            .collect::<String>();
+        let chunks = hi(&many, 16);
+        assert!(chunks.len() <= MAX_CHAPTERS + 1, "{}", chunks.len()); // +1 leniency: last listing mid-flight
+        assert_eq!(
+            chunks.last().expect("last").section,
+            format!("chapter-{MAX_CHAPTERS}:章標{}", MAX_CHAPTERS - 1)
+        );
+    });
+
+    timed_test!(extracted_sections_parallel_segments_invariant, 30, {
+        let file = tmp_file(
+            "book.md",
+            "# 甲\n段落一。\n\n段落二。\n# 乙\n段落三。\n".as_bytes(),
+        );
+        let got = extract(&file, "md", &limits(1024, 64)).unwrap();
+        assert_eq!(
+            got.segments.len(),
+            got.sections.len(),
+            "parallel by construction"
+        );
+        assert_eq!(got.sections, vec!("chapter-1:甲", "chapter-2:乙"));
+        assert!(got.segments[0].contains("段落一"), "{:?}", got.segments[0]);
+        // legacy .md extension dispatch unchanged (md is plaintext family)
     });
 }

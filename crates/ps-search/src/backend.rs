@@ -17,6 +17,9 @@ pub enum LexicalField {
     Path,
     Extension,
     Body,
+    /// Hierarchical label (doc §71 Batch 4C): `chapter-2:初雪`, `scene-3`.
+    /// Word-tokenized like Body; searched in the main clause.
+    Section,
 }
 
 #[derive(Debug, Error)]

@@ -353,6 +353,87 @@ fn common_and_rare_terms<B: SearchBackend>(open: fn(&Path) -> Result<B, LexicalE
     assert_eq!(rare.hits[0].object_id, ObjectId(177));
 }
 
+/// 4C (doc §71 "Book → Chapter"): a chapter label is a searchable field —
+/// both the body and the section participate in the main clause.
+fn section_field_searchable<B: SearchBackend>(open: fn(&Path) -> Result<B, LexicalError>) {
+    let backend = open(&unique_test_dir("s-section")).unwrap();
+    backend
+        .apply_batch(&[
+            // two SEGMENT docs of one book object; the segment docs carry
+            // the identity + the chapter label
+            IndexOp::Upsert(doc(
+                1,
+                &[
+                    (LexicalField::Name, "novel.epub".into()),
+                    (LexicalField::Body, "击败恶魔的少年踏上了旅途".into()),
+                ],
+            )),
+            IndexOp::Upsert(doc(
+                2,
+                &[
+                    (LexicalField::Name, "novel.epub".into()),
+                    (LexicalField::Body, "少年在山洞里睡着了".into()),
+                    (LexicalField::Section, "chapter-2:初雪".into()),
+                ],
+            )),
+        ])
+        .unwrap();
+    // section tokens hit through their own field
+    let by_section = backend.search(&request("初雪", 10)).unwrap();
+    assert_eq!(by_section.hits.len(), 1);
+    assert_eq!(by_section.hits[0].object_id, ObjectId(2));
+    // body tokens still match the same doc
+    let by_body = backend.search(&request("山洞", 10)).unwrap();
+    assert_eq!(by_body.hits.len(), 1);
+    assert_eq!(by_body.hits[0].object_id, ObjectId(2));
+    // chapter title inside the label does NOT leak into section-plain docs
+    let none = backend.search(&request("不存在章节", 10)).unwrap();
+    assert!(none.hits.is_empty());
+}
+
+/// 4C schema evolution guard (post-4C installation open): an index built
+/// WITHOUT the `section` field must be rejected with a typed message,
+/// never silently field-shifted (misaligned writes would corrupt both planes).
+#[test]
+fn tantivy_pre_section_schema_open_is_rejected_typed() {
+    use tantivy::schema::{IndexRecordOption, SchemaBuilder, TextFieldIndexing, TextOptions};
+    let dir = unique_test_dir("s-oldschema");
+    // an OLD manifold: the pre-4C eight-field schema WITHOUT `section`
+    let old = {
+        let mut builder = SchemaBuilder::default();
+        let word = TextFieldIndexing::default()
+            .set_tokenizer("ps_simple")
+            .set_index_option(IndexRecordOption::WithFreqsAndPositions);
+        let opts = TextOptions::default().set_indexing_options(word);
+        for name in ["name", "path", "extension", "body"] {
+            builder.add_text_field(name, opts.clone());
+        }
+        builder.build()
+    };
+    let index = tantivy::Index::create(
+        tantivy::directory::MmapDirectory::open(&dir).unwrap(),
+        old,
+        tantivy::IndexSettings::default(),
+    )
+    .unwrap();
+    let mut writer: tantivy::IndexWriter<tantivy::TantivyDocument> =
+        index.writer(16_000_000).unwrap();
+    writer.commit().unwrap();
+    drop(writer);
+    let Err(err) = TantivyBackend::open(&dir) else {
+        panic!("pre-section index must be rejected");
+    };
+    // tantivy 0.26 validates schema mismatch itself ("An index exists but
+    // the schema does not match."); our `ensure_schema_matches` is the
+    // belt-and-suspenders for return-misalignment tantivy's own check
+    // doesn't cover. Either path must refuse with actionable wording.
+    let message = err.to_string();
+    assert!(
+        message.contains("schema"),
+        "rejection must mention the schema: {message}"
+    );
+}
+
 // ---------- per-backend wrappers (contract macro result) ----------
 
 macro_rules! contract_suite {
@@ -428,6 +509,11 @@ macro_rules! contract_suite {
             #[test]
             fn common_and_rare_terms() {
                 super::common_and_rare_terms::<$backend>(<$backend>::open);
+            }
+
+            #[test]
+            fn section_field_searchable() {
+                super::section_field_searchable::<$backend>(<$backend>::open);
             }
         }
     };
