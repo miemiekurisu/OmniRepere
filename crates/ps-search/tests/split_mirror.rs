@@ -9,7 +9,10 @@ use ps_search::{IndexOp, LexicalRequest, ObjectId, SearchBackend, SearchDoc, Tan
 use std::collections::HashMap;
 
 fn tmp_dir(name: &str) -> std::path::PathBuf {
-    let dir = Path::new("..")
+    // repo-root anchored (not `..`-relative, which lands under `crates/`).
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
         .join("_tmp")
         .join("tests")
         .join("ps-search")

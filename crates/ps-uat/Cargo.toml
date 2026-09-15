@@ -15,7 +15,7 @@ test = false
 process-wrap = { version = "10.0", default-features = false, features = ["std", "job-object"] }
 
 [target.'cfg(unix)'.dependencies]
-process-wrap = { version = "10.0", default-features = false, features = ["std", "process-group" ] }
+process-wrap = { version = "10.0", default-features = false, features = ["std", "process-group"] }
 
 [dependencies]
 # UAT drives the daemon protocol on every platform (wait_converged etc.).

@@ -5130,9 +5130,6 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         // faster). Budget = 2x the 2026-09-13 recorded p95 (~90ms) so
         // parallel-load variance stays green while a 2x wall-clock
         // regression still trips it.
-        // faster). Budget = 2x the 2026-09-13 recorded p95 (~90ms) so
-        // parallel-load variance stays green while a 2x wall-clock
-        // regression still trips it.
         eprintln!("_perf subtitle-sidecar best-round p95={best_p95:.2}ms");
         assert!(
             best_p95 <= 200.0,
