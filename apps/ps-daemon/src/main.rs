@@ -7,7 +7,7 @@ use tracing_subscriber::EnvFilter;
 use ps_engine::indexer::IndexerConfig;
 use ps_engine::service::IndexServiceConfig;
 use ps_engine::{Engine, IndexService};
-use ps_ipc::{Response, ServerShutdown, serve_until};
+use ps_ipc::{Request, Response, ServerShutdown, serve_until};
 
 use ps_config::{IndexConfig, WatchPolicy};
 use ps_fs::WatchMode;
@@ -94,12 +94,20 @@ fn main() -> anyhow::Result<()> {
     let result = serve_until(
         &config.ipc.endpoint_name,
         move |request| {
-            let response = engine_for_handler.handle(request);
-            if matches!(response, Response::Bye) {
-                info!("shutdown request accepted; draining ipc server");
-                shutdown_for_handler.stop();
+            let responses = if matches!(request, Request::StreamSearch { .. }) {
+                // Streaming family (§7A.3/§38D.1): bounded Start→Lexical→
+                // Fused burst, produced by the same handler thread.
+                engine_for_handler.handle_stream(request)
+            } else {
+                vec![engine_for_handler.handle(request)]
+            };
+            for response in &responses {
+                if matches!(response, Response::Bye) {
+                    info!("shutdown request accepted; draining ipc server");
+                    shutdown_for_handler.stop();
+                }
             }
-            response
+            responses
         },
         &shutdown,
     );

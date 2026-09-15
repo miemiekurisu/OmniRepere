@@ -2,7 +2,10 @@ use std::io::{self, Read, Write};
 
 pub const MAGIC: [u8; 4] = *b"PSIP";
 pub const PROTOCOL_MAJOR: u16 = 0;
-pub const PROTOCOL_MINOR: u16 = 1;
+/// v2: adds the streaming search frame family (MSG_STREAM_SEARCH /
+/// MSG_STREAM_BATCH, §7A.3/§38D.1). Major stays 0: one-frame-per-request
+/// semantics are unaffected for every pre-existing message.
+pub const PROTOCOL_MINOR: u16 = 2;
 
 const SIZE_PREFIX_LEN: usize = 4;
 const SIZE_MAJOR_MINOR: usize = 4;
@@ -47,6 +50,8 @@ pub enum IpcError {
     ConnectionLimit,
     #[error("stale response id: expected {expected}, got {actual}")]
     StaleResponse { expected: u64, actual: u64 },
+    #[error("stream never terminated: {0} frames without a Fused batch")]
+    StreamTooLong(usize),
     #[error("security descriptor error: {0}")]
     SecurityDescriptor(String),
     #[error("peer user not permitted: {0}")]
@@ -160,6 +165,16 @@ pub fn decode_message<T: serde::de::DeserializeOwned>(payload: &[u8]) -> Result<
 mod tests {
     use super::*;
     use crate::messages::{MSG_PING, MSG_STATUS, Request};
+    use proptest::prelude::*;
+
+    #[test]
+    fn eof_inside_payload_fails_typed() {
+        let mut buf = Vec::new();
+        write_frame(&mut buf, 7, 1, &[0u8; 32]).expect("encodes");
+        buf.truncate(buf.len() - 5); // cut the tail of the payload
+        let r = read_frame(&mut buf.as_slice());
+        assert!(r.is_err(), "partial payload must not pass");
+    }
 
     #[test]
     fn frame_roundtrip() {
@@ -229,8 +244,10 @@ mod tests {
     }
 
     // Golden wire vectors: the exact byte sequence is part of the frozen wire
-    // format (§8.3.1 little-endian contract). Any change here requires
-    // ADR-IPC-WIRE-002 and a protocol_major bump.
+    // format (§8.3.1 little-endian contract). A header-layout change
+    // requires an ADR-IPC-WIRE entry and a protocol_major bump; message
+    // family additions (ADR-IPC-WIRE-002, streaming search) bump minor in
+    // place — the layout of this golden header is unchanged.
     #[test]
     fn golden_wire_vector_header_bytes() {
         let mut buf = Vec::new();
@@ -240,7 +257,7 @@ mod tests {
             vec![
                 b'P', b'S', b'I', b'P', // magic
                 0x00, 0x00, // protocol_major = 0, little-endian
-                0x01, 0x00, // protocol_minor = 1, little-endian
+                0x02, 0x00, // protocol_minor = 2 (v2: streaming), little-endian
                 0x01, 0x00, // message_type = 1 (PING), little-endian
                 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // request_id, LE
                 0x02, 0x00, 0x00, 0x00, // payload_length = 2, LE
@@ -319,5 +336,34 @@ mod tests {
             write_frame(&mut buf, 1, 1, &payload),
             Err(IpcError::FrameTooLarge(_))
         ));
+    }
+
+    proptest::proptest! {
+        /// AGENTS §7 property: the wire layer is a total injective codec —
+        /// arbitrary (type, id, payload) triples survive a write+read cycle
+        /// byte-identically, at every frame boundary.
+        #[test]
+        fn frame_roundtrip_total_arbitrary_triples(
+            message_type in 0_u16..=u16::MAX,
+            request_id in 0_u64..=u64::MAX,
+            payload in proptest::collection::vec(proptest::num::u8::ANY, 0..=64),
+        ) {
+            let mut buf = Vec::new();
+            write_frame(&mut buf, message_type, request_id, &payload)
+                .expect("bounded payload must always encode; length math must not overflow");
+            // One cursor over the written buffer: first frame consumes a
+            // prefix, tail must be empty and stay empty.
+            let mut rest: &[u8] = &buf;
+            let frame = read_frame(&mut rest)
+                .expect("valid frame must parse into typed error or Ok")
+                .expect("non-empty buffer has a frame");
+            prop_assert_eq!(frame.message_type, message_type);
+            prop_assert_eq!(frame.request_id, request_id);
+            prop_assert_eq!(frame.payload, payload);
+            let consumed = read_frame(&mut rest)
+                .expect("exact write leaves no partial tail, no error can occur");
+            prop_assert!(consumed.is_none());
+            prop_assert!(rest.is_empty());
+        }
     }
 }

@@ -12,7 +12,10 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use ps_ipc::{Connection, Request, Response};
-use ps_uat::{Daemons, request, spawn_indexd, spawn_pair, wait_converged, wait_docs};
+use ps_uat::{
+    Daemons, assert_stream_contract, request, request_stream, spawn_indexd, spawn_pair,
+    wait_converged, wait_docs,
+};
 
 fn uat_root(name: &str) -> PathBuf {
     let run = std::time::SystemTime::now()
@@ -102,6 +105,76 @@ fn e2e_boot_two_shots_search() {
             .all(|hit| !hit.name.is_empty() && hit.name != "(undisplayable)"),
         "every hit must display a real name (ghost policy): hits={hits:?}"
     );
+}
+
+/// Scenario 1b (§7A.3/§38D.1, ADR-IPC-WIRE-002): the real queryd answers
+/// a StreamSearch with the bounded Start→Lexical→Fused burst under one
+/// shared generation; stable keys survive lexical→fused (fusion may
+/// reorder/append, never invent ids).
+#[test]
+fn e2e_stream_search_three_frame_burst() {
+    let data_dir = uat_root("stream-burst");
+    let daemons: Daemons = spawn_pair(&data_dir).expect("spawn daemon pair");
+    let root_abs = fixture_photo_dir();
+    let response = request(&daemons.query_endpoint, Duration::from_secs(10), || {
+        Request::AddRoot {
+            root: root_abs.to_string_lossy().into_owned(),
+            label: "stream-burst".to_owned(),
+        }
+    })
+    .expect("AddRoot");
+    assert!(matches!(response, Response::Ack { .. }), "{response:?}");
+    wait_converged(&daemons.query_endpoint, Duration::from_secs(90)).expect("pipeline converges");
+    let _ = wait_docs(&daemons.query_endpoint, 4, Duration::from_secs(120))
+        .expect("pipeline lands all docs");
+
+    let batches = request_stream(&daemons.query_endpoint, Duration::from_secs(20), || {
+        Request::StreamSearch {
+            query: "斑马".to_owned(),
+            top_k: 10,
+        }
+    })
+    .expect("stream burst");
+    assert_stream_contract(&batches, 1);
+
+    // lexical first batch is a prefix of the semantic planes' stable keys
+    let lexical_ids: std::collections::BTreeSet<u64> = match &batches[1] {
+        Response::StreamBatch { hits, .. } => hits.iter().map(|h| h.object_id).collect(),
+        other => panic!("{other:?}"),
+    };
+    let fused_ids: std::collections::BTreeSet<u64> = match &batches[2] {
+        Response::StreamBatch { hits, .. } => hits.iter().map(|h| h.object_id).collect(),
+        other => panic!("{other:?}"),
+    };
+    assert!(
+        !lexical_ids.is_disjoint(&fused_ids),
+        "fused must include lexical evidence: {lexical_ids:?} vs {fused_ids:?}"
+    );
+    // single-frame search on the same state must equal the fused batch
+    let single = request(&daemons.query_endpoint, Duration::from_secs(20), || {
+        Request::Search {
+            query: "斑马".to_owned(),
+            top_k: 10,
+        }
+    })
+    .expect("search");
+    let Response::SearchFound {
+        hits: single_hits, ..
+    } = single
+    else {
+        panic!("{single:?}");
+    };
+    match &batches[2] {
+        Response::StreamBatch { hits: fused, .. } => assert_eq!(
+            fused.iter().map(|h| h.object_id).collect::<Vec<u64>>(),
+            single_hits
+                .iter()
+                .map(|h| h.object_id)
+                .collect::<Vec<u64>>(),
+            "Fused batch must match the single-frame final ranking"
+        ),
+        other => panic!("{other:?}"),
+    }
 }
 
 /// Scenario 2 (query invariant): kill the ingest process — the query lane

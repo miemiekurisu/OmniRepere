@@ -39,6 +39,29 @@ pub const MSG_PHOTO_DUPES: u16 = 32;
 pub const MSG_PHOTO_DUPES_LIST: u16 = 33;
 pub const MSG_VIDEO_SIMILAR: u16 = 34;
 pub const MSG_VIDEO_SIMILAR_LIST: u16 = 35;
+pub const MSG_STREAM_SEARCH: u16 = 36;
+pub const MSG_STREAM_BATCH: u16 = 37;
+
+/// Streaming query contract (authority doc §7A.3/§38D.1): one request,
+/// a bounded frame burst carried by one handler call —
+/// `Start`(empty, generation echo) → `Lexical`(initial lexical result,
+/// sent as soon as the lexical planes finish) → `Fused`(final result,
+/// supersedes scores under stable `object_id` keys). A client stops at
+/// the first frame whose phase is `Fused`; anything later is a protocol
+/// violation. Frame count stays bounded by construction (3), so the
+/// handler remains a bounded producer on every connection thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StreamPhase {
+    Start,
+    Lexical,
+    Fused,
+}
+
+/// Hard cap for one streaming reply, enforced by the client reader
+/// (bounded resource, doc §6): a server may never keep a client reading
+/// forever; `MAX_STREAM_FRAMES` frames without a `Fused` terminal is a
+/// protocol violation.
+pub const MAX_STREAM_FRAMES: usize = 16;
 
 /// Hard caps enforced by both ends (bounded resources, doc §6).
 pub const MAX_QUERY_LEN: usize = 4096;
@@ -189,6 +212,14 @@ pub enum Request {
         object_id: u64,
         top_k: usize,
     },
+    /// Streaming query (§7A.3/§38D.1): reply arrives as 2..=3 frames —
+    /// `Start` then `Lexical` (moved as soon as lexical-only ranking is
+    /// final), then a terminal `Fused` batch. Read via
+    /// `Connection::request_stream`.
+    StreamSearch {
+        query: String,
+        top_k: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -204,6 +235,15 @@ pub enum Response {
     },
     Bye,
     SearchFound {
+        generation: u64,
+        hits: Vec<SearchHit>,
+    },
+    /// One frame of a streaming search reply (see [`StreamPhase`]). The
+    /// terminal `Fused` frame ends the stream; its hits carry the final
+    /// rank the GUI should settle on (stable `object_id` keys).
+    StreamBatch {
+        seq: u8,
+        phase: StreamPhase,
         generation: u64,
         hits: Vec<SearchHit>,
     },
@@ -280,7 +320,7 @@ impl Request {
             | Request::Shutdown
             | Request::ListRoots
             | Request::IndexStatus => Ok(()),
-            Request::Search { query, top_k } => {
+            Request::Search { query, top_k } | Request::StreamSearch { query, top_k } => {
                 if query.is_empty() {
                     return Err(EmptyQuery);
                 }
@@ -384,6 +424,7 @@ pub fn message_type_of_request(request: &Request) -> u16 {
         Request::PhotoSimilar { .. } => MSG_PHOTO_SIMILAR,
         Request::PhotoDupes { .. } => MSG_PHOTO_DUPES,
         Request::VideoSimilar { .. } => MSG_VIDEO_SIMILAR,
+        Request::StreamSearch { .. } => MSG_STREAM_SEARCH,
     }
 }
 
@@ -393,6 +434,7 @@ pub fn message_type_of_response(response: &Response) -> u16 {
         Response::Status { .. } => MSG_STATUS_REPLY,
         Response::Bye => MSG_BYE,
         Response::SearchFound { .. } => MSG_SEARCH_REPLY,
+        Response::StreamBatch { .. } => MSG_STREAM_BATCH,
         Response::ScanDone { .. } => MSG_SCAN_REPLY,
         Response::NoteStored { .. } => MSG_NOTE_REPLY,
         Response::Error { .. } => MSG_ERROR,
@@ -413,6 +455,7 @@ pub fn expected_response_type(request: &Request) -> u16 {
         Request::Status => MSG_STATUS_REPLY,
         Request::Shutdown => MSG_BYE,
         Request::Search { .. } => MSG_SEARCH_REPLY,
+        Request::StreamSearch { .. } => MSG_STREAM_BATCH,
         Request::ScanRoot { .. } => MSG_SCAN_REPLY,
         Request::PutNote { .. } => MSG_NOTE_REPLY,
         Request::UpdateNote { .. } => MSG_ACK,
@@ -805,5 +848,158 @@ mod tests {
             .validate()
             .is_err()
         );
+    }
+
+    #[test]
+    fn validation_edge_arms_type() {
+        // UpdateNote: empty title / body over cap
+        assert!(
+            Request::UpdateNote {
+                id: 1,
+                title: "t".into(),
+                body: "x".repeat(MAX_NOTE_BODY + 1),
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Request::UpdateNote {
+                id: 1,
+                title: String::new(),
+                body: "b".into(),
+            }
+            .validate()
+            .is_err()
+        );
+        // PutBookmark: empty url
+        assert!(
+            Request::PutBookmark {
+                title: "t".into(),
+                url: String::new(),
+                note: String::new(),
+            }
+            .validate()
+            .is_err()
+        );
+        // AddRoot: path over cap
+        assert!(matches!(
+            Request::AddRoot {
+                root: "a".repeat(MAX_PATH_LEN + 1),
+                label: "l".into(),
+            }
+            .validate(),
+            Err(RequestValidationError::PathTooLong(_))
+        ));
+    }
+
+    #[test]
+    fn stream_search_validates_like_search() {
+        assert!(
+            Request::StreamSearch {
+                query: "电视".into(),
+                top_k: 10
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(matches!(
+            Request::StreamSearch {
+                query: String::new(),
+                top_k: 10
+            }
+            .validate(),
+            Err(RequestValidationError::EmptyQuery)
+        ));
+        assert!(matches!(
+            Request::StreamSearch {
+                query: "a".repeat(MAX_QUERY_LEN + 1),
+                top_k: 10
+            }
+            .validate(),
+            Err(RequestValidationError::QueryTooLong(_))
+        ));
+        assert!(
+            Request::StreamSearch {
+                query: "a".repeat(MAX_QUERY_LEN),
+                top_k: 10
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(matches!(
+            Request::StreamSearch {
+                query: "a".into(),
+                top_k: 0
+            }
+            .validate(),
+            Err(RequestValidationError::TopKTooLarge(0))
+        ));
+        assert!(matches!(
+            Request::StreamSearch {
+                query: "a".into(),
+                top_k: MAX_TOP_K + 1
+            }
+            .validate(),
+            Err(RequestValidationError::TopKTooLarge(_))
+        ));
+        assert!(
+            Request::StreamSearch {
+                query: "a".into(),
+                top_k: MAX_TOP_K
+            }
+            .validate()
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn stream_message_types_are_distinct_and_typed() {
+        assert_eq!(MSG_STREAM_SEARCH, MSG_VIDEO_SIMILAR_LIST + 1);
+        assert_eq!(MSG_STREAM_BATCH, MSG_STREAM_SEARCH + 1);
+        let req = Request::StreamSearch {
+            query: "x".into(),
+            top_k: 5,
+        };
+        assert_eq!(message_type_of_request(&req), MSG_STREAM_SEARCH);
+        assert_eq!(expected_response_type(&req), MSG_STREAM_BATCH);
+        let resp = Response::StreamBatch {
+            seq: 1,
+            phase: StreamPhase::Lexical,
+            generation: 3,
+            hits: Vec::new(),
+        };
+        assert_eq!(message_type_of_response(&resp), MSG_STREAM_BATCH);
+        for (left, right) in (MSG_PING..=MSG_STREAM_BATCH).zip((MSG_PING + 1)..=MSG_STREAM_BATCH) {
+            assert_ne!(left, right);
+        }
+    }
+
+    #[test]
+    fn stream_batch_wire_roundtrip() {
+        let hit = SearchHit {
+            object_id: 0x88_00_00_00_01,
+            score: 2.25,
+            kind: "file".into(),
+            name: "照片.jpg".into(),
+            path: "/tmp/照片.jpg".into(),
+        };
+        for phase in [StreamPhase::Start, StreamPhase::Lexical, StreamPhase::Fused] {
+            let batch = Response::StreamBatch {
+                seq: 7,
+                phase,
+                generation: 33,
+                hits: vec![hit.clone()],
+            };
+            let bytes = postcard::to_allocvec(&batch).unwrap();
+            let back: Response = postcard::from_bytes(&bytes).unwrap();
+            assert_eq!(back, batch);
+        }
+        let req = Request::StreamSearch {
+            query: "斑马 elephant".into(),
+            top_k: 3,
+        };
+        let bytes = postcard::to_allocvec(&req).unwrap();
+        let back: Request = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(back, req);
     }
 }

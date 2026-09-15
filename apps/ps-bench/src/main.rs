@@ -104,8 +104,17 @@ impl From<BackendKind> for ps_engine_state::StateBackend {
     }
 }
 
-fn handler(request: Request) -> ps_ipc::Response {
+/// Streaming families reply with a bounded burst; bench answers StreamSearch
+/// like every unsupported family (single typed Error frame).
+fn handler(request: Request) -> Vec<ps_ipc::Response> {
+    vec![handler_single(request)]
+}
+
+fn handler_single(request: Request) -> ps_ipc::Response {
     match request {
+        Request::StreamSearch { .. } => ps_ipc::Response::Error {
+            message: String::from("unsupported for bench"),
+        },
         Request::Ping { client_version } => ps_ipc::Response::Pong {
             server_version: format!("bench::{client_version}"),
             protocol_major: ps_ipc::PROTOCOL_MAJOR,

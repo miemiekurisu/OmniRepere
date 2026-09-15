@@ -19,7 +19,7 @@ use crate::messages::{Request, Response, message_type_of_request, message_type_o
 /// only bounds a misbehaving client storm.
 pub const MAX_CONNECTIONS: usize = 32;
 
-pub type SharedHandler = Arc<dyn Fn(Request) -> Response + Send + Sync>;
+pub type SharedHandler = Arc<dyn Fn(Request) -> Vec<Response> + Send + Sync>;
 
 pub fn bind_checked(endpoint_name: &str) -> Result<Listener, IpcError> {
     // Linux abstract sockets accept an empty local name; guard here so a
@@ -89,7 +89,10 @@ impl ServerShutdown {
 /// own thread with a hard connection cap.
 pub fn serve_forever<F>(endpoint_name: &str, handler: F) -> Result<(), IpcError>
 where
-    F: Fn(Request) -> Response + Send + Sync + 'static,
+    // Streaming families (§7A.3/§38D.1) reply with a bounded frame burst
+    // (<= MAX_STREAM_FRAMES by construction); every other request family
+    // answers with a single frame. The handler stays a bounded producer.
+    F: Fn(Request) -> Vec<Response> + Send + Sync + 'static,
 {
     let shutdown = ServerShutdown::new(endpoint_name);
     serve_until(endpoint_name, handler, &shutdown)
@@ -103,7 +106,7 @@ pub fn serve_until<F>(
     shutdown: &ServerShutdown,
 ) -> Result<(), IpcError>
 where
-    F: Fn(Request) -> Response + Send + Sync + 'static,
+    F: Fn(Request) -> Vec<Response> + Send + Sync + 'static,
 {
     let listener = bind_checked(endpoint_name)?;
     debug!(endpoint_name, "ipc listener bound");
@@ -192,7 +195,7 @@ fn peer_identity_check(_stream: &Stream) -> Result<(), IpcError> {
 /// cleanly or errors out.
 pub fn handle_stream(
     mut stream: Stream,
-    handler: &dyn Fn(Request) -> Response,
+    handler: &dyn Fn(Request) -> Vec<Response>,
 ) -> Result<(), IpcError> {
     while let Some(frame) = read_frame(&mut stream)? {
         let request: Request = decode_message(&frame.payload)?;
@@ -203,8 +206,12 @@ pub fn handle_stream(
                 actual: frame.message_type,
             });
         }
-        let response = handler(request);
-        serve_response(&mut stream, &frame, response)?;
+        // Bounded burst (streaming contract, messages.rs): every frame of
+        // this family shares the request id, so a client consumes them in
+        // order; the first write failure closes the connection (fail-closed).
+        for response in handler(request) {
+            serve_response(&mut stream, &frame, response)?;
+        }
     }
     Ok(())
 }
@@ -228,7 +235,12 @@ mod tests {
     use super::*;
     use crate::Connection;
     use crate::codec::{PROTOCOL_MAJOR, PROTOCOL_MINOR};
-    use crate::messages::{MSG_PONG, MSG_STATUS_REPLY};
+    use crate::messages::{
+        MAX_STREAM_FRAMES, MSG_ACK, MSG_DUPLICATE_LIST, MSG_INDEX_STATUS, MSG_NOTE_REPLY,
+        MSG_PHOTO_DUPES_LIST, MSG_PHOTO_SIMILAR_LIST, MSG_PONG, MSG_ROOT_LIST, MSG_SCAN_REPLY,
+        MSG_SEARCH_REPLY, MSG_SIMILAR_LIST, MSG_STATUS_REPLY, MSG_STREAM_BATCH,
+        MSG_VIDEO_SIMILAR_LIST, StreamPhase,
+    };
     use std::time::Duration;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -259,8 +271,15 @@ mod tests {
         }
     }
 
-    fn handle_request(request: Request) -> Response {
+    fn handle_request(request: Request) -> Vec<Response> {
+        vec![handle_request_single(request)]
+    }
+
+    fn handle_request_single(request: Request) -> Response {
         match request {
+            Request::StreamSearch { .. } => Response::Error {
+                message: "mock stream server uses handle_stream_request".into(),
+            },
             Request::Ping { client_version } => Response::Pong {
                 server_version: format!("srv::{client_version}"),
                 protocol_major: PROTOCOL_MAJOR,
@@ -325,6 +344,423 @@ mod tests {
                 hits: vec![],
             },
         }
+    }
+
+    /// Streaming server stub (contract test, §7A.3/§38D.1): one request →
+    /// Start(empty)+Lexical(1 hit)+Fused(2 hits) burst, ids shared.
+    fn handle_stream_request(request: Request) -> Vec<Response> {
+        if let Request::StreamSearch { .. } = request {
+            let hit = |id: u64, score: f64| crate::messages::SearchHit {
+                object_id: id,
+                score,
+                kind: "file".into(),
+                name: format!("n{id}"),
+                path: format!("/tmp/n{id}"),
+            };
+            return vec![
+                Response::StreamBatch {
+                    seq: 0,
+                    phase: StreamPhase::Start,
+                    generation: 42,
+                    hits: Vec::new(),
+                },
+                Response::StreamBatch {
+                    seq: 1,
+                    phase: StreamPhase::Lexical,
+                    generation: 42,
+                    hits: vec![hit(1, 9.0)],
+                },
+                Response::StreamBatch {
+                    seq: 2,
+                    phase: StreamPhase::Fused,
+                    generation: 42,
+                    hits: vec![hit(1, 9.0), hit(2, 4.0)],
+                },
+            ];
+        }
+        handle_request(request)
+    }
+
+    fn stream_gen_missing() -> Request {
+        Request::StreamSearch {
+            query: "q".into(),
+            top_k: 5,
+        }
+    }
+
+    /// Error mid-stream: an MSG_ERROR terminal converts to a typed
+    /// Response::Error frame terminating the burst (no connection hung).
+    fn error_terminating_handler(request: Request) -> Vec<Response> {
+        if matches!(request, Request::StreamSearch { .. }) {
+            return vec![
+                Response::StreamBatch {
+                    seq: 0,
+                    phase: StreamPhase::Start,
+                    generation: 1,
+                    hits: Vec::new(),
+                },
+                Response::Error {
+                    message: "lexical plane exploded".into(),
+                },
+            ];
+        }
+        handle_request(request)
+    }
+
+    /// Protocol-abuse server: > MAX_STREAM_FRAMES frames, no terminal —
+    /// client must fail bounded (StreamTooLong), never hang.
+    fn runaway_handler(request: Request) -> Vec<Response> {
+        if matches!(request, Request::StreamSearch { .. }) {
+            return (0..(MAX_STREAM_FRAMES as u8) + 2)
+                .map(|seq| Response::StreamBatch {
+                    seq,
+                    phase: StreamPhase::Start,
+                    generation: 1,
+                    hits: Vec::new(),
+                })
+                .collect();
+        }
+        handle_request(request)
+    }
+
+    fn spawn_stream_server(endpoint: &str, handler: SharedHandler) {
+        let listener = bind_checked(endpoint).expect("bind test listener");
+        thread::spawn(move || {
+            let stream = listener.accept().expect("accept");
+            let result = handle_stream(stream, handler.as_ref());
+            assert!(result.is_ok(), "handle_stream failed: {result:?}");
+        });
+    }
+
+    #[test]
+    fn stream_search_three_frame_contract() {
+        let endpoint = unique_endpoint("stream-contract");
+        spawn_stream_server(&endpoint, Arc::new(handle_stream_request) as SharedHandler);
+        let mut conn = connect_retried(&endpoint, Duration::from_secs(2)).expect("connect");
+        let batch = conn.request_stream(stream_gen_missing()).expect("stream");
+        assert_eq!(batch.len(), 3, "{batch:?}");
+        let Response::StreamBatch {
+            seq: 0,
+            phase: StreamPhase::Start,
+            hits: start_hits,
+            ..
+        } = &batch[0]
+        else {
+            panic!("frame 0 must be Start, got {batch:?}");
+        };
+        assert!(start_hits.is_empty());
+        let Response::StreamBatch {
+            seq: 1,
+            phase: StreamPhase::Lexical,
+            hits: lex_hits,
+            ..
+        } = &batch[1]
+        else {
+            panic!("frame 1 must be Lexical, got {batch:?}");
+        };
+        assert_eq!(lex_hits.len(), 1);
+        let Response::StreamBatch {
+            phase,
+            generation,
+            hits,
+            ..
+        } = &batch[2]
+        else {
+            panic!("last frame must be StreamBatch");
+        };
+        assert_eq!(*phase, StreamPhase::Fused);
+        assert_eq!(*generation, 42);
+        assert_eq!(hits.len(), 2);
+        assert!(hits.windows(2).all(|w| w[0].score >= w[1].score));
+    }
+
+    /// Adversarial wires against a raw (non-conformant) peer: a foreign
+    /// request id, a foreign message family, or a closing peer must fail
+    /// the stream with the right typed error — never hang, never succeed.
+    fn stream_adversarial_session(endpoint: &str, id_delta: u64, frame_type: u16, frames: usize) {
+        let listener = bind_checked(endpoint).expect("bind");
+        thread::spawn(move || {
+            let mut stream = listener.accept().expect("accept");
+            let request = read_frame(&mut stream)
+                .expect("request frame")
+                .expect("a request");
+            let start = crate::messages::Response::StreamBatch {
+                seq: 0,
+                phase: StreamPhase::Start,
+                generation: 1,
+                hits: Vec::new(),
+            };
+            let payload = encode_message(&start).expect("encodable stub");
+            for _ in 0..frames {
+                write_frame(
+                    &mut stream,
+                    frame_type,
+                    request.request_id + id_delta,
+                    &payload,
+                )
+                .expect("stub frame writes");
+            }
+            // (frames+drop): drain-cap overflow ⇒ StaleResponse; early
+            // drop ⇒ ConnectionClosed — both typed & bounded.
+        });
+    }
+
+    #[test]
+    fn legacy_request_drain_cap_stale_ids_fail_typed() {
+        let endpoint = unique_endpoint("stream-drain-cap");
+        stream_adversarial_session(
+            &endpoint,
+            1,
+            crate::messages::MSG_STREAM_BATCH,
+            MAX_STREAM_FRAMES + 2,
+        );
+        let mut conn = connect_retried(&endpoint, Duration::from_secs(2)).expect("connect");
+        let err = conn
+            .request(Request::Status)
+            .expect_err("stale flood fails at drain cap (bounded)");
+        assert!(
+            matches!(err, crate::IpcError::StaleResponse { .. }),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn stream_stale_ids_fail_typed() {
+        let endpoint = unique_endpoint("stream-stale");
+        stream_adversarial_session(
+            &endpoint,
+            1,
+            crate::messages::MSG_STREAM_BATCH,
+            MAX_STREAM_FRAMES + 2,
+        );
+        let mut conn = connect_retried(&endpoint, Duration::from_secs(2)).expect("connect");
+        let err = conn
+            .request_stream(stream_gen_missing())
+            .expect_err("stale-id flood fails at the drain cap");
+        assert!(
+            matches!(err, crate::IpcError::StaleResponse { .. }),
+            "overflow beyond MAX_STREAM_FRAMES drains stop: {err:?}"
+        );
+    }
+
+    #[test]
+    fn stream_foreign_family_frame_fails_typed() {
+        let endpoint = unique_endpoint("stream-family");
+        stream_adversarial_session(&endpoint, 0, crate::messages::MSG_PONG, 1);
+        let mut conn = connect_retried(&endpoint, Duration::from_secs(2)).expect("connect");
+        let err = conn
+            .request_stream(stream_gen_missing())
+            .expect_err("foreign message family fails the stream");
+        assert!(
+            matches!(err, crate::IpcError::MessageTypeMismatch { .. }),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn stream_peer_close_before_fused_fails_connection_closed() {
+        let endpoint = unique_endpoint("stream-close");
+        stream_adversarial_session(&endpoint, 0, crate::messages::MSG_STREAM_BATCH, 1);
+        let mut conn = connect_retried(&endpoint, Duration::from_secs(2)).expect("connect");
+        let err = conn
+            .request_stream(stream_gen_missing())
+            .expect_err("close before terminal fails typed");
+        assert!(matches!(err, crate::IpcError::ConnectionClosed), "{err:?}");
+    }
+
+    /// Behavioral coupling (documented): a legacy single-frame client that
+    /// sends StreamSearch receives the FIRST burst frame (Start) — it must
+    /// not treat Start as the final ranking; `request()` stays typed.
+    #[test]
+    fn legacy_request_reads_first_burst_frame_start() {
+        let endpoint = unique_endpoint("stream-legacy");
+        spawn_stream_server(&endpoint, Arc::new(handle_stream_request) as SharedHandler);
+        let mut conn = connect_retried(&endpoint, Duration::from_secs(2)).expect("connect");
+        let first = conn.request(stream_gen_missing()).expect("first frame");
+        assert!(
+            matches!(
+                first,
+                Response::StreamBatch {
+                    phase: StreamPhase::Start,
+                    ..
+                }
+            ),
+            "legacy clients see Start, contract documents the shape: {first:?}"
+        );
+    }
+
+    /// Every request family over a real socket: validate() verdict, the
+    /// exact wire type of the reply, and the mock's shaped response.
+    /// This is both the wire-table regression and the 100%-line closer for
+    /// the message tables + mock arms.
+    #[test]
+    fn every_request_family_roundtrips_with_expected_wire_type() {
+        let endpoint = unique_endpoint("families");
+        spawn_stream_server(&endpoint, Arc::new(handle_stream_request) as SharedHandler);
+        let mut conn = connect_retried(&endpoint, Duration::from_secs(2)).expect("connect");
+
+        let families: Vec<(Request, u16)> = vec![
+            (
+                Request::Ping {
+                    client_version: "t".into(),
+                },
+                MSG_PONG,
+            ),
+            (Request::Status, MSG_STATUS_REPLY),
+            (
+                Request::Search {
+                    query: "q".into(),
+                    top_k: 1,
+                },
+                MSG_SEARCH_REPLY,
+            ),
+            (
+                Request::StreamSearch {
+                    query: "q".into(),
+                    top_k: 1,
+                },
+                MSG_STREAM_BATCH,
+            ),
+            (
+                Request::ScanRoot {
+                    root: "/tmp/x".into(),
+                },
+                MSG_SCAN_REPLY,
+            ),
+            (
+                Request::PutNote {
+                    title: "t".into(),
+                    body: "b".into(),
+                },
+                MSG_NOTE_REPLY,
+            ),
+            (
+                Request::UpdateNote {
+                    id: 1,
+                    title: "t".into(),
+                    body: "b".into(),
+                },
+                MSG_ACK,
+            ),
+            (Request::DeleteNote { id: 1 }, MSG_ACK),
+            (
+                Request::PutBookmark {
+                    title: "t".into(),
+                    url: "u".into(),
+                    note: String::new(),
+                },
+                MSG_ACK,
+            ),
+            (Request::DeleteBookmark { id: 1 }, MSG_ACK),
+            (
+                Request::AddRoot {
+                    root: "/tmp/x".into(),
+                    label: "l".into(),
+                },
+                MSG_ACK,
+            ),
+            (Request::ListRoots, MSG_ROOT_LIST),
+            (Request::RemoveRoot { id: 1 }, MSG_ACK),
+            (
+                Request::SetRoot {
+                    id: 1,
+                    enabled: true,
+                },
+                MSG_ACK,
+            ),
+            (
+                Request::IndexControl {
+                    action: crate::messages::IndexAction::Pause,
+                },
+                MSG_ACK,
+            ),
+            (Request::IndexStatus, MSG_INDEX_STATUS),
+            (
+                Request::Duplicates {
+                    root_id: 1,
+                    object_id: 2,
+                    top_k: 1,
+                },
+                MSG_DUPLICATE_LIST,
+            ),
+            (
+                Request::SimilarTo {
+                    root_id: 1,
+                    object_id: 2,
+                    top_k: 1,
+                },
+                MSG_SIMILAR_LIST,
+            ),
+            (
+                Request::PhotoSimilar {
+                    root_id: 1,
+                    object_id: 2,
+                    top_k: 1,
+                },
+                MSG_PHOTO_SIMILAR_LIST,
+            ),
+            (
+                Request::PhotoDupes {
+                    root_id: 1,
+                    top_k: 1,
+                },
+                MSG_PHOTO_DUPES_LIST,
+            ),
+            (
+                Request::VideoSimilar {
+                    root_id: 1,
+                    object_id: 2,
+                    top_k: 1,
+                },
+                MSG_VIDEO_SIMILAR_LIST,
+            ),
+        ];
+        for (request, expected_type) in &families {
+            request.validate().expect("family list uses legal caps");
+            let response = conn
+                .request(request.clone())
+                .expect("bound family must answer");
+            assert_eq!(
+                crate::messages::message_type_of_response(&response),
+                *expected_type,
+                "family wire type: {request:?} -> {response:?}"
+            );
+        }
+        // Shutdown terminates: its Bye frame comes from the one-shot wake.
+        let endpoint2 = unique_endpoint("families-bye");
+        spawn_stream_server(&endpoint2, Arc::new(handle_stream_request) as SharedHandler);
+        let mut conn2 = connect_retried(&endpoint2, Duration::from_secs(2)).expect("connect2");
+        let bye = conn2
+            .request(Request::Shutdown)
+            .expect("shutdown answers bye");
+        assert!(matches!(bye, Response::Bye));
+    }
+
+    #[test]
+    fn stream_error_frame_terminates_stream() {
+        let endpoint = unique_endpoint("stream-error");
+        spawn_stream_server(
+            &endpoint,
+            Arc::new(error_terminating_handler) as SharedHandler,
+        );
+        let mut conn = connect_retried(&endpoint, Duration::from_secs(2)).expect("connect");
+        let batch = conn.request_stream(stream_gen_missing()).expect("stream");
+        assert_eq!(batch.len(), 2);
+        assert!(matches!(batch[1], Response::Error { .. }));
+    }
+
+    #[test]
+    fn stream_runaway_frames_fail_bounded_not_hang() {
+        let endpoint = unique_endpoint("stream-runaway");
+        spawn_stream_server(&endpoint, Arc::new(runaway_handler) as SharedHandler);
+        let mut conn = connect_retried(&endpoint, Duration::from_secs(2)).expect("connect");
+        let err = conn
+            .request_stream(stream_gen_missing())
+            .expect_err("runaway stream must fail");
+        assert!(
+            matches!(err, crate::IpcError::StreamTooLong(_)),
+            "typed bounded failure, got {err:?}"
+        );
     }
 
     fn spawn_one_shot_server(endpoint: &str) {

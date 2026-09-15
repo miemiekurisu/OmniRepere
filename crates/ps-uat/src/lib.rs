@@ -250,6 +250,85 @@ pub fn request(
     ))
 }
 
+/// Streaming twin of [`request`] (§7A.3/§38D.1): connect-bounded retry +
+/// one bounded `request_stream` burst; the terminal `Fused`/Error frame
+/// ends the read server-side (StreamTooLong is typed client failure).
+pub fn request_stream(
+    endpoint: &str,
+    budget: Duration,
+    make: impl Fn() -> Request,
+) -> Result<Vec<Response>, String> {
+    let deadline = Instant::now() + budget;
+    let mut last = "no attempt".to_owned();
+    while Instant::now() < deadline {
+        match Connection::connect(endpoint) {
+            Ok(mut conn) => match conn.request_stream(make()) {
+                Ok(batches) => return Ok(batches),
+                Err(e) => return Err(format!("stream error {e}")),
+            },
+            Err(e) => last = format!("connect error {e}"),
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    Err(format!(
+        "stream request never succeeded within {budget:?} ({last})"
+    ))
+}
+
+/// Stream-burst invariants every environment must hold (no artifact
+/// knowledge baked in): presence of the three phases in order, one shared
+/// generation, Start carries nothing, Lexical/Fused display real names,
+/// batches are score-ordered with unique stable keys.
+pub fn assert_stream_contract(batches: &[Response], expect_min_hits: usize) {
+    assert_eq!(
+        batches.len(),
+        3,
+        "fallback environment must be exactly the 3-frame burst: {batches:?}"
+    );
+    let mut last_generation: Option<u64> = None;
+    for (i, batch) in batches.iter().enumerate() {
+        let Response::StreamBatch {
+            seq,
+            phase,
+            generation,
+            hits,
+        } = batch
+        else {
+            panic!("frame {i} not StreamBatch: {batch:?}");
+        };
+        assert_eq!((*seq as usize), i, "seq order: {batch:?}");
+        let expected = match i {
+            0 => ps_ipc::StreamPhase::Start,
+            1 => ps_ipc::StreamPhase::Lexical,
+            _ => ps_ipc::StreamPhase::Fused,
+        };
+        assert_eq!(phase, &expected, "phase order: {batch:?}");
+        match last_generation {
+            None => last_generation = Some(*generation),
+            Some(g) => assert_eq!(g, *generation, "shared generation: {batch:?}"),
+        }
+        for pair in hits.windows(2) {
+            assert!(pair[0].score >= pair[1].score, "score order: {hits:?}");
+            assert_ne!(
+                pair[0].object_id, pair[1].object_id,
+                "stable keys unique: {hits:?}"
+            );
+        }
+        if i > 0 {
+            assert!(
+                hits.len() >= expect_min_hits,
+                "frame {i} needs ≥ {expect_min_hits} hits: {hits:?}"
+            );
+            assert!(
+                hits.iter().all(|h| !h.name.is_empty()),
+                "ghost policy on streamed frames: {hits:?}"
+            );
+        } else {
+            assert!(hits.is_empty(), "Start carries no hits: {batch:?}");
+        }
+    }
+}
+
 /// Polls IndexStatus until every root is idle (no reconcile pending, no
 /// pending changes) with the metrics stable across two consecutive polls —
 /// race-proof against "the work finished before the first poll" AND

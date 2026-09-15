@@ -54,21 +54,23 @@ fn main() -> anyhow::Result<()> {
         move |request| {
             match &request {
                 // Read family: served from the local mirror (unconditional
-                // query priority, ADR-EXEC-002 §3).
+                // query priority, ADR-EXEC-002 §3). StreamSearch replies
+                // with its Start→Lexical→Fused burst (§7A.3/§38D.1).
                 Request::Ping { .. } | Request::Status | Request::Search { .. } => {
-                    engine_for_handler.handle(request)
+                    vec![engine_for_handler.handle(request.clone())]
                 }
+                Request::StreamSearch { .. } => engine_for_handler.handle_stream(request.clone()),
                 Request::Shutdown => {
                     // forward then stop: the ingest process tears down too
                     trust_forward_then_stop(&Request::Shutdown);
                     info!("shutdown request accepted; draining ipc server");
                     shutdown_for_handler.stop();
-                    Response::Bye
+                    vec![Response::Bye]
                 }
                 // Everything else is the ingest process's single-writer
                 // domain (roots, notes CRUD + their index/vector
                 // projection, identity states, control actions).
-                _ => forward(request),
+                _ => vec![forward(request.clone())],
             }
         },
         &shutdown,

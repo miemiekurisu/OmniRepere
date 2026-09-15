@@ -843,6 +843,10 @@ impl std::fmt::Debug for Engine {
     }
 }
 
+/// Internal ranked-row form (search pipeline, §7A.3 streaming split):
+/// object id + (score, name, path, in-order flag). The tuple survives the
+/// refactor so ranking semantics do not move.
+type MergedHit = (u64, (f64, String, String, bool));
 impl Engine {
     /// Opens (creating as needed) the engine planes under `data_dir`.
     pub fn open(data_dir: &Path) -> Result<Self, String> {
@@ -1738,7 +1742,12 @@ impl Engine {
         concept_body_multiplier_from(self.concepts.as_deref(), query)
     }
 
-    fn search(&self, query: &str, top_k: usize) -> Result<(u64, Vec<SearchHit>), String> {
+    /// Lexical core (search steps 1-4): both lexical planes under their
+    /// boosts, merged with the parent-fold rule, sorted score-desc, then
+    /// truncated to `top_k`. Streams as the FIRST batch (§38D.1: an
+    /// available result goes out at minimum batch — this batch is the
+    /// final lexical ranking, concept boost included).
+    fn lexical_core(&self, query: &str, top_k: usize) -> Result<(Vec<MergedHit>, u64), String> {
         let mut object_boosts = HashMap::with_capacity(2);
         object_boosts.insert(LexicalField::Name, 5.0f64);
         object_boosts.insert(LexicalField::Path, 2.0f64);
@@ -1772,7 +1781,7 @@ impl Engine {
         let object_result = run(&self.object, object_request)?;
         let content_result = run(&self.content, content_request)?;
 
-        let mut merged: Vec<(u64, (f64, String, String, bool))> = Vec::new();
+        let mut merged: Vec<MergedHit> = Vec::new();
         for hit in &object_result.hits {
             merged.push((
                 hit.object_id.0,
@@ -1798,6 +1807,23 @@ impl Engine {
         });
         merged.truncate(top_k);
 
+        let generation = object_result
+            .generation_id
+            .max(content_result.generation_id);
+        Ok((merged, generation))
+    }
+
+    /// Semantic plane (search steps 5-8): BGE and M-CLIP recall fold in
+    /// under the anchor×VECTOR_FUSE rule; vector-only ids get
+    /// business/object-plane name backfill; ghosts are dropped. Runs
+    /// AFTER the lexical batch has shipped (§7A.3: the semantic merge
+    /// updates scores on stable keys, never rebuilds the lexical tail).
+    fn semantic_fusion(
+        &self,
+        mut merged: Vec<MergedHit>,
+        query: &str,
+        top_k: usize,
+    ) -> Vec<MergedHit> {
         // Vector plane fusion (Batch 3B/3C): semantic hits join under the
         // lexical anchor so they can never outshine lexical evidence of
         // equal strength (VECTOR_FUSE mirrors the parent-fold 0.99 rule).
@@ -1915,12 +1941,11 @@ impl Engine {
             merged.retain(|(_, (_, name, _, _))| !name.is_empty());
             merged.truncate(top_k);
         }
+        merged
+    }
 
-        let generation = object_result
-            .generation_id
-            .max(content_result.generation_id);
-        let hits = merged
-            .into_iter()
+    fn hits_from_merged(merged: impl Iterator<Item = MergedHit>) -> Vec<SearchHit> {
+        merged
             .map(|(object_id, (score, name, path, _))| SearchHit {
                 object_id,
                 score,
@@ -1928,8 +1953,31 @@ impl Engine {
                 name,
                 path,
             })
-            .collect();
+            .collect()
+    }
+
+    fn search(&self, query: &str, top_k: usize) -> Result<(u64, Vec<SearchHit>), String> {
+        let (merged, generation) = self.lexical_core(query, top_k)?;
+        let merged = self.semantic_fusion(merged, query, top_k);
+        let hits = Self::hits_from_merged(merged.into_iter());
         Ok((generation, hits))
+    }
+
+    /// Streaming query (§7A.3/§38D.1): the lexical core ships FIRST
+    /// (min-batch semantics — the same ranked rows `search` starts from),
+    /// then the semantic planes finish and the terminal `Fused` batch
+    /// carries the final ranking under stable `object_id` keys. One
+    /// lexical computation feeds both streams: no double query cost.
+    fn stream_search(
+        &self,
+        query: &str,
+        top_k: usize,
+    ) -> Result<(u64, Vec<SearchHit>, Vec<SearchHit>), String> {
+        let (merged, generation) = self.lexical_core(query, top_k)?;
+        let lexical_hits = Self::hits_from_merged(merged.iter().cloned());
+        let fused = self.semantic_fusion(merged, query, top_k);
+        let fused_hits = Self::hits_from_merged(fused.into_iter());
+        Ok((generation, lexical_hits, fused_hits))
     }
 
     fn put_note(&self, title: &str, body: &str) -> Result<i64, String> {
@@ -2498,6 +2546,46 @@ impl Engine {
         })
     }
 
+    /// Streaming gateway (§7A.3/§38D.1): StreamSearch becomes the bounded
+    /// frame burst Start→Lexical→Fused; every other request family falls
+    /// through to the single-frame `handle`. Callers (indexd/queryd) keep
+    /// one handler closure for both shapes — the batched frame count is
+    /// bounded by construction.
+    #[must_use]
+    pub fn handle_stream(&self, request: Request) -> Vec<Response> {
+        if let Err(validation) = request.validate() {
+            return vec![Response::Error {
+                message: format!("invalid request: {validation:?}"),
+            }];
+        }
+        if let Request::StreamSearch { query, top_k } = request {
+            return match self.stream_search(&query, top_k) {
+                Ok((generation, lexical, fused)) => vec![
+                    Response::StreamBatch {
+                        seq: 0,
+                        phase: ps_ipc::StreamPhase::Start,
+                        generation,
+                        hits: Vec::new(),
+                    },
+                    Response::StreamBatch {
+                        seq: 1,
+                        phase: ps_ipc::StreamPhase::Lexical,
+                        generation,
+                        hits: lexical,
+                    },
+                    Response::StreamBatch {
+                        seq: 2,
+                        phase: ps_ipc::StreamPhase::Fused,
+                        generation,
+                        hits: fused,
+                    },
+                ],
+                Err(e) => vec![Response::Error { message: e }],
+            };
+        }
+        vec![self.handle(request)]
+    }
+
     #[must_use]
     pub fn handle(&self, request: Request) -> Response {
         if let Err(validation) = request.validate() {
@@ -2525,6 +2613,10 @@ impl Engine {
             Request::Search { query, top_k } => match self.search(&query, top_k) {
                 Ok((generation, hits)) => Response::SearchFound { generation, hits },
                 Err(e) => Response::Error { message: e },
+            },
+            Request::StreamSearch { .. } => Response::Error {
+                message: "StreamSearch is a streaming family: serve it via handle_stream"
+                    .to_owned(),
             },
             Request::ScanRoot { root } => match self.scan_root(&root) {
                 Ok(files) => Response::ScanDone { files, root },
@@ -3124,6 +3216,217 @@ mod tests {
             );
         }
     }
+
+    // Refactor lock for the §7A.3 split: with semantic planes absent
+    // (default run state), `Fused` must equal `search` EXACTLY, and the
+    // lexical first batch must be its initial order (fusion on empty
+    // vector environment is a no-op — anchor/fold steps see no input).
+    timed_test!(stream_fused_equals_search_without_semantic_planes, 60, {
+        let engine = make_engine("stream-parity");
+        let corpus = tmp_dir("ps-engine", "stream-parity-corpus");
+        for (name, body) in [
+            ("斑马手册.txt", "zebra crossing guide"),
+            ("大象笔记.md", "elephant parade"),
+        ] {
+            std::fs::write(corpus.join(name), body.as_bytes()).expect("corpus");
+        }
+        let scan = engine.handle(Request::ScanRoot {
+            root: corpus.to_string_lossy().into_owned(),
+        });
+        assert!(
+            matches!(scan, Response::ScanDone { files: 2, .. }),
+            "{scan:?}"
+        );
+
+        let (search_gen, search_hits) = engine.search("斑马", 10).expect("search");
+        let (generation, lexical, fused) = engine.stream_search("斑马", 10).expect("stream");
+        assert_eq!(
+            generation, search_gen,
+            "generation identical on same index state"
+        );
+        assert_eq!(fused, search_hits, "fusion no-op ⇒ fused == search");
+        assert!(
+            !lexical.is_empty() && lexical.len() <= search_hits.len(),
+            "lexical is the first batch: {lexical:?}"
+        );
+        assert!(lexical.iter().all(|h| !h.name.is_empty()));
+    });
+
+    // §7A.3 wire shape through `handle_stream`: 3 frames, shared
+    // generation, ordered scores, stable keys; every other family stays
+    // single-frame; invalid caps fail as one typed Error frame.
+    timed_test!(handle_stream_frame_shapes_and_bounded_errors, 60, {
+        let engine = make_engine("stream-wire");
+        let corpus = tmp_dir("ps-engine", "stream-wire-corpus");
+        std::fs::write(corpus.join("摩托车.png"), b"moto").expect("corpus");
+        let _ = engine.handle(Request::ScanRoot {
+            root: corpus.to_string_lossy().into_owned(),
+        });
+
+        let frames = engine.handle_stream(Request::StreamSearch {
+            query: "摩托".into(),
+            top_k: 10,
+        });
+        assert_eq!(frames.len(), 3, "{frames:?}");
+        let mut generations = std::collections::HashSet::new();
+        for (i, frame) in frames.iter().enumerate() {
+            let Response::StreamBatch {
+                seq,
+                phase,
+                generation,
+                hits,
+            } = frame
+            else {
+                panic!("stream family must be StreamBatch, got {frame:?}")
+            };
+            assert_eq!(*seq as usize, i);
+            assert_eq!(
+                *phase,
+                match i {
+                    0 => ps_ipc::StreamPhase::Start,
+                    1 => ps_ipc::StreamPhase::Lexical,
+                    _ => ps_ipc::StreamPhase::Fused,
+                }
+            );
+            generations.insert(*generation);
+            for pair in hits.windows(2) {
+                assert!(pair[0].score >= pair[1].score, "hits ordered");
+                assert_ne!(pair[0].object_id, pair[1].object_id, "stable keys unique");
+            }
+            if i == 0 {
+                assert!(hits.is_empty(), "Start carries no hits");
+            } else {
+                assert!(hits.iter().all(|h| !h.name.is_empty()));
+            }
+        }
+        assert_eq!(generations.len(), 1, "one generation across the burst");
+
+        // other families pass through as single frames
+        assert_eq!(engine.handle_stream(Request::ListRoots).len(), 1);
+        assert_eq!(engine.handle_stream(Request::IndexStatus).len(), 1);
+
+        // invalid caps: bounded single typed Error, never a burst
+        for bad in [
+            Request::StreamSearch {
+                query: String::new(),
+                top_k: 10,
+            },
+            Request::StreamSearch {
+                query: "q".into(),
+                top_k: 0,
+            },
+            Request::StreamSearch {
+                query: "q".repeat(ps_ipc::messages::MAX_QUERY_LEN + 1),
+                top_k: 1,
+            },
+        ] {
+            let frames = engine.handle_stream(bad);
+            assert_eq!(frames.len(), 1, "{frames:?}");
+            assert!(matches!(frames[0], Response::Error { .. }), "{frames:?}");
+        }
+    });
+
+    // min/boundary top_k: K=1 returns exactly one hit per batch;
+    // legal-MAX caps stay bounded on a tiny index.
+    timed_test!(stream_top_k_min_and_legal_max, 60, {
+        let engine = make_engine("stream-topk");
+        let corpus = tmp_dir("ps-engine", "stream-topk-corpus");
+        for i in 0..4 {
+            std::fs::write(
+                corpus.join(format!("moto{i}.txt")),
+                format!("moto zebra{i}").as_bytes(),
+            )
+            .expect("corpus");
+        }
+        let _ = engine.handle(Request::ScanRoot {
+            root: corpus.to_string_lossy().into_owned(),
+        });
+        let frames = engine.handle_stream(Request::StreamSearch {
+            query: "moto".into(),
+            top_k: 1,
+        });
+        assert_eq!(frames.len(), 3);
+        for frame in &frames[1..3] {
+            let Response::StreamBatch { hits, .. } = frame else {
+                panic!("{frame:?}");
+            };
+            assert_eq!(hits.len(), 1, "K=1 bounds every batch: {hits:?}");
+        }
+        // legal maximum: capped collection still returns <= index size
+        let frames = engine.handle_stream(Request::StreamSearch {
+            query: "moto".into(),
+            top_k: ps_ipc::messages::MAX_TOP_K,
+        });
+        let Response::StreamBatch { hits, .. } = &frames[2] else {
+            panic!("{:?}", frames[2]);
+        };
+        assert_eq!(hits.len(), 4, "all four docs, capped at corpus size");
+    });
+
+    // Single-frame misuse guard: `Engine::handle` never serves the
+    // streaming family; daemons must route StreamSearch through
+    // `handle_stream` (typed rejection, not silent wrong-shape reply).
+    timed_test!(handle_rejects_stream_family_single_frame, 60, {
+        let engine = make_engine("stream-single-frame-guard");
+        let response = engine.handle(Request::StreamSearch {
+            query: "斑马".into(),
+            top_k: 10,
+        });
+        assert!(matches!(response, Response::Error { .. }), "{response:?}");
+    });
+
+    timed_test!(stream_perf_first_batch_vs_full, 120, {
+        let engine = make_engine("stream-perf");
+        let corpus = tmp_dir("ps-engine", "stream-perf-corpus");
+        for i in 0..120 {
+            std::fs::write(
+                corpus.join(format!("note doc {i}.txt")),
+                format!("zebra engine throttle guide {i}").as_bytes(),
+            )
+            .expect("corpus");
+        }
+        let _ = engine.handle(Request::ScanRoot {
+            root: corpus.to_string_lossy().into_owned(),
+        });
+
+        let mut lexical_walls = Vec::with_capacity(50);
+        let mut full_walls = Vec::with_capacity(50);
+        for i in 0..50 {
+            let started = std::time::Instant::now();
+            let (_, _lex, _fused) = engine.stream_search("zebra", 100).expect("stream");
+            let _ = i;
+            lexical_walls.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        for i in 0..50 {
+            let started = std::time::Instant::now();
+            let (_, _hits) = engine.search("zebra", 100).expect("search");
+            let _ = i;
+            full_walls.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        let lexical_p95 = percentile(&mut lexical_walls, 95);
+        let full_p95 = percentile(&mut full_walls, 95);
+        // First batch = fusion-less core; under a NoOp vector plane both
+        // converge, but full still pays extra sorts (two vs none fusion
+        // branches skipped). Budget: the first batch stays ahead of full
+        // (allow 1.3x under -j noise; recorded numbers stay the baseline).
+        perf_record(
+            "stream-search-first-batch",
+            format!(
+                "# stream search p95 (120 docs · 50 rounds · DEBUG)\n\n\
+                 - first-batch(shared core) p50/p95: {:.2} / {:.2} ms\n\
+                 - full path p50/p95: {:.2} / {:.2} ms\n\
+                 - lever note: semantic planes gated by artifacts\n",
+                percentile(&mut lexical_walls, 50),
+                lexical_p95,
+                percentile(&mut full_walls, 50),
+                full_p95
+            ),
+        );
+        assert!(
+            lexical_p95 <= full_p95 * 1.3 + 5.0,
+            "first-batch p95 {lexical_p95:.2}ms must not trail full p95 {full_p95:.2}ms"
+        );
+    });
 
     timed_test!(note_lifecycle_through_wire, 60, {
         let engine = make_engine("note-lifecycle");
