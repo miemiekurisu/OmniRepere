@@ -60,11 +60,18 @@ fn record_crc(klen: u32, vlen: u32, key: &[u8], value: Option<&[u8]>) -> u32 {
     hasher.finalize()
 }
 
-enum DecodeOutcome {
+/// Outcome of decoding one journal record from a byte cursor.
+///
+/// Public parse boundary (audited + fuzzed, AGENTS §8): a WAL file is an
+/// untrusted stream of records; every byte prefix must decode into exactly
+/// one of these outcomes without panicking.
+#[derive(Clone, PartialEq, Eq)]
+pub enum DecodeOutcome {
     // consumed byte count includes everything read for this record
     Record(Vec<u8>, Option<Vec<u8>>),
     /// cleanly cut tail after a complete record boundary
     CutTail,
+    /// header or payload failed validation (CRC / length)
     Corrupt(&'static str),
 }
 
@@ -84,7 +91,10 @@ impl std::fmt::Debug for DecodeOutcome {
 
 /// Decodes one record from `cursor`. `consumed` tracks how many bytes of the
 /// buffer have been processed; the payload is validated via CRC.
-fn decode_record(cursor: &[u8]) -> DecodeOutcome {
+///
+/// Public parse boundary (see [`DecodeOutcome`]): pure function, no I/O, no
+/// panic on any input, allocation bounded by the validated record length.
+pub fn decode_record(cursor: &[u8]) -> DecodeOutcome {
     if cursor.is_empty() {
         return DecodeOutcome::CutTail;
     }

@@ -1,0 +1,51 @@
+[package]
+name = "ps-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.ps-ipc]
+path = "../crates/ps-ipc"
+
+[dependencies.ps-config]
+path = "../crates/ps-config"
+
+[dependencies.ps-media]
+path = "../crates/ps-media"
+
+[dependencies.ps-engine-state]
+path = "../crates/ps-engine-state"
+
+[[bin]]
+name = "ipc_frame"
+path = "fuzz_targets/ipc_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config_parse"
+path = "fuzz_targets/config_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "subtitle_srt"
+path = "fuzz_targets/subtitle_srt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "journal_decode"
+path = "fuzz_targets/journal_decode.rs"
+test = false
+doc = false
+bench = false

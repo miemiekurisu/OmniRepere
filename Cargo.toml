@@ -25,6 +25,7 @@ members = [
     "crates/ps-uat",
     "xtask",
 ]
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.0"

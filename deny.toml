@@ -15,6 +15,18 @@ allow = [
     "MPL-2.0",
     "CDLA-Permissive-2.0",
     "OpenSSL",
+    # the project's own license: every workspace member (AGENTS/GPL direction)
+    "GPL-3.0-or-later",
+    # file watcher dependency
+    "CC0-1.0",
+    # target-lexicon (build-time target info): Rust project standard grant
+    "Apache-2.0 WITH LLVM-exception",
+    # font/output stacks pulled by the GUI (egui/epaint/winit) and clipboard
+    # backend: OSI-approved permissive licenses shipping fonts/platform glue.
+    "BSL-1.0",
+    "0BSD",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
 ]
 
 [sources]
@@ -24,3 +36,20 @@ unknown-git = "deny"
 [advisories]
 version = 2
 yanked = "deny"
+# Accepted unmaintained advisories (no patched alternative exists; every
+# entry is a transitive dependency outside the daemon's production path).
+# Re-verify per cargo deny audit; drop entries the day upstream fixes.
+ignore = [
+    # hnsw_rs v0.3 → bincode 1.3: only ps-vectors-bench (hierarchical-index
+    # bake-off tool). Production vector plane is ADR-VECTOR-001 flat exact
+    # scan with no bincode anywhere.
+    "RUSTSEC-2025-0141",
+    # tokenizers v0.23 → paste: proc-macro helper inside the HF tokenizers
+    # dependency (ps-model); no direct use, no workaround short of
+    # replacing tokenizers.
+    "RUSTSEC-2024-0436",
+    # winit/sctk-adwaita → ab_glyph → ttf-parser: GUI font stack only.
+    "RUSTSEC-2026-0192",
+    # gtk ecosystem (libappindicator tray, Linux GUI) → proc-macro-error.
+    "RUSTSEC-2024-0370",
+]

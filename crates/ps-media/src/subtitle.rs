@@ -436,6 +436,12 @@ mod tests {
         // pure-noise payload (no timings) still yields its text lines
         let noisy = parse_srt(b"1\nrandom text\n");
         assert_eq!(noisy, vec!["random text".to_owned()]);
+        // fuzzer corpus regression (AGENTS §8): invalid UTF-8 bytes become
+        // U+FFFD via lossy decoding — output may expand up to 3x input but
+        // must stay panic-free and line-bounded.
+        let lossy = parse_srt(&[b'\n', 0xA5]);
+        assert!(lossy.len() <= 2);
+        assert!(lossy.iter().map(|l| l.len()).sum::<usize>() <= 3 * 2);
     }
 
     #[test]
