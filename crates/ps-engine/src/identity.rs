@@ -52,8 +52,10 @@ const HASH_BUF_LEN: usize = 256 * 1024;
 const FLAG_HASH: u8 = 1;
 /// Simhash-tail presence byte value (batch 2B backward-compatible tail).
 const TAIL_SIMHASH: u8 = 2;
-/// Photo-tail presence byte (batch 2C): phash + dims + sharp/exposure.
+/// Photo-tail presence byte (batch 2C legacy): phash + dims + sharp/exposure.
 const TAIL_PHOTO: u8 = 3;
+/// Photo-tail presence byte (L0 v2): adds capture time, GPS and PDQ room.
+const TAIL_PHOTO2: u8 = 6;
 const TAIL_AUDIO: u8 = 4;
 const TAIL_VIDEO: u8 = 5;
 
@@ -119,7 +121,7 @@ impl IdentityRecord {
             out.extend_from_slice(&sim_hash.to_le_bytes());
         }
         if let Some(photo) = self.photo {
-            out.push(TAIL_PHOTO);
+            out.push(TAIL_PHOTO2);
             out.extend_from_slice(&photo.encode());
         }
         if let Some(audio) = &self.audio {
@@ -166,65 +168,72 @@ impl IdentityRecord {
         }
         let path = rest[..path_len].to_vec();
         rest = &rest[path_len..];
-        let sim_hash = if rest.first() == Some(&TAIL_SIMHASH) {
-            if rest.len() < 9 {
-                return Err(StateError::Corrupt(
-                    "identity simhash tail truncated".into(),
-                ));
+        let mut sim_hash = None;
+        let mut photo = None;
+        let mut audio = None;
+        let mut video = None;
+        while !rest.is_empty() {
+            match rest.first().copied() {
+                Some(TAIL_SIMHASH) => {
+                    if sim_hash.is_some() || rest.len() < 9 {
+                        return Err(StateError::Corrupt("identity simhash tail bad".into()));
+                    }
+                    let mut value = [0u8; 8];
+                    value.copy_from_slice(&rest[1..9]);
+                    sim_hash = Some(u64::from_le_bytes(value));
+                    rest = &rest[9..];
+                }
+                Some(TAIL_PHOTO) => {
+                    if photo.is_some() || rest.len() < 1 + PHOTO_TAIL_BYTES {
+                        return Err(StateError::Corrupt("identity photo tail truncated".into()));
+                    }
+                    photo = Some(TailPhoto::decode_legacy(&rest[1..1 + PHOTO_TAIL_BYTES]));
+                    rest = &rest[1 + PHOTO_TAIL_BYTES..];
+                }
+                Some(TAIL_PHOTO2) => {
+                    if photo.is_some() || rest.len() < 1 + PHOTO_TAIL_V2_BYTES {
+                        return Err(StateError::Corrupt(
+                            "identity photo v2 tail truncated".into(),
+                        ));
+                    }
+                    photo = Some(TailPhoto::decode(&rest[1..1 + PHOTO_TAIL_V2_BYTES]));
+                    rest = &rest[1 + PHOTO_TAIL_V2_BYTES..];
+                }
+                Some(TAIL_AUDIO) => {
+                    if audio.is_some() || rest.len() < 3 {
+                        return Err(StateError::Corrupt(
+                            "identity audio tail length missing".into(),
+                        ));
+                    }
+                    let payload_len =
+                        u16::from_le_bytes(rest[1..3].try_into().expect("02")) as usize;
+                    let block = 3 + payload_len;
+                    if rest.len() < block {
+                        return Err(StateError::Corrupt("identity audio tail truncated".into()));
+                    }
+                    audio = Some(TailAudio::decode(&rest[3..block]));
+                    rest = &rest[block..];
+                }
+                Some(TAIL_VIDEO) => {
+                    if video.is_some() || rest.len() < 3 {
+                        return Err(StateError::Corrupt(
+                            "identity video tail length missing".into(),
+                        ));
+                    }
+                    let payload_len =
+                        u16::from_le_bytes(rest[1..3].try_into().expect("02")) as usize;
+                    let block = 3 + payload_len;
+                    if rest.len() < block {
+                        return Err(StateError::Corrupt("identity video tail truncated".into()));
+                    }
+                    video = Some(TailVideo::decode(&rest[3..block]));
+                    rest = &rest[block..];
+                }
+                Some(_) => {
+                    return Err(StateError::Corrupt("unknown identity tail".into()));
+                }
+                None => break,
             }
-            let mut value = [0u8; 8];
-            value.copy_from_slice(&rest[1..9]);
-            rest = &rest[9..];
-            Some(u64::from_le_bytes(value))
-        } else {
-            None
-        };
-        let photo = if rest.first() == Some(&TAIL_PHOTO) {
-            if rest.len() < 1 + PHOTO_TAIL_BYTES {
-                return Err(StateError::Corrupt("identity photo tail truncated".into()));
-            }
-            let tail = TailPhoto::decode(&rest[1..1 + PHOTO_TAIL_BYTES]);
-            rest = &rest[1 + PHOTO_TAIL_BYTES..];
-            Some(tail)
-        } else {
-            None
-        };
-        let audio = if rest.first() == Some(&TAIL_AUDIO) {
-            if rest.len() < 3 {
-                return Err(StateError::Corrupt(
-                    "identity audio tail length missing".into(),
-                ));
-            }
-            let payload_len = u16::from_le_bytes(rest[1..3].try_into().expect("02")) as usize;
-            let block = 3 + payload_len;
-            if rest.len() < block {
-                return Err(StateError::Corrupt("identity audio tail truncated".into()));
-            }
-            let tail = TailAudio::decode(&rest[3..block]);
-            rest = &rest[block..];
-            Some(tail)
-        } else {
-            None
-        };
-        let video = if rest.first() == Some(&TAIL_VIDEO) {
-            if rest.len() < 3 {
-                return Err(StateError::Corrupt(
-                    "identity video tail length missing".into(),
-                ));
-            }
-            let payload_len = u16::from_le_bytes(rest[1..3].try_into().expect("02")) as usize;
-            let block = 3 + payload_len;
-            if rest.len() < block {
-                return Err(StateError::Corrupt("identity video tail truncated".into()));
-            }
-            let tail = TailVideo::decode(&rest[3..block]);
-            rest = &rest[block..];
-            Some(tail)
-        } else {
-            None
-        };
-        if !rest.is_empty() {
-            return Err(StateError::Corrupt("identity trailing bytes".into()));
         }
         Ok(Self {
             dev,
@@ -239,14 +248,24 @@ impl IdentityRecord {
     }
 }
 
-/// Batch 2C identity tail: photo metrics snapshot (19 bytes fixed).
-/// Byte length of the fixed photo tail (phash8 + dims8 + 3 scalars).
+/// Batch 2C legacy identity tail: photo metrics snapshot (19 bytes fixed).
+/// Byte length of the fixed legacy photo tail (phash8 + dims8 + 3 scalars).
 const PHOTO_TAIL_BYTES: usize = 19;
+/// Batch L0 v2 identity tail: adds capture time, GPS and PDQ space
+/// (phash8 + dims8 + 3 scalars + mask + pdq32 + capture8 + gps8 = 68).
+const PHOTO_TAIL_V2_BYTES: usize = 68;
+const PHOTO_MASK_PDQ: u8 = 1;
+const PHOTO_MASK_CAPTURE: u8 = 2;
+const PHOTO_MASK_LAT: u8 = 4;
+const PHOTO_MASK_LON: u8 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TailPhoto {
     /// 64-bit DCT pHash (0 when the head passed but decode was refused).
     pub phash: u64,
+    /// 256-bit PDQ-family hash. None means it was not computed or decode was
+    /// refused; the mask bit distinguishes a stored zero digest from absence.
+    pub pdq: Option<[u8; 32]>,
     pub width: u32,
     pub height: u32,
     /// Laplacian variance band 0..=100 (0 when decode was refused).
@@ -255,29 +274,92 @@ pub struct TailPhoto {
     pub exposure: u8,
     /// EXIF orientation 1..=8 (0 unknown; header-grade, no decode).
     pub orientation: u8,
+    /// Capture timestamp in UTC epoch milliseconds from EXIF.
+    pub capture_ms: Option<i64>,
+    /// Latitude scaled by 1e7, signed (S is negative).
+    pub gps_lat_e7: Option<i32>,
+    /// Longitude scaled by 1e7, signed (W is negative).
+    pub gps_lon_e7: Option<i32>,
     /// Metrics-method version (see METRICS_VERSION); 0 decodes legacy rows.
     pub metrics_ver: u8,
 }
 
 impl TailPhoto {
     /// Metrics-method version (nibble 5-7 of the orientation byte): bumped
-    /// when the phash/sharpness scaling method changes so legacy tails fail
-    /// the identity-reuse gate and recompute under the current method
-    /// (v1 = historical full-res path, v2 = <=512-axis pre-scale).
-    pub const METRICS_VERSION: u8 = 2;
+    /// when the phash/sharpness/PDQ method changes so legacy tails fail the
+    /// identity-reuse gate and recompute under the current method
+    /// (v1 = historical full-res path, v2 = <=512-axis pre-scale,
+    /// v3 = EXIF capture/GPS projection with PDQ storage slots,
+    /// v4 = computed 256-bit PDQ digest).
+    pub const METRICS_VERSION: u8 = 4;
 
-    pub fn encode(&self) -> [u8; PHOTO_TAIL_BYTES] {
-        let mut out = [0u8; PHOTO_TAIL_BYTES];
+    pub fn encode(&self) -> [u8; PHOTO_TAIL_V2_BYTES] {
+        let mut out = [0u8; PHOTO_TAIL_V2_BYTES];
         out[0..8].copy_from_slice(&self.phash.to_le_bytes());
         out[8..12].copy_from_slice(&self.width.to_le_bytes());
         out[12..16].copy_from_slice(&self.height.to_le_bytes());
         out[16] = self.sharpness;
         out[17] = self.exposure;
         out[18] = (self.orientation & 0x0F) | (self.metrics_ver << 4);
+        if let Some(pdq) = self.pdq {
+            out[19] |= PHOTO_MASK_PDQ;
+            out[20..52].copy_from_slice(&pdq);
+        }
+        if let Some(capture_ms) = self.capture_ms {
+            out[19] |= PHOTO_MASK_CAPTURE;
+            out[52..60].copy_from_slice(&capture_ms.to_le_bytes());
+        }
+        if let Some(lat) = self.gps_lat_e7 {
+            out[19] |= PHOTO_MASK_LAT;
+            out[60..64].copy_from_slice(&lat.to_le_bytes());
+        }
+        if let Some(lon) = self.gps_lon_e7 {
+            out[19] |= PHOTO_MASK_LON;
+            out[64..68].copy_from_slice(&lon.to_le_bytes());
+        }
         out
     }
 
     pub fn decode(bytes: &[u8]) -> Self {
+        let mut out = Self::default();
+        let mut value = [0u8; 8];
+        value.copy_from_slice(&bytes[0..8]);
+        out.phash = u64::from_le_bytes(value);
+        let mut dims = [0u8; 4];
+        dims.copy_from_slice(&bytes[8..12]);
+        out.width = u32::from_le_bytes(dims);
+        let mut dims = [0u8; 4];
+        dims.copy_from_slice(&bytes[12..16]);
+        out.height = u32::from_le_bytes(dims);
+        out.sharpness = bytes.get(16).copied().unwrap_or(0);
+        out.exposure = bytes.get(17).copied().unwrap_or(0);
+        out.orientation = bytes.get(18).map_or(0, |b| b & 0x0F);
+        out.metrics_ver = bytes.get(18).map_or(0, |b| b >> 4);
+        let mask = bytes.get(19).copied().unwrap_or(0);
+        if mask & PHOTO_MASK_PDQ != 0 {
+            let mut pdq = [0u8; 32];
+            pdq.copy_from_slice(&bytes[20..52]);
+            out.pdq = Some(pdq);
+        }
+        if mask & PHOTO_MASK_CAPTURE != 0 {
+            let mut capture = [0u8; 8];
+            capture.copy_from_slice(&bytes[52..60]);
+            out.capture_ms = Some(i64::from_le_bytes(capture));
+        }
+        if mask & PHOTO_MASK_LAT != 0 {
+            let mut lat = [0u8; 4];
+            lat.copy_from_slice(&bytes[60..64]);
+            out.gps_lat_e7 = Some(i32::from_le_bytes(lat));
+        }
+        if mask & PHOTO_MASK_LON != 0 {
+            let mut lon = [0u8; 4];
+            lon.copy_from_slice(&bytes[64..68]);
+            out.gps_lon_e7 = Some(i32::from_le_bytes(lon));
+        }
+        out
+    }
+
+    pub fn decode_legacy(bytes: &[u8]) -> Self {
         let mut out = Self::default();
         let mut value = [0u8; 8];
         value.copy_from_slice(&bytes[0..8]);
@@ -1069,6 +1151,7 @@ mod tests {
         photo_tail_metrics_version_roundtrips_and_legacies_decode_zero,
         30,
         {
+            assert_eq!(TailPhoto::METRICS_VERSION, 4);
             let rec = IdentityRecord {
                 dev: 1,
                 ino: 2,
@@ -1077,11 +1160,15 @@ mod tests {
                 sim_hash: None,
                 photo: Some(TailPhoto {
                     phash: 0x0123_4567_89AB_CDEF,
+                    pdq: Some([0x5A; 32]),
                     width: 4032,
                     height: 3024,
                     sharpness: 77,
                     exposure: 128,
                     orientation: 8,
+                    capture_ms: Some(1_789_000_000_000),
+                    gps_lat_e7: Some(312_345_678),
+                    gps_lon_e7: Some(-121_500_000),
                     metrics_ver: TailPhoto::METRICS_VERSION,
                 }),
                 audio: None,
@@ -1098,7 +1185,7 @@ mod tests {
             // buffer with its `1` tail-type marker before it; the orientation
             // byte is the tail's byte 18 (offset tail_start + 18)
             let mut legacy = bytes;
-            let nib = legacy.len() - 19 + 18;
+            let nib = legacy.len() - PHOTO_TAIL_V2_BYTES + 18;
             legacy[nib] &= 0x0F;
             let photo = IdentityRecord::decode(&legacy)
                 .unwrap()
@@ -1108,6 +1195,65 @@ mod tests {
             assert_eq!(photo.orientation, 8, "orientation nibble untouched");
         }
     );
+
+    timed_test!(legacy_photo_tail_still_decodes, 30, {
+        let base = IdentityRecord {
+            dev: 1,
+            ino: 2,
+            hash: None,
+            path: b"old.jpg".to_vec(),
+            sim_hash: None,
+            photo: None,
+            audio: None,
+            video: None,
+        };
+        let mut bytes = base.encode();
+        bytes.push(TAIL_PHOTO);
+        let mut tail = [0u8; PHOTO_TAIL_BYTES];
+        tail[0..8].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        tail[8..12].copy_from_slice(&640u32.to_le_bytes());
+        tail[12..16].copy_from_slice(&480u32.to_le_bytes());
+        tail[16] = 11;
+        tail[17] = 22;
+        tail[18] = 6;
+        bytes.extend_from_slice(&tail);
+        let photo = IdentityRecord::decode(&bytes)
+            .expect("legacy photo tail decodes")
+            .photo
+            .expect("photo tail present");
+        assert_eq!(photo.phash, 0x1122_3344_5566_7788);
+        assert_eq!(photo.orientation, 6);
+        assert_eq!(photo.metrics_ver, 0);
+        assert_eq!(photo.pdq, None);
+        assert_eq!(photo.capture_ms, None);
+    });
+
+    timed_test!(identity_tail_rejects_unknown_or_truncated_photo_v2, 30, {
+        let rec = IdentityRecord {
+            dev: 1,
+            ino: 2,
+            hash: None,
+            path: b"p.jpg".to_vec(),
+            sim_hash: None,
+            photo: None,
+            audio: None,
+            video: None,
+        };
+        let mut unknown = rec.encode();
+        unknown.push(0x9F);
+        assert!(matches!(
+            IdentityRecord::decode(&unknown),
+            Err(StateError::Corrupt(_))
+        ));
+
+        let mut truncated = rec.encode();
+        truncated.push(TAIL_PHOTO2);
+        truncated.extend_from_slice(&[0u8; PHOTO_TAIL_V2_BYTES - 1]);
+        assert!(matches!(
+            IdentityRecord::decode(&truncated),
+            Err(StateError::Corrupt(_))
+        ));
+    });
 
     // Regression: the encoder appends tail blocks in a fixed order
     // (sim, photo, audio, video); the decoder must read them in the SAME

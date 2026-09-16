@@ -41,6 +41,34 @@ pub const MSG_VIDEO_SIMILAR: u16 = 34;
 pub const MSG_VIDEO_SIMILAR_LIST: u16 = 35;
 pub const MSG_STREAM_SEARCH: u16 = 36;
 pub const MSG_STREAM_BATCH: u16 = 37;
+// Business-projector mutations (collection/schedule/settings). Existing
+// message ids stay frozen; these entries extend the request vocabulary.
+pub const MSG_PUT_COLLECTION: u16 = 38;
+pub const MSG_DELETE_COLLECTION: u16 = 39;
+pub const MSG_PUT_SCHEDULE: u16 = 40;
+pub const MSG_DELETE_SCHEDULE: u16 = 41;
+pub const MSG_PUT_SETTING: u16 = 42;
+pub const MSG_DELETE_SETTING: u16 = 43;
+pub const MSG_PHOTO_PREVIEW: u16 = 44;
+pub const MSG_PHOTO_PREVIEW_PATH: u16 = 45;
+pub const MSG_PHOTO_METADATA_SEARCH: u16 = 46;
+pub const MSG_PHOTO_METADATA_LIST: u16 = 47;
+pub const MSG_SEARCH_FILTERED: u16 = 48;
+pub const MSG_BUSINESS_BACKUP: u16 = 49;
+pub const MSG_BUSINESS_RESTORE: u16 = 50;
+pub const MSG_CAPABILITIES: u16 = 51;
+pub const MSG_CAPABILITIES_LIST: u16 = 52;
+pub const MSG_CANCEL_SEARCH: u16 = 53;
+pub const MSG_SEARCH_PAGE: u16 = 54;
+pub const MSG_SEARCH_PAGE_FOUND: u16 = 55;
+
+/// Hard cursor ceiling for paged search (§7A.2 bounded queries): deeper
+/// offset pages must be narrowed by filters, not walked blindly.
+pub const MAX_SEARCH_PAGE_CURSOR: u64 = 100_000;
+pub const MAX_PHOTO_RADIUS_M: u32 = 1_000_000;
+pub const MAX_GPS_E7: i32 = 1_800_000_000;
+pub const MAX_SEARCH_FILTERS: usize = 16;
+pub const MAX_EXTENSION_LEN: usize = 64;
 
 /// Streaming query contract (authority doc §7A.3/§38D.1): one request,
 /// a bounded frame burst carried by one handler call —
@@ -71,6 +99,7 @@ pub const MAX_NOTE_BODY: usize = 256 * 1024;
 pub const MAX_LABEL_LEN: usize = 256;
 pub const MAX_URL_LEN: usize = 8_192;
 pub const MAX_ROOTS: usize = 1_024;
+pub const MAX_BUSINESS_TEXT_LEN: usize = MAX_NOTE_BODY;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IndexAction {
@@ -84,6 +113,15 @@ pub enum IndexAction {
     /// maintenance ticks. Heavy by design; bounded work happens in the
     /// background, never inside the IPC handler.
     RescanAll,
+}
+
+/// Structured hard filter used by `Request::SearchFiltered`. Extension
+/// filters are OR'ed by the engine and case-normalized; they constrain the
+/// lexical file planes only. This is the first slice of the Search API's
+/// `filters` surface (authority doc §7A.2/§37.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SearchFilter {
+    Extension(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -128,6 +166,10 @@ pub struct IndexStatus {
     pub content_docs: u64,
     pub pending_changes: u64,
     pub paused: bool,
+    /// Jobs currently held by the bounded heavy queue. Older clients ignore
+    /// this additive trailing v3 field (ADR-IPC-WIRE-003).
+    #[serde(default)]
+    pub heavy_pending: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -220,6 +262,78 @@ pub enum Request {
         query: String,
         top_k: usize,
     },
+    PutCollection {
+        title: String,
+        description: String,
+    },
+    DeleteCollection {
+        id: i64,
+    },
+    PutSchedule {
+        title: String,
+        starts_at_ms: i64,
+        ends_at_ms: Option<i64>,
+        note: String,
+    },
+    DeleteSchedule {
+        id: i64,
+    },
+    PutSetting {
+        key: String,
+        value: String,
+    },
+    DeleteSetting {
+        key: String,
+    },
+    PhotoPreview {
+        path: String,
+    },
+    PhotoMetadataSearch {
+        root_id: u64,
+        capture_start_ms: Option<i64>,
+        capture_end_ms: Option<i64>,
+        gps_lat_e7: Option<i32>,
+        gps_lon_e7: Option<i32>,
+        radius_m: Option<u32>,
+        top_k: usize,
+    },
+    SearchFiltered {
+        query: String,
+        top_k: usize,
+        filters: Vec<SearchFilter>,
+    },
+    /// Business-plane snapshot (Batch 0B gate). Target file must not exist;
+    /// the daemon serializes this against business writes.
+    BackupBusiness {
+        path: String,
+    },
+    /// Replace the live business DB with a previously written snapshot.
+    /// Validates the source before the destructive swap; the caller owns
+    /// the backup file (it is not deleted by the daemon).
+    RestoreBusiness {
+        path: String,
+    },
+    /// Protocol capability discovery (§7A.4): the reply lists server-side
+    /// features so CLI/GUI/third-party clients can gate their UI honestly.
+    Capabilities,
+    /// Ask the daemon to cancel a still-running search that was issued under
+    /// the frame request id `request_id`. The cancelled connection receives
+    /// a terminal error for its search; this request itself answers Ack
+    /// (cancelled) or Ack (no active search with that id).
+    CancelSearch {
+        request_id: u64,
+    },
+    /// One bounded page of a paged search (§7A.2 `search(q, filters,
+    /// cursor)`). `cursor` is the zero-based offset into the CURRENT ranked
+    /// result set; pages re-query live (each page is consistent with its own
+    /// generation, cross-page shifts are expected and documented). Terminal
+    /// page answers `next_cursor: None`.
+    SearchPage {
+        query: String,
+        top_k: usize,
+        filters: Vec<SearchFilter>,
+        cursor: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -237,6 +351,13 @@ pub enum Response {
     SearchFound {
         generation: u64,
         hits: Vec<SearchHit>,
+    },
+    /// One page of a paged search (§7A.2): `next_cursor` is `Some(offset)`
+    /// while deeper hits exist, `None` on the terminal page.
+    SearchPageFound {
+        generation: u64,
+        hits: Vec<SearchHit>,
+        next_cursor: Option<u64>,
     },
     /// One frame of a streaming search reply (see [`StreamPhase`]). The
     /// terminal `Fused` frame ends the stream; its hits carry the final
@@ -294,6 +415,20 @@ pub enum Response {
         generation: u64,
         hits: Vec<SearchHit>,
     },
+    PreviewPath {
+        path: String,
+    },
+    /// Photo metadata plane answer; `score` is capture epoch milliseconds
+    /// when date-filtered, otherwise GPS distance in metres when location
+    /// filtered.
+    PhotoMetadataList {
+        generation: u64,
+        hits: Vec<SearchHit>,
+    },
+    /// Capability list for the running daemon (see `Request::Capabilities`).
+    CapabilitiesList {
+        capabilities: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -308,6 +443,18 @@ pub enum RequestValidationError {
     EmptyPath,
     EmptyTitle,
     EmptyUrl,
+    KeyTooLong(usize),
+    EmptyKey,
+    TextTooLarge(usize),
+    InvalidId(i64),
+    InvalidScheduleRange,
+    PhotoMetadataFilterRequired,
+    InvalidGpsE7(i32),
+    InvalidPhotoRadius(u32),
+    TooManySearchFilters(usize),
+    InvalidExtensionFilter,
+    ExtensionTooLong(usize),
+    CursorTooDeep(u64),
 }
 
 impl Request {
@@ -319,7 +466,14 @@ impl Request {
             | Request::Status
             | Request::Shutdown
             | Request::ListRoots
-            | Request::IndexStatus => Ok(()),
+            | Request::IndexStatus
+            | Request::Capabilities => Ok(()),
+            Request::CancelSearch { request_id } => {
+                if *request_id == 0 {
+                    return Err(RequestValidationError::InvalidId(0));
+                }
+                Ok(())
+            }
             Request::Search { query, top_k } | Request::StreamSearch { query, top_k } => {
                 if query.is_empty() {
                     return Err(EmptyQuery);
@@ -387,6 +541,132 @@ impl Request {
                 }
                 Ok(())
             }
+            Request::PutCollection { title, description } => {
+                validate_short_title(title)?;
+                validate_business_text(description)?;
+                Ok(())
+            }
+            Request::DeleteCollection { id } => validate_positive_id(*id),
+            Request::PutSchedule {
+                title,
+                starts_at_ms,
+                ends_at_ms,
+                note,
+            } => {
+                validate_short_title(title)?;
+                validate_business_text(note)?;
+                if ends_at_ms.is_some_and(|end| end < *starts_at_ms) {
+                    return Err(InvalidScheduleRange);
+                }
+                Ok(())
+            }
+            Request::DeleteSchedule { id } => validate_positive_id(*id),
+            Request::PutSetting { key, value } => {
+                validate_key(key)?;
+                validate_business_text(value)?;
+                Ok(())
+            }
+            Request::DeleteSetting { key } => validate_key(key),
+            Request::PhotoPreview { path } => validate_path(path),
+            Request::PhotoMetadataSearch {
+                root_id,
+                capture_start_ms,
+                capture_end_ms,
+                gps_lat_e7,
+                gps_lon_e7,
+                radius_m,
+                top_k,
+            } => {
+                if *root_id == 0 {
+                    return Err(EmptyPath);
+                }
+                if *top_k == 0 || *top_k > MAX_TOP_K {
+                    return Err(TopKTooLarge(*top_k));
+                }
+                if capture_start_ms.is_none()
+                    && capture_end_ms.is_none()
+                    && gps_lat_e7.is_none()
+                    && gps_lon_e7.is_none()
+                    && radius_m.is_none()
+                {
+                    return Err(PhotoMetadataFilterRequired);
+                }
+                if capture_start_ms.is_some()
+                    && capture_end_ms.is_some_and(|end| end < capture_start_ms.unwrap_or(i64::MIN))
+                {
+                    return Err(InvalidScheduleRange);
+                }
+                validate_gps_e7(*gps_lat_e7, 90)?;
+                validate_gps_e7(*gps_lon_e7, 180)?;
+                if gps_lat_e7.is_some() != gps_lon_e7.is_some() {
+                    return Err(PhotoMetadataFilterRequired);
+                }
+                if radius_m.is_some() && gps_lat_e7.is_none() {
+                    return Err(PhotoMetadataFilterRequired);
+                }
+                if gps_lat_e7.is_some() && radius_m.is_none() {
+                    return Err(PhotoMetadataFilterRequired);
+                }
+                if radius_m.is_some_and(|radius| radius == 0 || radius > MAX_PHOTO_RADIUS_M) {
+                    return Err(InvalidPhotoRadius(radius_m.unwrap_or(0)));
+                }
+                Ok(())
+            }
+            Request::SearchFiltered {
+                query,
+                top_k,
+                filters,
+            } => {
+                if query.is_empty() {
+                    return Err(EmptyQuery);
+                }
+                if query.len() > MAX_QUERY_LEN {
+                    return Err(QueryTooLong(query.len()));
+                }
+                if *top_k == 0 || *top_k > MAX_TOP_K {
+                    return Err(TopKTooLarge(*top_k));
+                }
+                if filters.len() > MAX_SEARCH_FILTERS {
+                    return Err(TooManySearchFilters(filters.len()));
+                }
+                for filter in filters {
+                    match filter {
+                        SearchFilter::Extension(extension) => validate_extension_filter(extension)?,
+                    }
+                }
+                Ok(())
+            }
+            Request::BackupBusiness { path } | Request::RestoreBusiness { path } => {
+                validate_path(path)
+            }
+            Request::SearchPage {
+                query,
+                top_k,
+                filters,
+                cursor,
+            } => {
+                if query.is_empty() {
+                    return Err(EmptyQuery);
+                }
+                if query.len() > MAX_QUERY_LEN {
+                    return Err(QueryTooLong(query.len()));
+                }
+                if *top_k == 0 || *top_k > MAX_TOP_K {
+                    return Err(TopKTooLarge(*top_k));
+                }
+                if filters.len() > MAX_SEARCH_FILTERS {
+                    return Err(TooManySearchFilters(filters.len()));
+                }
+                for filter in filters {
+                    match filter {
+                        SearchFilter::Extension(extension) => validate_extension_filter(extension)?,
+                    }
+                }
+                if *cursor > MAX_SEARCH_PAGE_CURSOR {
+                    return Err(CursorTooDeep(*cursor));
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -397,6 +677,63 @@ fn validate_path(root: &str) -> Result<(), RequestValidationError> {
     }
     if root.len() > MAX_PATH_LEN {
         return Err(RequestValidationError::PathTooLong(root.len()));
+    }
+    Ok(())
+}
+
+fn validate_short_title(title: &str) -> Result<(), RequestValidationError> {
+    if title.is_empty() {
+        return Err(RequestValidationError::EmptyTitle);
+    }
+    if title.len() > MAX_LABEL_LEN {
+        return Err(RequestValidationError::LabelTooLong(title.len()));
+    }
+    Ok(())
+}
+
+fn validate_business_text(text: &str) -> Result<(), RequestValidationError> {
+    if text.len() > MAX_BUSINESS_TEXT_LEN {
+        return Err(RequestValidationError::TextTooLarge(text.len()));
+    }
+    Ok(())
+}
+
+fn validate_key(key: &str) -> Result<(), RequestValidationError> {
+    if key.is_empty() {
+        return Err(RequestValidationError::EmptyKey);
+    }
+    if key.len() > MAX_LABEL_LEN {
+        return Err(RequestValidationError::KeyTooLong(key.len()));
+    }
+    Ok(())
+}
+
+fn validate_positive_id(id: i64) -> Result<(), RequestValidationError> {
+    if id <= 0 {
+        return Err(RequestValidationError::InvalidId(id));
+    }
+    Ok(())
+}
+
+fn validate_gps_e7(value: Option<i32>, max: i32) -> Result<(), RequestValidationError> {
+    let max_e7 = max.checked_mul(10_000_000).expect("static GPS max");
+    if value.is_some_and(|v| v < -max_e7 || v > max_e7) {
+        return Err(RequestValidationError::InvalidGpsE7(value.unwrap_or(0)));
+    }
+    Ok(())
+}
+
+fn validate_extension_filter(extension: &str) -> Result<(), RequestValidationError> {
+    if extension.is_empty()
+        || extension.contains(['/', '\\', '.'])
+        || extension
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(RequestValidationError::InvalidExtensionFilter);
+    }
+    if extension.len() > MAX_EXTENSION_LEN {
+        return Err(RequestValidationError::ExtensionTooLong(extension.len()));
     }
     Ok(())
 }
@@ -425,6 +762,20 @@ pub fn message_type_of_request(request: &Request) -> u16 {
         Request::PhotoDupes { .. } => MSG_PHOTO_DUPES,
         Request::VideoSimilar { .. } => MSG_VIDEO_SIMILAR,
         Request::StreamSearch { .. } => MSG_STREAM_SEARCH,
+        Request::PutCollection { .. } => MSG_PUT_COLLECTION,
+        Request::DeleteCollection { .. } => MSG_DELETE_COLLECTION,
+        Request::PutSchedule { .. } => MSG_PUT_SCHEDULE,
+        Request::DeleteSchedule { .. } => MSG_DELETE_SCHEDULE,
+        Request::PutSetting { .. } => MSG_PUT_SETTING,
+        Request::DeleteSetting { .. } => MSG_DELETE_SETTING,
+        Request::PhotoPreview { .. } => MSG_PHOTO_PREVIEW,
+        Request::PhotoMetadataSearch { .. } => MSG_PHOTO_METADATA_SEARCH,
+        Request::SearchFiltered { .. } => MSG_SEARCH_FILTERED,
+        Request::BackupBusiness { .. } => MSG_BUSINESS_BACKUP,
+        Request::RestoreBusiness { .. } => MSG_BUSINESS_RESTORE,
+        Request::Capabilities => MSG_CAPABILITIES,
+        Request::CancelSearch { .. } => MSG_CANCEL_SEARCH,
+        Request::SearchPage { .. } => MSG_SEARCH_PAGE,
     }
 }
 
@@ -435,6 +786,7 @@ pub fn message_type_of_response(response: &Response) -> u16 {
         Response::Bye => MSG_BYE,
         Response::SearchFound { .. } => MSG_SEARCH_REPLY,
         Response::StreamBatch { .. } => MSG_STREAM_BATCH,
+        Response::SearchPageFound { .. } => MSG_SEARCH_PAGE_FOUND,
         Response::ScanDone { .. } => MSG_SCAN_REPLY,
         Response::NoteStored { .. } => MSG_NOTE_REPLY,
         Response::Error { .. } => MSG_ERROR,
@@ -446,6 +798,9 @@ pub fn message_type_of_response(response: &Response) -> u16 {
         Response::PhotoSimilarList { .. } => MSG_PHOTO_SIMILAR_LIST,
         Response::PhotoDupesList { .. } => MSG_PHOTO_DUPES_LIST,
         Response::VideoSimilarList { .. } => MSG_VIDEO_SIMILAR_LIST,
+        Response::PreviewPath { .. } => MSG_PHOTO_PREVIEW_PATH,
+        Response::PhotoMetadataList { .. } => MSG_PHOTO_METADATA_LIST,
+        Response::CapabilitiesList { .. } => MSG_CAPABILITIES_LIST,
     }
 }
 
@@ -473,12 +828,199 @@ pub fn expected_response_type(request: &Request) -> u16 {
         Request::PhotoSimilar { .. } => MSG_PHOTO_SIMILAR_LIST,
         Request::PhotoDupes { .. } => MSG_PHOTO_DUPES_LIST,
         Request::VideoSimilar { .. } => MSG_VIDEO_SIMILAR_LIST,
+        Request::PhotoPreview { .. } => MSG_PHOTO_PREVIEW_PATH,
+        Request::PhotoMetadataSearch { .. } => MSG_PHOTO_METADATA_LIST,
+        Request::SearchFiltered { .. } => MSG_SEARCH_REPLY,
+        Request::SearchPage { .. } => MSG_SEARCH_PAGE_FOUND,
+        Request::Capabilities => MSG_CAPABILITIES_LIST,
+        Request::CancelSearch { .. } => MSG_ACK,
+        Request::PutCollection { .. }
+        | Request::DeleteCollection { .. }
+        | Request::PutSchedule { .. }
+        | Request::DeleteSchedule { .. }
+        | Request::PutSetting { .. }
+        | Request::DeleteSetting { .. }
+        | Request::BackupBusiness { .. }
+        | Request::RestoreBusiness { .. } => MSG_ACK,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_page_wire_validation_and_cursor_bounds() {
+        let page = |cursor: u64| Request::SearchPage {
+            query: "摩托车".into(),
+            top_k: 20,
+            filters: vec![],
+            cursor,
+        };
+        assert_eq!(message_type_of_request(&page(3)), MSG_SEARCH_PAGE);
+        assert_eq!(expected_response_type(&page(3)), MSG_SEARCH_PAGE_FOUND);
+        // Boundary: cursor MAX..MAX+1 (§6.5).
+        assert_eq!(page(MAX_SEARCH_PAGE_CURSOR).validate(), Ok(()));
+        assert!(matches!(
+            page(MAX_SEARCH_PAGE_CURSOR + 1).validate(),
+            Err(crate::RequestValidationError::CursorTooDeep(_))
+        ));
+        // page size contract mirrors SearchReply.
+        let huge = Request::SearchPage {
+            query: "q".into(),
+            top_k: MAX_TOP_K + 1,
+            filters: vec![],
+            cursor: 0,
+        };
+        assert!(matches!(
+            huge.validate(),
+            Err(crate::RequestValidationError::TopKTooLarge(_))
+        ));
+        // Wire roundtrip keeps next_cursor typing.
+        let resp = Response::SearchPageFound {
+            generation: 9,
+            hits: vec![],
+            next_cursor: Some(40),
+        };
+        assert_eq!(message_type_of_response(&resp), MSG_SEARCH_PAGE_FOUND);
+        let bytes = postcard::to_allocvec(&resp).unwrap();
+        assert_eq!(postcard::from_bytes::<Response>(&bytes).unwrap(), resp);
+    }
+
+    #[test]
+    fn cancel_search_wire_validation_and_id_bounds() {
+        assert_eq!(
+            message_type_of_request(&Request::CancelSearch { request_id: 5 }),
+            MSG_CANCEL_SEARCH
+        );
+        assert_eq!(
+            expected_response_type(&Request::CancelSearch { request_id: 5 }),
+            MSG_ACK
+        );
+        assert_eq!(
+            Request::CancelSearch { request_id: 0 }.validate(),
+            Err(RequestValidationError::InvalidId(0))
+        );
+        // request_id is the §8.3 frame id space, not identity-capped.
+        let max_id = u64::MAX;
+        assert_eq!(
+            Request::CancelSearch { request_id: max_id }.validate(),
+            Ok(())
+        );
+        let bytes = postcard::to_allocvec(&Request::CancelSearch { request_id: max_id }).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<Request>(&bytes).unwrap(),
+            Request::CancelSearch { request_id: max_id }
+        );
+    }
+
+    #[test]
+    fn capabilities_wire_roundtrip() {
+        let resp = Response::CapabilitiesList {
+            capabilities: vec!["stream".into(), "filters".into()],
+        };
+        assert_eq!(message_type_of_response(&resp), MSG_CAPABILITIES_LIST);
+        let bytes = postcard::to_allocvec(&resp).unwrap();
+        assert_eq!(postcard::from_bytes::<Response>(&bytes).unwrap(), resp);
+        assert_eq!(
+            message_type_of_request(&Request::Capabilities),
+            MSG_CAPABILITIES
+        );
+        assert_eq!(
+            expected_response_type(&Request::Capabilities),
+            MSG_CAPABILITIES_LIST
+        );
+        assert_eq!(Request::Capabilities.validate(), Ok(()));
+    }
+
+    #[test]
+    fn business_backup_restore_wire_and_validation() {
+        for req in [
+            Request::BackupBusiness {
+                path: "_tmp/backup/business.db.bak".into(),
+            },
+            Request::RestoreBusiness {
+                path: "_tmp/backup/business.db.bak".into(),
+            },
+        ] {
+            let bytes = postcard::to_allocvec(&req).unwrap();
+            assert_eq!(postcard::from_bytes::<Request>(&bytes).unwrap(), req);
+            assert_eq!(req.validate(), Ok(()));
+        }
+        assert_eq!(
+            message_type_of_request(&Request::BackupBusiness { path: "x".into() }),
+            MSG_BUSINESS_BACKUP
+        );
+        assert_eq!(
+            message_type_of_request(&Request::RestoreBusiness { path: "x".into() }),
+            MSG_BUSINESS_RESTORE
+        );
+        assert_eq!(
+            expected_response_type(&Request::BackupBusiness { path: "x".into() }),
+            MSG_ACK
+        );
+        for bad in [
+            Request::BackupBusiness {
+                path: String::new(),
+            },
+            Request::RestoreBusiness {
+                path: " ".repeat(MAX_PATH_LEN + 1),
+            },
+        ] {
+            assert!(bad.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn search_filtered_wire_validation_and_filter_bounds() {
+        let req = Request::SearchFiltered {
+            query: "摩托车".into(),
+            top_k: 20,
+            filters: vec![
+                SearchFilter::Extension("mp4".into()),
+                SearchFilter::Extension("pdf".into()),
+            ],
+        };
+        assert_eq!(message_type_of_request(&req), MSG_SEARCH_FILTERED);
+        assert_eq!(expected_response_type(&req), MSG_SEARCH_REPLY);
+        let bytes = postcard::to_allocvec(&req).unwrap();
+        assert_eq!(postcard::from_bytes::<Request>(&bytes).unwrap(), req);
+        assert_eq!(req.validate(), Ok(()));
+
+        let too_many = Request::SearchFiltered {
+            query: "x".into(),
+            top_k: 1,
+            filters: vec![SearchFilter::Extension("txt".into()); MAX_SEARCH_FILTERS + 1],
+        };
+        assert_eq!(
+            too_many.validate(),
+            Err(RequestValidationError::TooManySearchFilters(
+                MAX_SEARCH_FILTERS + 1
+            ))
+        );
+        for extension in [
+            String::new(),
+            ".txt".into(),
+            "a/b".into(),
+            "a\\b".into(),
+            "a b".into(),
+            "a\nb".into(),
+            "x".repeat(MAX_EXTENSION_LEN + 1),
+        ] {
+            let bad = Request::SearchFiltered {
+                query: "x".into(),
+                top_k: 1,
+                filters: vec![SearchFilter::Extension(extension)],
+            };
+            assert!(bad.validate().is_err());
+        }
+        let boundary = Request::SearchFiltered {
+            query: "x".into(),
+            top_k: 1,
+            filters: vec![SearchFilter::Extension("x".repeat(MAX_EXTENSION_LEN))],
+        };
+        assert_eq!(boundary.validate(), Ok(()));
+    }
 
     #[test]
     fn message_types_are_distinct_stable_values() {
@@ -780,6 +1322,7 @@ mod tests {
                 object_docs: 99,
                 content_docs: 300,
                 pending_changes: 5,
+                heavy_pending: 3,
                 paused: false,
             },
         };
@@ -975,6 +1518,156 @@ mod tests {
     }
 
     #[test]
+    fn business_projection_wire_and_validation() {
+        let requests = [
+            Request::PutCollection {
+                title: "电影".into(),
+                description: "摩托车".into(),
+            },
+            Request::DeleteCollection { id: 7 },
+            Request::PutSchedule {
+                title: "评审".into(),
+                starts_at_ms: 100,
+                ends_at_ms: Some(200),
+                note: "下午".into(),
+            },
+            Request::DeleteSchedule { id: 8 },
+            Request::PutSetting {
+                key: "theme".into(),
+                value: "dark".into(),
+            },
+            Request::DeleteSetting {
+                key: "theme".into(),
+            },
+        ];
+        let expected_types = [
+            MSG_PUT_COLLECTION,
+            MSG_DELETE_COLLECTION,
+            MSG_PUT_SCHEDULE,
+            MSG_DELETE_SCHEDULE,
+            MSG_PUT_SETTING,
+            MSG_DELETE_SETTING,
+        ];
+        assert_eq!(MSG_STREAM_BATCH + 1, MSG_PUT_COLLECTION);
+        assert_eq!(MSG_PUT_COLLECTION + 1, MSG_DELETE_COLLECTION);
+        assert_eq!(MSG_DELETE_COLLECTION + 1, MSG_PUT_SCHEDULE);
+        assert_eq!(MSG_PUT_SCHEDULE + 1, MSG_DELETE_SCHEDULE);
+        assert_eq!(MSG_DELETE_SCHEDULE + 1, MSG_PUT_SETTING);
+        assert_eq!(MSG_PUT_SETTING + 1, MSG_DELETE_SETTING);
+        for (request, msg_type) in requests.iter().zip(expected_types) {
+            assert_eq!(message_type_of_request(request), msg_type);
+            assert_eq!(expected_response_type(request), MSG_ACK);
+            let bytes = postcard::to_allocvec(request).unwrap();
+            assert_eq!(postcard::from_bytes::<Request>(&bytes).unwrap(), *request);
+            assert!(request.validate().is_ok(), "{request:?}");
+        }
+        for (left, right) in
+            (MSG_PING..=MSG_DELETE_SETTING).zip((MSG_PING + 1)..=MSG_DELETE_SETTING)
+        {
+            assert_ne!(left, right);
+        }
+
+        let max_label = "a".repeat(MAX_LABEL_LEN);
+        let max_text = "x".repeat(MAX_BUSINESS_TEXT_LEN);
+        assert!(
+            Request::PutCollection {
+                title: max_label.clone(),
+                description: max_text.clone(),
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(matches!(
+            Request::PutCollection {
+                title: max_label.clone(),
+                description: "x".repeat(MAX_BUSINESS_TEXT_LEN + 1),
+            }
+            .validate(),
+            Err(RequestValidationError::TextTooLarge(_))
+        ));
+        assert!(matches!(
+            Request::PutCollection {
+                title: "x".repeat(MAX_LABEL_LEN + 1),
+                description: max_text.clone(),
+            }
+            .validate(),
+            Err(RequestValidationError::LabelTooLong(_))
+        ));
+        assert!(matches!(
+            Request::PutCollection {
+                title: String::new(),
+                description: max_text.clone(),
+            }
+            .validate(),
+            Err(RequestValidationError::EmptyTitle)
+        ));
+        assert!(
+            Request::PutSetting {
+                key: max_label.clone(),
+                value: max_text.clone(),
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(matches!(
+            Request::PutSetting {
+                key: "k".repeat(MAX_LABEL_LEN + 1),
+                value: max_text.clone(),
+            }
+            .validate(),
+            Err(RequestValidationError::KeyTooLong(_))
+        ));
+        assert!(matches!(
+            Request::PutSetting {
+                key: String::new(),
+                value: max_text.clone(),
+            }
+            .validate(),
+            Err(RequestValidationError::EmptyKey)
+        ));
+        assert!(matches!(
+            Request::PutSetting {
+                key: "k".into(),
+                value: "x".repeat(MAX_BUSINESS_TEXT_LEN + 1),
+            }
+            .validate(),
+            Err(RequestValidationError::TextTooLarge(_))
+        ));
+        assert!(matches!(
+            Request::DeleteSetting { key: String::new() }.validate(),
+            Err(RequestValidationError::EmptyKey)
+        ));
+        assert!(matches!(
+            Request::PutSchedule {
+                title: "x".into(),
+                starts_at_ms: 100,
+                ends_at_ms: Some(99),
+                note: String::new(),
+            }
+            .validate(),
+            Err(RequestValidationError::InvalidScheduleRange)
+        ));
+        assert!(
+            Request::PutSchedule {
+                title: "x".into(),
+                starts_at_ms: 100,
+                ends_at_ms: Some(100),
+                note: max_text.clone(),
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(matches!(
+            Request::DeleteCollection { id: 0 }.validate(),
+            Err(RequestValidationError::InvalidId(0))
+        ));
+        assert!(matches!(
+            Request::DeleteSchedule { id: -1 }.validate(),
+            Err(RequestValidationError::InvalidId(-1))
+        ));
+    }
+
+    #[test]
     fn stream_batch_wire_roundtrip() {
         let hit = SearchHit {
             object_id: 0x88_00_00_00_01,
@@ -1001,5 +1694,170 @@ mod tests {
         let bytes = postcard::to_allocvec(&req).unwrap();
         let back: Request = postcard::from_bytes(&bytes).unwrap();
         assert_eq!(back, req);
+    }
+
+    #[test]
+    fn photo_preview_wire_and_validation() {
+        let req = Request::PhotoPreview {
+            path: "/photos/摩托车.jpg".into(),
+        };
+        assert_eq!(message_type_of_request(&req), MSG_PHOTO_PREVIEW);
+        assert_eq!(expected_response_type(&req), MSG_PHOTO_PREVIEW_PATH);
+        assert_eq!(MSG_PHOTO_PREVIEW, MSG_DELETE_SETTING + 1);
+        assert_eq!(MSG_PHOTO_PREVIEW_PATH, MSG_PHOTO_PREVIEW + 1);
+        let bytes = postcard::to_allocvec(&req).unwrap();
+        assert_eq!(postcard::from_bytes::<Request>(&bytes).unwrap(), req);
+
+        let resp = Response::PreviewPath {
+            path: "/data/previews/0000000000000001.jpg".into(),
+        };
+        assert_eq!(message_type_of_response(&resp), MSG_PHOTO_PREVIEW_PATH);
+        let bytes = postcard::to_allocvec(&resp).unwrap();
+        assert_eq!(postcard::from_bytes::<Response>(&bytes).unwrap(), resp);
+
+        assert!(matches!(
+            Request::PhotoPreview {
+                path: String::new()
+            }
+            .validate(),
+            Err(RequestValidationError::EmptyPath)
+        ));
+        assert!(matches!(
+            Request::PhotoPreview {
+                path: "a".repeat(MAX_PATH_LEN + 1)
+            }
+            .validate(),
+            Err(RequestValidationError::PathTooLong(_))
+        ));
+        assert!(
+            Request::PhotoPreview {
+                path: "a".repeat(MAX_PATH_LEN)
+            }
+            .validate()
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn photo_metadata_search_wire_and_validation() {
+        let req = Request::PhotoMetadataSearch {
+            root_id: 9,
+            capture_start_ms: Some(100),
+            capture_end_ms: Some(200),
+            gps_lat_e7: Some(312_300_000),
+            gps_lon_e7: Some(1_214_700_000),
+            radius_m: Some(10_000),
+            top_k: 3,
+        };
+        assert_eq!(message_type_of_request(&req), MSG_PHOTO_METADATA_SEARCH);
+        assert_eq!(expected_response_type(&req), MSG_PHOTO_METADATA_LIST);
+        assert_eq!(MSG_PHOTO_METADATA_SEARCH, MSG_PHOTO_PREVIEW_PATH + 1);
+        assert_eq!(MSG_PHOTO_METADATA_LIST, MSG_PHOTO_METADATA_SEARCH + 1);
+        let bytes = postcard::to_allocvec(&req).unwrap();
+        assert_eq!(postcard::from_bytes::<Request>(&bytes).unwrap(), req);
+
+        let resp = Response::PhotoMetadataList {
+            generation: 7,
+            hits: vec![SearchHit {
+                object_id: 1,
+                score: 100.0,
+                kind: "photo-metadata".into(),
+                name: "照片.jpg".into(),
+                path: "/photos/照片.jpg".into(),
+            }],
+        };
+        assert_eq!(message_type_of_response(&resp), MSG_PHOTO_METADATA_LIST);
+        let bytes = postcard::to_allocvec(&resp).unwrap();
+        assert_eq!(postcard::from_bytes::<Response>(&bytes).unwrap(), resp);
+
+        assert!(matches!(
+            Request::PhotoMetadataSearch {
+                root_id: 0,
+                capture_start_ms: Some(1),
+                capture_end_ms: None,
+                gps_lat_e7: None,
+                gps_lon_e7: None,
+                radius_m: None,
+                top_k: 1,
+            }
+            .validate(),
+            Err(RequestValidationError::EmptyPath)
+        ));
+        assert!(matches!(
+            Request::PhotoMetadataSearch {
+                root_id: 1,
+                capture_start_ms: Some(1),
+                capture_end_ms: None,
+                gps_lat_e7: None,
+                gps_lon_e7: None,
+                radius_m: None,
+                top_k: 0,
+            }
+            .validate(),
+            Err(RequestValidationError::TopKTooLarge(0))
+        ));
+        assert!(matches!(
+            Request::PhotoMetadataSearch {
+                root_id: 1,
+                capture_start_ms: None,
+                capture_end_ms: None,
+                gps_lat_e7: None,
+                gps_lon_e7: None,
+                radius_m: None,
+                top_k: 1,
+            }
+            .validate(),
+            Err(RequestValidationError::PhotoMetadataFilterRequired)
+        ));
+        assert!(matches!(
+            photo_date_request(Some(100), Some(99)).validate(),
+            Err(RequestValidationError::InvalidScheduleRange)
+        ));
+        assert!(matches!(
+            photo_gps_request(Some(0), None, Some(1)).validate(),
+            Err(RequestValidationError::PhotoMetadataFilterRequired)
+        ));
+        assert!(matches!(
+            photo_gps_request(Some(MAX_PHOTO_RADIUS_M), Some(900_000_001), Some(1)).validate(),
+            Err(RequestValidationError::InvalidGpsE7(900_000_001))
+        ));
+        assert!(matches!(
+            photo_gps_request(Some(MAX_PHOTO_RADIUS_M + 1), Some(1), Some(1)).validate(),
+            Err(RequestValidationError::InvalidPhotoRadius(_))
+        ));
+        assert!(photo_date_request(Some(100), Some(200)).validate().is_ok());
+        assert!(
+            photo_gps_request(Some(MAX_PHOTO_RADIUS_M), Some(1), Some(1))
+                .validate()
+                .is_ok()
+        );
+    }
+
+    fn photo_date_request(start_ms: Option<i64>, end_ms: Option<i64>) -> Request {
+        Request::PhotoMetadataSearch {
+            root_id: 1,
+            capture_start_ms: start_ms,
+            capture_end_ms: end_ms,
+            gps_lat_e7: None,
+            gps_lon_e7: None,
+            radius_m: None,
+            top_k: 1,
+        }
+    }
+
+    fn photo_gps_request(
+        radius_m: Option<u32>,
+        lat_e7: Option<i32>,
+        lon_e7: Option<i32>,
+    ) -> Request {
+        Request::PhotoMetadataSearch {
+            root_id: 1,
+            capture_start_ms: None,
+            capture_end_ms: None,
+            gps_lat_e7: lat_e7,
+            gps_lon_e7: lon_e7,
+            radius_m,
+            top_k: 1,
+        }
     }
 }

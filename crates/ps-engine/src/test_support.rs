@@ -224,6 +224,171 @@ macro_rules! timed_test {
     };
 }
 
+/// Minimal deterministic ZIP writer for container tests. Raw and packed
+/// payloads are retained together, so local headers and the central directory
+/// never disagree about sizes.
+#[cfg(test)]
+pub struct TestZipBuilder {
+    entries: Vec<TestZipEntry>,
+}
+
+#[cfg(test)]
+struct TestZipEntry {
+    name: String,
+    raw: Vec<u8>,
+    packed: Vec<u8>,
+    method: u16,
+    crc: u32,
+}
+
+#[cfg(test)]
+impl Default for TestZipBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+impl TestZipBuilder {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn add_stored(mut self, name: &str, raw: &[u8]) -> Self {
+        self.push(name.to_owned(), raw.to_vec(), raw.to_vec(), 0);
+        self
+    }
+
+    #[must_use]
+    pub fn add_raw_with_method(
+        mut self,
+        name: &str,
+        raw: &[u8],
+        packed: &[u8],
+        method: u16,
+    ) -> Self {
+        self.push(name.to_owned(), raw.to_vec(), packed.to_vec(), method);
+        self
+    }
+
+    #[must_use]
+    pub fn add_deflated(mut self, name: &str, raw: &[u8]) -> Self {
+        use std::io::Write;
+        let mut encoder =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(raw).expect("deflate input");
+        let packed = encoder.finish().expect("deflate finish");
+        self.push(name.to_owned(), raw.to_vec(), packed, 8);
+        self
+    }
+
+    fn push(&mut self, name: String, raw: Vec<u8>, packed: Vec<u8>, method: u16) {
+        let crc = crc32fast::hash(&raw);
+        self.entries.push(TestZipEntry {
+            name,
+            raw,
+            packed,
+            method,
+            crc,
+        });
+    }
+
+    #[must_use]
+    pub fn finish(self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut offsets = Vec::with_capacity(self.entries.len());
+        for entry in &self.entries {
+            offsets.push(bytes.len() as u64);
+            bytes.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            bytes.extend_from_slice(&20u16.to_le_bytes());
+            bytes.extend_from_slice(&0u16.to_le_bytes());
+            bytes.extend_from_slice(&entry.method.to_le_bytes());
+            bytes.extend_from_slice(&0u16.to_le_bytes());
+            bytes.extend_from_slice(&0u16.to_le_bytes());
+            bytes.extend_from_slice(&entry.crc.to_le_bytes());
+            bytes.extend_from_slice(&(entry.packed.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&(entry.raw.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&(entry.name.len() as u16).to_le_bytes());
+            bytes.extend_from_slice(&0u16.to_le_bytes());
+            bytes.extend_from_slice(entry.name.as_bytes());
+            bytes.extend_from_slice(&entry.packed);
+        }
+        let cd_offset = bytes.len();
+        let mut cd = Vec::new();
+        for (entry, offset) in self.entries.iter().zip(offsets.iter()) {
+            cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&entry.method.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&entry.crc.to_le_bytes());
+            cd.extend_from_slice(&(entry.packed.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(entry.raw.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(entry.name.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&(*offset as u32).to_le_bytes());
+            cd.extend_from_slice(entry.name.as_bytes());
+        }
+        let cd_size = cd.len();
+        bytes.extend_from_slice(&cd);
+        bytes.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&(self.entries.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(&(self.entries.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(&(cd_size as u32).to_le_bytes());
+        bytes.extend_from_slice(&(cd_offset as u32).to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes
+    }
+}
+
+/// Corrupts the first stored payload byte of a ZIP member. Used by container
+/// error tests without checking a binary fixture into the repository.
+#[cfg(test)]
+pub fn corrupt_test_zip_member(bytes: &mut [u8], member: &[u8]) {
+    let mut cursor = 0;
+    while let Some(offset) = bytes[cursor..]
+        .windows(4)
+        .position(|window| window == b"PK\x03\x04")
+    {
+        let position = cursor + offset;
+        cursor = position + 4;
+        if position + 30 > bytes.len() {
+            return;
+        }
+        let name_len = usize::from(u16::from_le_bytes([
+            bytes[position + 26],
+            bytes[position + 27],
+        ]));
+        let extra_len = usize::from(u16::from_le_bytes([
+            bytes[position + 28],
+            bytes[position + 29],
+        ]));
+        let name_start = position + 30;
+        let payload_start = name_start + name_len + extra_len;
+        if name_start + name_len > bytes.len() {
+            return;
+        }
+        if &bytes[name_start..name_start + name_len] == member {
+            if payload_start < bytes.len() {
+                bytes[payload_start] ^= 0x20;
+            }
+            return;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

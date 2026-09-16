@@ -72,6 +72,9 @@ enum Command {
     /// Lexical Top-K search (files + business notes).
     Search {
         query: Vec<String>,
+        /// Restrict to one file extension (repeat for OR).
+        #[arg(long = "ext", value_name = "EXT")]
+        extensions: Vec<String>,
         /// Number of results to fetch.
         #[arg(long, default_value_t = 20)]
         top_k: usize,
@@ -81,8 +84,27 @@ enum Command {
     /// Add a business note (title body…).
     Note {
         title: String,
-        #[arg(allow_hyphen_values = true, trailing_var_arg = true)]
-        body: Option<String>,
+        #[arg(
+            allow_hyphen_values = true,
+            num_args = 0..,
+            trailing_var_arg = true
+        )]
+        body: Option<Vec<String>>,
+    },
+    /// Manage business collections through the search projector.
+    Collection {
+        #[command(subcommand)]
+        action: CollectionAction,
+    },
+    /// Manage schedule entries through the search projector.
+    Schedule {
+        #[command(subcommand)]
+        action: ScheduleAction,
+    },
+    /// Manage searchable settings through the search projector.
+    Setting {
+        #[command(subcommand)]
+        action: SettingAction,
     },
     /// Manage indexed source roots.
     Roots {
@@ -131,10 +153,108 @@ enum Command {
         /// Row cap; defaults to a modest 100.
         top_k: Option<usize>,
     },
+    /// Render a bounded photo preview from the ingest preview cache.
+    Preview { path: String },
+    /// Search photo identity metadata by capture time and/or GPS radius.
+    Photos {
+        root_id: u64,
+        #[arg(long)]
+        after_ms: Option<i64>,
+        #[arg(long)]
+        before_ms: Option<i64>,
+        /// GPS centre as `lat_e7,lon_e7` integers.
+        #[arg(long)]
+        gps: Option<String>,
+        /// GPS radius in metres; required with `--gps`.
+        #[arg(long)]
+        radius_m: Option<u32>,
+        /// Top-k; defaults to 50.
+        top_k: Option<usize>,
+    },
+    /// Run a bounded query-latency benchmark through the daemon path.
+    Benchmark {
+        query: String,
+        /// Timed rounds (1..=10000); defaults to 20.
+        #[arg(long)]
+        rounds: Option<usize>,
+        /// Untimed warmup rounds (0..=10000); defaults to 3.
+        #[arg(long)]
+        warmup: Option<usize>,
+        /// Top-k per timed search; defaults to 20.
+        #[arg(long, default_value_t = 20)]
+        top_k: usize,
+    },
+    /// Report daemon protocol, indexing backlog, watcher, and ACL health.
+    Doctor,
+    /// Write a consistent business snapshot (VACUUM INTO) to PATH.
+    Backup { path: String },
+    /// Replace the live business DB with a snapshot; search projections
+    /// are rebuilt. Defaults to not deleting the source snapshot.
+    Restore { path: String },
+    /// List protocol capabilities the running daemon advertises.
+    Capabilities,
+    /// Cancel a still-running search issued under frame request-id ID
+    /// (§8.3.1). Use the id printed by the search it was sent on.
+    Cancel { request_id: u64 },
+    /// One page of a paged search (§7A.2). `--cursor` starts deeper;
+    /// the reply's `next_cursor` feeds the next call.
+    Page {
+        query: Vec<String>,
+        /// Hard extension filter, repeatable (OR semantics).
+        #[arg(long = "ext", value_name = "EXT")]
+        extensions: Vec<String>,
+        /// Page size (1..=10000); defaults to 20.
+        #[arg(long, default_value_t = 20)]
+        top_k: usize,
+        /// Zero-based offset into the current ranking; defaults to 0.
+        #[arg(long, default_value_t = 0)]
+        cursor: u64,
+    },
     /// Invalidate all scratch/index planes and reconcile from scratch.
     Pause,
     /// Resume background indexing after a pause.
     Resume,
+}
+
+#[derive(Subcommand)]
+enum CollectionAction {
+    Add {
+        title: String,
+        #[arg(
+            allow_hyphen_values = true,
+            num_args = 0..,
+            trailing_var_arg = true
+        )]
+        description: Option<Vec<String>>,
+    },
+    Delete {
+        id: i64,
+    },
+}
+
+#[derive(Subcommand)]
+enum ScheduleAction {
+    Add {
+        title: String,
+        starts_at_ms: i64,
+        #[arg(long)]
+        ends_at_ms: Option<i64>,
+        #[arg(
+            allow_hyphen_values = true,
+            num_args = 0..,
+            trailing_var_arg = true
+        )]
+        note: Option<Vec<String>>,
+    },
+    Delete {
+        id: i64,
+    },
+}
+
+#[derive(Subcommand)]
+enum SettingAction {
+    Set { key: String, value: String },
+    Delete { key: String },
 }
 
 #[derive(Subcommand)]
@@ -192,15 +312,31 @@ fn run(cli: Cli) -> anyhow::Result<String> {
             Response::Bye => Ok("daemon stopping".into()),
             _ => bail!("unexpected response to stop"),
         },
-        Command::Search { query, top_k } => {
+        Command::Search {
+            query,
+            extensions,
+            top_k,
+        } => {
             let joined = query.join(" ");
             if joined.is_empty() {
                 bail!("empty query");
             }
-            match conn.request(Request::Search {
-                query: joined,
-                top_k,
-            })? {
+            let request = if extensions.is_empty() {
+                Request::Search {
+                    query: joined,
+                    top_k,
+                }
+            } else {
+                Request::SearchFiltered {
+                    query: joined,
+                    top_k,
+                    filters: extensions
+                        .into_iter()
+                        .map(|ext| ps_ipc::SearchFilter::Extension(ext.to_ascii_lowercase()))
+                        .collect(),
+                }
+            };
+            match conn.request(request)? {
                 Response::SearchFound { generation, hits } => {
                     let mut out = format!("generation={generation} n={}\n", hits.len());
                     for hit in hits {
@@ -219,6 +355,54 @@ fn run(cli: Cli) -> anyhow::Result<String> {
                 _ => bail!("unexpected response to search"),
             }
         }
+        Command::Page {
+            query,
+            extensions,
+            top_k,
+            cursor,
+        } => {
+            let joined = query.join(" ");
+            if joined.is_empty() {
+                bail!("empty query");
+            }
+            let request = Request::SearchPage {
+                query: joined,
+                top_k,
+                filters: extensions
+                    .into_iter()
+                    .map(|ext| ps_ipc::SearchFilter::Extension(ext.to_ascii_lowercase()))
+                    .collect(),
+                cursor,
+            };
+            match conn.request(request)? {
+                Response::SearchPageFound {
+                    generation,
+                    hits,
+                    next_cursor,
+                } => {
+                    let mut out = format!(
+                        "generation={generation} n={} next_cursor={}\n",
+                        hits.len(),
+                        next_cursor
+                            .map(|c| c.to_string())
+                            .unwrap_or_else(|| "-".into())
+                    );
+                    for hit in hits {
+                        out.push_str(&format!(
+                            "[{}] #{:x} {:>8.4} {}\n      {}\n",
+                            hit.kind,
+                            hit.object_id,
+                            hit.score,
+                            hit.name.replace('\n', " "),
+                            hit.path.replace('\n', " "),
+                        ));
+                    }
+                    Ok(out)
+                }
+                Response::Error { message } => bail!("page rejected: {message}"),
+                _ => bail!("unexpected response to page"),
+            }
+        }
         Command::Index { root } => match conn.request(Request::ScanRoot { root: root.clone() })? {
             Response::ScanDone { files, root } => Ok(format!("indexed {files} files under {root}")),
             Response::Error { message } => bail!("scan rejected: {message}"),
@@ -227,13 +411,56 @@ fn run(cli: Cli) -> anyhow::Result<String> {
         Command::Note { title, body } => {
             match conn.request(Request::PutNote {
                 title,
-                body: body.unwrap_or_default(),
+                body: body.map(|parts| parts.join(" ")).unwrap_or_default(),
             })? {
                 Response::NoteStored { id } => Ok(format!("note #{id} stored")),
                 Response::Error { message } => bail!("note rejected: {message}"),
                 _ => bail!("unexpected response to note"),
             }
         }
+        Command::Collection { action } => match action {
+            CollectionAction::Add { title, description } => {
+                let response = conn.request(Request::PutCollection {
+                    title,
+                    description: description.map(|parts| parts.join(" ")).unwrap_or_default(),
+                })?;
+                ack_text(response, "collection add")
+            }
+            CollectionAction::Delete { id } => ack_text(
+                conn.request(Request::DeleteCollection { id })?,
+                "collection delete",
+            ),
+        },
+        Command::Schedule { action } => match action {
+            ScheduleAction::Add {
+                title,
+                starts_at_ms,
+                ends_at_ms,
+                note,
+            } => {
+                let response = conn.request(Request::PutSchedule {
+                    title,
+                    starts_at_ms,
+                    ends_at_ms,
+                    note: note.map(|parts| parts.join(" ")).unwrap_or_default(),
+                })?;
+                ack_text(response, "schedule add")
+            }
+            ScheduleAction::Delete { id } => ack_text(
+                conn.request(Request::DeleteSchedule { id })?,
+                "schedule delete",
+            ),
+        },
+        Command::Setting { action } => match action {
+            SettingAction::Set { key, value } => ack_text(
+                conn.request(Request::PutSetting { key, value })?,
+                "setting set",
+            ),
+            SettingAction::Delete { key } => ack_text(
+                conn.request(Request::DeleteSetting { key })?,
+                "setting delete",
+            ),
+        },
         Command::Roots { action } => match action {
             RootsAction::Add { root, label } => {
                 let label = label.unwrap_or_else(|| {
@@ -344,6 +571,133 @@ fn run(cli: Cli) -> anyhow::Result<String> {
             Response::Error { message } => bail!("video-similar rejected: {message}"),
             _ => bail!("unexpected response to video-similar"),
         },
+        Command::Preview { path } => match conn.request(Request::PhotoPreview { path })? {
+            Response::PreviewPath { path } => Ok(format!("preview: {path}")),
+            Response::Error { message } => bail!("preview rejected: {message}"),
+            _ => bail!("unexpected response to preview"),
+        },
+        Command::Photos {
+            root_id,
+            after_ms,
+            before_ms,
+            gps,
+            radius_m,
+            top_k,
+        } => {
+            let (gps_lat_e7, gps_lon_e7) = parse_gps_e7(gps.as_deref())?;
+            match conn.request(Request::PhotoMetadataSearch {
+                root_id,
+                capture_start_ms: after_ms,
+                capture_end_ms: before_ms,
+                gps_lat_e7,
+                gps_lon_e7,
+                radius_m,
+                top_k: top_k.unwrap_or(50),
+            })? {
+                Response::PhotoMetadataList { hits, .. } => Ok(format_photo_metadata(&hits)),
+                Response::Error { message } => bail!("photo metadata search rejected: {message}"),
+                _ => bail!("unexpected response to photo metadata search"),
+            }
+        }
+        Command::Benchmark {
+            query,
+            rounds,
+            warmup,
+            top_k,
+        } => {
+            if query.is_empty() {
+                bail!("empty query");
+            }
+            let rounds = rounds.unwrap_or(BENCHMARK_DEFAULT_ROUNDS);
+            let warmup = warmup.unwrap_or(BENCHMARK_DEFAULT_WARMUP);
+            validate_benchmark_requests("benchmark rounds", rounds)?;
+            validate_benchmark_requests("benchmark warmup", warmup)?;
+            if rounds == 0 {
+                bail!("benchmark rounds must be at least 1");
+            }
+            if top_k == 0 || top_k > ps_ipc::MAX_TOP_K {
+                bail!("benchmark top_k must be 1..={}", ps_ipc::MAX_TOP_K);
+            }
+            for _ in 0..warmup {
+                run_benchmark_round(&mut conn, &query, top_k)?;
+            }
+            let mut samples = Vec::with_capacity(rounds);
+            let mut generation = 0;
+            let mut last_hits = 0;
+            for _ in 0..rounds {
+                let (elapsed, response_generation, response_hits) =
+                    run_benchmark_round(&mut conn, &query, top_k)?;
+                samples.push(elapsed);
+                generation = response_generation;
+                last_hits = response_hits;
+            }
+            Ok(format_benchmark(
+                sanitize_cli_text(&query),
+                &samples,
+                generation,
+                last_hits,
+            ))
+        }
+        Command::Doctor => {
+            let ping = conn.request(Request::Ping {
+                client_version: Engine::version().to_owned(),
+            })?;
+            let ping_text = match ping {
+                Response::Pong {
+                    server_version,
+                    protocol_major,
+                    protocol_minor,
+                } => format!(
+                    "daemon ok server={server_version} protocol={protocol_major}.{protocol_minor}"
+                ),
+                Response::Error { message } => bail!("doctor ping rejected: {message}"),
+                _ => bail!("unexpected response to doctor ping"),
+            };
+            let status_text = match conn.request(Request::Status)? {
+                Response::Status {
+                    server_version,
+                    uptime_ms,
+                } => format!("status server={server_version} uptime_ms={uptime_ms}"),
+                Response::Error { message } => bail!("doctor status rejected: {message}"),
+                _ => bail!("unexpected response to doctor status"),
+            };
+            let roots_text = match conn.request(Request::ListRoots)? {
+                Response::RootList { roots } => format_roots(&roots),
+                Response::Error { message } => bail!("doctor roots rejected: {message}"),
+                _ => bail!("unexpected response to doctor roots"),
+            };
+            let index_status = match conn.request(Request::IndexStatus)? {
+                Response::IndexInfo { status } => status,
+                Response::Error { message } => bail!("doctor index status rejected: {message}"),
+                _ => bail!("unexpected response to doctor index status"),
+            };
+            let problems = doctor_problems(&index_status);
+            let summary = if problems.is_empty() {
+                "doctor ok".to_owned()
+            } else {
+                format!("doctor warn {}", problems.join(","))
+            };
+            let index_text = format_index_status(&index_status);
+            Ok(format!(
+                "{summary}\n{ping_text}\n{status_text}\n{roots_text}{index_text}"
+            ))
+        }
+        Command::Backup { path } => {
+            ack_text(conn.request(Request::BackupBusiness { path })?, "backup")
+        }
+        Command::Restore { path } => {
+            ack_text(conn.request(Request::RestoreBusiness { path })?, "restore")
+        }
+        Command::Capabilities => match conn.request(Request::Capabilities)? {
+            Response::CapabilitiesList { capabilities } => {
+                Ok(format!("capabilities: {}\n", capabilities.join(", ")))
+            }
+            _ => bail!("unexpected response to capabilities"),
+        },
+        Command::Cancel { request_id } => ack_text(
+            conn.request(Request::CancelSearch { request_id })?,
+            "cancel",
+        ),
         Command::Pause => match conn.request(Request::IndexControl {
             action: ps_ipc::IndexAction::Pause,
         })? {
@@ -361,6 +715,14 @@ fn run(cli: Cli) -> anyhow::Result<String> {
     }
 }
 
+fn ack_text(response: Response, command: &str) -> anyhow::Result<String> {
+    match response {
+        Response::Ack { message } => Ok(message),
+        Response::Error { message } => bail!("{command} rejected: {message}"),
+        _ => bail!("unexpected response to {command}"),
+    }
+}
+
 fn format_roots(roots: &[ps_ipc::RootInfo]) -> String {
     let mut out = format!("roots n={}\n", roots.len());
     for root in roots {
@@ -375,10 +737,41 @@ fn format_roots(roots: &[ps_ipc::RootInfo]) -> String {
     out
 }
 
+fn doctor_problems(status: &ps_ipc::IndexStatus) -> Vec<&'static str> {
+    let mut problems = Vec::new();
+    if status.paused {
+        problems.push("paused");
+    }
+    if status.pending_changes > 0 {
+        problems.push("pending");
+    }
+    if status.heavy_pending > 0 {
+        problems.push("heavy-pending");
+    }
+    if status.roots.iter().any(|root| root.needs_reconcile) {
+        problems.push("reconcile");
+    }
+    if status.roots.iter().any(|root| !root.watcher_alive) {
+        problems.push("watcher-down");
+    }
+    if status
+        .roots
+        .iter()
+        .any(|root| root.permission_denied_skipped > 0)
+    {
+        problems.push("permission-denied");
+    }
+    problems
+}
+
 fn format_index_status(status: &ps_ipc::IndexStatus) -> String {
     let mut out = format!(
-        "index paused={} object_docs={} content_docs={} pending={}\n",
-        status.paused, status.object_docs, status.content_docs, status.pending_changes
+        "index paused={} object_docs={} content_docs={} pending={} heavy={}\n",
+        status.paused,
+        status.object_docs,
+        status.content_docs,
+        status.pending_changes,
+        status.heavy_pending
     );
     let total_denied: u64 = status
         .roots
@@ -435,6 +828,22 @@ fn format_duplicates(hits: &[ps_ipc::SearchHit], label: &str) -> String {
     out
 }
 
+/// Photo metadata rows arrive sorted by the request filter's natural order
+/// (capture time or GPS distance); `score` carries that ordering value.
+fn format_photo_metadata(hits: &[ps_ipc::SearchHit]) -> String {
+    if hits.is_empty() {
+        return "no photos matching metadata filters\n".to_owned();
+    }
+    let mut out = format!("photo-metadata n={}\n", hits.len());
+    for hit in hits {
+        out.push_str(&format!(
+            "score={:.0} obj={} name={} path={}\n",
+            hit.score, hit.object_id, hit.name, hit.path
+        ));
+    }
+    out
+}
+
 /// Pair hits arrive flattened (score = pair distance): one line per half,
 /// grouped so a pair reads as A/B on consecutive lines.
 fn format_photo_dupes(hits: &[ps_ipc::SearchHit]) -> String {
@@ -454,6 +863,105 @@ fn format_photo_dupes(hits: &[ps_ipc::SearchHit]) -> String {
     out
 }
 
+const BENCHMARK_DEFAULT_ROUNDS: usize = 20;
+const BENCHMARK_DEFAULT_WARMUP: usize = 3;
+const BENCHMARK_MAX_REQUESTS: usize = 10_000;
+
+fn validate_benchmark_requests(label: &str, value: usize) -> anyhow::Result<()> {
+    if value > BENCHMARK_MAX_REQUESTS {
+        bail!("{label} must be 0..={BENCHMARK_MAX_REQUESTS}");
+    }
+    Ok(())
+}
+
+fn run_benchmark_round(
+    conn: &mut ps_ipc::Connection,
+    query: &str,
+    top_k: usize,
+) -> anyhow::Result<(std::time::Duration, u64, usize)> {
+    let started = std::time::Instant::now();
+    match conn.request(Request::Search {
+        query: query.to_owned(),
+        top_k,
+    })? {
+        Response::SearchFound { generation, hits } => {
+            Ok((started.elapsed(), generation, hits.len()))
+        }
+        Response::Error { message } => bail!("benchmark search rejected: {message}"),
+        _ => bail!("unexpected response to benchmark search"),
+    }
+}
+
+fn sanitize_cli_text(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| match ch {
+            '\n' | '\r' | '\t' => ' ',
+            '"' => '″',
+            _ if ch.is_control() => ' ',
+            other => other,
+        })
+        .collect()
+}
+
+fn format_benchmark(
+    query: String,
+    samples: &[std::time::Duration],
+    generation: u64,
+    last_hits: usize,
+) -> String {
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    format!(
+        "benchmark query=\"{query}\" n={} p50_ms={:.3} p95_ms={:.3} p99_ms={:.3} generation={generation} last_hits={last_hits}\n",
+        sorted.len(),
+        percentile_ms(&sorted, 50),
+        percentile_ms(&sorted, 95),
+        percentile_ms(&sorted, 99),
+    )
+}
+
+fn percentile_ms(sorted: &[std::time::Duration], percentile: usize) -> f64 {
+    let Some(index) = percentile_index(sorted.len(), percentile) else {
+        return 0.0;
+    };
+    sorted[index].as_secs_f64() * 1000.0
+}
+
+fn percentile_index(len: usize, percentile: usize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let rank = percentile
+        .saturating_mul(len)
+        .saturating_add(99)
+        .saturating_div(100);
+    Some(rank.saturating_sub(1).min(len.saturating_sub(1)))
+}
+
+fn parse_gps_e7(value: Option<&str>) -> anyhow::Result<(Option<i32>, Option<i32>)> {
+    let Some(value) = value else {
+        return Ok((None, None));
+    };
+    let mut parts = value.split(',');
+    let lat = parts
+        .next()
+        .filter(|v| !v.is_empty())
+        .context("gps needs lat_e7,lon_e7")?
+        .parse::<i32>()
+        .with_context(|| format!("invalid gps latitude e7: {value}"))?;
+    let lon = parts
+        .next()
+        .filter(|v| !v.is_empty())
+        .context("gps needs lat_e7,lon_e7")?
+        .parse::<i32>()
+        .with_context(|| format!("invalid gps longitude e7: {value}"))?;
+    if parts.next().is_some() {
+        bail!("gps must be lat_e7,lon_e7");
+    }
+    Ok((Some(lat), Some(lon)))
+}
+
 fn main() {
     let cli = Cli::parse();
     match run(cli) {
@@ -469,6 +977,248 @@ fn main() {
 mod tests {
     use super::*;
     use ps_ipc::RootStatus;
+
+    #[test]
+    fn business_cli_commands_parse() {
+        let cli = Cli::try_parse_from(["ps", "collection", "add", "movies", "motorcycle", "races"])
+            .expect("collection add");
+        assert!(matches!(
+            cli.command,
+            Command::Collection {
+                action: CollectionAction::Add {
+                    ref title,
+                    description: Some(ref description),
+                },
+            } if title == "movies" && description.join(" ") == "motorcycle races"
+        ));
+        let cli = Cli::try_parse_from([
+            "ps",
+            "schedule",
+            "add",
+            "meeting",
+            "100",
+            "--ends-at-ms",
+            "200",
+            "review",
+        ])
+        .expect("schedule add");
+        assert!(matches!(
+            cli.command,
+            Command::Schedule {
+                action: ScheduleAction::Add {
+                    starts_at_ms: 100,
+                    ends_at_ms: Some(200),
+                    note: Some(_),
+                    ref title,
+                },
+            } if title == "meeting"
+        ));
+        let cli =
+            Cli::try_parse_from(["ps", "setting", "delete", "theme"]).expect("setting delete");
+        assert!(matches!(
+            cli.command,
+            Command::Setting {
+                action: SettingAction::Delete { ref key },
+            } if key == "theme"
+        ));
+    }
+
+    #[test]
+    fn preview_command_parses_path() {
+        let cli = Cli::try_parse_from(["ps", "preview", "/photos/摩托车.jpg"]).expect("preview");
+        assert!(matches!(
+            cli.command,
+            Command::Preview { ref path } if path == "/photos/摩托车.jpg"
+        ));
+    }
+
+    #[test]
+    fn cancel_command_parses_request_id() {
+        let cli = Cli::try_parse_from(["ps", "cancel", "42"]).expect("cancel");
+        assert!(matches!(cli.command, Command::Cancel { request_id: 42 }));
+        // Parse-only: value semantics (request_id 0 invalid) live behind the wire.
+        assert!(Cli::try_parse_from(["ps", "cancel", "-3"]).is_err());
+        assert!(Cli::try_parse_from(["ps", "cancel", "abc"]).is_err());
+    }
+
+    #[test]
+    fn photos_command_parses_metadata_filters_and_gps_helper() {
+        let cli = Cli::try_parse_from([
+            "ps",
+            "photos",
+            "1",
+            "--after-ms",
+            "100",
+            "--before-ms",
+            "200",
+            "--gps",
+            "312300000,1214700000",
+            "--radius-m",
+            "5000",
+            "20",
+        ])
+        .expect("photos");
+        assert!(matches!(
+            cli.command,
+            Command::Photos {
+                root_id: 1,
+                after_ms: Some(100),
+                before_ms: Some(200),
+                gps: Some(ref gps),
+                radius_m: Some(5000),
+                top_k: Some(20),
+            } if gps == "312300000,1214700000"
+        ));
+        assert_eq!(
+            parse_gps_e7(Some("312300000,1214700000")).expect("gps"),
+            (Some(312_300_000), Some(1_214_700_000))
+        );
+        assert!(parse_gps_e7(Some("312300000")).is_err());
+        assert!(parse_gps_e7(Some("x,1")).is_err());
+        assert!(parse_gps_e7(Some("1,2,3")).is_err());
+    }
+
+    #[test]
+    fn search_command_parses_extension_filters() {
+        let cli = Cli::try_parse_from([
+            "ps",
+            "search",
+            "摩托车",
+            "--ext",
+            "MP4",
+            "--ext",
+            "pdf",
+            "书",
+        ])
+        .expect("filtered search");
+        let Command::Search {
+            ref query,
+            ref extensions,
+            top_k,
+        } = cli.command
+        else {
+            panic!("search command expected");
+        };
+        assert_eq!(query.join(" "), "摩托车 书");
+        assert_eq!(extensions, &["MP4".to_owned(), "pdf".to_owned()]);
+        assert_eq!(top_k, 20);
+    }
+
+    #[test]
+    fn page_command_parses_cursor_and_extensions() {
+        let cli = Cli::try_parse_from([
+            "ps",
+            "page",
+            "摩托车",
+            "--ext",
+            "jpg",
+            "--top-k",
+            "3",
+            "--cursor",
+            "7",
+        ])
+        .expect("page");
+        let Command::Page {
+            ref query,
+            ref extensions,
+            top_k,
+            cursor,
+        } = cli.command
+        else {
+            panic!("page command expected");
+        };
+        assert_eq!(query.join(" "), "摩托车");
+        assert_eq!(extensions, &["jpg"]);
+        assert_eq!(top_k, 3);
+        assert_eq!(cursor, 7);
+        // Cursor 0 is the default first page; top_k must be positive here.
+        let cli = Cli::try_parse_from(["ps", "page", "mp4"]).expect("default page");
+        let Command::Page { top_k, cursor, .. } = cli.command else {
+            panic!("page command expected");
+        };
+        assert_eq!(top_k, 20);
+        assert_eq!(cursor, 0);
+    }
+
+    #[test]
+    fn benchmark_doctor_commands_parse_and_percentiles_bound() {
+        let cli = Cli::try_parse_from([
+            "ps",
+            "benchmark",
+            "摩托车",
+            "--rounds",
+            "1",
+            "--warmup",
+            "0",
+            "--top-k",
+            "3",
+        ])
+        .expect("benchmark");
+        assert!(matches!(
+            cli.command,
+            Command::Benchmark {
+                ref query,
+                rounds: Some(1),
+                warmup: Some(0),
+                top_k: 3,
+            } if query == "摩托车"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["ps", "doctor"])
+                .expect("doctor")
+                .command,
+            Command::Doctor
+        ));
+        assert!(validate_benchmark_requests("rounds", 0).is_ok());
+        assert!(validate_benchmark_requests("rounds", BENCHMARK_MAX_REQUESTS).is_ok());
+        assert!(validate_benchmark_requests("rounds", BENCHMARK_MAX_REQUESTS + 1).is_err());
+        assert_eq!(percentile_index(0, 50), None);
+        assert_eq!(percentile_index(1, 0), Some(0));
+        assert_eq!(percentile_index(100, 1), Some(0));
+        assert_eq!(percentile_index(100, 50), Some(49));
+        assert_eq!(percentile_index(100, 99), Some(98));
+        assert_eq!(percentile_index(100, 100), Some(99));
+        let samples = (0..10)
+            .map(std::time::Duration::from_millis)
+            .collect::<Vec<_>>();
+        let text = format_benchmark(sanitize_cli_text("猫\n\"x"), &samples, 42, 7);
+        assert!(
+            text.contains("benchmark query=\"猫 ″x\" n=10 p50_ms=4.000 p95_ms=9.000 p99_ms=9.000"),
+            "{text}"
+        );
+        assert!(text.contains("generation=42 last_hits=7"), "{text}");
+    }
+
+    #[test]
+    fn ack_text_maps_responses() {
+        assert_eq!(
+            ack_text(
+                Response::Ack {
+                    message: "ok".into()
+                },
+                "x"
+            )
+            .expect("ok"),
+            "ok"
+        );
+        assert_eq!(
+            ack_text(
+                Response::Error {
+                    message: "bad".into()
+                },
+                "x"
+            )
+            .expect_err("err")
+            .to_string(),
+            "x rejected: bad"
+        );
+        assert_eq!(
+            ack_text(Response::Bye, "x")
+                .expect_err("unexpected")
+                .to_string(),
+            "unexpected response to x"
+        );
+    }
 
     #[test]
     fn format_roots_lists_every_root() {
@@ -501,6 +1251,46 @@ mod tests {
     }
 
     #[test]
+    fn doctor_problems_reports_healthy_and_degraded_states() {
+        let mut status = ps_ipc::IndexStatus {
+            roots: vec![RootStatus {
+                id: 1,
+                path: "/data".into(),
+                enabled: true,
+                needs_reconcile: false,
+                indexed_files: 1,
+                watcher_alive: true,
+                permission_denied_skipped: 0,
+                hash_reuses: 0,
+                hash_computes: 1,
+            }],
+            object_docs: 1,
+            content_docs: 1,
+            pending_changes: 0,
+            heavy_pending: 0,
+            paused: false,
+        };
+        assert!(doctor_problems(&status).is_empty());
+        status.paused = true;
+        status.pending_changes = 1;
+        status.heavy_pending = 1;
+        status.roots[0].needs_reconcile = true;
+        status.roots[0].watcher_alive = false;
+        status.roots[0].permission_denied_skipped = 2;
+        assert_eq!(
+            doctor_problems(&status),
+            vec![
+                "paused",
+                "pending",
+                "heavy-pending",
+                "reconcile",
+                "watcher-down",
+                "permission-denied"
+            ]
+        );
+    }
+
+    #[test]
     fn format_index_status_prints_flags_and_counts() {
         let status = ps_ipc::IndexStatus {
             roots: vec![RootStatus {
@@ -517,11 +1307,13 @@ mod tests {
             object_docs: 41_997,
             content_docs: 100_000,
             pending_changes: 12,
+            heavy_pending: 7,
             paused: true,
         };
         let text = format_index_status(&status);
         assert!(text.contains("paused=true"), "{text}");
         assert!(text.contains("pending=12"), "{text}");
+        assert!(text.contains("heavy=7"), "{text}");
         assert!(
             text.contains(
                 "#3 \u{21bb}yes \u{1F916}-- files=41997 denied=7 hashes=34c/12r path=/sync/tax"
@@ -550,6 +1342,7 @@ mod tests {
             object_docs: 5,
             content_docs: 5,
             pending_changes: 0,
+            heavy_pending: 0,
             paused: false,
         };
         let text = format_index_status(&status);
@@ -600,5 +1393,23 @@ mod tests {
         // odd halves (server contract violation) never panic, stay silent
         let odd = vec![hit(1, 0.0, "a.jpg", "/p/a.jpg")];
         assert_eq!(format_photo_dupes(&odd), "no suspected photo duplicates\n");
+    }
+
+    #[test]
+    fn format_photo_metadata_prints_score_and_empty_sentence() {
+        let hits = vec![ps_ipc::SearchHit {
+            object_id: 7,
+            score: 42.4,
+            kind: "photo-metadata".into(),
+            name: "摩托车.jpg".into(),
+            path: "/photos/摩托车.jpg".into(),
+        }];
+        let text = format_photo_metadata(&hits);
+        assert!(text.contains("photo-metadata n=1"), "{text}");
+        assert!(text.contains("score=42 obj=7 name=摩托车.jpg"), "{text}");
+        assert_eq!(
+            format_photo_metadata(&[]),
+            "no photos matching metadata filters\n"
+        );
     }
 }

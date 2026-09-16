@@ -339,6 +339,10 @@ impl eframe::App for App {
                 // streaming wire variant (ADR-IPC-WIRE-002) has no GUI
                 // surface yet — accept and ignore to stay exhaustive.
                 Response::StreamBatch { .. } => {}
+                Response::PreviewPath { .. } => {}
+                Response::PhotoMetadataList { .. } => {}
+                Response::CapabilitiesList { .. } => {}
+                Response::SearchPageFound { .. } => {}
             }
         }
         egui::CentralPanel::default().show(ui, |ui| {

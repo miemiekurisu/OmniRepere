@@ -10,7 +10,7 @@ use std::path::Path;
 use rusqlite::Connection;
 
 /// Current schema version; every incompatible change requires a migration fn.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 pub type Result<T> = std::result::Result<T, BusinessError>;
 
@@ -62,11 +62,17 @@ pub struct SourceRoot {
     pub enabled: bool,
 }
 
+pub struct Setting {
+    pub id: i64,
+    pub key: String,
+    pub value: String,
+}
+
 pub struct BusinessStore {
     conn: Connection,
 }
 
-const SCHEMA_V1: &str = "
+const SCHEMA_V2: &str = "
 CREATE TABLE notes (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     title         TEXT NOT NULL,
@@ -97,7 +103,8 @@ CREATE TABLE schedule_entries (
     note         TEXT NOT NULL
 );
 CREATE TABLE settings (
-    key   TEXT PRIMARY KEY,
+    id    INTEGER PRIMARY KEY AUTOINCREMENT,
+    key   TEXT NOT NULL UNIQUE,
     value TEXT NOT NULL
 );
 CREATE TABLE source_roots (
@@ -109,6 +116,17 @@ CREATE TABLE source_roots (
 CREATE INDEX idx_schedule_starts ON schedule_entries (starts_at_ms);
 CREATE INDEX idx_notes_updated ON notes (updated_at_ms);
 CREATE INDEX idx_bookmarks_updated ON bookmarks (updated_at_ms);
+";
+
+const MIGRATE_V1_TO_V2: &str = "
+CREATE TABLE settings_new (
+    id    INTEGER PRIMARY KEY AUTOINCREMENT,
+    key   TEXT NOT NULL UNIQUE,
+    value TEXT NOT NULL
+);
+INSERT INTO settings_new (id, key, value) SELECT rowid, key, value FROM settings;
+DROP TABLE settings;
+ALTER TABLE settings_new RENAME TO settings;
 ";
 
 fn open_connection(file: &Path) -> Result<Connection> {
@@ -144,12 +162,24 @@ impl BusinessStore {
                 "business db schema version {current} is newer than supported {SCHEMA_VERSION}"
             )));
         }
-        if current == SCHEMA_VERSION {
-            return Ok(());
+        let mut version = current;
+        if version == 0 {
+            self.conn.execute_batch(&format!(
+                "BEGIN; {SCHEMA_V2} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+            ))?;
+            version = 2;
         }
-        self.conn.execute_batch(&format!(
-            "BEGIN; {SCHEMA_V1} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
-        ))?;
+        if version == 1 {
+            self.conn.execute_batch(&format!(
+                "BEGIN; {MIGRATE_V1_TO_V2} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+            ))?;
+            version = 2;
+        }
+        if version != SCHEMA_VERSION {
+            return Err(BusinessError::Validation(format!(
+                "business db schema version {current} cannot reach supported {SCHEMA_VERSION}"
+            )));
+        }
         Ok(())
     }
 
@@ -326,6 +356,7 @@ impl BusinessStore {
         ends_at_ms: Option<i64>,
         note: &str,
     ) -> Result<i64> {
+        validate_non_empty("schedule title", title)?;
         if let Some(end) = ends_at_ms
             && end < starts_at_ms
         {
@@ -366,6 +397,23 @@ impl BusinessStore {
             .map_err(BusinessError::from)
     }
 
+    pub fn list_schedule_entries(&self) -> Result<Vec<ScheduleEntry>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, title, starts_at_ms, ends_at_ms, note FROM schedule_entries ORDER BY starts_at_ms, id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(ScheduleEntry {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                starts_at_ms: row.get(2)?,
+                ends_at_ms: row.get(3)?,
+                note: row.get(4)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(BusinessError::from)
+    }
+
     pub fn delete_schedule_entry(&self, id: i64) -> Result<bool> {
         let changed = self
             .conn
@@ -375,14 +423,22 @@ impl BusinessStore {
 
     // ---- settings ----
 
-    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<i64> {
         validate_non_empty("setting key", key)?;
         self.conn.execute(
             "INSERT INTO settings (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             rusqlite::params![key, value],
         )?;
-        Ok(())
+        self.get_setting_id(key)
+    }
+
+    pub fn get_setting_id(&self, key: &str) -> Result<i64> {
+        self.conn
+            .query_row("SELECT id FROM settings WHERE key = ?1", [key], |row| {
+                row.get(0)
+            })
+            .map_err(BusinessError::from)
     }
 
     pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
@@ -394,6 +450,31 @@ impl BusinessStore {
             Some(row) => row.map(Some).map_err(BusinessError::from),
             None => Ok(None),
         }
+    }
+
+    pub fn list_settings(&self) -> Result<Vec<Setting>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, key, value FROM settings ORDER BY id")?;
+        let rows = stmt.query_map([], |row| {
+            Ok(Setting {
+                id: row.get(0)?,
+                key: row.get(1)?,
+                value: row.get(2)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(BusinessError::from)
+    }
+
+    pub fn delete_setting(&self, key: &str) -> Result<Option<i64>> {
+        if self.get_setting(key)?.is_none() {
+            return Ok(None);
+        }
+        let id = self.get_setting_id(key)?;
+        self.conn
+            .execute("DELETE FROM settings WHERE key = ?1", [key])?;
+        Ok(Some(id))
     }
 
     // ---- source roots ----
@@ -588,27 +669,84 @@ mod tests {
     #[test]
     fn schedule_end_before_start_rejected() {
         let store = BusinessStore::in_memory().unwrap();
+        assert!(store.add_schedule_entry("", 100, None, "").is_err());
         assert!(store.add_schedule_entry("x", 100, Some(99), "").is_err());
         let id = store.add_schedule_entry("x", 100, Some(200), "").unwrap();
-        assert!(store.add_schedule_entry("p", 100, None, "").is_ok());
+        assert!(store.add_schedule_entry("p", 50, None, "").is_ok());
         let range = store.list_schedule_entries_between(50, 150).unwrap();
         assert_eq!(range.len(), 2, "point entries count as active at start");
-        assert_eq!(range[0].starts_at_ms, 100);
-        assert_eq!(range[0].ends_at_ms, Some(200));
+        assert_eq!(range[0].starts_at_ms, 50);
+        assert_eq!(range[1].ends_at_ms, Some(200));
+        assert!(store.list_schedule_entries_between(200, 100).is_err());
+        assert_eq!(store.list_schedule_entries().unwrap().len(), 2);
         assert!(store.delete_schedule_entry(id).unwrap());
+        assert_eq!(store.list_schedule_entries().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn migration_v1_preserves_setting_ids() {
+        let dir = tmp_run_dir("settings-v1-to-v2");
+        let file = dir.join("business.db");
+        {
+            let raw = Connection::open(&file).unwrap();
+            raw.execute_batch(
+                "BEGIN;
+                 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO settings (key, value) VALUES ('theme', 'dark'), ('locale', 'zh-CN');
+                 PRAGMA user_version = 1;
+                 COMMIT;",
+            )
+            .unwrap();
+        }
+        let store = BusinessStore::open(&file).unwrap();
+        let settings = store.list_settings().unwrap();
+        assert_eq!(
+            settings
+                .iter()
+                .map(|setting| (setting.id, setting.key.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(1, "theme"), (2, "locale")]
+        );
+        let version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(store.set_setting("extra", "x").unwrap(), 3);
     }
 
     #[test]
     fn settings_upsert() {
         let store = BusinessStore::in_memory().unwrap();
         assert!(store.get_setting("missing").unwrap().is_none());
-        store.set_setting("theme", "dark").unwrap();
-        store.set_setting("theme", "light").unwrap();
+        let id = store.set_setting("theme", "dark").unwrap();
+        assert_eq!(id, store.get_setting_id("theme").unwrap());
+        let id2 = store.set_setting("theme", "light").unwrap();
+        assert_eq!(id, id2, "upsert keeps the row identity");
         assert_eq!(
             store.get_setting("theme").unwrap().as_deref(),
             Some("light")
         );
         assert!(store.set_setting("", "v").is_err());
+    }
+
+    #[test]
+    fn settings_list_and_delete_return_row_identity() {
+        let store = BusinessStore::in_memory().unwrap();
+        let id = store.set_setting("theme", "dark").unwrap();
+        store.set_setting("locale", "zh-CN").unwrap();
+        let settings = store.list_settings().unwrap();
+        assert_eq!(settings.len(), 2);
+        assert_eq!(settings[0].id, id);
+        assert_eq!(settings[0].key, "theme");
+        assert_eq!(settings[1].value, "zh-CN");
+        assert_eq!(store.delete_setting("locale").unwrap(), Some(id + 1));
+        assert_eq!(store.delete_setting("locale").unwrap(), None);
+        assert_eq!(store.list_settings().unwrap().len(), 1);
+        assert!(matches!(
+            store.get_setting_id("missing"),
+            Err(BusinessError::Sqlite(_))
+        ));
     }
 
     #[test]

@@ -15,8 +15,8 @@ use thiserror::Error;
 
 /// Bumped on any extraction-incompatible change; stale extractions are then
 /// recomputed lazily (doc §59 parser version tracking). v2 added OOXML
-/// (docx/pptx/xlsx) containers.
-pub const PARSER_VERSION: u32 = 2;
+/// (docx/pptx/xlsx) containers. v3 added born-digital PDF extraction and EPUB.
+pub const PARSER_VERSION: u32 = 3;
 
 /// File kinds handled by the built-in plain/text renderer.
 ///
@@ -33,6 +33,8 @@ pub const PLAINTEXT_EXTENSIONS: [&str; 6] = ["txt", "md", "log", "htm", "html", 
 pub fn supported_extensions() -> Vec<&'static str> {
     let mut all = PLAINTEXT_EXTENSIONS.to_vec();
     all.extend(crate::office::OFFICE_FORMATS.iter().map(|f| f.ext));
+    all.push("pdf");
+    all.push("epub");
     all
 }
 
@@ -59,6 +61,10 @@ pub enum ContentError {
     Config(String),
     #[error("office container: {0}")]
     Office(#[from] crate::office::OfficeError),
+    #[error("pdf: {0}")]
+    Pdf(#[from] crate::pdf::PdfError),
+    #[error("ebook: {0}")]
+    Ebook(#[from] crate::ebook::EbookError),
 }
 
 pub struct Extracted {
@@ -78,6 +84,8 @@ pub struct Extracted {
 pub fn ext_supported(ext: &str) -> bool {
     let lowered = ext.to_ascii_lowercase();
     PLAINTEXT_EXTENSIONS.contains(&lowered.as_str())
+        || lowered == "pdf"
+        || lowered == "epub"
         || crate::office::format_for(&lowered).is_some()
 }
 
@@ -97,16 +105,25 @@ pub fn extract(path: &Path, ext: &str, limits: &ContentLimits) -> Result<Extract
     if truncated {
         bytes.truncate(usize::try_from(limits.max_file_bytes).unwrap_or(usize::MAX));
     }
-    let text = String::from_utf8_lossy(&bytes);
     let lowered = ext.to_ascii_lowercase();
     let (plain, text_truncated) = if lowered == "htm" || lowered == "html" {
+        let text = String::from_utf8_lossy(&bytes);
         (html_to_text(&text), false)
+    } else if lowered == "pdf" {
+        let budget = usize::try_from(limits.max_file_bytes).unwrap_or(usize::MAX);
+        let extracted = crate::pdf::extract_pdf_text(&bytes, budget)?;
+        (extracted.text, extracted.truncated)
+    } else if lowered == "epub" {
+        let budget = usize::try_from(limits.max_file_bytes).unwrap_or(usize::MAX);
+        let extracted = crate::ebook::extract_epub(&bytes, budget)?;
+        (extracted.text, extracted.truncated)
     } else if let Some(_format) = crate::office::format_for(&lowered) {
         // registry-driven container kinds: budget = the same鲜 cap as the
         // container read, chars (not bytes) since output is text
         let budget = usize::try_from(limits.max_file_bytes).unwrap_or(usize::MAX);
         crate::office::extract_office(&bytes, &lowered, budget)?
     } else {
+        let text = String::from_utf8_lossy(&bytes);
         (text.into_owned(), false)
     };
     let hierarchical = chunk_hierarchical(&plain, limits.chunk_chars);
@@ -284,7 +301,7 @@ fn strip_md_emphasis(title: &str) -> String {
 /// Converts HTML to text: drops <script>/<style> subtrees, removes tags and
 /// comments, decodes the common named and numeric entities, normalizes
 /// whitespace. Streamed as a single pass over the bounded input.
-fn html_to_text(input: &str) -> String {
+pub(crate) fn html_to_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut last_was_space = true;
     let mut chars = input.chars().peekable();
@@ -647,6 +664,58 @@ mod tests {
         assert!(!all.contains("alert"), "script swallowed: {all}");
         assert!(!all.contains("color:red"), "style swallowed: {all}");
         assert!(!all.contains("hidden comment"), "comment dropped: {all}");
+    });
+
+    timed_test!(pdf_born_digital_text_is_extracted_and_supported, 30, {
+        let bytes = crate::pdf::test_minimal_pdf("Hello PDF 搜索");
+        let file = tmp_file("sample.pdf", &bytes);
+        assert!(ext_supported("PDF"));
+        assert!(supported_extensions().contains(&"pdf"));
+        let got = extract(&file, "pdf", &limits(4096, 200)).unwrap();
+        assert!(
+            got.segments
+                .iter()
+                .any(|segment| segment.contains("Hello PDF")),
+            "pdf text missing: {:?}",
+            got.segments
+        );
+        assert!(!got.truncated);
+    });
+
+    timed_test!(epub_spine_text_is_extracted_and_supported, 30, {
+        let opf = r#"<?xml version="1.0"?><package><manifest><item id="c" href="chapter.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>"#;
+        let bytes = crate::test_support::TestZipBuilder::new()
+            .add_stored("mimetype", b"application/epub+zip")
+            .add_stored(
+                "META-INF/container.xml",
+                br#"<container><rootfile full-path="content.opf"/></container>"#,
+            )
+            .add_stored("content.opf", opf.as_bytes())
+            .add_stored(
+                "chapter.xhtml",
+                "<html><body><h1>标题</h1><p>epub body</p></body></html>".as_bytes(),
+            )
+            .finish();
+        let file = tmp_file("sample.epub", &bytes);
+        assert!(ext_supported("EPUB"));
+        assert!(supported_extensions().contains(&"epub"));
+        let got = extract(&file, "epub", &limits(4096, 200)).unwrap();
+        assert!(
+            got.segments
+                .iter()
+                .any(|segment| segment.contains("epub body")),
+            "{:?}",
+            got.segments
+        );
+        assert!(!got.truncated);
+    });
+
+    timed_test!(corrupt_pdf_degrades_without_panicking, 30, {
+        let file = tmp_file("corrupt.pdf", b"%PDF-1.7\r\n%%EOF");
+        assert!(matches!(
+            extract(&file, "pdf", &limits(1024, 100)),
+            Err(ContentError::Pdf(_))
+        ));
     });
 
     timed_test!(oversize_file_is_truncated_not_failed, 30, {

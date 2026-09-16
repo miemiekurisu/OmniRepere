@@ -359,8 +359,9 @@ pub fn wait_converged(endpoint: &str, budget: Duration) -> Result<ps_ipc::IndexS
         let ps_ipc::Response::IndexInfo { status } = response else {
             return Err(format!("unexpected response to IndexStatus: {response:?}"));
         };
-        let busy =
-            status.pending_changes != 0 || status.roots.iter().any(|root| root.needs_reconcile);
+        let busy = status.pending_changes != 0
+            || status.heavy_pending != 0
+            || status.roots.iter().any(|root| root.needs_reconcile);
         let same =
             stable
                 .as_ref()
@@ -368,6 +369,7 @@ pub fn wait_converged(endpoint: &str, budget: Duration) -> Result<ps_ipc::IndexS
                     previous.object_docs == status.object_docs
                         && previous.content_docs == status.content_docs
                         && previous.pending_changes == status.pending_changes
+                        && previous.heavy_pending == status.heavy_pending
                         && previous.roots.iter().zip(status.roots.iter()).all(
                             |(previous, current)| {
                                 previous.hash_computes == current.hash_computes
@@ -383,10 +385,11 @@ pub fn wait_converged(endpoint: &str, budget: Duration) -> Result<ps_ipc::IndexS
         }
         if Instant::now() >= deadline {
             return Err(format!(
-                "convergence timeout: docs={}/{}, pending={}, roots_busy={}",
+                "convergence timeout: docs={}/{}, pending={}, heavy={}, roots_busy={}",
                 status.object_docs,
                 status.content_docs,
                 status.pending_changes,
+                status.heavy_pending,
                 status
                     .roots
                     .iter()

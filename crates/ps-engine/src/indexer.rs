@@ -172,7 +172,7 @@ const MAX_DEBOUNCE_QUIET: std::time::Duration = std::time::Duration::from_secs(6
 const MIN_RECONCILE_CADENCE: std::time::Duration = std::time::Duration::from_secs(60);
 const MAX_DEBOUNCE_MAX: std::time::Duration = std::time::Duration::from_secs(3_600);
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct IndexerConfig {
     pub scan: ps_fs::ScanLimits,
     pub content: ContentLimits,
@@ -255,6 +255,14 @@ pub struct IndexerConfig {
     /// ObjectInformation/IDF ledger. Effective only when the engine hands
     /// in a concept store; a photo with no L1 hits shrinks its rows.
     pub concepts: bool,
+    /// ADR-HEAVY-001: photos enqueue their OCR/L1/CLIP/VLM work into the
+    /// shared heavy queue instead of running it inside the (light) upsert
+    /// pass. The daemon sets this together with `heavy`; tests keep the
+    /// synchronous lane by default so existing photo assertions stand.
+    pub photo_heavy_async: bool,
+    /// Shared bounded heavy queue (ADR-HEAVY-001). `None` (or a false
+    /// `photo_heavy_async`) keeps the synchronous photo lane.
+    pub heavy: Option<Arc<crate::heavy::HeavyQueue>>,
 }
 
 impl Default for IndexerConfig {
@@ -277,6 +285,8 @@ impl Default for IndexerConfig {
             video_metadata: true,
             ocr: true,
             speech_index: true,
+            photo_heavy_async: false,
+            heavy: None,
             // Calibration floor (ADR-MODEL-002): real content lines read at
             // 0.945+ after rescue; decor/det-noise lines sit below 0.9.
             ocr_min_line_conf: 0.5,
@@ -335,6 +345,14 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     /// Shared model plane (photo OCR +向量 projection); `None` keeps the
     /// pre-3D behavior (photos stay metadata-only, zero grab of models).
     models: Option<Arc<crate::ModelPlane>>,
+    /// ADR-HEAVY-001: the heavy worker injects the FULL session plane here
+    /// around a forced rescan; the light pass never sees it. `None` =
+    /// analysis falls back to `models` (the light/legacy plane).
+    heavy_plane: Mutex<Option<Arc<crate::ModelPlane>>>,
+    /// Serializes upsert passes on this root: the maintenance tick and the
+    /// heavy worker both drive `apply_upserts`, and the per-file seg/text
+    /// bookkeeping must not interleave.
+    upsert_lock: Mutex<()>,
     /// 3D OCR fault counter: session/decode failures degrade a photo to
     /// metadata-only, this counts them (bounded visibility for status).
     ocr_errors: AtomicU64,
@@ -368,6 +386,10 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     /// 70A §5.1 ObjectInformation/IDF ledger (photos); `None` keeps the
     /// concept lane lexical-only (no store rows are written).
     concepts: Option<Arc<ps_concepts::ConceptStore>>,
+    /// Photo L0 preview cache (thumbnail plane). Injected by the Engine so
+    /// first ingest can populate bounded previews; absent leaves the photo
+    /// identity lane working with no thumbnail side effects.
+    preview: Mutex<Option<Arc<crate::PreviewCache>>>,
     /// Concept-ledger fault counter (store write failures degrade only
     /// that photo's ledger row; never failures of the index itself).
     concept_errors: AtomicU64,
@@ -445,6 +467,8 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     .video_asr_seconds
                     .min(ps_media::track::TRACK_MAX_SECONDS_CEILING),
                 concepts: config.concepts,
+                photo_heavy_async: config.photo_heavy_async,
+                heavy: config.heavy.clone(),
             },
             pending: Mutex::new(Pending::default()),
             reconcile_requested: AtomicBool::new(false),
@@ -468,9 +492,12 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 None
             },
             models,
+            heavy_plane: Mutex::new(None),
+            upsert_lock: Mutex::new(()),
             speech,
             speech_errors: AtomicU64::new(0),
             concepts,
+            preview: Mutex::new(None),
             concept_errors: AtomicU64::new(0),
             ocr_errors: AtomicU64::new(0),
             l1_errors: AtomicU64::new(0),
@@ -890,6 +917,84 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         Ok(())
     }
 
+    /// ADR-HEAVY-001 analysis-plane resolution: the heavy worker's
+    /// injection wins; async light passes see `None` (metadata-only);
+    /// synchronous configurations (tests) fall back to `self.models`.
+    fn analysis_plane_snapshot(&self) -> Option<Arc<crate::ModelPlane>> {
+        let injected = self
+            .heavy_plane
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        if self.config.photo_heavy_async {
+            injected
+        } else {
+            injected.or_else(|| self.models.clone())
+        }
+    }
+
+    /// Set/clear the heavy worker's session injection (worker thread only;
+    /// light passes only ever read it).
+    /// Phase-1 photo-only exception: videos keep the legacy synchronous
+    /// model plane so keyframes do not force a full-video heavy rescan.
+    fn video_analysis_plane_snapshot(&self) -> Option<Arc<crate::ModelPlane>> {
+        self.models.clone()
+    }
+
+    pub(crate) fn set_heavy_plane(&self, plane: Option<Arc<crate::ModelPlane>>) {
+        *self
+            .heavy_plane
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = plane;
+    }
+
+    pub(crate) fn set_preview_cache(&self, cache: Arc<crate::PreviewCache>) {
+        *self
+            .preview
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(cache);
+    }
+
+    fn preview_snapshot(&self) -> Option<Arc<crate::PreviewCache>> {
+        self.preview
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+    }
+
+    /// ADR-HEAVY-001: the heavy worker's rescan path — bypasses the
+    /// fresh-state short circuit and drives the FULL existing upsert
+    /// (decode → OCR/L1/L2 fan-out → segments/textstore/ledger) with the
+    /// injected plane. Identity digest reuse keeps unchanged files cheap.
+    pub(crate) fn force_rescan(&self, path: &Path) -> Result<(), String> {
+        let _guard = self
+            .upsert_lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let Some(FileStat::File { size, mtime_ms }) = stat_file(path) else {
+            return Ok(()); // vanished between enqueue and drain: nothing to do
+        };
+        let object_id = path_object_id(path);
+        let old = self
+            .state_record(object_id)
+            .map_err(|e| format!("engine state: {e}"))?;
+        self.apply_upserts_locked(std::iter::once(PlanUpsert {
+            path: path.to_path_buf(),
+            object_id,
+            size,
+            mtime_ms,
+            old,
+        }))?;
+        Ok(())
+    }
+
+    /// Removes the durable heavy-pending row after the worker has completed
+    /// (or deliberately skipped) this job. Idempotent.
+    pub(crate) fn complete_heavy_job(&self, object_id: u64) -> Result<(), String> {
+        crate::state::heavy_pending_remove(self.state.as_ref(), self.root_id, object_id)
+            .map_err(|e| format!("heavy pending clear failed: {e}"))
+    }
+
     fn state_record(&self, object_id: u64) -> Result<Option<FileRecord>, StateError> {
         state_get(self.state.as_ref(), self.root_id, object_id)
     }
@@ -1001,19 +1106,46 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 // frame the content lanes already decoded; fall back to
                 // photo_metrics (own decode) when no frame exists — e.g.
                 // lanes disabled or the build path crashed.
+                let preview = self.preview_snapshot();
                 let metrics = match photo_frame {
-                    Some(frame) => frame.into_metrics(),
-                    None => ps_media::photo::photo_metrics(&plan.path).ok(),
+                    Some(frame) => {
+                        if let Some(cache) = preview.as_ref()
+                            && let Err(e) = cache.insert_frame(plan.object_id, &frame)
+                        {
+                            tracing::debug!(
+                                path = %plan.path.display(),
+                                error = %e,
+                                "photo preview insert skipped"
+                            );
+                        }
+                        frame.into_metrics()
+                    }
+                    None => {
+                        if let Some(cache) = preview.as_ref()
+                            && let Err(e) = cache.ensure(plan.object_id, &plan.path)
+                        {
+                            tracing::debug!(
+                                path = %plan.path.display(),
+                                error = %e,
+                                "photo preview skipped"
+                            );
+                        }
+                        ps_media::photo::photo_metrics(&plan.path).ok()
+                    }
                 };
                 match metrics {
                     Some(metrics) => {
                         record.photo = Some(crate::identity::TailPhoto {
                             phash: metrics.phash.unwrap_or(0),
+                            pdq: metrics.pdq,
                             width: metrics.header.width,
                             height: metrics.header.height,
                             sharpness: metrics.sharpness.unwrap_or(0),
                             exposure: metrics.exposure.unwrap_or(0),
                             orientation: metrics.header.orientation,
+                            capture_ms: metrics.header.capture_ms,
+                            gps_lat_e7: metrics.header.gps_lat_e7,
+                            gps_lon_e7: metrics.header.gps_lon_e7,
                             metrics_ver: crate::identity::TailPhoto::METRICS_VERSION,
                         });
                     }
@@ -1159,6 +1291,19 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// textstore writes → state rows. State follows the index; the index
     /// applies the same deterministic plan on rerun after any crash.
     fn apply_upserts<I: Iterator<Item = PlanUpsert>>(&self, upserts: I) -> Result<u64, String> {
+        // Serializes against the heavy worker's forced rescans on the same
+        // root: seg/text bookkeeping must not interleave (ADR-HEAVY-001).
+        let _upsert_guard = self
+            .upsert_lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        self.apply_upserts_locked(upserts)
+    }
+
+    fn apply_upserts_locked<I: Iterator<Item = PlanUpsert>>(
+        &self,
+        upserts: I,
+    ) -> Result<u64, String> {
         let _ocr_batch_end = OcrBatchGuard;
         let mut seen = 0usize;
         let mut obj_ops: Vec<IndexOp> = Vec::new();
@@ -1169,6 +1314,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         // backends and state committed — an index crash leaves at worst a
         // stale ledger row that the next rescan overwrite fixes.
         let mut concept_rows: Vec<(u64, Vec<ps_concepts::ConceptHit>)> = Vec::new();
+        let mut heavy_state_rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         let mut in_flight_bytes: u64 = 0;
         let mut applied = 0u64;
         for plan in upserts {
@@ -1185,10 +1331,13 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 photo_frame,
                 video_phashes,
                 concept_hits,
-            ) = self.build_file_docs(&plan);
+            ) = self.build_file_docs(&plan, &mut heavy_state_rows);
             applied += 1;
             obj_ops.push(IndexOp::Upsert(object_doc));
             content_ops.extend(file_ops);
+            if !heavy_state_rows.is_empty() {
+                state_rows.extend(std::mem::take(&mut heavy_state_rows));
+            }
             if !concept_hits.is_empty() {
                 concept_rows.push((plan.object_id, concept_hits));
             }
@@ -1239,6 +1388,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     fn build_file_docs(
         &self,
         plan: &PlanUpsert,
+        heavy_state_rows: &mut Vec<(Vec<u8>, Vec<u8>)>,
     ) -> (
         SearchDoc,
         Vec<IndexOp>,
@@ -1314,10 +1464,47 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             // below; a decode failure degrades to a metadata-only photo
             // (same as the old lanes path).
             if ps_media::photo::is_photo_ext(&ext) {
+                // ADR-HEAVY-001: the daemon runs photos through the heavy
+                // queue — the light pass lands metadata + phash identity
+                // only, and the worker forces a rescan with live sessions
+                // when the governor allows. Jobs are capped+coalesced
+                // (§9.1); an in-memory drop is still retained in the durable
+                // pending backlog and retried by refill/reconcile/restart.
+                // The worker's OWN rescan carries the injected plane, so
+                // heavy work runs synchronously there and cannot re-enqueue
+                // (loop-free).
+                let analysis_plane = self.analysis_plane_snapshot();
+                let injected = analysis_plane.is_some();
+                if self.config.photo_heavy_async
+                    && !injected
+                    && let Some(queue) = self.config.heavy.as_ref()
+                {
+                    let (pending, dropped) = queue.push(
+                        self.root_id,
+                        plan.object_id,
+                        crate::heavy::HeavyKind::PhotoAnalyze,
+                        plan.path.clone(),
+                    );
+                    // Keep a durable pending row before the worker can
+                    // complete it. A dropped in-memory job stays recoverable
+                    // from the EngineState backlog on refill/restart.
+                    heavy_state_rows.push((
+                        crate::state::heavy_pending_key(self.root_id, plan.object_id),
+                        crate::state::heavy_pending_encode_path(&plan.path),
+                    ));
+                    if dropped.is_some() {
+                        self.mark_needs_reconcile();
+                    }
+                    tracing::debug!(
+                        path = %plan.path.display(),
+                        pending,
+                        "photo heavy job enqueued"
+                    );
+                }
                 let rgb_frame = match ps_media::photo::PhotoFrame::decode(&plan.path) {
                     Ok(frame) => Some(frame),
                     Err(e) => {
-                        let lanes_live = self.models.as_ref().is_some_and(|m| {
+                        let lanes_live = analysis_plane.as_ref().is_some_and(|m| {
                             (self.config.ocr && m.ocr.is_some())
                                 || (self.config.l1 && m.det.is_some())
                         });
@@ -1333,19 +1520,20 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     }
                 };
                 if self.config.l2_clip
+                    && analysis_plane.as_ref().is_some_and(|m| m.clip.is_some())
                     && let Some(frame) = &rgb_frame
                 {
                     // L2-CLIP embedding is a separate read over the SAME
                     // single decode (one 224 preprocess, one session run);
                     // segment absence must not gate image recall.
-                    self.embed_photo_clip(plan.object_id, frame);
+                    self.embed_photo_clip(plan.object_id, frame, analysis_plane.as_ref());
                 }
                 if let Some(frame) = &rgb_frame {
                     // Structured concept rows ride the full pipeline call
                     // (photo ledger scope, 70A §5.1); segments mirror it
                     // lexically as before.
                     let (ocr_segs, concept_segs, caption_segs, concept_rows) =
-                        self.photo_segments_rowed(&ext, frame);
+                        self.photo_segments_rowed(&ext, frame, analysis_plane.as_ref());
                     if !(ocr_segs.is_empty() && concept_segs.is_empty() && caption_segs.is_empty())
                     {
                         let mut segments = Vec::with_capacity(
@@ -1491,9 +1679,14 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         }));
                     }
                 }
+                // ADR-HEAVY-001 (Phase 1): video keyframes intentionally
+                // stay on the legacy synchronous plane. Rerouting videos to
+                // heavy would either re-run subtitle/ASR on a forced rescan
+                // or require a specialized keyframe updater + cache.
+                let keyframe_plane = self.video_analysis_plane_snapshot();
                 if let Some(frame_segs) = keyframes
                     .as_ref()
-                    .and_then(|frames| self.frame_text_segments(frames))
+                    .and_then(|frames| self.frame_text_segments(frames, keyframe_plane.as_ref()))
                 {
                     engaged = true;
                     segments.extend(frame_segs.iter().map(|text| LaneSeg {
@@ -1728,7 +1921,9 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         }
         // Segment-only view (tests + lane probes); the structured ledger
         // rows belong to the upsert path, not this display projection.
-        let (ocr, concepts, captions, _rows) = self.photo_frame_pipeline(frame, true);
+        let plane = self.analysis_plane_snapshot();
+        let (ocr, concepts, captions, _rows) =
+            self.photo_frame_pipeline(frame, true, plane.as_ref());
         (ocr, concepts, captions)
     }
 
@@ -1738,6 +1933,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         &self,
         ext: &str,
         frame: &ps_media::photo::PhotoFrame,
+        plane_arg: Option<&Arc<crate::ModelPlane>>,
     ) -> (
         Vec<String>,
         Vec<String>,
@@ -1747,7 +1943,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         if !ps_media::photo::is_photo_ext(ext) {
             return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         }
-        self.photo_frame_pipeline(frame, true)
+        self.photo_frame_pipeline(frame, true, plane_arg)
     }
 
     /// Model pipeline shared by photos and video keyframes (4B-2): the
@@ -1768,13 +1964,14 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         &self,
         frame: &ps_media::photo::PhotoFrame,
         with_ocr: bool,
+        plane_arg: Option<&Arc<crate::ModelPlane>>,
     ) -> (
         Vec<String>,
         Vec<String>,
         Vec<String>,
         Vec<ps_concepts::ConceptHit>,
     ) {
-        let Some(models) = self.models.as_ref() else {
+        let Some(models) = plane_arg else {
             return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         };
         let ocr_live = with_ocr && self.config.ocr && models.ocr.is_some();
@@ -1818,12 +2015,12 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             Vec::new()
         };
         let (concept_segs, concept_rows) = if l1_live {
-            self.l1_concepts(w, h, rgb)
+            self.l1_concepts(w, h, rgb, models)
         } else {
             (Vec::new(), Vec::new())
         };
         let caption_segs = if l2_live {
-            self.l2_caption(frame)
+            self.l2_caption(frame, models)
         } else {
             Vec::new()
         };
@@ -1836,10 +2033,11 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// Degrades per-photo on any failure (never panics the daemon); the
     /// caption does NOT join the calibrated OCR-text vector feed. The
     /// photo-vs-frame gate belongs to the caller.
-    fn l2_caption(&self, frame: &ps_media::photo::PhotoFrame) -> Vec<String> {
-        let Some(models) = self.models.as_ref() else {
-            return Vec::new();
-        };
+    fn l2_caption(
+        &self,
+        frame: &ps_media::photo::PhotoFrame,
+        models: &crate::ModelPlane,
+    ) -> Vec<String> {
         let Some(plane) = models.vlm.as_ref() else {
             return Vec::new();
         };
@@ -1894,10 +2092,8 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         w: u32,
         h: u32,
         rgb: &[u8],
+        models: &crate::ModelPlane,
     ) -> (Vec<String>, Vec<ps_concepts::ConceptHit>) {
-        let Some(models) = self.models.as_ref() else {
-            return (Vec::new(), Vec::new());
-        };
         let Some(det) = models.det.as_ref() else {
             return (Vec::new(), Vec::new());
         };
@@ -2140,10 +2336,14 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// anyway. `None` = no live visual models (caller falls through);
     /// engaged runs answer `Some(segments)`, decode problems degrade
     /// per-frame, never panic.
-    fn frame_text_segments(&self, frames: &[ps_media::frames::FrameJpeg]) -> Option<Vec<String>> {
+    fn frame_text_segments(
+        &self,
+        frames: &[ps_media::frames::FrameJpeg],
+        plane_arg: Option<&Arc<crate::ModelPlane>>,
+    ) -> Option<Vec<String>> {
         // Frames engage only for the visual lanes — OCR lives in the
         // subtitle/ASR/text lanes.
-        let models_live = self.models.as_ref().is_some_and(|models| {
+        let models_live = plane_arg.is_some_and(|models| {
             (self.config.l1 && models.det.is_some()) || (self.config.l2 && models.vlm.is_some())
         });
         if !models_live {
@@ -2167,7 +2367,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             // Ledger scope stays photos (70A §5.1): keyframe concept rows
             // are deliberate noise for a per-visual-entity ledger.
             let (ocr_segs, concept_segs, caption_segs, _concept_rows) =
-                self.photo_frame_pipeline(&decoded, false);
+                self.photo_frame_pipeline(&decoded, false, plane_arg);
             debug_assert!(ocr_segs.is_empty());
             segments.extend(concept_segs);
             segments.extend(caption_segs);
@@ -2243,8 +2443,13 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// degrades this photo's SECOND-store row only — never a panic or an
     /// index failure. The aligned image space has its own file; nothing
     /// about the BGE lexical-text rows changes.
-    fn embed_photo_clip(&self, object_id: u64, frame: &ps_media::photo::PhotoFrame) {
-        let Some(models) = self.models.as_ref() else {
+    fn embed_photo_clip(
+        &self,
+        object_id: u64,
+        frame: &ps_media::photo::PhotoFrame,
+        plane_arg: Option<&Arc<crate::ModelPlane>>,
+    ) {
+        let Some(models) = plane_arg else {
             return;
         };
         let Some(clip) = models.clip.as_ref() else {
@@ -2395,6 +2600,17 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 }
                 state_keys.push(file_key(self.root_id, plan.object_id));
                 state_keys.push(crate::identity::identity_key(self.root_id, plan.object_id));
+                state_keys.push(crate::state::heavy_pending_key(
+                    self.root_id,
+                    plan.object_id,
+                ));
+                if let Some(queue) = self.config.heavy.as_ref() {
+                    queue.remove(
+                        self.root_id,
+                        plan.object_id,
+                        crate::heavy::HeavyKind::PhotoAnalyze,
+                    );
+                }
             }
             apply_bounded(self.object_backend.as_ref(), &obj_ops, "object index")?;
             apply_bounded(self.content_backend.as_ref(), &content_ops, "content index")?;
@@ -2420,6 +2636,42 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             }
         }
         Ok(())
+    }
+}
+
+impl<OB, CB> crate::heavy::HeavyJobApplier for Indexer<OB, CB>
+where
+    OB: ps_search::SearchBackend + 'static,
+    CB: ps_search::SearchBackend + 'static,
+{
+    fn apply_heavy_job(
+        &self,
+        job: &crate::heavy::HeavyJob,
+        plane: Option<&Arc<crate::ModelPlane>>,
+    ) {
+        let Some(plane) = plane else {
+            return;
+        };
+        self.set_heavy_plane(Some(Arc::clone(plane)));
+        let result = self.force_rescan(&job.path);
+        self.set_heavy_plane(None);
+        if let Err(e) = result {
+            tracing::debug!(
+                root = job.root_id,
+                kind = job.kind.as_str(),
+                path = %job.path.display(),
+                error = %e,
+                "heavy rescan degraded"
+            );
+        } else if let Err(e) = self.complete_heavy_job(job.object_id) {
+            tracing::debug!(
+                root = job.root_id,
+                kind = job.kind.as_str(),
+                object = job.object_id,
+                error = %e,
+                "heavy completion state update degraded"
+            );
+        }
     }
 }
 
@@ -2674,6 +2926,14 @@ mod tests {
             Some(std::sync::Arc::new(plane)),
             None,
         )
+    }
+
+    fn heavy_pending_exists(indexer: &Indexer<ObjBackend, ContentBackend>, object_id: u64) -> bool {
+        indexer
+            .state
+            .get(&crate::state::heavy_pending_key(indexer.root_id, object_id))
+            .expect("state read")
+            .is_some()
     }
 
     fn write_file(root: &Path, name: &str, body: impl AsRef<[u8]>) -> PathBuf {
@@ -3586,12 +3846,18 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         assert_eq!(photo_a.width, 48);
         assert_eq!(photo_a.height, 48);
         assert!(photo_a.phash != 0, "pHash computed for real jpeg");
+        assert!(photo_a.pdq.is_some(), "PDQ computed for real jpeg");
+        assert!(photo_a.pdq.is_some_and(|digest| digest != [0u8; 32]));
 
         let rec_b = identity_of(&indexer, &b).unwrap();
         let photo_b = rec_b.photo.unwrap();
         assert_eq!(
             photo_a.phash, photo_b.phash,
             "byte-identical twins hash identically"
+        );
+        assert_eq!(
+            photo_a.pdq, photo_b.pdq,
+            "byte-identical twins PDQ identically"
         );
 
         // the marker file (txt) must NOT claim photo tail
@@ -3602,6 +3868,56 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         assert!(
             identity_of(&indexer, &text).unwrap().photo.is_none(),
             "txt rows stay photo-free"
+        );
+    });
+
+    timed_test!(photo_exif_capture_and_gps_lands_on_identity_tail, 30, {
+        let root = tmp_dir("identity-photo-exif", "root");
+        let path = write_file(&root, "camera.jpg", ps_media::photo::test_exif_jpeg_bytes());
+        let indexer = make_indexer("identity-photo-exif", &root);
+        indexer.enqueue(&[(path.clone(), PendingKind::Touch)]);
+        wait_quiet();
+        assert_eq!(indexer.process_pending().unwrap(), 1);
+
+        let photo = identity_of(&indexer, &path)
+            .expect("identity")
+            .photo
+            .expect("photo tail from EXIF fixture");
+        assert_eq!(photo.width, 20);
+        assert_eq!(photo.height, 12);
+        assert_eq!(photo.orientation, 6);
+        assert!(photo.capture_ms.is_some(), "EXIF capture time lands");
+        assert_eq!(photo.gps_lat_e7, Some(-310_416_667));
+        assert_eq!(photo.gps_lon_e7, Some(-1_215_000_000));
+    });
+
+    timed_test!(photo_ingest_populates_bounded_preview_cache, 30, {
+        let root = tmp_dir("photo-preview-ingest", "root");
+        let data = tmp_dir("photo-preview-ingest", "data");
+        let path = write_file(
+            &root,
+            "preview.jpg",
+            ps_media::photo::test_photo_jpeg_bytes(32, 30),
+        );
+        let indexer = make_indexer("photo-preview-ingest", &root);
+        let preview = Arc::new(crate::PreviewCache::open_generate(&data).expect("preview cache"));
+        indexer.set_preview_cache(Arc::clone(&preview));
+
+        indexer.enqueue(&[(path.clone(), PendingKind::Touch)]);
+        wait_quiet();
+        assert_eq!(indexer.process_pending().unwrap(), 1);
+        assert!(
+            preview.entry_path(path_object_id(&path)).exists(),
+            "first photo ingest must create the bounded preview entry"
+        );
+
+        let text = write_file(&root, "notes.txt", b"plain text");
+        indexer.enqueue(&[(text.clone(), PendingKind::Touch)]);
+        wait_quiet();
+        assert_eq!(indexer.process_pending().unwrap(), 1);
+        assert!(
+            !preview.entry_path(path_object_id(&text)).exists(),
+            "non-photo rows create no preview"
         );
     });
 
@@ -4030,7 +4346,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             ocr: ocr_on.then(|| OcrTiers::for_tests(ocr)),
             bge: Arc::new(Mutex::new(bge)),
             vectors: Arc::new(store),
-            det: det.map(std::sync::Mutex::new),
+            det: det.map(|det| Arc::new(Mutex::new(det))),
             vlm: vlm_plane,
             clip: clip_plane,
         });
@@ -4289,7 +4605,9 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         // (slug = lowercasedunderscored en label) with score-summed
         // aggregates that point back at every best score.
         let decoded = ps_media::photo::PhotoFrame::decode(&photo).expect("pipeline frame decode");
-        let (_, concept_segs, _, lanes) = indexer.photo_frame_pipeline(&decoded, true);
+        let plane = indexer.analysis_plane_snapshot();
+        let (_, concept_segs, _, lanes) =
+            indexer.photo_frame_pipeline(&decoded, true, plane.as_ref());
         assert!(!lanes.is_empty(), "living room has detectable objects");
         for row in &lanes {
             assert!(row.score > 0.0 && row.score <= 1.0, "{row:?}");
@@ -6000,5 +6318,181 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         let quiet_obj = path_object_id(&quiet);
         let record = indexer.state_record(quiet_obj).expect("record").unwrap();
         assert_eq!(record.seg_count, 0, "silence never mints segments");
+    });
+
+    #[test]
+    fn photo_heavy_async_enqueues_photo_jobs_without_running_heavy_lane() {
+        let root = tmp_dir("heavy-async", "root");
+        let queue = Arc::new(crate::heavy::HeavyQueue::new(8));
+        let indexer = make_indexer_with(
+            "heavy-async",
+            &root,
+            IndexerConfig {
+                debounce_quiet: std::time::Duration::from_millis(50),
+                debounce_max: std::time::Duration::from_millis(200),
+                photo_heavy_async: true,
+                heavy: Some(queue.clone()),
+                ..IndexerConfig::default()
+            },
+        );
+        let photo = write_file(&root, "photo.jpg", b"not-a-decodable-photo");
+        indexer.reconcile().expect("reconcile");
+        let object_id = path_object_id(&photo);
+        assert_eq!(queue.len(), 1, "one photo must enqueue one job");
+        let job = queue.pop_batch(8);
+        assert_eq!(job[0].object_id, object_id);
+        assert!(
+            indexer
+                .state_record(object_id)
+                .expect("state read")
+                .is_some()
+        );
+        assert!(
+            heavy_pending_exists(&indexer, object_id),
+            "queued heavy work must be durable in EngineState"
+        );
+        indexer
+            .complete_heavy_job(object_id)
+            .expect("clear pending");
+        assert!(
+            !heavy_pending_exists(&indexer, object_id),
+            "worker completion must clear the durable pending row"
+        );
+        indexer
+            .complete_heavy_job(object_id)
+            .expect("second clear is idempotent");
+    }
+
+    #[test]
+    fn photo_heavy_deletes_pending_row_with_the_object() {
+        let root = tmp_dir("heavy-delete", "root");
+        let queue = Arc::new(crate::heavy::HeavyQueue::new(8));
+        let indexer = make_indexer_with(
+            "heavy-delete",
+            &root,
+            IndexerConfig {
+                photo_heavy_async: true,
+                heavy: Some(queue.clone()),
+                ..IndexerConfig::default()
+            },
+        );
+        let photo = write_file(&root, "photo.jpg", b"not-a-decodable-photo");
+        indexer.reconcile().expect("first reconcile");
+        let object_id = path_object_id(&photo);
+        assert!(heavy_pending_exists(&indexer, object_id));
+        std::fs::remove_file(&photo).expect("remove photo");
+        indexer.reconcile().expect("delete reconcile");
+        assert!(
+            !heavy_pending_exists(&indexer, object_id),
+            "deleted photos cannot leave durable heavy work behind"
+        );
+        assert!(
+            queue.is_empty(),
+            "deletion only clears state, not queued work"
+        );
+    }
+
+    #[test]
+    fn force_rescan_uses_the_locked_upsert_path_and_is_idempotent() {
+        let root = tmp_dir("heavy-force-rescan", "root");
+        let indexer = make_indexer("heavy-force-rescan", &root);
+        let path = write_file(&root, "note.txt", "heavy rescan");
+        indexer.reconcile().expect("first reconcile");
+        indexer.force_rescan(&path).expect("force rescan");
+        indexer.force_rescan(&path).expect("second force rescan");
+        assert!(
+            indexer
+                .state_record(path_object_id(&path))
+                .expect("state read")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn heavy_router_applies_job_to_registered_memory_indexer() {
+        let root = tmp_dir("heavy-router-memory", "root");
+        let indexer = Arc::new(make_indexer("heavy-router-memory", &root));
+        let router = crate::HeavyRouter::new();
+        router.register(indexer.root_id, &indexer);
+        let path = write_file(&root, "routed.txt", "router reached the indexer");
+        indexer.reconcile().expect("initial reconcile");
+        let object_id = path_object_id(&path);
+        indexer
+            .complete_heavy_job(object_id)
+            .expect("idempotent clear before routing");
+        let job = crate::heavy::HeavyJob {
+            root_id: indexer.root_id,
+            object_id,
+            kind: crate::heavy::HeavyKind::PhotoAnalyze,
+            path: path.clone(),
+            revision: 1,
+        };
+
+        crate::heavy::HeavySink::apply(&router, &job, None);
+
+        assert!(
+            indexer
+                .state_record(object_id)
+                .expect("state read")
+                .is_some(),
+            "registered indexer must remain routable after the weak-ref erase"
+        );
+        router.unregister(indexer.root_id);
+        crate::heavy::HeavySink::apply(&router, &job, None);
+    }
+
+    timed_test!(real_photo_heavy_router_lands_ocr_and_clears_pending, 300, {
+        let root = tmp_dir("real-heavy-router", "root");
+        let Some((mut indexer, plane)) =
+            make_ocr_indexer("real-heavy-router", &root, true, false, None, None, None)
+        else {
+            eprintln!("skip: ppocr/bge artifacts missing");
+            return;
+        };
+        let queue = Arc::new(crate::heavy::HeavyQueue::new(8));
+        indexer.config.photo_heavy_async = true;
+        indexer.config.heavy = Some(queue.clone());
+        let indexer = Arc::new(indexer);
+        let router = crate::HeavyRouter::new();
+        router.register(indexer.root_id, &indexer);
+
+        let photo = sample_photo(&root, "paper-heavy.jpg");
+        indexer.reconcile().expect("light reconcile");
+        let object_id = path_object_id(&photo);
+        assert_eq!(queue.len(), 1, "real photo must enqueue one heavy job");
+        assert!(heavy_pending_exists(&indexer, object_id));
+        assert_eq!(
+            indexer
+                .state_record(object_id)
+                .expect("state read")
+                .unwrap()
+                .seg_count,
+            0,
+            "async light pass must not run OCR"
+        );
+
+        let mut jobs = queue.pop_batch(8);
+        let job = jobs.pop().expect("routed job");
+        crate::heavy::HeavySink::apply(&router, &job, Some(&plane));
+
+        let record = indexer
+            .state_record(object_id)
+            .expect("state read")
+            .expect("heavy rescan state");
+        assert!(
+            record.seg_count >= 1,
+            "heavy OCR lane must produce searchable segments, got {}",
+            record.seg_count
+        );
+        let body = indexer
+            .textstore
+            .get(ContentId(object_id))
+            .expect("heavy body read");
+        let body_text = std::str::from_utf8(&body).expect("utf8 body");
+        assert!(body_text.len() > 4, "heavy OCR body missing: {body_text:?}");
+        assert!(
+            !heavy_pending_exists(&indexer, object_id),
+            "router completion must clear durable heavy backlog"
+        );
     });
 }

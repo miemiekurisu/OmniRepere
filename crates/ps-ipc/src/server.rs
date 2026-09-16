@@ -19,7 +19,10 @@ use crate::messages::{Request, Response, message_type_of_request, message_type_o
 /// only bounds a misbehaving client storm.
 pub const MAX_CONNECTIONS: usize = 32;
 
-pub type SharedHandler = Arc<dyn Fn(Request) -> Vec<Response> + Send + Sync>;
+/// Frame-level request id plumbed to the handler (§8.3 FrameHeader):
+/// cancellation (`Request::CancelSearch`) targets this id, so the handler
+/// receives both the decoded request and the id it was sent under.
+pub type SharedHandler = Arc<dyn Fn(Request, u64) -> Vec<Response> + Send + Sync>;
 
 pub fn bind_checked(endpoint_name: &str) -> Result<Listener, IpcError> {
     // Linux abstract sockets accept an empty local name; guard here so a
@@ -158,7 +161,7 @@ where
     // Streaming families (§7A.3/§38D.1) reply with a bounded frame burst
     // (<= MAX_STREAM_FRAMES by construction); every other request family
     // answers with a single frame. The handler stays a bounded producer.
-    F: Fn(Request) -> Vec<Response> + Send + Sync + 'static,
+    F: Fn(Request, u64) -> Vec<Response> + Send + Sync + 'static,
 {
     let shutdown = ServerShutdown::new(endpoint_name);
     serve_until(endpoint_name, handler, &shutdown)
@@ -172,7 +175,7 @@ pub fn serve_until<F>(
     shutdown: &ServerShutdown,
 ) -> Result<(), IpcError>
 where
-    F: Fn(Request) -> Vec<Response> + Send + Sync + 'static,
+    F: Fn(Request, u64) -> Vec<Response> + Send + Sync + 'static,
 {
     let listener = bind_checked(endpoint_name)?;
     debug!(endpoint_name, "ipc listener bound");
@@ -258,10 +261,11 @@ fn peer_identity_check(_stream: &Stream) -> Result<(), IpcError> {
 }
 
 /// Handles one framed request/response session until the client disconnects
-/// cleanly or errors out.
+/// cleanly or errors out. The handler receives the frame's `request_id`
+/// alongside the decoded request (cancellation correlation, §8.3).
 pub fn handle_stream(
     mut stream: Stream,
-    handler: &dyn Fn(Request) -> Vec<Response>,
+    handler: &dyn Fn(Request, u64) -> Vec<Response>,
 ) -> Result<(), IpcError> {
     while let Some(frame) = read_frame(&mut stream)? {
         let request: Request = decode_message(&frame.payload)?;
@@ -275,7 +279,7 @@ pub fn handle_stream(
         // Bounded burst (streaming contract, messages.rs): every frame of
         // this family shares the request id, so a client consumes them in
         // order; the first write failure closes the connection (fail-closed).
-        for response in handler(request) {
+        for response in handler(request, frame.request_id) {
             serve_response(&mut stream, &frame, response)?;
         }
     }
@@ -337,7 +341,7 @@ mod tests {
         }
     }
 
-    fn handle_request(request: Request) -> Vec<Response> {
+    fn handle_request(request: Request, _request_id: u64) -> Vec<Response> {
         vec![handle_request_single(request)]
     }
 
@@ -345,6 +349,12 @@ mod tests {
         match request {
             Request::StreamSearch { .. } => Response::Error {
                 message: "mock stream server uses handle_stream_request".into(),
+            },
+            Request::CancelSearch { request_id } => Response::Ack {
+                message: format!("mock cancelled {request_id}"),
+            },
+            Request::SearchPage { .. } => Response::Error {
+                message: "mock page server unsupported".into(),
             },
             Request::Ping { client_version } => Response::Pong {
                 server_version: format!("srv::{client_version}"),
@@ -366,6 +376,12 @@ mod tests {
             | Request::DeleteNote { .. }
             | Request::PutBookmark { .. }
             | Request::DeleteBookmark { .. }
+            | Request::PutCollection { .. }
+            | Request::DeleteCollection { .. }
+            | Request::PutSchedule { .. }
+            | Request::DeleteSchedule { .. }
+            | Request::PutSetting { .. }
+            | Request::DeleteSetting { .. }
             | Request::AddRoot { .. }
             | Request::RemoveRoot { .. }
             | Request::SetRoot { .. }
@@ -386,6 +402,7 @@ mod tests {
                     object_docs: 0,
                     content_docs: 0,
                     pending_changes: 0,
+                    heavy_pending: 0,
                     paused: false,
                 },
             },
@@ -409,12 +426,29 @@ mod tests {
                 generation: 0,
                 hits: vec![],
             },
+            Request::PhotoPreview { path } => Response::PreviewPath {
+                path: format!("/tmp/mock-preview/{path}"),
+            },
+            Request::PhotoMetadataSearch { .. } => Response::PhotoMetadataList {
+                generation: 0,
+                hits: vec![],
+            },
+            Request::SearchFiltered { .. } => Response::SearchFound {
+                generation: 0,
+                hits: vec![],
+            },
+            Request::BackupBusiness { .. } | Request::RestoreBusiness { .. } => Response::Ack {
+                message: "mock".into(),
+            },
+            Request::Capabilities => Response::CapabilitiesList {
+                capabilities: vec!["mock".into()],
+            },
         }
     }
 
     /// Streaming server stub (contract test, §7A.3/§38D.1): one request →
     /// Start(empty)+Lexical(1 hit)+Fused(2 hits) burst, ids shared.
-    fn handle_stream_request(request: Request) -> Vec<Response> {
+    fn handle_stream_request(request: Request, _request_id: u64) -> Vec<Response> {
         if let Request::StreamSearch { .. } = request {
             let hit = |id: u64, score: f64| crate::messages::SearchHit {
                 object_id: id,
@@ -444,7 +478,7 @@ mod tests {
                 },
             ];
         }
-        handle_request(request)
+        handle_request(request, _request_id)
     }
 
     fn stream_gen_missing() -> Request {
@@ -456,7 +490,7 @@ mod tests {
 
     /// Error mid-stream: an MSG_ERROR terminal converts to a typed
     /// Response::Error frame terminating the burst (no connection hung).
-    fn error_terminating_handler(request: Request) -> Vec<Response> {
+    fn error_terminating_handler(request: Request, _request_id: u64) -> Vec<Response> {
         if matches!(request, Request::StreamSearch { .. }) {
             return vec![
                 Response::StreamBatch {
@@ -470,12 +504,12 @@ mod tests {
                 },
             ];
         }
-        handle_request(request)
+        handle_request(request, _request_id)
     }
 
     /// Protocol-abuse server: > MAX_STREAM_FRAMES frames, no terminal —
     /// client must fail bounded (StreamTooLong), never hang.
-    fn runaway_handler(request: Request) -> Vec<Response> {
+    fn runaway_handler(request: Request, _request_id: u64) -> Vec<Response> {
         if matches!(request, Request::StreamSearch { .. }) {
             return (0..(MAX_STREAM_FRAMES as u8) + 2)
                 .map(|seq| Response::StreamBatch {
@@ -486,7 +520,7 @@ mod tests {
                 })
                 .collect();
         }
-        handle_request(request)
+        handle_request(request, _request_id)
     }
 
     fn spawn_stream_server(endpoint: &str, handler: SharedHandler) {
@@ -995,7 +1029,7 @@ mod tests {
         // connection races harmlessly with the immediate check.
         let result = serve_until(
             "ps-ipc-lifecycle-pre-stop",
-            handle_request as fn(Request) -> Vec<Response>,
+            handle_request as fn(Request, u64) -> Vec<Response>,
             &shutdown,
         );
         assert!(result.is_ok(), "pre-stop serve_until must end Ok");
@@ -1013,7 +1047,7 @@ mod tests {
             thread::spawn(move || {
                 serve_until(
                     &endpoint,
-                    handle_request as fn(Request) -> Vec<Response>,
+                    handle_request as fn(Request, u64) -> Vec<Response>,
                     &shutdown,
                 )
             })
@@ -1049,7 +1083,7 @@ mod tests {
             thread::spawn(move || {
                 serve_until(
                     &endpoint,
-                    handle_request as fn(Request) -> Vec<Response>,
+                    handle_request as fn(Request, u64) -> Vec<Response>,
                     &shutdown,
                 )
             })
@@ -1096,7 +1130,7 @@ mod tests {
             thread::spawn(move || {
                 serve_until(
                     &endpoint,
-                    handle_request as fn(Request) -> Vec<Response>,
+                    handle_request as fn(Request, u64) -> Vec<Response>,
                     &shutdown,
                 )
             })
@@ -1112,8 +1146,11 @@ mod tests {
         // proves the bind-error branch of serve_until propagates typed.
         let endpoint = unique_endpoint("lifecycle-forever");
         let _held = bind_checked(&endpoint).expect("holds the endpoint");
-        let err = serve_forever(&endpoint, handle_request as fn(Request) -> Vec<Response>)
-            .expect_err("second bind on the same endpoint must fail");
+        let err = serve_forever(
+            &endpoint,
+            handle_request as fn(Request, u64) -> Vec<Response>,
+        )
+        .expect_err("second bind on the same endpoint must fail");
         let err_string = err.to_string();
         assert!(
             err_string.contains(&endpoint),
@@ -1178,7 +1215,9 @@ mod tests {
         thread::spawn(move || {
             let stream = listener.accept().expect("accept");
             // Session must END (Err) — mismatch types are protocol abuse.
-            let result = handle_stream(stream, &|request: Request| handle_request(request));
+            let result = handle_stream(stream, &|request: Request, request_id: u64| {
+                handle_request(request, request_id)
+            });
             assert!(
                 matches!(result, Err(crate::IpcError::MessageTypeMismatch { .. })),
                 "server-side mismatch closes typed: {result:?}"

@@ -7,7 +7,7 @@ use tracing_subscriber::EnvFilter;
 use ps_engine::indexer::IndexerConfig;
 use ps_engine::service::IndexServiceConfig;
 use ps_engine::{Engine, IndexService};
-use ps_ipc::{Request, Response, ServerShutdown, serve_until};
+use ps_ipc::{Response, ServerShutdown, serve_until};
 
 use ps_config::{IndexConfig, WatchPolicy};
 use ps_fs::WatchMode;
@@ -93,14 +93,11 @@ fn main() -> anyhow::Result<()> {
     let engine_for_handler = Arc::clone(&engine);
     let result = serve_until(
         &config.ipc.endpoint_name,
-        move |request| {
-            let responses = if matches!(request, Request::StreamSearch { .. }) {
-                // Streaming family (§7A.3/§38D.1): bounded Start→Lexical→
-                // Fused burst, produced by the same handler thread.
-                engine_for_handler.handle_stream(request)
-            } else {
-                vec![engine_for_handler.handle(request)]
-            };
+        move |request, request_id| {
+            // The request-id gateway returns the bounded Start→Lexical→Fused
+            // burst for StreamSearch (§7A.3/§38D.1) and a single response
+            // for every other family; both are cancel-aware (§8.3.1).
+            let responses = engine_for_handler.handle_with_request_id(request, request_id);
             for response in &responses {
                 if matches!(response, Response::Bye) {
                     info!("shutdown request accepted; draining ipc server");

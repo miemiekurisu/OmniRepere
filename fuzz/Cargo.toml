@@ -22,30 +22,54 @@ path = "../crates/ps-media"
 [dependencies.ps-engine-state]
 path = "../crates/ps-engine-state"
 
+[dependencies.ps-engine]
+path = "../crates/ps-engine"
+
 [[bin]]
-name = "ipc_frame"
+name = "ipc-frame"
 path = "fuzz_targets/ipc_frame.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "config_parse"
+name = "config-parse"
 path = "fuzz_targets/config_parse.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "subtitle_srt"
+name = "subtitle-srt"
 path = "fuzz_targets/subtitle_srt.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "journal_decode"
+name = "journal-decode"
 path = "fuzz_targets/journal_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "heavy-pending-state"
+path = "fuzz_targets/heavy_pending_state.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pdf-parser"
+path = "fuzz_targets/pdf_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "epub-parser"
+path = "fuzz_targets/epub_parser.rs"
 test = false
 doc = false
 bench = false

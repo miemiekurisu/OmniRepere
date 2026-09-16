@@ -3,6 +3,7 @@
 //!
 //! Key layout (byte-sorted, so u64 big-endian ordering == scan order):
 //! ```text
+//! heavy: b'h' + u64_be(root_id) + u64_be(object_id) -> path bytes
 //! file:  b'o' + u64_be(root_id) + u64_be(object_id) -> FileRecord
 //! root:  b'r' + u64_be(root_id)                     -> RootState
 //! ```
@@ -10,6 +11,8 @@
 //! `scan_range.prefix` scans are derived from these key bounds, so a root's
 //! whole file state is enumerable in one merged-join pass with a sorted scan
 //! result.
+
+use std::path::{Path, PathBuf};
 
 use ps_engine_state::{EngineStateStore, Result as StateResult, StateError};
 
@@ -102,6 +105,92 @@ pub fn file_prefix_end(root_id: u64) -> Vec<u8> {
     key
 }
 
+pub fn heavy_pending_key(root_id: u64, object_id: u64) -> Vec<u8> {
+    let mut key = Vec::with_capacity(17);
+    key.push(b'h');
+    key.extend_from_slice(&root_id.to_be_bytes());
+    key.extend_from_slice(&object_id.to_be_bytes());
+    key
+}
+
+pub fn heavy_pending_scan_start() -> &'static [u8] {
+    b"h"
+}
+
+pub fn heavy_pending_scan_end() -> &'static [u8] {
+    b"i"
+}
+
+pub fn heavy_pending_encode_path(path: &Path) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().to_vec()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let mut out = Vec::new();
+        for unit in path.as_os_str().encode_wide() {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+        out
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Vec::new()
+    }
+}
+
+pub fn heavy_pending_decode_path(bytes: &[u8]) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        Some(PathBuf::from(OsString::from_vec(bytes.to_vec())))
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        if !bytes.len().is_multiple_of(2) {
+            return None;
+        }
+        let mut wide = Vec::with_capacity(bytes.len() / 2);
+        for chunk in bytes.chunks_exact(2) {
+            let pair: [u8; 2] = chunk.try_into().ok()?;
+            wide.push(u16::from_le_bytes(pair));
+        }
+        Some(PathBuf::from(OsString::from_wide(&wide)))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = bytes;
+        None
+    }
+}
+
+pub fn heavy_pending_put(
+    store: &dyn EngineStateStore,
+    root_id: u64,
+    object_id: u64,
+    path: &Path,
+) -> StateResult<()> {
+    store.put_batch(&[(
+        heavy_pending_key(root_id, object_id),
+        heavy_pending_encode_path(path),
+    )])
+}
+
+pub fn heavy_pending_remove(
+    store: &dyn EngineStateStore,
+    root_id: u64,
+    object_id: u64,
+) -> StateResult<()> {
+    store.remove_batch(&[heavy_pending_key(root_id, object_id)])
+}
+
 pub fn state_get(
     store: &dyn EngineStateStore,
     root_id: u64,
@@ -134,6 +223,24 @@ pub fn state_set_root(
         root_key(root_id).to_vec(),
         vec![u8::from(state.needs_reconcile)],
     )])
+}
+
+pub fn state_mark_needs_reconcile(store: &dyn EngineStateStore, root_id: u64) -> StateResult<()> {
+    let mut state = state_get_root(store, root_id)?.unwrap_or_default();
+    state.needs_reconcile = true;
+    state_set_root(store, root_id, state)
+}
+
+pub fn heavy_pending_parse_key(key: &[u8]) -> Option<(u64, u64)> {
+    let root_bytes: [u8; 8] = key.get(1..9)?.try_into().ok()?;
+    let object_bytes: [u8; 8] = key.get(9..17)?.try_into().ok()?;
+    if key.first() != Some(&b'h') || key.len() != 17 {
+        return None;
+    }
+    Some((
+        u64::from_be_bytes(root_bytes),
+        u64::from_be_bytes(object_bytes),
+    ))
 }
 
 #[cfg(test)]
@@ -186,6 +293,59 @@ mod tests {
             file_prefix_end(u64::MAX),
             "saturation never wraps into another root"
         );
+    });
+
+    timed_test!(heavy_pending_key_and_path_codec_roundtrip, 30, {
+        assert_eq!(
+            heavy_pending_parse_key(&heavy_pending_key(3, 44)),
+            Some((3, 44))
+        );
+        assert_eq!(heavy_pending_parse_key(&file_key(3, 44)), None);
+        assert_eq!(heavy_pending_parse_key(b"h12345678901234567"), None);
+        assert_eq!(
+            heavy_pending_parse_key(&[b'x'; 17]),
+            None,
+            "wrong prefix must not parse"
+        );
+        assert!(heavy_pending_key(0, 0) < heavy_pending_key(0, 1));
+        assert!(heavy_pending_key(0, u64::MAX).as_slice() < heavy_pending_scan_end());
+        assert!(heavy_pending_scan_start() < heavy_pending_key(0, 0).as_slice());
+
+        let path = Path::new("中文/照片 😀.jpg");
+        let encoded = heavy_pending_encode_path(path);
+        assert_eq!(heavy_pending_decode_path(&encoded).as_deref(), Some(path));
+        assert_eq!(
+            heavy_pending_decode_path(&[]).as_deref(),
+            Some(Path::new(""))
+        );
+        #[cfg(windows)]
+        assert_eq!(heavy_pending_decode_path(&[0]), None);
+    });
+
+    timed_test!(heavy_pending_put_remove_and_reconcile_arm, 30, {
+        let store = open_state_store(StateBackend::Redb, &tmp_dir("heavy-pending")).unwrap();
+        let path = Path::new("root/photo.jpg");
+        heavy_pending_put(store.as_ref(), 4, 17, path).unwrap();
+        let key = heavy_pending_key(4, 17);
+        assert_eq!(
+            heavy_pending_decode_path(&store.get(&key).unwrap().unwrap()).as_deref(),
+            Some(path)
+        );
+        assert!(
+            !state_get_root(store.as_ref(), 4)
+                .unwrap()
+                .is_some_and(|s| s.needs_reconcile)
+        );
+        state_mark_needs_reconcile(store.as_ref(), 4).unwrap();
+        assert!(
+            state_get_root(store.as_ref(), 4)
+                .unwrap()
+                .unwrap()
+                .needs_reconcile
+        );
+        heavy_pending_remove(store.as_ref(), 4, 17).unwrap();
+        assert!(store.get(&key).unwrap().is_none());
+        heavy_pending_remove(store.as_ref(), 4, 17).unwrap();
     });
 
     timed_test!(root_state_roundtrip_and_empty_treated_unreconciled, 30, {

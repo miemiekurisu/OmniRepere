@@ -5,7 +5,14 @@ pub const PROTOCOL_MAJOR: u16 = 0;
 /// v2: adds the streaming search frame family (MSG_STREAM_SEARCH /
 /// MSG_STREAM_BATCH, §7A.3/§38D.1). Major stays 0: one-frame-per-request
 /// semantics are unaffected for every pre-existing message.
-pub const PROTOCOL_MINOR: u16 = 2;
+/// v3: adds `IndexStatus.heavy_pending` (ADR-IPC-WIRE-003).
+/// v4: adds collection/schedule/settings projector requests.
+/// v5: adds photo preview cache request/response.
+/// v6: adds photo capture/GPS metadata search.
+/// v7: adds filtered lexical search.
+/// v8: adds business backup/restore requests. Major stays 0: the frame
+/// envelope and existing message semantics are unchanged.
+pub const PROTOCOL_MINOR: u16 = 8;
 
 const SIZE_PREFIX_LEN: usize = 4;
 const SIZE_MAJOR_MINOR: usize = 4;
@@ -257,7 +264,7 @@ mod tests {
             vec![
                 b'P', b'S', b'I', b'P', // magic
                 0x00, 0x00, // protocol_major = 0, little-endian
-                0x02, 0x00, // protocol_minor = 2 (v2: streaming), little-endian
+                0x08, 0x00, // protocol_minor = 8 (v8: business backup/restore), LE
                 0x01, 0x00, // message_type = 1 (PING), little-endian
                 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // request_id, LE
                 0x02, 0x00, 0x00, 0x00, // payload_length = 2, LE

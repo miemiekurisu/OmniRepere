@@ -125,7 +125,7 @@ impl<B: SearchBackend> ScanVisitor for IndexIngestVisitor<'_, B> {
 }
 
 /// Knobs for the maintenance loop. All bounded (doc §6/§52).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct IndexServiceConfig {
     /// Maintenance loop period: registry reconciliation + indexer ticks.
     pub tick: Duration,
@@ -237,7 +237,7 @@ fn registry_step(engine: &Arc<crate::Engine>, config: &IndexServiceConfig) {
             std::path::PathBuf::from(&path),
             config.watch,
             config.queue_cap,
-            config.indexer,
+            config.indexer.clone(),
         ) {
             tracing::warn!(root = root_id, path = %path, error = %e, "root registration deferred");
         }
@@ -251,6 +251,11 @@ fn tick_step(engine: &Arc<crate::Engine>) {
     // §49: refresh the governor's signal snapshot (cheap cached reads) at
     // the tick cadence; decisions below come from this snapshot.
     engine.policy.refresh();
+    // ADR-HEAVY-001: refill only when the bounded in-memory queue has drained.
+    // A longer durable backlog is armed for reconcile by the capped scan.
+    if let Err(e) = engine.refill_heavy_backlog() {
+        tracing::warn!(error = %e, "heavy backlog refill failed");
+    }
     // Paused parks the parse/index tick entirely (work stays pending in
     // the bounded queues; Eco still ticks — metadata incremental).
     if engine.policy.decide(ps_exec::governor::Pool::Parser) != ps_exec::governor::Decision::Run {

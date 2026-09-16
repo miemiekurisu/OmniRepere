@@ -1,5 +1,8 @@
 /target/
 /_tmp/
+/fuzz/target/
+/fuzz/artifacts/
+/fuzz/corpus/
 /.codegraph/
 **/_tmp/
 /data/

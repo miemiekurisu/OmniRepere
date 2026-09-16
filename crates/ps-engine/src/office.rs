@@ -225,7 +225,8 @@ impl Method {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Entry {
+pub(crate) struct ZipEntry<'a> {
+    pub name: &'a [u8],
     method: u16,
     crc: u32,
     compressed: u64,
@@ -233,10 +234,10 @@ struct Entry {
     local_offset: u64,
 }
 
-/// Iterates the central directory, returning entries this document kind
-/// needs, in archive order. Every length field is validated; cursor
-/// advancement is overflow-checked.
-fn target_entries(bytes: &[u8], format: &DocumentFormat) -> Result<Vec<Entry>, OfficeError> {
+/// Iterates the central directory and returns every safe member in archive
+/// order. The Office reader filters this list to its own parts; ebook
+/// extraction needs names for manifest-driven lookup.
+pub(crate) fn all_zip_entries(bytes: &[u8]) -> Result<Vec<ZipEntry<'_>>, OfficeError> {
     let (cd_offset, cd_size, count) = eocd(bytes)?;
     let cd_end = cd_offset
         .checked_add(cd_size)
@@ -247,7 +248,7 @@ fn target_entries(bytes: &[u8], format: &DocumentFormat) -> Result<Vec<Entry>, O
         ));
     }
     let cd = &bytes[cd_offset..cd_end];
-    let mut entries = Vec::new();
+    let mut entries = Vec::with_capacity(count.min(4_096));
     let mut cursor = 0usize;
     for _ in 0..count {
         if cursor + CD_FIXED > cd.len() {
@@ -283,8 +284,9 @@ fn target_entries(bytes: &[u8], format: &DocumentFormat) -> Result<Vec<Entry>, O
         {
             return Err(OfficeError::Unsupported("zip64".into()));
         }
-        if member_path_is_plain(name) && format.text_members.matches(name) {
-            entries.push(Entry {
+        if member_path_is_plain(name) {
+            entries.push(ZipEntry {
+                name,
                 method,
                 crc,
                 compressed,
@@ -297,6 +299,24 @@ fn target_entries(bytes: &[u8], format: &DocumentFormat) -> Result<Vec<Entry>, O
     Ok(entries)
 }
 
+fn target_entries<'a>(
+    bytes: &'a [u8],
+    format: &DocumentFormat,
+) -> Result<Vec<ZipEntry<'a>>, OfficeError> {
+    Ok(all_zip_entries(bytes)?
+        .into_iter()
+        .filter(|entry| format.text_members.matches(entry.name))
+        .collect())
+}
+
+#[must_use]
+pub(crate) fn find_zip_entry<'a>(
+    entries: &'a [ZipEntry<'a>],
+    path: &str,
+) -> Option<&'a ZipEntry<'a>> {
+    entries.iter().find(|entry| entry.name == path.as_bytes())
+}
+
 /// Reads and inflates one archive entry, verifying CRC when fully read.
 /// Authoritative sizes come from the central directory (data descriptors
 /// in local headers are ignored). Returns `(body, cut_by_hard_budget)`:
@@ -305,7 +325,11 @@ fn target_entries(bytes: &[u8], format: &DocumentFormat) -> Result<Vec<Entry>, O
 /// - produced cut by `hard_cap` = documents larger than the budget
 ///   truncate like oversized plaintext (CRC check skipped for the prefix);
 /// - produced short of the declared size = stream lies → error.
-fn entry_bytes(bytes: &[u8], entry: &Entry, hard_cap: u64) -> Result<(Vec<u8>, bool), OfficeError> {
+pub(crate) fn entry_bytes(
+    bytes: &[u8],
+    entry: &ZipEntry<'_>,
+    hard_cap: u64,
+) -> Result<(Vec<u8>, bool), OfficeError> {
     let method = Method::from_u16(entry.method)?;
     let lhoff = usize::try_from(entry.local_offset)
         .map_err(|_| OfficeError::Corrupt("local offset exceeds addressable".into()))?;
@@ -580,111 +604,10 @@ impl<'a> XmlScanner<'a> {
     }
 }
 
-/// Single-source-of-truth test zip writer. Records keep raw AND packed
-/// payloads together so the central directory never guesses sizes.
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
-
-    struct WEntry {
-        name: String,
-        raw: Vec<u8>,
-        packed: Vec<u8>,
-        method: u16,
-        crc: u32,
-    }
-
-    struct ZipWriter {
-        entries: Vec<WEntry>,
-    }
-
-    impl ZipWriter {
-        fn new() -> Self {
-            Self {
-                entries: Vec::new(),
-            }
-        }
-
-        fn add_stored(mut self, name: &str, raw: &[u8]) -> Self {
-            self.push(name.to_owned(), raw.to_vec(), raw.to_vec(), STORED_METHOD);
-            self
-        }
-
-        fn add_deflated(mut self, name: &str, raw: &[u8]) -> Self {
-            let mut enc =
-                flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
-            enc.write_all(raw).unwrap();
-            let packed = enc.finish().unwrap();
-            self.push(name.to_owned(), raw.to_vec(), packed, DEFLATE_METHOD);
-            self
-        }
-
-        fn push(&mut self, name: String, raw: Vec<u8>, packed: Vec<u8>, method: u16) {
-            let crc = crc32fast::hash(&raw);
-            self.entries.push(WEntry {
-                name,
-                raw,
-                packed,
-                method,
-                crc,
-            });
-        }
-
-        fn finish(self) -> Vec<u8> {
-            let mut bytes = Vec::new();
-            let mut offsets = Vec::with_capacity(self.entries.len());
-            for entry in &self.entries {
-                offsets.push(bytes.len() as u64);
-                bytes.extend_from_slice(&LF_SIGNATURE.to_le_bytes());
-                bytes.extend_from_slice(&20u16.to_le_bytes());
-                bytes.extend_from_slice(&0u16.to_le_bytes());
-                bytes.extend_from_slice(&entry.method.to_le_bytes());
-                bytes.extend_from_slice(&0u16.to_le_bytes()); // mtime
-                bytes.extend_from_slice(&0u16.to_le_bytes()); // mdate
-                bytes.extend_from_slice(&entry.crc.to_le_bytes());
-                bytes.extend_from_slice(&(entry.packed.len() as u32).to_le_bytes());
-                bytes.extend_from_slice(&(entry.raw.len() as u32).to_le_bytes());
-                bytes.extend_from_slice(&(entry.name.len() as u16).to_le_bytes());
-                bytes.extend_from_slice(&0u16.to_le_bytes()); // extra
-                bytes.extend_from_slice(entry.name.as_bytes());
-                bytes.extend_from_slice(&entry.packed);
-            }
-            let cd_offset = bytes.len();
-            let mut cd = Vec::new();
-            for (entry, offset) in self.entries.iter().zip(offsets.iter()) {
-                cd.extend_from_slice(&CD_SIGNATURE.to_le_bytes());
-                cd.extend_from_slice(&20u16.to_le_bytes());
-                cd.extend_from_slice(&20u16.to_le_bytes());
-                cd.extend_from_slice(&0u16.to_le_bytes());
-                cd.extend_from_slice(&entry.method.to_le_bytes());
-                cd.extend_from_slice(&0u16.to_le_bytes());
-                cd.extend_from_slice(&0u16.to_le_bytes());
-                cd.extend_from_slice(&entry.crc.to_le_bytes());
-                cd.extend_from_slice(&(entry.packed.len() as u32).to_le_bytes());
-                cd.extend_from_slice(&(entry.raw.len() as u32).to_le_bytes());
-                cd.extend_from_slice(&(entry.name.len() as u16).to_le_bytes());
-                cd.extend_from_slice(&0u16.to_le_bytes());
-                cd.extend_from_slice(&0u16.to_le_bytes());
-                cd.extend_from_slice(&0u16.to_le_bytes());
-                cd.extend_from_slice(&0u16.to_le_bytes());
-                cd.extend_from_slice(&0u32.to_le_bytes());
-                cd.extend_from_slice(&(*offset as u32).to_le_bytes());
-                cd.extend_from_slice(entry.name.as_bytes());
-            }
-            let cd_size = cd.len();
-            bytes.extend_from_slice(&cd);
-            bytes.extend_from_slice(&EOCD_SIGNATURE.to_le_bytes());
-            bytes.extend_from_slice(&0u16.to_le_bytes()); // disk
-            bytes.extend_from_slice(&0u16.to_le_bytes()); // cd disk
-            bytes.extend_from_slice(&(self.entries.len() as u16).to_le_bytes());
-            bytes.extend_from_slice(&(self.entries.len() as u16).to_le_bytes());
-            bytes.extend_from_slice(&(cd_size as u32).to_le_bytes());
-            bytes.extend_from_slice(&(cd_offset as u32).to_le_bytes());
-            bytes.extend_from_slice(&0u16.to_le_bytes()); // comment
-            bytes
-        }
-    }
+    use crate::test_support::TestZipBuilder as ZipWriter;
 
     const DOCX_XML: &str = concat!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
@@ -809,14 +732,14 @@ mod tests {
     #[test]
     fn unsupported_methods_rejected() {
         // method 12 (bzip2): craft by editing the method field of the builder
-        let mut writer = ZipWriter::new();
-        writer.push(
-            "word/document.xml".to_owned(),
-            DOCX_XML.as_bytes().to_vec(),
-            DOCX_XML.as_bytes().to_vec(),
-            12,
-        );
-        let container = writer.finish();
+        let container = ZipWriter::new()
+            .add_raw_with_method(
+                "word/document.xml",
+                DOCX_XML.as_bytes(),
+                DOCX_XML.as_bytes(),
+                12,
+            )
+            .finish();
         assert!(matches!(
             extract_office(&container, "docx", 65536),
             Err(OfficeError::Unsupported(_))

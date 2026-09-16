@@ -51,15 +51,17 @@ fn main() -> anyhow::Result<()> {
     let shutdown_for_handler = Arc::clone(&shutdown);
     let result = serve_until(
         &config.ipc.endpoint_name,
-        move |request| {
+        move |request, request_id| {
             match &request {
                 // Read family: served from the local mirror (unconditional
                 // query priority, ADR-EXEC-002 §3). StreamSearch replies
                 // with its Start→Lexical→Fused burst (§7A.3/§38D.1).
                 Request::Ping { .. } | Request::Status | Request::Search { .. } => {
-                    vec![engine_for_handler.handle(request.clone())]
+                    engine_for_handler.handle_with_request_id(request.clone(), request_id)
                 }
-                Request::StreamSearch { .. } => engine_for_handler.handle_stream(request.clone()),
+                Request::StreamSearch { .. } => {
+                    engine_for_handler.handle_with_request_id(request.clone(), request_id)
+                }
                 Request::Shutdown => {
                     // forward then stop: the ingest process tears down too
                     trust_forward_then_stop(&Request::Shutdown);
