@@ -285,3 +285,211 @@ fn e2e_real_movie_subtitle_scene_smoke() {
     let hits = search(&daemons, "YIFY");
     eprintln!("YIFY -> {} hits", hits.len());
 }
+
+/// Ingest perf sampler (§13 Index row): polls the indexd process's
+/// /proc counters (CPU jiffies, VmRSS, io bytes) while the real-movie
+/// corpus ingests, then prints a stat block for the bench ledger.
+/// Linux-only (procfs); artifact-gated like the smoke above.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+struct ProcSample {
+    cpu_ticks: u64,
+    rss_bytes: u64,
+    read_bytes: u64,
+    write_bytes: u64,
+    rchar_bytes: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn sample_proc(pid: u32) -> Option<ProcSample> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // fields after the parenthesized comm: state=3rd; utime=14th, stime=15th,
+    // cutime=16th, cstime=17th (reaped children — the ffprobe/ffmpeg workers)
+    let close = stat.rfind(')')?;
+    let rest = &stat[close + 2..];
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    let utime: u64 = fields.get(11)?.parse().ok()?;
+    let stime: u64 = fields.get(12)?.parse().ok()?;
+    let cutime: u64 = fields.get(13)?.parse().ok()?;
+    let cstime: u64 = fields.get(14)?.parse().ok()?;
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let rss_kib: u64 = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    let io = std::fs::read_to_string(format!("/proc/{pid}/io")).ok()?;
+    let read_bytes: u64 = io
+        .lines()
+        .find_map(|line| line.strip_prefix("read_bytes:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    let write_bytes: u64 = io
+        .lines()
+        .find_map(|line| line.strip_prefix("write_bytes:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    let rchar_bytes: u64 = io
+        .lines()
+        .find_map(|line| line.strip_prefix("rchar:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    Some(ProcSample {
+        cpu_ticks: utime + stime + cutime + cstime,
+        rss_bytes: rss_kib * 1024,
+        read_bytes,
+        write_bytes,
+        rchar_bytes,
+    })
+}
+
+#[cfg(target_os = "linux")]
+const TICK_HZ: f64 = 100.0; // _SC_CLK_TCK on the supported kernels
+
+#[test]
+#[cfg(target_os = "linux")]
+fn e2e_real_movie_ingest_perf_sampled() {
+    let movie_root = match std::fs::canonicalize("/mnt/library/Library/\u{7535}\u{5f71}2") {
+        Ok(dir) => dir,
+        Err(_) => {
+            eprintln!("SKIP: movie library absent");
+            return;
+        }
+    };
+    let find_dir = |needle: &str| {
+        std::fs::read_dir(&movie_root)
+            .expect("read movie root")
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.is_dir()
+                    && path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.contains(needle))
+            })
+            .unwrap_or_else(|| panic!("movie dir {needle} not found"))
+    };
+    let man_from_earth = find_dir("Man From the Earth");
+    let pandorum = find_dir("Pandorum");
+
+    let data_dir = uat_root("real-movie-perf");
+    let daemons: Daemons = spawn_pair(&data_dir).expect("spawn daemon pair");
+    for (dir, label) in [(&man_from_earth, "man-from-earth"), (&pandorum, "pandorum")] {
+        let response = request(&daemons.query_endpoint, Duration::from_secs(10), || {
+            Request::AddRoot {
+                root: dir.to_string_lossy().into_owned(),
+                label: label.to_owned(),
+            }
+        })
+        .expect("AddRoot reaches indexd");
+        assert!(matches!(response, Response::Ack { .. }));
+    }
+
+    let started = std::time::Instant::now();
+    let first = sample_proc(daemons.indexd_pid).expect("proc sample");
+    let peak_rss = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(first.rss_bytes));
+    let sampler = {
+        let peak_rss = std::sync::Arc::clone(&peak_rss);
+        std::thread::spawn(move || {
+            let mut last = first;
+            loop {
+                std::thread::sleep(Duration::from_millis(200));
+                let Some(sample) = sample_proc(daemons.indexd_pid) else {
+                    return last; // process gone; final counters captured
+                };
+                peak_rss.fetch_max(sample.rss_bytes, std::sync::atomic::Ordering::Relaxed);
+                last = sample;
+            }
+        })
+    };
+
+    // convergence: counters stable for 20 s (perf run needs no 30 s tail)
+    let _ = wait_converged(&daemons.query_endpoint, Duration::from_secs(600))
+        .expect("pipeline converges");
+    let mut stable = media_status(&daemons);
+    let mut since_growth = std::time::Instant::now();
+    let deadline = std::time::Instant::now() + Duration::from_secs(900);
+    while since_growth.elapsed() < Duration::from_secs(20) {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        let status = media_status(&daemons);
+        if status.content_docs != stable.content_docs || status.object_docs != stable.object_docs {
+            stable = status;
+            since_growth = std::time::Instant::now();
+        }
+    }
+    let wall = started.elapsed();
+    std::mem::forget(sampler);
+    let last = sample_proc(daemons.indexd_pid).unwrap_or(ProcSample {
+        cpu_ticks: 0,
+        rss_bytes: 0,
+        read_bytes: 0,
+        write_bytes: 0,
+        rchar_bytes: 0,
+    });
+    let cpu_s = (last.cpu_ticks.saturating_sub(first.cpu_ticks)) as f64 / TICK_HZ;
+    // rchar counts LOGICAL reads (page-cache hits included); read_bytes is
+    // physical storage IO. A warm page cache makes the physical number ~0.
+    let rchar_gib =
+        (last.rchar_bytes.saturating_sub(first.rchar_bytes)) as f64 / (1u64 << 30) as f64;
+    let read_gib = (last.read_bytes.saturating_sub(first.read_bytes)) as f64 / (1u64 << 30) as f64;
+    let write_mib =
+        (last.write_bytes.saturating_sub(first.write_bytes)) as f64 / (1u64 << 20) as f64;
+    let total_docs = stable.object_docs + stable.content_docs;
+
+    eprintln!("\n=== real-movie ingest perf (indexd proc-sampled) ===");
+    eprintln!("wall: {:.1}s", wall.as_secs_f64());
+    eprintln!(
+        "docs: {} object + {} content = {} total",
+        stable.object_docs, stable.content_docs, total_docs
+    );
+    eprintln!(
+        "throughput: {:.2} docs/s, {:.2} files/s (6 files)",
+        total_docs as f64 / wall.as_secs_f64(),
+        6.0 / wall.as_secs_f64()
+    );
+    eprintln!(
+        "cpu (self + reaped children): {:.2}s (avg {:.0}% of one core)",
+        cpu_s,
+        100.0 * cpu_s / wall.as_secs_f64()
+    );
+    eprintln!(
+        "logical read (rchar): {:.2} GiB ({:.0} MiB/s)",
+        rchar_gib,
+        rchar_gib * 1024.0 / wall.as_secs_f64()
+    );
+    eprintln!(
+        "physical read: {:.2} GiB (page cache warms this toward 0 on reruns)",
+        read_gib
+    );
+    eprintln!("disk write: {:.1} MiB", write_mib);
+    eprintln!(
+        "peak RSS: {:.0} MiB",
+        peak_rss.load(std::sync::atomic::Ordering::Relaxed) as f64 / (1u64 << 20) as f64
+    );
+    eprintln!(
+        "machine: {} cores",
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(0)
+    );
+    eprintln!("================================================");
+    eprintln!(
+        "caveat: OCR/BGE model lanes absent on this box; child CPU counts only AFTER reaping"
+    );
+    assert_eq!(
+        stable.object_docs, 6,
+        "perf run must index the same 6 files"
+    );
+}
