@@ -7,8 +7,8 @@
 //! plane concern — the identity-plane fingerprint here stores only the
 //! fixed-size digests/metrics.
 
-use image::imageops::thumbnail;
-use image::{DynamicImage, ImageFormat, RgbImage};
+use image::imageops::{FilterType, resize, thumbnail};
+use image::{DynamicImage, GrayImage, ImageFormat, RgbImage};
 
 /// Refuse decoded planes above this pixel count (RGB ~37 MiB per plane;
 /// decode is skipped, metrics stay absent) — bounded allocation guard.
@@ -19,14 +19,41 @@ pub const PHOTO_DECODE_MAX_PIXELS: u64 = 16_320_000;
 /// Refuse header dimensions above these on either axis.
 pub const PHOTO_DECODE_MAX_AXIS: u32 = 8_192;
 
-/// Header metadata always obtainable (no decode).
+/// EXIF facts extracted from the bounded container head. All timestamps are
+/// interpreted as UTC because EXIF `DateTime*` fields do not carry a zone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PhotoExif {
+    /// EXIF orientation 1..=8 (0 when absent/unknown).
+    pub orientation: u8,
+    /// Capture timestamp in UTC epoch milliseconds.
+    pub capture_ms: Option<i64>,
+    /// Latitude scaled by 1e7, signed (S is negative).
+    pub gps_lat_e7: Option<i32>,
+    /// Longitude scaled by 1e7, signed (W is negative).
+    pub gps_lon_e7: Option<i32>,
+}
+
+/// Header metadata always obtainable (no full decode).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PhotoHeader {
     pub width: u32,
     pub height: u32,
-    /// EXIF orientation 1..=8 (JPEG APP1); 0 when absent/unknown.
+    /// EXIF orientation 1..=8 (0 when absent/unknown).
     pub orientation: u8,
+    /// Capture timestamp from EXIF DateTimeOriginal/DateTimeDigitized/DateTime.
+    pub capture_ms: Option<i64>,
+    /// Latitude scaled by 1e7, signed (S is negative).
+    pub gps_lat_e7: Option<i32>,
+    /// Longitude scaled by 1e7, signed (W is negative).
+    pub gps_lon_e7: Option<i32>,
 }
+
+/// PDQ-family grid size used by the bounded L0 identity lane.
+pub const PDQ_SIZE: u32 = 192;
+/// Number of DCT coefficients kept per axis (16x16, DC excluded at hashing).
+pub const PDQ_DCT_AXIS: usize = 16;
+/// PDQ-family digest length in bytes.
+pub const PDQ_BYTES: usize = 32;
 
 /// Full identity-plane metrics for one photo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -34,6 +61,10 @@ pub struct PhotoMetrics {
     pub header: PhotoHeader,
     /// 8×8 DCT pHash (64 bits) — perceptual duplicate key.
     pub phash: Option<u64>,
+    /// 256-bit PDQ-family digest. The layout is internal to this project:
+    /// bits 0..=254 are the 16×16 DCT AC coefficients above their median,
+    /// bit 255 is the even-parity bit.
+    pub pdq: Option<[u8; PDQ_BYTES]>,
     /// 0..=100 normalized sharpness (Laplacian variance band).
     pub sharpness: Option<u8>,
     /// 0..=255 mean luma of the 32×32 gray thumbnail.
@@ -105,26 +136,78 @@ pub fn photo_header(path: &std::path::Path) -> Result<PhotoHeader, PhotoError> {
 }
 
 const IMAGE_HEAD_BYTES: u64 = 256 * 1024;
+const TIFF_MAGIC: u16 = 0x002A;
+const TAG_ORIENTATION: u16 = 0x0112;
+const TAG_DATETIME: u16 = 0x0132;
+const TAG_EXIF_IFD: u16 = 0x8769;
+const TAG_GPS_IFD: u16 = 0x8825;
+const TAG_DATETIME_DIGITIZED: u16 = 0x9004;
+const TAG_DATETIME_ORIGINAL: u16 = 0x9003;
+const GPS_TAG_LAT_REF: u16 = 0x0001;
+const GPS_TAG_LAT: u16 = 0x0002;
+const GPS_TAG_LON_REF: u16 = 0x0003;
+const GPS_TAG_LON: u16 = 0x0004;
+const EXIF_IFD_MAX_ENTRIES: usize = 1_024;
+const GPS_SCALE_E7: f64 = 10_000_000.0;
 
 fn png_header(head: &[u8]) -> Result<PhotoHeader, PhotoError> {
-    // IHDR: bytes 16..20 width BE, 20..24 height BE
     if head.len() < 24 {
         return Err(PhotoError::Unsupported);
     }
-    let width = u32::from_be_bytes(head[16..20].try_into().expect("04"));
-    let height = u32::from_be_bytes(head[20..24].try_into().expect("04"));
+    let ihdr_len = u32::from_be_bytes(head[8..12].try_into().expect("04")) as usize;
+    if head[12..16] != *b"IHDR" || ihdr_len < 13 || head.len() < 16 + ihdr_len {
+        return Err(PhotoError::Unsupported);
+    }
+    let ihdr = &head[16..16 + ihdr_len];
+    let width = u32::from_be_bytes(ihdr[0..4].try_into().expect("04"));
+    let height = u32::from_be_bytes(ihdr[4..8].try_into().expect("04"));
+    let exif = png_exif(head);
     Ok(PhotoHeader {
         width,
         height,
-        orientation: 0,
+        orientation: exif.orientation,
+        capture_ms: exif.capture_ms,
+        gps_lat_e7: exif.gps_lat_e7,
+        gps_lon_e7: exif.gps_lon_e7,
     })
 }
 
-/// Minimal JPEG segment walk for APP1-Exif/TIFF orientation, bounded by
-/// the head slice. Only orientation (tag 0x0112) is extracted; other
-/// metadata lands with the preview plane batch.
+/// Scan PNG ancillary chunks for the registered `eXIf` chunk. The head is
+/// already bounded to 256 KiB, so malformed length fields only affect whether
+/// metadata can be found; no allocation is made from them.
+fn png_exif(head: &[u8]) -> PhotoExif {
+    let mut pos = 8usize;
+    while pos.checked_add(8).is_some_and(|x| x <= head.len()) {
+        let Ok(size) = usize::try_from(u32::from_be_bytes(
+            head[pos..pos + 4].try_into().expect("04"),
+        )) else {
+            return PhotoExif::default();
+        };
+        let typ = &head[pos + 4..pos + 8];
+        let Some(data_end) = pos.checked_add(8).and_then(|x| x.checked_add(size)) else {
+            return PhotoExif::default();
+        };
+        if data_end > head.len() {
+            return PhotoExif::default();
+        }
+        if typ == b"eXIf" {
+            return parse_exif_tiff(&head[data_end - size..data_end]);
+        }
+        if typ == b"IDAT" {
+            return PhotoExif::default();
+        }
+        let Some(next) = data_end.checked_add(4) else {
+            return PhotoExif::default();
+        };
+        pos = next;
+    }
+    PhotoExif::default()
+}
+
+/// Minimal JPEG segment walk for APP1-Exif/TIFF orientation, capture time
+/// and GPS. Only the bounded head slice is inspected.
 fn jpeg_header(head: &[u8]) -> Result<PhotoHeader, PhotoError> {
-    let mut orientation = 0u8;
+    let mut exif = PhotoExif::default();
     let mut width = 0u32;
     let mut height = 0u32;
     let mut i = 2usize;
@@ -144,7 +227,7 @@ fn jpeg_header(head: &[u8]) -> Result<PhotoHeader, PhotoError> {
             }
             0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
                 // SOF: precision u8, height u16, width u16
-                if i + 6 <= head.len() {
+                if i + 6 < head.len() {
                     height = u16::from_be_bytes(head[i + 3..i + 5].try_into().expect("02")) as u32;
                     width = u16::from_be_bytes(head[i + 5..i + 7].try_into().expect("02")) as u32;
                 }
@@ -152,10 +235,18 @@ fn jpeg_header(head: &[u8]) -> Result<PhotoHeader, PhotoError> {
                 i += usize::from(seg);
             }
             0xE1 => {
-                if head[i..].starts_with(b"Exif\0\0") {
-                    // TIFF engine: orientation lives in IFD0 tag 0x0112
-                    if let Some(found) = exif_orientation(head, i + 6) {
-                        orientation = found;
+                let Some(payload) = i.checked_add(2) else {
+                    return Err(PhotoError::Unsupported);
+                };
+                if head
+                    .get(payload..)
+                    .is_some_and(|rest| rest.starts_with(b"Exif\0\0"))
+                {
+                    let Some(tiff_start) = payload.checked_add(6) else {
+                        return Err(PhotoError::Unsupported);
+                    };
+                    if let Some(tiff) = head.get(tiff_start..) {
+                        merge_exif(&mut exif, parse_exif_tiff(tiff));
                     }
                 }
                 let seg = seg_len(head, i).ok_or(PhotoError::Unsupported)?;
@@ -177,8 +268,352 @@ fn jpeg_header(head: &[u8]) -> Result<PhotoHeader, PhotoError> {
     Ok(PhotoHeader {
         width,
         height,
-        orientation: orientation.clamp(0, 8),
+        orientation: exif.orientation.clamp(0, 8),
+        capture_ms: exif.capture_ms,
+        gps_lat_e7: exif.gps_lat_e7,
+        gps_lon_e7: exif.gps_lon_e7,
     })
+}
+
+fn merge_exif(dst: &mut PhotoExif, src: PhotoExif) {
+    if dst.orientation == 0 {
+        dst.orientation = src.orientation;
+    }
+    if dst.capture_ms.is_none() {
+        dst.capture_ms = src.capture_ms;
+    }
+    if dst.gps_lat_e7.is_none() {
+        dst.gps_lat_e7 = src.gps_lat_e7;
+    }
+    if dst.gps_lon_e7.is_none() {
+        dst.gps_lon_e7 = src.gps_lon_e7;
+    }
+}
+
+fn parse_exif_tiff(tiff: &[u8]) -> PhotoExif {
+    let Some(tiff) = Tiff::new(tiff) else {
+        return PhotoExif::default();
+    };
+    let Some(ifd0) = tiff.first_ifd() else {
+        return PhotoExif::default();
+    };
+    let orientation = tiff.orientation(ifd0).unwrap_or(0);
+    let capture_ms = tiff
+        .sub_ifd(ifd0, TAG_EXIF_IFD)
+        .and_then(|exif_ifd| {
+            tiff.datetime_ifd(exif_ifd)
+                .or_else(|| tiff.datetime_ifd_with(exif_ifd, TAG_DATETIME_DIGITIZED))
+        })
+        .or_else(|| tiff.datetime_ifd_with(ifd0, TAG_DATETIME));
+    let gps = tiff
+        .sub_ifd(ifd0, TAG_GPS_IFD)
+        .and_then(|gps_ifd| tiff.gps(gps_ifd));
+    PhotoExif {
+        orientation,
+        capture_ms,
+        gps_lat_e7: gps.map(|(lat, _)| lat),
+        gps_lon_e7: gps.map(|(_, lon)| lon),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Tiff<'a> {
+    bytes: &'a [u8],
+    le: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TiffEntry {
+    base: usize,
+    value_type: u16,
+    count: u32,
+}
+
+impl<'a> Tiff<'a> {
+    fn new(bytes: &'a [u8]) -> Option<Self> {
+        if bytes.len() < 8 {
+            return None;
+        }
+        let le = match &bytes[0..2] {
+            b"II" => true,
+            b"MM" => false,
+            _ => return None,
+        };
+        if Self::read_u16_at(bytes, le, 2)? != TIFF_MAGIC {
+            return None;
+        }
+        Some(Self { bytes, le })
+    }
+
+    fn first_ifd(&self) -> Option<usize> {
+        let offset = self.read_u32(4)? as usize;
+        if offset < 8 || offset >= self.bytes.len() {
+            return None;
+        }
+        Some(offset)
+    }
+
+    fn read_u16_at(bytes: &[u8], le: bool, offset: usize) -> Option<u16> {
+        let raw = bytes.get(offset..offset.checked_add(2)?)?;
+        let arr = <[u8; 2]>::try_from(raw).ok()?;
+        Some(if le {
+            u16::from_le_bytes(arr)
+        } else {
+            u16::from_be_bytes(arr)
+        })
+    }
+
+    fn read_u16(&self, offset: usize) -> Option<u16> {
+        Self::read_u16_at(self.bytes, self.le, offset)
+    }
+
+    fn read_u32(&self, offset: usize) -> Option<u32> {
+        read_u32_at(self.bytes, self.le, offset)
+    }
+
+    fn entry(&self, ifd: usize, tag: u16) -> Option<TiffEntry> {
+        let count = self.read_u16(ifd)? as usize;
+        if count > EXIF_IFD_MAX_ENTRIES {
+            return None;
+        }
+        for index in 0..count {
+            let base = 2usize.checked_add(index.checked_mul(12)?)?;
+            if base.checked_add(12)? > self.bytes.len() {
+                return None;
+            }
+            let entry_tag = self.read_u16(ifd.checked_add(base)?)?;
+            if entry_tag != tag {
+                continue;
+            }
+            let entry_base = ifd.checked_add(base)?;
+            return Some(TiffEntry {
+                base: entry_base,
+                value_type: self.read_u16(entry_base.checked_add(2)?)?,
+                count: self.read_u32(entry_base.checked_add(4)?)?,
+            });
+        }
+        None
+    }
+
+    fn entry_value_u32(&self, ifd: usize, tag: u16) -> Option<u32> {
+        let entry = self.entry(ifd, tag)?;
+        if entry.value_type != 4 {
+            return None;
+        }
+        self.read_u32(entry.base.checked_add(8)?)
+    }
+
+    fn orientation(&self, ifd: usize) -> Option<u8> {
+        let entry = self.entry(ifd, TAG_ORIENTATION)?;
+        if entry.value_type != 3 {
+            return None;
+        }
+        self.read_u16(entry.base.checked_add(8)?)
+            .map(|value| value.clamp(1, 8) as u8)
+    }
+
+    fn sub_ifd(&self, ifd: usize, tag: u16) -> Option<usize> {
+        let offset = self.entry_value_u32(ifd, tag)? as usize;
+        if offset < 8 || offset >= self.bytes.len() {
+            return None;
+        }
+        Some(offset)
+    }
+
+    fn datetime_ifd(&self, ifd: usize) -> Option<i64> {
+        self.datetime_ifd_with(ifd, TAG_DATETIME_ORIGINAL)
+    }
+
+    fn datetime_ifd_with(&self, ifd: usize, tag: u16) -> Option<i64> {
+        let bytes = self.entry_bytes(ifd, tag)?;
+        parse_exif_datetime(bytes)
+    }
+
+    fn entry_bytes(&self, ifd: usize, tag: u16) -> Option<&'a [u8]> {
+        let entry = self.entry(ifd, tag)?;
+        let size = tiff_type_size(entry.value_type)?;
+        let len = usize::try_from(entry.count.checked_mul(size as u32)?).ok()?;
+        let offset = if len <= 4 {
+            entry.base.checked_add(8)?
+        } else {
+            let offset = self.read_u32(entry.base.checked_add(8)?)? as usize;
+            if offset >= self.bytes.len() {
+                return None;
+            }
+            offset
+        };
+        self.bytes.get(offset..offset.checked_add(len)?)
+    }
+
+    fn rationals(&self, ifd: usize, tag: u16, count: usize) -> Option<Vec<(u32, u32)>> {
+        let bytes = self.entry_bytes(ifd, tag)?;
+        let expected = count.checked_mul(8)?;
+        if bytes.len() != expected {
+            return None;
+        }
+        let mut out = Vec::with_capacity(count);
+        for index in 0..count {
+            let start = index.checked_mul(8)?;
+            let num = read_u32_at(bytes, self.le, start)?;
+            let den = read_u32_at(bytes, self.le, start.checked_add(4)?)?;
+            if den == 0 {
+                return None;
+            }
+            out.push((num, den));
+        }
+        Some(out)
+    }
+
+    fn gps(&self, ifd: usize) -> Option<(i32, i32)> {
+        let lat_ref = self.gps_ref(ifd, GPS_TAG_LAT_REF).unwrap_or(b'N');
+        let lon_ref = self.gps_ref(ifd, GPS_TAG_LON_REF).unwrap_or(b'E');
+        if !matches!(lat_ref, b'N' | b'S') || !matches!(lon_ref, b'E' | b'W') {
+            return None;
+        }
+        let lat = self.gps_decimal(ifd, GPS_TAG_LAT, 90.0)?;
+        let lon = self.gps_decimal(ifd, GPS_TAG_LON, 180.0)?;
+        let lat_e7 = scale_e7(if lat_ref == b'S' { -lat } else { lat })?;
+        let lon_e7 = scale_e7(if lon_ref == b'W' { -lon } else { lon })?;
+        Some((lat_e7, lon_e7))
+    }
+
+    fn gps_ref(&self, ifd: usize, tag: u16) -> Option<u8> {
+        let bytes = self.entry_bytes(ifd, tag)?;
+        bytes.first().copied().map(|b| b.to_ascii_uppercase())
+    }
+
+    fn gps_decimal(&self, ifd: usize, tag: u16, max_degrees: f64) -> Option<f64> {
+        let parts = self.rationals(ifd, tag, 3)?;
+        let mut total = 0.0f64;
+        for (index, (num, den)) in parts.iter().enumerate() {
+            let value = f64::from(*num) / f64::from(*den);
+            if !value.is_finite() {
+                return None;
+            }
+            match index {
+                0 if value > max_degrees => return None,
+                1 | 2 if value >= 60.0 => return None,
+                _ => {}
+            }
+            let divisor = match index {
+                0 => 1.0,
+                1 => 60.0,
+                _ => 3_600.0,
+            };
+            total += value / divisor;
+        }
+        if !total.is_finite() || total > max_degrees {
+            return None;
+        }
+        Some(total)
+    }
+}
+
+fn read_u32_at(bytes: &[u8], le: bool, offset: usize) -> Option<u32> {
+    let raw = bytes.get(offset..offset.checked_add(4)?)?;
+    let arr = <[u8; 4]>::try_from(raw).ok()?;
+    Some(if le {
+        u32::from_le_bytes(arr)
+    } else {
+        u32::from_be_bytes(arr)
+    })
+}
+
+fn tiff_type_size(value_type: u16) -> Option<usize> {
+    match value_type {
+        1 | 2 | 6 | 7 => Some(1),
+        3 => Some(2),
+        4 | 9 | 11 => Some(4),
+        5 | 10 | 12 => Some(8),
+        _ => None,
+    }
+}
+
+fn parse_exif_datetime(bytes: &[u8]) -> Option<i64> {
+    let text = bytes
+        .iter()
+        .position(|b| *b == 0)
+        .map_or(bytes, |end| &bytes[..end]);
+    if text.len() < 19 {
+        return None;
+    }
+    if text[4] != b':'
+        || text[7] != b':'
+        || text[10] != b' '
+        || text[13] != b':'
+        || text[16] != b':'
+    {
+        return None;
+    }
+    let year = parse_fixed_u32(&text[0..4])?;
+    let month = parse_fixed_u32(&text[5..7])?;
+    let day = parse_fixed_u32(&text[8..10])?;
+    let hour = parse_fixed_u32(&text[11..13])?;
+    let minute = parse_fixed_u32(&text[14..16])?;
+    let second = parse_fixed_u32(&text[17..19])?;
+    if !(1..=9999).contains(&year) || !valid_date(year, month, day) {
+        return None;
+    }
+    if hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let days = days_from_civil(i64::from(year), i64::from(month), i64::from(day))?;
+    let seconds = days.checked_mul(86_400)?
+        + i64::from(hour).checked_mul(3_600)?
+        + i64::from(minute).checked_mul(60)?
+        + i64::from(second);
+    seconds.checked_mul(1_000)
+}
+
+fn parse_fixed_u32(bytes: &[u8]) -> Option<u32> {
+    let mut value = 0u32;
+    for byte in bytes {
+        let digit = byte.checked_sub(b'0')?;
+        if digit > 9 {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add(u32::from(digit))?;
+    }
+    Some(value)
+}
+
+fn valid_date(year: u32, month: u32, day: u32) -> bool {
+    if !(1..=12).contains(&month) || day < 1 {
+        return false;
+    }
+    let leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+    let max = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    day <= max
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
+    let year = year.checked_sub(if month <= 2 { 1 } else { 0 })?;
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era.checked_mul(400)?;
+    let shifted_month = if month > 2 { month - 3 } else { month + 9 };
+    let day_of_year =
+        (153 * shifted_month + 2) / 5 + day.checked_sub(1)? + year_of_era.checked_mul(365)?;
+    let day_of_era = day_of_year + year_of_era / 4 - year_of_era / 100;
+    era.checked_mul(146_097)?
+        .checked_add(day_of_era)?
+        .checked_sub(719_468)
+}
+
+fn scale_e7(value: f64) -> Option<i32> {
+    if !value.is_finite() {
+        return None;
+    }
+    let scaled = (value * GPS_SCALE_E7).round();
+    if scaled < f64::from(i32::MIN) || scaled > f64::from(i32::MAX) {
+        return None;
+    }
+    Some(scaled as i32)
 }
 
 /// Segment byte length (the u16 BE at `len_pos`); JPEG spec minimum is 2
@@ -194,112 +629,179 @@ fn seg_len(head: &[u8], len_pos: usize) -> Option<u16> {
     Some(length)
 }
 
-fn exif_orientation(head: &[u8], tiff_start: usize) -> Option<u8> {
-    let rest = head.get(tiff_start..)?;
-    if rest.len() < 8 {
-        return None;
-    }
-    let endian_le = match &rest[0..2] {
-        b"II" => true,
-        b"MM" => false,
-        _ => return None,
-    };
-    let read_u16 = |bytes: &[u8]| {
-        if bytes.len() < 2 {
-            return None;
-        }
-        let arr = [bytes[0], bytes[1]];
-        Some(if endian_le {
-            u16::from_le_bytes(arr)
-        } else {
-            u16::from_be_bytes(arr)
-        })
-    };
-    let read_u32 = |bytes: &[u8]| {
-        if bytes.len() < 4 {
-            return None;
-        }
-        let arr = [bytes[0], bytes[1], bytes[2], bytes[3]];
-        Some(if endian_le {
-            u32::from_le_bytes(arr)
-        } else {
-            u32::from_be_bytes(arr)
-        })
-    };
-    let ifd0 = (read_u32(&rest[4..8])?) as usize;
-    let ifd = rest.get(ifd0..)?;
-    let count = read_u16(ifd.get(0..2)?)? as usize;
-    for entry in 0..count {
-        let base = 2usize.checked_add(entry.checked_mul(12)?.checked_add(0)?)?;
-        if base + 12 > ifd.len() {
-            break;
-        }
-        let tag = read_u16(&ifd[base..base + 2])?;
-        if tag == 0x0112 {
-            return Some(read_u16(&ifd[base + 8..base + 10])?.clamp(1, 8) as u8);
-        }
-    }
-    None
-}
-
 /// Decode-level pipeline; refuses oversized planes by policy.
 pub fn photo_metrics(path: &std::path::Path) -> Result<PhotoMetrics, PhotoError> {
     let header = photo_header(path)?;
-    if header.width == 0
-        || header.height == 0
-        || header.width > PHOTO_DECODE_MAX_AXIS
-        || header.height > PHOTO_DECODE_MAX_AXIS
-        || u64::from(header.width)
-            .checked_mul(u64::from(header.height))
-            .is_none_or(|pixels| pixels > PHOTO_DECODE_MAX_PIXELS)
-    {
+    if decode_policy_refused(header) {
         // header-only result; decode declined (bounds, doc §6)
         return Ok(PhotoMetrics {
             header,
             ..PhotoMetrics::default()
         });
     }
-    let img = image::ImageReader::open(path)
+    let img = match decode_image_for_header(path, header) {
+        Ok(img) => img,
+        // Corrupt pixel payloads still have header-grade L0 facts. Keep the
+        // metrics themselves absent rather than pretending they were computed.
+        Err(PhotoError::Unsupported) => {
+            return Ok(PhotoMetrics {
+                header,
+                ..PhotoMetrics::default()
+            });
+        }
+        Err(e) => return Err(e),
+    };
+    Ok(photo_metrics_of(&img, header))
+}
+
+fn decode_policy_refused(header: PhotoHeader) -> bool {
+    header.width == 0
+        || header.height == 0
+        || header.width > PHOTO_DECODE_MAX_AXIS
+        || header.height > PHOTO_DECODE_MAX_AXIS
+        || u64::from(header.width)
+            .checked_mul(u64::from(header.height))
+            .is_none_or(|pixels| pixels > PHOTO_DECODE_MAX_PIXELS)
+}
+
+fn decode_image_for_header(
+    path: &std::path::Path,
+    _header: PhotoHeader,
+) -> Result<DynamicImage, PhotoError> {
+    image::ImageReader::open(path)
         .map_err(PhotoError::Io)?
         .with_guessed_format()
         .map_err(|_| PhotoError::Unsupported)?
         .decode()
-        .map_err(|_| PhotoError::Unsupported)?;
-    Ok(photo_metrics_of(&img, header))
+        .map_err(|_| PhotoError::Unsupported)
 }
 
 /// Pure pipeline over a decoded image (tests drive this directly).
 #[must_use]
 pub fn photo_metrics_of(img: &DynamicImage, header: PhotoHeader) -> PhotoMetrics {
-    // Bounded pre-scale (user directive 2026-09-12: low resolution first for
-    // speed). Both summaries are thumbnail-resolution statistics: the pHash
-    // DCT runs on a 32x32 gray grid and sharpness/exposure fold to u8 —
-    // full-res luma conversion spends ~60-100ms per 12MP photo to feed a
-    // 32x32 target. Pre-scaling once at <=512 axis cuts that to a few ms;
-    // sub-pixel differences against the historical full-res path are
-    // invalidated through TailPhoto::metrics_ver (identity reuse gate).
-    let scale_axis = 512u32;
-    if img.width() > scale_axis || img.height() > scale_axis {
-        let small = img.thumbnail(scale_axis, scale_axis);
-        let gray32 = thumbnail(&small.to_luma8(), 32, 32);
-        let phash = dct_phash(&gray32);
-        let (sharpness, exposure) = sharpness_exposure(&gray32);
+    if img.width() == 0 || img.height() == 0 {
         return PhotoMetrics {
             header,
-            phash: Some(phash),
-            sharpness: Some(sharpness),
-            exposure: Some(exposure),
+            ..PhotoMetrics::default()
         };
     }
-    let gray32 = thumbnail(&img.to_luma8(), 32, 32);
+    // Bounded pre-scale (user directive 2026-09-12: low resolution first for
+    // speed). pHash uses a 32×32 gray thumbnail; PDQ uses a square 192×192
+    // gray grid. Pre-scaling once at <=512 axis avoids a full-res luma
+    // conversion feeding both fixed-size summaries.
+    let gray_small = if img.width() > 512 || img.height() > 512 {
+        img.thumbnail(512, 512).to_luma8()
+    } else {
+        img.to_luma8()
+    };
+    let gray32 = thumbnail(&gray_small, 32, 32);
+    let gray192 = resize(&gray_small, PDQ_SIZE, PDQ_SIZE, FilterType::Triangle);
     let phash = dct_phash(&gray32);
+    let pdq = pdq_hash_gray(&gray192);
     let (sharpness, exposure) = sharpness_exposure(&gray32);
     PhotoMetrics {
         header,
         phash: Some(phash),
+        pdq: Some(pdq),
         sharpness: Some(sharpness),
         exposure: Some(exposure),
     }
+}
+
+const PDQ_N: usize = PDQ_SIZE as usize;
+const PDQ_K: usize = PDQ_DCT_AXIS;
+
+struct PdqDctTable {
+    cos: [[f32; PDQ_K]; PDQ_N],
+}
+
+#[allow(clippy::needless_range_loop)]
+fn pdq_dct_table() -> &'static PdqDctTable {
+    static TABLE: std::sync::OnceLock<PdqDctTable> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut cos = [[0.0f32; PDQ_K]; PDQ_N];
+        for n in 0..PDQ_N {
+            for k in 0..PDQ_K {
+                cos[n][k] =
+                    (std::f32::consts::PI / (PDQ_N as f32) * (n as f32 + 0.5) * (k as f32)).cos();
+            }
+        }
+        PdqDctTable { cos }
+    })
+}
+
+/// Compute the project's 256-bit PDQ-family digest from a 192×192 gray grid.
+#[must_use]
+#[allow(clippy::needless_range_loop)]
+pub fn pdq_hash_gray(gray: &GrayImage) -> [u8; PDQ_BYTES] {
+    let mut out = [0u8; PDQ_BYTES];
+    if gray.width() != PDQ_SIZE || gray.height() != PDQ_SIZE {
+        return out;
+    }
+    let table = pdq_dct_table();
+    let mut row_coefs = [[0.0f32; PDQ_K]; PDQ_N];
+    for y in 0..PDQ_N {
+        for k in 0..PDQ_K {
+            let mut sum = 0.0f32;
+            for x in 0..PDQ_N {
+                sum += f32::from(gray.get_pixel(x as u32, y as u32).0[0]) * table.cos[x][k];
+            }
+            row_coefs[y][k] = sum;
+        }
+    }
+    let mut coeffs = [[0.0f32; PDQ_K]; PDQ_K];
+    for k1 in 0..PDQ_K {
+        for k2 in 0..PDQ_K {
+            let mut sum = 0.0f32;
+            for y in 0..PDQ_N {
+                sum += row_coefs[y][k1] * table.cos[y][k2];
+            }
+            coeffs[k1][k2] = sum;
+        }
+    }
+
+    let mut ac = [0.0f32; PDQ_K * PDQ_K - 1];
+    let mut index = 0usize;
+    for x in 0..PDQ_K {
+        for y in 0..PDQ_K {
+            if x == 0 && y == 0 {
+                continue;
+            }
+            ac[index] = coeffs[x][y];
+            index += 1;
+        }
+    }
+    ac.sort_by(f32::total_cmp);
+    let median = ac[ac.len() / 2];
+    let mut index = 0usize;
+    for x in 0..PDQ_K {
+        for y in 0..PDQ_K {
+            if x == 0 && y == 0 {
+                continue;
+            }
+            if coeffs[x][y] > median {
+                out[index / 8] |= 1u8 << (index % 8);
+            }
+            index += 1;
+        }
+    }
+    let parity = out[..PDQ_BYTES - 1]
+        .iter()
+        .map(|byte| byte.count_ones())
+        .sum::<u32>();
+    if parity % 2 == 1 {
+        out[PDQ_BYTES - 1] |= 0x80;
+    }
+    out
+}
+
+/// Hamming distance between two PDQ-family digests.
+#[must_use]
+pub fn pdq_hamming(left: &[u8; PDQ_BYTES], right: &[u8; PDQ_BYTES]) -> u32 {
+    left.iter()
+        .zip(right.iter())
+        .map(|(a, b)| (a ^ b).count_ones())
+        .sum()
 }
 
 /// Forward 8×8 DCT-II over the 32×32 gray thumbnail; keep the top-left
@@ -388,25 +890,12 @@ pub fn is_photo_ext(ext: &str) -> bool {
 /// then a full decode to rgb8. Errors surface as PhotoError, never panic.
 pub fn photo_rgb_frame(path: &std::path::Path) -> Result<(u32, u32, Vec<u8>), PhotoError> {
     let header = photo_header(path)?;
-    if header.width == 0
-        || header.height == 0
-        || header.width > PHOTO_DECODE_MAX_AXIS
-        || header.height > PHOTO_DECODE_MAX_AXIS
-        || u64::from(header.width)
-            .checked_mul(u64::from(header.height))
-            .is_none_or(|pixels| pixels > PHOTO_DECODE_MAX_PIXELS)
-    {
+    if decode_policy_refused(header) {
         return Err(PhotoError::TooLarge(
             u64::from(header.width).saturating_mul(u64::from(header.height)),
         ));
     }
-    let img = image::ImageReader::open(path)
-        .map_err(PhotoError::Io)?
-        .with_guessed_format()
-        .map_err(|_| PhotoError::Unsupported)?
-        .decode()
-        .map_err(|_| PhotoError::Unsupported)?;
-    let rgb = img.to_rgb8();
+    let rgb = decode_image_for_header(path, header)?.to_rgb8();
     Ok((rgb.width(), rgb.height(), rgb.into_raw()))
 }
 
@@ -417,6 +906,7 @@ pub fn photo_rgb_frame(path: &std::path::Path) -> Result<(u32, u32, Vec<u8>), Ph
 /// ps-media, so a pipeline change never spreads across crates.
 #[must_use]
 pub struct PhotoFrame {
+    header: PhotoHeader,
     width: u32,
     height: u32,
     rgb: Vec<u8>,
@@ -427,8 +917,19 @@ impl PhotoFrame {
     /// [`photo_rgb_frame`]: axis/area guards run BEFORE allocation from a
     /// corrupt/malicious header.
     pub fn decode(path: &std::path::Path) -> Result<Self, PhotoError> {
-        let (width, height, rgb) = photo_rgb_frame(path)?;
-        Ok(Self { width, height, rgb })
+        let header = photo_header(path)?;
+        if decode_policy_refused(header) {
+            return Err(PhotoError::TooLarge(
+                u64::from(header.width).saturating_mul(u64::from(header.height)),
+            ));
+        }
+        let rgb = decode_image_for_header(path, header)?.to_rgb8();
+        Ok(Self {
+            header,
+            width: rgb.width(),
+            height: rgb.height(),
+            rgb: rgb.into_raw(),
+        })
     }
 
     /// Construction from already-decoded bytes (frame-extractor callers):
@@ -441,7 +942,16 @@ impl PhotoFrame {
         if width == 0 || height == 0 || rgb.len() as u64 != expected {
             return Err(PhotoError::Unsupported);
         }
-        Ok(Self { width, height, rgb })
+        Ok(Self {
+            header: PhotoHeader {
+                width,
+                height,
+                ..PhotoHeader::default()
+            },
+            width,
+            height,
+            rgb,
+        })
     }
 
     /// Shared-frame view for the model lanes: (w, h, rgb8). `rgb.len() ==
@@ -471,15 +981,8 @@ impl PhotoFrame {
     /// math and the 32×32 thumbnail live inside [`photo_metrics_of`].
     #[must_use]
     pub fn into_metrics(self) -> Option<PhotoMetrics> {
-        let Self { width, height, rgb } = self;
-        RgbImage::from_raw(width, height, rgb).map(|raw| {
-            let header = PhotoHeader {
-                width,
-                height,
-                orientation: 0,
-            };
-            photo_metrics_of(&DynamicImage::ImageRgb8(raw), header)
-        })
+        RgbImage::from_raw(self.width, self.height, self.rgb)
+            .map(|raw| photo_metrics_of(&DynamicImage::ImageRgb8(raw), self.header))
     }
 }
 
@@ -488,6 +991,126 @@ pub fn format_of_ext(ext: &str) -> ImageFormat {
         "png" => ImageFormat::Png,
         _ => ImageFormat::Jpeg,
     }
+}
+
+#[cfg(feature = "test-support")]
+fn push_test_tiff_entry(out: &mut Vec<u8>, tag: u16, kind: u16, count: u32, value: [u8; 4]) {
+    out.extend_from_slice(&tag.to_le_bytes());
+    out.extend_from_slice(&kind.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&value);
+}
+
+#[cfg(feature = "test-support")]
+fn test_tiff_u32_at(offset: usize) -> [u8; 4] {
+    u32::try_from(offset)
+        .expect("test exif offsets fit u32")
+        .to_le_bytes()
+}
+
+#[cfg(feature = "test-support")]
+fn patch_test_u32(out: &mut [u8], offset: usize, value: usize) {
+    out[offset..offset + 4].copy_from_slice(&test_tiff_u32_at(value));
+}
+
+#[cfg(feature = "test-support")]
+fn test_gps_rational(deg: u32, min: u32, sec: u32) -> [u8; 24] {
+    let mut out = [0u8; 24];
+    let nums = [deg, min, sec];
+    for (index, num) in nums.iter().enumerate() {
+        let base = index * 8;
+        out[base..base + 4].copy_from_slice(&num.to_le_bytes());
+        out[base + 4..base + 8].copy_from_slice(&1u32.to_le_bytes());
+    }
+    out
+}
+
+/// Deterministic synthetic TIFF payload used by cross-crate tests: orientation
+/// 6, DateTimeOriginal `2026:09:16 12:34:56`, GPS 31°02'30"S 121°30'0"W.
+#[cfg(feature = "test-support")]
+pub fn test_exif_tiff_bytes() -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"II");
+    out.extend_from_slice(&42u16.to_le_bytes());
+    out.extend_from_slice(&8u32.to_le_bytes());
+
+    let exif_ifd_start = 8 + 2 + 3 * 12 + 4;
+    out.extend_from_slice(&3u16.to_le_bytes());
+    push_test_tiff_entry(&mut out, TAG_ORIENTATION, 3, 1, [6, 0, 0, 0]);
+    push_test_tiff_entry(
+        &mut out,
+        TAG_EXIF_IFD,
+        4,
+        1,
+        test_tiff_u32_at(exif_ifd_start),
+    );
+    let gps_entry = out.len();
+    push_test_tiff_entry(&mut out, TAG_GPS_IFD, 4, 1, [0, 0, 0, 0]);
+    out.extend_from_slice(&0u32.to_le_bytes());
+
+    assert_eq!(out.len(), exif_ifd_start);
+    out.extend_from_slice(&1u16.to_le_bytes());
+    let datetime_entry = out.len();
+    push_test_tiff_entry(&mut out, TAG_DATETIME_ORIGINAL, 2, 20, [0, 0, 0, 0]);
+    out.extend_from_slice(&0u32.to_le_bytes());
+    let datetime_offset = out.len();
+    patch_test_u32(&mut out, datetime_entry + 8, datetime_offset);
+    out.extend_from_slice(b"2026:09:16 12:34:56\0");
+
+    let gps_ifd_start = out.len();
+    patch_test_u32(&mut out, gps_entry + 8, gps_ifd_start);
+    out.extend_from_slice(&4u16.to_le_bytes());
+    let data_start = gps_ifd_start + 2 + 4 * 12 + 4;
+    let lat = data_start;
+    let lon = lat + 24;
+    push_test_tiff_entry(&mut out, GPS_TAG_LAT_REF, 2, 2, [b'S', 0, 0, 0]);
+    push_test_tiff_entry(&mut out, GPS_TAG_LAT, 5, 3, test_tiff_u32_at(lat));
+    push_test_tiff_entry(&mut out, GPS_TAG_LON_REF, 2, 2, [b'W', 0, 0, 0]);
+    push_test_tiff_entry(&mut out, GPS_TAG_LON, 5, 3, test_tiff_u32_at(lon));
+    out.extend_from_slice(&0u32.to_le_bytes());
+    assert_eq!(out.len(), data_start);
+
+    out.extend_from_slice(&test_gps_rational(31, 2, 30));
+    out.extend_from_slice(&test_gps_rational(121, 30, 0));
+    out
+}
+
+/// Minimal JPEG container carrying [`test_exif_tiff_bytes`] plus an SOF0
+/// segment. Pixel entropy is intentionally absent: this fixture exercises
+/// header-grade EXIF capture/GPS persistence without depending on a decoder.
+#[cfg(feature = "test-support")]
+pub fn test_exif_jpeg_bytes() -> Vec<u8> {
+    let tiff = test_exif_tiff_bytes();
+    let mut jpeg = vec![0xFF, 0xD8];
+    jpeg.extend_from_slice(&[0xFF, 0xE1]);
+    let segment_len = u16::try_from(tiff.len() + 8).expect("test exif fits segment");
+    jpeg.extend_from_slice(&segment_len.to_be_bytes());
+    jpeg.extend_from_slice(b"Exif\0\0");
+    jpeg.extend_from_slice(&tiff);
+    jpeg.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 8, 0, 12, 0, 20, 3]);
+    jpeg.extend_from_slice(&[1, 17, 0, 2, 17, 0, 3, 17, 0]);
+    jpeg.extend_from_slice(&[0xFF, 0xD9]);
+    jpeg
+}
+
+#[cfg(feature = "test-support")]
+pub fn test_photo_jpeg_bytes(side: u32, value: u8) -> Vec<u8> {
+    let side = side.clamp(1, 64);
+    let mut img = RgbImage::new(side, side);
+    for (x, y, pixel) in img.enumerate_pixels_mut() {
+        *pixel = image::Rgb([
+            value.wrapping_add(u8::try_from(x).unwrap_or(255)),
+            value,
+            value.wrapping_add(u8::try_from(y).unwrap_or(255)),
+        ]);
+    }
+    let mut out = Vec::new();
+    let mut encoder =
+        image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::Cursor::new(&mut out), 95);
+    encoder
+        .encode_image(&img)
+        .expect("test jpeg encoder accepts its deterministic fixture");
+    out
 }
 
 /// Bounded JPEG re-encode of a decoded frame for model consumers (L2
@@ -692,6 +1315,39 @@ mod tests {
     }
 
     #[test]
+    fn pdq_digest_is_deterministic_parity_bounded_and_discriminative() {
+        let dir = tmp_dir("pdq");
+        let gradient = write_jpeg(&dir, "grad-pdq.jpg", |x, y| {
+            [
+                u8::try_from(x * 5).unwrap_or(255),
+                u8::try_from(y * 5).unwrap_or(255),
+                77,
+            ]
+        });
+        let flat = write_jpeg(&dir, "flat-pdq.jpg", |_, _| [90, 90, 90]);
+        let checker = write_jpeg(&dir, "checker-pdq.jpg", |x, y| {
+            let on = ((x / 6) + (y / 6)).is_multiple_of(2);
+            if on { [230, 230, 230] } else { [25, 25, 25] }
+        });
+        let a1 = photo_metrics(&gradient).expect("gradient metrics");
+        let a2 = photo_metrics(&gradient).expect("gradient metrics repeat");
+        let b = photo_metrics(&flat).expect("flat metrics");
+        let c = photo_metrics(&checker).expect("checker metrics");
+        let pdq_a1 = a1.pdq.expect("pdq present");
+        assert_eq!(pdq_a1, a2.pdq.expect("pdq present repeat"));
+        let parity = pdq_a1.iter().map(|b| b.count_ones()).sum::<u32>();
+        assert_eq!(parity % 2, 0, "PDQ uses an even-parity final bit");
+        let distance = pdq_hamming(&pdq_a1, &b.pdq.expect("flat pdq"));
+        assert!(distance <= PDQ_BYTES as u32 * 8);
+        assert!(
+            distance > 0 || pdq_a1 != b.pdq.unwrap(),
+            "distinct images produce a measurable pdq difference"
+        );
+        let checker_distance = pdq_hamming(&c.pdq.expect("checker pdq"), &pdq_a1);
+        assert!(checker_distance <= PDQ_BYTES as u32 * 8);
+    }
+
+    #[test]
     fn decode_policy_skips_index_or_huge_axes() {
         let dir = tmp_dir("policy");
         // header dims larger than policy axis bounds → decode skipped
@@ -719,6 +1375,31 @@ mod tests {
         assert_eq!(m0.header.width, 0);
         assert_eq!(m0.header.height, 9000);
         assert_eq!(m0.phash, None);
+    }
+
+    #[test]
+    fn metrics_of_empty_image_is_zero_without_panic() {
+        let empty = DynamicImage::new_rgb8(0, 0);
+        let metrics = photo_metrics_of(
+            &empty,
+            PhotoHeader {
+                width: 0,
+                height: 0,
+                ..PhotoHeader::default()
+            },
+        );
+        assert_eq!(metrics.phash, None);
+        assert_eq!(metrics.pdq, None);
+    }
+
+    #[test]
+    fn jpeg_truncated_app1_exif_is_rejected_without_panic() {
+        let dir = tmp_dir("exif-trunc");
+        let path = dir.join("trunc.jpg");
+        let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x02];
+        bytes.extend_from_slice(b"Ex");
+        std::fs::write(&path, bytes).expect("write truncated jpeg");
+        assert!(matches!(photo_header(&path), Err(PhotoError::Unsupported)));
     }
 
     #[test]
@@ -811,5 +1492,146 @@ mod tests {
         let corrupt = dir3.join("c.jpg");
         std::fs::write(&corrupt, b"PSOCRACTXR").unwrap();
         assert!(PhotoFrame::decode(&corrupt).is_err());
+    }
+
+    fn push_tiff_entry(out: &mut Vec<u8>, tag: u16, kind: u16, count: u32, value: [u8; 4]) {
+        out.extend_from_slice(&tag.to_le_bytes());
+        out.extend_from_slice(&kind.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&value);
+    }
+
+    fn u32_at(offset: usize) -> [u8; 4] {
+        u32::try_from(offset)
+            .expect("test exif offsets fit u32")
+            .to_le_bytes()
+    }
+
+    fn patch_u32(out: &mut [u8], offset: usize, value: usize) {
+        out[offset..offset + 4].copy_from_slice(&u32_at(value));
+    }
+
+    fn gps_rational(deg: u32, min: u32, sec: u32) -> [u8; 24] {
+        let mut out = [0u8; 24];
+        let nums = [deg, min, sec];
+        for (index, num) in nums.iter().enumerate() {
+            let base = index * 8;
+            out[base..base + 4].copy_from_slice(&num.to_le_bytes());
+            out[base + 4..base + 8].copy_from_slice(&1u32.to_le_bytes());
+        }
+        out
+    }
+
+    fn build_test_tiff() -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"II");
+        out.extend_from_slice(&42u16.to_le_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes());
+
+        let exif_ifd_start = 8 + 2 + 3 * 12 + 4;
+        out.extend_from_slice(&3u16.to_le_bytes());
+        push_tiff_entry(&mut out, TAG_ORIENTATION, 3, 1, [6, 0, 0, 0]);
+        let _exif_entry = out.len();
+        push_tiff_entry(&mut out, TAG_EXIF_IFD, 4, 1, u32_at(exif_ifd_start));
+        let gps_entry = out.len();
+        push_tiff_entry(&mut out, TAG_GPS_IFD, 4, 1, [0, 0, 0, 0]);
+        out.extend_from_slice(&0u32.to_le_bytes());
+
+        assert_eq!(out.len(), exif_ifd_start);
+        out.extend_from_slice(&1u16.to_le_bytes());
+        let datetime_entry = out.len();
+        push_tiff_entry(&mut out, TAG_DATETIME_ORIGINAL, 2, 20, [0, 0, 0, 0]);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let datetime_offset = out.len();
+        patch_u32(&mut out, datetime_entry + 8, datetime_offset);
+        out.extend_from_slice(b"2026:09:16 12:34:56\0");
+
+        let gps_ifd_start = out.len();
+        patch_u32(&mut out, gps_entry + 8, gps_ifd_start);
+        out.extend_from_slice(&4u16.to_le_bytes());
+        let data_start = gps_ifd_start + 2 + 4 * 12 + 4;
+        let lat = data_start;
+        let lon = lat + 24;
+        push_tiff_entry(&mut out, GPS_TAG_LAT_REF, 2, 2, [b'S', 0, 0, 0]);
+        push_tiff_entry(&mut out, GPS_TAG_LAT, 5, 3, u32_at(lat));
+        push_tiff_entry(&mut out, GPS_TAG_LON_REF, 2, 2, [b'W', 0, 0, 0]);
+        push_tiff_entry(&mut out, GPS_TAG_LON, 5, 3, u32_at(lon));
+        out.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(out.len(), data_start);
+
+        out.extend_from_slice(&gps_rational(31, 2, 30));
+        out.extend_from_slice(&gps_rational(121, 30, 0));
+        out
+    }
+
+    #[test]
+    fn exif_parser_reads_orientation_datetime_and_gps() {
+        let expected_capture = parse_exif_datetime(b"2026:09:16 12:34:56").expect("valid datetime");
+        let parsed = parse_exif_tiff(&build_test_tiff());
+        assert_eq!(parsed.orientation, 6);
+        assert_eq!(parsed.capture_ms, Some(expected_capture));
+        assert_eq!(parsed.gps_lat_e7, Some(-310_416_667));
+        assert_eq!(parsed.gps_lon_e7, Some(-1215000000));
+    }
+
+    fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        haystack.windows(needle.len()).position(|w| w == needle)
+    }
+
+    #[test]
+    fn exif_parser_rejects_malformed_structures_without_panicking() {
+        let mut first_ifd_bad = build_test_tiff();
+        let bad_ifd = first_ifd_bad.len();
+        patch_u32(&mut first_ifd_bad, 4, bad_ifd);
+        assert_eq!(parse_exif_tiff(&first_ifd_bad), PhotoExif::default());
+
+        let mut gps_bad = build_test_tiff();
+        let gps_entry = 8 + 2 + 2 * 12;
+        let bad_gps = gps_bad.len();
+        patch_u32(&mut gps_bad, gps_entry + 8, bad_gps);
+        assert_eq!(parse_exif_tiff(&gps_bad).gps_lat_e7, None);
+
+        let mut bad_magic = build_test_tiff();
+        bad_magic[2] = 41;
+        assert_eq!(parse_exif_tiff(&bad_magic), PhotoExif::default());
+
+        let mut bad_date = build_test_tiff();
+        let date_start = find_subslice(&bad_date, b"2026:09:16").expect("test date");
+        bad_date[date_start] = b'-';
+        assert_eq!(parse_exif_tiff(&bad_date).capture_ms, None);
+    }
+
+    #[test]
+    fn exif_datetime_parser_validates_common_bounds() {
+        assert_eq!(parse_exif_datetime(b"1970:01:01 00:00:00"), Some(0));
+        assert_eq!(
+            parse_exif_datetime(b"2000:02:29 23:59:59"),
+            Some(951_868_799_000)
+        );
+        assert!(parse_exif_datetime(b"2026-02-30 00:00:00").is_none());
+        assert!(parse_exif_datetime(b"2026/09/16 12:34:56").is_none());
+        assert!(parse_exif_datetime(b"2026:09:16 24:00:00").is_none());
+    }
+
+    #[test]
+    fn photo_header_carries_tiff_datetime_and_gps_via_jpeg_container() {
+        let dir = tmp_dir("exif-jpeg");
+        let tiff = build_test_tiff();
+        let mut jpeg = vec![0xFF, 0xD8];
+        jpeg.extend_from_slice(&[0xFF, 0xE1]);
+        let segment_len = u16::try_from(tiff.len() + 8).expect("test exif fits segment");
+        jpeg.extend_from_slice(&segment_len.to_be_bytes());
+        jpeg.extend_from_slice(b"Exif\0\0");
+        jpeg.extend_from_slice(&tiff);
+        jpeg.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 8, 0, 12, 0, 20, 3]);
+        jpeg.extend_from_slice(&[1, 17, 0, 2, 17, 0, 3, 17, 0]);
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        let path = dir.join("exif.jpg");
+        std::fs::write(&path, jpeg).unwrap();
+        let header = photo_header(&path).expect("jpeg header");
+        assert_eq!((header.width, header.height), (20, 12));
+        assert_eq!(header.orientation, 6);
+        assert!(header.capture_ms.is_some());
+        assert_eq!(header.gps_lat_e7, Some(-310_416_667));
     }
 }

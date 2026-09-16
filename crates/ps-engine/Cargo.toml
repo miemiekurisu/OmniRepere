@@ -16,6 +16,8 @@ ps-vectors.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
 flate2.workspace = true
+lopdf.workspace = true
+quick-xml.workspace = true
 crc32fast.workspace = true
 blake3.workspace = true
 ps-media.workspace = true
@@ -25,3 +27,6 @@ encoding_rs = "0.8"
 
 [dev-dependencies]
 ps-media = { workspace = true, features = ["test-support"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)'] }
