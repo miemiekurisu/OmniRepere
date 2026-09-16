@@ -486,7 +486,7 @@ fn e2e_real_movie_ingest_perf_sampled() {
     );
     eprintln!("================================================");
     eprintln!(
-        "caveat: OCR/BGE model lanes absent on this box; child CPU counts only AFTER reaping"
+        "caveat: model lanes ON iff _tmp/smoke/data/model exists (this run: models loaded); child CPU counts only AFTER reaping"
     );
     assert_eq!(
         stable.object_docs, 6,
