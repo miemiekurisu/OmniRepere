@@ -438,6 +438,42 @@ impl TantivyBackend {
         })
     }
 
+    /// Query-plane open with dirty-read fallback (ADR-EXEC-002 §2): a
+    /// mirror dir the ingest process has not created yet must NOT kill the
+    /// query daemon — fall back to an in-memory empty index with the same
+    /// schema so queries answer "nothing indexed yet". The filesystem is
+    /// never written from the query side (ownership stays with ingest).
+    pub fn open_read_only_or_empty(dir: &Path) -> LexicalResult<Self> {
+        match Self::open_read_only(dir) {
+            Ok(backend) => Ok(backend),
+            Err(_) => Self::open_empty_in_memory(),
+        }
+    }
+
+    /// Empty in-memory mirror: same schema/tokenizers, zero segments.
+    /// Used when the on-disk mirror does not exist yet; once the ingest
+    /// process commits and the mirror dir appears, a daemon restart picks
+    /// it up (the reload policy below also follows commits on live dirs).
+    pub fn open_empty_in_memory() -> LexicalResult<Self> {
+        let (schema, holder) = build_schema();
+        let index = Index::create_in_ram(schema);
+        ensure_schema_matches(&index.schema(), &holder)?;
+        register_tokenizers(&index);
+        let reader = index
+            .reader_builder()
+            .reload_policy(ReloadPolicy::Manual)
+            .try_into()
+            .map_err(engine_error)?;
+        Ok(Self {
+            schema: holder,
+            index,
+            writer: None,
+            reader,
+            generation: AtomicU64::new(1),
+            poisoned: AtomicBool::new(false),
+        })
+    }
+
     /// Full-rebuild lever (`rescan_all`): purges every doc atomically
     /// (delete-all + commit) so eras of removed roots/paths can't survive
     /// a reindex as ghosts. Read-only mirrors reject, mirroring apply_batch.

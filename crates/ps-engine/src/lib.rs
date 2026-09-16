@@ -1080,14 +1080,60 @@ impl Engine {
     /// (the query daemon forwards those to the ingest process). Note and
     /// bookmark CRUD also forwards: its index projection writes the very
     /// planes this process may only read.
+    /// Bounded wait for the ingest-owned mirrors to materialize
+    /// (query-daemon startup, ADR-EXEC-002 §2). `Engine::open` creates the
+    /// mirror dirs as its FIRST action — long before model artifacts load —
+    /// so a co-started query daemon only ever waits milliseconds here; the
+    /// budget exists for standalone queryd deployments where ingest never
+    /// runs. Returns true when both mirrors are openable
+    /// (`meta.json` present), false on budget expiry (caller proceeds with
+    /// the empty-ram fallback).
+    pub fn wait_for_query_mirrors(data_dir: &Path, budget: std::time::Duration) -> bool {
+        let object_meta = data_dir.join("object-index").join("meta.json");
+        let content_meta = data_dir.join("content-index").join("meta.json");
+        let deadline = std::time::Instant::now() + budget;
+        while !object_meta.exists() || !content_meta.exists() {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        true
+    }
+
     pub fn open_query_plane(data_dir: &Path) -> Result<Self, String> {
+        Self::open_query_plane_with_wait(data_dir, std::time::Duration::from_secs(30))
+    }
+
+    /// Startup-budget variant (`open_query_plane` is the 30 s daemon
+    /// default); tests pass zero to exercise the fallback path directly.
+    pub fn open_query_plane_with_wait(
+        data_dir: &Path,
+        mirror_budget: std::time::Duration,
+    ) -> Result<Self, String> {
         let object_dir = data_dir.join("object-index");
         let content_dir = data_dir.join("content-index");
         let business_dir = data_dir.join("business");
+        // Dirty-read startup (ADR-EXEC-002 §2): the query daemon must be
+        // startable BEFORE the ingest process ever created its mirrors
+        // (fresh data dir, or indexd still loading model artifacts) — an
+        // absent mirror degrades to an empty in-memory index, never a
+        // daemon crash. Filesystem ownership stays with ingest.
+        //
+        // A cold-start ram fallback can never observe a mirror that
+        // materializes later (its Index is in-memory), so co-started pairs
+        // wait briefly for ingest to create the mirrors first; standalone
+        // deployments pay only the budget once and serve empty results.
+        if !Self::wait_for_query_mirrors(data_dir, mirror_budget) {
+            eprintln!(
+                "warn: ingest mirrors absent after startup budget; serving an empty \
+                 query plane until restart (dirty-read cold start)"
+            );
+        }
         let object_backend =
-            TantivyBackend::open_read_only(&object_dir).map_err(|e| e.to_string())?;
+            TantivyBackend::open_read_only_or_empty(&object_dir).map_err(|e| e.to_string())?;
         let content_backend =
-            TantivyBackend::open_read_only(&content_dir).map_err(|e| e.to_string())?;
+            TantivyBackend::open_read_only_or_empty(&content_dir).map_err(|e| e.to_string())?;
         let object = Arc::new(
             QueryCoordinator::new(object_backend, QueryGovernor::conservative())
                 .map_err(|e| e.to_string())?,
@@ -3192,6 +3238,54 @@ mod tests {
 
     // ---- 70A §5.1 concept rank matcher (pure fns; lever branch is
     // env-gated, its ON arm runs through the daemon UAT smoke) ----
+
+    // ---- query-plane cold start (ADR-EXEC-002 §2 dirty read) ----------
+
+    #[test]
+    fn wait_for_query_mirrors_true_once_ingest_materializes() {
+        let dir = tmp_dir("ps-engine", "qp-wait-hit");
+        // mirrors appear after ~100 ms (indexd creates dirs first thing)
+        let object = dir.join("object-index");
+        std::fs::create_dir_all(&object).unwrap();
+        std::thread::spawn({
+            let dir = dir.clone();
+            move || {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::fs::create_dir_all(dir.join("content-index")).unwrap();
+                std::fs::write(dir.join("object-index").join("meta.json"), b"{}").unwrap();
+                std::fs::write(dir.join("content-index").join("meta.json"), b"{}").unwrap();
+            }
+        });
+        assert!(Engine::wait_for_query_mirrors(
+            &dir,
+            std::time::Duration::from_secs(5)
+        ));
+    }
+
+    #[test]
+    fn wait_for_query_mirrors_times_out_on_absent_ingest() {
+        let dir = tmp_dir("ps-engine", "qp-wait-miss");
+        let started = std::time::Instant::now();
+        assert!(!Engine::wait_for_query_mirrors(
+            &dir,
+            std::time::Duration::from_millis(150)
+        ));
+        assert!(started.elapsed() >= std::time::Duration::from_millis(140));
+    }
+
+    #[test]
+    fn open_query_plane_cold_data_dir_serves_empty_results() {
+        // Fresh data dir, ingest NEVER ran (zero wait budget skips the
+        // mirror wait, whose timing arms are unit-tested separately): open
+        // must succeed (empty ram mirrors) and answer searches with zero
+        // hits — never a crash.
+        let dir = tmp_dir("ps-engine", "qp-cold-open");
+        let engine =
+            Engine::open_query_plane_with_wait(&dir, std::time::Duration::ZERO).expect("cold open");
+        let (generation, hits) = engine.search("斑马", 10).expect("search on cold plane");
+        assert!(hits.is_empty(), "cold plane must serve zero hits");
+        assert!(generation > 0, "generation must be live");
+    }
 
     #[test]
     fn concept_matcher_absent_store_is_neutral() {
