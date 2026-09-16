@@ -161,6 +161,15 @@ pub trait SearchBackend: Send + Sync {
     /// Ordered Top-K lexical query; bounded by request caps.
     fn search(&self, request: &LexicalRequest) -> LexicalResult<LexicalTopK>;
 
+    /// Bounded fuzzy fallback (doc §37.3): the ENGINE calls this ONLY when
+    /// a normal search returned zero hits. Hard limits — edit distance,
+    /// expanded terms, candidate Top-K, searched fields, deadline — are
+    /// each backend's own bounded policy. Default degrades to normal search
+    /// (a backend without a fuzzy policy must never broaden matches).
+    fn search_fuzzy(&self, request: &LexicalRequest) -> LexicalResult<LexicalTopK> {
+        self.search(request)
+    }
+
     /// Single point lookup by stable id (display-projection backfill for
     /// non-lexical lanes such as the vector fusion). Bounded: one doc or
     /// `None`; segment docs return their stored fields + parent id.

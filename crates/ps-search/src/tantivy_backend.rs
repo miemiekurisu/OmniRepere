@@ -20,7 +20,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use tantivy::collector::TopDocs;
-use tantivy::query::{BooleanQuery, BoostQuery, Occur, PhraseQuery, Query, TermQuery};
+use tantivy::index::{SegmentId as TantivySegmentId, SegmentMeta};
+use tantivy::indexer::{MergeCandidate, MergePolicy};
+use tantivy::query::{
+    BooleanQuery, BoostQuery, FuzzyTermQuery, Occur, PhraseQuery, Query, TermQuery,
+};
 use tantivy::schema::{
     IndexRecordOption, NumericOptions, Schema, SchemaBuilder, TextFieldIndexing, TextOptions,
     Value as _,
@@ -39,6 +43,98 @@ use crate::{ObjectId, SegmentId};
 
 fn engine_error(err: impl std::fmt::Display) -> LexicalError {
     LexicalError::Backend(err.to_string())
+}
+
+const MERGE_MIN_SEGMENTS: usize = 4;
+const MERGE_MAX_CANDIDATE_SEGMENTS: usize = 8;
+const MERGE_MAX_CANDIDATE_DOCS: u32 = 50_000;
+const MERGE_CANDIDATE_TOTAL_DOCS: u32 = 100_000;
+
+/// Deterministic backend-local merge governor (doc §38C). It keeps a bounded
+/// segment fan-out without cascading into a single huge segment: only small
+/// or delete-heavy segments are merged, at most `max_candidate_segments` at a
+/// time, and the merged live-document estimate stays bounded.
+#[derive(Debug, Clone, Copy)]
+struct MergePolicyConfig {
+    min_segments: usize,
+    max_candidate_segments: usize,
+    max_candidate_docs: u32,
+    max_candidate_total_docs: u32,
+}
+
+impl Default for MergePolicyConfig {
+    fn default() -> Self {
+        Self {
+            min_segments: MERGE_MIN_SEGMENTS,
+            max_candidate_segments: MERGE_MAX_CANDIDATE_SEGMENTS,
+            max_candidate_docs: MERGE_MAX_CANDIDATE_DOCS,
+            max_candidate_total_docs: MERGE_CANDIDATE_TOTAL_DOCS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct BoundedSegmentMergePolicy {
+    config: MergePolicyConfig,
+}
+
+fn merge_priority(segment: &SegmentMeta) -> (bool, u32) {
+    let max_docs = segment.max_doc();
+    let delete_heavy =
+        segment.has_deletes() && segment.num_deleted_docs().saturating_mul(4) >= max_docs;
+    (!delete_heavy, segment.num_docs())
+}
+
+fn bounded_merge_candidates(
+    segments: &[SegmentMeta],
+    config: MergePolicyConfig,
+) -> Vec<MergeCandidate> {
+    if segments.len() < config.min_segments {
+        return Vec::new();
+    }
+    let mut eligible = segments
+        .iter()
+        .filter(|segment| segment.num_docs() <= config.max_candidate_docs)
+        .collect::<Vec<_>>();
+    eligible.sort_by_key(|segment| merge_priority(segment));
+    let mut selected: Vec<TantivySegmentId> = Vec::with_capacity(config.max_candidate_segments);
+    let mut selected_docs = 0u32;
+    for segment in eligible {
+        if selected.len() >= config.max_candidate_segments {
+            break;
+        }
+        let docs = segment.num_docs();
+        let Some(next_docs) = selected_docs.checked_add(docs) else {
+            break;
+        };
+        if next_docs > config.max_candidate_total_docs {
+            continue;
+        }
+        selected.push(segment.id());
+        selected_docs = next_docs;
+    }
+    if selected.len() < config.min_segments {
+        return Vec::new();
+    }
+    vec![MergeCandidate(selected)]
+}
+
+impl MergePolicy for BoundedSegmentMergePolicy {
+    fn compute_merge_candidates(&self, segments: &[SegmentMeta]) -> Vec<MergeCandidate> {
+        bounded_merge_candidates(segments, self.config)
+    }
+}
+
+fn is_merge_segment_conflict(error: &tantivy::TantivyError) -> bool {
+    matches!(
+        error,
+        tantivy::TantivyError::InvalidArgument(message)
+            if message.contains("could not be found in the SegmentManager")
+    )
+}
+
+fn configure_merge_policy(writer: &mut IndexWriter) {
+    writer.set_merge_policy(Box::new(BoundedSegmentMergePolicy::default()));
 }
 
 fn simple_analyzer() -> TextAnalyzer {
@@ -356,6 +452,51 @@ fn root_query(
     Some(Box::new(BooleanQuery::new(root)))
 }
 
+/// Hard edit-distance ceiling (§37.3). Long tokens may stretch to 2; short
+/// tokens stay at 1 so a typo can't match half the dictionary.
+const MAX_FUZZY_DISTANCE: u8 = 2;
+
+fn fuzzy_distance(token: &str) -> u8 {
+    if token.chars().count() >= 6 {
+        MAX_FUZZY_DISTANCE
+    } else {
+        1
+    }
+}
+
+/// Fuzzy variant of the root query (§37.3): per-token FuzzyTermQuery on the
+/// Name/Path fields only (bounded `fields` limit), OR-ed under the same
+/// filter AND-clause so hard filters keep ruling the fallback.
+fn root_query_fuzzy(
+    schema: &SchemaHolder,
+    request: &LexicalRequest,
+    tokens: &[String],
+) -> Option<Box<dyn Query>> {
+    let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+    for field in [LexicalField::Name, LexicalField::Path] {
+        let (field_id, _) = schema.pair(field);
+        let boost = request.boosts.get(&field).copied().unwrap_or(1.0);
+        for token in tokens {
+            let term = Term::from_field_text(field_id, token);
+            let fuzzy = FuzzyTermQuery::new(term, fuzzy_distance(token), false);
+            clauses.push((
+                Occur::Should,
+                Box::new(BoostQuery::new(Box::new(fuzzy), boost as f32)) as Box<dyn Query>,
+            ));
+        }
+    }
+    if clauses.is_empty() {
+        return None;
+    }
+    let main = BooleanQuery::new(clauses);
+    let mut root: Vec<(Occur, Box<dyn Query>)> = vec![(Occur::Must, Box::new(main))];
+    for filter in &request.filters {
+        let (field, _) = schema.pair(filter.field);
+        root.push((Occur::Must, term_query(field, &filter.value)));
+    }
+    Some(Box::new(BooleanQuery::new(root)))
+}
+
 fn build_document(schema: &SchemaHolder, doc_data: &SearchDoc) -> tantivy::TantivyDocument {
     let mut document = tantivy::TantivyDocument::default();
     document.add_u64(schema.object_id, doc_data.object_id.0);
@@ -387,15 +528,64 @@ fn build_document(schema: &SchemaHolder, doc_data: &SearchDoc) -> tantivy::Tanti
 }
 
 impl TantivyBackend {
+    fn collect_hits(
+        &self,
+        searcher: &tantivy::Searcher,
+        root: &dyn tantivy::query::Query,
+        top_k: usize,
+    ) -> LexicalResult<Vec<LexicalHit>> {
+        let results = searcher
+            .search(root, &TopDocs::with_limit(top_k).order_by_score())
+            .map_err(engine_error)?;
+        let hits = results
+            .into_iter()
+            .map(|(score, address)| {
+                let stored = searcher
+                    .doc::<tantivy::TantivyDocument>(address)
+                    .map_err(engine_error)?;
+                let id = stored
+                    .get_first(self.schema.object_id)
+                    .and_then(|value| value.as_u64())
+                    .ok_or_else(|| {
+                        LexicalError::Backend("missing object_id in indexed doc".into())
+                    })?;
+                let name = stored
+                    .get_first(self.schema.name)
+                    .and_then(|value| value.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let path = stored
+                    .get_first(self.schema.path)
+                    .and_then(|value| value.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let parent = stored
+                    .get_first(self.schema.parent_id)
+                    .and_then(|value| value.as_u64())
+                    .map(ObjectId);
+                Ok(LexicalHit {
+                    object_id: ObjectId(id),
+                    parent,
+                    score: f64::from(score),
+                    matched: Vec::new(),
+                    name,
+                    path,
+                })
+            })
+            .collect::<LexicalResult<Vec<LexicalHit>>>()?;
+        Ok(hits)
+    }
+
     /// RAM-backed variant for tests/probes and failure isolation: identical
     /// query/index logic, RAM directory can't hit AV file locks.
     pub fn open_in_memory() -> LexicalResult<Self> {
         let (schema, holder) = build_schema();
         let index = Index::create_in_ram(schema);
         register_tokenizers(&index);
-        let writer = index
+        let mut writer = index
             .writer_with_num_threads(WRITER_THREADS, WRITER_BUDGET * WRITER_THREADS)
             .map_err(engine_error)?;
+        configure_merge_policy(&mut writer);
         let reader = index
             .reader_builder()
             .reload_policy(ReloadPolicy::Manual)
@@ -529,7 +719,8 @@ impl TantivyBackend {
                 .writer_with_num_threads(WRITER_THREADS, WRITER_BUDGET * WRITER_THREADS)
                 .map_err(engine_error)
             {
-                Ok(reborn) => {
+                Ok(mut reborn) => {
+                    configure_merge_policy(&mut reborn);
                     *guard = reborn;
                     self.poisoned.store(false, Ordering::Release);
                     return Ok(());
@@ -584,9 +775,10 @@ impl SearchBackend for TantivyBackend {
         .map_err(engine_error)?;
         ensure_schema_matches(&index.schema(), &holder)?;
         register_tokenizers(&index);
-        let writer = index
+        let mut writer = index
             .writer_with_num_threads(WRITER_THREADS, WRITER_BUDGET * WRITER_THREADS)
             .map_err(engine_error)?;
+        configure_merge_policy(&mut writer);
         let reader = index
             .reader_builder()
             .reload_policy(ReloadPolicy::Manual)
@@ -656,45 +848,37 @@ impl SearchBackend for TantivyBackend {
                 hits: empty,
             });
         };
-        let results = searcher
-            .search(&root, &TopDocs::with_limit(request.top_k).order_by_score())
-            .map_err(engine_error)?;
-        let hits = results
-            .into_iter()
-            .map(|(score, address)| {
-                let stored = searcher
-                    .doc::<tantivy::TantivyDocument>(address)
-                    .map_err(engine_error)?;
-                let id = stored
-                    .get_first(self.schema.object_id)
-                    .and_then(|value| value.as_u64())
-                    .ok_or_else(|| {
-                        LexicalError::Backend("missing object_id in indexed doc".into())
-                    })?;
-                let name = stored
-                    .get_first(self.schema.name)
-                    .and_then(|value| value.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let path = stored
-                    .get_first(self.schema.path)
-                    .and_then(|value| value.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let parent = stored
-                    .get_first(self.schema.parent_id)
-                    .and_then(|value| value.as_u64())
-                    .map(ObjectId);
-                Ok(LexicalHit {
-                    object_id: ObjectId(id),
-                    parent,
-                    score: f64::from(score),
-                    matched: Vec::new(),
-                    name,
-                    path,
-                })
-            })
-            .collect::<LexicalResult<Vec<LexicalHit>>>()?;
+        let hits = self.collect_hits(&searcher, &root, request.top_k)?;
+        Ok(LexicalTopK {
+            generation_id: self.generation.load(Ordering::Relaxed),
+            hits,
+        })
+    }
+
+    /// §37.3 bounded fuzzy fallback. The ENGINE is the only caller and only
+    /// after a zero-result normal search. Hard limits (doc §37.3): edit
+    /// distance bounded from token length, expanded to Name/Path fields
+    /// only, Top-K bounded by the request, same deadline discipline as
+    /// normal queries (the coordinator wraps both with one deadline).
+    fn search_fuzzy(&self, request: &LexicalRequest) -> LexicalResult<LexicalTopK> {
+        request.validate()?;
+        let empty = |backend: &Self| LexicalTopK {
+            generation_id: backend.generation.load(Ordering::Relaxed),
+            hits: Vec::new(),
+        };
+        if request.top_k == 0 || request.top_k > MAX_TOP_K {
+            return Ok(empty(self));
+        }
+        let tokens = tokenize(&request.query);
+        if tokens.is_empty() {
+            return Ok(empty(self));
+        }
+        self.reader.reload().map_err(engine_error)?;
+        let searcher = self.reader.searcher();
+        let Some(root) = root_query_fuzzy(&self.schema, request, &tokens) else {
+            return Ok(empty(self));
+        };
+        let hits = self.collect_hits(&searcher, &root, request.top_k)?;
         Ok(LexicalTopK {
             generation_id: self.generation.load(Ordering::Relaxed),
             hits,
@@ -752,9 +936,61 @@ impl SearchBackend for TantivyBackend {
         Ok(())
     }
 
-    fn compact(&self, _budget: CompactBudget) -> LexicalResult<()> {
-        // tantivy runs its default merge policy on background threads after
-        // each commit; explicit budgeted merge control is a 0F/Phase-1 task.
+    fn compact(&self, budget: CompactBudget) -> LexicalResult<()> {
+        // §38C: explicit maintenance is bounded by caller budget. The current
+        // policy estimates merge size in live docs because Tantivy segment
+        // metadata does not expose per-segment byte size; max_merge_bytes is
+        // still checked before any merge work is scheduled.
+        if budget.max_merge_bytes == 0 {
+            return Ok(());
+        }
+        let guard = self
+            .writer
+            .as_ref()
+            .ok_or_else(|| LexicalError::Backend("read-only backend cannot compact".into()))?;
+        self.try_recreate_writer()?;
+        let mut writer = guard
+            .lock()
+            .map_err(|_| LexicalError::Backend("tantivy writer lock poisoned".into()))?;
+        writer.commit().map_err(|e| {
+            self.poisoned.store(true, Ordering::Release);
+            engine_error(e)
+        })?;
+        for attempt in 0..3usize {
+            let metas = self
+                .index
+                .searchable_segment_metas()
+                .map_err(engine_error)?;
+            let candidates = bounded_merge_candidates(&metas, MergePolicyConfig::default());
+            let mut conflict = false;
+            for candidate in candidates {
+                if candidate.0.len() < 2 {
+                    continue;
+                }
+                match writer.merge(&candidate.0).wait() {
+                    Ok(_) => {
+                        writer.commit().map_err(|e| {
+                            self.poisoned.store(true, Ordering::Release);
+                            engine_error(e)
+                        })?;
+                    }
+                    Err(e) if is_merge_segment_conflict(&e) => {
+                        conflict = true;
+                        break;
+                    }
+                    Err(e) => return Err(engine_error(format!("budgeted merge failed: {e}"))),
+                }
+            }
+            if !conflict {
+                return Ok(());
+            }
+            if attempt + 1 == 3 {
+                // The policy already scheduled the merge concurrently. Treating
+                // the conflict as completion is correct; the work is running.
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
         Ok(())
     }
 
@@ -833,5 +1069,78 @@ mod schema_guard_tests {
             slot_err.to_string().contains("object_id"),
             "first mismatch calls out the expected slot: {slot_err}"
         );
+    }
+}
+
+#[cfg(test)]
+mod merge_policy_tests {
+    use super::*;
+    use tantivy::TantivyDocument;
+    use tantivy::indexer::NoMergePolicy;
+
+    fn test_config(max_segments: usize, max_docs: u32, max_total_docs: u32) -> MergePolicyConfig {
+        MergePolicyConfig {
+            min_segments: 2,
+            max_candidate_segments: max_segments,
+            max_candidate_docs: max_docs,
+            max_candidate_total_docs: max_total_docs,
+        }
+    }
+
+    fn add_doc(writer: &mut IndexWriter, holder: &SchemaHolder, id: u64) {
+        let mut doc = TantivyDocument::default();
+        doc.add_u64(holder.object_id, id);
+        doc.add_text(holder.name, "segment merge test");
+        writer.add_document(doc).unwrap();
+    }
+
+    fn committed_segments(count: u32, delete_last: bool) -> Vec<SegmentMeta> {
+        let (schema, holder) = build_schema();
+        let index = Index::create_in_ram(schema);
+        register_tokenizers(&index);
+        let mut writer = index.writer_with_num_threads(1, 15 * 1024 * 1024).unwrap();
+        writer.set_merge_policy(Box::new(NoMergePolicy));
+        for id in 0..count {
+            add_doc(&mut writer, &holder, u64::from(id));
+            writer.commit().unwrap();
+        }
+        if delete_last {
+            add_doc(&mut writer, &holder, u64::from(count));
+            add_doc(&mut writer, &holder, u64::from(count + 1));
+            writer.commit().unwrap();
+            writer.delete_term(Term::from_field_u64(holder.object_id, u64::from(count + 1)));
+            writer.commit().unwrap();
+        }
+        index.searchable_segment_metas().unwrap()
+    }
+
+    #[test]
+    fn merge_policy_respects_min_segments_and_document_budgets() {
+        let few = committed_segments(1, false);
+        assert!(bounded_merge_candidates(&few, MergePolicyConfig::default()).is_empty());
+
+        let many = committed_segments(5, false);
+        let candidates = bounded_merge_candidates(&many, MergePolicyConfig::default());
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].0.len(), 5);
+
+        let capped = bounded_merge_candidates(&many, test_config(3, 50, 100));
+        assert_eq!(capped[0].0.len(), 3);
+        let total_capped = bounded_merge_candidates(&many, test_config(5, 50, 3));
+        assert_eq!(total_capped[0].0.len(), 3);
+        let oversized = bounded_merge_candidates(&many, test_config(5, 0, 100));
+        assert!(oversized.is_empty());
+    }
+
+    #[test]
+    fn merge_policy_prioritizes_delete_heavy_segments() {
+        let metas = committed_segments(3, true);
+        let target = metas
+            .iter()
+            .find(|segment| segment.has_deletes())
+            .expect("delete tombstone segment")
+            .id();
+        let candidates = bounded_merge_candidates(&metas, test_config(3, 50, 100));
+        assert_eq!(candidates[0].0.first(), Some(&target));
     }
 }

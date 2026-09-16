@@ -114,6 +114,20 @@ impl<B: SearchBackend> QueryCoordinator<B> {
         Ok(result)
     }
 
+    /// Bounded fuzzy fallback (§37.3) under the same governor budget. The
+    /// engine must call this ONLY after a zero-result normal query.
+    pub fn execute_fuzzy(&self, request: &LexicalRequest) -> LexicalResult<LexicalTopK> {
+        let _slot = self.slots.acquire();
+        let before = self.backend.stats()?.generation_id;
+        let mut result = self.backend.search_fuzzy(request)?;
+        let after = self.backend.stats()?.generation_id;
+        if after < before {
+            result.generation_id = after;
+        }
+        self.served.fetch_add(1, Ordering::Relaxed);
+        Ok(result)
+    }
+
     pub fn queries_served(&self) -> u64 {
         self.served.load(Ordering::Relaxed)
     }

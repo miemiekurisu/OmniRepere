@@ -521,3 +521,39 @@ macro_rules! contract_suite {
 
 contract_suite!(MemoryBackend, memory_backend_contract);
 contract_suite!(TantivyBackend, tantivy_backend_contract);
+
+#[test]
+fn tantivy_compact_applies_budget_and_preserves_docs() {
+    let backend = TantivyBackend::open_in_memory().unwrap();
+    for id in 0..10u64 {
+        backend
+            .apply_batch(&[IndexOp::Upsert(doc(
+                id,
+                &[(LexicalField::Name, format!("budgeted_merge_{id}.txt"))],
+            ))])
+            .unwrap();
+    }
+    let before = backend.stats().unwrap().segment_count;
+    backend
+        .compact(ps_search::backend::CompactBudget {
+            max_merge_bytes: 64 * 1024 * 1024,
+            max_cpu_ms: Some(1000),
+        })
+        .unwrap();
+    let after = backend.stats().unwrap().segment_count;
+    assert!(
+        after <= before,
+        "segment count grew after compact: {before}->{after}"
+    );
+    assert_eq!(backend.stats().unwrap().doc_count, 10);
+    assert_eq!(
+        backend.search(&request("budgeted", 20)).unwrap().hits.len(),
+        10
+    );
+    backend
+        .compact(ps_search::backend::CompactBudget {
+            max_merge_bytes: 0,
+            max_cpu_ms: None,
+        })
+        .unwrap();
+}

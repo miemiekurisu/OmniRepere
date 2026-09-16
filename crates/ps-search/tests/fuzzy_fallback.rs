@@ -1,0 +1,108 @@
+//! §37.3 bounded fuzzy fallback: per-backend contract that a near miss is
+//! recalled on the second pass while far terms still miss. Both production
+//! (tantivy) and reference (memory) backends must share the envelope.
+
+use std::collections::HashMap;
+
+use ps_search::backend::{FieldFilter, LexicalField, LexicalRequest, SearchBackend, SearchDoc};
+use ps_search::memory_backend::MemoryBackend;
+use ps_search::tantivy_backend::TantivyBackend;
+use ps_search::{IndexOp, ObjectId};
+
+fn request(query: &str, top_k: usize) -> LexicalRequest {
+    LexicalRequest {
+        query: query.into(),
+        top_k,
+        boosts: HashMap::new(),
+        filters: Vec::new(),
+    }
+}
+
+fn catalog_doc() -> IndexOp {
+    let mut fields = HashMap::new();
+    fields.insert(LexicalField::Name, "personal-search-engine.png".to_string());
+    fields.insert(
+        LexicalField::Path,
+        "/photos/engine/personal-search-engine.png".to_string(),
+    );
+    fields.insert(LexicalField::Extension, "png".to_string());
+    IndexOp::Upsert(SearchDoc::new(ObjectId(1), fields))
+}
+
+fn document_doc() -> IndexOp {
+    let mut fields = HashMap::new();
+    fields.insert(LexicalField::Name, "摩托车 飙车 电影".to_string());
+    fields.insert(LexicalField::Path, "/media/摩托车.jpg".to_string());
+    fields.insert(LexicalField::Extension, "jpg".to_string());
+    IndexOp::Upsert(SearchDoc::new(ObjectId(2), fields))
+}
+
+fn add<B: SearchBackend>(backend: &B, ops: &[IndexOp]) {
+    backend.apply_batch(ops).expect("index ops");
+    backend
+        .compact(ps_search::backend::CompactBudget {
+            max_merge_bytes: u64::MAX,
+            max_cpu_ms: None,
+        })
+        .expect("compact noop");
+}
+
+fn assert_fuzzy_envelope<B: SearchBackend>(backend: &B) {
+    add(backend, &[catalog_doc(), document_doc()]);
+    // Normal: misspelled token recalls nothing…
+    assert!(
+        backend
+            .search(&request("personal-search-engin", 10))
+            .expect("normal search")
+            .hits
+            .is_empty(),
+        "typo must not leak through the normal path"
+    );
+    // …but the ONE bounded fuzzy pass recalls the near miss.
+    let fuzzy = backend
+        .search_fuzzy(&request("personal-search-engin", 10))
+        .expect("fuzzy");
+    let ids: Vec<u64> = fuzzy.hits.iter().map(|hit| hit.object_id.0).collect();
+    assert_eq!(ids, [1], "distance-1 near miss recovered: {ids:?}");
+    // Long tokens may stretch to distance 2.
+    let two = backend
+        .search_fuzzy(&request("personal-search-enginx", 10))
+        .expect("fuzzy d2");
+    assert!(
+        two.hits.iter().any(|hit| hit.object_id.0 == 1),
+        "long-token distance-2 envelope holds: {:?}",
+        two.hits
+            .iter()
+            .map(|hit| hit.name.clone() + hit.path.as_str())
+            .collect::<Vec<_>>()
+    );
+    // An unrelated token still finds nothing.
+    let far = backend
+        .search_fuzzy(&request("zzzzzzzzzzzz", 10))
+        .expect("fuzzy far");
+    assert!(far.hits.is_empty(), "far queries stay empty: {far:?}");
+    // Hard filters still rule the fallback (jpg != png).
+    let filtered = LexicalRequest {
+        filters: vec![FieldFilter {
+            field: LexicalField::Extension,
+            value: "jpg".to_string(),
+        }],
+        ..request("personal-search-engin", 10)
+    };
+    let ruled = backend.search_fuzzy(&filtered).expect("filtered fuzzy");
+    assert!(
+        !ruled.hits.iter().any(|hit| hit.object_id.0 == 1),
+        "filters must bound the fallback: {ruled:?}"
+    );
+}
+
+#[test]
+fn memory_backend_fuzzy_fallback_envelope() {
+    assert_fuzzy_envelope(&MemoryBackend::open(std::path::Path::new("_tmp")).unwrap());
+}
+
+#[test]
+fn tantivy_backend_fuzzy_fallback_envelope() {
+    let backend = TantivyBackend::open_in_memory().unwrap();
+    assert_fuzzy_envelope(&backend);
+}
