@@ -19,7 +19,14 @@ use thiserror::Error;
 pub const PARSER_VERSION: u32 = 2;
 
 /// File kinds handled by the built-in plain/text renderer.
-pub const PLAINTEXT_EXTENSIONS: [&str; 5] = ["txt", "md", "log", "htm", "html"];
+///
+/// `srt` rides along by decision (real-media batch 2026-09-16): subtitle
+/// sidecars whose stem does NOT match the video (the common download-site
+/// pattern) must still be searchable as standalone text documents; the
+/// matching-stem case ALSO routes through the subtitle lane (§71 4C), so
+/// matched subtitles exist both as scene docs on the video parent and as
+/// their own text doc.
+pub const PLAINTEXT_EXTENSIONS: [&str; 6] = ["txt", "md", "log", "htm", "html", "srt"];
 
 /// File kinds with extractable text today (plain + registry-declared
 /// container formats). Derived, never hand-maintained in two places.
@@ -703,6 +710,24 @@ mod tests {
         assert_eq!(got.segments, vec!["plain text works".to_string()]);
         assert!(!ext_supported("nfo"));
         assert!(ext_supported("TXT") && ext_supported("Html"));
+    });
+
+    timed_test!(srt_indexed_as_plain_text_with_cues_intact, 30, {
+        // Decision (real-media batch): .srt is a plaintext extension. A
+        // sidecar whose stem does NOT match its video (download-site
+        // pattern) must still be searchable as a standalone text doc.
+        // Cues keep their raw shape (timecodes/ASS tags ride the body;
+        // dialogue text stays searchable) — lossy UTF-8 never panics.
+        let srt = "\u{feff}1\n00:00:41,890 --> 00:00:45,832\n{\\1c&HFFE1C4&}(1969\u{5e74}\u{ff0c}\u{4eba}\u{7c7b}\u{767b}\u{9646}\u{6708}\u{7403})\n\n2\n00:00:45,992 --> 00:00:48,498\n{\\1c&HFFE1C4&}(2153\u{5e74}\u{ff0c}\u{53d1}\u{73b0}\u{884c}\u{661f}\u{5766}\u{5c3c}\u{65af})\n";
+        let file = tmp_file("subs.chs.srt", srt.as_bytes());
+        assert!(ext_supported("SRT"));
+        let got = extract(&file, "srt", &limits(4096, 512)).unwrap();
+        assert!(!got.segments.is_empty(), "srt body must produce chunks");
+        let joined = got.segments.join("\n");
+        assert!(
+            joined.contains("\u{5766}\u{5c3c}\u{65af}"),
+            "dialogue must survive: {joined}"
+        );
     });
 
     timed_test!(zero_chunk_chars_rejected, 30, {

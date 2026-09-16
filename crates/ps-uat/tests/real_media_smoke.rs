@@ -172,3 +172,116 @@ fn e2e_real_media_smoke_lanes() {
             .collect::<Vec<_>>()
     );
 }
+
+/// Real-movie smoke (artifact-gated, §12.2 Movie + §71 4C v1): two REAL
+/// movie dirs from the user's library (NOT in git) — "The Man From the
+/// Earth" (1.4 GB mp4 + MATCHING-stem English srt) and "Pandorum"
+/// (862 MB mkv + NON-matching-stem Chinese srt). The srt decision makes
+/// every sidecar a standalone text doc; the matching pair ALSO gets scene
+/// docs on the video parent. Subtitle lanes are model-independent.
+#[test]
+fn e2e_real_movie_subtitle_scene_smoke() {
+    let movie_root = match std::fs::canonicalize("/mnt/library/Library/\u{7535}\u{5f71}2") {
+        Ok(dir) => dir,
+        Err(_) => {
+            eprintln!("SKIP: movie library absent");
+            return;
+        }
+    };
+    let find_dir = |needle: &str| {
+        std::fs::read_dir(&movie_root)
+            .expect("read movie root")
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.is_dir()
+                    && path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.contains(needle))
+            })
+            .unwrap_or_else(|| panic!("movie dir {needle} not found"))
+    };
+    let man_from_earth = find_dir("Man From the Earth");
+    let pandorum = find_dir("Pandorum");
+    eprintln!(
+        "movie roots: {} | {}",
+        man_from_earth.display(),
+        pandorum.display()
+    );
+
+    let data_dir = uat_root("real-movie-smoke");
+    let daemons: Daemons = spawn_pair(&data_dir).expect("spawn daemon pair");
+    for (dir, label) in [(&man_from_earth, "man-from-earth"), (&pandorum, "pandorum")] {
+        let response = request(&daemons.query_endpoint, Duration::from_secs(10), || {
+            Request::AddRoot {
+                root: dir.to_string_lossy().into_owned(),
+                label: label.to_owned(),
+            }
+        })
+        .expect("AddRoot reaches indexd");
+        assert!(
+            matches!(response, Response::Ack { .. }),
+            "ack: {response:?}"
+        );
+    }
+
+    // 2.3 GB of real video through probe/phash/srt lanes: generous bound;
+    // doc counters stabilize (30 s no-growth) before assertions.
+    let _ = wait_converged(&daemons.query_endpoint, Duration::from_secs(600))
+        .expect("pipeline converges");
+    let mut stable = media_status(&daemons);
+    let mut since_growth = std::time::Instant::now();
+    let deadline = std::time::Instant::now() + Duration::from_secs(900);
+    while since_growth.elapsed() < Duration::from_secs(30) {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        let status = media_status(&daemons);
+        if status.content_docs != stable.content_docs || status.object_docs != stable.object_docs {
+            eprintln!(
+                "progress: object={} content={}",
+                status.object_docs, status.content_docs
+            );
+            stable = status;
+            since_growth = std::time::Instant::now();
+        }
+    }
+    eprintln!("final status: {stable:#?}");
+
+    // Every real file yields exactly one object doc (3 files per movie dir).
+    assert_eq!(
+        stable.object_docs as usize, 6,
+        "6 real files must yield 6 object docs: {stable:?}"
+    );
+
+    // Man From Earth: matching-stem srt -> subtitle lane lands scene docs
+    // (model-independent) AND the srt exists as its own text doc.
+    let hits = search(&daemons, "Cro-Magnon");
+    eprintln!("Cro-Magnon -> {} hits", hits.len());
+    assert!(
+        !hits.is_empty(),
+        "dialogue from the MATCHING-stem srt must be searchable"
+    );
+    for hit in &hits {
+        assert!(
+            !hit.name.is_empty() && hit.name != "(undisplayable)",
+            "ghost policy: {hit:?}"
+        );
+    }
+
+    // Pandorum: NON-matching-stem srt -> text-doc decision keeps the
+    // dialogue searchable through the srt's OWN doc.
+    let hits = search(&daemons, "\u{5766}\u{5c3c}\u{65af}");
+    eprintln!("Pandorum dialogue -> {hits:?}");
+    assert!(
+        hits.iter()
+            .any(|hit| hit.name.to_lowercase().ends_with(".srt")),
+        "mismatched-stem srt must be searchable as a text doc (srt-as-text decision)"
+    );
+
+    // Subtitle files surface as their own documents with real names.
+    let hits = search(&daemons, "YIFY");
+    eprintln!("YIFY -> {} hits", hits.len());
+}

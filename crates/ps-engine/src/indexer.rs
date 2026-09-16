@@ -4794,8 +4794,29 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         );
         let indexer = make_indexer("subtitle-sidecar", &root);
         indexer.reconcile().expect("reconcile");
+        // srt-as-text decision: the dialogue lives TWICE — the scene doc
+        // (parent = the video) AND the srt's own text chunk doc
+        // (parent = the srt file itself).
         let hits = content_hits(&indexer, "珊瑚礁", 10);
-        assert_eq!(hits.len(), 1, "sidecar dialogue became content");
+        assert_eq!(hits.len(), 2, "scene doc + srt text doc: {hits:?}");
+        let mkv_obj = path_object_id(&root.join("movie.mkv"));
+        let srt_obj = path_object_id(&root.join("movie.srt"));
+        let parents: Vec<Option<u64>> = hits
+            .iter()
+            .map(|id| {
+                indexer
+                    .content_backend
+                    .get(ObjectId(*id))
+                    .expect("get hit doc")
+                    .expect("hit doc exists")
+                    .parent_object_id
+                    .map(|parent| parent.0)
+            })
+            .collect();
+        assert!(
+            parents.contains(&Some(mkv_obj)) && parents.contains(&Some(srt_obj)),
+            "video parent fold AND standalone srt doc must both hit: {parents:?}"
+        );
         assert_eq!(indexer.subtitle_errors(), 0);
     });
 
@@ -4807,10 +4828,18 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         write_file(&root, "clip.srt", "斑马".repeat(400_000));
         let indexer = make_indexer("subtitle-over", &root);
         indexer.reconcile().expect("reconcile");
-        assert_eq!(indexer.subtitle_errors(), 1);
+        assert_eq!(
+            indexer.subtitle_errors(),
+            1,
+            "subtitle scene route degrades structurally past its budget"
+        );
+        // srt-as-text decision: the FILE body still goes through the
+        // content-extract budget (its own, larger cap) — only the scene
+        // route on the video parent is discarded.
+        let hits = content_hits(&indexer, "斑马", 4);
         assert!(
-            content_hits(&indexer, "斑马", 4).is_empty(),
-            "oversize dialogue is discarded, never partially searchable"
+            !hits.is_empty(),
+            "oversize srt remains a text doc under the extract budget"
         );
     });
 
@@ -4844,9 +4873,27 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             None,
         );
         indexer.reconcile().expect("reconcile");
+        // The GATE only closes the scene route on the video parent; the
+        // srt-as-text decision keeps the sidecar's own doc searchable.
+        let hits = content_hits(&indexer, "鲨鱼", 4);
+        assert_eq!(hits.len(), 1, "only the srt text doc remains: {hits:?}");
+        let srt_obj = path_object_id(&root.join("quiet.srt"));
+        let parent = indexer
+            .content_backend
+            .get(ObjectId(hits[0]))
+            .expect("get hit doc")
+            .expect("hit doc exists")
+            .parent_object_id
+            .map(|parent| parent.0);
+        assert_eq!(parent, Some(srt_obj), "hit parent must be the srt file");
+        let mkv_obj = path_object_id(&root.join("quiet.mkv"));
         assert!(
-            content_hits(&indexer, "鲨鱼", 4).is_empty(),
-            "gated lane must not index sidecar text"
+            indexer
+                .content_backend
+                .get(ObjectId(seg_doc_id(mkv_obj, 0)))
+                .expect("get")
+                .is_none(),
+            "gated lane must not mint scene docs on the video parent"
         );
         assert_eq!(indexer.subtitle_errors(), 0);
     });
@@ -4892,11 +4939,12 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         let indexer = make_indexer("scene-group", &root);
         indexer.reconcile().expect("reconcile");
         assert_eq!(indexer.subtitle_errors(), 0);
-        // scene 1 hits
+        // scene-1 text hits twice: the scene doc (video parent fold) and
+        // the srt's own text doc (srt-as-text decision).
         let moon = content_hits(&indexer, "月亮", 10);
-        assert_eq!(moon.len(), 1, "scene-1 text searchable: {moon:?}");
+        assert_eq!(moon.len(), 2, "scene-1 + srt text doc: {moon:?}");
         let robot = content_hits(&indexer, "机器人", 10);
-        assert_eq!(robot.len(), 1);
+        assert_eq!(robot.len(), 2);
         // structural proof via the segment doc: scene labels present,
         // parent fold stays intact
         let obj = path_object_id(&root.join("film.mkv"));
