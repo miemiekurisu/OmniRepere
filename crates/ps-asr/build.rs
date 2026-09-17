@@ -1,3 +1,5 @@
+include!("capi_lib_name.rs");
+
 fn main() {
     // The sherpa-onnx runtime is optional: only link/compile the FFI
     // face when SHERPA_ONNX_DLL_DIR points at a dir that actually
@@ -7,12 +9,7 @@ fn main() {
         .ok()
         .is_some_and(|dir| {
             let dir = std::path::PathBuf::from(dir);
-            let d = if cfg!(windows) {
-                dir.join("sherpa-onnx-c-api.dll")
-            } else {
-                dir.join("libsherpa-onnx-c-api.so")
-            };
-            d.is_file()
+            dir.join(c_api_lib_name()).is_file()
         });
     if enabled {
         println!("cargo:rustc-cfg=with_sherpa");

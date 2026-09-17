@@ -111,13 +111,14 @@ impl FfmpegFrames {
         let video = crate::subtitle::lexically_normalized(video);
         let deadline = Instant::now() + self.wall;
         let mut child = Command::new(&self.binary)
-            .args(["-v", "error", "-i"])
+            // `-skip_frame nokey` is a DECODER option: it must precede
+            // `-i` (ffmpeg 8 rejects it on the output side outright;
+            // older versions only applied it there by leniency).
+            .args(["-v", "error", "-skip_frame", "nokey", "-i"])
             .arg(&video)
             .args([
                 "-map",
                 "0:v:0",
-                "-skip_frame",
-                "nokey",
                 "-vf",
                 "scale=w=512:h=-2:force_original_aspect_ratio=decrease",
                 "-frames:v",

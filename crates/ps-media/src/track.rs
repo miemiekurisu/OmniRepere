@@ -229,18 +229,36 @@ mod tests {
         Some(path)
     }
 
-    fn tmp_dir(name: &str) -> PathBuf {
+    struct TempTestDir(PathBuf);
+
+    impl TempTestDir {
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+
+    fn tmp_dir(name: &str) -> TempTestDir {
         let run_id = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .subsec_nanos();
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
             .join("_tmp")
             .join("tests")
             .join("ps-media")
-            .join(format!("{name}-{run_id}"));
+            .join(format!("{name}-{}-{run_id}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        dir
+        TempTestDir(dir)
     }
 
     #[test]
@@ -250,7 +268,7 @@ mod tests {
             return;
         };
         let dir = tmp_dir("track-cap");
-        let Some(video) = synth_video_with_audio(&dir, "with-audio.mp4", 3) else {
+        let Some(video) = synth_video_with_audio(dir.path(), "with-audio.mp4", 3) else {
             return;
         };
         // cap 1s < 3s source: exactly the cap, flagged truncated
@@ -274,7 +292,7 @@ mod tests {
         };
         let dir = tmp_dir("track-fail");
         // video-only container
-        let bare = dir.join("bare.mp4");
+        let bare = dir.path().join("bare.mp4");
         let mux = Command::new(&binary)
             .args([
                 "-v",
@@ -298,7 +316,7 @@ mod tests {
         );
 
         // junk bytes
-        let junk = dir.join("junk.mp4");
+        let junk = dir.path().join("junk.mp4");
         std::fs::write(&junk, vec![0u8; 128]).unwrap();
         assert_eq!(
             audio_track_f32_bounded(&junk, &binary, 0, 5, Duration::from_secs(10)),
@@ -319,7 +337,7 @@ mod tests {
             return;
         };
         let dir = tmp_dir("track-seek");
-        let Some(video) = synth_video_with_audio(&dir, "with-audio.mp4", 3) else {
+        let Some(video) = synth_video_with_audio(dir.path(), "with-audio.mp4", 3) else {
             return;
         };
         // start 1s, cap 1s: a mid-container window of exactly the cap

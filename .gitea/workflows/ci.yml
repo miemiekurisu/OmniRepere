@@ -27,6 +27,20 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: tests
         run: cargo test --workspace
+  # AGENTS §5.3/§45: platform cfg code (FSEvents watcher lane, IOKit/mach
+  # governor signals, dylib loaders) must execute on the real OS, never
+  # mocked. Needs a runner carrying the `macos-latest` label (a macOS
+  # self-hosted runner on the Gitea instance).
+  test-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: clippy
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: tests
+        run: cargo test --workspace
   supply-chain:
     runs-on: ubuntu-latest
     steps:

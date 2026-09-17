@@ -39,16 +39,9 @@ unsafe impl Send for DolphinBackend {}
 unsafe impl Sync for DolphinBackend {}
 
 fn map_lib_load_error(dir: &Option<&Path>, err: String) -> AsrError {
-    match dir.and_then(|d| {
-        let dll = if cfg!(windows) {
-            d.join("sherpa-onnx-c-api.dll")
-        } else {
-            d.join("libsherpa-onnx-c-api.so")
-        };
-        dll.is_file().then_some(())
-    }) {
+    match dir.and_then(|d| d.join(crate::platform::c_api_lib_name()).is_file().then_some(())) {
         Some(()) => AsrError::Corrupt(format!(
-            "sherpa runtime present but load failed ({err}); check onnxruntime.dll is co-located"
+            "sherpa runtime present but load failed ({err}); check the co-located onnxruntime shared library"
         )),
         None => AsrError::NotFound(format!(
             "sherpa-onnx c-api runtime not found: {err}"

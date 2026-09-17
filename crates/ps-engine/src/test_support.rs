@@ -18,20 +18,36 @@
 //! skips Drop entirely, so a wedged test also keeps its data.
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const POLL: Duration = Duration::from_millis(100);
 
 thread_local! {
-    /// Run dirs minted by `tmp_dir` on the current thread, drained by
+    /// Run dirs minted by `tmp_dir` on the current test thread, drained by
     /// `RunDrainer` on success. Thread-local (not global) because
     /// `cargo test` runs tests in parallel threads of one process and a
     /// shared registry would let one test delete another's live data.
-    static REGISTERED_RUNS: RefCell<Vec<std::path::PathBuf>> = const {
+    static REGISTERED_RUNS: RefCell<Vec<PathBuf>> = const {
         RefCell::new(Vec::new())
     };
+}
+
+static TMP_RUN_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Serializes run-dir creation/deletion in this process. The per-test plate
+/// pruning below is otherwise a remove/create race: one test can prune the
+/// plate while another test is mid-`create_dir_all`, surfacing as a flaky
+/// platform-specific mkdir error.
+static TMP_DIR_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn tmp_dir_lock() -> &'static Mutex<()> {
+    TMP_DIR_LOCK.get_or_init(|| Mutex::new(()))
 }
 
 pub struct TestTimeout {
@@ -81,25 +97,71 @@ fn watchdog(rx: Receiver<()>, name: &'static str, secs: u64) {
     }
 }
 
+fn safe_component(input: &str) -> String {
+    let sanitized: String = input
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let shortened = sanitized.chars().take(80).collect::<String>();
+    if shortened.is_empty() || shortened == "." || shortened == ".." {
+        "unnamed".to_owned()
+    } else {
+        shortened
+    }
+}
+
+fn next_run_suffix(test: &str) -> String {
+    let counter = TMP_RUN_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    format!("{test}-{}-{counter}-{nanos}", std::process::id())
+}
+
 /// project-root `_tmp/tests/<crate>/<test>-<suffix>` (never system temp).
 #[must_use]
-pub fn tmp_dir(crate_slug: &str, test: &str) -> std::path::PathBuf {
-    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+pub fn tmp_dir(crate_slug: &str, test: &str) -> PathBuf {
+    let slug = safe_component(crate_slug);
+    let safe_test = safe_component(test);
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
         .join("_tmp")
         .join("tests")
-        .join(crate_slug)
-        .join(format!(
-            "{test}-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .subsec_nanos()
-        ));
-    std::fs::create_dir_all(&dir).expect("tmp dir create");
-    REGISTERED_RUNS.with(|runs| runs.borrow_mut().push(dir.clone()));
-    dir
+        .join(slug);
+
+    // Hold the process-wide lock only for directory creation. Retry once on
+    // a transient mkdir failure: parallel test binaries share `_tmp`, and a
+    // plate can disappear between pruning and the next create.
+    let _lock = tmp_dir_lock()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut last_error: Option<(PathBuf, std::io::Error)> = None;
+    for attempt in 0..3 {
+        let suffix = next_run_suffix(&safe_test);
+        let dir = root.join(suffix);
+        match std::fs::create_dir_all(&dir) {
+            Ok(()) => {
+                REGISTERED_RUNS.with(|runs| runs.borrow_mut().push(dir.clone()));
+                return dir;
+            }
+            Err(e) => {
+                last_error = Some((dir, e));
+                if attempt + 1 < 3 {
+                    thread::sleep(Duration::from_millis(5 * (attempt as u64 + 1)));
+                }
+            }
+        }
+    }
+    let (dir, err) = last_error.expect("tmp dir retry loop always records the final error");
+    panic!("tmp dir create {} after retries: {err}", dir.display());
 }
 
 /// Deletes every run dir minted by `tmp_dir` on the current test thread
@@ -124,16 +186,25 @@ impl Drop for RunDrainer {
             // failure keeps its run dir for post-mortem inspection
             return;
         }
+        let mut plates: BTreeSet<PathBuf> = BTreeSet::new();
         REGISTERED_RUNS.with(|runs| {
             for dir in runs.borrow_mut().drain(..) {
                 let _ = std::fs::remove_dir_all(&dir);
-                // prune the empty per-test plate too; `remove_dir` refuses
-                // non-empty plates, so parallel tests' plates are safe.
+                // Prune the empty per-test plate too, but only under the
+                // create lock and without holding that lock while deleting
+                // the (possibly large) run dirs. A failed try_lock only means
+                // another test is already creating under the plate, so leaving
+                // the empty plate behind is safe.
                 if let Some(plate) = dir.parent() {
-                    let _ = std::fs::remove_dir(plate);
+                    plates.insert(plate.to_path_buf());
                 }
             }
         });
+        if let Ok(_lock) = tmp_dir_lock().try_lock() {
+            for plate in plates {
+                let _ = std::fs::remove_dir(plate);
+            }
+        }
     }
 }
 

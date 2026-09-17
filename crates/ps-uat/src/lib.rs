@@ -94,25 +94,36 @@ fn inject_model_env(cmd: &mut std::process::Command) {
     }
 }
 
-/// L2 DeepVision passthrough for gated E2E scenarios: when
-/// `PS_UAT_L2_DIR` is set (points at the vlm-lamacpp artifact dir, with
-/// llama-server + gguf + mmproj), children get `PS_L2=1` +
-/// `PS_L2_MODEL_DIR` so the ingest lane really runs the VLM. Scenarios
-/// whose artifacts are absent leave this unset → VLM never spawns, so
-/// the scenario set stays green everywhere.
-fn inject_l2_env(cmd: &mut std::process::Command) {
-    if let Some(dir) = std::env::var_os("PS_UAT_L2_DIR")
-        && !dir.is_empty()
-    {
+/// L2 DeepVision passthrough for gated E2E scenarios. Default scenario
+/// pairs are pinned to `PS_L2=0`; only [`spawn_pair_l2`] opts children
+/// into the real VLM lane when `PS_UAT_L2_DIR` points at the artifact dir.
+fn inject_l2_env(cmd: &mut std::process::Command, enabled: bool) {
+    if enabled {
         cmd.env("PS_L2", "1");
-        cmd.env("PS_L2_MODEL_DIR", dir);
+        if let Some(dir) = std::env::var_os("PS_UAT_L2_DIR").filter(|d| !d.is_empty()) {
+            cmd.env("PS_L2_MODEL_DIR", dir);
+        }
+    } else {
+        cmd.env("PS_L2", "0");
+        cmd.env_remove("PS_L2_MODEL_DIR");
     }
 }
 
 /// Spawns the real daemon pair bound to `data_dir` and blocks (bounded)
 /// until the query endpoint answers a Ping. Dropping the guard kills the
-/// whole tree.
+/// whole tree. Default lane keeps L2 disabled so artifact-enabled runs
+/// cannot change baseline doc counts.
 pub fn spawn_pair(data_dir: &Path) -> Result<Daemons, String> {
+    spawn_pair_with_l2(data_dir, false)
+}
+
+/// Spawns the real daemon pair with the L2 DeepVision lane explicitly
+/// enabled. `PS_UAT_L2_DIR` must point at the vlm-lamacpp artifact dir.
+pub fn spawn_pair_l2(data_dir: &Path) -> Result<Daemons, String> {
+    spawn_pair_with_l2(data_dir, true)
+}
+
+fn spawn_pair_with_l2(data_dir: &Path, l2_enabled: bool) -> Result<Daemons, String> {
     let dir = bin_dir();
     for name in ["personal-indexd", "personal-queryd"] {
         let bin = exe(&dir, name);
@@ -124,11 +135,18 @@ pub fn spawn_pair(data_dir: &Path) -> Result<Daemons, String> {
         }
     }
     // Unique per-run pair of endpoints: parallel nextest tests must never
-    // collide on the shared default pipe names (Windows bind → os error 5).
-    let run_id = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock")
-        .subsec_nanos();
+    // collide on the shared default pipe names (Windows bind → os error 5;
+    // macOS bind → EADDRINUSE). A monotonic in-process counter is the
+    // race-free id — wall-clock subsec_nanos collided when spawns landed
+    // in the same tick (observed on macOS, three siblings sharing an id).
+    static RUN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let run_id = (std::process::id() as u64) << 32
+        | u64::from(
+            RUN_SEQ
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                .try_into()
+                .unwrap_or(u32::MAX),
+        );
     let query_endpoint = format!("personal-queryd-uat-{run_id}");
     let index_endpoint = format!("personal-indexd-uat-{run_id}");
     let config = format!(
@@ -143,7 +161,7 @@ pub fn spawn_pair(data_dir: &Path) -> Result<Daemons, String> {
         cmd.arg(data_dir.join("uat.toml"));
         cmd.env("PS_INDEXD_ENDPOINT", &index_endpoint);
         inject_model_env(cmd);
-        inject_l2_env(cmd);
+        inject_l2_env(cmd, l2_enabled);
     })
     .wrap(tree_kill!())
     .spawn()
@@ -154,7 +172,7 @@ pub fn spawn_pair(data_dir: &Path) -> Result<Daemons, String> {
         cmd.arg(data_dir.join("uat.toml"));
         cmd.env("PS_INDEXD_ENDPOINT", &index_endpoint);
         inject_model_env(cmd);
-        inject_l2_env(cmd);
+        inject_l2_env(cmd, l2_enabled);
     })
     .wrap(tree_kill!())
     .spawn()
@@ -193,7 +211,7 @@ pub fn spawn_indexd(
         cmd.arg(data_dir.join("uat.toml"));
         cmd.env("PS_INDEXD_ENDPOINT", indexd_endpoint);
         inject_model_env(cmd);
-        inject_l2_env(cmd);
+        inject_l2_env(cmd, false);
     })
     .wrap(tree_kill!())
     .spawn()

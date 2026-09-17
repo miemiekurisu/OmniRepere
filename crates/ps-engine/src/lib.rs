@@ -299,7 +299,9 @@ pub struct OcrTiers {
 /// artifact degrades to metadata-only reads instead of re-parsing ONNX
 /// on every photo (bounded failure cost, AGENTS §bounded retries).
 enum TierSession {
-    Live(std::sync::Mutex<ps_model::PaddleOcr>),
+    // Boxed: the dead-vs-live spread is otherwise 208 bytes vs 0 for a
+    // slot that is read once per photo (clippy large_enum_variant).
+    Live(std::boxed::Box<std::sync::Mutex<ps_model::PaddleOcr>>),
     Dead,
 }
 
@@ -323,7 +325,9 @@ impl OcrTiers {
             std::sync::OnceLock::new(),
         ];
         tiers[0]
-            .set(TierSession::Live(std::sync::Mutex::new(seed)))
+            .set(TierSession::Live(std::boxed::Box::new(
+                std::sync::Mutex::new(seed),
+            )))
             .ok();
         Self {
             artifacts: OcrArtifacts {
@@ -348,7 +352,9 @@ impl OcrTiers {
             std::sync::OnceLock::new(),
         ];
         tiers[0]
-            .set(TierSession::Live(std::sync::Mutex::new(seed)))
+            .set(TierSession::Live(std::boxed::Box::new(
+                std::sync::Mutex::new(seed),
+            )))
             .ok()?;
         Some(Self {
             artifacts: OcrArtifacts {
@@ -407,7 +413,9 @@ impl OcrTiers {
                     &self.artifacts.dict,
                     threads,
                 ) {
-                    Ok(session) => TierSession::Live(std::sync::Mutex::new(session)),
+                    Ok(session) => {
+                        TierSession::Live(std::boxed::Box::new(std::sync::Mutex::new(session)))
+                    }
                     Err(e) => {
                         tracing::debug!(tier = idx, error = %e, "ocr tier open failed");
                         TierSession::Dead
@@ -559,7 +567,7 @@ fn open_vlm_session() -> Option<Box<dyn ps_model::vlm::VlmDescriber + Send>> {
     {
         return Some(stub);
     }
-    if !std::env::var_os(L2_GATE_ENV).is_some_and(|v| v == "1") {
+    if std::env::var_os(L2_GATE_ENV).is_none_or(|v| v != "1") {
         return None;
     }
     let root: Option<PathBuf> = {

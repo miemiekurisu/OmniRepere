@@ -57,9 +57,12 @@ mod imp {
 
     pub fn cpu_busy_percent(snapshot: &mut Option<(u64, u64)>) -> Option<f32> {
         let now = read_counters()?;
-        let prev = (*snapshot)?;
-        *snapshot = Some(now);
-        busy_from_counters(prev, now)
+        // Record the new sample even when no window exists yet, so the
+        // FIRST call seeds the baseline and the second can answer
+        // (regression: an early `(*snapshot)?` used to skip the write,
+        // leaving the sampler permanently None).
+        let prev = snapshot.replace(now);
+        busy_from_counters(prev?, now)
     }
 }
 
@@ -102,16 +105,75 @@ mod imp {
 
     pub fn cpu_busy_percent(snapshot: &mut Option<(u64, u64)>) -> Option<f32> {
         let now = read_counters()?;
-        let prev = (*snapshot)?;
-        *snapshot = Some(now);
-        busy_from_counters(prev, now)
+        // Record the new sample even when no window exists yet, so the
+        // FIRST call seeds the baseline and the second can answer
+        // (regression: an early `(*snapshot)?` used to skip the write,
+        // leaving the sampler permanently None).
+        let prev = snapshot.replace(now);
+        busy_from_counters(prev?, now)
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(target_os = "macos")]
 mod imp {
-    /// No sampler on this platform yet (mac pending): None keeps callers on
-    /// the conservative tier; implementing it here later is additive.
+    use super::busy_from_counters;
+
+    unsafe extern "C" {
+        /// The caller's send-right on the host port (mach_init.h macro
+        /// resolved to this libSystem entry point). Hand-declared because
+        /// libc's alias is deprecated in favor of the mach2 crate, and a
+        /// whole crate is not worth it for one call.
+        fn mach_host_self() -> libc::mach_port_t;
+    }
+
+    /// `host_statistics(HOST_CPU_LOAD_INFO)` reports host-wide,
+    /// since-boot ticks summed over all cores. Idle is CPU_STATE_IDLE
+    /// only: CPU_STATE_NICE is low-priority BUSY time, matching the
+    /// Linux /proc/stat semantics where nice counts toward busy.
+    pub fn read_counters() -> Option<(u64, u64)> {
+        let mut info = core::mem::MaybeUninit::<libc::host_cpu_load_info_data_t>::zeroed();
+        let mut count = libc::HOST_CPU_LOAD_INFO_COUNT;
+        // SAFETY: mach_host_self returns the caller's send-right on the
+        // host port (no ownership transfer needed to read); HOST_CPU_LOAD_INFO
+        // with HOST_CPU_LOAD_INFO_COUNT ticks fills exactly the
+        // host_cpu_load_info struct (4 natural_t); KERN_SUCCESS is checked
+        // before assume_init, and the zeroed init makes the error path safe.
+        let kr = unsafe {
+            libc::host_statistics(
+                mach_host_self(),
+                libc::HOST_CPU_LOAD_INFO,
+                info.as_mut_ptr() as *mut libc::integer_t,
+                &mut count,
+            )
+        };
+        if kr != libc::KERN_SUCCESS {
+            return None;
+        }
+        // SAFETY: KERN_SUCCESS with the matching flavor/count contract
+        // means every cpu_ticks slot was written by the kernel.
+        let ticks = unsafe { info.assume_init() }.cpu_ticks;
+        let idle = u64::from(ticks[libc::CPU_STATE_IDLE as usize]);
+        let total: u64 = ticks
+            .iter()
+            .fold(0u64, |acc, t| acc.saturating_add(u64::from(*t)));
+        Some((idle, total))
+    }
+
+    pub fn cpu_busy_percent(snapshot: &mut Option<(u64, u64)>) -> Option<f32> {
+        let now = read_counters()?;
+        // Record the new sample even when no window exists yet, so the
+        // FIRST call seeds the baseline and the second can answer
+        // (regression: an early `(*snapshot)?` used to skip the write,
+        // leaving the sampler permanently None).
+        let prev = snapshot.replace(now);
+        busy_from_counters(prev?, now)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+mod imp {
+    /// No sampler on this platform yet: None keeps callers on the
+    /// conservative tier; implementing it here later is additive.
     pub fn cpu_busy_percent(_snapshot: &mut Option<(u64, u64)>) -> Option<f32> {
         None
     }
@@ -162,5 +224,22 @@ mod tests {
         assert!(busy_from_counters((100, 400), (100, 200)).is_none());
         // no wall-clock advance → unknown
         assert!(busy_from_counters((100, 400), (100, 400)).is_none());
+    }
+
+    /// macos: the real host_statistics funnel (AGENTS §5.3 — exercised on
+    /// the real platform, never mocked). No prior sample → None; after a
+    /// short window → Some busy fraction inside [0, 1].
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_cpu_busy_percent_real_counters_window() {
+        let mut snapshot = None;
+        assert!(
+            cpu_busy_percent(&mut snapshot).is_none(),
+            "first call has no prior sample"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let busy = cpu_busy_percent(&mut snapshot).expect("second call reads real counters");
+        assert!((0.0..=1.0).contains(&busy), "busy fraction: {busy}");
+        assert!(snapshot.is_some(), "snapshot advanced");
     }
 }

@@ -321,10 +321,185 @@ mod imp {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(target_os = "macos")]
 mod imp {
-    /// mac pending (QoS classes, §49.4): None keeps the auto tier at
-    /// Balanced — unknown signals never downgrade.
+    use core::ffi::c_void;
+
+    /// QoS class driving background/maintenance work (§49.4): below
+    /// utility tiers interactive/UI threads, above background.
+    const QOS_CLASS_UTILITY: i32 = 0x21;
+
+    unsafe extern "C" {
+        /// The caller's send-right on the host port (mach_init.h macro
+        /// resolved to this libSystem entry point). Hand-declared because
+        /// libc's alias is deprecated in favor of the mach2 crate, and a
+        /// whole crate is not worth it for one call.
+        fn mach_host_self() -> libc::mach_port_t;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFArrayGetCount(array: *const c_void) -> isize;
+        fn CFArrayGetValueAtIndex(array: *const c_void, idx: isize) -> *const c_void;
+        fn CFDictionaryGetValue(dict: *const c_void, key: *const c_void) -> *const c_void;
+        fn CFEqual(a: *const c_void, b: *const c_void) -> u8;
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            cStr: *const libc::c_char,
+            encoding: u32,
+        ) -> *const c_void;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    // Raw IOPS dictionary keys (IOPSKeys.h): the kIOPS*Key CFString
+    // constants carry exactly the string values used below, and CFString
+    // CFEqual compares by value. The constant SYMBOLS themselves are not
+    // exported by the current macOS SDK IOKit tbd stub, so the CFStrings
+    // are built here instead of extern-static'd.
+
+    #[link(name = "IOKit", kind = "framework")]
+    unsafe extern "C" {
+        // IOKit power sources (IOPS); the containers its results live in
+        // are CoreFoundation (accessed through the block above). Opaque
+        // pointers only; never dereferenced as raw bytes, only passed
+        // back into the CF/IOPS accessors.
+        fn IOPSCopyPowerSourcesInfo() -> *const c_void;
+        fn IOPSCopyPowerSourcesList(blob: *const c_void) -> *const c_void;
+        fn IOPSGetPowerSourceDescription(
+            blob: *const c_void,
+            power_source: *const c_void,
+        ) -> *const c_void;
+    }
+
+    unsafe extern "C" {
+        /// pthread QoS lowering (the macos analogue of nice-on-thread;
+        /// setpriority would target the WHOLE process on darwin, so it
+        /// is deliberately not used here). libSystem-provided.
+        fn pthread_set_qos_class_self_np(qos_class: i32, relative_priority: i32) -> i32;
+    }
+
+    /// AC/battery via IOKit power sources: `Some(true)` when any power
+    /// source reports Discharging, `Some(false)` when a source exists
+    /// but none discharges, `None` on desktops (empty list) or any IOKit
+    /// failure — unknown signals never downgrade the auto tier.
+    pub fn read_on_battery() -> Option<bool> {
+        // SAFETY: every IOPS/CF entry point below is called with pointers
+        // returned by the previous call, each null-checked first. The two
+        // IOPS "Copy" results (blob, list) are +1 owned and released
+        // exactly once on every path; the power-source description returned
+        // by IOPSGetPowerSourceDescription is borrowed (+0) and not
+        // released. The two locally created key/value CFStrings are +1
+        // owned here and released on every path; CFString CFEqual is
+        // value-based, so no pointer-identity assumption is made.
+        unsafe {
+            let state_key = CFStringCreateWithCString(
+                core::ptr::null(),
+                c"PowerSourceState".as_ptr(),
+                CF_STRING_ENCODING_UTF8,
+            );
+            let discharging_val = CFStringCreateWithCString(
+                core::ptr::null(),
+                c"Discharging".as_ptr(),
+                CF_STRING_ENCODING_UTF8,
+            );
+            if state_key.is_null() || discharging_val.is_null() {
+                if !state_key.is_null() {
+                    CFRelease(state_key);
+                }
+                if !discharging_val.is_null() {
+                    CFRelease(discharging_val);
+                }
+                return None;
+            }
+            let blob = IOPSCopyPowerSourcesInfo();
+            if blob.is_null() {
+                CFRelease(state_key);
+                CFRelease(discharging_val);
+                return None;
+            }
+            let list = IOPSCopyPowerSourcesList(blob);
+            if list.is_null() {
+                CFRelease(state_key);
+                CFRelease(discharging_val);
+                CFRelease(blob);
+                return None;
+            }
+            let count = CFArrayGetCount(list);
+            let mut out = if count > 0 { Some(false) } else { None };
+            for i in 0..count {
+                let ps = CFArrayGetValueAtIndex(list, i);
+                if ps.is_null() {
+                    continue;
+                }
+                let desc = IOPSGetPowerSourceDescription(blob, ps);
+                if desc.is_null() {
+                    continue;
+                }
+                let state = CFDictionaryGetValue(desc, state_key);
+                if !state.is_null() && CFEqual(state, discharging_val) != 0 {
+                    out = Some(true);
+                    break;
+                }
+            }
+            CFRelease(list);
+            CFRelease(blob);
+            CFRelease(state_key);
+            CFRelease(discharging_val);
+            out
+        }
+    }
+
+    /// Reclaimable physical memory in bytes: (free + inactive +
+    /// speculative) pages — the pages a fresh allocation can take
+    /// without paging out active work. Wired/active/compressed are not
+    /// counted, so this stays conservative next to the Linux
+    /// MemAvailable definition.
+    pub fn read_mem_available() -> Option<u64> {
+        let mut stats = core::mem::MaybeUninit::<libc::vm_statistics64_data_t>::zeroed();
+        let mut count = libc::HOST_VM_INFO64_COUNT;
+        // SAFETY: mach_host_self returns the caller's host port right;
+        // HOST_VM_INFO64 with HOST_VM_INFO64_COUNT fills exactly the
+        // vm_statistics64 struct; KERN_SUCCESS is checked before
+        // assume_init, and the zeroed init makes the error path safe.
+        let kr = unsafe {
+            libc::host_statistics64(
+                mach_host_self(),
+                libc::HOST_VM_INFO64,
+                stats.as_mut_ptr() as *mut libc::integer_t,
+                &mut count,
+            )
+        };
+        if kr != libc::KERN_SUCCESS {
+            return None;
+        }
+        // SAFETY: KERN_SUCCESS with the matching flavor/count contract
+        // means the kernel wrote the full vm_statistics64 record.
+        let s = unsafe { stats.assume_init() };
+        // SAFETY: vm_page_size is a process-lifetime page-size constant
+        // written once during libc init; reading it after any successful
+        // host_statistics64 call is race-free.
+        let page = u64::try_from(unsafe { libc::vm_page_size }).ok()?;
+        let pages = u64::from(s.free_count)
+            .checked_add(u64::from(s.inactive_count))?
+            .checked_add(u64::from(s.speculative_count))?;
+        pages.checked_mul(page)
+    }
+
+    /// Auxiliary priority: QoS UTILITY on the calling thread. The call
+    /// only ever lowers this thread's own tier (unprivileged, reversible),
+    /// so failure keeps the thread at its current tier and returns false.
+    pub fn lower_thread_priority() -> bool {
+        // SAFETY: stateless libc call; the QoS constant is in range and
+        // relative priority 0 is the only accepted value for the class.
+        (unsafe { pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) }) == libc::KERN_SUCCESS
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+mod imp {
+    /// No power/memory/priority signals on this platform yet: None keeps
+    /// the auto tier at Balanced — unknown signals never downgrade.
     pub fn read_on_battery() -> Option<bool> {
         None
     }
@@ -939,5 +1114,37 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         assert!(drained, "io ledger must drain to zero");
+    }
+    /// macos real-platform signals (AGENTS §5.3 — exercised against the
+    /// live IOKit/mach surfaces, never mocked).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_mem_available_is_plausible_bytes() {
+        let mem = read_mem_available().expect("host_statistics64 answers on a live mac");
+        assert!(
+            mem > 64 * 1024 * 1024 && mem < 4 * 1024 * 1024 * 1024 * 1024,
+            "reclaimable bytes out of plausible range: {mem}"
+        );
+    }
+
+    /// Desktops report None (no power source), laptops Some(_); both are
+    /// legal structured outcomes — the contract is "never a panic, never
+    /// a wrong tier downgrade signal", checked twice for idempotency.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_battery_signal_is_structured_and_idempotent() {
+        let a = read_on_battery();
+        let b = read_on_battery();
+        assert_eq!(a, b, "two consecutive reads must agree");
+    }
+
+    /// QoS lowering is on the calling thread only; the test thread is
+    /// disposable under libtest, and repeat calls must stay idempotent.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_lower_thread_priority_is_repeatable() {
+        let first = lower_thread_priority();
+        let second = lower_thread_priority();
+        assert_eq!(first, second, "repeat QoS lowering agrees");
     }
 }

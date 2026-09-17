@@ -260,10 +260,10 @@ fn apply_tag(tags: &mut AudioTags, tag: &symphonia::core::meta::Tag) {
         StandardTag::ReleaseDate(v)
         | StandardTag::RecordingDate(v)
         | StandardTag::OriginalReleaseDate(v)
-        | StandardTag::TaggingDate(v) => {
-            if tags.date.is_none() {
-                tags.date = Some((**v).clone());
-            }
+        | StandardTag::TaggingDate(v)
+            if tags.date.is_none() =>
+        {
+            tags.date = Some((**v).clone());
         }
         StandardTag::ReleaseYear(v)
         | StandardTag::RecordingYear(v)

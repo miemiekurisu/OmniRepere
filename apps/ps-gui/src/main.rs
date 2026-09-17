@@ -335,6 +335,10 @@ impl eframe::App for App {
                 Response::PhotoSimilarList { .. } => {}
                 Response::PhotoDupesList { .. } => {}
                 Response::VideoSimilarList { .. } => {}
+                // GUI asks plain Search (single terminal frame); the
+                // streaming wire variant (ADR-IPC-WIRE-002) has no GUI
+                // surface yet — accept and ignore to stay exhaustive.
+                Response::StreamBatch { .. } => {}
             }
         }
         egui::CentralPanel::default().show(ui, |ui| {

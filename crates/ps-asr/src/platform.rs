@@ -2,6 +2,11 @@
 // ps-asr. Facade: load_platform_lib + LibHandle; each OS keeps its
 // implementation module so the business layer (dolphin.rs / ffi.rs)
 // never names a platform type. SAFETY notes live at every load/sym site.
+
+// Shared with build.rs so the build gate and the runtime loader agree
+// on the library file name (dll / dylib / so).
+include!("../capi_lib_name.rs");
+
 // ---- platform loader（each OS keeps one path）---------------------------
 
 // Facade trait: one handle per OS module; the business layer only sees
@@ -72,8 +77,8 @@ mod loader {
     impl LibHandle for UnixLib {
         fn load(dir: Option<&std::path::Path>) -> Result<Self, String> {
             let path = match dir {
-                Some(d) => d.join("libsherpa-onnx-c-api.so"),
-                None => std::path::PathBuf::from("libsherpa-onnx-c-api.so"),
+                Some(d) => d.join(super::c_api_lib_name()),
+                None => std::path::PathBuf::from(super::c_api_lib_name()),
             };
             let cpath = std::ffi::CString::new(
                 path.to_str().ok_or("lib dir not utf-8")?.as_bytes(),
@@ -85,7 +90,7 @@ mod loader {
             let handle =
                 unsafe { libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
             if handle.is_null() {
-                return Err("dlopen failed for libsherpa-onnx-c-api".into());
+                return Err(format!("dlopen failed for {}", super::c_api_lib_name()));
             }
             Ok(UnixLib { handle })
         }
@@ -111,17 +116,17 @@ mod loader {
 
 #[cfg(all(test, not(windows), with_sherpa))]
 mod tests {
-    use super::{loader::UnixLib, LibHandle};
+    use super::{c_api_lib_name, loader::UnixLib, LibHandle};
     use std::path::PathBuf;
 
     #[test]
     fn unix_sym_interior_nul_collapses_to_null() {
         let dir = std::env::var_os("SHERPA_ONNX_DLL_DIR").map(PathBuf::from);
-        let Some(dir) = dir.filter(|dir| dir.join("libsherpa-onnx-c-api.so").is_file()) else {
-            eprintln!("skip: SHERPA_ONNX_DLL_DIR not set with a live .so");
+        let Some(dir) = dir.filter(|dir| dir.join(c_api_lib_name()).is_file()) else {
+            eprintln!("skip: SHERPA_ONNX_DLL_DIR not set with a live shared lib");
             return;
         };
-        let lib = UnixLib::load(Some(&dir)).expect("load real c-api so");
+        let lib = UnixLib::load(Some(&dir)).expect("load real c-api shared lib");
         assert!(
             lib.sym(b"impossible\0symbol").is_null(),
             "interior-NUL name must collapse to a null pointer"
@@ -148,7 +153,7 @@ mod tests {
 
     #[test]
     fn unix_load_none_falls_back_to_system_lookup() {
-        // dir=None means plain dlopen("libsherpa-onnx-c-api.so") against
+        // dir=None means plain dlopen(c_api_lib_name()) against
         // the system loader path; healthy outcome is only Ok when the
         // runtime is really on the system path, so both outcomes are
         // structured and non-panicking — load errors stay mapped.

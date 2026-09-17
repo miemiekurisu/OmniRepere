@@ -188,7 +188,35 @@ fn read_proc_status_vmrss() -> Option<u64> {
     None
 }
 
-#[cfg(all(not(windows), not(target_os = "linux")))]
+#[cfg(target_os = "macos")]
+fn read_proc_status_vmrss() -> Option<u64> {
+    unsafe extern "C" {
+        /// libkernel: the caller's own task port (mach_task_self() macro).
+        static mach_task_self_: libc::mach_port_t;
+    }
+    let mut info = core::mem::MaybeUninit::<libc::mach_task_basic_info>::zeroed();
+    let mut count = libc::MACH_TASK_BASIC_INFO_COUNT;
+    // SAFETY: mach_task_self_ is this process's own task port;
+    // MACH_TASK_BASIC_INFO with MACH_TASK_BASIC_INFO_COUNT writes exactly
+    // the mach_task_basic_info struct; KERN_SUCCESS is checked before
+    // assume_init, and the zeroed init keeps the error path safe.
+    let kr = unsafe {
+        libc::task_info(
+            mach_task_self_,
+            libc::MACH_TASK_BASIC_INFO,
+            info.as_mut_ptr() as *mut libc::integer_t,
+            &mut count,
+        )
+    };
+    if kr != libc::KERN_SUCCESS {
+        return None;
+    }
+    // SAFETY: KERN_SUCCESS with the matching flavor/count contract means
+    // resident_size was written by the kernel.
+    Some(unsafe { info.assume_init() }.resident_size)
+}
+
+#[cfg(all(not(windows), not(target_os = "linux"), not(target_os = "macos")))]
 fn read_proc_status_vmrss() -> Option<u64> {
     None
 }

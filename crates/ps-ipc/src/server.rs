@@ -32,8 +32,10 @@ pub fn bind_checked(endpoint_name: &str) -> Result<Listener, IpcError> {
     let name = endpoint_name
         .to_ns_name::<GenericNamespaced>()
         .map_err(|e| IpcError::EndpointName(format!("{endpoint_name}: {e}")))?;
+    #[cfg(target_os = "macos")]
+    clear_stale_socket(endpoint_name);
     #[allow(unused_mut)]
-    let mut options = ListenerOptions::new().name(name);
+    let mut options = ListenerOptions::new().name(name.clone());
     #[cfg(windows)]
     {
         // Authority-doc §8.4: pipe DACL must be restricted to the current
@@ -41,11 +43,71 @@ pub fn bind_checked(endpoint_name: &str) -> Result<Listener, IpcError> {
         options = crate::win_sec::apply_current_user_dacl(options)
             .map_err(|(_, e)| IpcError::SecurityDescriptor(e.to_string()))?;
     }
-    options.create_sync().map_err(|e| {
-        // Keep the endpoint in the error: a bind collision on a
-        // shared namespace must name WHICH endpoint lost it.
-        IpcError::EndpointName(format!("{endpoint_name}: {e}"))
-    })
+    let bind_err = match options.create_sync() {
+        Ok(listener) => return Ok(listener),
+        Err(e) => e,
+    };
+    // One stale-clear retry: the probe above raced a dying daemon whose
+    // socket file survived the exit. A second probe decides between
+    // "stale → unlink + rebind" and "live peer → collide loudly".
+    #[cfg(target_os = "macos")]
+    {
+        clear_stale_socket(endpoint_name);
+        if let Ok(listener) = ListenerOptions::new().name(name).create_sync() {
+            return Ok(listener);
+        }
+    }
+    Err(IpcError::EndpointName(format!(
+        "{endpoint_name}: {bind_err}"
+    )))
+}
+
+/// macOS (and other file-backed-unix platforms; Linux uses the abstract
+/// namespace and Windows pipes vanish with the process) keeps the
+/// listener's socket FILE alive after the daemon dies, so a restarted
+/// daemon would collide with its own grave. A refused connect proves no
+/// live listener owns the path — only then is the file removed, and
+/// only if it really is a socket inode. A live listener is left alone:
+/// bind then collides loudly, exactly as a double-start should.
+///
+/// Path rule: `GenericNamespaced` on darwin resolves to `/tmp/<name>`
+/// (interprocess name-type contract; the only endpoint names this
+/// project binds are plain tokens without separators).
+#[cfg(target_os = "macos")]
+fn clear_stale_socket(endpoint_name: &str) {
+    use interprocess::local_socket::Stream;
+    use interprocess::local_socket::traits::Stream as _;
+    let Ok(name) = endpoint_name.to_ns_name::<GenericNamespaced>() else {
+        return;
+    };
+    if Stream::connect(name).is_ok() {
+        return; // live listener: not ours to touch
+    }
+    // Endpoint names reach here after bind_checked's own validation; a
+    // separator-carrying name would resolve elsewhere — refuse it.
+    if endpoint_name.contains('/') || endpoint_name.contains('\0') {
+        return;
+    }
+    let path = std::path::Path::new("/tmp").join(endpoint_name);
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return; // absent (or unreadable): nothing to clear, bind decides
+    };
+    use std::os::unix::fs::FileTypeExt;
+    if !meta.file_type().is_socket() {
+        tracing::warn!(
+            endpoint = endpoint_name,
+            "endpoint path exists and is NOT a socket inode; refusing to remove"
+        );
+        return;
+    }
+    if let Err(e) = std::fs::remove_file(&path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(
+            endpoint = endpoint_name,
+            "stale socket file present but unlink failed: {e}"
+        );
+    }
 }
 
 /// Shutdown handle for a running server. `stop()` flips the flag and wakes a

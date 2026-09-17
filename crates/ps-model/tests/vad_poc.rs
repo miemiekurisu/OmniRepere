@@ -111,7 +111,7 @@ fn vad_scan_splits_speech_ranges_monotonic() {
             "floor tie"
         );
         assert!(
-            segment.len() >= VAD_MIN_SEGMENT_SAMPLES || false,
+            segment.len() >= VAD_MIN_SEGMENT_SAMPLES,
             "segments below floor must not surface"
         );
         last = segment.end;

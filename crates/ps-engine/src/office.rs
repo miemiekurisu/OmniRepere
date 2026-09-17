@@ -514,11 +514,9 @@ impl<'a> XmlScanner<'a> {
             }
             match c {
                 '"' | '\'' => quote = Some(c),
-                '/' => {
-                    if self.chars.peek() == Some(&'>') {
-                        self.chars.next();
-                        return true;
-                    }
+                '/' if self.chars.peek() == Some(&'>') => {
+                    self.chars.next();
+                    return true;
                 }
                 '>' => return false,
                 _ => {}

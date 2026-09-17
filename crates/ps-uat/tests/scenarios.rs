@@ -1,10 +1,10 @@
-//! Real-process UAT scenarios (ADR-EXEC-002, Windows). Each scenario runs
-//! the ACTUAL release daemons under kill-on-close Job Objects and asserts
-//! over real IPC — no mocks, no shell orchestration, no polling scripts.
-//! Process-tree lifetime belongs to JobObject + nextest, so a passing or
-//! failing run can never leave the "pwsh lingers" orphan behind.
+//! Real-process UAT scenarios (ADR-EXEC-002). Each scenario runs the
+//! ACTUAL release daemons under kill-on-close ownership (Windows Job
+//! Object / POSIX process-group leader, see ps-uat tree_kill!) and
+//! asserts over real IPC — no mocks, no shell orchestration, no polling
+//! scripts. Process-tree lifetime belongs to the wrapper + nextest, so
+//! a passing or failing run can never leave an orphan daemon behind.
 
-#![cfg(windows)]
 #![allow(clippy::doc_markdown)]
 
 use std::path::PathBuf;
@@ -14,18 +14,22 @@ use std::time::Duration;
 use ps_ipc::{Connection, Request, Response};
 use ps_uat::{
     Daemons, assert_stream_contract, request, request_stream, spawn_indexd, spawn_pair,
-    wait_converged, wait_docs,
+    spawn_pair_l2, wait_converged, wait_docs,
 };
 
+static DIR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn uat_root(name: &str) -> PathBuf {
-    let run = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock")
-        .subsec_nanos();
+    // same counter-vs-clock rationale as the endpoint ids in ps-uat; the
+    // pid keeps runs of SEPARATE processes apart, and create (never
+    // create_dir_all) guarantees a scenario can never inherit a stale
+    // data dir's engine-state (a reused root trips the path UNIQUE).
+    let run = DIR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../_tmp/e2e")
-        .join(format!("{name}-{run}"));
-    std::fs::create_dir_all(&dir).expect("create e2e dir");
+        .join(format!("{name}-{}-{run}", std::process::id()));
+    std::fs::create_dir_all(dir.parent().expect("e2e parent")).expect("create e2e parent");
+    std::fs::create_dir(&dir).expect("create fresh e2e dir");
     dir
 }
 
@@ -40,6 +44,7 @@ fn fixture_photo_dir() -> PathBuf {
 
 /// Terminate one process by PID, hard, without touching the rest of the
 /// process tree (indexd and queryd are siblings, not parent/child).
+#[cfg(windows)]
 fn kill_by_pid(pid: u32) {
     let status = Command::new("taskkill.exe")
         .args(["/PID", &pid.to_string(), "/F"])
@@ -49,6 +54,21 @@ fn kill_by_pid(pid: u32) {
         .status()
         .expect("taskkill.exe present on windows");
     assert!(status.success(), "taskkill failed for pid {pid}");
+}
+
+/// POSIX sibling kill (deliberately NOT killpg — the scenarios exercise
+/// killing ONE daemon while its sibling keeps serving; the wrapper's
+/// group-kill still owns the rest at Drop).
+#[cfg(unix)]
+fn kill_by_pid(pid: u32) {
+    let status = Command::new("/bin/kill")
+        .args(["-9", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("/bin/kill present");
+    assert!(status.success(), "kill -9 failed for pid {pid}");
 }
 
 /// Scenario 1 (boot + pipeline): fresh data dir, spawn pair, register the
@@ -312,7 +332,7 @@ fn e2e_l2_caption_pipeline() {
         return;
     }
     let data_dir = uat_root("l2-caption");
-    let daemons = spawn_pair(&data_dir).expect("spawn pair with L2 env");
+    let daemons = spawn_pair_l2(&data_dir).expect("spawn pair with L2 env");
     assert_ne!(
         daemons.indexd_pid, daemons.queryd_pid,
         "two distinct processes"
