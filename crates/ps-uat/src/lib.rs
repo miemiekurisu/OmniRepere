@@ -219,7 +219,23 @@ pub fn spawn_indexd(
     Ok(cmd_wrap)
 }
 
-/// Bounded ping against a given endpoint.
+/// Wire compatibility gate: daemon protocols older than the harness
+/// decode requests into unrelated mutations (an old binary pond decodes
+/// a new `MSG_ADD_ROOT` number into whatever used to own that number).
+pub fn daemon_protocol_compatible(major: u16, minor: u16) -> Result<(), String> {
+    if major != ps_ipc::PROTOCOL_MAJOR || minor < ps_ipc::PROTOCOL_MINOR {
+        return Err(format!(
+            "stale daemon binary: protocol {major}.{minor} < harness {}.{} \
+             (rebuild: cargo build --release -p ps-indexd -p ps-queryd)",
+            ps_ipc::PROTOCOL_MAJOR,
+            ps_ipc::PROTOCOL_MINOR
+        ));
+    }
+    Ok(())
+}
+
+/// Bounded ping against a given endpoint. A Pong below the harness wire
+/// protocol rejects the pair (see `daemon_protocol_compatible`).
 pub fn bounded_ping(endpoint: &str, budget: Duration) -> Result<(), String> {
     let deadline = Instant::now() + budget;
     let mut last = "no attempt".to_owned();
@@ -229,7 +245,14 @@ pub fn bounded_ping(endpoint: &str, budget: Duration) -> Result<(), String> {
             Ok(mut conn) => match conn.request(Request::Ping {
                 client_version: "ps-uat".to_owned(),
             }) {
-                Ok(Response::Pong { .. }) => return Ok(()),
+                Ok(Response::Pong {
+                    protocol_major,
+                    protocol_minor,
+                    ..
+                }) => match daemon_protocol_compatible(protocol_major, protocol_minor) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => return Err(e),
+                },
                 Ok(other) => last = format!("unexpected response {other:?}"),
                 Err(e) => last = format!("request error {e}"),
             },
@@ -440,3 +463,45 @@ pub fn wait_docs(
 // windows-gated; the harness remains platform-neutral apart from paths).
 #[allow(unused)]
 fn _platform_note() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gate(major: u16, minor: u16) -> Result<(), String> {
+        daemon_protocol_compatible(major, minor)
+    }
+
+    #[test]
+    fn protocol_gate_accepts_exact_and_newer_daemon() {
+        assert!(gate(ps_ipc::PROTOCOL_MAJOR, ps_ipc::PROTOCOL_MINOR).is_ok());
+        assert!(gate(ps_ipc::PROTOCOL_MAJOR, ps_ipc::PROTOCOL_MINOR + 1).is_ok());
+    }
+
+    #[test]
+    fn protocol_gate_rejects_older_daemon_binary() {
+        let older = ps_ipc::PROTOCOL_MINOR.saturating_sub(1);
+        let err = gate(ps_ipc::PROTOCOL_MAJOR, older).unwrap_err();
+        assert!(err.starts_with("stale daemon binary"), "{err}");
+    }
+
+    #[test]
+    fn protocol_gate_rejects_major_mismatch_both_directions() {
+        let other = ps_ipc::PROTOCOL_MAJOR.wrapping_add(1);
+        assert!(gate(other, ps_ipc::PROTOCOL_MINOR).is_err());
+    }
+
+    #[test]
+    fn protocol_gate_rejects_zero_minor_when_harness_requires_more() {
+        if ps_ipc::PROTOCOL_MINOR > 0 {
+            assert!(gate(ps_ipc::PROTOCOL_MAJOR, 0).is_err());
+        }
+    }
+
+    #[test]
+    fn protocol_gate_zero_minor_harness_accepts_zero_only_for_matching() {
+        if ps_ipc::PROTOCOL_MINOR == 0 {
+            assert!(gate(ps_ipc::PROTOCOL_MAJOR, 0).is_ok());
+        }
+    }
+}

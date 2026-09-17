@@ -77,23 +77,28 @@ fn model_session_load_costs() {
     report("OCR rec", t, rss);
     drop((det, cls, rec));
 
-    // CLIP text + vision towers
+    // CLIP text + vision towers — artifact-gated so benches on machines
+    // without the 351MB vision ONNX still cover the rest.
     let clip = dl.join("chinese-clip-vit-base-patch16");
-    let t = Instant::now();
-    let rss = rss_mib();
-    let text = ps_model::clip::ClipTextTower::open(
-        &clip.join("text_tower.onnx"),
-        &clip.join("tokenizer.json"),
-        1,
-    )
-    .expect("clip text opens");
-    report("CLIP text tower", t, rss);
-    let t = Instant::now();
-    let rss = rss_mib();
-    let vision = ps_model::clip::ClipImageTower::open(&clip.join("vision_tower.onnx"), 1)
-        .expect("clip vision opens");
-    report("CLIP vision tower (351MB onnx)", t, rss);
-    drop((text, vision));
+    if clip.join("tokenizer.json").is_file() {
+        let t = Instant::now();
+        let rss = rss_mib();
+        let text = ps_model::clip::ClipTextTower::open(
+            &clip.join("text_tower.onnx"),
+            &clip.join("tokenizer.json"),
+            1,
+        )
+        .expect("clip text opens");
+        report("CLIP text tower", t, rss);
+        let t = Instant::now();
+        let rss = rss_mib();
+        let vision = ps_model::clip::ClipImageTower::open(&clip.join("vision_tower.onnx"), 1)
+            .expect("clip vision opens");
+        report("CLIP vision tower (351MB onnx)", t, rss);
+        drop((text, vision));
+    } else {
+        eprintln!("skip: chinese-clip artifacts absent");
+    }
 
     // PicoDet L1
     let t = Instant::now();

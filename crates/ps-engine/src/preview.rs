@@ -1,4 +1,4 @@
-use std::fs::{self, File, FileTimes};
+use std::fs::{self, FileTimes};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -216,7 +216,10 @@ impl PreviewCache {
         if self.mode != PreviewMode::Generate {
             return;
         }
-        if let Ok(file) = File::open(entry) {
+        // Windows requires FILE_WRITE_ATTRIBUTES (a write-mode handle) for
+        // SetFileTime; a read-open handle fails os error 5 and must not
+        // silently degrade LRU ordering.
+        if let Ok(file) = std::fs::OpenOptions::new().write(true).open(entry) {
             let _ = file.set_times(FileTimes::new().set_modified(SystemTime::now()));
         }
     }
@@ -336,7 +339,9 @@ impl PreviewCache {
             .dir
             .join(format!(".preview-{object_id:016x}-{seq:016x}.tmp"));
         match fs::write(&temp, bytes).and_then(|()| {
-            let file = File::open(&temp)?;
+            // Write-mode handle: SetFileTime needs FILE_WRITE_ATTRIBUTES,
+            // a read-open handle is os error 5 on Windows.
+            let file = std::fs::OpenOptions::new().write(true).open(&temp)?;
             file.set_times(FileTimes::new().set_modified(SystemTime::now()))?;
             drop(file);
             fs::rename(&temp, self.entry_path(object_id))

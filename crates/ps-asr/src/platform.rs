@@ -56,6 +56,20 @@ mod loader {
 
         fn sym(&self, name: &[u8]) -> *mut core::ffi::c_void {
             use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+            // The macro supplies the name with a trailing NUL byte, so
+            // GetProcAddress reads it as a C string as-is. A name with an
+            // interior NUL or a missing trailing NUL collapses to a null
+            // pointer (caller reports a miss), never an out-of-bounds read.
+            // Mirrors the Unix `sym` guard for cross-platform parity.
+            if name.is_empty()
+                || name[..name.len() - 1].contains(&0)
+                || name[name.len() - 1] != 0
+            {
+                return std::ptr::null_mut();
+            }
+            // SAFETY: GetProcAddress reads the NUL-terminated byte string
+            // (guaranteed single-NUL-terminated above) and the handle is a
+            // live library from a successful LoadLibraryExW in `load`.
             unsafe {
                 GetProcAddress(self.handle, name.as_ptr()).map_or(std::ptr::null_mut(), |f| f as *mut core::ffi::c_void)
             }

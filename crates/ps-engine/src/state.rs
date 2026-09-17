@@ -157,11 +157,12 @@ pub fn heavy_pending_decode_path(bytes: &[u8]) -> Option<PathBuf> {
         if !bytes.len().is_multiple_of(2) {
             return None;
         }
-        let mut wide = Vec::with_capacity(bytes.len() / 2);
-        for chunk in bytes.chunks_exact(2) {
-            let pair: [u8; 2] = chunk.try_into().ok()?;
-            wide.push(u16::from_le_bytes(pair));
-        }
+        let wide: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect();
         Some(PathBuf::from(OsString::from_wide(&wide)))
     }
     #[cfg(not(any(unix, windows)))]
