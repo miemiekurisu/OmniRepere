@@ -186,6 +186,18 @@ enum Command {
         /// GPS radius in metres; required with `--gps`.
         #[arg(long)]
         radius_m: Option<u32>,
+        /// Inclusive sharpness band start (L0 0..=100, 0 = unknown).
+        #[arg(long)]
+        sharpness_min: Option<u8>,
+        /// Inclusive sharpness band end.
+        #[arg(long)]
+        sharpness_max: Option<u8>,
+        /// Inclusive exposure band start (luma 0..=255, 0 = unknown).
+        #[arg(long)]
+        exposure_min: Option<u8>,
+        /// Inclusive exposure band end.
+        #[arg(long)]
+        exposure_max: Option<u8>,
         /// Top-k; defaults to 50.
         top_k: Option<usize>,
     },
@@ -625,6 +637,10 @@ fn run(cli: Cli) -> anyhow::Result<String> {
             before_ms,
             gps,
             radius_m,
+            sharpness_min,
+            sharpness_max,
+            exposure_min,
+            exposure_max,
             top_k,
         } => {
             let (gps_lat_e7, gps_lon_e7) = parse_gps_e7(gps.as_deref())?;
@@ -635,6 +651,10 @@ fn run(cli: Cli) -> anyhow::Result<String> {
                 gps_lat_e7,
                 gps_lon_e7,
                 radius_m,
+                sharpness_min,
+                sharpness_max,
+                exposure_min,
+                exposure_max,
                 top_k: top_k.unwrap_or(50),
             })? {
                 Response::PhotoMetadataList { hits, .. } => Ok(format_photo_metadata(&hits)),
@@ -1110,6 +1130,7 @@ mod tests {
                 gps: Some(ref gps),
                 radius_m: Some(5000),
                 top_k: Some(20),
+                ..
             } if gps == "312300000,1214700000"
         ));
         assert_eq!(

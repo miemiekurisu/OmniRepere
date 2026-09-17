@@ -322,6 +322,10 @@ pub enum Request {
         gps_lat_e7: Option<i32>,
         gps_lon_e7: Option<i32>,
         radius_m: Option<u32>,
+        sharpness_min: Option<u8>,
+        sharpness_max: Option<u8>,
+        exposure_min: Option<u8>,
+        exposure_max: Option<u8>,
         top_k: usize,
     },
     SearchFiltered {
@@ -478,6 +482,9 @@ pub enum RequestValidationError {
     PhotoMetadataFilterRequired,
     InvalidGpsE7(i32),
     InvalidPhotoRadius(u32),
+    /// Quality band edges are inclusive; min above max is a caller bug.
+    SharpnessRangeReversed,
+    ExposureRangeReversed,
     TooManySearchFilters(usize),
     InvalidExtensionFilter,
     ExtensionTooLong(usize),
@@ -610,6 +617,10 @@ impl Request {
                 gps_lat_e7,
                 gps_lon_e7,
                 radius_m,
+                sharpness_min,
+                sharpness_max,
+                exposure_min,
+                exposure_max,
                 top_k,
             } => {
                 if *root_id == 0 {
@@ -623,8 +634,22 @@ impl Request {
                     && gps_lat_e7.is_none()
                     && gps_lon_e7.is_none()
                     && radius_m.is_none()
+                    && sharpness_min.is_none()
+                    && sharpness_max.is_none()
+                    && exposure_min.is_none()
+                    && exposure_max.is_none()
                 {
                     return Err(PhotoMetadataFilterRequired);
+                }
+                if sharpness_min.is_some()
+                    && sharpness_max.is_some_and(|max| max < sharpness_min.unwrap_or(0))
+                {
+                    return Err(SharpnessRangeReversed);
+                }
+                if exposure_min.is_some()
+                    && exposure_max.is_some_and(|max| max < exposure_min.unwrap_or(0))
+                {
+                    return Err(ExposureRangeReversed);
                 }
                 if capture_start_ms.is_some()
                     && capture_end_ms.is_some_and(|end| end < capture_start_ms.unwrap_or(i64::MIN))
@@ -1917,6 +1942,10 @@ mod tests {
             gps_lat_e7: Some(312_300_000),
             gps_lon_e7: Some(1_214_700_000),
             radius_m: Some(10_000),
+            sharpness_min: None,
+            sharpness_max: None,
+            exposure_min: None,
+            exposure_max: None,
             top_k: 3,
         };
         assert_eq!(message_type_of_request(&req), MSG_PHOTO_METADATA_SEARCH);
@@ -1948,6 +1977,10 @@ mod tests {
                 gps_lat_e7: None,
                 gps_lon_e7: None,
                 radius_m: None,
+                sharpness_min: None,
+                sharpness_max: None,
+                exposure_min: None,
+                exposure_max: None,
                 top_k: 1,
             }
             .validate(),
@@ -1961,6 +1994,10 @@ mod tests {
                 gps_lat_e7: None,
                 gps_lon_e7: None,
                 radius_m: None,
+                sharpness_min: None,
+                sharpness_max: None,
+                exposure_min: None,
+                exposure_max: None,
                 top_k: 0,
             }
             .validate(),
@@ -1974,6 +2011,10 @@ mod tests {
                 gps_lat_e7: None,
                 gps_lon_e7: None,
                 radius_m: None,
+                sharpness_min: None,
+                sharpness_max: None,
+                exposure_min: None,
+                exposure_max: None,
                 top_k: 1,
             }
             .validate(),
@@ -2011,6 +2052,10 @@ mod tests {
             gps_lat_e7: None,
             gps_lon_e7: None,
             radius_m: None,
+            sharpness_min: None,
+            sharpness_max: None,
+            exposure_min: None,
+            exposure_max: None,
             top_k: 1,
         }
     }
@@ -2027,7 +2072,84 @@ mod tests {
             gps_lat_e7: lat_e7,
             gps_lon_e7: lon_e7,
             radius_m,
+            sharpness_min: None,
+            sharpness_max: None,
+            exposure_min: None,
+            exposure_max: None,
             top_k: 1,
         }
+    }
+
+    #[test]
+    fn photo_quality_band_wire_roundtrip_and_reversed_ranges() {
+        // Band-only request is a valid filter family of its own; fields
+        // survive the wire byte-exact; u8 0/255 edges stay in range.
+        let req = Request::PhotoMetadataSearch {
+            root_id: 4,
+            capture_start_ms: None,
+            capture_end_ms: None,
+            gps_lat_e7: None,
+            gps_lon_e7: None,
+            radius_m: None,
+            sharpness_min: Some(1),
+            sharpness_max: Some(100),
+            exposure_min: Some(0),
+            exposure_max: Some(255),
+            top_k: 2,
+        };
+        assert_eq!(message_type_of_request(&req), MSG_PHOTO_METADATA_SEARCH);
+        let bytes = postcard::to_allocvec(&req).unwrap();
+        assert_eq!(postcard::from_bytes::<Request>(&bytes).unwrap(), req);
+        assert_eq!(req.validate(), Ok(()));
+
+        let sharp_reversed = Request::PhotoMetadataSearch {
+            root_id: 4,
+            capture_start_ms: None,
+            capture_end_ms: None,
+            gps_lat_e7: None,
+            gps_lon_e7: None,
+            radius_m: None,
+            sharpness_min: Some(90),
+            sharpness_max: Some(80),
+            exposure_min: None,
+            exposure_max: None,
+            top_k: 2,
+        };
+        assert_eq!(
+            sharp_reversed.validate(),
+            Err(RequestValidationError::SharpnessRangeReversed)
+        );
+        let exposure_reversed = Request::PhotoMetadataSearch {
+            root_id: 4,
+            capture_start_ms: None,
+            capture_end_ms: None,
+            gps_lat_e7: None,
+            gps_lon_e7: None,
+            radius_m: None,
+            sharpness_min: None,
+            sharpness_max: None,
+            exposure_min: Some(200),
+            exposure_max: Some(199),
+            top_k: 2,
+        };
+        assert_eq!(
+            exposure_reversed.validate(),
+            Err(RequestValidationError::ExposureRangeReversed)
+        );
+        // Equal edges are an inclusive single-point band, not reversed.
+        let point_band = Request::PhotoMetadataSearch {
+            root_id: 4,
+            capture_start_ms: None,
+            capture_end_ms: None,
+            gps_lat_e7: None,
+            gps_lon_e7: None,
+            radius_m: None,
+            sharpness_min: Some(50),
+            sharpness_max: Some(50),
+            exposure_min: None,
+            exposure_max: None,
+            top_k: 2,
+        };
+        assert_eq!(point_band.validate(), Ok(()));
     }
 }

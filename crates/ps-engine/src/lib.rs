@@ -1174,6 +1174,10 @@ struct PhotoMetadataQuery {
     gps_lat_e7: Option<i32>,
     gps_lon_e7: Option<i32>,
     radius_m: Option<u32>,
+    sharpness_min: Option<u8>,
+    sharpness_max: Option<u8>,
+    exposure_min: Option<u8>,
+    exposure_max: Option<u8>,
     top_k: usize,
 }
 
@@ -1185,6 +1189,10 @@ fn validate_photo_metadata_query(query: &PhotoMetadataQuery) -> Result<(), Strin
         gps_lat_e7: lat_e7,
         gps_lon_e7: lon_e7,
         radius_m,
+        sharpness_min,
+        sharpness_max,
+        exposure_min,
+        exposure_max,
         top_k,
     } = *query;
     if root_id == 0 {
@@ -1198,8 +1206,19 @@ fn validate_photo_metadata_query(query: &PhotoMetadataQuery) -> Result<(), Strin
         && lat_e7.is_none()
         && lon_e7.is_none()
         && radius_m.is_none()
+        && sharpness_min.is_none()
+        && sharpness_max.is_none()
+        && exposure_min.is_none()
+        && exposure_max.is_none()
     {
         return Err("at least one photo metadata filter is required".to_owned());
+    }
+    if sharpness_min.is_some() && sharpness_max.is_some_and(|max| max < sharpness_min.unwrap_or(0))
+    {
+        return Err("sharpness_min must not exceed sharpness_max".to_owned());
+    }
+    if exposure_min.is_some() && exposure_max.is_some_and(|max| max < exposure_min.unwrap_or(0)) {
+        return Err("exposure_min must not exceed exposure_max".to_owned());
     }
     if start_ms.is_some() && end_ms.is_some_and(|end| end < start_ms.unwrap_or(i64::MIN)) {
         return Err("capture_end_ms must not precede capture_start_ms".to_owned());
@@ -1224,6 +1243,13 @@ fn validate_photo_metadata_query(query: &PhotoMetadataQuery) -> Result<(), Strin
         return Err(format!("radius_m {} out of range", radius_m.unwrap_or(0)));
     }
     Ok(())
+}
+
+/// Inclusive band filter for the 0..=255 L0 quality scalars (sharpness 0..=100).
+/// Zero is the decode-refused sentinel — an unknown value is excluded rather
+/// than claimed in-range (honest absence beats lucky zero).
+fn band_filter_matches(value: u8, min: Option<u8>, max: Option<u8>) -> bool {
+    value != 0 && min.is_none_or(|min| value >= min) && max.is_none_or(|max| value <= max)
 }
 
 fn capture_filter_matches(
@@ -3948,6 +3974,10 @@ impl Engine {
             gps_lat_e7,
             gps_lon_e7,
             radius_m,
+            sharpness_min,
+            sharpness_max,
+            exposure_min,
+            exposure_max,
             top_k,
         } = query;
         let use_gps = gps_lat_e7.is_some() && gps_lon_e7.is_some();
@@ -3965,6 +3995,15 @@ impl Engine {
             }
             let Some(photo) = rec.photo else { continue };
             if !capture_filter_matches(photo.capture_ms, capture_start_ms, capture_end_ms) {
+                continue;
+            }
+            // Quality bands: 0 is the decode-refused/not-computed sentinel —
+            // with a band filter present an unknown value is excluded, never
+            // claimed in-range (honest absence beats lucky zero).
+            if !band_filter_matches(photo.sharpness, sharpness_min, sharpness_max) {
+                continue;
+            }
+            if !band_filter_matches(photo.exposure, exposure_min, exposure_max) {
                 continue;
             }
             let distance_m = if use_gps {
@@ -4568,6 +4607,10 @@ impl Engine {
                 gps_lat_e7,
                 gps_lon_e7,
                 radius_m,
+                sharpness_min,
+                sharpness_max,
+                exposure_min,
+                exposure_max,
                 top_k,
             } => match self.photo_metadata_search(
                 PhotoMetadataQuery {
@@ -4577,6 +4620,10 @@ impl Engine {
                     gps_lat_e7,
                     gps_lon_e7,
                     radius_m,
+                    sharpness_min,
+                    sharpness_max,
+                    exposure_min,
+                    exposure_max,
                     top_k,
                 },
                 PHOTO_METADATA_MAX_ROWS,
@@ -6832,6 +6879,10 @@ mod tests {
             gps_lat_e7: None,
             gps_lon_e7: None,
             radius_m: None,
+            sharpness_min: None,
+            sharpness_max: None,
+            exposure_min: None,
+            exposure_max: None,
             top_k: 10,
         }) {
             Response::PhotoMetadataList { hits, .. } => hits,
@@ -6853,6 +6904,10 @@ mod tests {
             gps_lat_e7: Some(0),
             gps_lon_e7: Some(0),
             radius_m: Some(100_000),
+            sharpness_min: None,
+            sharpness_max: None,
+            exposure_min: None,
+            exposure_max: None,
             top_k: 10,
         }) {
             Response::PhotoMetadataList { hits, .. } => hits,
@@ -6875,6 +6930,10 @@ mod tests {
             gps_lat_e7: Some(0),
             gps_lon_e7: Some(0),
             radius_m: Some(1_000),
+            sharpness_min: None,
+            sharpness_max: None,
+            exposure_min: None,
+            exposure_max: None,
             top_k: 1,
         });
         match capped {
@@ -6893,6 +6952,10 @@ mod tests {
                 gps_lat_e7: None,
                 gps_lon_e7: None,
                 radius_m: None,
+                sharpness_min: None,
+                sharpness_max: None,
+                exposure_min: None,
+                exposure_max: None,
                 top_k: 1,
             }),
             Response::Error { .. }
@@ -6905,13 +6968,22 @@ mod tests {
                 gps_lat_e7: None,
                 gps_lon_e7: None,
                 radius_m: None,
+                sharpness_min: None,
+                sharpness_max: None,
+                exposure_min: None,
+                exposure_max: None,
                 top_k: 1,
             }),
             Response::Error { .. }
         ));
         assert!(
             engine
-                .photo_metadata_search(photo_metadata_query(1, None, None, None, None, None, 10), 1)
+                .photo_metadata_search(
+                    photo_metadata_query(
+                        1, None, None, None, None, None, None, None, None, None, 10
+                    ),
+                    1
+                )
                 .is_err()
         );
     }
@@ -6920,13 +6992,27 @@ mod tests {
     fn photo_metadata_validation_and_distance_helpers_cover_boundaries() {
         let engine = make_engine("photo-metadata-validation");
         let valid = |lat: Option<i32>, lon: Option<i32>, radius: Option<u32>| {
-            engine
-                .photo_metadata_search(photo_metadata_query(1, None, None, lat, lon, radius, 1), 1)
+            engine.photo_metadata_search(
+                photo_metadata_query(1, None, None, lat, lon, radius, None, None, None, None, 1),
+                1,
+            )
         };
         assert!(
             engine
                 .photo_metadata_search(
-                    photo_metadata_query(0, Some(0), None, None, None, None, 1),
+                    photo_metadata_query(
+                        0,
+                        Some(0),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        1
+                    ),
                     1
                 )
                 .is_err()
@@ -6934,7 +7020,19 @@ mod tests {
         assert!(
             engine
                 .photo_metadata_search(
-                    photo_metadata_query(1, Some(0), None, None, None, None, 0),
+                    photo_metadata_query(
+                        1,
+                        Some(0),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        0
+                    ),
                     1
                 )
                 .is_err()
@@ -6943,7 +7041,19 @@ mod tests {
         assert!(
             engine
                 .photo_metadata_search(
-                    photo_metadata_query(1, Some(10), Some(9), None, None, None, 1),
+                    photo_metadata_query(
+                        1,
+                        Some(10),
+                        Some(9),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        1
+                    ),
                     1
                 )
                 .is_err()
@@ -6959,7 +7069,19 @@ mod tests {
         assert!(
             engine
                 .photo_metadata_search(
-                    photo_metadata_query(1, Some(0), None, None, None, None, 1),
+                    photo_metadata_query(
+                        1,
+                        Some(0),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        1
+                    ),
                     0
                 )
                 .is_err()
@@ -6993,7 +7115,19 @@ mod tests {
         }
         let hits = engine
             .photo_metadata_search(
-                photo_metadata_query(1, Some(-2_000), Some(1_000), None, None, None, 2),
+                photo_metadata_query(
+                    1,
+                    Some(-2_000),
+                    Some(1_000),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    2,
+                ),
                 4,
             )
             .expect("metadata query")
@@ -7006,6 +7140,10 @@ mod tests {
         );
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test helper mirrors the full wire query"
+    )]
     fn photo_metadata_query(
         root_id: u64,
         capture_start_ms: Option<i64>,
@@ -7013,6 +7151,10 @@ mod tests {
         gps_lat_e7: Option<i32>,
         gps_lon_e7: Option<i32>,
         radius_m: Option<u32>,
+        sharpness_min: Option<u8>,
+        sharpness_max: Option<u8>,
+        exposure_min: Option<u8>,
+        exposure_max: Option<u8>,
         top_k: usize,
     ) -> PhotoMetadataQuery {
         PhotoMetadataQuery {
@@ -7022,6 +7164,10 @@ mod tests {
             gps_lat_e7,
             gps_lon_e7,
             radius_m,
+            sharpness_min,
+            sharpness_max,
+            exposure_min,
+            exposure_max,
             top_k,
         }
     }
@@ -7034,6 +7180,133 @@ mod tests {
             ..photo_tail(1)
         }
     }
+
+    fn metadata_photo_quality(capture_ms: i64, sharpness: u8, exposure: u8) -> identity::TailPhoto {
+        identity::TailPhoto {
+            capture_ms: Some(capture_ms),
+            sharpness,
+            exposure,
+            ..photo_tail(1)
+        }
+    }
+
+    timed_test!(photo_metadata_quality_bands_and_sentinel, 10, {
+        let engine = make_engine("photo-metadata-quality");
+        put_photo_row(
+            &engine.state,
+            1,
+            10,
+            b"sharp-90.jpg",
+            Some(metadata_photo_quality(100, 90, 200)),
+        );
+        put_photo_row(
+            &engine.state,
+            1,
+            20,
+            b"sharp-50.jpg",
+            Some(metadata_photo_quality(200, 50, 100)),
+        );
+        put_photo_row(
+            &engine.state,
+            1,
+            30,
+            b"refused.jpg",
+            // Sharpness/exposure zero = decode-refused sentinel.
+            Some(metadata_photo_quality(300, 0, 0)),
+        );
+        put_photo_row(
+            &engine.state,
+            1,
+            40,
+            b"dull.jpg",
+            Some(metadata_photo_quality(400, 3, 250)),
+        );
+
+        let names_for = |request: Request| -> Vec<String> {
+            match engine.handle(request) {
+                Response::PhotoMetadataList { hits, .. } => {
+                    hits.into_iter().map(|hit| hit.name).collect()
+                }
+                other => panic!("expected metadata list, got {other:?}"),
+            }
+        };
+        let band = |sharp_min: Option<u8>,
+                    sharp_max: Option<u8>,
+                    expo_min: Option<u8>,
+                    expo_max: Option<u8>| {
+            Request::PhotoMetadataSearch {
+                root_id: 1,
+                capture_start_ms: None,
+                capture_end_ms: None,
+                gps_lat_e7: None,
+                gps_lon_e7: None,
+                radius_m: None,
+                sharpness_min: sharp_min,
+                sharpness_max: sharp_max,
+                exposure_min: expo_min,
+                exposure_max: expo_max,
+                top_k: 10,
+            }
+        };
+
+        // Inclusive upper edge keeps the boundary row.
+        assert_eq!(
+            names_for(band(Some(90), None, None, None)),
+            vec!["sharp-90.jpg"]
+        );
+        // Point band (equal edges) is inclusive.
+        assert_eq!(
+            names_for(band(Some(50), Some(50), None, None)),
+            vec!["sharp-50.jpg"]
+        );
+        // Wide band excludes the zero sentinel (refused.jpg stays hidden).
+        let wide = names_for(band(None, None, Some(0), Some(255)));
+        assert_eq!(wide.len(), 3, "{wide:?}");
+        assert!(
+            !wide.iter().any(|name| name == "refused.jpg"),
+            "decode-refused rows must not pass a band filter: {wide:?}"
+        );
+        // Exposure upper edge 200 keeps both tall-luma rows inclusive.
+        let exposure_hits = names_for(band(None, None, Some(200), None));
+        assert_eq!(exposure_hits.len(), 2, "{exposure_hits:?}");
+        // Bands AND with capture windows.
+        let sharp_and_capture = Request::PhotoMetadataSearch {
+            root_id: 1,
+            capture_start_ms: Some(200),
+            capture_end_ms: Some(200),
+            gps_lat_e7: None,
+            gps_lon_e7: None,
+            radius_m: None,
+            sharpness_min: Some(50),
+            sharpness_max: None,
+            exposure_min: None,
+            exposure_max: None,
+            top_k: 10,
+        };
+        assert_eq!(names_for(sharp_and_capture), vec!["sharp-50.jpg"]);
+
+        // Reversed bands surface as engine validation errors.
+        let reversed = Request::PhotoMetadataSearch {
+            root_id: 1,
+            capture_start_ms: None,
+            capture_end_ms: None,
+            gps_lat_e7: None,
+            gps_lon_e7: None,
+            radius_m: None,
+            sharpness_min: Some(90),
+            sharpness_max: Some(80),
+            exposure_min: None,
+            exposure_max: None,
+            top_k: 10,
+        };
+        assert!(
+            matches!(
+                engine.handle(reversed),
+                Response::Error { message } if message.contains("Sharpness")
+            ),
+            "reversed sharpness band must reject"
+        );
+    });
 
     timed_test!(validation_surfaced_as_error, 5, {
         let engine = make_engine("validation");
