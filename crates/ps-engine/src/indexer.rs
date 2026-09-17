@@ -672,7 +672,13 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             return;
         }
         let now = std::time::Instant::now();
-        let mut pending = self.pending.lock().expect("pending lock poisoned");
+        // Poison-safe like every other `pending` access (reconcile /
+        // process_pending / drain): a panicked holder must not wedge the
+        // watcher ingest path — recover the guard and keep enqueuing.
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         for (path, kind) in events {
             if !path.starts_with(&self.root_path) || ps_fs::hidden_below_root(&self.root_path, path)
             {

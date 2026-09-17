@@ -201,13 +201,24 @@ impl ChangeSource {
                                 reconcile.store(true, Ordering::SeqCst);
                                 continue;
                             };
-                            let _ = queue.push_timeout(
-                                WatchEvent {
-                                    path,
-                                    kind: item.kind,
-                                },
-                                Duration::from_millis(100),
-                            );
+                            if queue
+                                .push_timeout(
+                                    WatchEvent {
+                                        path,
+                                        kind: item.kind,
+                                    },
+                                    Duration::from_millis(100),
+                                )
+                                .is_err()
+                            {
+                                // Queue full: the event is lost, so mark
+                                // reconcile (doc §36 drop-then-reconcile).
+                                // The pump comment already promises this
+                                // "dropped events" propagation — without it
+                                // an overflow storm (or a paused pump) would
+                                // leak changes until the hourly cadence.
+                                reconcile.store(true, Ordering::SeqCst);
+                            }
                         }
                     } else {
                         reconcile.store(true, Ordering::SeqCst);
