@@ -115,14 +115,41 @@ pub enum IndexAction {
     RescanAll,
 }
 
-/// Structured hard filter used by `Request::SearchFiltered`. Extension
-/// filters are OR'ed by the engine and case-normalized; they constrain the
-/// lexical file planes only. This is the first slice of the Search API's
-/// `filters` surface (authority doc §7A.2/§37.3).
+/// Structured hard filter used by `Request::SearchFiltered`/`SearchPage`.
+/// Semantics (§7A.2): a repeated ANY variant ORs within itself; different
+/// variants AND. `Extension` constrains the indexed file planes directly;
+/// the metadata filters (`RootId`/`Kind`/`MTime*`/`Size*`) are evaluated
+/// by the engine against business/state truth — time/size are file-row
+/// facts, so they restrict hits to `file` kinds by construction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SearchFilter {
+    /// ASCII extension, lowercased by the engine (`path_extension`
+    /// normalization); repeatable → OR.
     Extension(String),
+    /// Indexed-root restriction (files only); repeatable → OR.
+    RootId(u64),
+    /// Object-kind restriction, member of the fixed kind vocabulary
+    /// (`file|note|bookmark|collection|schedule|setting`); repeatable → OR.
+    Kind(String),
+    /// Inclusive mtime window start (epoch ms); repeats AND via max().
+    MTimeStart(i64),
+    /// Inclusive mtime window end (epoch ms); repeats AND via min().
+    MTimeEnd(i64),
+    /// Inclusive size window start (bytes); repeats AND via max().
+    SizeMin(u64),
+    /// Inclusive size window end (bytes); repeats AND via min().
+    SizeMax(u64),
 }
+
+/// Engine-known object kinds (display vocabulary of `SearchHit.kind`).
+pub const SEARCH_FILTER_KINDS: [&str; 6] = [
+    "file",
+    "note",
+    "bookmark",
+    "collection",
+    "schedule",
+    "setting",
+];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchHit {
@@ -455,7 +482,15 @@ pub enum RequestValidationError {
     InvalidExtensionFilter,
     ExtensionTooLong(usize),
     CursorTooDeep(u64),
+    UnknownFilterKind(String),
+    FilterKindTooLong(usize),
+    MtimeRangeReversed,
+    SizeRangeReversed,
 }
+
+/// Kind strings are fixed vocabulary; the bound only rejects absurd input
+/// before the membership check reports the real problem.
+pub const MAX_FILTER_KIND_LEN: usize = 32;
 
 impl Request {
     /// Bounded-resource validation every gateway must enforce.
@@ -629,12 +664,7 @@ impl Request {
                 if filters.len() > MAX_SEARCH_FILTERS {
                     return Err(TooManySearchFilters(filters.len()));
                 }
-                for filter in filters {
-                    match filter {
-                        SearchFilter::Extension(extension) => validate_extension_filter(extension)?,
-                    }
-                }
-                Ok(())
+                validate_search_filters(filters)
             }
             Request::BackupBusiness { path } | Request::RestoreBusiness { path } => {
                 validate_path(path)
@@ -657,11 +687,7 @@ impl Request {
                 if filters.len() > MAX_SEARCH_FILTERS {
                     return Err(TooManySearchFilters(filters.len()));
                 }
-                for filter in filters {
-                    match filter {
-                        SearchFilter::Extension(extension) => validate_extension_filter(extension)?,
-                    }
-                }
+                validate_search_filters(filters)?;
                 if *cursor > MAX_SEARCH_PAGE_CURSOR {
                     return Err(CursorTooDeep(*cursor));
                 }
@@ -734,6 +760,58 @@ fn validate_extension_filter(extension: &str) -> Result<(), RequestValidationErr
     }
     if extension.len() > MAX_EXTENSION_LEN {
         return Err(RequestValidationError::ExtensionTooLong(extension.len()));
+    }
+    Ok(())
+}
+
+/// Shared hard-filter validation for `SearchFiltered`/`SearchPage`.
+/// Per-variant shape checks here; cross-variant range consistency checked
+/// once after the loop (repeated range edges AND via the restrictive edge).
+fn validate_search_filters(filters: &[SearchFilter]) -> Result<(), RequestValidationError> {
+    let mut mtime_start: Option<i64> = None;
+    let mut mtime_end: Option<i64> = None;
+    let mut size_min: Option<u64> = None;
+    let mut size_max: Option<u64> = None;
+    for filter in filters {
+        match filter {
+            SearchFilter::Extension(extension) => validate_extension_filter(extension)?,
+            SearchFilter::RootId(root_id) => {
+                if *root_id == 0 {
+                    return Err(RequestValidationError::InvalidId(0));
+                }
+            }
+            SearchFilter::Kind(kind) => {
+                let normalized = kind.to_ascii_lowercase();
+                if normalized.is_empty() || !SEARCH_FILTER_KINDS.contains(&normalized.as_str()) {
+                    return Err(RequestValidationError::UnknownFilterKind(kind.clone()));
+                }
+                if normalized.len() > MAX_FILTER_KIND_LEN {
+                    return Err(RequestValidationError::FilterKindTooLong(kind.len()));
+                }
+            }
+            SearchFilter::MTimeStart(ms) => {
+                mtime_start = Some(mtime_start.map_or(*ms, |acc| acc.max(*ms)))
+            }
+            SearchFilter::MTimeEnd(ms) => {
+                mtime_end = Some(mtime_end.map_or(*ms, |acc| acc.min(*ms)))
+            }
+            SearchFilter::SizeMin(bytes) => {
+                size_min = Some(size_min.map_or(*bytes, |acc| acc.max(*bytes)))
+            }
+            SearchFilter::SizeMax(bytes) => {
+                size_max = Some(size_max.map_or(*bytes, |acc| acc.min(*bytes)))
+            }
+        }
+    }
+    if let (Some(start), Some(end)) = (mtime_start, mtime_end)
+        && start > end
+    {
+        return Err(RequestValidationError::MtimeRangeReversed);
+    }
+    if let (Some(min), Some(max)) = (size_min, size_max)
+        && min > max
+    {
+        return Err(RequestValidationError::SizeRangeReversed);
     }
     Ok(())
 }
@@ -848,6 +926,98 @@ pub fn expected_response_type(request: &Request) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_filter_metadata_wire_validation_and_bounds() {
+        use crate::SearchFilter as F;
+        // All metadata variants survive the wire byte-exact.
+        let filters = [
+            F::RootId(3),
+            F::Kind(String::from("File")),
+            F::MTimeStart(-7),
+            F::MTimeEnd(i64::MAX),
+            F::SizeMin(0),
+            F::SizeMax(u64::MAX),
+        ];
+        // Vec (postcard-LENGTH-prefixed seq) — wire form these filters
+        // actually travel in; a bare array keeps no length marker.
+        let filters_vec: Vec<F> = filters.to_vec();
+        let bytes = postcard::to_allocvec(&filters_vec).unwrap();
+        assert_eq!(postcard::from_bytes::<Vec<F>>(&bytes).unwrap(), filters_vec);
+        // RootId(0) is not a real root.
+        assert_eq!(
+            Request::SearchFiltered {
+                query: "q".into(),
+                top_k: 5,
+                filters: vec![F::RootId(0)],
+            }
+            .validate(),
+            Err(RequestValidationError::InvalidId(0))
+        );
+        // Unknown kind vocabulary → typed error; known kinds (any case) pass.
+        let unknown = Request::SearchFiltered {
+            query: "q".into(),
+            top_k: 5,
+            filters: vec![F::Kind(String::from("movie"))],
+        };
+        assert_eq!(
+            unknown.validate(),
+            Err(RequestValidationError::UnknownFilterKind(String::from(
+                "movie"
+            )))
+        );
+        let known = Request::SearchFiltered {
+            query: "q".into(),
+            top_k: 5,
+            filters: vec![F::Kind(String::from("SETTING"))],
+        };
+        assert_eq!(known.validate(), Ok(()));
+        // Range edges AND across repeats via the restrictive edge; a
+        // contradiction is a typed error (Boundary±1 style: 1000/1000 ok,
+        // 1001/1000 reversed).
+        let ok_window = Request::SearchFiltered {
+            query: "q".into(),
+            top_k: 5,
+            filters: vec![F::MTimeStart(1000), F::MTimeEnd(1000)],
+        };
+        assert_eq!(ok_window.validate(), Ok(()));
+        let reversed = Request::SearchFiltered {
+            query: "q".into(),
+            top_k: 5,
+            filters: vec![F::MTimeStart(1000), F::MTimeEnd(999)],
+        };
+        assert_eq!(
+            reversed.validate(),
+            Err(RequestValidationError::MtimeRangeReversed)
+        );
+        // Repeats reduce to the restrictive edge BEFORE the pair check.
+        let contradictory = Request::SearchFiltered {
+            query: "q".into(),
+            top_k: 5,
+            filters: vec![F::SizeMin(100), F::SizeMin(500), F::SizeMax(300)],
+        };
+        assert_eq!(
+            contradictory.validate(),
+            Err(RequestValidationError::SizeRangeReversed)
+        );
+        let size_boundary = Request::SearchFiltered {
+            query: "q".into(),
+            top_k: 5,
+            filters: vec![F::SizeMin(300), F::SizeMax(300)],
+        };
+        assert_eq!(size_boundary.validate(), Ok(()));
+        // SearchPage shares the validation surface.
+        let page_unknown = Request::SearchPage {
+            query: "q".into(),
+            top_k: 5,
+            filters: vec![F::Kind(String::from("?"))],
+            cursor: 0,
+        };
+        assert!(matches!(
+            page_unknown.validate(),
+            Err(RequestValidationError::UnknownFilterKind(_))
+        ));
+    }
 
     #[test]
     fn search_page_wire_validation_and_cursor_bounds() {

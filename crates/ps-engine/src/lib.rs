@@ -861,6 +861,30 @@ pub struct Engine {
 /// Hard cap on concurrently cancelable in-flight searches (bounded map, §6).
 pub(crate) const MAX_ACTIVE_SEARCHES: usize = 256;
 
+/// Identity-row ceiling a single metadata-filter scan may walk. Exceeding
+/// it is a typed query error (narrow the filter) — never a silent scale
+/// cliff (§6 bounded scans).
+pub(crate) const FILE_FILTER_SCAN_ROWS: usize = 100_000;
+
+/// §7A.2 metadata-filter plan resolved per query: repeated variant values
+/// were already AND-reduced in the resolver; repeated kinds/roots keep OR
+/// semantics.
+#[derive(Debug, Default)]
+struct FileFilterPlan {
+    /// Lowercased kind names, OR semantics; empty = no kind filter.
+    kinds: Vec<String>,
+    /// Requested root ids, OR semantics; empty = no root filter.
+    root_ids: Vec<u64>,
+    /// root_id → business root path; unknown ids ABSENT (no match).
+    root_paths: HashMap<u64, String>,
+    mtime_start: Option<i64>,
+    mtime_end: Option<i64>,
+    size_min: Option<u64>,
+    size_max: Option<u64>,
+    /// Any time/size edge present (drives the state-scan allowlist).
+    time_size_present: bool,
+}
+
 /// Routes drained jobs to their root's indexer (weak refs — unregister
 /// drops the entry, the worker never keeps a dead root alive).
 struct HeavyRouter {
@@ -2817,21 +2841,96 @@ impl Engine {
         filters: &[SearchFilter],
         cancel: Option<&Arc<AtomicBool>>,
     ) -> Result<(u64, Vec<SearchHit>), String> {
-        let filters = Self::extension_filters(filters);
-        if filters.is_empty() {
-            return self.search_with_cancel(query, top_k, cancel);
-        }
-        // §49: foreground query holds top priority — background pools
-        // defer for the whole query lifetime (guard is RAII).
+        let lanes = Self::extension_filters(filters);
+        let Some(plan) = self.resolve_file_filters(filters)? else {
+            if lanes.is_empty() {
+                return self.search_with_cancel(query, top_k, cancel);
+            }
+            // Extension-only path: no post-filter, no escalation needed.
+            let (generation, merged) = self.fetch_lanes(query, top_k, top_k, &lanes, cancel)?;
+            return Ok((generation, Self::hits_from_merged(merged.into_iter())));
+        };
+        // Metadata filters present: fetch deep, prune against state truth,
+        // escalate bounded while the backend clearly has more candidates.
         let _fg = enter_foreground_query(&self.policy);
         self.check_cancel(cancel)?;
+        let allowlist = self.file_filter_allowlist(&plan)?;
+        let mut depth = (top_k.saturating_mul(2).saturating_add(64)).min(ps_ipc::MAX_TOP_K);
+        let mut generation = 0;
+        let mut passing: Vec<MergedHit> = Vec::new();
+        for _round in 0..3 {
+            let (round_gen, round_hits) = self.fetch_lanes(query, top_k, depth, &lanes, cancel)?;
+            generation = generation.max(round_gen);
+            let mut round_passing: Vec<MergedHit> = Vec::new();
+            for hit in round_hits {
+                if Self::hit_passes_file_filters(&plan, allowlist.as_ref(), &hit) {
+                    round_passing.push(hit);
+                }
+            }
+            if round_passing.len() >= top_k {
+                passing = round_passing;
+                break;
+            }
+            // Keep the best heads across rounds (scores only shrink the
+            // candidate set; deeper fetches re-derive the full head).
+            passing = round_passing;
+            if depth >= ps_ipc::MAX_TOP_K {
+                break;
+            }
+            depth = depth.saturating_mul(4).min(ps_ipc::MAX_TOP_K);
+        }
+        passing.truncate(top_k);
+        passing.sort_by(|a, b| {
+            b.1.0
+                .partial_cmp(&a.1.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        Ok((generation, Self::hits_from_merged(passing.into_iter())))
+    }
+
+    /// One full fetch round over the extension OR-lanes (normal pass +
+    /// §37.3 fuzzy fallback when every lane is empty), merged WITHOUT the
+    /// final top_k truncation so post-filter escalation sees the full
+    /// bounded candidate head (`fetch_depth`-capped).
+    fn fetch_lanes(
+        &self,
+        query: &str,
+        top_k: usize,
+        fetch_depth: usize,
+        lanes: &[FieldFilter],
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<(u64, Vec<MergedHit>), String> {
         let mut merged: Vec<MergedHit> = Vec::new();
         let mut generation = 0;
-        for filter in &filters {
+        if lanes.is_empty() {
+            // Metadata-only filters: no extension lane — the bulk
+            // multi-plane fetch IS the whole candidate universe (same
+            // contract as the unfiltered search, semantic fusion included),
+            // so the prune rounds rank against exactly the truth-abiding
+            // head. §37.3 fuzzy applies on the total emptiness path.
+            let (fused, bulk_generation) =
+                self.lexical_core_filtered(query, fetch_depth, &[], cancel, false)?;
+            generation = generation.max(bulk_generation);
+            let fused =
+                self.semantic_fusion_with_cancel(fused, query, fetch_depth.max(top_k), cancel)?;
+            if fused.is_empty() {
+                self.check_cancel(cancel)?;
+                let (fuzzy, fuzzy_generation) =
+                    self.lexical_core_filtered(query, fetch_depth, &[], cancel, true)?;
+                generation = generation.max(fuzzy_generation);
+                if !fuzzy.is_empty() {
+                    return Ok((generation, fuzzy));
+                }
+                return Ok((generation, Vec::new()));
+            }
+            return Ok((generation, fused));
+        }
+        for filter in lanes {
             self.check_cancel(cancel)?;
             let (lane, lane_generation) = self.lexical_core_filtered(
                 query,
-                top_k,
+                fetch_depth,
                 std::slice::from_ref(filter),
                 cancel,
                 false,
@@ -2845,14 +2944,12 @@ impl Engine {
                 }
             }
         }
-        // §37.3: the filtered path gets the same fallback ONLY when every
-        // hard-filtered lane came back empty; filters still rule the pass.
-        if merged.is_empty() {
-            for filter in &filters {
+        if merged.is_empty() && !lanes.is_empty() {
+            for filter in lanes {
                 self.check_cancel(cancel)?;
                 let (lane, lane_generation) = self.lexical_core_filtered(
                     query,
-                    top_k,
+                    fetch_depth,
                     std::slice::from_ref(filter),
                     cancel,
                     true,
@@ -2873,9 +2970,10 @@ impl Engine {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.0.cmp(&b.0))
         });
-        merged.truncate(top_k);
-        Ok((generation, Self::hits_from_merged(merged.into_iter())))
+        merged.truncate(fetch_depth.max(top_k));
+        Ok((generation, merged))
     }
+
     /// Paged search (§7A.2): one bounded page per request. The page is cut
     /// from the CURRENT full ranking (re-queried at depth `cursor + page`),
     /// so pages must not be compared across generations after a mutation;
@@ -2918,6 +3016,158 @@ impl Engine {
         Ok((generation, page, next_cursor))
     }
 
+    /// §7A.2 metadata filters resolved ONCE per query against business
+    /// truth (root paths). `None` = no metadata filter present (fast path);
+    /// unknown root ids stay in the plan without a path so the results are
+    /// an honest empty set rather than "pretend the filter was absent".
+    fn resolve_file_filters(
+        &self,
+        filters: &[SearchFilter],
+    ) -> Result<Option<FileFilterPlan>, String> {
+        let mut plan = FileFilterPlan::default();
+        for filter in filters {
+            match filter {
+                SearchFilter::Extension(_) | SearchFilter::Kind(_) => {}
+                SearchFilter::RootId(root_id) => {
+                    plan.root_ids.push(*root_id);
+                }
+                SearchFilter::MTimeStart(ms) => {
+                    plan.mtime_start = Some(plan.mtime_start.map_or(*ms, |acc| acc.max(*ms)));
+                    plan.time_size_present = true;
+                }
+                SearchFilter::MTimeEnd(ms) => {
+                    plan.mtime_end = Some(plan.mtime_end.map_or(*ms, |acc| acc.min(*ms)));
+                    plan.time_size_present = true;
+                }
+                SearchFilter::SizeMin(bytes) => {
+                    plan.size_min = Some(plan.size_min.map_or(*bytes, |acc| acc.max(*bytes)));
+                    plan.time_size_present = true;
+                }
+                SearchFilter::SizeMax(bytes) => {
+                    plan.size_max = Some(plan.size_max.map_or(*bytes, |acc| acc.min(*bytes)));
+                    plan.time_size_present = true;
+                }
+            }
+        }
+        plan.kinds = filters
+            .iter()
+            .filter_map(|filter| match filter {
+                SearchFilter::Kind(kind) => Some(kind.to_ascii_lowercase()),
+                _ => None,
+            })
+            .collect();
+        if plan.root_ids.is_empty() && plan.kinds.is_empty() && !plan.time_size_present {
+            return Ok(None);
+        }
+        if !plan.root_ids.is_empty() {
+            for root in self.list_roots()? {
+                let root_id = u64::try_from(root.id).unwrap_or(0);
+                if plan.root_ids.contains(&root_id) {
+                    plan.root_paths.insert(root_id, root.path.clone());
+                }
+            }
+        }
+        Ok(Some(plan))
+    }
+
+    /// Builds the id allowlist for time/size filters by scanning identity
+    /// planes + per-object `FileRecord` facts. Bounded rows (state-scan
+    /// cap); the fast-field upgrade path removes this O(files)/query cost
+    /// later — root filters narrow the scan which callers doing root+time
+    /// combinations get for free.
+    fn file_filter_allowlist(&self, plan: &FileFilterPlan) -> Result<Option<HashSet<u64>>, String> {
+        if !plan.time_size_present {
+            return Ok(None);
+        }
+        let mut root_ids: Vec<u64> = plan
+            .root_ids
+            .iter()
+            .copied()
+            .filter(|root_id| plan.root_paths.contains_key(root_id))
+            .collect();
+        if plan.root_ids.is_empty() {
+            for root in self.list_roots()? {
+                if let Ok(root_id) = u64::try_from(root.id) {
+                    root_ids.push(root_id);
+                }
+            }
+        }
+        let mut allowed: HashSet<u64> = HashSet::with_capacity(1024);
+        let mut scanned = 0usize;
+        for root_id in root_ids {
+            let mut scan = crate::identity::IdentityScan::new(
+                self.state.as_ref(),
+                root_id,
+                indexer::DIFF_CHUNK_ROWS,
+            );
+            while let Some((object_id, _record)) = scan.next_row().map_err(|e| e.to_string())? {
+                scanned += 1;
+                if scanned > FILE_FILTER_SCAN_ROWS {
+                    return Err(format!(
+                        "file metadata filter scan exceeds {FILE_FILTER_SCAN_ROWS} rows; \
+                         narrow the query with a root or kind filter"
+                    ));
+                }
+                if let Some(record) =
+                    crate::state::state_get(self.state.as_ref(), root_id, object_id)
+                        .map_err(|e| e.to_string())?
+                {
+                    let mtime_ms = i64::try_from(record.mtime_ms).unwrap_or(i64::MAX);
+                    let in_time = plan.mtime_start.is_none_or(|start| mtime_ms >= start)
+                        && plan.mtime_end.is_none_or(|end| mtime_ms <= end);
+                    let in_size = plan.size_min.is_none_or(|min| record.size >= min)
+                        && plan.size_max.is_none_or(|max| record.size <= max);
+                    if in_time && in_size {
+                        allowed.insert(object_id);
+                    }
+                }
+            }
+        }
+        Ok(Some(allowed))
+    }
+
+    /// Hard-filter evaluation for one candidate hit (merged-tuple form:
+    /// identity first, display tuple second — see `fetch_lanes`).
+    fn hit_passes_file_filters(
+        plan: &FileFilterPlan,
+        allowlist: Option<&HashSet<u64>>,
+        hit: &MergedHit,
+    ) -> bool {
+        let (object_id, (_, _, path, _)) = hit;
+        let kind = kind_of(*object_id);
+        if !plan.kinds.is_empty() && !plan.kinds.iter().any(|k| k == kind) {
+            return false;
+        }
+        // Root: path-prefix against resolved business root paths — file
+        // rows only (business rows project notes:// / no FS path prefix).
+        if !plan.root_ids.is_empty() {
+            if kind != "file" {
+                return false;
+            }
+            let hit_path = std::path::Path::new(path.as_str());
+            let matched = plan.root_ids.iter().any(|root_id| {
+                plan.root_paths
+                    .get(root_id)
+                    .is_some_and(|root_path| hit_path.starts_with(root_path))
+            });
+            if !matched {
+                return false;
+            }
+        }
+        // Time/size: file rows only, via the allowlist built from state.
+        if plan.time_size_present {
+            if kind != "file" {
+                return false;
+            }
+            if let Some(allowlist) = allowlist
+                && !allowlist.contains(object_id)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     fn extension_filters(filters: &[SearchFilter]) -> Vec<FieldFilter> {
         let mut seen = HashSet::new();
         let mut mapped = Vec::new();
@@ -2935,6 +3185,13 @@ impl Engine {
                         });
                     }
                 }
+                // Metadata filters are engine-side (resolve_file_filters).
+                SearchFilter::RootId(_)
+                | SearchFilter::Kind(_)
+                | SearchFilter::MTimeStart(_)
+                | SearchFilter::MTimeEnd(_)
+                | SearchFilter::SizeMin(_)
+                | SearchFilter::SizeMax(_) => {}
             }
         }
         mapped
@@ -5242,6 +5499,240 @@ mod tests {
             query: "摩托车".into(),
             top_k: 10,
             filters: Vec::new(),
+        }));
+        assert_eq!(hits.len(), 2, "{hits:?}");
+    });
+
+    /// Forges the state truth (identity row + FileRecord) behind one
+    /// scanned file so mtime/size allowlist values are deterministic.
+    fn forge_file_row(engine: &Engine, root_id: u64, path: &Path, size: u64, mtime_ms: u64) {
+        let obj = path_object_id(path);
+        let record = crate::identity::IdentityRecord {
+            dev: 1,
+            ino: obj,
+            hash: None,
+            path: path
+                .file_name()
+                .expect("file name")
+                .as_encoded_bytes()
+                .to_vec(),
+            sim_hash: None,
+            photo: None,
+            audio: None,
+            video: None,
+        };
+        let row = crate::state::FileRecord {
+            size,
+            mtime_ms,
+            ..crate::state::FileRecord::ZERO
+        }
+        .encode();
+        engine
+            .state
+            .put_batch(&[
+                (crate::identity::identity_key(root_id, obj), record.encode()),
+                (crate::state::file_key(root_id, obj), row.to_vec()),
+            ])
+            .expect("forge state rows");
+    }
+
+    timed_test!(search_filtered_metadata_filters_hard_cut, 60, {
+        let engine = make_engine("search-filter-p0");
+        let root_a_dir = tmp_dir("ps-engine", "filter-root-a");
+        let root_b_dir = tmp_dir("ps-engine", "filter-root-b");
+        let big_a = root_a_dir.join("手册big.txt");
+        let small = root_a_dir.join("手册small.txt");
+        let peer = root_b_dir.join("手册peer.txt");
+        std::fs::write(&big_a, vec![b'a'; 5000]).expect("big a");
+        std::fs::write(&small, vec![b'b'; 100]).expect("small");
+        std::fs::write(&peer, vec![b'c'; 5000]).expect("peer");
+
+        for dir in [&root_a_dir, &root_b_dir] {
+            let scan = engine.handle(Request::ScanRoot {
+                root: dir.to_string_lossy().into_owned(),
+            });
+            assert!(matches!(scan, Response::ScanDone { .. }), "{scan:?}");
+        }
+        // ScanRoot auto-registers its root (arm_full_pipeline), so the
+        // business rows already carry the two root identities.
+        let to_root_id = |dir: &Path| -> u64 {
+            engine
+                .list_roots()
+                .expect("business roots")
+                .into_iter()
+                .find(|root| root.path == dir.to_string_lossy())
+                .map(|root| u64::try_from(root.id).expect("positive root id"))
+                .expect("scanner-registered root")
+        };
+        let id_a = to_root_id(&root_a_dir);
+        let id_b = to_root_id(&root_b_dir);
+        assert_ne!(id_a, id_b, "distinct business roots");
+        assert!(id_a != 0 && id_b != 0, "ids are 1-based");
+
+        // Anchor hit identities to the scan paths (the scan's object docs
+        // keyed the same object ids the allowlist scans must find).
+        assert_eq!(
+            expect_hits(engine.handle(Request::Search {
+                query: "手册".into(),
+                top_k: 20,
+            }))
+            .iter()
+            .filter(|hit| hit.kind == "file")
+            .count(),
+            3
+        );
+        forge_file_row(&engine, id_a, &big_a, 5000, 1_800_000_000_000);
+        forge_file_row(&engine, id_a, &small, 100, 6_000_000);
+        forge_file_row(&engine, id_b, &peer, 5000, 1_800_000_000_000);
+        // Note title uses an ASCII token: the note lane is word-level (ADR-SEARCH-001)
+        // and "手册笔记" may tokenize as one run that "手册" cannot match.
+        engine
+            .put_note("manual notes token", "note body text")
+            .expect("note");
+        let hits = expect_hits(engine.handle(Request::SearchFiltered {
+            query: "manual".into(),
+            top_k: 20,
+            filters: vec![SearchFilter::Kind("note".into())],
+        }));
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].kind, "note");
+
+        let hits = expect_hits(engine.handle(Request::SearchFiltered {
+            query: "手册".into(),
+            top_k: 20,
+            filters: vec![SearchFilter::Kind("FILE".into())],
+        }));
+        assert_eq!(hits.len(), 3, "{hits:?}");
+        assert!(hits.iter().all(|hit| hit.kind == "file"), "{hits:?}");
+
+        // Size range: inclusive boundary 5000 keeps both big files.
+        let hits = expect_hits(engine.handle(Request::SearchFiltered {
+            query: "手册".into(),
+            top_k: 20,
+            filters: vec![
+                SearchFilter::Kind("file".into()),
+                SearchFilter::SizeMin(1000),
+                SearchFilter::SizeMax(5000),
+            ],
+        }));
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert!(
+            hits.iter()
+                .all(|hit| hit.path.ends_with("手册big.txt") || hit.path.ends_with("手册peer.txt")),
+            "{hits:?}"
+        );
+
+        // Size boundary: the single 100-byte file both edges inclusive.
+        let hits = expect_hits(engine.handle(Request::SearchFiltered {
+            query: "手册".into(),
+            top_k: 20,
+            filters: vec![
+                SearchFilter::Kind("file".into()),
+                SearchFilter::SizeMin(100),
+                SearchFilter::SizeMax(100),
+            ],
+        }));
+        assert_eq!(
+            hits.first().map(|hit| hit.path.ends_with("手册small.txt")),
+            Some(true),
+            "{hits:?}"
+        );
+
+        // mtime window: forged 6000 s after epoch, both edges inclusive;
+        // with a size bound it contradicts down to zero hits.
+        let hits = expect_hits(engine.handle(Request::SearchFiltered {
+            query: "手册".into(),
+            top_k: 20,
+            filters: vec![
+                SearchFilter::Kind("file".into()),
+                SearchFilter::MTimeStart(6_000_000),
+                SearchFilter::MTimeEnd(6_000_000),
+            ],
+        }));
+        assert_eq!(
+            hits.first().map(|hit| hit.path.ends_with("手册small.txt")),
+            Some(true),
+            "{hits:?}"
+        );
+        let hits = expect_hits(engine.handle(Request::SearchFiltered {
+            query: "手册".into(),
+            top_k: 20,
+            filters: vec![
+                SearchFilter::Kind("file".into()),
+                SearchFilter::MTimeStart(6_000_000),
+                SearchFilter::MTimeEnd(6_000_000),
+                SearchFilter::SizeMin(1000),
+            ],
+        }));
+        assert!(hits.is_empty(), "{hits:?}");
+
+        // Repeated range edges AND down to the restrictive pair: the forged
+        // T_BIG window keeps exactly the two big files.
+        let hits = expect_hits(engine.handle(Request::SearchFiltered {
+            query: "手册".into(),
+            top_k: 20,
+            filters: vec![
+                SearchFilter::Kind("file".into()),
+                SearchFilter::MTimeStart(1_799_999_999_999),
+                SearchFilter::MTimeStart(1_800_000_000_000),
+                SearchFilter::MTimeEnd(1_800_000_000_000),
+                SearchFilter::MTimeEnd(1_800_000_000_001),
+            ],
+        }));
+        assert_eq!(hits.len(), 2, "{hits:?}");
+
+        // RootId: same-name files in a second root are excluded by prefix;
+        // combining with size restricts the allowlist scan to root A's
+        // identity rows (peer matches size but not the root).
+        let hits = expect_hits(engine.handle(Request::SearchFiltered {
+            query: "手册".into(),
+            top_k: 20,
+            filters: vec![SearchFilter::RootId(id_a)],
+        }));
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert!(
+            hits.iter()
+                .all(|hit| hit.path.starts_with(root_a_dir.to_string_lossy().as_ref())),
+            "{hits:?}"
+        );
+        let hits = expect_hits(engine.handle(Request::SearchFiltered {
+            query: "手册".into(),
+            top_k: 20,
+            filters: vec![SearchFilter::RootId(id_b)],
+        }));
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(hits[0].path.ends_with("手册peer.txt"), "{hits:?}");
+        let hits = expect_hits(engine.handle(Request::SearchFiltered {
+            query: "手册".into(),
+            top_k: 20,
+            filters: vec![SearchFilter::RootId(id_a), SearchFilter::SizeMin(1000)],
+        }));
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(hits[0].path.ends_with("手册big.txt"), "{hits:?}");
+
+        // Unknown root id: no path to prefix-match, zero hits, no panic.
+        let hits = expect_hits(engine.handle(Request::SearchFiltered {
+            query: "手册".into(),
+            top_k: 20,
+            filters: vec![SearchFilter::RootId(u64::MAX), SearchFilter::SizeMin(1000)],
+        }));
+        assert!(hits.is_empty(), "{hits:?}");
+
+        // Top-K truncation survives the prune rounds.
+        let hits = expect_hits(engine.handle(Request::SearchFiltered {
+            query: "手册".into(),
+            top_k: 2,
+            filters: vec![SearchFilter::Kind("file".into())],
+        }));
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        let hits = expect_hits(engine.handle(Request::SearchFiltered {
+            query: "手册".into(),
+            top_k: 2,
+            filters: vec![
+                SearchFilter::Kind("file".into()),
+                SearchFilter::SizeMin(1000),
+                SearchFilter::SizeMax(5000),
+            ],
         }));
         assert_eq!(hits.len(), 2, "{hits:?}");
     });

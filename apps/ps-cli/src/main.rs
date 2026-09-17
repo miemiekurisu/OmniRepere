@@ -75,6 +75,24 @@ enum Command {
         /// Restrict to one file extension (repeat for OR).
         #[arg(long = "ext", value_name = "EXT")]
         extensions: Vec<String>,
+        /// Indexed-source-root restriction, files only (repeat for OR).
+        #[arg(long = "root-id", value_name = "ID")]
+        root_ids: Vec<u64>,
+        /// Object-kind restriction (file/note/bookmark/...; repeat for OR).
+        #[arg(long = "kind", value_name = "KIND")]
+        kinds: Vec<String>,
+        /// Inclusive mtime window start (epoch milliseconds).
+        #[arg(long = "mtime-start", value_name = "MS")]
+        mtime_start: Option<i64>,
+        /// Inclusive mtime window end (epoch milliseconds).
+        #[arg(long = "mtime-end", value_name = "MS")]
+        mtime_end: Option<i64>,
+        /// Inclusive size window start (bytes).
+        #[arg(long = "size-min", value_name = "BYTES")]
+        size_min: Option<u64>,
+        /// Inclusive size window end (bytes).
+        #[arg(long = "size-max", value_name = "BYTES")]
+        size_max: Option<u64>,
         /// Number of results to fetch.
         #[arg(long, default_value_t = 20)]
         top_k: usize,
@@ -315,13 +333,41 @@ fn run(cli: Cli) -> anyhow::Result<String> {
         Command::Search {
             query,
             extensions,
+            root_ids,
+            kinds,
+            mtime_start,
+            mtime_end,
+            size_min,
+            size_max,
             top_k,
         } => {
             let joined = query.join(" ");
             if joined.is_empty() {
                 bail!("empty query");
             }
-            let request = if extensions.is_empty() {
+            let mut filters: Vec<ps_ipc::SearchFilter> = extensions
+                .iter()
+                .map(|ext| ps_ipc::SearchFilter::Extension(ext.to_ascii_lowercase()))
+                .collect();
+            filters.extend(root_ids.iter().map(|id| ps_ipc::SearchFilter::RootId(*id)));
+            filters.extend(
+                kinds
+                    .iter()
+                    .map(|kind| ps_ipc::SearchFilter::Kind(kind.clone())),
+            );
+            if let Some(ms) = mtime_start {
+                filters.push(ps_ipc::SearchFilter::MTimeStart(ms));
+            }
+            if let Some(ms) = mtime_end {
+                filters.push(ps_ipc::SearchFilter::MTimeEnd(ms));
+            }
+            if let Some(bytes) = size_min {
+                filters.push(ps_ipc::SearchFilter::SizeMin(bytes));
+            }
+            if let Some(bytes) = size_max {
+                filters.push(ps_ipc::SearchFilter::SizeMax(bytes));
+            }
+            let request = if filters.is_empty() {
                 Request::Search {
                     query: joined,
                     top_k,
@@ -330,10 +376,7 @@ fn run(cli: Cli) -> anyhow::Result<String> {
                 Request::SearchFiltered {
                     query: joined,
                     top_k,
-                    filters: extensions
-                        .into_iter()
-                        .map(|ext| ps_ipc::SearchFilter::Extension(ext.to_ascii_lowercase()))
-                        .collect(),
+                    filters,
                 }
             };
             match conn.request(request)? {
@@ -1095,6 +1138,7 @@ mod tests {
             ref query,
             ref extensions,
             top_k,
+            ..
         } = cli.command
         else {
             panic!("search command expected");
@@ -1102,6 +1146,49 @@ mod tests {
         assert_eq!(query.join(" "), "摩托车 书");
         assert_eq!(extensions, &["MP4".to_owned(), "pdf".to_owned()]);
         assert_eq!(top_k, 20);
+    }
+
+    #[test]
+    fn search_command_parses_metadata_filters() {
+        let cli = Cli::try_parse_from([
+            "ps",
+            "search",
+            "报告",
+            "--root-id",
+            "2",
+            "--root-id",
+            "7",
+            "--kind",
+            "FILE",
+            "--mtime-start",
+            "1000",
+            "--mtime-end",
+            "2000",
+            "--size-min",
+            "1024",
+            "--size-max",
+            "4096",
+        ])
+        .expect("metadata filtered search");
+        let Command::Search {
+            ref root_ids,
+            ref kinds,
+            mtime_start,
+            mtime_end,
+            size_min,
+            size_max,
+            ..
+        } = cli.command
+        else {
+            panic!("search command expected");
+        };
+        assert_eq!(root_ids, &[2, 7]);
+        assert_eq!(kinds, &["FILE".to_owned()]);
+        assert_eq!(mtime_start, Some(1000));
+        assert_eq!(mtime_end, Some(2000));
+        assert_eq!(size_min, Some(1024));
+        assert_eq!(size_max, Some(4096));
+        assert!(Cli::try_parse_from(["ps", "search", "报告", "--root-id", "0"]).is_ok(),);
     }
 
     #[test]
