@@ -84,6 +84,75 @@ fn test_args(scope: &str) -> Option<&'static [&'static str]> {
     }
 }
 
+fn run_checked_strings(args: &[String]) -> i32 {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_checked(&args)
+}
+
+const FUZZ_TARGETS: &[&str] = &[
+    "ipc-frame",
+    "config-parse",
+    "subtitle-srt",
+    "journal-decode",
+    "heavy-pending-state",
+    "pdf-parser",
+    "epub-parser",
+];
+const DEFAULT_FUZZ_SECONDS: u64 = 20;
+const MAX_FUZZ_SECONDS: u64 = 3600;
+
+fn fuzz_args(target: &str, seconds: u64) -> Option<Vec<String>> {
+    if !FUZZ_TARGETS.contains(&target) {
+        return None;
+    }
+    let seconds = seconds.clamp(1, MAX_FUZZ_SECONDS).to_string();
+    Some(vec![
+        String::from("cargo"),
+        String::from("+nightly"),
+        String::from("fuzz"),
+        String::from("run"),
+        String::from(target),
+        String::from("--fuzz-dir"),
+        String::from("fuzz"),
+        String::from("--target-dir"),
+        String::from("_tmp/fuzz/target"),
+        format!("_tmp/fuzz/corpus/{target}"),
+        String::from("--"),
+        format!("-artifact_prefix=_tmp/fuzz/artifacts/{target}/"),
+        format!("-max_total_time={seconds}"),
+        String::from("-timeout=5"),
+        String::from("-max_len=65536"),
+    ])
+}
+
+fn prepare_fuzz(target: &str) -> i32 {
+    prepare_tmp(&format!("fuzz/corpus/{target}"))
+        .max(prepare_tmp(&format!("fuzz/artifacts/{target}")))
+        .max(prepare_tmp("fuzz/target"))
+}
+
+fn run_fuzz(target: &str, seconds: u64) -> i32 {
+    match fuzz_args(target, seconds) {
+        None => 2,
+        Some(command) => {
+            if prepare_fuzz(target) != 0 {
+                1
+            } else {
+                run_checked_strings(&command)
+            }
+        }
+    }
+}
+
+fn fuzz_smoke() -> i32 {
+    for target in FUZZ_TARGETS {
+        if run_fuzz(target, DEFAULT_FUZZ_SECONDS) != 0 {
+            return 1;
+        }
+    }
+    0
+}
+
 fn perf_all_args() -> Option<[&'static [&'static str]; 3]> {
     Some([perf_args("ipc")?, perf_args("redb")?, perf_args("journal")?])
 }
@@ -146,7 +215,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
         eprintln!(
-            "usage: cargo xtask <check|fmt|clippy|test-unit|test-integration|verify|e2e|test-scenario|release|perf|perf-smoke|coverage|clean-tmp>"
+            "usage: cargo xtask <check|fmt|clippy|test-unit|test-integration|verify|e2e|test-scenario|release|perf|perf-smoke|fuzz|fuzz-smoke|coverage|clean-tmp>"
         );
         exit(2);
     }
@@ -235,6 +304,18 @@ fn main() {
             let case = args.get(1).map(String::as_str).unwrap_or("");
             perf_args(case).map_or(2, run_checked)
         }
+        "fuzz" => {
+            let target = args.get(1).map(String::as_str).unwrap_or("");
+            let seconds = match args.get(2) {
+                None => Some(DEFAULT_FUZZ_SECONDS),
+                Some(raw) => raw
+                    .parse::<u64>()
+                    .ok()
+                    .map(|seconds| seconds.clamp(1, MAX_FUZZ_SECONDS)),
+            };
+            seconds.map_or(2, |seconds| run_fuzz(target, seconds))
+        }
+        "fuzz-smoke" => fuzz_smoke(),
         "perf-smoke" => match perf_all_args() {
             Some(cases) if prepare_tmp("bench") == 0 => run_all(&cases),
             Some(_) => 1,
@@ -273,7 +354,10 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{perf_all_args, perf_args, test_args};
+    use super::{
+        DEFAULT_FUZZ_SECONDS, FUZZ_TARGETS, MAX_FUZZ_SECONDS, fuzz_args, perf_all_args, perf_args,
+        test_args,
+    };
 
     #[test]
     fn test_scopes_exclude_release_e2e_from_fast_lane() {
@@ -299,5 +383,27 @@ mod tests {
         let all = perf_all_args().expect("perf smoke cases");
         assert_eq!(all.len(), 3);
         assert!(all.iter().all(|case| case.contains(&"ps-bench")));
+    }
+
+    #[test]
+    fn fuzz_commands_cover_required_boundaries() {
+        assert_eq!(DEFAULT_FUZZ_SECONDS, 20);
+        assert_eq!(MAX_FUZZ_SECONDS, 3_600);
+
+        for target in FUZZ_TARGETS {
+            let command = fuzz_args(target, 99_999).unwrap_or_else(|| panic!("missing {target}"));
+            let command = command.join(" ");
+            assert!(command.contains("_tmp/fuzz/corpus/"));
+            assert!(command.contains("_tmp/fuzz/artifacts/"));
+            assert!(command.contains("-max_total_time=3600"));
+            assert!(command.contains("-timeout=5"));
+            assert!(command.contains("-max_len=65536"));
+        }
+        assert!(fuzz_args("unknown", 1).is_none());
+        assert!(
+            fuzz_args("ipc-frame", 0)
+                .expect("bounded fuzz args")
+                .contains(&String::from("-max_total_time=1"))
+        );
     }
 }
