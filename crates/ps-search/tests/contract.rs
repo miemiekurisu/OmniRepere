@@ -275,6 +275,48 @@ fn update_delete_reinsert_roundtrip<B: SearchBackend>(open: fn(&Path) -> Result<
         .unwrap();
 }
 
+fn point_get_returns_stored_fields_and_missing_is_none<B: SearchBackend>(
+    open: fn(&Path) -> Result<B, LexicalError>,
+) {
+    let backend = open(&unique_test_dir("s-get")).unwrap();
+    let mut fields = HashMap::new();
+    fields.insert(LexicalField::Name, "point_get.txt".into());
+    fields.insert(LexicalField::Path, "/tmp/point_get".into());
+    fields.insert(LexicalField::Extension, "txt".into());
+    backend
+        .apply_batch(&[IndexOp::Upsert(SearchDoc {
+            object_id: ObjectId(71),
+            parent_object_id: Some(ObjectId(70)),
+            fields,
+        })])
+        .unwrap();
+
+    let got = backend
+        .get(ObjectId(71))
+        .unwrap()
+        .expect("indexed object must be point-gettable");
+    assert_eq!(got.object_id, ObjectId(71));
+    assert_eq!(got.parent_object_id, Some(ObjectId(70)));
+    assert_eq!(
+        got.fields.get(&LexicalField::Name).map(String::as_str),
+        Some("point_get.txt")
+    );
+    assert_eq!(
+        got.fields.get(&LexicalField::Path).map(String::as_str),
+        Some("/tmp/point_get")
+    );
+    assert_eq!(
+        got.fields.get(&LexicalField::Extension).map(String::as_str),
+        Some("txt")
+    );
+
+    assert!(backend.get(ObjectId(999_999)).unwrap().is_none());
+    backend
+        .apply_batch(&[IndexOp::Delete(ObjectId(71))])
+        .unwrap();
+    assert!(backend.get(ObjectId(71)).unwrap().is_none());
+}
+
 fn batch_too_large_rejected<B: SearchBackend>(open: fn(&Path) -> Result<B, LexicalError>) {
     let backend = open(&unique_test_dir("s-batch")).unwrap();
     let ops = vec![IndexOp::Delete(ObjectId(1)); 10_001];
@@ -489,6 +531,13 @@ macro_rules! contract_suite {
             #[test]
             fn update_delete_reinsert_roundtrip() {
                 super::update_delete_reinsert_roundtrip::<$backend>(<$backend>::open);
+            }
+
+            #[test]
+            fn point_get_returns_stored_fields_and_missing_is_none() {
+                super::point_get_returns_stored_fields_and_missing_is_none::<$backend>(
+                    <$backend>::open,
+                );
             }
 
             #[test]

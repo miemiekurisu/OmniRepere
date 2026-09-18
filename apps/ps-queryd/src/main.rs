@@ -16,7 +16,17 @@ fn init_tracing() {
 /// fallback would point the query mirror at a CWD-relative `data/` tree
 /// and quietly mirror the wrong index (UAT spill class of bug).
 fn load_config() -> anyhow::Result<ps_config::Config> {
-    let path = std::env::args_os().nth(1).map(std::path::PathBuf::from);
+    load_config_from(std::env::args_os().skip(1))
+}
+
+fn load_config_from<P, I>(mut args: I) -> anyhow::Result<ps_config::Config>
+where
+    P: AsRef<std::path::Path>,
+    I: Iterator<Item = P>,
+{
+    let path = args
+        .next()
+        .map(|path| std::path::PathBuf::from(path.as_ref()));
     if let Some(path) = &path
         && !path.try_exists().unwrap_or(false)
     {
@@ -130,8 +140,58 @@ fn forward(request: Request) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::should_serve_locally;
+    use super::{load_config_from, should_serve_locally};
     use ps_ipc::{IndexAction, Request};
+
+    fn tmp_dir(name: &str) -> std::path::PathBuf {
+        let run = format!(
+            "{name}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        );
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("_tmp")
+            .join("tests")
+            .join("ps-queryd")
+            .join(run);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn load_config_without_path_uses_default_data_dir() {
+        let config = load_config_from(std::iter::empty::<std::path::PathBuf>()).unwrap();
+        assert_eq!(config.data.data_dir, std::path::Path::new("data"));
+    }
+
+    #[test]
+    fn load_config_explicit_missing_path_is_fail_closed() {
+        let missing = tmp_dir("missing").join("absent.toml");
+        let err = load_config_from(std::iter::once(missing.clone())).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("config file not found"));
+        assert!(message.contains(&missing.display().to_string()));
+    }
+
+    #[test]
+    fn load_config_existing_empty_file_uses_defaults() {
+        let dir = tmp_dir("empty");
+        let path = dir.join("empty.toml");
+        std::fs::write(&path, "").unwrap();
+        let config = load_config_from(std::iter::once(path)).unwrap();
+        assert_eq!(config.data.data_dir, std::path::Path::new("data"));
+    }
+
+    #[test]
+    fn load_config_existing_directory_is_not_silently_defaulted() {
+        let dir = tmp_dir("directory");
+        let err = load_config_from(std::iter::once(dir)).unwrap_err();
+        assert!(err.to_string().contains("load config"));
+    }
 
     #[test]
     fn read_family_is_served_by_the_query_plane() {

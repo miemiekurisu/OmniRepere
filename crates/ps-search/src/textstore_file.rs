@@ -295,4 +295,42 @@ mod tests {
         assert_eq!(store.get(ContentId(255)).unwrap(), b"payload-255");
         assert_eq!(store.get(ContentId(256)).unwrap(), b"payload-256");
     }
+
+    #[test]
+    fn open_rejects_non_directory_path() {
+        let dir = tmp_dir("open-file");
+        let file = dir.join("not-a-store");
+        fs::write(&file, b"body").unwrap();
+        let Err(err) = FileTextStore::open(&file, 16) else {
+            panic!("opening a regular file as a text-store directory must fail");
+        };
+        assert!(matches!(err, TextStoreError::Other(_)));
+    }
+
+    #[test]
+    fn reopen_ignores_foreign_entries_and_cleans_tmp_files() {
+        let dir = tmp_dir("foreign");
+        let store = FileTextStore::open(&dir, 1024).unwrap();
+        store.put(ContentId(100), b"body-100").unwrap();
+        drop(store);
+
+        fs::write(dir.join("stray.txt"), b"ignored-by-shard-scan").unwrap();
+        fs::write(dir.join("64").join("notes.txt"), b"ignored-by-suffix").unwrap();
+        fs::write(
+            dir.join("64")
+                .join(format!("{:016x}.{FILE_SUFFIX}.tmp", 999)),
+            b"stale",
+        )
+        .unwrap();
+
+        let reopened = FileTextStore::open(&dir, 1024).unwrap();
+        assert_eq!(reopened.used_bytes(), 8);
+        assert_eq!(reopened.get(ContentId(100)).unwrap(), b"body-100");
+        assert!(!reopened.exists(ContentId(999)).unwrap());
+        assert!(
+            !dir.join("64")
+                .join(format!("{:016x}.{FILE_SUFFIX}.tmp", 999))
+                .exists()
+        );
+    }
 }

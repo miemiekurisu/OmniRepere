@@ -17,7 +17,17 @@ use ps_fs::WatchMode;
 /// relative `data/` index tree in the CWD (repo pollution, UAT spill
 /// class of bug). Tests always pass an absolute path that exists.
 fn engine_config() -> anyhow::Result<ps_config::Config> {
-    let path = std::env::args_os().nth(1).map(std::path::PathBuf::from);
+    engine_config_from(std::env::args_os().skip(1))
+}
+
+fn engine_config_from<P, I>(mut args: I) -> anyhow::Result<ps_config::Config>
+where
+    P: AsRef<std::path::Path>,
+    I: Iterator<Item = P>,
+{
+    let path = args
+        .next()
+        .map(|path| std::path::PathBuf::from(path.as_ref()));
     if let Some(path) = &path
         && !path.try_exists().unwrap_or(false)
     {
@@ -218,5 +228,55 @@ mod tests {
         assert!(l2_clip_enabled_with(false, Some("1".into())));
         assert!(!l2_clip_enabled_with(false, None));
         assert!(!l2_clip_enabled_with(false, Some("0".into())));
+    }
+
+    fn tmp_dir(name: &str) -> std::path::PathBuf {
+        let run = format!(
+            "{name}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        );
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("_tmp")
+            .join("tests")
+            .join("ps-indexd")
+            .join(run);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn engine_config_without_path_uses_default_data_dir() {
+        let config = engine_config_from(std::iter::empty::<std::path::PathBuf>()).unwrap();
+        assert_eq!(config.data.data_dir, std::path::Path::new("data"));
+    }
+
+    #[test]
+    fn engine_config_explicit_missing_path_is_fail_closed() {
+        let missing = tmp_dir("missing").join("absent.toml");
+        let err = engine_config_from(std::iter::once(missing.clone())).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("config file not found"));
+        assert!(message.contains(&missing.display().to_string()));
+    }
+
+    #[test]
+    fn engine_config_existing_empty_file_uses_defaults() {
+        let dir = tmp_dir("empty");
+        let path = dir.join("empty.toml");
+        std::fs::write(&path, "").unwrap();
+        let config = engine_config_from(std::iter::once(path)).unwrap();
+        assert_eq!(config.data.data_dir, std::path::Path::new("data"));
+    }
+
+    #[test]
+    fn engine_config_existing_directory_is_not_silently_defaulted() {
+        let dir = tmp_dir("directory");
+        let err = engine_config_from(std::iter::once(dir)).unwrap_err();
+        assert!(err.to_string().contains("load config"));
     }
 }

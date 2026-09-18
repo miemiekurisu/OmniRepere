@@ -16,7 +16,17 @@ use ps_fs::WatchMode;
 /// the split daemons): a silent default would materialize a relative
 /// CWD `data/` index tree.
 fn load_config() -> anyhow::Result<ps_config::Config> {
-    let path = std::env::args_os().nth(1).map(std::path::PathBuf::from);
+    load_config_from(std::env::args_os().skip(1))
+}
+
+fn load_config_from<P, I>(mut args: I) -> anyhow::Result<ps_config::Config>
+where
+    P: AsRef<std::path::Path>,
+    I: Iterator<Item = P>,
+{
+    let path = args
+        .next()
+        .map(|path| std::path::PathBuf::from(path.as_ref()));
     if let Some(path) = &path
         && !path.try_exists().unwrap_or(false)
     {
@@ -53,13 +63,21 @@ fn index_service_config(index: &IndexConfig) -> IndexServiceConfig {
             debounce_quiet: std::time::Duration::from_millis(index.debounce_quiet_ms),
             debounce_max: std::time::Duration::from_millis(index.debounce_max_ms),
             reconcile_cadence: std::time::Duration::from_secs(index.reconcile_cadence_secs),
-            l2: index.l2 || matches!(std::env::var(ps_engine::L2_GATE_ENV).as_deref(), Ok("1")),
+            l2: l2_enabled(index.l2),
             video_frames: index.video_frames,
             video_asr_seconds: index.video_asr_seconds,
             concepts: index.concepts,
             ..IndexerConfig::default()
         },
     }
+}
+
+fn l2_enabled(config_flag: bool) -> bool {
+    l2_enabled_with(config_flag, std::env::var(ps_engine::L2_GATE_ENV).ok())
+}
+
+fn l2_enabled_with(config_flag: bool, env: Option<String>) -> bool {
+    config_flag || env.as_deref() == Some("1")
 }
 
 fn main() -> anyhow::Result<()> {
@@ -121,5 +139,96 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Err(e) => anyhow::bail!("ipc server failed: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_dir(name: &str) -> std::path::PathBuf {
+        let run = format!(
+            "{name}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        );
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("_tmp")
+            .join("tests")
+            .join("ps-daemon")
+            .join(run);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn load_config_without_path_uses_default_data_dir() {
+        let config = load_config_from(std::iter::empty::<std::path::PathBuf>()).unwrap();
+        assert_eq!(config.data.data_dir, std::path::Path::new("data"));
+    }
+
+    #[test]
+    fn load_config_explicit_missing_path_is_fail_closed() {
+        let missing = tmp_dir("missing").join("absent.toml");
+        let err = load_config_from(std::iter::once(missing.clone())).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("config file not found"));
+        assert!(message.contains(&missing.display().to_string()));
+    }
+
+    #[test]
+    fn load_config_existing_empty_file_uses_defaults() {
+        let dir = tmp_dir("empty");
+        let path = dir.join("empty.toml");
+        std::fs::write(&path, "").unwrap();
+        let config = load_config_from(std::iter::once(path)).unwrap();
+        assert_eq!(config.data.data_dir, std::path::Path::new("data"));
+    }
+
+    #[test]
+    fn load_config_existing_directory_is_not_silently_defaulted() {
+        let dir = tmp_dir("directory");
+        let err = load_config_from(std::iter::once(dir)).unwrap_err();
+        assert!(err.to_string().contains("load config"));
+    }
+
+    #[test]
+    fn index_service_config_maps_watch_and_timing_policies() {
+        let config = IndexConfig {
+            watch: WatchPolicy::Poll,
+            poll_interval_secs: 7,
+            queue_cap: 1234,
+            tick_ms: 90,
+            debounce_quiet_ms: 40,
+            debounce_max_ms: 300,
+            reconcile_cadence_secs: 60,
+            l2: true,
+            video_frames: false,
+            video_asr_seconds: 11,
+            concepts: false,
+            ..IndexConfig::default()
+        };
+        let mapped = index_service_config(&config);
+        assert_eq!(
+            mapped.watch,
+            WatchMode::PollWith(std::time::Duration::from_secs(7))
+        );
+        assert_eq!(mapped.tick, std::time::Duration::from_millis(90));
+        assert_eq!(mapped.queue_cap, 1234);
+        assert!(mapped.indexer.l2);
+        assert_eq!(mapped.indexer.video_asr_seconds, 11);
+    }
+
+    #[test]
+    fn l2_lever_follows_config_or_exact_env_one() {
+        assert!(l2_enabled_with(true, None));
+        assert!(l2_enabled_with(false, Some("1".into())));
+        assert!(!l2_enabled_with(false, None));
+        assert!(!l2_enabled_with(false, Some("0".into())));
+        assert!(!l2_enabled_with(false, Some("true".into())));
     }
 }

@@ -1186,3 +1186,86 @@ mod merge_policy_tests {
         assert_eq!(candidates[0].0.first(), Some(&target));
     }
 }
+
+#[cfg(test)]
+mod open_failure_tests {
+    use super::*;
+    use std::io;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use tantivy::TantivyError;
+    use tantivy::directory::error::{Incompatibility, OpenDirectoryError, OpenReadError};
+    use tantivy::error::DataCorruption;
+
+    fn missing_io_error() -> Arc<io::Error> {
+        Arc::new(io::Error::new(io::ErrorKind::NotFound, "missing"))
+    }
+
+    fn incompatible_index() -> Incompatibility {
+        Incompatibility::CompressionMismatch {
+            library_compression_format: "lz4".into(),
+            index_compression_format: "zstd".into(),
+        }
+    }
+
+    #[test]
+    fn open_failure_error_maps_only_proven_absence_to_not_found() {
+        let path = PathBuf::from("/missing/index");
+        let cases = [
+            TantivyError::from(OpenDirectoryError::DoesNotExist(path.clone())),
+            TantivyError::from(OpenDirectoryError::wrap_io_error(
+                io::Error::new(io::ErrorKind::NotFound, "missing"),
+                path.clone(),
+            )),
+            TantivyError::from(OpenReadError::FileDoesNotExist(path.clone())),
+            TantivyError::from(OpenReadError::wrap_io_error(
+                io::Error::new(io::ErrorKind::NotFound, "missing"),
+                path.clone(),
+            )),
+            TantivyError::IoError(missing_io_error()),
+        ];
+        for case in cases {
+            let mapped = open_failure_error(case);
+            match mapped {
+                LexicalError::NotFound(message) => {
+                    assert!(
+                        message.contains("missing")
+                            || message.contains(&path.display().to_string())
+                    );
+                }
+                other => panic!("absence must map to NotFound, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn open_failure_error_preserves_corruption_and_incompatibility() {
+        let corrupt = open_failure_error(TantivyError::DataCorruption(
+            DataCorruption::comment_only("bad meta"),
+        ));
+        assert!(matches!(corrupt, LexicalError::Corrupt(_)));
+        assert!(corrupt.to_string().contains("bad meta"));
+
+        let direct = open_failure_error(TantivyError::IncompatibleIndex(incompatible_index()));
+        assert!(matches!(direct, LexicalError::VersionMismatch(_)));
+
+        let read = open_failure_error(TantivyError::from(OpenReadError::IncompatibleIndex(
+            incompatible_index(),
+        )));
+        assert!(matches!(read, LexicalError::VersionMismatch(_)));
+    }
+
+    #[test]
+    fn open_failure_error_keeps_other_failures_as_backend_errors() {
+        let not_a_directory = open_failure_error(TantivyError::from(
+            OpenDirectoryError::NotADirectory(PathBuf::from("/tmp/file")),
+        ));
+        assert!(matches!(not_a_directory, LexicalError::Backend(_)));
+
+        let permission = open_failure_error(TantivyError::from(OpenReadError::wrap_io_error(
+            io::Error::new(io::ErrorKind::PermissionDenied, "denied"),
+            PathBuf::from("/locked/meta"),
+        )));
+        assert!(matches!(permission, LexicalError::Backend(_)));
+    }
+}
