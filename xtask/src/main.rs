@@ -72,6 +72,8 @@ fn test_args(scope: &str) -> Option<&'static [&'static str]> {
             "ps-gui",
             "--lib",
             "--bins",
+            "--",
+            "--test-threads=1",
         ]),
         "integration" => Some(&[
             "cargo",
@@ -82,6 +84,8 @@ fn test_args(scope: &str) -> Option<&'static [&'static str]> {
             "--exclude",
             "ps-gui",
             "--tests",
+            "--",
+            "--test-threads=1",
         ]),
         "all" => Some(&[
             "cargo",
@@ -91,9 +95,32 @@ fn test_args(scope: &str) -> Option<&'static [&'static str]> {
             "ps-uat",
             "--exclude",
             "ps-gui",
+            "--",
+            "--test-threads=1",
         ]),
         _ => None,
     }
+}
+
+fn coverage_args() -> [&'static str; 16] {
+    [
+        "cargo",
+        "llvm-cov",
+        "--workspace",
+        "--all-features",
+        "--all-targets",
+        "--exclude",
+        "ps-uat",
+        "--exclude",
+        "ps-gui",
+        "--fail-under-lines",
+        "75",
+        "--lcov",
+        "--output-path",
+        "_tmp/coverage/lcov.info",
+        "--",
+        "--test-threads=1",
+    ]
 }
 
 fn run_checked_strings(args: &[String]) -> i32 {
@@ -341,22 +368,7 @@ fn main() {
             if prepare_tmp("coverage") != 0 {
                 1
             } else {
-                run_checked(&[
-                    "cargo",
-                    "llvm-cov",
-                    "--workspace",
-                    "--all-features",
-                    "--all-targets",
-                    "--exclude",
-                    "ps-uat",
-                    "--exclude",
-                    "ps-gui",
-                    "--fail-under-lines",
-                    "75",
-                    "--lcov",
-                    "--output-path",
-                    "_tmp/coverage/lcov.info",
-                ])
+                run_checked(&coverage_args())
             }
         }
         "clean-tmp" => clean_tmp(),
@@ -371,8 +383,8 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_FUZZ_SECONDS, FUZZ_TARGETS, MAX_FUZZ_SECONDS, fuzz_args, perf_all_args, perf_args,
-        test_args,
+        DEFAULT_FUZZ_SECONDS, FUZZ_TARGETS, MAX_FUZZ_SECONDS, coverage_args, fuzz_args,
+        perf_all_args, perf_args, test_args,
     };
 
     #[test]
@@ -384,8 +396,27 @@ mod tests {
                 assert!(args.contains(&excluded));
                 assert_eq!(args.iter().filter(|arg| **arg == excluded).count(), 1);
             }
+            assert!(
+                args.ends_with(["--", "--test-threads=1"].as_slice()),
+                "test scopes must keep process-spawning tests deterministic: {args:?}"
+            );
         }
         assert!(test_args("unknown").is_none());
+    }
+
+    #[test]
+    fn coverage_command_excludes_release_gui_and_uses_single_thread_tests() {
+        let args = coverage_args();
+        for excluded in ["ps-uat", "ps-gui"] {
+            assert!(args.contains(&excluded));
+            assert_eq!(args.iter().filter(|arg| **arg == excluded).count(), 1);
+        }
+        assert!(args.contains(&"--fail-under-lines"));
+        assert!(args.contains(&"_tmp/coverage/lcov.info"));
+        assert!(
+            args.ends_with(["--", "--test-threads=1"].as_slice()),
+            "coverage tests must avoid parallel subprocess races: {args:?}"
+        );
     }
 
     #[test]
