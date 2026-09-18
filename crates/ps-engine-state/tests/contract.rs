@@ -139,6 +139,21 @@ fn redb_backend_contract() {
 }
 
 #[test]
+fn redb_corrupt_file_is_reported() {
+    let dir = tmp_run_dir("redb-corrupt");
+    let file = dir.join("engine.redb");
+    std::fs::write(&file, vec![0xFF; 8 * 1024]).expect("write corrupt redb");
+
+    match RedbState::open(&file) {
+        Ok(_) => panic!("corrupted redb accepted"),
+        Err(err) => assert!(
+            matches!(err, StateError::Corrupt(_)),
+            "expected typed corruption, got {err:?}"
+        ),
+    }
+}
+
+#[test]
 fn journal_backend_contract() {
     let dir = tmp_run_dir("journal");
     let store = open_state_store(StateBackend::Journal, &dir).unwrap();
