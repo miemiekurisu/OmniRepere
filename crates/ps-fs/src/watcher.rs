@@ -129,17 +129,33 @@ fn normalize_event(event: &notify::Event, out: &mut Vec<WatchEvent>) {
     }
 }
 
-/// True when the path resolves inside a hidden directory (dot-prefixed any
-/// component) AND is not the root itself. The scanner skips hidden
-/// directories, so events for their contents are noise.
+/// True when a path below `root` is hidden by POSIX dot-name semantics or
+/// (on Windows) by a hidden attribute on itself or any ancestor directory.
+/// Keeping the scan and watcher filters aligned prevents hidden-file events
+/// from resurrecting entries that the scanner intentionally skips.
 pub fn hidden_below_root(root: &Path, path: &Path) -> bool {
-    path.strip_prefix(root).is_ok_and(|rel| {
-        rel.components().any(|c| {
-            c.as_os_str()
-                .to_str()
-                .is_some_and(|s| s.starts_with('.') && s != ".." && s != ".")
-        })
-    })
+    let Ok(relative) = path.strip_prefix(root) else {
+        return false;
+    };
+    let dot_hidden = relative.components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .is_some_and(|s| s.starts_with('.') && s != ".." && s != ".")
+    });
+    if dot_hidden {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let mut ancestor = root.to_path_buf();
+        for component in relative.components() {
+            ancestor.push(component.as_os_str());
+            if crate::hidden_attribute(&ancestor) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// A running watcher: sink for normalized events plus failure signaling.

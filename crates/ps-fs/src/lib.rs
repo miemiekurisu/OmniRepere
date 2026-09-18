@@ -128,15 +128,12 @@ pub fn scan_tree(
                 continue; // junctions/symlinks: never follow (cycle safety)
             }
             let file_name = file_name_lossy(&path);
-            // hidden dirs AND files are skipped wholesale (privacy default);
-            // the watcher applies the same rule so both stay consistent.
-            if file_name.starts_with('.') {
+            // Hidden dirs AND files are skipped wholesale (privacy default);
+            // event consumers apply the same rule so both stay consistent.
+            if file_name.starts_with('.') || hidden_attribute(&path) {
                 continue;
             }
             if file_type.is_dir() {
-                if hidden(&path) {
-                    continue;
-                }
                 if depth >= limits.max_depth {
                     summary.truncated = true;
                     continue;
@@ -179,9 +176,10 @@ pub fn scan_tree(
     Ok(summary)
 }
 
-/// Dot files/dirs are skipped by name; Windows hidden attribute handled by
-/// the caller's canonicalization on read_dir metadata (cheap on Windows).
-fn hidden(path: &Path) -> bool {
+/// Windows hidden-file attribute check. POSIX hidden semantics are the
+/// dot-prefix rule checked by callers; the platform attribute lookup must
+/// still be applied to files as well as directories.
+pub(crate) fn hidden_attribute(path: &Path) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -212,6 +210,16 @@ fn extension_of(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn collect(root: &Path) -> (ScanSummary, Vec<String>) {
+        let mut visitor = Collector {
+            files: Vec::new(),
+            stop_after: None,
+            seen: 0,
+        };
+        let summary = scan_tree(root, &ScanLimits::default(), &mut visitor).unwrap();
+        (summary, visitor.files)
+    }
 
     fn tmp_root(name: &str) -> PathBuf {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -331,6 +339,42 @@ mod tests {
             scan_tree(&file_path, &ScanLimits::default(), &mut visitor),
             Err(FsError::NotADirectory(_))
         ));
+    }
+
+    #[test]
+    fn scanner_skips_dot_hidden_files_and_directories() {
+        let root = tmp_root("dot-hidden");
+        fs::write(root.join("visible.txt"), b"x").unwrap();
+        fs::write(root.join(".hidden.txt"), b"x").unwrap();
+        fs::create_dir_all(root.join(".config")).unwrap();
+        fs::write(root.join(".config").join("inside.txt"), b"x").unwrap();
+
+        let (summary, files) = collect(&root);
+        assert_eq!(summary.files_visited, 1);
+        assert_eq!(files, vec!["visible.txt".to_owned()]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn scanner_skips_windows_hidden_attribute_files() {
+        use std::process::Command;
+
+        let root = tmp_root("windows-hidden");
+        fs::write(root.join("visible.txt"), b"x").unwrap();
+        let hidden = root.join("hidden.txt");
+        fs::write(&hidden, b"x").unwrap();
+        let ok = Command::new("attrib")
+            .args(["+h", &hidden.to_string_lossy()])
+            .status()
+            .is_ok_and(|status| status.success());
+        if !ok {
+            eprintln!("skip: attrib is unavailable on this Windows host");
+            return;
+        }
+
+        let (summary, files) = collect(&root);
+        assert_eq!(summary.files_visited, 1);
+        assert_eq!(files, vec!["visible.txt".to_owned()]);
     }
 
     #[test]
