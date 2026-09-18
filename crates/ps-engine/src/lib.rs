@@ -2623,20 +2623,26 @@ impl Engine {
         // 70A §5.1 (w1): matched ObjectInformation weight folds into the
         // Body field boost; lever/store/no-match all degrade to 1.0.
         content_boosts.insert(LexicalField::Body, self.concept_body_multiplier(query));
+        let cancel_for_plane = cancel.map(Arc::clone);
         let run = |coordinator: &Arc<QueryCoordinator<TantivyBackend>>,
                    request: LexicalRequest,
                    fuzzy: bool|
          -> Result<LexicalTopK, String> {
-            ps_search::deadline::run_with_deadline(ps_search::deadline::QUERY_DEADLINE_MS, {
-                let coordinator = Arc::clone(coordinator);
-                move || {
-                    if fuzzy {
-                        coordinator.execute_fuzzy(&request)
-                    } else {
-                        coordinator.execute(&request)
+            ps_search::deadline::run_with_deadline_on_cancellable(
+                ps_exec::query_pool(),
+                ps_search::deadline::QUERY_DEADLINE_MS,
+                cancel_for_plane.clone(),
+                {
+                    let coordinator = Arc::clone(coordinator);
+                    move || {
+                        if fuzzy {
+                            coordinator.execute_fuzzy(&request)
+                        } else {
+                            coordinator.execute(&request)
+                        }
                     }
-                }
-            })
+                },
+            )
             .map_err(|e| e.to_string())
             .and_then(|outcome| outcome.map_err(|e| e.to_string()))
         };

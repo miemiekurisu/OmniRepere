@@ -1,14 +1,16 @@
 //! Query deadline enforcement (authority doc: query path budget).
 //!
 //! A lexical query runs on the bounded QueryPool with a wall-clock
-//! budget. Exceeding the budget returns `Timeout` without killing the
-//! underlying work: the pool thread finishes the task in the background
-//! (bounded by the pool concurrency), so a pathological query burns at
-//! most its own budget of extra CPU while the user gets an immediate
-//! refusal instead of an unbounded wait.
+//! budget. Exceeding the budget returns `Timeout`. Work already inside a
+//! backend cannot be unsafely aborted; however, work that has not started
+//! is skipped once its budget expired, and the cancellable variant flips a
+//! cooperative token so all later stages stop. This bounds zombie work to
+//! at most one in-flight backend call per expired query.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ps_exec::query_pool;
 
@@ -57,15 +59,67 @@ where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
+    let budget = Duration::from_millis(deadline_ms.max(1));
+    let started = Instant::now();
+    let deadline = started + budget;
     let (tx, rx) = mpsc::channel();
     let submitted = pool.try_submit(move || {
+        // A task that waited past the caller's budget is no longer useful;
+        // starting it would turn a timeout into a pool-thread zombie.
+        if Instant::now() >= deadline {
+            return;
+        }
         let _ignored = tx.send(task());
     });
     if submitted.is_err() {
         return Err(DeadlineError::Overloaded);
     }
-    rx.recv_timeout(Duration::from_millis(deadline_ms.max(1)))
+    let remaining = budget.saturating_sub(started.elapsed());
+    rx.recv_timeout(remaining)
         .map_err(|_| DeadlineError::Timeout { deadline_ms })
+}
+
+/// Runs a task with both wall-clock expiry and cooperative cancellation.
+/// On timeout the supplied token is flipped so later stages stop before
+/// starting; a task queued past the deadline is skipped instead of running.
+pub fn run_with_deadline_on_cancellable<T, F>(
+    pool: &'static ps_exec::BoundedPool,
+    deadline_ms: u64,
+    cancel: Option<Arc<AtomicBool>>,
+    task: F,
+) -> Result<T, DeadlineError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let budget = Duration::from_millis(deadline_ms.max(1));
+    let started = Instant::now();
+    let deadline = started + budget;
+    let cancel_for_task = cancel.clone();
+    let (tx, rx) = mpsc::channel();
+    let submitted = pool.try_submit(move || {
+        if Instant::now() >= deadline || cancelled(&cancel_for_task) {
+            return;
+        }
+        let _ignored = tx.send(task());
+    });
+    if submitted.is_err() {
+        return Err(DeadlineError::Overloaded);
+    }
+    let remaining = budget.saturating_sub(started.elapsed());
+    rx.recv_timeout(remaining)
+        .inspect_err(|_| {
+            if let Some(token) = &cancel {
+                token.store(true, Ordering::SeqCst);
+            }
+        })
+        .map_err(|_| DeadlineError::Timeout { deadline_ms })
+}
+
+fn cancelled(cancel: &Option<Arc<AtomicBool>>) -> bool {
+    cancel
+        .as_ref()
+        .is_some_and(|token| token.load(Ordering::SeqCst))
 }
 
 #[cfg(test)]
@@ -114,6 +168,37 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "task vanished");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn cancellable_timeout_flips_cooperative_token() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let outcome =
+            run_with_deadline_on_cancellable(query_pool(), 10, Some(Arc::clone(&cancel)), || {
+                std::thread::sleep(Duration::from_millis(300));
+                1u8
+            });
+        assert!(matches!(
+            outcome,
+            Err(DeadlineError::Timeout { deadline_ms: 10 })
+        ));
+        assert!(cancel.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn pre_cancelled_task_is_not_executed() {
+        let cancel = Arc::new(AtomicBool::new(true));
+        let executed = Arc::new(AtomicUsize::new(0));
+        let task_executed = Arc::clone(&executed);
+        let outcome = run_with_deadline_on_cancellable(query_pool(), 50, Some(cancel), move || {
+            task_executed.fetch_add(1, Ordering::SeqCst);
+            1u8
+        });
+        assert!(matches!(
+            outcome,
+            Err(DeadlineError::Timeout { deadline_ms: 50 })
+        ));
+        assert_eq!(executed.load(Ordering::SeqCst), 0);
     }
 
     #[test]
