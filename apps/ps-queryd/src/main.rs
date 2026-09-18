@@ -90,7 +90,6 @@ fn should_serve_locally(request: &Request) -> bool {
             | Request::Status
             | Request::Capabilities
             | Request::ListRoots
-            | Request::IndexStatus
             | Request::Search { .. }
             | Request::SearchFiltered { .. }
             | Request::SearchPage { .. }
@@ -143,7 +142,6 @@ mod tests {
             Request::Status,
             Request::Capabilities,
             Request::ListRoots,
-            Request::IndexStatus,
             Request::Search {
                 query: "query".into(),
                 top_k: 1,
@@ -240,6 +238,7 @@ mod tests {
                 label: String::new(),
             },
             Request::RemoveRoot { id: 1 },
+            Request::IndexStatus,
             Request::SetRoot {
                 id: 1,
                 enabled: true,
