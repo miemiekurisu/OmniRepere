@@ -836,4 +836,16 @@ mod tests {
         assert!(decode_to_mono_f32(&path, 0, 100).is_err(), "rate 0");
         assert!(decode_to_mono_f32(&path, 16_000, 0).is_err(), "cap 0");
     }
+
+    #[test]
+    fn audio_error_display_is_stable() {
+        assert_eq!(
+            AudioError::Unreadable.to_string(),
+            "audio container unreadable"
+        );
+        assert_eq!(
+            AudioError::Io(std::io::ErrorKind::PermissionDenied).to_string(),
+            "audio io error: PermissionDenied"
+        );
+    }
 }

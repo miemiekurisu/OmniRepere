@@ -1356,4 +1356,40 @@ mod tests {
         std::fs::remove_file(dir.join("film.zh.srt")).unwrap();
         assert!(read_sidecar_cues(&video, SUBTITLE_TEXT_BUDGET_BYTES).is_none());
     }
+
+    #[test]
+    fn subtitle_error_display_is_stable() {
+        assert_eq!(
+            SubtitleError::Missing.to_string(),
+            "subtitle source missing"
+        );
+        assert_eq!(
+            SubtitleError::Unreadable.to_string(),
+            "subtitle extraction failed"
+        );
+        assert_eq!(
+            SubtitleError::Oversize.to_string(),
+            format!("subtitle text exceeds the {SUBTITLE_TEXT_BUDGET_BYTES}-byte budget")
+        );
+    }
+
+    #[test]
+    fn sidecar_paths_empty_without_stem_or_parent() {
+        assert!(sidecar_paths(Path::new("/")).is_empty());
+    }
+
+    #[test]
+    fn lexical_normalization_drops_current_and_pops_parent() {
+        let path = Path::new("/a/./b/../c");
+        assert_eq!(lexically_normalized(path), PathBuf::from("/a/c"));
+    }
+
+    #[test]
+    fn read_sidecar_lines_ignores_directory_candidates() {
+        let dir = tmp_dir("sidecar-directory");
+        let video = dir.join("film.mkv");
+        std::fs::write(&video, b"not a video").unwrap();
+        std::fs::create_dir(dir.join("film.srt")).unwrap();
+        assert!(read_sidecar_lines(&video, SUBTITLE_TEXT_BUDGET_BYTES).is_none());
+    }
 }

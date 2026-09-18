@@ -1634,4 +1634,26 @@ mod tests {
         assert!(header.capture_ms.is_some());
         assert_eq!(header.gps_lat_e7, Some(-310_416_667));
     }
+
+    #[test]
+    fn photo_error_display_is_stable() {
+        let io = std::io::Error::new(std::io::ErrorKind::NotFound, "gone");
+        assert_eq!(PhotoError::Io(io).to_string(), "photo io: gone");
+        assert_eq!(
+            PhotoError::Unsupported.to_string(),
+            "unsupported photo container"
+        );
+        assert_eq!(
+            PhotoError::Skipped.to_string(),
+            "photo decode skipped by policy"
+        );
+        assert_eq!(
+            PhotoError::TooLarge(42).to_string(),
+            "photo decode refused: 42 pixels above policy"
+        );
+        assert_eq!(
+            PhotoError::Encode("bad jpeg".into()).to_string(),
+            "photo encode failed: bad jpeg"
+        );
+    }
 }
