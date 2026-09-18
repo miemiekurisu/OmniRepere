@@ -742,6 +742,12 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// EngineState prefix → bounded batched applies. Consumes the runtime
     /// reconcile sources on start; the persisted flag clears only when the
     /// whole pass succeeded.
+    ///
+    /// A scan capped by `ScanLimits` or denied access to a subtree is still
+    /// allowed to add/update files it actually saw, but it MUST NOT tombstone
+    /// state rows it never reached. Removal remains deferred to a complete
+    /// scan; otherwise an oversized root or locked directory could delete
+    /// live index rows merely because part of the tree was unreadable.
     pub fn reconcile(&self) -> Result<ReconcileReport, String> {
         self.reconcile_requested.store(false, Ordering::SeqCst);
         if let Ok(mut pending) = self.pending.lock() {
@@ -775,21 +781,49 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 Err(e) => return Err(format!("reconcile scan failed: {e}")),
             }
         }
+        // An empty, uncapped, unimpeded scan establishes the full root
+        // frontier. Anything else may omit arbitrary state rows, so negative
+        // proof ("not scanned therefore deleted") is unavailable.
+        let scan_complete = !truncated && permission_denied == 0;
         rows.sort_unstable_by_key(|(row, _)| row.object_id);
 
         let (diff, deleted) = self
-            .diff_against_state(&rows)
+            .diff_against_state(&rows, scan_complete)
             .map_err(|e| format!("engine state diff failed: {e}"))?;
+        // The plan distinguishes new files from modifications. A complete scan
+        // derives the exact total directly; an incomplete one can only safely
+        // add newly proven files while retaining unvisited rows.
+        let new_files = u64::try_from(
+            diff.upserts
+                .iter()
+                .filter(|plan| plan.old.is_none())
+                .count(),
+        )
+        .unwrap_or(u64::MAX);
         self.apply_removes(&diff.removes)
             .map_err(|e| format!("apply removes failed: {e}"))?;
         let upserted = self
             .apply_upserts(diff.upserts.into_iter())
             .map_err(|e| format!("apply upserts failed: {e}"))?;
 
-        self.indexed_files.store(
-            u64::try_from(rows.len()).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
+        if scan_complete {
+            self.indexed_files.store(
+                u64::try_from(rows.len()).unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
+        } else {
+            let previous = self.indexed_files.load(Ordering::Relaxed);
+            self.indexed_files
+                .store(previous.saturating_add(new_files), Ordering::Relaxed);
+            tracing::warn!(
+                root = self.root_id,
+                path = %self.root_path.display(),
+                files_seen = rows.len(),
+                truncated,
+                permission_denied,
+                "reconcile removed nothing: scan was incomplete; retaining unvisited state rows"
+            );
+        }
         match state_get_root(self.state.as_ref(), self.root_id) {
             Ok(Some(root)) if root.needs_reconcile => {
                 state_set_root(
@@ -806,7 +840,9 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         }
         // Cadence re-arm happens only after a fully successful pass: a
         // failed reconcile retries via the flags/route above instead of
-        // silently restarting the sweep window (doc §12.3).
+        // silently restarting the sweep window (doc §12.3). An incomplete but
+        // otherwise successful pass also re-arms; otherwise the deterministic
+        // scan cap would turn every maintenance tick into another full scan.
         if let Ok(mut last) = self.last_reconcile.lock() {
             *last = std::time::Instant::now();
         }
@@ -1240,9 +1276,15 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
 
     /// Merge-join: scan rows (sorted ascending by object id) against the
     /// sorted per-root EngineState prefix — O(n), chunked state reads,
-    /// bounded by DIFF_CHUNK_ROWS rows in memory. Returns the plan and the
-    /// tombstone count.
-    fn diff_against_state(&self, rows: &[(ScanRow, PathBuf)]) -> Result<(Diff, u64), StateError> {
+    /// bounded by DIFF_CHUNK_ROWS rows in memory. `collect_removes` is true
+    /// only for a complete scan; incomplete scans advance the state cursor
+    /// without turning unvisited rows into tombstones. Returns the plan and
+    /// the tombstone count.
+    fn diff_against_state(
+        &self,
+        rows: &[(ScanRow, PathBuf)],
+        collect_removes: bool,
+    ) -> Result<(Diff, u64), StateError> {
         let mut diff = Diff {
             upserts: Vec::new(),
             removes: Vec::new(),
@@ -1251,14 +1293,18 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         let mut scan = ChunkedScan::new(self.state.as_ref(), self.root_id, DIFF_CHUNK_ROWS)?;
         let mut state = scan.next_row()?;
         for (row, path) in rows {
-            // tombstone every state row strictly before this scan row
+            // With a complete scan, every state row strictly before this scan
+            // row was proven absent. With an incomplete scan, advance past it
+            // while preserving the row and its index projections.
             while let Some((obj, rec)) = state {
                 if obj < row.object_id {
-                    diff.removes.push(PlanRemove {
-                        object_id: obj,
-                        seg_count: rec.seg_count,
-                    });
-                    deleted += 1;
+                    if collect_removes {
+                        diff.removes.push(PlanRemove {
+                            object_id: obj,
+                            seg_count: rec.seg_count,
+                        });
+                        deleted += 1;
+                    }
                     state = scan.next_row()?;
                 } else {
                     break;
@@ -1288,13 +1334,15 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 old: None,
             });
         }
-        while let Some((obj, rec)) = state {
-            diff.removes.push(PlanRemove {
-                object_id: obj,
-                seg_count: rec.seg_count,
-            });
-            deleted += 1;
-            state = scan.next_row()?;
+        if collect_removes {
+            while let Some((obj, rec)) = state {
+                diff.removes.push(PlanRemove {
+                    object_id: obj,
+                    seg_count: rec.seg_count,
+                });
+                deleted += 1;
+                state = scan.next_row()?;
+            }
         }
         Ok((diff, deleted))
     }
@@ -3263,6 +3311,49 @@ mod tests {
         }
     );
 
+    #[cfg(unix)]
+    timed_test!(reconcile_permission_denied_defers_all_removes, 10, {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tmp_dir("reconcile-denied-removes", "root");
+        let open = write_file(&root, "open.txt", "open body");
+        let locked = root.join("locked");
+        std::fs::create_dir(&locked).expect("locked dir");
+        let hidden = write_file(&locked, "hidden.txt", "hidden body");
+        let indexer = make_indexer("reconcile-denied-removes", &root);
+        indexer.reconcile().expect("baseline indexes both files");
+        assert_eq!(state_file_count(&indexer), 2);
+
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        let report = indexer
+            .reconcile()
+            .expect("denied subtree degrades instead of failing the scan");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))
+            .expect("restore permissions");
+
+        assert_eq!(report.permission_denied, 1);
+        assert_eq!(report.files_seen, 1);
+        assert_eq!(
+            report.deleted, 0,
+            "a denied subtree is unvisited, not proven deleted"
+        );
+        assert_eq!(state_file_count(&indexer), 2);
+        assert!(
+            indexer
+                .textstore
+                .exists(ContentId(path_object_id(&hidden)))
+                .unwrap(),
+            "hidden file's body stays until a complete scan proves removal"
+        );
+        assert!(
+            indexer
+                .textstore
+                .exists(ContentId(path_object_id(&open)))
+                .unwrap(),
+            "the visited file remains indexed"
+        );
+    });
+
     timed_test!(process_pending_reports_reconcile, 5, {
         let root = tmp_dir("pending-report", "root");
         let indexer = make_indexer("pending-report", &root);
@@ -3401,6 +3492,54 @@ mod tests {
         );
         assert_eq!(state_file_count(&indexer), 1, "state row removed");
     });
+
+    timed_test!(
+        reconcile_scan_cap_defers_all_removes_until_complete_scan,
+        30,
+        {
+            let root = tmp_dir("reconcile-scan-cap", "root");
+            let doomed = write_file(&root, "doomed.txt", "doomed body");
+            write_file(&root, "visible.txt", "visible body");
+            write_file(&root, "unvisited.txt", "unvisited body");
+            let mut indexer = make_indexer("reconcile-scan-cap", &root);
+            indexer.reconcile().expect("full baseline reconcile");
+            let doomed_id = path_object_id(&doomed);
+            assert_eq!(state_file_count(&indexer), 3);
+
+            std::fs::remove_file(&doomed).expect("delete one file");
+            indexer.config.scan.max_files = 1;
+            let report = indexer
+                .reconcile()
+                .expect("capped reconcile still indexes what it saw");
+            assert!(report.truncated, "max_files=1 must report truncation");
+            assert_eq!(report.files_seen, 1);
+            assert_eq!(
+                report.deleted, 0,
+                "unseen state rows are not deletion proof"
+            );
+            assert_eq!(state_file_count(&indexer), 3);
+            assert!(
+                indexer.textstore.exists(ContentId(doomed_id)).unwrap(),
+                "capped pass must retain the body of an unvisited row"
+            );
+            assert_eq!(
+                indexer.indexed_files(),
+                3,
+                "incomplete scan must not replace the exact count with its partial row count"
+            );
+
+            indexer.config.scan.max_files = 3;
+            let report = indexer
+                .reconcile()
+                .expect("complete reconcile resumes tombstoning");
+            assert!(!report.truncated);
+            assert_eq!(report.files_seen, 2);
+            assert_eq!(report.deleted, 1);
+            assert_eq!(state_file_count(&indexer), 2);
+            assert_eq!(indexer.indexed_files(), 2);
+            assert!(!indexer.textstore.exists(ContentId(doomed_id)).unwrap());
+        }
+    );
 
     timed_test!(
         reconcile_tombstone_content_when_file_renamed_to_binary_ext,
