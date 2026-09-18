@@ -45,6 +45,44 @@ fn engine_error(err: impl std::fmt::Display) -> LexicalError {
     LexicalError::Backend(err.to_string())
 }
 
+/// Maps index-open failures into the error taxonomy used by cross-process
+/// mirrors. Only proven absence may be treated as "not indexed yet"; corrupt
+/// and incompatible indexes must remain visible to the caller.
+fn open_failure_error(err: tantivy::TantivyError) -> LexicalError {
+    use tantivy::directory::error::{OpenDirectoryError, OpenReadError};
+
+    match &err {
+        tantivy::TantivyError::OpenDirectoryError(OpenDirectoryError::DoesNotExist(path)) => {
+            LexicalError::NotFound(path.display().to_string())
+        }
+        tantivy::TantivyError::OpenDirectoryError(OpenDirectoryError::IoError {
+            io_error,
+            directory_path,
+        }) if io_error.kind() == std::io::ErrorKind::NotFound => {
+            LexicalError::NotFound(directory_path.display().to_string())
+        }
+        tantivy::TantivyError::OpenReadError(OpenReadError::FileDoesNotExist(path)) => {
+            LexicalError::NotFound(path.display().to_string())
+        }
+        tantivy::TantivyError::OpenReadError(OpenReadError::IoError { io_error, filepath })
+            if io_error.kind() == std::io::ErrorKind::NotFound =>
+        {
+            LexicalError::NotFound(filepath.display().to_string())
+        }
+        tantivy::TantivyError::IoError(io_error)
+            if io_error.kind() == std::io::ErrorKind::NotFound =>
+        {
+            LexicalError::NotFound(io_error.to_string())
+        }
+        tantivy::TantivyError::DataCorruption(_) => LexicalError::Corrupt(err.to_string()),
+        tantivy::TantivyError::IncompatibleIndex(_)
+        | tantivy::TantivyError::OpenReadError(OpenReadError::IncompatibleIndex(_)) => {
+            LexicalError::VersionMismatch(err.to_string())
+        }
+        _ => engine_error(err),
+    }
+}
+
 const MERGE_MIN_SEGMENTS: usize = 4;
 const MERGE_MAX_CANDIDATE_SEGMENTS: usize = 8;
 const MERGE_MAX_CANDIDATE_DOCS: u32 = 50_000;
@@ -302,7 +340,7 @@ fn ensure_schema_matches(stored: &Schema, holder: &SchemaHolder) -> LexicalResul
         // this tantivy release returns `&str` (panics on unknown field —
         // holder ids come from THIS build, so the slot always exists)
         if stored.get_field_name(field) != expected {
-            return Err(LexicalError::Backend(format!(
+            return Err(LexicalError::VersionMismatch(format!(
                 "stored index schema incompatible with this build (expected field `{expected}` at its slot; likely an older search-schema without the 4C `section` field) — rebuild/reindex required"
             )));
         }
@@ -608,9 +646,9 @@ impl TantivyBackend {
     /// semantics. Fails on schema mismatch like a normal open.
     pub fn open_read_only(dir: &Path) -> LexicalResult<Self> {
         let (_schema, holder) = build_schema();
-        let index =
-            Index::open(tantivy::directory::MmapDirectory::open(dir).map_err(engine_error)?)
-                .map_err(engine_error)?;
+        let directory = tantivy::directory::MmapDirectory::open(dir)
+            .map_err(|e| open_failure_error(tantivy::TantivyError::OpenDirectoryError(e)))?;
+        let index = Index::open(directory).map_err(open_failure_error)?;
         ensure_schema_matches(&index.schema(), &holder)?;
         register_tokenizers(&index);
         let reader = index
@@ -629,14 +667,16 @@ impl TantivyBackend {
     }
 
     /// Query-plane open with dirty-read fallback (ADR-EXEC-002 §2): a
-    /// mirror dir the ingest process has not created yet must NOT kill the
-    /// query daemon — fall back to an in-memory empty index with the same
-    /// schema so queries answer "nothing indexed yet". The filesystem is
-    /// never written from the query side (ownership stays with ingest).
+    /// mirror dir or meta file the ingest process has not created yet must
+    /// NOT kill the query daemon — fall back to an in-memory empty index with
+    /// the same schema so queries answer "nothing indexed yet". Corruption and
+    /// version/schema mismatches are NOT hidden by this fallback; they must
+    /// surface so the query daemon never reports a stale/empty result as truth.
     pub fn open_read_only_or_empty(dir: &Path) -> LexicalResult<Self> {
         match Self::open_read_only(dir) {
             Ok(backend) => Ok(backend),
-            Err(_) => Self::open_empty_in_memory(),
+            Err(LexicalError::NotFound(_)) => Self::open_empty_in_memory(),
+            Err(err) => Err(err),
         }
     }
 
@@ -768,11 +808,9 @@ fn queue_op(writer: &mut IndexWriter, schema: &SchemaHolder, op: &IndexOp) -> Le
 impl SearchBackend for TantivyBackend {
     fn open(dir: &Path) -> LexicalResult<Self> {
         let (schema, holder) = build_schema();
-        let index = Index::open_or_create(
-            tantivy::directory::MmapDirectory::open(dir).map_err(engine_error)?,
-            schema,
-        )
-        .map_err(engine_error)?;
+        let directory = tantivy::directory::MmapDirectory::open(dir)
+            .map_err(|e| open_failure_error(tantivy::TantivyError::OpenDirectoryError(e)))?;
+        let index = Index::open_or_create(directory, schema).map_err(open_failure_error)?;
         ensure_schema_matches(&index.schema(), &holder)?;
         register_tokenizers(&index);
         let mut writer = index
@@ -1033,6 +1071,10 @@ mod schema_guard_tests {
         let (_ours, holder) = build_schema();
         let err = ensure_schema_matches(&old, &holder)
             .expect_err("missing section slot must be rejected");
+        assert!(
+            matches!(err, LexicalError::VersionMismatch(_)),
+            "schema drift must be typed: {err:?}"
+        );
         assert!(
             err.to_string().contains("schema incompatible"),
             "typed guard message: {err}"

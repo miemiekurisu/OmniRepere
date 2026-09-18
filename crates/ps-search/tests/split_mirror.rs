@@ -5,7 +5,9 @@
 
 use std::path::Path;
 
-use ps_search::{IndexOp, LexicalRequest, ObjectId, SearchBackend, SearchDoc, TantivyBackend};
+use ps_search::{
+    IndexOp, LexicalError, LexicalRequest, ObjectId, SearchBackend, SearchDoc, TantivyBackend,
+};
 use std::collections::HashMap;
 
 fn tmp_dir(name: &str) -> std::path::PathBuf {
@@ -226,4 +228,94 @@ fn read_only_or_empty_existing_dir_sees_later_commit() {
         "warm mirror must follow writer commits via per-call reload"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_only_or_empty_existing_empty_dir_opens_empty_ram_mirror() {
+    let dir = tmp_dir("empty-existing-dir");
+    assert!(dir.exists() && dir.is_dir());
+    assert!(std::fs::read_dir(&dir).expect("empty dir").next().is_none());
+
+    let backend = TantivyBackend::open_read_only_or_empty(&dir).expect("empty dir fallback");
+    let request = LexicalRequest {
+        query: "anything".to_owned(),
+        top_k: 10,
+        boosts: HashMap::new(),
+        filters: Vec::new(),
+    };
+    assert_eq!(
+        backend.search(&request).expect("empty search").hits.len(),
+        0
+    );
+    assert!(
+        std::fs::read_dir(&dir)
+            .expect("dir still readable")
+            .next()
+            .is_none(),
+        "the empty fallback must not materialize files in the query-owned path"
+    );
+}
+
+#[test]
+fn read_only_or_empty_corrupt_meta_is_not_hidden_as_empty() {
+    let dir = tmp_dir("corrupt-meta");
+    {
+        let writer = TantivyBackend::open(&dir).expect("writer opens");
+        let mut fields = HashMap::new();
+        fields.insert(
+            ps_search::LexicalField::Body,
+            "must not disappear".to_owned(),
+        );
+        writer
+            .apply_batch(&[IndexOp::Upsert(SearchDoc {
+                object_id: ObjectId(0x7700_0000_0004),
+                parent_object_id: None,
+                fields,
+            })])
+            .expect("commit creates meta");
+    }
+
+    std::fs::write(dir.join("meta.json"), vec![0xff, 0xff]).expect("corrupt meta");
+    let result = TantivyBackend::open_read_only_or_empty(&dir);
+    let Err(err) = result else {
+        panic!("corruption must not become an empty result");
+    };
+    assert!(
+        matches!(err, LexicalError::Corrupt(_)),
+        "expected typed corruption, got {err:?}"
+    );
+}
+
+#[test]
+fn read_only_or_empty_schema_drift_is_not_hidden_as_empty() {
+    let dir = tmp_dir("schema-drift");
+    {
+        let writer = TantivyBackend::open(&dir).expect("writer opens");
+        let mut fields = HashMap::new();
+        fields.insert(
+            ps_search::LexicalField::Body,
+            "schema drift sentinel".to_owned(),
+        );
+        writer
+            .apply_batch(&[IndexOp::Upsert(SearchDoc {
+                object_id: ObjectId(0x7700_0000_0005),
+                parent_object_id: None,
+                fields,
+            })])
+            .expect("commit creates schema");
+    }
+
+    let meta_path = dir.join("meta.json");
+    let meta = std::fs::read_to_string(&meta_path).expect("meta readable");
+    assert!(meta.contains("object_id"), "unexpected meta shape: {meta}");
+    std::fs::write(&meta_path, meta.replace("object_id", "legacy_object_id")).expect("drift meta");
+
+    let result = TantivyBackend::open_read_only_or_empty(&dir);
+    let Err(err) = result else {
+        panic!("schema drift must not become an empty result");
+    };
+    assert!(
+        matches!(err, LexicalError::VersionMismatch(_)),
+        "expected typed version/schema mismatch, got {err:?}"
+    );
 }

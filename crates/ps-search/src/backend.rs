@@ -30,6 +30,12 @@ pub enum LexicalError {
     TopKTooLarge(usize),
     #[error("batch of {0} ops exceeds MAX_BATCH_OPS {MAX_BATCH_OPS}")]
     BatchTooLarge(usize),
+    #[error("lexical backend path not found: {0}")]
+    NotFound(String),
+    #[error("lexical backend data corrupted: {0}")]
+    Corrupt(String),
+    #[error("lexical backend version/schema mismatch: {0}")]
+    VersionMismatch(String),
     #[error("backend error: {0}")]
     Backend(String),
 }
