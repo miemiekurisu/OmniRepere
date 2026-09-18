@@ -874,4 +874,37 @@ mod tests {
         let ready = d.ready();
         assert!(!ready, "no server on port 1");
     }
+
+    #[test]
+    fn open_vlm_reports_spawn_or_startup_failure_without_hanging() {
+        let mut cfg = file_like_cfg();
+        cfg.exe = std::env::current_exe().expect("test executable exists");
+        cfg.startup_deadline_secs = 1;
+        let Err(err) = open_vlm(VlmEngineKind::LlamaServer(cfg)) else {
+            panic!("non-llama-server executable must fail to open the VLM lane");
+        };
+        assert!(matches!(err, ModelError::Runtime(_)));
+        let message = err.to_string();
+        assert!(
+            message.contains("spawn") || message.contains("startup failed"),
+            "unexpected vlm open failure: {message}"
+        );
+    }
+
+    #[test]
+    fn tail_snapshot_is_lossy_and_poison_safe() {
+        let tail = Arc::new(Mutex::new(Vec::from("stderr 你好".as_bytes())));
+        assert_eq!(tail_snapshot(&tail), "stderr 你好");
+
+        let poisoned = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let worker = {
+            let tail = Arc::clone(&poisoned);
+            std::thread::spawn(move || {
+                let _guard = tail.lock().unwrap();
+                panic!("poison stderr tail");
+            })
+        };
+        let _ = worker.join();
+        assert_eq!(tail_snapshot(&poisoned), "stderr tail poisoned");
+    }
 }
