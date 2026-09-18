@@ -201,6 +201,10 @@ pub struct IndexerConfig {
     pub audio_metadata: bool,
     /// Batch 2E video facts (ffprobe child per file) on/off.
     pub video_metadata: bool,
+    /// Batch 2F content-group coordinator: engine-shared writer that
+    /// maintains identical-content group rows. `None` (test-only paths)
+    /// keeps ingest running with grouping disabled.
+    pub content_groups: Option<std::sync::Arc<crate::content_group::ContentGroupCoordinator>>,
     /// 3D photo OCR plane on/off (ADR-MODEL-002). Effective only when the
     /// engine handed in a ModelPlane with a live OCR session; photos
     /// degrade to metadata-only otherwise.
@@ -287,6 +291,7 @@ impl Default for IndexerConfig {
             speech_index: true,
             photo_heavy_async: false,
             heavy: None,
+            content_groups: None,
             // Calibration floor (ADR-MODEL-002): real content lines read at
             // 0.945+ after rescue; decor/det-noise lines sit below 0.9.
             ocr_min_line_conf: 0.5,
@@ -467,6 +472,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     .video_asr_seconds
                     .min(ps_media::track::TRACK_MAX_SECONDS_CEILING),
                 concepts: config.concepts,
+                content_groups: config.content_groups.clone(),
                 photo_heavy_async: config.photo_heavy_async,
                 heavy: config.heavy.clone(),
             },
@@ -1321,6 +1327,9 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         // stale ledger row that the next rescan overwrite fixes.
         let mut concept_rows: Vec<(u64, Vec<ps_concepts::ConceptHit>)> = Vec::new();
         let mut heavy_state_rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        // Batch 2F: identical-content membership deltas accumulated per
+        // chunk and applied after the chunk's state commit succeeds.
+        let mut group_deltas: Vec<crate::content_group::GroupDelta> = Vec::new();
         let mut in_flight_bytes: u64 = 0;
         let mut applied = 0u64;
         for plan in upserts {
@@ -1356,6 +1365,15 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 file_key(self.root_id, plan.object_id),
                 record.encode().to_vec(),
             ));
+            // Batch 2F: membership follows the confirmed digest. The old
+            // identity is re-read (the row builder only reads it on the
+            // reuse path) so a re-hash moves the file out of the old group
+            // and into the new one in the same delta batch.
+            let old_hash =
+                crate::identity::identity_get(self.state.as_ref(), self.root_id, plan.object_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|identity| identity.hash);
             let (id_key, id_record) = self.identity_row(
                 &plan,
                 plan.old.as_ref(),
@@ -1363,7 +1381,33 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 photo_frame,
                 video_phashes.as_deref(),
             );
+            let new_hash = crate::identity::IdentityRecord::decode(&id_record)
+                .ok()
+                .and_then(|identity| identity.hash);
             state_rows.push((id_key, id_record));
+            match (old_hash, new_hash) {
+                (Some(old), Some(new)) if old != new => {
+                    group_deltas.push(crate::content_group::GroupDelta::Leave {
+                        hash: old,
+                        member: (self.root_id, plan.object_id),
+                    });
+                    group_deltas.push(crate::content_group::GroupDelta::Join(
+                        crate::content_group::ConfirmedMember {
+                            hash: new,
+                            member: (self.root_id, plan.object_id),
+                        },
+                    ));
+                }
+                (None, Some(new)) => {
+                    group_deltas.push(crate::content_group::GroupDelta::Join(
+                        crate::content_group::ConfirmedMember {
+                            hash: new,
+                            member: (self.root_id, plan.object_id),
+                        },
+                    ));
+                }
+                _ => {}
+            }
             if obj_ops.len() >= self.config.ingest_chunk_ops
                 || content_ops.len() >= self.config.ingest_chunk_ops
                 || in_flight_bytes >= self.config.extract_budget_bytes
@@ -1374,6 +1418,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     &mut state_rows,
                     &mut text_ops,
                     &mut concept_rows,
+                    &mut group_deltas,
                 )?;
             }
         }
@@ -1383,6 +1428,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             &mut state_rows,
             &mut text_ops,
             &mut concept_rows,
+            &mut group_deltas,
         )?;
         Ok(applied)
     }
@@ -2510,6 +2556,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         state_rows: &mut Vec<(Vec<u8>, Vec<u8>)>,
         text_ops: &mut Vec<(ContentId, TextOutcome)>,
         concept_rows: &mut Vec<(u64, Vec<ps_concepts::ConceptHit>)>,
+        group_deltas: &mut Vec<crate::content_group::GroupDelta>,
     ) -> Result<(), String> {
         apply_bounded(self.object_backend.as_ref(), obj_ops, "object index")?;
         apply_bounded(self.content_backend.as_ref(), content_ops, "content index")?;
@@ -2534,6 +2581,17 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             self.state
                 .put_batch(state_rows)
                 .map_err(|e| format!("engine state apply: {e}"))?;
+        }
+        // Batch 2F: group membership follows a SUCCESSFUL state commit —
+        // a failed flush leaves the old group memberships in place, and
+        // the next pass's delta batch (re-derived from old identity) heals
+        // any drift. Coordinator is engine-shared: grouped writes stay
+        // consistent across concurrent root runtimes.
+        if !group_deltas.is_empty()
+            && let Some(groups) = self.config.content_groups.as_ref()
+        {
+            groups.apply(self.state.as_ref(), group_deltas);
+            group_deltas.clear();
         }
         // 70A §5.1 ledger writes follow the index commit. A store failure
         // costs that photo's ledger row only (degrade + count, never a
@@ -2569,6 +2627,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             let mut obj_ops: Vec<IndexOp> = Vec::with_capacity(block.len());
             let mut content_ops: Vec<IndexOp> = Vec::new();
             let mut state_keys: Vec<Vec<u8>> = Vec::with_capacity(block.len());
+            let mut group_deltas = Vec::new();
             for plan in block {
                 obj_ops.push(IndexOp::Delete(ObjectId(plan.object_id)));
                 let stale = plan
@@ -2605,7 +2664,21 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     }
                 }
                 state_keys.push(file_key(self.root_id, plan.object_id));
-                state_keys.push(crate::identity::identity_key(self.root_id, plan.object_id));
+                let identity_key = crate::identity::identity_key(self.root_id, plan.object_id);
+                if self.config.content_groups.is_some()
+                    && let Ok(Some(identity)) = crate::identity::identity_get(
+                        self.state.as_ref(),
+                        self.root_id,
+                        plan.object_id,
+                    )
+                    && let Some(hash) = identity.hash
+                {
+                    group_deltas.push(crate::content_group::GroupDelta::Leave {
+                        hash,
+                        member: (self.root_id, plan.object_id),
+                    });
+                }
+                state_keys.push(identity_key);
                 state_keys.push(crate::state::heavy_pending_key(
                     self.root_id,
                     plan.object_id,
@@ -2623,6 +2696,11 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             self.state
                 .remove_batch(&state_keys)
                 .map_err(|e| format!("engine state remove: {e}"))?;
+            if !group_deltas.is_empty()
+                && let Some(groups) = self.config.content_groups.as_ref()
+            {
+                groups.apply(self.state.as_ref(), &group_deltas);
+            }
             // 70A §5.1: the ledger rows share the object lifecycle. Same
             // degrade-and-count contract as the upsert path — misses are
             // no-ops, failures never fail the removal flush.
@@ -3776,6 +3854,250 @@ mod tests {
             .is_empty()
         );
     });
+
+    fn make_group_indexer(
+        name: &str,
+        root: &Path,
+        root_id: u64,
+        state: std::sync::Arc<dyn EngineStateStore>,
+        groups: std::sync::Arc<crate::content_group::ContentGroupCoordinator>,
+    ) -> Indexer<ObjBackend, ContentBackend> {
+        let dir = tmp_dir("ps-engine-content-group", name);
+        let textstore: Arc<dyn TextStore> =
+            Arc::new(FileTextStore::open(dir.join("textstore"), 64 * 1024 * 1024).expect("ts"));
+        Indexer::new(
+            root_id,
+            root.to_path_buf(),
+            Arc::new(ObjBackend::open(Path::new(":memory:")).expect("object backend")),
+            Arc::new(ContentBackend::open(Path::new(":memory:")).expect("content backend")),
+            state,
+            textstore,
+            IndexerConfig {
+                debounce_quiet: std::time::Duration::from_millis(50),
+                debounce_max: std::time::Duration::from_millis(200),
+                content_groups: Some(groups),
+                ..IndexerConfig::default()
+            },
+            None,
+            None,
+            None,
+        )
+    }
+
+    fn decode_group_row(
+        store: &dyn EngineStateStore,
+        hash: &crate::identity::Hash,
+    ) -> Option<crate::content_group::ContentGroupRow> {
+        store
+            .get(&crate::content_group::content_group_key(hash))
+            .expect("group row get")
+            .and_then(|bytes| crate::content_group::ContentGroupRow::decode(&bytes))
+    }
+
+    fn has_member_pointer(store: &dyn EngineStateStore, object_id: u64) -> bool {
+        store
+            .get(&crate::content_group::member_pointer_key(object_id))
+            .expect("pointer get")
+            .is_some()
+    }
+
+    timed_test!(
+        content_group_rows_are_written_on_confirmed_hash_upsert,
+        30,
+        {
+            let root = tmp_dir("content-group-upsert", "root");
+            let a = write_file(&root, "dup-a.txt", "cross-root duplicate payload");
+            let b = write_file(&root, "dup-b.txt", "cross-root duplicate payload");
+            let solo = write_file(&root, "solo.txt", "different payload");
+            let state: std::sync::Arc<dyn EngineStateStore> = std::sync::Arc::from(
+                open_state_store(
+                    StateBackend::Redb,
+                    &tmp_dir("content-group-upsert", "state"),
+                )
+                .expect("state store opens"),
+            );
+            let groups = std::sync::Arc::new(crate::content_group::ContentGroupCoordinator::new());
+            let indexer = make_group_indexer(
+                "writer",
+                &root,
+                1,
+                std::sync::Arc::clone(&state),
+                std::sync::Arc::clone(&groups),
+            );
+
+            indexer.enqueue(&[
+                (a.clone(), PendingKind::Touch),
+                (b.clone(), PendingKind::Touch),
+                (solo.clone(), PendingKind::Touch),
+            ]);
+            wait_quiet();
+            assert_eq!(indexer.process_pending().unwrap(), 3);
+
+            let hash = identity_of(&indexer, &a)
+                .and_then(|rec| rec.hash)
+                .expect("confirmed digest");
+            let row = decode_group_row(state.as_ref(), &hash).expect("group row");
+            let mut members = row.members.clone();
+            members.sort_unstable();
+            let mut expected = vec![(1, path_object_id(&a)), (1, path_object_id(&b))];
+            expected.sort_unstable();
+            assert_eq!(
+                members, expected,
+                "same content accumulates in one group row"
+            );
+            assert!(!row.overflow);
+            assert!(has_member_pointer(state.as_ref(), path_object_id(&a)));
+            assert!(has_member_pointer(state.as_ref(), path_object_id(&b)));
+            let solo_hash = identity_of(&indexer, &solo)
+                .and_then(|rec| rec.hash)
+                .expect("solo digest");
+            assert!(has_member_pointer(state.as_ref(), path_object_id(&solo)));
+            assert_eq!(
+                decode_group_row(state.as_ref(), &solo_hash).map(|row| row.members),
+                Some(vec![(1, path_object_id(&solo))]),
+                "singleton content still has an honest one-member group row"
+            );
+        }
+    );
+
+    timed_test!(
+        content_group_rows_span_roots_and_removals_leave_the_group,
+        30,
+        {
+            let root = tmp_dir("content-group-root-leave", "root");
+            let a = write_file(&root, "copy-a.txt", "shared payload AABBCC");
+            let b = write_file(&root, "copy-b.txt", "shared payload AABBCC");
+            let state: std::sync::Arc<dyn EngineStateStore> = std::sync::Arc::from(
+                open_state_store(
+                    StateBackend::Redb,
+                    &tmp_dir("content-group-root-leave", "state"),
+                )
+                .expect("state store opens"),
+            );
+            let groups = std::sync::Arc::new(crate::content_group::ContentGroupCoordinator::new());
+            let first = make_group_indexer(
+                "root-one",
+                &root,
+                1,
+                std::sync::Arc::clone(&state),
+                std::sync::Arc::clone(&groups),
+            );
+            let second = make_group_indexer(
+                "root-two",
+                &root,
+                2,
+                std::sync::Arc::clone(&state),
+                std::sync::Arc::clone(&groups),
+            );
+
+            first.enqueue(&[(a.clone(), PendingKind::Touch)]);
+            wait_quiet();
+            assert_eq!(first.process_pending().unwrap(), 1);
+            second.enqueue(&[(b.clone(), PendingKind::Touch)]);
+            wait_quiet();
+            assert_eq!(second.process_pending().unwrap(), 1);
+
+            let hash = identity_of(&first, &a)
+                .and_then(|rec| rec.hash)
+                .expect("root-one digest");
+            assert_eq!(
+                identity_of(&second, &b).and_then(|rec| rec.hash),
+                Some(hash),
+                "different roots share one content hash"
+            );
+            let row = decode_group_row(state.as_ref(), &hash).expect("cross-root group row");
+            let mut members = row.members.clone();
+            members.sort_unstable();
+            assert_eq!(
+                members,
+                vec![(1, path_object_id(&a)), (2, path_object_id(&b))],
+                "group row stores (root_id, object_id) members"
+            );
+
+            std::fs::remove_file(&a).unwrap();
+            first.enqueue(&[(a.clone(), PendingKind::Gone)]);
+            wait_quiet();
+            assert_eq!(first.process_pending().unwrap(), 1);
+            let row = decode_group_row(state.as_ref(), &hash).expect("group row survives");
+            assert_eq!(row.members, vec![(2, path_object_id(&b))]);
+            assert!(!has_member_pointer(state.as_ref(), path_object_id(&a)));
+
+            std::fs::remove_file(&b).unwrap();
+            second.enqueue(&[(b.clone(), PendingKind::Gone)]);
+            wait_quiet();
+            assert_eq!(second.process_pending().unwrap(), 1);
+            assert!(decode_group_row(state.as_ref(), &hash).is_none());
+            assert!(!has_member_pointer(state.as_ref(), path_object_id(&b)));
+        }
+    );
+
+    timed_test!(content_rehash_moves_member_between_groups, 30, {
+        let root = tmp_dir("content-group-rehash", "root");
+        let path = write_file(&root, "mutating.txt", "first content");
+        let twin = write_file(&root, "twin.txt", "first content");
+        let state: std::sync::Arc<dyn EngineStateStore> = std::sync::Arc::from(
+            open_state_store(
+                StateBackend::Redb,
+                &tmp_dir("content-group-rehash", "state"),
+            )
+            .expect("state store opens"),
+        );
+        let groups = std::sync::Arc::new(crate::content_group::ContentGroupCoordinator::new());
+        let indexer = make_group_indexer(
+            "rehash",
+            &root,
+            1,
+            std::sync::Arc::clone(&state),
+            std::sync::Arc::clone(&groups),
+        );
+        indexer.enqueue(&[(path.clone(), PendingKind::Touch)]);
+        wait_quiet();
+        assert_eq!(indexer.process_pending().unwrap(), 1);
+        let old_hash = identity_of(&indexer, &path)
+            .and_then(|rec| rec.hash)
+            .expect("old digest");
+        indexer.enqueue(&[(twin.clone(), PendingKind::Touch)]);
+        wait_quiet();
+        assert_eq!(indexer.process_pending().unwrap(), 1);
+
+        std::fs::write(&path, "second content").unwrap();
+        indexer.enqueue(&[(path.clone(), PendingKind::Touch)]);
+        wait_quiet();
+        assert_eq!(indexer.process_pending().unwrap(), 1);
+        let new_hash = identity_of(&indexer, &path)
+            .and_then(|rec| rec.hash)
+            .expect("new digest");
+        assert_ne!(old_hash, new_hash);
+
+        let old_row = decode_group_row(state.as_ref(), &old_hash).expect("old group");
+        assert_eq!(old_row.members, vec![(1, path_object_id(&twin))]);
+        let new_row = decode_group_row(state.as_ref(), &new_hash).expect("new group");
+        assert_eq!(new_row.members, vec![(1, path_object_id(&path))]);
+    });
+
+    timed_test!(
+        content_group_membership_is_skipped_without_coordinator,
+        30,
+        {
+            let root = tmp_dir("content-group-disabled", "root");
+            let path = write_file(&root, "plain.txt", "plain payload");
+            let indexer = make_indexer("content-group-disabled", &root);
+            indexer.enqueue(&[(path.clone(), PendingKind::Touch)]);
+            wait_quiet();
+            assert_eq!(indexer.process_pending().unwrap(), 1);
+            let hash = identity_of(&indexer, &path)
+                .and_then(|rec| rec.hash)
+                .expect("hash computed");
+            assert!(
+                indexer
+                    .state
+                    .get(&crate::content_group::content_group_key(&hash))
+                    .expect("state get")
+                    .is_none(),
+                "no coordinator means no group-plane writes"
+            );
+        }
+    );
 
     timed_test!(simhash_fingerprint_lands_on_identity_rows, 30, {
         let root = tmp_dir("identity-simhash", "root");

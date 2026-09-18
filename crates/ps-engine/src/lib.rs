@@ -26,6 +26,7 @@ use ps_search::{
 };
 
 pub mod content;
+pub mod content_group;
 pub mod ebook;
 pub mod heavy;
 
@@ -54,6 +55,7 @@ pub mod test_support;
 pub mod text_fp;
 
 pub use content::{ContentLimits, PARSER_VERSION, supported_extensions};
+use content_group::ContentGroupCoordinator;
 pub use identity::{
     HASH_CAP_DEFAULT, HASH_CAP_MAX, HASH_CAP_MIN, IdentityRecord, content_hash, duplicates_of,
     hash_cap_clamped, identity_get, should_hash,
@@ -852,6 +854,8 @@ pub struct Engine {
     /// Serializes business-plane mutations and the backup/restore file swap
     /// so a concurrent write can never straddle the restore rename.
     business_lock: Arc<Mutex<()>>,
+    /// Batch 2F: engine-shared writer for identical-content group rows.
+    content_groups: Arc<ContentGroupCoordinator>,
     /// §8.3.1 CancelSearch: frame-request-id → live search cancel tokens.
     /// Collisions among concurrent same-id searches flip every token under
     /// that id (documented worst case); the map total is hard-capped.
@@ -1403,6 +1407,7 @@ impl Engine {
         let heavy_router = Arc::new(HeavyRouter::new());
         let heavy_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let policy = Arc::new(ResourcePolicy::new());
+        let content_groups = Arc::new(ContentGroupCoordinator::new());
         if let Some(queue) = heavy_queue.as_ref() {
             Self::load_heavy_pending(state.as_ref(), queue)?;
         }
@@ -1461,6 +1466,7 @@ impl Engine {
             heavy_join: Mutex::new(heavy_join),
             heavy_router,
             business_lock: Arc::new(Mutex::new(())),
+            content_groups,
             cancel_tokens: Mutex::new(HashMap::new()),
         };
         engine.reload_notes()?;
@@ -1480,6 +1486,7 @@ impl Engine {
             "stream",
             "filters",
             "business-backup",
+            "content-group",
             "cancel",
             "cursor",
             "fuzzy",
@@ -1629,6 +1636,7 @@ impl Engine {
             heavy_join: Mutex::new(None),
             heavy_router: Arc::new(HeavyRouter::new()),
             business_lock: Arc::new(Mutex::new(())),
+            content_groups: Arc::new(ContentGroupCoordinator::new()),
             cancel_tokens: Mutex::new(HashMap::new()),
         };
         Ok(engine)
@@ -2459,6 +2467,12 @@ impl Engine {
                 eprintln!("warn: rescan {plane}-plane purge failed: {e} (re-run rescan to heal)");
             }
         }
+        // Batch 2F: a whole-plane rebuild also drops the derived ContentIdentity
+        // group plane. It is rebuilt by the same reconciles that refill the
+        // lexical planes, so keeping old rows alive after deleting their
+        // authority would make duplicate-aware search claim ghost twins.
+        content_group::remove_all_state_rows(self.state.as_ref(), 1_000, 1_000_000)
+            .map_err(|e| format!("rescan content groups: {e}"))?;
         if let Some(vectors) = &self.vectors
             && let Err(e) = vectors.truncate_all()
         {
@@ -2818,6 +2832,7 @@ impl Engine {
                 kind: kind_of(object_id).to_owned(),
                 name,
                 path,
+                ..SearchHit::default()
             })
             .collect()
     }
@@ -2840,19 +2855,21 @@ impl Engine {
         // defer for the whole query lifetime (guard is RAII).
         let _fg = enter_foreground_query(&self.policy);
         self.check_cancel(cancel)?;
-        let (merged, generation) = self.lexical_core_filtered(query, top_k, &[], cancel, false)?;
+        let fetch = Self::fold_fetch_k(top_k);
+        let (merged, generation) = self.lexical_core_filtered(query, fetch, &[], cancel, false)?;
         // §37.3 fuzzy is a fallback, nothing else: one extra bounded pass
         // when the normal ranking came back EMPTY.
         if merged.is_empty() {
             self.check_cancel(cancel)?;
-            let fuzzy = self.lexical_core_filtered(query, top_k, &[], cancel, true)?;
+            let fuzzy = self.lexical_core_filtered(query, fetch, &[], cancel, true)?;
             if !fuzzy.0.is_empty() {
-                let hits = Self::hits_from_merged(fuzzy.0.into_iter());
+                let hits =
+                    self.fold_content_hits(Self::hits_from_merged(fuzzy.0.into_iter()), top_k);
                 return Ok((fuzzy.1, hits));
             }
         }
-        let merged = self.semantic_fusion_with_cancel(merged, query, top_k, cancel)?;
-        let hits = Self::hits_from_merged(merged.into_iter());
+        let merged = self.semantic_fusion_with_cancel(merged, query, fetch, cancel)?;
+        let hits = self.fold_content_hits(Self::hits_from_merged(merged.into_iter()), top_k);
         Ok((generation, hits))
     }
 
@@ -2873,19 +2890,23 @@ impl Engine {
                 return self.search_with_cancel(query, top_k, cancel);
             }
             // Extension-only path: no post-filter, no escalation needed.
-            let (generation, merged) = self.fetch_lanes(query, top_k, top_k, &lanes, cancel)?;
-            return Ok((generation, Self::hits_from_merged(merged.into_iter())));
+            let fetch = Self::fold_fetch_k(top_k);
+            let (generation, merged) = self.fetch_lanes(query, fetch, fetch, &lanes, cancel)?;
+            let hits = self.fold_content_hits(Self::hits_from_merged(merged.into_iter()), top_k);
+            return Ok((generation, hits));
         };
         // Metadata filters present: fetch deep, prune against state truth,
         // escalate bounded while the backend clearly has more candidates.
         let _fg = enter_foreground_query(&self.policy);
         self.check_cancel(cancel)?;
         let allowlist = self.file_filter_allowlist(&plan)?;
-        let mut depth = (top_k.saturating_mul(2).saturating_add(64)).min(ps_ipc::MAX_TOP_K);
+        let fetch_target = Self::fold_fetch_k(top_k);
+        let mut depth = (fetch_target.saturating_mul(2).saturating_add(64)).min(ps_ipc::MAX_TOP_K);
         let mut generation = 0;
         let mut passing: Vec<MergedHit> = Vec::new();
         for _round in 0..3 {
-            let (round_gen, round_hits) = self.fetch_lanes(query, top_k, depth, &lanes, cancel)?;
+            let (round_gen, round_hits) =
+                self.fetch_lanes(query, fetch_target, depth, &lanes, cancel)?;
             generation = generation.max(round_gen);
             let mut round_passing: Vec<MergedHit> = Vec::new();
             for hit in round_hits {
@@ -2893,7 +2914,7 @@ impl Engine {
                     round_passing.push(hit);
                 }
             }
-            if round_passing.len() >= top_k {
+            if round_passing.len() >= fetch_target {
                 passing = round_passing;
                 break;
             }
@@ -2905,14 +2926,15 @@ impl Engine {
             }
             depth = depth.saturating_mul(4).min(ps_ipc::MAX_TOP_K);
         }
-        passing.truncate(top_k);
+        passing.truncate(fetch_target);
         passing.sort_by(|a, b| {
             b.1.0
                 .partial_cmp(&a.1.0)
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.0.cmp(&b.0))
         });
-        Ok((generation, Self::hits_from_merged(passing.into_iter())))
+        let hits = self.fold_content_hits(Self::hits_from_merged(passing.into_iter()), top_k);
+        Ok((generation, hits))
     }
 
     /// One full fetch round over the extension OR-lanes (normal pass +
@@ -3253,19 +3275,21 @@ impl Engine {
         // (lexical first batch + semantic fusion) runs foreground.
         let _fg = enter_foreground_query(&self.policy);
         self.check_cancel(cancel)?;
+        let fetch = Self::fold_fetch_k(top_k);
         let (mut merged, generation) =
-            self.lexical_core_filtered(query, top_k, &[], cancel, false)?;
+            self.lexical_core_filtered(query, fetch, &[], cancel, false)?;
         // §37.3: the stream keeps the same min-batch contract; a zero
         // lexical batch gets ONE bounded fuzzy retry before shipping.
         if merged.is_empty() {
             self.check_cancel(cancel)?;
             merged = self
-                .lexical_core_filtered(query, top_k, &[], cancel, true)?
+                .lexical_core_filtered(query, fetch, &[], cancel, true)?
                 .0;
         }
-        let lexical_hits = Self::hits_from_merged(merged.iter().cloned());
-        let fused = self.semantic_fusion_with_cancel(merged, query, top_k, cancel)?;
-        let fused_hits = Self::hits_from_merged(fused.into_iter());
+        let lexical_hits =
+            self.fold_content_hits(Self::hits_from_merged(merged.iter().cloned()), top_k);
+        let fused = self.semantic_fusion_with_cancel(merged, query, fetch, cancel)?;
+        let fused_hits = self.fold_content_hits(Self::hits_from_merged(fused.into_iter()), top_k);
         Ok((generation, lexical_hits, fused_hits))
     }
 
@@ -3646,8 +3670,231 @@ impl Engine {
             .map_err(|e| e.to_string())
     }
 
+    fn content_group_row(&self, hash: &identity::Hash) -> Option<content_group::ContentGroupRow> {
+        self.state
+            .get(&content_group::content_group_key(hash))
+            .ok()
+            .flatten()
+            .and_then(|bytes| content_group::ContentGroupRow::decode(&bytes))
+    }
+
+    #[must_use]
+    fn fold_fetch_k(requested: usize) -> usize {
+        requested
+            .saturating_mul(4)
+            .min(ps_ipc::MAX_TOP_K)
+            .max(requested)
+    }
+
+    #[must_use]
+    fn group_duplicate_count(row: &content_group::ContentGroupRow) -> u16 {
+        row.members
+            .len()
+            .saturating_sub(1)
+            .saturating_add(usize::from(row.overflow))
+            .min(u16::MAX as usize) as u16
+    }
+
+    #[must_use]
+    fn find_group_member(
+        row: &content_group::ContentGroupRow,
+        object_id: u64,
+    ) -> Option<content_group::MemberId> {
+        row.members
+            .iter()
+            .copied()
+            .find(|(_, member_object)| *member_object == object_id)
+    }
+
+    fn group_member_sort_key(
+        &self,
+        member: content_group::MemberId,
+        enabled_roots: Option<&HashSet<u64>>,
+    ) -> (bool, u64, u64, u64) {
+        let enabled = !enabled_roots.is_some_and(|set| !set.contains(&member.0));
+        let mtime_ms = state::state_get(self.state.as_ref(), member.0, member.1)
+            .ok()
+            .flatten()
+            .map_or(u64::MAX, |record| record.mtime_ms);
+        (enabled, mtime_ms, member.1, member.0)
+    }
+
+    fn duplicate_samples(
+        &self,
+        row: &content_group::ContentGroupRow,
+        exclude: Option<content_group::MemberId>,
+        enabled_roots: Option<&HashSet<u64>>,
+    ) -> Vec<ps_ipc::GroupSample> {
+        let mut candidates = row
+            .members
+            .iter()
+            .copied()
+            .filter(|member| Some(*member) != exclude)
+            .map(|member| (self.group_member_sort_key(member, enabled_roots), member))
+            .collect::<Vec<_>>();
+        candidates.sort_by_key(|(left_key, _)| *left_key);
+        candidates
+            .into_iter()
+            .map(|(_, member)| member)
+            .take(ps_ipc::SEARCH_HIT_DUPLICATE_SAMPLE_MAX)
+            .filter_map(|(root, object)| {
+                let rec = identity::identity_get(self.state.as_ref(), root, object)
+                    .ok()
+                    .flatten()?;
+                Some(ps_ipc::GroupSample {
+                    object_id: object,
+                    name: identity_file_name(&rec.path),
+                    path: identity_path_string(&rec.path),
+                })
+            })
+            .collect()
+    }
+
+    /// Batch 2F fold: one ContentIdentity group is one first-screen result.
+    /// The highest-scoring live variant wins; canonical enabled/mtime order is
+    /// only the tie-break. Full groups remain available through `duplicates`.
+    fn fold_content_hits(&self, hits: Vec<SearchHit>, requested: usize) -> Vec<SearchHit> {
+        if requested == 0 || hits.is_empty() {
+            return Vec::new();
+        }
+        let enabled_roots = self.enabled_root_ids();
+        let mut group_rows: HashMap<
+            identity::Hash,
+            std::sync::Arc<content_group::ContentGroupRow>,
+        > = HashMap::new();
+        let mut selected: Vec<SearchHit> = Vec::with_capacity(requested.min(hits.len()));
+        let mut slots_by_token: HashMap<identity::Hash, usize> = HashMap::new();
+
+        for hit in hits {
+            let token = if kind_of(hit.object_id) == "file" {
+                self.state
+                    .get(&content_group::member_pointer_key(hit.object_id))
+                    .ok()
+                    .flatten()
+                    .and_then(|bytes| identity::Hash::try_from(bytes).ok())
+            } else {
+                None
+            };
+            let Some(token) = token else {
+                selected.push(hit);
+                continue;
+            };
+            let row = group_rows.entry(token).or_insert_with(|| {
+                std::sync::Arc::new(self.content_group_row(&token).unwrap_or_default())
+            });
+            let Some(current_member) = Self::find_group_member(row, hit.object_id) else {
+                selected.push(hit);
+                continue;
+            };
+            let duplicates = Self::group_duplicate_count(row);
+            let mut annotated = hit;
+            annotated.duplicates = duplicates;
+            annotated.group_token = Some(token);
+            if duplicates == 0 {
+                if let std::collections::hash_map::Entry::Vacant(slot) = slots_by_token.entry(token)
+                {
+                    slot.insert(selected.len());
+                    selected.push(annotated);
+                }
+                continue;
+            }
+            if let Some(slot) = slots_by_token.get(&token).copied() {
+                let existing = &selected[slot];
+                let replace = match annotated.score.total_cmp(&existing.score) {
+                    std::cmp::Ordering::Greater => true,
+                    std::cmp::Ordering::Equal => Self::find_group_member(row, existing.object_id)
+                        .is_some_and(|existing_member| {
+                            self.group_member_sort_key(current_member, enabled_roots.as_ref())
+                                < self
+                                    .group_member_sort_key(existing_member, enabled_roots.as_ref())
+                        }),
+                    std::cmp::Ordering::Less => false,
+                };
+                if replace {
+                    selected[slot] = annotated;
+                }
+                continue;
+            }
+            slots_by_token.insert(token, selected.len());
+            selected.push(annotated);
+        }
+
+        selected.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.object_id.cmp(&b.object_id))
+        });
+        selected.truncate(requested);
+        for hit in selected.iter_mut() {
+            if let Some(token) = hit.group_token
+                && let Some(row) = group_rows.get(&token)
+            {
+                let current_member = Self::find_group_member(row, hit.object_id);
+                hit.duplicate_sample =
+                    self.duplicate_samples(row, current_member, enabled_roots.as_ref());
+            }
+        }
+        selected
+    }
+
+    fn enabled_root_ids(&self) -> Option<HashSet<u64>> {
+        let store = ps_business::BusinessStore::open(&self.business_path).ok()?;
+        let roots = store.list_source_roots().ok()?;
+        Some(
+            roots
+                .into_iter()
+                .filter(|root| root.enabled)
+                .filter_map(|root| u64::try_from(root.id).ok())
+                .collect(),
+        )
+    }
+
+    /// Canonical ordering for one content group: live enabled roots first,
+    /// then oldest mtime, then object id. Missing business truth is treated
+    /// as enabled rather than inventing a disabled root; missing mtime sorts
+    /// last. The list is bounded by the group-row member cap (64).
+    fn content_group_members(
+        &self,
+        members: &[content_group::MemberId],
+    ) -> Vec<(u64, u64, Vec<u8>)> {
+        let enabled_roots = self.enabled_root_ids();
+        let mut rows = members
+            .iter()
+            .filter_map(|(member_root, member_object)| {
+                let rec = identity::identity_get(self.state.as_ref(), *member_root, *member_object)
+                    .ok()
+                    .flatten()?;
+                let mtime_ms = state::state_get(self.state.as_ref(), *member_root, *member_object)
+                    .ok()
+                    .flatten()
+                    .map(|file| file.mtime_ms);
+                Some((
+                    !enabled_roots
+                        .as_ref()
+                        .is_some_and(|set| !set.contains(member_root)),
+                    mtime_ms.unwrap_or(u64::MAX),
+                    *member_object,
+                    *member_root,
+                    rec.path,
+                ))
+            })
+            .collect::<Vec<_>>();
+        rows.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+        rows.into_iter()
+            .map(|(_enabled, _mtime, object_id, root_id, path)| (root_id, object_id, path))
+            .collect()
+    }
+
     /// Batch 2A duplicates: confirm-twins of an object from the identity
-    /// plane, bounded by top_k, generation-stamped like search.
+    /// plane, bounded by top_k, generation-stamped like search. Batch 2F
+    /// upgrades the answer to cross-root content-group rows whenever the
+    /// group plane knows the content; older rows keep the same-root scan
+    /// fallback until the next confirmed ingest writes them into a group.
     fn duplicates(
         &self,
         root_id: u64,
@@ -3655,6 +3902,38 @@ impl Engine {
         top_k: usize,
     ) -> Result<(u64, Vec<SearchHit>), String> {
         let top_k = top_k.clamp(1, 10_000);
+        let generation = self
+            .object
+            .backend()
+            .stats()
+            .map_or(0, |stats| stats.generation_id);
+        if let Some(hash) = identity::identity_get(self.state.as_ref(), root_id, object_id)
+            .map_err(|e| e.to_string())?
+            .and_then(|rec| rec.hash)
+            && let Some(group) = self.content_group_row(&hash)
+        {
+            let hits = self
+                .content_group_members(&group.members)
+                .into_iter()
+                .filter(|(member_root, member_object, _)| {
+                    *member_root != root_id || *member_object != object_id
+                })
+                .take(top_k)
+                .map(|(member_root, member_object, path)| {
+                    let _ = member_root;
+                    SearchHit {
+                        object_id: member_object,
+                        score: 0.0,
+                        kind: "duplicate".to_owned(),
+                        name: identity_file_name(&path),
+                        path: identity_path_string(&path),
+                        ..SearchHit::default()
+                    }
+                })
+                .collect();
+            return Ok((generation, hits));
+        }
+
         let chunks = identity::duplicates_of(
             self.state.as_ref(),
             root_id,
@@ -3663,11 +3942,6 @@ impl Engine {
             indexer::DIFF_CHUNK_ROWS,
         )
         .map_err(|e| e.to_string())?;
-        let generation = self
-            .object
-            .backend()
-            .stats()
-            .map_or(0, |stats| stats.generation_id);
         let hits = chunks
             .into_iter()
             .map(|(candidate, _ino, path)| {
@@ -3686,10 +3960,47 @@ impl Engine {
                         .file_name()
                         .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
                     path: os.to_string_lossy().into_owned(),
+                    ..SearchHit::default()
                 }
             })
             .collect();
         Ok((generation, hits))
+    }
+
+    /// Expand a folded search row into its full bounded ContentIdentity group.
+    /// An absent/stale token is an empty answer: the token was derived from
+    /// query-time evidence, so a concurrent removal must not break browsing.
+    fn content_group(
+        &self,
+        token: &identity::Hash,
+        top_k: usize,
+    ) -> Result<(u64, [u8; 32], Vec<SearchHit>), String> {
+        let top_k = top_k.clamp(1, ps_ipc::MAX_TOP_K);
+        let generation = self
+            .object
+            .backend()
+            .stats()
+            .map_or(0, |stats| stats.generation_id);
+        let Some(row) = self.content_group_row(token) else {
+            return Ok((generation, *token, Vec::new()));
+        };
+        let duplicates = Self::group_duplicate_count(&row);
+        let hits = self
+            .content_group_members(&row.members)
+            .into_iter()
+            .take(top_k)
+            .map(|(_root_id, object_id, path)| SearchHit {
+                object_id,
+                score: 0.0,
+                kind: "duplicate".to_owned(),
+                name: identity_file_name(&path),
+                path: identity_path_string(&path),
+                duplicates,
+                group_token: Some(*token),
+                ..SearchHit::default()
+            })
+            .collect();
+        Ok((generation, *token, hits))
     }
 
     /// Photo L0 preview: object-addressed bounded cache under the engine
@@ -3788,6 +4099,7 @@ impl Engine {
                         .file_name()
                         .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
                     path: os.to_string_lossy().into_owned(),
+                    ..SearchHit::default()
                 }
             })
             .collect();
@@ -3875,6 +4187,7 @@ impl Engine {
                         .file_name()
                         .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
                     path: os.to_string_lossy().into_owned(),
+                    ..SearchHit::default()
                 }
             })
             .collect();
@@ -3962,6 +4275,7 @@ impl Engine {
                             .file_name()
                             .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
                         path: os.to_string_lossy().into_owned(),
+                        ..SearchHit::default()
                     }
                 })
             })
@@ -4050,6 +4364,7 @@ impl Engine {
                     kind: "photo-metadata".to_owned(),
                     name: identity_file_name(&rec.path),
                     path,
+                    ..SearchHit::default()
                 },
             });
             if heap.len() > top_k {
@@ -4121,6 +4436,7 @@ impl Engine {
                         .file_name()
                         .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
                     path: os.to_string_lossy().into_owned(),
+                    ..SearchHit::default()
                 }
             })
             .collect();
@@ -4456,6 +4772,14 @@ impl Engine {
                 },
                 Err(e) => Response::Error { message: e },
             },
+            Request::ContentGroup { token, top_k } => match self.content_group(&token, top_k) {
+                Ok((generation, token, hits)) => Response::ContentGroupList {
+                    generation,
+                    token,
+                    hits,
+                },
+                Err(e) => Response::Error { message: e },
+            },
             Request::BackupBusiness { path } => match self.backup_business(Path::new(&path)) {
                 Ok(bytes) => Response::Ack {
                     message: format!("backup written {bytes} bytes to {path}"),
@@ -4778,6 +5102,7 @@ impl Engine {
         let heavy_available = self.heavy_queue.is_some();
         root_config.photo_heavy_async = heavy_available;
         root_config.heavy = self.heavy_queue.clone();
+        root_config.content_groups = Some(Arc::clone(&self.content_groups));
         // Phase 1 (registry lock held, bounded): insert the placeholder
         // runtime so duplicate calls converge and ticks can already
         // reconcile. Never build the watcher here — a poll watcher's start
@@ -5042,7 +5367,10 @@ impl Engine {
             self.content.shared(),
             Arc::clone(&self.state),
             Arc::clone(&self.textstore),
-            IndexerConfig::default(),
+            IndexerConfig {
+                content_groups: Some(Arc::clone(&self.content_groups)),
+                ..IndexerConfig::default()
+            },
             None,
             None,
             None,
@@ -5245,6 +5573,7 @@ mod tests {
         assert!(caps.contains(&"stream"));
         assert!(caps.contains(&"filters"));
         assert!(caps.contains(&"business-backup"));
+        assert!(caps.contains(&"content-group"));
         assert!(caps.contains(&"cancel"));
         assert!(caps.contains(&"cursor"));
         assert!(caps.contains(&"fuzzy"));
@@ -5262,6 +5591,254 @@ mod tests {
     fn make_engine(name: &str) -> Engine {
         let dir = tmp_dir("ps-engine", name);
         Engine::open(&dir).expect("engine opens")
+    }
+
+    fn put_content_group_for_fold(
+        engine: &Engine,
+        hash: identity::Hash,
+        members: &[content_group::MemberId],
+        paths: &[&[u8]],
+    ) {
+        let row = content_group::ContentGroupRow {
+            members: members.to_vec(),
+            overflow: false,
+        };
+        let mut batch = vec![(content_group::content_group_key(&hash), row.encode())];
+        for (index, member) in members.iter().enumerate() {
+            batch.push((content_group::member_pointer_key(member.1), hash.to_vec()));
+            let rec = identity::IdentityRecord {
+                path: paths[index].to_vec(),
+                ..identity::IdentityRecord::ZERO
+            };
+            batch.push((identity::identity_key(member.0, member.1), rec.encode()));
+        }
+        engine.state.put_batch(&batch).expect("seed group");
+    }
+
+    fn fold_hit(object_id: u64, score: f64, path: &str) -> SearchHit {
+        SearchHit {
+            object_id,
+            score,
+            kind: "file".to_owned(),
+            name: path.rsplit('/').next().unwrap_or(path).to_owned(),
+            path: path.to_owned(),
+            ..ps_ipc::SearchHit::default()
+        }
+    }
+
+    #[test]
+    fn content_fold_keeps_highest_scoring_variant_with_bounded_samples() {
+        let engine = make_engine("content-fold-basic");
+        let hash = [3u8; 32];
+        put_content_group_for_fold(
+            &engine,
+            hash,
+            &[(1, 10), (1, 11), (1, 12)],
+            &[b"/r/a.txt", b"/r/b.txt", b"/r/c.txt"],
+        );
+
+        let folded = engine.fold_content_hits(
+            vec![fold_hit(11, 1.0, "/r/b.txt"), fold_hit(10, 2.5, "/r/a.txt")],
+            10,
+        );
+
+        assert_eq!(folded.len(), 1, "one content group is one first-screen row");
+        assert_eq!(folded[0].object_id, 10, "highest-scoring variant wins");
+        assert_eq!(folded[0].duplicates, 2);
+        assert_eq!(folded[0].group_token, Some(hash));
+        let samples = folded[0]
+            .duplicate_sample
+            .iter()
+            .map(|sample| sample.object_id)
+            .collect::<Vec<_>>();
+        assert_eq!(samples, vec![11, 12]);
+    }
+
+    #[test]
+    fn content_fold_caps_samples_and_overflow_duplicate_counts() {
+        let engine = make_engine("content-fold-cap");
+        let hash = [4u8; 32];
+        let members: Vec<content_group::MemberId> =
+            (10u64..14u64).map(|object_id| (1, object_id)).collect();
+        let paths: Vec<Vec<u8>> = (10u64..14u64)
+            .map(|n| format!("/r/{n}").into_bytes())
+            .collect();
+        let path_refs: Vec<&[u8]> = paths.iter().map(Vec::as_slice).collect();
+        put_content_group_for_fold(&engine, hash, &members, &path_refs);
+        let mut row = engine.content_group_row(&hash).expect("seeded group row");
+        row.overflow = true;
+        engine
+            .state
+            .put_batch(&[(content_group::content_group_key(&hash), row.encode())])
+            .expect("seed overflow");
+
+        let folded = engine.fold_content_hits(vec![fold_hit(11, 0.5, "/r/11")], 10);
+        assert_eq!(folded.len(), 1);
+        assert_eq!(
+            folded[0].duplicates, 4,
+            "four members plus overflow means at least four copies"
+        );
+        assert_eq!(
+            folded[0].duplicate_sample.len(),
+            ps_ipc::SEARCH_HIT_DUPLICATE_SAMPLE_MAX,
+            "first-screen sample stays bounded"
+        );
+    }
+
+    #[test]
+    fn content_fold_preserves_singleton_annotation_without_sample() {
+        let engine = make_engine("content-fold-single");
+        let hash = [5u8; 32];
+        put_content_group_for_fold(&engine, hash, &[(1, 10)], &[b"/r/solo.txt"]);
+
+        let folded = engine.fold_content_hits(vec![fold_hit(10, 0.5, "/r/solo.txt")], 10);
+        assert_eq!(folded.len(), 1);
+        assert_eq!(folded[0].duplicates, 0);
+        assert_eq!(folded[0].group_token, Some(hash));
+        assert!(folded[0].duplicate_sample.is_empty());
+    }
+
+    #[test]
+    fn content_group_token_endpoint_expands_folded_result() {
+        let engine = make_engine("content-group-token");
+        let hash = [8u8; 32];
+        put_content_group_for_fold(
+            &engine,
+            hash,
+            &[(1, 11), (1, 10)],
+            &[b"/r/b.txt", b"/r/a.txt"],
+        );
+
+        let response = engine.handle(Request::ContentGroup {
+            token: hash,
+            top_k: 10,
+        });
+        let Response::ContentGroupList {
+            token,
+            hits,
+            generation,
+        } = response
+        else {
+            panic!("content group list expected: {response:?}")
+        };
+        assert_eq!(token, hash);
+        assert!(generation > 0, "query answers carry the backend generation");
+        assert_eq!(
+            hits.iter().map(|hit| hit.object_id).collect::<Vec<_>>(),
+            vec![10, 11]
+        );
+        assert!(hits.iter().all(|hit| hit.duplicates == 1));
+        assert!(hits.iter().all(|hit| hit.group_token == Some(hash)));
+        assert!(hits.iter().all(|hit| hit.kind == "duplicate"));
+
+        let missing = engine.handle(Request::ContentGroup {
+            token: [9u8; 32],
+            top_k: 10,
+        });
+        assert!(matches!(
+            missing,
+            Response::ContentGroupList { hits, .. } if hits.is_empty()
+        ));
+    }
+
+    #[test]
+    fn content_fold_helpers_cover_boundary_inputs_and_stale_rows() {
+        let engine = make_engine("content-fold-helpers");
+        let hash = [11u8; 32];
+        put_content_group_for_fold(&engine, hash, &[(1, 10)], &[b"/r/solo.txt"]);
+        let solo = content_group::ContentGroupRow {
+            members: vec![(1, 10)],
+            overflow: false,
+        };
+
+        assert!(
+            engine
+                .fold_content_hits(vec![fold_hit(10, 1.0, "/r/solo.txt")], 0)
+                .is_empty()
+        );
+        assert_eq!(Engine::fold_fetch_k(0), 0);
+        assert_eq!(Engine::fold_fetch_k(1), 4);
+        assert_eq!(Engine::fold_fetch_k(ps_ipc::MAX_TOP_K), ps_ipc::MAX_TOP_K);
+        assert_eq!(
+            Engine::group_duplicate_count(&content_group::ContentGroupRow::default()),
+            0
+        );
+        assert_eq!(
+            Engine::group_duplicate_count(&content_group::ContentGroupRow {
+                members: Vec::new(),
+                overflow: true,
+            }),
+            1,
+            "an overflow claim survives even if its member row was lost"
+        );
+        assert!(Engine::find_group_member(&solo, 11).is_none());
+        let disabled = std::collections::HashSet::from([9u64]);
+        assert!(
+            !engine.group_member_sort_key((1, 10), Some(&disabled)).0,
+            "a root outside the enabled set is not canonical"
+        );
+
+        let repeated = engine.fold_content_hits(
+            vec![
+                fold_hit(10, 0.2, "/r/solo.txt"),
+                fold_hit(10, 0.2, "/r/solo.txt"),
+            ],
+            10,
+        );
+        assert_eq!(repeated.len(), 1);
+
+        let stale_hash = [12u8; 32];
+        engine
+            .state
+            .put_batch(&[(content_group::member_pointer_key(20), stale_hash.to_vec())])
+            .expect("seed stale pointer");
+        let unfolded = engine.fold_content_hits(vec![fold_hit(20, 1.0, "/r/stale")], 10);
+        assert_eq!(unfolded.len(), 1);
+        assert!(unfolded[0].group_token.is_none());
+
+        assert_eq!(
+            engine
+                .content_group_members(&[(1, 10), (1, 99)])
+                .into_iter()
+                .map(|(_, object, _)| object)
+                .collect::<Vec<_>>(),
+            vec![10],
+            "missing identity truth is skipped rather than inventing a member"
+        );
+    }
+
+    #[test]
+    fn rescan_all_clears_content_group_plane() {
+        let engine = make_engine("rescan-clears-content-groups");
+        let hash = [7u8; 32];
+        let row = content_group::ContentGroupRow {
+            members: vec![(1, 2)],
+            overflow: false,
+        };
+        engine
+            .state
+            .put_batch(&[
+                (content_group::content_group_key(&hash), row.encode()),
+                (content_group::member_pointer_key(2), hash.to_vec()),
+            ])
+            .expect("seed group rows");
+
+        engine.rescan_all().expect("rescan arms roots");
+
+        assert!(
+            engine
+                .state
+                .get(&content_group::content_group_key(&hash))
+                .expect("state get")
+                .is_none()
+        );
+        assert!(
+            engine
+                .state
+                .get(&content_group::member_pointer_key(2))
+                .expect("state get")
+                .is_none()
+        );
     }
 
     #[test]

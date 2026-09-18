@@ -309,7 +309,7 @@ mod tests {
         MAX_STREAM_FRAMES, MSG_ACK, MSG_DUPLICATE_LIST, MSG_INDEX_STATUS, MSG_NOTE_REPLY,
         MSG_PHOTO_DUPES_LIST, MSG_PHOTO_SIMILAR_LIST, MSG_PONG, MSG_ROOT_LIST, MSG_SCAN_REPLY,
         MSG_SEARCH_REPLY, MSG_SIMILAR_LIST, MSG_STATUS_REPLY, MSG_STREAM_BATCH,
-        MSG_VIDEO_SIMILAR_LIST, StreamPhase,
+        MSG_VIDEO_SIMILAR_LIST, SearchHit, StreamPhase,
     };
     use std::time::Duration;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -443,6 +443,11 @@ mod tests {
             Request::Capabilities => Response::CapabilitiesList {
                 capabilities: vec!["mock".into()],
             },
+            Request::ContentGroup { token, .. } => Response::ContentGroupList {
+                generation: 0,
+                token,
+                hits: vec![],
+            },
         }
     }
 
@@ -456,6 +461,7 @@ mod tests {
                 kind: "file".into(),
                 name: format!("n{id}"),
                 path: format!("/tmp/n{id}"),
+                ..SearchHit::default()
             };
             return vec![
                 Response::StreamBatch {

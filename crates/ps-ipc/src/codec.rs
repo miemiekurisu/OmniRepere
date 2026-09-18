@@ -12,7 +12,10 @@ pub const PROTOCOL_MAJOR: u16 = 0;
 /// v7: adds filtered lexical search.
 /// v8: adds business backup/restore requests. Major stays 0: the frame
 /// envelope and existing message semantics are unchanged.
-pub const PROTOCOL_MINOR: u16 = 8;
+/// v9: adds Batch 2F ContentIdentity fold annotations to `SearchHit`
+/// (`duplicates`, `group_token`, `duplicate_sample`) with additive serde
+/// defaults.
+pub const PROTOCOL_MINOR: u16 = 9;
 
 const SIZE_PREFIX_LEN: usize = 4;
 const SIZE_MAJOR_MINOR: usize = 4;
@@ -264,7 +267,7 @@ mod tests {
             vec![
                 b'P', b'S', b'I', b'P', // magic
                 0x00, 0x00, // protocol_major = 0, little-endian
-                0x08, 0x00, // protocol_minor = 8 (v8: business backup/restore), LE
+                0x09, 0x00, // protocol_minor = 9 (v9: ContentIdentity fold), LE
                 0x01, 0x00, // message_type = 1 (PING), little-endian
                 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // request_id, LE
                 0x02, 0x00, 0x00, 0x00, // payload_length = 2, LE

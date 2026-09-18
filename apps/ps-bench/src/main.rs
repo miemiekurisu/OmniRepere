@@ -159,6 +159,7 @@ fn handler_single(request: Request) -> ps_ipc::Response {
         | Request::SearchFiltered { .. }
         | Request::BackupBusiness { .. }
         | Request::RestoreBusiness { .. }
+        | Request::ContentGroup { .. }
         | Request::IndexStatus => ps_ipc::Response::Error {
             message: String::from("unsupported for bench"),
         },

@@ -226,6 +226,13 @@ enum Command {
     /// Cancel a still-running search issued under frame request-id ID
     /// (§8.3.1). Use the id printed by the search it was sent on.
     Cancel { request_id: u64 },
+    /// Expand a folded duplicate search row using the ContentIdentity token
+    /// printed as `group=<64-hex>`. The full group is still row-bounded.
+    Group {
+        token: String,
+        /// Row cap; defaults to the group-row member cap (64).
+        top_k: Option<usize>,
+    },
     /// One page of a paged search (§7A.2). `--cursor` starts deeper;
     /// the reply's `next_cursor` feeds the next call.
     Page {
@@ -395,12 +402,14 @@ fn run(cli: Cli) -> anyhow::Result<String> {
                 Response::SearchFound { generation, hits } => {
                     let mut out = format!("generation={generation} n={}\n", hits.len());
                     for hit in hits {
+                        let duplicate_suffix = format_duplicate_suffix(&hit);
                         out.push_str(&format!(
-                            "[{}] #{:x} {:>8.4} {}\n      {}\n",
+                            "[{}] #{:x} {:>8.4} {}{}\n      {}\n",
                             hit.kind,
                             hit.object_id,
                             hit.score,
                             hit.name.replace('\n', " "),
+                            duplicate_suffix,
                             hit.path.replace('\n', " "),
                         ));
                     }
@@ -443,12 +452,14 @@ fn run(cli: Cli) -> anyhow::Result<String> {
                             .unwrap_or_else(|| "-".into())
                     );
                     for hit in hits {
+                        let duplicate_suffix = format_duplicate_suffix(&hit);
                         out.push_str(&format!(
-                            "[{}] #{:x} {:>8.4} {}\n      {}\n",
+                            "[{}] #{:x} {:>8.4} {}{}\n      {}\n",
                             hit.kind,
                             hit.object_id,
                             hit.score,
                             hit.name.replace('\n', " "),
+                            duplicate_suffix,
                             hit.path.replace('\n', " "),
                         ));
                     }
@@ -761,6 +772,19 @@ fn run(cli: Cli) -> anyhow::Result<String> {
             conn.request(Request::CancelSearch { request_id })?,
             "cancel",
         ),
+        Command::Group { token, top_k } => {
+            let token = parse_group_token(&token)?;
+            match conn.request(Request::ContentGroup {
+                token,
+                top_k: top_k.unwrap_or(64),
+            })? {
+                Response::ContentGroupList { hits, .. } => {
+                    Ok(format_duplicates(&hits, "content-group"))
+                }
+                Response::Error { message } => bail!("content group rejected: {message}"),
+                _ => bail!("unexpected response to content group"),
+            }
+        }
         Command::Pause => match conn.request(Request::IndexControl {
             action: ps_ipc::IndexAction::Pause,
         })? {
@@ -877,6 +901,48 @@ fn permission_fix_hint() -> &'static str {
     }
 }
 
+fn format_group_token(token: &[u8; 32]) -> String {
+    token
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>()
+}
+
+fn parse_group_token(text: &str) -> anyhow::Result<[u8; 32]> {
+    let trimmed = text
+        .trim()
+        .trim_start_matches("0x")
+        .trim_start_matches("0X");
+    let digits = trimmed.as_bytes();
+    if digits.len() != 64 {
+        anyhow::bail!("content group token must be 64 hexadecimal digits");
+    }
+    let mut token = [0u8; 32];
+    for (slot, pair) in token.iter_mut().zip(digits.as_chunks::<2>().0) {
+        let pair = std::str::from_utf8(pair)?;
+        *slot = u8::from_str_radix(pair, 16)?;
+    }
+    Ok(token)
+}
+
+fn format_duplicate_suffix(hit: &ps_ipc::SearchHit) -> String {
+    if hit.duplicates == 0 {
+        return String::new();
+    }
+    let mut out = format!(" duplicates={}", hit.duplicates);
+    if let Some(token) = hit.group_token {
+        out.push_str(&format!(" group={}", format_group_token(&token)));
+    }
+    for sample in &hit.duplicate_sample {
+        out.push_str(&format!(
+            " also={}@{}",
+            sanitize_cli_text(&sample.name),
+            sanitize_cli_text(&sample.path)
+        ));
+    }
+    out
+}
+
 fn format_duplicates(hits: &[ps_ipc::SearchHit], label: &str) -> String {
     if hits.is_empty() {
         return format!("no confirmed {label}\n");
@@ -884,8 +950,11 @@ fn format_duplicates(hits: &[ps_ipc::SearchHit], label: &str) -> String {
     let mut out = format!("{label} n={}\n", hits.len());
     for hit in hits {
         out.push_str(&format!(
-            "obj={} name={} path={}\n",
-            hit.object_id, hit.name, hit.path
+            "obj={} name={} path={}{}\n",
+            hit.object_id,
+            hit.name,
+            hit.path,
+            format_duplicate_suffix(hit)
         ));
     }
     out
@@ -1102,6 +1171,21 @@ mod tests {
         // Parse-only: value semantics (request_id 0 invalid) live behind the wire.
         assert!(Cli::try_parse_from(["ps", "cancel", "-3"]).is_err());
         assert!(Cli::try_parse_from(["ps", "cancel", "abc"]).is_err());
+    }
+
+    #[test]
+    fn group_command_parses_token_and_helper_accepts_wire_tokens() {
+        let cli_token = "0x".to_owned() + &"ab".repeat(32);
+        let cli = Cli::try_parse_from(["ps", "group", &cli_token, "12"]).expect("group");
+        let Command::Group { ref token, top_k } = cli.command else {
+            panic!("group command expected");
+        };
+        assert_eq!(token, &cli_token);
+        assert_eq!(top_k, Some(12));
+        let parsed = parse_group_token(&cli_token).expect("token");
+        assert_eq!(parsed, [0xabu8; 32]);
+        assert!(parse_group_token("ab").is_err());
+        assert!(parse_group_token(&"zz".repeat(32)).is_err());
     }
 
     #[test]
@@ -1466,6 +1550,7 @@ mod tests {
             kind: "duplicate".into(),
             name: "dup-b.txt".into(),
             path: "/data/dup-b.txt".into(),
+            ..ps_ipc::SearchHit::default()
         }];
         let text = format_duplicates(&hits, "duplicates");
         assert!(text.contains("duplicates n=1"), "{text}");
@@ -1486,6 +1571,7 @@ mod tests {
             kind: "photo-dupes".into(),
             name: name.into(),
             path: path.into(),
+            ..ps_ipc::SearchHit::default()
         };
         let hits = vec![
             hit(1, 0.0, "a.jpg", "/p/a.jpg"),
@@ -1511,6 +1597,7 @@ mod tests {
             kind: "photo-metadata".into(),
             name: "摩托车.jpg".into(),
             path: "/photos/摩托车.jpg".into(),
+            ..ps_ipc::SearchHit::default()
         }];
         let text = format_photo_metadata(&hits);
         assert!(text.contains("photo-metadata n=1"), "{text}");

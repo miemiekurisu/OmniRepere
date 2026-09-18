@@ -61,6 +61,8 @@ pub const MSG_CAPABILITIES_LIST: u16 = 52;
 pub const MSG_CANCEL_SEARCH: u16 = 53;
 pub const MSG_SEARCH_PAGE: u16 = 54;
 pub const MSG_SEARCH_PAGE_FOUND: u16 = 55;
+pub const MSG_CONTENT_GROUP: u16 = 56;
+pub const MSG_CONTENT_GROUP_LIST: u16 = 57;
 
 /// Hard cursor ceiling for paged search (§7A.2 bounded queries): deeper
 /// offset pages must be narrowed by filters, not walked blindly.
@@ -151,13 +153,34 @@ pub const SEARCH_FILTER_KINDS: [&str; 6] = [
     "setting",
 ];
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Batch 2F: first-screen duplicate evidence rides on the hit itself, while
+/// the full group stays one cheap `Request::Duplicates` click away.
+pub const SEARCH_HIT_DUPLICATE_SAMPLE_MAX: usize = 3;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupSample {
+    pub object_id: u64,
+    pub name: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SearchHit {
     pub object_id: u64,
     pub score: f64,
     pub kind: String,
     pub name: String,
     pub path: String,
+    /// Additional known copies for this content, capped at 64. With group
+    /// overflow, `64` means "at least 64 additional copies", not exact.
+    #[serde(default)]
+    pub duplicates: u16,
+    /// ContentIdentity token used to fetch the full duplicate group.
+    #[serde(default)]
+    pub group_token: Option<[u8; 32]>,
+    /// A bounded sample of other copies for first-screen rendering.
+    #[serde(default)]
+    pub duplicate_sample: Vec<GroupSample>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -365,6 +388,14 @@ pub enum Request {
         filters: Vec<SearchFilter>,
         cursor: u64,
     },
+    /// Batch 2F: expand the full duplicate set behind one folded search row.
+    /// `token` is the BLAKE3 ContentIdentity returned in `SearchHit`; callers
+    /// never need to know the hidden member's root/object coordinates to fetch
+    /// the whole bounded group.
+    ContentGroup {
+        token: [u8; 32],
+        top_k: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -459,6 +490,11 @@ pub enum Response {
     /// Capability list for the running daemon (see `Request::Capabilities`).
     CapabilitiesList {
         capabilities: Vec<String>,
+    },
+    ContentGroupList {
+        generation: u64,
+        token: [u8; 32],
+        hits: Vec<SearchHit>,
     },
 }
 
@@ -718,6 +754,12 @@ impl Request {
                 }
                 Ok(())
             }
+            Request::ContentGroup { top_k, .. } => {
+                if *top_k == 0 || *top_k > MAX_TOP_K {
+                    return Err(TopKTooLarge(*top_k));
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -879,6 +921,7 @@ pub fn message_type_of_request(request: &Request) -> u16 {
         Request::Capabilities => MSG_CAPABILITIES,
         Request::CancelSearch { .. } => MSG_CANCEL_SEARCH,
         Request::SearchPage { .. } => MSG_SEARCH_PAGE,
+        Request::ContentGroup { .. } => MSG_CONTENT_GROUP,
     }
 }
 
@@ -904,6 +947,7 @@ pub fn message_type_of_response(response: &Response) -> u16 {
         Response::PreviewPath { .. } => MSG_PHOTO_PREVIEW_PATH,
         Response::PhotoMetadataList { .. } => MSG_PHOTO_METADATA_LIST,
         Response::CapabilitiesList { .. } => MSG_CAPABILITIES_LIST,
+        Response::ContentGroupList { .. } => MSG_CONTENT_GROUP_LIST,
     }
 }
 
@@ -937,6 +981,7 @@ pub fn expected_response_type(request: &Request) -> u16 {
         Request::SearchPage { .. } => MSG_SEARCH_PAGE_FOUND,
         Request::Capabilities => MSG_CAPABILITIES_LIST,
         Request::CancelSearch { .. } => MSG_ACK,
+        Request::ContentGroup { .. } => MSG_CONTENT_GROUP_LIST,
         Request::PutCollection { .. }
         | Request::DeleteCollection { .. }
         | Request::PutSchedule { .. }
@@ -1129,6 +1174,50 @@ mod tests {
     }
 
     #[test]
+    fn content_group_wire_and_topk_boundaries() {
+        let token = [0x5au8; 32];
+        let req = Request::ContentGroup { token, top_k: 64 };
+        assert_eq!(message_type_of_request(&req), MSG_CONTENT_GROUP);
+        assert_eq!(expected_response_type(&req), MSG_CONTENT_GROUP_LIST);
+        assert_eq!(req.validate(), Ok(()));
+        assert_eq!(
+            Request::ContentGroup {
+                token,
+                top_k: MAX_TOP_K
+            }
+            .validate(),
+            Ok(())
+        );
+        assert!(matches!(
+            Request::ContentGroup {
+                token,
+                top_k: MAX_TOP_K + 1
+            }
+            .validate(),
+            Err(RequestValidationError::TopKTooLarge(value)) if value == MAX_TOP_K + 1
+        ));
+        let bytes = postcard::to_allocvec(&req).unwrap();
+        assert_eq!(postcard::from_bytes::<Request>(&bytes).unwrap(), req);
+
+        let resp = Response::ContentGroupList {
+            generation: 7,
+            token,
+            hits: vec![SearchHit {
+                object_id: 11,
+                kind: "file".into(),
+                name: "copy".into(),
+                path: "/r/copy".into(),
+                duplicates: 2,
+                group_token: Some(token),
+                ..SearchHit::default()
+            }],
+        };
+        assert_eq!(message_type_of_response(&resp), MSG_CONTENT_GROUP_LIST);
+        let bytes = postcard::to_allocvec(&resp).unwrap();
+        assert_eq!(postcard::from_bytes::<Response>(&bytes).unwrap(), resp);
+    }
+
+    #[test]
     fn business_backup_restore_wire_and_validation() {
         for req in [
             Request::BackupBusiness {
@@ -1256,6 +1345,7 @@ mod tests {
                 kind: "file".into(),
                 name: "a.txt".into(),
                 path: "D:/a.txt".into(),
+                ..SearchHit::default()
             }],
         };
         let bytes = postcard::to_allocvec(&resp).unwrap();
@@ -1282,6 +1372,7 @@ mod tests {
                 kind: "photo-dupes".into(),
                 name: "a.jpg".into(),
                 path: "E:/a.jpg".into(),
+                ..SearchHit::default()
             }],
         };
         assert_eq!(message_type_of_response(&resp), MSG_PHOTO_DUPES_LIST);
@@ -1307,6 +1398,7 @@ mod tests {
                 kind: "video-similar".into(),
                 name: "b.mkv".into(),
                 path: "E:/b.mkv".into(),
+                ..SearchHit::default()
             }],
         };
         assert_eq!(message_type_of_response(&resp), MSG_VIDEO_SIMILAR_LIST);
@@ -1462,9 +1554,25 @@ mod tests {
 
     #[test]
     fn new_message_types_are_distinct_stable_values() {
-        for (left, right) in (MSG_PING..=MSG_ROOT_LIST).zip((MSG_PING + 1)..=MSG_ROOT_LIST) {
+        for (left, right) in
+            (MSG_PING..=MSG_CONTENT_GROUP_LIST).zip((MSG_PING + 1)..=MSG_CONTENT_GROUP_LIST)
+        {
             assert_ne!(left, right);
         }
+        assert_eq!(
+            message_type_of_request(&Request::ContentGroup {
+                token: [0; 32],
+                top_k: 1
+            }),
+            MSG_CONTENT_GROUP
+        );
+        assert_eq!(
+            expected_response_type(&Request::ContentGroup {
+                token: [0; 32],
+                top_k: 1
+            }),
+            MSG_CONTENT_GROUP_LIST
+        );
         assert_eq!(
             message_type_of_request(&Request::IndexStatus),
             MSG_INDEX_STATUS
@@ -1870,6 +1978,7 @@ mod tests {
             kind: "file".into(),
             name: "照片.jpg".into(),
             path: "/tmp/照片.jpg".into(),
+            ..SearchHit::default()
         };
         for phase in [StreamPhase::Start, StreamPhase::Lexical, StreamPhase::Fused] {
             let batch = Response::StreamBatch {
@@ -1963,6 +2072,7 @@ mod tests {
                 kind: "photo-metadata".into(),
                 name: "照片.jpg".into(),
                 path: "/photos/照片.jpg".into(),
+                ..SearchHit::default()
             }],
         };
         assert_eq!(message_type_of_response(&resp), MSG_PHOTO_METADATA_LIST);
