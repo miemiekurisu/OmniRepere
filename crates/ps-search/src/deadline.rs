@@ -212,4 +212,38 @@ mod tests {
             "busy: query queue full, retry with backoff"
         );
     }
+
+    #[test]
+    fn full_pool_reports_overloaded_for_both_deadline_apis() {
+        let pool = Box::leak(Box::new(
+            ps_exec::BoundedPool::new("deadline-overload-probe", 1, 1).unwrap(),
+        ));
+        let (started_tx, started_rx) = mpsc::channel();
+        pool.try_submit(move || {
+            let _ = started_tx.send(());
+            std::thread::sleep(Duration::from_millis(300));
+        })
+        .unwrap();
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("pool worker started");
+
+        let (hold_tx, hold_rx): (mpsc::Sender<()>, mpsc::Receiver<()>) = mpsc::channel();
+        pool.try_submit(move || {
+            let _ = hold_rx.recv();
+        })
+        .unwrap();
+
+        assert!(matches!(
+            run_with_deadline_on(pool, 50, || 1u8),
+            Err(DeadlineError::Overloaded)
+        ));
+        assert!(matches!(
+            run_with_deadline_on_cancellable(pool, 50, None, || 1u8),
+            Err(DeadlineError::Overloaded)
+        ));
+
+        drop(hold_tx);
+        std::thread::sleep(Duration::from_millis(350));
+    }
 }

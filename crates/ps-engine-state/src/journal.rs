@@ -644,4 +644,420 @@ mod tests {
             other => panic!("unexpected: {other:?}"),
         }
     }
+
+    #[test]
+    fn decode_outcome_debug_names_are_stable() {
+        assert_eq!(
+            format!(
+                "{:?}",
+                DecodeOutcome::Record(vec![1, 2, 3], Some(vec![4, 5, 6, 7]))
+            ),
+            "Record { key_len: 3, value_len: 4 }"
+        );
+        assert_eq!(format!("{:?}", DecodeOutcome::CutTail), "CutTail");
+        assert_eq!(
+            format!("{:?}", DecodeOutcome::Corrupt("bad crc")),
+            "Corrupt(bad crc)"
+        );
+    }
+
+    #[test]
+    fn journal_config_default_is_bounded() {
+        let config = JournalConfig::default();
+        assert_eq!(config.dir, PathBuf::from("engine-state"));
+        assert_eq!(config.compact_after_bytes, 64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn journal_lock_poison_is_reported_instead_of_panicking() {
+        let dir = tmp_case("lock-poison");
+        let store =
+            std::sync::Arc::new(JournalState::open(&dir, JournalConfig::default()).unwrap());
+        let old_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let poisoner = {
+            let store = std::sync::Arc::clone(&store);
+            std::thread::spawn(move || {
+                let _inner = store.inner.lock().unwrap();
+                panic!("journal poison");
+            })
+        };
+        let joined = poisoner.join();
+        std::panic::set_hook(old_hook);
+        assert!(joined.is_err());
+
+        match store.get(b"missing") {
+            Err(StateError::Other(message)) => assert!(message.contains("poisoned")),
+            other => panic!("expected poisoned lock error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn read_wal_index_heals_partial_final_record() {
+        let dir = tmp_case("index-partial");
+        let path = dir.join("state.wal.index");
+        let mut bytes = wal_index_bytes(&[44, 88]);
+        bytes.extend_from_slice(&wal_index_record_bytes(132)[..8]);
+        std::fs::write(&path, bytes).unwrap();
+
+        assert_eq!(read_wal_index(&path, 88).unwrap(), (88, 32));
+    }
+
+    #[test]
+    fn read_wal_index_heals_full_torn_final_record() {
+        let dir = tmp_case("index-torn-final");
+        let path = dir.join("state.wal.index");
+        let mut bytes = wal_index_bytes(&[44, 88]);
+        bytes.extend_from_slice(&[0u8; WAL_INDEX_RECORD_LEN]);
+        std::fs::write(&path, bytes).unwrap();
+
+        assert_eq!(read_wal_index(&path, 88).unwrap(), (88, 32));
+    }
+
+    #[test]
+    fn read_wal_index_rejects_length_moving_backwards() {
+        let dir = tmp_case("index-backwards");
+        let path = dir.join("state.wal.index");
+        std::fs::write(&path, wal_index_bytes(&[88, 44])).unwrap();
+
+        match read_wal_index(&path, 88) {
+            Err(StateError::Corrupt(message)) => assert!(message.contains("backwards")),
+            other => panic!("expected backwards index error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn read_wal_index_ignores_committed_length_ahead_of_physical_wal() {
+        let dir = tmp_case("index-ahead");
+        let path = dir.join("state.wal.index");
+        std::fs::write(&path, wal_index_bytes(&[44, 88, 132])).unwrap();
+
+        assert_eq!(read_wal_index(&path, 88).unwrap(), (88, 32));
+    }
+
+    #[test]
+    fn replay_legacy_wal_returns_valid_prefix_and_rejects_corruption() {
+        let dir = tmp_case("legacy-replay");
+        let path = dir.join("state.wal");
+        let mut bytes = wal_bytes(&[("one", Some(b"1")), ("two", None)]);
+        let good_len = bytes.len();
+        bytes.extend_from_slice(b"partial");
+        std::fs::write(&path, &bytes).unwrap();
+        let mut map = BTreeMap::new();
+        assert_eq!(
+            JournalState::replay_legacy_wal(&path, &mut map).unwrap(),
+            good_len as u64
+        );
+        assert_eq!(
+            map.get(b"one".as_slice()).unwrap().as_deref(),
+            Some(&b"1"[..])
+        );
+        assert!(map.get(b"two".as_slice()).unwrap().is_none());
+
+        bytes.truncate(good_len);
+        bytes[RECORD_HEADER_LEN] ^= 0xFF;
+        std::fs::write(&path, &bytes).unwrap();
+        let mut map = BTreeMap::new();
+        match JournalState::replay_legacy_wal(&path, &mut map) {
+            Err(StateError::Corrupt(reason)) => assert!(reason.contains("crc")),
+            other => panic!("expected legacy corruption, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn replay_committed_wal_rejects_short_physical_wal() {
+        let dir = tmp_case("committed-short");
+        let path = dir.join("state.wal");
+        let bytes = wal_bytes(&[("one", Some(b"1")), ("two", None)]);
+        std::fs::write(&path, &bytes).unwrap();
+
+        match JournalState::replay_committed_wal(
+            &path,
+            bytes.len() as u64 + 44,
+            &mut BTreeMap::new(),
+        ) {
+            Err(StateError::Corrupt(reason)) => assert!(reason.contains("shorter")),
+            other => panic!("expected short WAL error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn replay_committed_wal_rejects_cut_inside_committed_length() {
+        let dir = tmp_case("committed-cut");
+        let path = dir.join("state.wal");
+        let mut bytes = Vec::new();
+        write_record_for_test(&mut bytes, b"one", Some(b"1"));
+        write_record_for_test_with_claims(&mut bytes, 3, Some(100));
+        bytes.extend_from_slice(&[0u8; 200]);
+        bytes.truncate(88);
+        std::fs::write(&path, &bytes).unwrap();
+
+        match JournalState::replay_committed_wal(&path, 88, &mut BTreeMap::new()) {
+            Err(StateError::Corrupt(reason)) => assert!(reason.contains("cut")),
+            other => panic!("expected committed cut error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn replay_committed_wal_rejects_corrupt_committed_record() {
+        let dir = tmp_case("committed-corrupt");
+        let path = dir.join("state.wal");
+        let mut bytes = wal_bytes(&[("one", Some(b"1")), ("two", None)]);
+        bytes[RECORD_HEADER_LEN + b"one".len()] ^= 0xFF;
+        let committed_len = bytes.len() as u64;
+        std::fs::write(&path, &bytes).unwrap();
+
+        match JournalState::replay_committed_wal(&path, committed_len, &mut BTreeMap::new()) {
+            Err(StateError::Corrupt(reason)) => assert!(reason.contains("crc")),
+            other => panic!("expected committed corruption, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn load_snapshot_reads_live_and_deleted_rows() {
+        let dir = tmp_case("snapshot-read");
+        let path = dir.join("state.snapshot");
+        std::fs::write(
+            &path,
+            snapshot_bytes(&[("live", Some(b"2")), ("gone", None)]),
+        )
+        .unwrap();
+        let mut map = BTreeMap::new();
+        JournalState::load_snapshot(&path, &mut map).unwrap();
+
+        assert_eq!(
+            map.get(b"live".as_slice()).unwrap().as_deref(),
+            Some(&b"2"[..])
+        );
+        assert!(map.contains_key(b"gone".as_slice()));
+        assert!(map.get(b"gone".as_slice()).unwrap().is_none());
+    }
+
+    #[test]
+    fn load_snapshot_rejects_truncated_header() {
+        let dir = tmp_case("snapshot-short");
+        let path = dir.join("state.snapshot");
+        std::fs::write(&path, b"PSE").unwrap();
+        assert_snapshot_rejected(&path, "truncated");
+    }
+
+    #[test]
+    fn load_snapshot_rejects_bad_magic() {
+        let dir = tmp_case("snapshot-magic");
+        let path = dir.join("state.snapshot");
+        std::fs::write(&path, [b'X', b'X', b'X', b'X', 1, 0]).unwrap();
+        assert_snapshot_rejected(&path, "bad magic");
+    }
+
+    #[test]
+    fn load_snapshot_rejects_unsupported_version() {
+        let dir = tmp_case("snapshot-version");
+        let path = dir.join("state.snapshot");
+        std::fs::write(&path, [b'P', b'S', b'E', b'S', 2, 0]).unwrap();
+        assert_snapshot_rejected(&path, "version 2 unsupported");
+    }
+
+    #[test]
+    fn load_snapshot_rejects_cut_or_corrupt_record() {
+        let dir = tmp_case("snapshot-cut");
+        let path = dir.join("state.snapshot");
+        let mut cut = snapshot_bytes(&[("one", Some(b"1"))]);
+        cut.extend_from_slice(b"junk");
+        std::fs::write(&path, &cut).unwrap();
+        assert_snapshot_rejected(&path, "cut or corrupt");
+
+        let mut corrupt = snapshot_bytes(&[("one", Some(b"1"))]);
+        corrupt[RECORD_HEADER_LEN + 2] ^= 0xFF;
+        std::fs::write(&path, &corrupt).unwrap();
+        assert_snapshot_rejected(&path, "cut or corrupt");
+    }
+
+    #[test]
+    fn open_removes_stale_snapshot_tmp() {
+        let dir = tmp_case("stale-snapshot-tmp");
+        let stale = dir.join("state.snapshot.tmp");
+        std::fs::write(&stale, b"stale").unwrap();
+
+        JournalState::open(&dir, JournalConfig::default()).unwrap();
+
+        assert!(!stale.exists());
+    }
+
+    #[test]
+    fn open_rejects_corrupt_snapshot_artifacts() {
+        for (case, bytes) in [
+            ("short", b"PSE".to_vec()),
+            ("magic", vec![b'X', b'X', b'X', b'X', 1, 0]),
+            ("version", vec![b'P', b'S', b'E', b'S', 2, 0]),
+            ("cut", {
+                let mut bytes = snapshot_bytes(&[("one", Some(b"1"))]);
+                bytes.extend_from_slice(b"junk");
+                bytes
+            }),
+            ("crc", {
+                let mut bytes = snapshot_bytes(&[("one", Some(b"1"))]);
+                bytes[RECORD_HEADER_LEN + 2] ^= 0xFF;
+                bytes
+            }),
+        ] {
+            let dir = tmp_case(&format!("open-snapshot-{case}"));
+            std::fs::write(dir.join("state.snapshot"), bytes).unwrap();
+
+            match JournalState::open(&dir, JournalConfig::default()) {
+                Ok(store) => panic!(
+                    "corrupt snapshot {case} accepted: {}",
+                    store.entry_count().unwrap()
+                ),
+                Err(StateError::Corrupt(message)) => assert!(!message.is_empty()),
+                Err(err) => panic!("expected corrupt snapshot for {case}, got {err:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn open_heals_torn_final_index_records() {
+        let torn = tmp_case("open-index-partial");
+        std::fs::write(
+            torn.join("state.wal"),
+            wal_bytes(&[("one", Some(b"1")), ("two", Some(b"2"))]),
+        )
+        .unwrap();
+        let mut partial = wal_index_bytes(&[16, 32]);
+        partial.extend_from_slice(&wal_index_record_bytes(48)[..8]);
+        std::fs::write(torn.join("state.wal.index"), partial).unwrap();
+        let healed = JournalState::open(&torn, JournalConfig::default()).unwrap();
+        assert_eq!(healed.entry_count().unwrap(), 2);
+        assert_eq!(std::fs::metadata(torn.join("state.wal")).unwrap().len(), 32);
+        assert_eq!(
+            std::fs::metadata(torn.join("state.wal.index"))
+                .unwrap()
+                .len(),
+            32
+        );
+
+        let final_block = tmp_case("open-index-final");
+        std::fs::write(
+            final_block.join("state.wal"),
+            wal_bytes(&[("one", Some(b"1")), ("two", Some(b"2"))]),
+        )
+        .unwrap();
+        let mut torn_final = wal_index_bytes(&[16, 32]);
+        torn_final.extend_from_slice(&[0u8; WAL_INDEX_RECORD_LEN]);
+        std::fs::write(final_block.join("state.wal.index"), torn_final).unwrap();
+        let healed = JournalState::open(&final_block, JournalConfig::default()).unwrap();
+        assert_eq!(healed.entry_count().unwrap(), 2);
+        assert_eq!(
+            std::fs::metadata(final_block.join("state.wal.index"))
+                .unwrap()
+                .len(),
+            32
+        );
+    }
+
+    #[test]
+    fn open_clamps_index_length_ahead_of_wal() {
+        let dir = tmp_case("open-index-ahead");
+        std::fs::write(
+            dir.join("state.wal"),
+            wal_bytes(&[("one", Some(b"1")), ("two", Some(b"2"))]),
+        )
+        .unwrap();
+        std::fs::write(dir.join("state.wal.index"), wal_index_bytes(&[16, 32, 48])).unwrap();
+
+        let store = JournalState::open(&dir, JournalConfig::default()).unwrap();
+        assert_eq!(store.entry_count().unwrap(), 2);
+        assert_eq!(std::fs::metadata(dir.join("state.wal")).unwrap().len(), 32);
+        assert_eq!(
+            std::fs::metadata(dir.join("state.wal.index"))
+                .unwrap()
+                .len(),
+            32
+        );
+
+        store.put_batch(&[(b"three".to_vec(), vec![3u8])]).unwrap();
+        drop(store);
+        let reopened = JournalState::open(&dir, JournalConfig::default()).unwrap();
+        assert_eq!(reopened.entry_count().unwrap(), 3);
+        assert_eq!(std::fs::metadata(dir.join("state.wal")).unwrap().len(), 50);
+    }
+
+    #[test]
+    fn open_rejects_committed_index_length_regression() {
+        let dir = tmp_case("open-index-backwards");
+        std::fs::write(
+            dir.join("state.wal"),
+            wal_bytes(&[("one", Some(b"1")), ("two", Some(b"2"))]),
+        )
+        .unwrap();
+        std::fs::write(dir.join("state.wal.index"), wal_index_bytes(&[16, 32, 16])).unwrap();
+
+        match JournalState::open(&dir, JournalConfig::default()) {
+            Ok(store) => panic!(
+                "regressed WAL index accepted: {}",
+                store.entry_count().unwrap()
+            ),
+            Err(StateError::Corrupt(message)) => assert!(message.contains("backwards")),
+            Err(err) => panic!("expected corrupt WAL index, got {err:?}"),
+        }
+    }
+
+    fn tmp_case(name: &str) -> PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .subsec_nanos();
+        let id = format!(
+            "{name}-{}-{nanos}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("_tmp")
+            .join("tests")
+            .join("ps-engine-state")
+            .join("unit")
+            .join(id);
+        std::fs::create_dir_all(&dir).expect("create _tmp run dir");
+        dir
+    }
+
+    fn wal_bytes(records: &[(&str, Option<&[u8]>)]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for (key, value) in records {
+            write_record_for_test(&mut bytes, key.as_bytes(), *value);
+        }
+        bytes
+    }
+
+    fn write_record_for_test_with_claims(buf: &mut Vec<u8>, klen: u32, vlen: Option<u32>) {
+        let vlen = vlen.unwrap_or(DELETE_SENTINEL);
+        buf.extend_from_slice(&klen.to_le_bytes());
+        buf.extend_from_slice(&vlen.to_le_bytes());
+        buf.extend_from_slice(&[0u8; 4]);
+    }
+
+    fn snapshot_bytes(records: &[(&str, Option<&[u8]>)]) -> Vec<u8> {
+        let mut bytes = SNAPSHOT_MAGIC.to_vec();
+        bytes.extend_from_slice(&SNAPSHOT_FORMAT_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&wal_bytes(records));
+        bytes
+    }
+
+    fn wal_index_bytes(lengths: &[u64]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for len in lengths {
+            bytes.extend_from_slice(&wal_index_record_bytes(*len));
+        }
+        bytes
+    }
+
+    fn assert_snapshot_rejected(path: &Path, expected: &str) {
+        match JournalState::load_snapshot(path, &mut BTreeMap::new()) {
+            Err(StateError::Corrupt(message)) => assert!(message.contains(expected)),
+            other => panic!("expected snapshot corruption {expected}, got {other:?}"),
+        }
+    }
 }

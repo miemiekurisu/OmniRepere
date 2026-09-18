@@ -607,4 +607,52 @@ mod tests {
         source.stop();
         source.stop();
     }
+
+    #[test]
+    fn inotify_limits_are_platform_conditional_and_bounded() {
+        if cfg!(target_os = "linux") {
+            let limits = inotify_limits().expect("Linux exposes inotify limits");
+            assert!(limits.max_user_watches > 0);
+            assert!(limits.max_queued_events > 0);
+        } else {
+            assert_eq!(inotify_limits(), None);
+        }
+    }
+
+    #[test]
+    fn reconcile_flag_helpers_share_one_shot_state() {
+        let root = tmp_dir("reconcile-flag");
+        let (mut source, _) = ChangeSource::start(&root, WatchMode::Poll, 8).unwrap();
+        let flag = source.reconcile_flag();
+        assert!(!flag.load(Ordering::SeqCst));
+
+        source.request_reconcile();
+        assert!(flag.load(Ordering::SeqCst));
+        assert!(source.take_reconcile_needed());
+        assert!(!flag.load(Ordering::SeqCst));
+        assert!(!source.take_reconcile_needed());
+        source.stop();
+    }
+
+    #[test]
+    fn normalize_event_ignores_metadata_only_and_incomplete_rename() {
+        for kind in [EventKind::Any, EventKind::Other] {
+            let mut out = Vec::new();
+            normalize_event(
+                &notify::Event::new(kind).add_path(PathBuf::from("/ignored")),
+                &mut out,
+            );
+            assert!(out.is_empty(), "{kind:?} must be metadata-only");
+        }
+
+        let mut out = Vec::new();
+        normalize_event(
+            &notify::Event::new(EventKind::Modify(ModifyKind::Name(
+                notify::event::RenameMode::Both,
+            )))
+            .add_path(PathBuf::from("/incomplete")),
+            &mut out,
+        );
+        assert_eq!(out[0].kind, WatchEventKind::Modify);
+    }
 }

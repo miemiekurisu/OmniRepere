@@ -292,6 +292,90 @@ mod tests {
     }
 
     #[test]
+    fn kind_roots_are_isolated() {
+        let root = tmp_dir("gen-kind-roots");
+        let layout = GenerationLayout::new(&root);
+        assert_eq!(
+            layout.kind_root(GenerationKind::Object),
+            root.join("object")
+        );
+        assert_eq!(
+            layout.kind_root(GenerationKind::Content),
+            root.join("content")
+        );
+    }
+
+    #[test]
+    fn list_generations_reports_empty_sorted_and_invalid_directories() {
+        let root = tmp_dir("gen-list");
+        let layout = GenerationLayout::new(&root);
+        assert!(
+            layout
+                .list_generations(GenerationKind::Object)
+                .unwrap()
+                .is_empty()
+        );
+
+        let object = layout.kind_root(GenerationKind::Object);
+        fs::create_dir_all(object.join(GenerationLayout::generation_dir_name(GenerationId(2))))
+            .unwrap();
+        fs::create_dir_all(object.join(GenerationLayout::generation_dir_name(GenerationId(10))))
+            .unwrap();
+        fs::write(object.join(CURRENT_FILE), "999\n").unwrap();
+        fs::write(object.join("stray.txt"), b"x").unwrap();
+        assert_eq!(
+            layout.list_generations(GenerationKind::Object).unwrap(),
+            vec![GenerationId(2), GenerationId(10)]
+        );
+
+        fs::create_dir_all(object.join("not_a_generation")).unwrap();
+        assert!(matches!(
+            layout.list_generations(GenerationKind::Object),
+            Err(GenerationError::InvalidName(name)) if name == "not_a_generation"
+        ));
+    }
+
+    #[test]
+    fn create_next_rejects_invalid_existing_generation() {
+        let root = tmp_dir("gen-create-invalid");
+        let layout = GenerationLayout::new(&root);
+        fs::create_dir_all(
+            layout
+                .kind_root(GenerationKind::Content)
+                .join("generation_bad"),
+        )
+        .unwrap();
+        assert!(matches!(
+            layout.create_next(GenerationKind::Content),
+            Err(GenerationError::InvalidName(name)) if name == "generation_bad"
+        ));
+    }
+
+    #[test]
+    fn read_current_reports_invalid_pointer_and_non_missing_io_errors() {
+        let root = tmp_dir("gen-current-invalid");
+        let layout = GenerationLayout::new(&root);
+        let object = layout.kind_root(GenerationKind::Object);
+        fs::create_dir_all(&object).unwrap();
+        fs::write(object.join(CURRENT_FILE), "not-an-id\n").unwrap();
+        assert!(matches!(
+            layout.read_current(GenerationKind::Object),
+            Err(GenerationError::InvalidName(message)) if message == "not-an-id"
+        ));
+
+        fs::remove_file(object.join(CURRENT_FILE)).unwrap();
+        fs::create_dir(object.join(CURRENT_FILE)).unwrap();
+        assert!(matches!(
+            layout.read_current(GenerationKind::Object),
+            Err(GenerationError::Io(_))
+        ));
+        assert!(matches!(
+            layout.read_current_or_empty(GenerationKind::Object),
+            Err(GenerationError::Io(_))
+        ));
+    }
+
+    #[test]
     fn stale_tmp_file_is_ignored() {
         let root = tmp_dir("gen-tmp");
         let layout = GenerationLayout::new(&root);

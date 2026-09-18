@@ -497,4 +497,181 @@ mod tests {
             .count();
         assert_eq!(entries, 2);
     }
+
+    #[test]
+    fn preview_cache_mode_and_entry_path_are_stable() {
+        let root = tmp_dir("mode");
+        fs::create_dir_all(root.join(PREVIEW_DIR_NAME)).unwrap();
+        let read_only = PreviewCache::open_read_only(&root).expect("read-only cache");
+        assert_eq!(read_only.mode(), PreviewMode::ReadOnly);
+        assert_eq!(
+            read_only.entry_path(0x2a),
+            root.join(PREVIEW_DIR_NAME).join("000000000000002a.jpg")
+        );
+    }
+
+    #[test]
+    fn error_conversions_preserve_preview_error_kinds() {
+        let io = PreviewError::from(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"));
+        assert!(matches!(io, PreviewError::Io(message) if message.contains("missing")));
+
+        let mapped = [
+            (PhotoError::Io(std::io::Error::other("disk")), "Io", "disk"),
+            (PhotoError::Unsupported, "Unsupported", ""),
+            (PhotoError::Skipped, "Unsupported", ""),
+            (PhotoError::TooLarge(10), "TooLarge", ""),
+            (PhotoError::Encode("bad jpeg".into()), "Encode", "bad jpeg"),
+        ];
+        for (photo, kind, needle) in mapped {
+            let preview = PreviewError::from(photo);
+            let rendered = format!("{preview:?}");
+            assert!(rendered.starts_with(kind), "unexpected mapping: {rendered}");
+            assert!(
+                needle.is_empty() || rendered.contains(needle),
+                "expected {needle} in {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn generate_rejects_directory_source() {
+        let root = tmp_dir("directory-source");
+        let source = root.join("photo.png");
+        fs::create_dir(&source).unwrap();
+        let cache = PreviewCache::open_generate(&root).expect("generate cache");
+
+        assert!(matches!(
+            cache.ensure(1, &source),
+            Err(PreviewError::Unsupported)
+        ));
+    }
+
+    #[test]
+    fn read_only_rejects_insert_frame_without_replacing_cache() {
+        let root = tmp_dir("read-only-insert");
+        let source = root.join("source.png");
+        write_photo(&source, 8, 20);
+        let generator = PreviewCache::open_generate(&root).expect("generate cache");
+        generator.ensure(1, &source).expect("seed");
+        let frame = PhotoFrame::decode(&source).expect("decode frame");
+        let cache = PreviewCache::open_read_only(&root).expect("read-only cache");
+
+        assert!(matches!(
+            cache.insert_frame(99, &frame),
+            Err(PreviewError::Unsupported)
+        ));
+        assert!(!cache.entry_path(99).exists());
+    }
+
+    #[test]
+    fn directory_entry_is_treated_as_cache_miss() {
+        let root = tmp_dir("directory-entry");
+        fs::create_dir_all(root.join(PREVIEW_DIR_NAME)).unwrap();
+        fs::create_dir(root.join(PREVIEW_DIR_NAME).join("000000000000007b.jpg")).unwrap();
+        let cache = PreviewCache::open_read_only(&root).expect("read-only cache");
+
+        assert!(matches!(
+            cache.validate_entry(&cache.entry_path(123)),
+            Err(PreviewError::NotFound)
+        ));
+    }
+
+    #[test]
+    fn scan_totals_prunes_oversize_entries_on_first_admission() {
+        let root = tmp_dir("oversize-scan");
+        let cache = PreviewCache::open_generate(&root).expect("generate cache");
+        let source = root.join("source.png");
+        write_photo(&source, 16, 30);
+        let stale = cache.dir().join("000000000000ffff.jpg");
+        fs::write(
+            &stale,
+            vec![0u8; usize::try_from(PREVIEW_MAX_ENTRY_BYTES + 1).unwrap()],
+        )
+        .expect("write stale entry");
+
+        let fresh = cache.ensure(1, &source).expect("admit fresh preview");
+
+        assert!(fresh.exists());
+        assert!(!stale.exists());
+    }
+
+    #[test]
+    fn direct_prune_covers_empty_and_reserve_boundaries() {
+        let root = tmp_dir("prune-direct");
+        let cache = PreviewCache::open_generate(&root).expect("generate cache");
+        let mut state = cache.lock_state();
+        state.initialized = true;
+        state.entries = PREVIEW_MAX_ENTRIES + 1;
+        state.bytes = 0;
+        cache
+            .prune_locked(&mut state, PREVIEW_CACHE_BYTES)
+            .expect("empty cache can be cleared for reserve");
+        assert_eq!(state.entries, 0);
+        assert_eq!(state.bytes, 0);
+
+        state.entries = PREVIEW_MAX_ENTRIES;
+        assert!(matches!(
+            cache.prune_locked(&mut state, PREVIEW_CACHE_BYTES + 1),
+            Err(PreviewError::Limit)
+        ));
+    }
+
+    #[test]
+    fn direct_prune_removes_oldest_entry_to_make_room() {
+        let root = tmp_dir("prune-oldest");
+        let cache = PreviewCache::open_generate(&root).expect("generate cache");
+        let source = root.join("source.png");
+        write_photo(&source, 8, 30);
+        let old = cache.entry_path(1);
+        let new = cache.entry_path(2);
+        fs::write(&old, b"old").unwrap();
+        fs::write(&new, b"new").unwrap();
+        let handle = fs::OpenOptions::new().write(true).open(&old).unwrap();
+        handle
+            .set_times(FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))
+            .expect("make entry oldest");
+        let old_bytes = fs::metadata(&old).unwrap().len();
+
+        let mut state = cache.lock_state();
+        state.initialized = true;
+        state.entries = PREVIEW_MAX_ENTRIES;
+        state.bytes = old_bytes + fs::metadata(&new).unwrap().len();
+        cache
+            .prune_locked(&mut state, 1)
+            .expect("make room before reaching entry cap");
+
+        assert!(!old.exists());
+        assert!(new.exists());
+        assert_eq!(state.entries, PREVIEW_MAX_ENTRIES - 1);
+        assert_eq!(state.bytes, fs::metadata(&new).unwrap().len());
+    }
+
+    #[test]
+    fn remove_file_only_touches_entries_inside_cache_dir() {
+        let root = tmp_dir("remove-outside");
+        let cache = PreviewCache::open_generate(&root).expect("generate cache");
+        let outside = root.join("outside.jpg");
+        fs::write(&outside, b"keep").unwrap();
+        let file = CacheFile {
+            path: outside.clone(),
+            bytes: 4,
+            modified: SystemTime::UNIX_EPOCH,
+        };
+
+        assert!(!cache.remove_file(file).expect("outside file is skipped"));
+        assert!(outside.exists());
+    }
+
+    #[test]
+    fn delete_entry_reports_io_error_instead_of_silently_ignoring_directory() {
+        let root = tmp_dir("delete-directory");
+        let cache = PreviewCache::open_generate(&root).expect("generate cache");
+        fs::create_dir(cache.entry_path(5)).unwrap();
+        let mut state = cache.lock_state();
+
+        assert!(matches!(
+            cache.delete_entry_locked(&mut state, 5),
+            Err(PreviewError::Io(_))
+        ));
+    }
 }

@@ -378,6 +378,146 @@ mod tests {
     }
 
     #[test]
+    fn scan_limits_default_is_bounded() {
+        let limits = ScanLimits::default();
+        assert_eq!(limits.max_files, 1_000_000);
+        assert_eq!(limits.max_depth, 64);
+    }
+
+    #[test]
+    fn permission_denied_detection_uses_error_kind() {
+        let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        assert!(is_permission_denied(&denied));
+        assert!(!is_permission_denied(&std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "missing"
+        )));
+    }
+
+    #[test]
+    fn missing_root_returns_io_error() {
+        let root = tmp_root("missing").join("never-created");
+        let mut visitor = Collector {
+            files: Vec::new(),
+            stop_after: None,
+            seen: 0,
+        };
+        assert!(matches!(
+            scan_tree(&root, &ScanLimits::default(), &mut visitor),
+            Err(FsError::Io(_))
+        ));
+    }
+
+    #[test]
+    fn depth_cap_covers_boundary_minus_one_and_boundary() {
+        let root = tmp_root("depth");
+        fs::create_dir_all(root.join("one").join("two")).unwrap();
+        fs::write(root.join("one").join("two").join("leaf.txt"), b"x").unwrap();
+
+        for (max_depth, expected_files, expected_truncated) in
+            [(0, 0, true), (1, 0, true), (2, 1, false)]
+        {
+            let mut visitor = Collector {
+                files: Vec::new(),
+                stop_after: None,
+                seen: 0,
+            };
+            let summary = scan_tree(
+                &root,
+                &ScanLimits {
+                    max_files: 10,
+                    max_depth,
+                },
+                &mut visitor,
+            )
+            .unwrap();
+            assert_eq!(
+                (summary.files_visited, summary.truncated),
+                (expected_files, expected_truncated),
+                "max_depth={max_depth}"
+            );
+        }
+    }
+
+    #[test]
+    fn scanner_reports_file_metadata_and_extension_projection() {
+        let root = tmp_root("metadata");
+        fs::write(root.join("note.txt"), b"hello").unwrap();
+        fs::write(root.join("archive"), b"archive").unwrap();
+        let mut projections = Vec::new();
+        struct Projector<'a>(&'a mut Vec<(String, String, u64)>);
+        impl ScanVisitor for Projector<'_> {
+            fn visit(&mut self, file: &ScannedFile) -> bool {
+                self.0
+                    .push((file.file_name.clone(), file.extension.clone(), file.size));
+                true
+            }
+        }
+        let summary = scan_tree(
+            &root,
+            &ScanLimits::default(),
+            &mut Projector(&mut projections),
+        )
+        .unwrap();
+        assert_eq!(summary.files_visited, 2);
+        projections.sort();
+        assert_eq!(
+            projections,
+            vec![
+                ("archive".to_string(), String::new(), 7),
+                ("note.txt".to_string(), "txt".to_string(), 5),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scanner_does_not_follow_symlinks() {
+        let root = tmp_root("symlink");
+        let target = root.join("visible.txt");
+        fs::write(&target, b"x").unwrap();
+        let link = root.join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let (summary, files) = collect(&root);
+        assert_eq!(summary.files_visited, 1);
+        assert_eq!(files, vec!["visible.txt".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn permission_denied_subtree_is_counted_without_killing_scan() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tmp_root("permission");
+        fs::write(root.join("visible.txt"), b"x").unwrap();
+        let locked = root.join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::write(locked.join("inside.txt"), b"x").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let scan_is_denied = fs::read_dir(&locked).is_err();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        if !scan_is_denied {
+            eprintln!("skip: this host can read mode-000 directories as current user");
+            return;
+        }
+
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let mut visitor = Collector {
+            files: Vec::new(),
+            stop_after: None,
+            seen: 0,
+        };
+        let result = scan_tree(&root, &ScanLimits::default(), &mut visitor);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let summary = result.unwrap();
+        assert_eq!(summary.files_visited, 1);
+        assert_eq!(summary.permission_denied, 1);
+    }
+
+    #[test]
     fn unicode_long_names_alive() {
         let root = tmp_root("names");
         // 200-char mixed name (Unicode + ASCII)

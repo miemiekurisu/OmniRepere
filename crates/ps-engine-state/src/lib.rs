@@ -92,4 +92,10 @@ mod tests {
         assert!(u64_key(u64::MAX / 2).as_slice() < u64_key(u64::MAX).as_slice());
         assert_eq!(&u64_key(0x0102), &[0, 0, 0, 0, 0, 0, 1, 2]);
     }
+
+    #[test]
+    fn state_backend_display_names_are_stable() {
+        assert_eq!(StateBackend::Redb.to_string(), "redb");
+        assert_eq!(StateBackend::Journal.to_string(), "journal");
+    }
 }

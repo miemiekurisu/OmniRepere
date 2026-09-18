@@ -189,3 +189,159 @@ pub trait SearchBackend: Send + Sync {
 
     fn stats(&self) -> LexicalResult<SearchStats>;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    struct DefaultFuzzyBackend;
+
+    impl SearchBackend for DefaultFuzzyBackend {
+        fn open(_dir: &Path) -> LexicalResult<Self> {
+            Ok(Self)
+        }
+
+        fn apply_batch(&self, ops: &[IndexOp]) -> LexicalResult<CommitToken> {
+            Ok(CommitToken::new(ops.len() as u64))
+        }
+
+        fn search(&self, request: &LexicalRequest) -> LexicalResult<LexicalTopK> {
+            Ok(LexicalTopK {
+                generation_id: 7,
+                hits: vec![LexicalHit {
+                    object_id: ObjectId(1),
+                    parent: None,
+                    score: 1.0,
+                    matched: vec![LexicalField::Name],
+                    name: request.query.clone(),
+                    path: "/default-fuzzy".into(),
+                }],
+            })
+        }
+
+        fn get(&self, _object_id: ObjectId) -> LexicalResult<Option<SearchDoc>> {
+            Ok(None)
+        }
+
+        fn reload(&self) -> LexicalResult<()> {
+            Ok(())
+        }
+
+        fn compact(&self, _budget: CompactBudget) -> LexicalResult<()> {
+            Ok(())
+        }
+
+        fn stats(&self) -> LexicalResult<SearchStats> {
+            Ok(SearchStats {
+                doc_count: 1,
+                segment_count: 0,
+                segments: Vec::new(),
+                generation_id: 7,
+            })
+        }
+    }
+
+    #[test]
+    fn search_doc_new_has_no_parent_by_default() {
+        let mut fields = HashMap::new();
+        fields.insert(LexicalField::Name, "note".into());
+        let doc = SearchDoc::new(ObjectId(9), fields.clone());
+
+        assert_eq!(doc.object_id, ObjectId(9));
+        assert_eq!(doc.parent_object_id, None);
+        assert_eq!(doc.fields, fields);
+    }
+
+    #[test]
+    fn commit_token_roundtrips_value() {
+        let token = CommitToken::new(u64::MAX);
+        assert_eq!(token.value(), u64::MAX);
+    }
+
+    #[test]
+    fn request_validate_covers_top_k_and_query_boundaries() {
+        let request = LexicalRequest {
+            query: "x".repeat(MAX_QUERY_LEN),
+            top_k: MAX_TOP_K,
+            boosts: HashMap::new(),
+            filters: Vec::new(),
+        };
+        assert!(request.validate().is_ok());
+
+        let too_long = LexicalRequest {
+            query: "x".repeat(MAX_QUERY_LEN + 1),
+            ..request.clone()
+        };
+        assert!(
+            matches!(
+                too_long.validate(),
+                Err(LexicalError::QueryTooLong(length)) if length == MAX_QUERY_LEN + 1
+            ),
+            "query length above MAX_QUERY_LEN must be rejected"
+        );
+
+        let too_many = LexicalRequest {
+            top_k: MAX_TOP_K + 1,
+            ..request
+        };
+        assert!(
+            matches!(
+                too_many.validate(),
+                Err(LexicalError::TopKTooLarge(top_k)) if top_k == MAX_TOP_K + 1
+            ),
+            "top_k above MAX_TOP_K must be rejected"
+        );
+    }
+
+    #[test]
+    fn lexical_error_display_is_user_facing() {
+        assert_eq!(
+            LexicalError::QueryTooLong(MAX_QUERY_LEN + 1).to_string(),
+            format!("query too long: {} > {MAX_QUERY_LEN}", MAX_QUERY_LEN + 1)
+        );
+        assert_eq!(
+            LexicalError::TopKTooLarge(MAX_TOP_K + 1).to_string(),
+            format!("top_k {} exceeds MAX_TOP_K {MAX_TOP_K}", MAX_TOP_K + 1)
+        );
+        assert_eq!(
+            LexicalError::BatchTooLarge(MAX_BATCH_OPS + 1).to_string(),
+            format!(
+                "batch of {} ops exceeds MAX_BATCH_OPS {MAX_BATCH_OPS}",
+                MAX_BATCH_OPS + 1
+            )
+        );
+        assert_eq!(
+            LexicalError::NotFound("/missing".into()).to_string(),
+            "lexical backend path not found: /missing"
+        );
+        assert_eq!(
+            LexicalError::Corrupt("bad meta".into()).to_string(),
+            "lexical backend data corrupted: bad meta"
+        );
+        assert_eq!(
+            LexicalError::VersionMismatch("schema 2".into()).to_string(),
+            "lexical backend version/schema mismatch: schema 2"
+        );
+        assert_eq!(
+            LexicalError::Backend("poisoned".into()).to_string(),
+            "backend error: poisoned"
+        );
+    }
+
+    #[test]
+    fn default_fuzzy_degrades_to_exact_search() {
+        let request = LexicalRequest {
+            query: "note".into(),
+            top_k: 10,
+            boosts: HashMap::new(),
+            filters: Vec::new(),
+        };
+
+        let exact = DefaultFuzzyBackend.search(&request).unwrap();
+        let fuzzy = DefaultFuzzyBackend.search_fuzzy(&request).unwrap();
+        assert_eq!(exact.generation_id, fuzzy.generation_id);
+        assert_eq!(exact.hits.len(), 1);
+        assert_eq!(fuzzy.hits[0].name, "note");
+    }
+}

@@ -127,3 +127,79 @@ fn map_redb<E: Into<RedbError>>(err: E) -> StateError {
         other => StateError::Other(other.to_string()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use redb::TypeName;
+    use std::io;
+
+    fn type_name(name: &str) -> TypeName {
+        TypeName::new(name)
+    }
+
+    #[test]
+    fn structural_redb_errors_map_to_corrupt() {
+        let cases = [
+            RedbError::Corrupted("page zero".into()),
+            RedbError::UpgradeRequired(2),
+            RedbError::TableTypeMismatch {
+                table: "engine_state".into(),
+                key: type_name("wrong::Key"),
+                value: type_name("wrong::Value"),
+            },
+            RedbError::TypeDefinitionChanged {
+                name: type_name("ps_engine_state::Record"),
+                alignment: 8,
+                width: Some(16),
+            },
+            RedbError::TableIsMultimap("engine_state".into()),
+            RedbError::TableIsNotMultimap("engine_state".into()),
+            RedbError::Io(io::Error::new(io::ErrorKind::InvalidData, "bad data")),
+            RedbError::PreviousIo,
+        ];
+
+        for case in cases {
+            match map_redb(case) {
+                StateError::Corrupt(message) => assert!(!message.is_empty()),
+                other => panic!("expected corruption, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn non_invalid_io_errors_remain_io_errors() {
+        let err = map_redb(RedbError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "denied",
+        )));
+        assert!(
+            matches!(&err, StateError::Io(err) if err.kind() == io::ErrorKind::PermissionDenied),
+            "expected typed IO error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn operational_redb_errors_map_to_structured_other() {
+        let cases = [
+            RedbError::DatabaseClosed,
+            RedbError::LockPoisoned(std::panic::Location::caller()),
+            RedbError::TransactionPoisoned,
+        ];
+
+        for case in cases {
+            match map_redb(case) {
+                StateError::Other(message) => assert!(!message.is_empty()),
+                other => panic!("expected structured state error, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn unlisted_redb_errors_map_to_other() {
+        match map_redb(RedbError::DatabaseAlreadyOpen) {
+            StateError::Other(message) => assert!(message.contains("already open")),
+            other => panic!("expected Other fallback, got {other:?}"),
+        }
+    }
+}

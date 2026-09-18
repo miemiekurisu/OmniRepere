@@ -68,18 +68,22 @@ fn index_service_config(index: &IndexConfig) -> IndexServiceConfig {
 /// env (`PS_L2=1`). The VLM engine stays lazy either way — artifacts and
 /// the plane's spawn-once contract gate the actual subprocess.
 fn l2_enabled(config_flag: bool) -> bool {
-    config_flag || matches!(std::env::var(ps_engine::L2_GATE_ENV).as_deref(), Ok("1"))
+    l2_enabled_with(config_flag, std::env::var(ps_engine::L2_GATE_ENV).ok())
+}
+
+fn l2_enabled_with(config_flag: bool, env: Option<String>) -> bool {
+    config_flag || env.as_deref() == Some("1")
 }
 
 /// L2-CLIP lever (ADR-MODEL-005 §1a elected M-CLIP): config flag OR the
 /// process env (`PS_L2_CLIP=1`); `PS_L2_CLIP=0` on the engine open path
 /// still fails closed (artifacts gate stays the second wall).
 fn l2_clip_enabled(config_flag: bool) -> bool {
-    config_flag
-        || matches!(
-            std::env::var(ps_engine::L2_CLIP_GATE_ENV).as_deref(),
-            Ok("1")
-        )
+    l2_clip_enabled_with(config_flag, std::env::var(ps_engine::L2_CLIP_GATE_ENV).ok())
+}
+
+fn l2_clip_enabled_with(config_flag: bool, env: Option<String>) -> bool {
+    config_flag || env.as_deref() == Some("1")
 }
 
 fn main() -> anyhow::Result<()> {
@@ -133,5 +137,86 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Err(e) => anyhow::bail!("ipc server failed: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn index_service_config_maps_watch_and_timing_policies() {
+        let config = IndexConfig {
+            watch: WatchPolicy::Poll,
+            poll_interval_secs: 7,
+            queue_cap: 1234,
+            tick_ms: 90,
+            debounce_quiet_ms: 40,
+            debounce_max_ms: 300,
+            reconcile_cadence_secs: 60,
+            l2: true,
+            l2_clip: true,
+            video_frames: false,
+            video_asr_seconds: 11,
+            concepts: false,
+        };
+
+        let mapped = index_service_config(&config);
+        assert_eq!(
+            mapped.watch,
+            WatchMode::PollWith(std::time::Duration::from_secs(7))
+        );
+        assert_eq!(mapped.tick, std::time::Duration::from_millis(90));
+        assert_eq!(mapped.queue_cap, 1234);
+        assert_eq!(
+            mapped.indexer.debounce_quiet,
+            std::time::Duration::from_millis(40)
+        );
+        assert_eq!(
+            mapped.indexer.debounce_max,
+            std::time::Duration::from_millis(300)
+        );
+        assert_eq!(
+            mapped.indexer.reconcile_cadence,
+            std::time::Duration::from_secs(60)
+        );
+        assert!(mapped.indexer.l2);
+        assert!(mapped.indexer.l2_clip);
+        assert!(!mapped.indexer.video_frames);
+        assert_eq!(mapped.indexer.video_asr_seconds, 11);
+        assert!(!mapped.indexer.concepts);
+    }
+
+    #[test]
+    fn watch_policy_mapping_covers_auto_and_slow_modes() {
+        let auto = IndexConfig {
+            watch: WatchPolicy::Auto,
+            ..IndexConfig::default()
+        };
+        assert_eq!(index_service_config(&auto).watch, WatchMode::Native);
+
+        let slow = IndexConfig {
+            watch: WatchPolicy::Slow,
+            poll_interval_secs: 30,
+            ..IndexConfig::default()
+        };
+        assert_eq!(
+            index_service_config(&slow).watch,
+            WatchMode::PollSlow(std::time::Duration::from_secs(30))
+        );
+    }
+
+    #[test]
+    fn l2_levers_follow_config_or_exact_env_one() {
+        assert!(l2_enabled_with(true, None));
+        assert!(l2_enabled_with(false, Some("1".into())));
+        assert!(!l2_enabled_with(false, None));
+        assert!(!l2_enabled_with(false, Some("0".into())));
+        assert!(!l2_enabled_with(false, Some("true".into())));
+
+        assert!(l2_clip_enabled_with(true, None));
+        assert!(l2_clip_enabled_with(false, Some("1".into())));
+        assert!(!l2_clip_enabled_with(false, None));
+        assert!(!l2_clip_enabled_with(false, Some("0".into())));
     }
 }
