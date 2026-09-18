@@ -421,6 +421,9 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         speech: Option<Arc<crate::SpeechPlane>>,
         concepts: Option<Arc<ps_concepts::ConceptStore>>,
     ) -> Self {
+        let debounce_quiet = config
+            .debounce_quiet
+            .clamp(MIN_DEBOUNCE_QUIET, MAX_DEBOUNCE_QUIET);
         Self {
             root_id,
             root_path,
@@ -434,14 +437,10 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 max_pending: config.max_pending.max(1),
                 ingest_chunk_ops: config.ingest_chunk_ops.clamp(1, MAX_BATCH_OPS),
                 extract_budget_bytes: config.extract_budget_bytes,
-                debounce_quiet: config
-                    .debounce_quiet
-                    .clamp(MIN_DEBOUNCE_QUIET, MAX_DEBOUNCE_QUIET),
-                // max must not be shorter than quiet, or the starvation
-                // bound would fire before the quiet window closes
-                debounce_max: config
-                    .debounce_max
-                    .clamp(config.debounce_quiet, MAX_DEBOUNCE_MAX),
+                debounce_quiet,
+                // max must not be shorter than the normalized quiet window, or
+                // the starvation bound would fire before the quiet window closes.
+                debounce_max: config.debounce_max.clamp(debounce_quiet, MAX_DEBOUNCE_MAX),
                 reconcile_cadence: config.reconcile_cadence.clamp(
                     MIN_RECONCILE_CADENCE,
                     std::time::Duration::from_secs(86_400),
@@ -3130,6 +3129,112 @@ mod tests {
         }
         total
     }
+
+    fn assert_fresh_indexer_accessors(indexer: &Indexer<ObjBackend, ContentBackend>, root: &Path) {
+        assert_eq!(indexer.root_id(), 1);
+        assert_eq!(indexer.root_path(), root);
+        assert_eq!(indexer.indexed_files(), 0);
+        assert_eq!(indexer.extract_errors(), 0);
+        assert_eq!(indexer.ocr_errors(), 0);
+        assert_eq!(indexer.l1_errors(), 0);
+        assert_eq!(indexer.clip_errors(), 0);
+        assert_eq!(indexer.speech_errors(), 0);
+        assert_eq!(indexer.concept_errors(), 0);
+        assert_eq!(indexer.subtitle_errors(), 0);
+        assert_eq!(indexer.frame_errors(), 0);
+        assert_eq!(indexer.hash_reuse_stats(), (0, 0));
+        assert_eq!(indexer.permission_denied_skipped(), 0);
+        assert_eq!(indexer.pending_len(), 0);
+        assert!(!indexer.pending_overflow());
+        assert!(!indexer.needs_reconcile());
+    }
+
+    timed_test!(indexer_constructor_clamps_invalid_low_config, 5, {
+        let root = tmp_dir("ctor-low", "root");
+        let indexer = make_indexer_with(
+            "ctor-low",
+            &root,
+            IndexerConfig {
+                max_pending: 0,
+                ingest_chunk_ops: 0,
+                debounce_quiet: std::time::Duration::from_millis(10),
+                debounce_max: std::time::Duration::from_millis(20),
+                reconcile_cadence: std::time::Duration::ZERO,
+                photo_metrics: false,
+                audio_metadata: false,
+                video_metadata: false,
+                ocr: false,
+                speech_index: false,
+                ocr_min_line_conf: f32::NAN,
+                ocr_min_body_chars: 0,
+                l1: false,
+                l1_min_score: -1.0,
+                l2: false,
+                l2_clip: false,
+                subtitle_index: false,
+                video_frames: false,
+                video_asr_seconds: 0,
+                concepts: false,
+                ..IndexerConfig::default()
+            },
+        );
+
+        assert_eq!(indexer.config.max_pending, 1);
+        assert_eq!(indexer.config.ingest_chunk_ops, 1);
+        assert_eq!(indexer.config.debounce_quiet, MIN_DEBOUNCE_QUIET);
+        assert_eq!(indexer.config.debounce_max, MIN_DEBOUNCE_QUIET);
+        assert_eq!(indexer.config.reconcile_cadence, MIN_RECONCILE_CADENCE);
+        assert_eq!(indexer.config.ocr_min_line_conf, 0.0);
+        assert_eq!(indexer.config.l1_min_score, 0.0);
+        assert_eq!(indexer.config.video_asr_seconds, 0);
+        assert!(indexer.video_backend.is_none());
+        assert!(indexer.subtitle_backend.is_none());
+        assert!(indexer.frames_backend.is_none());
+        assert!(indexer.video_track_binary.is_none());
+        assert_fresh_indexer_accessors(&indexer, &root);
+    });
+
+    timed_test!(indexer_constructor_clamps_oversized_high_config, 5, {
+        let root = tmp_dir("ctor-high", "root");
+        let indexer = make_indexer_with(
+            "ctor-high",
+            &root,
+            IndexerConfig {
+                ingest_chunk_ops: usize::MAX,
+                debounce_quiet: std::time::Duration::from_secs(601),
+                debounce_max: std::time::Duration::from_secs(3_601),
+                reconcile_cadence: std::time::Duration::from_secs(86_401),
+                video_metadata: true,
+                ocr: true,
+                speech_index: true,
+                ocr_min_line_conf: 2.0,
+                l1: true,
+                l1_min_score: f32::NAN,
+                l2: true,
+                l2_clip: true,
+                subtitle_index: true,
+                video_frames: true,
+                video_asr_seconds: ps_media::track::TRACK_MAX_SECONDS_CEILING + 1,
+                concepts: true,
+                ..IndexerConfig::default()
+            },
+        );
+
+        assert_eq!(indexer.config.ingest_chunk_ops, MAX_BATCH_OPS);
+        assert_eq!(indexer.config.debounce_quiet, MAX_DEBOUNCE_QUIET);
+        assert_eq!(indexer.config.debounce_max, MAX_DEBOUNCE_MAX);
+        assert_eq!(
+            indexer.config.reconcile_cadence,
+            std::time::Duration::from_secs(86_400)
+        );
+        assert_eq!(indexer.config.ocr_min_line_conf, 1.0);
+        assert_eq!(indexer.config.l1_min_score, 0.0);
+        assert_eq!(
+            indexer.config.video_asr_seconds,
+            ps_media::track::TRACK_MAX_SECONDS_CEILING
+        );
+        assert_fresh_indexer_accessors(&indexer, &root);
+    });
 
     timed_test!(seg_doc_id_is_deterministic_per_pair, 5, {
         let first = seg_doc_id(7, 0);
