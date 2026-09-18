@@ -126,6 +126,10 @@ impl TextStore for FileTextStore {
     }
 
     fn delete(&self, id: ContentId) -> TextResult<()> {
+        // The lock serializes the size probe with remove/rename. Otherwise a
+        // concurrent `put` could publish a new file between the probe and
+        // remove, leaving the old size charged and the new body missing.
+        let mut inner = self.inner.lock().map_err(|_| TextStoreError::poisoned())?;
         let (_, file) = self.path_of(id);
         let prior = used_of_file(&file);
         match fs::remove_file(&file) {
@@ -133,7 +137,6 @@ impl TextStore for FileTextStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(TextStoreError::from_io(e)),
         }
-        let mut inner = self.inner.lock().map_err(|_| TextStoreError::poisoned())?;
         inner.used = inner.used.saturating_sub(prior);
         Ok(())
     }
@@ -244,6 +247,33 @@ mod tests {
         let store = FileTextStore::open(tmp_dir("delmiss"), 10).unwrap();
         store.delete(ContentId(4_242)).unwrap();
         assert_eq!(store.used_bytes(), 0);
+    }
+
+    #[test]
+    fn concurrent_put_delete_keeps_usage_exact() {
+        let dir = tmp_dir("concurrent-accounting");
+        let store = FileTextStore::open(&dir, 64).unwrap();
+        let id = ContentId(7);
+        let payload = vec![b'x'; 8];
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..250 {
+                    store.put(id, &payload).unwrap();
+                }
+            });
+            scope.spawn(|| {
+                for _ in 0..250 {
+                    store.delete(id).unwrap();
+                }
+            });
+        });
+
+        let actual = used_of_file(&store.path_of(id).1);
+        assert_eq!(store.used_bytes(), actual);
+        if store.exists(id).unwrap() {
+            assert_eq!(store.get(id).unwrap(), payload);
+        }
     }
 
     #[test]
