@@ -6237,11 +6237,13 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         std::fs::write(&path, &body).expect("sidecar");
         // The budget is a regression gate for the *uncontended* parse cost
         // (AGENTS §13.1: formal numbers are fixed machines). Under a fully
-        // parallel test runner (-j32 on 16 logical cores) every round is
-        // inflated, so measure 3 rounds and gate on the best round's p95:
-        // a real 2x parse regression still trips even the best round.
-        let mut best_p95 = f64::INFINITY;
-        for _ in 0..3 {
+        // parallel runner (-j16 on 16 logical cores) every round is inflated,
+        // so serialize every perf probe behind one OS file lock and retry
+        // rounds until a quiet sample lands (bounded by a deadline). A real
+        // parse regression never fits the budget and trips the assert once
+        // the deadline elapses.
+        let _gate = crate::test_support::PerfGate::acquire();
+        let one_round = || -> f64 {
             let mut walls: Vec<f64> = Vec::with_capacity(30);
             for _ in 0..30 {
                 let started = std::time::Instant::now();
@@ -6255,23 +6257,28 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
                 assert!(!segments.is_empty());
                 walls.push(started.elapsed().as_secs_f64() * 1000.0);
             }
-            best_p95 = best_p95.min(percentile(&mut walls, 95));
-        }
+            percentile(&mut walls, 95)
+        };
+        let best_p95 = crate::test_support::measure_best_p95_until(
+            200.0,
+            std::time::Duration::from_secs(20),
+            one_round,
+        );
         // Debug-build gate (tests run unoptimized; release parses ~10x
         // faster). Budget = 2x the 2026-09-13 recorded p95 (~90ms) so
         // parallel-load variance stays green while a 2x wall-clock
         // regression still trips it.
-        eprintln!("_perf subtitle-sidecar best-round p95={best_p95:.2}ms");
+        eprintln!("_perf subtitle-sidecar quiet-sample p95={best_p95:.2}ms");
         assert!(
             best_p95 <= 200.0,
-            "sidecar lane best-round p95 {best_p95:.2}ms > 200ms debug budget"
+            "sidecar lane quiet-sample p95 {best_p95:.2}ms > 200ms debug budget"
         );
         perf_record(
             "subtitle-sidecar-parse",
             format!(
-                "# subtitle sidecar parse (2000 events, 3 best-of rounds x 30 runs, DEBUG build)\n\n\
-                 - best-round p95: {best_p95:.2}ms (debug budget <= 200ms = 2x baseline)\n\
-                 - round semantics: min across 3 rounds = uncontended estimate\n\
+                "# subtitle sidecar parse (2000 events, 30 runs/round, DEBUG build)\n\n\
+                 - quiet-sample p95: {best_p95:.2}ms (debug budget <= 200ms = 2x baseline)\n\
+                 - perf gate: cross-process lock + retry-until-quiet (deadline-bounded)\n\
                  - release expectation: ~10x faster; nightly release runs re-baseline\n"
             ),
         );

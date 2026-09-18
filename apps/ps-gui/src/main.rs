@@ -302,6 +302,11 @@ impl eframe::App for App {
                 Response::NoteStored { id } => {
                     self.status_text = format!("note #{id} stored");
                 }
+                Response::ContentGroupList { .. } => {
+                    // No content-group UI yet (GUI backlog); acknowledge so
+                    // a forwarded reply never panics the response pump.
+                    self.status_text = "content groups listed".to_owned();
+                }
                 Response::Error { message } => {
                     self.status_text = format!("error: {message}");
                 }

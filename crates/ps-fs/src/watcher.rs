@@ -149,6 +149,14 @@ pub fn hidden_below_root(root: &Path, path: &Path) -> bool {
     {
         let mut ancestor = root.to_path_buf();
         for component in relative.components() {
+            // `..`/`.` lexically escape or pin the root: probing the OS
+            // attribute of an ancestor OUTSIDE the root (e.g. a drive root
+            // that is itself Hidden+System) must not mark a below-root
+            // child hidden, and any name after `..` is no longer below root.
+            match component {
+                std::path::Component::ParentDir | std::path::Component::CurDir => continue,
+                _ => {}
+            }
             ancestor.push(component.as_os_str());
             if crate::hidden_attribute(&ancestor) {
                 return true;
