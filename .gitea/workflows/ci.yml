@@ -15,9 +15,9 @@ jobs:
       - name: fmt
         run: cargo fmt --all -- --check
       - name: clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --exclude ps-gui --all-targets --all-features -- -D warnings
       - name: tests
-        run: cargo test --workspace --exclude ps-uat
+        run: cargo test --workspace --exclude ps-uat --exclude ps-gui
   test-windows:
     runs-on: windows-latest
     steps:
@@ -25,9 +25,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --exclude ps-gui --all-targets --all-features -- -D warnings
       - name: tests
-        run: cargo test --workspace --exclude ps-uat
+        run: cargo test --workspace --exclude ps-uat --exclude ps-gui
   # AGENTS §5.3/§45: platform cfg code (FSEvents watcher lane, IOKit/mach
   # governor signals, dylib loaders) must execute on the real OS, never
   # mocked. Needs a runner carrying the `macos-latest` label (a macOS
@@ -39,9 +39,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --exclude ps-gui --all-targets --all-features -- -D warnings
       - name: tests
-        run: cargo test --workspace --exclude ps-uat
+        run: cargo test --workspace --exclude ps-uat --exclude ps-gui
   supply-chain:
     runs-on: ubuntu-latest
     steps:

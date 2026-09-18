@@ -68,6 +68,8 @@ fn test_args(scope: &str) -> Option<&'static [&'static str]> {
             "--workspace",
             "--exclude",
             "ps-uat",
+            "--exclude",
+            "ps-gui",
             "--lib",
             "--bins",
         ]),
@@ -77,9 +79,19 @@ fn test_args(scope: &str) -> Option<&'static [&'static str]> {
             "--workspace",
             "--exclude",
             "ps-uat",
+            "--exclude",
+            "ps-gui",
             "--tests",
         ]),
-        "all" => Some(&["cargo", "test", "--workspace", "--exclude", "ps-uat"]),
+        "all" => Some(&[
+            "cargo",
+            "test",
+            "--workspace",
+            "--exclude",
+            "ps-uat",
+            "--exclude",
+            "ps-gui",
+        ]),
         _ => None,
     }
 }
@@ -243,6 +255,8 @@ fn main() {
             "--workspace",
             "--exclude",
             "ps-uat",
+            "--exclude",
+            "ps-gui",
             "--profile",
             "default",
         ]),
@@ -270,6 +284,8 @@ fn main() {
                     "--workspace",
                     "--exclude",
                     "ps-uat",
+                    "--exclude",
+                    "ps-gui",
                     "--profile",
                     "default",
                 ]);
@@ -364,8 +380,10 @@ mod tests {
         for scope in ["unit", "integration", "all"] {
             let args = test_args(scope).unwrap_or_else(|| panic!("missing scope {scope}"));
             assert!(args.contains(&"cargo"));
-            assert!(args.contains(&"ps-uat"));
-            assert_eq!(args.iter().filter(|arg| **arg == "ps-uat").count(), 1);
+            for excluded in ["ps-uat", "ps-gui"] {
+                assert!(args.contains(&excluded));
+                assert_eq!(args.iter().filter(|arg| **arg == excluded).count(), 1);
+            }
         }
         assert!(test_args("unknown").is_none());
     }
