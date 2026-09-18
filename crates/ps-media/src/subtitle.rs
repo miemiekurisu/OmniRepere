@@ -15,8 +15,15 @@
 //! emitted dialogue text. The lane never panics a daemon — any failure
 //! degrades the video to metadata-only evidence.
 
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// Hard byte budget for ONE video's subtitle text (sidecar read cap and
 /// embedded-extraction cap are both derived from this). Real dialogue
@@ -30,6 +37,11 @@ const EMBED_OUTPUT_CAP: usize = SUBTITLE_TEXT_BUDGET_BYTES + 64 * 1024;
 
 /// 64 KiB stdout pump chunk (read loop granularity).
 const PUMP_CHUNK: usize = 64 * 1024;
+
+/// Wall-clock budget for one embedded-subtitle child. Stream copy normally
+/// completes with the text volume; a hung mux or decoder must not hold the
+/// media worker and its stdout pipe open indefinitely.
+pub const EMBEDDED_SUBTITLE_WALL: Duration = Duration::from_secs(20);
 
 /// Sidecar subtitle extensions, cheapest-first dispatch order.
 const SIDECAR_EXTS: [&str; 3] = ["srt", "vtt", "ass"];
@@ -95,25 +107,16 @@ pub fn read_sidecar_lines(
     video: &Path,
     budget: usize,
 ) -> Option<Result<Vec<String>, SubtitleError>> {
-    for candidate in sidecar_paths(video) {
-        if !candidate.is_file() {
-            continue;
-        }
-        let Ok(raw) = std::fs::read(&candidate) else {
-            return Some(Err(SubtitleError::Unreadable));
-        };
-        if raw.len() > budget {
-            return Some(Err(SubtitleError::Oversize));
-        }
+    read_sidecar_source(video, budget).map(|source| {
+        let (candidate, raw) = source?;
         let lines = match candidate.extension().and_then(|e| e.to_str()) {
             Some("srt") => parse_srt(&raw),
             Some("vtt") => parse_vtt(&raw),
             Some("ass") | Some("ssa") => parse_ass(&raw),
-            _ => continue,
+            _ => return Err(SubtitleError::Unreadable),
         };
-        return Some(Ok(lines));
-    }
-    None
+        Ok(lines)
+    })
 }
 
 /// Timed variant of [`read_sidecar_lines`]: same source selection and
@@ -123,25 +126,45 @@ pub fn read_sidecar_cues(
     video: &Path,
     budget: usize,
 ) -> Option<Result<Vec<SubtitleCue>, SubtitleError>> {
-    for candidate in sidecar_paths(video) {
-        if !candidate.is_file() {
-            continue;
-        }
-        let Ok(raw) = std::fs::read(&candidate) else {
-            return Some(Err(SubtitleError::Unreadable));
-        };
-        if raw.len() > budget {
-            return Some(Err(SubtitleError::Oversize));
-        }
+    read_sidecar_source(video, budget).map(|source| {
+        let (candidate, raw) = source?;
         let cues = match candidate.extension().and_then(|e| e.to_str()) {
             Some("srt") => parse_srt_cued(&raw),
             Some("vtt") => parse_vtt_cued(&raw),
             Some("ass") | Some("ssa") => parse_ass_cued(&raw),
-            _ => continue,
+            _ => return Err(SubtitleError::Unreadable),
         };
-        return Some(Ok(cues));
+        Ok(cues)
+    })
+}
+
+fn read_sidecar_source(
+    video: &Path,
+    budget: usize,
+) -> Option<Result<(PathBuf, Vec<u8>), SubtitleError>> {
+    for candidate in sidecar_paths(video) {
+        if !candidate.is_file() {
+            continue;
+        }
+        match read_bounded_file(&candidate, budget) {
+            Ok(raw) => return Some(Ok((candidate, raw))),
+            Err(err) => return Some(Err(err)),
+        }
     }
     None
+}
+
+fn read_bounded_file(path: &Path, budget: usize) -> Result<Vec<u8>, SubtitleError> {
+    let limit = u64::try_from(budget).map_err(|_| SubtitleError::Unreadable)?;
+    let file = File::open(path).map_err(|_| SubtitleError::Unreadable)?;
+    let mut raw = Vec::with_capacity(PUMP_CHUNK.min(budget.saturating_add(1)));
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|_| SubtitleError::Unreadable)?;
+    if raw.len() > budget {
+        return Err(SubtitleError::Oversize);
+    }
+    Ok(raw)
 }
 
 /// SRT cues → dialogue lines: skip cue indices and timing lines
@@ -512,6 +535,7 @@ fn utf8_lossy_bounded(bytes: &[u8]) -> String {
 #[derive(Debug, Clone)]
 pub struct FfmpegSubtitleBackend {
     binary: PathBuf,
+    wall: Duration,
 }
 
 impl FfmpegSubtitleBackend {
@@ -526,7 +550,10 @@ impl FfmpegSubtitleBackend {
                 for name in NAMES {
                     let candidate = dir.join(name);
                     if candidate.is_file() {
-                        return Some(Self { binary: candidate });
+                        return Some(Self {
+                            binary: candidate,
+                            wall: EMBEDDED_SUBTITLE_WALL,
+                        });
                     }
                 }
             }
@@ -536,7 +563,17 @@ impl FfmpegSubtitleBackend {
 
     /// Test/diag wiring with an explicit binary.
     pub fn new(binary: PathBuf) -> Self {
-        Self { binary }
+        Self {
+            binary,
+            wall: EMBEDDED_SUBTITLE_WALL,
+        }
+    }
+
+    /// Overrides the embedded child wall budget (tests and tuned lanes).
+    #[must_use]
+    pub fn with_wall(mut self, wall: Duration) -> Self {
+        self.wall = wall;
+        self
     }
 
     /// Path to the binary (tests and diagnostics only).
@@ -567,7 +604,6 @@ impl FfmpegSubtitleBackend {
     }
 
     fn spawn_and_cap(&self, video: &Path) -> Result<Vec<u8>, SubtitleError> {
-        use std::io::Read;
         let video = lexically_normalized(video);
         let mut child = Command::new(&self.binary)
             .args(["-v", "quiet", "-i"])
@@ -578,35 +614,103 @@ impl FfmpegSubtitleBackend {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|_| SubtitleError::Missing)?;
-        let Some(mut stdout) = child.stdout.take() else {
+        let Some(stdout) = child.stdout.take() else {
             let _ = child.kill();
+            let _ = child.wait();
             return Err(SubtitleError::Unreadable);
         };
-        let mut capped = Vec::with_capacity(PUMP_CHUNK);
-        let mut chunk = vec![0u8; PUMP_CHUNK];
-        loop {
-            match stdout.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if capped.len() + n > EMBED_OUTPUT_CAP {
-                        let _ = child.kill();
-                        return Err(SubtitleError::Oversize);
+
+        // The reader owns the pipe and the watchdog owns the process. The
+        // watchdog can terminate a child whose stdout read is blocked, while
+        // the reader still bounds stdout before any process wait can deadlock.
+        let terminate = Arc::new(AtomicBool::new(false));
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let reader_terminate = Arc::clone(&terminate);
+        let reader_timed_out = Arc::clone(&timed_out);
+        let (tx, rx) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            let mut stdout = stdout;
+            let mut capped = Vec::with_capacity(PUMP_CHUNK);
+            let mut chunk = vec![0u8; PUMP_CHUNK];
+            loop {
+                match stdout.read(&mut chunk) {
+                    Ok(0) => {
+                        let result = if reader_timed_out.load(Ordering::SeqCst) {
+                            Err(SubtitleError::Unreadable)
+                        } else {
+                            Ok(capped)
+                        };
+                        let _ = tx.send(result);
+                        return;
                     }
-                    capped.extend_from_slice(&chunk[..n]);
+                    Ok(n) => {
+                        if capped.len() + n > EMBED_OUTPUT_CAP {
+                            reader_terminate.store(true, Ordering::SeqCst);
+                            let _ = tx.send(Err(SubtitleError::Oversize));
+                            return;
+                        }
+                        capped.extend_from_slice(&chunk[..n]);
+                    }
+                    Err(_) => {
+                        reader_terminate.store(true, Ordering::SeqCst);
+                        let _ = tx.send(Err(SubtitleError::Unreadable));
+                        return;
+                    }
                 }
-                Err(_) => {
+            }
+        });
+        let watchdog_terminate = Arc::clone(&terminate);
+        let watchdog_timed_out = Arc::clone(&timed_out);
+        let wall = self.wall;
+        let watchdog = thread::spawn(move || -> Result<(), SubtitleError> {
+            let deadline = Instant::now() + wall;
+            loop {
+                if watchdog_timed_out.load(Ordering::SeqCst) || Instant::now() >= deadline {
+                    watchdog_timed_out.store(true, Ordering::SeqCst);
+                    watchdog_terminate.store(true, Ordering::SeqCst);
                     let _ = child.kill();
+                    let _ = child.wait();
                     return Err(SubtitleError::Unreadable);
                 }
+                if watchdog_terminate.load(Ordering::SeqCst) {
+                    let _ = child.kill();
+                    return match child.wait() {
+                        Ok(status) if status.success() => Ok(()),
+                        Ok(_) => Err(SubtitleError::Unreadable),
+                        Err(_) => Err(SubtitleError::Unreadable),
+                    };
+                }
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        return if status.success() {
+                            Ok(())
+                        } else {
+                            Err(SubtitleError::Unreadable)
+                        };
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        watchdog_terminate.store(true, Ordering::SeqCst);
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(SubtitleError::Unreadable);
+                    }
+                }
+                thread::sleep(Duration::from_millis(10));
             }
-        }
-        match child.wait() {
-            Ok(status) if status.success() => Ok(capped),
-            Ok(_) => Err(SubtitleError::Unreadable),
-            Err(_) => {
-                let _ = child.kill();
-                Err(SubtitleError::Unreadable)
-            }
+        });
+
+        let read_result: Result<Vec<u8>, SubtitleError> =
+            rx.recv().map_err(|_| SubtitleError::Unreadable)?;
+        terminate.store(true, Ordering::SeqCst);
+        let status_result = watchdog.join().unwrap_or(Err(SubtitleError::Unreadable));
+        let _ = reader.join();
+
+        match (read_result, status_result) {
+            (Ok(stdout), Ok(())) if stdout.len() <= SUBTITLE_TEXT_BUDGET_BYTES => Ok(stdout),
+            (Ok(_), Ok(())) => Err(SubtitleError::Oversize),
+            (Err(err), _) => Err(err),
+            (Ok(_), Err(err)) => Err(err),
         }
     }
 }
@@ -771,6 +875,47 @@ mod tests {
         // absent family → None (caller keeps metadata-only rules)
         let lonely = dir.join("no-subs.mkv");
         assert!(read_sidecar_lines(&lonely, SUBTITLE_TEXT_BUDGET_BYTES).is_none());
+    }
+
+    #[test]
+    fn sidecar_budget_boundary_is_inclusive() {
+        let dir = tmp_dir("sidecar-budget-boundary");
+        let video = dir.join("movie.mkv");
+        std::fs::write(dir.join("movie.srt"), b"1234567890").unwrap();
+
+        assert_eq!(
+            read_sidecar_lines(&video, 9),
+            Some(Err(SubtitleError::Oversize))
+        );
+        assert_eq!(read_sidecar_lines(&video, 10), Some(Ok(Vec::new())));
+        assert_eq!(read_sidecar_lines(&video, 11), Some(Ok(Vec::new())));
+        assert_eq!(
+            read_sidecar_cues(&video, 9),
+            Some(Err(SubtitleError::Oversize))
+        );
+        assert_eq!(read_sidecar_cues(&video, 10), Some(Ok(Vec::new())));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn embedded_child_wall_deadline_terminates_hung_extractor() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tmp_dir("embed-hang");
+        let script = dir.join("hang.sh");
+        std::fs::write(&script, "#!/bin/sh\nwhile :; do :; done\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let backend = FfmpegSubtitleBackend::new(script).with_wall(Duration::from_millis(150));
+        let started = Instant::now();
+        assert_eq!(
+            backend.embedded_lines(&dir.join("missing.mkv")),
+            Err(SubtitleError::Unreadable)
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "hung child must hit the wall deadline"
+        );
     }
 
     #[test]
