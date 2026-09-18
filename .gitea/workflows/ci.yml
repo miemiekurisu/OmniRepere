@@ -3,6 +3,7 @@ on:
   push:
     branches: [master]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   test-linux:
@@ -16,7 +17,7 @@ jobs:
       - name: clippy
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: tests
-        run: cargo test --workspace
+        run: cargo test --workspace --exclude ps-uat
   test-windows:
     runs-on: windows-latest
     steps:
@@ -26,7 +27,7 @@ jobs:
       - name: clippy
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: tests
-        run: cargo test --workspace
+        run: cargo test --workspace --exclude ps-uat
   # AGENTS §5.3/§45: platform cfg code (FSEvents watcher lane, IOKit/mach
   # governor signals, dylib loaders) must execute on the real OS, never
   # mocked. Needs a runner carrying the `macos-latest` label (a macOS
@@ -40,7 +41,7 @@ jobs:
       - name: clippy
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: tests
-        run: cargo test --workspace
+        run: cargo test --workspace --exclude ps-uat
   supply-chain:
     runs-on: ubuntu-latest
     steps:
@@ -52,3 +53,105 @@ jobs:
         run: |
           cargo install cargo-audit --locked || true
           cargo audit -D warnings
+  coverage-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - name: coverage
+        # Temporary repo baseline (AGENTS final target is 100%). This gate
+        # prevents regressions; the report is uploaded for every run.
+        run: |
+          mkdir -p _tmp/coverage
+          cargo llvm-cov \
+            --workspace \
+            --all-features \
+            --all-targets \
+            --exclude ps-uat \
+            --exclude ps-gui \
+            --fail-under-lines 75 \
+            --lcov \
+            --output-path _tmp/coverage/lcov.info
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-linux
+          path: _tmp/coverage
+  release-binaries:
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/master'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: build release daemons
+        run: cargo build --release -p ps-indexd -p ps-queryd
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-binaries-${{ matrix.os }}
+          path: |
+            target/release/personal-indexd
+            target/release/personal-indexd.exe
+            target/release/personal-queryd
+            target/release/personal-queryd.exe
+  e2e-linux:
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/master'
+    needs: release-binaries
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-binaries-ubuntu-latest
+          path: target/release
+      - name: real daemon scenarios
+        run: cargo test -p ps-uat -- --test-threads=1
+  e2e-windows:
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/master'
+    needs: release-binaries
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-binaries-windows-latest
+          path: target/release
+      - name: real daemon scenarios
+        run: cargo test -p ps-uat -- --test-threads=1
+  perf-smoke-linux:
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: build bench
+        run: cargo build --release -p ps-bench
+      - name: prepare _tmp
+        run: mkdir -p _tmp/bench
+      - name: IPC latency smoke
+        run: ./target/release/ps-bench ipc --warmup 20 --rounds 200 | tee _tmp/bench/ipc.txt
+      - name: redb state smoke
+        run: ./target/release/ps-bench state --backend redb --records 5000 | tee _tmp/bench/state-redb.txt
+      - name: journal state smoke
+        run: ./target/release/ps-bench state --backend journal --records 5000 | tee _tmp/bench/state-journal.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: perf-smoke-linux
+          path: _tmp/bench
