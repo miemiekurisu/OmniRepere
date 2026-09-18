@@ -366,6 +366,96 @@ mod tests {
         })
     }
 
+    #[derive(Debug)]
+    struct AlwaysFailBackend;
+
+    impl SearchBackend for AlwaysFailBackend {
+        fn open(_dir: &std::path::Path) -> ps_search::backend::LexicalResult<Self> {
+            Ok(Self)
+        }
+
+        fn apply_batch(
+            &self,
+            _ops: &[IndexOp],
+        ) -> ps_search::backend::LexicalResult<ps_search::backend::CommitToken> {
+            Err(ps_search::backend::LexicalError::Backend(
+                "commit race".to_owned(),
+            ))
+        }
+
+        fn search(
+            &self,
+            _request: &ps_search::backend::LexicalRequest,
+        ) -> ps_search::backend::LexicalResult<ps_search::backend::LexicalTopK> {
+            Ok(ps_search::backend::LexicalTopK {
+                generation_id: 0,
+                hits: Vec::new(),
+            })
+        }
+
+        fn get(
+            &self,
+            _object_id: ps_search::ObjectId,
+        ) -> ps_search::backend::LexicalResult<Option<SearchDoc>> {
+            Ok(None)
+        }
+
+        fn reload(&self) -> ps_search::backend::LexicalResult<()> {
+            Ok(())
+        }
+
+        fn compact(
+            &self,
+            _budget: ps_search::backend::CompactBudget,
+        ) -> ps_search::backend::LexicalResult<()> {
+            Ok(())
+        }
+
+        fn stats(&self) -> ps_search::backend::LexicalResult<ps_search::backend::SearchStats> {
+            Ok(ps_search::backend::SearchStats {
+                doc_count: 0,
+                segment_count: 0,
+                segments: Vec::new(),
+                generation_id: 0,
+            })
+        }
+    }
+
+    timed_test!(
+        index_ingest_visitor_skips_batch_after_repeated_commit_failures,
+        30,
+        {
+            let backend = AlwaysFailBackend;
+            let root = tmp_dir("ps-engine", "visitor-fail");
+            let mut visitor = IndexIngestVisitor::new(&backend);
+
+            for i in 0..INGEST_CHUNK {
+                let path = root.join(format!("file-{i}.txt"));
+                visitor.visit(&ScannedFile {
+                    file_name: format!("file-{i}.txt"),
+                    extension: "txt".to_owned(),
+                    path,
+                    size: 1,
+                    modified: None,
+                });
+            }
+
+            assert!(
+                visitor.pending.is_empty(),
+                "failed batch is skipped instead of retried forever"
+            );
+            assert_eq!(
+                visitor.skipped_files(),
+                u64::try_from(INGEST_CHUNK).expect("chunk fits u64")
+            );
+            assert!(
+                visitor.error().is_none(),
+                "skip clears the sticky commit error for later chunks"
+            );
+            assert!(visitor.flush().is_ok(), "empty flush succeeds");
+        }
+    );
+
     timed_test!(service_registers_and_indexes_enabled_root, 30, {
         let engine = make_engine("service-basic");
         let corpus = tmp_dir("ps-engine", "service-basic-corpus");

@@ -117,7 +117,11 @@ fn should_serve_locally(request: &Request) -> bool {
 }
 
 fn trust_forward_then_stop(request: &Request) {
-    if let Ok(mut conn) = ps_ipc::Connection::connect(&indexd_endpoint()) {
+    trust_forward_then_stop_to(&indexd_endpoint(), request)
+}
+
+fn trust_forward_then_stop_to(endpoint: &str, request: &Request) {
+    if let Ok(mut conn) = ps_ipc::Connection::connect(endpoint) {
         let _ = conn.request(request.clone());
     }
 }
@@ -125,7 +129,11 @@ fn trust_forward_then_stop(request: &Request) {
 /// One bounded cross-process hop per forwarded call (mutations are rare;
 /// no connection pooling = no stale-handle semantics to design for).
 fn forward(request: Request) -> Response {
-    match ps_ipc::Connection::connect(&indexd_endpoint()) {
+    forward_to(&indexd_endpoint(), request)
+}
+
+fn forward_to(endpoint: &str, request: Request) -> Response {
+    match ps_ipc::Connection::connect(endpoint) {
         Ok(mut conn) => match conn.request(request) {
             Ok(response) => response,
             Err(e) => Response::Error {
@@ -140,8 +148,8 @@ fn forward(request: Request) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::{load_config_from, should_serve_locally};
-    use ps_ipc::{IndexAction, Request};
+    use super::{forward_to, load_config_from, should_serve_locally, trust_forward_then_stop_to};
+    use ps_ipc::{IndexAction, Request, Response};
 
     fn tmp_dir(name: &str) -> std::path::PathBuf {
         let run = format!(
@@ -331,5 +339,40 @@ mod tests {
             },
         ];
         assert!(!requests.iter().any(should_serve_locally));
+    }
+
+    fn missing_endpoint(name: &str) -> String {
+        format!(
+            "personal-search-queryd-missing-{name}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        )
+    }
+
+    #[test]
+    fn forward_reports_ingest_process_not_running_when_endpoint_is_absent() {
+        let response = forward_to(
+            &missing_endpoint("forward"),
+            Request::Ping {
+                client_version: "test".into(),
+            },
+        );
+
+        match response {
+            Response::Error { message } => {
+                assert!(
+                    message.contains("ingest process not running"),
+                    "absent ingest endpoint must produce a typed error: {message}"
+                );
+            }
+            other => panic!("forwarded failure must be typed as Error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn trust_forward_then_stop_tolerates_absent_ingest_endpoint() {
+        trust_forward_then_stop_to(&missing_endpoint("trust-stop"), &Request::Shutdown);
     }
 }

@@ -297,6 +297,36 @@ mod tests {
     }
 
     #[test]
+    fn get_existing_directory_source_maps_to_io_error() {
+        let dir = tmp_dir("get-dir");
+        let store = FileTextStore::open(&dir, 16).unwrap();
+        let id = ContentId(5);
+        let (_, file) = store.path_of(id);
+        fs::create_dir_all(&file).unwrap();
+
+        assert!(
+            matches!(store.get(id), Err(TextStoreError::Other(_))),
+            "a directory at the stored-body path must not be treated as a missing body"
+        );
+        assert_eq!(store.used_bytes(), 0);
+    }
+
+    #[test]
+    fn delete_directory_source_surfaces_error_and_preserves_usage() {
+        let dir = tmp_dir("delete-dir");
+        let store = FileTextStore::open(&dir, 16).unwrap();
+        let id = ContentId(6);
+        let (_, file) = store.path_of(id);
+        fs::create_dir_all(&file).unwrap();
+
+        assert!(
+            store.delete(id).is_err(),
+            "delete must not silently ignore a non-file stored-path failure"
+        );
+        assert_eq!(store.used_bytes(), 0);
+    }
+
+    #[test]
     fn open_rejects_non_directory_path() {
         let dir = tmp_dir("open-file");
         let file = dir.join("not-a-store");

@@ -224,6 +224,26 @@ mod tests {
     }
 
     #[test]
+    fn index_service_config_maps_auto_and_slow_watch_policies() {
+        let auto = index_service_config(&IndexConfig {
+            watch: WatchPolicy::Auto,
+            poll_interval_secs: 1,
+            ..IndexConfig::default()
+        });
+        assert_eq!(auto.watch, WatchMode::Native);
+
+        let slow = index_service_config(&IndexConfig {
+            watch: WatchPolicy::Slow,
+            poll_interval_secs: 11,
+            ..IndexConfig::default()
+        });
+        assert_eq!(
+            slow.watch,
+            WatchMode::PollSlow(std::time::Duration::from_secs(11))
+        );
+    }
+
+    #[test]
     fn l2_lever_follows_config_or_exact_env_one() {
         assert!(l2_enabled_with(true, None));
         assert!(l2_enabled_with(false, Some("1".into())));

@@ -433,6 +433,145 @@ fn section_field_searchable<B: SearchBackend>(open: fn(&Path) -> Result<B, Lexic
     assert!(none.hits.is_empty());
 }
 
+#[test]
+fn tantivy_delete_all_documents_clears_existing_docs_and_allows_reinsert() {
+    let backend = TantivyBackend::open_in_memory().unwrap();
+    backend
+        .apply_batch(&[
+            IndexOp::Upsert(doc(
+                101,
+                &[
+                    (LexicalField::Name, "delete_all_alpha.txt".into()),
+                    (LexicalField::Body, "alpha body".into()),
+                ],
+            )),
+            IndexOp::Upsert(doc(
+                102,
+                &[
+                    (LexicalField::Name, "delete_all_beta.txt".into()),
+                    (LexicalField::Body, "beta body".into()),
+                ],
+            )),
+        ])
+        .unwrap();
+    assert_eq!(backend.stats().unwrap().doc_count, 2);
+    assert_eq!(
+        backend
+            .search(&request("delete_all", 10))
+            .unwrap()
+            .hits
+            .len(),
+        2
+    );
+
+    backend.delete_all_documents().unwrap();
+
+    assert_eq!(backend.stats().unwrap().doc_count, 0);
+    assert!(
+        backend
+            .search(&request("delete_all", 10))
+            .unwrap()
+            .hits
+            .is_empty()
+    );
+    assert!(backend.get(ObjectId(101)).unwrap().is_none());
+    assert!(backend.get(ObjectId(102)).unwrap().is_none());
+
+    backend
+        .apply_batch(&[IndexOp::Upsert(doc(
+            103,
+            &[
+                (LexicalField::Name, "delete_all_gamma.txt".into()),
+                (LexicalField::Body, "gamma body".into()),
+            ],
+        ))])
+        .unwrap();
+    let after = backend.search(&request("delete_all", 10)).unwrap();
+    assert_eq!(after.hits.len(), 1);
+    assert_eq!(after.hits[0].object_id, ObjectId(103));
+}
+
+#[test]
+fn tantivy_read_only_backend_serves_reads_and_rejects_writes_compact_delete_all() {
+    let dir = unique_test_dir("s-reader-gaps");
+    {
+        let writer = TantivyBackend::open(&dir).unwrap();
+        writer
+            .apply_batch(&[IndexOp::Upsert(doc(
+                91,
+                &[
+                    (LexicalField::Name, "read_only_reader.txt".into()),
+                    (LexicalField::Body, "mirror body".into()),
+                ],
+            ))])
+            .unwrap();
+    }
+
+    let reader = TantivyBackend::open_read_only(&dir).unwrap();
+    assert_eq!(
+        reader.search(&request("read_only", 10)).unwrap().hits.len(),
+        1
+    );
+    assert!(reader.get(ObjectId(91)).unwrap().is_some());
+    reader.reload().unwrap();
+
+    let write_err = reader
+        .apply_batch(&[IndexOp::Delete(ObjectId(91))])
+        .expect_err("read-only backend must reject writes");
+    assert!(matches!(write_err, LexicalError::Backend(message)
+        if message.contains("read-only backend cannot apply writes")));
+
+    let delete_all_err = reader
+        .delete_all_documents()
+        .expect_err("read-only backend must reject delete-all");
+    assert!(matches!(delete_all_err, LexicalError::Backend(message)
+            if message.contains("cannot delete all")));
+
+    let compact_err = reader
+        .compact(ps_search::backend::CompactBudget {
+            max_merge_bytes: 1,
+            max_cpu_ms: Some(1),
+        })
+        .expect_err("read-only backend must reject non-zero compaction");
+    assert!(matches!(compact_err, LexicalError::Backend(message)
+            if message.contains("cannot compact")));
+
+    reader
+        .compact(ps_search::backend::CompactBudget {
+            max_merge_bytes: 0,
+            max_cpu_ms: None,
+        })
+        .unwrap();
+}
+
+#[test]
+fn tantivy_empty_open_variants_answer_queries_and_reject_writes() {
+    let empty = TantivyBackend::open_empty_in_memory().unwrap();
+    assert_eq!(empty.stats().unwrap().doc_count, 0);
+    assert!(empty.search(&request("empty", 10)).unwrap().hits.is_empty());
+    assert!(empty.get(ObjectId(123)).unwrap().is_none());
+    assert!(matches!(
+        empty.apply_batch(&[IndexOp::Delete(ObjectId(1))]),
+        Err(LexicalError::Backend(message))
+            if message.contains("read-only backend cannot apply writes")
+    ));
+
+    let fallback_dir = unique_test_dir("s-empty-mirror-gaps").join("absent");
+    let fallback = TantivyBackend::open_read_only_or_empty(&fallback_dir).unwrap();
+    assert_eq!(fallback.stats().unwrap().doc_count, 0);
+    assert!(
+        fallback
+            .search(&request("empty", 10))
+            .unwrap()
+            .hits
+            .is_empty()
+    );
+    assert!(matches!(
+        fallback.delete_all_documents(),
+        Err(LexicalError::Backend(message)) if message.contains("cannot delete all")
+    ));
+}
+
 /// 4C schema evolution guard (post-4C installation open): an index built
 /// WITHOUT the `section` field must be rejected with a typed message,
 /// never silently field-shifted (misaligned writes would corrupt both planes).
