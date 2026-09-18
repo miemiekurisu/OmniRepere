@@ -56,10 +56,7 @@ fn main() -> anyhow::Result<()> {
                 // Read family: served from the local mirror (unconditional
                 // query priority, ADR-EXEC-002 §3). StreamSearch replies
                 // with its Start→Lexical→Fused burst (§7A.3/§38D.1).
-                Request::Ping { .. } | Request::Status | Request::Search { .. } => {
-                    engine_for_handler.handle_with_request_id(request.clone(), request_id)
-                }
-                Request::StreamSearch { .. } => {
+                request if should_serve_locally(request) => {
                     engine_for_handler.handle_with_request_id(request.clone(), request_id)
                 }
                 Request::Shutdown => {
@@ -72,7 +69,7 @@ fn main() -> anyhow::Result<()> {
                 // Everything else is the ingest process's single-writer
                 // domain (roots, notes CRUD + their index/vector
                 // projection, identity states, control actions).
-                _ => vec![forward(request.clone())],
+                request => vec![forward(request.clone())],
             }
         },
         &shutdown,
@@ -84,6 +81,30 @@ fn main() -> anyhow::Result<()> {
         }
         Err(e) => anyhow::bail!("ipc server failed: {e}"),
     }
+}
+
+fn should_serve_locally(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::Ping { .. }
+            | Request::Status
+            | Request::Capabilities
+            | Request::ListRoots
+            | Request::IndexStatus
+            | Request::Search { .. }
+            | Request::SearchFiltered { .. }
+            | Request::SearchPage { .. }
+            | Request::CancelSearch { .. }
+            | Request::StreamSearch { .. }
+            | Request::ContentGroup { .. }
+            | Request::Duplicates { .. }
+            | Request::SimilarTo { .. }
+            | Request::PhotoSimilar { .. }
+            | Request::PhotoDupes { .. }
+            | Request::VideoSimilar { .. }
+            | Request::PhotoPreview { .. }
+            | Request::PhotoMetadataSearch { .. }
+    )
 }
 
 fn trust_forward_then_stop(request: &Request) {
@@ -105,5 +126,151 @@ fn forward(request: Request) -> Response {
         Err(e) => Response::Error {
             message: format!("ingest process not running: {e}"),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_serve_locally;
+    use ps_ipc::{IndexAction, Request};
+
+    #[test]
+    fn read_family_is_served_by_the_query_plane() {
+        let requests = [
+            Request::Ping {
+                client_version: "test".into(),
+            },
+            Request::Status,
+            Request::Capabilities,
+            Request::ListRoots,
+            Request::IndexStatus,
+            Request::Search {
+                query: "query".into(),
+                top_k: 1,
+            },
+            Request::SearchFiltered {
+                query: "query".into(),
+                top_k: 1,
+                filters: Vec::new(),
+            },
+            Request::SearchPage {
+                query: "query".into(),
+                top_k: 1,
+                filters: Vec::new(),
+                cursor: 0,
+            },
+            Request::CancelSearch { request_id: 1 },
+            Request::StreamSearch {
+                query: "query".into(),
+                top_k: 1,
+            },
+            Request::ContentGroup {
+                token: [0; 32],
+                top_k: 1,
+            },
+            Request::Duplicates {
+                root_id: 1,
+                object_id: 2,
+                top_k: 1,
+            },
+            Request::SimilarTo {
+                root_id: 1,
+                object_id: 2,
+                top_k: 1,
+            },
+            Request::PhotoSimilar {
+                root_id: 1,
+                object_id: 2,
+                top_k: 1,
+            },
+            Request::PhotoDupes {
+                root_id: 1,
+                top_k: 1,
+            },
+            Request::VideoSimilar {
+                root_id: 1,
+                object_id: 2,
+                top_k: 1,
+            },
+            Request::PhotoPreview {
+                path: "photo.jpg".into(),
+            },
+            Request::PhotoMetadataSearch {
+                root_id: 1,
+                capture_start_ms: None,
+                capture_end_ms: None,
+                gps_lat_e7: None,
+                gps_lon_e7: None,
+                radius_m: None,
+                sharpness_min: None,
+                sharpness_max: None,
+                exposure_min: None,
+                exposure_max: None,
+                top_k: 1,
+            },
+        ];
+        assert!(requests.iter().all(should_serve_locally));
+    }
+
+    #[test]
+    fn writes_and_control_actions_forward_to_the_ingest_plane() {
+        let requests = [
+            Request::Shutdown,
+            Request::ScanRoot {
+                root: "root".into(),
+            },
+            Request::PutNote {
+                title: "note".into(),
+                body: "body".into(),
+            },
+            Request::UpdateNote {
+                id: 1,
+                title: "note".into(),
+                body: "body".into(),
+            },
+            Request::DeleteNote { id: 1 },
+            Request::PutBookmark {
+                title: "link".into(),
+                url: "https://example.invalid".into(),
+                note: String::new(),
+            },
+            Request::DeleteBookmark { id: 1 },
+            Request::AddRoot {
+                root: "root".into(),
+                label: String::new(),
+            },
+            Request::RemoveRoot { id: 1 },
+            Request::SetRoot {
+                id: 1,
+                enabled: true,
+            },
+            Request::IndexControl {
+                action: IndexAction::Pause,
+            },
+            Request::PutCollection {
+                title: "collection".into(),
+                description: String::new(),
+            },
+            Request::DeleteCollection { id: 1 },
+            Request::PutSchedule {
+                title: "event".into(),
+                starts_at_ms: 0,
+                ends_at_ms: None,
+                note: String::new(),
+            },
+            Request::DeleteSchedule { id: 1 },
+            Request::PutSetting {
+                key: "key".into(),
+                value: "value".into(),
+            },
+            Request::DeleteSetting { key: "key".into() },
+            Request::BackupBusiness {
+                path: "backup.db".into(),
+            },
+            Request::RestoreBusiness {
+                path: "backup.db".into(),
+            },
+        ];
+        assert!(!requests.iter().any(should_serve_locally));
     }
 }
