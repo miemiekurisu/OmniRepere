@@ -247,6 +247,15 @@ enum Command {
         #[arg(long, default_value_t = 0)]
         cursor: u64,
     },
+    /// Streamed search (§7A.3): prints the fusion-free lexical batch first,
+    /// then the fused batch once the semantic lanes fold in. Same ranking
+    /// contract as `search`, but the first useful rows land earlier.
+    Stream {
+        query: Vec<String>,
+        /// Total rows requested across the batches.
+        #[arg(long, default_value_t = 20)]
+        top_k: usize,
+    },
     /// Invalidate all scratch/index planes and reconcile from scratch.
     Pause,
     /// Resume background indexing after a pause.
@@ -468,6 +477,47 @@ fn run(cli: Cli) -> anyhow::Result<String> {
                 Response::Error { message } => bail!("page rejected: {message}"),
                 _ => bail!("unexpected response to page"),
             }
+        }
+        Command::Stream { query, top_k } => {
+            let joined = query.join(" ");
+            if joined.is_empty() {
+                bail!("empty query");
+            }
+            let batches = conn.request_stream(Request::StreamSearch {
+                query: joined,
+                top_k,
+            })?;
+            let mut out = String::new();
+            for batch in batches {
+                match batch {
+                    Response::StreamBatch {
+                        seq,
+                        phase,
+                        generation,
+                        hits,
+                    } => {
+                        out.push_str(&format!(
+                            "phase {phase:?} seq={seq} generation={generation} n={}\n",
+                            hits.len()
+                        ));
+                        for hit in hits {
+                            let duplicate_suffix = format_duplicate_suffix(&hit);
+                            out.push_str(&format!(
+                                "[{}] #{:x} {:>8.4} {}{}\n      {}\n",
+                                hit.kind,
+                                hit.object_id,
+                                hit.score,
+                                hit.name.replace('\n', " "),
+                                duplicate_suffix,
+                                hit.path.replace('\n', " "),
+                            ));
+                        }
+                    }
+                    Response::Error { message } => bail!("stream rejected: {message}"),
+                    _ => bail!("unexpected response in stream"),
+                }
+            }
+            Ok(out)
         }
         Command::Index { root } => match conn.request(Request::ScanRoot { root: root.clone() })? {
             Response::ScanDone { files, root } => Ok(format!("indexed {files} files under {root}")),
@@ -1294,6 +1344,23 @@ mod tests {
         assert_eq!(size_min, Some(1024));
         assert_eq!(size_max, Some(4096));
         assert!(Cli::try_parse_from(["ps", "search", "报告", "--root-id", "0"]).is_ok(),);
+    }
+
+    #[test]
+    fn stream_command_parses_query_and_top_k() {
+        let cli = Cli::try_parse_from(["ps", "stream", "摩托车", "电影", "--top-k", "50"])
+            .expect("stream");
+        let Command::Stream { ref query, top_k } = cli.command else {
+            panic!("stream command expected");
+        };
+        assert_eq!(query.join(" "), "摩托车 电影");
+        assert_eq!(top_k, 50);
+        // default top-k matches the search family default.
+        let cli = Cli::try_parse_from(["ps", "stream", "zebra"]).expect("stream default");
+        let Command::Stream { top_k, .. } = cli.command else {
+            panic!("stream command expected");
+        };
+        assert_eq!(top_k, 20);
     }
 
     #[test]
