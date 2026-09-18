@@ -209,6 +209,128 @@ fn journal_corrupt_record_is_reported() {
     }
 }
 
+fn assert_journal_rejected_corruption(dir: &Path) {
+    match JournalState::open(dir, JournalConfig::default()) {
+        Ok(store) => panic!(
+            "corrupted journal accepted: {}",
+            store.entry_count().unwrap()
+        ),
+        Err(err) => assert!(
+            matches!(err, StateError::Corrupt(_)),
+            "expected typed corruption, got {err:?}"
+        ),
+    }
+}
+
+#[test]
+fn journal_mid_stream_length_truncation_is_not_a_deleting_cut_tail() {
+    let dir = tmp_run_dir("journal-mid-length");
+    let store = JournalState::open(&dir, JournalConfig::default()).unwrap();
+    for n in 0..10u64 {
+        store.put_batch(&[kv(n, 8)]).unwrap();
+    }
+    drop(store);
+
+    let wal = dir.join("state.wal");
+    let mut data = std::fs::read(&wal).unwrap();
+    // kv() records are 12 header + 8 key + 24 value bytes. Rewriting the
+    // second record's key length makes it claim more bytes than remain, while
+    // records after it remain physically present.
+    let second_record = 12 + 8 + 24;
+    assert!(data.len() > second_record + 12);
+    data[second_record..second_record + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    std::fs::write(&wal, &data).unwrap();
+
+    assert_journal_rejected_corruption(&dir);
+}
+
+#[test]
+fn journal_uncommitted_tail_beyond_committed_index_is_ignored() {
+    let dir = tmp_run_dir("journal-uncommitted-tail");
+    let store = JournalState::open(&dir, JournalConfig::default()).unwrap();
+    for n in 0..5u64 {
+        store.put_batch(&[kv(n, 7)]).unwrap();
+    }
+    drop(store);
+
+    let wal = dir.join("state.wal");
+    let committed_len = std::fs::metadata(&wal).unwrap().len();
+    let torn_tail = {
+        let mut prefix = std::fs::read(&wal).unwrap();
+        prefix.truncate(7);
+        prefix
+    };
+    {
+        use std::io::Write;
+        let mut handle = std::fs::OpenOptions::new().append(true).open(&wal).unwrap();
+        handle.write_all(&torn_tail).unwrap();
+        handle.sync_all().unwrap();
+    }
+    assert!(std::fs::metadata(&wal).unwrap().len() > committed_len);
+
+    let healed = JournalState::open(&dir, JournalConfig::default()).unwrap();
+    assert_eq!(healed.entry_count().unwrap(), 5);
+    assert_eq!(std::fs::metadata(&wal).unwrap().len(), committed_len);
+}
+
+#[test]
+fn journal_corrupt_non_final_index_record_is_reported() {
+    let dir = tmp_run_dir("journal-index-corrupt");
+    let store = JournalState::open(&dir, JournalConfig::default()).unwrap();
+    for n in 0..5u64 {
+        store.put_batch(&[kv(n, 8)]).unwrap();
+    }
+    drop(store);
+
+    let index = dir.join("state.wal.index");
+    let mut data = std::fs::read(&index).unwrap();
+    assert!(data.len() >= 32);
+    data[15] ^= 0xFF;
+    std::fs::write(&index, &data).unwrap();
+
+    assert_journal_rejected_corruption(&dir);
+}
+
+#[test]
+fn journal_legacy_wal_without_index_migrates_then_gains_committed_length() {
+    let dir = tmp_run_dir("journal-legacy-migrate");
+    let store = JournalState::open(&dir, JournalConfig::default()).unwrap();
+    for n in 0..3u64 {
+        store.put_batch(&[kv(n, 1)]).unwrap();
+    }
+    drop(store);
+
+    let wal = dir.join("state.wal");
+    let index = dir.join("state.wal.index");
+    std::fs::remove_file(&index).unwrap();
+    let torn_tail = {
+        let mut prefix = std::fs::read(&wal).unwrap();
+        prefix.truncate(5);
+        prefix
+    };
+    {
+        use std::io::Write;
+        let mut handle = std::fs::OpenOptions::new().append(true).open(&wal).unwrap();
+        handle.write_all(&torn_tail).unwrap();
+        handle.sync_all().unwrap();
+    }
+
+    let migrated = JournalState::open(&dir, JournalConfig::default()).unwrap();
+    assert_eq!(migrated.entry_count().unwrap(), 3);
+    assert!(index.exists());
+    assert_eq!(migrated.wal_bytes_since_compact().unwrap(), 3 * 44);
+    drop(migrated);
+
+    let committed_len = std::fs::metadata(&wal).unwrap().len();
+    let store = JournalState::open(&dir, JournalConfig::default()).unwrap();
+    store.put_batch(&[kv(3, 2)]).unwrap();
+    drop(store);
+    assert_eq!(std::fs::metadata(&wal).unwrap().len(), committed_len + 44);
+
+    let reopened = JournalState::open(&dir, JournalConfig::default()).unwrap();
+    assert_eq!(reopened.entry_count().unwrap(), 4);
+}
+
 #[test]
 fn journal_empty_value_distinct_from_absent() {
     let dir = tmp_run_dir("journal-empty");

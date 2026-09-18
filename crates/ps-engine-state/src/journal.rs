@@ -1,10 +1,12 @@
 //! Append-only WAL + atomic snapshot EngineStateStore (Candidate B,
 //! authority doc §19.3). Contract:
 //!
-//! - every commit: append CRC-guarded record(s) and `sync_all` the WAL —
-//!   committed state survives kill -9 without any close-time flush;
-//! - open: load snapshot, replay WAL, auto-truncate a cleanly cut tail;
-//! - compact: temp snapshot → fsync → atomic rename → truncate WAL.
+//! - every commit: append CRC-guarded record(s), `sync_all` the WAL, then
+//!   `sync_all` a committed-length index entry; committed state survives
+//!   kill -9 without any close-time flush;
+//! - open: load snapshot, clamp the WAL to the valid committed-length prefix,
+//!   replay only that prefix, and ignore torn/uncommitted bytes after it;
+//! - compact: temp snapshot → fsync → atomic rename → truncate index → WAL.
 //!
 //! Tombstones exist only in the WAL and never reach a snapshot. Empty values
 //! are legal and distinct from deletion.
@@ -20,6 +22,8 @@ const SNAPSHOT_MAGIC: [u8; 4] = *b"PSES";
 const SNAPSHOT_FORMAT_VERSION: u16 = 1;
 const DELETE_SENTINEL: u32 = u32::MAX;
 const RECORD_HEADER_LEN: usize = 12;
+const WAL_INDEX_MAGIC: [u8; 4] = *b"PWI1";
+const WAL_INDEX_RECORD_LEN: usize = 16;
 
 #[derive(Debug, Clone)]
 pub struct JournalConfig {
@@ -41,7 +45,11 @@ impl Default for JournalConfig {
 struct Inner {
     map: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     wal: File,
-    wal_bytes_since_compact: u64,
+    wal_index: File,
+    /// Physical WAL prefix acknowledged by the committed-length index.
+    wal_len: u64,
+    /// Valid bytes in the committed-length index (stale/torn tails removed).
+    wal_index_len: usize,
 }
 
 pub struct JournalState {
@@ -135,6 +143,71 @@ fn record_len(key: &[u8], value: Option<&[u8]>) -> u64 {
     (RECORD_HEADER_LEN + key.len() + value.map_or(0, <[u8]>::len)) as u64
 }
 
+fn wal_index_crc(wal_len: u64) -> u32 {
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(&WAL_INDEX_MAGIC);
+    hasher.update(&wal_len.to_le_bytes());
+    hasher.finalize()
+}
+
+fn wal_index_record_bytes(wal_len: u64) -> [u8; WAL_INDEX_RECORD_LEN] {
+    let crc = wal_index_crc(wal_len);
+    let mut record = [0u8; WAL_INDEX_RECORD_LEN];
+    record[0..4].copy_from_slice(&WAL_INDEX_MAGIC);
+    record[4..12].copy_from_slice(&wal_len.to_le_bytes());
+    record[12..16].copy_from_slice(&crc.to_le_bytes());
+    record
+}
+
+fn parse_wal_index_record(record: &[u8]) -> Option<u64> {
+    if record.len() != WAL_INDEX_RECORD_LEN || record[0..4] != WAL_INDEX_MAGIC {
+        return None;
+    }
+    let wal_len = u64::from_le_bytes(record[4..12].try_into().ok()?);
+    let crc = u32::from_le_bytes(record[12..16].try_into().ok()?);
+    (crc == wal_index_crc(wal_len)).then_some(wal_len)
+}
+
+/// Reads the committed WAL-length index and selects the longest CRC-valid,
+/// monotonic length that still exists physically. A torn or stale tail is
+/// removed; a corrupted record between valid records is fatal.
+fn read_wal_index(path: &Path, actual_wal_len: u64) -> Result<(u64, usize)> {
+    let mut data = Vec::new();
+    File::open(path)?.read_to_end(&mut data)?;
+    let mut committed = 0u64;
+    let mut valid_len = 0usize;
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let remaining = data.len() - offset;
+        if remaining < WAL_INDEX_RECORD_LEN {
+            break; // unflushed final append
+        }
+        let record = &data[offset..offset + WAL_INDEX_RECORD_LEN];
+        let Some(wal_len) = parse_wal_index_record(record) else {
+            if offset + WAL_INDEX_RECORD_LEN == data.len() {
+                break; // fixed-size append may have left a full torn block
+            }
+            return Err(StateError::Corrupt(
+                "journal WAL index contains a corrupt non-final record".into(),
+            ));
+        };
+        if wal_len < committed {
+            return Err(StateError::Corrupt(
+                "journal WAL index length moved backwards".into(),
+            ));
+        }
+        if wal_len > actual_wal_len {
+            // The WAL lost physical bytes after this length was written.
+            // Recover the last committed prefix rather than replaying garbage.
+            break;
+        }
+        committed = wal_len;
+        valid_len = offset + WAL_INDEX_RECORD_LEN;
+        offset = valid_len;
+    }
+    Ok((committed, valid_len))
+}
+
 impl JournalState {
     pub fn open(dir: &Path, config: JournalConfig) -> Result<Self> {
         // The `dir` argument is authoritative; config.dir is overridden so
@@ -157,15 +230,69 @@ impl JournalState {
             .write(true)
             .truncate(false)
             .open(&wal_path)?;
-        let replayed = Self::replay_wal(&wal_path, &mut map)?;
-        wal.set_len(replayed)?;
-        wal.sync_all()?;
+        let actual_wal_len = wal.metadata()?.len();
+        let index_path = dir.join("state.wal.index");
+        let index_exists = index_path.try_exists()?;
+        let (mut committed_len, mut valid_index_len) = if index_exists {
+            let (len, valid_len) = read_wal_index(&index_path, actual_wal_len)?;
+            (len, valid_len)
+        } else {
+            // First open after the committed-length format was introduced:
+            // preserve the legacy stream, then materialize its known-good
+            // prefix so later opens can distinguish torn bytes from corrupt
+            // length headers.
+            let replayed = Self::replay_legacy_wal(&wal_path, &mut map)?;
+            wal.set_len(replayed)?;
+            wal.sync_all()?;
+            (replayed, 0usize)
+        };
+
+        // The index is authoritative for the committed WAL prefix. Remove a
+        // torn/stale index tail before future appends, then ignore physical
+        // WAL bytes not acknowledged by that valid prefix.
+        let mut wal_index = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&index_path)?;
+        if wal_index.metadata()?.len() as usize != valid_index_len {
+            wal_index.set_len(valid_index_len as u64)?;
+            wal_index.sync_all()?;
+        }
+        if actual_wal_len > committed_len {
+            wal.set_len(committed_len)?;
+            wal.sync_all()?;
+        }
+        if actual_wal_len < committed_len {
+            // Defensive: `read_wal_index` clamps this case, but keep the
+            // files physically consistent if the platform metadata races.
+            let (len, valid_len) = read_wal_index(&index_path, actual_wal_len)?;
+            committed_len = len;
+            valid_index_len = valid_len;
+            wal_index.set_len(valid_index_len as u64)?;
+            wal_index.sync_all()?;
+            wal.set_len(committed_len)?;
+            wal.sync_all()?;
+        }
+        if committed_len > 0 && valid_index_len == 0 {
+            wal_index.seek(SeekFrom::End(0))?;
+            wal_index.write_all(&wal_index_record_bytes(committed_len))?;
+            wal_index.sync_all()?;
+            valid_index_len = WAL_INDEX_RECORD_LEN;
+        }
+        if committed_len > 0 {
+            Self::replay_committed_wal(&wal_path, committed_len, &mut map)?;
+        }
         wal.seek(SeekFrom::End(0))?;
+        wal_index.seek(SeekFrom::End(0))?;
         Ok(Self {
             inner: std::sync::Mutex::new(Inner {
                 map,
                 wal,
-                wal_bytes_since_compact: replayed,
+                wal_index,
+                wal_len: committed_len,
+                wal_index_len: valid_index_len,
             }),
             config,
         })
@@ -207,7 +334,10 @@ impl JournalState {
         Ok(())
     }
 
-    fn replay_wal(path: &Path, map: &mut BTreeMap<Vec<u8>, Option<Vec<u8>>>) -> Result<u64> {
+    /// Migration-only compatibility replay: old journals have no committed
+    /// length, so a length overflow at the physical end remains ambiguous and
+    /// is treated as a torn tail exactly as the original format did.
+    fn replay_legacy_wal(path: &Path, map: &mut BTreeMap<Vec<u8>, Option<Vec<u8>>>) -> Result<u64> {
         let mut data = Vec::new();
         File::open(path)?.read_to_end(&mut data)?;
         let mut cursor: &[u8] = &data;
@@ -226,22 +356,93 @@ impl JournalState {
         }
     }
 
+    /// Indexed replay. Every byte up to `committed_len` is a committed record,
+    /// so an early cut is corruption—not permission to discard later records.
+    fn replay_committed_wal(
+        path: &Path,
+        committed_len: u64,
+        map: &mut BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    ) -> Result<()> {
+        let mut data = Vec::new();
+        File::open(path)?
+            .take(committed_len)
+            .read_to_end(&mut data)?;
+        if u64::try_from(data.len())
+            .map_err(|_| StateError::Corrupt("WAL length overflow".into()))?
+            != committed_len
+        {
+            return Err(StateError::Corrupt(
+                "journal WAL is shorter than its committed length".into(),
+            ));
+        }
+        let mut cursor: &[u8] = &data;
+        while !cursor.is_empty() {
+            match decode_record(cursor) {
+                DecodeOutcome::Record(key, value) => {
+                    let len = record_len(&key, value.as_deref()) as usize;
+                    map.insert(key, value);
+                    cursor = &cursor[len..];
+                }
+                DecodeOutcome::CutTail => {
+                    return Err(StateError::Corrupt(
+                        "journal committed WAL has a cut record".into(),
+                    ));
+                }
+                DecodeOutcome::Corrupt(reason) => {
+                    return Err(StateError::Corrupt(reason.into()));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn commit(&self, batch: &[(Vec<u8>, Option<Vec<u8>>)]) -> Result<()> {
         let mut inner = self.inner.lock().map_err(poison)?;
-        for (key, value) in batch {
-            write_record(&mut inner.wal, key, value.as_deref())?;
+        let previous_wal_len = inner.wal_len;
+        let previous_index_len = inner.wal_index_len;
+        let appended: u64 = batch.iter().map(|(k, v)| record_len(k, v.as_deref())).sum();
+        let new_wal_len = previous_wal_len
+            .checked_add(appended)
+            .ok_or_else(|| StateError::Other("journal WAL byte offset overflow".into()))?;
+        let new_index_len = previous_index_len
+            .checked_add(WAL_INDEX_RECORD_LEN)
+            .ok_or_else(|| StateError::Other("journal WAL index length overflow".into()))?;
+        let mut wal_result = (|| -> Result<()> {
+            for (key, value) in batch {
+                write_record(&mut inner.wal, key, value.as_deref())?;
+            }
+            inner.wal.sync_all()?;
+            inner
+                .wal_index
+                .write_all(&wal_index_record_bytes(new_wal_len))?;
+            inner.wal_index.sync_all()?;
+            Ok(())
+        })();
+        if wal_result.is_err() {
+            // Roll both physical files back to the last mutually acknowledged
+            // prefix. Bytes appended after that point were never acknowledged.
+            let rollback = (|| -> Result<()> {
+                inner.wal.set_len(previous_wal_len)?;
+                inner.wal.sync_all()?;
+                inner.wal.seek(SeekFrom::End(0))?;
+                inner.wal_index.set_len(previous_index_len as u64)?;
+                inner.wal_index.sync_all()?;
+                inner.wal_index.seek(SeekFrom::End(0))?;
+                Ok(())
+            })();
+            if let Err(rollback_err) = rollback {
+                wal_result = Err(rollback_err);
+            }
         }
-        // Commit point = complete CRC-valid records appended to the WAL:
-        // a replay after any crash applies them. The memory map must match
-        // that replay view, so it is updated before the durability sync;
-        // a sync failure propagates but never forks mem vs. disk-replay.
+        wal_result?;
+        // Both syncs are now the commit point. Update memory while the lock is
+        // still held, then the in-memory and acknowledged disk views agree.
         for (key, value) in batch {
             inner.map.insert(key.clone(), value.clone());
         }
-        inner.wal.sync_all()?;
-        let appended: u64 = batch.iter().map(|(k, v)| record_len(k, v.as_deref())).sum();
-        inner.wal_bytes_since_compact += appended;
-        if inner.wal_bytes_since_compact >= self.config.compact_after_bytes {
+        inner.wal_len = new_wal_len;
+        inner.wal_index_len = new_index_len;
+        if inner.wal_len >= self.config.compact_after_bytes {
             Self::compact_locked(&mut inner, &self.config.dir)?;
         }
         Ok(())
@@ -293,10 +494,18 @@ impl JournalState {
             let dfd = File::open(dir)?;
             dfd.sync_all()?;
         }
+        // Index first: if the process dies before WAL truncation, the next
+        // open sees an empty committed prefix and discards WAL bytes already
+        // represented by the durable snapshot. The reverse order could leave
+        // a zero-length WAL paired with stale index entries claiming data.
+        inner.wal_index.set_len(0)?;
+        inner.wal_index.sync_all()?;
         inner.wal.set_len(0)?;
         inner.wal.sync_all()?;
         inner.wal.seek(SeekFrom::End(0))?;
-        inner.wal_bytes_since_compact = 0;
+        inner.wal_index.seek(SeekFrom::End(0))?;
+        inner.wal_len = 0;
+        inner.wal_index_len = 0;
         Ok(())
     }
 
@@ -309,7 +518,7 @@ impl JournalState {
     /// For tests/bench: current WAL growth since last compaction.
     pub fn wal_bytes_since_compact(&self) -> Result<u64> {
         let inner = self.inner.lock().map_err(poison)?;
-        Ok(inner.wal_bytes_since_compact)
+        Ok(inner.wal_len)
     }
 }
 
