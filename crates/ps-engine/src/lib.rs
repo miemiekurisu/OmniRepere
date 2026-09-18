@@ -3524,9 +3524,12 @@ impl Engine {
         // Enumerate current business rows so their projections can be removed
         // after the swap (rows absent from the backup must not linger). Note
         // object docs and their content segments live on different planes and
-        // must be tombstoned on their own backends.
+        // must be tombstoned on their own backends; the vector plane rows are
+        // tombstoned too (the query-time ghost-drop is a degraded fallback,
+        // not the restore contract).
         let mut object_delete_ops: Vec<IndexOp> = Vec::new();
         let mut content_delete_ops: Vec<IndexOp> = Vec::new();
+        let mut vector_tombstones: Vec<u64> = Vec::new();
         {
             let store =
                 ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
@@ -3534,19 +3537,24 @@ impl Engine {
                 let (op, seg_ops) = Self::delete_note_ops(note.id);
                 object_delete_ops.push(op);
                 content_delete_ops.extend(seg_ops);
+                vector_tombstones.push(note_object_id(note.id));
             }
             for bookmark in store.list_bookmarks().map_err(|e| e.to_string())? {
                 object_delete_ops.push(Self::delete_object_doc(bookmark_object_id(bookmark.id)));
+                vector_tombstones.push(bookmark_object_id(bookmark.id));
             }
             for collection in store.list_collections().map_err(|e| e.to_string())? {
                 object_delete_ops
                     .push(Self::delete_object_doc(collection_object_id(collection.id)));
+                vector_tombstones.push(collection_object_id(collection.id));
             }
             for entry in store.list_schedule_entries().map_err(|e| e.to_string())? {
                 object_delete_ops.push(Self::delete_object_doc(schedule_object_id(entry.id)));
+                vector_tombstones.push(schedule_object_id(entry.id));
             }
             for setting in store.list_settings().map_err(|e| e.to_string())? {
                 object_delete_ops.push(Self::delete_object_doc(setting_object_id(setting.id)));
+                vector_tombstones.push(setting_object_id(setting.id));
             }
         }
         // Copy first, validate on the COPY: an invalid backup must fail with
@@ -3579,6 +3587,13 @@ impl Engine {
             &content_delete_ops,
             "content index restore",
         )?;
+        // Vector-plane tombstones happen AFTER the DB swap so a failure in
+        // the lexical planes above short-circuits before touching vectors;
+        // per-row remove is bounded by the enumerated row count (restore is
+        // a rare maintenance op) and folds into the shared watermark vacuum.
+        for object_id in vector_tombstones {
+            self.drop_object_vector(object_id);
+        }
         self.reload_notes()?;
         Ok(format!("business restored from {}", source_abs.display()))
     }
@@ -6122,10 +6137,31 @@ mod tests {
                 "delta note must be searchable before restore"
             );
 
+            // Vector plane: a pre-existing embedding row for the doomed note
+            // must be tombstoned by the restore itself — the query-time
+            // ghost-drop is a degraded fallback, not the restore contract.
+            let vectors = engine
+                .vectors
+                .clone()
+                .expect("unit engine opens its vector store");
+            let doomed = note_object_id(2);
+            vectors
+                .upsert(doomed, &vec![0.5; ps_model::BGE_SMALL_ZH_V15_EMBED_DIM])
+                .expect("vector upsert");
+            assert_eq!(vectors.tombstones(), 0);
+
             let restored = engine.handle(Request::RestoreBusiness {
                 path: backup_path.clone(),
             });
             assert!(matches!(restored, Response::Ack { .. }), "{restored:?}");
+            assert!(
+                vectors.tombstones() >= 1,
+                "restore must tombstone the doomed note's vector row"
+            );
+            assert!(
+                !matches!(vectors.remove(doomed), Ok(true)),
+                "vector row must already be gone after restore"
+            );
             let hits = expect_hits(engine.handle(Request::Search {
                 query: "delta".into(),
                 top_k: 10,
