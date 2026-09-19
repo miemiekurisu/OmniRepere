@@ -2902,6 +2902,21 @@ impl Engine {
         Ok(hierarchy::aggregate_by_directory(&input, top_k))
     }
 
+    /// Batch 4C-v2: aggregate a fused query by business entity (Book /
+    /// Movie) via the injected projector bridge. Same governor/cancel
+    /// discipline as `hierarchical_dirs_with_cancel`.
+    pub fn hierarchical_entities_with_cancel(
+        &self,
+        query: &str,
+        top_k: usize,
+        projector: &mut dyn FnMut(&str) -> Option<(u64, String)>,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<Vec<hierarchy::EntityAggregate>, String> {
+        let (_, hits) = self.search_with_cancel(query, top_k, cancel)?;
+        let input: Vec<(String, f64)> = hits.into_iter().map(|hit| (hit.path, hit.score)).collect();
+        Ok(hierarchy::aggregate_by_entity(&input, projector, top_k))
+    }
+
     #[cfg(test)]
     fn hierarchical_dirs(
         &self,
@@ -6491,6 +6506,56 @@ mod tests {
         // Hard cap: top_k bounds the row count.
         let capped = engine.hierarchical_dirs("斑马", 1).expect("capped");
         assert_eq!(capped.len(), 1);
+    });
+
+    // Batch 4C-v2: entity aggregation through the projector bridge over a
+    // real corpus — bound paths fold into their owning entity, unbound
+    // paths are skipped, density (sum) ranks the entities.
+    timed_test!(hierarchical_entities_aggregate_via_projector, 60, {
+        let engine = make_engine("entity-wire");
+        let corpus = tmp_dir("ps-engine", "entity-corpus");
+        std::fs::create_dir_all(&corpus).expect("dir");
+        std::fs::write(corpus.join("斑马.JPG"), b"z1").expect("f1");
+        std::fs::write(corpus.join("斑马特写.JPG"), b"z2").expect("f2");
+        std::fs::write(corpus.join("便签.txt"), b"n1").expect("f3");
+        let scan = engine.handle(Request::ScanRoot {
+            root: corpus.to_string_lossy().into_owned(),
+        });
+        assert!(
+            matches!(scan, Response::ScanDone { files: 3, .. }),
+            "{scan:?}"
+        );
+
+        // Projector closure standing in for the future BusinessProjector:
+        // two of the three paths belong to one entity, one is unbound.
+        let zebra = corpus.join("斑马.JPG");
+        let closeup = corpus.join("斑马特写.JPG");
+        let mut projector = |path: &str| -> Option<(u64, String)> {
+            if path == zebra.to_string_lossy() || path == closeup.to_string_lossy() {
+                Some((7, "斑马图集".to_string()))
+            } else {
+                None
+            }
+        };
+
+        let entities = engine
+            .hierarchical_entities_with_cancel("斑马", 10, &mut projector, None)
+            .expect("entity aggregation");
+        assert_eq!(entities.len(), 1, "{entities:?}");
+        assert_eq!(entities[0].entity_id, 7);
+        assert_eq!(entities[0].title, "斑马图集");
+        assert_eq!(entities[0].file_count, 2);
+        assert_eq!(
+            entities[0].best_hit.as_ref().map(|(p, _)| p.clone()),
+            Some(zebra.to_string_lossy().into_owned())
+        );
+
+        // Hard cap propagates.
+        let mut projector = |_: &str| -> Option<(u64, String)> { None };
+        let none = engine
+            .hierarchical_entities_with_cancel("斑马", 10, &mut projector, None)
+            .expect("unbound projector");
+        assert!(none.is_empty());
     });
 
     // §7A.3 wire shape through `handle_stream`: 3 frames, shared

@@ -10,7 +10,7 @@ use std::path::Path;
 use rusqlite::Connection;
 
 /// Current schema version; every incompatible change requires a migration fn.
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 pub type Result<T> = std::result::Result<T, BusinessError>;
 
@@ -191,6 +191,22 @@ CREATE TABLE scenes (
 CREATE INDEX idx_scenes_movie ON scenes (movie_id, position, id);
 ";
 
+/// Batch 4C-v2: file binding tables. A path binds to at most one book
+/// (UNIQUE path per table) — the projector reads these to answer
+/// "which entity owns this hit".
+const MIGRATE_V3_TO_V4: &str = "
+CREATE TABLE book_files (
+    book_id INTEGER NOT NULL REFERENCES books (id) ON DELETE CASCADE,
+    path    TEXT NOT NULL UNIQUE
+);
+CREATE INDEX idx_book_files_book ON book_files (book_id);
+CREATE TABLE movie_files (
+    movie_id INTEGER NOT NULL REFERENCES movies (id) ON DELETE CASCADE,
+    path     TEXT NOT NULL UNIQUE
+);
+CREATE INDEX idx_movie_files_movie ON movie_files (movie_id);
+";
+
 const MIGRATE_V1_TO_V2: &str = "
 CREATE TABLE settings_new (
     id    INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -238,9 +254,9 @@ impl BusinessStore {
         let mut version = current;
         if version == 0 {
             self.conn.execute_batch(&format!(
-                "BEGIN; {SCHEMA_V2} {MIGRATE_V2_TO_V3} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+                "BEGIN; {SCHEMA_V2} {MIGRATE_V2_TO_V3} {MIGRATE_V3_TO_V4} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
             ))?;
-            version = 3;
+            version = 4;
         }
         if version == 1 {
             self.conn.execute_batch(&format!(
@@ -253,6 +269,12 @@ impl BusinessStore {
                 "BEGIN; {MIGRATE_V2_TO_V3} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
             ))?;
             version = 3;
+        }
+        if version == 3 {
+            self.conn.execute_batch(&format!(
+                "BEGIN; {MIGRATE_V3_TO_V4} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+            ))?;
+            version = 4;
         }
         if version != SCHEMA_VERSION {
             return Err(BusinessError::Validation(format!(
@@ -712,6 +734,70 @@ impl BusinessStore {
             .conn
             .execute("DELETE FROM scenes WHERE id = ?1", [id])?;
         Ok(changed > 0)
+    }
+
+    // ---- file bindings (Batch 4C-v2) ----
+
+    pub fn bind_book_file(&self, book_id: i64, path: &str) -> Result<()> {
+        validate_non_empty("book file path", path)?;
+        if self.get_book(book_id)?.is_none() {
+            return Err(BusinessError::Validation(format!(
+                "book {book_id} does not exist"
+            )));
+        }
+        self.conn.execute(
+            "INSERT INTO book_files (book_id, path) VALUES (?1, ?2)
+             ON CONFLICT(path) DO UPDATE SET book_id = excluded.book_id",
+            rusqlite::params![book_id, path],
+        )?;
+        Ok(())
+    }
+
+    pub fn unbind_book_file(&self, path: &str) -> Result<bool> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM book_files WHERE path = ?1", [path])?;
+        Ok(changed > 0)
+    }
+
+    pub fn list_book_files(&self, book_id: i64) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path FROM book_files WHERE book_id = ?1 ORDER BY path")?;
+        let rows = stmt.query_map([book_id], |row| row.get::<_, String>(0))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(BusinessError::from)
+    }
+
+    pub fn bind_movie_file(&self, movie_id: i64, path: &str) -> Result<()> {
+        validate_non_empty("movie file path", path)?;
+        if self.get_movie(movie_id)?.is_none() {
+            return Err(BusinessError::Validation(format!(
+                "movie {movie_id} does not exist"
+            )));
+        }
+        self.conn.execute(
+            "INSERT INTO movie_files (movie_id, path) VALUES (?1, ?2)
+             ON CONFLICT(path) DO UPDATE SET movie_id = excluded.movie_id",
+            rusqlite::params![movie_id, path],
+        )?;
+        Ok(())
+    }
+
+    pub fn unbind_movie_file(&self, path: &str) -> Result<bool> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM movie_files WHERE path = ?1", [path])?;
+        Ok(changed > 0)
+    }
+
+    pub fn list_movie_files(&self, movie_id: i64) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path FROM movie_files WHERE movie_id = ?1 ORDER BY path")?;
+        let rows = stmt.query_map([movie_id], |row| row.get::<_, String>(0))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(BusinessError::from)
     }
 
     // ---- settings ----
@@ -1220,5 +1306,75 @@ mod tests {
             scenes.iter().map(|s| s.id).collect::<Vec<_>>(),
             [scene_ids.0, scene_ids.1]
         );
+    }
+
+    #[test]
+    fn migration_v3_to_v4_preserves_entities() {
+        let dir = tmp_run_dir("v3-to-v4");
+        let file = dir.join("business.db");
+        {
+            // Genuine v3 build: v2 schema + v3 tables + marker + seed rows.
+            let raw = Connection::open(&file).unwrap();
+            raw.pragma_update(None, "journal_mode", "WAL").unwrap();
+            raw.execute_batch(&format!(
+                "BEGIN; {SCHEMA_V2} {MIGRATE_V2_TO_V3} PRAGMA user_version = 3; COMMIT;"
+            ))
+            .unwrap();
+            raw.execute(
+                "INSERT INTO books (title, author, note, created_at_ms, updated_at_ms) VALUES ('b', '', '', 1, 1)",
+                [],
+            )
+            .unwrap();
+        }
+        let store = BusinessStore::open(&file).unwrap();
+        assert_eq!(store.list_books().unwrap()[0].title, "b");
+        let version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn book_file_binding_idempotent_rebind_and_cascade() {
+        let store = BusinessStore::in_memory().unwrap();
+        let id = store.add_book("book", "", "").unwrap();
+        store.bind_book_file(id, r"D:\books\a.txt").unwrap();
+        store.bind_book_file(id, r"D:\books\a.txt").unwrap(); // idempotent
+        assert!(store.bind_book_file(id + 999, r"D:\x").is_err());
+        assert!(store.bind_book_file(id, "").is_err());
+
+        // Rebinding a path moves it to the new book (ON CONFLICT DO UPDATE).
+        let other = store.add_book("book2", "", "").unwrap();
+        store.bind_book_file(other, r"D:\books\a.txt").unwrap();
+        assert!(store.list_book_files(id).unwrap().is_empty());
+        assert_eq!(
+            store.list_book_files(other).unwrap(),
+            [r"D:\books\a.txt".to_string()]
+        );
+
+        store.bind_book_file(other, r"D:\books\b.txt").unwrap();
+        assert!(store.unbind_book_file(r"D:\books\b.txt").unwrap());
+        assert!(!store.unbind_book_file(r"D:\books\b.txt").unwrap());
+
+        // Deleting the book cascades its bindings.
+        store.bind_book_file(other, r"D:\books\c.txt").unwrap();
+        assert!(store.delete_book(other).unwrap());
+        assert!(store.list_book_files(other).unwrap().is_empty());
+    }
+
+    #[test]
+    fn movie_file_binding_and_cascade() {
+        let store = BusinessStore::in_memory().unwrap();
+        let id = store.add_movie("film", None, "").unwrap();
+        store.bind_movie_file(id, r"D:\movies\f.mkv").unwrap();
+        store.bind_movie_file(id, r"D:\movies\f.mkv").unwrap();
+        assert_eq!(
+            store.list_movie_files(id).unwrap(),
+            [r"D:\movies\f.mkv".to_string()]
+        );
+        assert!(store.bind_movie_file(id + 999, r"D:\x").is_err());
+        assert!(store.delete_movie(id).unwrap());
+        assert!(store.list_movie_files(id).unwrap().is_empty());
     }
 }
