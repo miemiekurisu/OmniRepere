@@ -7716,3 +7716,79 @@ CPU/query
 ---
 
 **本文 v1.3 取代 v1.2，自此作为唯一权威架构基线。**
+
+---
+
+# 附录 A — 开发推进增补（2026-09-20）
+
+> 本附录记录在 Phase 1–4 推进中，于真实卷 / 真实负载上发现并实现的修正与增强。
+> 所有条目遵守正文 bounded 纪律（heap / cache / queue / thread / I-O 均有硬边界），
+> 一经收录即与正文同等权威；与正文冲突处，以更晚日期的附录条目为准。禁止在业务
+> 代码中形成平行架构。
+
+## A.1 §12.1 NTFS Fast Volume Path — 两项修正
+
+### A.1.1 FSCTL_ENUM_USN_DATA 的 USN 过滤上界（数据丢失级修正）
+
+`MFT_ENUM_DATA_V0` 的 `HighUsn` 必须为 `MAXLONGLONG`（`i64::MAX`）。此前误把该字段
+（连同 `LowUsn`）当作 reserved 置 0，使 FSCTL 只返回“最后 USN==0”的记录——在启用
+USN journal 的真实卷上仅剩个位数条且**无错误**，`try_fast_scan` 信任后过滤产出 0
+文件（静默漏报，数据丢失级）。修正为 `LowUsn=0, HighUsn=i64::MAX`，并新增**防漏守卫**：
+pass-1 目录图若无法定位被扫根或根的直接子目录（枚举明显不完整）即判为不可信，回退
+§12.2 Portable Folder Path；回退发生在向 visitor 喂数据之前，绝不双喂。真机验证：
+D: 由 6 条 → 2,000,000+ 条。参见 [S75][S76]。
+
+### A.1.2 Fast Volume Path 仅限卷根（性能修正）
+
+Fast Volume Path 是 full-volume 枚举，仅当扫描根为**卷根**时派发；任何子目录改走
+§12.2 Portable Folder Path。此前对任意 NTFS 本地目录都走整卷枚举，导致扫描一个小
+子目录也要对整卷 MFT 做两遍枚举。真机（D:，200 万文件）：子目录扫描 87s → 714µs。
+`scan_tree` 加卷根闸门；`try_fast_scan` 机制本身不变（仍可被 parity 测试直接调用）。
+
+## A.2 索引速度 bounded 默认上调（T0）
+
+在保持硬 RAM 边界的前提下上调若干保守默认：
+
+- **文本 embedding 批量** `MAX_EMBED_BATCH` 16 → 32。BGE 走动态 batch/seq 轴、批内
+  数值稳定性已由 PoC（`bge_batch_matches_single_run_within_tolerance`）验证；RAM 增量
+  可忽略。收益：批量语义建库的模型调用次数减半。
+- **Tantivy writer 堆预算** `WRITER_BUDGET` 24 → 48 MiB/线程（总 96 MiB）。收益：批量
+  建库段刷写次数下降、吞吐上升。
+- **`WRITER_THREADS` 保持 2（不得上调）**：这是**正确性**约束而非性能项——上游在 4–8
+  线程间触发 Windows commit `PermissionDenied` 竞态（quickwit-oss/tantivy #587 / #2647 /
+  #2847），2 线程在持续多提交下稳定。
+- 其余（merge candidate caps、`OCR_BATCH_MIN`、`HEAVY_BATCH`、ingest chunk）经审查暂
+  保留，留待各自 `ps-bench` 场景基准后再定值。
+
+上调值仍受 `ps-bench ingest` 场景基准与 ResourceGovernor 预算约束，建议按“建库期抬高、
+稳态回落”的形态使用。
+
+## A.3 查询速度 / 精度增补（T1）
+
+### A.3.1 查询结果缓存（§3570 升级）
+
+正文 §3570“初始阶段不启用大 query cache”在此升级为“**bounded 结果缓存**”：LRU，键 =
+(归一化 query + filters + backend generation)，同时有硬**字节**上限与硬**条数**上限；写入端
+generation 变更即整体失效（绝不读到过期结果）。type-ahead 逐键场景命中率有限，主要
+收益在分页与重复查询。
+
+### A.3.2 向量平面 bounded 常驻 + 并行扫描（ADR-VECTOR-001 增强）
+
+FlatExact 保持“append-only、精确、无 mmap、`#![deny(unsafe_code)]`”的既定设计；在此
+之上增加两项、均有硬边界：
+
+- **bounded 常驻行缓存**：当整个向量平面 ≤ 硬字节预算（`MAX_RESIDENT_BYTES`）时，将
+  live 行惰性常驻 RAM（首个查询构建、任何写入即失效重建），查询直接扫内存，免去每查询
+  `File::open` + 顺序读整文件；超预算则**优雅回退**既有流式扫描，RAM 始终有界。只读查询
+  镜像（queryd）不写入，故一次构建长期服务。
+- **常驻扫描仍为精确扫描**（不改召回 / 精度）；进一步的并行须经既有 QueryPool /
+  ResourceGovernor 预算（AGENTS §35：ps-vectors 层不得自建线程池），列为后续接线项。
+
+亚线性的 ANN（正文 Phase 3 benchmark-gated）仍是后续查询速度天花板项，且上线时需按
+recall GT 语料重标定（属精度验收，不在本附录范围）。
+
+## A.4 边界纪律（不变量）
+
+结果缓存有硬字节 / 条数上限并随 generation 失效；向量常驻缓冲有硬字节上限并可回退
+流式；并行扫描走既有 QueryGovernor / QueryPool 预算，不新建无界线程。任何增补不得在
+业务代码中形成平行架构。

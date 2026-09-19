@@ -131,6 +131,13 @@ impl<B: SearchBackend> QueryCoordinator<B> {
     pub fn queries_served(&self) -> u64 {
         self.served.load(Ordering::Relaxed)
     }
+
+    /// Current backend generation via a cheap stats probe (0 when the
+    /// backend cannot report one). The query cache reads this to detect
+    /// index mutations without running a full query (doc 附录 A.3.1).
+    pub fn generation(&self) -> u64 {
+        self.backend.stats().map(|s| s.generation_id).unwrap_or(0)
+    }
 }
 
 #[cfg(test)]

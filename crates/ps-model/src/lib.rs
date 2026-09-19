@@ -33,7 +33,10 @@ pub enum ModelError {
 pub type ModelResult<T> = Result<T, ModelError>;
 
 /// Batching and size guards (AGENTS: bounded batch, bounded input).
-pub const MAX_EMBED_BATCH: usize = 16;
+/// 32 (raised from 16, doc 附录 A.2): BGE runs a dynamic batch/seq axis and
+/// batching is numerically stable (`bge_batch_matches_single_run_...`), so a
+/// larger window halves model calls on bulk ingest at negligible RAM cost.
+pub const MAX_EMBED_BATCH: usize = 32;
 /// Input text cap: ~1k chars is far above real note titles/snippets.
 pub const MAX_EMBED_TEXT_BYTES: usize = 4096;
 /// BGE-small-zh-v1.5 released embedding dim (512 — note: the *en* small

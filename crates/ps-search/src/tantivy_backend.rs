@@ -361,7 +361,10 @@ pub struct TantivyBackend {
 }
 
 /// Memory budget for the tantivy writer and for writer resurrections.
-const WRITER_BUDGET: usize = 24 * 1024 * 1024;
+/// 48 MiB/thread (raised from 24, doc 附录 A.2): a larger heap flushes fewer
+/// segments during bulk ingest. WRITER_THREADS stays 2 (correctness, not
+/// perf — see below), so the overall writer heap is 96 MiB.
+const WRITER_BUDGET: usize = 48 * 1024 * 1024;
 /// 2 writer threads: upstream reports Windows commit PermissionDenied races
 /// (quickwit-oss/tantivy#587, #2647, #2847) kick in between 4 and 8 threads;
 /// 2 stays green in sustained multi-commit runs and keeps ingest fast.

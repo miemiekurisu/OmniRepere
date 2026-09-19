@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 
 use thiserror::Error;
@@ -27,6 +28,12 @@ pub const MAX_TOP_K: usize = 512;
 /// Encoder dim cap (any model beyond this is rejected at open time):
 /// upper-limits row size (1024 * 4B = 4KB) and header-derived math.
 pub const MAX_DIM: usize = 1024;
+
+/// Hard cap on the resident row cache (doc 附录 A.3.2). When the live
+/// vector set fits under this, queries scan a contiguous in-RAM copy
+/// instead of re-reading the whole file; over budget the store keeps
+/// streaming so RAM stays bounded. 256 MiB ≈ 170k rows at 384-dim.
+pub const MAX_RESIDENT_BYTES: usize = 256 * 1024 * 1024;
 
 const MAGIC: [u8; 8] = *b"PSVEC01\0";
 const HEADER_LEN: u64 = 16u64;
@@ -52,6 +59,15 @@ pub struct VectorHit {
     pub similarity: f32,
 }
 
+/// Contiguous live-row snapshot (SoA): `ids[i]` owns
+/// `data[i*dim .. (i+1)*dim]` (already L2-normalized). Rebuilt lazily and
+/// dropped on any write; it only ever holds live rows, so scanning it needs
+/// no offset/liveness check.
+struct Resident {
+    ids: Vec<u64>,
+    data: Vec<f32>,
+}
+
 /// Flat exact-nearest-neighbor store (append-only file + in-RAM offset map).
 pub struct FlatStore {
     path: PathBuf,
@@ -60,6 +76,14 @@ pub struct FlatStore {
     map: RwLock<HashMap<u64, u64>>,
     /// Single-writer handle for appends/vacuum.
     write_lock: Mutex<()>,
+    /// Bounded resident row cache (doc 附录 A.3.2): `None` = stream from
+    /// disk. Lazily built on query, invalidated on every write.
+    resident: RwLock<Option<Resident>>,
+    /// Hard byte budget for `resident`; 0 disables the cache entirely.
+    resident_budget: usize,
+    /// Monotonic write counter (query-cache invalidation signal, doc 附录
+    /// A.3.1): bumped on every upsert/remove/vacuum/truncate.
+    epoch: AtomicU64,
 }
 
 /// Normalizes in place; zero-length rows are rejected upstream (write path).
@@ -114,6 +138,21 @@ impl FlatStore {
     /// truncating to the last fully-written row (projection is
     /// rebuildable; crash-safe by append-only + tail cut).
     pub fn open(path: &Path, dim: usize) -> VectorResult<Self> {
+        Self::open_rw(path, dim, MAX_RESIDENT_BYTES)
+    }
+
+    /// Same as [`FlatStore::open`] with an explicit resident-cache byte
+    /// budget (0 disables it). Tuning/test seam (doc 附录 A.3.2).
+    #[doc(hidden)]
+    pub fn open_with_resident_budget(
+        path: &Path,
+        dim: usize,
+        resident_budget: usize,
+    ) -> VectorResult<Self> {
+        Self::open_rw(path, dim, resident_budget)
+    }
+
+    fn open_rw(path: &Path, dim: usize, resident_budget: usize) -> VectorResult<Self> {
         if dim == 0 || dim > MAX_DIM {
             return Err(VectorError::Unsupported(format!(
                 "dim {dim} outside 1..={MAX_DIM}"
@@ -169,6 +208,9 @@ impl FlatStore {
             dim,
             map: RwLock::new(map),
             write_lock: Mutex::new(()),
+            resident: RwLock::new(None),
+            resident_budget,
+            epoch: AtomicU64::new(0),
         })
     }
 
@@ -207,6 +249,12 @@ impl FlatStore {
 
     pub fn dim(&self) -> usize {
         self.dim
+    }
+
+    /// Monotonic write epoch; changes on every mutation. The engine's query
+    /// cache folds this into its validity signature (doc 附录 A.3.1).
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Relaxed)
     }
 
     /// Cross-process read mirror (ADR-EXEC-002): validates the header,
@@ -254,6 +302,9 @@ impl FlatStore {
             dim,
             map: RwLock::new(map),
             write_lock: Mutex::new(()),
+            resident: RwLock::new(None),
+            resident_budget: MAX_RESIDENT_BYTES,
+            epoch: AtomicU64::new(0),
         })
     }
 
@@ -334,21 +385,102 @@ impl FlatStore {
             .write()
             .expect("map lock")
             .insert(object_id, offset);
+        // Invalidate the resident cache + bump the epoch (query-cache signal).
+        *self.resident.write().expect("resident lock") = None;
+        self.epoch.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
     /// Tombstones the id (stale row physically remains until vacuum).
     pub fn remove(&self, object_id: u64) -> VectorResult<bool> {
         let removed = self.map.write().expect("map lock").remove(&object_id);
+        if removed.is_some() {
+            *self.resident.write().expect("resident lock") = None;
+            self.epoch.fetch_add(1, Ordering::Relaxed);
+        }
         Ok(removed.is_some())
     }
 
+    /// Rewrites the file keeping only live rows. Call obliges amortized
+    /// cost; engine calls it on tombstone-watermark, not per-op.
+    pub fn vacuum(&self) -> VectorResult<usize> {
+        let _guard = self.write_lock.lock().expect("write lock");
+        let map = self.map.read().expect("map lock").clone();
+        let row_len = (8 + 4 * self.dim) as u64;
+        let mut src = File::open(&self.path)?;
+        let len = src.metadata()?.len();
+        src.seek(SeekFrom::Start(HEADER_LEN))?;
+        let mut reader = BufReader::with_capacity(64 * 1024, src);
+        let tmp = self.path.with_extension("bin.tmp");
+        {
+            let mut dst = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp)?;
+            dst.write_all(&MAGIC)?;
+            dst.write_all(&(self.dim as u32).to_le_bytes())?;
+            dst.write_all(&0u32.to_le_bytes())?;
+            let mut scratch = vec![0u8; row_len as usize];
+            let mut offset = HEADER_LEN;
+            let mut kept = 0usize;
+            loop {
+                if reader.read_exact(&mut scratch).is_err() {
+                    break;
+                }
+                let id = u64::from_le_bytes(scratch[0..8].try_into().expect("row id"));
+                if id != 0 && map.get(&id) == Some(&offset) {
+                    dst.write_all(&scratch)?;
+                    dst.flush()?;
+                    self.map
+                        .write()
+                        .expect("map lock")
+                        .insert(id, HEADER_LEN + row_len * kept as u64);
+                    offset += row_len;
+                    kept += 1;
+                } else {
+                    offset += row_len;
+                }
+            }
+            dst.flush()?;
+        }
+        std::fs::rename(&tmp, &self.path)?;
+        *self.resident.write().expect("resident lock") = None;
+        self.epoch.fetch_add(1, Ordering::Relaxed);
+        let removed_rows = ((len - HEADER_LEN) / row_len) as usize;
+        Ok(removed_rows.saturating_sub(map.len()))
+    }
+
+    /// Full rebuild lever (`rescan_all`): discards every row in one
+    /// header-only rewrite. Bounded: 16-byte tmp file + rename, no scan.
+    /// The caller re-embeds everything it wants afterwards.
+    pub fn truncate_all(&self) -> VectorResult<usize> {
+        let _guard = self.write_lock.lock().expect("write lock");
+        let removed = self.len();
+        let tmp = self.path.with_extension("bin.tmp");
+        {
+            let mut dst = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp)?;
+            dst.write_all(&MAGIC)?;
+            dst.write_all(&(self.dim as u32).to_le_bytes())?;
+            dst.write_all(&0u32.to_le_bytes())?;
+            dst.flush()?;
+        }
+        std::fs::rename(&tmp, &self.path)?;
+        self.map.write().expect("map lock").clear();
+        *self.resident.write().expect("resident lock") = None;
+        self.epoch.fetch_add(1, Ordering::Relaxed);
+        Ok(removed)
+    }
+
     /// Exact Top-K scan; deterministic (id tie-break). `top_k=0` → empty.
-    /// Hot path notes (ADR-VECTOR-001 3C-2):
-    /// - offset map is borrowed under a single read guard (no per-query
-    ///   clone: 50k ids ≈ 1 MB allocation per query removed);
-    /// - rows are decoded into a stack buffer (no per-row heap alloc);
-    /// - dot product uses the runtime-detected AVX2/FMA kernel.
+    /// Resident-first (doc 附录 A.3.2): when the live set fits
+    /// `resident_budget` the scan runs over an in-RAM snapshot (built once,
+    /// dropped on any write); otherwise it falls back to the bounded
+    /// streaming scan. Both paths are exact and produce identical ordering.
     pub fn search(&self, query: &[f32], top_k: usize) -> VectorResult<Vec<VectorHit>> {
         if top_k == 0 {
             return Ok(Vec::new());
@@ -362,6 +494,99 @@ impl FlatStore {
             )));
         }
         let qnorm: f32 = query.iter().map(|q| q * q).sum::<f32>().sqrt();
+        // Resident fast path: scan the in-RAM live-row snapshot (no map lock,
+        // no file I/O).
+        if let Some(resident) = self.resident.read().expect("resident lock").as_ref() {
+            return Ok(self.scan_resident(resident, qnorm, query, top_k));
+        }
+        // Lazily build the resident cache when the live set fits the budget;
+        // otherwise fall through to the bounded streaming scan.
+        if let Some(built) = self.try_build_resident()? {
+            let hits = self.scan_resident(&built, qnorm, query, top_k);
+            *self.resident.write().expect("resident lock") = Some(built);
+            return Ok(hits);
+        }
+        self.search_streaming(qnorm, query, top_k)
+    }
+
+    /// Bounded Top-K over the in-RAM resident snapshot. Same tie-break and
+    /// truncation as [`FlatStore::search_streaming`], so results match.
+    fn scan_resident(
+        &self,
+        resident: &Resident,
+        qnorm: f32,
+        query: &[f32],
+        top_k: usize,
+    ) -> Vec<VectorHit> {
+        let mut worst = f32::NEG_INFINITY;
+        let mut top: Vec<(u64, f32)> = Vec::with_capacity(top_k + 1);
+        for (i, &id) in resident.ids.iter().enumerate() {
+            let row = &resident.data[i * self.dim..(i + 1) * self.dim];
+            let score = cosine_unit_row(qnorm, query, row);
+            if top.len() == top_k && score <= worst {
+                continue;
+            }
+            top.push((id, score));
+            top.sort_by(|a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            top.truncate(top_k);
+            worst = top.last().map(|(_id, s)| *s).unwrap_or(f32::NEG_INFINITY);
+        }
+        top.into_iter()
+            .map(|(object_id, similarity)| VectorHit {
+                object_id,
+                similarity,
+            })
+            .collect()
+    }
+
+    /// Builds the resident snapshot when the live set fits `resident_budget`;
+    /// `Ok(None)` = over budget (keep streaming). One sequential pass over a
+    /// cloned map snapshot so no lock is held during the file read.
+    fn try_build_resident(&self) -> VectorResult<Option<Resident>> {
+        let row_bytes = 8 + 4 * self.dim;
+        let map = self.map.read().expect("map lock").clone();
+        if self.resident_budget == 0 || map.len().saturating_mul(row_bytes) > self.resident_budget {
+            return Ok(None);
+        }
+        let row_len = row_bytes as u64;
+        let mut file = File::open(&self.path)?;
+        file.seek(SeekFrom::Start(HEADER_LEN))?;
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        let mut scratch = vec![0u8; row_bytes];
+        let mut ids: Vec<u64> = Vec::with_capacity(map.len());
+        let mut data: Vec<f32> = Vec::with_capacity(map.len() * self.dim);
+        let mut offset = HEADER_LEN;
+        loop {
+            if reader.read_exact(&mut scratch).is_err() {
+                break;
+            }
+            let id = u64::from_le_bytes(scratch[0..8].try_into().expect("row id"));
+            // Keep only the latest live row per id (skip stale/tombstoned).
+            if map.get(&id) == Some(&offset) {
+                ids.push(id);
+                for bytes in scratch[8..].as_chunks::<4>().0 {
+                    data.push(f32::from_le_bytes(*bytes));
+                }
+            }
+            offset += row_len;
+        }
+        Ok(Some(Resident { ids, data }))
+    }
+
+    /// Streaming Top-K scan (bounded RAM, HDD/NAS-friendly): the fallback
+    /// when the resident cache is over budget or disabled. The offset map is
+    /// borrowed under a single read guard; rows decode into a stack buffer;
+    /// the dot product uses the runtime-detected AVX2/FMA kernel.
+    fn search_streaming(
+        &self,
+        qnorm: f32,
+        query: &[f32],
+        top_k: usize,
+    ) -> VectorResult<Vec<VectorHit>> {
         let map = self.map.read().expect("map lock");
         if map.is_empty() {
             return Ok(Vec::new());
@@ -413,77 +638,6 @@ impl FlatStore {
                 similarity,
             })
             .collect())
-    }
-
-    /// Rewrites the file keeping only live rows. Call obliges amortized
-    /// cost; engine calls it on tombstone-watermark, not per-op.
-    pub fn vacuum(&self) -> VectorResult<usize> {
-        let _guard = self.write_lock.lock().expect("write lock");
-        let map = self.map.read().expect("map lock").clone();
-        let row_len = (8 + 4 * self.dim) as u64;
-        let mut src = File::open(&self.path)?;
-        let len = src.metadata()?.len();
-        src.seek(SeekFrom::Start(HEADER_LEN))?;
-        let mut reader = BufReader::with_capacity(64 * 1024, src);
-        let tmp = self.path.with_extension("bin.tmp");
-        {
-            let mut dst = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&tmp)?;
-            dst.write_all(&MAGIC)?;
-            dst.write_all(&(self.dim as u32).to_le_bytes())?;
-            dst.write_all(&0u32.to_le_bytes())?;
-            let mut scratch = vec![0u8; row_len as usize];
-            let mut offset = HEADER_LEN;
-            let mut kept = 0usize;
-            loop {
-                if reader.read_exact(&mut scratch).is_err() {
-                    break;
-                }
-                let id = u64::from_le_bytes(scratch[0..8].try_into().expect("row id"));
-                if id != 0 && map.get(&id) == Some(&offset) {
-                    dst.write_all(&scratch)?;
-                    dst.flush()?;
-                    self.map
-                        .write()
-                        .expect("map lock")
-                        .insert(id, HEADER_LEN + row_len * kept as u64);
-                    offset += row_len;
-                    kept += 1;
-                } else {
-                    offset += row_len;
-                }
-            }
-            dst.flush()?;
-        }
-        std::fs::rename(&tmp, &self.path)?;
-        let removed_rows = ((len - HEADER_LEN) / row_len) as usize;
-        Ok(removed_rows.saturating_sub(map.len()))
-    }
-
-    /// Full rebuild lever (`rescan_all`): discards every row in one
-    /// header-only rewrite. Bounded: 16-byte tmp file + rename, no scan.
-    /// The caller re-embeds everything it wants afterwards.
-    pub fn truncate_all(&self) -> VectorResult<usize> {
-        let _guard = self.write_lock.lock().expect("write lock");
-        let removed = self.len();
-        let tmp = self.path.with_extension("bin.tmp");
-        {
-            let mut dst = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&tmp)?;
-            dst.write_all(&MAGIC)?;
-            dst.write_all(&(self.dim as u32).to_le_bytes())?;
-            dst.write_all(&0u32.to_le_bytes())?;
-            dst.flush()?;
-        }
-        std::fs::rename(&tmp, &self.path)?;
-        self.map.write().expect("map lock").clear();
-        Ok(removed)
     }
 }
 
@@ -775,5 +929,122 @@ mod tests {
         assert_eq!(hits[0].object_id, 4);
         // cos([1,0], unit([4,1])) = 4/sqrt(17)
         assert!(approx(hits[0].similarity, 4.0f32 / 17f32.sqrt()));
+    }
+
+    // ---- resident cache (T1-#7, doc 附录 A.3.2) ----
+
+    fn build_corpus(path: &Path, dim: usize, n: u64) {
+        let store = FlatStore::open(path, dim).expect("open");
+        let mut rng = Lcg(0xC0FF_EE00 ^ dim as u64);
+        for id in 1..=n {
+            let vec: Vec<f32> = (0..dim).map(|_| rng.next_f32()).collect();
+            if vec.iter().any(|v| *v != 0.0) {
+                store.upsert(id, &vec).expect("upsert");
+            }
+        }
+    }
+
+    #[test]
+    fn resident_matches_streaming_parity() {
+        let dir = tmp_dir("resident-parity");
+        let path = dir.join("v.bin");
+        let dim = 8usize;
+        build_corpus(&path, dim, 50);
+        // Same file, two views: resident (ample budget) vs forced streaming.
+        let resident = FlatStore::open(&path, dim).expect("resident open");
+        let streaming =
+            FlatStore::open_with_resident_budget(&path, dim, 0).expect("streaming open");
+        let mut rng = Lcg(0xBEEF_2026);
+        for _ in 0..16 {
+            let q: Vec<f32> = (0..dim).map(|_| rng.next_f32()).collect();
+            for k in [1usize, 5, 10, 50] {
+                assert_eq!(
+                    resident.search(&q, k).expect("resident"),
+                    streaming.search(&q, k).expect("streaming"),
+                    "resident vs streaming diverged at k={k}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resident_budget_boundary_and_fallback() {
+        let dir = tmp_dir("resident-budget");
+        let path = dir.join("v.bin");
+        let dim = 4usize;
+        let store = FlatStore::open(&path, dim).expect("open");
+        for id in 1..=10u64 {
+            let a = id as f32;
+            store.upsert(id, &[a, 1.0, 0.0, 0.0]).expect("upsert");
+        }
+        let q = [10.0, 1.0, 0.0, 0.0];
+        let baseline = store.search(&q, 5).expect("baseline");
+        let row_bytes = 8 + 4 * dim;
+        let fits = 10 * row_bytes;
+        // Exactly fits → resident; one byte short and zero → stream. All equal.
+        for budget in [fits, fits - 1, 0] {
+            let view = FlatStore::open_with_resident_budget(&path, dim, budget).expect("open");
+            assert_eq!(
+                view.search(&q, 5).expect("search"),
+                baseline,
+                "budget={budget}"
+            );
+        }
+    }
+
+    #[test]
+    fn resident_rebuilds_after_upsert_and_remove() {
+        let dir = tmp_dir("resident-invalidate");
+        let path = dir.join("v.bin");
+        let store = FlatStore::open(&path, 2).expect("open");
+        store.upsert(1, &[1.0, 0.0]).expect("u1");
+        assert_eq!(store.search(&[1.0, 0.0], 5).expect("q1").len(), 1); // builds resident
+        store.upsert(2, &[0.0, 1.0]).expect("u2"); // must invalidate
+        let after_upsert = store.search(&[0.0, 1.0], 5).expect("q2");
+        assert!(
+            after_upsert.iter().any(|h| h.object_id == 2),
+            "resident must rebuild after upsert"
+        );
+        assert!(store.remove(1).expect("remove")); // must invalidate
+        let after_remove = store.search(&[1.0, 0.0], 5).expect("q3");
+        assert!(
+            after_remove.iter().all(|h| h.object_id != 1),
+            "resident must rebuild after remove"
+        );
+    }
+
+    #[test]
+    fn truncate_all_invalidates_resident() {
+        let dir = tmp_dir("truncate-resident");
+        let path = dir.join("v.bin");
+        let store = FlatStore::open(&path, 2).expect("open");
+        store.upsert(1, &[1.0, 0.0]).expect("u1");
+        assert_eq!(store.search(&[1.0, 0.0], 5).expect("q1").len(), 1); // builds resident
+        assert_eq!(store.truncate_all().expect("truncate"), 1);
+        assert!(store.search(&[1.0, 0.0], 5).expect("q2").is_empty());
+    }
+
+    #[test]
+    fn epoch_bumps_on_every_mutation() {
+        let dir = tmp_dir("epoch");
+        let path = dir.join("v.bin");
+        let store = FlatStore::open(&path, 2).expect("open");
+        let e0 = store.epoch();
+        store.upsert(1, &[1.0, 0.0]).expect("u1");
+        let e1 = store.epoch();
+        assert!(e1 > e0, "upsert bumps epoch");
+        assert!(store.remove(1).expect("remove"));
+        let e2 = store.epoch();
+        assert!(e2 > e1, "remove bumps epoch");
+        // A no-op remove must NOT bump the epoch.
+        assert!(!store.remove(999).expect("noop"));
+        assert_eq!(store.epoch(), e2, "no-op remove keeps epoch");
+        store.upsert(2, &[0.0, 1.0]).expect("u2");
+        let e3 = store.epoch();
+        store.vacuum().expect("vacuum");
+        let e4 = store.epoch();
+        assert!(e4 > e3, "vacuum bumps epoch");
+        store.truncate_all().expect("truncate");
+        assert!(store.epoch() > e4, "truncate bumps epoch");
     }
 }

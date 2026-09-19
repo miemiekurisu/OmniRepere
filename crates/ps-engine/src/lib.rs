@@ -50,6 +50,7 @@ pub mod name_codec;
 pub mod office;
 pub mod pdf;
 pub mod preview;
+mod query_cache;
 pub mod rerank;
 pub mod service;
 pub mod state;
@@ -862,6 +863,9 @@ pub struct Engine {
     /// Collisions among concurrent same-id searches flip every token under
     /// that id (documented worst case); the map total is hard-capped.
     cancel_tokens: Mutex<HashMap<u64, Vec<Arc<AtomicBool>>>>,
+    /// Bounded LRU query-result cache (doc 附录 A.3.1), invalidated by the
+    /// plane signature so a hit can never be stale.
+    query_cache: query_cache::QueryCache,
 }
 
 /// Hard cap on concurrently cancelable in-flight searches (bounded map, §6).
@@ -1470,6 +1474,7 @@ impl Engine {
             business_lock: Arc::new(Mutex::new(())),
             content_groups,
             cancel_tokens: Mutex::new(HashMap::new()),
+            query_cache: query_cache::QueryCache::new(),
         };
         engine.reload_notes()?;
         Ok(engine)
@@ -1640,6 +1645,7 @@ impl Engine {
             business_lock: Arc::new(Mutex::new(())),
             content_groups: Arc::new(ContentGroupCoordinator::new()),
             cancel_tokens: Mutex::new(HashMap::new()),
+            query_cache: query_cache::QueryCache::new(),
         };
         Ok(engine)
     }
@@ -2864,6 +2870,13 @@ impl Engine {
         top_k: usize,
         cancel: Option<&Arc<AtomicBool>>,
     ) -> Result<(u64, Vec<SearchHit>), String> {
+        // Bounded result cache (doc 附录 A.3.1): a hit returns immediately
+        // without entering the foreground query state. The plane signature
+        // makes a hit impossible once any contributing plane has changed.
+        let signature = self.plane_signature();
+        if let Some(hits) = self.query_cache.get(query, top_k, signature) {
+            return Ok((signature.0.max(signature.1), hits));
+        }
         // §49: foreground query holds top priority — background pools
         // defer for the whole query lifetime (guard is RAII).
         let _fg = enter_foreground_query(&self.policy);
@@ -2883,7 +2896,24 @@ impl Engine {
         }
         let merged = self.semantic_fusion_with_cancel(merged, query, fetch, cancel)?;
         let hits = self.fold_content_hits(Self::hits_from_merged(merged.into_iter()), top_k);
+        // Cache only when no plane mutated across the query, so the stored
+        // result is consistent with `signature`.
+        if self.plane_signature() == signature {
+            self.query_cache.put(query, top_k, signature, &hits);
+        }
         Ok((generation, hits))
+    }
+
+    /// Cheap plane signature for the query cache: the object + content
+    /// lexical generations and the vector-plane write epoch. Any index
+    /// mutation changes at least one component (doc 附录 A.3.1).
+    fn plane_signature(&self) -> query_cache::Signature {
+        let vector_epoch = self.vectors.as_ref().map_or(0, |v| v.epoch());
+        (
+            self.object.generation(),
+            self.content.generation(),
+            vector_epoch,
+        )
     }
 
     /// Batch 4C-v1 hierarchical view (doc Batch 4C): aggregate a normal

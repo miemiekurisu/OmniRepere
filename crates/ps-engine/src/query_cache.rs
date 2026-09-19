@@ -1,0 +1,249 @@
+//! Bounded LRU query-result cache (doc 附录 A.3.1).
+//!
+//! Keyed by `(query, top_k)` and validated against a plane [`Signature`]
+//! (object + content lexical generations + vector-plane epoch). A cached
+//! entry is served ONLY when its signature still matches the live index, so
+//! a hit can never be stale: any index mutation bumps at least one signature
+//! component and forces a miss. Hard caps on entry count and bytes keep RAM
+//! bounded (AGENTS §37); the query hot path reads it before the fused query
+//! and writes it after, only when the signature stayed stable.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use ps_ipc::SearchHit;
+
+/// `(object generation, content generation, vector epoch)`. Any mutation
+/// that can change a fused result changes at least one component.
+pub(crate) type Signature = (u64, u64, u64);
+
+/// Hard cap on distinct cached queries.
+pub(crate) const MAX_ENTRIES: usize = 256;
+/// Hard cap on total cached bytes (approximate; the point is boundedness).
+pub(crate) const MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Queries longer than this are never cached (pathological keys, low reuse).
+pub(crate) const MAX_CACHED_QUERY_LEN: usize = 512;
+
+struct Entry {
+    signature: Signature,
+    hits: Vec<SearchHit>,
+    bytes: usize,
+    /// Recency stamp for LRU eviction (higher = more recently used).
+    seq: u64,
+}
+
+#[derive(Default)]
+struct Inner {
+    entries: HashMap<(String, usize), Entry>,
+    bytes: usize,
+    seq: u64,
+}
+
+/// Process-wide bounded query cache.
+pub(crate) struct QueryCache {
+    inner: Mutex<Inner>,
+}
+
+impl QueryCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: Mutex::new(Inner::default()),
+        }
+    }
+
+    /// Returns cached hits when a fresh entry (matching `signature`) exists.
+    /// A stale entry (signature changed) is dropped on the spot so the byte
+    /// budget only reflects live entries.
+    pub(crate) fn get(
+        &self,
+        query: &str,
+        top_k: usize,
+        signature: Signature,
+    ) -> Option<Vec<SearchHit>> {
+        let mut inner = self.inner.lock().expect("query cache lock");
+        let key = (query.to_owned(), top_k);
+        match inner.entries.get(&key).map(|e| e.signature) {
+            Some(sig) if sig == signature => {
+                inner.seq = inner.seq.wrapping_add(1);
+                let seq = inner.seq;
+                let entry = inner.entries.get_mut(&key).expect("fresh entry present");
+                entry.seq = seq;
+                Some(entry.hits.clone())
+            }
+            Some(_) => {
+                if let Some(entry) = inner.entries.remove(&key) {
+                    inner.bytes = inner.bytes.saturating_sub(entry.bytes);
+                }
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Inserts (or replaces) an entry, evicting the least-recently-used
+    /// entries to honor the hard caps. Over-long queries and single results
+    /// larger than the whole budget are not cached.
+    pub(crate) fn put(&self, query: &str, top_k: usize, signature: Signature, hits: &[SearchHit]) {
+        if query.len() > MAX_CACHED_QUERY_LEN {
+            return;
+        }
+        let bytes: usize = hits.iter().map(hit_bytes).sum();
+        if bytes > MAX_BYTES {
+            return;
+        }
+        let mut inner = self.inner.lock().expect("query cache lock");
+        let key = (query.to_owned(), top_k);
+        if let Some(old) = inner.entries.remove(&key) {
+            inner.bytes = inner.bytes.saturating_sub(old.bytes);
+        }
+        inner.seq = inner.seq.wrapping_add(1);
+        let seq = inner.seq;
+        inner.bytes = inner.bytes.saturating_add(bytes);
+        inner.entries.insert(
+            key,
+            Entry {
+                signature,
+                hits: hits.to_vec(),
+                bytes,
+                seq,
+            },
+        );
+        while inner.entries.len() > MAX_ENTRIES || inner.bytes > MAX_BYTES {
+            let Some(victim) = inner
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.seq)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(entry) = inner.entries.remove(&victim) {
+                inner.bytes = inner.bytes.saturating_sub(entry.bytes);
+            }
+        }
+    }
+}
+
+/// Approximate resident size of one hit (heap strings + the fixed struct +
+/// the duplicate sample). Only needs to be a monotone proxy for the budget.
+fn hit_bytes(hit: &SearchHit) -> usize {
+    std::mem::size_of::<SearchHit>()
+        + hit.kind.len()
+        + hit.name.len()
+        + hit.path.len()
+        + hit.duplicate_sample.len() * std::mem::size_of::<ps_ipc::GroupSample>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hit(id: u64, name: &str) -> SearchHit {
+        SearchHit {
+            object_id: id,
+            name: name.to_owned(),
+            path: format!("/p/{name}"),
+            ..SearchHit::default()
+        }
+    }
+
+    #[test]
+    fn get_on_empty_is_miss() {
+        let cache = QueryCache::new();
+        assert!(cache.get("q", 10, (1, 1, 0)).is_none());
+    }
+
+    #[test]
+    fn put_then_get_same_signature_hits() {
+        let cache = QueryCache::new();
+        let hits = vec![hit(1, "a"), hit(2, "b")];
+        cache.put("q", 10, (3, 4, 5), &hits);
+        assert_eq!(cache.get("q", 10, (3, 4, 5)), Some(hits));
+    }
+
+    #[test]
+    fn different_top_k_is_a_distinct_key() {
+        let cache = QueryCache::new();
+        cache.put("q", 10, (1, 1, 1), &[hit(1, "a")]);
+        assert!(cache.get("q", 20, (1, 1, 1)).is_none());
+        assert!(cache.get("q", 10, (1, 1, 1)).is_some());
+    }
+
+    #[test]
+    fn stale_signature_is_miss_and_evicted() {
+        let cache = QueryCache::new();
+        cache.put("q", 10, (1, 1, 1), &[hit(1, "a")]);
+        // Any component change (object/content/vector) invalidates.
+        assert!(cache.get("q", 10, (2, 1, 1)).is_none());
+        assert!(cache.get("q", 10, (1, 2, 1)).is_none());
+        assert!(cache.get("q", 10, (1, 1, 2)).is_none());
+        // The stale entry was dropped, so even the original signature misses.
+        assert!(cache.get("q", 10, (1, 1, 1)).is_none());
+    }
+
+    #[test]
+    fn put_replaces_same_key_without_leaking_bytes() {
+        let cache = QueryCache::new();
+        cache.put("q", 10, (1, 1, 1), &[hit(1, "aaaaaaaa")]);
+        cache.put("q", 10, (2, 1, 1), &[hit(1, "b")]);
+        // Only the newest signature is valid.
+        assert!(cache.get("q", 10, (1, 1, 1)).is_none());
+        assert_eq!(cache.get("q", 10, (2, 1, 1)), Some(vec![hit(1, "b")]));
+    }
+
+    #[test]
+    fn over_long_query_is_not_cached() {
+        let cache = QueryCache::new();
+        let long = "x".repeat(MAX_CACHED_QUERY_LEN + 1);
+        cache.put(&long, 10, (1, 1, 1), &[hit(1, "a")]);
+        assert!(cache.get(&long, 10, (1, 1, 1)).is_none());
+    }
+
+    #[test]
+    fn single_oversized_result_is_not_cached() {
+        let cache = QueryCache::new();
+        let huge = hit(1, &"n".repeat(MAX_BYTES + 1));
+        cache.put("q", 10, (1, 1, 1), &[huge]);
+        assert!(cache.get("q", 10, (1, 1, 1)).is_none());
+    }
+
+    #[test]
+    fn evicts_lru_when_entry_cap_exceeded() {
+        let cache = QueryCache::new();
+        for i in 0..MAX_ENTRIES {
+            cache.put(&format!("q{i}"), 10, (1, 1, 1), &[hit(i as u64, "a")]);
+        }
+        // Touch q0 so it is the most-recently-used, then overflow by one.
+        assert!(cache.get("q0", 10, (1, 1, 1)).is_some());
+        cache.put("overflow", 10, (1, 1, 1), &[hit(9999, "a")]);
+        // Count stays capped; the freshly-touched q0 survives, q1 (LRU) is gone.
+        assert!(cache.get("q0", 10, (1, 1, 1)).is_some());
+        assert!(cache.get("q1", 10, (1, 1, 1)).is_none());
+        assert!(cache.get("overflow", 10, (1, 1, 1)).is_some());
+    }
+
+    #[test]
+    fn evicts_when_byte_cap_exceeded() {
+        let cache = QueryCache::new();
+        // Each entry ~ half the budget: the third insert forces an eviction.
+        let big = vec![hit(1, &"z".repeat(MAX_BYTES / 2))];
+        cache.put("a", 10, (1, 1, 1), &big);
+        cache.put("b", 10, (1, 1, 1), &big);
+        cache.put("c", 10, (1, 1, 1), &big);
+        // "a" (LRU) evicted; "c" (newest) retained. At most two fit.
+        let live = ["a", "b", "c"]
+            .into_iter()
+            .filter(|q| cache.get(q, 10, (1, 1, 1)).is_some())
+            .count();
+        assert!(live <= 2, "byte budget must bound live entries");
+        assert!(cache.get("c", 10, (1, 1, 1)).is_some());
+        assert!(cache.get("a", 10, (1, 1, 1)).is_none());
+    }
+
+    #[test]
+    fn hit_bytes_counts_heap_strings() {
+        let small = hit_bytes(&hit(1, "a"));
+        let large = hit_bytes(&hit(1, "aaaaaaaaaaaaaaaa"));
+        assert!(large > small);
+    }
+}
