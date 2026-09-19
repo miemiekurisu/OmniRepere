@@ -68,8 +68,15 @@ fn diag_mft_stream_record_count() {
     // Counts raw MFT enumeration records to confirm the ENUM fast path
     // actually streams (independent of the journal). A 0 count means the
     // FSCTL_ENUM_USN_DATA input/control code is not yielding records.
-    let Some(mut stream) = ps_fs::usn_debug::debug_stream(b'C') else {
-        eprintln!("no MFT stream on C: (needs volume handle)");
+    // Drive is selectable via PS_DIAG_DRIVE (default C) so the reported
+    // real volume can be checked directly.
+    let drive = std::env::var("PS_DIAG_DRIVE")
+        .ok()
+        .and_then(|s| s.bytes().next())
+        .map(|b| b.to_ascii_uppercase())
+        .unwrap_or(b'C');
+    let Some(mut stream) = ps_fs::usn_debug::debug_stream(drive) else {
+        eprintln!("no MFT stream on {}: (needs volume handle)", drive as char);
         return;
     };
     let mut total = 0u64;
@@ -84,7 +91,10 @@ fn diag_mft_stream_record_count() {
         }
     }
     let err = stream.take_error();
-    eprintln!("MFT stream: total={total} dirs={dirs} err={err:?}");
+    eprintln!(
+        "MFT stream on {}: total={total} dirs={dirs} err={err:?}",
+        drive as char
+    );
     // Informational only: a healthy MFT enumeration of C: yields many
     // thousands of records. The historical double-digit count was the
     // FSCTL_ENUM_USN_DATA `HighUsn = 0` truncation defect, now fixed

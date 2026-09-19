@@ -117,19 +117,27 @@ pub use usn_journal::{CursorError, JournalEvent, RenamePending, UsnCursor, deriv
 
 /// Visits every file under `root` in bounded depth, junction/symlink-safe.
 ///
-/// On Windows NTFS local volumes this dispatches to the MFT fast path
-/// (doc §12.1): `FSCTL_ENUM_USN_DATA` enumeration with the same visitor
-/// contract. Anything unsupported (non-NTFS, no volume privilege, UNC)
-/// silently falls back to the portable walk below; once the fast path has
-/// started feeding the visitor, failures surface as errors instead of
+/// On Windows this dispatches to the MFT fast path (doc §12.1 "Fast Volume
+/// Path") ONLY when `root` is a volume root — a whole-volume
+/// `FSCTL_ENUM_USN_DATA` enumeration pays off only when the scan covers the
+/// whole volume. Subfolders, non-NTFS volumes, missing volume privilege and
+/// UNC paths all take the portable folder walk below. Once the fast path
+/// has started feeding the visitor, failures surface as errors instead of
 /// falling back (the visitor must never see a file twice).
 pub fn scan_tree(
     root: &Path,
     limits: &ScanLimits,
     visitor: &mut dyn ScanVisitor,
 ) -> FsResult<ScanSummary> {
+    // The MFT fast path is a whole-volume enumeration (doc §12.1 "Fast
+    // Volume Path"): its two full-MFT passes only pay off when the scan
+    // root IS the volume root. Subfolders take the Portable Folder Path
+    // below — enumerating the whole volume to visit a small subtree would
+    // be pathologically slow.
     #[cfg(windows)]
-    if let Some(summary) = usn::try_fast_scan(root, limits, visitor)? {
+    if usn::is_volume_root(root)
+        && let Some(summary) = usn::try_fast_scan(root, limits, visitor)?
+    {
         return Ok(summary);
     }
     let meta = fs::metadata(root)?;

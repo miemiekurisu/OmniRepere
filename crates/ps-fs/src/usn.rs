@@ -349,12 +349,13 @@ impl Iterator for MftStream {
 const PLAUSIBILITY_PROBE_LIMIT: usize = 65_536;
 
 /// True when `root` is a disk volume root (`D:\` or the verbatim
-/// `\\?\D:\`), which NTFS keeps at the well-known FRN 5 and never emits as
-/// an ordinary MFT record — so the "root must appear in the map" check is
-/// skipped for it. A non-disk prefix (UNC share root, etc.) never reaches
-/// here in production (`disk_letter` already rejects it) and is not treated
-/// as a volume root.
-fn is_volume_root(root: &Path) -> bool {
+/// `\\?\D:\`). Two uses: (1) `scan_tree` only dispatches to the whole-volume
+/// fast path for a volume root (doc §12.1); (2) the under-report guard
+/// exempts the volume root from the "root must appear in the map" check,
+/// since NTFS keeps it at the well-known FRN 5 and never emits it as an
+/// ordinary MFT record. A non-disk prefix (UNC share root, etc.) is not a
+/// volume root.
+pub(crate) fn is_volume_root(root: &Path) -> bool {
     let mut comps = root.components();
     let disk_prefix = matches!(
         comps.next(),

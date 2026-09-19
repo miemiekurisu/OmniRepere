@@ -9,8 +9,9 @@
 //! cargo test -p ps-fs --release --test usn_perf -- --ignored --nocapture
 //! ```
 //!
-//! The scan root defaults to the user profile dir and can be overridden
-//! with `PS_USN_PERF_ROOT` (absolute path on an NTFS volume).
+//! The scan root defaults to the volume root of the user profile's drive
+//! (the fast path only engages at a volume root, doc §12.1) and can be
+//! overridden with `PS_USN_PERF_ROOT` (absolute path on an NTFS volume).
 
 #![allow(missing_docs)]
 
@@ -21,13 +22,28 @@ use std::time::{Instant, SystemTime};
 use ps_fs::{ScanLimits, ScanSummary, ScannedFile, scan_tree};
 
 fn bench_root() -> PathBuf {
-    std::env::var_os("PS_USN_PERF_ROOT")
+    if let Some(explicit) = std::env::var_os("PS_USN_PERF_ROOT") {
+        return PathBuf::from(explicit);
+    }
+    // The fast path only engages at a volume root (doc §12.1), so benchmark
+    // the whole volume the user profile lives on.
+    let profile = std::env::var_os("USERPROFILE")
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            std::env::var_os("USERPROFILE")
-                .map(PathBuf::from)
-                .expect("USERPROFILE or PS_USN_PERF_ROOT must be set")
-        })
+        .expect("USERPROFILE or PS_USN_PERF_ROOT must be set");
+    volume_root_of(&profile).unwrap_or(profile)
+}
+
+fn volume_root_of(path: &Path) -> Option<PathBuf> {
+    use std::path::{Component, Prefix};
+    match path.components().next()? {
+        Component::Prefix(prefix) => match prefix.kind() {
+            Prefix::Disk(d) | Prefix::VerbatimDisk(d) => {
+                Some(PathBuf::from(format!("{}:\\", d as char)))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 #[derive(Default)]
@@ -122,4 +138,36 @@ fn usn_fast_path_throughput() {
         files_cold, files_warm,
         "two consecutive scans must observe the same file count"
     );
+}
+
+/// Regression guard for the Fast-Volume-Path gate (doc §12.1): scanning a
+/// *subfolder* must NOT trigger the whole-volume MFT enumeration. Before
+/// the gate, a tiny subdir scan enumerated the entire volume twice
+/// (~minutes on a multi-million-file volume); it must now complete far
+/// faster than a whole-volume pass.
+#[test]
+#[ignore = "elevated: proves subfolder scans skip the whole-volume fast path"]
+fn subfolder_scan_skips_whole_volume_fast_path() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("_tmp")
+        .join("tests")
+        .join("ps-fs")
+        .join("usn-perf-gate")
+        .join(std::process::id().to_string());
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("sub")).expect("temp subtree");
+    std::fs::write(dir.join("a.txt"), b"x").expect("file a");
+    std::fs::write(dir.join("sub").join("b.txt"), b"y").expect("file b");
+
+    let (files, _summary, elapsed) = run_scan(&dir);
+    println!("subfolder gate: files={files} elapsed={elapsed:?}");
+    assert_eq!(files, 2, "must find exactly the two subtree files");
+    assert!(
+        elapsed < std::time::Duration::from_secs(30),
+        "subfolder scan took {elapsed:?}; the whole-volume fast path was not \
+         gated to volume roots"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
