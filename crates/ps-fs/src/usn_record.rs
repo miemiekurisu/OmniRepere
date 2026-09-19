@@ -260,6 +260,61 @@ pub(crate) fn emit_under_root(
     summary
 }
 
+/// Collect pass-1 directories from an MFT record stream: every directory
+/// record keyed by its FRN (low 48 bits), carrying its parent FRN, name,
+/// and whether it is hidden (attribute or dot-prefixed). Files are ignored
+/// — pass 2 streams them separately. Pure so the Win32 FFI in `usn.rs` and
+/// the tests share one implementation (AGENTS §11).
+pub(crate) fn build_dir_map(records: impl Iterator<Item = UsnRecord>) -> HashMap<u64, DirNode> {
+    let mut dirs: HashMap<u64, DirNode> = HashMap::new();
+    for record in records {
+        if !record.is_directory() {
+            continue;
+        }
+        let hidden = record.attributes & UsnRecord::FILE_ATTRIBUTE_HIDDEN != 0
+            || record.name.starts_with('.');
+        dirs.insert(
+            record.file_reference & MFT_FRN_MASK,
+            DirNode {
+                parent: record.parent_reference & MFT_FRN_MASK,
+                name: record.name,
+                hidden,
+            },
+        );
+    }
+    dirs
+}
+
+/// Under-report guard for the MFT fast path (doc §12.1). A whole-volume
+/// `FSCTL_ENUM_USN_DATA` enumeration is trustworthy only when it can place
+/// what we are about to scan; otherwise a silently truncated stream (e.g. a
+/// wrong USN range) would emit too few files as an apparent success.
+/// Returns `false` to request the authoritative portable walk instead.
+///
+/// - (a) A scanned subdirectory is itself an MFT record, so a complete
+///   enumeration must contain it. The volume root (NTFS FRN 5) is never
+///   emitted as an ordinary record and is exempt via `root_is_volume_root`.
+/// - (b) If the root demonstrably has a real immediate subdirectory on
+///   disk, a complete enumeration must have surfaced at least one child of
+///   the root. Zero children for a parent that has them means truncation.
+///
+/// Both checks only ever reject: a healthy enumeration always contains the
+/// root and its children, so this never diverts a correct fast scan.
+pub(crate) fn enumeration_is_plausible(
+    dirs: &HashMap<u64, DirNode>,
+    root_frn: u64,
+    root_is_volume_root: bool,
+    root_has_child_dir_on_disk: bool,
+) -> bool {
+    if !root_is_volume_root && !dirs.contains_key(&root_frn) {
+        return false;
+    }
+    if root_has_child_dir_on_disk && !dirs.values().any(|node| node.parent == root_frn) {
+        return false;
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -900,6 +955,167 @@ mod tests {
         );
         let names: Vec<String> = visitor.files.iter().map(|f| f.file_name.clone()).collect();
         assert_eq!(names, ["b.txt".to_owned(), "a.txt".to_owned()]);
+    }
+
+    // ---- build_dir_map ----
+
+    fn dir_rec(frn: u64, parent: u64, attrs: u32, name: &str) -> UsnRecord {
+        UsnRecord {
+            file_reference: frn,
+            parent_reference: parent,
+            attributes: attrs | UsnRecord::FILE_ATTRIBUTE_DIRECTORY,
+            reason: 0,
+            name: name.to_owned(),
+        }
+    }
+
+    #[test]
+    fn build_dir_map_keeps_directories_and_drops_files() {
+        let recs = vec![dir_rec(200, ROOT, 0, "sub"), file_rec(1, ROOT, "file.txt")];
+        let dirs = build_dir_map(recs.into_iter());
+        assert_eq!(dirs.len(), 1);
+        let node = dirs.get(&200).expect("dir kept");
+        assert_eq!(node.parent, ROOT);
+        assert_eq!(node.name, "sub");
+        assert!(!node.hidden);
+    }
+
+    #[test]
+    fn build_dir_map_empty_iterator_is_empty_map() {
+        let dirs = build_dir_map(std::iter::empty());
+        assert!(dirs.is_empty());
+    }
+
+    #[test]
+    fn build_dir_map_flags_attribute_hidden_directory() {
+        let dirs = build_dir_map(
+            vec![dir_rec(200, ROOT, UsnRecord::FILE_ATTRIBUTE_HIDDEN, "h")].into_iter(),
+        );
+        assert!(dirs.get(&200).unwrap().hidden);
+    }
+
+    #[test]
+    fn build_dir_map_flags_dot_prefixed_directory() {
+        let dirs = build_dir_map(vec![dir_rec(200, ROOT, 0, ".git")].into_iter());
+        assert!(dirs.get(&200).unwrap().hidden);
+    }
+
+    #[test]
+    fn build_dir_map_masks_sequence_bits_on_both_references() {
+        // High 16 bits are the MFT sequence number; both sides must be
+        // masked to the stable 48-bit identity before use.
+        let seq = 0x1234_0000_0000_0000u64;
+        let dirs = build_dir_map(vec![dir_rec(seq | 200, seq | ROOT, 0, "sub")].into_iter());
+        let node = dirs.get(&200).expect("masked key");
+        assert_eq!(node.parent, ROOT);
+    }
+
+    // ---- enumeration_is_plausible (under-report guard) ----
+
+    #[test]
+    fn plausible_subdir_root_present_without_children_on_disk() {
+        // Leaf directory scan: root is in the map, no child dirs on disk.
+        let dirs = dir_map(&[(ROOT, 5, "root", false)]);
+        assert!(enumeration_is_plausible(&dirs, ROOT, false, false));
+    }
+
+    #[test]
+    fn implausible_when_subdir_root_absent_from_map() {
+        // The exact reported defect: enumeration returned unrelated records
+        // and never surfaced the directory we were asked to scan.
+        let dirs = dir_map(&[(200, 5, "other", false)]);
+        assert!(!enumeration_is_plausible(&dirs, ROOT, false, true));
+    }
+
+    #[test]
+    fn plausible_subdir_root_present_with_child_in_map() {
+        let dirs = dir_map(&[(ROOT, 5, "root", false), (200, ROOT, "child", false)]);
+        assert!(enumeration_is_plausible(&dirs, ROOT, false, true));
+    }
+
+    #[test]
+    fn implausible_when_root_has_disk_children_but_map_has_none() {
+        // Coverage check (b): root is present but the stream never surfaced
+        // any of its children although the disk shows at least one.
+        let dirs = dir_map(&[(ROOT, 5, "root", false)]);
+        assert!(!enumeration_is_plausible(&dirs, ROOT, false, true));
+    }
+
+    #[test]
+    fn volume_root_is_exempt_from_presence_check() {
+        // FRN 5 is never emitted as an ordinary record; an empty-of-root
+        // map with no disk children is still plausible for the volume root.
+        let dirs = dir_map(&[]);
+        assert!(enumeration_is_plausible(&dirs, 5, true, false));
+    }
+
+    #[test]
+    fn volume_root_with_disk_children_requires_a_child_in_map() {
+        let empty = dir_map(&[]);
+        assert!(!enumeration_is_plausible(&empty, 5, true, true));
+        let with_child = dir_map(&[(200, 5, "Windows", false)]);
+        assert!(enumeration_is_plausible(&with_child, 5, true, true));
+    }
+
+    #[test]
+    fn reported_underreport_scenario_is_rejected() {
+        // Reconstruct "6 unrelated records" through the real map builder,
+        // then scan a subdirectory whose FRN is not among them.
+        let records = vec![
+            dir_rec(11, 5, 0, "$Extend"),
+            dir_rec(12, 11, 0, "$Deleted"),
+            file_rec(13, 5, "pagefile.sys"),
+            file_rec(14, 5, "hiberfil.sys"),
+            dir_rec(15, 5, 0, "System Volume Information"),
+            file_rec(16, 15, "tracking.log"),
+        ];
+        let dirs = build_dir_map(records.into_iter());
+        let scanned_root_frn = 987_654u64; // a real user dir, absent above
+        assert!(!enumeration_is_plausible(
+            &dirs,
+            scanned_root_frn,
+            false,
+            true
+        ));
+    }
+
+    proptest! {
+        /// Property (AGENTS §7): a healthy map (contains the root and one of
+        /// its children) is ALWAYS trusted — the guard must never divert a
+        /// correct fast scan (a false fallback is silent perf loss).
+        #[test]
+        fn prop_healthy_map_is_always_plausible(
+            root_frn in 16u64..1_000_000,
+            child_frn in 1_000_001u64..2_000_000,
+            is_vol_root in any::<bool>(),
+            has_disk_child in any::<bool>(),
+            noise in proptest::collection::vec((2_000_001u64..3_000_000, 0u64..16), 0..8),
+        ) {
+            let mut entries: Vec<(u64, u64, &str, bool)> =
+                vec![(root_frn, 5, "root", false), (child_frn, root_frn, "child", false)];
+            for (frn, parent) in &noise {
+                entries.push((*frn, *parent, "n", false));
+            }
+            let dirs = dir_map(&entries);
+            prop_assert!(enumeration_is_plausible(&dirs, root_frn, is_vol_root, has_disk_child));
+        }
+
+        /// Property: for a non-volume-root scan, a map that lacks the
+        /// scanned root is ALWAYS rejected — truncation must be caught.
+        #[test]
+        fn prop_missing_subdir_root_is_always_rejected(
+            root_frn in 16u64..1_000_000,
+            has_disk_child in any::<bool>(),
+            noise in proptest::collection::vec((1_000_001u64..2_000_000, 0u64..16), 0..8),
+        ) {
+            let entries: Vec<(u64, u64, &str, bool)> = noise
+                .iter()
+                .map(|(frn, parent)| (*frn, *parent, "n", false))
+                .collect();
+            let dirs = dir_map(&entries);
+            prop_assume!(!dirs.contains_key(&root_frn));
+            prop_assert!(!enumeration_is_plausible(&dirs, root_frn, false, has_disk_child));
+        }
     }
 
     proptest! {

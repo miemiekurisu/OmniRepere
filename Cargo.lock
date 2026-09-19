@@ -4642,6 +4642,7 @@ dependencies = [
  "notify",
  "proptest",
  "thiserror 2.0.20",
+ "tracing",
  "windows-sys 0.60.2",
 ]
 

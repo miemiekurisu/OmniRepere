@@ -86,14 +86,16 @@ fn diag_mft_stream_record_count() {
     let err = stream.take_error();
     eprintln!("MFT stream: total={total} dirs={dirs} err={err:?}");
     // Informational only: a healthy MFT enumeration of C: yields many
-    // thousands of records. A double-digit count here is the ENUM fast-path
-    // truncation defect tracked as a follow-up (see batch audit), not a
-    // journal-watcher regression, so it reports without hard-failing.
+    // thousands of records. The historical double-digit count was the
+    // FSCTL_ENUM_USN_DATA `HighUsn = 0` truncation defect, now fixed
+    // (usn.rs pins HighUsn to i64::MAX and try_fast_scan guards against an
+    // under-reporting enumeration); a low count here would now signal a
+    // real regression, not a journal-watcher issue.
     if total < 1000 {
         eprintln!(
             "WARN: MFT enumeration returned only {total} records — fast path \
-             looks truncated (known ENUM follow-up); the journal reader is \
-             unaffected."
+             looks truncated (ENUM USN range regression?); the journal \
+             reader is unaffected."
         );
     }
 }

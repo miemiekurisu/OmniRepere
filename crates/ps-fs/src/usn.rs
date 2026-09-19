@@ -14,7 +14,8 @@
 //! — silently re-walking would feed the visitor twice.
 
 use crate::usn_record::{
-    DirNode, FileMeta, MFT_FRN_MASK, UsnRecord, emit_under_root, parse_usn_record,
+    DirNode, FileMeta, MFT_FRN_MASK, UsnRecord, build_dir_map, emit_under_root,
+    enumeration_is_plausible, parse_usn_record,
 };
 use crate::{FsError, FsResult, ScanLimits, ScanSummary, ScanVisitor};
 use std::collections::HashMap;
@@ -38,14 +39,34 @@ const FSCTL_ENUM_USN_DATA: u32 = 0x0009_00B3;
 /// Fixed MFT page buffer — 64 KiB keeps syscall count bounded while
 /// typical pages hold hundreds of records.
 const MFT_PAGE_BYTES: usize = 64 * 1024;
-/// MFT_ENUM_DATA_V0 request (24 bytes): StartFileReferenceNumber plus two
-/// reserved u64 fields. V0 answers USN_RECORD_V2 only; the classic layout
-/// avoids header-version ambiguity across SDKs.
+/// `MFT_ENUM_DATA_V0` request (24 bytes): `StartFileReferenceNumber`
+/// followed by the `LowUsn`/`HighUsn` filter (both `USN` = `LONGLONG`).
+/// The FSCTL returns only records whose last USN falls in
+/// `[low_usn, high_usn]`, so a full-MFT scan MUST use `low_usn = 0` and
+/// `high_usn = i64::MAX` (`MAXLONGLONG`). Leaving `high_usn` at 0 silently
+/// restricts the result to never-journaled records (last USN 0) — a
+/// handful on any live volume, i.e. a data-loss-grade under-report. V0
+/// answers USN_RECORD_V2 only; the classic layout avoids header-version
+/// ambiguity across SDKs.
 #[repr(C)]
 struct MftEnumDataV0 {
     start_file_reference_number: u64,
-    reserved_low: u64,
-    reserved_high: u64,
+    low_usn: i64,
+    high_usn: i64,
+}
+const _: () = assert!(std::mem::size_of::<MftEnumDataV0>() == 24);
+
+/// Build the whole-MFT enumeration request. `high_usn` is pinned to
+/// `i64::MAX` so every record is returned regardless of journal state (see
+/// [`MftEnumDataV0`]). A dedicated constructor keeps that invariant in one
+/// place and lets the unit tests assert it — the regression guard against
+/// the `high_usn = 0` truncation defect.
+fn enum_input(start: u64) -> MftEnumDataV0 {
+    MftEnumDataV0 {
+        start_file_reference_number: start,
+        low_usn: 0,
+        high_usn: i64::MAX,
+    }
 }
 
 /// RAII for Win32 handles; never cloned, never shared across threads.
@@ -186,11 +207,7 @@ fn enum_page(
     start: u64,
     out: &mut [u8],
 ) -> io::Result<u32> {
-    let input = MftEnumDataV0 {
-        start_file_reference_number: start,
-        reserved_low: 0,
-        reserved_high: 0,
-    };
+    let input = enum_input(start);
     let mut returned: u32 = 0;
     // SAFETY: input is a fully initialized 24-byte #[repr(C)] struct whose
     // layout matches MFT_ENUM_DATA_V0; out is a live buffer with its true
@@ -327,6 +344,64 @@ impl Iterator for MftStream {
     }
 }
 
+/// Cap on immediate-child probing so a directory with an enormous number
+/// of entries cannot make the under-report guard unbounded (AGENTS §5).
+const PLAUSIBILITY_PROBE_LIMIT: usize = 65_536;
+
+/// True when `root` is a disk volume root (`D:\` or the verbatim
+/// `\\?\D:\`), which NTFS keeps at the well-known FRN 5 and never emits as
+/// an ordinary MFT record — so the "root must appear in the map" check is
+/// skipped for it. A non-disk prefix (UNC share root, etc.) never reaches
+/// here in production (`disk_letter` already rejects it) and is not treated
+/// as a volume root.
+fn is_volume_root(root: &Path) -> bool {
+    let mut comps = root.components();
+    let disk_prefix = matches!(
+        comps.next(),
+        Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+    );
+    disk_prefix && matches!(comps.next(), Some(Component::RootDir)) && comps.next().is_none()
+}
+
+/// Bounded probe: does `root` hold at least one real immediate
+/// subdirectory? Reparse points report `is_dir() == false` and are
+/// excluded (their on-disk identity differs from the MFT record), and at
+/// most `PLAUSIBILITY_PROBE_LIMIT` entries are inspected. An unreadable
+/// root (or one whose entries error) yields `false`, which makes the
+/// coverage check vacuous rather than a false alarm.
+fn root_has_immediate_subdir(root: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return false;
+    };
+    entries
+        .take(PLAUSIBILITY_PROBE_LIMIT)
+        .flatten()
+        .any(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
+}
+
+/// Decide whether pass 1's directory map may be trusted for emission.
+/// Returns `false` (after logging) when the enumeration looks truncated,
+/// asking the caller to fall back to the portable walk. Extracted so the
+/// decision and its warning are unit-testable without a live volume.
+fn pass1_trustworthy(dirs: &HashMap<u64, DirNode>, root: &Path, root_frn: u64) -> bool {
+    let plausible = enumeration_is_plausible(
+        dirs,
+        root_frn,
+        is_volume_root(root),
+        root_has_immediate_subdir(root),
+    );
+    if !plausible {
+        tracing::warn!(
+            target: "ps_fs::usn",
+            root = %root.display(),
+            dirs = dirs.len(),
+            "MFT fast-path enumeration failed the under-report guard; \
+             falling back to the portable walk"
+        );
+    }
+    plausible
+}
+
 /// Fast-path scan. `Ok(None)` = "unsupported here, fall back"; `Ok(Some)`
 /// = fast path completed; `Err` = visitor already fed, must not re-walk.
 pub fn try_fast_scan(
@@ -359,25 +434,20 @@ pub fn try_fast_scan(
     // Pass 1: directories only. Any error here is pre-emission, so it is
     // safe (and preferred) to fall back instead of failing the scan.
     let mut stream = MftStream::new(volume);
-    let mut dirs: HashMap<u64, DirNode> = HashMap::new();
-    for record in &mut stream {
-        if record.is_directory() {
-            let hidden = record.attributes & UsnRecord::FILE_ATTRIBUTE_HIDDEN != 0
-                || record.name.starts_with('.');
-            dirs.insert(
-                record.file_reference & MFT_FRN_MASK,
-                DirNode {
-                    parent: record.parent_reference & MFT_FRN_MASK,
-                    name: record.name,
-                    hidden,
-                },
-            );
-        }
-    }
+    let dirs = build_dir_map(&mut stream);
     if stream.take_error().is_some() {
         return Ok(None); // pre-emission: portable walk stays authoritative
     }
     drop(stream);
+
+    // Under-report guard (doc §12.1): before feeding the visitor, refuse to
+    // trust a whole-volume enumeration that cannot even place the scanned
+    // root or any of the root's own children. A silently truncated
+    // FSCTL_ENUM_USN_DATA would otherwise report zero files as success.
+    // Still pre-emission, so the authoritative portable walk takes over.
+    if !pass1_trustworthy(&dirs, root, frn) {
+        return Ok(None);
+    }
 
     // Pass 2: stream file records through the emitter/visitor. Metadata
     // is fetched per surviving file (one syscall each) — USN records carry
@@ -551,5 +621,116 @@ mod tests {
         stream.buf[8..12].copy_from_slice(&0u32.to_le_bytes());
         assert!(stream.next().is_none());
         assert!(stream.done);
+    }
+
+    // ---- ENUM under-report fix + guard (Batch: usn-enum-fix) ----
+
+    #[test]
+    fn enum_input_requests_full_usn_range() {
+        // Regression guard for the silent-truncation defect: HighUsn must
+        // be MAXLONGLONG, never 0 (which returns only never-journaled
+        // records). LowUsn stays 0 and StartFileReferenceNumber is kept.
+        let input = enum_input(0x1234_5678_9abc);
+        assert_eq!(input.start_file_reference_number, 0x1234_5678_9abc);
+        assert_eq!(input.low_usn, 0);
+        assert_eq!(input.high_usn, i64::MAX);
+    }
+
+    #[test]
+    fn mft_enum_data_v0_is_24_bytes() {
+        assert_eq!(std::mem::size_of::<MftEnumDataV0>(), 24);
+    }
+
+    #[test]
+    fn is_volume_root_detects_roots_and_rejects_subpaths() {
+        assert!(is_volume_root(Path::new(r"D:\")));
+        assert!(is_volume_root(Path::new(r"C:\")));
+        assert!(is_volume_root(Path::new(r"\\?\D:\")));
+        assert!(!is_volume_root(Path::new(r"D:\foo")));
+        assert!(!is_volume_root(Path::new(r"D:\foo\bar")));
+        assert!(!is_volume_root(Path::new(r"D:relative"))); // drive-relative, no RootDir
+        assert!(!is_volume_root(Path::new(r"\\?\D:\foo")));
+        assert!(!is_volume_root(Path::new(r"\\server\share")));
+        assert!(!is_volume_root(Path::new("relative")));
+    }
+
+    #[test]
+    fn root_has_immediate_subdir_true_for_dir_with_subfolder() {
+        let root = tmp_root("probe_has");
+        fs::create_dir(root.join("child")).unwrap();
+        fs::write(root.join("file.txt"), b"x").unwrap();
+        assert!(root_has_immediate_subdir(&root));
+    }
+
+    #[test]
+    fn root_has_immediate_subdir_false_for_files_only() {
+        let root = tmp_root("probe_files");
+        fs::write(root.join("a.txt"), b"x").unwrap();
+        fs::write(root.join("b.txt"), b"y").unwrap();
+        assert!(!root_has_immediate_subdir(&root));
+    }
+
+    #[test]
+    fn root_has_immediate_subdir_false_for_empty_dir() {
+        let root = tmp_root("probe_empty");
+        assert!(!root_has_immediate_subdir(&root));
+    }
+
+    #[test]
+    fn root_has_immediate_subdir_false_for_unreadable_path() {
+        let missing = tmp_root("probe_missing").join("does-not-exist");
+        assert!(!root_has_immediate_subdir(&missing));
+    }
+
+    #[test]
+    fn pass1_trustworthy_false_when_root_absent_triggers_fallback() {
+        // Real dir with a subfolder + empty map: guard (a) rejects (root
+        // FRN absent) and the warn/return-false path runs.
+        let root = tmp_root("trust_absent");
+        fs::create_dir(root.join("child")).unwrap();
+        let dirs: HashMap<u64, DirNode> = HashMap::new();
+        assert!(!pass1_trustworthy(&dirs, &root, 4242));
+    }
+
+    #[test]
+    fn pass1_trustworthy_true_when_root_and_child_present() {
+        let root = tmp_root("trust_ok");
+        fs::create_dir(root.join("child")).unwrap();
+        let mut dirs: HashMap<u64, DirNode> = HashMap::new();
+        dirs.insert(
+            4242,
+            DirNode {
+                parent: 5,
+                name: "root".into(),
+                hidden: false,
+            },
+        );
+        dirs.insert(
+            9999,
+            DirNode {
+                parent: 4242,
+                name: "child".into(),
+                hidden: false,
+            },
+        );
+        assert!(pass1_trustworthy(&dirs, &root, 4242));
+    }
+
+    #[test]
+    fn pass1_trustworthy_false_when_children_missing_from_map() {
+        // Root present, disk has a child dir, but the map has no child of
+        // the root: coverage guard (b) rejects.
+        let root = tmp_root("trust_no_child");
+        fs::create_dir(root.join("child")).unwrap();
+        let mut dirs: HashMap<u64, DirNode> = HashMap::new();
+        dirs.insert(
+            4242,
+            DirNode {
+                parent: 5,
+                name: "root".into(),
+                hidden: false,
+            },
+        );
+        assert!(!pass1_trustworthy(&dirs, &root, 4242));
     }
 }
