@@ -23,6 +23,28 @@ fn tmp_path(suffix: &str) -> std::path::PathBuf {
     Path::new("_tmp").join(suffix)
 }
 
+/// ort-sys downloads its prebuilt onnxruntime into a hash-keyed cache
+/// under `%LOCALAPPDATA%\ort.pyke.io\dfbin\<target>\<hash>`. Fuzz builds
+/// use a separate target dir but the cache is global — surface it via
+/// ORT_LIB_PATH when not already configured so the build script does not
+/// panic with a path-not-found while resolving the same cache.
+#[cfg(windows)]
+fn ort_lib_dir_with_base(base: &std::path::Path) -> Option<std::path::PathBuf> {
+    let dfbin = base.join(r"ort.pyke.io\dfbin");
+    let triples = std::fs::read_dir(&dfbin).ok()?;
+    for triple in triples.flatten() {
+        let Ok(hashes) = std::fs::read_dir(triple.path()) else {
+            continue;
+        };
+        for hash in hashes.flatten() {
+            if hash.path().join("onnxruntime.lib").exists() {
+                return Some(hash.path());
+            }
+        }
+    }
+    None
+}
+
 fn prepare_tmp(suffix: &str) -> i32 {
     let path = tmp_path(suffix);
     match fs::create_dir_all(&path) {
@@ -123,11 +145,6 @@ fn coverage_args() -> [&'static str; 16] {
     ]
 }
 
-fn run_checked_strings(args: &[String]) -> i32 {
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    run_checked(&args)
-}
-
 const FUZZ_TARGETS: &[&str] = &[
     "ipc-frame",
     "config-parse",
@@ -136,6 +153,7 @@ const FUZZ_TARGETS: &[&str] = &[
     "heavy-pending-state",
     "pdf-parser",
     "usn-record",
+    "usn-cursor",
     "epub-parser",
 ];
 const DEFAULT_FUZZ_SECONDS: u64 = 20;
@@ -171,6 +189,48 @@ fn prepare_fuzz(target: &str) -> i32 {
         .max(prepare_tmp("fuzz/target"))
 }
 
+/// cargo-fuzz targets link against the MSVC AddressSanitizer runtime
+/// (`clang_rt.asan_dynamic-x86_64.dll`), which lives in the VS 2022
+/// toolchain directory and is NOT on the default PATH — without it the
+/// fuzz binary dies at startup with STATUS_DLL_NOT_FOUND (rust-fuzz
+/// book: cargo-fuzz/windows/setup). Detect the DLL and return its
+/// directory so the fuzz child process can prepend it to PATH.
+#[cfg(windows)]
+fn msvc_asan_runtime_dir() -> Option<std::path::PathBuf> {
+    let roots = [
+        r"C:\Program Files\Microsoft Visual Studio",
+        r"C:\Program Files (x86)\Microsoft Visual Studio",
+    ];
+    for root in roots {
+        let Ok(years) = std::fs::read_dir(root) else {
+            continue;
+        };
+        for year in years.flatten() {
+            let Ok(editions) = std::fs::read_dir(year.path()) else {
+                continue;
+            };
+            for edition in editions.flatten() {
+                let msvc = edition.path().join(r"VC\Tools\MSVC");
+                let Ok(versions) = std::fs::read_dir(&msvc) else {
+                    continue;
+                };
+                for version in versions.flatten() {
+                    let candidate = version.path().join(r"bin\Hostx64\x64");
+                    if candidate.join("clang_rt.asan_dynamic-x86_64.dll").exists() {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn msvc_asan_runtime_dir() -> Option<std::path::PathBuf> {
+    None
+}
+
 fn run_fuzz(target: &str, seconds: u64) -> i32 {
     match fuzz_args(target, seconds) {
         None => 2,
@@ -178,7 +238,36 @@ fn run_fuzz(target: &str, seconds: u64) -> i32 {
             if prepare_fuzz(target) != 0 {
                 1
             } else {
-                run_checked_strings(&command)
+                let name = &command[0];
+                let args: Vec<&str> = command[1..].iter().map(String::as_str).collect();
+                eprintln!(":: {name} {}", args.join(" "));
+                let mut cmd = Command::new(name);
+                cmd.args(&args);
+                if let Some(dir) = msvc_asan_runtime_dir() {
+                    let new_path = match std::env::var_os("PATH") {
+                        Some(path) => {
+                            let mut joined = std::ffi::OsString::from(&dir);
+                            joined.push(";");
+                            joined.push(path);
+                            joined
+                        }
+                        None => std::ffi::OsString::from(&dir),
+                    };
+                    cmd.env("PATH", new_path);
+                }
+                if std::env::var_os("ORT_LIB_PATH").is_none()
+                    && let Some(base) = std::env::var_os("LOCALAPPDATA")
+                    && let Some(dir) = ort_lib_dir_with_base(std::path::Path::new(&base))
+                {
+                    cmd.env("ORT_LIB_PATH", dir);
+                }
+                match cmd.status() {
+                    Ok(status) => status.code().unwrap_or(1),
+                    Err(e) => {
+                        eprintln!(":: spawn failed: {name}: {e}");
+                        1
+                    }
+                }
             }
         }
     }
@@ -385,8 +474,30 @@ fn main() {
 mod tests {
     use super::{
         DEFAULT_FUZZ_SECONDS, FUZZ_TARGETS, MAX_FUZZ_SECONDS, coverage_args, fuzz_args,
-        perf_all_args, perf_args, test_args,
+        ort_lib_dir_with_base, perf_all_args, perf_args, test_args,
     };
+
+    #[cfg(windows)]
+    #[test]
+    fn ort_lib_dir_picks_hash_dir_with_onnxruntime_lib() {
+        let base = std::env::temp_dir().join("ps-xtask-ort-test");
+        let lib_dir = base.join(r"ort.pyke.io\dfbin\x86_64-pc-windows-msvc\abc123");
+        std::fs::create_dir_all(&lib_dir).expect("create lib dir");
+        let empty_dir = base.join(r"ort.pyke.io\dfbin\x86_64-pc-windows-msvc\empty");
+        std::fs::create_dir_all(&empty_dir).expect("create empty dir");
+        std::fs::write(lib_dir.join("onnxruntime.lib"), b"stub").expect("write stub lib");
+        let found = ort_lib_dir_with_base(&base).expect("lib dir discovered");
+        assert!(found.ends_with("abc123"));
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ort_lib_dir_missing_cache_returns_none() {
+        let base = std::env::temp_dir().join("ps-xtask-ort-missing");
+        std::fs::remove_dir_all(&base).ok();
+        assert!(ort_lib_dir_with_base(&base).is_none());
+    }
 
     #[test]
     fn test_scopes_exclude_release_e2e_from_fast_lane() {
