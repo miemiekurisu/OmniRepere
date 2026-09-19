@@ -24,6 +24,9 @@ pub struct UsnRecord {
     pub file_reference: u64,
     pub parent_reference: u64,
     pub attributes: u32,
+    /// Reason bitmask (journal records; 0 in enumeration pages — kept
+    /// here so both paths share one parser).
+    pub reason: u32,
     pub name: String,
 }
 
@@ -101,6 +104,7 @@ pub fn parse_usn_record(buf: &[u8]) -> Option<UsnRecord> {
         file_reference: read_u64(8),
         parent_reference: read_u64(16),
         attributes: read_u32(52),
+        reason: read_u32(40),
         name,
     })
 }
@@ -329,7 +333,16 @@ mod tests {
         assert_eq!(parsed.file_reference, 0x1122_3344);
         assert_eq!(parsed.parent_reference, 0x5566_7788);
         assert_eq!(parsed.attributes, ATTR_NONE);
+        assert_eq!(parsed.reason, 0); // enumeration-style record
         assert_eq!(parsed.name, "note.txt");
+    }
+
+    #[test]
+    fn parse_reason_field_survives_for_journal_records() {
+        let mut rec = build_record(1, 2, ATTR_NONE, "x");
+        rec[40..44].copy_from_slice(&0x8000_0200u32.to_le_bytes()); // CLOSE|FILE_DELETE
+        let parsed = parse_usn_record(&rec).expect("journal record");
+        assert_eq!(parsed.reason, 0x8000_0200);
     }
 
     #[test]
@@ -467,6 +480,7 @@ mod tests {
             file_reference: frn,
             parent_reference: parent,
             attributes: ATTR_NONE,
+            reason: 0,
             name: name.to_owned(),
         }
     }

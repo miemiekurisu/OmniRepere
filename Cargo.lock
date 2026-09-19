@@ -4641,6 +4641,7 @@ version = "0.1.0"
 dependencies = [
  "notify",
  "thiserror 2.0.20",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]

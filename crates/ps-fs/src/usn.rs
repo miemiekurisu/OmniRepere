@@ -47,7 +47,7 @@ struct MftEnumDataV0 {
 }
 
 /// RAII for Win32 handles; never cloned, never shared across threads.
-struct RawHandle(windows_sys::Win32::Foundation::HANDLE);
+pub(crate) struct RawHandle(pub(crate) windows_sys::Win32::Foundation::HANDLE);
 impl Drop for RawHandle {
     fn drop(&mut self) {
         // SAFETY: self.0 is a live handle owned exclusively by this value;

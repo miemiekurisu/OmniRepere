@@ -36,6 +36,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "usn-cursor"
+path = "fuzz_targets/usn_cursor.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "ipc-frame"
 path = "fuzz_targets/ipc_frame.rs"
 test = false

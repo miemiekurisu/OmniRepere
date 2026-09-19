@@ -29,6 +29,11 @@ pub enum FsError {
     Io(#[from] std::io::Error),
     #[error("watcher error: {0}")]
     Watcher(#[from] notify::Error),
+    #[error("usn journal invalidated (expected journal id {expected:#x}): full rescan required")]
+    JournalInvalidated {
+        /// The journal id the stale cursor still refers to.
+        expected: u64,
+    },
     #[error("root is not a directory: {0}")]
     NotADirectory(PathBuf),
 }
@@ -94,6 +99,12 @@ pub use usn_record::{UsnRecord, parse_usn_record};
 
 #[cfg(windows)]
 mod usn;
+
+// Pure journal logic (events, cursor codec) compiles on every OS; the
+// Win32 calls are inside the `ffi` submodule gated on windows.
+pub mod usn_journal;
+
+pub use usn_journal::{CursorError, JournalEvent, RenamePending, UsnCursor, derive_events};
 
 /// Visits every file under `root` in bounded depth, junction/symlink-safe.
 ///
