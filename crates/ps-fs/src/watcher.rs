@@ -74,6 +74,12 @@ pub enum WatchMode {
     /// are the accepted trade-off; the indexer's periodic reconcile sweep
     /// is the corrective loop for them (doc §12 periodic convergence).
     PollSlow(Duration),
+    /// USN journal polling (Windows NTFS, doc §12.1): the durable change
+    /// log instead of a RDCW hint. Falls back to Native (with reconcile)
+    /// wherever no journal is available.
+    Journal,
+    /// Journal poll interval (tests use short intervals).
+    JournalWith(Duration),
 }
 
 /// Raw watch event from notify, normalized. `reconcile` covers any failure
@@ -172,6 +178,9 @@ pub struct ChangeSource {
     reconcile_needed: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     watcher_holder: Option<JoinHandle<()>>,
+    /// Latest journal position (Journal backend only) for persistence by
+    /// the daemon across restarts (doc §12.1 cursor durability).
+    journal_cursor: Option<Arc<std::sync::Mutex<Option<crate::usn_journal::UsnCursor>>>>,
 }
 
 impl ChangeSource {
@@ -186,6 +195,124 @@ impl ChangeSource {
     /// the caller's root form so consumers can filter with the same
     /// spelling they scan/index with.
     pub fn start(
+        root: &Path,
+        mode: WatchMode,
+        queue_cap: usize,
+    ) -> Result<(Self, &'static str), crate::FsError> {
+        if matches!(mode, WatchMode::Journal | WatchMode::JournalWith(_)) {
+            let interval = match mode {
+                WatchMode::JournalWith(interval) => interval,
+                _ => Duration::from_secs(2),
+            };
+            #[cfg(windows)]
+            match Self::start_journal(root, interval, queue_cap, None) {
+                Ok(pair) => return Ok(pair),
+                // Pre-emission journal setup failure: fall back to the
+                // RDCW hint and force one reconcile so nothing that the
+                // journal might have reported is silently assumed seen.
+                Err(_) => {
+                    let (source, _) = Self::start_notify(root, WatchMode::Native, queue_cap)?;
+                    source.request_reconcile();
+                    return Ok((source, "journal-fallback-native"));
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let (source, _) = Self::start_notify(root, WatchMode::Native, queue_cap)?;
+                source.request_reconcile();
+                return Ok((source, "journal-unsupported"));
+            }
+        }
+        Self::start_notify(root, mode, queue_cap)
+    }
+
+    /// Journal-backed source (Windows NTFS): the USN journal is polled on
+    /// `interval`, events bridged via a restartable cursor
+    /// (`saved_cursor` resumes across daemon restarts, doc §12.1).
+    #[cfg(windows)]
+    pub fn start_journal(
+        root: &Path,
+        interval: Duration,
+        queue_cap: usize,
+        saved_cursor: Option<crate::usn_journal::UsnCursor>,
+    ) -> Result<(Self, &'static str), crate::FsError> {
+        use crate::journal_watch::{
+            JournalConfig, JournalHandles, build_table, spawn_journal_thread,
+        };
+        if !crate::journal_watch::journal_supported(root) {
+            return Err(crate::FsError::Io(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "no USN journal on this volume",
+            )));
+        }
+        let watch_root = root.canonicalize().map_err(crate::FsError::Io)?;
+        // Take the cursor BEFORE the (slow) whole-volume table build: any
+        // change that lands during the build is then at or after this USN
+        // and gets caught up on the first tick, instead of being skipped
+        // past a cursor taken after the build.
+        let saved_cursor = match saved_cursor {
+            Some(cursor) => Some(cursor),
+            None => crate::journal_watch::fresh_cursor_for(&watch_root),
+        };
+        let table = build_table(&watch_root).ok_or_else(|| {
+            crate::FsError::Io(std::io::Error::other("journal table build failed"))
+        })?;
+        let queue = Arc::new(BoundedQueue::new(queue_cap));
+        let reconcile = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let published = Arc::new(std::sync::Mutex::new(saved_cursor));
+        let holder = spawn_journal_thread(
+            watch_root,
+            root.to_path_buf(),
+            table,
+            JournalConfig {
+                interval,
+                queue_cap,
+                saved_cursor,
+            },
+            JournalHandles {
+                queue: Arc::clone(&queue),
+                reconcile: Arc::clone(&reconcile),
+                stop: Arc::clone(&stop),
+                published: Arc::clone(&published),
+            },
+        )?;
+        Ok((
+            Self {
+                queue,
+                reconcile_needed: reconcile,
+                stop,
+                watcher_holder: Some(holder),
+                journal_cursor: Some(published),
+            },
+            "journal",
+        ))
+    }
+
+    #[cfg(not(windows))]
+    pub fn start_journal(
+        _root: &Path,
+        _interval: Duration,
+        _queue_cap: usize,
+        _saved_cursor: Option<crate::usn_journal::UsnCursor>,
+    ) -> Result<(Self, &'static str), crate::FsError> {
+        Err(crate::FsError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "USN journal is a Windows NTFS facility",
+        )))
+    }
+
+    /// Latest published journal cursor (32-byte encoding) for the daemon
+    /// to persist; `None` for non-journal backends.
+    #[must_use]
+    pub fn journal_cursor(&self) -> Option<[u8; crate::usn_journal::CURSOR_LEN]> {
+        self.journal_cursor
+            .as_ref()
+            .and_then(|slot| slot.lock().ok())
+            .and_then(|slot| slot.map(|cursor| cursor.encode()))
+    }
+
+    fn start_notify(
         root: &Path,
         mode: WatchMode,
         queue_cap: usize,
@@ -252,7 +379,10 @@ impl ChangeSource {
         };
 
         let (mut watcher, backend_name): (Box<dyn Watcher + Send>, &'static str) = match mode {
-            WatchMode::Native => {
+            // Journal modes are dispatched in `start` before reaching
+            // here; treated as native defensively so this match stays
+            // total (a raw start_notify call never silently no-ops).
+            WatchMode::Native | WatchMode::Journal | WatchMode::JournalWith(_) => {
                 match native_watcher(sink_factory()) {
                     Ok(w) => (Box::new(w) as Box<dyn Watcher + Send>, "native"),
                     Err(_) => {
@@ -306,6 +436,7 @@ impl ChangeSource {
                 reconcile_needed: reconcile,
                 stop,
                 watcher_holder: Some(holder),
+                journal_cursor: None,
             },
             backend_name,
         ))

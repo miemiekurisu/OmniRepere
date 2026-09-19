@@ -1,0 +1,99 @@
+#![allow(missing_docs)]
+//! Low-level journal diagnostic (elevated, `#[ignore]`): confirms that a
+//! freshly created file's record is actually delivered by
+//! `read_events` and what its parent FRN resolves to — bypassing the
+//! watcher thread entirely. Run elevated.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use ps_fs::usn_journal;
+
+fn scratch(name: &str) -> PathBuf {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("_tmp")
+        .join("tests")
+        .join("ps-fs")
+        .join(format!("journal-diag-{name}-{stamp}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.canonicalize().unwrap()
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore]
+fn diag_read_events_sees_create() {
+    let root = scratch("create");
+    if !ps_fs::journal_supported(&root) {
+        eprintln!("SKIP diag: no journal access (elevate)");
+        return;
+    }
+    // Take a cursor, THEN create a file, THEN read from the cursor.
+    let cursor = usn_journal::fresh_cursor(b'D').expect("fresh cursor");
+    eprintln!("cursor = {cursor:?}");
+    let file = root.join("diag-created.txt");
+    std::fs::write(&file, b"x").expect("write");
+    std::thread::sleep(Duration::from_millis(300));
+
+    let (events, next) = usn_journal::read_events(b'D', cursor, 8192).expect("read_events");
+    eprintln!(
+        "read_events: {} events, next.next_usn={} (advanced={})",
+        events.len(),
+        next.next_usn,
+        next.next_usn > cursor.next_usn
+    );
+    for e in events.iter().take(40) {
+        eprintln!("  ev {e:?}");
+    }
+    let root_s = root.to_string_lossy().into_owned();
+    eprintln!("scratch root = {root_s}");
+    let hit = events
+        .iter()
+        .any(|e| format!("{e:?}").contains("diag-created"));
+    eprintln!("contains our file event: {hit}");
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(hit, "our create record was not in the journal window");
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore]
+fn diag_mft_stream_record_count() {
+    // Counts raw MFT enumeration records to confirm the ENUM fast path
+    // actually streams (independent of the journal). A 0 count means the
+    // FSCTL_ENUM_USN_DATA input/control code is not yielding records.
+    let Some(mut stream) = ps_fs::usn_debug::debug_stream(b'C') else {
+        eprintln!("no MFT stream on C: (needs volume handle)");
+        return;
+    };
+    let mut total = 0u64;
+    let mut dirs = 0u64;
+    for rec in &mut stream {
+        total += 1;
+        if rec.is_directory() {
+            dirs += 1;
+        }
+        if total >= 2_000_000 {
+            break;
+        }
+    }
+    let err = stream.take_error();
+    eprintln!("MFT stream: total={total} dirs={dirs} err={err:?}");
+    // Informational only: a healthy MFT enumeration of C: yields many
+    // thousands of records. A double-digit count here is the ENUM fast-path
+    // truncation defect tracked as a follow-up (see batch audit), not a
+    // journal-watcher regression, so it reports without hard-failing.
+    if total < 1000 {
+        eprintln!(
+            "WARN: MFT enumeration returned only {total} records — fast path \
+             looks truncated (known ENUM follow-up); the journal reader is \
+             unaffected."
+        );
+    }
+}

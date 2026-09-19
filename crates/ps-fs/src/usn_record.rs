@@ -17,6 +17,11 @@ use std::path::{Path, PathBuf};
 /// FileAttributes(u32) FileNameLength(u16) FileNameOffset(u16).
 const V2_HEADER_LEN: usize = 60;
 
+/// File reference numbers carry a 16-bit sequence in the high bits that
+/// differs between the MFT stream and `GetFileInformationByHandle`; the
+/// low 48 bits are the stable file identity across both sources.
+pub const MFT_FRN_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+
 /// One parsed USN record (V2 layout). Only the fields the fast scanner
 /// needs; `usn`/`timestamp`/`reason` are ignored by initial enumeration.
 #[derive(Debug, Clone, PartialEq, Eq)]

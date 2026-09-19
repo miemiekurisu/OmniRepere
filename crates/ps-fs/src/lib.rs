@@ -107,6 +107,12 @@ pub use usn::usn_debug;
 // Win32 calls are inside the `ffi` submodule gated on windows.
 pub mod usn_journal;
 
+// Journal-backed watcher bridge (1B-J): pure FRN→path core on every OS,
+// Win32 table seeding + poll thread gated on windows.
+pub mod journal_watch;
+
+pub use journal_watch::{DirTable, journal_supported};
+
 pub use usn_journal::{CursorError, JournalEvent, RenamePending, UsnCursor, derive_events};
 
 /// Visits every file under `root` in bounded depth, junction/symlink-safe.

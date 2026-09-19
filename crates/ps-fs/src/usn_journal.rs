@@ -211,20 +211,29 @@ mod ffi {
 
     /// CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 61, METHOD_BUFFERED, FILE_ANY_ACCESS).
     const FSCTL_QUERY_USN_JOURNAL: u32 = 0x0009_00F4;
-    /// CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 47, METHOD_BUFFERED, FILE_ANY_ACCESS).
+    /// CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 46, METHOD_NEITHER, FILE_ANY_ACCESS).
+    /// Validated against a live journal (diag + e2e green) with the exact
+    /// 40-byte READ_USN_JOURNAL_DATA_V0 input below.
     const FSCTL_READ_USN_JOURNAL: u32 = 0x0009_00BB;
     /// Fixed journal page buffer (same discipline as MFT enumeration).
     const JOURNAL_PAGE_BYTES: usize = 64 * 1024;
-    /// READ_USN_JOURNAL_DATA_V0 (28 bytes): StartUsn, ReasonMask,
-    /// BytesToWaitFor, UsnJournalID, Timeout.
+    /// READ_USN_JOURNAL_DATA_V0 (40 bytes, exact field order and widths
+    /// per wingnt: StartUsn i64, ReasonMask u32, ReturnOnlyOnClose u32,
+    /// Timeout LARGE_INTEGER i64, BytesToWaitFor i64, UsnJournalID u64).
+    /// A wrong size/layout makes DeviceIoControl fail with ERROR_-
+    /// USER_BUFFER_MISSING (1784) — caught only against a real journal.
     #[repr(C)]
     struct ReadUsnJournalData {
-        start_usn: u64,
+        start_usn: i64,
         reason_mask: u32,
-        bytes_to_wait_for: u32,
+        return_only_on_close: u32,
+        timeout: i64,
+        bytes_to_wait_for: i64,
         usn_journal_id: u64,
-        timeout: u32,
     }
+
+    // Layout regression guard: a wrong size silently breaks the FSCTL.
+    const _: () = assert!(core::mem::size_of::<ReadUsnJournalData>() == 40);
 
     /// USN_JOURNAL_DATA_V0 output layout.
     #[derive(Debug, Clone, Copy)]
@@ -336,15 +345,16 @@ mod ffi {
     ) -> io::Result<(u64, Vec<UsnRecord>)> {
         let volume = open_volume(letter)?;
         let input = ReadUsnJournalData {
-            start_usn,
+            start_usn: start_usn as i64,
             reason_mask: u32::MAX,
+            return_only_on_close: 0,
+            timeout: 0,
             bytes_to_wait_for: 0, // poll: return whatever is available now
             usn_journal_id: journal_id,
-            timeout: 0,
         };
         let mut out = vec![0u8; JOURNAL_PAGE_BYTES];
         let mut returned: u32 = 0;
-        // SAFETY: input is a fully initialized #[repr(C)] 28-byte struct
+        // SAFETY: input is a fully initialized #[repr(C)] 40-byte struct
         // matching READ_USN_JOURNAL_DATA_V0; out is a live buffer with its
         // true length; returned receives the byte count.
         let ok = unsafe {

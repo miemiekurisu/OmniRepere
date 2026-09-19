@@ -13,7 +13,9 @@
 //! Once emission has started, an enumeration error is surfaced as `Err`
 //! — silently re-walking would feed the visitor twice.
 
-use crate::usn_record::{DirNode, FileMeta, UsnRecord, emit_under_root, parse_usn_record};
+use crate::usn_record::{
+    DirNode, FileMeta, MFT_FRN_MASK, UsnRecord, emit_under_root, parse_usn_record,
+};
 use crate::{FsError, FsResult, ScanLimits, ScanSummary, ScanVisitor};
 use std::collections::HashMap;
 use std::io;
@@ -31,7 +33,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
-/// CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 44, METHOD_BUFFERED, FILE_ANY_ACCESS).
+/// CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 44, METHOD_NEITHER, FILE_ANY_ACCESS).
 const FSCTL_ENUM_USN_DATA: u32 = 0x0009_00B3;
 /// Fixed MFT page buffer — 64 KiB keeps syscall count bounded while
 /// typical pages hold hundreds of records.
@@ -67,19 +69,19 @@ fn wide_path(path: &Path) -> Vec<u16> {
 }
 
 /// The local drive letter behind `root`, if it is a fixed-disk-style path
-/// (`D:\...`). UNC/network/verbatim prefixes have no volume object here
-/// and take the portable path.
-fn disk_letter(root: &Path) -> Option<u8> {
+/// (`D:\...` or the verbatim `\\?\D:\...` a canonicalized path yields).
+/// UNC/network paths have no volume object here and take the portable path.
+pub(crate) fn disk_letter(root: &Path) -> Option<u8> {
     match root.components().next()? {
         Component::Prefix(prefix) => match prefix.kind() {
-            Prefix::Disk(letter) => Some(letter),
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => Some(letter),
             _ => None,
         },
         _ => None,
     }
 }
 
-fn is_ntfs(letter: u8) -> bool {
+pub(crate) fn is_ntfs(letter: u8) -> bool {
     let root = wide_str(&format!("{}:\\", letter as char));
     let mut fs_name = [0u16; 16];
     // SAFETY: all pointers are either null (unused outputs) or point at
@@ -129,14 +131,8 @@ fn open_volume(letter: u8) -> Option<RawHandle> {
 
 /// FRN of `root` via BY_HANDLE_FILE_INFORMATION.nFileIndex (NTFS: the MFT
 /// reference number, sequence number included — same 64-bit value the USN
-/// records carry in FileReferenceNumber).
-/// MFT reference numbers carry a 16-bit sequence number in the high bits
-/// (USN_RECORD FileReferenceNumber). `GetFileInformationByHandle` file ids
-/// do not agree with that encoding, so every cross-source comparison must
-/// mask down to the 48-bit FRN or parent chains never terminate at the
-/// scan root (found by the elevated usn_perf benchmark: 0 files emitted).
-const MFT_FRN_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
-
+/// records carry in FileReferenceNumber). Cross-source comparisons must
+/// apply `MFT_FRN_MASK`.
 #[doc(hidden)]
 pub fn root_frn(root: &Path) -> Option<u64> {
     let wide = wide_path(root);
@@ -447,6 +443,8 @@ mod tests {
     fn disk_letter_recognizes_drive_paths() {
         assert_eq!(disk_letter(Path::new(r"D:\")), Some(b'D'));
         assert_eq!(disk_letter(Path::new(r"D:\a\b")), Some(b'D'));
+        // canonicalized paths carry the verbatim `\\?\` prefix.
+        assert_eq!(disk_letter(Path::new(r"\\?\D:\a\b")), Some(b'D'));
         assert_eq!(disk_letter(Path::new(r"\\server\share")), None);
         assert_eq!(disk_letter(Path::new("relative/path")), None);
     }
