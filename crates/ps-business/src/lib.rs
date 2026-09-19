@@ -10,7 +10,7 @@ use std::path::Path;
 use rusqlite::Connection;
 
 /// Current schema version; every incompatible change requires a migration fn.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 pub type Result<T> = std::result::Result<T, BusinessError>;
 
@@ -68,6 +68,44 @@ pub struct Setting {
     pub value: String,
 }
 
+/// Batch 4C hierarchy spine (authority doc §Batch 4C):
+/// `Book → Chapter` and `Movie → Scene`. Chunk/Shot children live in the
+/// media/index planes — the business plane only stores user-curated
+/// structure.
+pub struct Book {
+    pub id: i64,
+    pub title: String,
+    pub author: String,
+    pub note: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+pub struct Chapter {
+    pub id: i64,
+    pub book_id: i64,
+    pub title: String,
+    pub position: i64,
+    pub note: String,
+}
+
+pub struct Movie {
+    pub id: i64,
+    pub title: String,
+    pub year: Option<i64>,
+    pub note: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+pub struct Scene {
+    pub id: i64,
+    pub movie_id: i64,
+    pub title: String,
+    pub position: i64,
+    pub note: String,
+}
+
 pub struct BusinessStore {
     conn: Connection,
 }
@@ -118,6 +156,41 @@ CREATE INDEX idx_notes_updated ON notes (updated_at_ms);
 CREATE INDEX idx_bookmarks_updated ON bookmarks (updated_at_ms);
 ";
 
+const MIGRATE_V2_TO_V3: &str = "
+CREATE TABLE books (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    title         TEXT NOT NULL,
+    author        TEXT NOT NULL,
+    note          TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE TABLE chapters (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    book_id   INTEGER NOT NULL REFERENCES books (id) ON DELETE CASCADE,
+    title     TEXT NOT NULL,
+    position  INTEGER NOT NULL,
+    note      TEXT NOT NULL
+);
+CREATE INDEX idx_chapters_book ON chapters (book_id, position, id);
+CREATE TABLE movies (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    title         TEXT NOT NULL,
+    year          INTEGER,
+    note          TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE TABLE scenes (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    movie_id  INTEGER NOT NULL REFERENCES movies (id) ON DELETE CASCADE,
+    title     TEXT NOT NULL,
+    position  INTEGER NOT NULL,
+    note      TEXT NOT NULL
+);
+CREATE INDEX idx_scenes_movie ON scenes (movie_id, position, id);
+";
+
 const MIGRATE_V1_TO_V2: &str = "
 CREATE TABLE settings_new (
     id    INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -165,15 +238,21 @@ impl BusinessStore {
         let mut version = current;
         if version == 0 {
             self.conn.execute_batch(&format!(
-                "BEGIN; {SCHEMA_V2} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+                "BEGIN; {SCHEMA_V2} {MIGRATE_V2_TO_V3} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
             ))?;
-            version = 2;
+            version = 3;
         }
         if version == 1 {
             self.conn.execute_batch(&format!(
                 "BEGIN; {MIGRATE_V1_TO_V2} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
             ))?;
             version = 2;
+        }
+        if version == 2 {
+            self.conn.execute_batch(&format!(
+                "BEGIN; {MIGRATE_V2_TO_V3} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+            ))?;
+            version = 3;
         }
         if version != SCHEMA_VERSION {
             return Err(BusinessError::Validation(format!(
@@ -418,6 +497,220 @@ impl BusinessStore {
         let changed = self
             .conn
             .execute("DELETE FROM schedule_entries WHERE id = ?1", [id])?;
+        Ok(changed > 0)
+    }
+
+    // ---- books / chapters (Batch 4C hierarchy) ----
+
+    pub fn add_book(&self, title: &str, author: &str, note: &str) -> Result<i64> {
+        validate_non_empty("book title", title)?;
+        let now = Self::now_ms();
+        self.conn.execute(
+            "INSERT INTO books (title, author, note, created_at_ms, updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?4)",
+            rusqlite::params![title, author, note, now],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    fn book_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Book> {
+        Ok(Book {
+            id: row.get(0)?,
+            title: row.get(1)?,
+            author: row.get(2)?,
+            note: row.get(3)?,
+            created_at_ms: row.get(4)?,
+            updated_at_ms: row.get(5)?,
+        })
+    }
+
+    const BOOK_COLUMNS: &str = "id, title, author, note, created_at_ms, updated_at_ms";
+
+    pub fn list_books(&self) -> Result<Vec<Book>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {} FROM books ORDER BY updated_at_ms DESC, id",
+            Self::BOOK_COLUMNS
+        ))?;
+        let rows = stmt.query_map([], Self::book_from_row)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(BusinessError::from)
+    }
+
+    pub fn get_book(&self, id: i64) -> Result<Option<Book>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {} FROM books WHERE id = ?1",
+            Self::BOOK_COLUMNS
+        ))?;
+        let mut rows = stmt.query_map([id], Self::book_from_row)?;
+        rows.next().transpose().map_err(BusinessError::from)
+    }
+
+    pub fn update_book(&self, id: i64, title: &str, author: &str, note: &str) -> Result<bool> {
+        validate_non_empty("book title", title)?;
+        let now = Self::now_ms();
+        let changed = self.conn.execute(
+            "UPDATE books SET title = ?1, author = ?2, note = ?3, updated_at_ms = ?4 WHERE id = ?5",
+            rusqlite::params![title, author, note, now, id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn delete_book(&self, id: i64) -> Result<bool> {
+        let changed = self.conn.execute("DELETE FROM books WHERE id = ?1", [id])?;
+        Ok(changed > 0)
+    }
+
+    pub fn add_chapter(&self, book_id: i64, title: &str, position: i64, note: &str) -> Result<i64> {
+        validate_non_empty("chapter title", title)?;
+        if position < 0 {
+            return Err(BusinessError::Validation(
+                "chapter position must not be negative".into(),
+            ));
+        }
+        if self.get_book(book_id)?.is_none() {
+            return Err(BusinessError::Validation(format!(
+                "book {book_id} does not exist"
+            )));
+        }
+        self.conn.execute(
+            "INSERT INTO chapters (book_id, title, position, note) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![book_id, title, position, note],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn list_chapters(&self, book_id: i64) -> Result<Vec<Chapter>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, book_id, title, position, note FROM chapters
+             WHERE book_id = ?1 ORDER BY position, id",
+        )?;
+        let rows = stmt.query_map([book_id], |row| {
+            Ok(Chapter {
+                id: row.get(0)?,
+                book_id: row.get(1)?,
+                title: row.get(2)?,
+                position: row.get(3)?,
+                note: row.get(4)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(BusinessError::from)
+    }
+
+    pub fn delete_chapter(&self, id: i64) -> Result<bool> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM chapters WHERE id = ?1", [id])?;
+        Ok(changed > 0)
+    }
+
+    // ---- movies / scenes (Batch 4C hierarchy) ----
+
+    pub fn add_movie(&self, title: &str, year: Option<i64>, note: &str) -> Result<i64> {
+        validate_non_empty("movie title", title)?;
+        let now = Self::now_ms();
+        self.conn.execute(
+            "INSERT INTO movies (title, year, note, created_at_ms, updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?4)",
+            rusqlite::params![title, year, note, now],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    fn movie_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Movie> {
+        Ok(Movie {
+            id: row.get(0)?,
+            title: row.get(1)?,
+            year: row.get(2)?,
+            note: row.get(3)?,
+            created_at_ms: row.get(4)?,
+            updated_at_ms: row.get(5)?,
+        })
+    }
+
+    const MOVIE_COLUMNS: &str = "id, title, year, note, created_at_ms, updated_at_ms";
+
+    pub fn list_movies(&self) -> Result<Vec<Movie>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {} FROM movies ORDER BY updated_at_ms DESC, id",
+            Self::MOVIE_COLUMNS
+        ))?;
+        let rows = stmt.query_map([], Self::movie_from_row)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(BusinessError::from)
+    }
+
+    pub fn get_movie(&self, id: i64) -> Result<Option<Movie>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {} FROM movies WHERE id = ?1",
+            Self::MOVIE_COLUMNS
+        ))?;
+        let mut rows = stmt.query_map([id], Self::movie_from_row)?;
+        rows.next().transpose().map_err(BusinessError::from)
+    }
+
+    pub fn update_movie(
+        &self,
+        id: i64,
+        title: &str,
+        year: Option<i64>,
+        note: &str,
+    ) -> Result<bool> {
+        validate_non_empty("movie title", title)?;
+        let now = Self::now_ms();
+        let changed = self.conn.execute(
+            "UPDATE movies SET title = ?1, year = ?2, note = ?3, updated_at_ms = ?4 WHERE id = ?5",
+            rusqlite::params![title, year, note, now, id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn delete_movie(&self, id: i64) -> Result<bool> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM movies WHERE id = ?1", [id])?;
+        Ok(changed > 0)
+    }
+
+    pub fn add_scene(&self, movie_id: i64, title: &str, position: i64, note: &str) -> Result<i64> {
+        validate_non_empty("scene title", title)?;
+        if position < 0 {
+            return Err(BusinessError::Validation(
+                "scene position must not be negative".into(),
+            ));
+        }
+        if self.get_movie(movie_id)?.is_none() {
+            return Err(BusinessError::Validation(format!(
+                "movie {movie_id} does not exist"
+            )));
+        }
+        self.conn.execute(
+            "INSERT INTO scenes (movie_id, title, position, note) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![movie_id, title, position, note],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn list_scenes(&self, movie_id: i64) -> Result<Vec<Scene>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, movie_id, title, position, note FROM scenes
+             WHERE movie_id = ?1 ORDER BY position, id",
+        )?;
+        let rows = stmt.query_map([movie_id], |row| {
+            Ok(Scene {
+                id: row.get(0)?,
+                movie_id: row.get(1)?,
+                title: row.get(2)?,
+                position: row.get(3)?,
+                note: row.get(4)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(BusinessError::from)
+    }
+
+    pub fn delete_scene(&self, id: i64) -> Result<bool> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM scenes WHERE id = ?1", [id])?;
         Ok(changed > 0)
     }
 
@@ -797,5 +1090,135 @@ mod tests {
         let notes = restored.list_notes().unwrap();
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].title, "snap");
+    }
+
+    #[test]
+    fn migration_v2_to_v3_preserves_existing_data() {
+        let dir = tmp_run_dir("v2-to-v3");
+        let file = dir.join("business.db");
+        {
+            // Build a genuine v2 store: v2 schema + marker + seed rows.
+            let raw = Connection::open(&file).unwrap();
+            raw.pragma_update(None, "journal_mode", "WAL").unwrap();
+            raw.execute_batch(&format!(
+                "BEGIN; {SCHEMA_V2} PRAGMA user_version = 2; COMMIT;"
+            ))
+            .unwrap();
+            raw.execute(
+                "INSERT INTO notes (title, body, created_at_ms, updated_at_ms) VALUES ('old note', 'body', 1, 1)",
+                [],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO settings (key, value) VALUES ('theme', 'dark')",
+                [],
+            )
+            .unwrap();
+        }
+        let store = BusinessStore::open(&file).unwrap();
+        let notes = store.list_notes().unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].title, "old note");
+        assert_eq!(store.get_setting("theme").unwrap().as_deref(), Some("dark"));
+        let version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert!(store.list_books().unwrap().is_empty());
+    }
+
+    #[test]
+    fn book_crud_and_chapter_cascade() {
+        let store = BusinessStore::in_memory().unwrap();
+        assert!(store.add_book("  ", "a", "").is_err());
+        let id = store.add_book("斗破苍穹", "天蚕土豆", "小说").unwrap();
+        let books = store.list_books().unwrap();
+        assert_eq!(books.len(), 1);
+        assert_eq!(books[0].title, "斗破苍穹");
+        assert!(books[0].updated_at_ms > 0);
+
+        let c0 = store.add_chapter(id, "第一章", 0, "").unwrap();
+        let c1 = store.add_chapter(id, "第二章", 1, "").unwrap();
+        let c10 = store.add_chapter(id, "第十章", 10, "").unwrap();
+        assert!(store.add_chapter(id, "neg", -1, "").is_err());
+        assert!(store.add_chapter(id + 999, "ghost", 0, "").is_err());
+        assert!(store.add_chapter(id, "", 3, "").is_err());
+
+        let chapters = store.list_chapters(id).unwrap();
+        let positions: Vec<i64> = chapters.iter().map(|c| c.position).collect();
+        assert_eq!(positions, [0, 1, 10]);
+        assert_eq!(chapters[0].id, c0);
+
+        assert!(store.update_book(id, "新标题", "作者", "").unwrap());
+        assert!(!store.update_book(id + 999, "x", "", "").unwrap());
+
+        // Deleting the book cascades to its chapters.
+        assert!(store.delete_chapter(c1).unwrap());
+        assert!(store.delete_book(id).unwrap());
+        assert!(!store.delete_book(id).unwrap());
+        assert!(store.list_chapters(id).unwrap().is_empty());
+        let _ = c10;
+    }
+
+    #[test]
+    fn movie_crud_scene_cascade_and_year() {
+        let store = BusinessStore::in_memory().unwrap();
+        assert!(store.add_movie("", None, "").is_err());
+        let id = store.add_movie("疯狂的麦克斯", Some(2015), "飙车").unwrap();
+        let movies = store.list_movies().unwrap();
+        assert_eq!(movies.len(), 1);
+        assert_eq!(movies[0].year, Some(2015));
+        assert!(store.get_movie(id).unwrap().is_some());
+
+        let s0 = store.add_scene(id, "公路追逐", 0, "opening").unwrap();
+        store.add_scene(id, "夜战", 1, "").unwrap();
+        assert!(store.add_scene(id, "neg", -1, "").is_err());
+        assert!(store.add_scene(id + 999, "ghost", 0, "").is_err());
+
+        let scenes = store.list_scenes(id).unwrap();
+        assert_eq!(scenes.len(), 2);
+        assert_eq!(scenes[0].id, s0);
+
+        assert!(store.update_movie(id, "改title", None, "").unwrap());
+        assert_eq!(store.get_movie(id).unwrap().unwrap().year, None);
+
+        assert!(store.delete_movie(id).unwrap());
+        assert!(store.list_scenes(id).unwrap().is_empty());
+        assert!(store.get_movie(id).unwrap().is_none());
+    }
+
+    #[test]
+    fn book_chapter_boundary_positions() {
+        let store = BusinessStore::in_memory().unwrap();
+        let id = store.add_book("b", "", "").unwrap();
+        let max = store.add_chapter(id, "last", i64::MAX, "").unwrap();
+        let zero = store.add_chapter(id, "first", 0, "").unwrap();
+        let chapters = store.list_chapters(id).unwrap();
+        assert_eq!(chapters[0].id, zero, "position 0 sorts before i64::MAX");
+        assert_eq!(chapters[1].id, max);
+    }
+
+    #[test]
+    fn hierarchy_survives_reopen_wal_recovery() {
+        let dir = tmp_run_dir("hierarchy-wal");
+        let file = dir.join("business.db");
+        let (book_id, scene_ids) = {
+            let store = BusinessStore::open(&file).unwrap();
+            let book_id = store.add_book("novel", "author", "").unwrap();
+            store.add_chapter(book_id, "ch1", 0, "").unwrap();
+            let movie_id = store.add_movie("film", None, "").unwrap();
+            let s1 = store.add_scene(movie_id, "s1", 0, "").unwrap();
+            let s2 = store.add_scene(movie_id, "s2", 1, "").unwrap();
+            (book_id, (s1, s2))
+        }; // crash-simulated drop
+        let store = BusinessStore::open(&file).unwrap();
+        assert_eq!(store.list_chapters(book_id).unwrap().len(), 1);
+        let movie_id = store.list_movies().unwrap()[0].id;
+        let scenes = store.list_scenes(movie_id).unwrap();
+        assert_eq!(
+            scenes.iter().map(|s| s.id).collect::<Vec<_>>(),
+            [scene_ids.0, scene_ids.1]
+        );
     }
 }
