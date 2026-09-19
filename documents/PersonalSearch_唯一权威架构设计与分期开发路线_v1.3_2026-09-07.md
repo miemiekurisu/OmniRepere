@@ -7768,8 +7768,13 @@ Fast Volume Path 是 full-volume 枚举，仅当扫描根为**卷根**时派发�
 ### A.3.1 查询结果缓存（§3570 升级）
 
 正文 §3570“初始阶段不启用大 query cache”在此升级为“**bounded 结果缓存**”：LRU，键 =
-(归一化 query + filters + backend generation)，同时有硬**字节**上限与硬**条数**上限；写入端
-generation 变更即整体失效（绝不读到过期结果）。type-ahead 逐键场景命中率有限，主要
+(归一化 query + top_k)，并按 **plane signature** = (object generation, content generation,
+vector epoch) 校验；任一平面变更即令签名不匹配、强制 miss，故命中**绝不过期**。硬**字节**
+上限与硬**条数**上限双重约束。
+
+**仅在单写者 owner 平面启用**：只读查询镜像（queryd）的 backend generation 无法感知跨进程
+提交，故镜像**禁用**该缓存（且不做任何签名开销），仅 monolith / owner Engine 命中。跨进程
+可靠的新鲜度令牌落地后，再将缓存扩展到镜像（后续项）。type-ahead 逐键场景命中率有限，主要
 收益在分页与重复查询。
 
 ### A.3.2 向量平面 bounded 常驻 + 并行扫描（ADR-VECTOR-001 增强）

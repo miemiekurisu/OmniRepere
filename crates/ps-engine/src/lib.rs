@@ -1645,7 +1645,9 @@ impl Engine {
             business_lock: Arc::new(Mutex::new(())),
             content_groups: Arc::new(ContentGroupCoordinator::new()),
             cancel_tokens: Mutex::new(HashMap::new()),
-            query_cache: query_cache::QueryCache::new(),
+            // Query mirror: no cache — its generation cannot observe
+            // cross-process commits, so a hit could be stale (doc 附录 A.3.1).
+            query_cache: query_cache::QueryCache::disabled(),
         };
         Ok(engine)
     }
@@ -2870,12 +2872,17 @@ impl Engine {
         top_k: usize,
         cancel: Option<&Arc<AtomicBool>>,
     ) -> Result<(u64, Vec<SearchHit>), String> {
-        // Bounded result cache (doc 附录 A.3.1): a hit returns immediately
-        // without entering the foreground query state. The plane signature
-        // makes a hit impossible once any contributing plane has changed.
-        let signature = self.plane_signature();
-        if let Some(hits) = self.query_cache.get(query, top_k, signature) {
-            return Ok((signature.0.max(signature.1), hits));
+        // Bounded result cache (doc 附录 A.3.1), owner-plane only: a hit
+        // returns immediately without entering the foreground query state.
+        // The plane signature makes a hit impossible once any contributing
+        // plane has changed. The read-only query mirror disables the cache
+        // (its generation cannot observe cross-process commits), so no
+        // signature work runs there.
+        let signature = self.query_cache.enabled().then(|| self.plane_signature());
+        if let Some(sig) = signature
+            && let Some(hits) = self.query_cache.get(query, top_k, sig)
+        {
+            return Ok((sig.0.max(sig.1), hits));
         }
         // §49: foreground query holds top priority — background pools
         // defer for the whole query lifetime (guard is RAII).
@@ -2897,9 +2904,11 @@ impl Engine {
         let merged = self.semantic_fusion_with_cancel(merged, query, fetch, cancel)?;
         let hits = self.fold_content_hits(Self::hits_from_merged(merged.into_iter()), top_k);
         // Cache only when no plane mutated across the query, so the stored
-        // result is consistent with `signature`.
-        if self.plane_signature() == signature {
-            self.query_cache.put(query, top_k, signature, &hits);
+        // result is consistent with `sig`.
+        if let Some(sig) = signature
+            && self.plane_signature() == sig
+        {
+            self.query_cache.put(query, top_k, sig, &hits);
         }
         Ok((generation, hits))
     }

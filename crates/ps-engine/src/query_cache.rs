@@ -42,13 +42,31 @@ struct Inner {
 /// Process-wide bounded query cache.
 pub(crate) struct QueryCache {
     inner: Mutex<Inner>,
+    /// Owner-plane only: the read-only query mirror disables the cache
+    /// because its generation cannot observe cross-process commits.
+    enabled: bool,
 }
 
 impl QueryCache {
     pub(crate) fn new() -> Self {
         Self {
             inner: Mutex::new(Inner::default()),
+            enabled: true,
         }
+    }
+
+    /// A cache that never stores or serves anything (query mirror plane).
+    pub(crate) fn disabled() -> Self {
+        Self {
+            inner: Mutex::new(Inner::default()),
+            enabled: false,
+        }
+    }
+
+    /// Whether the cache is active; the query path skips all signature work
+    /// when this is false.
+    pub(crate) fn enabled(&self) -> bool {
+        self.enabled
     }
 
     /// Returns cached hits when a fresh entry (matching `signature`) exists.
@@ -60,6 +78,9 @@ impl QueryCache {
         top_k: usize,
         signature: Signature,
     ) -> Option<Vec<SearchHit>> {
+        if !self.enabled {
+            return None;
+        }
         let mut inner = self.inner.lock().expect("query cache lock");
         let key = (query.to_owned(), top_k);
         match inner.entries.get(&key).map(|e| e.signature) {
@@ -84,7 +105,7 @@ impl QueryCache {
     /// entries to honor the hard caps. Over-long queries and single results
     /// larger than the whole budget are not cached.
     pub(crate) fn put(&self, query: &str, top_k: usize, signature: Signature, hits: &[SearchHit]) {
-        if query.len() > MAX_CACHED_QUERY_LEN {
+        if !self.enabled || query.len() > MAX_CACHED_QUERY_LEN {
             return;
         }
         let bytes: usize = hits.iter().map(hit_bytes).sum();
@@ -186,9 +207,11 @@ mod tests {
         let cache = QueryCache::new();
         cache.put("q", 10, (1, 1, 1), &[hit(1, "aaaaaaaa")]);
         cache.put("q", 10, (2, 1, 1), &[hit(1, "b")]);
-        // Only the newest signature is valid.
-        assert!(cache.get("q", 10, (1, 1, 1)).is_none());
+        // Replaced in place: the newest signature is valid and returns the
+        // new hits. A stale get also drops the entry, so check the valid
+        // signature FIRST, then confirm the old signature no longer matches.
         assert_eq!(cache.get("q", 10, (2, 1, 1)), Some(vec![hit(1, "b")]));
+        assert!(cache.get("q", 10, (1, 1, 1)).is_none());
     }
 
     #[test]
@@ -225,12 +248,14 @@ mod tests {
     #[test]
     fn evicts_when_byte_cap_exceeded() {
         let cache = QueryCache::new();
-        // Each entry ~ half the budget: the third insert forces an eviction.
-        let big = vec![hit(1, &"z".repeat(MAX_BYTES / 2))];
+        // hit_bytes counts BOTH name and path (~equal length), so a name of
+        // MAX_BYTES/3 makes one entry ~2/3 of the budget: it fits alone, but
+        // two together exceed it and force LRU eviction.
+        let big = vec![hit(1, &"z".repeat(MAX_BYTES / 3))];
         cache.put("a", 10, (1, 1, 1), &big);
         cache.put("b", 10, (1, 1, 1), &big);
         cache.put("c", 10, (1, 1, 1), &big);
-        // "a" (LRU) evicted; "c" (newest) retained. At most two fit.
+        // Newest ("c") retained; the byte cap keeps at most two entries live.
         let live = ["a", "b", "c"]
             .into_iter()
             .filter(|q| cache.get(q, 10, (1, 1, 1)).is_some())
@@ -245,5 +270,13 @@ mod tests {
         let small = hit_bytes(&hit(1, "a"));
         let large = hit_bytes(&hit(1, "aaaaaaaaaaaaaaaa"));
         assert!(large > small);
+    }
+
+    #[test]
+    fn disabled_cache_never_stores_or_serves() {
+        let cache = QueryCache::disabled();
+        assert!(!cache.enabled());
+        cache.put("q", 10, (1, 1, 1), &[hit(1, "a")]);
+        assert!(cache.get("q", 10, (1, 1, 1)).is_none());
     }
 }
