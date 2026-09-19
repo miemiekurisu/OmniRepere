@@ -135,6 +135,7 @@ const FUZZ_TARGETS: &[&str] = &[
     "journal-decode",
     "heavy-pending-state",
     "pdf-parser",
+    "usn-record",
     "epub-parser",
 ];
 const DEFAULT_FUZZ_SECONDS: u64 = 20;

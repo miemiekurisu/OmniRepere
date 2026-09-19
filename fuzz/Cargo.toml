@@ -25,6 +25,16 @@ path = "../crates/ps-engine-state"
 [dependencies.ps-engine]
 path = "../crates/ps-engine"
 
+[dependencies.ps-fs]
+path = "../crates/ps-fs"
+
+[[bin]]
+name = "usn-record"
+path = "fuzz_targets/usn_record.rs"
+test = false
+doc = false
+bench = false
+
 [[bin]]
 name = "ipc-frame"
 path = "fuzz_targets/ipc_frame.rs"

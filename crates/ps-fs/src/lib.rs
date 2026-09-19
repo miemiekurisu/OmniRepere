@@ -88,12 +88,30 @@ pub trait ScanVisitor {
     fn visit(&mut self, file: &ScannedFile) -> bool;
 }
 
+mod usn_record;
+
+pub use usn_record::{UsnRecord, parse_usn_record};
+
+#[cfg(windows)]
+mod usn;
+
 /// Visits every file under `root` in bounded depth, junction/symlink-safe.
+///
+/// On Windows NTFS local volumes this dispatches to the MFT fast path
+/// (doc §12.1): `FSCTL_ENUM_USN_DATA` enumeration with the same visitor
+/// contract. Anything unsupported (non-NTFS, no volume privilege, UNC)
+/// silently falls back to the portable walk below; once the fast path has
+/// started feeding the visitor, failures surface as errors instead of
+/// falling back (the visitor must never see a file twice).
 pub fn scan_tree(
     root: &Path,
     limits: &ScanLimits,
     visitor: &mut dyn ScanVisitor,
 ) -> FsResult<ScanSummary> {
+    #[cfg(windows)]
+    if let Some(summary) = usn::try_fast_scan(root, limits, visitor)? {
+        return Ok(summary);
+    }
     let meta = fs::metadata(root)?;
     if !meta.is_dir() {
         return Err(FsError::NotADirectory(root.to_path_buf()));
