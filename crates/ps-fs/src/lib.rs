@@ -100,6 +100,9 @@ pub use usn_record::{UsnRecord, parse_usn_record};
 #[cfg(windows)]
 mod usn;
 
+#[cfg(windows)]
+pub use usn::usn_debug;
+
 // Pure journal logic (events, cursor codec) compiles on every OS; the
 // Win32 calls are inside the `ffi` submodule gated on windows.
 pub mod usn_journal;

@@ -8,6 +8,9 @@ license.workspace = true
 thiserror.workspace = true
 notify = "8.2"
 
+[dev-dependencies]
+proptest = "1"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.60", features = [
     "Win32_Foundation",

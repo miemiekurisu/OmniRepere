@@ -450,6 +450,7 @@ pub use ffi::{JournalInfo, fresh_cursor, query_journal, read_events, volume_seri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     fn rec(frn: u64, parent: u64, reason: u32, name: &str) -> UsnRecord {
         UsnRecord {
@@ -668,6 +669,35 @@ mod tests {
             let mut encoded = cursor.encode();
             encoded[pos] = 0x80;
             assert_eq!(UsnCursor::decode(&encoded), Err(CursorError::Corrupt));
+        }
+    }
+
+    proptest! {
+        /// Property (AGENTS §7): decode(encode(x)) == x for every field
+        /// combination, including u64::MAX boundaries.
+        #[test]
+        fn prop_cursor_roundtrip(
+            volume_serial in any::<u64>(),
+            journal_id in any::<u64>(),
+            next_usn in any::<u64>(),
+        ) {
+            let cursor = UsnCursor {
+                volume_serial,
+                journal_id,
+                next_usn,
+            };
+            assert_eq!(UsnCursor::decode(&cursor.encode()).expect("decode"), cursor);
+        }
+
+        /// Property: whenever a 32-byte input decodes, re-encoding it must
+        /// reproduce the input byte-for-byte (canonical form).
+        #[test]
+        fn prop_cursor_decode_implies_canonical(
+            bytes in proptest::array::uniform32(any::<u8>()),
+        ) {
+            if let Ok(cursor) = UsnCursor::decode(&bytes) {
+                prop_assert_eq!(cursor.encode(), bytes);
+            }
         }
     }
 }

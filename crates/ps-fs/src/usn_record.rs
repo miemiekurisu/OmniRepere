@@ -258,6 +258,7 @@ pub(crate) fn emit_under_root(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     /// Fake metadata: deterministic size derived from the file name, no
     /// timestamps — proves the fetcher seam is actually used.
@@ -894,5 +895,38 @@ mod tests {
         );
         let names: Vec<String> = visitor.files.iter().map(|f| f.file_name.clone()).collect();
         assert_eq!(names, ["b.txt".to_owned(), "a.txt".to_owned()]);
+    }
+
+    proptest! {
+        /// Property (AGENTS §7): any syntactically valid record built from
+        /// arbitrary field values must parse back to exactly those values.
+        #[test]
+        fn prop_valid_record_roundtrips(
+            frn in any::<u64>(),
+            parent in any::<u64>(),
+            attrs in any::<u32>(),
+            name in "[^\u{0000}\u{FFFE}\u{FFFF}]{1,64}",
+        ) {
+            let buf = build_record(frn, parent, attrs, &name);
+            let rec = parse_usn_record(&buf).expect("valid record must parse");
+            prop_assert_eq!(rec.file_reference, frn);
+            prop_assert_eq!(rec.parent_reference, parent);
+            prop_assert_eq!(rec.attributes, attrs);
+            prop_assert_eq!(rec.reason, 0);
+            prop_assert_eq!(rec.name, name);
+        }
+
+        /// Property: parsing arbitrary bytes never panics, and any record
+        /// it does accept carries a non-empty name (the invariant the
+        /// scanner and the fuzzer rely on).
+        #[test]
+        fn prop_arbitrary_bytes_never_panic(
+            data in proptest::collection::vec(any::<u8>(), 0..256),
+        ) {
+            if let Some(rec) = parse_usn_record(&data) {
+                prop_assert!(!rec.name.is_empty());
+                let _ = rec.is_visible_file();
+            }
+        }
     }
 }

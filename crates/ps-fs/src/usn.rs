@@ -130,7 +130,15 @@ fn open_volume(letter: u8) -> Option<RawHandle> {
 /// FRN of `root` via BY_HANDLE_FILE_INFORMATION.nFileIndex (NTFS: the MFT
 /// reference number, sequence number included — same 64-bit value the USN
 /// records carry in FileReferenceNumber).
-fn root_frn(root: &Path) -> Option<u64> {
+/// MFT reference numbers carry a 16-bit sequence number in the high bits
+/// (USN_RECORD FileReferenceNumber). `GetFileInformationByHandle` file ids
+/// do not agree with that encoding, so every cross-source comparison must
+/// mask down to the 48-bit FRN or parent chains never terminate at the
+/// scan root (found by the elevated usn_perf benchmark: 0 files emitted).
+const MFT_FRN_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+
+#[doc(hidden)]
+pub fn root_frn(root: &Path) -> Option<u64> {
     let wide = wide_path(root);
     // SAFETY: wide is a null-terminated wide string; the returned handle
     // is closed via RawHandle before returning.
@@ -156,7 +164,24 @@ fn root_frn(root: &Path) -> Option<u64> {
     if ok == 0 {
         return None;
     }
-    Some((u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow))
+    Some(((u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow)) & MFT_FRN_MASK)
+}
+
+/// Diagnostic hooks for the elevated `usn_diag` / `usn_perf` test
+/// binaries. doc(hidden): not a supported public API — integration tests
+/// only.
+#[doc(hidden)]
+#[cfg(windows)]
+pub mod usn_debug {
+    pub use super::{MftStream, root_frn as debug_root_frn, volume_stream as debug_stream};
+}
+
+/// Open a streaming MFT enumeration for `letter` (1 = A). Returns `None`
+/// when the volume handle cannot be opened (e.g. missing privileges).
+#[doc(hidden)]
+#[cfg(windows)]
+pub fn volume_stream(letter: u8) -> Option<MftStream> {
+    open_volume(letter).map(MftStream::new)
 }
 
 /// One DeviceIoControl page request. Returns bytes written into `out`.
@@ -206,7 +231,7 @@ fn eof(err: &io::Error) -> bool {
 /// at a time; non-matching records are dropped immediately. Enumeration
 /// errors stop the stream and are kept for the caller to inspect —
 /// dropping them here would silently truncate a scan.
-struct MftStream {
+pub struct MftStream {
     volume: RawHandle,
     buf: Box<[u8]>,
     start: u64,
@@ -231,7 +256,7 @@ impl MftStream {
         }
     }
 
-    fn take_error(&mut self) -> Option<io::Error> {
+    pub fn take_error(&mut self) -> Option<io::Error> {
         self.error.take()
     }
 
@@ -344,9 +369,9 @@ pub fn try_fast_scan(
             let hidden = record.attributes & UsnRecord::FILE_ATTRIBUTE_HIDDEN != 0
                 || record.name.starts_with('.');
             dirs.insert(
-                record.file_reference,
+                record.file_reference & MFT_FRN_MASK,
                 DirNode {
-                    parent: record.parent_reference,
+                    parent: record.parent_reference & MFT_FRN_MASK,
                     name: record.name,
                     hidden,
                 },
