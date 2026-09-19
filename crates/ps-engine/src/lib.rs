@@ -29,6 +29,7 @@ pub mod content;
 pub mod content_group;
 pub mod ebook;
 pub mod heavy;
+pub mod hierarchy;
 
 /// ADR-HEAVY-001 heavy-lane constants (§9.1 bounded queue + §49 worker).
 /// Cap sized for a 100k-file storm of photos: 4096 coalesced entries at
@@ -49,6 +50,7 @@ pub mod name_codec;
 pub mod office;
 pub mod pdf;
 pub mod preview;
+pub mod rerank;
 pub mod service;
 pub mod state;
 pub mod test_support;
@@ -2827,6 +2829,11 @@ impl Engine {
             merged.retain(|(_, (_, name, _, _))| !name.is_empty());
             merged.truncate(top_k);
         }
+        // Batch 4D-v1: cheap deterministic rerank of the final fused window
+        // (design: _tmp/audit/hierarchy-rerank/batch-plan.md). Vector-only
+        // rows are excluded inside rerank_merged to keep the VECTOR_FUSE
+        // discipline intact.
+        let merged = rerank::rerank_merged(merged, query);
         Ok(merged)
     }
 
@@ -2877,6 +2884,31 @@ impl Engine {
         let merged = self.semantic_fusion_with_cancel(merged, query, fetch, cancel)?;
         let hits = self.fold_content_hits(Self::hits_from_merged(merged.into_iter()), top_k);
         Ok((generation, hits))
+    }
+
+    /// Batch 4C-v1 hierarchical view (doc Batch 4C): aggregate a normal
+    /// fused query by parent directory so "where is the evidence dense"
+    /// is answerable without a separate index. Same governor/cancel
+    /// discipline as `search_with_cancel`; no extra IPC surface until a
+    /// consumer (GUI) needs one.
+    pub fn hierarchical_dirs_with_cancel(
+        &self,
+        query: &str,
+        top_k: usize,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<Vec<hierarchy::DirAggregate>, String> {
+        let (_, hits) = self.search_with_cancel(query, top_k, cancel)?;
+        let input: Vec<(String, f64)> = hits.into_iter().map(|hit| (hit.path, hit.score)).collect();
+        Ok(hierarchy::aggregate_by_directory(&input, top_k))
+    }
+
+    #[cfg(test)]
+    fn hierarchical_dirs(
+        &self,
+        query: &str,
+        top_k: usize,
+    ) -> Result<Vec<hierarchy::DirAggregate>, String> {
+        self.hierarchical_dirs_with_cancel(query, top_k, None)
     }
 
     /// Structured file-search path. Empty filters preserve the normal fused
@@ -6425,6 +6457,40 @@ mod tests {
             "lexical is the first batch: {lexical:?}"
         );
         assert!(lexical.iter().all(|h| !h.name.is_empty()));
+    });
+
+    // Batch 4C-v1: hierarchical_dirs over a real two-directory corpus —
+    // the dir holding more/better matches ranks first.
+    timed_test!(hierarchical_dirs_aggregates_real_corpus, 60, {
+        let engine = make_engine("hierarchy-wire");
+        let corpus = tmp_dir("ps-engine", "hierarchy-corpus");
+        std::fs::create_dir_all(corpus.join("斑马照片")).expect("dir a");
+        std::fs::create_dir_all(corpus.join("其他")).expect("dir b");
+        std::fs::write(corpus.join("斑马照片/斑马.JPG"), b"z1").expect("f1");
+        std::fs::write(corpus.join("斑马照片/斑马特写.JPG"), b"z2").expect("f2");
+        std::fs::write(corpus.join("其他/便签.txt"), b"n1").expect("f3");
+        let scan = engine.handle(Request::ScanRoot {
+            root: corpus.to_string_lossy().into_owned(),
+        });
+        assert!(
+            matches!(scan, Response::ScanDone { files: 3, .. }),
+            "{scan:?}"
+        );
+
+        let dirs = engine.hierarchical_dirs("斑马", 10).expect("hierarchy");
+        assert!(!dirs.is_empty());
+        assert_eq!(dirs[0].path, corpus.join("斑马照片").to_string_lossy());
+        assert_eq!(dirs[0].hits, 2);
+        // The unrelated directory must not outrank the evidence-dense one.
+        assert!(
+            dirs.iter()
+                .skip(1)
+                .all(|d| d.max_score <= dirs[0].max_score),
+            "{dirs:?}"
+        );
+        // Hard cap: top_k bounds the row count.
+        let capped = engine.hierarchical_dirs("斑马", 1).expect("capped");
+        assert_eq!(capped.len(), 1);
     });
 
     // §7A.3 wire shape through `handle_stream`: 3 frames, shared
