@@ -1,4 +1,5 @@
 #![allow(missing_docs)]
+#![cfg(windows)]
 //! Low-level journal diagnostic (elevated, `#[ignore]`): confirms that a
 //! freshly created file's record is actually delivered by
 //! `read_events` and what its parent FRN resolves to — bypassing the

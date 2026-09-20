@@ -6,6 +6,7 @@
 //! ```
 
 #![allow(missing_docs)]
+#![cfg(windows)]
 
 use std::collections::HashMap;
 use std::path::PathBuf;

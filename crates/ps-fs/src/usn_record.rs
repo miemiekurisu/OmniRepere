@@ -1,14 +1,20 @@
 //! Pure NTFS USN record parsing and MFT-tree emission logic (doc §12.1).
 //!
-//! Deliberately platform-neutral: the binary record format is a parser
-//! boundary (AGENTS §8) that must be fuzzable and fully covered on every
-//! host OS, so no `cfg(windows)` here. The Win32 FFI enumeration lives in
-//! `usn.rs`; it feeds raw record bytes into [`parse_usn_record`] and files
-//! into [`emit_under_root`].
+//! Deliberately platform-neutral parser logic: the binary record format is
+//! a parser boundary (AGENTS §8) that must be fuzzable and fully covered on
+//! every host OS. The Win32 FFI enumeration lives in `usn.rs`; it feeds raw
+//! record bytes into [`parse_usn_record`] and files into [`emit_under_root`].
+//! The pure MFT-tree emission helpers are Windows-only production code and
+//! are also compiled for tests on every OS so the parser/emitter boundary
+//! stays platform-neutral.
 
+#[cfg(any(windows, test))]
 use crate::{ScanLimits, ScanSummary, ScanVisitor, ScannedFile};
+#[cfg(any(windows, test))]
 use std::collections::HashMap;
+#[cfg(any(windows, test))]
 use std::io;
+#[cfg(any(windows, test))]
 use std::path::{Path, PathBuf};
 
 /// USN_RECORD_V2 fixed header: RecordLength(u32) MajorVersion(u16)
@@ -114,6 +120,7 @@ pub fn parse_usn_record(buf: &[u8]) -> Option<UsnRecord> {
     })
 }
 
+#[cfg(any(windows, test))]
 pub(crate) struct DirNode {
     pub parent: u64,
     pub name: String,
@@ -125,6 +132,7 @@ pub(crate) struct DirNode {
 /// Per-file metadata the visitor contract requires (USN records carry
 /// neither size nor timestamps). Injected so the pure emission logic stays
 /// testable without a filesystem.
+#[cfg(any(windows, test))]
 pub(crate) struct FileMeta {
     pub size: u64,
     pub modified: Option<std::time::SystemTime>,
@@ -132,12 +140,14 @@ pub(crate) struct FileMeta {
 
 /// Result of one metadata lookup: `Ok(meta)` or an error whose kind decides
 /// between permission counting and transient skip.
+#[cfg(any(windows, test))]
 pub(crate) type MetaFetch<'a> = dyn FnMut(&Path) -> io::Result<FileMeta> + 'a;
 
 /// FRN -> parent chain walk result below `root`.
 /// `names` excludes the file name itself: it is the ordered dir path below
 /// root (root excluded, immediate parent first... reversed into path order).
 /// `None` when the chain leaves root, hits a hidden dir, or is cyclic.
+#[cfg(any(windows, test))]
 fn chain_below_root(
     dirs: &HashMap<u64, DirNode>,
     mut frn: u64,
@@ -167,6 +177,7 @@ fn chain_below_root(
     Some((names, depth))
 }
 
+#[cfg(any(windows, test))]
 fn build_path(root: &Path, names: &[String], file_name: &str) -> PathBuf {
     let mut path = root.to_path_buf();
     for part in names {
@@ -184,6 +195,7 @@ fn build_path(root: &Path, names: &[String], file_name: &str) -> PathBuf {
 /// via parent-dir depth (a file is visited iff its parent dir depth is
 /// `<= max_depth`), hidden subtrees skipped wholesale, `permission_denied`
 /// counts per-file metadata refusals. The visitor is fed in MFT order.
+#[cfg(any(windows, test))]
 pub(crate) fn emit_under_root(
     dirs: &HashMap<u64, DirNode>,
     file_records: impl Iterator<Item = UsnRecord>,
@@ -265,6 +277,7 @@ pub(crate) fn emit_under_root(
 /// and whether it is hidden (attribute or dot-prefixed). Files are ignored
 /// — pass 2 streams them separately. Pure so the Win32 FFI in `usn.rs` and
 /// the tests share one implementation (AGENTS §11).
+#[cfg(any(windows, test))]
 pub(crate) fn build_dir_map(records: impl Iterator<Item = UsnRecord>) -> HashMap<u64, DirNode> {
     let mut dirs: HashMap<u64, DirNode> = HashMap::new();
     for record in records {
@@ -300,6 +313,7 @@ pub(crate) fn build_dir_map(records: impl Iterator<Item = UsnRecord>) -> HashMap
 ///
 /// Both checks only ever reject: a healthy enumeration always contains the
 /// root and its children, so this never diverts a correct fast scan.
+#[cfg(any(windows, test))]
 pub(crate) fn enumeration_is_plausible(
     dirs: &HashMap<u64, DirNode>,
     root_frn: u64,

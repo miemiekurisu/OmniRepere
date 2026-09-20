@@ -200,20 +200,22 @@ impl ChangeSource {
         queue_cap: usize,
     ) -> Result<(Self, &'static str), crate::FsError> {
         if matches!(mode, WatchMode::Journal | WatchMode::JournalWith(_)) {
-            let interval = match mode {
-                WatchMode::JournalWith(interval) => interval,
-                _ => Duration::from_secs(2),
-            };
             #[cfg(windows)]
-            match Self::start_journal(root, interval, queue_cap, None) {
-                Ok(pair) => return Ok(pair),
-                // Pre-emission journal setup failure: fall back to the
-                // RDCW hint and force one reconcile so nothing that the
-                // journal might have reported is silently assumed seen.
-                Err(_) => {
-                    let (source, _) = Self::start_notify(root, WatchMode::Native, queue_cap)?;
-                    source.request_reconcile();
-                    return Ok((source, "journal-fallback-native"));
+            {
+                let interval = match mode {
+                    WatchMode::JournalWith(interval) => interval,
+                    _ => Duration::from_secs(2),
+                };
+                match Self::start_journal(root, interval, queue_cap, None) {
+                    Ok(pair) => return Ok(pair),
+                    // Pre-emission journal setup failure: fall back to the
+                    // RDCW hint and force one reconcile so nothing that the
+                    // journal might have reported is silently assumed seen.
+                    Err(_) => {
+                        let (source, _) = Self::start_notify(root, WatchMode::Native, queue_cap)?;
+                        source.request_reconcile();
+                        return Ok((source, "journal-fallback-native"));
+                    }
                 }
             }
             #[cfg(not(windows))]

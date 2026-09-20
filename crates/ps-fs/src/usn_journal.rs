@@ -10,8 +10,11 @@
 //! — the caller answers it with a full reconciliation scan (§12.3),
 //! never with silent data loss.
 
+#[cfg(windows)]
 use crate::FsError;
-use crate::usn_record::{UsnRecord, parse_usn_record};
+use crate::usn_record::UsnRecord;
+#[cfg(windows)]
+use crate::usn_record::parse_usn_record;
 use std::collections::VecDeque;
 
 /// USN_REASON_FILE_CREATE.

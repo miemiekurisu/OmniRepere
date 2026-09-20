@@ -254,7 +254,7 @@ impl FlatStore {
     /// Monotonic write epoch; changes on every mutation. The engine's query
     /// cache folds this into its validity signature (doc 附录 A.3.1).
     pub fn epoch(&self) -> u64 {
-        self.epoch.load(Ordering::Relaxed)
+        self.epoch.load(Ordering::SeqCst)
     }
 
     /// Cross-process read mirror (ADR-EXEC-002): validates the header,
@@ -387,7 +387,7 @@ impl FlatStore {
             .insert(object_id, offset);
         // Invalidate the resident cache + bump the epoch (query-cache signal).
         *self.resident.write().expect("resident lock") = None;
-        self.epoch.fetch_add(1, Ordering::Relaxed);
+        self.epoch.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
@@ -396,7 +396,7 @@ impl FlatStore {
         let removed = self.map.write().expect("map lock").remove(&object_id);
         if removed.is_some() {
             *self.resident.write().expect("resident lock") = None;
-            self.epoch.fetch_add(1, Ordering::Relaxed);
+            self.epoch.fetch_add(1, Ordering::SeqCst);
         }
         Ok(removed.is_some())
     }
@@ -446,7 +446,7 @@ impl FlatStore {
         }
         std::fs::rename(&tmp, &self.path)?;
         *self.resident.write().expect("resident lock") = None;
-        self.epoch.fetch_add(1, Ordering::Relaxed);
+        self.epoch.fetch_add(1, Ordering::SeqCst);
         let removed_rows = ((len - HEADER_LEN) / row_len) as usize;
         Ok(removed_rows.saturating_sub(map.len()))
     }
@@ -472,7 +472,7 @@ impl FlatStore {
         std::fs::rename(&tmp, &self.path)?;
         self.map.write().expect("map lock").clear();
         *self.resident.write().expect("resident lock") = None;
-        self.epoch.fetch_add(1, Ordering::Relaxed);
+        self.epoch.fetch_add(1, Ordering::SeqCst);
         Ok(removed)
     }
 
@@ -500,13 +500,25 @@ impl FlatStore {
             return Ok(self.scan_resident(resident, qnorm, query, top_k));
         }
         // Lazily build the resident cache when the live set fits the budget;
-        // otherwise fall through to the bounded streaming scan.
+        // otherwise fall through to the bounded streaming scan. Capture the
+        // epoch before the build: a concurrent write must be able to prevent
+        // publishing a snapshot that started before it invalidated the cache.
+        let epoch_before_build = self.epoch.load(Ordering::SeqCst);
         if let Some(built) = self.try_build_resident()? {
             let hits = self.scan_resident(&built, qnorm, query, top_k);
-            *self.resident.write().expect("resident lock") = Some(built);
+            self.publish_resident_if_current(built, epoch_before_build);
             return Ok(hits);
         }
         self.search_streaming(qnorm, query, top_k)
+    }
+
+    /// Publishes a lazily-built snapshot only if no mutation happened since
+    /// `epoch_before_build`; otherwise the build is discarded and the next
+    /// query rebuilds from the now-current map.
+    fn publish_resident_if_current(&self, resident: Resident, epoch_before_build: u64) {
+        if self.epoch.load(Ordering::SeqCst) == epoch_before_build {
+            *self.resident.write().expect("resident lock") = Some(resident);
+        }
     }
 
     /// Bounded Top-K over the in-RAM resident snapshot. Same tie-break and
@@ -1022,6 +1034,37 @@ mod tests {
         assert_eq!(store.search(&[1.0, 0.0], 5).expect("q1").len(), 1); // builds resident
         assert_eq!(store.truncate_all().expect("truncate"), 1);
         assert!(store.search(&[1.0, 0.0], 5).expect("q2").is_empty());
+    }
+
+    #[test]
+    fn resident_build_race_does_not_publish_stale_snapshot() {
+        let dir = tmp_dir("resident-build-race");
+        let path = dir.join("v.bin");
+        let store = FlatStore::open(&path, 2).expect("open");
+        store.upsert(1, &[1.0, 0.0]).expect("u1");
+
+        // Simulate the race window: capture the epoch, build a snapshot, then
+        // mutate before publishing. The stale snapshot must be discarded.
+        let epoch_before = store.epoch();
+        let built = store
+            .try_build_resident()
+            .expect("build")
+            .expect("resident");
+        store.upsert(2, &[0.0, 1.0]).expect("u2");
+        store.publish_resident_if_current(built, epoch_before);
+        assert!(
+            store.resident.read().expect("resident lock").is_none(),
+            "stale resident build must not overwrite an invalidation"
+        );
+
+        // A build that overlaps no mutation is allowed to publish.
+        let fresh_epoch = store.epoch();
+        let fresh = store
+            .try_build_resident()
+            .expect("fresh build")
+            .expect("fresh resident");
+        store.publish_resident_if_current(fresh, fresh_epoch);
+        assert!(store.resident.read().expect("resident lock").is_some());
     }
 
     #[test]

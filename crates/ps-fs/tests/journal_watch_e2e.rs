@@ -11,13 +11,18 @@
 //! cargo test -p ps-fs --release --test journal_watch_e2e -- --ignored --nocapture
 //! ```
 
+#[cfg(windows)]
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(windows)]
+use std::time::Instant;
 
 #[cfg(not(windows))]
 use ps_fs::WatchMode;
+#[cfg(windows)]
 use ps_fs::{WatchEvent, WatchEventKind};
 
+#[cfg(windows)]
 fn scratch_dir(name: &str) -> PathBuf {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -34,6 +39,7 @@ fn scratch_dir(name: &str) -> PathBuf {
     dir.canonicalize().expect("canonicalize scratch")
 }
 
+#[cfg(windows)]
 fn wait_for(
     source: &ps_fs::ChangeSource,
     timeout: Duration,
@@ -54,6 +60,7 @@ fn wait_for(
 /// Skips cleanly (returns Ok) when the volume handle cannot be opened in
 /// the current session (needs elevation); run from an elevated shell to
 /// exercise the real assertions.
+#[cfg(windows)]
 fn require_journal_or_skip(root: &Path) -> bool {
     if ps_fs::journal_supported(root) {
         return true;
@@ -175,25 +182,31 @@ fn journal_cursor_resume_catches_up_while_stopped() {
 #[cfg(not(windows))]
 #[test]
 fn journal_watch_is_windows_only() {
-    let root = std::env::temp_dir();
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../_tmp/tests/ps-fs/journal-nonwindows")
+        .join(std::process::id().to_string());
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("create scratch dir");
+    let root = root.canonicalize().expect("canonicalize scratch dir");
     assert!(!ps_fs::journal_supported(&root));
-    assert!(matches!(
-        ps_fs::ChangeSource::start_journal(&root, Duration::from_secs(1), 16, None),
-        Err(_)
-    ));
+    assert!(ps_fs::ChangeSource::start_journal(&root, Duration::from_secs(1), 16, None).is_err());
     // And requesting Journal mode elsewhere degrades to a native hint.
-    let (source, backend) = ps_fs::ChangeSource::start(&root, WatchMode::Journal, 16)
+    let (mut source, backend) = ps_fs::ChangeSource::start(&root, WatchMode::Journal, 16)
         .expect("journal request degrades to native on non-Windows");
     assert_eq!(backend, "journal-unsupported");
     assert!(source.take_reconcile_needed(), "degrade forces reconcile");
+    source.stop();
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// Loose path comparison tolerant of the canonical-prefix re-anchoring:
 /// compares the tail relative to a shared scratch ancestor.
+#[cfg(windows)]
 trait FileNameEq {
     fn file_name_eq_loose(&self, expected: &Path) -> bool;
 }
 
+#[cfg(windows)]
 impl FileNameEq for WatchEvent {
     fn file_name_eq_loose(&self, expected: &Path) -> bool {
         // Both the event path and `expected` are canonicalized under the

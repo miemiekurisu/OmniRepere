@@ -45,6 +45,11 @@ fn ort_lib_dir_with_base(base: &std::path::Path) -> Option<std::path::PathBuf> {
     None
 }
 
+#[cfg(not(windows))]
+fn ort_lib_dir_with_base(_base: &std::path::Path) -> Option<std::path::PathBuf> {
+    None
+}
+
 fn prepare_tmp(suffix: &str) -> i32 {
     let path = tmp_path(suffix);
     match fs::create_dir_all(&path) {
@@ -472,9 +477,11 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    use super::ort_lib_dir_with_base;
     use super::{
         DEFAULT_FUZZ_SECONDS, FUZZ_TARGETS, MAX_FUZZ_SECONDS, coverage_args, fuzz_args,
-        ort_lib_dir_with_base, perf_all_args, perf_args, test_args,
+        perf_all_args, perf_args, test_args,
     };
 
     #[cfg(windows)]
