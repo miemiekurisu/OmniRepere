@@ -190,6 +190,16 @@ impl PreviewCache {
             state.entries = entries;
             state.bytes = cache_bytes;
         }
+        // Skip a byte-identical rewrite (UAT 2026-09-20 write amplification):
+        // repeated processing re-encodes the same frame; don't
+        // delete+prune+write when the stored preview already matches.
+        if self.validate_entry(&entry).is_ok()
+            && fs::read(&entry).is_ok_and(|existing| existing == bytes)
+        {
+            drop(state);
+            self.touch(&entry);
+            return Ok(entry);
+        }
         self.delete_entry_locked(&mut state, object_id)?;
         self.prune_locked(&mut state, bytes_len)?;
         self.write_entry_locked(&mut state, object_id, &bytes, bytes_len)?;
@@ -561,6 +571,44 @@ mod tests {
             Err(PreviewError::Unsupported)
         ));
         assert!(!cache.entry_path(99).exists());
+    }
+
+    #[test]
+    fn insert_frame_identical_is_transparent_and_change_rewrites() {
+        let root = tmp_dir("insert-frame-skip");
+        let source = root.join("source.png");
+        write_photo(&source, 16, 40);
+        let cache = PreviewCache::open_generate(&root).expect("generate cache");
+        let frame = PhotoFrame::decode(&source).expect("decode frame");
+        let count = |cache: &PreviewCache| {
+            fs::read_dir(cache.dir())
+                .expect("cache dir")
+                .flatten()
+                .filter(|entry| is_preview_entry(&entry.path()))
+                .count()
+        };
+
+        let entry = cache.insert_frame(7, &frame).expect("first insert");
+        let first_bytes = fs::read(&entry).expect("read preview");
+        assert_eq!(count(&cache), 1);
+
+        // Re-inserting the SAME frame takes the byte-identical skip branch: the
+        // preview stays byte-for-byte and no duplicate entry is created.
+        let again = cache.insert_frame(7, &frame).expect("identical re-insert");
+        assert_eq!(again, entry);
+        assert_eq!(fs::read(&entry).expect("read preview"), first_bytes);
+        assert_eq!(count(&cache), 1);
+
+        // A different frame for the same id takes the rewrite branch.
+        let other = root.join("other.png");
+        write_photo(&other, 16, 200);
+        let other_frame = PhotoFrame::decode(&other).expect("decode other frame");
+        let updated = cache
+            .insert_frame(7, &other_frame)
+            .expect("changed re-insert");
+        assert_eq!(updated, entry);
+        assert_ne!(fs::read(&entry).expect("read preview"), first_bytes);
+        assert_eq!(count(&cache), 1);
     }
 
     #[test]

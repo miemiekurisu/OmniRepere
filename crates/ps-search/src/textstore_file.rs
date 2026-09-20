@@ -100,6 +100,14 @@ impl TextStore for FileTextStore {
             });
         }
         let (dir, file) = self.path_of(id);
+        // Skip a byte-identical rewrite (UAT 2026-09-20 write amplification):
+        // the re-extraction path (parser bump / force rescan) commonly re-puts
+        // the same body, and a tmp+fsync+rename per call is pure amplification.
+        // Only read to compare when the length already matches.
+        if prior == len && fs::read(&file).is_ok_and(|existing| existing == body) {
+            inner.used = needed;
+            return Ok(());
+        }
         fs::create_dir_all(&dir).map_err(TextStoreError::from_io)?;
         let tmp = dir.join(format!("{:016x}.{FILE_SUFFIX}.tmp", id.0));
         {
@@ -197,6 +205,40 @@ mod tests {
         store.delete(id).unwrap();
         assert!(!store.exists(id).unwrap());
         assert!(store.get(id).is_err());
+    }
+
+    #[test]
+    fn put_skips_byte_identical_rewrite() {
+        use std::time::{Duration, SystemTime};
+        let dir = tmp_dir("skip-identical");
+        let store = FileTextStore::open(&dir, 1 << 20).unwrap();
+        let id = ContentId(1);
+        store.put(id, b"hello world").unwrap();
+        let (_, path) = store.path_of(id);
+        // Pin a sentinel mtime; an identical re-put must not rewrite the file
+        // (the skip path never touches disk), so the mtime survives.
+        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        store.put(id, b"hello world").unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            old,
+            "identical body must not rewrite the file"
+        );
+        assert_eq!(store.used_bytes(), 11, "accounting stays exact on skip");
+        // A changed body still overwrites (overwrite contract preserved).
+        store.put(id, b"changed body!!").unwrap();
+        assert_eq!(store.get(id).unwrap(), b"changed body!!");
+        assert_ne!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            old,
+            "changed body must rewrite the file"
+        );
     }
 
     #[test]

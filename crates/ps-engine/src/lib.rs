@@ -760,10 +760,19 @@ const VECTOR_FUSE: f64 = 0.99;
 /// splits them. Batch 3B/3C recall GT corpus must re-calibrate this
 /// constant (user-level: below it, vector rows are noise, not recall).
 const VECTOR_MIN_SIMILARITY: f32 = 0.45;
-/// Tombstone watermark that triggers a vector-file rewrite: bounded by
-/// 64 stale rows (~130KB at dim=512) — small enough to keep the file
-/// compact, big enough that vacuum stays amortized, not per-op.
+/// Floor for the vector-vacuum watermark: at least 64 stale rows before a
+/// small store compacts (~130KB at dim=512).
 const VACUUM_TOMBSTONE_THRESHOLD: usize = 64;
+/// Divisor for the proportional vacuum watermark: vacuum fires at the floor
+/// OR ~1/8 of the live set, so a full-file rewrite reclaims a real fraction
+/// and stays amortized at scale (UAT 2026-09-20: a fixed 64-row trigger
+/// rewrote the whole plane per handful of deletes at scale).
+const VACUUM_LIVE_DIVISOR: usize = 8;
+
+/// Tombstone count that should trigger a vacuum for `live` live rows.
+fn vacuum_watermark(live: usize) -> usize {
+    VACUUM_TOMBSTONE_THRESHOLD.max(live / VACUUM_LIVE_DIVISOR)
+}
 
 /// Stable ObjectId derivation from a physical path (doc §34: identity is the
 /// physical path, hashed over raw OsStr bytes — never a lossy display string).
@@ -2179,9 +2188,10 @@ impl Engine {
             eprintln!("warn: vector remove skipped ({object_id}): {e}");
             return;
         }
-        // Tombstone watermark: amortize full-file rewrites under the
-        // write path, never per-op (ADR-VECTOR-001 §vacuum).
-        if vectors.tombstones() >= VACUUM_TOMBSTONE_THRESHOLD
+        // Proportional tombstone watermark (UAT 2026-09-20): amortize the
+        // full-file rewrite so it reclaims a real fraction of the plane, never
+        // the whole file per handful of deletes at scale (ADR-VECTOR-001).
+        if vectors.tombstones() >= vacuum_watermark(vectors.len())
             && let Err(e) = vectors.vacuum()
         {
             eprintln!("warn: vector vacuum failed: {e} (will retry next threshold)");
@@ -8252,6 +8262,19 @@ mod tests {
             "tombstoned note still semantically hit: {hits:?}"
         );
     });
+
+    #[test]
+    fn vacuum_watermark_floor_then_proportional() {
+        // Below 512 live rows the fixed floor governs; above it the watermark
+        // scales at ~1/8 of the live set so a full-file rewrite reclaims a
+        // real fraction and vacuum stays amortized (UAT 2026-09-20).
+        assert_eq!(vacuum_watermark(0), 64, "empty store uses the floor");
+        assert_eq!(vacuum_watermark(100), 64, "100/8 < 64 -> floor");
+        assert_eq!(vacuum_watermark(512), 64, "boundary: 512/8 == 64");
+        assert_eq!(vacuum_watermark(513), 64, "just past boundary rounds to 64");
+        assert_eq!(vacuum_watermark(8_192), 1_024, "proportional 8192/8");
+        assert_eq!(vacuum_watermark(8_000_000), 1_000_000, "scales at 1M live");
+    }
 
     timed_test!(vector_vacuum_watermark_reclaims_on_bulk_delete, 240, {
         let Some(_dir) = model_artifacts() else {

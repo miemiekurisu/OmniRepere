@@ -36,7 +36,10 @@ use crate::state::{
 use crate::truncate_utf8;
 use ps_model::TextEmbedder as _;
 
-pub const DEFAULT_INGEST_CHUNK_OPS: usize = 2_000;
+/// Raised 2_000 -> 8_000 (UAT 2026-09-20 write amplification): fewer, larger
+/// commits mean fewer tiny segments and fewer redb transactions per ingest;
+/// still bounded by `DEFAULT_EXTRACT_BUDGET_BYTES` for content-body RAM.
+pub const DEFAULT_INGEST_CHUNK_OPS: usize = 8_000;
 pub const DEFAULT_EXTRACT_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 /// Upsert plans before an apply_upserts pass counts as mass indexing for
 /// the OCR tier hint (see OcrBatchGuard).

@@ -7797,3 +7797,74 @@ recall GT 语料重标定（属精度验收，不在本附录范围）。
 结果缓存有硬字节 / 条数上限并随 generation 失效；向量常驻缓冲有硬字节上限并可回退
 流式；并行扫描走既有 QueryGovernor / QueryPool 预算，不新建无界线程。任何增补不得在
 业务代码中形成平行架构。
+
+## A.5 查询精度 / 排序质量方案（Phase 1–4 排序链审查）
+
+> 本节记录对既有排序链（object / content 双词法平面 + 向量融合 + 4D rerank）逐路径审查
+> 所得发现与候选方案。除 A.5.1 为**确定性缺陷修正**外，A.5.2–A.5.4 均为 **eval-gated 候选**
+> （§2.3 证据等级 C）：须经 A.5.5 评测口径证明对判定集**净收益**后方可升入正式基线。
+> **收录 ≠ 冻结实现**；本节确立的唯一强约束是「任一排序改动须先有口径、后有结论」。
+
+### A.5.1 4D rerank 旗标反转（确定性缺陷 · 修正待实现）
+
+`MergedHit = (id, (score, name, path, bool))` 的第四元在 `rerank_merged` 中按 `vector_only`
+语义使用——为 `true` 的行被 `continue` 跳过（语义召回行不得借 name 证据越过等强词法行）。
+但融合处**词法行**（object 平面、content 平面）与**向量行**（BGE、CLIP）一律置 `true`，
+致每一行都被跳过：确定性 name 证据加权（exact / prefix / CJK-substring / **扩展名意图 `.pdf`**）
+**在生产查询中从未生效**。`rerank_merged` 单元测试以手构 `false = lexical` 输入通过，掩盖了
+该反转；**缺 engine 级整链集成测试**是漏网主因。
+
+- **修正**：词法行置 `false`、向量专属行置 `true`（融合处四点），并补 engine 级整链集成
+  测试，证明 name-exact 命中被提升到等强词法行之上。
+- **边界不破**：rerank 仅在 `fold_fetch_k` 有界窗口上运行；单行 bonus ≤ `0.08 × anchor`，
+  向量专属行封顶 `similarity × anchor × 0.98 < anchor`，VECTOR_FUSE 纪律不动。
+- **性质**：此为**已建成但被旁路层的接通**，非新架构；修正 + 集成测试落地后即为 §2.3-A。
+
+### A.5.2 跨平面融合改用 RRF（候选 · §2.3-C）
+
+object 与 content 是两套独立 tantivy 索引，BM25 的 `N / avgdl / df` 不同标度，现融合直接按
+raw `score` 排序，靠手调 boost（Name×5 / Path×2）与 parent-fold `×0.99` 掩盖标度差；向量平面
+再以 `similarity × anchor × VECTOR_FUSE`（`anchor = max 词法 score`）挂靠——均为随语料统计
+漂移的标度 hack。
+
+- **方案**：Reciprocal Rank Fusion，`score(d) = Σ_plane 1 / (k + rank_plane(d))`，`k ≈ 60`；
+  rank-based、scale-free、免每平面标定，可移除 `×0.99` 与 `anchor` 缩放两处 hack。
+- **验收**：须过 A.5.5 口径证明对判定集 P@k / nDCG 净增，方可由 C 升 B / A。
+- **边界**：候选集仍受 `fold_fetch_k` 上限；`k` 为常量，无每查询新分配。
+
+### A.5.3 多 term 查询：AND-of-terms + phrase / proximity 加权（候选 · §2.3-C）
+
+多 term ASCII 查询在 `field_clause` 仅编译为 `PhraseQuery`（要求连续），`"annual report"`
+不命中 `"annual quarterly report"`；正常道无 term 级 AND 回退，须待零结果才触发 §37.3 fuzzy
+（且仅 Name / Path）。二值 phrase 缺 proximity 梯度，既伤召回、也无「越接近越高分」的精度阶梯。
+
+- **方案**：候选集用 `Must` / term（全 term 必含）+ 叠加 `BoostQuery(PhraseQuery)` 抬高精确
+  连续 / 邻近；换取平滑精度梯度并补召回。
+- **注意**：改 `Must` 语义影响召回，须**可配置**且 eval-gated（不得使 §37.3 fuzzy 回退失去意义）。
+
+### A.5.4 CJK bigram 与 ngram `min_gram`（候选 · §2.3-C · 须 reindex）
+
+- CJK 现为 unigram token + phrase 邻接（`ListNodeTokenizer`），单字（如「的」）选择性极低；
+  overlapping **bigram**（北京大学 → 北京·京大·大学）选择性远高且免分词，属 CJK IR 常规。
+- `name_n / path_n` 用 `NgramTokenizer::all_ngrams(1, 8)`，`min_gram = 1` 使每单字符成 substring
+  term（索引膨胀 + 短查询低精度）；`min_gram → 2 / 3` 提精度并缩索引。
+- 二者均须 **reindex**，故先立 A.5.5 再评估；须与 ADR-SEARCH-001 的 CJK substring 契约一并复核。
+
+### A.5.5 查询精度评测口径（前置基础设施 · 精度 gate）
+
+`VECTOR_MIN_SIMILARITY = 0.45`、平面 boost `5 / 2 / 1`、`VECTOR_FUSE = 0.99`、`fold_fetch_k = 4×`
+皆为**未经判定集验证的常量**。
+
+- **方案**：小而确定、可再生的**判定集**（fixture 语料 + `query → relevant object_ids`），计
+  P@k / MRR / nDCG，落 `ps-uat`；作为 A.5.2 / A.5.3 / A.5.4 及上述全部排序常量调参的统一验收
+  gate。符合正文「先测量后主张」与 §2.3 证据等级。
+- **边界**：判定语料 small / deterministic / redistributable（入 `tests/fixtures` 或 `ps-testgen`
+  确定性生成），大语料 / 临时索引落 `_tmp`；不得把大语料或索引入库。
+
+### A.5.6 优先级与状态
+
+1. **A.5.1**（缺陷修正 + 整链集成测试）——最高优先，独立于评测口径即可落地。
+2. **A.5.5**（评测口径）——A.5.2 / A.5.3 / A.5.4 与全部排序常量调参的前置 gate。
+3. **A.5.2 → A.5.3 → A.5.4**（末者须 reindex）——各自过 A.5.5 后按 §2.3 证据等级逐项升级。
+
+A.5.1–A.5.5 同受 A.4 边界纪律：有界候选集与常量、不新建无界线程 / cache、不形成平行架构。

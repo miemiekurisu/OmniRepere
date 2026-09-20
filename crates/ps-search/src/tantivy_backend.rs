@@ -91,7 +91,10 @@ const MERGE_CANDIDATE_TOTAL_DOCS: u32 = 100_000;
 /// Deterministic backend-local merge governor (doc §38C). It keeps a bounded
 /// segment fan-out without cascading into a single huge segment: only small
 /// or delete-heavy segments are merged, at most `max_candidate_segments` at a
-/// time, and the merged live-document estimate stays bounded.
+/// time, the merged live-document estimate stays bounded, and — the
+/// write-amplification guard (UAT 2026-09-20) — a segment is only merged with
+/// segments of comparable size, so a large segment is never rewritten again
+/// and again just to absorb a few tiny newcomers.
 #[derive(Debug, Clone, Copy)]
 struct MergePolicyConfig {
     min_segments: usize,
@@ -142,6 +145,14 @@ fn bounded_merge_candidates(
             break;
         }
         let docs = segment.num_docs();
+        // Write-amplification guard (UAT 2026-09-20): merge only segments of
+        // comparable size. `eligible` is sorted ascending, so once a segment
+        // is larger than every segment gathered so far, so is every remaining
+        // one — stop, rather than rewrite a large segment over and over just
+        // to absorb a few tiny newcomers (301.9 GB written for a 565 MB index).
+        if !selected.is_empty() && docs > selected_docs {
+            break;
+        }
         let Some(next_docs) = selected_docs.checked_add(docs) else {
             break;
         };
@@ -1187,6 +1198,67 @@ mod merge_policy_tests {
             .id();
         let candidates = bounded_merge_candidates(&metas, test_config(3, 50, 100));
         assert_eq!(candidates[0].0.first(), Some(&target));
+    }
+
+    fn mixed_segments(big: u32, tinies: u32) -> Vec<SegmentMeta> {
+        let (schema, holder) = build_schema();
+        let index = Index::create_in_ram(schema);
+        register_tokenizers(&index);
+        let mut writer = index.writer_with_num_threads(1, 15 * 1024 * 1024).unwrap();
+        writer.set_merge_policy(Box::new(NoMergePolicy));
+        // One big segment: many docs, a single commit.
+        for id in 0..big {
+            add_doc(&mut writer, &holder, u64::from(id));
+        }
+        writer.commit().unwrap();
+        // Several 1-doc segments (one commit each).
+        for t in 0..tinies {
+            add_doc(&mut writer, &holder, u64::from(big + t));
+            writer.commit().unwrap();
+        }
+        index.searchable_segment_metas().unwrap()
+    }
+
+    #[test]
+    fn merge_policy_excludes_oversized_segment_from_small_merges() {
+        // The UAT write-amplification defect: a large segment kept being
+        // re-merged to absorb tiny newcomers. The balance rule must merge the
+        // tiny segments among themselves and leave the big one alone, even
+        // though the total docs fit under the budget.
+        let metas = mixed_segments(200, 5);
+        let big_id = metas
+            .iter()
+            .max_by_key(|segment| segment.num_docs())
+            .expect("big segment")
+            .id();
+        let candidates = bounded_merge_candidates(&metas, MergePolicyConfig::default());
+        assert_eq!(candidates.len(), 1, "the tiny segments still merge");
+        assert_eq!(candidates[0].0.len(), 5, "exactly the five tiny segments");
+        assert!(
+            !candidates[0].0.contains(&big_id),
+            "the large segment must not be rewritten to absorb tiny newcomers"
+        );
+    }
+
+    #[test]
+    fn merge_policy_merges_comparable_sized_segments() {
+        // Comparable-sized segments MAY still merge (balanced): the guard
+        // bounds re-writes without freezing the index into tiny shards.
+        let (schema, holder) = build_schema();
+        let index = Index::create_in_ram(schema);
+        register_tokenizers(&index);
+        let mut writer = index.writer_with_num_threads(1, 15 * 1024 * 1024).unwrap();
+        writer.set_merge_policy(Box::new(NoMergePolicy));
+        for seg in 0..4u32 {
+            for d in 0..50u32 {
+                add_doc(&mut writer, &holder, u64::from(seg * 50 + d));
+            }
+            writer.commit().unwrap();
+        }
+        let metas = index.searchable_segment_metas().unwrap();
+        let candidates = bounded_merge_candidates(&metas, MergePolicyConfig::default());
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].0.len(), 4, "four equal-sized segments merge");
     }
 }
 
