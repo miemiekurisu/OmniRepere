@@ -2683,10 +2683,15 @@ impl Engine {
         let content_result = run(&self.content, content_request, fuzzy)?;
 
         let mut merged: Vec<MergedHit> = Vec::new();
+        // Lexical rows (object plane, content plane) carry vector_only =
+        // false: the 4D rerank may use their display-name evidence. Vector-
+        // only rows stay `true` and are excluded inside rerank_merged
+        // (doc 附录 A.5.1: the flags were inverted here, so the name
+        // evidence weighting never fired in production).
         for hit in &object_result.hits {
             merged.push((
                 hit.object_id.0,
-                (hit.score, hit.name.clone(), hit.path.clone(), true),
+                (hit.score, hit.name.clone(), hit.path.clone(), false),
             ));
         }
         for hit in &content_result.hits {
@@ -2697,7 +2702,7 @@ impl Engine {
             // parent-weight slightly under object hits of equal score
             merged.push((
                 parent.0,
-                (hit.score * 0.99, hit.name.clone(), hit.path.clone(), true),
+                (hit.score * 0.99, hit.name.clone(), hit.path.clone(), false),
             ));
         }
         merged.sort_by(|a, b| {
@@ -2746,6 +2751,9 @@ impl Engine {
                         }
                     }
                     None => {
+                        // Vector-only BGE row: name/path empty, `true` so
+                        // the 4D rerank never lends lexical evidence to it
+                        // (doc 附录 A.5.1).
                         merged.push((hit.object_id, (score, String::new(), String::new(), true)))
                     }
                 }
@@ -2776,6 +2784,8 @@ impl Engine {
                         }
                     }
                     None => {
+                        // Vector-only CLIP row: same `true` discipline as
+                        // the BGE lane (doc 附录 A.5.1).
                         merged.push((hit.object_id, (score, String::new(), String::new(), true)))
                     }
                 }
@@ -6195,6 +6205,49 @@ mod tests {
             top_k: 10,
         }));
         assert!(deep.is_empty(), "no file bodies indexed yet: {deep:?}");
+    });
+
+    // A.5.1 (doc 附录 A.5.1): engine-level full-chain proof that a
+    // name-exact lexical row is promoted above an equally-strong lexical
+    // row by the 4D rerank. The query is a two-token ASCII phrase
+    // ("quarterly report"): the object plane matches Name/Path ONLY as a
+    // contiguous phrase, so a file whose NAME carries a single query token
+    // ("quarterly.docx") scores the same as one without any ("zzz") as
+    // long as BOTH live under the phrase directory (equal Path evidence,
+    // differing only by the one extra path token). The rerank's per-token
+    // exact-name bonus is then the ONLY signal distinguishing them.
+    // Pre-fix the flag inversion skipped every row, so the name-less file
+    // stayed first; with lexical rows flagged `false` the name-exact hit
+    // must rank above the equal-strength row.
+    timed_test!(rerank_name_exact_promotes_above_equal_lexical_row, 60, {
+        let engine = make_engine("rerank-name-exact");
+        let corpus = tmp_dir("ps-engine", "rerank-name-exact-corpus");
+        // Nested dirs keep the path long enough that the one-token field-
+        // length gap between the two hits stays under the 5% exact bonus.
+        let dir = corpus
+            .join("q1")
+            .join("q2")
+            .join("q3")
+            .join("q4")
+            .join("q5");
+        std::fs::create_dir_all(dir.join("quarterly report")).expect("dir");
+        std::fs::write(dir.join("quarterly report/zzz"), b"x").expect("path-only");
+        std::fs::write(dir.join("quarterly report/quarterly.docx"), b"x").expect("name-exact");
+        let scan = engine.handle(Request::ScanRoot {
+            root: corpus.to_string_lossy().into_owned(),
+        });
+        assert!(
+            matches!(scan, Response::ScanDone { files: 2, .. }),
+            "{scan:?}"
+        );
+
+        let (_, hits) = engine.search("quarterly report", 10).expect("search");
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        // The name-exact hit is promoted above the equally-strong row.
+        assert_eq!(hits[0].name, "quarterly.docx", "{hits:?}");
+        // Promotion is score-driven: the winner carries the exact-name
+        // bonus on top of the shared path evidence.
+        assert!(hits[0].score > hits[1].score, "{hits:?}");
     });
 
     timed_test!(search_filtered_hard_extension_filters, 60, {

@@ -11,6 +11,8 @@ struct FakeStore {
     fail_put: std::sync::atomic::AtomicBool,
     fail_remove: std::sync::atomic::AtomicBool,
     fail_scan: std::sync::atomic::AtomicBool,
+    put_calls: std::sync::atomic::AtomicUsize,
+    remove_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl FakeStore {
@@ -48,6 +50,8 @@ impl EngineStateStore for FakeStore {
         Ok(self.rows.lock().expect("rows").get(key).cloned())
     }
     fn put_batch(&self, batch: &[(Vec<u8>, Vec<u8>)]) -> ps_engine_state::Result<()> {
+        self.put_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if self.fail_put.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(StateError::Other("fake put".into()));
         }
@@ -58,6 +62,8 @@ impl EngineStateStore for FakeStore {
         Ok(())
     }
     fn remove_batch(&self, keys: &[Vec<u8>]) -> ps_engine_state::Result<()> {
+        self.remove_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if self.fail_remove.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(StateError::Other("fake remove".into()));
         }
@@ -705,4 +711,259 @@ fn coordinator_recovers_from_poisoned_write_lock() {
         })],
     );
     assert!(store.get(&content_group_key(&hash)).expect("get").is_some());
+}
+
+#[test]
+fn apply_batch_of_many_joins_uses_one_put_batch() {
+    // Write-amplification guard: a flush-sized batch of N joins must land
+    // as a constant number of store transactions, not one per delta (the
+    // pre-batch path issued one redb commit per file).
+    let store = FakeStore::default();
+    let coordinator = ContentGroupCoordinator::new();
+    let deltas: Vec<GroupDelta> = (0..3000)
+        .map(|index| {
+            let hash = hash_of((index % 7) as u8 + 1);
+            GroupDelta::Join(ConfirmedMember {
+                hash,
+                member: (1, index + 1),
+            })
+        })
+        .collect();
+    coordinator.apply(&store, &deltas);
+    assert_eq!(
+        store.put_calls.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "all joins must share one put_batch transaction"
+    );
+    assert_eq!(
+        store
+            .remove_calls
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "joins must not issue any remove"
+    );
+    for hash_seed in 1..=7u8 {
+        let row = store
+            .rows
+            .lock()
+            .expect("rows")
+            .get(&content_group_key(&hash_of(hash_seed)))
+            .cloned()
+            .expect("group row exists");
+        assert_eq!(
+            ContentGroupRow::decode(&row).expect("row").members.len(),
+            CONTENT_GROUP_MAX_MEMBERS,
+            "hash {hash_seed} saturates at the cap"
+        );
+    }
+    for index in 0..3000 {
+        assert!(
+            store
+                .rows
+                .lock()
+                .expect("rows")
+                .contains_key(&member_pointer_key(index + 1)),
+            "pointer for object {} installed",
+            index + 1
+        );
+    }
+}
+
+#[test]
+fn apply_rehash_leave_then_join_resolves_in_one_batch() {
+    // A file that re-hashes inside one flush emits Leave(old) then
+    // Join(new). The single batched apply must end with the reverse
+    // pointer on the new hash, the old group minus the member, the new
+    // group plus the member, all in one put plus one remove.
+    let store = FakeStore::default();
+    let coordinator = ContentGroupCoordinator::new();
+    let old = hash_of(40);
+    let new = hash_of(41);
+    coordinator.apply(
+        &store,
+        &[
+            GroupDelta::Leave {
+                hash: old,
+                member: (1, 500),
+            },
+            GroupDelta::Join(ConfirmedMember {
+                hash: new,
+                member: (1, 500),
+            }),
+        ],
+    );
+    assert_eq!(
+        store.put_calls.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "pointer + both group rows land in one put"
+    );
+    assert_eq!(
+        store
+            .remove_calls
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "the leave's remove is subsumed: the final pointer sits on the new hash"
+    );
+    assert_eq!(
+        store
+            .rows
+            .lock()
+            .expect("rows")
+            .get(&member_pointer_key(500))
+            .cloned(),
+        Some(new.to_vec()),
+        "pointer must end on the new hash"
+    );
+    assert!(
+        store
+            .rows
+            .lock()
+            .expect("rows")
+            .contains_key(&content_group_key(&new)),
+        "new group row exists"
+    );
+    assert!(
+        !store
+            .rows
+            .lock()
+            .expect("rows")
+            .contains_key(&content_group_key(&old)),
+        "emptied old group row is removed"
+    );
+}
+
+#[test]
+fn apply_join_and_leave_same_group_in_one_batch() {
+    // Join member A then leave member B (different members, same hash) in
+    // one flush: the row reflects both, and the leave's pointer removal
+    // does not disturb the join's row write.
+    let store = FakeStore::default();
+    let coordinator = ContentGroupCoordinator::new();
+    let hash = hash_of(50);
+    coordinator.apply(
+        &store,
+        &[
+            GroupDelta::Join(ConfirmedMember {
+                hash,
+                member: (1, 100),
+            }),
+            GroupDelta::Leave {
+                hash,
+                member: (1, 101),
+            },
+        ],
+    );
+    let row = ContentGroupRow::decode(
+        &store
+            .rows
+            .lock()
+            .expect("rows")
+            .get(&content_group_key(&hash))
+            .cloned()
+            .expect("row"),
+    )
+    .expect("row");
+    assert_eq!(row.members, vec![(1, 100)]);
+    assert!(
+        store
+            .rows
+            .lock()
+            .expect("rows")
+            .contains_key(&member_pointer_key(100))
+    );
+    assert!(
+        !store
+            .rows
+            .lock()
+            .expect("rows")
+            .contains_key(&member_pointer_key(101))
+    );
+}
+
+#[test]
+fn apply_join_leave_same_member_in_one_batch_leaves_no_row() {
+    // Join then leave the *same* member inside one flush: the transient
+    // group must not survive as an empty row and the pointer must go.
+    let store = FakeStore::default();
+    let coordinator = ContentGroupCoordinator::new();
+    let hash = hash_of(51);
+    coordinator.apply(
+        &store,
+        &[
+            GroupDelta::Join(ConfirmedMember {
+                hash,
+                member: (1, 300),
+            }),
+            GroupDelta::Leave {
+                hash,
+                member: (1, 300),
+            },
+        ],
+    );
+    assert!(
+        !store
+            .rows
+            .lock()
+            .expect("rows")
+            .contains_key(&content_group_key(&hash))
+    );
+    assert!(
+        !store
+            .rows
+            .lock()
+            .expect("rows")
+            .contains_key(&member_pointer_key(300))
+    );
+}
+
+#[test]
+fn apply_unmutated_group_row_is_not_rewritten() {
+    // Re-join of an already-grouped member must not rewrite the group row
+    // (the previous per-delta path only repaired the pointer), and a leave
+    // of an unrecorded member must not rewrite the row either.
+    let store = FakeStore::default();
+    let coordinator = ContentGroupCoordinator::new();
+    let hash = hash_of(60);
+    coordinator.apply(
+        &store,
+        &[GroupDelta::Join(ConfirmedMember {
+            hash,
+            member: (1, 1),
+        })],
+    );
+    assert_eq!(
+        store.put_calls.load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    coordinator.apply(
+        &store,
+        &[GroupDelta::Join(ConfirmedMember {
+            hash,
+            member: (1, 1),
+        })],
+    );
+    assert_eq!(
+        store.put_calls.load(std::sync::atomic::Ordering::Relaxed),
+        2,
+        "re-join repairs the pointer only: one put call, no row rewrite"
+    );
+    coordinator.apply(
+        &store,
+        &[GroupDelta::Leave {
+            hash,
+            member: (1, 999),
+        }],
+    );
+    assert_eq!(
+        store
+            .remove_calls
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "leave of an unrecorded member only removes the pointer"
+    );
+    assert_eq!(
+        store.put_calls.load(std::sync::atomic::Ordering::Relaxed),
+        2,
+        "group row stays untouched by an unrecorded-member leave"
+    );
 }

@@ -126,6 +126,23 @@ fn merge_priority(segment: &SegmentMeta) -> (bool, u32) {
     (!delete_heavy, segment.num_docs())
 }
 
+/// Size tier of a segment's live-document count (doc 附录 A.5 / §38C.2):
+/// `floor(log2(num_docs))`. Segments in the same tier are comparable in
+/// size and safe to merge together without rewriting a large segment just
+/// to absorb tiny newcomers.
+///
+/// This is the corrected guard for the UAT 2026-09-21 regression: the old
+/// code compared the running sum (`docs > selected_docs`), which under
+/// ascending order always stopped at the second segment — merging was
+/// effectively disabled (object/content indexes grew to 192/337 segments
+/// with zero merges over a 3h51m run).
+fn segment_tier(num_docs: u32) -> u32 {
+    // floor(log2): 1 -> 0, 2-3 -> 1, 4-7 -> 2, ... u32::MAX -> 31.
+    // saturating_sub keeps a 0-doc segment (shouldn't occur, but the filter
+    // admits it) in the smallest tier instead of underflowing.
+    (u32::BITS - 1).saturating_sub(num_docs.leading_zeros())
+}
+
 fn bounded_merge_candidates(
     segments: &[SegmentMeta],
     config: MergePolicyConfig,
@@ -137,35 +154,40 @@ fn bounded_merge_candidates(
         .iter()
         .filter(|segment| segment.num_docs() <= config.max_candidate_docs)
         .collect::<Vec<_>>();
-    eligible.sort_by_key(|segment| merge_priority(segment));
-    let mut selected: Vec<TantivySegmentId> = Vec::with_capacity(config.max_candidate_segments);
-    let mut selected_docs = 0u32;
-    for segment in eligible {
-        if selected.len() >= config.max_candidate_segments {
-            break;
+    // Group by size tier first, then delete-heavy before normal (tombstone
+    // reclamation), then ascending docs. Grouping by tier as the primary key
+    // keeps every same-tier segment contiguous even when a delete-heavy mix
+    // would otherwise interleave different tiers under `merge_priority`
+    // alone.
+    eligible.sort_by_key(|segment| (segment_tier(segment.num_docs()), merge_priority(segment)));
+    // Scan size tiers from the smallest upward; merge the first tier that
+    // reaches `min_segments` comparable segments. One candidate per call
+    // keeps merge write amplification bounded (a single geometric tier is
+    // rewritten once, then the merged segment lands in a higher tier).
+    let mut i = 0usize;
+    while i < eligible.len() {
+        let tier_i = segment_tier(eligible[i].num_docs());
+        let mut selected: Vec<TantivySegmentId> = Vec::with_capacity(config.max_candidate_segments);
+        // u64 accumulator: num_docs() (u32) values summed across a tier can
+        // reach past u32::MAX at realistic scales, so widening removes any
+        // overflow path (no checked_add branch to miss).
+        let mut selected_docs = 0u64;
+        while i < eligible.len() && segment_tier(eligible[i].num_docs()) == tier_i {
+            let docs = u64::from(eligible[i].num_docs());
+            if selected.len() < config.max_candidate_segments {
+                let next_docs = selected_docs + docs;
+                if next_docs <= u64::from(config.max_candidate_total_docs) {
+                    selected.push(eligible[i].id());
+                    selected_docs = next_docs;
+                }
+            }
+            i += 1;
         }
-        let docs = segment.num_docs();
-        // Write-amplification guard (UAT 2026-09-20): merge only segments of
-        // comparable size. `eligible` is sorted ascending, so once a segment
-        // is larger than every segment gathered so far, so is every remaining
-        // one — stop, rather than rewrite a large segment over and over just
-        // to absorb a few tiny newcomers (301.9 GB written for a 565 MB index).
-        if !selected.is_empty() && docs > selected_docs {
-            break;
+        if selected.len() >= config.min_segments {
+            return vec![MergeCandidate(selected)];
         }
-        let Some(next_docs) = selected_docs.checked_add(docs) else {
-            break;
-        };
-        if next_docs > config.max_candidate_total_docs {
-            continue;
-        }
-        selected.push(segment.id());
-        selected_docs = next_docs;
     }
-    if selected.len() < config.min_segments {
-        return Vec::new();
-    }
-    vec![MergeCandidate(selected)]
+    Vec::new()
 }
 
 impl MergePolicy for BoundedSegmentMergePolicy {
@@ -1259,6 +1281,153 @@ mod merge_policy_tests {
         let candidates = bounded_merge_candidates(&metas, MergePolicyConfig::default());
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].0.len(), 4, "four equal-sized segments merge");
+    }
+
+    #[test]
+    fn segment_tier_boundaries_are_geometric() {
+        // floor(log2): each tier doubles the doc-count range. These exact
+        // boundaries drive the merge-comparability guard.
+        assert_eq!(segment_tier(1), 0);
+        assert_eq!(segment_tier(2), 1);
+        assert_eq!(segment_tier(3), 1);
+        assert_eq!(segment_tier(4), 2);
+        assert_eq!(segment_tier(7), 2);
+        assert_eq!(segment_tier(8), 3);
+        assert_eq!(segment_tier(63), 5);
+        assert_eq!(segment_tier(64), 6);
+        assert_eq!(segment_tier(127), 6);
+        assert_eq!(segment_tier(128), 7);
+        assert_eq!(segment_tier(u32::MAX), 31);
+        // 0-doc segment (admitted by the max_candidate_docs filter): saturates
+        // to the smallest tier instead of underflowing.
+        assert_eq!(segment_tier(0), 0);
+    }
+
+    #[test]
+    fn merge_policy_same_tier_merge_survives_delete_heavy_interleave() {
+        // Audit 2026-09-21: sorting by `merge_priority` alone puts ALL
+        // delete-heavy segments before ALL normal ones. With three same-tier
+        // (tier 5) normals plus one delete-heavy tier-5 segment, the shared
+        // tier gets split across the dh/normal group boundary: a higher-tier
+        // delete-heavy segment sitting between them hoists the dh run apart,
+        // so neither half reaches `min_segments` and merging silently stops —
+        // the same regression class as the original UAT bug. Grouping by tier
+        // first keeps the whole tier contiguous (delete-heavy secondary for
+        // tombstone reclamation inside the tier).
+        let (schema, holder) = build_schema();
+        let index = Index::create_in_ram(schema);
+        register_tokenizers(&index);
+        let mut writer = index.writer_with_num_threads(1, 15 * 1024 * 1024).unwrap();
+        writer.set_merge_policy(Box::new(NoMergePolicy));
+        // Delete-heavy tier-5 segment: 40 live docs (60 added, 20 deleted).
+        for d in 0..60u32 {
+            add_doc(&mut writer, &holder, u64::from(d));
+        }
+        writer.commit().unwrap();
+        for d in 40..60u32 {
+            writer.delete_term(Term::from_field_u64(holder.object_id, u64::from(d)));
+        }
+        writer.commit().unwrap();
+        // A HIGHER-tier delete-heavy segment (tier 7: 200 live, 300 added,
+        // 100 deleted) — in a merge_priority-only sort this lands between
+        // the tier-5 dh segment and the tier-5 normals, splitting the tier.
+        for d in 0..300u32 {
+            add_doc(&mut writer, &holder, u64::from(10_000 + d));
+        }
+        writer.commit().unwrap();
+        for d in 200..300u32 {
+            writer.delete_term(Term::from_field_u64(
+                holder.object_id,
+                u64::from(10_000 + d),
+            ));
+        }
+        writer.commit().unwrap();
+        // Three normal tier-5 segments of 40 docs each.
+        for seg in 1..4u32 {
+            for d in 0..40u32 {
+                add_doc(&mut writer, &holder, u64::from(seg * 1000 + d));
+            }
+            writer.commit().unwrap();
+        }
+        let metas = index.searchable_segment_metas().unwrap();
+        let tier5_dh = metas
+            .iter()
+            .find(|segment| segment.has_deletes() && (32..=63).contains(&segment.num_docs()))
+            .expect("tier-5 delete-heavy segment");
+        let high_dh = metas
+            .iter()
+            .find(|segment| segment.has_deletes() && segment.num_docs() > 63)
+            .expect("higher-tier delete-heavy segment");
+        let candidates = bounded_merge_candidates(
+            &metas,
+            MergePolicyConfig {
+                min_segments: 4,
+                max_candidate_segments: 5,
+                max_candidate_docs: 1_000,
+                max_candidate_total_docs: 10_000,
+            },
+        );
+        // min_segments = 4: an old merge_priority-only sort splits tier 5
+        // into [dh] and [3 normals], both < 4 → nothing merges. The tier-
+        // first grouping keeps all four tier-5 segments contiguous → one
+        // merge of four.
+        assert_eq!(
+            candidates.len(),
+            1,
+            "same-tier merge must survive the interleave"
+        );
+        assert_eq!(
+            candidates[0].0.len(),
+            4,
+            "all four tier-5 segments, dh included"
+        );
+        let ids: std::collections::HashSet<_> = candidates[0].0.iter().copied().collect();
+        assert!(
+            ids.contains(&tier5_dh.id()),
+            "the tier-5 delete-heavy segment must join the tier-5 merge"
+        );
+        assert!(
+            !ids.contains(&high_dh.id()),
+            "the higher-tier delete-heavy segment must not join the tier-5 merge"
+        );
+    }
+
+    #[test]
+    fn merge_policy_merges_uneven_but_same_tier_segments() {
+        // UAT 2026-09-21 regression: the cumulative-sum guard compared the
+        // ascending second segment against the running sum, so a sequence of
+        // DIFFERENT-sized small segments (the real ingest pattern) never
+        // merged — the index grew to hundreds of segments. Same-tier (same
+        // floor(log2)) segments of varying sizes must still combine.
+        let (schema, holder) = build_schema();
+        let index = Index::create_in_ram(schema);
+        register_tokenizers(&index);
+        let mut writer = index.writer_with_num_threads(1, 15 * 1024 * 1024).unwrap();
+        writer.set_merge_policy(Box::new(NoMergePolicy));
+        // Six segments of distinct sizes that share a size tier (floor(log2)):
+        // 64..=127 -> tier 6.
+        for (seg, size) in [70u32, 80, 90, 100, 110, 120].into_iter().enumerate() {
+            for d in 0..size {
+                add_doc(&mut writer, &holder, u64::from(seg as u32 * 1000 + d));
+            }
+            writer.commit().unwrap();
+        }
+        let metas = index.searchable_segment_metas().unwrap();
+        let candidates = bounded_merge_candidates(&metas, MergePolicyConfig::default());
+        assert_eq!(candidates.len(), 1, "same-tier uneven segments merge");
+        assert_eq!(candidates[0].0.len(), 6, "all six same-tier segments");
+        // Every selected segment is in the same size tier.
+        let ids: std::collections::HashSet<_> = candidates[0].0.iter().copied().collect();
+        for meta in &metas {
+            if ids.contains(&meta.id()) {
+                assert!(
+                    (64..=127).contains(&meta.num_docs()),
+                    "selected segment {} has {} docs, outside tier 6",
+                    meta.id(),
+                    meta.num_docs()
+                );
+            }
+        }
     }
 }
 

@@ -18,6 +18,7 @@
 //! No destructive machinery lives here — grouping is evidence; removal is
 //! always a caller decision (doc §32).
 
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 use ps_engine_state::EngineStateStore;
@@ -125,9 +126,21 @@ impl ContentGroupCoordinator {
         Self::default()
     }
 
-    /// Applies flush-sized deltas under one lock scope. The RMW is
-    /// row-local and deltas are bounded by the ingest chunk, so root
-    /// runtimes contend negligibly.
+    /// Applies flush-sized deltas under one lock scope. The whole delta
+    /// batch is aggregated in memory (per content group, read-modify-write
+    /// applied once per row) and flushed as a single `put_batch` plus a
+    /// single `remove_batch`, instead of one store transaction per delta.
+    ///
+    /// A flush of N joins therefore costs a constant number of store
+    /// transactions instead of N, removing the per-file COW write
+    /// amplification of the redb backend (a one-key transaction rewrites
+    /// the whole B-tree path). The aggregate is bounded by the ingest
+    /// chunk (deltas are already held in memory at this point), so the
+    /// transient working set here is the same order as the deltas.
+    ///
+    /// Failure semantics are preserved per group: a group whose row cannot
+    /// be read is skipped for joins and fail-closed for leaves, exactly as
+    /// the previous per-delta path behaved.
     pub fn apply(&self, store: &dyn EngineStateStore, deltas: &[GroupDelta]) {
         if deltas.is_empty() {
             return;
@@ -136,74 +149,137 @@ impl ContentGroupCoordinator {
             .write_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let mut groups: HashMap<Hash, WorkingGroup> = HashMap::new();
+        // Per-object_id final pointer intent: Some(hash) installs the
+        // reverse pointer, None removes it. Later deltas for the same
+        // object overwrite earlier ones (leave-then-join re-hash lands on
+        // the new hash), mirroring the last-write-wins store order.
+        let mut pointer_final: HashMap<u64, Option<Hash>> = HashMap::new();
+
         for delta in deltas {
-            if let Err(e) = match delta {
-                GroupDelta::Join(confirmed) => apply_join(store, confirmed),
-                GroupDelta::Leave { hash, member } => apply_leave(store, hash, *member),
-            } {
-                tracing::debug!(error = %e, "content group update skipped");
+            match delta {
+                GroupDelta::Join(confirmed) => {
+                    let group = groups
+                        .entry(confirmed.hash)
+                        .or_insert_with(|| WorkingGroup::load(store, &confirmed.hash));
+                    if group.failed {
+                        // Unreadable row: the join is skipped and the
+                        // pointer is not installed (matches the per-delta
+                        // path, which propagated the read error).
+                        continue;
+                    }
+                    group.apply_join(confirmed);
+                    pointer_final.insert(confirmed.member.1, Some(confirmed.hash));
+                }
+                GroupDelta::Leave { hash, member } => {
+                    pointer_final.insert(member.1, None);
+                    let group = groups
+                        .entry(*hash)
+                        .or_insert_with(|| WorkingGroup::load(store, hash));
+                    if group.failed {
+                        // Fail-closed: keep the aggregate untouched, clear
+                        // the stale pointer (matches the per-delta path).
+                        continue;
+                    }
+                    group.apply_leave(*member);
+                }
             }
+        }
+
+        let mut puts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut removes: Vec<Vec<u8>> = Vec::new();
+        for (hash, group) in &groups {
+            if group.failed {
+                continue;
+            }
+            if !group.mutated {
+                // Row untouched (re-join of a known member, or a leave of
+                // a member the group never recorded): nothing to write.
+                continue;
+            }
+            let group_key = content_group_key(hash);
+            if group.row.members.is_empty() {
+                removes.push(group_key);
+            } else {
+                puts.push((group_key, group.row.encode()));
+            }
+        }
+        for (object_id, final_hash) in &pointer_final {
+            match final_hash {
+                Some(hash) => puts.push((member_pointer_key(*object_id), hash.to_vec())),
+                None => removes.push(member_pointer_key(*object_id)),
+            }
+        }
+        if !puts.is_empty()
+            && let Err(e) = store.put_batch(&puts)
+        {
+            tracing::debug!(error = %e, "content group update skipped");
+        }
+        if !removes.is_empty()
+            && let Err(e) = store.remove_batch(&removes)
+        {
+            tracing::debug!(error = %e, "content group update skipped");
         }
     }
 }
 
-fn apply_join(store: &dyn EngineStateStore, confirmed: &ConfirmedMember) -> Result<(), String> {
-    let group_key = content_group_key(&confirmed.hash);
-    let mut row = read_row(store, &group_key)?;
-    let pointer = (
-        member_pointer_key(confirmed.member.1),
-        confirmed.hash.to_vec(),
-    );
-    let batch = if row.members.contains(&confirmed.member) {
-        // Re-scan of an already-grouped member: nothing to change in the
-        // row, but repair the pointer row if a past crash dropped it.
-        vec![(pointer.0, pointer.1)]
-    } else if row.members.len() >= CONTENT_GROUP_MAX_MEMBERS {
-        // Saturated: keep the pointer (fold still collapses this hit) and
-        // make the oversize claim honest instead of fabricating a number.
-        row.overflow = true;
-        vec![(group_key, row.encode()), pointer]
-    } else {
-        row.members.push(confirmed.member);
-        vec![(group_key, row.encode()), pointer]
-    };
-    store.put_batch(&batch).map_err(|e| e.to_string())
+/// In-memory working copy of one content group row for one delta batch.
+/// Rows are read from the store once on first touch; every delta touching
+/// the row applies to this copy, and the final state is written back once.
+struct WorkingGroup {
+    row: ContentGroupRow,
+    /// Row could not be read (store error or corrupt bytes).
+    failed: bool,
+    /// Row content actually changed; false means the store row is
+    /// byte-identical to what is already there and needs no write.
+    mutated: bool,
 }
 
-fn apply_leave(store: &dyn EngineStateStore, hash: &Hash, member: MemberId) -> Result<(), String> {
-    let group_key = content_group_key(hash);
-    let pointer_key = member_pointer_key(member.1);
-    match read_row(store, &group_key) {
-        Ok(row) => {
-            if !row.members.contains(&member) {
-                // Group may never have recorded this member (saturated
-                // join, or a previous crash) — the pointer still must go.
-                store
-                    .remove_batch(&[pointer_key])
-                    .map_err(|e| e.to_string())?;
-                return Ok(());
-            }
-            let mut next = row.clone();
-            next.members.retain(|candidate| *candidate != member);
-            next.overflow = next.overflow && next.members.len() >= CONTENT_GROUP_MAX_MEMBERS;
-            if next.members.is_empty() {
-                store
-                    .remove_batch(&[group_key, pointer_key])
-                    .map_err(|e| e.to_string())
-            } else {
-                store
-                    .put_batch(&[(group_key, next.encode())])
-                    .and(store.remove_batch(&[pointer_key]))
-                    .map_err(|e| e.to_string())
-            }
+impl WorkingGroup {
+    fn load(store: &dyn EngineStateStore, hash: &Hash) -> Self {
+        match read_row(store, &content_group_key(hash)) {
+            Ok(row) => Self {
+                row,
+                failed: false,
+                mutated: false,
+            },
+            Err(_) => Self {
+                row: ContentGroupRow::default(),
+                failed: true,
+                mutated: false,
+            },
         }
-        Err(_) => {
-            // Unreadable row: leave the aggregate alone (fail-closed for
-            // reads elsewhere), clear the stale pointer.
-            store
-                .remove_batch(&[pointer_key])
-                .map_err(|e| e.to_string())
+    }
+
+    fn apply_join(&mut self, confirmed: &ConfirmedMember) {
+        if self.row.members.contains(&confirmed.member) {
+            // Re-scan of an already-grouped member: nothing to change in
+            // the row (pointer repair is recorded by the caller).
+            return;
         }
+        self.mutated = true;
+        if self.row.members.len() >= CONTENT_GROUP_MAX_MEMBERS {
+            // Saturated: keep the pointer (fold still collapses this hit)
+            // and make the oversize claim honest instead of fabricating a
+            // number.
+            self.row.overflow = true;
+            return;
+        }
+        self.row.members.push(confirmed.member);
+    }
+
+    fn apply_leave(&mut self, member: MemberId) {
+        if !self.row.members.contains(&member) {
+            // Group may never have recorded this member (saturated join,
+            // or a previous crash) — the pointer removal is recorded by
+            // the caller.
+            return;
+        }
+        self.mutated = true;
+        self.row.members.retain(|candidate| *candidate != member);
+        self.row.overflow =
+            self.row.overflow && self.row.members.len() >= CONTENT_GROUP_MAX_MEMBERS;
     }
 }
 

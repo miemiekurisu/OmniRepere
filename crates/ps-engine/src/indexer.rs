@@ -36,11 +36,22 @@ use crate::state::{
 use crate::truncate_utf8;
 use ps_model::TextEmbedder as _;
 
-/// Raised 2_000 -> 8_000 (UAT 2026-09-20 write amplification): fewer, larger
-/// commits mean fewer tiny segments and fewer redb transactions per ingest;
-/// still bounded by `DEFAULT_EXTRACT_BUDGET_BYTES` for content-body RAM.
-pub const DEFAULT_INGEST_CHUNK_OPS: usize = 8_000;
-pub const DEFAULT_EXTRACT_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+/// Raised 8_000 -> 40_000 (UAT 2026-09-21): with `MAX_BATCH_OPS` raised to
+/// match, each ingest flush accumulates far more ops before the forced
+/// Tantivy commit, producing fewer, larger segments and cutting the
+/// commit-driven write amplification that left 92% of written bytes as
+/// never-surviving tiny segments. Still bounded by
+/// `DEFAULT_EXTRACT_BUDGET_BYTES` for content-body RAM.
+pub const DEFAULT_INGEST_CHUNK_OPS: usize = 40_000;
+/// Raised 64 MiB -> 512 MiB (UAT 2026-09-21): the extracted-body budget is
+/// the real flush trigger for large Office/PDF files, and 64 MiB tripped
+/// after only a few documents — the direct cause of ~800-doc segments and
+/// ~33s commit churn. 512 MiB keeps the flush coarse enough for real
+/// segments while staying a hard, bounded RAM ceiling per ingest pass
+/// (index commit precedes the EngineState checkpoint, so a crash mid-pass
+/// simply re-scans the un-committed remainder — no data loss, no
+/// double-commit).
+pub const DEFAULT_EXTRACT_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
 /// Upsert plans before an apply_upserts pass counts as mass indexing for
 /// the OCR tier hint (see OcrBatchGuard).
 const OCR_BATCH_MIN: usize = 32;

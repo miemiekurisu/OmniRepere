@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 
 use ps_search::ObjectId;
 use ps_search::backend::{
-    FieldFilter, IndexOp, LexicalError, LexicalField, LexicalRequest, MAX_TOP_K, SearchBackend,
-    SearchDoc,
+    FieldFilter, IndexOp, LexicalError, LexicalField, LexicalRequest, MAX_BATCH_OPS, MAX_TOP_K,
+    SearchBackend, SearchDoc,
 };
 use ps_search::memory_backend::MemoryBackend;
 use ps_search::tantivy_backend::TantivyBackend;
@@ -319,7 +319,7 @@ fn point_get_returns_stored_fields_and_missing_is_none<B: SearchBackend>(
 
 fn batch_too_large_rejected<B: SearchBackend>(open: fn(&Path) -> Result<B, LexicalError>) {
     let backend = open(&unique_test_dir("s-batch")).unwrap();
-    let ops = vec![IndexOp::Delete(ObjectId(1)); 10_001];
+    let ops = vec![IndexOp::Delete(ObjectId(1)); MAX_BATCH_OPS + 1];
     assert!(matches!(
         backend.apply_batch(&ops),
         Err(LexicalError::BatchTooLarge(_))

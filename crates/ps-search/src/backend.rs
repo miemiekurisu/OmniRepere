@@ -9,7 +9,12 @@ use crate::{ObjectId, SegmentId};
 /// Hard caps the contract enforces on every backend (resource bounds, doc §6).
 pub const MAX_QUERY_LEN: usize = 4096;
 pub const MAX_TOP_K: usize = 10_000;
-pub const MAX_BATCH_OPS: usize = 10_000;
+/// Max ops per `apply_batch`. Raised 10k -> 40k (UAT 2026-09-21): ingest
+/// chunks are clamped to this value and each batch forces a Tantivy commit,
+/// so the old 10k cap kept segments tiny (~800 docs) and 92% of written
+/// bytes never survived to the final index. A larger batch grows fewer,
+/// larger segments and cuts commit-driven write amplification.
+pub const MAX_BATCH_OPS: usize = 40_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LexicalField {
