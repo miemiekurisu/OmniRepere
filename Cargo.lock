@@ -4628,6 +4628,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ps-eval"
+version = "0.1.0"
+
+[[package]]
 name = "ps-exec"
 version = "0.1.0"
 dependencies = [
@@ -4744,6 +4748,7 @@ version = "0.1.0"
 dependencies = [
  "process-wrap",
  "ps-config",
+ "ps-eval",
  "ps-ipc",
 ]
 

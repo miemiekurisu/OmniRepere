@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/ps-domain",
+    "crates/ps-eval",
     "crates/ps-config",
     "crates/ps-exec",
     "crates/ps-ipc",
