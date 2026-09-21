@@ -101,6 +101,14 @@ pub fn judgment_set_v1() -> EvalCase {
             content: "quarterly report quarterly report quarterly report",
         },
         FixtureFile {
+            rel_path: "reports/quarterly brief.txt",
+            content: "brief status notes",
+        },
+        FixtureFile {
+            rel_path: "reports/deep body.txt",
+            content: "quarterly figures figures figures report details",
+        },
+        FixtureFile {
             rel_path: "reports/meeting notes.txt",
             content: "quarterly report discussion notes",
         },
@@ -140,12 +148,15 @@ pub fn judgment_set_v1() -> EvalCase {
         Judgment {
             query: "quarterly",
             // Every fixture carrying the term anywhere (name, body or
-            // path segment) is relevant.
+            // path segment) is relevant. k=5 caps the window, so the
+            // weakest content-only row (deep body.txt) is judged
+            // separately by the `figures` query instead.
             relevant: &[
                 "quarterly report.txt",
                 "meeting notes.txt",
                 "Q3 summary.txt",
                 "plan.md",
+                "quarterly brief.txt",
             ],
         },
         Judgment {
@@ -162,13 +173,27 @@ pub fn judgment_set_v1() -> EvalCase {
         },
         Judgment {
             query: "quar",
-            // Prefix evidence: the name of the report and the path segment
-            // `quarterly/` under which plan.md lives.
-            relevant: &["quarterly report.txt", "plan.md"],
+            // Prefix evidence: the name of the report, the path segment
+            // `quarterly/` under which plan.md lives, and the name of the
+            // brief (content-only deep body.txt is covered by `figures`).
+            relevant: &["quarterly report.txt", "plan.md", "quarterly brief.txt"],
         },
         Judgment {
             query: "plan",
             relevant: &["plan.md"],
+        },
+        Judgment {
+            query: "figures",
+            // Content-only evidence: the term lives solely in deep
+            // body.txt's body, never in any name or path (cross-plane
+            // coverage check for the RRF fusion).
+            relevant: &["deep body.txt"],
+        },
+        Judgment {
+            query: "brief",
+            // Name-first evidence: the term is in quarterly brief.txt's
+            // name (and body), and in no other fixture.
+            relevant: &["quarterly brief.txt"],
         },
     ];
     EvalCase { corpus, judgments }

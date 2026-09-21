@@ -752,9 +752,16 @@ pub fn set_ocr_dir_override(dir: PathBuf) -> bool {
 /// Vector-plane wall-clock budget: embed (~5-20ms) + FlatExact scan
 /// (streaming); generous so slow cold caches fail later, not louder.
 const VECTOR_DEADLINE_MS: u64 = 2_000;
-/// Vector-subplane weight: never outranks lexical evidence at equal
-/// strength (mirrors parent-fold 0.99 convention).
-const VECTOR_FUSE: f64 = 0.99;
+/// Reciprocal Rank Fusion constant (doc 附录 A.5.2): every plane
+/// contributes `1 / (RRF_K + rank)` (rank 1-based). Rank-based and
+/// scale-free, so per-plane BM25/similarity calibration is unnecessary.
+/// `k ≈ 60` per the literature; the value is a single tunable constant.
+const RRF_K: f64 = 60.0;
+
+/// One plane's RRF contribution for a 1-based rank.
+fn rrf_contribution(rank: usize) -> f64 {
+    1.0 / (RRF_K + rank as f64)
+}
 /// Semantic-similarity admission floor. Calibration window from the PoC
 /// corpus: irrelevant-pair baseline ~0.33-0.40, relevant ~0.50+; 0.45
 /// splits them. Batch 3B/3C recall GT corpus must re-calibrate this
@@ -2682,29 +2689,46 @@ impl Engine {
         self.check_cancel(cancel)?;
         let content_result = run(&self.content, content_request, fuzzy)?;
 
-        let mut merged: Vec<MergedHit> = Vec::new();
-        // Lexical rows (object plane, content plane) carry vector_only =
-        // false: the 4D rerank may use their display-name evidence. Vector-
-        // only rows stay `true` and are excluded inside rerank_merged
-        // (doc 附录 A.5.1: the flags were inverted here, so the name
-        // evidence weighting never fired in production).
-        for hit in &object_result.hits {
-            merged.push((
-                hit.object_id.0,
-                (hit.score, hit.name.clone(), hit.path.clone(), false),
-            ));
+        // A.5.2 RRF merge (doc 附录 A.5.2): each plane contributes
+        // 1/(RRF_K + rank) by its own ranking, instead of raw BM25 scores
+        // scaled by per-plane boost hacks. Object-plane rows carry their
+        // name/path; content-plane rows fold to their parent object and
+        // reuse the parent's best (front-most) rank, keeping display
+        // evidence from the object plane when both hit the same object.
+        let mut rrf: HashMap<u64, (f64, String, String)> = HashMap::with_capacity(
+            object_result
+                .hits
+                .len()
+                .saturating_add(content_result.hits.len()),
+        );
+        for (rank, hit) in object_result.hits.iter().enumerate() {
+            let contrib = rrf_contribution(rank + 1);
+            rrf.entry(hit.object_id.0)
+                .and_modify(|row| row.0 += contrib)
+                .or_insert_with(|| (contrib, hit.name.clone(), hit.path.clone()));
         }
-        for hit in &content_result.hits {
-            let parent = hit.parent.unwrap_or(hit.object_id);
-            if merged.iter().any(|(existing, _)| *existing == parent.0) {
-                continue;
-            }
-            // parent-weight slightly under object hits of equal score
-            merged.push((
-                parent.0,
-                (hit.score * 0.99, hit.name.clone(), hit.path.clone(), false),
-            ));
+        // Content plane: fold segments to their owning object; the best
+        // (front-most) segment decides the parent's rank and display.
+        let mut content_best: HashMap<u64, (usize, String, String)> =
+            HashMap::with_capacity(content_result.hits.len());
+        for (rank, hit) in content_result.hits.iter().enumerate() {
+            let parent = hit.parent.unwrap_or(hit.object_id).0;
+            content_best
+                .entry(parent)
+                .or_insert_with(|| (rank + 1, hit.name.clone(), hit.path.clone()));
         }
+        for (object_id, (rank, name, path)) in content_best {
+            let contrib = rrf_contribution(rank);
+            rrf.entry(object_id)
+                .and_modify(|row| row.0 += contrib)
+                .or_insert((contrib, name, path));
+        }
+        let mut merged: Vec<MergedHit> = rrf
+            .into_iter()
+            // Lexical rows carry vector_only = false: the 4D rerank may
+            // use their display-name evidence (doc 附录 A.5.1).
+            .map(|(id, (score, name, path))| (id, (score, name, path, false)))
+            .collect();
         merged.sort_by(|a, b| {
             b.1.0
                 .partial_cmp(&a.1.0)
@@ -2720,12 +2744,14 @@ impl Engine {
     }
 
     /// Semantic plane (search steps 5-8): BGE and M-CLIP recall fold in
-    /// under the anchor×VECTOR_FUSE rule; vector-only ids get
-    /// business/object-plane name backfill; ghosts are dropped. Runs
-    /// AFTER the lexical batch has shipped (§7A.3: the semantic merge
-    /// updates scores on stable keys, never rebuilds the lexical tail).
-    /// Cancellation-aware semantic merge; `Err` means cancelled and the
-    /// caller discards the whole result set (§8.3.1 semantics).
+    /// under the same RRF rule as the lexical planes (doc 附录 A.5.2) —
+    /// rank-based contributions, scale-free, no anchor/VECTOR_FUSE
+    /// calibration hacks. Vector-only ids get business/object-plane name
+    /// backfill; ghosts are dropped. Runs AFTER the lexical batch has
+    /// shipped (§7A.3: the semantic merge updates scores on stable keys,
+    /// never rebuilds the lexical tail). Cancellation-aware semantic
+    /// merge; `Err` means cancelled and the caller discards the whole
+    /// result set (§8.3.1 semantics).
     fn semantic_fusion_with_cancel(
         &self,
         mut merged: Vec<MergedHit>,
@@ -2734,27 +2760,20 @@ impl Engine {
         cancel: Option<&Arc<AtomicBool>>,
     ) -> Result<Vec<MergedHit>, String> {
         // Vector plane fusion (Batch 3B/3C): semantic hits join under the
-        // lexical anchor so they can never outshine lexical evidence of
-        // equal strength (VECTOR_FUSE mirrors the parent-fold 0.99 rule).
+        // RRF rule so a top semantic hit cannot outshine equal-rank
+        // lexical evidence (scale-free by construction).
         // Failure/deadline here degrades to lexical-only (warn + continue).
         self.check_cancel(cancel)?;
         if let Some(vector_hits) = self.vector_search(query, top_k) {
-            let anchor = merged.iter().map(|m| m.1.0).fold(1.0f64, f64::max);
-            for hit in vector_hits {
-                let score = f64::from(hit.similarity) * anchor * VECTOR_FUSE;
+            for (rank, hit) in vector_hits.iter().enumerate() {
+                let contrib = rrf_contribution(rank + 1);
                 match merged.iter_mut().find(|(id, _)| *id == hit.object_id) {
-                    Some(existing) => {
-                        // boost in place but keep vector strictly beneath
-                        let new = score * VECTOR_FUSE.min(1.0);
-                        if new > existing.1.0 {
-                            existing.1.0 = new;
-                        }
-                    }
+                    Some(existing) => existing.1.0 += contrib,
                     None => {
                         // Vector-only BGE row: name/path empty, `true` so
                         // the 4D rerank never lends lexical evidence to it
                         // (doc 附录 A.5.1).
-                        merged.push((hit.object_id, (score, String::new(), String::new(), true)))
+                        merged.push((hit.object_id, (contrib, String::new(), String::new(), true)))
                     }
                 }
             }
@@ -2766,27 +2785,19 @@ impl Engine {
             });
             merged.truncate(top_k);
         }
-        // L2-CLIP image fusion (elected M-CLIP, ADR §1a): image-hit scores
-        // live on a different similarity scale than BGE's, so under the
-        // SAME anchor×VECTOR_FUSE rule they fold in as recall widening
-        // only — order discipline, not score competition (0.45 does not
-        // port across CLIP families; dedicated calibration follows).
+        // L2-CLIP image fusion (elected M-CLIP, ADR §1a): image hits fold
+        // in under the SAME RRF rule — recall widening by rank, order
+        // discipline kept (VECTOR_MIN_SIMILARITY still admits rows).
         self.check_cancel(cancel)?;
         if let Some(image_hits) = self.clip_image_search(query, top_k) {
-            let anchor = merged.iter().map(|m| m.1.0).fold(1.0f64, f64::max);
-            for hit in image_hits {
-                let score = f64::from(hit.similarity) * anchor * VECTOR_FUSE;
+            for (rank, hit) in image_hits.iter().enumerate() {
+                let contrib = rrf_contribution(rank + 1);
                 match merged.iter_mut().find(|(id, _)| *id == hit.object_id) {
-                    Some(existing) => {
-                        let new = score * VECTOR_FUSE.min(1.0);
-                        if new > existing.1.0 {
-                            existing.1.0 = new;
-                        }
-                    }
+                    Some(existing) => existing.1.0 += contrib,
                     None => {
                         // Vector-only CLIP row: same `true` discipline as
                         // the BGE lane (doc 附录 A.5.1).
-                        merged.push((hit.object_id, (score, String::new(), String::new(), true)))
+                        merged.push((hit.object_id, (contrib, String::new(), String::new(), true)))
                     }
                 }
             }
@@ -2859,8 +2870,8 @@ impl Engine {
         }
         // Batch 4D-v1: cheap deterministic rerank of the final fused window
         // (design: _tmp/audit/hierarchy-rerank/batch-plan.md). Vector-only
-        // rows are excluded inside rerank_merged to keep the VECTOR_FUSE
-        // discipline intact.
+        // rows are excluded inside rerank_merged: name matching is lexical
+        // evidence, and a semantic-recall row must not climb with it.
         let merged = rerank::rerank_merged(merged, query);
         Ok(merged)
     }
@@ -5871,6 +5882,19 @@ mod tests {
         assert_eq!(Engine::fold_fetch_k(0), 0);
         assert_eq!(Engine::fold_fetch_k(1), 4);
         assert_eq!(Engine::fold_fetch_k(ps_ipc::MAX_TOP_K), ps_ipc::MAX_TOP_K);
+
+        // A.5.2 RRF contribution: strictly decreasing in rank, anchored at
+        // 1/(RRF_K+1) for the top hit, finite for extreme ranks (the
+        // fusion loop only ever sees ranks inside the bounded fetch
+        // window, but the function must not overflow on any usize).
+        let top = rrf_contribution(1);
+        assert!((top - 1.0 / (RRF_K + 1.0)).abs() < 1e-12, "{top}");
+        assert!(rrf_contribution(2) < top, "decreasing in rank");
+        assert!(rrf_contribution(usize::MAX) > 0.0, "finite at usize::MAX");
+        assert!(
+            rrf_contribution(usize::MAX) < 1e-18,
+            "vanishes far out (usize::MAX ~ 1.8e19)"
+        );
         assert_eq!(
             Engine::group_duplicate_count(&content_group::ContentGroupRow::default()),
             0
