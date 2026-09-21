@@ -109,6 +109,14 @@ pub fn judgment_set_v1() -> EvalCase {
             content: "quarterly figures figures figures report details",
         },
         FixtureFile {
+            rel_path: "reports/meeting report.txt",
+            content: "meeting report for the week",
+        },
+        FixtureFile {
+            rel_path: "reports/report meeting.txt",
+            content: "notes from the meeting",
+        },
+        FixtureFile {
             rel_path: "reports/meeting notes.txt",
             content: "quarterly report discussion notes",
         },
@@ -140,10 +148,12 @@ pub fn judgment_set_v1() -> EvalCase {
     let judgments = vec![
         Judgment {
             query: "quarterly report",
-            // The contiguous phrase lives in the name and in the body of
-            // meeting notes; a path that merely contains "quarterly" does
-            // not satisfy the phrase judgment.
-            relevant: &["quarterly report.txt", "meeting notes.txt"],
+            // A.5.3 AND-of-terms widens recall to every doc carrying both
+            // terms (contiguous phrase outranks the loose AND, so the
+            // contiguous fixture still leads). deep body.txt holds both
+            // words non-contiguously and is judged relevant at the lower
+            // rung of the proximity ladder.
+            relevant: &["quarterly report.txt", "meeting notes.txt", "deep body.txt"],
         },
         Judgment {
             query: "quarterly",
@@ -181,6 +191,13 @@ pub fn judgment_set_v1() -> EvalCase {
         Judgment {
             query: "plan",
             relevant: &["plan.md"],
+        },
+        Judgment {
+            query: "meeting report",
+            // A.5.3 proximity ladder: both fixtures carry both terms, but
+            // the contiguous phrase (meeting report.txt) must rank above
+            // the inverted form (report meeting.txt).
+            relevant: &["meeting report.txt", "report meeting.txt"],
         },
         Judgment {
             query: "figures",

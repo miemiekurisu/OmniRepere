@@ -35,8 +35,9 @@ use tantivy::tokenizer::{
 use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, Term};
 
 use crate::backend::{
-    CommitToken, CompactBudget, IndexOp, LexicalError, LexicalField, LexicalHit, LexicalRequest,
-    LexicalResult, LexicalTopK, MAX_BATCH_OPS, MAX_TOP_K, SearchBackend, SearchDoc, SearchStats,
+    AND_TERMS_PHRASE_BOOST, CommitToken, CompactBudget, IndexOp, LexicalError, LexicalField,
+    LexicalHit, LexicalRequest, LexicalResult, LexicalTopK, MAX_BATCH_OPS, MAX_TOP_K,
+    SearchBackend, SearchDoc, SearchStats,
 };
 use crate::memory_backend::tokenize;
 use crate::{ObjectId, SegmentId};
@@ -463,6 +464,38 @@ fn field_clause(
             ]
                 as Vec<(Occur, Box<dyn Query>)>)),
         },
+        _ if request.and_terms && tokens.iter().all(|t| t.is_ascii()) => {
+            // A.5.3 AND-of-terms (doc 附录 A.5.3): every token must match
+            // in the field, with the contiguous phrase boosted on top —
+            // "annual report" now also hits "annual quarterly report"
+            // (recall) while the contiguous form outranks it (precision
+            // ladder). AND uses the exact word token per field: the ngram
+            // flank is deliberately NOT consulted here, otherwise path
+            // segments like `reports/` would satisfy `report` via
+            // substring and flood the AND set with near-misses. Extension
+            // is a raw single-value field: no term-AND.
+            match field {
+                LexicalField::Extension => return None,
+                LexicalField::Name
+                | LexicalField::Path
+                | LexicalField::Body
+                | LexicalField::Section => {
+                    let mut clauses: Vec<(Occur, Box<dyn Query>)> =
+                        Vec::with_capacity(tokens.len() + 1);
+                    for token in tokens {
+                        clauses.push((Occur::Must, term_query(word_field, token)));
+                    }
+                    clauses.push((
+                        Occur::Should,
+                        Box::new(BoostQuery::new(
+                            phrase_query(word_field, tokens),
+                            AND_TERMS_PHRASE_BOOST as f32,
+                        )),
+                    ));
+                    Box::new(BooleanQuery::new(clauses))
+                }
+            }
+        }
         _ if has_non_ascii(tokens) => {
             // Loose substring rule (ADR-SEARCH-001): concatenated tokens
             // over the ngram flank; body indexes per-CJK-char tokens, so

@@ -57,6 +57,7 @@ fn writer_commit_visible_to_read_only_mirror() {
         top_k: 10,
         boosts: HashMap::new(),
         filters: Vec::new(),
+        and_terms: false,
     };
     let topk = mirror.search(&request).expect("mirror search");
     assert!(
@@ -85,6 +86,7 @@ fn writer_commit_visible_to_read_only_mirror() {
         top_k: 10,
         boosts: HashMap::new(),
         filters: Vec::new(),
+        and_terms: false,
     };
     let topk2 = mirror.search(&request2).expect("mirror search 2");
     assert!(
@@ -113,6 +115,7 @@ fn read_only_or_empty_missing_dir_opens_empty_ram_mirror() {
         top_k: 10,
         boosts: HashMap::new(),
         filters: Vec::new(),
+        and_terms: false,
     };
     let topk = backend.search(&request).expect("search on empty mirror");
     assert_eq!(topk.hits.len(), 0, "no mirror dir => nothing indexed");
@@ -148,6 +151,7 @@ fn empty_ram_mirror_answers_cjk_query_like_disk_mirror() {
         top_k: 10,
         boosts: HashMap::new(),
         filters: Vec::new(),
+        and_terms: false,
     };
     let hits = ram.search(&request).expect("cjk query on ram mirror");
     assert_eq!(hits.hits.len(), 0, "empty mirror: no hits, no error");
@@ -170,6 +174,7 @@ fn fallback_then_ingest_then_reopen_sees_commit() {
         top_k: 10,
         boosts: HashMap::new(),
         filters: Vec::new(),
+        and_terms: false,
     };
     assert_eq!(
         cold.search(&request).expect("cold search").hits.len(),
@@ -210,6 +215,7 @@ fn read_only_or_empty_existing_dir_sees_later_commit() {
         top_k: 10,
         boosts: HashMap::new(),
         filters: Vec::new(),
+        and_terms: false,
     };
     assert_eq!(mirror.search(&request).expect("first search").hits.len(), 0);
     let mut fields = HashMap::new();
@@ -242,6 +248,7 @@ fn read_only_or_empty_existing_empty_dir_opens_empty_ram_mirror() {
         top_k: 10,
         boosts: HashMap::new(),
         filters: Vec::new(),
+        and_terms: false,
     };
     assert_eq!(
         backend.search(&request).expect("empty search").hits.len(),

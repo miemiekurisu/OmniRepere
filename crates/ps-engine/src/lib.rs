@@ -2678,12 +2678,18 @@ impl Engine {
             top_k,
             boosts: object_boosts,
             filters: filters.to_vec(),
+            // A.5.3: AND-of-terms + phrase boost on the normal lexical
+            // pass (doc 附录 A.5.3). The fuzzy fallback reuses the same
+            // request but routes through `execute_fuzzy`, which never
+            // reads the flag, so its §37.3 fallback semantics are intact.
+            and_terms: true,
         };
         let content_request = LexicalRequest {
             query: query.to_owned(),
             top_k,
             boosts: content_boosts,
             filters: filters.to_vec(),
+            and_terms: true,
         };
         let object_result = run(&self.object, object_request, fuzzy)?;
         self.check_cancel(cancel)?;

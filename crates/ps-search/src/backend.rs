@@ -90,7 +90,18 @@ pub struct LexicalRequest {
     /// Field boost map; unlisted fields default to boost 1.0.
     pub boosts: HashMap<LexicalField, f64>,
     pub filters: Vec<FieldFilter>,
+    /// A.5.3 (doc 附录 A.5.3): for all-ASCII multi-token queries, turn each
+    /// field clause into AND-of-terms (every token must match) plus a
+    /// phrase/proximity boost on the contiguous window. Off by default;
+    /// eval-gated before promotion.
+    pub and_terms: bool,
 }
+
+/// A.5.3 phrase/proximity boost folded into the AND-of-terms clause: a
+/// contiguous-token match is boosted above the bare term-AND floor, giving
+/// the precision ladder the binary phrase previously lacked. Single
+/// tunable constant, shared by both backends (doc 附录 A.5.3).
+pub(crate) const AND_TERMS_PHRASE_BOOST: f64 = 2.0;
 
 #[derive(Debug, Clone)]
 pub struct LexicalHit {
@@ -271,11 +282,13 @@ mod tests {
             top_k: MAX_TOP_K,
             boosts: HashMap::new(),
             filters: Vec::new(),
+            and_terms: false,
         };
         assert!(request.validate().is_ok());
 
         let too_long = LexicalRequest {
             query: "x".repeat(MAX_QUERY_LEN + 1),
+            and_terms: false,
             ..request.clone()
         };
         assert!(
@@ -288,6 +301,7 @@ mod tests {
 
         let too_many = LexicalRequest {
             top_k: MAX_TOP_K + 1,
+            and_terms: false,
             ..request
         };
         assert!(
@@ -341,6 +355,7 @@ mod tests {
             top_k: 10,
             boosts: HashMap::new(),
             filters: Vec::new(),
+            and_terms: false,
         };
 
         let exact = DefaultFuzzyBackend.search(&request).unwrap();

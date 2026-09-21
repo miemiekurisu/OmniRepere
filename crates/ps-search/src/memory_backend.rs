@@ -9,9 +9,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{
     CommitToken, CompactBudget, IndexOp, LexicalField, LexicalHit, LexicalRequest, LexicalResult,
-    LexicalTopK, MAX_BATCH_OPS, SearchBackend, SearchDoc, SearchStats, backend::LexicalError,
+    LexicalTopK, MAX_BATCH_OPS, SearchBackend, SearchDoc, SearchStats,
 };
 use crate::ObjectId;
+use crate::backend::{AND_TERMS_PHRASE_BOOST, LexicalError};
 
 pub struct MemoryBackend {
     state: RwLock<State>,
@@ -114,7 +115,26 @@ impl MemoryBackend {
             };
             let text_lower = text.to_lowercase();
             let terms = tokenize(&text_lower);
-            let hit = if query_tokens.len() > 1 {
+            let hit = if request.and_terms
+                && query_tokens.len() > 1
+                && query_tokens.iter().all(|t| t.is_ascii())
+            {
+                // A.5.3 AND-of-terms: every token must match as an EXACT
+                // word token (mirroring the tantivy word-field AND; the
+                // prefix/substring flank is not consulted so `reports/`
+                // cannot satisfy `report`), and the contiguous phrase adds
+                // the proximity ladder on top.
+                let all_present = query_tokens.iter().all(|q| terms.iter().any(|t| t == q));
+                if all_present {
+                    matched.push(field);
+                    total += self_boost(request, field);
+                    if terms.windows(query_tokens.len()).any(|w| w == query_tokens) {
+                        total += self_boost(request, field) * AND_TERMS_PHRASE_BOOST;
+                    }
+                    continue;
+                }
+                false
+            } else if query_tokens.len() > 1 {
                 // phrase: contiguous TOKEN subsequence (separators invisible)
                 terms.windows(query_tokens.len()).any(|w| w == query_tokens)
             } else {

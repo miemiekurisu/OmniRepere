@@ -15,6 +15,7 @@ fn request(query: &str, top_k: usize) -> LexicalRequest {
         top_k,
         boosts: HashMap::new(),
         filters: Vec::new(),
+        and_terms: false,
     }
 }
 
@@ -87,6 +88,7 @@ fn assert_fuzzy_envelope<B: SearchBackend>(backend: &B) {
             field: LexicalField::Extension,
             value: "jpg".to_string(),
         }],
+        and_terms: false,
         ..request("personal-search-engin", 10)
     };
     let ruled = backend.search_fuzzy(&filtered).expect("filtered fuzzy");

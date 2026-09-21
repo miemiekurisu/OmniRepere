@@ -137,4 +137,17 @@ fn e2e_judgment_eval_baseline_gate() {
         Some("北京大学招生简章.txt"),
         "CJK name-exact must rank first: {pku:?}"
     );
+    // A.5.3 proximity ladder: the contiguous phrase must outrank the
+    // inverted form when both carry every token (AND-of-terms recall with
+    // phrase boost on top).
+    let mr = report
+        .per_query
+        .iter()
+        .find(|row| row.query == "meeting report")
+        .expect("meeting report judgment present");
+    assert_eq!(
+        mr.ranked.first().map(String::as_str),
+        Some("meeting report.txt"),
+        "contiguous phrase must rank first over inverted form: {mr:?}"
+    );
 }

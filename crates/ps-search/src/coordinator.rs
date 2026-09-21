@@ -176,6 +176,7 @@ mod tests {
             top_k: 10,
             boosts: HashMap::new(),
             filters: Vec::new(),
+            and_terms: false,
         }
     }
 

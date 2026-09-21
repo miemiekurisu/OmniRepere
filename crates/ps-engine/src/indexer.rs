@@ -3097,6 +3097,7 @@ mod tests {
             top_k: k,
             boosts: HashMap::new(),
             filters: Vec::new(),
+            and_terms: false,
         };
         indexer
             .object_backend
@@ -3111,6 +3112,7 @@ mod tests {
             top_k: k,
             boosts: HashMap::new(),
             filters: Vec::new(),
+            and_terms: false,
         };
         indexer
             .content_backend
@@ -3557,6 +3559,7 @@ mod tests {
             top_k: 10,
             boosts: HashMap::new(),
             filters: Vec::new(),
+            and_terms: false,
         };
         let hit = &indexer.content_backend.search(&request).unwrap().hits[0];
         assert_eq!(hit.parent, Some(ObjectId(obj_id)));
@@ -5138,6 +5141,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
                 top_k: 10,
                 boosts: HashMap::new(),
                 filters: Vec::new(),
+                and_terms: false,
             })
             .expect("content search")
             .hits;

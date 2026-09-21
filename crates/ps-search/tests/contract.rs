@@ -47,6 +47,7 @@ fn request(query: &str, top_k: usize) -> LexicalRequest {
         top_k,
         boosts: HashMap::new(),
         filters: Vec::new(),
+        and_terms: false,
     }
 }
 
@@ -149,6 +150,52 @@ fn phrase_requires_contiguous_text<B: SearchBackend>(open: fn(&Path) -> Result<B
     assert!(!ids.contains(&ObjectId(11)));
 }
 
+/// A.5.3 contract: with `and_terms` set, every token must be present
+/// (AND-of-terms recall) and the contiguous phrase must outrank the
+/// non-contiguous match (proximity ladder). Both backends must agree.
+fn and_terms_recall_and_phrase_ladder<B: SearchBackend>(
+    open: fn(&Path) -> Result<B, LexicalError>,
+) {
+    let backend = open(&unique_test_dir("s-andterms")).unwrap();
+    backend
+        .apply_batch(&[
+            IndexOp::Upsert(doc(
+                1,
+                &[(LexicalField::Name, "annual quarterly report.txt".into())],
+            )),
+            IndexOp::Upsert(doc(2, &[(LexicalField::Name, "annual report.txt".into())])),
+            // decoy: has one token but not both — must stay out
+            IndexOp::Upsert(doc(3, &[(LexicalField::Name, "annual budget.txt".into())])),
+            // body-only evidence, non-contiguous
+            IndexOp::Upsert(doc(
+                4,
+                &[
+                    (LexicalField::Name, "doc4.txt".into()),
+                    (LexicalField::Body, "annual figures report planning".into()),
+                ],
+            )),
+        ])
+        .unwrap();
+    let mut req = request("annual report", 10);
+    req.and_terms = true;
+    let hits = backend.search(&req).unwrap().hits;
+    let names: Vec<u64> = hits.iter().map(|h| h.object_id.0).collect();
+    // recall: annual quarterly report (id 1) and doc4 (id 4, body AND) join
+    assert!(
+        names.contains(&1) && names.contains(&4),
+        "AND-of-terms must recall non-contiguous matches, got {names:?}"
+    );
+    // decoy missing "report" stays out
+    assert!(
+        !names.contains(&3),
+        "AND must reject partial-token docs, got {names:?}"
+    );
+    // precision ladder: contiguous phrase (id 2) ranks above non-contiguous (id 1)
+    let rank2 = names.iter().position(|n| *n == 2).unwrap();
+    let rank1 = names.iter().position(|n| *n == 1).unwrap();
+    assert!(rank2 < rank1, "phrase must outrank AND-only, got {names:?}");
+}
+
 fn chinese_terms_hit<B: SearchBackend>(open: fn(&Path) -> Result<B, LexicalError>) {
     let backend = open(&unique_test_dir("s-chinese")).unwrap();
     backend
@@ -194,6 +241,7 @@ fn field_boost_orders_results<B: SearchBackend>(open: fn(&Path) -> Result<B, Lex
         top_k: 10,
         boosts,
         filters: Vec::new(),
+        and_terms: false,
     };
     let result = backend.search(&req).unwrap();
     assert_eq!(result.hits.len(), 2);
@@ -229,6 +277,7 @@ fn filters_cut_candidates<B: SearchBackend>(open: fn(&Path) -> Result<B, Lexical
             field: LexicalField::Extension,
             value: "png".into(),
         }],
+        and_terms: false,
     };
     let result = backend.search(&req).unwrap();
     assert_eq!(result.hits.len(), 1);
@@ -650,6 +699,11 @@ macro_rules! contract_suite {
             #[test]
             fn phrase_requires_contiguous_text() {
                 super::phrase_requires_contiguous_text::<$backend>(<$backend>::open);
+            }
+
+            #[test]
+            fn and_terms_recall_and_phrase_ladder() {
+                super::and_terms_recall_and_phrase_ladder::<$backend>(<$backend>::open);
             }
 
             #[test]

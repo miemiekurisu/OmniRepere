@@ -14,6 +14,7 @@ fn request(query: &str, top_k: usize) -> LexicalRequest {
         top_k,
         boosts: HashMap::new(),
         filters: Vec::new(),
+        and_terms: false,
     }
 }
 
