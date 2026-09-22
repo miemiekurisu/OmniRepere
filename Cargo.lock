@@ -4601,6 +4601,7 @@ dependencies = [
  "crc32fast",
  "encoding_rs",
  "flate2",
+ "image",
  "lopdf",
  "ps-asr",
  "ps-business",

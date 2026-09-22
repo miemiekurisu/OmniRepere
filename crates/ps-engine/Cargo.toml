@@ -24,6 +24,9 @@ ps-media.workspace = true
 ps-asr = { path = "../ps-asr" }
 ps-concepts = { path = "../ps-concepts" }
 encoding_rs = "0.8"
+# Tier-0 scanned-PDF OCR (doc §28): decode a DCTDecode page JPEG to RGB with
+# the same image crate the photo lane uses; jpeg feature only, no extra codecs.
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 
 [dev-dependencies]
 ps-media = { workspace = true, features = ["test-support"] }

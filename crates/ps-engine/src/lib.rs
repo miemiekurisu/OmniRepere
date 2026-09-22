@@ -330,14 +330,20 @@ mod sherpa_runtime_probe_tests {
     #[test]
     fn absent_when_only_wrong_platform_lib_exists() {
         let dir = scratch("miss");
-        let wrong = if cfg!(windows) { "libsherpa-onnx-c-api.so" } else { "sherpa-onnx-c-api.dll" };
+        let wrong = if cfg!(windows) {
+            "libsherpa-onnx-c-api.so"
+        } else {
+            "sherpa-onnx-c-api.dll"
+        };
         std::fs::write(dir.join(wrong), b"stub").unwrap();
         assert!(!sherpa_runtime_present(&dir));
     }
 
     #[test]
     fn absent_when_dir_missing() {
-        assert!(!sherpa_runtime_present(std::path::Path::new("/no/such/sherpa/dir")));
+        assert!(!sherpa_runtime_present(std::path::Path::new(
+            "/no/such/sherpa/dir"
+        )));
     }
 }
 

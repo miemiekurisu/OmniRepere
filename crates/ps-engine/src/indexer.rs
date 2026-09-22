@@ -17,6 +17,7 @@
 //! memory proportional to ScanLimits.max_files row tuples (~60 B each).
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1896,26 +1897,33 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             }
         };
 
+        let mut segments: Vec<LaneSeg> = extracted
+            .segments
+            .iter()
+            .zip(
+                extracted
+                    .sections
+                    .iter()
+                    .chain(std::iter::repeat(&String::new())),
+            )
+            .map(|(text, section)| LaneSeg {
+                section: section.clone(),
+                text: text.clone(),
+            })
+            .collect();
+        // Scanned PDF (doc §28 Tier 0): when the born-digital text lane came up
+        // EMPTY, OCR the page scans through the SAME photo OCR pipeline. A
+        // text-layer-present PDF short-circuits right here (no OCR paid).
+        if segments.is_empty() && ext == "pdf" {
+            segments = self.scanned_pdf_segments(plan);
+        }
         let out = self.segment_docs_tail(
             plan,
             &object_doc,
             &mut content_ops,
             &metadata_record,
             old_seg_count,
-            &extracted
-                .segments
-                .iter()
-                .zip(
-                    extracted
-                        .sections
-                        .iter()
-                        .chain(std::iter::repeat(&String::new())),
-                )
-                .map(|(text, section)| LaneSeg {
-                    section: section.clone(),
-                    text: text.clone(),
-                })
-                .collect::<Vec<_>>(),
+            &segments,
             None,
         );
         (out.0, out.1, out.2, out.3, out.4, None, None, Vec::new())
@@ -2138,6 +2146,89 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             Vec::new()
         };
         (ocr_segs, concept_segs, caption_segs, concept_rows)
+    }
+
+    /// Scanned-PDF OCR lane (doc §28 Tier 0, zero renderer / zero new native
+    /// deps): pulls each page's DCTDecode JPEG (pure lopdf stream extract),
+    /// decodes it to a bounded RGB plane with the same `image` crate the photo
+    /// lane uses, and reuses the OCR tier pick + `ocr_body_admitted` floor.
+    /// Only called for a PDF whose born-digital text lane came up EMPTY, so a
+    /// text-layer-present file short-circuits upstream. Every failure degrades
+    /// that page (and a missing/gated plane the whole file) to metadata-only;
+    /// pages are bounded by `PDF_MAX_PAGES`, each image by
+    /// `PDF_IMAGE_BUDGET_BYTES`, each decode by the photo pixel cap.
+    fn scanned_pdf_segments(&self, plan: &PlanUpsert) -> Vec<LaneSeg> {
+        let plane = match self.analysis_plane_snapshot() {
+            Some(plane) if self.config.ocr && plane.ocr.is_some() => plane,
+            _ => return Vec::new(),
+        };
+        let max_file_bytes = self.config.content.max_file_bytes;
+        let mut file = match std::fs::File::open(&plan.path) {
+            Ok(file) => file,
+            Err(_) => return Vec::new(),
+        };
+        let mut bytes = Vec::new();
+        if (&mut file)
+            .take(max_file_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            return Vec::new();
+        }
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_file_bytes {
+            bytes.truncate(usize::try_from(max_file_bytes).unwrap_or(usize::MAX));
+        }
+        let Ok(pages) = crate::pdf::extract_page_jpegs(
+            &bytes,
+            crate::pdf::PDF_MAX_PAGES,
+            crate::pdf::PDF_IMAGE_BUDGET_BYTES,
+        ) else {
+            return Vec::new();
+        };
+        let mut segments: Vec<LaneSeg> = Vec::new();
+        for page in pages {
+            let Some(jpeg) = page else { continue };
+            let rgb = match image::load_from_memory(&jpeg) {
+                Ok(img) => img.to_rgb8(),
+                Err(_) => {
+                    self.ocr_errors.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+            };
+            let (w, h) = (rgb.width(), rgb.height());
+            if u64::from(w).saturating_mul(u64::from(h)) > ps_media::photo::PHOTO_DECODE_MAX_PIXELS
+            {
+                self.ocr_errors.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let lines = match plane.ocr.as_ref().and_then(|ocr| ocr.pick()) {
+                Some(mut session) => match session.recognize(
+                    usize::try_from(h).unwrap_or(0),
+                    usize::try_from(w).unwrap_or(0),
+                    rgb.as_raw(),
+                ) {
+                    Ok(lines) => lines,
+                    Err(_) => {
+                        self.ocr_errors.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                },
+                None => {
+                    self.ocr_errors.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+            };
+            let admitted = Self::ocr_body_admitted(
+                &lines,
+                self.config.ocr_min_line_conf,
+                self.config.ocr_min_body_chars,
+            );
+            segments.extend(admitted.into_iter().map(|text| LaneSeg {
+                section: String::new(),
+                text,
+            }));
+        }
+        segments
     }
 
     /// L2 DeepVision caption lane (ADR-MODEL-005 §70A): one bounded JPEG
@@ -5148,6 +5239,147 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         assert!(
             hits.iter().any(|hit| hit.parent == Some(ObjectId(obj_id))),
             "ocr line token {token:?} must fold to the photo object: {hits:?}"
+        );
+    });
+
+    // §28 Tier 0 scanned PDF: a text-layer-free PDF whose page carries the
+    // SAME real sample1.jpg the photo OCR lane is proven on must land OCR
+    // segments + body through the shared photo pipeline.
+    timed_test!(scanned_pdf_ocr_lands_segments_and_body, 180, {
+        let root = tmp_dir("pdf-ocr-plane", "root");
+        let Some((indexer, _plane)) =
+            make_ocr_indexer("pdf-ocr-plane", &root, true, false, None, None, None)
+        else {
+            eprintln!("skip: ppocr/bge artifacts missing");
+            return;
+        };
+        let sample = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../_tmp/downloads/ppocrv4/sample1.jpg");
+        if !sample.exists() {
+            eprintln!("skip: ppocr sample missing");
+            return;
+        }
+        let jpeg = std::fs::read(&sample).expect("sample read");
+        let pdf = crate::pdf::test_scanned_pdf(&[crate::pdf::ScanPageSpec::Jpeg(&jpeg)]);
+        let scanned = root.join("scan.pdf");
+        std::fs::write(&scanned, &pdf).expect("pdf write");
+        let report = indexer.reconcile().expect("reconcile");
+        assert_eq!(report.upserted, 1, "scanned pdf upserted once");
+
+        let obj_id = path_object_id(&scanned);
+        let record = indexer.state_record(obj_id).expect("state read").unwrap();
+        assert!(
+            record.seg_count >= 1,
+            "scanned pdf must produce OCR segments, got {}",
+            record.seg_count
+        );
+        let body = indexer.textstore.get(ContentId(obj_id)).expect("body read");
+        let body_text = std::str::from_utf8(&body).expect("utf8 body");
+        assert!(body_text.len() > 4, "ocr body extracted: {body_text:?}");
+    });
+
+    // OCR-off keeps a scanned PDF metadata-only (no OCR, no segments).
+    timed_test!(scanned_pdf_without_ocr_plane_keeps_metadata_only, 120, {
+        let root = tmp_dir("pdf-noocr", "root");
+        let Some((indexer, _plane)) =
+            make_ocr_indexer("pdf-noocr", &root, false, false, None, None, None)
+        else {
+            eprintln!("skip: ppocr/bge artifacts missing");
+            return;
+        };
+        let sample = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../_tmp/downloads/ppocrv4/sample1.jpg");
+        if !sample.exists() {
+            eprintln!("skip: ppocr sample missing");
+            return;
+        }
+        let jpeg = std::fs::read(&sample).expect("sample read");
+        let pdf = crate::pdf::test_scanned_pdf(&[crate::pdf::ScanPageSpec::Jpeg(&jpeg)]);
+        let scanned = root.join("scan.pdf");
+        std::fs::write(&scanned, &pdf).expect("pdf write");
+        indexer.reconcile().expect("reconcile");
+        let obj_id = path_object_id(&scanned);
+        let record = indexer.state_record(obj_id).expect("state read").unwrap();
+        assert_eq!(record.seg_count, 0, "ocr-off must keep metadata-only");
+    });
+
+    // §28 Tier 0 degradation paths, driven directly against the lane so the
+    // defensive branches are pinned without filesystem fault injection:
+    // unreadable source, read error, budget truncation, corrupt page image,
+    // and over-pixel decode all land empty (metadata-only).
+    timed_test!(scanned_pdf_segments_degrades_gracefully, 240, {
+        let root = tmp_dir("pdf-ocr-degrade", "root");
+        let Some((indexer, _plane)) =
+            make_ocr_indexer("pdf-ocr-degrade", &root, true, false, None, None, None)
+        else {
+            eprintln!("skip: ppocr/bge artifacts missing");
+            return;
+        };
+        let sample = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../_tmp/downloads/ppocrv4/sample1.jpg");
+        if !sample.exists() {
+            eprintln!("skip: ppocr sample missing");
+            return;
+        }
+        let jpeg = std::fs::read(&sample).expect("sample read");
+        let plan = |path: PathBuf| PlanUpsert {
+            path,
+            object_id: 1,
+            size: 0,
+            mtime_ms: 0,
+            old: None,
+        };
+        // happy path: the same scan the integration test rides
+        let good_file = root.join("good.pdf");
+        std::fs::write(
+            &good_file,
+            crate::pdf::test_scanned_pdf(&[crate::pdf::ScanPageSpec::Jpeg(&jpeg)]),
+        )
+        .expect("write");
+        assert!(
+            !indexer
+                .scanned_pdf_segments(&plan(good_file.clone()))
+                .is_empty(),
+            "real scan produces OCR segments"
+        );
+        // unreadable source
+        assert!(
+            indexer
+                .scanned_pdf_segments(&plan(root.join("missing.pdf")))
+                .is_empty(),
+            "missing source degrades to empty"
+        );
+        // read error: a directory opens but cannot be read
+        assert!(
+            indexer.scanned_pdf_segments(&plan(root.clone())).is_empty(),
+            "directory read error degrades to empty"
+        );
+        // corrupt page image (DCTDecode stream that is not a JPEG)
+        let corrupt =
+            crate::pdf::test_scanned_pdf(&[crate::pdf::ScanPageSpec::Jpeg(b"not a jpeg")]);
+        let corrupt_file = root.join("corrupt.pdf");
+        std::fs::write(&corrupt_file, &corrupt).expect("write");
+        assert!(
+            indexer.scanned_pdf_segments(&plan(corrupt_file)).is_empty(),
+            "corrupt page image degrades to empty"
+        );
+        // over-pixel page image (16.79M px > 16_320_000 cap)
+        let big = crate::pdf::test_scanned_pdf(&[crate::pdf::ScanPageSpec::Jpeg(
+            &crate::pdf::test_big_jpeg(),
+        )]);
+        let big_file = root.join("big.pdf");
+        std::fs::write(&big_file, &big).expect("write");
+        assert!(
+            indexer.scanned_pdf_segments(&plan(big_file)).is_empty(),
+            "over-pixel page degrades to empty"
+        );
+        // budget truncation: a tiny max_file_bytes cuts the read; the
+        // truncated bytes must not panic the extractor
+        let mut indexer = indexer;
+        indexer.config.content.max_file_bytes = 512;
+        assert!(
+            indexer.scanned_pdf_segments(&plan(good_file)).is_empty(),
+            "truncated pdf degrades to empty"
         );
     });
 

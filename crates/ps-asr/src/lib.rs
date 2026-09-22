@@ -22,7 +22,6 @@ pub mod wav;
 // (`.dll` / `.dylib` / `.so`) can never drift.
 include!("../capi_lib_name.rs");
 
-
 #[derive(Debug)]
 pub enum AsrError {
     NotFound(String),
