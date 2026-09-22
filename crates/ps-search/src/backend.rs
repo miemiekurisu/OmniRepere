@@ -41,6 +41,8 @@ pub enum LexicalError {
     Corrupt(String),
     #[error("lexical backend version/schema mismatch: {0}")]
     VersionMismatch(String),
+    #[error("query cancelled before the channel started (doc §38.2)")]
+    Cancelled,
     #[error("backend error: {0}")]
     Backend(String),
 }

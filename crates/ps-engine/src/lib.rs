@@ -2179,6 +2179,10 @@ impl Engine {
         );
         let top_k = top_k.min(ps_vectors::MAX_TOP_K);
         let task = move || -> Result<Vec<ps_vectors::VectorHit>, String> {
+            // §38.2: the vector channel draws the same SearchThreadBudget
+            // token as the lexical channels; it runs after the lexical
+            // batch shipped (§7A.3), so the acquire is normally free.
+            let _token = ps_search::thread_budget::global_budget().acquire();
             let mut bge = embedder
                 .lock()
                 .map_err(|_| "embedder poisoned".to_owned())?;
@@ -2701,28 +2705,6 @@ impl Engine {
         // Body field boost; lever/store/no-match all degrade to 1.0.
         content_boosts.insert(LexicalField::Body, self.concept_body_multiplier(query));
         let cancel_for_plane = cancel.map(Arc::clone);
-        let run = |coordinator: &Arc<QueryCoordinator<TantivyBackend>>,
-                   request: LexicalRequest,
-                   fuzzy: bool|
-         -> Result<LexicalTopK, String> {
-            ps_search::deadline::run_with_deadline_on_cancellable(
-                ps_exec::query_pool(),
-                ps_search::deadline::QUERY_DEADLINE_MS,
-                cancel_for_plane.clone(),
-                {
-                    let coordinator = Arc::clone(coordinator);
-                    move || {
-                        if fuzzy {
-                            coordinator.execute_fuzzy(&request)
-                        } else {
-                            coordinator.execute(&request)
-                        }
-                    }
-                },
-            )
-            .map_err(|e| e.to_string())
-            .and_then(|outcome| outcome.map_err(|e| e.to_string()))
-        };
         let object_request = LexicalRequest {
             query: query.to_owned(),
             top_k,
@@ -2741,9 +2723,56 @@ impl Engine {
             filters: filters.to_vec(),
             and_terms: true,
         };
-        let object_result = run(&self.object, object_request, fuzzy)?;
+        // §38.2: EVERY channel draws a SearchThreadBudget token on the pool
+        // worker it will run on (a blocked acquire occupies one bounded pool
+        // slot, never an unbounded caller thread); a cancelled wait degrades
+        // to a cancelled channel, and the post-join check_cancel discards the
+        // whole result set per §8.3.1.
+        let channel =
+            |coordinator: &Arc<QueryCoordinator<TantivyBackend>>,
+             request: LexicalRequest,
+             fuzzy: bool|
+             -> Box<dyn FnOnce() -> ps_search::LexicalResult<LexicalTopK> + Send> {
+                let coordinator = Arc::clone(coordinator);
+                let channel_cancel = cancel_for_plane.clone();
+                Box::new(move || {
+                    let _token = match ps_search::thread_budget::global_budget()
+                        .acquire_cancellable(channel_cancel.as_ref().map(|arc| arc.as_ref()))
+                    {
+                        Some(token) => token,
+                        None => return Err(ps_search::backend::LexicalError::Cancelled),
+                    };
+                    if fuzzy {
+                        coordinator.execute_fuzzy(&request)
+                    } else {
+                        coordinator.execute(&request)
+                    }
+                })
+            };
+        // §38.1 Level 1: ObjectIndex + ContentIndex run in parallel under a
+        // SHARED deadline and the global channel budget (§38.2/§38.3), so
+        // latency is max(object, content) instead of the sum.
+        let results = ps_search::deadline::run_many_with_deadline_on_cancellable(
+            ps_exec::query_pool(),
+            ps_search::deadline::QUERY_DEADLINE_MS,
+            cancel_for_plane.clone(),
+            vec![
+                channel(&self.object, object_request, fuzzy),
+                channel(&self.content, content_request, fuzzy),
+            ],
+        );
+        let mut results = results.into_iter();
+        let object_result = results
+            .next()
+            .expect("two channel results")
+            .map_err(|e| e.to_string())
+            .and_then(|outcome| outcome.map_err(|e| e.to_string()))?;
         self.check_cancel(cancel)?;
-        let content_result = run(&self.content, content_request, fuzzy)?;
+        let content_result = results
+            .next()
+            .expect("two channel results")
+            .map_err(|e| e.to_string())
+            .and_then(|outcome| outcome.map_err(|e| e.to_string()))?;
 
         // A.5.2 RRF merge (doc 附录 A.5.2): each plane contributes
         // 1/(RRF_K + rank) by its own ranking, instead of raw BM25 scores

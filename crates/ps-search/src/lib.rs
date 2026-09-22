@@ -13,6 +13,7 @@ pub mod memory_backend;
 pub mod tantivy_backend;
 pub mod textstore;
 pub mod textstore_file;
+pub mod thread_budget;
 
 pub use backend::{
     CommitToken, CompactBudget, IndexOp, LexicalError, LexicalField, LexicalHit, LexicalRequest,
