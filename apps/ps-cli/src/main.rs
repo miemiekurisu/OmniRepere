@@ -898,6 +898,9 @@ fn doctor_problems(status: &ps_ipc::IndexStatus) -> Vec<&'static str> {
     {
         problems.push("permission-denied");
     }
+    if status.roots.iter().any(|root| root.offline) {
+        problems.push("offline");
+    }
     problems
 }
 
@@ -917,7 +920,7 @@ fn format_index_status(status: &ps_ipc::IndexStatus) -> String {
         .sum();
     for root in &status.roots {
         out.push_str(&format!(
-            "#{} \u{21bb}{} \u{1F916}{} files={} denied={} hashes={}c/{}r path={}\n",
+            "#{} \u{21bb}{} \u{1F916}{} files={} denied={} hashes={}c/{}r offline={} path={}\n",
             root.id,
             if root.needs_reconcile { "yes" } else { "no" },
             if root.watcher_alive { "up" } else { "--" },
@@ -925,6 +928,7 @@ fn format_index_status(status: &ps_ipc::IndexStatus) -> String {
             root.permission_denied_skipped,
             root.hash_computes,
             root.hash_reuses,
+            if root.offline { "yes" } else { "no" },
             root.path
         ));
     }
@@ -1522,6 +1526,8 @@ mod tests {
                 permission_denied_skipped: 0,
                 hash_reuses: 0,
                 hash_computes: 1,
+                offline: false,
+                offline_since_ms: 0,
             }],
             object_docs: 1,
             content_docs: 1,
@@ -1562,6 +1568,8 @@ mod tests {
                 permission_denied_skipped: 7,
                 hash_reuses: 12,
                 hash_computes: 34,
+                offline: false,
+                offline_since_ms: 0,
             }],
             object_docs: 41_997,
             content_docs: 100_000,
@@ -1575,7 +1583,7 @@ mod tests {
         assert!(text.contains("heavy=7"), "{text}");
         assert!(
             text.contains(
-                "#3 \u{21bb}yes \u{1F916}-- files=41997 denied=7 hashes=34c/12r path=/sync/tax"
+                "#3 \u{21bb}yes \u{1F916}-- files=41997 denied=7 hashes=34c/12r offline=no path=/sync/tax"
             ),
             "{text}"
         );
@@ -1597,6 +1605,8 @@ mod tests {
                 permission_denied_skipped: 0,
                 hash_reuses: 0,
                 hash_computes: 0,
+                offline: false,
+                offline_since_ms: 0,
             }],
             object_docs: 5,
             content_docs: 5,

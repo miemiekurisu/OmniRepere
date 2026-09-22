@@ -265,6 +265,153 @@ pub fn parse_fail_backoff_ms(class: ParseErrorClass, attempt_count: u32) -> u64 
     }
 }
 
+// ---------------------------------------------------------------------------
+// Source state (doc §53 网络盘): one fixed-size row per root describing a
+// temporarily-offline source. Absent row == online. Offline rows carry the
+// failure class, the retry backoff window, and when the source went offline
+// so a query layer can mark results "source currently offline" while the
+// existing index keeps serving (the engine never deletes on offline).
+// ---------------------------------------------------------------------------
+
+/// Fixed byte length of one SourceState: bool + u8 + u32 + u64 + u64.
+pub const SOURCE_STATE_LEN: usize = 1 + 1 + 4 + 8 + 8;
+
+/// Why a source is currently offline (doc §53). Drives retry/backoff policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum OfflineClass {
+    /// Root scan failed with a transient I/O error (NAS/NFS offline,
+    /// network loss) — backoff-driven retries.
+    Io = 1,
+    /// A complete scan returned zero files while the engine still tracks
+    /// files: NOT immediate proof of deletion (a momentarily-unmounted NAS
+    /// leaves a silent empty mountpoint); requires `EMPTY_SCAN_CONFIRM`
+    /// consecutive empty scans before tombstoning.
+    EmptyScan = 2,
+}
+
+impl OfflineClass {
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+
+    #[must_use]
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Io),
+            2 => Some(Self::EmptyScan),
+            _ => None,
+        }
+    }
+}
+
+/// One root's persisted source state (doc §53).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceState {
+    /// True while the source is offline; absent row == online.
+    pub offline: bool,
+    /// `OfflineClass` byte (0 when online).
+    pub class: u8,
+    /// Consecutive offline observations (backoff exponent; also the
+    /// empty-scan confirmation counter for `EmptyScan`).
+    pub attempt_count: u32,
+    /// Monotonic-ms wall clock before which the source is NOT scanned again.
+    pub retry_after_ms: u64,
+    /// When the source went offline (monotonic-ms), for the UI marker.
+    pub since_ms: u64,
+}
+
+impl SourceState {
+    pub const ZERO: SourceState = SourceState {
+        offline: false,
+        class: 0,
+        attempt_count: 0,
+        retry_after_ms: 0,
+        since_ms: 0,
+    };
+
+    #[must_use]
+    pub fn encode(&self) -> [u8; SOURCE_STATE_LEN] {
+        let mut out = [0u8; SOURCE_STATE_LEN];
+        out[0] = u8::from(self.offline);
+        out[1] = self.class;
+        out[2..6].copy_from_slice(&self.attempt_count.to_le_bytes());
+        out[6..14].copy_from_slice(&self.retry_after_ms.to_le_bytes());
+        out[14..22].copy_from_slice(&self.since_ms.to_le_bytes());
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> StateResult<Self> {
+        let b: [u8; SOURCE_STATE_LEN] = bytes
+            .try_into()
+            .map_err(|_| StateError::Corrupt("source state wrong length".into()))?;
+        let offline = b[0] != 0;
+        // an offline row must carry a known class; unknown bytes are corrupt
+        if offline && OfflineClass::from_code(b[1]).is_none() {
+            return Err(StateError::Corrupt("source state bad class byte".into()));
+        }
+        Ok(Self {
+            offline,
+            class: b[1],
+            attempt_count: u32::from_le_bytes(b[2..6].try_into().expect("04")),
+            retry_after_ms: u64::from_le_bytes(b[6..14].try_into().expect("08")),
+            since_ms: u64::from_le_bytes(b[14..22].try_into().expect("08")),
+        })
+    }
+}
+
+pub fn source_key(root_id: u64) -> [u8; 9] {
+    let mut key = [0u8; 9];
+    key[0] = b'n';
+    key[1..9].copy_from_slice(&root_id.to_be_bytes());
+    key
+}
+
+/// Reads a root's source state; corrupt rows degrade to `None` (online).
+pub fn source_state_get(
+    store: &dyn EngineStateStore,
+    root_id: u64,
+) -> StateResult<Option<SourceState>> {
+    match store.get(&source_key(root_id))? {
+        Some(bytes) => match SourceState::decode(&bytes) {
+            Ok(record) => Ok(Some(record)),
+            Err(_) => {
+                tracing::debug!(root_id, "corrupt source state row treated as online");
+                Ok(None)
+            }
+        },
+        None => Ok(None),
+    }
+}
+
+pub fn source_state_put(
+    store: &dyn EngineStateStore,
+    root_id: u64,
+    record: &SourceState,
+) -> StateResult<()> {
+    store.put_batch(&[(source_key(root_id).to_vec(), record.encode().to_vec())])
+}
+
+pub fn source_state_remove(store: &dyn EngineStateStore, root_id: u64) -> StateResult<()> {
+    store.remove_batch(&[source_key(root_id).to_vec()])
+}
+
+/// §53 offline backoff: `30s * 2^(attempt-1)` capped at 6h. Network sources
+/// are never retried hot; the cap keeps a permanently-dead NAS from spinning
+/// forever while still probing occasionally.
+#[must_use]
+pub fn source_offline_backoff_ms(attempt_count: u32) -> u64 {
+    let exponent = attempt_count.saturating_sub(1).min(20);
+    30_000u64
+        .saturating_mul(1u64 << exponent)
+        .min(6 * 3_600_000)
+}
+
+/// §53 empty-scan confirmation: how many consecutive complete empty scans
+/// prove a source is genuinely gone rather than momentarily empty (unmount).
+pub const EMPTY_SCAN_CONFIRM: u32 = 2;
+
 pub fn heavy_pending_scan_start() -> &'static [u8] {
     b"h"
 }
@@ -648,4 +795,88 @@ mod tests {
             assert!(parse_fail_get(store.as_ref(), 1, obj).unwrap().is_none());
         }
     );
+
+    timed_test!(source_state_codec_roundtrip_and_extremes, 30, {
+        let record = SourceState {
+            offline: true,
+            class: OfflineClass::Io.code(),
+            attempt_count: u32::MAX,
+            retry_after_ms: u64::MAX,
+            since_ms: u64::MAX,
+        };
+        assert_eq!(SourceState::decode(&record.encode()).unwrap(), record);
+        assert_eq!(
+            SourceState::decode(&SourceState::ZERO.encode()).unwrap(),
+            SourceState::ZERO
+        );
+        assert!(SourceState::decode(&record.encode()[..SOURCE_STATE_LEN - 1]).is_err());
+        assert!(SourceState::decode(&[]).is_err());
+        // offline row with an unknown class byte is corrupt
+        let mut bad = record.encode();
+        bad[1] = 99;
+        assert!(SourceState::decode(&bad).is_err());
+        // an online row may carry class 0
+        let mut online = SourceState::ZERO.encode();
+        online[0] = 0;
+        assert!(SourceState::decode(&online).is_ok());
+        for class in [OfflineClass::Io, OfflineClass::EmptyScan] {
+            let r = SourceState {
+                offline: true,
+                class: class.code(),
+                attempt_count: 7,
+                retry_after_ms: 1_234,
+                since_ms: 5_678,
+            };
+            assert_eq!(SourceState::decode(&r.encode()).unwrap(), r);
+        }
+        assert_eq!(OfflineClass::from_code(1), Some(OfflineClass::Io));
+        assert_eq!(OfflineClass::from_code(2), Some(OfflineClass::EmptyScan));
+        assert_eq!(OfflineClass::from_code(0), None);
+        assert_eq!(OfflineClass::from_code(3), None);
+    });
+
+    timed_test!(
+        source_state_persists_roundtrip_and_corrupt_read_is_online,
+        30,
+        {
+            let store =
+                open_state_store(StateBackend::Redb, &tmp_dir("source-state-store")).unwrap();
+            assert!(source_state_get(store.as_ref(), 3).unwrap().is_none());
+            let record = SourceState {
+                offline: true,
+                class: OfflineClass::Io.code(),
+                attempt_count: 2,
+                retry_after_ms: 9_000_000,
+                since_ms: 1_000_000,
+            };
+            source_state_put(store.as_ref(), 3, &record).unwrap();
+            assert_eq!(source_state_get(store.as_ref(), 3).unwrap(), Some(record));
+            assert!(
+                source_state_get(store.as_ref(), 4).unwrap().is_none(),
+                "per-root"
+            );
+            source_state_remove(store.as_ref(), 3).unwrap();
+            assert!(source_state_get(store.as_ref(), 3).unwrap().is_none());
+            store
+                .put_batch(&[(source_key(3).to_vec(), vec![9, 9])])
+                .unwrap();
+            assert!(
+                source_state_get(store.as_ref(), 3).unwrap().is_none(),
+                "corrupt row degrades to online, never wedges the source"
+            );
+        }
+    );
+
+    timed_test!(source_offline_backoff_grows_exponentially_and_caps, 30, {
+        assert_eq!(source_offline_backoff_ms(1), 30_000);
+        assert_eq!(source_offline_backoff_ms(2), 60_000);
+        assert_eq!(source_offline_backoff_ms(3), 120_000);
+        assert_eq!(source_offline_backoff_ms(20), 6 * 3_600_000, "6h cap");
+        assert_eq!(
+            source_offline_backoff_ms(u32::MAX),
+            6 * 3_600_000,
+            "huge attempts saturate, never overflow"
+        );
+        assert_eq!(EMPTY_SCAN_CONFIRM, 2);
+    });
 }

@@ -4695,6 +4695,13 @@ impl Engine {
                     }
                 };
             let (hash_reuses, hash_computes) = hash_stats.unwrap_or((0, 0));
+            let (offline, offline_since_ms) = match registry.get(&root_id_u) {
+                Some(runtime) => match runtime.indexer.source_status() {
+                    crate::indexer::SourceStatus::Online => (false, 0),
+                    crate::indexer::SourceStatus::Offline { since_ms, .. } => (true, since_ms),
+                },
+                None => (false, 0),
+            };
             roots.push(RootStatus {
                 id: root.id,
                 path: root.path,
@@ -4705,6 +4712,8 @@ impl Engine {
                 permission_denied_skipped: permission_skipped,
                 hash_reuses,
                 hash_computes,
+                offline,
+                offline_since_ms,
             });
         }
         let pending_changes: usize = registry

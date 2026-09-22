@@ -207,6 +207,16 @@ pub struct RootStatus {
     pub hash_reuses: u64,
     /// Session-cumulative BLAKE3 digest computes (new/changed content).
     pub hash_computes: u64,
+    /// §53: the source is currently offline (NAS/NFS disconnect, network
+    /// loss). While offline the engine keeps serving the existing index;
+    /// the UI joins this per-root flag against result paths to render
+    /// "source currently offline". Additive trailing field: older clients
+    /// ignore it (ADR-IPC-WIRE-003).
+    #[serde(default)]
+    pub offline: bool,
+    /// §53: monotonic-ms when the source went offline (0 when online).
+    #[serde(default)]
+    pub offline_since_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1471,9 +1481,44 @@ mod tests {
             permission_denied_skipped: 2,
             hash_reuses: 11,
             hash_computes: u64::MAX,
+            offline: true,
+            offline_since_ms: 1_234,
         };
         let bytes = postcard::to_allocvec(&status).unwrap();
         assert_eq!(postcard::from_bytes::<RootStatus>(&bytes).unwrap(), status);
+        // §53 additive fields ride the same trailing-field wire rule as
+        // `heavy_pending` (ADR-IPC-WIRE-003): an OLDER client reading this
+        // NEWER frame decodes its 9-field prefix and ignores the trailing
+        // offline bytes, so the payload stays readable across versions.
+        // (The reverse direction — a new client reading an old frame — is
+        // unsupported by postcard and never was.)
+        let newer = postcard::to_allocvec(&status).unwrap();
+        let (
+            id,
+            path,
+            enabled,
+            needs_reconcile,
+            indexed_files,
+            watcher_alive,
+            perm,
+            reuses,
+            computes,
+        ) = postcard::from_bytes::<(i64, String, bool, bool, u64, bool, u64, u64, u64)>(&newer)
+            .unwrap();
+        assert_eq!(
+            (
+                id,
+                path,
+                enabled,
+                needs_reconcile,
+                indexed_files,
+                watcher_alive,
+                perm,
+                reuses,
+                computes
+            ),
+            (3, "/p".to_string(), true, false, 5, true, 2, 11, u64::MAX)
+        );
     }
 
     #[test]
@@ -1621,6 +1666,8 @@ mod tests {
                     permission_denied_skipped: 0,
                     hash_reuses: 0,
                     hash_computes: 0,
+                    offline: false,
+                    offline_since_ms: 0,
                 }],
                 object_docs: 99,
                 content_docs: 300,

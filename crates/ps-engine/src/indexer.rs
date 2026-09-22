@@ -117,6 +117,20 @@ pub enum PendingKind {
     Gone,
 }
 
+/// §53: a source (registered root) may be temporarily offline — NAS/NFS
+/// disconnect, network loss. While offline the engine keeps serving the
+/// existing index untouched; the daemon/UI joins this per-root status
+/// against result paths to render "source currently offline".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceStatus {
+    Online,
+    Offline {
+        /// Monotonic-ms when the source went offline (0 if unknown).
+        since_ms: u64,
+        class: crate::state::OfflineClass,
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ReconcileReport {
     pub files_seen: u64,
@@ -127,6 +141,12 @@ pub struct ReconcileReport {
     /// Entries the OS refused access on this pass (added to the session
     /// counter; surfaced through RootStatus so the user can fix ACLs).
     pub permission_denied: u64,
+    /// §53: the source is (or just became) offline this pass.
+    pub offline: bool,
+    /// §53: this pass deferred destructive removals — either the source is
+    /// offline inside its backoff window (no scan ran) or an empty scan
+    /// needs a second confirmation before tombstoning.
+    pub deferred: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -783,13 +803,39 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             pending.overflow = false;
         }
 
+        // §53 budgeted reconcile: an offline source inside its backoff
+        // window is NOT scanned at all — the existing index keeps serving
+        // untouched and the persisted reconcile flag retries at the backoff
+        // cadence (daemon ticks, cheap state read per tick). Never hot,
+        // never destructive.
+        let now_ms = now_unix_ms();
+        let source_row = crate::state::source_state_get(self.state.as_ref(), self.root_id)
+            .map_err(|e| format!("engine state: {e}"))?;
+        if source_row.is_some_and(|src| src.offline && now_ms < src.retry_after_ms) {
+            return Ok(ReconcileReport {
+                files_seen: 0,
+                upserted: 0,
+                deleted: 0,
+                truncated: false,
+                permission_denied: 0,
+                offline: true,
+                deferred: true,
+            });
+        }
+
         let mut rows: Vec<(ScanRow, PathBuf)> = Vec::new();
         let mut truncated = false;
         let mut permission_denied = 0u64;
+        let mut scan_io_failure = false;
+        // True only when the root directory itself was reached and
+        // enumerated (a real empty scan). A NotFound root (genuinely gone)
+        // is NOT an "empty scan" — it tombstones immediately as before.
+        let mut scan_ok = false;
         {
             let mut visitor = RowVisitor { rows: &mut rows };
             match ps_fs::scan_tree(&self.root_path, &self.config.scan, &mut visitor) {
                 Ok(summary) => {
+                    scan_ok = true;
                     truncated = summary.truncated;
                     permission_denied = summary.permission_denied;
                     if permission_denied > 0 {
@@ -807,18 +853,62 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 // tombstones every tracked file below it
                 Err(ps_fs::FsError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(ps_fs::FsError::NotADirectory(_)) => {}
+                // §53: transient I/O on the root (NAS/NFS offline, network
+                // loss). Mark the source offline with backoff and defer
+                // EVERY removal — a momentary disconnect must never delete
+                // the index. NotFound (root gone) is handled above.
+                Err(ps_fs::FsError::Io(e)) if !ps_fs::is_permission_denied(&e) => {
+                    tracing::warn!(
+                        root = self.root_id,
+                        path = %self.root_path.display(),
+                        error = %e,
+                        "source scan failed with a transient I/O error; marking source offline"
+                    );
+                    self.source_mark_offline(crate::state::OfflineClass::Io)?;
+                    crate::state::state_mark_needs_reconcile(self.state.as_ref(), self.root_id)
+                        .map_err(|e| format!("engine state: {e}"))?;
+                    scan_io_failure = true;
+                }
                 Err(e) => return Err(format!("reconcile scan failed: {e}")),
             }
         }
         // An empty, uncapped, unimpeded scan establishes the full root
         // frontier. Anything else may omit arbitrary state rows, so negative
         // proof ("not scanned therefore deleted") is unavailable.
-        let scan_complete = !truncated && permission_denied == 0;
+        let mut scan_complete = !truncated && permission_denied == 0 && !scan_io_failure;
         rows.sort_unstable_by_key(|(row, _)| row.object_id);
 
-        let (diff, deleted) = self
+        let (mut diff, mut deleted) = self
             .diff_against_state(&rows, scan_complete)
             .map_err(|e| format!("engine state diff failed: {e}"))?;
+
+        // §53 empty-scan confirmation: a COMPLETE scan that found nothing
+        // while the engine still tracks files is NOT proof of deletion — a
+        // momentarily-unmounted NAS leaves a silent empty mountpoint. Only
+        // `EMPTY_SCAN_CONFIRM` consecutive empty complete scans tombstone.
+        let mut deferred = scan_io_failure;
+        if scan_complete && scan_ok && rows.is_empty() && deleted > 0 {
+            let confirm = self.source_empty_scan_step()?;
+            if confirm < crate::state::EMPTY_SCAN_CONFIRM {
+                deferred = true;
+                deleted = 0;
+                diff.removes.clear();
+                scan_complete = false;
+                crate::state::state_mark_needs_reconcile(self.state.as_ref(), self.root_id)
+                    .map_err(|e| format!("engine state: {e}"))?;
+                tracing::warn!(
+                    root = self.root_id,
+                    path = %self.root_path.display(),
+                    confirm,
+                    "empty scan on a tracked source: deferring removals pending confirmation"
+                );
+            } else {
+                self.source_clear()?;
+            }
+        } else if scan_complete && !rows.is_empty() {
+            // a complete scan with content proves the source is reachable
+            self.source_clear()?;
+        }
         // The plan distinguishes new files from modifications. A complete scan
         // derives the exact total directly; an incomplete one can only safely
         // add newly proven files while retaining unvisited rows.
@@ -853,37 +943,49 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 "reconcile removed nothing: scan was incomplete; retaining unvisited state rows"
             );
         }
-        match state_get_root(self.state.as_ref(), self.root_id) {
-            Ok(Some(root)) if root.needs_reconcile => {
-                state_set_root(
-                    self.state.as_ref(),
-                    self.root_id,
-                    RootState {
-                        needs_reconcile: false,
-                    },
-                )
-                .map_err(|e| format!("clear reconcile flag failed: {e}"))?;
+        // The persisted reconcile flag clears only when the pass was NOT
+        // deferred: an offline/empty-confirm pass re-armed it on purpose so
+        // the backoff cadence keeps probing the source.
+        if !deferred {
+            match state_get_root(self.state.as_ref(), self.root_id) {
+                Ok(Some(root)) if root.needs_reconcile => {
+                    state_set_root(
+                        self.state.as_ref(),
+                        self.root_id,
+                        RootState {
+                            needs_reconcile: false,
+                        },
+                    )
+                    .map_err(|e| format!("clear reconcile flag failed: {e}"))?;
+                }
+                Ok(_) => {}
+                Err(e) => return Err(format!("engine state: {e}")),
             }
-            Ok(_) => {}
-            Err(e) => return Err(format!("engine state: {e}")),
-        }
-        // Cadence re-arm happens only after a fully successful pass: a
-        // failed reconcile retries via the flags/route above instead of
-        // silently restarting the sweep window (doc §12.3). An incomplete but
-        // otherwise successful pass also re-arms; otherwise the deterministic
-        // scan cap would turn every maintenance tick into another full scan.
-        if let Ok(mut last) = self.last_reconcile.lock() {
-            *last = std::time::Instant::now();
+            // Cadence re-arm happens only after a fully successful pass: a
+            // failed reconcile retries via the flags/route above instead of
+            // silently restarting the sweep window (doc §12.3). An
+            // incomplete but otherwise successful pass also re-arms;
+            // otherwise the deterministic scan cap would turn every
+            // maintenance tick into another full scan.
+            if let Ok(mut last) = self.last_reconcile.lock() {
+                *last = std::time::Instant::now();
+            }
         }
         #[cfg(test)]
         self.sweep_forced
             .store(false, std::sync::atomic::Ordering::SeqCst);
+        // Fresh read: this pass may have cleared or armed the offline row.
+        let offline_now = crate::state::source_state_get(self.state.as_ref(), self.root_id)
+            .map_err(|e| format!("engine state: {e}"))?
+            .is_some_and(|src| src.offline);
         Ok(ReconcileReport {
             files_seen: u64::try_from(rows.len()).unwrap_or(u64::MAX),
             upserted,
             deleted,
             truncated,
             permission_denied,
+            offline: offline_now,
+            deferred,
         })
     }
 
@@ -1074,6 +1176,82 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
 
     fn state_record(&self, object_id: u64) -> Result<Option<FileRecord>, StateError> {
         state_get(self.state.as_ref(), self.root_id, object_id)
+    }
+
+    /// §53: current offline state of this source. Absent/corrupt rows and
+    /// expired windows read as online. The query/daemon layer joins this
+    /// against result roots to render "source currently offline" while the
+    /// existing index keeps serving.
+    pub fn source_status(&self) -> SourceStatus {
+        match crate::state::source_state_get(self.state.as_ref(), self.root_id) {
+            Ok(Some(src)) if src.offline => {
+                let class = crate::state::OfflineClass::from_code(src.class)
+                    .unwrap_or(crate::state::OfflineClass::Io);
+                SourceStatus::Offline {
+                    since_ms: src.since_ms,
+                    class,
+                }
+            }
+            _ => SourceStatus::Online,
+        }
+    }
+
+    /// §53: records a transient I/O offline observation with backoff. A
+    /// repeated failure of the same class grows the window; a different
+    /// class (e.g. empty-scan after Io) starts a fresh sequence.
+    fn source_mark_offline(&self, class: crate::state::OfflineClass) -> Result<(), String> {
+        let now = now_unix_ms();
+        let prior = crate::state::source_state_get(self.state.as_ref(), self.root_id)
+            .map_err(|e| format!("engine state: {e}"))?;
+        let attempts = match prior {
+            Some(p) if p.offline && p.class == class.code() => p.attempt_count.saturating_add(1),
+            _ => 1,
+        };
+        let row = crate::state::SourceState {
+            offline: true,
+            class: class.code(),
+            attempt_count: attempts,
+            retry_after_ms: now.saturating_add(crate::state::source_offline_backoff_ms(attempts)),
+            since_ms: now,
+        };
+        crate::state::source_state_put(self.state.as_ref(), self.root_id, &row)
+            .map_err(|e| format!("engine state: {e}"))
+    }
+
+    /// §53: one empty-complete-scan observation. Returns the consecutive
+    /// confirmation count (1 for a fresh sequence); tombstones only happen
+    /// once it reaches `EMPTY_SCAN_CONFIRM`.
+    fn source_empty_scan_step(&self) -> Result<u32, String> {
+        let now = now_unix_ms();
+        let prior = crate::state::source_state_get(self.state.as_ref(), self.root_id)
+            .map_err(|e| format!("engine state: {e}"))?;
+        let count = match prior {
+            Some(p) if p.offline && p.class == crate::state::OfflineClass::EmptyScan.code() => {
+                p.attempt_count.saturating_add(1)
+            }
+            _ => 1,
+        };
+        let row = crate::state::SourceState {
+            offline: true,
+            class: crate::state::OfflineClass::EmptyScan.code(),
+            attempt_count: count,
+            // No backoff for the confirmation class: the source is
+            // reachable (just empty), so the next cadence may confirm
+            // immediately. `retry_after_ms = now` keeps it retryable while
+            // the offline marker still reads through `source_status`.
+            retry_after_ms: now,
+            since_ms: now,
+        };
+        crate::state::source_state_put(self.state.as_ref(), self.root_id, &row)
+            .map_err(|e| format!("engine state: {e}"))?;
+        Ok(count)
+    }
+
+    /// §53: clears the offline row (source reachable again, or the empty
+    /// scan was confirmed as genuinely gone).
+    fn source_clear(&self) -> Result<(), String> {
+        crate::state::source_state_remove(self.state.as_ref(), self.root_id)
+            .map_err(|e| format!("engine state: {e}"))
     }
 
     /// Identity-plane row for one upsert: physical identity (dev/ino where
@@ -3786,11 +3964,20 @@ mod tests {
         // sweep can notice
         std::fs::remove_file(root.join("seed.txt")).unwrap();
         indexer.force_reconcile_due_for_test();
+        // §53: the first empty scan on a tracked source DEFERS — an empty
+        // root is not yet proof of deletion (a momentarily-unmounted NAS
+        // looks identical) — and re-arms reconcile for confirmation.
         let processed = indexer.process_pending().unwrap();
-        assert!(
-            processed >= 1,
-            "cadence sweep tombstones, processed={processed}"
+        assert_eq!(processed, 0, "first empty scan defers the tombstone");
+        assert_eq!(
+            state_file_count(&indexer),
+            1,
+            "rows retained during deferral"
         );
+        // the second consecutive empty scan confirms the removal
+        indexer.force_reconcile_due_for_test();
+        let processed = indexer.process_pending().unwrap();
+        assert_eq!(processed, 1, "confirmed empty scan tombstones");
         assert_eq!(state_file_count(&indexer), 0);
     });
 
@@ -7543,7 +7730,15 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         let object_id = path_object_id(&photo);
         assert!(heavy_pending_exists(&indexer, object_id));
         std::fs::remove_file(&photo).expect("remove photo");
-        indexer.reconcile().expect("delete reconcile");
+        // §53: deleting the ONLY file leaves an empty root — the first
+        // empty scan defers (not yet proof of deletion), the second
+        // consecutive empty scan confirms and tombstones.
+        indexer.reconcile().expect("delete reconcile (deferred)");
+        assert!(
+            heavy_pending_exists(&indexer, object_id),
+            "deferred pass retains the durable row until confirmed"
+        );
+        indexer.reconcile().expect("delete reconcile (confirmed)");
         assert!(
             !heavy_pending_exists(&indexer, object_id),
             "deleted photos cannot leave durable heavy work behind"
@@ -7813,4 +8008,202 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             .expect("row persists");
         assert_eq!(row2.attempt_count, 1, "gate does not count attempts");
     });
+
+    timed_test!(offline_source_skips_scan_inside_backoff_and_recovers, 30, {
+        let root = tmp_dir("offline-skip", "root");
+        write_file(&root, "kept.txt", "still searchable while offline");
+        let indexer = make_indexer("offline-skip", &root);
+        indexer.reconcile().expect("baseline");
+        assert!(!object_query(&indexer, "kept", 10).is_empty());
+        assert_eq!(indexer.source_status(), SourceStatus::Online);
+
+        // seed an Io-offline row inside its backoff window
+        let now = now_unix_ms();
+        crate::state::source_state_put(
+            indexer.state.as_ref(),
+            indexer.root_id,
+            &crate::state::SourceState {
+                offline: true,
+                class: crate::state::OfflineClass::Io.code(),
+                attempt_count: 1,
+                retry_after_ms: now + 60_000,
+                since_ms: now,
+            },
+        )
+        .expect("seed offline");
+        assert_eq!(
+            indexer.source_status(),
+            SourceStatus::Offline {
+                since_ms: now,
+                class: crate::state::OfflineClass::Io,
+            }
+        );
+
+        // inside the window: reconcile skips the scan entirely, keeps the
+        // index, and reports offline+deferred
+        let report = indexer.reconcile().expect("budgeted pass");
+        assert!(report.offline);
+        assert!(report.deferred);
+        assert_eq!(report.files_seen, 0);
+        assert_eq!(report.upserted, 0);
+        assert_eq!(report.deleted, 0);
+        assert_eq!(
+            state_file_count(&indexer),
+            1,
+            "index untouched while offline"
+        );
+        assert!(
+            !object_query(&indexer, "kept", 10).is_empty(),
+            "existing index keeps serving an offline source"
+        );
+
+        // expire the window: the next pass scans for real and recovers
+        crate::state::source_state_put(
+            indexer.state.as_ref(),
+            indexer.root_id,
+            &crate::state::SourceState {
+                offline: true,
+                class: crate::state::OfflineClass::Io.code(),
+                attempt_count: 1,
+                retry_after_ms: now - 1,
+                since_ms: now,
+            },
+        )
+        .expect("expire window");
+        let report = indexer.reconcile().expect("recovered pass");
+        assert!(!report.offline);
+        assert!(!report.deferred);
+        assert_eq!(report.upserted, 0, "unchanged file is fresh");
+        assert_eq!(indexer.source_status(), SourceStatus::Online);
+        assert_eq!(state_file_count(&indexer), 1);
+    });
+
+    timed_test!(
+        io_offline_backoff_grows_across_failures_and_class_resets,
+        30,
+        {
+            let root = tmp_dir("offline-backoff", "root");
+            let indexer = make_indexer("offline-backoff", &root);
+            let now = now_unix_ms();
+            indexer
+                .source_mark_offline(crate::state::OfflineClass::Io)
+                .expect("first");
+            let r1 = crate::state::source_state_get(indexer.state.as_ref(), indexer.root_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(r1.attempt_count, 1);
+            assert!(
+                r1.retry_after_ms >= now + 30_000 && r1.retry_after_ms <= now + 30_001,
+                "30s first backoff"
+            );
+            indexer
+                .source_mark_offline(crate::state::OfflineClass::Io)
+                .expect("second");
+            let r2 = crate::state::source_state_get(indexer.state.as_ref(), indexer.root_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(r2.attempt_count, 2);
+            assert!(
+                r2.retry_after_ms > r1.retry_after_ms,
+                "window grows across consecutive failures"
+            );
+            // a different class starts a fresh sequence (empty-scan after Io)
+            indexer
+                .source_mark_offline(crate::state::OfflineClass::EmptyScan)
+                .expect("class change");
+            let r3 = crate::state::source_state_get(indexer.state.as_ref(), indexer.root_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(r3.attempt_count, 1);
+            assert_eq!(r3.class, crate::state::OfflineClass::EmptyScan.code());
+            // an online row reads as online through the public status
+            indexer.source_clear().expect("clear");
+            assert_eq!(indexer.source_status(), SourceStatus::Online);
+        }
+    );
+
+    timed_test!(empty_scan_deferral_recovers_when_content_returns, 30, {
+        let root = tmp_dir("offline-empty-recover", "root");
+        write_file(&root, "gone.txt", "body one");
+        let indexer = make_indexer("offline-empty-recover", &root);
+        indexer.reconcile().expect("baseline");
+        assert_eq!(state_file_count(&indexer), 1);
+
+        // empty the root (directory itself stays): the first empty scan
+        // defers the tombstone — a momentarily-empty source is not proof
+        // of deletion
+        std::fs::remove_file(root.join("gone.txt")).expect("remove");
+        let report = indexer.reconcile().expect("deferred pass");
+        assert!(report.deferred);
+        assert_eq!(report.deleted, 0);
+        assert_eq!(
+            state_file_count(&indexer),
+            1,
+            "rows retained during deferral"
+        );
+        assert!(matches!(
+            indexer.source_status(),
+            SourceStatus::Offline {
+                class: crate::state::OfflineClass::EmptyScan,
+                ..
+            }
+        ));
+
+        // content returns before the confirmation pass: the source
+        // recovers, no stale tombstone, offline marker clears
+        write_file(&root, "back.txt", "body two");
+        let report = indexer.reconcile().expect("recovery pass");
+        assert!(!report.deferred);
+        assert_eq!(report.deleted, 1, "gone.txt confirmed removed");
+        assert_eq!(report.upserted, 1, "back.txt indexed");
+        assert_eq!(state_file_count(&indexer), 1);
+        assert_eq!(indexer.source_status(), SourceStatus::Online);
+        assert!(!object_query(&indexer, "back", 10).is_empty());
+        assert!(object_query(&indexer, "gone", 10).is_empty());
+    });
+
+    timed_test!(
+        transient_io_error_marks_source_offline_and_defers_removals,
+        30,
+        {
+            let base = tmp_dir("offline-io", "base");
+            let root = base.join("ok");
+            std::fs::create_dir_all(&root).expect("root");
+            write_file(&root, "kept.txt", "body one");
+            let mut indexer = make_indexer("offline-io", &root);
+            indexer.reconcile().expect("baseline");
+            assert_eq!(state_file_count(&indexer), 1);
+
+            // Point the source at a path whose final component exceeds
+            // NAME_MAX: the real scan fails with ENAMETOOLONG — a transient Io
+            // error that is neither NotFound (root gone) nor PermissionDenied —
+            // which must mark the source offline with backoff and defer every
+            // removal instead of tombstoning the index.
+            indexer.root_path = base.join("x".repeat(300));
+            let report = indexer.reconcile().expect("io offline pass");
+            assert!(report.offline);
+            assert!(report.deferred);
+            assert_eq!(report.deleted, 0);
+            assert_eq!(state_file_count(&indexer), 1, "rows retained while offline");
+            assert!(matches!(
+                indexer.source_status(),
+                SourceStatus::Offline {
+                    class: crate::state::OfflineClass::Io,
+                    ..
+                }
+            ));
+            let row = crate::state::source_state_get(indexer.state.as_ref(), indexer.root_id)
+                .expect("state read")
+                .expect("offline row persisted");
+            assert!(row.offline);
+            assert_eq!(row.class, crate::state::OfflineClass::Io.code());
+            let root_state = crate::state::state_get_root(indexer.state.as_ref(), indexer.root_id)
+                .expect("state read")
+                .expect("root row");
+            assert!(
+                root_state.needs_reconcile,
+                "persisted flag keeps the daemon tick retrying during backoff"
+            );
+        }
+    );
 }
