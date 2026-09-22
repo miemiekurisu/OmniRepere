@@ -27,6 +27,7 @@ use ps_search::{
 
 pub mod content;
 pub mod content_group;
+mod decoded_meta;
 pub mod ebook;
 pub mod heavy;
 pub mod hierarchy;

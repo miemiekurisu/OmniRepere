@@ -410,6 +410,10 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     /// 3D OCR fault counter: session/decode failures degrade a photo to
     /// metadata-only, this counts them (bounded visibility for status).
     ocr_errors: AtomicU64,
+    /// §52 hard-budgeted decoded-metadata cache: stat-identical re-upserts
+    /// (heavy-worker forced rescans) skip the audio probe / video ffprobe /
+    /// photo decode entirely.
+    meta_cache: crate::decoded_meta::DecodedMetaCache,
     /// 3F L1 fault counter: detector runtime failures degrade the concept
     /// lane of one photo (OCR lane unaffected).
     l1_errors: AtomicU64,
@@ -555,6 +559,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             preview: Mutex::new(None),
             concept_errors: AtomicU64::new(0),
             ocr_errors: AtomicU64::new(0),
+            meta_cache: crate::decoded_meta::DecodedMetaCache::new(),
             l1_errors: AtomicU64::new(0),
             clip_errors: AtomicU64::new(0),
             l2_errors: AtomicU64::new(0),
@@ -1284,6 +1289,10 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             record.dev = dev;
             record.ino = ino;
         }
+        // §52 decoded-metadata cache key: trusted only with a real physical
+        // identity (dev/ino), same trust set as the digest-reuse gate.
+        let meta_key =
+            crate::decoded_meta::MetaKey::of(record.dev, record.ino, plan.size, plan.mtime_ms);
         if crate::identity::should_hash(plan.size, cap) {
             let reuse = match crate::identity::identity_get(
                 self.state.as_ref(),
@@ -1357,40 +1366,46 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         if self.config.photo_metrics {
             let ext = path_extension(&plan.path);
             if ps_media::photo::is_photo_ext(&ext) {
-                // Shared-decode path (perf ruling 2026-09-12): reuse the
-                // frame the content lanes already decoded; fall back to
-                // photo_metrics (own decode) when no frame exists — e.g.
-                // lanes disabled or the build path crashed.
-                let preview = self.preview_snapshot();
-                let metrics = match photo_frame {
-                    Some(frame) => {
-                        if let Some(cache) = preview.as_ref()
-                            && let Err(e) = cache.insert_frame(plan.object_id, &frame)
-                        {
-                            tracing::debug!(
-                                path = %plan.path.display(),
-                                error = %e,
-                                "photo preview insert skipped"
-                            );
-                        }
-                        frame.into_metrics()
-                    }
-                    None => {
-                        if let Some(cache) = preview.as_ref()
-                            && let Err(e) = cache.ensure(plan.object_id, &plan.path)
-                        {
-                            tracing::debug!(
-                                path = %plan.path.display(),
-                                error = %e,
-                                "photo preview skipped"
-                            );
-                        }
-                        ps_media::photo::photo_metrics(&plan.path).ok()
-                    }
-                };
-                match metrics {
-                    Some(metrics) => {
-                        record.photo = Some(crate::identity::TailPhoto {
+                // §52 cache first: a stat-identical re-upsert (heavy-worker
+                // forced rescan) reuses the previously decoded metrics and
+                // skips the frame/photo decode + preview writes entirely.
+                let cached = self.meta_cache.get(meta_key);
+                let photo = match cached {
+                    Some(crate::decoded_meta::DecodedMeta::Photo(p)) => Some(p),
+                    _ => {
+                        // Shared-decode path (perf ruling 2026-09-12):
+                        // reuse the frame the content lanes already decoded;
+                        // fall back to photo_metrics (own decode) when no
+                        // frame exists — e.g. lanes disabled or the build
+                        // path crashed.
+                        let preview = self.preview_snapshot();
+                        let metrics = match photo_frame {
+                            Some(frame) => {
+                                if let Some(cache) = preview.as_ref()
+                                    && let Err(e) = cache.insert_frame(plan.object_id, &frame)
+                                {
+                                    tracing::debug!(
+                                        path = %plan.path.display(),
+                                        error = %e,
+                                        "photo preview insert skipped"
+                                    );
+                                }
+                                frame.into_metrics()
+                            }
+                            None => {
+                                if let Some(cache) = preview.as_ref()
+                                    && let Err(e) = cache.ensure(plan.object_id, &plan.path)
+                                {
+                                    tracing::debug!(
+                                        path = %plan.path.display(),
+                                        error = %e,
+                                        "photo preview skipped"
+                                    );
+                                }
+                                ps_media::photo::photo_metrics(&plan.path).ok()
+                            }
+                        };
+                        let decoded = metrics.map(|metrics| crate::identity::TailPhoto {
                             phash: metrics.phash.unwrap_or(0),
                             pdq: metrics.pdq,
                             width: metrics.header.width,
@@ -1403,75 +1418,117 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                             gps_lon_e7: metrics.header.gps_lon_e7,
                             metrics_ver: crate::identity::TailPhoto::METRICS_VERSION,
                         });
+                        if let Some(p) = &decoded {
+                            self.meta_cache
+                                .put(meta_key, crate::decoded_meta::DecodedMeta::Photo(*p));
+                        }
+                        decoded
                     }
-                    None => {
-                        tracing::debug!(path = %plan.path.display(), "photo metrics skipped");
-                    }
+                };
+                if let Some(photo) = photo {
+                    record.photo = Some(photo);
+                } else {
+                    tracing::debug!(path = %plan.path.display(), "photo metrics skipped");
                 }
             }
         }
         if self.config.audio_metadata {
             let ext = path_extension(&plan.path);
             if ps_media::audio::is_audio_ext(&ext) {
-                match ps_media::audio::audio_info(&plan.path) {
-                    Ok(info) => {
-                        let header = info.header.unwrap_or_default();
-                        record.audio = Some(crate::identity::TailAudio {
-                            duration_ms: header.duration_ms,
-                            sample_rate: header.sample_rate,
-                            channels: header.channels,
-                            bit_depth: header.bit_depth,
-                            lossless: header.lossless,
-                            codec: crate::identity::codec_from_name(header.codec),
-                            title: info.tags.title,
-                            artist: info.tags.artist,
-                            album: info.tags.album,
-                            genre: info.tags.genre,
-                            date: info.tags.date,
-                            year: info.tags.year,
-                            track: info.tags.track,
-                            disc: info.tags.disc,
-                        });
+                let audio = match self.meta_cache.get(meta_key) {
+                    Some(crate::decoded_meta::DecodedMeta::Audio(a)) => Some(a),
+                    _ => {
+                        let decoded = match ps_media::audio::audio_info(&plan.path) {
+                            Ok(info) => {
+                                let header = info.header.unwrap_or_default();
+                                Some(crate::identity::TailAudio {
+                                    duration_ms: header.duration_ms,
+                                    sample_rate: header.sample_rate,
+                                    channels: header.channels,
+                                    bit_depth: header.bit_depth,
+                                    lossless: header.lossless,
+                                    codec: crate::identity::codec_from_name(header.codec),
+                                    title: info.tags.title,
+                                    artist: info.tags.artist,
+                                    album: info.tags.album,
+                                    genre: info.tags.genre,
+                                    date: info.tags.date,
+                                    year: info.tags.year,
+                                    track: info.tags.track,
+                                    disc: info.tags.disc,
+                                })
+                            }
+                            Err(e) => {
+                                tracing::debug!(
+                                    path = %plan.path.display(),
+                                    error = %e,
+                                    "audio probe skipped"
+                                );
+                                None
+                            }
+                        };
+                        if let Some(a) = &decoded {
+                            self.meta_cache
+                                .put(meta_key, crate::decoded_meta::DecodedMeta::Audio(a.clone()));
+                        }
+                        decoded
                     }
-                    Err(e) => {
-                        tracing::debug!(path = %plan.path.display(), error = %e, "audio probe skipped");
-                    }
+                };
+                if let Some(audio) = audio {
+                    record.audio = Some(audio);
                 }
             }
         }
         if let Some(backend) = &self.video_backend {
             let ext = path_extension(&plan.path);
             if ps_media::video::is_video_ext(&ext) {
-                match ps_media::video::MediaBackend::probe(backend, &plan.path) {
-                    Ok(probe) => {
-                        record.video = Some(crate::identity::TailVideo {
-                            duration_ms: probe.duration_ms,
-                            width: probe.width,
-                            height: probe.height,
-                            nb_frames: probe.nb_frames,
-                            bitrate_bps: probe.bitrate_bps,
-                            rotation_deg: probe.rotation_deg,
-                            video_streams: probe.video_streams,
-                            audio_streams: probe.audio_streams,
-                            audio_sample_rate: probe.audio_sample_rate,
-                            codec: crate::identity::video_codec_from_name(
-                                probe.video_codec.as_deref(),
-                            ),
-                            subtitle_langs: probe.subtitle_langs,
-                            // capped at the wire encoder, but trim here so
-                            // the in-memory record never exceeds the cap
-                            phashes: video_phashes.map_or_else(Vec::new, |hashes| {
-                                hashes
-                                    .iter()
-                                    .copied()
-                                    .take(crate::identity::VIDEO_PHASHES_MAX)
-                                    .collect()
-                            }),
-                        });
+                let video = match self.meta_cache.get(meta_key) {
+                    Some(crate::decoded_meta::DecodedMeta::Video(v)) => Some(v),
+                    _ => {
+                        let decoded =
+                            match ps_media::video::MediaBackend::probe(backend, &plan.path) {
+                                Ok(probe) => Some(crate::identity::TailVideo {
+                                    duration_ms: probe.duration_ms,
+                                    width: probe.width,
+                                    height: probe.height,
+                                    nb_frames: probe.nb_frames,
+                                    bitrate_bps: probe.bitrate_bps,
+                                    rotation_deg: probe.rotation_deg,
+                                    video_streams: probe.video_streams,
+                                    audio_streams: probe.audio_streams,
+                                    audio_sample_rate: probe.audio_sample_rate,
+                                    codec: crate::identity::video_codec_from_name(
+                                        probe.video_codec.as_deref(),
+                                    ),
+                                    subtitle_langs: probe.subtitle_langs,
+                                    // capped at the wire encoder, but trim here
+                                    // so the in-memory record never exceeds it
+                                    phashes: video_phashes.map_or_else(Vec::new, |hashes| {
+                                        hashes
+                                            .iter()
+                                            .copied()
+                                            .take(crate::identity::VIDEO_PHASHES_MAX)
+                                            .collect()
+                                    }),
+                                }),
+                                Err(e) => {
+                                    tracing::debug!(
+                                        path = %plan.path.display(),
+                                        error = %e,
+                                        "video probe skipped"
+                                    );
+                                    None
+                                }
+                            };
+                        if let Some(v) = &decoded {
+                            self.meta_cache
+                                .put(meta_key, crate::decoded_meta::DecodedMeta::Video(v.clone()));
+                        }
+                        decoded
                     }
-                    Err(e) => {
-                        tracing::debug!(path = %plan.path.display(), error = %e, "video probe skipped");
-                    }
+                };
+                if let Some(video) = video {
+                    record.video = Some(video);
                 }
             }
         }
@@ -5068,6 +5125,56 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         assert!(
             identity_of(&indexer, &text).unwrap().photo.is_none(),
             "txt rows stay photo-free"
+        );
+    });
+
+    timed_test!(decoded_meta_cache_serves_stat_identical_rescan, 30, {
+        let root = tmp_dir("meta-cache", "root");
+        let path = root.join("photo.jpg");
+        let make = |p: &Path, dim: u32, hue: u8| {
+            use ps_media::photo::test_image;
+            let rgb = test_image(dim, dim, hue);
+            rgb.save_with_format(p, ps_media::photo::format_of_ext("jpg"))
+                .unwrap();
+        };
+        make(&path, 48, 100);
+        let indexer = make_indexer("meta-cache", &root);
+        indexer.enqueue(&[(path.clone(), PendingKind::Touch)]);
+        wait_quiet();
+        assert_eq!(indexer.process_pending().unwrap(), 1);
+        let first = identity_of(&indexer, &path)
+            .unwrap()
+            .photo
+            .expect("photo metrics decoded on first ingest");
+        let hits_after_first = indexer.meta_cache.hit_count();
+
+        // Stat-identical forced rescan (the heavy-worker path): the decoded
+        // metadata must be served from the §52 cache, not re-decoded.
+        indexer.force_rescan(&path).expect("stat-identical rescan");
+        let second = identity_of(&indexer, &path)
+            .unwrap()
+            .photo
+            .expect("photo tail preserved");
+        assert_eq!(
+            second.phash, first.phash,
+            "identical content, identical hash"
+        );
+        assert!(
+            indexer.meta_cache.hit_count() > hits_after_first,
+            "stat-identical rescan served from the decoded-metadata cache"
+        );
+
+        // Changed content (different dimensions + hue): new stat key → the
+        // cache re-decodes and the fresh tail reflects the new file.
+        make(&path, 64, 220);
+        indexer.force_rescan(&path).expect("changed rescan");
+        let third = identity_of(&indexer, &path)
+            .unwrap()
+            .photo
+            .expect("photo tail re-decoded");
+        assert_ne!(
+            third.phash, first.phash,
+            "changed file re-decodes instead of serving stale metadata"
         );
     });
 
