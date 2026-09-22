@@ -944,17 +944,25 @@ fn queue_op(writer: &mut IndexWriter, schema: &SchemaHolder, op: &IndexOp) -> Le
 impl SearchBackend for TantivyBackend {
     fn open(dir: &Path) -> LexicalResult<Self> {
         // A.5.4 codec guard BEFORE touching tantivy: a legacy index must be
-        // rejected, not opened-then-degraded. A brand-new dir passes so we can
-        // create + stamp it.
+        // rejected, not opened-then-degraded. A brand-new dir passes so we
+        // can create + stamp it.
         let fresh = !dir.join("meta.json").exists();
         verify_codec(dir)?;
+        // Stamp BEFORE `open_or_create` materializes meta.json. The query
+        // daemon's mirror-open polls for meta.json and opens the instant it
+        // appears; if the marker were written after, that poll could observe
+        // meta.json-without-marker and misread a brand-new index as a legacy
+        // one, aborting queryd startup (a real pair-start race under load).
+        // With the stamp first there is never a state where meta.json exists
+        // but the marker does not. Idempotent: a concurrent creator may
+        // re-stamp.
+        if fresh {
+            write_codec_marker(dir)?;
+        }
         let (schema, holder) = build_schema();
         let directory = tantivy::directory::MmapDirectory::open(dir)
             .map_err(|e| open_failure_error(tantivy::TantivyError::OpenDirectoryError(e)))?;
         let index = Index::open_or_create(directory, schema).map_err(open_failure_error)?;
-        if fresh {
-            write_codec_marker(dir)?;
-        }
         ensure_schema_matches(&index.schema(), &holder)?;
 
         register_tokenizers(&index);
@@ -1646,6 +1654,36 @@ mod codec_and_tokenizer_tests {
         drop(backend);
         let stamped = std::fs::read_to_string(codec_marker_path(&dir)).unwrap();
         assert_eq!(stamped.trim(), CODEC_VERSION);
+    }
+
+    #[test]
+    fn queryd_poll_never_observes_meta_without_marker() {
+        // Regression for a real pair-start race: the query daemon's
+        // mirror-open polls for meta.json and opens the instant it appears.
+        // If the codec marker were stamped AFTER meta.json materialized, the
+        // poll could catch meta.json-without-marker and misread a brand-new
+        // index as a legacy one (VersionMismatch), aborting queryd startup.
+        // The ingest open must stamp the marker BEFORE meta.json can exist.
+        let dir = scratch("pair-race");
+        let dir_for_open = dir.clone();
+        let opener = std::thread::spawn(move || {
+            TantivyBackend::open(&dir_for_open).expect("ingest opens fresh");
+        });
+        let meta = dir.join("meta.json");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline && !meta.exists() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(meta.exists(), "ingest open must materialize meta.json");
+        // Critical invariant the moment meta.json appears: the marker is
+        // already stamped and verify passes — the queryd startup sequence.
+        assert!(
+            codec_marker_path(&dir).exists(),
+            "marker must be stamped before meta.json appears"
+        );
+        verify_codec(&dir).expect("queryd verify passes at the poll instant");
+        TantivyBackend::open_read_only(&dir).expect("queryd mirror opens");
+        opener.join().expect("ingest open completes");
     }
 
     #[test]
