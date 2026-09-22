@@ -103,6 +103,13 @@ pub struct LexicalRequest {
 /// tunable constant, shared by both backends (doc 附录 A.5.3).
 pub(crate) const AND_TERMS_PHRASE_BOOST: f64 = 2.0;
 
+/// A.5.4 combined-CJK-bigram precision bonus: a multi-character CJK query
+/// that misses the contiguous phrase still ranks above a CJK doc sharing no
+/// bigram, scaled by how many query bigrams the doc contains. Mirrored in both
+/// backends (tantivy: bigram `Should` clauses; memory: proportional bonus) so
+/// ranking direction agrees without changing match/no-match (doc 附录 A.5.4).
+pub(crate) const CJK_BIGRAM_BONUS: f64 = 0.5;
+
 #[derive(Debug, Clone)]
 pub struct LexicalHit {
     pub object_id: ObjectId,

@@ -12,7 +12,7 @@ use super::{
     LexicalTopK, MAX_BATCH_OPS, SearchBackend, SearchDoc, SearchStats,
 };
 use crate::ObjectId;
-use crate::backend::{AND_TERMS_PHRASE_BOOST, LexicalError};
+use crate::backend::{AND_TERMS_PHRASE_BOOST, CJK_BIGRAM_BONUS, LexicalError};
 
 pub struct MemoryBackend {
     state: RwLock<State>,
@@ -32,6 +32,68 @@ pub fn tokenize(text: &str) -> Vec<String> {
         .into_iter()
         .map(|(token, _, _)| token)
         .collect()
+}
+
+/// Minimum CJK/substring n-gram length for the Name/Path substring flank
+/// (doc 附录 A.5.4: `min_gram` 1→2). A single character is too noisy to
+/// substring-match filenames, so it is no longer indexed or matched there.
+pub const MIN_NGRAM: usize = 2;
+
+/// A.5.4 combined CJK bigram: overlapping character pairs across every
+/// maximal run of byte-adjacent non-ASCII characters, emitted WITH the
+/// per-character unigrams (never replacing them) so precision improves while
+/// the unigram phrase keeps its exact match/no-match semantics (zero recall
+/// regression). Returns `(bigram, position_of_first_char, byte_from, byte_to)`.
+///
+/// `spans` is the unigram output of [`tokenize_spans`]; a bigram joins two
+/// tokens only when both are single non-ASCII characters whose source byte
+/// ranges touch (`prev.to == next.from`), so `北,京` (a separator between) and
+/// `ab北` (ASCII adjacent) never fuse.
+pub fn cjk_bigram_spans(spans: &[(String, usize, usize)]) -> Vec<(String, usize, usize, usize)> {
+    let mut out = Vec::new();
+    for pair in spans.windows(2) {
+        let (a, a_from, a_to) = &pair[0];
+        let (b, _, b_to) = &pair[1];
+        let single_non_ascii = |t: &String| t.chars().count() == 1 && !t.is_ascii();
+        if single_non_ascii(a) && single_non_ascii(b) && a_to == &pair[1].1 {
+            let mut bigram = a.clone();
+            bigram.push_str(b);
+            let pos = spans
+                .iter()
+                .position(|(_, from, _)| from == a_from)
+                .unwrap_or(0);
+            out.push((bigram, pos, *a_from, *b_to));
+        }
+        let _ = b_to;
+    }
+    out
+}
+
+/// Combined index token stream for the body/section word field: every unigram
+/// (position = its span index) plus every overlapping CJK bigram at its first
+/// character's position (stacked positions are fine for tantivy phrase queries,
+/// which only require the *unigram* sequence to occupy consecutive positions).
+pub fn combined_index_spans(text: &str) -> Vec<(String, usize, usize, usize)> {
+    let spans = tokenize_spans(text);
+    let mut out: Vec<(String, usize, usize, usize)> = spans
+        .iter()
+        .enumerate()
+        .map(|(pos, (t, f, to))| (t.clone(), pos, *f, *to))
+        .collect();
+    out.extend(cjk_bigram_spans(&spans));
+    out
+}
+
+/// Distinct query-side bigrams for a lowercased query, mirroring
+/// [`combined_index_spans`] exactly so query terms match index terms.
+pub fn query_bigrams(query_lower: &str) -> Vec<String> {
+    let mut out: Vec<String> = cjk_bigram_spans(&tokenize_spans(query_lower))
+        .into_iter()
+        .map(|(g, _, _, _)| g)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// `tokenize` plus byte spans, one shared driver so the tantivy body
@@ -84,7 +146,6 @@ impl MemoryBackend {
                 .unwrap_or_default(),
         )
     }
-
     /// Doc matches when: (a) all filters hold, and (b) some indexed field
     /// contains the query as: exact token set, prefix, or CJK substring.
     fn matches(doc: &SearchDoc, request: &LexicalRequest) -> Option<(f64, Vec<LexicalField>)> {
@@ -134,6 +195,23 @@ impl MemoryBackend {
                     continue;
                 }
                 false
+            } else if matches!(field, LexicalField::Name | LexicalField::Path)
+                && query_tokens.len() == 1
+                && query_tokens[0].chars().count() < MIN_NGRAM
+            {
+                // A.5.4 min_gram 1→2: a single character is no longer
+                // indexed on the name/path substring flank, so it must not
+                // match there either. Multi-character CJK/ASCII substrings
+                // keep working via `contains`.
+                false
+            } else if matches!(field, LexicalField::Name | LexicalField::Path)
+                && query_tokens.len() == 1
+            {
+                // substring flank (ngram) semantics: substring of length ≥
+                // MIN_NGRAM matches, exact word token also matches (keeps
+                // "report" hitting "report.txt").
+                text_lower.contains(query_tokens[0].as_str())
+                    || terms.iter().any(|t| t == &query_tokens[0])
             } else if query_tokens.len() > 1 {
                 // phrase: contiguous TOKEN subsequence (separators invisible)
                 terms.windows(query_tokens.len()).any(|w| w == query_tokens)
@@ -144,6 +222,22 @@ impl MemoryBackend {
             if hit {
                 matched.push(field);
                 total += self_boost(request, field);
+                // A.5.4 combined bigram: for a CJK multi-token field hit, add
+                // a bonus proportional to how many query bigrams the field
+                // also contains. Mirrors the tantivy bigram `Should` clauses so
+                // ranking direction agrees; never affects match/no-match.
+                if query_tokens.len() > 1 && has_non_ascii(&query_tokens) {
+                    let doc_bigrams: std::collections::HashSet<String> =
+                        cjk_bigram_spans(&tokenize_spans(&text_lower))
+                            .into_iter()
+                            .map(|(g, _, _, _)| g)
+                            .collect();
+                    let hits = query_bigrams(&query_lower)
+                        .into_iter()
+                        .filter(|g| doc_bigrams.contains(g))
+                        .count();
+                    total += self_boost(request, field) * CJK_BIGRAM_BONUS * hits as f64;
+                }
             }
         }
         if matched.is_empty() {
@@ -156,6 +250,11 @@ impl MemoryBackend {
 
 fn self_boost(request: &LexicalRequest, field: LexicalField) -> f64 {
     request.boosts.get(&field).copied().unwrap_or(1.0)
+}
+
+/// True when any token contains a non-ASCII character (CJK etc.).
+fn has_non_ascii(tokens: &[String]) -> bool {
+    tokens.iter().any(|tk| !tk.is_ascii())
 }
 
 /// Same envelope as tantivy_backend::fuzzy_distance (one policy, two impls).
@@ -352,5 +451,112 @@ impl SearchBackend for MemoryBackend {
             segments: vec![crate::SegmentId(0)],
             generation_id: self.generation.load(Ordering::Relaxed),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spans(text: &str) -> Vec<(String, usize, usize)> {
+        tokenize_spans(text)
+    }
+
+    #[test]
+    fn cjk_bigram_joins_adjacent_hanzi() {
+        let g = cjk_bigram_spans(&spans("北京大学"));
+        let grams: Vec<&str> = g.iter().map(|(t, _, _, _)| t.as_str()).collect();
+        assert_eq!(grams, ["北京", "京大", "大学"]);
+        // positions stack on the first char's unigram index
+        assert_eq!(
+            g.iter().map(|(_, p, _, _)| *p).collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+        // byte spans span both chars
+        assert_eq!((g[0].2, g[0].3), (0, 6));
+    }
+
+    #[test]
+    fn cjk_bigram_skips_ascii_adjacency() {
+        // ASCII letter touching a hanzi must not fuse.
+        assert!(
+            cjk_bigram_spans(&spans("ab北京")).is_empty()
+                || cjk_bigram_spans(&spans("ab北京"))
+                    .iter()
+                    .all(|(t, _, _, _)| t == "北京")
+        );
+    }
+
+    #[test]
+    fn cjk_bigram_skips_separator_gap() {
+        // a comma between two hanzi breaks adjacency.
+        assert!(cjk_bigram_spans(&spans("北,京")).is_empty());
+    }
+
+    #[test]
+    fn combined_index_has_unigrams_then_bigrams() {
+        let toks = combined_index_spans("北京");
+        // unigrams 北(pos0) 京(pos1) then bigram 北京(pos0)
+        assert!(toks.iter().any(|(t, p, _, _)| t == "北" && *p == 0));
+        assert!(toks.iter().any(|(t, p, _, _)| t == "京" && *p == 1));
+        assert!(toks.iter().any(|(t, p, _, _)| t == "北京" && *p == 0));
+    }
+
+    #[test]
+    fn query_bigrams_sorted_and_deduped() {
+        // "北京京" → overlapping 北京 (北+京) and 京京 (京+京); deduped + byte-sorted.
+        let b = query_bigrams("北京京");
+        assert_eq!(b, vec!["京京", "北京"]);
+        assert!(b.windows(2).all(|w| w[0] <= w[1]));
+    }
+
+    #[test]
+    fn query_bigrams_empty_for_ascii() {
+        assert!(query_bigrams("hello").is_empty());
+    }
+
+    #[test]
+    fn has_non_ascii_detects_cjk() {
+        assert!(has_non_ascii(&["hello".into(), "北".into()]));
+        assert!(!has_non_ascii(&["hello".into()]));
+    }
+
+    fn req(query: &str) -> LexicalRequest {
+        LexicalRequest {
+            query: query.into(),
+            top_k: 10,
+            boosts: HashMap::new(),
+            filters: Vec::new(),
+            and_terms: false,
+        }
+    }
+
+    fn doc(field: LexicalField, text: &str) -> SearchDoc {
+        SearchDoc::new(ObjectId(1), HashMap::from([(field, text.into())]))
+    }
+
+    #[test]
+    fn name_single_char_misses_after_min_gram_two() {
+        assert!(
+            MemoryBackend::matches(&doc(LexicalField::Name, "北京大学.txt"), &req("北")).is_none()
+        );
+    }
+
+    #[test]
+    fn name_multichar_substring_hits() {
+        assert!(
+            MemoryBackend::matches(&doc(LexicalField::Name, "北京大学.txt"), &req("北京"))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn body_cjk_phrase_gets_bigram_bonus() {
+        let hit =
+            MemoryBackend::matches(&doc(LexicalField::Body, "北京大学图书馆"), &req("北京大学"))
+                .expect("phrase must hit");
+        // base self_boost is 1.0; three query bigrams (北京/京大/大学) all
+        // present → 1.0 + 3 * 0.5 = 2.5, proving the bigram bonus applied.
+        assert!((hit.0 - 2.5).abs() < 1e-9, "score {0}", hit.0);
     }
 }

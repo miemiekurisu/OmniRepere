@@ -35,11 +35,12 @@ use tantivy::tokenizer::{
 use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, Term};
 
 use crate::backend::{
-    AND_TERMS_PHRASE_BOOST, CommitToken, CompactBudget, IndexOp, LexicalError, LexicalField,
-    LexicalHit, LexicalRequest, LexicalResult, LexicalTopK, MAX_BATCH_OPS, MAX_TOP_K,
+    AND_TERMS_PHRASE_BOOST, CJK_BIGRAM_BONUS, CommitToken, CompactBudget, IndexOp, LexicalError,
+    LexicalField, LexicalHit, LexicalRequest, LexicalResult, LexicalTopK, MAX_BATCH_OPS, MAX_TOP_K,
     SearchBackend, SearchDoc, SearchStats,
 };
-use crate::memory_backend::tokenize;
+use crate::memory_backend::{MIN_NGRAM, query_bigrams, tokenize};
+
 use crate::{ObjectId, SegmentId};
 
 fn engine_error(err: impl std::fmt::Display) -> LexicalError {
@@ -216,16 +217,18 @@ fn simple_analyzer() -> TextAnalyzer {
         .build()
 }
 
-/// Body tokenizer: literally the reference contract (`memory_backend::
-/// tokenize_spans`) — ASCII word runs + one token per CJK char. CJK runs
-/// must index per-char or phrase queries over zh content can never match
-/// (`zebra 斑马 0.87` → tokens [zebra][斑][马][0][87]).
+/// Body tokenizer: the reference contract (`memory_backend::
+/// combined_index_spans`) — ASCII word runs + one token per CJK char PLUS
+/// overlapping CJK bigrams (doc 附录 A.5.4 combined unigram+bigram). CJK runs
+/// index per-char so the unigram phrase still matches substrings, and bigrams
+/// add a selective precision signal (stacked positions keep the per-char
+/// adjacency intact). `zebra 斑马 0.87` →
+/// [zebra][斑][马][0][87] + bigram [斑马].
 #[derive(Clone, Default)]
 struct ListNodeTokenizer;
 
 struct ListNodeTokenStream {
-    tokens: Vec<(String, usize, usize)>,
-    position: usize,
+    tokens: Vec<(String, usize, usize, usize)>,
     index: usize,
     token: tantivy::tokenizer::Token,
 }
@@ -234,8 +237,7 @@ impl tantivy::tokenizer::Tokenizer for ListNodeTokenizer {
     type TokenStream<'a> = ListNodeTokenStream;
     fn token_stream<'a>(&mut self, text: &'a str) -> Self::TokenStream<'a> {
         ListNodeTokenStream {
-            tokens: crate::memory_backend::tokenize_spans(text),
-            position: 0,
+            tokens: crate::memory_backend::combined_index_spans(text),
             index: 0,
             token: tantivy::tokenizer::Token::default(),
         }
@@ -247,10 +249,10 @@ impl tantivy::tokenizer::TokenStream for ListNodeTokenStream {
         if self.index >= self.tokens.len() {
             return false;
         }
-        let (text, from, to) = &self.tokens[self.index];
-        self.token.position = self.position;
-        self.position += 1;
+        let (text, position, from, to) = &self.tokens[self.index];
+        self.token.position = *position;
         self.token.offset_from = *from;
+
         self.token.offset_to = *to;
         self.token.text.clear();
         self.token.text.push_str(text);
@@ -275,10 +277,12 @@ fn register_tokenizers(index: &Index) {
             .filter(RemoveLongFilter::limit(64))
             .build(),
     );
-    // all_ngrams errs only when min > max; 1 <= 8 is a compile-time fact.
+    // min_gram 1→2 (doc 附录 A.5.4): a single character on the name/path
+    // substring flank is too noisy (e.g. one hanzi matching every filename),
+    // so the smallest indexed n-gram is 2. errs only when min > max; 2 <= 8.
     // LowerCaser matches the query-side tokenize() contract: mixed-case
     // names ("TV26") must be found by lowercase substring queries.
-    if let Ok(ngrams) = NgramTokenizer::all_ngrams(1, 8) {
+    if let Ok(ngrams) = NgramTokenizer::all_ngrams(MIN_NGRAM, 8) {
         index.tokenizers().register(
             "ps_ngram",
             TextAnalyzer::builder(ngrams).filter(LowerCaser).build(),
@@ -380,6 +384,46 @@ fn ensure_schema_matches(stored: &Schema, holder: &SchemaHolder) -> LexicalResul
         }
     }
     Ok(())
+}
+
+/// On-disk codec marker (doc 附录 A.5.4). The A.5.4 tokenizer change adds CJK
+/// bigrams and raises the name/path n-gram floor to 2; an index written before
+/// it lacks both, so the ingest process stamps this marker on first create and
+/// every open rejects a mismatch as an explicit reindex request instead of
+/// silently serving degraded results. Value `1` = pre-A.5.4 (missing here).
+const CODEC_MARKER: &str = "ps_codec.version";
+const CODEC_VERSION: &str = "2";
+
+fn codec_marker_path(dir: &Path) -> std::path::PathBuf {
+    dir.join(CODEC_MARKER)
+}
+
+fn write_codec_marker(dir: &Path) -> LexicalResult<()> {
+    std::fs::write(codec_marker_path(dir), CODEC_VERSION.as_bytes())
+        .map_err(|e| engine_error(format!("write search codec marker: {e}")))
+}
+
+/// Validate (or, for a fresh dir, bless) the codec marker. A brand-new dir
+/// (no tantivy `meta.json`) is allowed through so the caller can create it;
+/// an existing index without a current marker is rejected for reindex.
+fn verify_codec(dir: &Path) -> LexicalResult<()> {
+    match std::fs::read_to_string(codec_marker_path(dir)) {
+        Ok(text) if text.trim() == CODEC_VERSION => Ok(()),
+        Ok(text) => Err(LexicalError::VersionMismatch(format!(
+            "search codec marker is `{}` but this build requires `{CODEC_VERSION}` — reindex required (A.5.4 CJK bigram + ngram min_gram 1\u{2192}2)",
+            text.trim()
+        ))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if dir.join("meta.json").exists() {
+                Err(LexicalError::VersionMismatch(
+                    "search index predates the A.5.4 codec marker — reindex required".into(),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        Err(err) => Err(engine_error(format!("read search codec marker: {err}"))),
+    }
 }
 
 pub struct TantivyBackend {
@@ -497,13 +541,33 @@ fn field_clause(
             }
         }
         _ if has_non_ascii(tokens) => {
-            // Loose substring rule (ADR-SEARCH-001): concatenated tokens
-            // over the ngram flank; body indexes per-CJK-char tokens, so
-            // the phrase keeps char adjacency and matches substrings the
-            // way the reference contract does.
+            // Loose substring rule (ADR-SEARCH-001) + A.5.4 combined bigram.
+            // Body/Section: the per-char unigram phrase is REQUIRED (exact
+            // same recall as before), and overlapping query bigrams ride on
+            // top as boosted `Should` clauses so a doc holding the adjacent
+            // pairs outranks one that merely contains the loose char set.
             match field {
                 LexicalField::Extension => return None, // raw field, no CJK words
-                LexicalField::Body | LexicalField::Section => phrase_query(word_field, tokens),
+                LexicalField::Body | LexicalField::Section => {
+                    let bigrams = query_bigrams(&request.query.to_lowercase());
+                    if bigrams.is_empty() {
+                        phrase_query(word_field, tokens)
+                    } else {
+                        let mut clauses: Vec<(Occur, Box<dyn Query>)> =
+                            Vec::with_capacity(bigrams.len() + 1);
+                        clauses.push((Occur::Must, phrase_query(word_field, tokens)));
+                        for bg in &bigrams {
+                            clauses.push((
+                                Occur::Should,
+                                Box::new(BoostQuery::new(
+                                    term_query(word_field, bg),
+                                    CJK_BIGRAM_BONUS as f32,
+                                )),
+                            ));
+                        }
+                        Box::new(BooleanQuery::new(clauses))
+                    }
+                }
                 LexicalField::Name | LexicalField::Path => {
                     let concat = tokens.concat();
                     Box::new(BooleanQuery::new(vec![
@@ -514,6 +578,7 @@ fn field_clause(
                 }
             }
         }
+
         _ => match field {
             // contiguous word phrase only on phrase-capable fields
             LexicalField::Extension => return None,
@@ -714,7 +779,9 @@ impl TantivyBackend {
     /// ingest process's commits; dirty/stale reads are the accepted
     /// semantics. Fails on schema mismatch like a normal open.
     pub fn open_read_only(dir: &Path) -> LexicalResult<Self> {
+        verify_codec(dir)?;
         let (_schema, holder) = build_schema();
+
         let directory = tantivy::directory::MmapDirectory::open(dir)
             .map_err(|e| open_failure_error(tantivy::TantivyError::OpenDirectoryError(e)))?;
         let index = Index::open(directory).map_err(open_failure_error)?;
@@ -876,11 +943,20 @@ fn queue_op(writer: &mut IndexWriter, schema: &SchemaHolder, op: &IndexOp) -> Le
 
 impl SearchBackend for TantivyBackend {
     fn open(dir: &Path) -> LexicalResult<Self> {
+        // A.5.4 codec guard BEFORE touching tantivy: a legacy index must be
+        // rejected, not opened-then-degraded. A brand-new dir passes so we can
+        // create + stamp it.
+        let fresh = !dir.join("meta.json").exists();
+        verify_codec(dir)?;
         let (schema, holder) = build_schema();
         let directory = tantivy::directory::MmapDirectory::open(dir)
             .map_err(|e| open_failure_error(tantivy::TantivyError::OpenDirectoryError(e)))?;
         let index = Index::open_or_create(directory, schema).map_err(open_failure_error)?;
+        if fresh {
+            write_codec_marker(dir)?;
+        }
         ensure_schema_matches(&index.schema(), &holder)?;
+
         register_tokenizers(&index);
         let mut writer = index
             .writer_with_num_threads(WRITER_THREADS, WRITER_BUDGET * WRITER_THREADS)
@@ -1544,5 +1620,80 @@ mod open_failure_tests {
             PathBuf::from("/locked/meta"),
         )));
         assert!(matches!(permission, LexicalError::Backend(_)));
+    }
+}
+
+#[cfg(test)]
+mod codec_and_tokenizer_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use tantivy::tokenizer::TokenStream as _;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../_tmp/tests/ps-search/codec")
+            .join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn fresh_dir_passes_verify_and_open_stamps_marker() {
+        let dir = scratch("fresh");
+        verify_codec(&dir).expect("fresh dir blessed");
+        let backend = TantivyBackend::open(&dir).expect("open fresh");
+        drop(backend);
+        let stamped = std::fs::read_to_string(codec_marker_path(&dir)).unwrap();
+        assert_eq!(stamped.trim(), CODEC_VERSION);
+    }
+
+    #[test]
+    fn matching_marker_verifies_ok() {
+        let dir = scratch("match");
+        write_codec_marker(&dir).unwrap();
+        assert!(verify_codec(&dir).is_ok());
+    }
+
+    #[test]
+    fn stale_marker_is_version_mismatch() {
+        let dir = scratch("stale");
+        std::fs::write(codec_marker_path(&dir), b"1").unwrap();
+        assert!(matches!(
+            verify_codec(&dir),
+            Err(LexicalError::VersionMismatch(_))
+        ));
+    }
+
+    #[test]
+    fn legacy_index_without_marker_is_version_mismatch() {
+        let dir = scratch("legacy");
+        std::fs::write(dir.join("meta.json"), b"{}").unwrap();
+        assert!(matches!(
+            verify_codec(&dir),
+            Err(LexicalError::VersionMismatch(_))
+        ));
+    }
+
+    #[test]
+    fn unreadable_marker_is_backend_error() {
+        let dir = scratch("unreadable");
+        // a directory where the marker file should be → non-NotFound read error
+        std::fs::create_dir_all(codec_marker_path(&dir)).unwrap();
+        assert!(matches!(verify_codec(&dir), Err(LexicalError::Backend(_))));
+    }
+
+    #[test]
+    fn body_tokenizer_emits_unigram_and_bigram() {
+        let mut tokenizer = ListNodeTokenizer;
+        let mut stream = tantivy::tokenizer::Tokenizer::token_stream(&mut tokenizer, "北京");
+        let mut got: Vec<(String, usize)> = Vec::new();
+        while stream.advance() {
+            let t = stream.token();
+            got.push((t.text.clone(), t.position));
+        }
+        assert!(got.iter().any(|(t, p)| t == "北" && *p == 0));
+        assert!(got.iter().any(|(t, p)| t == "京" && *p == 1));
+        assert!(got.iter().any(|(t, p)| t == "北京" && *p == 0));
     }
 }

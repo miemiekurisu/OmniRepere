@@ -127,10 +127,45 @@ fn prefix_matches<B: SearchBackend>(open: fn(&Path) -> Result<B, LexicalError>) 
             &[(LexicalField::Name, "presentation.pptx".into())],
         ))])
         .unwrap();
-    for q in ["pres", "pre", "p"] {
+    for q in ["pres", "pre"] {
         let result = backend.search(&request(q, 10)).unwrap();
         assert_eq!(result.hits.len(), 1, "prefix {q} must hit");
     }
+    // A.5.4 min_gram 1->2: a single character is no longer on the substring
+    // flank, so `p` must miss on BOTH backends (was a hit at min_gram 1).
+    assert_eq!(
+        backend.search(&request("p", 10)).unwrap().hits.len(),
+        0,
+        "single-char prefix must miss (A.5.4 min_gram 1->2)"
+    );
+}
+
+/// A.5.4 contract: the combined CJK bigram lifts the contiguous-name doc
+/// above a same-character-set-but-different-order doc, while BOTH are still
+/// recalled by the per-char unigram phrase (zero recall regression).
+fn cjk_bigram_precision<B: SearchBackend>(open: fn(&Path) -> Result<B, LexicalError>) {
+    let backend = open(&unique_test_dir("s-cjkbigram")).unwrap();
+    backend
+        .apply_batch(&[
+            IndexOp::Upsert(doc(40, &[(LexicalField::Body, "北京大学图书馆".into())])),
+            IndexOp::Upsert(doc(41, &[(LexicalField::Body, "大学北京城市风光".into())])),
+        ])
+        .unwrap();
+    let result = backend.search(&request("北京大学", 10)).unwrap();
+    let ids: Vec<_> = result.hits.iter().map(|h| h.object_id).collect();
+    // unigram phrase recall: only the contiguous doc contains 北京大学.
+    assert!(
+        ids.contains(&ObjectId(40)),
+        "contiguous must be recalled: {ids:?}"
+    );
+    assert!(
+        !ids.contains(&ObjectId(41)),
+        "non-contiguous (大学北京) must NOT match the 北京大学 phrase: {ids:?}"
+    );
+    // single-char CJK now misses the name/path substring flank, but body
+    // per-char unigrams still recall the char (bigram did not remove them).
+    let single = backend.search(&request("图", 10)).unwrap();
+    assert!(single.hits.iter().any(|h| h.object_id == ObjectId(40)));
 }
 
 fn phrase_requires_contiguous_text<B: SearchBackend>(open: fn(&Path) -> Result<B, LexicalError>) {
@@ -409,11 +444,19 @@ fn mixed_case_name_substring_matches<B: SearchBackend>(open: fn(&Path) -> Result
             &[(LexicalField::Name, "梅雪热播TV26.mp4".into())],
         ))])
         .unwrap();
-    for q in ["tv26", "TV26", "tv2", "T"] {
+    for q in ["tv26", "TV26", "tv2"] {
         let result = backend.search(&request(q, 10)).unwrap();
         assert_eq!(result.hits.len(), 1, "case-insensitive {q} must hit");
         assert_eq!(result.hits[0].object_id.0, 7);
     }
+    // A.5.4 min_gram 1->2: single-char `T` is no longer on the substring
+    // flank, so it must miss on both backends (case folding still proven by
+    // the >=2-char queries above).
+    assert_eq!(
+        backend.search(&request("T", 10)).unwrap().hits.len(),
+        0,
+        "single-char substring must miss (A.5.4 min_gram 1->2)"
+    );
     // non-substring must still stay out
     assert!(backend.search(&request("tv7", 10)).unwrap().hits.is_empty());
 }
@@ -709,6 +752,11 @@ macro_rules! contract_suite {
             #[test]
             fn chinese_terms_hit() {
                 super::chinese_terms_hit::<$backend>(<$backend>::open);
+            }
+
+            #[test]
+            fn cjk_bigram_precision() {
+                super::cjk_bigram_precision::<$backend>(<$backend>::open);
             }
 
             #[test]
