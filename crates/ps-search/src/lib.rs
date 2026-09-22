@@ -10,6 +10,7 @@ pub mod coordinator;
 pub mod deadline;
 pub mod generation;
 pub mod memory_backend;
+pub mod merge_meter;
 pub mod tantivy_backend;
 pub mod textstore;
 pub mod textstore_file;

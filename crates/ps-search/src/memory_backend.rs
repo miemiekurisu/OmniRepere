@@ -450,6 +450,7 @@ impl SearchBackend for MemoryBackend {
             segment_count: 1,
             segments: vec![crate::SegmentId(0)],
             generation_id: self.generation.load(Ordering::Relaxed),
+            ..SearchStats::default()
         })
     }
 }

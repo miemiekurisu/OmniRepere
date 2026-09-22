@@ -14,14 +14,14 @@
 //! - filters always AND onto the main query
 //! - top_k == 0 or empty query → empty result without touching the engine
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tantivy::collector::TopDocs;
 use tantivy::index::{SegmentId as TantivySegmentId, SegmentMeta};
-use tantivy::indexer::{MergeCandidate, MergePolicy};
+use tantivy::indexer::{LogMergePolicy, MergeCandidate, MergePolicy, NoMergePolicy};
 use tantivy::query::{
     BooleanQuery, BoostQuery, FuzzyTermQuery, Occur, PhraseQuery, Query, TermQuery,
 };
@@ -40,6 +40,7 @@ use crate::backend::{
     SearchBackend, SearchDoc, SearchStats,
 };
 use crate::memory_backend::{MIN_NGRAM, query_bigrams, tokenize};
+use crate::merge_meter::MergeRun;
 
 use crate::{ObjectId, SegmentId};
 
@@ -89,14 +90,36 @@ const MERGE_MIN_SEGMENTS: usize = 4;
 const MERGE_MAX_CANDIDATE_SEGMENTS: usize = 8;
 const MERGE_MAX_CANDIDATE_DOCS: u32 = 50_000;
 const MERGE_CANDIDATE_TOTAL_DOCS: u32 = 100_000;
+/// `LogMergePolicy` level spacing (tantivy default). Levels are
+/// exponentially growing size intervals; 0.75 spaces them slightly finer
+/// than whole `log2` octaves.
+const MERGE_LEVEL_LOG_SIZE: f64 = 0.75;
+/// Minimum level size passed to `LogMergePolicy`. tantivy's default is
+/// 10_000, which collapses every sub-10k segment into ONE level — a
+/// 200-doc segment would then be merged with a pile of 1-doc newcomers,
+/// reintroducing the write-amplification defect this crate's
+/// comparable-size contract (§38C.2) forbids. With layer size 1 the levels
+/// are `log2`-spaced, matching the previous tier guard.
+const MERGE_MIN_LAYER_SIZE: u32 = 1;
+/// Delete ratio above which `LogMergePolicy` triggers a merge even for a
+/// level with too few segments — the single-segment tombstone expunge path.
+/// Matches the old `delete_heavy` rule (`deleted*4 >= max` ⇔ ratio ≥ 0.25).
+const MERGE_DEL_DOCS_RATIO: f32 = 0.25;
 
-/// Deterministic backend-local merge governor (doc §38C). It keeps a bounded
-/// segment fan-out without cascading into a single huge segment: only small
-/// or delete-heavy segments are merged, at most `max_candidate_segments` at a
-/// time, the merged live-document estimate stays bounded, and — the
-/// write-amplification guard (UAT 2026-09-20) — a segment is only merged with
-/// segments of comparable size, so a large segment is never rewritten again
-/// and again just to absorb a few tiny newcomers.
+/// Deterministic backend-local merge governor (doc §38C). Same-size tier
+/// selection is delegated to Tantivy's `LogMergePolicy`; Omni only imposes
+/// hard bounds on top, so this crate no longer carries a second
+/// "are these segments comparable" algorithm:
+///
+/// - mature-segment exclusion: a segment above `max_candidate_docs` is
+///   never rewritten (both `LogMergePolicy.max_docs_before_merge` and a
+///   defensive filter in [`bound_candidate`]);
+/// - at most `max_candidate_segments` inputs per merge;
+/// - at most `max_candidate_total_docs` live docs per merge;
+/// - one candidate per call, smallest qualifying level first, so each
+///   geometric level is rewritten once and the merged output graduates
+///   upward instead of re-entering the same level (bounded fan-out, bounded
+///   write amplification, no cascade).
 #[derive(Debug, Clone, Copy)]
 struct MergePolicyConfig {
     min_segments: usize,
@@ -116,86 +139,116 @@ impl Default for MergePolicyConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-struct BoundedSegmentMergePolicy {
-    config: MergePolicyConfig,
-}
-
-fn merge_priority(segment: &SegmentMeta) -> (bool, u32) {
+/// A segment is delete-heavy when at least a quarter of its max docs are
+/// tombstones (doc §38C.2). Such segments are reclaimed promptly, even when
+/// they sit alone in their level (single-segment expunge).
+fn delete_heavy(segment: &SegmentMeta) -> bool {
     let max_docs = segment.max_doc();
-    let delete_heavy =
-        segment.has_deletes() && segment.num_deleted_docs().saturating_mul(4) >= max_docs;
-    (!delete_heavy, segment.num_docs())
+    segment.has_deletes() && segment.num_deleted_docs().saturating_mul(4) >= max_docs
 }
 
-/// Size tier of a segment's live-document count (doc 附录 A.5 / §38C.2):
-/// `floor(log2(num_docs))`. Segments in the same tier are comparable in
-/// size and safe to merge together without rewriting a large segment just
-/// to absorb tiny newcomers.
+fn meta_of(segments: &[SegmentMeta], id: TantivySegmentId) -> Option<&SegmentMeta> {
+    segments.iter().find(|meta| meta.id() == id)
+}
+
+fn has_delete_heavy(segments: &[SegmentMeta], ids: &[TantivySegmentId]) -> bool {
+    ids.iter()
+        .filter_map(|id| meta_of(segments, *id))
+        .any(delete_heavy)
+}
+
+fn candidate_max_docs(segments: &[SegmentMeta], ids: &[TantivySegmentId]) -> u32 {
+    ids.iter()
+        .filter_map(|id| meta_of(segments, *id))
+        .map(|meta| meta.num_docs())
+        .max()
+        .unwrap_or(0)
+}
+
+/// Hard-cap one `LogMergePolicy` level candidate:
 ///
-/// This is the corrected guard for the UAT 2026-09-21 regression: the old
-/// code compared the running sum (`docs > selected_docs`), which under
-/// ascending order always stopped at the second segment — merging was
-/// effectively disabled (object/content indexes grew to 192/337 segments
-/// with zero merges over a 3h51m run).
-fn segment_tier(num_docs: u32) -> u32 {
-    // floor(log2): 1 -> 0, 2-3 -> 1, 4-7 -> 2, ... u32::MAX -> 31.
-    // saturating_sub keeps a 0-doc segment (shouldn't occur, but the filter
-    // admits it) in the smallest tier instead of underflowing.
-    (u32::BITS - 1).saturating_sub(num_docs.leading_zeros())
+/// - never rewrite a mature segment (`num_docs > max_candidate_docs`);
+/// - never merge more than `max_candidate_segments` inputs;
+/// - never exceed `max_candidate_total_docs` live docs in one merge.
+///
+/// Within the level the LARGEST members are preferred: the merged output is
+/// most likely to graduate to a higher level, so the level shrinks fastest
+/// per merge while the tiny tail keeps merging among itself (bounded
+/// fan-out, bounded write amplification).
+fn bound_candidate(
+    segments: &[SegmentMeta],
+    candidate: &[TantivySegmentId],
+    config: MergePolicyConfig,
+) -> Vec<TantivySegmentId> {
+    let mut pool = candidate
+        .iter()
+        .filter_map(|id| meta_of(segments, *id))
+        .filter(|meta| meta.num_docs() <= config.max_candidate_docs)
+        .collect::<Vec<_>>();
+    pool.sort_unstable_by_key(|meta| std::cmp::Reverse(meta.num_docs()));
+    let mut bounded: Vec<TantivySegmentId> = Vec::with_capacity(config.max_candidate_segments);
+    let mut total_docs = 0u64;
+    for meta in pool {
+        if bounded.len() == config.max_candidate_segments {
+            break;
+        }
+        let docs = u64::from(meta.num_docs());
+        if total_docs.saturating_add(docs) > u64::from(config.max_candidate_total_docs) {
+            // A whole extra segment no longer fits the budget; later members
+            // are smaller, so the break keeps the candidate same-size.
+            break;
+        }
+        bounded.push(meta.id());
+        total_docs += docs;
+    }
+    bounded
 }
 
 fn bounded_merge_candidates(
     segments: &[SegmentMeta],
     config: MergePolicyConfig,
 ) -> Vec<MergeCandidate> {
-    if segments.len() < config.min_segments {
+    if segments.len() < config.min_segments && !segments.iter().any(delete_heavy) {
         return Vec::new();
     }
-    let mut eligible = segments
+    // No eligible input (including the `max_candidate_docs == 0` test lever
+    // and the sane case of a mature-only index): nothing can be rewritten.
+    if segments
         .iter()
-        .filter(|segment| segment.num_docs() <= config.max_candidate_docs)
-        .collect::<Vec<_>>();
-    // Group by size tier first, then delete-heavy before normal (tombstone
-    // reclamation), then ascending docs. Grouping by tier as the primary key
-    // keeps every same-tier segment contiguous even when a delete-heavy mix
-    // would otherwise interleave different tiers under `merge_priority`
-    // alone.
-    eligible.sort_by_key(|segment| (segment_tier(segment.num_docs()), merge_priority(segment)));
-    // Scan size tiers from the smallest upward; merge the first tier that
-    // reaches `min_segments` comparable segments. One candidate per call
-    // keeps merge write amplification bounded (a single geometric tier is
-    // rewritten once, then the merged segment lands in a higher tier).
-    let mut i = 0usize;
-    while i < eligible.len() {
-        let tier_i = segment_tier(eligible[i].num_docs());
-        let mut selected: Vec<TantivySegmentId> = Vec::with_capacity(config.max_candidate_segments);
-        // u64 accumulator: num_docs() (u32) values summed across a tier can
-        // reach past u32::MAX at realistic scales, so widening removes any
-        // overflow path (no checked_add branch to miss).
-        let mut selected_docs = 0u64;
-        while i < eligible.len() && segment_tier(eligible[i].num_docs()) == tier_i {
-            let docs = u64::from(eligible[i].num_docs());
-            if selected.len() < config.max_candidate_segments {
-                let next_docs = selected_docs + docs;
-                if next_docs <= u64::from(config.max_candidate_total_docs) {
-                    selected.push(eligible[i].id());
-                    selected_docs = next_docs;
-                }
-            }
-            i += 1;
+        .all(|segment| segment.num_docs() > config.max_candidate_docs)
+    {
+        return Vec::new();
+    }
+    // Same-size tier selection → Tantivy `LogMergePolicy` (doc §38C / B0
+    // merge 收口). Its log levels group only comparable segments, and its
+    // delete ratio unlocks single-segment tombstone expunge.
+    let mut policy = LogMergePolicy::default();
+    policy.set_min_num_segments(config.min_segments);
+    policy.set_max_docs_before_merge(config.max_candidate_docs as usize);
+    policy.set_min_layer_size(MERGE_MIN_LAYER_SIZE);
+    policy.set_level_log_size(MERGE_LEVEL_LOG_SIZE);
+    policy.set_del_docs_ratio_before_merge(MERGE_DEL_DOCS_RATIO);
+    let mut levels = policy.compute_merge_candidates(segments);
+    // Drain order: delete-heavy levels first (tombstone reclamation is
+    // urgent), then by ascending level size (bottom-up; one geometric level
+    // rewritten once per call bounds write amplification).
+    levels.sort_by_key(|candidate| {
+        (
+            has_delete_heavy(segments, &candidate.0) as u8,
+            candidate_max_docs(segments, &candidate.0),
+        )
+    });
+    for candidate in levels {
+        let bounded = bound_candidate(segments, &candidate.0, config);
+        if bounded.is_empty() {
+            continue;
         }
-        if selected.len() >= config.min_segments {
-            return vec![MergeCandidate(selected)];
+        let single_expunge = bounded.len() == 1 && has_delete_heavy(segments, &bounded);
+        if bounded.len() >= config.min_segments || single_expunge {
+            return vec![MergeCandidate(bounded)];
         }
     }
     Vec::new()
-}
-
-impl MergePolicy for BoundedSegmentMergePolicy {
-    fn compute_merge_candidates(&self, segments: &[SegmentMeta]) -> Vec<MergeCandidate> {
-        bounded_merge_candidates(segments, self.config)
-    }
 }
 
 fn is_merge_segment_conflict(error: &tantivy::TantivyError) -> bool {
@@ -206,8 +259,15 @@ fn is_merge_segment_conflict(error: &tantivy::TantivyError) -> bool {
     )
 }
 
+/// Merge execution is deliberately decoupled from the indexing write path:
+/// the writer runs `NoMergePolicy` so tantivy never merges asynchronously or
+/// unbudgeted during ingest commits. All merges happen synchronously in
+/// `compact()` under the caller's budget plus the Omni hard caps (max
+/// candidate segments / docs / mature exclusion), which makes merge write
+/// amplification deterministic and measurable. Production must call
+/// `compact()` on a maintenance interval to keep segment fan-out bounded.
 fn configure_merge_policy(writer: &mut IndexWriter) {
-    writer.set_merge_policy(Box::new(BoundedSegmentMergePolicy::default()));
+    writer.set_merge_policy(Box::new(NoMergePolicy));
 }
 
 fn simple_analyzer() -> TextAnalyzer {
@@ -436,6 +496,11 @@ pub struct TantivyBackend {
     /// afterwards (later add_document calls may be silently dropped), so
     /// every apply_batch recreates the writer once before queueing.
     poisoned: AtomicBool,
+    /// Index directory (empty for in-RAM backends): lets the merge meter
+    /// measure output-segment bytes so merge write amplification is visible.
+    dir: PathBuf,
+    /// Cumulative + recent-run merge telemetry (doc §38C.1).
+    merge_meter: Mutex<crate::merge_meter::MergeMeter>,
 }
 
 /// Memory budget for the tantivy writer and for writer resurrections.
@@ -770,6 +835,8 @@ impl TantivyBackend {
             reader,
             generation: AtomicU64::new(1),
             poisoned: AtomicBool::new(false),
+            dir: PathBuf::new(),
+            merge_meter: Mutex::new(crate::merge_meter::MergeMeter::new()),
         })
     }
 
@@ -799,6 +866,8 @@ impl TantivyBackend {
             reader,
             generation: AtomicU64::new(1),
             poisoned: AtomicBool::new(false),
+            dir: dir.to_path_buf(),
+            merge_meter: Mutex::new(crate::merge_meter::MergeMeter::new()),
         })
     }
 
@@ -837,6 +906,8 @@ impl TantivyBackend {
             reader,
             generation: AtomicU64::new(1),
             poisoned: AtomicBool::new(false),
+            dir: PathBuf::new(),
+            merge_meter: Mutex::new(crate::merge_meter::MergeMeter::new()),
         })
     }
 
@@ -982,6 +1053,8 @@ impl SearchBackend for TantivyBackend {
             reader,
             generation: AtomicU64::new(1),
             poisoned: AtomicBool::new(false),
+            dir: dir.to_path_buf(),
+            merge_meter: Mutex::new(crate::merge_meter::MergeMeter::new()),
         })
     }
 
@@ -1128,10 +1201,15 @@ impl SearchBackend for TantivyBackend {
     }
 
     fn compact(&self, budget: CompactBudget) -> LexicalResult<()> {
-        // §38C: explicit maintenance is bounded by caller budget. The current
-        // policy estimates merge size in live docs because Tantivy segment
-        // metadata does not expose per-segment byte size; max_merge_bytes is
-        // still checked before any merge work is scheduled.
+        // §38C: explicit maintenance is bounded by caller budget. merge size
+        // is estimated in live docs (Tantivy segment metadata exposes no
+        // byte count); max_merge_bytes is still checked before any merge is
+        // scheduled. The writer runs `NoMergePolicy`, so there is no async
+        // auto-merge: every merge below is synchronous
+        // (`writer.merge().wait()` + commit) and is metered deterministically
+        // by diffing the searchable segment set (compact() performs no
+        // ingest, so a reduction observed here is exactly a merge). One
+        // aggregate `MergeRun` is recorded per merge step.
         if budget.max_merge_bytes == 0 {
             return Ok(());
         }
@@ -1143,27 +1221,36 @@ impl SearchBackend for TantivyBackend {
         let mut writer = guard
             .lock()
             .map_err(|_| LexicalError::Backend("tantivy writer lock poisoned".into()))?;
-        writer.commit().map_err(|e| {
-            self.poisoned.store(true, Ordering::Release);
-            engine_error(e)
-        })?;
         for attempt in 0..3usize {
-            let metas = self
-                .index
-                .searchable_segment_metas()
-                .map_err(engine_error)?;
+            let metas = self.searchable_segments()?;
+            let mut before = metas.clone();
             let candidates = bounded_merge_candidates(&metas, MergePolicyConfig::default());
             let mut conflict = false;
             for candidate in candidates {
-                if candidate.0.len() < 2 {
+                let input_ids = candidate.0;
+                if input_ids.is_empty() {
                     continue;
                 }
-                match writer.merge(&candidate.0).wait() {
+                // A single segment only earns a rewrite when it expunges
+                // tombstones; a lone normal segment is skipped (defensive —
+                // bounded_merge_candidates only emits single-segment
+                // candidates for delete-heavy expunge).
+                let lone_normal = input_ids.len() == 1
+                    && !metas
+                        .iter()
+                        .any(|meta| meta.id() == input_ids[0] && delete_heavy(meta));
+                if lone_normal {
+                    continue;
+                }
+                let started = Instant::now();
+                match writer.merge(&input_ids).wait() {
                     Ok(_) => {
                         writer.commit().map_err(|e| {
                             self.poisoned.store(true, Ordering::Release);
                             engine_error(e)
                         })?;
+                        let current = self.searchable_segments()?;
+                        self.record_merge_delta(&mut before, current, started)?;
                     }
                     Err(e) if is_merge_segment_conflict(&e) => {
                         conflict = true;
@@ -1176,8 +1263,9 @@ impl SearchBackend for TantivyBackend {
                 return Ok(());
             }
             if attempt + 1 == 3 {
-                // The policy already scheduled the merge concurrently. Treating
-                // the conflict as completion is correct; the work is running.
+                // Consecutive writer-side conflicts (a merge was already in
+                // flight). Treating the conflict as completion is correct:
+                // the work is running and the next compact() converges it.
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -1188,6 +1276,11 @@ impl SearchBackend for TantivyBackend {
     fn stats(&self) -> LexicalResult<SearchStats> {
         self.reader.reload().map_err(engine_error)?;
         let searcher = self.reader.searcher();
+        let counters = self
+            .merge_meter
+            .lock()
+            .map_err(|_| LexicalError::Backend("merge meter poisoned".into()))?
+            .counters();
         Ok(SearchStats {
             doc_count: searcher.num_docs(),
             segment_count: u64::try_from(searcher.segment_readers().len()).unwrap_or(u64::MAX),
@@ -1195,7 +1288,107 @@ impl SearchBackend for TantivyBackend {
                 .map(|ord| SegmentId(u64::try_from(ord).unwrap_or(u64::MAX)))
                 .collect(),
             generation_id: self.generation.load(Ordering::Relaxed),
+            merge_runs: counters.runs,
+            merge_input_segments: counters.input_segments,
+            merge_input_docs: counters.input_docs,
+            merge_output_docs: counters.output_docs,
+            merge_elapsed_ms: counters.elapsed_ms,
+            merge_output_bytes: counters.output_bytes,
         })
+    }
+}
+
+impl TantivyBackend {
+    /// Sums the on-disk byte size of one segment's files (filename prefix =
+    /// the segment uuid). Returns 0 for in-RAM backends or unreadable dirs;
+    /// satellite/maintenance-time only, never on the commit hot path.
+    fn measure_segment_bytes(&self, id: &TantivySegmentId) -> u64 {
+        if self.dir.as_os_str().is_empty() {
+            return 0;
+        }
+        let prefix = id.uuid_string();
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return 0;
+        };
+        let mut total = 0u64;
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if name.starts_with(&prefix)
+                && let Ok(len) = entry.metadata().map(|meta| meta.len())
+            {
+                total = total.saturating_add(len);
+            }
+        }
+        total
+    }
+
+    /// Cumulative merge telemetry of this backend (for tests/bench).
+    #[must_use]
+    pub fn merge_counters(&self) -> crate::merge_meter::MergeCounters {
+        self.merge_meter
+            .lock()
+            .map(|meter| meter.counters())
+            .unwrap_or_default()
+    }
+
+    /// Snapshot of the currently searchable segments.
+    fn searchable_segments(&self) -> LexicalResult<Vec<SegmentMeta>> {
+        self.index.searchable_segment_metas().map_err(engine_error)
+    }
+
+    /// Records the segment-set transition `before -> current` as ONE
+    /// aggregate [`MergeRun`] when segments vanished, treating the diff as a
+    /// merge (compact() performs no ingest, so a reduction is exactly a
+    /// merge). The `before` snapshot advances to `current` so repeated
+    /// observations never double-count. Durability: output bytes come from
+    /// the on-disk segment files, so the merge write-amplification side is
+    /// observed, not guessed.
+    fn record_merge_delta(
+        &self,
+        before: &mut Vec<SegmentMeta>,
+        current: Vec<SegmentMeta>,
+        started: Instant,
+    ) -> LexicalResult<()> {
+        let removed: Vec<SegmentMeta> = before
+            .iter()
+            .filter(|meta| !current.iter().any(|new| new.id() == meta.id()))
+            .cloned()
+            .collect();
+        let added: Vec<SegmentMeta> = current
+            .iter()
+            .filter(|meta| !before.iter().any(|old| old.id() == meta.id()))
+            .cloned()
+            .collect();
+        *before = current;
+        if removed.is_empty() {
+            // No segment vanished: no merge this step (a commit of new
+            // documents would also hit here, but compact() adds none).
+            return Ok(());
+        }
+        let input_docs: u64 = removed.iter().map(|meta| u64::from(meta.num_docs())).sum();
+        let output_docs: u64 = added.iter().map(|meta| u64::from(meta.num_docs())).sum();
+        let output_bytes: u64 = added
+            .iter()
+            .map(|meta| self.measure_segment_bytes(&meta.id()))
+            .fold(0u64, u64::saturating_add);
+        let output_id = match added.as_slice() {
+            [single] => Some(single.id().uuid_string()),
+            _ => None,
+        };
+        self.merge_meter
+            .lock()
+            .map_err(|_| LexicalError::Backend("merge meter poisoned".into()))?
+            .record(MergeRun {
+                input_count: u32::try_from(removed.len()).unwrap_or(u32::MAX),
+                input_docs,
+                output_id,
+                output_docs,
+                output_bytes,
+                elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            });
+        Ok(())
     }
 }
 
@@ -1271,6 +1464,7 @@ mod schema_guard_tests {
 mod merge_policy_tests {
     use super::*;
     use tantivy::TantivyDocument;
+    use tantivy::directory::MmapDirectory;
     use tantivy::indexer::NoMergePolicy;
 
     fn test_config(max_segments: usize, max_docs: u32, max_total_docs: u32) -> MergePolicyConfig {
@@ -1307,6 +1501,15 @@ mod merge_policy_tests {
             writer.commit().unwrap();
         }
         index.searchable_segment_metas().unwrap()
+    }
+
+    fn merge_scratch(name: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../_tmp/tests/ps-search/merge")
+            .join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
     #[test]
@@ -1401,23 +1604,116 @@ mod merge_policy_tests {
     }
 
     #[test]
-    fn segment_tier_boundaries_are_geometric() {
-        // floor(log2): each tier doubles the doc-count range. These exact
-        // boundaries drive the merge-comparability guard.
-        assert_eq!(segment_tier(1), 0);
-        assert_eq!(segment_tier(2), 1);
-        assert_eq!(segment_tier(3), 1);
-        assert_eq!(segment_tier(4), 2);
-        assert_eq!(segment_tier(7), 2);
-        assert_eq!(segment_tier(8), 3);
-        assert_eq!(segment_tier(63), 5);
-        assert_eq!(segment_tier(64), 6);
-        assert_eq!(segment_tier(127), 6);
-        assert_eq!(segment_tier(128), 7);
-        assert_eq!(segment_tier(u32::MAX), 31);
-        // 0-doc segment (admitted by the max_candidate_docs filter): saturates
-        // to the smallest tier instead of underflowing.
-        assert_eq!(segment_tier(0), 0);
+    fn single_delete_heavy_segment_expunges_alone() {
+        // One segment that added two docs and deleted one (ratio 0.5) sits
+        // alone in its level. `del_docs_ratio` unlocks a lone-segment
+        // expunge even below `min_segments` — tombstone reclamation must
+        // not wait for a full level.
+        let metas = committed_segments(0, true);
+        assert_eq!(metas.len(), 1);
+        assert!(metas[0].has_deletes());
+        let candidates = bounded_merge_candidates(&metas, test_config(4, 50, 100));
+        assert_eq!(candidates.len(), 1, "delete-heavy lone segment expunges");
+        assert_eq!(candidates[0].0.len(), 1);
+    }
+
+    #[test]
+    fn mature_segment_never_selected_across_repeated_rounds() {
+        // A segment above `max_candidate_docs` is mature: it must never be
+        // rewritten to absorb tinies, even when the policy is re-evaluated
+        // repeatedly over the same segment set (the UAT "big absorbs tinies"
+        // shape). Delegation to `LogMergePolicy.max_docs_before_merge` makes
+        // the mature segment drop out of candidate selection entirely.
+        let metas = mixed_segments(200, 12);
+        let big_id = metas
+            .iter()
+            .max_by_key(|segment| segment.num_docs())
+            .expect("big segment")
+            .id();
+        let config = MergePolicyConfig {
+            min_segments: 4,
+            max_candidate_segments: 8,
+            max_candidate_docs: 150, // the 200-doc segment is mature here
+            max_candidate_total_docs: 40_000,
+        };
+        for _ in 0..8 {
+            let candidates = bounded_merge_candidates(&metas, config);
+            assert!(candidates.len() <= 1, "one candidate per call");
+            if let Some(candidate) = candidates.first() {
+                assert!(
+                    !candidate.0.contains(&big_id),
+                    "mature segment must never be rewritten"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compact_merges_backlog_and_measures_write_amplification() {
+        // Real-component UAT invariant (doc B0): a NoMergePolicy backlog of
+        // tiny segments must be drained by the budgeted compact path, never
+        // lose documents, stay fan-out bounded, and METER the merge write
+        // side (output bytes) separately from ingest.
+        let dir = merge_scratch("compact-backlog");
+        // Codec marker BEFORE meta.json exists: the A.5.4 reindex guard only
+        // blesses a markerless dir that has no index yet.
+        write_codec_marker(&dir).expect("stamp codec marker");
+        let (schema, holder) = build_schema();
+        let index = Index::open_or_create(MmapDirectory::open(&dir).unwrap(), schema).unwrap();
+        register_tokenizers(&index);
+        let mut writer = index.writer_with_num_threads(1, 15 * 1024 * 1024).unwrap();
+        writer.set_merge_policy(Box::new(NoMergePolicy));
+        for id in 0..24u64 {
+            add_doc(&mut writer, &holder, id);
+            writer.commit().unwrap();
+        }
+        drop(writer);
+        let backend = TantivyBackend::open(&dir).expect("reopen the preserved index");
+        let before = backend.stats().expect("stats before compact");
+        assert_eq!(before.doc_count, 24, "all docs survived reopen");
+        assert_eq!(before.segment_count, 24, "NoMergePolicy kept the backlog");
+        let budget = CompactBudget {
+            max_merge_bytes: 32 * 1024 * 1024,
+            max_cpu_ms: None,
+        };
+        for _ in 0..16 {
+            backend.compact(budget).expect("bounded compact");
+        }
+        let after = backend.stats().expect("stats after compact");
+        assert_eq!(after.doc_count, 24, "merge must never drop documents");
+        assert!(
+            after.segment_count < before.segment_count,
+            "compact must shrink fan-out: {} -> {}",
+            before.segment_count,
+            after.segment_count
+        );
+        assert!(
+            after.segment_count <= 6,
+            "24 one-doc segments converge to a handful, got {}",
+            after.segment_count
+        );
+        let counters = backend.merge_counters();
+        assert!(counters.runs >= 1, "compact executed at least one merge");
+        assert!(counters.input_segments >= counters.runs);
+        // 24 singletons drain through merges into three 8-doc segments.
+        assert_eq!(
+            counters.output_docs, 24,
+            "all docs flow through merge output"
+        );
+        assert_eq!(
+            counters.input_docs, 24,
+            "all singleton docs were merge input"
+        );
+        assert!(
+            counters.output_bytes > 0,
+            "on-disk merge must write bytes (merge write-amplification meter)"
+        );
+        assert_eq!(
+            after.merge_runs, counters.runs,
+            "SearchStats mirrors the meter"
+        );
+        assert_eq!(after.merge_output_bytes, counters.output_bytes);
+        assert_eq!(after.merge_output_docs, counters.output_docs);
     }
 
     #[test]
@@ -1514,16 +1810,17 @@ mod merge_policy_tests {
         // UAT 2026-09-21 regression: the cumulative-sum guard compared the
         // ascending second segment against the running sum, so a sequence of
         // DIFFERENT-sized small segments (the real ingest pattern) never
-        // merged — the index grew to hundreds of segments. Same-tier (same
-        // floor(log2)) segments of varying sizes must still combine.
+        // merged — the index grew to hundreds of segments. Segments within
+        // one `LogMergePolicy` level (0.75-ratio size band) must still
+        // combine, even at different exact sizes.
         let (schema, holder) = build_schema();
         let index = Index::create_in_ram(schema);
         register_tokenizers(&index);
         let mut writer = index.writer_with_num_threads(1, 15 * 1024 * 1024).unwrap();
         writer.set_merge_policy(Box::new(NoMergePolicy));
-        // Six segments of distinct sizes that share a size tier (floor(log2)):
-        // 64..=127 -> tier 6.
-        for (seg, size) in [70u32, 80, 90, 100, 110, 120].into_iter().enumerate() {
+        // Six segments of distinct sizes whose log2-values fit one
+        // 0.75-ratio level: log2(70)≈6.13 .. log2(95)≈6.57 (span 0.44).
+        for (seg, size) in [70u32, 75, 80, 85, 90, 95].into_iter().enumerate() {
             for d in 0..size {
                 add_doc(&mut writer, &holder, u64::from(seg as u32 * 1000 + d));
             }
@@ -1533,13 +1830,13 @@ mod merge_policy_tests {
         let candidates = bounded_merge_candidates(&metas, MergePolicyConfig::default());
         assert_eq!(candidates.len(), 1, "same-tier uneven segments merge");
         assert_eq!(candidates[0].0.len(), 6, "all six same-tier segments");
-        // Every selected segment is in the same size tier.
+        // Every selected segment is in the same level (64..=127 doc band).
         let ids: std::collections::HashSet<_> = candidates[0].0.iter().copied().collect();
         for meta in &metas {
             if ids.contains(&meta.id()) {
                 assert!(
                     (64..=127).contains(&meta.num_docs()),
-                    "selected segment {} has {} docs, outside tier 6",
+                    "selected segment {} has {} docs, outside the level",
                     meta.id(),
                     meta.num_docs()
                 );

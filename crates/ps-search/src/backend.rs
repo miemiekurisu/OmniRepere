@@ -169,12 +169,22 @@ pub struct CompactBudget {
 }
 
 /// Mirror of engine state for the business layer; never engine-private types.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SearchStats {
     pub doc_count: u64,
     pub segment_count: u64,
     pub segments: Vec<SegmentId>,
     pub generation_id: u64,
+    /// Cumulative merge telemetry (doc §38C.1): counted across every
+    /// `compact()` merge this backend process has completed. Backends
+    /// without a merge path (memory mirror, read-only mirror) report all
+    /// zeros. Counters saturate at `u64::MAX` (see [`crate::merge_meter`]).
+    pub merge_runs: u64,
+    pub merge_input_segments: u64,
+    pub merge_input_docs: u64,
+    pub merge_output_docs: u64,
+    pub merge_elapsed_ms: u64,
+    pub merge_output_bytes: u64,
 }
 
 /// Contract surface every production or reference backend implements
@@ -260,9 +270,7 @@ mod tests {
         fn stats(&self) -> LexicalResult<SearchStats> {
             Ok(SearchStats {
                 doc_count: 1,
-                segment_count: 0,
-                segments: Vec::new(),
-                generation_id: 7,
+                ..SearchStats::default()
             })
         }
     }

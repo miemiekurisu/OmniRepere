@@ -413,10 +413,7 @@ mod tests {
 
         fn stats(&self) -> ps_search::backend::LexicalResult<ps_search::backend::SearchStats> {
             Ok(ps_search::backend::SearchStats {
-                doc_count: 0,
-                segment_count: 0,
-                segments: Vec::new(),
-                generation_id: 0,
+                ..ps_search::backend::SearchStats::default()
             })
         }
     }
