@@ -44,6 +44,13 @@ use ps_model::TextEmbedder as _;
 /// never-surviving tiny segments. Still bounded by
 /// `DEFAULT_EXTRACT_BUDGET_BYTES` for content-body RAM.
 pub const DEFAULT_INGEST_CHUNK_OPS: usize = 40_000;
+/// §22.3 Commit 频率分离: the OBJECT lane (name/path metadata) commits far
+/// more often than the CONTENT lane — small batches keep the path-first
+/// search experience fresh while the body stays in large coarse batches.
+/// Frozen placeholder (doc §22.3 "参数全部由 benchmark 冻结"); the 40× gap
+/// to `DEFAULT_INGEST_CHUNK_OPS` is the structural point, exact values are
+/// benchmark tuning.
+pub const DEFAULT_OBJECT_CHUNK_OPS: usize = 1_000;
 /// Raised 64 MiB -> 512 MiB (UAT 2026-09-21): the extracted-body budget is
 /// the real flush trigger for large Office/PDF files, and 64 MiB tripped
 /// after only a few documents — the direct cause of ~800-doc segments and
@@ -195,6 +202,12 @@ pub struct IndexerConfig {
     pub max_pending: usize,
     /// Apply-batch flush threshold (IndexOp items across both backends).
     pub ingest_chunk_ops: usize,
+    /// §22.3: OBJECT-lane flush threshold. The object index (name/path)
+    /// commits at this small batch size so metadata search stays fresh,
+    /// INDEPENDENT of the content lane's coarse `ingest_chunk_ops` window.
+    /// Object-only flushes never touch state/text/groups — the content
+    /// flush (which follows it in the same pass) is still the commit point.
+    pub object_chunk_ops: usize,
     /// In-flight extracted-bytes flush threshold.
     pub extract_budget_bytes: u64,
     /// Per-file quiet window: a changed file is re-indexed only after it
@@ -294,6 +307,7 @@ impl Default for IndexerConfig {
             },
             max_pending: 50_000,
             ingest_chunk_ops: DEFAULT_INGEST_CHUNK_OPS,
+            object_chunk_ops: DEFAULT_OBJECT_CHUNK_OPS,
             extract_budget_bytes: DEFAULT_EXTRACT_BUDGET_BYTES,
             debounce_quiet: std::time::Duration::from_secs(3),
             debounce_max: std::time::Duration::from_secs(30),
@@ -451,6 +465,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 content: config.content,
                 max_pending: config.max_pending.max(1),
                 ingest_chunk_ops: config.ingest_chunk_ops.clamp(1, MAX_BATCH_OPS),
+                object_chunk_ops: config.object_chunk_ops.clamp(1, MAX_BATCH_OPS),
                 extract_budget_bytes: config.extract_budget_bytes,
                 debounce_quiet,
                 // max must not be shorter than the normalized quiet window, or
@@ -1470,8 +1485,16 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 }
                 _ => {}
             }
-            if obj_ops.len() >= self.config.ingest_chunk_ops
-                || content_ops.len() >= self.config.ingest_chunk_ops
+            // §22.3: the OBJECT lane flushes at its own small threshold so
+            // name/path metadata commits fast, independent of the content
+            // lane's coarse window. Object-only flushes write ONLY the
+            // object index: state/text/groups stay with the content flush,
+            // which remains the commit point (a crash mid-pass leaves the
+            // state stale → the next pass re-plans, idempotent repair).
+            if obj_ops.len() >= self.config.object_chunk_ops {
+                self.flush_object(&mut obj_ops)?;
+            }
+            if content_ops.len() >= self.config.ingest_chunk_ops
                 || in_flight_bytes >= self.config.extract_budget_bytes
             {
                 self.flush(
@@ -1493,6 +1516,18 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             &mut group_deltas,
         )?;
         Ok(applied)
+    }
+
+    /// §22.3 object fast-lane: commits ONLY the accumulated object-index ops
+    /// (name/path metadata) at the small `object_chunk_ops` cadence. Never
+    /// touches content/state/text/groups — those still commit together in
+    /// [`Self::flush`], so the content flush remains the pass's commit point.
+    /// `apply_bounded` skips empty batches, so a mid-pass object flush with
+    /// nothing new is a no-op.
+    fn flush_object(&self, obj_ops: &mut Vec<IndexOp>) -> Result<(), String> {
+        apply_bounded(self.object_backend.as_ref(), obj_ops, "object index")?;
+        obj_ops.clear();
+        Ok(())
     }
 
     /// One upsert's full doc plan: object metadata doc, content-segment ops
@@ -3265,6 +3300,207 @@ mod tests {
             .is_some()
     }
 
+    /// §22.3 commit-cadence probe: a real MemoryBackend wrapped in a commit
+    /// counter so the test can observe how often each lane actually
+    /// `apply_batch`es (i.e. commits) during one reconcile pass.
+    struct CountingBackend {
+        inner: MemoryBackend,
+        apply_calls: std::sync::Arc<AtomicU64>,
+    }
+
+    impl CountingBackend {
+        fn new(apply_calls: std::sync::Arc<AtomicU64>) -> Self {
+            Self {
+                inner: MemoryBackend::open(Path::new(":memory:")).expect("memory backend"),
+                apply_calls,
+            }
+        }
+    }
+
+    impl SearchBackend for CountingBackend {
+        fn open(_dir: &Path) -> ps_search::backend::LexicalResult<Self> {
+            unreachable!("constructed directly")
+        }
+        fn apply_batch(
+            &self,
+            ops: &[IndexOp],
+        ) -> ps_search::backend::LexicalResult<ps_search::backend::CommitToken> {
+            self.apply_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.apply_batch(ops)
+        }
+        fn search(
+            &self,
+            request: &LexicalRequest,
+        ) -> ps_search::backend::LexicalResult<ps_search::backend::LexicalTopK> {
+            self.inner.search(request)
+        }
+        fn search_fuzzy(
+            &self,
+            request: &LexicalRequest,
+        ) -> ps_search::backend::LexicalResult<ps_search::backend::LexicalTopK> {
+            self.inner.search_fuzzy(request)
+        }
+        fn get(&self, object_id: ObjectId) -> ps_search::backend::LexicalResult<Option<SearchDoc>> {
+            self.inner.get(object_id)
+        }
+        fn reload(&self) -> ps_search::backend::LexicalResult<()> {
+            self.inner.reload()
+        }
+        fn compact(
+            &self,
+            budget: ps_search::backend::CompactBudget,
+        ) -> ps_search::backend::LexicalResult<()> {
+            self.inner.compact(budget)
+        }
+        fn stats(&self) -> ps_search::backend::LexicalResult<ps_search::backend::SearchStats> {
+            self.inner.stats()
+        }
+    }
+
+    timed_test!(object_lane_commits_more_often_than_content_lane, 30, {
+        let root = tmp_dir("commit-cadence", "root");
+        for i in 0..6 {
+            write_file(
+                &root,
+                &format!("f{i}.txt"),
+                format!("body text of file {i}"),
+            );
+        }
+        let obj_calls = std::sync::Arc::new(AtomicU64::new(0));
+        let content_calls = std::sync::Arc::new(AtomicU64::new(0));
+        let dir = tmp_dir("commit-cadence", "state");
+        let store = open_state_store(StateBackend::Redb, &dir).expect("state store opens");
+        let textstore: Arc<dyn TextStore> =
+            Arc::new(FileTextStore::open(dir.join("textstore"), 64 * 1024 * 1024).expect("ts"));
+        let indexer = Indexer::new(
+            1,
+            root.to_path_buf(),
+            Arc::new(CountingBackend::new(std::sync::Arc::clone(&obj_calls))),
+            Arc::new(CountingBackend::new(std::sync::Arc::clone(&content_calls))),
+            Arc::from(store),
+            textstore,
+            IndexerConfig {
+                debounce_quiet: std::time::Duration::from_millis(50),
+                debounce_max: std::time::Duration::from_millis(200),
+                object_chunk_ops: 2,
+                // content stays buffered until the single end-of-pass commit
+                ingest_chunk_ops: MAX_BATCH_OPS,
+                ..IndexerConfig::default()
+            },
+            None,
+            None,
+            None,
+        );
+
+        let report = indexer.reconcile().expect("reconcile");
+        assert_eq!(report.upserted, 6);
+        let obj = obj_calls.load(Ordering::Relaxed);
+        let content = content_calls.load(Ordering::Relaxed);
+        assert_eq!(
+            obj, 3,
+            "6 files / object_chunk_ops 2 → 3 object-only commits"
+        );
+        assert_eq!(
+            content, 1,
+            "content lane commits exactly once (the end-of-pass flush)"
+        );
+        assert!(
+            obj > content,
+            "§22.3: object lane commits strictly more often"
+        );
+        // both lanes converge to the full consistent state by pass end
+        let mut total = 0usize;
+        let mut cursor = 0u64;
+        let end = file_prefix_end(1);
+        loop {
+            let rows = indexer
+                .state
+                .scan_range(&file_key(1, cursor), &end, 1_000)
+                .expect("state scan");
+            let Some((last_key, _)) = rows.last() else {
+                break;
+            };
+            total += rows.len();
+            cursor = u64::from_be_bytes(last_key[9..17].try_into().expect("key")).saturating_add(1);
+            if rows.len() < 1_000 {
+                break;
+            }
+        }
+        assert_eq!(total, 6, "all six state rows committed");
+        let obj_hits = indexer
+            .object_backend
+            .search(&LexicalRequest {
+                query: "f0".to_owned(),
+                top_k: 10,
+                boosts: HashMap::new(),
+                filters: Vec::new(),
+                and_terms: false,
+            })
+            .expect("object search")
+            .hits;
+        assert_eq!(obj_hits.len(), 1);
+        let content_hits = indexer
+            .content_backend
+            .search(&LexicalRequest {
+                query: "body".to_owned(),
+                top_k: 10,
+                boosts: HashMap::new(),
+                filters: Vec::new(),
+                and_terms: false,
+            })
+            .expect("content search")
+            .hits;
+        assert!(!content_hits.is_empty());
+    });
+
+    timed_test!(content_lane_commits_inside_pass_when_threshold_hit, 30, {
+        // inverse of the §22.3 split: with a SMALL content threshold and a
+        // MAX object threshold, the in-loop content flush fires mid-pass
+        // while the object lane rides along on the same flush — proving the
+        // two cadences are independently configured per lane.
+        let root = tmp_dir("commit-cadence-content", "root");
+        for i in 0..6 {
+            write_file(&root, &format!("g{i}.txt"), format!("coarse body {i}"));
+        }
+        let obj_calls = std::sync::Arc::new(AtomicU64::new(0));
+        let content_calls = std::sync::Arc::new(AtomicU64::new(0));
+        let dir = tmp_dir("commit-cadence-content", "state");
+        let store = open_state_store(StateBackend::Redb, &dir).expect("state store opens");
+        let textstore: Arc<dyn TextStore> =
+            Arc::new(FileTextStore::open(dir.join("textstore"), 64 * 1024 * 1024).expect("ts"));
+        let indexer = Indexer::new(
+            1,
+            root.to_path_buf(),
+            Arc::new(CountingBackend::new(std::sync::Arc::clone(&obj_calls))),
+            Arc::new(CountingBackend::new(std::sync::Arc::clone(&content_calls))),
+            Arc::from(store),
+            textstore,
+            IndexerConfig {
+                debounce_quiet: std::time::Duration::from_millis(50),
+                debounce_max: std::time::Duration::from_millis(200),
+                object_chunk_ops: MAX_BATCH_OPS,
+                ingest_chunk_ops: 2,
+                ..IndexerConfig::default()
+            },
+            None,
+            None,
+            None,
+        );
+
+        let report = indexer.reconcile().expect("reconcile");
+        assert_eq!(report.upserted, 6);
+        let obj = obj_calls.load(Ordering::Relaxed);
+        let content = content_calls.load(Ordering::Relaxed);
+        assert_eq!(
+            content, 3,
+            "6 segment-ops / ingest_chunk_ops 2 → 3 in-loop content flushes; the final flush finds the buffer empty"
+        );
+        assert_eq!(
+            obj, 3,
+            "object lane rides the same 3 content flushes — its own threshold never fires, so no object-only commits"
+        );
+    });
+
     fn write_file(root: &Path, name: &str, body: impl AsRef<[u8]>) -> PathBuf {
         let path = root.join(name);
         std::fs::write(&path, body.as_ref()).expect("file write");
@@ -3357,6 +3593,7 @@ mod tests {
             IndexerConfig {
                 max_pending: 0,
                 ingest_chunk_ops: 0,
+                object_chunk_ops: 0,
                 debounce_quiet: std::time::Duration::from_millis(10),
                 debounce_max: std::time::Duration::from_millis(20),
                 reconcile_cadence: std::time::Duration::ZERO,
@@ -3381,6 +3618,7 @@ mod tests {
 
         assert_eq!(indexer.config.max_pending, 1);
         assert_eq!(indexer.config.ingest_chunk_ops, 1);
+        assert_eq!(indexer.config.object_chunk_ops, 1);
         assert_eq!(indexer.config.debounce_quiet, MIN_DEBOUNCE_QUIET);
         assert_eq!(indexer.config.debounce_max, MIN_DEBOUNCE_QUIET);
         assert_eq!(indexer.config.reconcile_cadence, MIN_RECONCILE_CADENCE);
@@ -3401,6 +3639,7 @@ mod tests {
             &root,
             IndexerConfig {
                 ingest_chunk_ops: usize::MAX,
+                object_chunk_ops: usize::MAX,
                 debounce_quiet: std::time::Duration::from_secs(601),
                 debounce_max: std::time::Duration::from_secs(3_601),
                 reconcile_cadence: std::time::Duration::from_secs(86_401),
@@ -3421,6 +3660,7 @@ mod tests {
         );
 
         assert_eq!(indexer.config.ingest_chunk_ops, MAX_BATCH_OPS);
+        assert_eq!(indexer.config.object_chunk_ops, MAX_BATCH_OPS);
         assert_eq!(indexer.config.debounce_quiet, MAX_DEBOUNCE_QUIET);
         assert_eq!(indexer.config.debounce_max, MAX_DEBOUNCE_MAX);
         assert_eq!(
