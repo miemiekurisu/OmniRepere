@@ -1872,11 +1872,94 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 Vec::new(),
             );
         }
+        // §59 Parser Failure Model: a persisted failure row gates re-parsing.
+        // A file is re-armed when (a) it changed since the failure was
+        // recorded (plan.size/mtime differ from the record), (b) its backoff
+        // window expired (now >= retry_after_ms), or (c) the parser upgraded
+        // (row.parser_ver < PARSER_VERSION — the derived `Stale` state).
+        // Inside the window the file degrades to metadata-only WITHOUT a new
+        // parse, and attempts are only counted when a parse actually runs.
+        let changed_since_record = plan.size != old.size || plan.mtime_ms != old.mtime_ms;
+        let now_ms = now_unix_ms();
+        let retry_eligible =
+            match crate::state::parse_fail_get(self.state.as_ref(), self.root_id, plan.object_id) {
+                Ok(Some(row)) => {
+                    row.is_stale(PARSER_VERSION)
+                        || changed_since_record
+                        || now_ms >= row.retry_after_ms
+                }
+                _ => true,
+            };
+        if !retry_eligible {
+            let text = if old_seg_count > 0 {
+                TextOutcome::Remove
+            } else {
+                TextOutcome::Nothing
+            };
+            return (
+                object_doc,
+                content_ops,
+                text,
+                metadata_record(0),
+                None,
+                None,
+                None,
+                Vec::new(),
+            );
+        }
         let extracted = match extract(&plan.path, &ext, &self.config.content) {
-            Ok(extracted) => extracted,
+            Ok(extracted) => {
+                // Done: a healthy parse clears any prior failure row.
+                if let Err(e) = crate::state::parse_fail_remove(
+                    self.state.as_ref(),
+                    self.root_id,
+                    plan.object_id,
+                ) {
+                    tracing::debug!(error = %e, "parse-fail row remove failed");
+                }
+                extracted
+            }
             Err(e) => {
                 self.extract_errors.fetch_add(1, Ordering::Relaxed);
                 tracing::debug!(path = %plan.path.display(), error = %e, "extract failed");
+                // §59: persist the failure row so retries are governed by
+                // class backoff instead of re-parsing every reconcile.
+                let class = crate::content::classify_extract_error(&e);
+                let row = crate::state::ParseFailRecord {
+                    parser_ver: PARSER_VERSION,
+                    class,
+                    attempt_count: 1,
+                    retry_after_ms: now_ms
+                        .saturating_add(crate::state::parse_fail_backoff_ms(class, 1)),
+                };
+                // a repeated failure on the same parser keeps the attempt
+                // history so the backoff actually grows
+                let row = match crate::state::parse_fail_get(
+                    self.state.as_ref(),
+                    self.root_id,
+                    plan.object_id,
+                ) {
+                    Ok(Some(prior)) if prior.parser_ver == PARSER_VERSION => {
+                        let attempts = prior.attempt_count.saturating_add(1);
+                        crate::state::ParseFailRecord {
+                            parser_ver: PARSER_VERSION,
+                            class,
+                            attempt_count: attempts,
+                            retry_after_ms: now_ms.saturating_add(
+                                crate::state::parse_fail_backoff_ms(class, attempts),
+                            ),
+                        }
+                    }
+                    _ => row,
+                };
+                if let Err(e) = crate::state::parse_fail_put(
+                    self.state.as_ref(),
+                    self.root_id,
+                    plan.object_id,
+                    &row,
+                ) {
+                    tracing::debug!(error = %e, "parse-fail row write failed");
+                }
                 // degrade to metadata-only doc; the TextStore body must go
                 // too when one existed before
                 let text = if old_seg_count > 0 {
@@ -3039,6 +3122,16 @@ fn stat_file(path: &Path) -> Option<FileStat> {
 fn mtime_ms(modified: Option<SystemTime>) -> u64 {
     modified
         .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+/// Wall clock in milliseconds since the epoch (0 when the clock predates
+/// the epoch — a retry window then degrades to immediate, never infinite).
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
         .and_then(|d| u64::try_from(d.as_millis()).ok())
         .unwrap_or(0)
 }
@@ -7323,5 +7416,161 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             !heavy_pending_exists(&indexer, object_id),
             "router completion must clear durable heavy backlog"
         );
+    });
+
+    timed_test!(
+        parse_failure_row_gates_unchanged_file_and_clears_on_fix,
+        60,
+        {
+            let root = tmp_dir("parse-fail-gate", "root");
+            let indexer = make_indexer("parse-fail-gate", &root);
+            let bad = root.join("broken.pdf");
+            std::fs::write(&bad, b"%PDF-1.4 this xref is garbage").expect("write");
+            let first = indexer.reconcile().expect("first");
+            assert_eq!(first.upserted, 1);
+            let obj_id = crate::path_object_id(&bad);
+            let row = crate::state::parse_fail_get(indexer.state.as_ref(), indexer.root_id, obj_id)
+                .expect("state read")
+                .expect("failure row must exist");
+            assert_eq!(row.class, crate::state::ParseErrorClass::Permanent);
+            assert_eq!(row.parser_ver, PARSER_VERSION);
+            assert_eq!(row.attempt_count, 1);
+            assert!(row.retry_after_ms > now_unix_ms());
+            assert_eq!(indexer.state_record(obj_id).unwrap().unwrap().seg_count, 0);
+
+            // force_rescan re-plans the unchanged file (version-bump reindex
+            // path): the Permanent row inside its window gates it to
+            // metadata-only WITHOUT a new parse and WITHOUT counting an attempt.
+            indexer.force_rescan(&bad).expect("gated force rescan");
+            let row2 =
+                crate::state::parse_fail_get(indexer.state.as_ref(), indexer.root_id, obj_id)
+                    .expect("state read")
+                    .expect("row persists through the gate");
+            assert_eq!(row2.attempt_count, 1, "gated pass must not count attempts");
+            assert_eq!(row2.retry_after_ms, row.retry_after_ms);
+            assert_eq!(indexer.state_record(obj_id).unwrap().unwrap().seg_count, 0);
+
+            // a real change (valid PDF replacing the garbage) re-arms: the row
+            // clears and segments land.
+            std::fs::write(&bad, crate::pdf::test_minimal_pdf("recovered pdf body"))
+                .expect("write");
+            indexer.force_rescan(&bad).expect("fixed force rescan");
+            assert!(
+                crate::state::parse_fail_get(indexer.state.as_ref(), indexer.root_id, obj_id)
+                    .unwrap()
+                    .is_none(),
+                "healthy parse must clear the failure row"
+            );
+            assert!(indexer.state_record(obj_id).unwrap().unwrap().seg_count > 0);
+            let hits = {
+                let request = LexicalRequest {
+                    query: "recovered".to_owned(),
+                    top_k: 10,
+                    boosts: HashMap::new(),
+                    filters: Vec::new(),
+                    and_terms: false,
+                };
+                indexer
+                    .content_backend
+                    .search(&request)
+                    .expect("content search")
+                    .hits
+            };
+            assert!(
+                hits.iter().any(|hit| hit.parent == Some(ObjectId(obj_id))),
+                "recovered body must be searchable through the content lane"
+            );
+        }
+    );
+
+    timed_test!(parse_failure_stale_row_rearms_on_parser_upgrade, 60, {
+        let root = tmp_dir("parse-fail-stale", "root");
+        let indexer = make_indexer("parse-fail-stale", &root);
+        let bad = root.join("broken.pdf");
+        std::fs::write(&bad, b"%PDF-1.4 corrupt").expect("write");
+        indexer.reconcile().expect("first");
+        let obj_id = crate::path_object_id(&bad);
+
+        // simulate a parser upgrade: a row stamped with an older parser_ver
+        // must re-arm (Stale), even though it is a Permanent failure well
+        // inside its backoff window.
+        let stale = crate::state::ParseFailRecord {
+            parser_ver: PARSER_VERSION - 1,
+            class: crate::state::ParseErrorClass::Permanent,
+            attempt_count: 5,
+            retry_after_ms: u64::MAX,
+        };
+        crate::state::parse_fail_put(indexer.state.as_ref(), indexer.root_id, obj_id, &stale)
+            .expect("seed stale row");
+        indexer.force_rescan(&bad).expect("stale rearmed rescan");
+        let row = crate::state::parse_fail_get(indexer.state.as_ref(), indexer.root_id, obj_id)
+            .expect("state read")
+            .expect("reparse failed again, row refreshed");
+        assert_eq!(row.parser_ver, PARSER_VERSION, "row adopts the new parser");
+        assert_eq!(
+            row.attempt_count, 1,
+            "a new parser starts its own attempt history"
+        );
+    });
+
+    timed_test!(parse_failure_expired_window_rearms_and_attempts_grow, 60, {
+        let root = tmp_dir("parse-fail-expired", "root");
+        let indexer = make_indexer("parse-fail-expired", &root);
+        let bad = root.join("broken.pdf");
+        std::fs::write(&bad, b"%PDF-1.4 corrupt").expect("write");
+        indexer.reconcile().expect("first");
+        let obj_id = crate::path_object_id(&bad);
+
+        // expire the window: a Retryable-class row past retry_after re-arms;
+        // the re-parse fails as a Pdf::Parse which transitions the class to
+        // Permanent while preserving the attempt history.
+        let expired = crate::state::ParseFailRecord {
+            parser_ver: PARSER_VERSION,
+            class: crate::state::ParseErrorClass::Retryable,
+            attempt_count: 3,
+            retry_after_ms: now_unix_ms() - 1,
+        };
+        crate::state::parse_fail_put(indexer.state.as_ref(), indexer.root_id, obj_id, &expired)
+            .expect("seed expired row");
+        indexer.force_rescan(&bad).expect("expired rearmed rescan");
+        let row = crate::state::parse_fail_get(indexer.state.as_ref(), indexer.root_id, obj_id)
+            .expect("state read")
+            .expect("reparse failed again");
+        assert_eq!(row.attempt_count, 4, "history carries across re-arms");
+        assert_eq!(row.class, crate::state::ParseErrorClass::Permanent);
+        assert!(row.retry_after_ms > now_unix_ms(), "fresh backoff window");
+    });
+
+    timed_test!(parse_failure_gate_drops_stale_segments_of_gated_file, 60, {
+        // a file that once parsed (segments live) sitting inside a Permanent
+        // window must degrade to metadata-only and DROP its stale body on
+        // force-rescan — the old_seg_count > 0 gated branch.
+        let root = tmp_dir("parse-fail-stale-segs", "root");
+        let indexer = make_indexer("parse-fail-stale-segs", &root);
+        let f = root.join("book.pdf");
+        std::fs::write(&f, crate::pdf::test_minimal_pdf("previously parseable")).expect("write");
+        indexer.reconcile().expect("first");
+        let obj_id = crate::path_object_id(&f);
+        assert!(indexer.state_record(obj_id).unwrap().unwrap().seg_count > 0);
+        // an externally-seeded Permanent failure row gates this unchanged
+        // file despite its healthy prior segment set
+        let row = crate::state::ParseFailRecord {
+            parser_ver: PARSER_VERSION,
+            class: crate::state::ParseErrorClass::Permanent,
+            attempt_count: 1,
+            retry_after_ms: u64::MAX,
+        };
+        crate::state::parse_fail_put(indexer.state.as_ref(), indexer.root_id, obj_id, &row)
+            .expect("seed row");
+        indexer.force_rescan(&f).expect("gated rescan");
+        assert_eq!(
+            indexer.state_record(obj_id).unwrap().unwrap().seg_count,
+            0,
+            "gated file must lose its stale body"
+        );
+        let row2 = crate::state::parse_fail_get(indexer.state.as_ref(), indexer.root_id, obj_id)
+            .expect("state read")
+            .expect("row persists");
+        assert_eq!(row2.attempt_count, 1, "gate does not count attempts");
     });
 }

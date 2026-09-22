@@ -113,6 +113,158 @@ pub fn heavy_pending_key(root_id: u64, object_id: u64) -> Vec<u8> {
     key
 }
 
+// ---------------------------------------------------------------------------
+// Parse-failure state (doc §59 Parser Failure Model): one fixed-size row per
+// file currently in a failed-parse state. Absent row == Done (or Pending).
+// Persisted fields: parser_ver, error_class, attempt_count, retry_after_ms.
+// `Stale` is a derived state: `parser_ver < current` — a parser upgrade
+// re-arms every older failure. `Pending`/`Running` are ephemeral (within a
+// reconcile pass) and never persisted.
+// ---------------------------------------------------------------------------
+
+/// Fixed byte length of one ParseFailRecord: u32 + u8 + u32 + u64.
+pub const PARSE_FAIL_LEN: usize = 4 + 1 + 4 + 8;
+
+/// Error class that drives the retry policy (doc §59 `error_class`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ParseErrorClass {
+    /// Transient (I/O): exponential backoff, auto-retried.
+    Retryable = 0,
+    /// Corrupt/unsupported/parse: no auto-retry; re-armed by parser upgrade.
+    Permanent = 1,
+    /// Config/limit: no auto-retry (a config change re-arms the file by
+    /// re-planned upsert, not by parser version).
+    Config = 2,
+}
+
+impl ParseErrorClass {
+    /// Raw byte code (stable on disk).
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+
+    /// `None` for an unknown byte (corrupt row → caller treats as absent).
+    #[must_use]
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Retryable),
+            1 => Some(Self::Permanent),
+            2 => Some(Self::Config),
+            _ => None,
+        }
+    }
+}
+
+/// One file's persisted parse-failure row (doc §59).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParseFailRecord {
+    /// Parser version that failed; `< current` marks the row `Stale`.
+    pub parser_ver: u32,
+    pub class: ParseErrorClass,
+    /// Successful parse attempts that failed (backoff exponent).
+    pub attempt_count: u32,
+    /// Monotonic-ms wall clock before which a retry is NOT attempted.
+    pub retry_after_ms: u64,
+}
+
+impl ParseFailRecord {
+    pub const ZERO: ParseFailRecord = ParseFailRecord {
+        parser_ver: 0,
+        class: ParseErrorClass::Retryable,
+        attempt_count: 0,
+        retry_after_ms: 0,
+    };
+
+    pub fn encode(&self) -> [u8; PARSE_FAIL_LEN] {
+        let mut out = [0u8; PARSE_FAIL_LEN];
+        out[0..4].copy_from_slice(&self.parser_ver.to_le_bytes());
+        out[4] = self.class.code();
+        out[5..9].copy_from_slice(&self.attempt_count.to_le_bytes());
+        out[9..17].copy_from_slice(&self.retry_after_ms.to_le_bytes());
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> StateResult<Self> {
+        let b: [u8; PARSE_FAIL_LEN] = bytes
+            .try_into()
+            .map_err(|_| StateError::Corrupt("parse-fail record wrong length".into()))?;
+        let class = ParseErrorClass::from_code(b[4])
+            .ok_or_else(|| StateError::Corrupt("parse-fail record bad class byte".into()))?;
+        Ok(Self {
+            parser_ver: u32::from_le_bytes(b[0..4].try_into().expect("04")),
+            class,
+            attempt_count: u32::from_le_bytes(b[5..9].try_into().expect("04")),
+            retry_after_ms: u64::from_le_bytes(b[9..17].try_into().expect("08")),
+        })
+    }
+
+    /// Derived `Stale` state: the failure predates the current parser.
+    #[must_use]
+    pub fn is_stale(&self, current_parser_ver: u32) -> bool {
+        self.parser_ver < current_parser_ver
+    }
+}
+
+pub fn parse_fail_key(root_id: u64, object_id: u64) -> Vec<u8> {
+    let mut key = Vec::with_capacity(17);
+    key.push(b'f');
+    key.extend_from_slice(&root_id.to_be_bytes());
+    key.extend_from_slice(&object_id.to_be_bytes());
+    key
+}
+
+/// Reads a file's parse-failure row; corrupt rows degrade to `None` (the
+/// caller treats the file as eligible and the next outcome rewrites the row).
+pub fn parse_fail_get(
+    store: &dyn EngineStateStore,
+    root_id: u64,
+    object_id: u64,
+) -> StateResult<Option<ParseFailRecord>> {
+    match store.get(&parse_fail_key(root_id, object_id))? {
+        Some(bytes) => match ParseFailRecord::decode(&bytes) {
+            Ok(record) => Ok(Some(record)),
+            Err(_) => {
+                tracing::debug!(object_id, "corrupt parse-fail row treated as absent");
+                Ok(None)
+            }
+        },
+        None => Ok(None),
+    }
+}
+
+pub fn parse_fail_put(
+    store: &dyn EngineStateStore,
+    root_id: u64,
+    object_id: u64,
+    record: &ParseFailRecord,
+) -> StateResult<()> {
+    store.put_batch(&[(parse_fail_key(root_id, object_id), record.encode().to_vec())])
+}
+
+pub fn parse_fail_remove(
+    store: &dyn EngineStateStore,
+    root_id: u64,
+    object_id: u64,
+) -> StateResult<()> {
+    store.remove_batch(&[parse_fail_key(root_id, object_id)])
+}
+
+/// §59 backoff: Retryable grows `60s * 2^(attempt-1)` capped at 24h;
+/// Permanent/Config rows re-arm only on parser upgrade, so their window is
+/// a long horizon (7 days) that the upgrade check overrides anyway.
+#[must_use]
+pub fn parse_fail_backoff_ms(class: ParseErrorClass, attempt_count: u32) -> u64 {
+    match class {
+        ParseErrorClass::Retryable => {
+            let exponent = attempt_count.saturating_sub(1).min(20);
+            60_000u64.saturating_mul(1u64 << exponent).min(86_400_000)
+        }
+        ParseErrorClass::Permanent | ParseErrorClass::Config => 7 * 86_400_000,
+    }
+}
+
 pub fn heavy_pending_scan_start() -> &'static [u8] {
     b"h"
 }
@@ -373,4 +525,127 @@ mod tests {
                 .needs_reconcile
         );
     });
+
+    timed_test!(parse_fail_record_codec_roundtrip_and_extremes, 30, {
+        let record = ParseFailRecord {
+            parser_ver: u32::MAX,
+            class: ParseErrorClass::Config,
+            attempt_count: u32::MAX,
+            retry_after_ms: u64::MAX,
+        };
+        assert_eq!(ParseFailRecord::decode(&record.encode()).unwrap(), record);
+        assert_eq!(
+            ParseFailRecord::decode(&ParseFailRecord::ZERO.encode()).unwrap(),
+            ParseFailRecord::ZERO
+        );
+        // truncated / wrong-length rows are corrupt
+        assert!(ParseFailRecord::decode(&record.encode()[..PARSE_FAIL_LEN - 1]).is_err());
+        assert!(ParseFailRecord::decode(&[]).is_err());
+        // unknown class byte is corrupt, never silently remapped
+        let mut bad = record.encode();
+        bad[4] = 99;
+        assert!(ParseFailRecord::decode(&bad).is_err());
+        // every legal class code roundtrips
+        for class in [
+            ParseErrorClass::Retryable,
+            ParseErrorClass::Permanent,
+            ParseErrorClass::Config,
+        ] {
+            let r = ParseFailRecord {
+                parser_ver: 7,
+                class,
+                attempt_count: 3,
+                retry_after_ms: 1234,
+            };
+            assert_eq!(ParseFailRecord::decode(&r.encode()).unwrap(), r);
+        }
+    });
+
+    timed_test!(parse_fail_class_and_stale_semantics, 30, {
+        assert_eq!(ParseErrorClass::Retryable.code(), 0);
+        assert_eq!(ParseErrorClass::Permanent.code(), 1);
+        assert_eq!(ParseErrorClass::Config.code(), 2);
+        assert_eq!(
+            ParseErrorClass::from_code(0),
+            Some(ParseErrorClass::Retryable)
+        );
+        assert_eq!(
+            ParseErrorClass::from_code(1),
+            Some(ParseErrorClass::Permanent)
+        );
+        assert_eq!(ParseErrorClass::from_code(2), Some(ParseErrorClass::Config));
+        assert_eq!(ParseErrorClass::from_code(3), None);
+        // stale = older parser version, even at the far horizon
+        let row = ParseFailRecord {
+            parser_ver: 4,
+            class: ParseErrorClass::Permanent,
+            attempt_count: 1,
+            retry_after_ms: u64::MAX,
+        };
+        assert!(row.is_stale(5));
+        assert!(!row.is_stale(4));
+        assert!(!row.is_stale(3));
+    });
+
+    timed_test!(parse_fail_backoff_grows_exponentially_and_caps, 30, {
+        // Retryable: 60s * 2^(n-1), capped at 24h
+        assert_eq!(parse_fail_backoff_ms(ParseErrorClass::Retryable, 1), 60_000);
+        assert_eq!(
+            parse_fail_backoff_ms(ParseErrorClass::Retryable, 2),
+            120_000
+        );
+        assert_eq!(
+            parse_fail_backoff_ms(ParseErrorClass::Retryable, 3),
+            240_000
+        );
+        assert_eq!(
+            parse_fail_backoff_ms(ParseErrorClass::Retryable, 20),
+            86_400_000,
+            "exponent saturates at the 24h cap"
+        );
+        assert_eq!(
+            parse_fail_backoff_ms(ParseErrorClass::Retryable, u32::MAX),
+            86_400_000,
+            "huge attempt counts saturate, never overflow"
+        );
+        // Permanent/Config: long horizon, upgrade is the real re-arm
+        assert_eq!(
+            parse_fail_backoff_ms(ParseErrorClass::Permanent, 1),
+            7 * 86_400_000
+        );
+        assert_eq!(
+            parse_fail_backoff_ms(ParseErrorClass::Config, 1),
+            7 * 86_400_000
+        );
+    });
+
+    timed_test!(
+        parse_fail_rows_persist_roundtrip_and_corrupt_read_degrades,
+        30,
+        {
+            let store = open_state_store(StateBackend::Redb, &tmp_dir("parse-fail-store")).unwrap();
+            let obj = 77u64;
+            assert!(parse_fail_get(store.as_ref(), 1, obj).unwrap().is_none());
+            let record = ParseFailRecord {
+                parser_ver: 9,
+                class: ParseErrorClass::Retryable,
+                attempt_count: 4,
+                retry_after_ms: 1_000_000,
+            };
+            parse_fail_put(store.as_ref(), 1, obj, &record).unwrap();
+            assert_eq!(
+                parse_fail_get(store.as_ref(), 1, obj).unwrap(),
+                Some(record)
+            );
+            // key is namespaced per root
+            assert!(parse_fail_get(store.as_ref(), 2, obj).unwrap().is_none());
+            parse_fail_remove(store.as_ref(), 1, obj).unwrap();
+            assert!(parse_fail_get(store.as_ref(), 1, obj).unwrap().is_none());
+            // a corrupt row degrades to None instead of wedging the file
+            store
+                .put_batch(&[(parse_fail_key(1, obj), vec![1, 2, 3])])
+                .unwrap();
+            assert!(parse_fail_get(store.as_ref(), 1, obj).unwrap().is_none());
+        }
+    );
 }

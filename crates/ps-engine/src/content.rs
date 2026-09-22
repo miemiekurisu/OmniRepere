@@ -67,6 +67,32 @@ pub enum ContentError {
     Ebook(#[from] crate::ebook::EbookError),
 }
 
+/// §59 error classification: drives the parser-failure retry policy.
+/// - `Io` is transient (network disk, file busy) → Retryable with backoff.
+/// - corrupt / unsupported / parse failures are Permanent: re-parsing the
+///   same bytes cannot succeed; only a parser upgrade (Stale) re-arms them.
+/// - limit/config failures are Config: a config change re-plans the file.
+#[must_use]
+pub fn classify_extract_error(error: &ContentError) -> crate::state::ParseErrorClass {
+    use crate::state::ParseErrorClass::{Config, Permanent, Retryable};
+    match error {
+        ContentError::Io(_) => Retryable,
+        ContentError::Config(_) => Config,
+        ContentError::Pdf(crate::pdf::PdfError::Parse(_)) => Permanent,
+        ContentError::Pdf(crate::pdf::PdfError::Limit) => Config,
+        ContentError::Office(crate::office::OfficeError::Corrupt(_)) => Permanent,
+        ContentError::Office(crate::office::OfficeError::Unsupported(_)) => Permanent,
+        ContentError::Ebook(crate::ebook::EbookError::Container(office)) => match office {
+            crate::office::OfficeError::Corrupt(_) => Permanent,
+            crate::office::OfficeError::Unsupported(_) => Permanent,
+        },
+        ContentError::Ebook(crate::ebook::EbookError::Xml(_))
+        | ContentError::Ebook(crate::ebook::EbookError::Path(_))
+        | ContentError::Ebook(crate::ebook::EbookError::Corrupt(_)) => Permanent,
+        ContentError::Ebook(crate::ebook::EbookError::Limit(_)) => Config,
+    }
+}
+
 pub struct Extracted {
     /// Paragraph-coherent chunks, each `<= chunk_chars` chars.
     pub segments: Vec<String>,
@@ -962,5 +988,85 @@ mod tests {
         assert_eq!(got.sections, vec!("chapter-1:甲", "chapter-2:乙"));
         assert!(got.segments[0].contains("段落一"), "{:?}", got.segments[0]);
         // legacy .md extension dispatch unchanged (md is plaintext family)
+    });
+
+    timed_test!(classify_extract_error_maps_every_variant, 30, {
+        use crate::state::ParseErrorClass::{Config, Permanent, Retryable};
+        use std::io;
+        // transient IO stays retryable
+        assert_eq!(
+            classify_extract_error(&ContentError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "nas unreachable"
+            ))),
+            Retryable
+        );
+        // config limits need a config change, not a retry
+        assert_eq!(
+            classify_extract_error(&ContentError::Config("max_file_bytes".into())),
+            Config
+        );
+        // pdf: parse = permanent (re-parsing the same bytes fails), limit = config
+        assert_eq!(
+            classify_extract_error(&ContentError::Pdf(crate::pdf::PdfError::Parse(
+                "xref".into()
+            ))),
+            Permanent
+        );
+        assert_eq!(
+            classify_extract_error(&ContentError::Pdf(crate::pdf::PdfError::Limit)),
+            Config
+        );
+        // office: corrupt/unsupported are permanent
+        assert_eq!(
+            classify_extract_error(&ContentError::Office(crate::office::OfficeError::Corrupt(
+                "zip".into()
+            ))),
+            Permanent
+        );
+        assert_eq!(
+            classify_extract_error(&ContentError::Office(
+                crate::office::OfficeError::Unsupported("encryption".into())
+            )),
+            Permanent
+        );
+        // ebook: container delegates to office classification; xml/path/corrupt
+        // are permanent; limit is config
+        assert_eq!(
+            classify_extract_error(&ContentError::Ebook(crate::ebook::EbookError::Container(
+                crate::office::OfficeError::Corrupt("zip".into())
+            ))),
+            Permanent
+        );
+        assert_eq!(
+            classify_extract_error(&ContentError::Ebook(crate::ebook::EbookError::Container(
+                crate::office::OfficeError::Unsupported("encryption".into())
+            ))),
+            Permanent
+        );
+        assert_eq!(
+            classify_extract_error(&ContentError::Ebook(crate::ebook::EbookError::Xml(
+                "bad xml".into()
+            ))),
+            Permanent
+        );
+        assert_eq!(
+            classify_extract_error(&ContentError::Ebook(crate::ebook::EbookError::Path(
+                "..".into()
+            ))),
+            Permanent
+        );
+        assert_eq!(
+            classify_extract_error(&ContentError::Ebook(crate::ebook::EbookError::Corrupt(
+                "opf".into()
+            ))),
+            Permanent
+        );
+        assert_eq!(
+            classify_extract_error(&ContentError::Ebook(crate::ebook::EbookError::Limit(
+                "sections".into()
+            ))),
+            Config
+        );
     });
 }
