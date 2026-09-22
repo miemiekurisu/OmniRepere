@@ -4549,17 +4549,13 @@ mod tests {
 
     // ---- Batch 2A: identity plane through the real apply pipeline ----
 
-    /// Non-zero (dev, ino) on unix; zero identity on platforms without a
-    /// stable file id (windows v1: §12.4).
-    fn expect_real_physical() -> bool {
-        #[cfg(unix)]
-        {
-            true
-        }
-        #[cfg(not(unix))]
-        {
-            false
-        }
+    /// True when the volume actually supplies a stable `(dev, ino)` /
+    /// `(volume serial, file index)` for `path`. Runtime-detected rather
+    /// than compile-time: unix volumes and Windows NTFS supply real ids,
+    /// while filesystems without one (e.g. FAT/exFAT, index 0) fall back
+    /// to size+mtime identity and must be asserted accordingly.
+    fn expect_real_physical(path: &Path) -> bool {
+        crate::identity::physical_identity_of_path(path).is_some()
     }
 
     fn identity_of(
@@ -4583,9 +4579,9 @@ mod tests {
         assert_eq!(indexer.process_pending().unwrap(), 1);
 
         let rec = identity_of(&indexer, &path).expect("identity row written");
-        if expect_real_physical() {
-            assert!(rec.dev != 0, "unix volume id recorded");
-            assert!(rec.ino != 0, "unix inode recorded");
+        if expect_real_physical(&path) {
+            assert!(rec.dev != 0, "volume id recorded");
+            assert!(rec.ino != 0, "inode/file index recorded");
         } else {
             assert_eq!(rec.ino, 0, "platform without file ids stores zero");
         }
@@ -4655,8 +4651,8 @@ mod tests {
         let root = tmp_dir("identity-link", "root");
         let a = write_file(&root, "twin.txt", "twin payload bytes");
         let b = root.join("twin-link.txt");
-        if !expect_real_physical() {
-            // windows has no stable ids yet: content identity still works
+        if !expect_real_physical(&a) {
+            // volume without stable file ids: content identity still works
             std::fs::copy(&a, &b).expect("copy twin");
         } else {
             std::fs::hard_link(&a, &b).expect("hard link twin");
@@ -4675,8 +4671,8 @@ mod tests {
             rec_a.hash, rec_b.hash,
             "same content → same confirmed digest"
         );
-        if expect_real_physical() {
-            assert_eq!(rec_a.ino, rec_b.ino, "hardlink twins share inode");
+        if expect_real_physical(&a) {
+            assert_eq!(rec_a.ino, rec_b.ino, "hardlink twins share file identity");
             assert_ne!(rec_a.path, rec_b.path);
             let dups = crate::identity::duplicates_of(
                 indexer.state.as_ref(),

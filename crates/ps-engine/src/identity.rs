@@ -63,13 +63,15 @@ const TAIL_VIDEO: u8 = 5;
 ///
 /// The path is the projectable form of the object's location at write
 /// time; identity consumers (batch 2F grouping) read it directly without
-/// a second index. Windows stores dev=ino=0 until the USN fast path
-/// (authority doc §12.4) supplies stable file ids.
+/// a second index. Windows stores the stable NTFS `(VolumeSerialNumber,
+/// file index)` identity (doc §12.4) — no longer zero.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdentityRecord {
-    /// Unix volume id (`st_dev`); 0 when the platform has no stable id yet.
+    /// Unix volume id (`st_dev`) or Windows volume serial; 0 when the
+    /// platform/volume has no stable id yet.
     pub dev: u64,
-    /// Inode number; rename/hardlink recognition on the same volume.
+    /// Inode number (or Windows file index); rename/hardlink recognition
+    /// on the same volume.
     pub ino: u64,
     /// BLAKE3 digest when the content was confirmed under the cap.
     pub hash: Option<Hash>,
@@ -908,19 +910,28 @@ pub fn physical_identity(md: &std::fs::Metadata) -> Option<(u64, u64)> {
     Some((md.dev(), md.ino()))
 }
 
-#[cfg(windows)]
-#[must_use]
-pub fn physical_identity(_md: &std::fs::Metadata) -> Option<(u64, u64)> {
-    // §10.2/§12.4: stable Windows NTFS file ids land with the USN
-    // fast-volume path; v1 keeps size+mtime identity there.
-    None
-}
-
 /// One-stat convenience: physical identity straight from a path.
+///
+/// Unix reads `(st_dev, st_ino)` from metadata; Windows reads the stable
+/// NTFS `(VolumeSerialNumber, file index)` via handle (doc §12.4, now
+/// implemented — no longer `dev=ino=0`). `None` on platforms/volumes
+/// without a stable file id keeps size+mtime identity as the fallback.
 pub fn physical_identity_of_path(path: &Path) -> Option<(u64, u64)> {
-    std::fs::metadata(path)
-        .ok()
-        .and_then(|md| physical_identity(&md))
+    #[cfg(unix)]
+    {
+        std::fs::metadata(path)
+            .ok()
+            .and_then(|md| physical_identity(&md))
+    }
+    #[cfg(windows)]
+    {
+        ps_fs::physical_file_identity(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 /// Identity plane write key for one file.

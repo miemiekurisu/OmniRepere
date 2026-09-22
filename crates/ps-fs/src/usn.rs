@@ -193,6 +193,53 @@ pub mod usn_debug {
     pub use super::{MftStream, root_frn as debug_root_frn, volume_stream as debug_stream};
 }
 
+/// Stable NTFS file identity of `path`: `(volume serial number, file
+/// index)` via `BY_HANDLE_FILE_INFORMATION` (doc §12.4 VolumeSerialNumber
+/// + FILE_ID).
+///
+/// On NTFS the file index is the MFT record plus its sequence number. It
+/// stays stable across renames, is shared by hardlinks, and differs across
+/// a delete-and-recreate at the same record — the Windows analogue of unix
+/// `(st_dev, st_ino)`.
+///
+/// Returns `None` when the file cannot be opened (permission, transient)
+/// or the filesystem supplies no file id (FAT/exFAT report index 0), so
+/// callers fall back to size+mtime identity exactly as before.
+#[must_use]
+pub fn physical_file_identity(path: &Path) -> Option<(u64, u64)> {
+    let wide = wide_path(path);
+    // SAFETY: wide is a null-terminated wide string; the returned handle is
+    // owned by RawHandle and closed before returning.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let _guard = RawHandle(handle);
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: info is a live, fully zeroed buffer owned by this frame; the
+    // API writes at most size_of::<BY_HANDLE_FILE_INFORMATION>() bytes.
+    if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+        return None;
+    }
+    let serial = u64::from(info.dwVolumeSerialNumber);
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    if serial == 0 || index == 0 {
+        // Filesystem without a stable file id: keep size+mtime identity.
+        return None;
+    }
+    Some((serial, index))
+}
+
 /// Open a streaming MFT enumeration for `letter` (1 = A). Returns `None`
 /// when the volume handle cannot be opened (e.g. missing privileges).
 #[doc(hidden)]
@@ -525,6 +572,46 @@ mod tests {
         assert_eq!(wide_str("D:"), vec![b'D' as u16, b':' as u16, 0]);
         let w = wide_path(Path::new(r"D:\x"));
         assert_eq!(w.last(), Some(&0));
+    }
+
+    /// The Windows stable file-id analogue of unix `(st_dev, st_ino)`.
+    /// On NTFS the pair must be non-zero, stable across two calls, and
+    /// shared by hardlinks (same MFT record). Filesystems without a file id
+    /// (FAT/exFAT report index 0) and missing files must yield `None`.
+    #[test]
+    fn physical_file_identity_stable_and_nonzero_on_real_volume() {
+        let root = tmp_root("identity");
+        let path = root.join("id.txt");
+        fs::write(&path, b"identity payload").unwrap();
+
+        let Some((dev_a, ino_a)) = physical_file_identity(&path) else {
+            // Volume without stable file ids (FAT/exFAT): fallback contract.
+            assert_eq!(physical_file_identity(&path), None);
+            return;
+        };
+        // NTFS supplies a non-zero volume serial and file index.
+        assert!(dev_a != 0, "volume serial must be non-zero on NTFS");
+        assert!(ino_a != 0, "file index must be non-zero on NTFS");
+        // Deterministic: two reads of the same file agree.
+        assert_eq!(physical_file_identity(&path), Some((dev_a, ino_a)));
+
+        // Missing file: no identity, never a panic.
+        assert_eq!(physical_file_identity(&root.join("missing.txt")), None);
+
+        // Rename keeps the file identity (MFT record is unchanged).
+        let renamed = root.join("renamed.txt");
+        fs::rename(&path, &renamed).unwrap();
+        assert_eq!(
+            physical_file_identity(&renamed),
+            Some((dev_a, ino_a)),
+            "rename must not change file identity"
+        );
+    }
+
+    #[test]
+    fn physical_file_identity_missing_path_returns_none() {
+        let root = tmp_root("identity-missing");
+        assert_eq!(physical_file_identity(&root.join("nope.txt")), None);
     }
 
     #[test]

@@ -6729,6 +6729,75 @@ mod tests {
         assert_eq!(capped.len(), 1);
     });
 
+    // A.5.1 engine-level integration test: the production fusion sites
+    // must mark lexical rows `vector_only = false` so the 4D rerank
+    // name-evidence bonus actually runs (doc appendix A.5.1 — the flag was
+    // inverted, making `rerank_merged` skip every row in production
+    // queries). Drives the real object plane through a real corpus and
+    // asserts (1) every lexical row returned is rerank-eligible, and
+    // (2) `rerank_merged` over that real output applies the exact-name
+    // bonus strictly above the prefix-name bonus, lifting the exact row.
+    timed_test!(
+        rerank_lexical_rows_carry_false_flag_and_promote_name_exact,
+        60,
+        {
+            let engine = make_engine("rerank-a51");
+            let corpus = tmp_dir("ps-engine", "rerank-a51-corpus");
+            // Both names contain the "quarter" substring, so both are
+            // recalled by the object-plane ngram index; but only
+            // "quarter.txt" carries the exact token (BONUS_EXACT 0.05)
+            // while "quarterly.txt" only prefix-matches (BONUS_PREFIX 0.02).
+            for name in ["quarter.txt", "quarterly.txt"] {
+                std::fs::write(corpus.join(name), b"shared body token").expect("corpus");
+            }
+            let scan = engine.handle(Request::ScanRoot {
+                root: corpus.to_string_lossy().into_owned(),
+            });
+            assert!(
+                matches!(scan, Response::ScanDone { files: 2, .. }),
+                "{scan:?}"
+            );
+
+            let (merged, _gen) = engine
+                .lexical_core_filtered("quarter", 10, &[], None, false)
+                .expect("lexical core");
+            assert!(!merged.is_empty(), "object plane must recall the name hits");
+            // A.5.1 regression: every lexical row must be rerank-eligible.
+            assert!(
+                merged
+                    .iter()
+                    .all(|(_, (_, _, _, vector_only))| !vector_only),
+                "lexical rows must be flagged vector_only=false: {merged:?}"
+            );
+
+            // Real chain: rerank over the actual lexical output. The bonus
+            // ladder (exact > prefix > 0) must be visible in the deltas —
+            // pre-fix every row was skipped and no score ever changed.
+            let base: Vec<(u64, f64)> = merged.iter().map(|h| (h.0, h.1.0)).collect();
+            let ranked = rerank::rerank_merged(merged, "quarter");
+            let delta = |needle: &str| {
+                ranked
+                    .iter()
+                    .find(|(_, (_, name, _, _))| name.starts_with(needle))
+                    .map(|h| {
+                        let base = base
+                            .iter()
+                            .find(|(id, _)| *id == h.0)
+                            .map(|(_, s)| *s)
+                            .expect("base score present");
+                        h.1.0 - base
+                    })
+                    .expect("row survives rerank")
+            };
+            let exact_delta = delta("quarter.txt");
+            let prefix_delta = delta("quarterly.txt");
+            assert!(
+                exact_delta > prefix_delta && prefix_delta > 0.0,
+                "exact bonus must exceed prefix bonus and both must apply: exact={exact_delta} prefix={prefix_delta} ranked={ranked:?}"
+            );
+        }
+    );
+
     // Batch 4C-v2: entity aggregation through the projector bridge over a
     // real corpus — bound paths fold into their owning entity, unbound
     // paths are skipped, density (sum) ranks the entities.

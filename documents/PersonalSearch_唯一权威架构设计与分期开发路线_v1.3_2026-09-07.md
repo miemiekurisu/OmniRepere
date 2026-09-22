@@ -1356,6 +1356,18 @@ update Object doc
 
 而不是创建新逻辑文件。
 
+> **实现状态（2026-09-22 已落地）**：`physical_identity_of_path` 在 Windows 走
+> `CreateFileW + GetFileInformationByHandle`（`ps_fs::physical_file_identity`，
+> `crates/ps-fs/src/usn.rs`），返回 `(VolumeSerialNumber, nFileIndexHigh:nFileIndexLow)`
+> 64-bit file index：rename 稳定、hardlink 共享、删除重建后索引变化，与 Unix `(dev, ino)`
+> 契约对齐。FAT/exFAT 无稳定 file id（index=0）时回退 size+mtime identity。
+> 未采用 128-bit `FILE_ID`（`GetFileInformationByHandleEx` FileIdInfo）：本合约只要求
+> 存活期内 rename-stable 身份，64-bit index 已足够且与 Unix 契约同构。
+> 测试：`ps-fs` `physical_file_identity_stable_and_nonzero_on_real_volume` /
+> `physical_file_identity_missing_path_returns_none`；`ps-engine`
+> `upsert_writes_confirmed_identity_row`、`hardlink_twin_content_identity`、
+> `duplicates_of_groups_same_hash_and_shared_dev`（Windows 现走真实 file id）。
+
 ---
 
 # 13. macOS 文件扫描与变化感知
@@ -7805,7 +7817,7 @@ recall GT 语料重标定（属精度验收，不在本附录范围）。
 > （§2.3 证据等级 C）：须经 A.5.5 评测口径证明对判定集**净收益**后方可升入正式基线。
 > **收录 ≠ 冻结实现**；本节确立的唯一强约束是「任一排序改动须先有口径、后有结论」。
 
-### A.5.1 4D rerank 旗标反转（确定性缺陷 · 修正待实现）
+### A.5.1 4D rerank 旗标反转（确定性缺陷 · 已修正）
 
 `MergedHit = (id, (score, name, path, bool))` 的第四元在 `rerank_merged` 中按 `vector_only`
 语义使用——为 `true` 的行被 `continue` 跳过（语义召回行不得借 name 证据越过等强词法行）。
@@ -7814,8 +7826,9 @@ recall GT 语料重标定（属精度验收，不在本附录范围）。
 **在生产查询中从未生效**。`rerank_merged` 单元测试以手构 `false = lexical` 输入通过，掩盖了
 该反转；**缺 engine 级整链集成测试**是漏网主因。
 
-- **修正**：词法行置 `false`、向量专属行置 `true`（融合处四点），并补 engine 级整链集成
-  测试，证明 name-exact 命中被提升到等强词法行之上。
+- **修正（已落地）**：词法行置 `false`、向量专属行置 `true`（融合处四点），并补 engine 级整链集成
+  测试 `rerank_lexical_rows_carry_false_flag_and_promote_name_exact`（`crates/ps-engine/src/lib.rs`），
+  证明 name-exact 命中被提升到等强词法行之上（exact > prefix > 0 阶梯可观测）。状态：**§2.3-A**。
 - **边界不破**：rerank 仅在 `fold_fetch_k` 有界窗口上运行；单行 bonus ≤ `0.08 × anchor`，
   向量专属行封顶 `similarity × anchor × 0.98 < anchor`，VECTOR_FUSE 纪律不动。
 - **性质**：此为**已建成但被旁路层的接通**，非新架构；修正 + 集成测试落地后即为 §2.3-A。
