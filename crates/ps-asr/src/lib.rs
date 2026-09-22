@@ -14,6 +14,15 @@
 
 pub mod wav;
 
+// Single source of truth for the sherpa-onnx c-api shared-library file name,
+// hoisted to the crate root so it is available in every build (with or without
+// the `with_sherpa` FFI gate). `build.rs` and `src/platform.rs` include the
+// same file for their own units; callers outside the crate (e.g. ps-engine's
+// speech-lane runtime probe) use this `pub` copy so the platform-specific name
+// (`.dll` / `.dylib` / `.so`) can never drift.
+include!("../capi_lib_name.rs");
+
+
 #[derive(Debug)]
 pub enum AsrError {
     NotFound(String),

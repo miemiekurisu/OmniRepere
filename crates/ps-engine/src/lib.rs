@@ -298,6 +298,49 @@ const DOLPHIN_DIR_ENV: &str = "PS_ASR_DOLPHIN_DIR";
 /// SHERPA-onnx shared library dir: required by design (runtimes are never
 /// bundled, ADR-DIST-001): the loader stays discovery-only, no dll, no lane.
 const SHERPA_LIB_DIR_ENV: &str = "SHERPA_ONNX_DLL_DIR";
+/// True when the SHERPA runtime dir holds the platform's c-api shared
+/// library. The file name is platform-specific (`.dll` / `.dylib` / `.so`) and
+/// sourced from ps-asr's single source `c_api_lib_name`; the previous
+/// hard-coded `.dll` meant a real Linux/macOS runtime was never detected, so
+/// the speech lane silently stayed off on those platforms (Batch 3E fix).
+fn sherpa_runtime_present(dir: &std::path::Path) -> bool {
+    dir.join(ps_asr::c_api_lib_name()).is_file()
+}
+
+#[cfg(test)]
+mod sherpa_runtime_probe_tests {
+    use super::*;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../_tmp/tests/ps-engine/sherpa-probe")
+            .join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn present_when_platform_named_lib_exists() {
+        let dir = scratch("hit");
+        std::fs::write(dir.join(ps_asr::c_api_lib_name()), b"stub").unwrap();
+        assert!(sherpa_runtime_present(&dir));
+    }
+
+    #[test]
+    fn absent_when_only_wrong_platform_lib_exists() {
+        let dir = scratch("miss");
+        let wrong = if cfg!(windows) { "libsherpa-onnx-c-api.so" } else { "sherpa-onnx-c-api.dll" };
+        std::fs::write(dir.join(wrong), b"stub").unwrap();
+        assert!(!sherpa_runtime_present(&dir));
+    }
+
+    #[test]
+    fn absent_when_dir_missing() {
+        assert!(!sherpa_runtime_present(std::path::Path::new("/no/such/sherpa/dir")));
+    }
+}
+
 /// Silero VAD artifact candidates under `model/silero/` (fp32 first).
 const VAD_FILE_CANDIDATES: [&str; 2] = ["onnx_model.onnx", "onnx_model_quantized.onnx"];
 /// CPU-busy throttle bands the user ruled (2026-09-10: 闲时 4,忙时让路):
@@ -2040,7 +2083,8 @@ impl Engine {
         }
         let lib_dir = std::env::var_os(SHERPA_LIB_DIR_ENV)
             .map(std::path::PathBuf::from)
-            .filter(|dir| dir.join("sherpa-onnx-c-api.dll").exists())?;
+            .filter(|dir| sherpa_runtime_present(dir))?;
+
         let vad_session = match ps_model::vad::SileroVad::open(&vad_file, 1) {
             Ok(session) => SileroVadAdapter(session),
             Err(e) => {
