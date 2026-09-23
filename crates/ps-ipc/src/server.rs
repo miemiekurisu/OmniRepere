@@ -404,6 +404,8 @@ mod tests {
                     pending_changes: 0,
                     heavy_pending: 0,
                     paused: false,
+                    object_generation: 0,
+                    content_generation: 0,
                 },
             },
             Request::Duplicates { .. } => Response::DuplicateList {

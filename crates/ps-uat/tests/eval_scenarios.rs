@@ -125,6 +125,21 @@ fn run_judgment_eval() -> Vec<QueryEval> {
 
     wait_converged(&daemons.query_endpoint, Duration::from_secs(120)).expect("corpus converges");
 
+    // doc §74 generation publication (GP-1): the READ-ONLY query daemon must
+    // report the cross-process generations the INGEST daemon published —
+    // reaching a converged corpus means at least one commit per lexical
+    // plane, so the watermark must read back >= 2 (fresh default is 1).
+    let status = match request(&daemons.query_endpoint, Duration::from_secs(10), || {
+        Request::IndexStatus
+    })
+    .expect("IndexStatus over real daemons")
+    {
+        Response::IndexInfo { status } => status,
+        other => panic!("IndexStatus must return IndexInfo: {other:?}"),
+    };
+    assert!(status.object_generation >= 2, "object gen {status:?}");
+    assert!(status.content_generation >= 2, "content gen {status:?}");
+
     let case = judgment_set_v1();
     let mut evals = Vec::with_capacity(case.judgments.len());
     for judgment in &case.judgments {

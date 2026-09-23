@@ -486,6 +486,92 @@ fn verify_codec(dir: &Path) -> LexicalResult<()> {
     }
 }
 
+/// On-disk generation watermark (doc §74 generation publication, GP-1). The
+/// ingest process rewrites this tiny file after every content-changing
+/// commit so a SEPARATE query process (queryd) can observe cross-process
+/// generations (doc §22.2 upgrade semantics; 附录 A.3.1 freshness token).
+/// Value `1` = fresh index that has not committed yet (the in-RAM starting
+/// generation); every `apply_batch`/`delete_all_documents` bumps it by one.
+/// Unlike the §22.2 `CURRENT` pointer it does not select a generation
+/// directory — the flat layout's generations are the commit counter itself.
+const GENERATION_MARKER: &str = "ps_generation";
+
+fn generation_marker_path(dir: &Path) -> PathBuf {
+    dir.join(GENERATION_MARKER)
+}
+
+/// Serializes watermark rewrites. Production runs one ingest writer per
+/// data dir (the per-backend writer Mutex already serializes commits), but
+/// hard stress or a future multi-writer layout must never tear or lose the
+/// tiny pointer file through the shared `.tmp` name; a global lock here is
+/// at most one futile file write per commit. Poison cannot wedge the
+/// watermark back into silence — recover the guard.
+static GENERATION_MARKER_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Bounded atomic rewrite of the generation watermark: tmp file in the same
+/// directory + rename-over. Windows renames over a concurrently-locked
+/// target can intermittently fail with ERROR_ACCESS_DENIED when another
+/// thread commits on the same directory at the same instant
+/// (quickwit-oss/tantivy #2847; see the vendored `atomic_write` fix);
+/// retried with short backoff — worst case ~20+40+80ms per write.
+fn write_generation_marker(dir: &Path, generation: u64) -> LexicalResult<()> {
+    let _guard = GENERATION_MARKER_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let final_path = generation_marker_path(dir);
+    let tmp_path = dir.join(format!("{GENERATION_MARKER}.tmp"));
+    std::fs::write(&tmp_path, format!("{generation}\n"))
+        .map_err(|e| engine_error(format!("write generation watermark tmp: {e}")))?;
+    const RENAME_RETRIES: usize = 3;
+    let mut attempts = 0usize;
+    loop {
+        match std::fs::rename(&tmp_path, &final_path) {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::PermissionDenied
+                    && attempts < RENAME_RETRIES =>
+            {
+                attempts += 1;
+                std::thread::sleep(Duration::from_millis(20 << attempts));
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(engine_error(format!(
+                    "publish generation watermark rename: {err}"
+                )));
+            }
+        }
+    }
+}
+
+/// Reads the persisted generation watermark. A missing file (fresh index
+/// with no commit yet) reads as `1`, the in-RAM starting generation; a
+/// non-decimal payload is surfaced as `Corrupt`, never silently the default.
+fn read_generation_marker(dir: &Path) -> LexicalResult<u64> {
+    match std::fs::read_to_string(generation_marker_path(dir)) {
+        Ok(text) => text.trim().parse::<u64>().map_err(|_| {
+            LexicalError::Corrupt(format!(
+                "generation watermark `{}` is not a decimal id",
+                generation_marker_path(dir).display()
+            ))
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(1),
+        Err(err) => Err(engine_error(format!("read generation watermark: {err}"))),
+    }
+}
+
+/// Starting in-RAM generation for a disk-backed backend: the persisted
+/// watermark when this dir has already published one, else `1` (fresh,
+/// pre-first-commit). Read once at open; afterwards the in-RAM counter is
+/// monotone for THIS process and the watermark stays the cross-process
+/// source of truth. In-RAM backends (no dir) start at 1.
+fn initial_generation(dir: &Path) -> LexicalResult<u64> {
+    if dir.as_os_str().is_empty() {
+        return Ok(1);
+    }
+    read_generation_marker(dir)
+}
+
 pub struct TantivyBackend {
     schema: SchemaHolder,
     index: Index,
@@ -864,7 +950,7 @@ impl TantivyBackend {
             index,
             writer: None,
             reader,
-            generation: AtomicU64::new(1),
+            generation: AtomicU64::new(initial_generation(dir)?),
             poisoned: AtomicBool::new(false),
             dir: dir.to_path_buf(),
             merge_meter: Mutex::new(crate::merge_meter::MergeMeter::new()),
@@ -928,11 +1014,13 @@ impl TantivyBackend {
             self.poisoned.store(true, Ordering::Release);
             engine_error(e)
         })?;
-        Ok(CommitToken::new(
+        let token = CommitToken::new(
             self.generation
                 .fetch_add(1, Ordering::Relaxed)
                 .wrapping_add(1),
-        ))
+        );
+        self.publish_generation(token.value());
+        Ok(token)
     }
 
     /// Creates a fresh IndexWriter when the previous one failed. Deferred to
@@ -1051,7 +1139,7 @@ impl SearchBackend for TantivyBackend {
             index,
             writer: Some(Mutex::new(writer)),
             reader,
-            generation: AtomicU64::new(1),
+            generation: AtomicU64::new(initial_generation(dir)?),
             poisoned: AtomicBool::new(false),
             dir: dir.to_path_buf(),
             merge_meter: Mutex::new(crate::merge_meter::MergeMeter::new()),
@@ -1080,11 +1168,13 @@ impl SearchBackend for TantivyBackend {
             self.poisoned.store(true, Ordering::Release);
             engine_error(e)
         })?;
-        Ok(CommitToken::new(
+        let token = CommitToken::new(
             self.generation
                 .fetch_add(1, Ordering::Relaxed)
                 .wrapping_add(1),
-        ))
+        );
+        self.publish_generation(token.value());
+        Ok(token)
     }
 
     fn search(&self, request: &LexicalRequest) -> LexicalResult<LexicalTopK> {
@@ -1331,6 +1421,36 @@ impl TantivyBackend {
             .lock()
             .map(|meter| meter.counters())
             .unwrap_or_default()
+    }
+
+    /// Cross-process view of this plane's committed generation (doc §74
+    /// generation publication, GP-1): the ingest process's latest published
+    /// watermark, at least as large as this backend's own in-RAM commits.
+    /// In-RAM backends (no dir) report the in-RAM counter. A corrupt
+    /// watermark is surfaced (`Corrupt`), never plausibly-wrong 1.
+    pub fn published_generation(&self) -> LexicalResult<u64> {
+        if self.dir.as_os_str().is_empty() {
+            return Ok(self.generation.load(Ordering::Relaxed));
+        }
+        read_generation_marker(&self.dir)
+            .map(|watermark| watermark.max(self.generation.load(Ordering::Relaxed)))
+    }
+
+    /// Best-effort publication after a successful content-changing commit:
+    /// rewrites the watermark so separate query processes observe the bump.
+    /// Non-fatal by design — the tantivy commit already succeeded and
+    /// failing this batch would invite a double-commit on retry — but a
+    /// persistent failure is surfaced on stderr so the lag is never silent.
+    fn publish_generation(&self, generation: u64) {
+        if self.dir.as_os_str().is_empty() {
+            return;
+        }
+        if let Err(e) = write_generation_marker(&self.dir, generation) {
+            eprintln!(
+                "warn: generation watermark publish failed for {}: {e}; cross-process generation will lag",
+                self.dir.display()
+            );
+        }
     }
 
     /// Snapshot of the currently searchable segments.
@@ -2030,5 +2150,131 @@ mod codec_and_tokenizer_tests {
         assert!(got.iter().any(|(t, p)| t == "北" && *p == 0));
         assert!(got.iter().any(|(t, p)| t == "京" && *p == 1));
         assert!(got.iter().any(|(t, p)| t == "北京" && *p == 0));
+    }
+}
+
+#[cfg(test)]
+mod generation_publication_tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../_tmp/tests/ps-search/generation")
+            .join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn doc(id: u64) -> IndexOp {
+        let mut fields = std::collections::HashMap::new();
+        fields.insert(LexicalField::Name, format!("gen_doc_{id}.txt"));
+        fields.insert(LexicalField::Body, "generation publication body".into());
+        IndexOp::Upsert(SearchDoc {
+            object_id: ObjectId(id),
+            parent_object_id: None,
+            fields,
+        })
+    }
+
+    #[test]
+    fn fresh_backend_starts_at_one_and_first_commit_publishes_two() {
+        let dir = scratch("fresh-start");
+        let backend = TantivyBackend::open(&dir).unwrap();
+        assert_eq!(backend.published_generation().unwrap(), 1);
+        backend.apply_batch(&[doc(1)]).unwrap();
+        assert_eq!(backend.published_generation().unwrap(), 2);
+        let text = std::fs::read_to_string(generation_marker_path(&dir)).unwrap();
+        assert_eq!(text.trim(), "2");
+        // Atomic rewrite leaves no tmp leftover behind.
+        assert!(!dir.join(format!("{GENERATION_MARKER}.tmp")).exists());
+    }
+
+    #[test]
+    fn cross_process_mirror_observes_published_generation() {
+        let dir = scratch("mirror-observe");
+        {
+            let ingest = TantivyBackend::open(&dir).unwrap();
+            ingest.apply_batch(&[doc(1)]).unwrap();
+            ingest.apply_batch(&[doc(2)]).unwrap();
+            assert_eq!(ingest.published_generation().unwrap(), 3);
+        }
+        // A SEPARATE read-only instance sees the persisted bump and starts
+        // its in-RAM counter at the published generation (GP-1).
+        let mirror = TantivyBackend::open_read_only(&dir).unwrap();
+        assert_eq!(mirror.generation.load(Ordering::Relaxed), 3);
+        assert_eq!(mirror.published_generation().unwrap(), 3);
+        drop(mirror);
+
+        // delete_all is a content-changing commit and bumps it too.
+        let ingest = TantivyBackend::open(&dir).unwrap();
+        ingest.delete_all_documents().unwrap();
+        assert_eq!(ingest.published_generation().unwrap(), 4);
+        let mirror = TantivyBackend::open_read_only(&dir).unwrap();
+        assert_eq!(mirror.published_generation().unwrap(), 4);
+    }
+
+    #[test]
+    fn missing_watermark_defaults_to_one() {
+        let dir = scratch("missing-defaults");
+        assert_eq!(read_generation_marker(&dir).unwrap(), 1);
+        let backend = TantivyBackend::open(&dir).unwrap();
+        assert_eq!(backend.published_generation().unwrap(), 1);
+        // In-RAM backends have no dir and report the in-RAM counter.
+        let ram = TantivyBackend::open_in_memory().unwrap();
+        assert_eq!(ram.published_generation().unwrap(), 1);
+    }
+
+    #[test]
+    fn corrupt_watermark_surfaces_as_typed_error() {
+        // Bad payload on disk: open and read both surface Corrupt, never a
+        // plausibly-wrong silent `1`.
+        let dir = scratch("corrupt-open");
+        std::fs::write(generation_marker_path(&dir), b"not-a-number").unwrap();
+        assert!(matches!(
+            read_generation_marker(&dir),
+            Err(LexicalError::Corrupt(_))
+        ));
+        assert!(matches!(
+            TantivyBackend::open(&dir),
+            Err(LexicalError::Corrupt(_))
+        ));
+
+        // Corruption AFTER open is surfaced by published_generation.
+        let live = scratch("corrupt-live");
+        let backend = TantivyBackend::open(&live).unwrap();
+        backend.apply_batch(&[doc(1)]).unwrap();
+        std::fs::write(generation_marker_path(&live), b"garbage").unwrap();
+        assert!(matches!(
+            backend.published_generation(),
+            Err(LexicalError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn concurrent_watermark_writers_never_produce_torn_content() {
+        let dir = scratch("concurrent");
+        std::fs::create_dir_all(&dir).unwrap();
+        let writers: Vec<_> = (0..4)
+            .map(|thread| {
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    for round in 0..50u64 {
+                        let value = 1_000 + thread as u64 * 50 + round;
+                        write_generation_marker(&dir, value).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        let text = std::fs::read_to_string(generation_marker_path(&dir)).unwrap();
+        let parsed: u64 = text
+            .trim()
+            .parse()
+            .expect("final watermark is exactly one decimal id");
+        assert!((1_000..1_200).contains(&parsed));
+        assert!(!dir.join(format!("{GENERATION_MARKER}.tmp")).exists());
     }
 }

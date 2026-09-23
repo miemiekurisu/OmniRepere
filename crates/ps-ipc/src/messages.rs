@@ -230,6 +230,16 @@ pub struct IndexStatus {
     /// this additive trailing v3 field (ADR-IPC-WIRE-003).
     #[serde(default)]
     pub heavy_pending: u64,
+    /// Committed generations of the object/content lexical planes as
+    /// published by the ingest process (doc §74 generation publication,
+    /// GP-1). Read-only query mirrors initialize from these watermarks on
+    /// open, so cross-process `generation_id` stays monotone and queryd can
+    /// observe index evolution (§22.2 upgrade semantics). Additive trailing
+    /// fields: older clients ignore them (ADR-IPC-WIRE-003).
+    #[serde(default)]
+    pub object_generation: u64,
+    #[serde(default)]
+    pub content_generation: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1674,11 +1684,58 @@ mod tests {
                 pending_changes: 5,
                 heavy_pending: 3,
                 paused: false,
+                object_generation: 42,
+                content_generation: 77,
             },
         };
         let resp_back: Response =
             postcard::from_bytes(&postcard::to_allocvec(&resp).unwrap()).unwrap();
         assert_eq!(resp_back, resp);
+    }
+
+    #[test]
+    fn index_status_generation_fields_are_additive_trailing() {
+        let status = IndexStatus {
+            roots: vec![RootStatus {
+                id: 7,
+                path: "/gen".into(),
+                enabled: true,
+                needs_reconcile: false,
+                indexed_files: 1,
+                watcher_alive: true,
+                permission_denied_skipped: 0,
+                hash_reuses: 0,
+                hash_computes: 0,
+                offline: false,
+                offline_since_ms: 0,
+            }],
+            object_docs: 1,
+            content_docs: 2,
+            pending_changes: 3,
+            heavy_pending: 4,
+            paused: false,
+            object_generation: u64::MAX,
+            content_generation: 88,
+        };
+        let bytes = postcard::to_allocvec(&status).unwrap();
+        assert_eq!(postcard::from_bytes::<IndexStatus>(&bytes).unwrap(), status);
+        // An OLDER client decodes the 6-field prefix and ignores the two
+        // trailing generation u64s (ADR-IPC-WIRE-003), exactly like
+        // `heavy_pending` before/offline after.
+        let (roots, object_docs, content_docs, pending_changes, paused, heavy_pending) =
+            postcard::from_bytes::<(Vec<RootStatus>, u64, u64, u64, bool, u64)>(&bytes).unwrap();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].id, 7);
+        assert_eq!(
+            (
+                object_docs,
+                content_docs,
+                pending_changes,
+                paused,
+                heavy_pending
+            ),
+            (1, 2, 3, false, 4)
+        );
     }
 
     #[test]

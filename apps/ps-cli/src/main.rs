@@ -913,6 +913,10 @@ fn format_index_status(status: &ps_ipc::IndexStatus) -> String {
         status.pending_changes,
         status.heavy_pending
     );
+    out.push_str(&format!(
+        "generations object={} content={}\n",
+        status.object_generation, status.content_generation
+    ));
     let total_denied: u64 = status
         .roots
         .iter()
@@ -1534,6 +1538,8 @@ mod tests {
             pending_changes: 0,
             heavy_pending: 0,
             paused: false,
+            object_generation: 12,
+            content_generation: 13,
         };
         assert!(doctor_problems(&status).is_empty());
         status.paused = true;
@@ -1576,11 +1582,17 @@ mod tests {
             pending_changes: 12,
             heavy_pending: 7,
             paused: true,
+            object_generation: 301,
+            content_generation: 302,
         };
         let text = format_index_status(&status);
         assert!(text.contains("paused=true"), "{text}");
         assert!(text.contains("pending=12"), "{text}");
         assert!(text.contains("heavy=7"), "{text}");
+        assert!(
+            text.contains("generations object=301 content=302"),
+            "{text}"
+        );
         assert!(
             text.contains(
                 "#3 \u{21bb}yes \u{1F916}-- files=41997 denied=7 hashes=34c/12r offline=no path=/sync/tax"
@@ -1613,6 +1625,8 @@ mod tests {
             pending_changes: 0,
             heavy_pending: 0,
             paused: false,
+            object_generation: 1,
+            content_generation: 1,
         };
         let text = format_index_status(&status);
         assert!(text.contains("denied=0"), "{text}");

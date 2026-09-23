@@ -4731,6 +4731,21 @@ impl Engine {
             .backend()
             .stats()
             .map_or(0, |stats| stats.doc_count);
+        // Cross-process committed generations (doc §74 generation
+        // publication, GP-1): read the ingest process's watermarks so a
+        // read-only query daemon (or the owner plane) reports the truth
+        // instead of a process-local counter. A corrupt watermark is a
+        // real corruption signal and fails `IndexStatus` visibly.
+        let object_generation = self
+            .object
+            .backend()
+            .published_generation()
+            .map_err(|e| e.to_string())?;
+        let content_generation = self
+            .content
+            .backend()
+            .published_generation()
+            .map_err(|e| e.to_string())?;
         Ok(IndexStatus {
             roots,
             object_docs,
@@ -4738,6 +4753,8 @@ impl Engine {
             pending_changes: u64::try_from(pending_changes).unwrap_or(u64::MAX),
             paused: self.paused.load(Ordering::SeqCst),
             heavy_pending: self.durable_heavy_pending()?,
+            object_generation,
+            content_generation,
         })
     }
 
@@ -5871,6 +5888,47 @@ mod tests {
         let (generation, hits) = engine.search("斑马", 10).expect("search on cold plane");
         assert!(hits.is_empty(), "cold plane must serve zero hits");
         assert!(generation > 0, "generation must be live");
+    }
+
+    #[test]
+    fn query_plane_observes_ingest_published_generations() {
+        // doc §74 generation publication (GP-1): the ingest owner commits a
+        // note (object + content plane each commit once), then a SEPARATE
+        // query-plane open over the same data dir reports those
+        // cross-process generations through IndexStatus instead of a
+        // process-local default of 1.
+        let dir = tmp_dir("ps-engine", "qp-generations");
+        let ingest = Engine::open(&dir).expect("ingest engine opens");
+        match ingest.handle(Request::PutNote {
+            title: "generation smoke".into(),
+            body: "generation publication body".into(),
+        }) {
+            Response::NoteStored { id } => assert!(id > 0),
+            other => panic!("PutNote must store: {other:?}"),
+        }
+        let ingest_status = match ingest.handle(Request::IndexStatus) {
+            Response::IndexInfo { status } => status,
+            other => panic!("ingest IndexStatus: {other:?}"),
+        };
+
+        let query = Engine::open_query_plane_with_wait(&dir, std::time::Duration::ZERO)
+            .expect("query plane opens over ingest data dir");
+        let query_status = match query.handle(Request::IndexStatus) {
+            Response::IndexInfo { status } => status,
+            other => panic!("query IndexStatus: {other:?}"),
+        };
+        // One note -> one content-changing commit per plane (generation 2
+        // from the in-RAM start of 1); the mirror must observe exactly that.
+        assert_eq!(ingest_status.object_generation, 2);
+        assert_eq!(ingest_status.content_generation, 2);
+        assert_eq!(
+            query_status.object_generation, ingest_status.object_generation,
+            "query plane must read the ingest-published object generation"
+        );
+        assert_eq!(
+            query_status.content_generation, ingest_status.content_generation,
+            "query plane must read the ingest-published content generation"
+        );
     }
 
     #[test]
@@ -7585,12 +7643,18 @@ mod tests {
             pending_changes,
             heavy_pending,
             paused,
+            object_generation,
+            content_generation,
         } = status;
         assert!(roots.is_empty());
         assert_eq!(object_docs, 0);
         assert_eq!(content_docs, 0);
         assert_eq!(pending_changes, 0);
         assert_eq!(heavy_pending, 0);
+        // Fresh engine with no commits yet: the watermark reads back the
+        // in-RAM starting generation (doc §74 GP-1).
+        assert_eq!(object_generation, 1);
+        assert_eq!(content_generation, 1);
         assert!(!paused);
         drop(engine.handle(Request::IndexControl {
             action: IndexAction::Pause,
