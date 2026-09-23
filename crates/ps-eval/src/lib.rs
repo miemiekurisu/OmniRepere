@@ -92,8 +92,9 @@ pub struct EvalCase {
 }
 
 /// The v1 judgment set (A.5.5): covers the signals the ranking chain must
-/// get right — exact-name, content-only, path-only, CJK-name, prefix and
-/// a decoy that must not rank for any query.
+/// get right — exact-name, content-only, path-only, CJK-name, CJK exact /
+/// multi-version, mixed CJK-EN, English exact / AND, long-CJK, AND-of-terms,
+/// prefix and a decoy that must not rank for any query.
 pub fn judgment_set_v1() -> EvalCase {
     let corpus = vec![
         FixtureFile {
@@ -143,6 +144,30 @@ pub fn judgment_set_v1() -> EvalCase {
         FixtureFile {
             rel_path: "misc/random notes.txt",
             content: "unrelated decoy text that matches no query",
+        },
+        FixtureFile {
+            rel_path: "docs/季度经营分析.txt",
+            content: "关于季度经营数据的分析报告 季度经营分析报告 数据 明细 汇总",
+        },
+        FixtureFile {
+            rel_path: "design/设计说明v1.txt",
+            content: "三层 架构 设计 说明 版本一",
+        },
+        FixtureFile {
+            rel_path: "design/设计说明v2.txt",
+            content: "三层 架构 设计 说明 版本二 修订",
+        },
+        FixtureFile {
+            rel_path: "en/apple.txt",
+            content: "a crisp apple recipe for baking",
+        },
+        FixtureFile {
+            rel_path: "en/banana bread.txt",
+            content: "banana bread with walnuts",
+        },
+        FixtureFile {
+            rel_path: "mixed/Microsoft 发布会纪要.txt",
+            content: "Microsoft 发布会 纪要 要点",
         },
     ];
     let judgments = vec![
@@ -211,6 +236,54 @@ pub fn judgment_set_v1() -> EvalCase {
             // Name-first evidence: the term is in quarterly brief.txt's
             // name (and body), and in no other fixture.
             relevant: &["quarterly brief.txt"],
+        },
+        Judgment {
+            query: "季度经营分析",
+            // CJK exact-name: every token in the Chinese filename, and only
+            // that fixture's body repeats it.
+            relevant: &["季度经营分析.txt"],
+        },
+        Judgment {
+            query: "经营分析报告",
+            // CJK three-word query fully contained (contiguously indexed) in
+            // the body; the spurious cross-boundary bigram of a spaced
+            // two-word query (e.g. 季度报告 -> 度报) is a documented chain
+            // limitation and is deliberately NOT judged here.
+            relevant: &["季度经营分析.txt"],
+        },
+        Judgment {
+            query: "设计说明",
+            // CJK exact-name across two versions of the same document
+            // (distinct basenames keep the basename-matching unambiguable).
+            relevant: &["设计说明v1.txt", "设计说明v2.txt"],
+        },
+        Judgment {
+            query: "apple",
+            // English exact + ambiguity: only the apple fixture matches;
+            // the banana decoy must not rank for it.
+            relevant: &["apple.txt"],
+        },
+        Judgment {
+            query: "apple recipe",
+            // English AND-of-terms, single-hit.
+            relevant: &["apple.txt"],
+        },
+        Judgment {
+            query: "Microsoft 发布会",
+            // Mixed CJK-EN: the query mixes a Latin token and two CJK
+            // tokens that all live in the same fixture name+body.
+            relevant: &["Microsoft 发布会纪要.txt"],
+        },
+        Judgment {
+            query: "发布会纪要",
+            // CJK exact-name covering the CJK tail of the mixed name.
+            relevant: &["Microsoft 发布会纪要.txt"],
+        },
+        Judgment {
+            query: "关于季度经营数据的分析报告",
+            // Long CJK query whose full token sequence is indexed verbatim by
+            // the fixture body; AND semantics must still surface it in k=5.
+            relevant: &["季度经营分析.txt"],
         },
     ];
     EvalCase { corpus, judgments }
