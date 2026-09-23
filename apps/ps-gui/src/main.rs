@@ -6,6 +6,8 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod hotkey;
+
 use std::sync::mpsc;
 
 use eframe::egui;
@@ -40,6 +42,22 @@ fn main() -> anyhow::Result<()> {
             None
         }
     };
+    // Global hotkey (doc §7.4 Windows: RegisterHotKey fast path) summons
+    // the window from any app. Bounded + coalescing (§36): a busy UI drops
+    // redundant summons. Failure degrades to tray-only, never a crash.
+    let (hotkey_tx, hotkey_rx) = mpsc::sync_channel(8);
+    let hotkey_spec = hotkey::default_spec();
+    let hotkey = match hotkey::GlobalHotkey::register(hotkey_spec, hotkey_tx) {
+        Ok(hotkey) => {
+            eprintln!("ps-gui: global hotkey {hotkey_spec} active");
+            Some(hotkey)
+        }
+        Err(err) => {
+            eprintln!("ps-gui: hotkey unavailable ({err}); tray still summons");
+            None
+        }
+    };
+
     eframe::run_native(
         "personal-search-gui",
         options,
@@ -52,7 +70,7 @@ fn main() -> anyhow::Result<()> {
                 |(t, s, q)| (Some(t), s, q),
             );
             Ok(Box::new(App::new(
-                endpoint, egui_ctx, tray, show_id, quit_id,
+                endpoint, egui_ctx, tray, show_id, quit_id, hotkey_rx, hotkey,
             )))
         }),
     )
@@ -200,6 +218,10 @@ struct App {
     tray: Option<TrayIcon>,
     tray_show_id: MenuId,
     tray_quit_id: MenuId,
+    /// Global hotkey kept alive exactly as long as the App.
+    _hotkey: Option<hotkey::GlobalHotkey>,
+    /// Hotkey press notifications; polled every frame (non-blocking).
+    hotkey_rx: mpsc::Receiver<()>,
     quit_requested: bool,
 }
 
@@ -210,6 +232,8 @@ impl App {
         tray: Option<TrayIcon>,
         tray_show_id: MenuId,
         tray_quit_id: MenuId,
+        hotkey_rx: mpsc::Receiver<()>,
+        hotkey: Option<hotkey::GlobalHotkey>,
     ) -> Self {
         let (response_tx, response_rx) = mpsc::channel();
         let (ipc_tx, ipc_rx) = mpsc::channel();
@@ -229,6 +253,8 @@ impl App {
             tray,
             tray_show_id,
             tray_quit_id,
+            _hotkey: hotkey,
+            hotkey_rx,
             quit_requested: false,
         }
     }
@@ -269,6 +295,12 @@ impl App {
             }
         }
     }
+    /// Non-blocking hotkey pump: a global-hotkey press summons the window.
+    fn poll_hotkey(&mut self) {
+        while self.hotkey_rx.try_recv().is_ok() {
+            self.show_window();
+        }
+    }
 }
 
 impl eframe::App for App {
@@ -276,6 +308,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         ctx.request_repaint_after(std::time::Duration::from_millis(50));
         self.poll_tray();
+        self.poll_hotkey();
 
         // Close-to-tray (§38D.5): intercept the X button every frame —
         // the window hides, the process stays resident with its tray
