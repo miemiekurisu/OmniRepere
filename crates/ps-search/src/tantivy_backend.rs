@@ -2252,6 +2252,47 @@ mod generation_publication_tests {
     }
 
     #[test]
+    fn publish_failure_is_non_fatal_and_cleans_tmp() {
+        // Target occupied by a directory: the rename fails after bounded
+        // retries and the tmp file is cleaned up. The COMMIT still succeeds
+        // — a failed advisory watermark must never roll back a tantivy
+        // commit (non-fatal by design, GP-1).
+        let dir = scratch("publish-nonfatal");
+        let backend = TantivyBackend::open(&dir).unwrap();
+        std::fs::create_dir_all(generation_marker_path(&dir)).unwrap();
+        let token = backend.apply_batch(&[doc(1)]).unwrap();
+        assert_eq!(token.value(), 2, "commit token unaffected by publish");
+        assert!(
+            write_generation_marker(&dir, 99).is_err(),
+            "file-onto-directory rename must fail typed"
+        );
+        std::fs::remove_dir_all(generation_marker_path(&dir)).unwrap();
+        assert!(!dir.join(format!("{GENERATION_MARKER}.tmp")).exists());
+    }
+
+    #[test]
+    fn unreadable_watermark_surfaces_backend_error_not_corrupt() {
+        // Marker path is a directory: read_to_string fails (not NotFound)
+        // and the io error is a typed Backend error, not a misread 1.
+        let dir = scratch("unreadable-watermark");
+        std::fs::create_dir_all(generation_marker_path(&dir)).unwrap();
+        let read = read_generation_marker(&dir);
+        assert!(read.is_err(), "directory-as-watermark must not read as 1");
+        std::fs::remove_dir_all(generation_marker_path(&dir)).unwrap();
+    }
+
+    #[test]
+    fn initial_generation_empty_dir_is_one() {
+        // The defensive no-dir branch (in-RAM backends never call this, but
+        // the helper must stay total): an empty path starts at 1.
+        assert_eq!(initial_generation(Path::new("")).unwrap(), 1);
+        let dir = scratch("initial-disk");
+        assert_eq!(initial_generation(&dir).unwrap(), 1);
+        write_generation_marker(&dir, 5).unwrap();
+        assert_eq!(initial_generation(&dir).unwrap(), 5);
+    }
+
+    #[test]
     fn concurrent_watermark_writers_never_produce_torn_content() {
         let dir = scratch("concurrent");
         std::fs::create_dir_all(&dir).unwrap();
