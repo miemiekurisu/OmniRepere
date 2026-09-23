@@ -199,6 +199,19 @@ impl ChangeSource {
         mode: WatchMode,
         queue_cap: usize,
     ) -> Result<(Self, &'static str), crate::FsError> {
+        Self::start_resumable(root, mode, queue_cap, None)
+    }
+
+    /// Like [`ChangeSource::start`], but a persisted upstream cursor resumes
+    /// a Journal-backed source across daemon restarts (doc §12.1). Non-journal
+    /// modes ignore `saved_cursor` entirely, so callers that don't know the
+    /// mode at runtime can always pass the last persisted cursor.
+    pub fn start_resumable(
+        root: &Path,
+        mode: WatchMode,
+        queue_cap: usize,
+        saved_cursor: Option<crate::usn_journal::UsnCursor>,
+    ) -> Result<(Self, &'static str), crate::FsError> {
         if matches!(mode, WatchMode::Journal | WatchMode::JournalWith(_)) {
             #[cfg(windows)]
             {
@@ -206,7 +219,7 @@ impl ChangeSource {
                     WatchMode::JournalWith(interval) => interval,
                     _ => Duration::from_secs(2),
                 };
-                match Self::start_journal(root, interval, queue_cap, None) {
+                match Self::start_journal(root, interval, queue_cap, saved_cursor) {
                     Ok(pair) => return Ok(pair),
                     // Pre-emission journal setup failure: fall back to the
                     // RDCW hint and force one reconcile so nothing that the
@@ -220,6 +233,7 @@ impl ChangeSource {
             }
             #[cfg(not(windows))]
             {
+                let _ = &saved_cursor;
                 let (source, _) = Self::start_notify(root, WatchMode::Native, queue_cap)?;
                 source.request_reconcile();
                 return Ok((source, "journal-unsupported"));
@@ -312,6 +326,17 @@ impl ChangeSource {
             .as_ref()
             .and_then(|slot| slot.lock().ok())
             .and_then(|slot| slot.map(|cursor| cursor.encode()))
+    }
+
+    /// Cheap shared handle to the live published-cursor slot (Journal backend
+    /// only). Lets a worker that does not own the [`ChangeSource`] (e.g. the
+    /// engine index pump) persist the advancing cursor across daemon restarts
+    /// (doc §12.1); `None` for every non-journal backend.
+    #[must_use]
+    pub fn journal_cursor_slot(
+        &self,
+    ) -> Option<Arc<std::sync::Mutex<Option<crate::usn_journal::UsnCursor>>>> {
+        self.journal_cursor.as_ref().map(Arc::clone)
     }
 
     fn start_notify(
@@ -673,7 +698,6 @@ mod tests {
                 .subsec_nanos()
         );
         let rel_root = PathBuf::from("..")
-            .join("..")
             .join("..")
             .join("_tmp")
             .join("tests")

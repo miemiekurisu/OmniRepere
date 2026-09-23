@@ -32,6 +32,12 @@ pub enum WatchPolicy {
     /// Network/slow mounts: stats only, no per-scan hashing; the periodic
     /// reconcile sweep covers second-resolution mtime collisions.
     Slow,
+    /// Windows NTFS USN journal (doc §12.1): durable change log polled with
+    /// a restartable cursor; falls back to the native watcher (with a forced
+    /// reconcile) where no journal exists. Off-Windows this degrades the same
+    /// way (journal-unsupported). Default poll interval comes from
+    /// `poll_interval_secs`.
+    Journal,
 }
 
 impl std::fmt::Display for WatchPolicy {
@@ -40,6 +46,7 @@ impl std::fmt::Display for WatchPolicy {
             WatchPolicy::Auto => f.write_str("auto"),
             WatchPolicy::Poll => f.write_str("poll"),
             WatchPolicy::Slow => f.write_str("slow"),
+            WatchPolicy::Journal => f.write_str("journal"),
         }
     }
 }
@@ -251,9 +258,10 @@ impl Config {
                 "auto" | "native" => WatchPolicy::Auto,
                 "poll" => WatchPolicy::Poll,
                 "slow" => WatchPolicy::Slow,
+                "journal" | "usn" => WatchPolicy::Journal,
                 other => {
                     return Err(ConfigError::Validation(format!(
-                        "index.watch must be auto|poll|slow, got '{other}'"
+                        "index.watch must be auto|poll|slow|journal, got '{other}'"
                     )));
                 }
             };
@@ -469,6 +477,18 @@ mod tests {
             Config::parse("[index]\nwatch = \"x\"\n"),
             Err(ConfigError::Validation(_))
         ));
+    }
+
+    #[test]
+    fn index_journal_watch_accepted() {
+        for raw in [
+            "[index]\nwatch = \"journal\"\n",
+            "[index]\nwatch = \"usn\"\n",
+        ] {
+            let cfg = Config::parse(raw).unwrap().index;
+            assert_eq!(cfg.watch, WatchPolicy::Journal);
+            assert_eq!(cfg.watch.to_string(), "journal");
+        }
     }
 
     #[test]

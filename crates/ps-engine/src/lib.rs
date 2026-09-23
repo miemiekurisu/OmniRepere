@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-use ps_fs::{ChangeSource, WatchEventKind as FsWatchEventKind, WatchMode};
+use ps_fs::{ChangeSource, UsnCursor, WatchEventKind as FsWatchEventKind, WatchMode};
 
 use ps_ipc::{
     IndexAction, IndexStatus, PROTOCOL_MAJOR, PROTOCOL_MINOR, Request, Response, RootInfo,
@@ -5395,29 +5395,58 @@ impl Engine {
                         return;
                     }
                 };
-                let (mut watcher, watch_backend) =
-                    match ChangeSource::start(&attach_path, attach_watch, attach_queue_cap) {
-                        Ok((source, backend)) => (Some(source), backend),
-                        Err(e) => {
-                            tracing::warn!(
-                                root = attach_root_id,
-                                path = %attach_path.display(),
-                                error = %e,
-                                "watcher unavailable; degrade to reconcile-only mode"
-                            );
-                            (None, "none")
+                // Journal backends resume from the durable cursor (doc
+                // §12.1): an absent/corrupt/version-bumped stored cursor
+                // decodes to `None`, which the watcher answers with a fresh
+                // position plus a bounded catch-up — never data loss.
+                let saved_cursor =
+                    if matches!(attach_watch, WatchMode::Journal | WatchMode::JournalWith(_)) {
+                        match crate::state::journal_cursor_get(
+                            engine.state.as_ref(),
+                            attach_root_id,
+                        ) {
+                            Ok(Some(bytes)) => UsnCursor::decode(&bytes).ok(),
+                            _ => None,
                         }
+                    } else {
+                        None
                     };
+                let (mut watcher, watch_backend) = match ChangeSource::start_resumable(
+                    &attach_path,
+                    attach_watch,
+                    attach_queue_cap,
+                    saved_cursor,
+                ) {
+                    Ok((source, backend)) => (Some(source), backend),
+                    Err(e) => {
+                        tracing::warn!(
+                            root = attach_root_id,
+                            path = %attach_path.display(),
+                            error = %e,
+                            "watcher unavailable; degrade to reconcile-only mode"
+                        );
+                        (None, "none")
+                    }
+                };
 
                 let mut pump: Option<JoinHandle<()>> = None;
                 if let Some(source) = watcher.as_ref() {
                     let event_queue = Arc::clone(source.queue());
                     let reconcile = source.reconcile_flag();
                     let policy = Arc::clone(&engine.policy);
+                    let cursor_persist = source.journal_cursor_slot().map(|slot| {
+                        JournalCursorPersist::new(slot, Arc::clone(&engine.state), attach_root_id)
+                    });
                     match std::thread::Builder::new()
                         .name(format!("ps-index-pump-{attach_root_id}"))
                         .spawn(move || {
-                            pump_loop(event_queue, reconcile, indexer_for_attach, policy)
+                            pump_loop(
+                                event_queue,
+                                reconcile,
+                                indexer_for_attach,
+                                policy,
+                                cursor_persist,
+                            )
                         }) {
                         Ok(handle) => pump = Some(handle),
                         Err(e) => {
@@ -5618,11 +5647,19 @@ impl Drop for Engine {
 /// pending map. Exits when the queue is closed and drained. Wakes at least
 /// every PUMP_WOKE_EVERY so watcher-side reconcile requests (notify errors,
 /// dropped events) propagate even when no events flow (doc §12.2).
+///
+/// For USN-journal backends a [`JournalCursorPersist`] is passed in: each
+/// drained batch also flushes the latest published journal position to the
+/// engine state store, so a daemon restart resumes exactly where the journal
+/// left off instead of re-walking the tree (doc §12.1). Flushing only on
+/// batch boundaries keeps the state writes bounded to one tiny row per
+/// journal advance.
 fn pump_loop(
     event_queue: Arc<ps_fs::BoundedQueue<ps_fs::WatchEvent>>,
     reconcile: Arc<std::sync::atomic::AtomicBool>,
     indexer: Arc<Indexer<TantivyBackend, TantivyBackend>>,
     policy: Arc<ResourcePolicy>,
+    mut cursor: Option<JournalCursorPersist>,
 ) {
     // §49.4 auxiliary priority: pump is background work on every platform
     // that exposes a knob; the real bound stays the queue caps.
@@ -5652,8 +5689,64 @@ fn pump_loop(
         if reconcile.swap(false, Ordering::SeqCst) {
             indexer.mark_needs_reconcile();
         }
+        if let Some(persist) = cursor.as_mut() {
+            persist.flush();
+        }
         if pending.is_empty() && event_queue.is_closed() {
             return;
+        }
+    }
+}
+
+/// Durable USN journal-cursor persistence (doc §12.1): copies each newly
+/// advanced journal position from the watcher's published slot into the
+/// engine state store as a tiny idempotent row `b'c'+root`. At-least-once
+/// safety is preserved — a crash between a journal read and this write only
+/// replays a bounded prefix of already-applied, idempotent mutations.
+struct JournalCursorPersist {
+    slot: Arc<std::sync::Mutex<Option<UsnCursor>>>,
+    state: Arc<dyn ps_engine_state::EngineStateStore>,
+    key: [u8; crate::state::JOURNAL_CURSOR_KEY_LEN],
+    last_written: Option<[u8; ps_fs::usn_journal::CURSOR_LEN]>,
+}
+
+impl JournalCursorPersist {
+    fn new(
+        slot: Arc<std::sync::Mutex<Option<UsnCursor>>>,
+        state: Arc<dyn ps_engine_state::EngineStateStore>,
+        root_id: u64,
+    ) -> Self {
+        Self {
+            slot,
+            state,
+            key: crate::state::journal_cursor_key(root_id),
+            last_written: None,
+        }
+    }
+
+    /// Write the latest published cursor only when it advanced. A failed
+    /// write is deliberately swallowed: the journal thread still holds the
+    /// position, so the next launch replays safely rather than persisting
+    /// into an inconsistent half-state.
+    fn flush(&mut self) {
+        let Ok(guard) = self.slot.lock() else {
+            return;
+        };
+        let Some(current) = guard.map(|cursor| cursor.encode()) else {
+            return;
+        };
+        // Free the journal-publish slot BEFORE the durable write so a
+        // slow state sync never stalls the journal thread's advancement.
+        drop(guard);
+        if self.last_written == Some(current) {
+            return;
+        }
+        if self
+            .state
+            .put_batch(&[(self.key.to_vec(), current.to_vec())])
+            .is_ok()
+        {
+            self.last_written = Some(current);
         }
     }
 }
@@ -5700,6 +5793,70 @@ mod tests {
             std::time::Duration::from_millis(150)
         ));
         assert!(started.elapsed() >= std::time::Duration::from_millis(140));
+    }
+
+    #[test]
+    fn journal_cursor_persist_flushes_advance_and_skips_unchanged() {
+        use ps_engine_state::{JournalConfig, JournalState};
+
+        let dir = tmp_dir("ps-engine", "cursor-persist");
+        let state: Arc<dyn ps_engine_state::EngineStateStore> = Arc::new(
+            JournalState::open(
+                &dir,
+                JournalConfig {
+                    dir: dir.clone(),
+                    ..JournalConfig::default()
+                },
+            )
+            .unwrap(),
+        );
+        let slot = Arc::new(Mutex::new(None::<UsnCursor>));
+        let root_id = 7u64;
+        let mut persist = JournalCursorPersist::new(Arc::clone(&slot), Arc::clone(&state), root_id);
+
+        // No published cursor yet -> flush writes nothing.
+        persist.flush();
+        assert_eq!(
+            crate::state::journal_cursor_get(state.as_ref(), root_id).unwrap(),
+            None
+        );
+
+        // First advance is durable.
+        let cursor_a = UsnCursor {
+            volume_serial: 11,
+            journal_id: 22,
+            next_usn: 33,
+        };
+        *slot.lock().unwrap() = Some(cursor_a);
+        persist.flush();
+        assert_eq!(
+            crate::state::journal_cursor_get(state.as_ref(), root_id).unwrap(),
+            Some(cursor_a.encode().to_vec())
+        );
+
+        // Unchanged position -> no extra write (dedup via last_written).
+        let before = state.entry_count().unwrap();
+        persist.flush();
+        assert_eq!(state.entry_count().unwrap(), before);
+
+        // Next advance overwrites the same row; exactly one cursor row total.
+        let cursor_b = UsnCursor {
+            volume_serial: 11,
+            journal_id: 22,
+            next_usn: 99,
+        };
+        *slot.lock().unwrap() = Some(cursor_b);
+        persist.flush();
+        assert_eq!(
+            crate::state::journal_cursor_get(state.as_ref(), root_id).unwrap(),
+            Some(cursor_b.encode().to_vec())
+        );
+        assert_eq!(state.entry_count().unwrap(), 1);
+
+        // A cleared slot (journal refilled / backend swapped) flushes nothing.
+        *slot.lock().unwrap() = None;
+        persist.flush();
+        assert_eq!(state.entry_count().unwrap(), 1);
     }
 
     #[test]

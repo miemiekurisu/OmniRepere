@@ -54,6 +54,9 @@ fn index_service_config(index: &IndexConfig) -> IndexServiceConfig {
         WatchPolicy::Slow => {
             WatchMode::PollSlow(std::time::Duration::from_secs(index.poll_interval_secs))
         }
+        WatchPolicy::Journal => {
+            WatchMode::JournalWith(std::time::Duration::from_secs(index.poll_interval_secs))
+        }
     };
     IndexServiceConfig {
         tick: std::time::Duration::from_millis(index.tick_ms),
@@ -231,6 +234,16 @@ mod tests {
             ..IndexConfig::default()
         });
         assert_eq!(auto.watch, WatchMode::Native);
+
+        let journal = index_service_config(&IndexConfig {
+            watch: WatchPolicy::Journal,
+            poll_interval_secs: 5,
+            ..IndexConfig::default()
+        });
+        assert_eq!(
+            journal.watch,
+            WatchMode::JournalWith(std::time::Duration::from_secs(5))
+        );
 
         let slow = index_service_config(&IndexConfig {
             watch: WatchPolicy::Slow,

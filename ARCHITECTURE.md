@@ -9,8 +9,9 @@
   生产 authority）；legacy `ps-daemon` monolith 仍在 workspace，仅作
   compatibility/deprecation 路径（B5 待移除）。
 - Windows 文件系统：NTFS MFT fast path（`FSCTL_ENUM_USN_DATA`）已实现并经真实卷
-  验证（v1.4 §12.1）；`FSCTL_READ_USN_JOURNAL` 库已就绪，USN 增量接入 indexd =
-  Windows 当前 P0；long path / generation publication = 当前 P0。
+  验证（v1.4 §12.1）；`FSCTL_READ_USN_JOURNAL` 增量已接入 indexd（v1.4.1：
+  cursor 持久化 + 重启 catch-up 闭环完成）；long path / generation publication =
+  当前 P0。
 - 已知后置项：macOS 原生扫描/FSEvents 原生路径；Legacy Office 解析（§27.4，
   对象元数据 only 是有意决策）；GUI（1G，产品后置）。
 - 架构变更须通过 ADR 修订该文档，禁止在业务代码中形成平行架构。

@@ -6,6 +6,7 @@
 //! heavy: b'h' + u64_be(root_id) + u64_be(object_id) -> path bytes
 //! file:  b'o' + u64_be(root_id) + u64_be(object_id) -> FileRecord
 //! root:  b'r' + u64_be(root_id)                     -> RootState
+//! cursor: b'c' + u64_be(root_id)                    -> 32-byte USN journal cursor
 //! ```
 //!
 //! `scan_range.prefix` scans are derived from these key bounds, so a root's
@@ -15,6 +16,43 @@
 use std::path::{Path, PathBuf};
 
 use ps_engine_state::{EngineStateStore, Result as StateResult, StateError};
+use ps_fs::usn_journal::CURSOR_LEN as JOURNAL_CURSOR_LEN;
+
+/// Cursor-row prefix: `b'c' + u64_be(root_id)` -> 32-byte journal cursor.
+pub const JOURNAL_CURSOR_PREFIX: u8 = b'c';
+pub const JOURNAL_CURSOR_KEY_LEN: usize = 1 + 8;
+
+/// Durably stored watch cursor key for `root_id` (doc §12.1).
+#[must_use]
+pub fn journal_cursor_key(root_id: u64) -> [u8; JOURNAL_CURSOR_KEY_LEN] {
+    let mut key = [0u8; JOURNAL_CURSOR_KEY_LEN];
+    key[0] = JOURNAL_CURSOR_PREFIX;
+    key[1..].copy_from_slice(&root_id.to_be_bytes());
+    key
+}
+
+/// Reads the persisted raw journal-cursor bytes for `root_id`.
+/// `Ok(None)` means no durable cursor: the journal backend then takes a
+/// fresh position and the bounded catch-up covers anything since the last
+/// full scan. A stored cursor whose codec version changed decodes as `None`
+/// upstream, which degrades the same safe way.
+pub fn journal_cursor_get(
+    store: &dyn EngineStateStore,
+    root_id: u64,
+) -> StateResult<Option<Vec<u8>>> {
+    store.get(&journal_cursor_key(root_id))
+}
+
+/// Durably stores the journal cursor for `root_id`. A failed write is
+/// non-fatal to the caller's at-least-once flow: an older cursor merely
+/// replays a bounded prefix of already-applied, idempotent mutations.
+pub fn journal_cursor_put(
+    store: &dyn EngineStateStore,
+    root_id: u64,
+    cursor: &[u8; JOURNAL_CURSOR_LEN],
+) -> StateResult<()> {
+    store.put_batch(&[(journal_cursor_key(root_id).to_vec(), cursor.to_vec())])
+}
 
 /// Bump when FileRecord layout meaning changes; old records then re-process
 /// (idempotent upserts) on the next reconcile.
@@ -593,6 +631,40 @@ mod tests {
             file_prefix_end(u64::MAX),
             "saturation never wraps into another root"
         );
+    });
+
+    timed_test!(journal_cursor_get_put_roundtrips_idempotently, 30, {
+        let dir = tmp_dir("journal-cursor-state");
+        let store = open_state_store(StateBackend::Redb, &dir).unwrap();
+        let root_id = 42u64;
+        let cursor = [7u8; JOURNAL_CURSOR_LEN];
+
+        // Absent -> None (no durable cursor yet).
+        assert_eq!(journal_cursor_get(store.as_ref(), root_id).unwrap(), None);
+
+        // Put then read: exact raw bytes survive (codec lives in ps-fs).
+        journal_cursor_put(store.as_ref(), root_id, &cursor).unwrap();
+        assert_eq!(
+            journal_cursor_get(store.as_ref(), root_id).unwrap(),
+            Some(cursor.to_vec())
+        );
+
+        // Overwrite is idempotent: same key, last write wins, no growth.
+        let newer = [9u8; JOURNAL_CURSOR_LEN];
+        journal_cursor_put(store.as_ref(), root_id, &newer).unwrap();
+        assert_eq!(
+            journal_cursor_get(store.as_ref(), root_id).unwrap(),
+            Some(newer.to_vec())
+        );
+
+        // Roots are isolated; the key never collides with file rows.
+        assert_eq!(
+            journal_cursor_get(store.as_ref(), root_id + 1).unwrap(),
+            None
+        );
+        let key = journal_cursor_key(root_id);
+        assert_eq!(key.len(), JOURNAL_CURSOR_KEY_LEN);
+        assert_eq!(key[0], JOURNAL_CURSOR_PREFIX);
     });
 
     timed_test!(heavy_pending_key_and_path_codec_roundtrip, 30, {

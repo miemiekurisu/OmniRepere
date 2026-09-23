@@ -1258,11 +1258,15 @@ ps-fs-helper.exe
 
 ### Incremental changes
 
-**实现状态（v1.4）：IMPLEMENTED LIBRARY / PRODUCTION WIRING PENDING。**
+**实现状态（v1.4.1）：IMPLEMENTED / PRODUCTION WIRING 闭环完成。**
 `ps-fs` 已实现 `FSCTL_READ_USN_JOURNAL` 解码库（`UsnCursor` / `JournalEvent` /
-`RenamePending` / USN 记录边界安全解码）。**尚未接入 `personal-indexd` 生产 catch-up**
-（当前解构重启后仍依赖 watcher + reconcile）；USN 增量闭环 = Windows 当前 P0
-（见 §74 与附录 B）。
+`RenamePending` / USN 记录边界安全解码）；`WatchPolicy::Journal`（配置 `watch =
+"journal"|"usn"`）已接到 `personal-indexd` / legacy `ps-daemon` 的
+`WatchMode::JournalWith`。引擎 attach 在 Journal 模式下从 EngineState 读取持久化
+cursor（key `b'c' + root_id`，32 字节）并传给 `ChangeSource::start_resumable`，
+索引 pump 每批把最新 published cursor 幂等写回 state（at-least-once + 幂等 upsert，
+cursor 损坏/版本变化按无 cursor 处理 → journal 全量 catch-up）。**重启后不再依赖
+watcher + reconcile**；USN 增量闭环 = v1.4 Windows P0 已完成（见 §74 与附录 B）。
 
 ```text
 FSCTL_READ_USN_JOURNAL
@@ -8003,7 +8007,7 @@ segment fan-out 是否有界、query p95 是否随段数恢复。
 ```text
 §5   进程模型 → personal-indexd + personal-queryd + ps-gui/ps-cli；legacy ps-daemon = compat/deprecation only
 §12.1 FSCTL_ENUM_USN_DATA = IMPLEMENTED（A.1 真实卷验证）
-      FSCTL_READ_USN_JOURNAL = IMPLEMENTED LIBRARY / PRODUCTION WIRING PENDING（Windows P0）
+      FSCTL_READ_USN_JOURNAL = IMPLEMENTED / PRODUCTION WIRING 闭环完成（v1.4.1：cursor 持久化 + 重启 catch-up）
 §71  4A photo = heavy lane；4B video = 部分，video heavy lane 缺口（B6 P0/P1）；4C/4D 未开始
-§74  Windows：MFT fast path 完成；USN 增量 / long path / generation publication = 当前 P0
+§74  Windows：MFT fast path 完成；USN 增量 = v1.4.1 闭环完成；long path / generation publication = 当前 P0
 ```
