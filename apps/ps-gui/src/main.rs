@@ -8,8 +8,10 @@
 
 mod hotkey;
 mod shell;
+mod thumbs;
 
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 use eframe::egui;
@@ -225,6 +227,9 @@ struct App {
     /// Hotkey press notifications; polled every frame (non-blocking).
     hotkey_rx: mpsc::Receiver<()>,
     quit_requested: bool,
+    thumbs: Option<thumbs::ThumbService>,
+    thumb_textures: HashMap<u64, egui::TextureHandle>,
+    thumb_done: HashSet<u64>,
 }
 
 impl App {
@@ -258,6 +263,15 @@ impl App {
             _hotkey: hotkey,
             hotkey_rx,
             quit_requested: false,
+            thumbs: match thumbs::ThumbService::start() {
+                Ok(service) => Some(service),
+                Err(err) => {
+                    eprintln!("ps-gui: thumbnails unavailable ({err}); text-only rows");
+                    None
+                }
+            },
+            thumb_textures: HashMap::new(),
+            thumb_done: HashSet::new(),
         }
     }
 
@@ -320,6 +334,71 @@ impl App {
             }
         }
     }
+
+    /// Drains completed thumbnails into GPU textures, then requests thumbs
+    /// for current hits that have none yet. Bounded: one request per hit id,
+    /// deduped in service, textures pruned below.
+    fn sync_thumbs(&mut self) {
+        if let Some(service) = &mut self.thumbs {
+            for result in service.poll() {
+                if result.failed
+                    || result.width == 0
+                    || result.height == 0
+                    || result.rgba.is_empty()
+                {
+                    self.thumb_done.insert(result.id);
+                    continue;
+                }
+                let image = egui::ColorImage::from_rgba_unmultiplied(
+                    [result.width as usize, result.height as usize],
+                    &result.rgba,
+                );
+                let texture = self.egui_ctx.load_texture(
+                    format!("ps-thumb-{}", result.id),
+                    image,
+                    egui::TextureOptions::LINEAR,
+                );
+                self.thumb_textures.insert(result.id, texture);
+            }
+            // Request thumbs for hits that have neither texture nor terminal fail.
+            let mut requests: Vec<(u64, PathBuf, thumbs::ThumbKind, u32)> =
+                Vec::with_capacity(self.hits.len());
+            for hit in &self.hits {
+                if self.thumb_textures.contains_key(&hit.object_id)
+                    || self.thumb_done.contains(&hit.object_id)
+                {
+                    continue;
+                }
+                let path = PathBuf::from(&hit.path);
+                let kind = thumbs::ThumbKind::for_path(&path);
+                let side = match kind {
+                    thumbs::ThumbKind::Thumbnail => thumbs::DEFAULT_THUMB_SIZE,
+                    thumbs::ThumbKind::Icon => thumbs::DEFAULT_ICON_SIZE,
+                };
+                requests.push((hit.object_id, path, kind, side));
+            }
+            for (id, path, kind, side) in requests {
+                // in_flight dedup: never re-queue an id the service is still
+                // processing across frames.
+                if !service.in_flight(id) {
+                    let _ = service.request(thumbs::ThumbRequest {
+                        id,
+                        path,
+                        kind,
+                        side,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Prunes thumb assets not present in the current hit set (bounded by
+    /// top_k). Called when a fresh result set replaces the hits.
+    fn prune_thumbs(&mut self) {
+        let keep: HashSet<u64> = self.hits.iter().map(|h| h.object_id).collect();
+        self.thumb_textures.retain(|id, _| keep.contains(id));
+        self.thumb_done.retain(|id| keep.contains(id));
+    }
 }
 
 impl eframe::App for App {
@@ -346,6 +425,8 @@ impl eframe::App for App {
             match response {
                 Response::SearchFound { generation, hits } => {
                     self.hits = hits;
+                    self.prune_thumbs();
+                    self.sync_thumbs();
                     self.status_text = format!("generation {generation}: {} hits", self.hits.len());
                 }
                 Response::ScanDone { files, root } => {
@@ -437,6 +518,24 @@ impl eframe::App for App {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 for hit in &self.hits {
                     ui.horizontal(|ui| {
+                        // File icon / thumbnail (doc §74); placeholder box
+                        // while pending or missing. 20px keeps rows compact.
+                        match self.thumb_textures.get(&hit.object_id) {
+                            Some(texture) => {
+                                ui.add(egui::Image::from_texture(texture).max_size(egui::vec2(20.0, 20.0)));
+                            }
+                            None => {
+                                let (rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(20.0, 20.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().rect_filled(
+                                    rect,
+                                    egui::CornerRadius::same(3),
+                                    egui::Color32::from_gray(if self.thumb_done.contains(&hit.object_id) { 60 } else { 90 }),
+                                );
+                            }
+                        }
                         ui.monospace(format!("[{:.3}] {}  {}", hit.score, hit.kind, hit.name));
                         if ui.small_button("Reveal").clicked() {
                             reveal_request = Some(hit.path.clone());
