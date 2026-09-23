@@ -1,16 +1,16 @@
-//! Concepts Plane — the independent object-information store of the photo
-//! lanes (authority doc §5.1, ADR-MODEL-005 §4c L1 wiring). Every photo
+﻿//! Concepts Plane 鈥?the independent object-information store of the photo
+//! lanes (authority doc 搂5.1, ADR-MODEL-005 搂4c L1 wiring). Every photo
 //! that carries L1 detector hits contributes one canonical row per class
 //! (`concept` = COCO slug; the zh alias never keys the ledger), and the
 //! store keeps corpus aggregates:
 //!
 //! - `obj_concept`: one row per (photo, concept) with the photo-side best
-//!   score — the lifecycle twin of the photo object row, so file deletion
+//!   score 鈥?the lifecycle twin of the photo object row, so file deletion
 //!   drops its evidence exactly once.
 //! - `concept_df`: `df` (photos carrying the concept) plus `score_sum`
-//!   (rolling sum of per-photo best scores) — the corpus-wide inputs of
+//!   (rolling sum of per-photo best scores) 鈥?the corpus-wide inputs of
 //!
-//!   ObjectInformation(c) = IDF(c) × Confidence(c),
+//!   ObjectInformation(c) = IDF(c) 脳 Confidence(c),
 //!   IDF(c) = ln((N+1)/(df(c)+1)),
 //!   Confidence(c) = score_sum(c)/df(c).
 //!
@@ -20,8 +20,8 @@
 //! identity is the plain `u64` object id, so this crate does not even
 //! depend on ps-domain.
 //!
-//! Resource bounds (AGENTS): rows are photos × classes (≤80/photo) and
-//! aggregate rows are distinct concepts (≤80 for the elected model), so
+//! Resource bounds (AGENTS): rows are photos 脳 classes (鈮?0/photo) and
+//! aggregate rows are distinct concepts (鈮?0 for the elected model), so
 //! both grow only with real corpus content and are purged with it.
 
 use std::path::Path;
@@ -34,12 +34,12 @@ use thiserror::Error;
 pub const SCHEMA_VERSION: i64 = 1;
 
 /// Upper bound of the corpus-scaled lexical boost for rare concepts
-/// (authority doc §5.1). 1.0 = neutral; the engine adds this span times
+/// (authority doc 搂5.1). 1.0 = neutral; the engine adds this span times
 /// the IDF share so the multiplier stays in `[1.0, 1.0 + SPAN]` for any
 /// corpus size (ln(N) normalizes the unbounded log).
 pub const WEIGHT_SPAN: f64 = 2.0;
 
-/// Per-query concept-term match cap — the engine's query side folds at
+/// Per-query concept-term match cap 鈥?the engine's query side folds at
 /// most this many stored labels into a boost decision (bounded work).
 pub const MAX_TERMS_PER_QUERY: usize = 8;
 
@@ -56,7 +56,7 @@ pub enum ConceptError {
 }
 
 /// One canonical detector hit of a photo: the COCO slug plus the class's
-/// best score in that photo (0 < score ≤ 1 by the L1 contract).
+/// best score in that photo (0 < score 鈮?1 by the L1 contract).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConceptHit {
     pub concept: String,
@@ -64,7 +64,7 @@ pub struct ConceptHit {
 }
 
 /// A photo's concept set as the photo lane decided it (one hit per class,
-/// highest score wins — engine-side dedupe keeps the store free of it).
+/// highest score wins 鈥?engine-side dedupe keeps the store free of it).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConceptDoc {
     pub object_id: u64,
@@ -79,8 +79,8 @@ pub struct Aggregate {
 }
 
 impl Aggregate {
-    /// Per authority doc §5.1: `Confidence = score_sum / df`; `df` is
-    /// always ≥ 1 when this struct exists (the store never keeps an
+    /// Per authority doc 搂5.1: `Confidence = score_sum / df`; `df` is
+    /// always 鈮?1 when this struct exists (the store never keeps an
     /// aggregate without a photo backing it).
     #[must_use]
     pub fn confidence(self) -> f64 {
@@ -143,7 +143,7 @@ fn validate_row(concept: &str, score: f32) -> Result<()> {
 /// Object-identity encoding for the SQLite INTEGER column: the engine's
 /// `path_object_id` is an FNV hash living on the full u64 range, so a
 /// `try_from` would reject half the namespace. The store instead uses a
-/// LOSSLESS bitcast (`u64 as i64`, two's complement) — deterministic on
+/// LOSSLESS bitcast (`u64 as i64`, two's complement) 鈥?deterministic on
 /// every platform and an exact inverse on the query side.
 fn obj_i64(object_id: u64) -> i64 {
     object_id as i64
@@ -159,7 +159,7 @@ fn bump_n(tx: &rusqlite::Transaction<'_>, delta: i64) -> std::result::Result<(),
 }
 
 /// The independent store; one connection per process plane (ingest
-/// writes, query mirror opens read — the caller decides).
+/// writes, query mirror opens read 鈥?the caller decides).
 pub struct ConceptStore {
     // Sync contract (Arc-shared with indexer threads): rusqlite's
     // Connection is Send-but-not-Sync; one serialized ledger connection
@@ -175,7 +175,7 @@ impl std::fmt::Debug for ConceptStore {
 
 impl ConceptStore {
     /// Locks the single ledger connection; a poisoned guard means a
-    /// sibling thread panicked mid-transaction — surface it instead of
+    /// sibling thread panicked mid-transaction 鈥?surface it instead of
     /// silently double-counting a half-applied ledger.
     fn conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
         self.conn.lock().map_err(|_| {
@@ -186,7 +186,7 @@ impl ConceptStore {
         })
     }
 
-    /// Opens (creating as needed) the store at `path` — `data_dir/
+    /// Opens (creating as needed) the store at `path` 鈥?`data_dir/
     /// concepts.sqlite` in production. Note: the engine planes own
     /// `create_dir_all` for `data_dir`; this opener relies on that and
     /// surfaces SQLite's own errors otherwise (single-mover principle,
@@ -201,7 +201,7 @@ impl ConceptStore {
 
     /// Query-plane opener (ADR-EXEC-002): the ingest process owns writes
     /// and schema stamping; a read-only mirror surface only reads. The
-    /// file must already carry this build's schema — read-only errors
+    /// file must already carry this build's schema 鈥?read-only errors
     /// surface verbatim (a reader never creates or migrates the file).
     pub fn open_read_only(path: &Path) -> Result<Self> {
         let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -229,11 +229,11 @@ impl ConceptStore {
 
     /// Mirrors the photo into the ledger idempotently: concepts that are
     /// new for the photo raise the aggregate df, vanished ones lower it,
-    /// rescored ones shift `score_sum` by the delta — `df` stays the
+    /// rescored ones shift `score_sum` by the delta 鈥?`df` stays the
     /// photo count and re-runs of the same photo never double-count.
     pub fn upsert_photo(&self, doc: &ConceptDoc) -> Result<()> {
         if doc.hits.is_empty() {
-            // Nothing to model — but a photo that carried rows before
+            // Nothing to model 鈥?but a photo that carried rows before
             // must lose them (the concept set has shrunk to nothing).
             return self.remove_photo(doc.object_id);
         }
@@ -378,10 +378,10 @@ impl ConceptStore {
         .unwrap_or(0)
     }
 
-    /// Ranking helper (authority doc §5.1): the corpus-scaled lexical
+    /// Ranking helper (authority doc 搂5.1): the corpus-scaled lexical
     /// boost for a matched concept. `1.0` is neutral; the range is
     /// `[1.0, 1.0 + WEIGHT_SPAN)` with the open top reached in the limit
-    /// df→0 (unreachable: an aggregate exists only with df ≥ 1), so a df=1
+    /// df鈫? (unreachable: an aggregate exists only with df 鈮?1), so a df=1
     /// rare concept in a corpus of N lands just under the top. Wrong-shape
     /// inputs round-trip to neutral (the caller only adds weight).
     #[must_use]
@@ -395,7 +395,7 @@ impl ConceptStore {
         let n_f = n as f64;
         let df_f = agg.df as f64;
         // ln() over any u64+1 magnitude is finite, so both lns are;
-        // a corrupt ledger (df > N) yields negative idf — the clamp
+        // a corrupt ledger (df > N) yields negative idf 鈥?the clamp
         // degrades it to neutral instead of trusting the garbage.
         let idf = ((n_f + 1.0).ln()) - ((df_f + 1.0).ln());
         let max = (n_f + 1.0).ln();
@@ -407,6 +407,15 @@ impl ConceptStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Repo-local scratch root (AGENTS 搂15 + owner rule: zero writes
+    /// outside the project folder 鈥?system temp is off-limits).
+    fn scratch_root() -> std::path::PathBuf {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../_tmp/tests/ps-concepts");
+        std::fs::create_dir_all(&dir).expect("scratch root");
+        dir
+    }
 
     fn hit(concept: &str, score: f32) -> ConceptHit {
         ConceptHit {
@@ -428,7 +437,7 @@ mod tests {
 
     #[test]
     fn open_creates_schema_at_path() {
-        let dir = std::env::temp_dir().join("ps-concepts-open");
+        let dir = scratch_root().join("ps-concepts-open");
         std::fs::create_dir_all(&dir).expect("mkdir");
         let path = dir.join(format!("store-{}.sqlite", std::process::id()));
         let store = ConceptStore::open(&path).expect("open");
@@ -444,7 +453,7 @@ mod tests {
 
     #[test]
     fn open_read_only_reads_ingest_created_file() {
-        let dir = std::env::temp_dir().join("ps-concepts-readonly");
+        let dir = scratch_root().join("ps-concepts-readonly");
         std::fs::create_dir_all(&dir).expect("mkdir");
         let path = dir.join(format!("ro-{}.sqlite", std::process::id()));
         {
@@ -462,7 +471,7 @@ mod tests {
 
     #[test]
     fn open_read_only_rejects_missing_file() {
-        let dir = std::env::temp_dir().join("ps-concepts-readonly-missing");
+        let dir = scratch_root().join("ps-concepts-readonly-missing");
         std::fs::create_dir_all(&dir).expect("mkdir");
         let path = dir.join(format!("missing-{}.sqlite", std::process::id()));
         let err = ConceptStore::open_read_only(&path).expect_err("missing file");
@@ -472,7 +481,7 @@ mod tests {
 
     #[test]
     fn open_read_only_rejects_foreign_schema() {
-        let dir = std::env::temp_dir().join("ps-concepts-readonly-schema");
+        let dir = scratch_root().join("ps-concepts-readonly-schema");
         std::fs::create_dir_all(&dir).expect("mkdir");
         let path = dir.join(format!("stale-{}.sqlite", std::process::id()));
         {
@@ -520,7 +529,7 @@ mod tests {
         assert_eq!(person.df, 1);
         assert!((person.score_sum - 0.6).abs() < 1e-6, "{person:?}");
         let dog = store.aggregate("dog").expect("agg");
-        assert_eq!(dog, None, "photo dropped dog → aggregate gone");
+        assert_eq!(dog, None, "photo dropped dog 鈫?aggregate gone");
         let cat = store.aggregate("cat").expect("agg").expect("present");
         assert_eq!(cat.df, 1);
     }
@@ -597,7 +606,7 @@ mod tests {
 
     #[test]
     fn schema_version_mismatch_is_corrupt() {
-        let dir = std::env::temp_dir().join("ps-concepts-schema");
+        let dir = scratch_root().join("ps-concepts-schema");
         std::fs::create_dir_all(&dir).expect("mkdir");
         let path = dir.join(format!("newer-{}.sqlite", std::process::id()));
         {
@@ -627,9 +636,9 @@ mod tests {
 
     #[test]
     fn weight_bounds_across_corpus_extents() {
-        // Missing aggregate → neutral.
+        // Missing aggregate 鈫?neutral.
         assert_eq!(ConceptStore::weight_for(0, None), 1.0);
-        // Degenerate shapes → neutral (df zero, n zero).
+        // Degenerate shapes 鈫?neutral (df zero, n zero).
         assert_eq!(
             ConceptStore::weight_for(
                 0,
@@ -660,7 +669,7 @@ mod tests {
         );
         assert!(common > 1.0 && common < 1.1, "common got {common}");
         // Rare concept: ranks just under the open top (df=1 share =
-        // ln((N+1)/2)/ln(N+1) ≈ 0.8997 at N=1k; grows →1).
+        // ln((N+1)/2)/ln(N+1) 鈮?0.8997 at N=1k; grows 鈫?).
         let rare = ConceptStore::weight_for(
             1_000,
             Some(Aggregate {
@@ -697,7 +706,7 @@ mod tests {
         // An exclusively-locked database makes the CREATE batch busy:
         // the schema error arm must surface as ConceptError::Sqlite
         // (never a panic, never a silent partial open).
-        let dir = std::env::temp_dir().join("ps-concepts-busy");
+        let dir = scratch_root().join("ps-concepts-busy");
         std::fs::create_dir_all(&dir).expect("mkdir");
         let path = dir.join(format!("busy-{}.sqlite", std::process::id()));
         let locker = Connection::open(&path).expect("locker");
@@ -714,7 +723,7 @@ mod tests {
     fn object_id_bitcast_losses_go_round_trip() {
         // The FNV object ids span the whole u64 range; values that would
         // blow a `try_from` must still round-trip through the ledger
-        // encoding exactly (upsert by id → remove by the same id).
+        // encoding exactly (upsert by id 鈫?remove by the same id).
         for id in [0u64, 1, i64::MAX as u64, i64::MAX as u64 + 1, u64::MAX] {
             let store = ConceptStore::in_memory().expect("store");
             store
@@ -768,8 +777,8 @@ mod tests {
 
     #[test]
     fn corrupt_df_above_n_clamps_to_neutral_weight() {
-        // A ledger bent out of shape (df > N ⇒ negative idf) must not
-        // produce boosts above the span — the clamp lands on neutral.
+        // A ledger bent out of shape (df > N 鈬?negative idf) must not
+        // produce boosts above the span 鈥?the clamp lands on neutral.
         let w = ConceptStore::weight_for(
             2,
             Some(Aggregate {

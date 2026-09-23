@@ -161,7 +161,10 @@ mod tests {
 
     #[test]
     fn unix_load_missing_dir_is_structured_error() {
-        let bogus = std::env::temp_dir().join("no-such-sherpa-dir-xyz");
+        // Repo-local scratch (AGENTS §15 + owner rule: no project-external
+        // writes; the directory is intentionally absent).
+        let bogus = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../_tmp/tests/ps-asr/no-such-sherpa-dir-xyz");
         assert!(UnixLib::load(Some(&bogus)).is_err());
     }
 

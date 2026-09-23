@@ -314,15 +314,20 @@ pub(crate) mod tests {
 
     #[test]
     fn missing_model_path_returns_not_found() {
-        let gone = std::env::temp_dir().join("ps-model-must-not-exist.onnx");
+        // Repo-local scratch (AGENTS §15 + owner rule: zero project-external
+        // writes; a non-existent probe never touches disk).
+        let gone = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../_tmp/tests/ps-model/ps-model-must-not-exist.onnx");
         let result = build_session_from(&gone, 1);
         assert!(matches!(result, Err(ModelError::NotFound(_))));
     }
 
     #[test]
     fn missing_tokenizer_returns_not_found() {
-        let ghost = std::env::temp_dir().join("ps-model-ghost-tokenizer.json");
-        let result = BgeSmallZh::open(&std::env::temp_dir().join("no.onnx"), &ghost, 1);
+        let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../_tmp/tests/ps-model");
+        let ghost = base.join("ps-model-ghost-tokenizer.json");
+        let result = BgeSmallZh::open(&base.join("no.onnx"), &ghost, 1);
         assert!(matches!(result, Err(ModelError::NotFound(_))));
     }
 }

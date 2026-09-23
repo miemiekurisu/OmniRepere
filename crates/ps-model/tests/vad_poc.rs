@@ -139,7 +139,10 @@ fn vad_segment_len_and_empty() {
 
 #[test]
 fn vad_missing_model_errors() {
-    let ghost = std::env::temp_dir().join("ps-vad-must-not-exist.onnx");
+    // Repo-local scratch (AGENTS §15 + owner rule: no project-external
+    // writes; probe path stays non-existent).
+    let ghost = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../_tmp/tests/ps-model/ps-vad-must-not-exist.onnx");
     assert!(matches!(
         SileroVad::open(&ghost, 1),
         Err(ps_model::vad::VadError::Runtime(_))

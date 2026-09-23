@@ -966,8 +966,11 @@ mod tests {
         use std::path::Path;
 
         fn fixture(name: &str) -> std::path::PathBuf {
-            let dir = std::env::temp_dir()
-                .join(format!("ps-governor-battery-{name}-{}", std::process::id()));
+            // Repo-local scratch (AGENTS §15 + owner rule: no writes outside
+            // the project folder).
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../_tmp/tests/ps-exec/governor-battery")
+                .join(format!("{name}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).unwrap();
             dir
