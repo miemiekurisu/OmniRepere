@@ -17,7 +17,7 @@ use crate::usn_record::{
     DirNode, FileMeta, MFT_FRN_MASK, UsnRecord, build_dir_map, emit_under_root,
     enumeration_is_plausible, parse_usn_record,
 };
-use crate::{FsError, FsResult, ScanLimits, ScanSummary, ScanVisitor};
+use crate::{FsError, FsResult, ScanLimits, ScanSummary, ScanVisitor, WinPath};
 use std::collections::HashMap;
 use std::io;
 use std::iter::once;
@@ -86,7 +86,16 @@ fn wide_str(s: &str) -> Vec<u16> {
 }
 
 fn wide_path(path: &Path) -> Vec<u16> {
-    path.as_os_str().encode_wide().chain(once(0)).collect()
+    // Filesystem/Win32 boundary (doc §74): open long paths (>MAX_PATH) via
+    // the verbatim form. Idempotent for already-verbatim and relative input;
+    // `.`/`..` are lexically resolved because the verbatim namespace never
+    // processes them.
+    WinPath::new(path)
+        .for_filesystem()
+        .as_os_str()
+        .encode_wide()
+        .chain(once(0))
+        .collect()
 }
 
 /// The local drive letter behind `root`, if it is a fixed-disk-style path

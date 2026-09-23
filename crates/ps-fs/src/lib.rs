@@ -1,16 +1,19 @@
 //! Portable filesystem access (Batch 1A/1B, authority doc §12-§15).
 //!
 //! - `scan_tree`: streaming recursive enumeration, junction/symlink-safe,
-//!   bounded by ScanLimits. The NTFS `FSCTL_ENUM_USN_DATA` volume fast path
-//!   belongs to the separate privileged `ps-fs-helper.exe` (§12.1) and is
-//!   deliberately NOT wired here.
-//! - `queue`: bounded MPSC queue with hard caps (doc §9.1).
+//!   bounded by ScanLimits. On Windows a whole-volume "FSCTL_ENUM_USN_DATA"
+//!   fast path runs when the scan root is a volume root; subfolders, UNC,
+//!   non-NTFS volumes and denied volume access take the portable folder walk.
 //! - `watcher`: normalized change events (doc §11); watchers are hints,
 //!   reconciliation is the correctness path.
 
+mod path;
+#[cfg(windows)]
+mod portable;
 mod queue;
 mod watcher;
 
+pub use path::{WinPath, display_str, is_verbatim, strip_verbatim, to_verbatim};
 pub use queue::{BoundedQueue, PushTimeout};
 pub use watcher::{
     ChangeSource, InotifyLimits, WatchEvent, WatchEventKind, WatchMode, hidden_below_root,
@@ -135,11 +138,31 @@ pub fn scan_tree(
     // below — enumerating the whole volume to visit a small subtree would
     // be pathologically slow.
     #[cfg(windows)]
-    if usn::is_volume_root(root)
-        && let Some(summary) = usn::try_fast_scan(root, limits, visitor)?
     {
-        return Ok(summary);
+        if usn::is_volume_root(root)
+            && let Some(summary) = usn::try_fast_scan(root, limits, visitor)?
+        {
+            return Ok(summary);
+        }
+        // Portable Folder Path (doc §12.2): FindFirstFileExW + LARGE_FETCH,
+        // verbatim long-path opens, single find-data read for metadata.
+        portable::scan_walk(root, limits, visitor)
     }
+    #[cfg(not(windows))]
+    {
+        scan_walk_read_dir(root, limits, visitor)
+    }
+}
+
+/// Portable folder walk driven by `std::fs::read_dir` — the POSIX fallback,
+/// kept byte-for-byte stable so Linux / macOS behavior never moves with
+/// Windows changes. Windows dispatches to `portable::scan_walk` instead.
+#[cfg(not(windows))]
+fn scan_walk_read_dir(
+    root: &Path,
+    limits: &ScanLimits,
+    visitor: &mut dyn ScanVisitor,
+) -> FsResult<ScanSummary> {
     let meta = fs::metadata(root)?;
     if !meta.is_dir() {
         return Err(FsError::NotADirectory(root.to_path_buf()));
@@ -243,11 +266,12 @@ pub(crate) fn hidden_attribute(path: &Path) -> bool {
 }
 
 /// Display projection only — identity stays on `path: PathBuf` (doc §34).
+#[cfg(not(windows))]
 fn file_name_lossy(path: &Path) -> String {
     path.file_name()
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
 }
-
+#[cfg(not(windows))]
 fn extension_of(path: &Path) -> String {
     path.extension()
         .map_or_else(String::new, |ext| ext.to_string_lossy().into_owned())
