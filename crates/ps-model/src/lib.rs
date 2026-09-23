@@ -324,8 +324,8 @@ pub(crate) mod tests {
 
     #[test]
     fn missing_tokenizer_returns_not_found() {
-        let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../_tmp/tests/ps-model");
+        let base =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../_tmp/tests/ps-model");
         let ghost = base.join("ps-model-ghost-tokenizer.json");
         let result = BgeSmallZh::open(&base.join("no.onnx"), &ghost, 1);
         assert!(matches!(result, Err(ModelError::NotFound(_))));

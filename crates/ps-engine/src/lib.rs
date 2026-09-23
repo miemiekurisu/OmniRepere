@@ -1840,7 +1840,18 @@ impl Engine {
             let path = state::heavy_pending_decode_path(value);
             match (parsed, path) {
                 (Some((root_id, object_id)), Some(path)) => {
-                    queue.push(root_id, object_id, heavy::HeavyKind::PhotoAnalyze, path);
+                    // B6: the durable row keys shape only; kind is derived
+                    // from the stored path's extension so photo vs. keyframe
+                    // work reroutes to the correct updater after restart.
+                    let ext = path
+                        .extension()
+                        .map_or_else(String::new, |e| e.to_string_lossy().into_owned());
+                    let kind = if ps_media::video::is_video_ext(&ext) {
+                        heavy::HeavyKind::VideoAnalyze
+                    } else {
+                        heavy::HeavyKind::PhotoAnalyze
+                    };
+                    queue.push(root_id, object_id, kind, path);
                 }
                 (Some(_), None) | (None, _) => corrupt.push(key.clone()),
             }
@@ -5336,6 +5347,9 @@ impl Engine {
         let mut root_config = root_config;
         let heavy_available = self.heavy_queue.is_some();
         root_config.photo_heavy_async = heavy_available;
+        // B6: when a shared heavy queue is live, videos defer their
+        // keyframe visual lane the same way photos defer the analysis fan-out.
+        root_config.video_heavy_async = heavy_available;
         root_config.heavy = self.heavy_queue.clone();
         root_config.content_groups = Some(Arc::clone(&self.content_groups));
         // Phase 1 (registry lock held, bounded): insert the placeholder
@@ -7747,6 +7761,85 @@ mod tests {
             "malformed heavy pending keys must be pruned"
         );
     });
+
+    // B6: the durable row keys shape only, so a restart must reroute the
+    // backlog to the right updater from the stored path's extension.
+    timed_test!(
+        heavy_backlog_recovery_routes_video_rows_to_video_kind,
+        60,
+        {
+            let dir = test_support::tmp_dir("ps-engine", "heavy-recovery-kind");
+            let store = ps_engine_state::open_state_store(
+                ps_engine_state::StateBackend::Redb,
+                &dir.join("state"),
+            )
+            .expect("state opens");
+            state::heavy_pending_put(store.as_ref(), 1, 10, Path::new("clip.mp4")).unwrap();
+            state::heavy_pending_put(store.as_ref(), 1, 20, Path::new("photo.jpg")).unwrap();
+
+            let queue = heavy::HeavyQueue::new(16);
+            Engine::load_heavy_pending_with_cap(store.as_ref(), &queue, 8)
+                .expect("heavy backlog load");
+            let loaded = queue.pop_batch(16);
+            let kinds: std::collections::HashMap<u64, heavy::HeavyKind> =
+                loaded.iter().map(|job| (job.object_id, job.kind)).collect();
+            assert_eq!(
+                kinds.get(&10).copied(),
+                Some(heavy::HeavyKind::VideoAnalyze),
+                "video paths must recover onto the keyframe updater"
+            );
+            assert_eq!(
+                kinds.get(&20).copied(),
+                Some(heavy::HeavyKind::PhotoAnalyze),
+                "photo paths keep the photo updater"
+            );
+        }
+    );
+
+    /// B6 wiring: `register_root` arms `video_heavy_async` exactly when a
+    /// shared heavy queue is live (parity with the photo lane). The knob is
+    /// per-root and read back through the registered runtime's config.
+    #[test]
+    fn register_root_arms_video_heavy_async_with_live_queue() {
+        let root = tmp_dir("ps-engine", "vheavy-wire");
+        std::fs::create_dir_all(&root).expect("root dir");
+
+        let off = Arc::new(make_engine("vheavy-wire-off"));
+        off.register_root(
+            1,
+            root.clone(),
+            WatchMode::Native,
+            8,
+            indexer::IndexerConfig::default(),
+        )
+        .expect("register without queue");
+        let off_plane = off.runtime_snapshot().expect("snapshot off");
+        assert!(
+            off_plane
+                .iter()
+                .any(|(id, indexer)| *id == 1 && !indexer.config.video_heavy_async),
+            "no heavy queue -> legacy synchronous video lane"
+        );
+
+        let mut on_base = make_engine("vheavy-wire-on");
+        on_base.heavy_queue = Some(Arc::new(heavy::HeavyQueue::new(8)));
+        let on = Arc::new(on_base);
+        on.register_root(
+            1,
+            root,
+            WatchMode::Native,
+            8,
+            indexer::IndexerConfig::default(),
+        )
+        .expect("register with queue");
+        let on_plane = on.runtime_snapshot().expect("snapshot on");
+        assert!(
+            on_plane
+                .iter()
+                .any(|(id, indexer)| *id == 1 && indexer.config.video_heavy_async),
+            "live heavy queue must arm the video keyframe lane"
+        );
+    }
 
     timed_test!(refill_heavy_backlog_is_safe_without_heavy_queue, 60, {
         let engine = make_engine("heavy-refill-off");

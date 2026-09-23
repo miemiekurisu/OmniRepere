@@ -145,11 +145,24 @@ fn deterministic_random_operations_preserve_bounded_unique_membership() {
 #[test]
 fn different_kinds_of_same_object_do_not_coalesce() {
     let queue = HeavyQueue::new(8);
-    // Phase 1 has one kind; the key includes kind so a future Speech/
-    // PhotoAnalyze pair for one object must both survive.
+    // The key includes kind, so a PhotoAnalyze + VideoAnalyze pair for one
+    // object both survive (B6); the same kind still coalesces in place.
     queue.push(1, 7, HeavyKind::PhotoAnalyze, std::path::PathBuf::new());
+    queue.push(1, 7, HeavyKind::VideoAnalyze, std::path::PathBuf::new());
     let (len, _) = queue.push(1, 7, HeavyKind::PhotoAnalyze, std::path::PathBuf::new());
-    assert_eq!(len, 1, "same kind still coalesces");
+    assert_eq!(len, 2, "photo+video for the same object must both survive");
+    let (len, _) = queue.push(1, 7, HeavyKind::PhotoAnalyze, std::path::PathBuf::new());
+    assert_eq!(len, 2, "same kind still coalesces");
+    let jobs = queue.pop_batch(10);
+    assert_eq!(jobs.len(), 2);
+    let kinds: std::collections::HashSet<HeavyKind> = jobs.iter().map(|j| j.kind).collect();
+    assert_eq!(kinds.len(), 2, "photo and video jobs both routed");
+}
+
+#[test]
+fn heavy_kind_as_str_covers_every_kind() {
+    assert_eq!(HeavyKind::PhotoAnalyze.as_str(), "photo");
+    assert_eq!(HeavyKind::VideoAnalyze.as_str(), "video");
 }
 
 struct CountingSink {

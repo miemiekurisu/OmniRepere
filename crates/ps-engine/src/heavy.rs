@@ -10,10 +10,12 @@
 //! artifact and the residency tax is ~1.24 GiB, so batch-on-demand
 //! beats standby (bench: `model-session-load.md`).
 //!
-//! Phase 1 scope: photos only. Video keyframes keep the legacy synchronous
-//! plane until a specialized keyframe updater/cache exists; otherwise a
-//! heavy video job would violate the one-read rule by rerunning subtitle and
-//! ASR lanes during a full rescan.
+//! Phase 1 scope: photos. B6 (v1.4.2) adds the video keyframe lane: the
+//! light video pass keeps subtitle + bounded ASR and DEFERS the expensive
+//! keyframe work (frame extract -> RGB decode -> L1/L2 visual inference ->
+//! pHash identity) to this queue. The worker's `VideoAnalyze` updater is a
+//! specialized keyframe-only path - it never re-runs subtitle/ASR, so the
+//! one-read rule and the light-pass latency budget both hold.
 //!
 //! Boundness (§9.1): the queue is hard-capped; a push that finds the
 //! cap full coalesces (same `(object_id, kind)` key replaced in place,
@@ -35,12 +37,18 @@ pub enum HeavyKind {
     /// One decode → OCR + PicoDet + CLIP embed (+ VLM caption when live):
     /// the full §58 fan-out over a single re-decode.
     PhotoAnalyze,
+    /// B6 4B-3: keyframe-only video updater. One bounded keyframe sample
+    /// feeds BOTH the visual text lane (L1 concepts + L2 captions) and the
+    /// identity pHash tail. Never re-runs subtitle or ASR (the light pass
+    /// already committed those), so the one-read rule holds for video too.
+    VideoAnalyze,
 }
 
 impl HeavyKind {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             HeavyKind::PhotoAnalyze => "photo",
+            HeavyKind::VideoAnalyze => "video",
         }
     }
 }

@@ -87,6 +87,18 @@ struct LaneSeg {
 }
 
 pub const MAX_SEGMENTS_PER_FILE: usize = 4_096;
+/// B6 visual-block base: the heavy `VideoAnalyze` updater writes keyframe
+/// visual segments into their own dedicated identity block
+/// `SEG_OFFSET..SEG_OFFSET+SEGS_MAX`, OUTSIDE the light pass's contiguous
+/// subtitle/ASR prefix (`0..seg_count`). The light pass never touches this
+/// block (its stale-delete window is `0..old_seg_count < OFFSET`), so the
+/// two passes stay injective and a heavy re-run can rebuild it idempotently.
+pub const VIDEO_VISUAL_SEG_OFFSET: usize = MAX_SEGMENTS_PER_FILE;
+/// Hard cap on the visual block (§9.1): 8 keyframes, each deduped to at
+/// most one L1 concept slot per class plus one L2 caption, always fits in
+/// this bound. The updater rewrites the whole block every run, so stale
+/// visual docs can never accumulate beyond `SEGS_MAX` per video.
+pub const VIDEO_VISUAL_SEGS_MAX: usize = 64;
 /// L2 caption input bound (ADR-MODEL-005 §5 VLM bench geometry): long-edge
 /// 512 keeps each describe near the warm E2E curve; the frame is encoded
 /// once per photo, decoded exactly once upstream.
@@ -312,6 +324,13 @@ pub struct IndexerConfig {
     /// pass. The daemon sets this together with `heavy`; tests keep the
     /// synchronous lane by default so existing photo assertions stand.
     pub photo_heavy_async: bool,
+    /// B6 (ADR-HEAVY-001 extension): videos defer their keyframe visual
+    /// lane (frame extract -> RGB decode -> L1/L2 inference -> pHash
+    /// identity tail) to the shared heavy queue as `VideoAnalyze` jobs.
+    /// The light pass keeps subtitle + bounded ASR; the heavy worker's
+    /// keyframe-only updater never re-runs those lanes. `false` (tests,
+    /// no heavy queue) keeps the legacy synchronous keyframe plane.
+    pub video_heavy_async: bool,
     /// Shared bounded heavy queue (ADR-HEAVY-001). `None` (or a false
     /// `photo_heavy_async`) keeps the synchronous photo lane.
     pub heavy: Option<Arc<crate::heavy::HeavyQueue>>,
@@ -367,6 +386,9 @@ impl Default for IndexerConfig {
             // 70A §5.1 concept ledger: passive bookkeeping default on
             // (the engine still gates on handing in an open store).
             concepts: true,
+            // B6: legacy synchronous video keyframe lane stays the default;
+            // the engine flips this when a shared heavy queue is live.
+            video_heavy_async: false,
         }
     }
 }
@@ -378,7 +400,9 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     content_backend: Arc<CB>,
     state: Arc<dyn EngineStateStore>,
     textstore: Arc<dyn TextStore>,
-    config: IndexerConfig,
+    /// Crate-visible for the engine's registry diagnostics and wiring tests
+    /// (the daemon reads lane knobs back through the registered runtime).
+    pub(crate) config: IndexerConfig,
     pending: Mutex<Pending>,
     reconcile_requested: AtomicBool,
     indexed_files: AtomicU64,
@@ -527,6 +551,9 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 concepts: config.concepts,
                 content_groups: config.content_groups.clone(),
                 photo_heavy_async: config.photo_heavy_async,
+                // B6: the internal copy mirrors the public knob 1:1; the
+                // daemon flips it together with `heavy` when a queue lives.
+                video_heavy_async: config.video_heavy_async,
                 heavy: config.heavy.clone(),
             },
             pending: Mutex::new(Pending::default()),
@@ -1119,10 +1146,21 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
 
     /// Set/clear the heavy worker's session injection (worker thread only;
     /// light passes only ever read it).
-    /// Phase-1 photo-only exception: videos keep the legacy synchronous
-    /// model plane so keyframes do not force a full-video heavy rescan.
+    /// B6 mirrors the photo rule: when the video heavy lane is live, the
+    /// worker's injection wins and a deferred light pass sees `None` (so
+    /// the expensive visual models never run on the light path); the legacy
+    /// synchronous configuration (tests) falls back to `self.models`.
     fn video_analysis_plane_snapshot(&self) -> Option<Arc<crate::ModelPlane>> {
-        self.models.clone()
+        let injected = self
+            .heavy_plane
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        if self.config.video_heavy_async {
+            injected
+        } else {
+            injected.or_else(|| self.models.clone())
+        }
     }
 
     pub(crate) fn set_heavy_plane(&self, plane: Option<Arc<crate::ModelPlane>>) {
@@ -1172,11 +1210,137 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         Ok(())
     }
 
+    /// B6 specialized keyframe-only updater (ADR-HEAVY-001): completes a
+    /// deferred video's visual lane inside the bounded heavy worker WITHOUT
+    /// a full rescan — subtitle/ASR (already committed by the light pass)
+    /// are NEVER re-run here, so the one-read rule holds for video too. It
+    /// re-samples keyframes once and writes (a) the bounded visual segment
+    /// block that the light pass left empty and (b) the pHash identity tail;
+    /// the object's TextStore body and FileRecord stay untouched. Idempotent:
+    /// reruns just overwrite the same bounded block/identity rows.
+    pub(crate) fn video_heavy_rescan(&self, path: &Path) -> Result<(), String> {
+        // Serialize against light upserts on the same root: visual-block
+        // writes must not interleave with a resample/reconcile.
+        let _guard = self
+            .upsert_lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let Some(FileStat::File { .. }) = stat_file(path) else {
+            return Ok(()); // vanished between enqueue and drain: nothing to do
+        };
+        let object_id = path_object_id(path);
+        let ext = path_extension(path);
+        if !ps_media::video::is_video_ext(&ext) {
+            // The durable backlog can survive a type swap at the same path
+            // (e.g. .mp4 → .srt): the keyframe lane no longer applies.
+            return Ok(());
+        }
+        let keyframes = self.video_keyframe_sample(&ext, path);
+        let frame_segs = keyframes.as_ref().and_then(|frames| {
+            self.frame_text_segments(frames, self.video_analysis_plane_snapshot().as_ref())
+        });
+        let phashes = Self::phashes_of(keyframes);
+
+        // Rebuild the object-doc projection so visual segment docs carry the
+        // same name/path/ext fields the light pass writes (filter parity).
+        let display_path: String = path.to_string_lossy().into_owned();
+        let name = path
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        let mut object_fields = HashMap::with_capacity(4);
+        object_fields.insert(LexicalField::Name, name.clone());
+        object_fields.insert(LexicalField::Path, display_path.clone());
+        object_fields.insert(LexicalField::Extension, ext.clone());
+        object_fields.insert(
+            LexicalField::Body,
+            path.file_name().map_or_else(String::new, |os| {
+                crate::name_codec::name_text_variants(os.as_encoded_bytes()).join(" ")
+            }),
+        );
+
+        // Rewrite the whole bounded visual block: stale deletes then fresh
+        // upserts. `VIDEO_VISUAL_SEGS_MAX` hard-bounds the op count (§9.1).
+        let mut ops: Vec<IndexOp> = Vec::with_capacity(VIDEO_VISUAL_SEGS_MAX * 2);
+        for i in 0..VIDEO_VISUAL_SEGS_MAX {
+            ops.push(IndexOp::Delete(ObjectId(seg_doc_id(
+                object_id,
+                u64::try_from(VIDEO_VISUAL_SEG_OFFSET + i).unwrap_or(u64::MAX),
+            ))));
+        }
+        if let Some(frame_segs) = frame_segs {
+            let take = frame_segs.len().min(VIDEO_VISUAL_SEGS_MAX);
+            for (i, text) in frame_segs.iter().take(take).enumerate() {
+                let mut fields = HashMap::with_capacity(5);
+                fields.extend(object_fields.clone());
+                fields.insert(LexicalField::Body, text.clone());
+                ops.push(IndexOp::Upsert(SearchDoc {
+                    object_id: ObjectId(seg_doc_id(
+                        object_id,
+                        u64::try_from(VIDEO_VISUAL_SEG_OFFSET + i).unwrap_or(u64::MAX),
+                    )),
+                    parent_object_id: Some(ObjectId(object_id)),
+                    fields,
+                }));
+            }
+        }
+        apply_bounded(self.content_backend.as_ref(), &ops, "video visual block")?;
+
+        // pHash identity tail: merge phashes into the existing probe record.
+        // No probe record → no tail — parity with the synchronous lane
+        // where the probe failure already dropped the evidence. Stat-identical
+        // rescans reuse this row, so the evidence survives until the file
+        // actually changes (then a fresh deferred pass enqueues again).
+        if let Some(phashes) = phashes {
+            let stored =
+                crate::identity::identity_get(self.state.as_ref(), self.root_id, object_id)
+                    .map_err(|e| format!("identity read: {e}"))?;
+            if let Some(mut rec) = stored
+                && let Some(tail) = rec.video.as_mut()
+                && tail.phashes != phashes
+            {
+                tail.phashes = phashes
+                    .iter()
+                    .copied()
+                    .take(crate::identity::VIDEO_PHASHES_MAX)
+                    .collect();
+                self.state
+                    .put_batch(&[(
+                        crate::identity::identity_key(self.root_id, object_id),
+                        rec.encode().to_vec(),
+                    )])
+                    .map_err(|e| format!("identity video tail write: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Removes the durable heavy-pending row after the worker has completed
     /// (or deliberately skipped) this job. Idempotent.
     pub(crate) fn complete_heavy_job(&self, object_id: u64) -> Result<(), String> {
         crate::state::heavy_pending_remove(self.state.as_ref(), self.root_id, object_id)
             .map_err(|e| format!("heavy pending clear failed: {e}"))
+    }
+
+    /// Shared completion tail for both heavy kinds: log a rescan failure, or
+    /// clear the durable pending row after a successful apply (idempotent).
+    fn finish_heavy_job(&self, job: &crate::heavy::HeavyJob, result: Result<(), String>) {
+        if let Err(e) = result {
+            tracing::debug!(
+                root = job.root_id,
+                kind = job.kind.as_str(),
+                path = %job.path.display(),
+                error = %e,
+                "heavy rescan degraded"
+            );
+        } else if let Err(e) = self.complete_heavy_job(job.object_id) {
+            tracing::debug!(
+                root = job.root_id,
+                kind = job.kind.as_str(),
+                object = job.object_id,
+                error = %e,
+                "heavy completion state update degraded"
+            );
+        }
     }
 
     fn state_record(&self, object_id: u64) -> Result<Option<FileRecord>, StateError> {
@@ -2042,11 +2206,57 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             // semantics; the binary arm runs only when every lane stayed
             // disengaged.
             if ps_media::video::is_video_ext(&ext) {
+                // B6 (ADR-HEAVY-001 extension): the keyframe visual lane is
+                // the expensive part of a video upsert (extract + RGB decode
+                // + L1/L2 model inference + per-frame pHash). When the heavy
+                // queue is live the light pass DEFERS it: subtitle + bounded
+                // ASR land immediately, the keyframe work enqueues as a
+                // `VideoAnalyze` job, and the worker's keyframe-only updater
+                // (never force_rescan) completes it later. `injected` means
+                // the worker plane is live (stray reconcile while a heavy
+                // pass runs) — that still must not re-enqueue (loop-free).
+                let keyframe_plane = self.video_analysis_plane_snapshot();
+                let injected = keyframe_plane.is_some();
+                let deferred =
+                    self.config.video_heavy_async && !injected && self.config.heavy.is_some();
+                if deferred {
+                    let (pending, dropped) = self
+                        .config
+                        .heavy
+                        .as_ref()
+                        .expect("deferred requires a live heavy queue")
+                        .push(
+                            self.root_id,
+                            plan.object_id,
+                            crate::heavy::HeavyKind::VideoAnalyze,
+                            plan.path.clone(),
+                        );
+                    // Durable backlog row before the worker can complete it;
+                    // a dropped in-memory job stays recoverable on refill or
+                    // restart via the EngineState backlog (same journey as
+                    // `PhotoAnalyze`).
+                    heavy_state_rows.push((
+                        crate::state::heavy_pending_key(self.root_id, plan.object_id),
+                        crate::state::heavy_pending_encode_path(&plan.path),
+                    ));
+                    if dropped.is_some() {
+                        self.mark_needs_reconcile();
+                    }
+                    tracing::debug!(
+                        path = %plan.path.display(),
+                        pending,
+                        "video keyframe heavy job enqueued"
+                    );
+                }
                 // 4B-3: ONE bounded keyframe sample feeds BOTH the visual
                 // text lane (L1/L2 concepts — engaged only with those
-                // models live) and the identity pHash tail (always, no
-                // extra extraction when both routes want the frames).
-                let keyframes = self.video_keyframe_sample(&ext, &plan.path);
+                // models live) and the identity pHash tail. Deferred light
+                // passes sample nothing; the worker samples once for both.
+                let keyframes = if deferred {
+                    None
+                } else {
+                    self.video_keyframe_sample(&ext, &plan.path)
+                };
                 // 4C: subtitle cues group into SCENES (Movie → Scene);
                 // frame/ASR segments stay flat scenes-wise — no
                 // timestamps on those lanes (honest degrade).
@@ -2063,14 +2273,10 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         }));
                     }
                 }
-                // ADR-HEAVY-001 (Phase 1): video keyframes intentionally
-                // stay on the legacy synchronous plane. Rerouting videos to
-                // heavy would either re-run subtitle/ASR on a forced rescan
-                // or require a specialized keyframe updater + cache.
-                let keyframe_plane = self.video_analysis_plane_snapshot();
-                if let Some(frame_segs) = keyframes
-                    .as_ref()
-                    .and_then(|frames| self.frame_text_segments(frames, keyframe_plane.as_ref()))
+                if !deferred
+                    && let Some(frame_segs) = keyframes.as_ref().and_then(|frames| {
+                        self.frame_text_segments(frames, keyframe_plane.as_ref())
+                    })
                 {
                     engaged = true;
                     segments.extend(frame_segs.iter().map(|text| LaneSeg {
@@ -2085,6 +2291,11 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         text: text.clone(),
                     }));
                 }
+                let video_phashes = if deferred {
+                    None
+                } else {
+                    Self::phashes_of(keyframes)
+                };
                 if engaged {
                     let out = self.segment_docs_tail(
                         plan,
@@ -2102,13 +2313,13 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         out.3,
                         out.4,
                         None,
-                        Self::phashes_of(keyframes),
+                        video_phashes,
                         Vec::new(),
                     );
                 }
                 // Extraction ran but no text lane engaged: the identity
-                // tail still carries the pHash evidence; the metadata-only
-                // terminal below closes this upsert.
+                // tail still carries the pHash evidence (synchronous lane);
+                // the metadata-only terminal below closes this upsert.
                 let text = if old_seg_count > 0 {
                     TextOutcome::Remove
                 } else {
@@ -2121,7 +2332,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     metadata_record(0),
                     None,
                     None,
-                    Self::phashes_of(keyframes),
+                    video_phashes,
                     Vec::new(),
                 );
             }
@@ -3238,28 +3449,28 @@ where
         job: &crate::heavy::HeavyJob,
         plane: Option<&Arc<crate::ModelPlane>>,
     ) {
-        let Some(plane) = plane else {
-            return;
-        };
-        self.set_heavy_plane(Some(Arc::clone(plane)));
-        let result = self.force_rescan(&job.path);
-        self.set_heavy_plane(None);
-        if let Err(e) = result {
-            tracing::debug!(
-                root = job.root_id,
-                kind = job.kind.as_str(),
-                path = %job.path.display(),
-                error = %e,
-                "heavy rescan degraded"
-            );
-        } else if let Err(e) = self.complete_heavy_job(job.object_id) {
-            tracing::debug!(
-                root = job.root_id,
-                kind = job.kind.as_str(),
-                object = job.object_id,
-                error = %e,
-                "heavy completion state update degraded"
-            );
+        match job.kind {
+            // Photos need the live plane (OCR/L1/CLIP all sit behind the
+            // sessions); a broken-artifact run parks in the worker.
+            crate::heavy::HeavyKind::PhotoAnalyze => {
+                let Some(plane) = plane else {
+                    return;
+                };
+                self.set_heavy_plane(Some(Arc::clone(plane)));
+                let result = self.force_rescan(&job.path);
+                self.set_heavy_plane(None);
+                self.finish_heavy_job(job, result);
+            }
+            // B6: the video updater is keyframe-only and runs even without a
+            // live plane — the pHash identity tail needs no models, the
+            // visual text lane just stays silent. An injected plane (e.g. a
+            // nearby photo pass) enables the L1/L2 visual segments.
+            crate::heavy::HeavyKind::VideoAnalyze => {
+                self.set_heavy_plane(plane.cloned());
+                let result = self.video_heavy_rescan(&job.path);
+                self.set_heavy_plane(None);
+                self.finish_heavy_job(job, result);
+            }
         }
     }
 }
@@ -3475,6 +3686,18 @@ mod tests {
     ) -> Indexer<ObjBackend, ContentBackend> {
         let dir = tmp_dir("ps-engine", name);
         let store = open_state_store(StateBackend::Redb, &dir).expect("state store opens");
+        make_indexer_with_state(name, root, config, Arc::from(store))
+    }
+
+    /// `make_indexer_with` with the state plane injected by the caller
+    /// (fault-injection wrappers for the boundary tests below).
+    fn make_indexer_with_state(
+        name: &str,
+        root: &Path,
+        config: IndexerConfig,
+        state: std::sync::Arc<dyn EngineStateStore>,
+    ) -> Indexer<ObjBackend, ContentBackend> {
+        let dir = tmp_dir("ps-engine", name);
         let textstore: Arc<dyn TextStore> =
             Arc::new(FileTextStore::open(dir.join("textstore"), 64 * 1024 * 1024).expect("ts"));
         Indexer::new(
@@ -3482,13 +3705,50 @@ mod tests {
             root.to_path_buf(),
             Arc::new(ObjBackend::open(Path::new(":memory:")).expect("object backend")),
             Arc::new(ContentBackend::open(Path::new(":memory:")).expect("content backend")),
-            Arc::from(store),
+            state,
             textstore,
             config,
             None,
             None,
             None,
         )
+    }
+
+    /// Fault-injection state wrapper (AGENTS §11 rare-OS-error boundary):
+    /// delegates to a real store but fails `remove_batch` on demand, so the
+    /// heavy-completion error branch of `finish_heavy_job` is reachable
+    /// without corrupting any actual persistence.
+    struct FailRemoveStore {
+        inner: Box<dyn EngineStateStore>,
+        fail_remove: std::sync::atomic::AtomicBool,
+    }
+
+    impl EngineStateStore for FailRemoveStore {
+        fn get(&self, key: &[u8]) -> ps_engine_state::Result<Option<Vec<u8>>> {
+            self.inner.get(key)
+        }
+        fn put_batch(&self, batch: &[(Vec<u8>, Vec<u8>)]) -> ps_engine_state::Result<()> {
+            self.inner.put_batch(batch)
+        }
+        fn remove_batch(&self, keys: &[Vec<u8>]) -> ps_engine_state::Result<()> {
+            if self.fail_remove.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(ps_engine_state::StateError::Other(
+                    "injected remove failure".into(),
+                ));
+            }
+            self.inner.remove_batch(keys)
+        }
+        fn scan_range(
+            &self,
+            start: &[u8],
+            end: &[u8],
+            max_items: usize,
+        ) -> ps_engine_state::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+            self.inner.scan_range(start, end, max_items)
+        }
+        fn entry_count(&self) -> ps_engine_state::Result<u64> {
+            self.inner.entry_count()
+        }
     }
 
     /// Speech lane test indexer: real backends, injected fake planes so no
@@ -3740,6 +4000,71 @@ mod tests {
         let path = root.join(name);
         std::fs::write(&path, body.as_ref()).expect("file write");
         path
+    }
+
+    /// B6 fixture: a tiny real H.264 mp4 muxed by the discovered ffmpeg
+    /// (testsrc pattern — deterministic, no network, no artifacts). The
+    /// caller adds a `.<stem>.srt` sidecar next to it for the subtitle lane.
+    fn mux_synth_video(root: &Path, stem: &str) -> PathBuf {
+        let binary = ps_media::track::discover_binary().expect("ffmpeg present");
+        let mp4 = root.join(format!("{stem}.mp4"));
+        let mux = std::process::Command::new(&binary)
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=1:size=64x64:rate=5",
+            ])
+            .args(["-c:v", "libx264", "-y"])
+            .arg(&mp4)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("mux");
+        assert!(
+            mux.status.success(),
+            "scene mux: {}",
+            String::from_utf8_lossy(&mux.stderr)
+        );
+        mp4
+    }
+
+    /// B6 fixture: a single-frame H.264 mp4 muxed from a real JPEG. The
+    /// elected PicoDet bench living-room frame (`000000000139.jpg`) carries
+    /// high-confidence COCO objects, so the visual lane gets guaranteed L1
+    /// segments instead of a blank testsrc gradient. Skipped where the
+    /// download dump is absent, same as the other real-artifact lanes.
+    fn living_room_frame() -> std::path::PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../_tmp/downloads/det-bench/coco/val2017/000000000139.jpg")
+    }
+
+    fn mux_frame_video(root: &Path, stem: &str, jpeg: &Path) -> PathBuf {
+        let binary = ps_media::track::discover_binary().expect("ffmpeg present");
+        let mp4 = root.join(format!("{stem}.mp4"));
+        let mux = std::process::Command::new(&binary)
+            .args(["-v", "error", "-loop", "1", "-framerate", "5", "-i"])
+            .arg(jpeg)
+            .args([
+                "-frames:v",
+                "1",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ])
+            .arg(&mp4)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("mux");
+        assert!(
+            mux.status.success(),
+            "frame mux: {}",
+            String::from_utf8_lossy(&mux.stderr)
+        );
+        mp4
     }
 
     fn object_query(
@@ -7851,6 +8176,674 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             "deletion only clears state, not queued work"
         );
     }
+
+    // ---- B6: video keyframe heavy lane (ADR-HEAVY-001 extension) ----
+    //
+    // Object-id discovery: the Windows portable walker canonicalizes paths
+    // (resolving the `crates/../..` that `tmp_dir` roots carry), so a raw
+    // `path_object_id(root.join(name))` may not match the scan's id. Querying
+    // the object backend for the file NAME is path-form agnostic and mirrors
+    // how the engine itself maps a search back to its objects.
+
+    fn object_id_by_name(indexer: &Indexer<ObjBackend, ContentBackend>, name: &str) -> u64 {
+        let hits = indexer
+            .object_backend
+            .search(&LexicalRequest {
+                query: name.to_owned(),
+                top_k: 32,
+                boosts: HashMap::new(),
+                filters: Vec::new(),
+                and_terms: false,
+            })
+            .expect("object search");
+        hits.hits
+            .into_iter()
+            .find(|h| h.name == name)
+            .map(|h| h.object_id.0)
+            .unwrap_or_else(|| panic!("indexed object {name:?} not found"))
+    }
+
+    fn identity_by_id(
+        indexer: &Indexer<ObjBackend, ContentBackend>,
+        object_id: u64,
+    ) -> crate::identity::IdentityRecord {
+        crate::identity::identity_get(indexer.state.as_ref(), indexer.root_id(), object_id)
+            .expect("identity read")
+            .unwrap_or_else(|| panic!("identity row missing for object {object_id}"))
+    }
+
+    #[test]
+    fn video_heavy_async_defers_keyframe_lane_and_enqueues_video_job() {
+        if ps_media::track::discover_binary().is_none() {
+            eprintln!("skip: ffmpeg absent");
+            return;
+        }
+        let root = tmp_dir("vheavy-def", "root");
+        let queue = Arc::new(crate::heavy::HeavyQueue::new(8));
+        let indexer = make_indexer_with(
+            "vheavy-def",
+            &root,
+            IndexerConfig {
+                debounce_quiet: std::time::Duration::from_millis(50),
+                debounce_max: std::time::Duration::from_millis(200),
+                video_heavy_async: true,
+                heavy: Some(queue.clone()),
+                ..IndexerConfig::default()
+            },
+        );
+        let _mp4 = mux_synth_video(&root, "clip");
+        // Cheap subtitle lane runs on the light pass unconditionally.
+        std::fs::write(
+            root.join("clip.srt"),
+            "1\n00:00:00,000 --> 00:00:01,000\n动物园里的斑马\n",
+        )
+        .expect("srt");
+        let report = indexer.reconcile().expect("reconcile");
+        assert_eq!(report.upserted, 2, "clip.mp4 + clip.srt both indexed");
+        let object_id = object_id_by_name(&indexer, "clip.mp4");
+
+        assert_eq!(
+            queue.len(),
+            1,
+            "one video must enqueue exactly one keyframe job"
+        );
+        let job = queue.pop_batch(8).pop().expect("video job");
+        assert_eq!(job.object_id, object_id);
+        assert_eq!(job.kind, crate::heavy::HeavyKind::VideoAnalyze);
+        assert!(
+            heavy_pending_exists(&indexer, object_id),
+            "deferred video work must be durable in EngineState"
+        );
+        // Light pass still lands subtitle scenes immediately (cheap lane).
+        let record = indexer.state_record(object_id).expect("record").unwrap();
+        assert!(
+            u64::from(record.seg_count) >= 1,
+            "subtitle scenes must land on the light pass, got {}",
+            record.seg_count
+        );
+        // Deferred light pass samples NO keyframes: no pHash evidence yet.
+        let identity = identity_by_id(&indexer, object_id);
+        let phashes = identity
+            .video
+            .as_ref()
+            .map_or_else(Vec::new, |v| v.phashes.clone());
+        assert!(
+            phashes.is_empty(),
+            "keyframe pHash must be deferred, got {phashes:?}"
+        );
+    }
+
+    #[test]
+    fn video_heavy_keyframe_updater_completes_phashes_without_rerunning_subtitle() {
+        if ps_media::track::discover_binary().is_none() {
+            eprintln!("skip: ffmpeg absent");
+            return;
+        }
+        let root = tmp_dir("vheavy-up", "root");
+        let queue = Arc::new(crate::heavy::HeavyQueue::new(8));
+        let indexer = Arc::new(make_indexer_with(
+            "vheavy-up",
+            &root,
+            IndexerConfig {
+                debounce_quiet: std::time::Duration::from_millis(50),
+                debounce_max: std::time::Duration::from_millis(200),
+                video_heavy_async: true,
+                heavy: Some(queue.clone()),
+                ..IndexerConfig::default()
+            },
+        ));
+        let mp4 = mux_synth_video(&root, "clip2");
+        std::fs::write(
+            root.join("clip2.srt"),
+            "1\n00:00:00,000 --> 00:00:01,000\n巡游的大象\n",
+        )
+        .expect("srt");
+        indexer.reconcile().expect("reconcile");
+        let object_id = object_id_by_name(&indexer, "clip2.mp4");
+        let job = queue.pop_batch(8).pop().expect("video job");
+        assert_eq!(job.kind, crate::heavy::HeavyKind::VideoAnalyze);
+
+        // Simulate the worker WITHOUT a live plane: the keyframe-only
+        // updater must still complete the pHash identity tail (models only
+        // gate the visual text lane) and never rerun subtitle/ASR.
+        let router = crate::HeavyRouter::new();
+        router.register(indexer.root_id, &indexer);
+        crate::heavy::HeavySink::apply(&router, &job, None);
+        router.unregister(indexer.root_id);
+
+        let identity = identity_by_id(&indexer, object_id);
+        let tail = identity
+            .video
+            .expect("video identity tail (ffprobe+keyframes)");
+        assert!(
+            !tail.phashes.is_empty() && tail.phashes.len() <= 8,
+            "updater must complete the deferred pHash evidence: {:?}",
+            tail.phashes
+        );
+        assert!(
+            !heavy_pending_exists(&indexer, object_id),
+            "worker completion must clear the durable video backlog row"
+        );
+        // The visual block finished empty (no plane) but the rewrite is
+        // idempotent: rerunning the updater stays clean, does not duplicate
+        // docs, and keeps the evidence present.
+        indexer.video_heavy_rescan(&mp4).expect("idempotent rerun");
+        let again = identity_by_id(&indexer, object_id);
+        let again_phashes = again.video.expect("tail rerun").phashes;
+        assert!(
+            !again_phashes.is_empty() && again_phashes.len() <= 8,
+            "rerun keeps the completed pHash evidence: {:?}",
+            again_phashes
+        );
+    }
+
+    // B6 real-plane coverage: with a live heavy plane (det model shared
+    // from the worker), the `VideoAnalyze` updater runs the visual text
+    // lane over the keyframes and writes the bounded visual block, while
+    // leaving the light pass's subtitle prefix (seg_count) untouched and
+    // completing the identity pHash tail. Skipped where model artifacts
+    // are absent (CI without the downloads), same as the photo router.
+    timed_test!(video_heavy_router_live_plane_writes_visual_segments, 300, {
+        if ps_media::track::discover_binary().is_none() {
+            eprintln!("skip: ffmpeg absent");
+            return;
+        }
+        let root = tmp_dir("vheavy-live", "root");
+        let (mut indexer, plane) =
+            match make_ocr_indexer("vheavy-live", &root, false, false, None, None, None) {
+                Some(pair) => pair,
+                None => {
+                    eprintln!("skip: ppocr/bge artifacts missing");
+                    return;
+                }
+            };
+        if !living_room_frame().exists() {
+            eprintln!("skip: COCO det-bench dump absent");
+            return;
+        }
+        if plane.det.is_none() {
+            eprintln!("skip: picodet artifact missing");
+            return;
+        }
+        let queue = Arc::new(crate::heavy::HeavyQueue::new(8));
+        // L1 concept plane is live in `plane` (PicoDet); flip the lanes on.
+        indexer.config.l1 = true;
+        indexer.config.video_heavy_async = true;
+        indexer.config.heavy = Some(queue.clone());
+        let indexer = Arc::new(indexer);
+        let router = crate::HeavyRouter::new();
+        router.register(indexer.root_id, &indexer);
+
+        // The bech's guaranteed-detection living-room frame: without a real
+        // object the L1 lane would stay empty and nothing would prove the
+        // visual block lands. testsrc gradients never detect.
+        let _mp4 = mux_frame_video(&root, "scene", &living_room_frame());
+        std::fs::write(
+            root.join("scene.srt"),
+            "1\n00:00:00,000 --> 00:00:01,000\n草原上的猎豹\n",
+        )
+        .expect("srt");
+        indexer.reconcile().expect("light reconcile");
+        let object_id = object_id_by_name(&indexer, "scene.mp4");
+        assert_eq!(queue.len(), 1, "deferred video must enqueue one job");
+        assert!(heavy_pending_exists(&indexer, object_id));
+        let subtitle_segs = indexer
+            .state_record(object_id)
+            .expect("record")
+            .unwrap()
+            .seg_count;
+        assert!(subtitle_segs >= 1, "light pass keeps the subtitle prefix");
+
+        let job = queue.pop_batch(8).pop().expect("video job");
+        crate::heavy::HeavySink::apply(&router, &job, Some(&plane));
+        router.unregister(indexer.root_id);
+
+        let record = indexer
+            .state_record(object_id)
+            .expect("record after")
+            .unwrap();
+        assert_eq!(
+            record.seg_count, subtitle_segs,
+            "keyframe-only updater must never touch the subtitle prefix"
+        );
+        let identity = identity_by_id(&indexer, object_id);
+        let tail = identity.video.expect("video tail after updater");
+        assert!(
+            !tail.phashes.is_empty(),
+            "updater completes the pHash evidence: {:?}",
+            tail.phashes
+        );
+        // The bounded visual block (not the subtitle prefix) must now carry
+        // an L1 concept doc whose parent is the video object. We derive the
+        // expected concept from the live pipeline so the assertion does not
+        // depend on a hard-coded label.
+        let decoded =
+            ps_media::photo::PhotoFrame::decode(&living_room_frame()).expect("frame decode");
+        let (_, concept_segs, _, _) = indexer.photo_frame_pipeline(&decoded, false, Some(&plane));
+        assert!(
+            !concept_segs.is_empty(),
+            "living-room frame must yield concepts"
+        );
+        // The worker decodes the RE-ENCODED keyframe, so its score digit can
+        // differ from the original-JPEG decode; query the stable English
+        // label token instead of the full `en zh score` phrase.
+        let probe = concept_segs
+            .first()
+            .expect("concept")
+            .split(' ')
+            .next()
+            .expect("label token");
+        let hits = indexer
+            .content_backend
+            .search(&LexicalRequest {
+                query: probe.to_owned(),
+                top_k: 16,
+                boosts: HashMap::new(),
+                filters: Vec::new(),
+                and_terms: false,
+            })
+            .expect("content search");
+        assert!(
+            hits.hits
+                .iter()
+                .any(|h| h.parent == Some(ObjectId(object_id))),
+            "visual segment doc must land in the bounded block: {:?}",
+            hits.hits
+                .iter()
+                .map(|h| (h.name.as_str(), h.parent))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            !heavy_pending_exists(&indexer, object_id),
+            "completion clears the durable video backlog"
+        );
+    });
+
+    // ---- B6 boundary / fault injections for the keyframe lane and the
+    // shared completion tail (AGENTS §11 rare-OS-error boundary). ----
+
+    #[test]
+    fn video_heavy_rescan_boundary_returns_ok_without_artifacts() {
+        let root = tmp_dir("vheavy-edge", "root");
+        let indexer = make_indexer("vheavy-edge", &root);
+
+        // Vanished between enqueue and drain: stat resolves nothing → inert
+        // Ok, never a panic or a phantom index write.
+        indexer
+            .video_heavy_rescan(&root.join("ghost.mp4"))
+            .expect("missing file is a no-op");
+
+        // Type swap at that path (e.g. .mp4 → .srt): the keyframe lane no
+        // longer applies, so the updater is a no-op.
+        let srt = write_file(
+            &root,
+            "notes.srt",
+            "1\n00:00:00,000 --> 00:00:01,000\n字幕\n",
+        );
+        indexer
+            .video_heavy_rescan(&srt)
+            .expect("non-video ext is a no-op");
+
+        // Lane disengaged (no keyframe backend): still a real video-ext
+        // file, so the updater rewrites only the delete-all visual block.
+        // The probe is never attempted, so no frame error is counted.
+        let quiet = make_indexer_with(
+            "vheavy-edge-off",
+            &root,
+            IndexerConfig {
+                video_frames: false,
+                ..IndexerConfig::default()
+            },
+        );
+        let off = write_file(&root, "lane-off.mp4", b"not a real video");
+        quiet
+            .video_heavy_rescan(&off)
+            .expect("disengaged lane is a no-op");
+        assert_eq!(quiet.frame_errors(), 0, "disengaged lane must not probe");
+
+        // Decoder present but the file is corrupt: the probe degrades to an
+        // empty sample (counted once) instead of panicking, and the visual
+        // rewrite stays clean with no mergeable identity evidence.
+        let corrupt = write_file(&root, "corrupt.mp4", b"not a real video");
+        indexer
+            .video_heavy_rescan(&corrupt)
+            .expect("corrupt probe degrades, never errors");
+        if ps_media::track::discover_binary().is_some() {
+            assert_eq!(indexer.frame_errors(), 1, "corrupt probe counted once");
+        }
+    }
+
+    #[test]
+    fn video_heavy_rescan_forwards_identity_corruption_to_worker() {
+        if ps_media::track::discover_binary().is_none() {
+            eprintln!("skip: ffmpeg absent");
+            return;
+        }
+        let root = tmp_dir("vheavy-iderr", "root");
+        let queue = Arc::new(crate::heavy::HeavyQueue::new(8));
+        let indexer = Arc::new(make_indexer_with(
+            "vheavy-iderr",
+            &root,
+            IndexerConfig {
+                debounce_quiet: std::time::Duration::from_millis(50),
+                debounce_max: std::time::Duration::from_millis(200),
+                video_heavy_async: true,
+                heavy: Some(queue.clone()),
+                ..IndexerConfig::default()
+            },
+        ));
+        let _mp4 = mux_synth_video(&root, "iderr");
+        indexer.reconcile().expect("reconcile");
+        let object_id = object_id_by_name(&indexer, "iderr.mp4");
+        // The light pass wrote a probe tail; break the wire format so the
+        // updater's identity read fails. The failure must forward out of
+        // the updater (no panic) and keep the durable row for a retry.
+        indexer
+            .state
+            .put_batch(&[(
+                crate::identity::identity_key(indexer.root_id, object_id),
+                vec![0xDE, 0xAD, 0xBE, 0xEF],
+            )])
+            .expect("corrupt identity row");
+        let job = queue.pop_batch(8).pop().expect("video job");
+        let router = crate::HeavyRouter::new();
+        router.register(indexer.root_id, &indexer);
+        crate::heavy::HeavySink::apply(&router, &job, None);
+        router.unregister(indexer.root_id);
+        assert!(
+            heavy_pending_exists(&indexer, object_id),
+            "failed identity read must keep the durable backlog"
+        );
+    }
+
+    #[test]
+    fn finish_heavy_job_completion_error_keeps_pending_on_state_fault() {
+        let root = tmp_dir("heavy-finish-fault", "root");
+        let inner = open_state_store(StateBackend::Redb, &tmp_dir("ps-engine", "finish-fault"))
+            .expect("state store opens");
+        let state = std::sync::Arc::new(FailRemoveStore {
+            inner,
+            fail_remove: std::sync::atomic::AtomicBool::new(false),
+        });
+        let indexer = make_indexer_with_state(
+            "finish-fault",
+            &root,
+            IndexerConfig::default(),
+            Arc::clone(&state) as std::sync::Arc<dyn EngineStateStore>,
+        );
+        crate::state::heavy_pending_put(
+            state.as_ref(),
+            indexer.root_id,
+            7,
+            Path::new("parked.mp4"),
+        )
+        .expect("pending put");
+        let job = crate::heavy::HeavyJob {
+            root_id: indexer.root_id,
+            object_id: 7,
+            kind: crate::heavy::HeavyKind::VideoAnalyze,
+            path: root.join("parked.mp4"),
+            revision: 1,
+        };
+
+        // Rescan-failure branch: the Err is logged, never panics, and the
+        // durable row is left behind for a later attempt.
+        indexer.finish_heavy_job(&job, Err("video rescan degraded".into()));
+
+        // Completion-failure branch: a state remove fault must not lose the
+        // backlog — the row survives behind the wrapper.
+        state
+            .fail_remove
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        indexer.finish_heavy_job(&job, Ok(()));
+        assert!(
+            state
+                .get(&crate::state::heavy_pending_key(indexer.root_id, 7))
+                .expect("state read")
+                .is_some(),
+            "completion failure must keep the durable backlog row"
+        );
+    }
+
+    #[test]
+    fn heavy_router_photo_without_plane_returns_early_and_keeps_pending() {
+        let root = tmp_dir("vheavy-photo-idle", "root");
+        let indexer = Arc::new(make_indexer("vheavy-photo-idle", &root));
+        let router = crate::HeavyRouter::new();
+        router.register(indexer.root_id, &indexer);
+        crate::state::heavy_pending_put(
+            indexer.state.as_ref(),
+            indexer.root_id,
+            7,
+            Path::new("p.jpg"),
+        )
+        .expect("pending put");
+        let job = crate::heavy::HeavyJob {
+            root_id: indexer.root_id,
+            object_id: 7,
+            kind: crate::heavy::HeavyKind::PhotoAnalyze,
+            path: root.join("p.jpg"),
+            revision: 1,
+        };
+        // A photo job without a live worker plane parks (nothing to run):
+        // sessions untouched and the durable row stays for the next attempt.
+        crate::heavy::HeavySink::apply(&router, &job, None);
+        router.unregister(indexer.root_id);
+        assert!(
+            heavy_pending_exists(&indexer, 7),
+            "no plane → worker parks and keeps the durable row"
+        );
+    }
+
+    // Photo-apply arm with a live worker plane: the PhotoAnalyze branch of
+    // the shared dispatcher must rerun the heavy photo lane over the real
+    // file and clear the durable backlog. Canonicalization-safe (object ids
+    // resolved by name, mirrored from the video lane tests) so it runs on
+    // Windows even with the walker's `..` resolution.
+    timed_test!(
+        heavy_photo_router_applies_with_live_plane_and_clears_pending,
+        300,
+        {
+            let root = tmp_dir("heavy-photo-live-apply", "root");
+            let Some((mut indexer, plane)) = make_ocr_indexer(
+                "heavy-photo-live-apply",
+                &root,
+                true,
+                false,
+                None,
+                None,
+                None,
+            ) else {
+                eprintln!("skip: ppocr/bge artifacts missing");
+                return;
+            };
+            let queue = Arc::new(crate::heavy::HeavyQueue::new(8));
+            indexer.config.photo_heavy_async = true;
+            indexer.config.heavy = Some(queue.clone());
+            let indexer = Arc::new(indexer);
+            let router = crate::HeavyRouter::new();
+            router.register(indexer.root_id, &indexer);
+            let _photo = sample_photo(&root, "paper-heavy.jpg");
+            indexer.reconcile().expect("light reconcile");
+            let object_id = object_id_by_name(&indexer, "paper-heavy.jpg");
+            assert_eq!(queue.len(), 1, "photo must enqueue one heavy job");
+            assert!(heavy_pending_exists(&indexer, object_id));
+
+            let job = queue.pop_batch(8).pop().expect("photo job");
+            crate::heavy::HeavySink::apply(&router, &job, Some(&plane));
+            router.unregister(indexer.root_id);
+            assert!(
+                !heavy_pending_exists(&indexer, object_id),
+                "photo apply clears its durable backlog row"
+            );
+            assert!(
+                indexer
+                    .state_record(object_id)
+                    .expect("state read")
+                    .is_some(),
+                "photo heavy rerun keeps the object indexed"
+            );
+        }
+    );
+
+    #[test]
+    fn deferred_video_dropped_stale_job_marks_reconcile_and_lands_metadata_only() {
+        let root = tmp_dir("vheavy-drop", "root");
+        let queue = Arc::new(crate::heavy::HeavyQueue::new(1));
+        let indexer = make_indexer_with(
+            "vheavy-drop",
+            &root,
+            IndexerConfig {
+                debounce_quiet: std::time::Duration::from_millis(50),
+                debounce_max: std::time::Duration::from_millis(200),
+                // Every text lane off: the deferred light pass must land the
+                // metadata-only terminal instead of inventing content.
+                subtitle_index: false,
+                video_heavy_async: true,
+                heavy: Some(queue.clone()),
+                ..IndexerConfig::default()
+            },
+        );
+        assert!(!indexer.needs_reconcile(), "clean start");
+        // Occupy the single queue slot with an unrelated job so the video
+        // push MUST drop it — the dropped-stale backpressure branch.
+        queue.push(
+            indexer.root_id,
+            999,
+            crate::heavy::HeavyKind::PhotoAnalyze,
+            PathBuf::new(),
+        );
+        write_file(&root, "silent.mp4", b"lane-off video");
+        indexer.reconcile().expect("reconcile");
+
+        assert_eq!(
+            queue.len(),
+            1,
+            "the video job replaced the dropped photo job"
+        );
+        let job = queue.pop_batch(1).pop().expect("video job survives");
+        assert_eq!(job.kind, crate::heavy::HeavyKind::VideoAnalyze);
+        assert!(
+            indexer.needs_reconcile(),
+            "a dropped stale job must request a reconcile sweep"
+        );
+        let object_id = object_id_by_name(&indexer, "silent.mp4");
+        let record = indexer.state_record(object_id).expect("record").unwrap();
+        assert_eq!(
+            record.seg_count, 0,
+            "no lanes engaged → metadata-only terminal"
+        );
+    }
+
+    // B6 degradation parity for the video terminal: a second runtime over
+    // the same persisted state, WITHOUT the subtitle lane, must REMOVE the
+    // segments the first runtime wrote for a video whose lanes now all
+    // disengage (TextOutcome::Remove). The canonical path comes from the
+    // first runtime's enqueued job, so object ids line up across runtimes
+    // on Windows too.
+    #[test]
+    fn video_lane_removes_stale_segments_when_lanes_disengage() {
+        let root = tmp_dir("vheavy-degrade", "root");
+        let store = std::sync::Arc::from(
+            open_state_store(StateBackend::Redb, &tmp_dir("ps-engine", "vheavy-degrade"))
+                .expect("state store opens"),
+        ) as std::sync::Arc<dyn EngineStateStore>;
+        let queue = Arc::new(crate::heavy::HeavyQueue::new(8));
+        let a = make_indexer_with_state(
+            "vheavy-degrade-a",
+            &root,
+            IndexerConfig {
+                debounce_quiet: std::time::Duration::from_millis(50),
+                debounce_max: std::time::Duration::from_millis(200),
+                video_heavy_async: true,
+                heavy: Some(queue.clone()),
+                ..IndexerConfig::default()
+            },
+            Arc::clone(&store),
+        );
+        // Subtitle lane is the one engaged lane; junk bytes keep the test
+        // free of ffmpeg/model artifacts.
+        write_file(&root, "degrade.mp4", b"junk video");
+        write_file(
+            &root,
+            "degrade.srt",
+            "1\n00:00:00,000 --> 00:00:01,000\n过时的字幕\n",
+        );
+        a.reconcile().expect("reconcile A");
+        let object_id = object_id_by_name(&a, "degrade.mp4");
+        assert!(
+            a.state_record(object_id)
+                .expect("record A")
+                .unwrap()
+                .seg_count
+                >= 1
+        );
+        let job = queue.pop_batch(8).pop().expect("video job carries path");
+        drop(a);
+
+        // A different runtime on the same state, without the subtitle lane:
+        // every lane disengages, so the metadata-only terminal removes the
+        // stale segments instead of leaving searchable ghosts behind.
+        let b = make_indexer_with_state(
+            "vheavy-degrade-b",
+            &root,
+            IndexerConfig {
+                debounce_quiet: std::time::Duration::from_millis(50),
+                debounce_max: std::time::Duration::from_millis(200),
+                subtitle_index: false,
+                ..IndexerConfig::default()
+            },
+            Arc::clone(&store),
+        );
+        b.force_rescan(&job.path).expect("force rescan under B");
+        let after = b.state_record(object_id).expect("record B").unwrap();
+        assert_eq!(
+            after.seg_count, 0,
+            "stale segments must be removed when every lane disengages"
+        );
+    }
+
+    // B6 synchronous lane parity: with `video_heavy_async` off (the legacy
+    // default) and a live L1 plane, the LIGHT pass itself runs the visual
+    // text lane over the sampled keyframe and writes the concept segments
+    // into the normal segment prefix — the `!deferred` arm of the new gate.
+    timed_test!(
+        video_live_plane_sync_lane_writes_visual_segments_in_light_pass,
+        300,
+        {
+            if ps_media::track::discover_binary().is_none() {
+                eprintln!("skip: ffmpeg absent");
+                return;
+            }
+            if !living_room_frame().exists() {
+                eprintln!("skip: COCO det-bench dump absent");
+                return;
+            }
+            let root = tmp_dir("vheavy-sync-live", "root");
+            let Some((mut indexer, plane)) =
+                make_ocr_indexer("vheavy-sync-live", &root, false, false, None, None, None)
+            else {
+                eprintln!("skip: ppocr/bge artifacts missing");
+                return;
+            };
+            if plane.det.is_none() {
+                eprintln!("skip: picodet artifact missing");
+                return;
+            }
+            indexer.config.l1 = true; // video_heavy_async stays false (default)
+            let indexer = Arc::new(indexer);
+            let _mp4 = mux_frame_video(&root, "sync", &living_room_frame());
+            indexer.reconcile().expect("reconcile");
+
+            let object_id = object_id_by_name(&indexer, "sync.mp4");
+            let record = indexer.state_record(object_id).expect("record").unwrap();
+            assert!(
+                record.seg_count >= 1,
+                "sync light pass must write visual segments, got {}",
+                record.seg_count
+            );
+        }
+    );
 
     #[test]
     fn force_rescan_uses_the_locked_upsert_path_and_is_idempotent() {
