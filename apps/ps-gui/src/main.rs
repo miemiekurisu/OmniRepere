@@ -7,7 +7,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod hotkey;
+mod shell;
 
+use std::path::Path;
 use std::sync::mpsc;
 
 use eframe::egui;
@@ -301,6 +303,23 @@ impl App {
             self.show_window();
         }
     }
+
+    /// Reveal a search hit in the OS file manager (Windows: Explorer).
+    fn reveal(&mut self, path: String) {
+        match shell::resolve(Path::new(&path)) {
+            Ok(spec) => match shell::reveal(&spec) {
+                Ok(()) => {
+                    self.status_text = format!("revealed: {}", spec.select.display());
+                }
+                Err(err) => {
+                    self.status_text = format!("reveal failed: {err}");
+                }
+            },
+            Err(err) => {
+                self.status_text = format!("reveal: {err}");
+            }
+        }
+    }
 }
 
 impl eframe::App for App {
@@ -414,12 +433,21 @@ impl eframe::App for App {
             });
             ui.add(egui::Slider::new(&mut self.top_k, 1..=200).text("top_k"));
             ui.separator();
+            let mut reveal_request: Option<String> = None;
             egui::ScrollArea::vertical().show(ui, |ui| {
                 for hit in &self.hits {
-                    ui.monospace(format!("[{:.3}] {}  {}", hit.score, hit.kind, hit.name));
+                    ui.horizontal(|ui| {
+                        ui.monospace(format!("[{:.3}] {}  {}", hit.score, hit.kind, hit.name));
+                        if ui.small_button("Reveal").clicked() {
+                            reveal_request = Some(hit.path.clone());
+                        }
+                    });
                     ui.monospace(format!("        {}", hit.path));
                 }
             });
+            if let Some(path) = reveal_request {
+                self.reveal(path);
+            }
             ui.separator();
             ui.heading("Add Note");
             ui.add_sized(
