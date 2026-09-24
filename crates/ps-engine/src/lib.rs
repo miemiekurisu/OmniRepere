@@ -835,6 +835,10 @@ fn vacuum_watermark(live: usize) -> usize {
 /// physical path, hashed over raw OsStr bytes — never a lossy display string).
 #[must_use]
 pub fn path_object_id(path: &Path) -> u64 {
+    // Hash the lexical-normalized form (ps_fs): the Windows portable walker
+    // canonicalizes `..` while Unix keeps it verbatim, so normalizing before
+    // hashing keeps the ObjectId equal on every platform for one physical file.
+    let path = ps_fs::lexical_normalize(path);
     // OsStr::as_encoded_bytes is an inherent method on all platforms:
     // raw bytes identity is platform-dependent but stable per-platform.
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -3334,7 +3338,9 @@ impl Engine {
             for root in self.list_roots()? {
                 let root_id = u64::try_from(root.id).unwrap_or(0);
                 if plan.root_ids.contains(&root_id) {
-                    plan.root_paths.insert(root_id, root.path.clone());
+                    let root_path = ps_fs::lexical_normalize(Path::new(&root.path));
+                    plan.root_paths
+                        .insert(root_id, root_path.to_string_lossy().into_owned());
                 }
             }
         }
@@ -3415,7 +3421,7 @@ impl Engine {
             if kind != "file" {
                 return false;
             }
-            let hit_path = std::path::Path::new(path.as_str());
+            let hit_path = ps_fs::lexical_normalize(std::path::Path::new(path.as_str()));
             let matched = plan.root_ids.iter().any(|root_id| {
                 plan.root_paths
                     .get(root_id)
@@ -5811,6 +5817,17 @@ mod tests {
     use crate::timed_test;
     use ps_ipc::IndexStatus;
 
+    // ---- ObjectId path-form normalization: identity hashes the physical
+    // path's raw bytes (doc §34) AFTER ps_fs lexical `.`/`..` resolution, so
+    // the Windows (canonical) and Unix (verbatim) walkers cannot fork ids ----
+
+    #[test]
+    fn path_object_id_is_insensitive_to_dot_parent_form() {
+        let with_hops = Path::new("D:/repo/crates/ps-engine/../../_tmp/t/c/f.txt");
+        let flat = Path::new("D:/repo/_tmp/t/c/f.txt");
+        assert_eq!(path_object_id(with_hops), path_object_id(flat));
+    }
+
     // ---- 70A §5.1 concept rank matcher (pure fns; lever branch is
     // env-gated, its ON arm runs through the daemon UAT smoke) ----
 
@@ -6059,21 +6076,10 @@ mod tests {
     }
 
     /// Windows portable walker canonicalizes scanned paths (resolving the
-    /// `crates/../..` that `tmp_dir` roots carry); macOS keeps them verbatim.
-    /// Resolve `.`/`..` lexically so either form compares equal - the same
-    /// path-form-agnostic convention documented at the B6 video tests.
+    /// `crates/../..` that `tmp_dir` roots carry); other platforms keep
+    /// them verbatim. ps_fs lexical resolution makes either form equal.
     fn resolved(path: &Path) -> PathBuf {
-        let mut out = PathBuf::new();
-        for part in path.components() {
-            match part {
-                std::path::Component::CurDir => {}
-                std::path::Component::ParentDir => {
-                    out.pop();
-                }
-                other => out.push(other.as_os_str()),
-            }
-        }
-        out
+        ps_fs::lexical_normalize(path)
     }
     fn make_engine(name: &str) -> Engine {
         let dir = tmp_dir("ps-engine", name);
@@ -6917,7 +6923,7 @@ mod tests {
         assert_eq!(hits.len(), 2, "{hits:?}");
         assert!(
             hits.iter()
-                .all(|hit| hit.path.starts_with(root_a_dir.to_string_lossy().as_ref())),
+                .all(|hit| resolved(Path::new(&hit.path)).starts_with(resolved(&root_a_dir))),
             "{hits:?}"
         );
         let hits = expect_hits(engine.handle(Request::SearchFiltered {

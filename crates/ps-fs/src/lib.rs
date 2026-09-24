@@ -13,7 +13,7 @@ mod portable;
 mod queue;
 mod watcher;
 
-pub use path::{WinPath, display_str, is_verbatim, strip_verbatim, to_verbatim};
+pub use path::{WinPath, display_str, is_verbatim, lexical_normalize, strip_verbatim, to_verbatim};
 pub use queue::{BoundedQueue, PushTimeout};
 pub use watcher::{
     ChangeSource, InotifyLimits, WatchEvent, WatchEventKind, WatchMode, hidden_below_root,

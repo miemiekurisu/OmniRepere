@@ -127,6 +127,27 @@ pub fn display_str(path: &Path) -> String {
     strip_verbatim(path).to_string_lossy().into_owned()
 }
 
+/// Lexically resolves `.`/`..` segments WITHOUT touching the filesystem,
+/// preserving the raw OsStr bytes of every segment. The Windows portable
+/// walker canonicalizes scanned paths (resolving the `crates/../..` that
+/// config/test roots may carry) while Unix keeps them verbatim; identity
+/// derivation and path-prefix comparisons normalize through this single
+/// abstraction so the two walkers never disagree about the same file.
+#[must_use]
+pub fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 #[cfg(windows)]
 fn to_verbatim_windows(path: &Path) -> PathBuf {
     let mut iter = path.components();
@@ -439,6 +460,45 @@ mod tests {
         assert_eq!(bytes, b"long path body");
         std::fs::remove_file(&normal).ok();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lexical_normalize_resolves_dot_and_parent_segments() {
+        assert_eq!(
+            lexical_normalize(Path::new("a/./b/../c")),
+            PathBuf::from("a/c")
+        );
+        assert_eq!(
+            lexical_normalize(Path::new("a/b/../../c")),
+            PathBuf::from("c")
+        );
+    }
+
+    #[test]
+    fn lexical_normalize_preserves_non_ascii_bytes() {
+        let input = Path::new("目录/子目录/../文件.txt");
+        let want = PathBuf::from("目录/文件.txt");
+        assert_eq!(lexical_normalize(input), want);
+    }
+
+    #[test]
+    fn lexical_normalize_pins_over_pop_above_root() {
+        assert_eq!(lexical_normalize(Path::new("..")), PathBuf::new());
+        assert_eq!(lexical_normalize(Path::new(".")), PathBuf::new());
+        assert_eq!(lexical_normalize(Path::new("/../x")), PathBuf::from("/x"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn lexical_normalize_resolves_windows_drive_paths() {
+        assert_eq!(
+            lexical_normalize(Path::new(r"C:\a\..\b")),
+            PathBuf::from(r"C:\b")
+        );
+        assert_eq!(
+            lexical_normalize(Path::new(r"\\srv\sh\a\..\b")),
+            PathBuf::from(r"\\srv\sh\b")
+        );
     }
 }
 
