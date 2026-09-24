@@ -104,10 +104,8 @@ mod tests {
             assert!(!filters.is_empty());
             assert!(!chip.is_unfiltered());
             for f in filters {
-                match f {
-                    SearchFilter::Extension(ext) => assert!(!ext.is_empty()),
-                    _ => panic!("type chips must only produce extension filters"),
-                }
+                // Type chips only ever map to non-empty extension filters.
+                assert!(matches!(f, SearchFilter::Extension(ext) if !ext.is_empty()));
             }
         }
         assert_eq!(TYPE_FILTERS.len(), 5);
@@ -115,14 +113,14 @@ mod tests {
 
     #[test]
     fn labels_are_stable_and_distinct() {
-        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for chip in TYPE_FILTERS {
-            assert!(
-                seen.insert(chip.label()),
-                "duplicate label {}",
-                chip.label()
-            );
-        }
+        // Evaluate every label, then assert the full set is unique.
+        let labels: Vec<&str> = TYPE_FILTERS.iter().map(|chip| chip.label()).collect();
+        let distinct: std::collections::HashSet<&str> = labels.iter().copied().collect();
+        assert_eq!(
+            distinct.len(),
+            labels.len(),
+            "labels must be distinct: {labels:?}"
+        );
         assert_eq!(TypeFilter::Documents.label(), "文档");
         assert_eq!(TypeFilter::Images.label(), "图片");
         assert_eq!(TypeFilter::Videos.label(), "视频");

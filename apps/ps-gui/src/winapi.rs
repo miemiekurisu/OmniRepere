@@ -18,9 +18,10 @@
 
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, TRUE};
+use windows_sys::Win32::Foundation::{FILETIME, HWND, LPARAM, TRUE};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VkKeyScanW};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_BACK, VK_ESCAPE, VkKeyScanW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
     IsWindowVisible, PostMessageW, WM_KEYDOWN,
@@ -30,10 +31,22 @@ use windows_sys::core::BOOL;
 /// Env switch that activates the harness. Off by default so normal runs are
 /// never touched by the test path.
 pub const ENV_SMOKE: &str = "PS_GUI_WINAPI_SMOKE";
-/// Optional override for the typed query (default `M4H`).
+/// Optional override for the first scenario query (default `M4H`).
 pub const ENV_QUERY: &str = "PS_GUI_WINAPI_SMOKE_QUERY";
-/// Default query: matches the `M4H0….MP4` files in the UAT photo root.
+/// Optional override for the second scenario query (default `Drive`).
+pub const ENV_QUERY2: &str = "PS_GUI_WINAPI_SMOKE_QUERY2";
+/// Default first scenario: matches the `M4H0….MP4` files in the UAT photo root.
 pub const DEFAULT_QUERY: &str = "M4H";
+/// Default second scenario: matches `Drive.Angry.*.mkv` in the movie root.
+pub const DEFAULT_QUERY2: &str = "Drive";
+/// Idle-probe duration in seconds (`0` disables the probe).
+pub const ENV_IDLE_S: &str = "PS_GUI_WINAPI_SMOKE_IDLE_S";
+/// When `1`, hides the window (Escape) before the idle probe.
+pub const ENV_HIDE: &str = "PS_GUI_WINAPI_SMOKE_HIDE";
+/// Pre-idle settle seconds for the visible probe: lets in-flight thumbnail
+/// decodes (plus the bounded decode deadline) finish so the measurement
+/// observes a quiescent GUI, mirroring the hidden path's drain.
+pub const ENV_SETTLE_S: &str = "PS_GUI_WINAPI_SMOKE_SETTLE_S";
 
 const SEARCH_HWND_TIMEOUT: Duration = Duration::from_secs(15);
 const RESULT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -45,11 +58,11 @@ pub fn maybe_start() {
     if std::env::var(ENV_SMOKE).unwrap_or_default() != "1" {
         return;
     }
-    let query = std::env::var(ENV_QUERY).unwrap_or_else(|_| DEFAULT_QUERY.to_owned());
-    let query = clamp_query(&query);
+    let q1 = clamp_query(&std::env::var(ENV_QUERY).unwrap_or_else(|_| DEFAULT_QUERY.to_owned()));
+    let q2 = clamp_query(&std::env::var(ENV_QUERY2).unwrap_or_else(|_| DEFAULT_QUERY2.to_owned()));
     std::thread::Builder::new()
         .name("ps-gui-winapi-smoke".into())
-        .spawn(move || run(&query))
+        .spawn(move || run(&[q1.as_str(), q2.as_str()]))
         .expect("spawn winapi smoke");
 }
 
@@ -68,7 +81,7 @@ fn clamp_query(query: &str) -> String {
     }
 }
 
-fn run(query: &str) {
+fn run(queries: &[&str]) {
     let deadline = Instant::now() + SEARCH_HWND_TIMEOUT;
     let hwnd = loop {
         // `find_own_window` only returns a window with a real GUI client
@@ -106,38 +119,151 @@ fn run(query: &str) {
         return;
     }
 
-    // --- Drive the search box through our own message queue. ---
+    // --- Drive the search scenarios through our own message queue. ---
     // SAFETY: SetFocus only changes focus within this process's UI; we skip
     // it when the window is not foreground to never steal the user's focus.
-    type_into(hwnd, query);
+    let mut passed = 0usize;
+    for (i, query) in queries.iter().enumerate() {
+        if i > 0 {
+            // Clear the previous scenario's text with backspaces first so the
+            // next query starts from an empty box (re-query + edit path).
+            type_backspaces(hwnd, queries[i - 1].chars().count());
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        type_into(hwnd, query);
+        if wait_results(hwnd, query) {
+            passed += 1;
+        }
+    }
+    if passed == queries.len() {
+        println!(
+            "PS_GUI_WINAPI_SMOKE PASS ({passed}/{} scenarios)",
+            queries.len()
+        );
+    } else {
+        println!(
+            "PS_GUI_WINAPI_SMOKE FAIL ({passed}/{} scenarios)",
+            queries.len()
+        );
+    }
+    measure_hidden_idle(hwnd);
+}
 
-    // --- Poll the diagnostics band for rendered results. ---
-    // The band advances through intermediate generations while the streamed
-    // batch is still landing (g1 n0 -> g2 n0 -> ... -> gn n>0), so keep
-    // polling until the count rises above zero instead of stopping at the
-    // first parse.
+/// Polls the diagnostics title band until the current query renders results.
+/// Returns true when the band shows count > 0 within the timeout.
+fn wait_results(hwnd: HWND, query: &str) -> bool {
     let result_deadline = Instant::now() + RESULT_TIMEOUT;
-    let mut passed = false;
     while Instant::now() < result_deadline {
         let t = read_title(hwnd);
         if let Some((g, n)) = parse_diag(&t)
             && n > 0
         {
             print_summary(g, n, query, &t);
-            println!("PS_GUI_WINAPI_SMOKE PASS (n={n})");
-            passed = true;
-            break;
+            return true;
         }
         std::thread::sleep(POLL_STEP);
     }
-    if !passed {
-        let t = read_title(hwnd);
-        match parse_diag(&t) {
-            Some((_g, 0)) => println!("PS_GUI_WINAPI_SMOKE FAIL: no results; title={t}"),
-            Some((g, n)) => println!("PS_GUI_WINAPI_SMOKE FAIL: g{g} n{n} title={t}"),
-            None => println!("PS_GUI_WINAPI_SMOKE FAIL: result band never appeared"),
-        }
+    let t = read_title(hwnd);
+    match parse_diag(&t) {
+        Some((_g, 0)) => println!("PS_GUI_WINAPI_SMOKE FAIL: no results; query={query}; title={t}"),
+        Some((g, n)) => println!("PS_GUI_WINAPI_SMOKE FAIL: g{g} n{n} query={query}; title={t}"),
+        None => println!("PS_GUI_WINAPI_SMOKE FAIL: result band never appeared; query={query}"),
     }
+    false
+}
+
+/// Posts `count` backspace keydowns into our own window queue to clear the
+/// current query text (VK_BACK -> egui TextEdit deletion).
+fn type_backspaces(hwnd: HWND, count: usize) {
+    for _ in 0..count {
+        // SAFETY: PostMessageW only appends to this process's queue; the
+        //        HWND was found by EnumWindows and is still valid.
+        let _ = unsafe { PostMessageW(hwnd, WM_KEYDOWN, VK_BACK as usize, 1) };
+        std::thread::sleep(Duration::from_millis(40));
+    }
+}
+
+/// Optional idle probe (authority doc §30.1 / §47.4). After the scenarios,
+/// optionally hide the window (Escape -> hide-to-tray) and measure our own
+/// process CPU over a fixed window. A hidden GUI must NOT repaint at a fixed
+/// rate, so total CPU over the window must stay well under 1%; any steady
+/// ~16ms repaint loop would far exceed that.
+fn measure_hidden_idle(hwnd: HWND) {
+    let idle_s = std::env::var(ENV_IDLE_S)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    if idle_s == 0 {
+        return;
+    }
+    let hide = std::env::var(ENV_HIDE).unwrap_or_default() == "1";
+    if hide {
+        // SAFETY: Escape reaches our handle_keys -> hide-to-tray path; only
+        // posted into our own window queue (never global input).
+        let _ = unsafe { PostMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE as usize, 1) };
+        // Give the app time to hide and drain in-flight thumbnails first.
+        std::thread::sleep(Duration::from_millis(1200));
+    } else if let Some(Ok(settle)) = std::env::var(ENV_SETTLE_S).ok().map(|v| v.parse::<u64>()) {
+        // Visible probe: wait out any in-flight thumbnail decodes so the
+        // window is quiescent before the CPU window starts (authority §30.1).
+        std::thread::sleep(Duration::from_secs(settle));
+    }
+    let t0 = process_cpu_ms();
+    std::thread::sleep(Duration::from_secs(idle_s));
+    let t1 = process_cpu_ms();
+    let cpu_s = t1.saturating_sub(t0) as f64 / 1000.0;
+    let pct = cpu_s / idle_s as f64 * 100.0;
+    println!("PS_GUI_WINAPI_SMOKE idle wall={idle_s}s cpu={cpu_s:.3}s ({pct:.2}%) hidden={hide}");
+    // Hidden (§30.1/§47.4): must be ~0% (no fixed-rate repaint). Visible: the
+    // focused search field blinks its text cursor at ~0.5s, so a small window
+    // is expected (~2%); any fixed-frame repaint loop lands far above (35%+).
+    let budget = if hide { 0.01 } else { 0.05 };
+    if cpu_s < idle_s as f64 * budget {
+        println!("PS_GUI_WINAPI_SMOKE IDLE PASS");
+    } else {
+        println!("PS_GUI_WINAPI_SMOKE IDLE FAIL: fixed-frame or busy loop suspected");
+    }
+}
+
+/// Total CPU consumed by this process (kernel + user) in milliseconds via
+/// `GetProcessTimes` (100ns-resolution FILETIMEs converted to ms).
+fn process_cpu_ms() -> u128 {
+    let mut creation = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut exit = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut kernel = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut user = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    // SAFETY: GetCurrentProcess returns the pseudo-handle (nothing to close);
+    // GetProcessTimes writes the four FILETIME locals we own on this thread.
+    let ok = unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    if ok == 0 {
+        eprintln!("PS_GUI_WINAPI_SMOKE WARN: GetProcessTimes failed");
+        return 0;
+    }
+    let to_ms = |t: FILETIME| {
+        let value = ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64;
+        value / 10_000 // 100ns -> milliseconds
+    };
+    (to_ms(kernel) + to_ms(user)) as u128
 }
 
 fn print_summary(generation: u64, count: usize, query: &str, title: &str) {

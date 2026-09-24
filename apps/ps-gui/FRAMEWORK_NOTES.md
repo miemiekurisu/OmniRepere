@@ -28,7 +28,30 @@ during Windows UAT are recorded here; prefer fixing/patching in place.
      re-select must be restored via `egui::text::{CCursor, CCursorRange}`.
    - `hotkey::GlobalHotkey::register` takes a `SyncSender<()>` (not a `Receiver`).
 
+4. **Hidden-at-startup window never paints (patched in the vendored copy).**
+   eframe 0.36 creates the window hidden to avoid a white flash and lifts it in
+   `post_rendering` *after* the first paint. Our visible/hidden idle gate
+   skipped the paint path for an invisible window, so the hidden-created first
+   frame would never render and the window could stay black. Fixed in
+   `third_party/eframe-0.36.1`:
+   - `src/native/epi_integration.rs`: added public `initial_hidden_pending()`
+     (true until the first frame is rendered and shown).
+   - `src/native/wgpu_integration.rs`: `is_visible` now also returns true while
+     `initial_hidden_pending()`, so the very first frame takes the full paint
+     path and `post_rendering` gets to show the window.
+   Verified live: hidden-to-tray idle is 0.00% CPU, window still appears.
+
+5. **egui thumbnail/preview ids are plain `u64`; no free high-bit namespace.**
+   Our old `PREVIEW_HIGH = 1<<63` tag for preview requests collided with real
+   object ids that legitimately use bit 63, producing a 75 Hz re-request loop
+   in the Drive (video) scenario. Application-side (not a framework defect),
+   but the durable lesson: never reserve id bits inside a caller-supplied `u64`
+   correlation id. The service now carries the decode `side` on `ThumbResult`
+   and the GUI routes preview (256) vs row (96/32) by `side`.
+
 ## Patch direction
 Windows-UAT findings (missing typing->search wiring, wild-pointer in the smoke
-probe) were fixed in ps-gui code, not by changing the framework. No major
+probe, hidden-start first-frame gate) were fixed in ps-gui code plus the two
+surgical eframe patches listed in #4 (kept in the vendored copy;
+`[patch.crates-io]` points at `third_party/eframe-0.36.1`). No major
 architecture defect found that would justify a GUI-lib switch.

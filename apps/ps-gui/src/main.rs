@@ -52,11 +52,10 @@ const THUMB_POLL: Duration = Duration::from_millis(30);
 const RECONNECT_POLL: Duration = Duration::from_millis(1500);
 /// Hard cap for in-flight IPC jobs (bounded queues).
 const MAX_IN_FLIGHT: usize = 64;
-/// Preview thumbnail side in logical px (doc §18.4).
+/// Preview thumbnail side in logical px (doc §18.4). Unlike the old
+/// high-bit id namespace (which collided with real object ids ≥ 2^63), the
+/// GUI routes preview vs row results by this side field on `ThumbResult`.
 const PREVIEW_SIDE: u32 = 256;
-/// High bit namespace for preview thumb ids so they never clash with row
-/// thumb ids in the same service cache.
-const PREVIEW_HIGH: u64 = 0x8000_0000_0000_0000;
 const LAUNCHER_SIZE: [f32; 2] = [800.0, 560.0];
 const FULL_SIZE: [f32; 2] = [1180.0, 760.0];
 
@@ -260,6 +259,8 @@ struct App {
     _hotkey: Option<hotkey::GlobalHotkey>,
     _tray: Option<TrayIcon>,
     quit_requested: bool,
+    /// Whether the OS window is currently shown (hidden to tray / close).
+    window_shown: bool,
 
     // Search state (single query model shared by both workspaces).
     query_draft: String,
@@ -381,6 +382,7 @@ impl App {
             _hotkey: hotkey,
             _tray: tray,
             quit_requested: false,
+            window_shown: true,
             query_draft: String::new(),
             issued_query: String::new(),
             search_dirty: false,
@@ -679,6 +681,7 @@ impl App {
     // ---------- state machine ----------
 
     fn show_window(&mut self) {
+        self.window_shown = true;
         self.egui_ctx
             .send_viewport_cmd(egui::ViewportCommand::Visible(true));
         self.egui_ctx
@@ -691,10 +694,23 @@ impl App {
     }
 
     fn hide_window(&mut self) {
+        self.window_shown = false;
         self.quick_look = false;
         self.action_panel = false;
+        self.egui_ctx.memory_mut(|m| m.stop_text_input());
         self.egui_ctx
             .send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+
+    /// True while the app must not schedule UI work: hidden to tray or
+    /// minimized/fully-occluded. eframe still runs `logic` while hidden, so
+    /// without this guard our fixed-cadence repaints would keep the invisible
+    /// window busy at ~20-30ms (authority §30.1, §47.4).
+    fn is_hidden(&self, ctx: &egui::Context) -> bool {
+        if !self.window_shown {
+            return true;
+        }
+        ctx.input(|i| i.viewport().visible() == Some(false))
     }
 
     fn set_workspace(&mut self, workspace: Workspace) {
@@ -814,10 +830,9 @@ impl App {
             self.preview_loading = false;
             return;
         }
-        let pid = object_id | PREVIEW_HIGH;
         if let Some(svc) = &mut self.thumbs {
             let req = thumbs::ThumbRequest {
-                id: pid,
+                id: object_id,
                 path: PathBuf::from(&hit.path),
                 kind: thumbs::ThumbKind::Thumbnail,
                 side: PREVIEW_SIDE,
@@ -827,7 +842,7 @@ impl App {
                 thumbs::RequestOutcome::Accepted | thumbs::RequestOutcome::Duplicate
             ) {
                 self.preview_loading = true;
-                self.thumb_outstanding.insert(pid);
+                self.thumb_outstanding.insert(object_id);
             }
         }
     }
@@ -858,10 +873,18 @@ impl App {
         };
         let _ = ctx;
         for result in svc.poll() {
+            // Route by side: a 256px decode is the preview of the selected
+            // item, everything else is a row icon/thumb (`result.id` is always
+            // the raw object_id — no id-bit namespace).
+            let is_preview = result.side == PREVIEW_SIDE;
             self.thumb_outstanding.remove(&result.id);
             if result.failed || result.width == 0 || result.height == 0 || result.rgba.is_empty() {
-                self.thumb_done.insert(result.id);
-                if result.id & PREVIEW_HIGH != 0 {
+                if !is_preview {
+                    // A failed row result is terminal for this object; do not
+                    // re-request it in the same session. A failed preview is
+                    // per-selection and retried on the next selection.
+                    self.thumb_done.insert(result.id);
+                } else {
                     self.preview_loading = false;
                 }
                 continue;
@@ -870,11 +893,10 @@ impl App {
                 [result.width as usize, result.height as usize],
                 &result.rgba,
             );
-            if result.id & PREVIEW_HIGH != 0 {
-                let object_id = result.id ^ PREVIEW_HIGH;
-                if self.preview_item.as_ref().map(|p| p.object_id) == Some(object_id) {
+            if is_preview {
+                if self.preview_item.as_ref().map(|p| p.object_id) == Some(result.id) {
                     self.preview_texture = Some(self.egui_ctx.load_texture(
-                        format!("ps-preview-{object_id}"),
+                        format!("ps-preview-{}", result.id),
                         image,
                         egui::TextureOptions::LINEAR,
                     ));
@@ -924,8 +946,7 @@ impl App {
     fn prune_thumbs(&mut self) {
         let keep: HashSet<u64> = self.runner.hits().iter().map(|h| h.object_id).collect();
         self.thumb_textures.retain(|id, _| keep.contains(id));
-        self.thumb_done
-            .retain(|id| keep.contains(id) || *id & PREVIEW_HIGH != 0);
+        self.thumb_done.retain(|id| keep.contains(id));
         // Outstanding row thumbs for dropped ids drain naturally; their
         // results are dropped by the keep() check.
     }
@@ -1132,31 +1153,49 @@ impl App {
             return;
         }
         let row_h = views::ROW_HEIGHT;
+        let viewport_h = ui.available_height().max(1.0);
+        // One-shot navigation scroll: arrow keys / selection changes arm
+        // `scroll_target_row`; it is consumed this frame so egui never
+        // re-requests a repaint just because a row is selected (authority
+        // §30.1: a静止 window must not repaint). Virtualized rows outside the
+        // viewport are reached by clamping the scroll offset directly.
+        let scroll_target = self.scroll_target_row.take();
+        let total_h = n as f32 * row_h;
+        let max_offset = (total_h - viewport_h).max(0.0);
+        let scroll_area = match scroll_target {
+            Some(target) => {
+                let offset = (target as f32 * row_h).clamp(0.0, max_offset);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .vertical_scroll_offset(offset)
+            }
+            None => egui::ScrollArea::vertical().auto_shrink([false, false]),
+        };
         let mut actions: Vec<(usize, views::RowAction)> = Vec::new();
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show_rows(ui, row_h, n, |ui, range| {
-                for i in range {
-                    let hit = &self.runner.hits()[i];
-                    let selected = self.runner.selected_index() == Some(i);
-                    let texture = self.thumb_textures.get(&hit.object_id);
-                    if let Some(action) = views::result_row(ui, hit, texture, selected) {
-                        actions.push((i, action));
-                    }
-                    if selected {
-                        ui.scroll_to_rect(
-                            egui::Rect::from_min_size(
-                                egui::pos2(
-                                    ui.min_rect().left(),
-                                    ui.min_rect().top() + i as f32 * row_h,
-                                ),
-                                egui::vec2(ui.available_width(), row_h),
-                            ),
-                            None,
-                        );
-                    }
+        scroll_area.show_rows(ui, row_h, n, |ui, range| {
+            for i in range {
+                let hit = &self.runner.hits()[i];
+                let selected = self.runner.selected_index() == Some(i);
+                let texture = self.thumb_textures.get(&hit.object_id);
+                if let Some(action) = views::result_row(ui, hit, texture, selected) {
+                    actions.push((i, action));
                 }
-            });
+                if selected && scroll_target == Some(i) {
+                    // Precise scroll for the rendered target row; the clamp
+                    // above handles targets still outside the viewport.
+                    ui.scroll_to_rect(
+                        egui::Rect::from_min_size(
+                            egui::pos2(
+                                ui.min_rect().left(),
+                                ui.min_rect().top() + i as f32 * row_h,
+                            ),
+                            egui::vec2(ui.available_width(), row_h),
+                        ),
+                        None,
+                    );
+                }
+            }
+        });
         for action in actions {
             match action {
                 (i, views::RowAction::Select) => {
@@ -1549,6 +1588,15 @@ impl App {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // While hidden eframe skips the UI pass but still calls `logic`; if
+        // we kept scheduling fixed-cadence repaints here the invisible window
+        // would wake ~33-50x/s. Instead drain IPC/sys only, and rely on the
+        // tray/hotkey bridges (which wake us via `request_repaint`) to resume.
+        if self.is_hidden(ctx) {
+            self.pump_sys();
+            self.pump_ipc();
+            return;
+        }
         self.pump(ctx);
         if self.query_in_flight() {
             ctx.request_repaint_after(Duration::from_millis(20));
@@ -1566,6 +1614,7 @@ impl eframe::App for App {
         // Close-to-tray (§38D.5): X hides instead of quitting; the tray
         // Quit menu is the only real exit.
         if ui.input(|i| i.viewport().close_requested()) && !self.quit_requested {
+            self.window_shown = false;
             ui.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ui.ctx()

@@ -6,16 +6,19 @@
 //! roadmap (doc §75/§76).
 //!
 //! Gui-thread contract (AGENTS §36/§37): the UI thread never blocks on
-//! extraction. A single worker thread owns a byte-budget LRU cache and
-//! answers through a bounded channel; the worker re-request path uses
-//! bounded request/result channels with explicit backpressure (blocking
-//! send) and drop-on-shutdown. Every bound is a named constant below.
+//! extraction. A controller thread owns a byte-budget LRU cache; a small
+//! bounded pool of extract threads runs the Win32 shell decode. All work
+//! flows over bounded channels with explicit backpressure, and every
+//! decode is time-boxed (AGENTS §15/§36): a request that outlives its
+//! deadline is failed so one wedged shell provider can never pin the
+//! queue or the UI repaint loop. Every bound is a named constant below.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use windows::Win32::Graphics::Gdi::HBITMAP;
@@ -36,6 +39,26 @@ pub const DEFAULT_THUMB_SIZE: u32 = 96;
 /// Shell thumbnail providers may return a size slightly different from the
 /// request; anything materially larger is rejected instead of allocated.
 const MAX_DECODE_SIDE: u32 = 512;
+
+/// Concurrent shell decode slots (AGENTS §35 bounded threads). More than
+/// this many simultaneous `IShellItemImageFactory::GetImage` calls would
+/// fan out CPU on decode; two leaves a free slot for ordinary files even
+/// while one media request is wedged.
+const EXTRACT_THREADS: usize = 2;
+
+/// Hard ceiling a configured pool may never exceed (AGENTS §26 OOM guard).
+const MAX_EXTRACT_THREADS: usize = 4;
+
+/// A request whose shell decode does not finish within this window is
+/// failed on the worker side so it cannot pin the queue or the GUI repaint
+/// loop. The wedged decode thread is abandoned; its real cost is bounded
+/// by `EXTRACT_THREADS`, and shutdown never waits on it (§29/§15).
+const EXTRACT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Controller poll tick while decodes are pending: results are collected and
+/// deadlines revisited at this granularity (AGENTS §15 bounded). When no job
+/// is outstanding the controller blocks indefinitely instead of polling.
+const EXTRACT_POLL: Duration = Duration::from_millis(5);
 
 /// What kind of shell image to ask for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -81,6 +104,10 @@ pub struct ThumbRequest {
 #[derive(Debug, Clone)]
 pub struct ThumbResult {
     pub id: u64,
+    /// Requested square pixel side the decode was produced at. The GUI routes
+    /// preview (256) vs row (icon/thumb) results by this field, not by any id
+    /// bit — real object ids are free-form u64 and may already set bit 63.
+    pub side: u32,
     /// `true` when extraction failed — the caller shows a placeholder and
     /// should not re-request this id in the same session.
     pub failed: bool,
@@ -91,13 +118,26 @@ pub struct ThumbResult {
 }
 
 impl ThumbResult {
-    fn failed(id: u64) -> Self {
+    fn failed(id: u64, side: u32) -> Self {
         ThumbResult {
             id,
+            side,
             failed: true,
             width: 0,
             height: 0,
             rgba: Vec::new(),
+        }
+    }
+
+    /// Builds a successful result, transferring the decoded image.
+    fn ok(id: u64, side: u32, image: ThumbImage) -> Self {
+        ThumbResult {
+            id,
+            side,
+            failed: false,
+            width: image.width,
+            height: image.height,
+            rgba: image.rgba,
         }
     }
 }
@@ -271,6 +311,10 @@ pub struct ThumbConfig {
     pub cache_bytes: usize,
     /// Hard cap on requested side, validated at the boundary.
     pub max_side: u32,
+    /// Bounded shell decode pool size (clamped to `MAX_EXTRACT_THREADS`).
+    pub extract_threads: usize,
+    /// Per-request decode deadline; a slower provider is failed (§15/§36).
+    pub extract_timeout: Duration,
 }
 
 impl Default for ThumbConfig {
@@ -280,21 +324,47 @@ impl Default for ThumbConfig {
             result_cap: 256,
             cache_bytes: 8 * 1024 * 1024, // 8 MiB of decoded RGBA
             max_side: MAX_THUMB_SIDE,
+            extract_threads: EXTRACT_THREADS,
+            extract_timeout: EXTRACT_TIMEOUT,
         }
     }
 }
 
-/// Bounded, single-worker thumbnail service. UI thread methods:
-/// [`ThumbService::request`] (non-blocking, bounded queue) and
-/// [`ThumbService::poll`] (drains the bounded result channel). The worker
-/// does the Win32 extraction off-thread and owns the LRU cache.
+/// Bounded thumbnail service. UI thread methods: [`ThumbService::request`]
+/// (non-blocking, bounded queue) and [`ThumbService::poll`] (drains the
+/// bounded result channel). A controller thread owns the LRU cache and
+/// answers requests; a small bounded pool of extract threads runs the Win32
+/// shell decode. Every decode is time-boxed (AGENTS §15/§36): a request
+/// that does not finish by its deadline is failed so one wedged shell
+/// provider can never pin the queue or the UI repaint loop.
 pub struct ThumbService {
     req_tx: Option<mpsc::SyncSender<ThumbRequest>>,
+    pool_tx: Option<mpsc::SyncSender<(ContentKey, ThumbRequest)>>,
     result_rx: Option<mpsc::Receiver<ThumbResult>>,
-    queued: HashSet<u64>,
+    queued: HashSet<(u64, u32)>,
     join: Option<std::thread::JoinHandle<()>>,
+    pool_joins: Vec<std::thread::JoinHandle<()>>,
     stop: Arc<AtomicBool>,
     max_side: u32,
+}
+
+/// A path content key: one decode is shared by every request id asking for
+/// the same file/kind/side.
+type ContentKey = (PathBuf, ThumbKind, u32);
+
+/// A decode in flight on the controller: which request ids share it and when
+/// it must have produced a result.
+struct ContentState {
+    ids: Vec<u64>,
+    deadline: Instant,
+}
+
+/// Controller inbox classification while waiting for a request, a completed
+/// decode, or the bounded poll tick used to collect them.
+enum Inbox {
+    Request(ThumbRequest),
+    Poll,
+    Closed,
 }
 
 impl ThumbService {
@@ -304,36 +374,209 @@ impl ThumbService {
     }
 
     fn spawn(config: ThumbConfig, extractor: Arc<Extractor>) -> Result<Self, ThumbError> {
-        if config.request_cap == 0 || config.result_cap == 0 || config.cache_bytes == 0 {
+        if config.request_cap == 0
+            || config.result_cap == 0
+            || config.cache_bytes == 0
+            || config.extract_threads == 0
+            || config.extract_timeout.is_zero()
+        {
             return Err(ThumbError::BadRequest(0));
         }
+        // Bounded pool; clamp so a hostile config can never request an
+        // unbounded thread count (AGENTS §26 OOM guard).
+        let threads = config.extract_threads.min(MAX_EXTRACT_THREADS);
+        // Bounded door for new requests (UI -> controller).
         let (req_tx, req_rx) = mpsc::sync_channel(config.request_cap);
+        // Bounded hand-off to the decode pool. The struct keeps a clone as
+        // the shutdown door; the controller consumes the original sender.
+        let (pool_tx, pool_rx) = mpsc::sync_channel(threads);
+        let pool_tx_ui: mpsc::SyncSender<(ContentKey, ThumbRequest)> = pool_tx.clone();
+        // Bounded channel for completed decodes (pool -> controller).
+        let (done_tx, done_rx) = mpsc::sync_channel(config.request_cap.saturating_add(threads));
         let (result_tx, result_rx) = mpsc::sync_channel(config.result_cap);
         let stop = Arc::new(AtomicBool::new(false));
-        let worker_stop = stop.clone();
+
+        // Extract threads. A single `Receiver` is shared behind a mutex: at
+        // most one pool thread acquires a job at a time, so the number of
+        // concurrent shell decode calls stays bounded to `threads` (§35).
+        let pool_rx = Arc::new(std::sync::Mutex::new(pool_rx));
+        let mut pool_joins = Vec::with_capacity(threads);
+        for index in 0..threads {
+            let pool_rx = pool_rx.clone();
+            let done_tx = done_tx.clone();
+            let extractor = extractor.clone();
+            let pool_stop = stop.clone();
+            pool_joins.push(
+                std::thread::Builder::new()
+                    .name(format!("ps-gui-thumb-ext-{index}"))
+                    .spawn(move || {
+                        loop {
+                            // Blocking recv: zero wakeups while idle (§15).
+                            let work = {
+                                let guard = pool_rx.lock().unwrap();
+                                guard.recv()
+                            };
+                            let (key, request) = match work {
+                                Ok(pair) => pair,
+                                Err(_) => break,
+                            };
+                            if pool_stop.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            let out = extractor(&request);
+                            if done_tx.send((key, out)).is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .map_err(|e| ThumbError::Spawn(e.to_string()))?,
+            );
+        }
+
         let mut cache = ByteLru::new(config.cache_bytes);
+        let controller_stop = stop.clone();
         let join = std::thread::Builder::new()
             .name("ps-gui-thumbs".into())
             .spawn(move || {
-                while let Ok(req) = req_rx.recv() {
-                    if worker_stop.load(Ordering::SeqCst) {
+                let mut contents: HashMap<ContentKey, ContentState> = HashMap::new();
+                loop {
+                    if controller_stop.load(Ordering::SeqCst) {
                         break;
                     }
-                    let result = process(&req, &extractor, &mut cache);
-                    // Bounded backpressure: blocking send against a bounded
-                    // result channel. The UI drains every frame; shutdown
-                    // drops the receiver to unblock the worker.
-                    if result_tx.send(result).is_err() {
-                        break;
+
+                    // Deadline sweep first, so expired decodes fail on time
+                    // and can never pin outstanding thumbs (§15/§36).
+                    let overdue: Vec<ContentKey> = contents
+                        .iter()
+                        .filter(|(_, state)| state.deadline <= Instant::now())
+                        .map(|(key, _)| key.clone())
+                        .collect();
+                    for key in overdue {
+                        if let Some(state) = contents.remove(&key) {
+                            for id in state.ids {
+                                if result_tx.send(ThumbResult::failed(id, key.2)).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+
+                    // Drain completed decodes before blocking for more work.
+                    while let Ok((key, out)) = done_rx.try_recv() {
+                        let state = contents.remove(&key);
+                        match out {
+                            Ok(img) => {
+                                // A late completion (request already failed on
+                                // deadline) still warms the cache but sends no
+                                // second result.
+                                let side = key.2;
+                                cache.insert(key, img.clone(), img.bytes());
+                                let ids = state.map(|s| s.ids).unwrap_or_default();
+                                for id in ids {
+                                    if result_tx
+                                        .send(ThumbResult::ok(id, side, img.clone()))
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                let side = key.2;
+                                let ids = state.map(|s| s.ids).unwrap_or_default();
+                                for id in ids {
+                                    if result_tx.send(ThumbResult::failed(id, side)).is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Wait for the next request. With jobs pending, wake on a
+                    // bounded poll tick (≤ EXTRACT_POLL / next deadline) so
+                    // completed decodes and expiring deadlines are collected
+                    // promptly. With nothing pending, block indefinitely on
+                    // the request door — zero idle wakeups, and dropping
+                    // `req_tx` on shutdown disconnects us cleanly.
+                    let inbox = if contents.is_empty() {
+                        match req_rx.recv() {
+                            Ok(request) => Inbox::Request(request),
+                            Err(_) => Inbox::Closed,
+                        }
+                    } else {
+                        let now = Instant::now();
+                        // After the sweep, every deadline is in the future.
+                        let deadline = contents
+                            .values()
+                            .map(|state| state.deadline)
+                            .min()
+                            .expect("non-empty contents has a deadline");
+                        let tick = EXTRACT_POLL.min(deadline.saturating_duration_since(now));
+                        match req_rx.recv_timeout(tick) {
+                            Ok(request) => Inbox::Request(request),
+                            Err(mpsc::RecvTimeoutError::Timeout) => Inbox::Poll,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => Inbox::Closed,
+                        }
+                    };
+
+                    match inbox {
+                        Inbox::Request(request) => {
+                            let req_id = request.id;
+                            let req_side = request.side;
+                            let key = (request.path.clone(), request.kind, request.side);
+                            if let Some(img) = cache.get(&key).cloned() {
+                                if result_tx
+                                    .send(ThumbResult::ok(req_id, req_side, img))
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                continue;
+                            }
+                            let key_for_pool = key.clone();
+                            match contents.entry(key) {
+                                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                                    // Same content already decoding: attach.
+                                    entry.get_mut().ids.push(req_id);
+                                }
+                                std::collections::hash_map::Entry::Vacant(entry) => {
+                                    match pool_tx.try_send((key_for_pool, request)) {
+                                        Ok(()) => {
+                                            entry.insert(ContentState {
+                                                ids: vec![req_id],
+                                                deadline: Instant::now() + config.extract_timeout,
+                                            });
+                                        }
+                                        // Pool saturated by wedged decodes:
+                                        // fail this request now (bounded §25).
+                                        Err(mpsc::TrySendError::Full(_)) => {
+                                            if result_tx
+                                                .send(ThumbResult::failed(req_id, req_side))
+                                                .is_err()
+                                            {
+                                                return;
+                                            }
+                                        }
+                                        Err(mpsc::TrySendError::Disconnected(_)) => return,
+                                    }
+                                }
+                            }
+                        }
+                        Inbox::Poll => {}
+                        Inbox::Closed => break,
                     }
                 }
             })
             .map_err(|e| ThumbError::Spawn(e.to_string()))?;
+
         Ok(ThumbService {
             req_tx: Some(req_tx),
+            pool_tx: Some(pool_tx_ui),
             result_rx: Some(result_rx),
             queued: HashSet::new(),
             join: Some(join),
+            pool_joins,
             stop,
             max_side: config.max_side,
         })
@@ -351,7 +594,8 @@ impl ThumbService {
             return RequestOutcome::Stopped;
         };
         let id = request.id;
-        if !self.queued.insert(id) {
+        let side = request.side;
+        if !self.queued.insert((id, side)) {
             return RequestOutcome::Duplicate;
         }
         let outcome = match tx.try_send(request) {
@@ -361,13 +605,15 @@ impl ThumbService {
         };
         if outcome != RequestOutcome::Accepted {
             // Not in flight after all; allow a retry next frame.
-            self.queued.remove(&id);
+            self.queued.remove(&(id, side));
         }
         outcome
     }
 
     pub fn in_flight(&self, id: u64) -> bool {
-        self.queued.contains(&id)
+        // Any side counts: while a decode for this id is queued the row loop
+        // must not push a second request for the same row.
+        self.queued.iter().any(|(queued_id, _)| *queued_id == id)
     }
 
     /// Drain all currently available results. Never blocks. The returned
@@ -378,7 +624,7 @@ impl ThumbService {
             return out;
         };
         while let Ok(r) = rx.try_recv() {
-            self.queued.remove(&r.id);
+            self.queued.remove(&(r.id, r.side));
             out.push(r);
         }
         out
@@ -388,40 +634,27 @@ impl ThumbService {
 impl Drop for ThumbService {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        // Drop both channel halves to unblock the worker whether it is
-        // waiting in `recv()` or blocked in `send()`.
+        // Drop the doors: the controller sees `Disconnected` (channel halves
+        // closed) and exits; idle pool threads see the same and unwind. A
+        // decode wedged inside the shell simply stays detached (§29).
         self.req_tx.take();
+        self.pool_tx.take();
         self.result_rx.take();
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
-    }
-}
-
-/// Runs one request through the cache then the extractor.
-fn process(
-    req: &ThumbRequest,
-    extractor: &Arc<Extractor>,
-    cache: &mut ByteLru<(PathBuf, ThumbKind, u32), ThumbImage>,
-) -> ThumbResult {
-    let key = (req.path.clone(), req.kind, req.side);
-    let hit = cache.get(&key).cloned();
-    let image = match hit {
-        Some(img) => img,
-        None => match extractor(req) {
-            Ok(img) => {
-                cache.insert(key, img.clone(), img.bytes());
-                img
+        // Bound the shutdown wait: a decode stuck in `GetImage` never
+        // returns, so give each pool thread a short grace and then detach.
+        // The number of abandoned threads is bounded by `extract_threads`.
+        for handle in self.pool_joins.drain(..) {
+            let grace = Instant::now() + Duration::from_millis(200);
+            while !handle.is_finished() && Instant::now() < grace {
+                std::thread::sleep(Duration::from_millis(5));
             }
-            Err(_) => return ThumbResult::failed(req.id),
-        },
-    };
-    ThumbResult {
-        id: req.id,
-        failed: false,
-        width: image.width,
-        height: image.height,
-        rgba: image.rgba,
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
+        }
     }
 }
 
@@ -867,7 +1100,7 @@ mod tests {
                 request_cap: 1,
                 result_cap: 1,
                 cache_bytes: 1024,
-                max_side: 256,
+                ..ThumbConfig::default()
             },
             fake_extractor(Arc::new(AtomicUsize::new(0)), Ok(img(2, 2))),
         )
@@ -934,7 +1167,7 @@ mod tests {
                 request_cap: 16,
                 result_cap: 16,
                 cache_bytes: 8 * 1024 * 1024,
-                max_side: 256,
+                ..ThumbConfig::default()
             },
             fake_extractor(Arc::new(AtomicUsize::new(0)), Ok(img(2, 2))),
         )
@@ -1075,5 +1308,202 @@ mod tests {
         // Single row: memory row 0 is also the top row. Straight RGB order
         // (px stored as B,G,R -> out R,G,B) and forced opaque alpha.
         assert_eq!(rgba, [30, 20, 10, 255, 60, 50, 40, 255]);
+    }
+
+    #[test]
+    fn wedged_decode_is_failed_on_deadline_and_free_slot_still_serves() {
+        // A single wedged decode (like a slow video thumbnail provider)
+        // must be failed on the worker deadline and must not pin later
+        // work on other slots (AGENTS §15/§36: bounded blocking / no pin).
+        let (gate_tx, gate_rx) = mpsc::sync_channel(0);
+        let gate_rx = Arc::new(std::sync::Mutex::new(gate_rx));
+        let extractor: Arc<Extractor> = Arc::new(move |request: &ThumbRequest| {
+            if request.kind == ThumbKind::Thumbnail {
+                // Simulate a hung media provider: block until released.
+                let _ = gate_rx.lock().unwrap().recv();
+            }
+            Ok(img(3, 3))
+        });
+        let mut svc = ThumbService::spawn(
+            ThumbConfig {
+                extract_threads: 2,
+                extract_timeout: Duration::from_millis(60),
+                ..ThumbConfig::default()
+            },
+            extractor,
+        )
+        .unwrap();
+
+        let video = || ThumbRequest {
+            id: 1,
+            path: PathBuf::from("D:\\movie.mp4"),
+            kind: ThumbKind::Thumbnail,
+            side: 96,
+        };
+        let doc = || ThumbRequest {
+            id: 2,
+            path: PathBuf::from("D:\\note.txt"),
+            kind: ThumbKind::Icon,
+            side: 32,
+        };
+        assert_eq!(svc.request(video()), RequestOutcome::Accepted);
+        assert_eq!(svc.request(doc()), RequestOutcome::Accepted);
+
+        let results = wait_results(&mut svc, 2, 400);
+        assert_eq!(results.len(), 2);
+        for result in results {
+            if result.id == 1 {
+                assert!(result.failed, "wedged decode must fail on deadline");
+            } else {
+                assert!(!result.failed, "free slot must serve healthy request");
+                assert_eq!(result.width, 3);
+            }
+        }
+        assert!(!svc.in_flight(1));
+        assert!(!svc.in_flight(2));
+
+        // Let the wedged provider finally return so shutdown joins cleanly.
+        gate_tx.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+    }
+
+    #[test]
+    fn saturated_pool_fails_new_requests_immediately_then_backlog_drains() {
+        // All decode slots wedged: new requests fail right away (bounded
+        // saturation, §25/§36) instead of queuing behind a broken provider;
+        // once the provider frees, the backlog drains normally.
+        let entered = Arc::new(AtomicUsize::new(0));
+        let (gate_tx, gate_rx) = mpsc::sync_channel(0);
+        let gate_rx = Arc::new(std::sync::Mutex::new(gate_rx));
+        let entries = entered.clone();
+        let extractor: Arc<Extractor> = Arc::new(move |_: &ThumbRequest| {
+            entries.fetch_add(1, Ordering::SeqCst);
+            let _ = gate_rx.lock().unwrap().recv();
+            Ok(img(4, 4))
+        });
+        let mut svc = ThumbService::spawn(
+            ThumbConfig {
+                extract_threads: 1,
+                extract_timeout: Duration::from_secs(60),
+                ..ThumbConfig::default()
+            },
+            extractor,
+        )
+        .unwrap();
+        let request = |id: u64| ThumbRequest {
+            id,
+            path: PathBuf::from(format!("D:\\f{id}.mp4")),
+            kind: ThumbKind::Thumbnail,
+            side: 96,
+        };
+
+        // Wedge the only slot; wait until provably inside the decoder so
+        // the pool backlog holds exactly one pending job after this.
+        assert_eq!(svc.request(request(1)), RequestOutcome::Accepted);
+        for _ in 0..200 {
+            if entered.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(entered.load(Ordering::SeqCst), 1);
+
+        // One more joins the pool backlog; the rest fail immediately.
+        assert_eq!(svc.request(request(2)), RequestOutcome::Accepted);
+        assert_eq!(svc.request(request(3)), RequestOutcome::Accepted);
+        assert_eq!(svc.request(request(4)), RequestOutcome::Accepted);
+
+        let results = wait_results(&mut svc, 2, 300);
+        let failed_ids: HashSet<u64> = results.iter().filter(|r| r.failed).map(|r| r.id).collect();
+        assert!(
+            failed_ids.contains(&3),
+            "id3 must fail fast, got {failed_ids:?}"
+        );
+        assert!(
+            failed_ids.contains(&4),
+            "id4 must fail fast, got {failed_ids:?}"
+        );
+        assert!(svc.in_flight(1));
+        assert!(svc.in_flight(2));
+
+        // Free the provider: id 1 (slot) and id 2 (backlog) both complete.
+        for _ in 0..2 {
+            gate_tx.send(()).unwrap();
+        }
+        let drained = wait_results(&mut svc, 2, 400);
+        let ok_ids: HashSet<u64> = drained.iter().filter(|r| !r.failed).map(|r| r.id).collect();
+        assert!(ok_ids.contains(&1) && ok_ids.contains(&2));
+        assert!(!svc.in_flight(1));
+        assert!(!svc.in_flight(2));
+    }
+
+    #[test]
+    fn dedup_is_per_side_and_results_carry_side() {
+        // A row thumb (96) and a high-res preview (256) for the SAME object
+        // id must both be queued — dedup is per (id, side), not per id — and
+        // every result must carry back the side it was decoded at so the GUI
+        // can route preview vs row without an id-bit namespace.
+        let entered = Arc::new(AtomicUsize::new(0));
+        let entries = entered.clone();
+        let extractor: Arc<Extractor> = Arc::new(move |_: &ThumbRequest| {
+            entries.fetch_add(1, Ordering::SeqCst);
+            Ok(img(2, 2))
+        });
+        let mut svc = ThumbService::spawn(
+            ThumbConfig {
+                extract_threads: 2,
+                extract_timeout: Duration::from_secs(5),
+                ..ThumbConfig::default()
+            },
+            extractor,
+        )
+        .unwrap();
+        let req = |side: u32| ThumbRequest {
+            id: 7,
+            path: PathBuf::from("D:\\x.jpg"),
+            kind: ThumbKind::Thumbnail,
+            side,
+        };
+        assert_eq!(svc.request(req(96)), RequestOutcome::Accepted);
+        assert_eq!(svc.request(req(256)), RequestOutcome::Accepted);
+        assert_eq!(svc.request(req(96)), RequestOutcome::Duplicate);
+        assert!(svc.in_flight(7));
+
+        let results = wait_results(&mut svc, 2, 300);
+        let mut sides: Vec<u32> = results.iter().map(|r| r.side).collect();
+        sides.sort_unstable();
+        assert_eq!(sides, vec![96, 256]);
+        assert!(results.iter().all(|r| !r.failed));
+        assert_eq!(
+            entered.load(Ordering::SeqCst),
+            2,
+            "distinct side must re-decode"
+        );
+        assert!(!svc.in_flight(7));
+    }
+
+    #[test]
+    fn high_bit_object_id_result_keeps_raw_id_and_side() {
+        // Regression for the PREVIEW_HIGH bug: real object ids freely use
+        // bit 63. A row-size result for such an id must report the raw id and
+        // its row side, so the GUI never classifies it as a preview.
+        let extractor: Arc<Extractor> = Arc::new(|_: &ThumbRequest| Ok(img(3, 3)));
+        let mut svc = ThumbService::spawn(ThumbConfig::default(), extractor).unwrap();
+        let high = 0x8000_0000_0000_0000u64 | 0x1234u64;
+        assert_ne!(high, 0x1234);
+        assert_eq!(
+            svc.request(ThumbRequest {
+                id: high,
+                path: PathBuf::from("D:\\z.jpg"),
+                kind: ThumbKind::Thumbnail,
+                side: 96,
+            }),
+            RequestOutcome::Accepted
+        );
+        let results = wait_results(&mut svc, 1, 200);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, high);
+        assert_eq!(results[0].side, 96);
+        assert!(!results[0].failed);
     }
 }
