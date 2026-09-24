@@ -281,12 +281,14 @@ pub fn judgment_set_v1() -> EvalCase {
         },
         Judgment {
             query: "季度经营分析",
+            class: CLASS_CJK_NAME,
             // CJK exact-name: every token in the Chinese filename, and only
             // that fixture's body repeats it.
             relevant: &["季度经营分析.txt"],
         },
         Judgment {
             query: "经营分析报告",
+            class: CLASS_BODY_TEXT,
             // CJK three-word query fully contained (contiguously indexed) in
             // the body; the spurious cross-boundary bigram of a spaced
             // two-word query (e.g. 季度报告 -> 度报) is a documented chain
@@ -295,34 +297,40 @@ pub fn judgment_set_v1() -> EvalCase {
         },
         Judgment {
             query: "设计说明",
+            class: CLASS_CJK_NAME,
             // CJK exact-name across two versions of the same document
             // (distinct basenames keep the basename-matching unambiguable).
             relevant: &["设计说明v1.txt", "设计说明v2.txt"],
         },
         Judgment {
             query: "apple",
+            class: CLASS_FILENAME_EXACT,
             // English exact + ambiguity: only the apple fixture matches;
             // the banana decoy must not rank for it.
             relevant: &["apple.txt"],
         },
         Judgment {
             query: "apple recipe",
+            class: CLASS_AND_INTENT,
             // English AND-of-terms, single-hit.
             relevant: &["apple.txt"],
         },
         Judgment {
             query: "Microsoft 发布会",
+            class: CLASS_MULTI_PLANE,
             // Mixed CJK-EN: the query mixes a Latin token and two CJK
             // tokens that all live in the same fixture name+body.
             relevant: &["Microsoft 发布会纪要.txt"],
         },
         Judgment {
             query: "发布会纪要",
+            class: CLASS_CJK_NAME,
             // CJK exact-name covering the CJK tail of the mixed name.
             relevant: &["Microsoft 发布会纪要.txt"],
         },
         Judgment {
             query: "关于季度经营数据的分析报告",
+            class: CLASS_AND_INTENT,
             // Long CJK query whose full token sequence is indexed verbatim by
             // the fixture body; AND semantics must still surface it in k=5.
             relevant: &["季度经营分析.txt"],
@@ -980,7 +988,12 @@ mod tests {
             "pooled latency covers exactly the measured queries"
         );
         assert_eq!(profile.overall.min_us, 100);
-        assert_eq!(profile.overall.max_us, 2_000);
+        // (n-1)*200 + 200 = n*200; derived (not hardcoded) so growth of the
+        // v1 judgment set cannot silently drift this boundary check.
+        let max_expected = u128::try_from(case.judgments.len())
+            .expect("small set")
+            .saturating_mul(200);
+        assert_eq!(profile.overall.max_us, max_expected);
         // A short measurement set truncates the report AND the sample pool:
         // unmeasured queries cannot leak latency into the profile.
         let short = RankingProfile::build(&case, &profiled[..2], 5);

@@ -6058,6 +6058,23 @@ mod tests {
         );
     }
 
+    /// Windows portable walker canonicalizes scanned paths (resolving the
+    /// `crates/../..` that `tmp_dir` roots carry); macOS keeps them verbatim.
+    /// Resolve `.`/`..` lexically so either form compares equal - the same
+    /// path-form-agnostic convention documented at the B6 video tests.
+    fn resolved(path: &Path) -> PathBuf {
+        let mut out = PathBuf::new();
+        for part in path.components() {
+            match part {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
+    }
     fn make_engine(name: &str) -> Engine {
         let dir = tmp_dir("ps-engine", name);
         Engine::open(&dir).expect("engine opens")
@@ -7010,7 +7027,10 @@ mod tests {
 
         let dirs = engine.hierarchical_dirs("斑马", 10).expect("hierarchy");
         assert!(!dirs.is_empty());
-        assert_eq!(dirs[0].path, corpus.join("斑马照片").to_string_lossy());
+        assert_eq!(
+            resolved(Path::new(&dirs[0].path)),
+            resolved(&corpus.join("斑马照片"))
+        );
         assert_eq!(dirs[0].hits, 2);
         // The unrelated directory must not outrank the evidence-dense one.
         assert!(
@@ -7060,8 +7080,8 @@ mod tests {
         assert!(generation > 0, "directory rows carry the search generation");
         assert!(!dirs.is_empty(), "a real corpus must yield rows");
         assert_eq!(
-            dirs[0].path,
-            corpus.join("斑马照片").to_string_lossy(),
+            resolved(Path::new(&dirs[0].path)),
+            resolved(&corpus.join("斑马照片")),
             "the evidence-dense folder leads"
         );
         assert_eq!(dirs[0].hits, 2, "both child hits aggregate into one row");
@@ -7208,7 +7228,9 @@ mod tests {
         let zebra = corpus.join("斑马.JPG");
         let closeup = corpus.join("斑马特写.JPG");
         let mut projector = |path: &str| -> Option<(u64, String)> {
-            if path == zebra.to_string_lossy() || path == closeup.to_string_lossy() {
+            if resolved(Path::new(path)) == resolved(&zebra)
+                || resolved(Path::new(path)) == resolved(&closeup)
+            {
                 Some((7, "斑马图集".to_string()))
             } else {
                 None
@@ -7223,8 +7245,11 @@ mod tests {
         assert_eq!(entities[0].title, "斑马图集");
         assert_eq!(entities[0].file_count, 2);
         assert_eq!(
-            entities[0].best_hit.as_ref().map(|(p, _)| p.clone()),
-            Some(zebra.to_string_lossy().into_owned())
+            entities[0]
+                .best_hit
+                .as_ref()
+                .map(|(p, _)| resolved(Path::new(p))),
+            Some(resolved(&zebra))
         );
 
         // Hard cap propagates.
