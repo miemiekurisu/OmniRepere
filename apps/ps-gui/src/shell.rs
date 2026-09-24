@@ -41,6 +41,12 @@ pub enum ShellError {
     /// No reveal adapter on this platform yet.
     #[cfg(not(windows))]
     UnsupportedPlatform,
+    /// The OS default open handler rejected the path (Windows).
+    #[cfg(windows)]
+    Open { code: i32 },
+    /// The platform open command could not be launched (non-Windows).
+    #[cfg(not(windows))]
+    OpenCommand(String),
 }
 
 impl fmt::Display for ShellError {
@@ -57,6 +63,12 @@ impl fmt::Display for ShellError {
             ShellError::UnsupportedPlatform => {
                 write!(f, "shell reveal unsupported on this platform")
             }
+            #[cfg(windows)]
+            ShellError::Open { code } => {
+                write!(f, "ShellExecuteW open failed: code {code}")
+            }
+            #[cfg(not(windows))]
+            ShellError::OpenCommand(message) => write!(f, "open failed: {message}"),
         }
     }
 }
@@ -166,6 +178,64 @@ fn reveal_impl(_spec: &RevealSpec) -> Result<(), ShellError> {
     Err(ShellError::UnsupportedPlatform)
 }
 
+/// Opens a hit with the OS default handler (doc §20 Primary Action).
+/// Windows uses `ShellExecuteW`; macOS/Linux spawn `open`/`xdg-open`.
+pub fn open(path: &Path) -> Result<(), ShellError> {
+    open_impl(path)
+}
+
+#[cfg(windows)]
+fn open_impl(path: &Path) -> Result<(), ShellError> {
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows_sys::Win32::UI::Shell;
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: `wide` is a NUL-terminated wide string owned by this scope;
+    // the other shell params are null meaning "default open verb, no
+    // parameters, no working directory, no owner window". ShellExecuteW
+    // only reads the buffers during the call.
+    let hinst = unsafe {
+        Shell::ShellExecuteW(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            wide.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+        )
+    };
+    let code = hinst as isize;
+    if code <= 32 {
+        return Err(ShellError::Open { code: code as i32 });
+    }
+    Ok(())
+}
+
+/// Spawns `program` with `path` as the single argument for macOS/Linux.
+#[cfg(not(windows))]
+fn open_via(program: &str, path: &Path) -> Result<(), ShellError> {
+    match std::process::Command::new(program).arg(path).spawn() {
+        Ok(_) => Ok(()),
+        Err(e) => Err(ShellError::OpenCommand(e.to_string())),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn open_impl(path: &Path) -> Result<(), ShellError> {
+    open_via("open", path)
+}
+
+#[cfg(target_os = "linux")]
+fn open_impl(path: &Path) -> Result<(), ShellError> {
+    open_via("xdg-open", path)
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+fn open_impl(_path: &Path) -> Result<(), ShellError> {
+    Err(ShellError::UnsupportedPlatform)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,5 +341,39 @@ mod tests {
         let result = reveal(&spec);
         fs::remove_dir_all(&dir).unwrap();
         result.expect("SHOpenFolderAndSelectItems must succeed for an existing file");
+    }
+
+    #[test]
+    fn open_error_display_is_explicit() {
+        #[cfg(windows)]
+        assert!(
+            ShellError::Open { code: 5 }
+                .to_string()
+                .contains("open failed")
+        );
+        #[cfg(not(windows))]
+        assert!(
+            ShellError::OpenCommand("boom".into())
+                .to_string()
+                .contains("open failed")
+        );
+    }
+
+    /// Real default-open (opt-in, may open an app window). Mirrors the
+    /// reveal live-test gate so `cargo test` stays non-intrusive.
+    #[cfg(windows)]
+    #[test]
+    fn live_open_spawns_default_handler_when_opted_in() {
+        if std::env::var(ENV_TEST_REVEAL).unwrap_or_default() != "1" {
+            eprintln!("skip: set {ENV_TEST_REVEAL}=1 to exercise a real open");
+            return;
+        }
+        let dir = tmp_path("live-open");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("open.txt");
+        fs::write(&file, b"x").unwrap();
+        let result = open(&file);
+        fs::remove_dir_all(&dir).unwrap();
+        result.expect("ShellExecuteW must accept an existing file");
     }
 }

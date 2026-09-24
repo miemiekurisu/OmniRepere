@@ -1,28 +1,68 @@
-//! ps-gui: Phase 1 GUI (Batch 1G early milestone).
+//! ps-gui: OmniRepere desktop GUI (authority doc
+//! `documents/OmniRepere_GUI_唯一权威设计文档_v1.0_2026-09-25.md`).
 //!
-//! GUI owns NO business authority (doc §30/§33): every operation goes
-//! through the frozen IPC wire to the daemon; the UI is only a projection.
-//! IPC runs on a dedicated worker thread — the UI thread never blocks.
+//! Architecture (doc §5/§46):
+//! - The GUI is a SEPARATE process from the daemons; every operation goes
+//!   over frozen IPC (`ps_ipc`) to `personal-queryd`; the GUI holds no
+//!   business authority.
+//! - Event-driven resource discipline (§30.1/§47.4): no fixed framerate, no
+//!   background polling. External events (hotkey, tray, IPC replies, thumb
+//!   completion) request repaints; when idle/hidden the process sleeps.
+//! - Two workspaces share ONE query model / ranking / selection (§5):
+//!   Quick Search launcher and Full Search share `query::QueryRunner`.
+//! - Streaming (Start→Lexical→Fused), stale-drop by generation, visible
+//!   order freeze after user interaction, selection restored by object id
+//!   (§9.2/§46) live in `query.rs`.
+//! - Preview is Tier-0 metadata + Tier-1 thumbnails gated by selection
+//!   stability (§18.2) in `preview.rs`.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod filters;
 mod hotkey;
+mod ipc;
+mod preview;
+mod query;
 mod shell;
 mod thumbs;
+mod views;
+
+#[cfg(windows)]
+mod winapi;
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
-use ps_ipc::{Request, Response, SearchHit};
+use ps_ipc::{IndexAction, IndexStatus, Request, Response, RootInfo};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{TrayIcon, TrayIconBuilder, TrayIconEvent};
 
+use query::{QueryRunner, RankState};
+
+/// Minimum gap between search dispatches (bounded coalescing, AGENTS.md §36;
+/// the authority doc wants lexical "as soon as the query changes", a single
+/// frame of coalescing keeps the IPC bounded without visible latency).
+const SEARCH_COALESCE: Duration = Duration::from_millis(20);
+/// Thumb result polling cadence while thumbs are outstanding.
+const THUMB_POLL: Duration = Duration::from_millis(30);
+/// Reconnect probe cadence while the daemon is unreachable.
+const RECONNECT_POLL: Duration = Duration::from_millis(1500);
+/// Hard cap for in-flight IPC jobs (bounded queues).
+const MAX_IN_FLIGHT: usize = 64;
+/// Preview thumbnail side in logical px (doc §18.4).
+const PREVIEW_SIDE: u32 = 256;
+/// High bit namespace for preview thumb ids so they never clash with row
+/// thumb ids in the same service cache.
+const PREVIEW_HIGH: u64 = 0x8000_0000_0000_0000;
+const LAUNCHER_SIZE: [f32; 2] = [800.0, 560.0];
+const FULL_SIZE: [f32; 2] = [1180.0, 760.0];
+
 fn main() -> anyhow::Result<()> {
     // Optional explicit config path (same fail-closed contract as the
-    // daemons): `ps-gui [config.toml]`. Without it the default config is
-    // used — the GUI carries no data authority either way.
+    // daemons): `ps-gui [config.toml]`; the GUI carries no data authority.
     let config_path = std::env::args_os().nth(1).map(std::path::PathBuf::from);
     if let Some(path) = &config_path
         && !path.try_exists().unwrap_or(false)
@@ -30,13 +70,14 @@ fn main() -> anyhow::Result<()> {
         anyhow::bail!("config file not found: {}", path.display());
     }
     let config = ps_config::Config::load(config_path.as_deref())?;
+    let endpoint = config.ipc.endpoint_name;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Personal Search")
-            .with_inner_size([860.0, 600.0]),
+            .with_inner_size(LAUNCHER_SIZE),
         ..Default::default()
     };
-    let endpoint = config.ipc.endpoint_name;
+
     // Tray on the main thread (Windows Shell_NotificationIcon contract);
     // failure degrades to a plain window, never a crash-on-start.
     let tray_state = match build_tray() {
@@ -46,14 +87,13 @@ fn main() -> anyhow::Result<()> {
             None
         }
     };
-    // Global hotkey (doc §7.4 Windows: RegisterHotKey fast path) summons
-    // the window from any app. Bounded + coalescing (§36): a busy UI drops
-    // redundant summons. Failure degrades to tray-only, never a crash.
+
+    // Global hotkey (§7.4 Windows: RegisterHotKey fast path). Bounded +
+    // coalescing: a busy UI drops redundant summon notifications.
     let (hotkey_tx, hotkey_rx) = mpsc::sync_channel(8);
-    let hotkey_spec = hotkey::default_spec();
-    let hotkey = match hotkey::GlobalHotkey::register(hotkey_spec, hotkey_tx) {
+    let hotkey = match hotkey::GlobalHotkey::register(hotkey::default_spec(), hotkey_tx) {
         Ok(hotkey) => {
-            eprintln!("ps-gui: global hotkey {hotkey_spec} active");
+            eprintln!("ps-gui: global hotkey {} active", hotkey::default_spec());
             Some(hotkey)
         }
         Err(err) => {
@@ -62,23 +102,39 @@ fn main() -> anyhow::Result<()> {
         }
     };
 
+    #[cfg(windows)]
+    winapi::maybe_start();
+
     eframe::run_native(
         "personal-search-gui",
         options,
         Box::new(move |cc| {
             install_system_cjk_fonts(&cc.egui_ctx);
-            let egui_ctx = cc.egui_ctx.clone();
-            // Unused sentinels keep types uniform when the tray is absent.
             let (tray, show_id, quit_id) = tray_state.map_or(
                 (None, MenuId::from("noop-show"), MenuId::from("noop-quit")),
                 |(t, s, q)| (Some(t), s, q),
             );
             Ok(Box::new(App::new(
-                endpoint, egui_ctx, tray, show_id, quit_id, hotkey_rx, hotkey,
+                endpoint,
+                cc.egui_ctx.clone(),
+                tray,
+                show_id,
+                quit_id,
+                hotkey_rx,
+                hotkey,
             )))
         }),
     )
     .map_err(|e| anyhow::anyhow!("eframe: {e}"))
+}
+
+/// Event-driven system notifications forwarded to the App. Each bridge is a
+/// BLOCKING receiver thread that only wakes eframe when something happens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SystemEvent {
+    Show,
+    Quit,
+    TrayToggle,
 }
 
 fn build_tray() -> anyhow::Result<(TrayIcon, MenuId, MenuId)> {
@@ -115,7 +171,6 @@ fn tray_icon_rgba(side: usize) -> Vec<u8> {
             } else {
                 [0, 0, 0, 0]
             };
-            // White ring at mid radius reads as a "lens" at tray size.
             let ring = (r - 8.5).abs() < 1.4;
             let px = if ring { [255, 255, 255, 235] } else { rgba8 };
             rgba.extend_from_slice(&px);
@@ -124,18 +179,13 @@ fn tray_icon_rgba(side: usize) -> Vec<u8> {
     rgba
 }
 
-/// egui's bundled fonts have no CJK glyphs; UI text must render the user
-/// language, so load one system font that does. Per-OS candidates, first
-/// match wins; missing fonts degrade to the bundled set (ASCII-only UI).
+/// egui's bundled fonts have no CJK glyphs; load a system font that does.
 fn install_system_cjk_fonts(ctx: &egui::Context) {
     let candidates: &[&str] = &[
-        // Windows: Microsoft YaHei (Vista+), SimSun fallback.
         r"C:\Windows\Fonts\msyh.ttc",
         r"C:\Windows\Fonts\simsun.ttc",
         r"C:\Windows\Fonts\simhei.ttf",
-        // macOS: PingFang ships with the OS.
         "/System/Library/Fonts/PingFang.ttc",
-        // Linux: distro-dependent; several common locations.
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
     ];
@@ -148,8 +198,6 @@ fn install_system_cjk_fonts(ctx: &egui::Context) {
         "system-cjk".to_owned(),
         egui::FontData::from_owned(bytes).into(),
     );
-    // Appended, not prepended: latin glyphs stay on the bundled font, CJK
-    // falls through to the system font (egui walks the list per glyph).
     for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
         fonts
             .families
@@ -160,76 +208,103 @@ fn install_system_cjk_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-type IpcJob = (Request, mpsc::Sender<Response>);
+/// Selects the whole search-box text (used on re-show — doc §7.4).
+fn select_all_text(ctx: &egui::Context, id: egui::Id, char_len: usize) {
+    let mut state = egui::TextEdit::load_state(ctx, id);
+    if let Some(mut state) = state.take() {
+        use egui::text::{CCursor, CCursorRange};
+        state.cursor.set_char_range(Some(CCursorRange::two(
+            CCursor::new(0),
+            CCursor::new(char_len),
+        )));
+        egui::TextEdit::store_state(ctx, id, state);
+    }
+}
 
-fn spawn_ipc_worker(endpoint: String, rx: mpsc::Receiver<IpcJob>) {
-    std::thread::spawn(move || {
-        for (request, reply) in rx {
-            // at most: one live attempt + one fresh-reconnect attempt
-            let mut response: Option<Response> = None;
-            for attempt in 0..2 {
-                let connect = ps_ipc::Connection::connect(&endpoint);
-                let mut conn = match connect {
-                    Ok(conn) if attempt == 0 => {
-                        // try to reuse a path that may still be connected
-                        conn
-                    }
-                    Ok(conn) => conn,
-                    Err(e) => {
-                        response = Some(Response::Error {
-                            message: format!("daemon offline: {e}"),
-                        });
-                        break;
-                    }
-                };
-                match conn.request(request.clone()) {
-                    Ok(resp) => {
-                        response = Some(resp);
-                        break;
-                    }
-                    Err(e) => {
-                        // fall through to one reconnect attempt, then surface
-                        response = Some(Response::Error {
-                            message: format!("ipc error: {e}"),
-                        });
-                    }
-                }
-            }
-            if let Some(resp) = response {
-                let _ = reply.send(resp);
-            }
-        }
-    });
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Workspace {
+    Launcher,
+    FullSearch,
+}
+
+/// Role of one in-flight IPC job, keyed by the job tag.
+#[derive(Debug)]
+enum Pending {
+    Search { generation: u64 },
+    Ping,
+    RootList,
+    IndexStatus,
+    AddRoot,
+    SetRoot { id: i64, enabled: bool },
+    RemoveRoot { id: i64 },
+    IndexControl { action: IndexAction },
+}
+
+/// Light Tier-0/1 preview binding for the selected row (§18.1).
+#[derive(Clone)]
+struct PreviewItem {
+    object_id: u64,
+    name: String,
+    kind: String,
+    path: String,
+    size: Option<u64>,
+    mtime_ms: Option<i64>,
 }
 
 struct App {
-    query: String,
-    top_k: usize,
-    note_title: String,
-    note_body: String,
-    scan_root: String,
-    status_text: String,
-    hits: Vec<SearchHit>,
-    response_tx: mpsc::Sender<Response>,
-    response_rx: mpsc::Receiver<Response>,
-    ipc_tx: mpsc::Sender<IpcJob>,
-    // Tray residency (§38D.5 Fast-Launcher groundwork): close hides, the
-    // tray finds the window again, Quit is the only real exit.
     egui_ctx: egui::Context,
-    /// Ownership only: dropping `TrayIcon` removes the shell icon. There
-    /// is intentionally no other read on this side of the boundary.
-    #[allow(dead_code)]
-    tray: Option<TrayIcon>,
-    tray_show_id: MenuId,
-    tray_quit_id: MenuId,
-    /// Global hotkey kept alive exactly as long as the App.
+    ipc: ipc::IpcClient,
+    next_tag: u64,
+    pending: HashMap<u64, Pending>,
+    sys_rx: mpsc::Receiver<SystemEvent>,
     _hotkey: Option<hotkey::GlobalHotkey>,
-    /// Hotkey press notifications; polled every frame (non-blocking).
-    hotkey_rx: mpsc::Receiver<()>,
+    _tray: Option<TrayIcon>,
     quit_requested: bool,
-    thumbs: Option<thumbs::ThumbService>,
+
+    // Search state (single query model shared by both workspaces).
+    query_draft: String,
+    issued_query: String,
+    search_dirty: bool,
+    coalesce_until: Option<Instant>,
+    query_generation: u64,
+    filters: filters::TypeFilter,
+    runner: QueryRunner,
+    backend_down: bool,
+    reconnect_inflight: bool,
+    error_line: Option<String>,
+
+    // Result rendering.
     thumb_textures: HashMap<u64, egui::TextureHandle>,
     thumb_done: HashSet<u64>,
+    thumb_outstanding: HashSet<u64>,
+    thumbs: Option<thumbs::ThumbService>,
+    visible_rows_budget: usize,
+    scroll_target_row: Option<usize>,
+
+    // Preview.
+    last_selection: Option<u64>,
+    preview_gate: preview::PreviewGate,
+    preview_item: Option<PreviewItem>,
+    preview_texture: Option<egui::TextureHandle>,
+    preview_loading: bool,
+
+    // Network overview (status dot + sources window).
+    roots: Vec<RootInfo>,
+    index_status: Option<IndexStatus>,
+    status_text: String,
+
+    // Windows / panels.
+    workspace: Workspace,
+    focus_search: bool,
+    pending_select_all: bool,
+    sources_open: bool,
+    action_panel: bool,
+    quick_look: bool,
+    add_root_input: String,
+
+    // Diagnostics (smoke band + title).
+    smoke_mode: bool,
+    last_title: String,
 }
 
 impl App {
@@ -237,32 +312,88 @@ impl App {
         endpoint: String,
         egui_ctx: egui::Context,
         tray: Option<TrayIcon>,
-        tray_show_id: MenuId,
-        tray_quit_id: MenuId,
+        show_id: MenuId,
+        quit_id: MenuId,
         hotkey_rx: mpsc::Receiver<()>,
         hotkey: Option<hotkey::GlobalHotkey>,
     ) -> Self {
-        let (response_tx, response_rx) = mpsc::channel();
-        let (ipc_tx, ipc_rx) = mpsc::channel();
-        spawn_ipc_worker(endpoint, ipc_rx);
-        Self {
-            query: String::new(),
-            top_k: 50,
-            note_title: String::new(),
-            note_body: String::new(),
-            scan_root: String::new(),
-            status_text: "not connected yet — press Ping".into(),
-            hits: Vec::new(),
-            response_tx,
-            response_rx,
-            ipc_tx,
+        let ipc = ipc::IpcClient::start(endpoint);
+
+        // --- Event-driven wake bridges (blocking receivers, §30.1). ---
+        let (sys_tx, sys_rx) = mpsc::sync_channel(32);
+        let wake = egui_ctx.clone();
+        let sys_tx_hotkey = sys_tx.clone();
+        std::thread::Builder::new()
+            .name("ps-gui-hotkey-bridge".into())
+            .spawn(move || {
+                while hotkey_rx.recv().is_ok() {
+                    wake.request_repaint();
+                    let _ = sys_tx_hotkey.try_send(SystemEvent::Show);
+                }
+            })
+            .expect("spawn hotkey bridge");
+        if tray.is_some() {
+            let wake = egui_ctx.clone();
+            let menu_sys = sys_tx.clone();
+            std::thread::Builder::new()
+                .name("ps-gui-menu-bridge".into())
+                .spawn(move || {
+                    while let Ok(ev) = MenuEvent::receiver().recv() {
+                        if ev.id == quit_id {
+                            wake.request_repaint();
+                            let _ = menu_sys.try_send(SystemEvent::Quit);
+                        } else if ev.id == show_id {
+                            wake.request_repaint();
+                            let _ = menu_sys.try_send(SystemEvent::Show);
+                        }
+                    }
+                })
+                .expect("spawn menu bridge");
+            let wake = egui_ctx.clone();
+            let tray_sys = sys_tx.clone();
+            std::thread::Builder::new()
+                .name("ps-gui-tray-bridge".into())
+                .spawn(move || {
+                    while let Ok(ev) = TrayIconEvent::receiver().recv() {
+                        if matches!(
+                            ev,
+                            TrayIconEvent::Click {
+                                button: tray_icon::MouseButton::Left,
+                                button_state: tray_icon::MouseButtonState::Up,
+                                ..
+                            } | TrayIconEvent::DoubleClick { .. }
+                        ) {
+                            wake.request_repaint();
+                            let _ = tray_sys.try_send(SystemEvent::TrayToggle);
+                        }
+                    }
+                })
+                .expect("spawn tray bridge");
+        }
+
+        let smoke_mode = std::env::var("PS_GUI_WINAPI_SMOKE").unwrap_or_default() == "1";
+        let mut app = Self {
             egui_ctx,
-            tray,
-            tray_show_id,
-            tray_quit_id,
+            ipc,
+            next_tag: 1,
+            pending: HashMap::new(),
+            sys_rx,
             _hotkey: hotkey,
-            hotkey_rx,
+            _tray: tray,
             quit_requested: false,
+            query_draft: String::new(),
+            issued_query: String::new(),
+            search_dirty: false,
+            coalesce_until: None,
+            query_generation: 0,
+            filters: filters::TypeFilter::All,
+            runner: QueryRunner::new(50),
+            backend_down: false,
+            reconnect_inflight: false,
+            error_line: None,
+            thumb_textures: HashMap::new(),
+            thumb_done: HashSet::new(),
+            thumb_outstanding: HashSet::new(),
             thumbs: match thumbs::ThumbService::start() {
                 Ok(service) => Some(service),
                 Err(err) => {
@@ -270,89 +401,486 @@ impl App {
                     None
                 }
             },
-            thumb_textures: HashMap::new(),
-            thumb_done: HashSet::new(),
+            visible_rows_budget: 10,
+            scroll_target_row: None,
+            last_selection: None,
+            preview_gate: preview::PreviewGate::new(preview::DEFAULT_SETTLE_MS),
+            preview_item: None,
+            preview_texture: None,
+            preview_loading: false,
+            roots: Vec::new(),
+            index_status: None,
+            status_text: "正在连接索引服务…".into(),
+            workspace: Workspace::Launcher,
+            focus_search: true,
+            pending_select_all: false,
+            sources_open: false,
+            action_panel: false,
+            quick_look: false,
+            add_root_input: String::new(),
+            smoke_mode,
+            last_title: String::new(),
+        };
+        app.refresh_network();
+        app
+    }
+
+    // ---------- tags / sends ----------
+
+    fn next_tag(&mut self) -> u64 {
+        self.next_tag = self.next_tag.wrapping_add(1).max(1);
+        self.next_tag
+    }
+
+    /// Sends an auxiliary one-shot job through the bounded pending table.
+    fn send_aux(&mut self, pending: Pending, request: Request) {
+        if self.pending.len() >= MAX_IN_FLIGHT {
+            self.error_line = Some("请求队列已满，稍后重试".into());
+            return;
+        }
+        let tag = self.next_tag();
+        self.pending.insert(tag, pending);
+        let _ = self.ipc.send(tag, ipc::JobKind::One, request);
+    }
+
+    fn send_search(&mut self, generation: u64, kind: ipc::JobKind, request: Request) {
+        if self.pending.len() >= MAX_IN_FLIGHT {
+            self.error_line = Some("请求队列已满，稍后重试".into());
+            return;
+        }
+        let tag = self.next_tag();
+        self.pending.insert(tag, Pending::Search { generation });
+        let _ = self.ipc.send(tag, kind, request);
+        // Drain the streaming burst even if the user does nothing else.
+        self.egui_ctx
+            .request_repaint_after(Duration::from_millis(20));
+    }
+
+    fn mark_search_dirty(&mut self, force: bool) {
+        self.search_dirty = true;
+        if force {
+            self.coalesce_until = None;
+            self.egui_ctx.request_repaint();
         }
     }
 
-    fn send(&mut self, request: Request) {
-        let _ = self.ipc_tx.send((request, self.response_tx.clone()));
+    // ---------- search dispatch ----------
+
+    fn maybe_dispatch_search(&mut self) {
+        if !self.search_dirty {
+            return;
+        }
+        if let Some(until) = self.coalesce_until
+            && Instant::now() < until
+        {
+            return;
+        }
+        let query = self.query_draft.trim().to_owned();
+        if query.is_empty() {
+            self.query_generation = self.query_generation.wrapping_add(1);
+            self.runner.begin(self.query_generation, String::new());
+            self.issued_query.clear();
+            self.search_dirty = false;
+            self.clear_results();
+            return;
+        }
+        self.query_generation = self.query_generation.wrapping_add(1);
+        let generation = self.query_generation;
+        self.runner.begin(generation, query.clone());
+        self.issued_query = query.clone();
+        self.search_dirty = false;
+        self.coalesce_until = Some(Instant::now() + SEARCH_COALESCE);
+        self.clear_results();
+        let top_k = self.runner.top_k();
+        let (kind, request) = if self.filters.is_unfiltered() {
+            (
+                ipc::JobKind::Stream,
+                Request::StreamSearch {
+                    query: query.clone(),
+                    top_k,
+                },
+            )
+        } else {
+            (
+                ipc::JobKind::One,
+                Request::SearchFiltered {
+                    query,
+                    top_k,
+                    filters: self.filters.to_filters(),
+                },
+            )
+        };
+        self.send_search(generation, kind, request);
     }
 
-    fn show_window(&self) {
+    /// Clears per-generation UI (preview, quick look, thumbs) after a fresh
+    /// query begins or empties.
+    fn clear_results(&mut self) {
+        self.preview_item = None;
+        self.preview_texture = None;
+        self.preview_loading = false;
+        self.quick_look = false;
+        self.action_panel = false;
+        self.last_selection = self.runner.selected_id();
+        self.preview_gate.reset();
+        self.preview_texture = None;
+        self.prune_thumbs();
+        self.update_title();
+    }
+
+    fn after_results(&mut self) {
+        if self.runner.selected_id().is_none() && !self.runner.is_empty() {
+            self.runner.select_first_soft();
+        }
+        self.prune_thumbs();
+        self.update_title();
+        self.egui_ctx.request_repaint();
+    }
+
+    // ---------- IPC reply routing ----------
+
+    fn pump_ipc(&mut self) {
+        while let Some(reply) = self.ipc.try_recv() {
+            match reply {
+                ipc::JobReply::One { tag, result } => {
+                    let Some(pending) = self.pending.remove(&tag) else {
+                        continue;
+                    };
+                    match result {
+                        Ok(response) => self.apply_one(pending, response),
+                        Err(e) => {
+                            self.backend_down = true;
+                            self.error_line = Some(e);
+                        }
+                    }
+                }
+                ipc::JobReply::Stream { tag, result } => {
+                    let Some(Pending::Search { generation }) = self.pending.remove(&tag) else {
+                        continue;
+                    };
+                    match result {
+                        Ok(batches) => {
+                            self.backend_down = false;
+                            for batch in batches {
+                                match batch {
+                                    Response::StreamBatch { phase, hits, .. } => {
+                                        let rank = match phase {
+                                            ps_ipc::StreamPhase::Start => continue,
+                                            ps_ipc::StreamPhase::Lexical => RankState::Lexical,
+                                            ps_ipc::StreamPhase::Fused => RankState::Fused,
+                                        };
+                                        self.runner.apply_batch(generation, rank, hits);
+                                    }
+                                    Response::Error { message } => {
+                                        self.error_line = Some(message);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            self.after_results();
+                        }
+                        Err(e) => {
+                            self.backend_down = true;
+                            self.error_line = Some(e);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_one(&mut self, pending: Pending, response: Response) {
+        match (pending, response) {
+            (Pending::Search { generation }, Response::SearchFound { hits, .. }) => {
+                self.backend_down = false;
+                self.runner
+                    .apply_batch(generation, RankState::Lexical, hits.clone());
+                self.runner.apply_batch(generation, RankState::Fused, hits);
+                self.after_results();
+            }
+            (Pending::Ping, Response::Pong { .. }) => {
+                self.backend_down = false;
+                self.error_line = None;
+                self.reconnect_inflight = false;
+                self.refresh_network();
+            }
+            (Pending::Ping, Response::Error { message }) => {
+                self.backend_down = true;
+                self.error_line = Some(message);
+                self.reconnect_inflight = false;
+            }
+            (Pending::RootList, Response::RootList { roots }) => {
+                self.roots = roots;
+                self.refresh_status_text();
+            }
+            (Pending::IndexStatus, Response::IndexInfo { status }) => {
+                self.index_status = Some(status);
+                self.refresh_status_text();
+            }
+            (Pending::AddRoot, Response::Ack { message }) => {
+                self.status_text = format!("已添加来源: {message}");
+                self.refresh_network();
+            }
+            (Pending::SetRoot { id, enabled }, Response::Ack { .. }) => {
+                self.status_text =
+                    format!("来源 #{id} 已{}", if enabled { "启用" } else { "停用" });
+                self.refresh_network();
+            }
+            (Pending::RemoveRoot { id }, Response::Ack { .. }) => {
+                self.status_text = format!("已移除来源 #{id}");
+                self.refresh_network();
+            }
+            (Pending::IndexControl { action }, Response::Ack { .. }) => {
+                self.status_text = match action {
+                    IndexAction::Pause => "索引已暂停".to_owned(),
+                    IndexAction::Resume => "索引已恢复".to_owned(),
+                    IndexAction::RescanAll => "全面重扫已开始".to_owned(),
+                };
+                self.refresh_network();
+            }
+            (_, Response::Error { message }) => {
+                self.error_line = Some(message);
+            }
+            (pending, other) => {
+                eprintln!("ps-gui: unexpected reply {:?} for {:?}", other, pending);
+            }
+        }
+    }
+
+    fn refresh_network(&mut self) {
+        self.send_aux(Pending::RootList, Request::ListRoots);
+        self.send_aux(Pending::IndexStatus, Request::IndexStatus);
+    }
+
+    fn refresh_status_text(&mut self) {
+        let dot = self.connection_indicator();
+        self.status_text = format!("{} · {} 个来源", dot.1, self.roots.len());
+    }
+
+    /// Returns (dot colour, textual status) - doc §27: never colour alone.
+    fn connection_indicator(&self) -> (egui::Color32, &'static str) {
+        if self.backend_down {
+            return (egui::Color32::from_rgb(220, 80, 80), "正在重新连接");
+        }
+        if let Some(st) = &self.index_status {
+            if st.paused {
+                return (egui::Color32::from_rgb(240, 150, 60), "已暂停");
+            }
+            if st.pending_changes > 0 || st.heavy_pending > 0 {
+                return (egui::Color32::from_rgb(240, 190, 80), "正在完善索引…");
+            }
+        }
+        if self.index_status.is_none() {
+            return (egui::Color32::from_rgb(150, 150, 160), "正在连接");
+        }
+        (egui::Color32::from_rgb(80, 200, 120), "已就绪")
+    }
+
+    // ---------- state machine ----------
+
+    fn show_window(&mut self) {
         self.egui_ctx
             .send_viewport_cmd(egui::ViewportCommand::Visible(true));
         self.egui_ctx
             .send_viewport_cmd(egui::ViewportCommand::Focus);
+        self.focus_search = true;
+        if !self.query_draft.is_empty() {
+            self.pending_select_all = true;
+        }
+        self.egui_ctx.request_repaint();
     }
 
-    /// Non-blocking tray pumps; runs every frame so hidden-window events
-    /// still land (frames continue via request_repaint_after).
-    fn poll_tray(&mut self) {
-        while let Ok(ev) = MenuEvent::receiver().try_recv() {
-            if ev.id == self.tray_show_id {
-                self.show_window();
-            } else if ev.id == self.tray_quit_id {
-                self.quit_requested = true;
-                self.egui_ctx
-                    .send_viewport_cmd(egui::ViewportCommand::Close);
+    fn hide_window(&mut self) {
+        self.quick_look = false;
+        self.action_panel = false;
+        self.egui_ctx
+            .send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+
+    fn set_workspace(&mut self, workspace: Workspace) {
+        self.workspace = workspace;
+        let size = match workspace {
+            Workspace::Launcher => LAUNCHER_SIZE,
+            Workspace::FullSearch => FULL_SIZE,
+        };
+        self.egui_ctx
+            .send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                size[0], size[1],
+            )));
+        self.focus_search = true;
+    }
+
+    fn update_title(&mut self) {
+        let title = if self.smoke_mode {
+            format!(
+                "Personal Search · g{} n{} q{}",
+                self.runner.generation(),
+                self.runner.len(),
+                self.issued_query
+            )
+        } else {
+            "Personal Search".to_owned()
+        };
+        if title != self.last_title {
+            self.last_title = title.clone();
+            self.egui_ctx
+                .send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
+    }
+
+    // ---------- actions ----------
+
+    fn selected_hit(&self) -> Option<&ps_ipc::SearchHit> {
+        self.runner.selected()
+    }
+
+    fn open_selected(&mut self) {
+        if let Some(hit) = self.selected_hit().cloned() {
+            let path = PathBuf::from(&hit.path);
+            match shell::open(&path) {
+                Ok(()) => self.status_text = format!("已打开: {}", hit.name),
+                Err(e) => self.error_line = Some(format!("打开失败: {e}")),
             }
         }
-        while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
+    }
+
+    fn reveal_selected(&mut self) {
+        if let Some(hit) = self.selected_hit().cloned() {
+            match shell::resolve(std::path::Path::new(&hit.path)) {
+                Ok(spec) => match shell::reveal(&spec) {
+                    Ok(()) => self.status_text = format!("已在资源管理器中显示: {}", hit.name),
+                    Err(e) => self.error_line = Some(format!("显示失败: {e}")),
+                },
+                Err(e) => self.error_line = Some(format!("显示失败: {e}")),
+            }
+        }
+    }
+
+    fn copy_selected_path(&mut self, ctx: &egui::Context) {
+        if let Some(hit) = self.selected_hit() {
+            ctx.copy_text(hit.path.clone());
+            self.status_text = "已复制路径".into();
+        }
+    }
+
+    fn toggle_action_panel(&mut self) {
+        self.action_panel = !self.action_panel;
+        if self.action_panel {
+            self.quick_look = false;
+        }
+    }
+
+    // ---------- preview ----------
+
+    fn recompute_preview(&mut self) {
+        match self.selected_hit().cloned() {
+            Some(hit) => {
+                let meta = std::fs::metadata(&hit.path).ok();
+                self.preview_item = Some(PreviewItem {
+                    object_id: hit.object_id,
+                    name: hit.name.clone(),
+                    kind: hit.kind.clone(),
+                    path: hit.path.clone(),
+                    size: meta.as_ref().and_then(|m| m.len().checked_sub(0)),
+                    mtime_ms: meta.as_ref().and_then(|m| m.modified().ok()).and_then(|t| {
+                        t.duration_since(std::time::UNIX_EPOCH)
+                            .ok()
+                            .map(|d| d.as_millis() as i64)
+                    }),
+                });
+                self.preview_texture = None;
+                self.preview_loading = false;
+            }
+            None => {
+                self.preview_item = None;
+                self.preview_texture = None;
+                self.preview_loading = false;
+            }
+        }
+    }
+
+    fn request_preview(&mut self, object_id: u64) {
+        let Some(hit) = self
+            .runner
+            .hits()
+            .iter()
+            .find(|h| h.object_id == object_id)
+            .cloned()
+        else {
+            return;
+        };
+        if !filters::is_image_path(&hit.path) {
+            // Tier 1 for non-images is already the metadata panel.
+            self.preview_loading = false;
+            return;
+        }
+        let pid = object_id | PREVIEW_HIGH;
+        if let Some(svc) = &mut self.thumbs {
+            let req = thumbs::ThumbRequest {
+                id: pid,
+                path: PathBuf::from(&hit.path),
+                kind: thumbs::ThumbKind::Thumbnail,
+                side: PREVIEW_SIDE,
+            };
             if matches!(
-                ev,
-                TrayIconEvent::Click {
-                    button: tray_icon::MouseButton::Left,
-                    button_state: tray_icon::MouseButtonState::Up,
-                    ..
-                } | TrayIconEvent::DoubleClick { .. }
+                svc.request(req),
+                thumbs::RequestOutcome::Accepted | thumbs::RequestOutcome::Duplicate
             ) {
-                self.show_window();
-            }
-        }
-    }
-    /// Non-blocking hotkey pump: a global-hotkey press summons the window.
-    fn poll_hotkey(&mut self) {
-        while self.hotkey_rx.try_recv().is_ok() {
-            self.show_window();
-        }
-    }
-
-    /// Reveal a search hit in the OS file manager (Windows: Explorer).
-    fn reveal(&mut self, path: String) {
-        match shell::resolve(Path::new(&path)) {
-            Ok(spec) => match shell::reveal(&spec) {
-                Ok(()) => {
-                    self.status_text = format!("revealed: {}", spec.select.display());
-                }
-                Err(err) => {
-                    self.status_text = format!("reveal failed: {err}");
-                }
-            },
-            Err(err) => {
-                self.status_text = format!("reveal: {err}");
+                self.preview_loading = true;
+                self.thumb_outstanding.insert(pid);
             }
         }
     }
 
-    /// Drains completed thumbnails into GPU textures, then requests thumbs
-    /// for current hits that have none yet. Bounded: one request per hit id,
-    /// deduped in service, textures pruned below.
-    fn sync_thumbs(&mut self) {
-        if let Some(service) = &mut self.thumbs {
-            for result in service.poll() {
-                if result.failed
-                    || result.width == 0
-                    || result.height == 0
-                    || result.rgba.is_empty()
-                {
-                    self.thumb_done.insert(result.id);
-                    continue;
+    fn pump_preview(&mut self, ctx: &egui::Context) {
+        let now_ms = (ctx.input(|i| i.time) * 1000.0) as u64;
+        let sel = self.runner.selected_id();
+        if sel != self.last_selection {
+            let changed = sel != self.last_selection;
+            self.last_selection = sel;
+            self.preview_gate.on_change(sel, now_ms);
+            if changed {
+                self.recompute_preview();
+            }
+        }
+        if sel.is_some()
+            && let Some(id) = self.preview_gate.tick(now_ms)
+        {
+            self.request_preview(id);
+        }
+    }
+
+    // ---------- thumbs ----------
+
+    fn pump_thumbs(&mut self, ctx: &egui::Context) {
+        let Some(svc) = &mut self.thumbs else {
+            return;
+        };
+        let _ = ctx;
+        for result in svc.poll() {
+            self.thumb_outstanding.remove(&result.id);
+            if result.failed || result.width == 0 || result.height == 0 || result.rgba.is_empty() {
+                self.thumb_done.insert(result.id);
+                if result.id & PREVIEW_HIGH != 0 {
+                    self.preview_loading = false;
                 }
-                let image = egui::ColorImage::from_rgba_unmultiplied(
-                    [result.width as usize, result.height as usize],
-                    &result.rgba,
-                );
+                continue;
+            }
+            let image = egui::ColorImage::from_rgba_unmultiplied(
+                [result.width as usize, result.height as usize],
+                &result.rgba,
+            );
+            if result.id & PREVIEW_HIGH != 0 {
+                let object_id = result.id ^ PREVIEW_HIGH;
+                if self.preview_item.as_ref().map(|p| p.object_id) == Some(object_id) {
+                    self.preview_texture = Some(self.egui_ctx.load_texture(
+                        format!("ps-preview-{object_id}"),
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
+                self.preview_loading = false;
+            } else {
                 let texture = self.egui_ctx.load_texture(
                     format!("ps-thumb-{}", result.id),
                     image,
@@ -360,241 +888,695 @@ impl App {
                 );
                 self.thumb_textures.insert(result.id, texture);
             }
-            // Request thumbs for hits that have neither texture nor terminal fail.
-            let mut requests: Vec<(u64, PathBuf, thumbs::ThumbKind, u32)> =
-                Vec::with_capacity(self.hits.len());
-            for hit in &self.hits {
-                if self.thumb_textures.contains_key(&hit.object_id)
-                    || self.thumb_done.contains(&hit.object_id)
-                {
-                    continue;
-                }
-                let path = PathBuf::from(&hit.path);
-                let kind = thumbs::ThumbKind::for_path(&path);
-                let side = match kind {
-                    thumbs::ThumbKind::Thumbnail => thumbs::DEFAULT_THUMB_SIZE,
-                    thumbs::ThumbKind::Icon => thumbs::DEFAULT_ICON_SIZE,
-                };
-                requests.push((hit.object_id, path, kind, side));
+        }
+
+        // Request row thumbs for the visible + overscan window (§30.2).
+        let budget = self.visible_rows_budget.saturating_add(6);
+        for hit in self.runner.hits().iter().take(budget) {
+            if self.thumb_textures.contains_key(&hit.object_id)
+                || self.thumb_done.contains(&hit.object_id)
+                || self.thumb_outstanding.contains(&hit.object_id)
+                || svc.in_flight(hit.object_id)
+            {
+                continue;
             }
-            for (id, path, kind, side) in requests {
-                // in_flight dedup: never re-queue an id the service is still
-                // processing across frames.
-                if !service.in_flight(id) {
-                    let _ = service.request(thumbs::ThumbRequest {
-                        id,
-                        path,
-                        kind,
-                        side,
-                    });
+            let path = PathBuf::from(&hit.path);
+            let kind = thumbs::ThumbKind::for_path(&path);
+            let side = match kind {
+                thumbs::ThumbKind::Thumbnail => thumbs::DEFAULT_THUMB_SIZE,
+                thumbs::ThumbKind::Icon => thumbs::DEFAULT_ICON_SIZE,
+            };
+            let req = thumbs::ThumbRequest {
+                id: hit.object_id,
+                path,
+                kind,
+                side,
+            };
+            if matches!(
+                svc.request(req),
+                thumbs::RequestOutcome::Accepted | thumbs::RequestOutcome::Duplicate
+            ) {
+                self.thumb_outstanding.insert(hit.object_id);
+            }
+        }
+    }
+
+    fn prune_thumbs(&mut self) {
+        let keep: HashSet<u64> = self.runner.hits().iter().map(|h| h.object_id).collect();
+        self.thumb_textures.retain(|id, _| keep.contains(id));
+        self.thumb_done
+            .retain(|id| keep.contains(id) || *id & PREVIEW_HIGH != 0);
+        // Outstanding row thumbs for dropped ids drain naturally; their
+        // results are dropped by the keep() check.
+    }
+
+    fn thumbs_busy(&self) -> bool {
+        !self.thumb_outstanding.is_empty()
+    }
+
+    // ---------- pumps ----------
+
+    fn pump_sys(&mut self) {
+        while let Ok(ev) = self.sys_rx.try_recv() {
+            match ev {
+                SystemEvent::Show | SystemEvent::TrayToggle => self.show_window(),
+                SystemEvent::Quit => {
+                    self.quit_requested = true;
+                    self.egui_ctx
+                        .send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
         }
     }
 
-    /// Prunes thumb assets not present in the current hit set (bounded by
-    /// top_k). Called when a fresh result set replaces the hits.
-    fn prune_thumbs(&mut self) {
-        let keep: HashSet<u64> = self.hits.iter().map(|h| h.object_id).collect();
-        self.thumb_textures.retain(|id, _| keep.contains(id));
-        self.thumb_done.retain(|id| keep.contains(id));
+    fn pump(&mut self, ctx: &egui::Context) {
+        self.pump_sys();
+        self.pump_ipc();
+        self.pump_thumbs(ctx);
+        self.pump_preview(ctx);
+    }
+
+    /// Periodic reconnect probe while the daemon is down (bounded).
+    fn reconnect_probe(&mut self) {
+        if self.reconnect_inflight {
+            return;
+        }
+        self.reconnect_inflight = true;
+        self.send_aux(
+            Pending::Ping,
+            Request::Ping {
+                client_version: "ps-gui".into(),
+            },
+        );
+    }
+
+    // ---------- keyboard ----------
+
+    fn handle_keys(&mut self, ui: &egui::Ui) {
+        let ctx = ui.ctx();
+        let _ = ctx;
+
+        if self.quick_look {
+            if ui.input(|i| i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Escape)) {
+                self.quick_look = false;
+                self.egui_ctx.request_repaint();
+            }
+            return;
+        }
+        if self.sources_open && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.sources_open = false;
+        }
+        if self.action_panel {
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.action_panel = false;
+            }
+            return;
+        }
+
+        let ctrl = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
+
+        if ctrl && ui.input(|i| i.key_pressed(egui::Key::K)) {
+            self.toggle_action_panel();
+            return;
+        }
+        if ctrl && ui.input(|i| i.key_pressed(egui::Key::L)) {
+            self.focus_search = true;
+            self.pending_select_all = true;
+            return;
+        }
+        if ctrl && ui.input(|i| i.key_pressed(egui::Key::C)) && self.selected_hit().is_some() {
+            self.copy_selected_path(ui.ctx());
+            return;
+        }
+        if ctrl && ui.input(|i| i.key_pressed(egui::Key::Enter)) && self.selected_hit().is_some() {
+            ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter));
+            self.reveal_selected();
+            return;
+        }
+
+        // Result navigation (Spotlight model: arrows stay out of the text
+        // caret while results exist; modifiers still select text).
+        if !self.runner.is_empty() {
+            if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown));
+                if let Some(idx) = self.runner.select_next() {
+                    self.scroll_target_row = Some(idx);
+                }
+                return;
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp));
+                if let Some(idx) = self.runner.select_prev() {
+                    self.scroll_target_row = Some(idx);
+                }
+                return;
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::Enter)) && self.selected_hit().is_some() {
+                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                self.open_selected();
+                return;
+            }
+            // Space = Quick Look only when the query is settled (§20); while
+            // composing a new query a space is a literal character.
+            if ui.input(|i| i.key_pressed(egui::Key::Space))
+                && self.selected_hit().is_some()
+                && !self.search_dirty
+            {
+                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space));
+                self.quick_look = true;
+                return;
+            }
+        }
+
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.action_panel {
+                self.action_panel = false;
+            } else if self.quick_look {
+                self.quick_look = false;
+            } else {
+                self.hide_window();
+            }
+        }
+    }
+
+    // ---------- render: shared header ----------
+
+    fn search_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let edit = egui::TextEdit::singleline(&mut self.query_draft)
+                .hint_text("搜索电脑上的任何内容…")
+                .font(egui::FontId::proportional(15.0))
+                .desired_width(ui.available_width() - 132.0);
+            let resp = ui.add(edit);
+            let typed = resp.changed();
+            if self.focus_search {
+                resp.request_focus();
+                self.focus_search = false;
+            }
+            if self.pending_select_all {
+                select_all_text(ui.ctx(), resp.id, self.query_draft.chars().count());
+                self.pending_select_all = false;
+            }
+            // Typing re-arms the debounced dispatch (single query state machine
+            // §46); the 50ms coalesce absorbs bursts of keystrokes.
+            if typed {
+                self.mark_search_dirty(false);
+            }
+            if ui.button("✕").on_hover_text("清空").clicked() {
+                self.query_draft.clear();
+                self.mark_search_dirty(true);
+            }
+            if ui.button("↗").on_hover_text("展开为 Full Search").clicked() {
+                self.set_workspace(Workspace::FullSearch);
+            }
+        });
+    }
+
+    fn filter_chips(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            for chip in filters::TYPE_FILTERS {
+                let selected = self.filters == chip;
+                if ui.selectable_label(selected, chip.label()).clicked() && !selected {
+                    self.filters = chip;
+                    self.mark_search_dirty(true);
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("来源").clicked() {
+                    self.sources_open = !self.sources_open;
+                    if self.sources_open {
+                        self.refresh_network();
+                    }
+                }
+                let (color, label) = self.connection_indicator();
+                let (r, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                ui.painter().circle_filled(r.center(), 4.0, color);
+                ui.label(
+                    egui::RichText::new(label)
+                        .size(11.0)
+                        .color(ui.visuals().weak_text_color()),
+                );
+                if self.error_line.is_some() && ui.button("!").on_hover_text("查看错误").clicked()
+                {
+                    self.error_line = None;
+                }
+            });
+        });
+    }
+
+    // ---------- render: results ----------
+
+    fn results_rows(&mut self, ui: &mut egui::Ui) {
+        let n = self.runner.len();
+        if n == 0 {
+            return;
+        }
+        let row_h = views::ROW_HEIGHT;
+        let mut actions: Vec<(usize, views::RowAction)> = Vec::new();
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show_rows(ui, row_h, n, |ui, range| {
+                for i in range {
+                    let hit = &self.runner.hits()[i];
+                    let selected = self.runner.selected_index() == Some(i);
+                    let texture = self.thumb_textures.get(&hit.object_id);
+                    if let Some(action) = views::result_row(ui, hit, texture, selected) {
+                        actions.push((i, action));
+                    }
+                    if selected {
+                        ui.scroll_to_rect(
+                            egui::Rect::from_min_size(
+                                egui::pos2(
+                                    ui.min_rect().left(),
+                                    ui.min_rect().top() + i as f32 * row_h,
+                                ),
+                                egui::vec2(ui.available_width(), row_h),
+                            ),
+                            None,
+                        );
+                    }
+                }
+            });
+        for action in actions {
+            match action {
+                (i, views::RowAction::Select) => {
+                    self.runner.select_index(i);
+                }
+                (i, views::RowAction::Open) => {
+                    self.runner.select_index(i);
+                    self.open_selected();
+                }
+            }
+        }
+    }
+
+    fn results_area(&mut self, ui: &mut egui::Ui) {
+        if self.runner.query().is_empty() {
+            ui.add_space(20.0);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    egui::RichText::new("输入关键词开始搜索")
+                        .size(13.0)
+                        .color(ui.visuals().weak_text_color()),
+                );
+            });
+            return;
+        }
+        if self.runner.is_empty() {
+            ui.add_space(20.0);
+            ui.vertical_centered(|ui| {
+                let text = if self.query_in_flight() {
+                    "正在搜索…"
+                } else {
+                    "没有匹配内容"
+                };
+                ui.label(
+                    egui::RichText::new(text)
+                        .size(13.0)
+                        .color(ui.visuals().weak_text_color()),
+                );
+            });
+            return;
+        }
+        let row_h = views::ROW_HEIGHT;
+        self.visible_rows_budget = (ui.available_height() / row_h).ceil().max(1.0) as usize;
+        self.results_rows(ui);
+    }
+
+    fn query_in_flight(&self) -> bool {
+        self.pending
+            .values()
+            .any(|p| matches!(p, Pending::Search { .. }))
+    }
+
+    // ---------- render: launcher ----------
+
+    fn render_launcher(&mut self, ui: &mut egui::Ui) {
+        let settings = ui.style().clone();
+        egui::CentralPanel::default()
+            .frame(egui::Frame::central_panel(&settings).inner_margin(egui::Margin::same(12)))
+            .show(ui, |ui| {
+                self.search_bar(ui);
+                ui.add_space(6.0);
+                self.filter_chips(ui);
+                ui.separator();
+                self.results_area(ui);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let mut hint =
+                        "↑↓ 选择 · Enter 打开 · Ctrl+Enter 显示位置 · Space 预览 · Ctrl+K 操作 · Esc 隐藏"
+                            .to_owned();
+                    if self.runner.frozen() && self.runner.phase() == RankState::Fused {
+                        hint.push_str(" · 已锁定本轮排序");
+                    }
+                    views::hint_label(ui, &hint, true);
+                });
+                self.overlays(ui.ctx());
+            });
+    }
+
+    // ---------- render: full search ----------
+
+    fn render_full(&mut self, ui: &mut egui::Ui) {
+        let settings = ui.style().clone();
+        egui::CentralPanel::default()
+            .frame(egui::Frame::central_panel(&settings).inner_margin(egui::Margin::same(12)))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("←").on_hover_text("返回 Quick Search").clicked() {
+                        self.set_workspace(Workspace::Launcher);
+                    }
+                    let edit = egui::TextEdit::singleline(&mut self.query_draft)
+                        .hint_text("搜索电脑上的任何内容…")
+                        .font(egui::FontId::proportional(15.0))
+                        .desired_width(ui.available_width() - 40.0);
+                    let resp = ui.add(edit);
+                    let typed = resp.changed();
+                    if self.focus_search {
+                        resp.request_focus();
+                        self.focus_search = false;
+                    }
+                    if self.pending_select_all {
+                        select_all_text(ui.ctx(), resp.id, self.query_draft.chars().count());
+                        self.pending_select_all = false;
+                    }
+                    if typed {
+                        self.mark_search_dirty(false);
+                    }
+                });
+                ui.add_space(6.0);
+                self.filter_chips(ui);
+                ui.separator();
+                ui.columns(2, |cols| {
+                    let ui = &mut cols[0];
+                    ui.strong("结果");
+                    ui.add_space(4.0);
+                    if !self.runner.query().is_empty() && !self.runner.is_empty() {
+                        self.visible_rows_budget =
+                            (ui.available_height() / views::ROW_HEIGHT).ceil().max(1.0) as usize;
+                        self.results_rows(ui);
+                    } else {
+                        ui.label("输入关键词开始搜索");
+                    }
+                    let ui = &mut cols[1];
+                    self.preview_panel(ui);
+                });
+                self.overlays(ui.ctx());
+            });
+    }
+
+    fn preview_panel(&mut self, ui: &mut egui::Ui) {
+        ui.strong("预览");
+        ui.add_space(4.0);
+        let Some(item) = &self.preview_item else {
+            ui.label(
+                egui::RichText::new("选择一条结果查看预览")
+                    .size(12.0)
+                    .color(ui.visuals().weak_text_color()),
+            );
+            return;
+        };
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new(&item.name).strong().size(15.0));
+        ui.label(
+            egui::RichText::new(views::kind_badge(&item.kind, &item.path))
+                .size(11.0)
+                .color(ui.visuals().weak_text_color()),
+        );
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new(&item.path).size(12.0));
+        if let Some(size) = item.size {
+            ui.label(
+                egui::RichText::new(format!("大小: {}", views::format_bytes(size))).size(12.0),
+            );
+        }
+        if let Some(ms) = item.mtime_ms {
+            ui.label(
+                egui::RichText::new(format!("修改: {}", views::format_date_ms(ms))).size(12.0),
+            );
+        }
+        ui.add_space(6.0);
+        if let Some(texture) = &self.preview_texture {
+            let available = ui.available_width().clamp(120.0, 420.0);
+            ui.add(
+                egui::Image::from_texture(texture)
+                    .fit_to_exact_size(egui::vec2(available, available * 0.66)),
+            );
+        } else if self.preview_loading {
+            ui.label(
+                egui::RichText::new("加载预览…")
+                    .size(12.0)
+                    .color(ui.visuals().weak_text_color()),
+            );
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.button("打开").clicked() {
+                self.open_selected();
+            }
+            if ui.button("显示位置").clicked() {
+                self.reveal_selected();
+            }
+            if ui.button("复制路径").clicked() {
+                self.copy_selected_path(ui.ctx());
+            }
+        });
+    }
+
+    // ---------- overlays ----------
+
+    fn overlays(&mut self, ctx: &egui::Context) {
+        if self.sources_open {
+            self.render_sources(ctx);
+        }
+        if self.action_panel {
+            self.render_action_panel(ctx);
+        }
+        if self.quick_look {
+            self.render_quick_look(ctx);
+        }
+        if let Some(err) = self.error_line.clone() {
+            egui::Window::new("注意")
+                .id(egui::Id::new("error-banner"))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -8.0))
+                .show(ctx, |ui| {
+                    ui.label(&err);
+                    if ui.button("知道了").clicked() {
+                        self.error_line = None;
+                    }
+                });
+        }
+    }
+
+    fn render_sources(&mut self, ctx: &egui::Context) {
+        let mut remove: Option<i64> = None;
+        let mut toggle: Option<(i64, bool)> = None;
+        let mut control: Option<IndexAction> = None;
+        egui::Window::new("来源 / Sources")
+            .id(egui::Id::new("sources"))
+            .collapsible(false)
+            .resizable(true)
+            .default_size([560.0, 420.0])
+            .show(ctx, |ui| {
+                if let Some(st) = &self.index_status {
+                    ui.label(format!(
+                        "对象 {} · 内容 {} · 待处理 {} · 重型任务 {}",
+                        st.object_docs, st.content_docs, st.pending_changes, st.heavy_pending
+                    ));
+                }
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .max_height(260.0)
+                    .show(ui, |ui| {
+                        if self.roots.is_empty() {
+                            ui.label("还没有配置任何搜索位置");
+                        }
+                        for root in &self.roots {
+                            ui.horizontal(|ui| {
+                                let mut enabled = root.enabled;
+                                if ui.checkbox(&mut enabled, "").changed()
+                                    && enabled != root.enabled
+                                {
+                                    toggle = Some((root.id, enabled));
+                                }
+                                ui.vertical(|ui| {
+                                    let title = if root.label.is_empty() {
+                                        &root.path
+                                    } else {
+                                        &root.label
+                                    };
+                                    ui.label(egui::RichText::new(title).strong());
+                                    ui.label(
+                                        egui::RichText::new(&root.path)
+                                            .size(11.0)
+                                            .color(ui.visuals().weak_text_color()),
+                                    );
+                                });
+                                if ui.small_button("移除").clicked() {
+                                    remove = Some(root.id);
+                                }
+                            });
+                        }
+                    });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("添加来源:");
+                    let edit = egui::TextEdit::singleline(&mut self.add_root_input)
+                        .hint_text("E:\\path\\to\\folder")
+                        .desired_width(280.0);
+                    let resp = ui.add(edit);
+                    let submit = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if ui.button("添加").clicked() || submit {
+                        let root = self.add_root_input.trim().to_owned();
+                        if !root.is_empty() {
+                            let label = root.rsplit(['\\', '/']).next().unwrap_or("").to_owned();
+                            self.send_aux(Pending::AddRoot, Request::AddRoot { root, label });
+                            self.add_root_input.clear();
+                        }
+                    }
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("暂停索引").clicked() {
+                        control = Some(IndexAction::Pause);
+                    }
+                    if ui.button("恢复索引").clicked() {
+                        control = Some(IndexAction::Resume);
+                    }
+                    if ui
+                        .button("全面重扫")
+                        .on_hover_text("丢弃每文件状态并重跑完整提取管线（重量级）")
+                        .clicked()
+                    {
+                        control = Some(IndexAction::RescanAll);
+                    }
+                });
+                ui.add_space(4.0);
+                views::hint_label(ui, "删除来源只移除索引，不删除原始文件", true);
+            });
+        if let Some(id) = remove {
+            self.send_aux(Pending::RemoveRoot { id }, Request::RemoveRoot { id });
+        }
+        if let Some((id, enabled)) = toggle {
+            self.send_aux(
+                Pending::SetRoot { id, enabled },
+                Request::SetRoot { id, enabled },
+            );
+        }
+        if let Some(action) = control {
+            self.send_aux(
+                Pending::IndexControl { action },
+                Request::IndexControl { action },
+            );
+        }
+    }
+
+    fn render_action_panel(&mut self, ctx: &egui::Context) {
+        egui::Window::new("操作")
+            .id(egui::Id::new("actions"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                if self.selected_hit().is_none() {
+                    ui.label("先选择一条结果");
+                } else {
+                    if ui.button("打开").clicked() {
+                        self.open_selected();
+                        self.action_panel = false;
+                    }
+                    if ui.button("显示位置 (Explorer)").clicked() {
+                        self.reveal_selected();
+                        self.action_panel = false;
+                    }
+                    if ui.button("复制路径").clicked() {
+                        self.copy_selected_path(ctx);
+                        self.action_panel = false;
+                    }
+                }
+                if ui.button("关闭").clicked() {
+                    self.action_panel = false;
+                }
+            });
+    }
+
+    fn render_quick_look(&mut self, ctx: &egui::Context) {
+        if self.preview_item.is_none() {
+            // No metadata bound yet (e.g. Space pressed before pump settled).
+            self.recompute_preview();
+        }
+        if let Some(item) = self.preview_item.clone() {
+            self.render_quick_look_item(ctx, item);
+        }
+    }
+
+    fn render_quick_look_item(&mut self, ctx: &egui::Context, item: PreviewItem) {
+        egui::Window::new("Quick Look")
+            .id(egui::Id::new("quicklook"))
+            .collapsible(false)
+            .resizable(false)
+            .default_size([620.0, 460.0])
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new(&item.name).strong().size(15.0));
+                ui.label(
+                    egui::RichText::new(&item.path)
+                        .size(11.0)
+                        .color(ui.visuals().weak_text_color()),
+                );
+                ui.add_space(6.0);
+                if let Some(texture) = &self.preview_texture {
+                    let avail = ui.available_width().min(560.0);
+                    ui.add(
+                        egui::Image::from_texture(texture)
+                            .fit_to_exact_size(egui::vec2(avail, 320.0)),
+                    );
+                } else if self.preview_loading {
+                    ui.label("加载预览…");
+                } else if filters::is_image_path(&item.path) {
+                    ui.label("图片预览未就绪，请再次选择该结果");
+                } else {
+                    ui.label("该类型暂无富预览（v0.1 为基础元数据预览）");
+                }
+                ui.add_space(6.0);
+                views::hint_label(ui, "Space / Esc 关闭", true);
+            });
     }
 }
 
 impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.pump(ctx);
+        if self.query_in_flight() {
+            ctx.request_repaint_after(Duration::from_millis(20));
+        }
+        if self.thumbs_busy() {
+            ctx.request_repaint_after(THUMB_POLL);
+        }
+        if self.backend_down {
+            ctx.request_repaint_after(RECONNECT_POLL);
+            self.reconnect_probe();
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        ctx.request_repaint_after(std::time::Duration::from_millis(50));
-        self.poll_tray();
-        self.poll_hotkey();
-
-        // Close-to-tray (§38D.5): intercept the X button every frame —
-        // the window hides, the process stays resident with its tray
-        // glyph as the visible "alive" indicator; the tray Quit menu is
-        // the only real exit.
-        if ctx.input(|i| i.viewport().close_requested()) {
-            if self.quit_requested {
-                // fall through: the close completes, the app exits
-            } else {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            }
+        // Close-to-tray (§38D.5): X hides instead of quitting; the tray
+        // Quit menu is the only real exit.
+        if ui.input(|i| i.viewport().close_requested()) && !self.quit_requested {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
-
-        while let Ok(response) = self.response_rx.try_recv() {
-            match response {
-                Response::SearchFound { generation, hits } => {
-                    self.hits = hits;
-                    self.prune_thumbs();
-                    self.sync_thumbs();
-                    self.status_text = format!("generation {generation}: {} hits", self.hits.len());
-                }
-                Response::ScanDone { files, root } => {
-                    self.status_text = format!("scan done: {files} files under {root}");
-                }
-                Response::NoteStored { id } => {
-                    self.status_text = format!("note #{id} stored");
-                }
-                Response::ContentGroupList { .. } => {
-                    // No content-group UI yet (GUI backlog); acknowledge so
-                    // a forwarded reply never panics the response pump.
-                    self.status_text = "content groups listed".to_owned();
-                }
-                Response::Error { message } => {
-                    self.status_text = format!("error: {message}");
-                }
-                Response::Pong { server_version, .. } => {
-                    self.status_text = format!("daemon version {server_version}");
-                }
-                Response::Status {
-                    server_version,
-                    uptime_ms,
-                } => {
-                    self.status_text = format!("{server_version} up {uptime_ms} ms");
-                }
-                Response::Bye => {
-                    self.status_text = "daemon stopping…".into();
-                }
-                Response::Ack { message } => {
-                    self.status_text = format!("ack: {message}");
-                }
-                Response::RootList { roots } => {
-                    self.status_text = format!("{} roots configured", roots.len());
-                }
-                Response::IndexInfo { status } => {
-                    self.status_text = format!(
-                        "index: {} object docs, {} content docs, paused={}",
-                        status.object_docs, status.content_docs, status.paused
-                    );
-                }
-                // GUI never requests duplicates; workers ignore the answer
-                Response::DuplicateList { .. } => {}
-                Response::SimilarList { .. } => {}
-                Response::PhotoSimilarList { .. } => {}
-                Response::PhotoDupesList { .. } => {}
-                Response::VideoSimilarList { .. } => {}
-                // GUI asks plain Search (single terminal frame); the
-                // streaming wire variant (ADR-IPC-WIRE-002) has no GUI
-                // surface yet — accept and ignore to stay exhaustive.
-                Response::StreamBatch { .. } => {}
-                Response::PreviewPath { .. } => {}
-                Response::PhotoMetadataList { .. } => {}
-                Response::CapabilitiesList { .. } => {}
-                Response::SearchPageFound { .. } => {}
-                // Batch 4C-v1 directory rows have no GUI surface yet (the
-                // CLI is the current consumer) — accept and ignore to stay
-                // exhaustive.
-                Response::HierarchyDirList { .. } => {}
-            }
+        self.handle_keys(ui);
+        match self.workspace {
+            Workspace::Launcher => self.render_launcher(ui),
+            Workspace::FullSearch => self.render_full(ui),
         }
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.heading("Personal Search Engine");
-            ui.horizontal(|ui| {
-                if ui.button("Ping").clicked() {
-                    self.send(Request::Ping {
-                        client_version: "gui".into(),
-                    });
-                }
-                if ui.button("Status").clicked() {
-                    self.send(Request::Status);
-                }
-                ui.label(&self.status_text);
-            });
-            ui.separator();
-            ui.heading("Search");
-            ui.horizontal(|ui| {
-                ui.add_sized(
-                    [ui.available_width() - 120.0, 24.0],
-                    egui::TextEdit::singleline(&mut self.query)
-                        .hint_text("query (CJK/prefix/phrase ok)"),
-                );
-                let submit =
-                    ui.button("Search").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if submit && !self.query.is_empty() {
-                    let query = self.query.clone();
-                    let top_k = self.top_k;
-                    self.send(Request::Search { query, top_k });
-                }
-            });
-            ui.add(egui::Slider::new(&mut self.top_k, 1..=200).text("top_k"));
-            ui.separator();
-            let mut reveal_request: Option<String> = None;
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                for hit in &self.hits {
-                    ui.horizontal(|ui| {
-                        // File icon / thumbnail (doc §74); placeholder box
-                        // while pending or missing. 20px keeps rows compact.
-                        match self.thumb_textures.get(&hit.object_id) {
-                            Some(texture) => {
-                                ui.add(egui::Image::from_texture(texture).max_size(egui::vec2(20.0, 20.0)));
-                            }
-                            None => {
-                                let (rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(20.0, 20.0),
-                                    egui::Sense::hover(),
-                                );
-                                ui.painter().rect_filled(
-                                    rect,
-                                    egui::CornerRadius::same(3),
-                                    egui::Color32::from_gray(if self.thumb_done.contains(&hit.object_id) { 60 } else { 90 }),
-                                );
-                            }
-                        }
-                        ui.monospace(format!("[{:.3}] {}  {}", hit.score, hit.kind, hit.name));
-                        if ui.small_button("Reveal").clicked() {
-                            reveal_request = Some(hit.path.clone());
-                        }
-                    });
-                    ui.monospace(format!("        {}", hit.path));
-                }
-            });
-            if let Some(path) = reveal_request {
-                self.reveal(path);
-            }
-            ui.separator();
-            ui.heading("Add Note");
-            ui.add_sized(
-                [400.0, 20.0],
-                egui::TextEdit::singleline(&mut self.note_title),
-            );
-            egui::TextEdit::multiline(&mut self.note_body)
-                .desired_rows(3)
-                .desired_width(560.0)
-                .show(ui);
-            if ui.button("Add Note").clicked() && !self.note_title.is_empty() {
-                let title = self.note_title.clone();
-                let body = self.note_body.clone();
-                self.send(Request::PutNote { title, body });
-            }
-            ui.separator();
-            ui.heading("Scan Directory");
-            ui.horizontal(|ui| {
-                let editor =
-                    egui::TextEdit::singleline(&mut self.scan_root).hint_text("D:/path/to/scan");
-                if ui.add_sized([400.0, 20.0], editor).lost_focus()
-                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                {
-                    let root = self.scan_root.clone();
-                    if !root.is_empty() {
-                        self.send(Request::ScanRoot { root });
-                    }
-                }
-                if ui.button("Scan").clicked() {
-                    let root = self.scan_root.clone();
-                    if !root.is_empty() {
-                        self.send(Request::ScanRoot { root });
-                    }
-                }
-                if ui
-                    .button("Rescan all (re-extract)")
-                    .on_hover_text("Drop cached per-file state and re-run the full extraction pipeline on every root (test lever).")
-                    .clicked()
-                {
-                    self.send(Request::IndexControl {
-                        action: ps_ipc::IndexAction::RescanAll,
-                    });
-                }
-            });
-        });
+        self.maybe_dispatch_search();
+        self.update_title();
     }
 }
