@@ -481,6 +481,10 @@ impl eframe::App for App {
                 Response::PhotoMetadataList { .. } => {}
                 Response::CapabilitiesList { .. } => {}
                 Response::SearchPageFound { .. } => {}
+                // Batch 4C-v1 directory rows have no GUI surface yet (the
+                // CLI is the current consumer) — accept and ignore to stay
+                // exhaustive.
+                Response::HierarchyDirList { .. } => {}
             }
         }
         egui::CentralPanel::default().show(ui, |ui| {

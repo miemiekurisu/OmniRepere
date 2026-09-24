@@ -450,6 +450,11 @@ mod tests {
                 token,
                 hits: vec![],
             },
+            Request::HierarchyDirs { query, .. } => Response::HierarchyDirList {
+                generation: 0,
+                query,
+                dirs: vec![],
+            },
         }
     }
 

@@ -87,6 +87,32 @@ enum Command {
         #[arg(long, default_value_t = 10)]
         top_k: usize,
     },
+    /// Retrieval-quality evaluation (doc 附录 B.2 step 2): score the
+    /// ps-eval judgment set against an already-indexed data dir. Prints
+    /// P@k / Recall@k / MRR / nDCG per query and per judgment class, plus
+    /// query latency percentiles; `--json` writes the ranking-profile-v1
+    /// document (B.2 step 4). Read-only.
+    QueryEval {
+        /// Engine data directory (must already contain an indexed state).
+        #[arg(long)]
+        data_dir: std::path::PathBuf,
+        /// Primary scoring window (1..=IPC Top-K ceiling); defaults to 20.
+        #[arg(long, default_value_t = 20)]
+        k: usize,
+        /// Rows fetched per query and the second Recall window
+        /// (Recall@depth). Must be >= --k; defaults to 50.
+        #[arg(long, default_value_t = 50)]
+        depth: usize,
+        /// Untimed queries per judgment before measurement.
+        #[arg(long, default_value_t = 3)]
+        warmup: usize,
+        /// Timed repetitions per judgment (1..=IPC Top-K ceiling).
+        #[arg(long, default_value_t = 10)]
+        repeats: usize,
+        /// Write the ranking-profile-v1 JSON document here.
+        #[arg(long)]
+        json: Option<std::path::PathBuf>,
+    },
 }
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug)]
@@ -160,6 +186,7 @@ fn handler_single(request: Request) -> ps_ipc::Response {
         | Request::BackupBusiness { .. }
         | Request::RestoreBusiness { .. }
         | Request::ContentGroup { .. }
+        | Request::HierarchyDirs { .. }
         | Request::IndexStatus => ps_ipc::Response::Error {
             message: String::from("unsupported for bench"),
         },
@@ -596,6 +623,14 @@ fn main() -> anyhow::Result<()> {
             queries,
             top_k,
         } => run_search(&data_dir, &queries, top_k),
+        Command::QueryEval {
+            data_dir,
+            k,
+            depth,
+            warmup,
+            repeats,
+            json,
+        } => run_query_eval(&data_dir, k, depth, warmup, repeats, json.as_deref()),
     }
 }
 
@@ -631,6 +666,165 @@ fn run_search(data_dir: &std::path::Path, queries: &[String], top_k: usize) -> a
             }
             other => println!("search query={query:?} unexpected={other:?}"),
         }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// QueryEval scenario: retrieval quality over the judgment set (B.2 step 2/4)
+// ---------------------------------------------------------------------------
+
+/// Judgment identity is the fixture basename on both sides of the wire —
+/// `ps-eval` stores basenames in `Judgment::relevant`, and the A.5.5 UAT
+/// gate matches the same way (crates/ps-uat/tests/eval_scenarios.rs). One
+/// helper so the two can never drift apart silently.
+fn ranked_basenames(hits: &[ps_ipc::SearchHit]) -> Vec<String> {
+    hits.iter()
+        .map(|hit| {
+            std::path::Path::new(&hit.path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect()
+}
+
+fn run_query_eval(
+    data_dir: &std::path::Path,
+    k: usize,
+    depth: usize,
+    warmup: usize,
+    repeats: usize,
+    json: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
+    // Every knob is validated BEFORE it reaches a `with_capacity`, so a
+    // hostile flag cannot steer an allocation (AGENTS §26).
+    let ceiling = ps_ipc::MAX_TOP_K;
+    anyhow::ensure!(
+        (1..=ceiling).contains(&k),
+        "--k must be 1..={ceiling}, got {k}"
+    );
+    anyhow::ensure!(
+        (k..=ceiling).contains(&depth),
+        "--depth must be --k..={ceiling}, got {depth} (k={k})"
+    );
+    anyhow::ensure!(
+        (1..=ceiling).contains(&repeats),
+        "--repeats must be 1..={ceiling}, got {repeats}"
+    );
+    anyhow::ensure!(
+        warmup <= ceiling,
+        "--warmup must be 0..={ceiling}, got {warmup}"
+    );
+
+    let engine =
+        ps_engine::Engine::open(data_dir).map_err(|e| anyhow::anyhow!("engine open: {e}"))?;
+    let case = ps_eval::judgment_set_v1();
+    let mut profiled: Vec<ps_eval::ProfiledQuery> = Vec::with_capacity(case.judgments.len());
+
+    for judgment in &case.judgments {
+        let request = || ps_ipc::Request::Search {
+            query: judgment.query.to_owned(),
+            top_k: depth,
+        };
+        for _ in 0..warmup {
+            // Warmup answers are discarded on purpose: they exist to load
+            // the reader/caches, not to enter the sample.
+            let _ = engine.handle(request());
+        }
+        let mut samples_us: Vec<u128> = Vec::with_capacity(repeats);
+        let mut ranked: Vec<String> = Vec::new();
+        for round in 0..repeats {
+            let started = Instant::now();
+            let response = engine.handle(request());
+            samples_us.push(started.elapsed().as_micros());
+            match response {
+                ps_ipc::Response::SearchFound { hits, .. } => {
+                    let ids = ranked_basenames(&hits);
+                    if round == 0 {
+                        ranked = ids;
+                    } else {
+                        // Averaging metrics over two index snapshots would
+                        // be meaningless, so refuse instead of blending.
+                        anyhow::ensure!(
+                            ids == ranked,
+                            "ranking for {:?} moved between repetitions \
+                             ({ranked:?} != {ids:?}); wait for the index to \
+                             converge before measuring",
+                            judgment.query
+                        );
+                    }
+                }
+                ps_ipc::Response::Error { message } => {
+                    anyhow::bail!("query {:?} rejected: {message}", judgment.query)
+                }
+                other => anyhow::bail!("query {:?} unexpected response {other:?}", judgment.query),
+            }
+        }
+        profiled.push(ps_eval::ProfiledQuery {
+            query: judgment.query.to_owned(),
+            ranked,
+            samples_us,
+        });
+    }
+
+    let profile = ps_eval::RankingProfile::build(&case, &profiled, k);
+    let recall_wide = profile.recall_at(&case, &profiled, depth);
+    // Borrowed, not moved: `profile` is still needed for the per-query rows
+    // and the JSON serialisation below.
+    let overall = &profile.report;
+    let latency = profile.overall;
+
+    println!(
+        "query-eval judgments={} k={k} depth={depth} warmup={warmup} repeats={repeats}",
+        case.judgments.len()
+    );
+    for row in &profile.per_query {
+        println!(
+            "  query={:?} class={:<14} returned={:<3} P@k={:.3} R@k={:.3} MRR={:.3} nDCG={:.3} p50={:.3}ms p95={:.3}ms p99={:.3}ms",
+            row.eval.query,
+            row.eval.class,
+            row.eval.ranked.len(),
+            row.eval.precision,
+            row.eval.recall,
+            row.eval.mrr,
+            row.eval.ndcg,
+            row.latency.p50_us as f64 / 1000.0,
+            row.latency.p95_us as f64 / 1000.0,
+            row.latency.p99_us as f64 / 1000.0,
+        );
+    }
+    println!("  class profile:");
+    for class in &profile.by_class {
+        println!(
+            "    {:<14} queries={:<2} P@k={:.3} R@k={:.3} MRR={:.3} nDCG={:.3}",
+            class.class, class.queries, class.precision, class.recall, class.mrr, class.ndcg
+        );
+    }
+    println!(
+        "  overall P@{k}={:.3} R@{k}={:.3} R@{depth}={:.3} MRR={:.3} nDCG={:.3}",
+        overall.avg_precision(),
+        overall.avg_recall(),
+        recall_wide,
+        overall.avg_mrr(),
+        overall.avg_ndcg()
+    );
+    println!(
+        "  latency n={} min={min_us}us p50={}us p95={}us p99={}us max={max_us}us mean={}us",
+        latency.samples,
+        latency.p50_us,
+        latency.p95_us,
+        latency.p99_us,
+        latency.mean_us,
+        min_us = latency.min_us,
+        max_us = latency.max_us,
+    );
+
+    if let Some(path) = json {
+        std::fs::write(path, profile.to_json())
+            .with_context(|| format!("write ranking profile {}", path.display()))?;
+        println!("  ranking-profile-v1 written {}", path.display());
     }
     Ok(())
 }

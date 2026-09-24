@@ -113,6 +113,7 @@ fn should_serve_locally(request: &Request) -> bool {
             | Request::VideoSimilar { .. }
             | Request::PhotoPreview { .. }
             | Request::PhotoMetadataSearch { .. }
+            | Request::HierarchyDirs { .. }
     )
 }
 
@@ -272,6 +273,10 @@ mod tests {
                 sharpness_max: None,
                 exposure_min: None,
                 exposure_max: None,
+                top_k: 1,
+            },
+            Request::HierarchyDirs {
+                query: "query".into(),
                 top_k: 1,
             },
         ];

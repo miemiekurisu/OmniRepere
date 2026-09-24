@@ -19,7 +19,10 @@ pub const PROTOCOL_MAJOR: u16 = 0;
 /// generation publication, GP-1) as additive trailing serde-default fields.
 /// Major stays 0: older clients decode the frame payload prefix and ignore
 /// the trailing fields (ADR-IPC-WIRE-003).
-pub const PROTOCOL_MINOR: u16 = 10;
+/// v11: adds the Batch 4C-v1 directory-aggregation family
+/// (`MSG_HIERARCHY_DIRS` / `MSG_HIERARCHY_DIR_LIST`). Major stays 0: every
+/// pre-existing message keeps its frame semantics.
+pub const PROTOCOL_MINOR: u16 = 11;
 
 const SIZE_PREFIX_LEN: usize = 4;
 const SIZE_MAJOR_MINOR: usize = 4;
@@ -261,8 +264,13 @@ mod tests {
     // format (§8.3.1 little-endian contract). A header-layout change
     // requires an ADR-IPC-WIRE entry and a protocol_major bump; message
     // family additions (ADR-IPC-WIRE-002/003, streaming search, generation
-    // publication) bump minor in place — only the minor value byte moves,
-    // the header layout itself is unchanged.
+    // publication, directory aggregation) bump minor in place — only the
+    // minor value byte moves, the header layout itself is unchanged.
+    //
+    // Minor byte tracks `PROTOCOL_MINOR` (reviewed by hand, §44): v10 added
+    // cross-process generation publication, v11 the Batch 4C-v1 directory
+    // family. Only byte 6 changed; every other byte and the whole header
+    // layout are frozen.
     #[test]
     fn golden_wire_vector_header_bytes() {
         let mut buf = Vec::new();
@@ -272,7 +280,7 @@ mod tests {
             vec![
                 b'P', b'S', b'I', b'P', // magic
                 0x00, 0x00, // protocol_major = 0, little-endian
-                0x0A, 0x00, // protocol_minor = 10 (v10: generation publication), LE
+                0x0B, 0x00, // protocol_minor = 11 (v11: 4C-v1 directory family), LE
                 0x01, 0x00, // message_type = 1 (PING), little-endian
                 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // request_id, LE
                 0x02, 0x00, 0x00, 0x00, // payload_length = 2, LE

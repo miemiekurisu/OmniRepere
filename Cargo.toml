@@ -67,6 +67,7 @@ ps-model = { path = "crates/ps-model" }
 ps-vectors = { path = "crates/ps-vectors" }
 ps-search = { path = "crates/ps-search" }
 ps-fs = { path = "crates/ps-fs" }
+ps-eval = { path = "crates/ps-eval" }
 
 # Vendored tantivy with a Windows persist-retry patch on the single
 # mmap atomic_write funnel (third_party/tantivy-0.26.1): MoveFileExW

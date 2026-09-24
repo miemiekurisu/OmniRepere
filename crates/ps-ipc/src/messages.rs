@@ -63,6 +63,10 @@ pub const MSG_SEARCH_PAGE: u16 = 54;
 pub const MSG_SEARCH_PAGE_FOUND: u16 = 55;
 pub const MSG_CONTENT_GROUP: u16 = 56;
 pub const MSG_CONTENT_GROUP_LIST: u16 = 57;
+/// Batch 4C-v1: directory-level aggregation of one fused query.
+pub const MSG_HIERARCHY_DIRS: u16 = 58;
+/// Reply rows for [`Request::HierarchyDirs`].
+pub const MSG_HIERARCHY_DIR_LIST: u16 = 59;
 
 /// Hard cursor ceiling for paged search (§7A.2 bounded queries): deeper
 /// offset pages must be narrowed by filters, not walked blindly.
@@ -416,6 +420,32 @@ pub enum Request {
         token: [u8; 32],
         top_k: usize,
     },
+    /// Batch 4C-v1 hierarchical view (doc Batch 4C): aggregate one fused
+    /// query by parent directory, answering "which folders hold the
+    /// strongest evidence" without a separate index. Read-only search
+    /// family: same query bounds and the same fetch envelope as
+    /// [`Request::Search`]. `top_k` bounds BOTH the child hits that are
+    /// aggregated (the Search fetch window) and the number of returned
+    /// directory rows — so the rows describe that window, not the whole
+    /// corpus: a folder whose children all rank below the window cannot
+    /// appear, by design (v1 keeps one bounded fetch per query).
+    HierarchyDirs {
+        query: String,
+        top_k: usize,
+    },
+}
+
+/// One directory row of [`Response::HierarchyDirList`]: the strongest child
+/// evidence under that directory plus how many hits fell into the window.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HierarchyDir {
+    /// Parent directory of the aggregated hits (display projection;
+    /// identity stays on object ids, doc §34).
+    pub path: String,
+    /// Highest child score inside this directory.
+    pub max_score: f64,
+    /// Child hits inside the queried window (bounded by `top_k`).
+    pub hits: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -516,6 +546,12 @@ pub enum Response {
         token: [u8; 32],
         hits: Vec<SearchHit>,
     },
+    /// Directory rows for [`Request::HierarchyDirs`].
+    HierarchyDirList {
+        generation: u64,
+        query: String,
+        dirs: Vec<HierarchyDir>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -572,7 +608,9 @@ impl Request {
                 }
                 Ok(())
             }
-            Request::Search { query, top_k } | Request::StreamSearch { query, top_k } => {
+            Request::Search { query, top_k }
+            | Request::StreamSearch { query, top_k }
+            | Request::HierarchyDirs { query, top_k } => {
                 if query.is_empty() {
                     return Err(EmptyQuery);
                 }
@@ -942,6 +980,7 @@ pub fn message_type_of_request(request: &Request) -> u16 {
         Request::CancelSearch { .. } => MSG_CANCEL_SEARCH,
         Request::SearchPage { .. } => MSG_SEARCH_PAGE,
         Request::ContentGroup { .. } => MSG_CONTENT_GROUP,
+        Request::HierarchyDirs { .. } => MSG_HIERARCHY_DIRS,
     }
 }
 
@@ -968,6 +1007,7 @@ pub fn message_type_of_response(response: &Response) -> u16 {
         Response::PhotoMetadataList { .. } => MSG_PHOTO_METADATA_LIST,
         Response::CapabilitiesList { .. } => MSG_CAPABILITIES_LIST,
         Response::ContentGroupList { .. } => MSG_CONTENT_GROUP_LIST,
+        Response::HierarchyDirList { .. } => MSG_HIERARCHY_DIR_LIST,
     }
 }
 
@@ -1002,6 +1042,7 @@ pub fn expected_response_type(request: &Request) -> u16 {
         Request::Capabilities => MSG_CAPABILITIES_LIST,
         Request::CancelSearch { .. } => MSG_ACK,
         Request::ContentGroup { .. } => MSG_CONTENT_GROUP_LIST,
+        Request::HierarchyDirs { .. } => MSG_HIERARCHY_DIR_LIST,
         Request::PutCollection { .. }
         | Request::DeleteCollection { .. }
         | Request::PutSchedule { .. }
@@ -1610,10 +1651,32 @@ mod tests {
     #[test]
     fn new_message_types_are_distinct_stable_values() {
         for (left, right) in
-            (MSG_PING..=MSG_CONTENT_GROUP_LIST).zip((MSG_PING + 1)..=MSG_CONTENT_GROUP_LIST)
+            (MSG_PING..=MSG_HIERARCHY_DIR_LIST).zip((MSG_PING + 1)..=MSG_HIERARCHY_DIR_LIST)
         {
             assert_ne!(left, right);
         }
+        assert_eq!(
+            message_type_of_request(&Request::HierarchyDirs {
+                query: "q".into(),
+                top_k: 1
+            }),
+            MSG_HIERARCHY_DIRS
+        );
+        assert_eq!(
+            expected_response_type(&Request::HierarchyDirs {
+                query: "q".into(),
+                top_k: 1
+            }),
+            MSG_HIERARCHY_DIR_LIST
+        );
+        assert_eq!(
+            message_type_of_response(&Response::HierarchyDirList {
+                generation: 0,
+                query: "q".into(),
+                dirs: Vec::new()
+            }),
+            MSG_HIERARCHY_DIR_LIST
+        );
         assert_eq!(
             message_type_of_request(&Request::ContentGroup {
                 token: [0; 32],
@@ -2365,5 +2428,115 @@ mod tests {
             top_k: 2,
         };
         assert_eq!(point_band.validate(), Ok(()));
+    }
+
+    /// Batch 4C-v1: the directory-aggregation family shares the Search
+    /// validation contract (§6.5 Boundary±1 on both bounds) and must
+    /// survive the postcard wire in both directions.
+    #[test]
+    fn hierarchy_dirs_wire_and_query_topk_boundaries() {
+        let req = Request::HierarchyDirs {
+            query: "斑马 照片".into(),
+            top_k: 10,
+        };
+        assert_eq!(message_type_of_request(&req), MSG_HIERARCHY_DIRS);
+        assert_eq!(expected_response_type(&req), MSG_HIERARCHY_DIR_LIST);
+        assert_eq!(req.validate(), Ok(()));
+
+        // Empty query is rejected exactly like Search.
+        assert!(matches!(
+            Request::HierarchyDirs {
+                query: String::new(),
+                top_k: 1
+            }
+            .validate(),
+            Err(RequestValidationError::EmptyQuery)
+        ));
+
+        // Query length Boundary±1 around MAX_QUERY_LEN.
+        let at_limit = "q".repeat(MAX_QUERY_LEN);
+        assert_eq!(
+            Request::HierarchyDirs {
+                query: "q".repeat(MAX_QUERY_LEN - 1),
+                top_k: 1
+            }
+            .validate(),
+            Ok(()),
+            "one below the query ceiling is legal"
+        );
+        assert_eq!(
+            Request::HierarchyDirs {
+                query: at_limit.clone(),
+                top_k: 1
+            }
+            .validate(),
+            Ok(()),
+            "exactly at the query ceiling is legal"
+        );
+        assert!(matches!(
+            Request::HierarchyDirs {
+                query: format!("{at_limit}x"),
+                top_k: 1
+            }
+            .validate(),
+            Err(RequestValidationError::QueryTooLong(len)) if len == MAX_QUERY_LEN + 1
+        ));
+
+        // Top-K Boundary±1 around the ceiling, plus the zero floor.
+        assert!(matches!(
+            Request::HierarchyDirs {
+                query: "q".into(),
+                top_k: 0
+            }
+            .validate(),
+            Err(RequestValidationError::TopKTooLarge(0))
+        ));
+        assert_eq!(
+            Request::HierarchyDirs {
+                query: "q".into(),
+                top_k: MAX_TOP_K - 1
+            }
+            .validate(),
+            Ok(())
+        );
+        assert_eq!(
+            Request::HierarchyDirs {
+                query: "q".into(),
+                top_k: MAX_TOP_K
+            }
+            .validate(),
+            Ok(())
+        );
+        assert!(matches!(
+            Request::HierarchyDirs {
+                query: "q".into(),
+                top_k: MAX_TOP_K + 1
+            }
+            .validate(),
+            Err(RequestValidationError::TopKTooLarge(value)) if value == MAX_TOP_K + 1
+        ));
+
+        let bytes = postcard::to_allocvec(&req).unwrap();
+        assert_eq!(postcard::from_bytes::<Request>(&bytes).unwrap(), req);
+
+        let resp = Response::HierarchyDirList {
+            generation: 9,
+            query: "斑马".into(),
+            dirs: vec![
+                HierarchyDir {
+                    path: "/照片/二〇二四".into(),
+                    max_score: 0.875,
+                    hits: 3,
+                },
+                HierarchyDir {
+                    path: String::new(),
+                    max_score: f64::MAX,
+                    hits: u32::MAX,
+                },
+            ],
+        };
+        assert_eq!(message_type_of_response(&resp), MSG_HIERARCHY_DIR_LIST);
+        let bytes = postcard::to_allocvec(&resp).unwrap();
+        assert_eq!(postcard::from_bytes::<Response>(&bytes).unwrap(), resp);
     }
 }

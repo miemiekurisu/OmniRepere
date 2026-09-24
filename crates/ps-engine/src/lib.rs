@@ -15,8 +15,8 @@ use std::time::Instant;
 use ps_fs::{ChangeSource, UsnCursor, WatchEventKind as FsWatchEventKind, WatchMode};
 
 use ps_ipc::{
-    IndexAction, IndexStatus, PROTOCOL_MAJOR, PROTOCOL_MINOR, Request, Response, RootInfo,
-    RootStatus, SearchFilter, SearchHit,
+    HierarchyDir, IndexAction, IndexStatus, PROTOCOL_MAJOR, PROTOCOL_MINOR, Request, Response,
+    RootInfo, RootStatus, SearchFilter, SearchHit,
 };
 use ps_model::TextEmbedder as _;
 use ps_search::backend::{FieldFilter, MAX_BATCH_OPS};
@@ -1563,6 +1563,7 @@ impl Engine {
             "cancel",
             "cursor",
             "fuzzy",
+            "hierarchy-dirs",
         ]
     }
 
@@ -3056,17 +3057,18 @@ impl Engine {
     /// Batch 4C-v1 hierarchical view (doc Batch 4C): aggregate a normal
     /// fused query by parent directory so "where is the evidence dense"
     /// is answerable without a separate index. Same governor/cancel
-    /// discipline as `search_with_cancel`; no extra IPC surface until a
-    /// consumer (GUI) needs one.
+    /// discipline as `search_with_cancel`, and reports the same search
+    /// generation so a client can tell which index snapshot the rows
+    /// describe. Reaches clients through `Request::HierarchyDirs`.
     pub fn hierarchical_dirs_with_cancel(
         &self,
         query: &str,
         top_k: usize,
         cancel: Option<&Arc<AtomicBool>>,
-    ) -> Result<Vec<hierarchy::DirAggregate>, String> {
-        let (_, hits) = self.search_with_cancel(query, top_k, cancel)?;
+    ) -> Result<(u64, Vec<hierarchy::DirAggregate>), String> {
+        let (generation, hits) = self.search_with_cancel(query, top_k, cancel)?;
         let input: Vec<(String, f64)> = hits.into_iter().map(|hit| (hit.path, hit.score)).collect();
-        Ok(hierarchy::aggregate_by_directory(&input, top_k))
+        Ok((generation, hierarchy::aggregate_by_directory(&input, top_k)))
     }
 
     /// Batch 4C-v2: aggregate a fused query by business entity (Book /
@@ -3091,6 +3093,7 @@ impl Engine {
         top_k: usize,
     ) -> Result<Vec<hierarchy::DirAggregate>, String> {
         self.hierarchical_dirs_with_cancel(query, top_k, None)
+            .map(|(_generation, dirs)| dirs)
     }
 
     /// Structured file-search path. Empty filters preserve the normal fused
@@ -4877,7 +4880,9 @@ impl Engine {
                     Err(e) => Response::Error { message: e },
                 }]
             }
-            Request::SearchFiltered { .. } | Request::SearchPage { .. } => {
+            Request::SearchFiltered { .. }
+            | Request::SearchPage { .. }
+            | Request::HierarchyDirs { .. } => {
                 let Some(token) = self.begin_search_token(request_id) else {
                     return vec![Response::Error {
                         message: format!("too many active searches (max {MAX_ACTIVE_SEARCHES})"),
@@ -5026,6 +5031,23 @@ impl Engine {
                 },
                 Err(e) => Response::Error { message: e },
             },
+            Request::HierarchyDirs { query, top_k } => {
+                match self.hierarchical_dirs_with_cancel(&query, top_k, cancel) {
+                    Ok((generation, dirs)) => Response::HierarchyDirList {
+                        generation,
+                        query,
+                        dirs: dirs
+                            .into_iter()
+                            .map(|dir| HierarchyDir {
+                                path: dir.path,
+                                max_score: dir.max_score,
+                                hits: dir.hits,
+                            })
+                            .collect(),
+                    },
+                    Err(e) => Response::Error { message: e },
+                }
+            }
             Request::BackupBusiness { path } => match self.backup_business(Path::new(&path)) {
                 Ok(bytes) => Response::Ack {
                     message: format!("backup written {bytes} bytes to {path}"),
@@ -6024,6 +6046,7 @@ mod tests {
         assert!(caps.contains(&"cancel"));
         assert!(caps.contains(&"cursor"));
         assert!(caps.contains(&"fuzzy"));
+        assert!(caps.contains(&"hierarchy-dirs"));
         let mut sorted = caps.to_vec();
         let before = sorted.len();
         sorted.sort_unstable();
@@ -6372,6 +6395,49 @@ mod tests {
         );
         assert!(matches!(responses[0], Response::SearchPageFound { .. }));
         assert_eq!(engine.cancel_search(31), 0, "page token must be released");
+    }
+
+    /// Batch 4C-v1 over the DAEMON gateway path (`handle_with_request_id`,
+    /// what ps-queryd / ps-indexd / ps-daemon actually call): the directory
+    /// aggregation is a search family, so it must register a cancel token
+    /// under the frame id — and release it when the call returns. Without
+    /// this, `CancelSearch` could never stop an in-flight aggregation and
+    /// the request would dodge the active-query admission bound (§27/§35).
+    #[test]
+    fn handle_with_request_id_routes_hierarchy_dirs_with_token_lifecycle() {
+        let engine = make_engine("hierarchy-gateway");
+        engine.put_note("斑马 照片 one", "body").expect("note");
+        let responses = engine.handle_with_request_id(
+            Request::HierarchyDirs {
+                query: "斑马".to_owned(),
+                top_k: 5,
+            },
+            37,
+        );
+        assert!(
+            matches!(responses[0], Response::HierarchyDirList { .. }),
+            "{:?}",
+            responses[0]
+        );
+        assert_eq!(responses.len(), 1, "single-frame family");
+        assert_eq!(
+            engine.cancel_search(37),
+            0,
+            "the token must be released exactly like SearchPage"
+        );
+        // An invalid request is rejected before a token is ever registered.
+        let rejected = engine.handle_with_request_id(
+            Request::HierarchyDirs {
+                query: String::new(),
+                top_k: 5,
+            },
+            38,
+        );
+        assert!(
+            matches!(rejected[0], Response::Error { .. }),
+            "{rejected:?}"
+        );
+        assert_eq!(engine.cancel_search(38), 0, "rejected calls own no token");
     }
 
     #[test]
@@ -6956,6 +7022,98 @@ mod tests {
         // Hard cap: top_k bounds the row count.
         let capped = engine.hierarchical_dirs("斑马", 1).expect("capped");
         assert_eq!(capped.len(), 1);
+    });
+
+    // Batch 4C-v1 over the real request surface: `handle` must answer
+    // HierarchyDirs with the typed directory list, carry a live search
+    // generation, honour the row cap, and reject invalid requests before
+    // any query work (validation runs ahead of the match).
+    timed_test!(hierarchy_dirs_request_surface, 60, {
+        let engine = make_engine("hierarchy-surface");
+        let corpus = tmp_dir("ps-engine", "hierarchy-surface-corpus");
+        std::fs::create_dir_all(corpus.join("斑马照片")).expect("dir a");
+        std::fs::create_dir_all(corpus.join("其他")).expect("dir b");
+        std::fs::write(corpus.join("斑马照片/斑马.JPG"), b"z1").expect("f1");
+        std::fs::write(corpus.join("斑马照片/斑马特写.JPG"), b"z2").expect("f2");
+        std::fs::write(corpus.join("其他/便签.txt"), b"n1").expect("f3");
+        let scan = engine.handle(Request::ScanRoot {
+            root: corpus.to_string_lossy().into_owned(),
+        });
+        assert!(
+            matches!(scan, Response::ScanDone { files: 3, .. }),
+            "{scan:?}"
+        );
+
+        let response = engine.handle(Request::HierarchyDirs {
+            query: "斑马".into(),
+            top_k: 10,
+        });
+        let Response::HierarchyDirList {
+            generation,
+            query,
+            dirs,
+        } = response
+        else {
+            panic!("directory list expected: {response:?}");
+        };
+        assert_eq!(query, "斑马", "the reply echoes the queried text");
+        assert!(generation > 0, "directory rows carry the search generation");
+        assert!(!dirs.is_empty(), "a real corpus must yield rows");
+        assert_eq!(
+            dirs[0].path,
+            corpus.join("斑马照片").to_string_lossy(),
+            "the evidence-dense folder leads"
+        );
+        assert_eq!(dirs[0].hits, 2, "both child hits aggregate into one row");
+        assert!(
+            dirs.iter().all(|dir| dir.hits >= 1),
+            "a row without children is impossible: {dirs:?}"
+        );
+        assert!(
+            dirs.windows(2)
+                .all(|pair| pair[0].max_score >= pair[1].max_score),
+            "rows arrive ordered: {dirs:?}"
+        );
+
+        // Boundary: row cap 1 keeps exactly the leading directory.
+        let Response::HierarchyDirList { dirs, .. } = engine.handle(Request::HierarchyDirs {
+            query: "斑马".into(),
+            top_k: 1,
+        }) else {
+            panic!("directory list expected");
+        };
+        assert_eq!(dirs.len(), 1, "top_k is a hard row cap");
+
+        // Boundary: Top-K floor / ceiling / ceiling+1 and the empty query
+        // all surface typed errors instead of a directory list (§6.5).
+        for top_k in [0usize, ps_ipc::MAX_TOP_K + 1] {
+            let rejected = engine.handle(Request::HierarchyDirs {
+                query: "斑马".into(),
+                top_k,
+            });
+            assert!(
+                matches!(&rejected, Response::Error { message } if message.contains("invalid request")),
+                "top_k={top_k} must be rejected before query work: {rejected:?}"
+            );
+        }
+        let empty_query = engine.handle(Request::HierarchyDirs {
+            query: String::new(),
+            top_k: 1,
+        });
+        assert!(
+            matches!(&empty_query, Response::Error { message } if message.contains("invalid request")),
+            "empty query must be rejected: {empty_query:?}"
+        );
+
+        // Capability discovery must advertise the family (§7A.4 honesty).
+        let Response::CapabilitiesList { capabilities } = engine.handle(Request::Capabilities)
+        else {
+            panic!("capabilities list expected");
+        };
+        assert!(
+            capabilities.iter().any(|name| name == "hierarchy-dirs"),
+            "{capabilities:?}"
+        );
     });
 
     // A.5.1 engine-level integration test: the production fusion sites

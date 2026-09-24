@@ -256,6 +256,16 @@ enum Command {
         #[arg(long, default_value_t = 20)]
         top_k: usize,
     },
+    /// Directory-level view of a query (Batch 4C-v1): which folders hold
+    /// the strongest evidence. Rows are ordered by the best hit inside
+    /// each directory, so the answer to "where is it" comes before "what
+    /// is the file".
+    Hierarchy {
+        query: Vec<String>,
+        /// Directory row cap (1..=10000); defaults to 10.
+        #[arg(long, default_value_t = 10)]
+        top_k: usize,
+    },
     /// Invalidate all scratch/index planes and reconcile from scratch.
     Pause,
     /// Resume background indexing after a pause.
@@ -476,6 +486,24 @@ fn run(cli: Cli) -> anyhow::Result<String> {
                 }
                 Response::Error { message } => bail!("page rejected: {message}"),
                 _ => bail!("unexpected response to page"),
+            }
+        }
+        Command::Hierarchy { query, top_k } => {
+            let joined = query.join(" ");
+            if joined.is_empty() {
+                bail!("empty query");
+            }
+            match conn.request(Request::HierarchyDirs {
+                query: joined,
+                top_k,
+            })? {
+                Response::HierarchyDirList {
+                    generation,
+                    query: echoed,
+                    dirs,
+                } => Ok(format_hierarchy_dirs(generation, &echoed, &dirs)),
+                Response::Error { message } => bail!("hierarchy rejected: {message}"),
+                _ => bail!("unexpected response to hierarchy"),
             }
         }
         Command::Stream { query, top_k } => {
@@ -1029,6 +1057,34 @@ fn format_photo_metadata(hits: &[ps_ipc::SearchHit]) -> String {
         out.push_str(&format!(
             "score={:.0} obj={} name={} path={}\n",
             hit.score, hit.object_id, hit.name, hit.path
+        ));
+    }
+    out
+}
+
+/// Batch 4C-v1 directory rows: strongest evidence per folder, ordered by
+/// the engine. CR/LF inside a path are flattened so one row stays exactly
+/// one line — a bare CR would otherwise let server-supplied path text
+/// overwrite the row it is printed on. An empty parent projection renders
+/// as `.` — the strongest hit in that bucket has no parent directory
+/// (volume / walk root).
+fn format_hierarchy_dirs(generation: u64, query: &str, dirs: &[ps_ipc::HierarchyDir]) -> String {
+    let mut out = format!(
+        "generation={generation} query={query:?} dirs={}\n",
+        dirs.len()
+    );
+    for (index, dir) in dirs.iter().enumerate() {
+        let shown = if dir.path.is_empty() {
+            "."
+        } else {
+            dir.path.as_str()
+        };
+        out.push_str(&format!(
+            "[{}] {:>8.4} hits={:<4} {}\n",
+            index + 1,
+            dir.max_score,
+            dir.hits,
+            shown.replace(['\n', '\r'], " ")
         ));
     }
     out
@@ -1697,5 +1753,65 @@ mod tests {
             format_photo_metadata(&[]),
             "no photos matching metadata filters\n"
         );
+    }
+
+    #[test]
+    fn hierarchy_command_parses_query_and_row_cap() {
+        let cli = Cli::try_parse_from(["ps", "hierarchy", "斑马", "照片"]).expect("hierarchy");
+        let Command::Hierarchy { ref query, top_k } = cli.command else {
+            panic!("hierarchy command expected");
+        };
+        assert_eq!(query.join(" "), "斑马 照片");
+        assert_eq!(top_k, 10, "row cap defaults to 10");
+
+        let cli = Cli::try_parse_from(["ps", "hierarchy", "摩托车", "--top-k", "10000"])
+            .expect("hierarchy row cap");
+        let Command::Hierarchy { ref query, top_k } = cli.command else {
+            panic!("hierarchy command expected");
+        };
+        assert_eq!(query.join(" "), "摩托车");
+        assert_eq!(top_k, 10_000, "the search-family Top-K ceiling parses");
+    }
+
+    #[test]
+    fn format_hierarchy_dirs_rows_zero_and_root_projection() {
+        // No directories: header-only row, count 0 (never a bare empty reply).
+        let empty = format_hierarchy_dirs(3, "不存在", &[]);
+        assert_eq!(empty, "generation=3 query=\"不存在\" dirs=0\n");
+
+        let dirs = vec![
+            ps_ipc::HierarchyDir {
+                path: "/照片/二〇二四".into(),
+                max_score: 0.875,
+                hits: 3,
+            },
+            ps_ipc::HierarchyDir {
+                path: String::new(),
+                max_score: 0.5,
+                hits: 1,
+            },
+            ps_ipc::HierarchyDir {
+                path: "/a\nb".into(),
+                max_score: 0.25,
+                hits: u32::MAX,
+            },
+            ps_ipc::HierarchyDir {
+                path: "/c\rd".into(),
+                max_score: 0.125,
+                hits: 1,
+            },
+        ];
+        let text = format_hierarchy_dirs(7, "斑马", &dirs);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines.len(),
+            5,
+            "one control character per path cannot split a row: {text}"
+        );
+        assert_eq!(lines[0], "generation=7 query=\"斑马\" dirs=4");
+        assert_eq!(lines[1], "[1]   0.8750 hits=3    /照片/二〇二四");
+        assert_eq!(lines[2], "[2]   0.5000 hits=1    .");
+        assert_eq!(lines[3], "[3]   0.2500 hits=4294967295 /a b");
+        assert_eq!(lines[4], "[4]   0.1250 hits=1    /c d");
     }
 }

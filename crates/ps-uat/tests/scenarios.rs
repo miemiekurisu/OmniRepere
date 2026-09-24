@@ -393,3 +393,122 @@ fn e2e_guard_drop_kills_daemon_tree() {
     let still_querying = ps_uat::endpoint_alive(&resolved_query_endpoint);
     assert!(!still_querying, "queryd tree must not outlive the guard");
 }
+
+/// Batch 4C-v1 scenario: the directory-aggregation family is reachable from
+/// a real client through the real query plane over real IPC. Rows must be
+/// genuine folders of the fixture corpus, ordered by strongest evidence,
+/// hard-capped by `top_k`, and derived from the SAME fused ranking the
+/// plain Search returns (no second index, no second truth).
+#[test]
+fn e2e_hierarchy_dirs_aggregate_over_real_ipc() {
+    let data_dir = uat_root("hierarchy-dirs");
+    let daemons: Daemons = spawn_pair(&data_dir).expect("spawn daemon pair");
+    let root_abs = fixture_photo_dir();
+    let response = request(&daemons.query_endpoint, Duration::from_secs(10), || {
+        Request::AddRoot {
+            root: root_abs.to_string_lossy().into_owned(),
+            label: "two-shots".to_owned(),
+        }
+    })
+    .expect("AddRoot reaches indexd via the queryd forward");
+    assert!(
+        matches!(response, Response::Ack { .. }),
+        "AddRoot ack, got {response:?}"
+    );
+    wait_converged(&daemons.query_endpoint, Duration::from_secs(90)).expect("pipeline converges");
+
+    // Reference ranking: the directory rows must be exactly the parent
+    // buckets of these hits (same planes, same fusion, same generation).
+    let search = request(&daemons.query_endpoint, Duration::from_secs(20), || {
+        Request::Search {
+            query: "斑马".to_owned(),
+            top_k: 10,
+        }
+    })
+    .expect("search responds");
+    let Response::SearchFound { hits, .. } = search else {
+        panic!("search must return SearchFound, got {search:?}");
+    };
+    assert!(!hits.is_empty(), "斑马 must hit the fixture corpus");
+    let parent_of = |path: &str| -> String {
+        std::path::Path::new(path)
+            .parent()
+            .map_or_else(String::new, |parent| parent.to_string_lossy().into_owned())
+    };
+    let expected: std::collections::HashSet<String> =
+        hits.iter().map(|hit| parent_of(&hit.path)).collect();
+
+    let response = request(&daemons.query_endpoint, Duration::from_secs(20), || {
+        Request::HierarchyDirs {
+            query: "斑马".to_owned(),
+            top_k: 5,
+        }
+    })
+    .expect("hierarchy dirs responds");
+    let Response::HierarchyDirList {
+        generation,
+        query,
+        dirs,
+    } = response
+    else {
+        panic!("hierarchy dir list expected, got {response:?}");
+    };
+    assert_eq!(query, "斑马", "the wire echoes the queried text");
+    assert!(
+        generation > 0,
+        "the query plane must report a live generation"
+    );
+    assert!(!dirs.is_empty(), "rows must aggregate: {dirs:?}");
+    assert!(dirs.len() <= 5, "top_k is a hard row cap: {dirs:?}");
+    assert!(
+        dirs.windows(2)
+            .all(|pair| pair[0].max_score >= pair[1].max_score),
+        "rows arrive strongest-evidence first: {dirs:?}"
+    );
+    for dir in &dirs {
+        assert!(
+            expected.contains(&dir.path),
+            "row {:?} is not a parent of the same ranking: {expected:?}",
+            dir.path
+        );
+        assert!(dir.hits >= 1, "an empty row cannot exist: {dir:?}");
+        let on_disk = std::path::Path::new(&dir.path);
+        assert!(
+            on_disk.is_dir(),
+            "rows must be real directories, not placeholders: {:?}",
+            dir.path
+        );
+    }
+    // The leading row is the folder that holds the single strongest hit.
+    assert_eq!(
+        dirs[0].path,
+        parent_of(&hits[0].path),
+        "strongest evidence decides the leading folder"
+    );
+
+    // Boundary: top_k = 1 keeps exactly the leading folder (still a typed
+    // list, never an error); the floor violation surfaces as Error.
+    let capped = request(&daemons.query_endpoint, Duration::from_secs(20), || {
+        Request::HierarchyDirs {
+            query: "斑马".to_owned(),
+            top_k: 1,
+        }
+    })
+    .expect("capped hierarchy dirs responds");
+    let Response::HierarchyDirList { dirs, .. } = capped else {
+        panic!("hierarchy dir list expected, got {capped:?}");
+    };
+    assert_eq!(dirs.len(), 1, "one row when the cap is one: {dirs:?}");
+
+    let rejected = request(&daemons.query_endpoint, Duration::from_secs(20), || {
+        Request::HierarchyDirs {
+            query: "斑马".to_owned(),
+            top_k: 0,
+        }
+    })
+    .expect("invalid request still answers");
+    assert!(
+        matches!(rejected, Response::Error { .. }),
+        "top_k = 0 must be rejected, got {rejected:?}"
+    );
+}

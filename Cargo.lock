@@ -4532,8 +4532,10 @@ dependencies = [
  "libc",
  "ps-engine",
  "ps-engine-state",
+ "ps-eval",
  "ps-fs",
  "ps-ipc",
+ "serde_json",
  "tracing",
  "tracing-subscriber",
  "windows-sys 0.60.2",
@@ -4631,6 +4633,9 @@ dependencies = [
 [[package]]
 name = "ps-eval"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "ps-exec"
