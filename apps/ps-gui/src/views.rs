@@ -28,9 +28,6 @@ pub fn path_ellipsis_middle(path: &str, max_chars: usize) -> String {
     let mut out: String = chars[..head.min(chars.len())].iter().collect();
     out.push('…');
     let start = chars.len().saturating_sub(tail);
-    if start <= head {
-        return path.to_owned();
-    }
     out.extend(chars[start..].iter());
     out
 }
@@ -315,7 +312,25 @@ mod tests {
     fn kind_badge_maps_business_kinds() {
         assert_eq!(kind_badge("note", ""), "笔记");
         assert_eq!(kind_badge("bookmark", ""), "网页");
+        assert_eq!(kind_badge("collection", ""), "集合");
+        assert_eq!(kind_badge("schedule", ""), "日程");
+        assert_eq!(kind_badge("setting", ""), "设置");
+        assert_eq!(kind_badge("custom", ""), "CUSTOM"); // unknown label → uppercase
         assert_eq!(kind_badge("file", "x.无扩展名"), "文件"); // non-ascii ext → no badge
+    }
+
+    #[test]
+    fn kind_glyph_maps_extensions_and_business_kinds() {
+        assert_eq!(kind_glyph("file", "a.jpg"), "🖼");
+        assert_eq!(kind_glyph("file", "b.mkv"), "▶");
+        assert_eq!(kind_glyph("file", "c.flac"), "♫");
+        assert_eq!(kind_glyph("file", "d.pdf"), "PDF");
+        assert_eq!(kind_glyph("file", "e.docx"), "DOC");
+        assert_eq!(kind_glyph("file", "f.pptx"), "PPT");
+        assert_eq!(kind_glyph("file", "g.xlsx"), "XLS");
+        assert_eq!(kind_glyph("note", ""), "📝");
+        assert_eq!(kind_glyph("bookmark", ""), "🌐");
+        assert_eq!(kind_glyph("file", "noext"), "📄");
     }
 
     #[test]
