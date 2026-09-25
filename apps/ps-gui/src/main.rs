@@ -21,6 +21,7 @@
 mod filters;
 mod hotkey;
 mod ipc;
+mod launcher;
 mod preview;
 mod query;
 mod shell;
@@ -56,7 +57,6 @@ const MAX_IN_FLIGHT: usize = 64;
 /// high-bit id namespace (which collided with real object ids ≥ 2^63), the
 /// GUI routes preview vs row results by this side field on `ThumbResult`.
 const PREVIEW_SIDE: u32 = 256;
-const LAUNCHER_SIZE: [f32; 2] = [800.0, 560.0];
 const FULL_SIZE: [f32; 2] = [1180.0, 760.0];
 
 fn main() -> anyhow::Result<()> {
@@ -71,9 +71,17 @@ fn main() -> anyhow::Result<()> {
     let config = ps_config::Config::load(config_path.as_deref())?;
     let endpoint = config.ipc.endpoint_name;
     let options = eframe::NativeOptions {
+        // Launcher is a borderless rounded search-box window (v1.2 §6.1:
+        // no traditional title bar). Creation-time decorations(false) so the
+        // first frame is already undecorated; Full Search re-arms them.
         viewport: egui::ViewportBuilder::default()
+            .with_decorations(false)
+            .with_resizable(false)
             .with_title("Personal Search")
-            .with_inner_size(LAUNCHER_SIZE),
+            .with_inner_size(egui::vec2(
+                launcher::LAUNCHER_W,
+                launcher::clamp_height(launcher::target_height(false, 0)),
+            )),
         ..Default::default()
     };
 
@@ -303,6 +311,11 @@ struct App {
     quick_look: bool,
     add_root_input: String,
 
+    // Launcher geometry + reveal animation (v1.2 §7.2). Kept in the
+    // App so the smoke opens/reads our own window without global input.
+    reveal: launcher::RevealAnim,
+    launcher_pos: Option<egui::Pos2>,
+
     // Diagnostics (smoke band + title).
     smoke_mode: bool,
     last_title: String,
@@ -420,6 +433,8 @@ impl App {
             action_panel: false,
             quick_look: false,
             add_root_input: String::new(),
+            reveal: launcher::RevealAnim::default(),
+            launcher_pos: None,
             smoke_mode,
             last_title: String::new(),
         };
@@ -684,6 +699,17 @@ impl App {
         self.window_shown = true;
         self.egui_ctx
             .send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        if self.workspace == Workspace::Launcher {
+            self.egui_ctx
+                .send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+            if self.launcher_pos.is_none() {
+                self.launcher_pos = self.compute_launcher_position();
+                if let Some(pos) = self.launcher_pos {
+                    self.egui_ctx
+                        .send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+                }
+            }
+        }
         self.egui_ctx
             .send_viewport_cmd(egui::ViewportCommand::Focus);
         self.focus_search = true;
@@ -715,15 +741,90 @@ impl App {
 
     fn set_workspace(&mut self, workspace: Workspace) {
         self.workspace = workspace;
-        let size = match workspace {
-            Workspace::Launcher => LAUNCHER_SIZE,
-            Workspace::FullSearch => FULL_SIZE,
-        };
+        self.focus_search = true;
+        match workspace {
+            // Launcher: borderless rounded search-box window (v1.2 §6.1).
+            Workspace::Launcher => {
+                self.egui_ctx
+                    .send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+                self.egui_ctx
+                    .send_viewport_cmd(egui::ViewportCommand::Resizable(false));
+                self.launcher_pos = None;
+                let h = launcher::clamp_height(launcher::target_height(false, 0));
+                self.egui_ctx
+                    .send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                        launcher::LAUNCHER_W,
+                        h,
+                    )));
+                self.reveal = launcher::RevealAnim::default();
+            }
+            // Full Search: normal decorated window (v1.2 §6.2).
+            Workspace::FullSearch => {
+                self.egui_ctx
+                    .send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+                self.egui_ctx
+                    .send_viewport_cmd(egui::ViewportCommand::Resizable(true));
+                self.egui_ctx
+                    .send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                        FULL_SIZE[0],
+                        FULL_SIZE[1],
+                    )));
+            }
+        }
+    }
+
+    /// v1.2 §7.2: FIRST BATCH 到达前 launcher 只显示搜索框（§3.4/§50.3）。
+    fn launcher_has_tabs(&self) -> bool {
+        !self.runner.query().is_empty() && (!self.runner.is_empty() || !self.query_in_flight())
+    }
+
+    /// Drives the launcher window height toward the content target with an
+    /// ease-out reveal (§7.2, 100~140 ms). A settled window schedules nothing
+    /// (§30.1): only an in-flight animation repaints.
+    fn drive_launcher_geometry(&mut self, ctx: &egui::Context) {
+        let now_ms = (ctx.input(|i| i.time) * 1000.0) as u64;
+        if self.launcher_pos.is_none() {
+            self.launcher_pos = self.compute_launcher_position();
+            if let Some(pos) = self.launcher_pos {
+                self.egui_ctx
+                    .send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+            }
+        }
+        let has_tabs = self.launcher_has_tabs();
+        let target = launcher::clamp_height(launcher::target_height(has_tabs, self.runner.len()));
+        let cur = self.reveal.current_h(now_ms);
+        self.reveal.start(cur, target, now_ms);
+        let h = self.reveal.current_h(now_ms);
         self.egui_ctx
             .send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
-                size[0], size[1],
+                launcher::LAUNCHER_W,
+                h,
             )));
-        self.focus_search = true;
+        if !self.reveal.settled(now_ms) {
+            // Anchor the top edge so the launcher only grows downward.
+            if let Some(pos) = self.launcher_pos {
+                self.egui_ctx
+                    .send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+            }
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+    }
+
+    /// Launcher outer position: centered on the monitor under the cursor at
+    /// ~20-25% vertical (v1.2 §6.1/§43.2). Windows reads the real monitor
+    /// work-area; other platforms fall back to None (taskbar-agnostic 0,0).
+    fn compute_launcher_position(&self) -> Option<egui::Pos2> {
+        #[cfg(windows)]
+        {
+            let work = winapi::current_monitor_workarea()?;
+            let floor_h = launcher::clamp_height(launcher::target_height(false, 0));
+            let (x, y) = launcher::center_position(work, launcher::LAUNCHER_W, floor_h, 0.22)?;
+            Some(egui::pos2(x, y))
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
     }
 
     fn update_title(&mut self) {
@@ -1083,34 +1184,53 @@ impl App {
     // ---------- render: shared header ----------
 
     fn search_bar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            let edit = egui::TextEdit::singleline(&mut self.query_draft)
-                .hint_text("搜索电脑上的任何内容…")
-                .font(egui::FontId::proportional(15.0))
-                .desired_width(ui.available_width() - 132.0);
-            let resp = ui.add(edit);
-            let typed = resp.changed();
-            if self.focus_search {
-                resp.request_focus();
-                self.focus_search = false;
-            }
-            if self.pending_select_all {
-                select_all_text(ui.ctx(), resp.id, self.query_draft.chars().count());
-                self.pending_select_all = false;
-            }
-            // Typing re-arms the debounced dispatch (single query state machine
-            // §46); the 50ms coalesce absorbs bursts of keystrokes.
-            if typed {
-                self.mark_search_dirty(false);
-            }
-            if ui.button("✕").on_hover_text("清空").clicked() {
-                self.query_draft.clear();
-                self.mark_search_dirty(true);
-            }
-            if ui.button("↗").on_hover_text("展开为 Full Search").clicked() {
-                self.set_workspace(Workspace::FullSearch);
-            }
-        });
+        // Fixed-height rounded search box row (v1.2 §6.1: 54~58 dp box).
+        let (rect, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), launcher::SEARCH_BOX_H),
+            egui::Sense::hover(),
+        );
+        ui.painter().rect_filled(
+            rect,
+            egui::CornerRadius::same(16),
+            ui.visuals().extreme_bg_color,
+        );
+        let inner = rect.shrink(6.0);
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(inner)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("🔎");
+                    let edit = egui::TextEdit::singleline(&mut self.query_draft)
+                        .hint_text("搜索电脑上的任何内容…")
+                        .font(egui::FontId::proportional(15.0))
+                        .desired_width(ui.available_width() - 64.0);
+                    let resp = ui.add(edit);
+                    let typed = resp.changed();
+                    if self.focus_search {
+                        resp.request_focus();
+                        self.focus_search = false;
+                    }
+                    if self.pending_select_all {
+                        select_all_text(ui.ctx(), resp.id, self.query_draft.chars().count());
+                        self.pending_select_all = false;
+                    }
+                    // Typing re-arms the debounced dispatch (single query state
+                    // machine §46); the coalesce absorbs keystroke bursts.
+                    if typed {
+                        self.mark_search_dirty(false);
+                    }
+                    // v1.2 §7.1: 零输入只显示搜索框 —— 清除按钮只在有文本时出现。
+                    if !self.query_draft.is_empty()
+                        && ui.button("✕").on_hover_text("清空").clicked()
+                    {
+                        self.query_draft.clear();
+                        self.mark_search_dirty(true);
+                    }
+                })
+            },
+        );
     }
 
     fn filter_chips(&mut self, ui: &mut egui::Ui) {
@@ -1252,24 +1372,33 @@ impl App {
 
     fn render_launcher(&mut self, ui: &mut egui::Ui) {
         let settings = ui.style().clone();
+        // v1.2 §7.1/§50.3: 零输入（及 FIRST BATCH 前）Launcher 只显示搜索框。
+        let box_only = !self.launcher_has_tabs();
         egui::CentralPanel::default()
-            .frame(egui::Frame::central_panel(&settings).inner_margin(egui::Margin::same(12)))
+            .frame(egui::Frame::central_panel(&settings).inner_margin(egui::Margin::ZERO))
             .show(ui, |ui| {
+                ui.add_space(launcher::PAD_TOP);
                 self.search_bar(ui);
-                ui.add_space(6.0);
-                self.filter_chips(ui);
-                ui.separator();
-                self.results_area(ui);
-                ui.separator();
-                ui.horizontal(|ui| {
-                    let mut hint =
-                        "↑↓ 选择 · Enter 打开 · Ctrl+Enter 显示位置 · Space 预览 · Ctrl+K 操作 · Esc 隐藏"
-                            .to_owned();
-                    if self.runner.frozen() && self.runner.phase() == RankState::Fused {
-                        hint.push_str(" · 已锁定本轮排序");
-                    }
-                    views::hint_label(ui, &hint, true);
-                });
+                if !box_only {
+                    ui.add_space(launcher::BLOCK_GAP);
+                    self.filter_chips(ui);
+                    ui.add_space(launcher::BLOCK_GAP);
+                    self.results_area(ui);
+                    ui.add_space(launcher::BLOCK_GAP);
+                    ui.horizontal(|ui| {
+                        let mut hint =
+                            "↑↓ 选择 · Enter 打开 · Ctrl+Enter 显示位置 · Space 预览 · 右键菜单 · Esc 隐藏"
+                                .to_owned();
+                        if ui.button("展开为 Full Search").clicked() {
+                            self.set_workspace(Workspace::FullSearch);
+                        }
+                        if self.runner.frozen() && self.runner.phase() == RankState::Fused {
+                            hint.push_str(" · 已锁定本轮排序");
+                        }
+                        views::hint_label(ui, &hint, true);
+                    });
+                }
+                ui.add_space(launcher::PAD_BOTTOM);
                 self.overlays(ui.ctx());
             });
     }
@@ -1598,6 +1727,9 @@ impl eframe::App for App {
             return;
         }
         self.pump(ctx);
+        if self.workspace == Workspace::Launcher {
+            self.drive_launcher_geometry(ctx);
+        }
         if self.query_in_flight() {
             ctx.request_repaint_after(Duration::from_millis(20));
         }

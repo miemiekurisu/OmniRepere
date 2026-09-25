@@ -23,8 +23,8 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_BACK, VK_ESCAPE, VkKeyScanW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    IsWindowVisible, PostMessageW, WM_KEYDOWN,
+    EnumWindows, GetClientRect, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_KEYDOWN,
 };
 use windows_sys::core::BOOL;
 
@@ -118,6 +118,37 @@ fn run(queries: &[&str]) {
         println!("PS_GUI_WINAPI_SMOKE FAIL: window metrics out of range");
         return;
     }
+    // v1.2 scenario O: zero-input only the search box -> the launcher window
+    // must be box-only sized (documented bound won by live calibration), NOT
+    // a full result panel.
+    println!("PS_GUI_WINAPI_SMOKE box_only_height={h} width={w}");
+    // §6.1: Launcher MUST NOT show a traditional title bar. winit 0.30
+    // keeps WS_CAPTION as a marker but zeroes the non-client area via
+    // WM_NCCALCSIZE, so the correct observable is client == outer size
+    // (no title-bar/border pixels). Compare the two rects.
+    let mut crect = std::mem::MaybeUninit::zeroed();
+    // SAFETY: GetClientRect writes the RECT on success; checked below.
+    let cok = unsafe { GetClientRect(hwnd, crect.as_mut_ptr()) };
+    let (cw, ch) = if cok != 0 {
+        let c = unsafe { crect.assume_init() };
+        (c.right - c.left, c.bottom - c.top)
+    } else {
+        (-1, -1)
+    };
+    let chrome_h = h.saturating_sub(ch);
+    let chrome_w = w.saturating_sub(cw);
+    println!("PS_GUI_WINAPI_SMOKE client={cw}x{ch} outer={w}x{h} chrome={chrome_w}x{chrome_h}");
+    if chrome_h > 4 || chrome_w > 4 {
+        println!(
+            "PS_GUI_WINAPI_SMOKE FAIL: launcher shows {}px of chrome",
+            chrome_h.max(chrome_w)
+        );
+        return;
+    }
+    if !(60..=240).contains(&h) {
+        println!("PS_GUI_WINAPI_SMOKE FAIL: zero-input window height {h} not box-only");
+        return;
+    }
 
     // --- Drive the search scenarios through our own message queue. ---
     // SAFETY: SetFocus only changes focus within this process's UI; we skip
@@ -133,6 +164,14 @@ fn run(queries: &[&str]) {
         type_into(hwnd, query);
         if wait_results(hwnd, query) {
             passed += 1;
+            // v1.2 scenario P growth: FIRST BATCH -> tabs + rows, so the
+            // window grows beyond box-only. Wait until the reveal settles
+            // (height stable across consecutive reads) then report.
+            let stable = wait_stable_height(hwnd);
+            println!(
+                "PS_GUI_WINAPI_SMOKE grown_height={stable} (box_only={h}) delta={}",
+                stable.saturating_sub(h)
+            );
         }
     }
     if passed == queries.len() {
@@ -341,6 +380,40 @@ fn read_title(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf)
 }
 
+/// Reads the outer height (px) of our own window (GetWindowRect).
+fn window_height(hwnd: HWND) -> i32 {
+    let mut rect = std::mem::MaybeUninit::zeroed();
+    // SAFETY: GetWindowRect writes the RECT on success; checked below.
+    if unsafe { GetWindowRect(hwnd, rect.as_mut_ptr()) } == 0 {
+        return 0;
+    }
+    let r = unsafe { rect.assume_init() };
+    r.bottom - r.top
+}
+
+/// Polls the reveal until the height is stable across 3 consecutive reads
+/// (returns the last height) or the timeout elapses. §7.2 animation is
+/// 120ms; a settled launcher stays still so the reported value is final.
+fn wait_stable_height(hwnd: HWND) -> i32 {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut last = window_height(hwnd);
+    let mut steady = 0u32;
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(150));
+        let cur = window_height(hwnd);
+        if (cur - last).abs() <= 2 {
+            steady += 1;
+            if steady >= 3 {
+                return cur;
+            }
+        } else {
+            steady = 0;
+        }
+        last = cur;
+    }
+    last
+}
+
 /// Parses `g<N> n<M>` from the diagnostics title band written by
 /// `update_title` (`… · g<gen> n<count> q<query>`). Both band markers are
 /// ASCII anchors immediately followed by digits and preceded by whitespace,
@@ -396,6 +469,72 @@ fn type_into(hwnd: HWND, text: &str) {
         // one is queued, so winit never merges two keydowns as repeats.
         std::thread::sleep(Duration::from_millis(40));
     }
+}
+
+/// Work-area (logical points) of the monitor containing the system cursor.
+/// Used to place the Launcher centered on the active display (v1.2 §6.1/
+/// §43.2). Physical pixels are converted with the monitor's effective DPI
+/// (§43.3). Returns None when geometry/DPI cannot be read (GUI degrades to
+/// the OS default position rather than crashing).
+pub fn current_monitor_workarea() -> Option<crate::launcher::WorkRect> {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    };
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+    let mut pt = POINT { x: 0, y: 0 };
+    // SAFETY: GetCursorPos writes one POINT on success; return checked below.
+    if unsafe { GetCursorPos(&mut pt) } == 0 {
+        return None;
+    }
+    // SAFETY: MonitorFromPoint takes a POINT by value; returns a monitor handle.
+    let mon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+    if mon.is_null() {
+        return None;
+    }
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        rcMonitor: RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
+        rcWork: RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
+        dwFlags: 0,
+    };
+    // SAFETY: GetMonitorInfoW fills the struct when cbSize is correct.
+    if unsafe { GetMonitorInfoW(mon, &mut mi) } == 0 {
+        return None;
+    }
+    let mut dpi_x = 0u32;
+    let mut dpi_y = 0u32;
+    // SAFETY: GetDpiForMonitor writes both dpi values on success (HRESULT >= 0
+    // means SUCCEEDED, including S_FALSE).
+    let hr = unsafe { GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+    let dpi = if hr >= 0 && dpi_x != 0 && dpi_y != 0 {
+        dpi_x // per-monitor scaling is uniform in x/y on Windows
+    } else {
+        96
+    };
+    let scale = dpi as f32 / 96.0;
+    let left = (mi.rcWork.left as f32 / scale).round() as i32;
+    let top = (mi.rcWork.top as f32 / scale).round() as i32;
+    let width = ((mi.rcWork.right - mi.rcWork.left) as f32 / scale).round() as i32;
+    let height = ((mi.rcWork.bottom - mi.rcWork.top) as f32 / scale).round() as i32;
+    Some(crate::launcher::WorkRect {
+        left,
+        top,
+        width,
+        height,
+    })
 }
 
 #[cfg(test)]
