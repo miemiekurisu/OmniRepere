@@ -112,6 +112,49 @@ pub fn path_ellipsis_middle(path: &str, max_chars: usize) -> String {
     out
 }
 
+/// Localized evidence-kind label (doc §11.2/§32): the tag shown before
+/// the snippet, small and low-noise. Unknown keys pass through untouched.
+pub fn evidence_label(kind: &str) -> &'static str {
+    match kind {
+        ps_ipc::evidence_kind::NAME => "文件名",
+        ps_ipc::evidence_kind::PATH => "路径",
+        ps_ipc::evidence_kind::EXTENSION => "扩展名",
+        ps_ipc::evidence_kind::BODY => "正文",
+        ps_ipc::evidence_kind::SECTION => "章节",
+        ps_ipc::evidence_kind::SEMANTIC => "语义相关",
+        _ => "匹配",
+    }
+}
+
+/// End-ellipsizes a long evidence line for one dense row. The snippet is
+/// already bounded at the engine, but the label + "另有 N 处匹配" suffix
+/// can still exceed a launcher column at narrow widths.
+pub fn truncate_ellipsis(text: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars || max_chars == 0 {
+        return text.to_owned();
+    }
+    let keep = max_chars.saturating_sub(1).min(chars.len());
+    let mut out: String = chars[..keep].iter().collect();
+    out.push('…');
+    out
+}
+
+/// Builds the one-line evidence string ("[正文] …snippet… 另有 N 处匹配"),
+/// bounded to `max_chars` chars (doc §11.2/§32 display rule).
+pub fn evidence_line(evidence: &ps_ipc::MatchEvidence, max_chars: usize) -> String {
+    let label = evidence_label(&evidence.kind);
+    let mut line = format!("[{label}]");
+    if !evidence.snippet.is_empty() {
+        line.push(' ');
+        line.push_str(evidence.snippet.as_str());
+    }
+    if evidence.extra_matches > 0 {
+        line.push_str(&format!(" 另有 {} 处匹配", evidence.extra_matches));
+    }
+    truncate_ellipsis(&line, max_chars)
+}
+
 /// Human bytes ("2.8 MB", "512 B"). Bounded precision, no locale.
 pub fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
@@ -257,17 +300,33 @@ pub fn result_row(
     );
     let clipped = painter.with_clip_rect(text_rect);
     clipped.text(
-        egui::pos2(text_left, rect.top() + 9.0),
+        egui::pos2(text_left, rect.top() + 7.0),
         egui::Align2::LEFT_TOP,
         hit.name.as_str(),
         egui::FontId::proportional(14.0),
         ui.visuals().strong_text_color(),
     );
-    let line2 = path_ellipsis_middle(&hit.path, 90);
+    // Line 2: match evidence (doc §11.2/§32) — more prominent than the
+    // path, weaker than the title. Rows without evidence leave the slot
+    // empty so the path line stays vertically aligned across the list.
+    if let Some(evidence) = &hit.evidence {
+        let line = evidence_line(evidence, 96);
+        if !line.is_empty() {
+            clipped.text(
+                egui::pos2(text_left, rect.top() + 29.0),
+                egui::Align2::LEFT_TOP,
+                line,
+                egui::FontId::proportional(12.0),
+                ui.visuals().strong_text_color().gamma_multiply(0.86),
+            );
+        }
+    }
+    // Line 3: location (doc §11.3), always at the same baseline.
+    let line3 = path_ellipsis_middle(&hit.path, 90);
     clipped.text(
-        egui::pos2(text_left, rect.top() + 33.0),
+        egui::pos2(text_left, rect.top() + 47.0),
         egui::Align2::LEFT_TOP,
-        line2,
+        line3,
         egui::FontId::proportional(11.5),
         ui.visuals().weak_text_color(),
     );
@@ -816,6 +875,61 @@ mod tests {
         assert!(short.starts_with("C:/"), "head must survive: {short}");
         // Re-encoding must not grow beyond the cap + ellipsis.
         assert!(short.chars().count() <= 31);
+    }
+
+    #[test]
+    fn evidence_label_maps_known_kinds_and_passes_unknown() {
+        assert_eq!(evidence_label(ps_ipc::evidence_kind::NAME), "文件名");
+        assert_eq!(evidence_label(ps_ipc::evidence_kind::PATH), "路径");
+        assert_eq!(evidence_label(ps_ipc::evidence_kind::EXTENSION), "扩展名");
+        assert_eq!(evidence_label(ps_ipc::evidence_kind::BODY), "正文");
+        assert_eq!(evidence_label(ps_ipc::evidence_kind::SECTION), "章节");
+        assert_eq!(evidence_label(ps_ipc::evidence_kind::SEMANTIC), "语义相关");
+        assert_eq!(evidence_label("future-kind"), "匹配");
+    }
+
+    #[test]
+    fn truncate_ellipsis_caps_chars_and_keeps_short_text() {
+        assert_eq!(truncate_ellipsis("abc", 5), "abc");
+        assert_eq!(truncate_ellipsis("", 5), "");
+        assert_eq!(truncate_ellipsis("abcde", 5), "abcde");
+        let capped = truncate_ellipsis("abcdefgh", 5);
+        assert_eq!(capped.chars().count(), 5);
+        assert!(capped.ends_with('…'));
+        assert!(capped.starts_with("abcd"));
+        assert_eq!(truncate_ellipsis("x", 0), "x");
+        // CJK counts by char, not byte.
+        let cjk = truncate_ellipsis("年度项目超过250个，追回金额超过65万元。", 8);
+        assert!(cjk.chars().count() <= 8);
+    }
+
+    #[test]
+    fn evidence_line_builds_label_snippet_and_extra_count() {
+        let body = ps_ipc::MatchEvidence {
+            kind: ps_ipc::evidence_kind::BODY.into(),
+            snippet: "年度项目超过250个，追回金额超过65万元。".into(),
+            extra_matches: 3,
+        };
+        let line = evidence_line(&body, 200);
+        assert!(line.starts_with("[正文] "));
+        assert!(line.contains("追回金额"));
+        assert!(line.ends_with("另有 3 处匹配"));
+        // no snippet + no extras -> label only
+        let bare = ps_ipc::MatchEvidence {
+            kind: ps_ipc::evidence_kind::NAME.into(),
+            snippet: String::new(),
+            extra_matches: 0,
+        };
+        assert_eq!(evidence_line(&bare, 200), "[文件名]");
+        // narrow cap applies
+        assert!(evidence_line(&body, 12).chars().count() <= 12);
+        // unknown kind keeps a neutral tag
+        let unknown = ps_ipc::MatchEvidence {
+            kind: "future".into(),
+            snippet: "x".into(),
+            extra_matches: 0,
+        };
+        assert_eq!(evidence_line(&unknown, 200), "[匹配] x");
     }
 
     #[test]

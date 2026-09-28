@@ -35,6 +35,16 @@ impl TextStoreError {
 pub trait TextStore: Send + Sync {
     fn put(&self, id: ContentId, body: &[u8]) -> TextResult<()>;
     fn get(&self, id: ContentId) -> TextResult<Vec<u8>>;
+    /// Best-effort bounded read: at most `max` bytes of the body. The
+    /// default reads the full body then truncates; file-backed stores
+    /// override with a partial read so snippet queries never pay for a
+    /// whole multi-MB body (bounded I/O, doc §11.2/§33).
+    fn get_prefix(&self, id: ContentId, max: usize) -> TextResult<Vec<u8>> {
+        self.get(id).map(|mut data| {
+            data.truncate(max);
+            data
+        })
+    }
     fn delete(&self, id: ContentId) -> TextResult<()>;
     fn exists(&self, id: ContentId) -> TextResult<bool>;
     fn used_bytes(&self) -> u64;

@@ -1440,7 +1440,177 @@ impl std::fmt::Debug for Engine {
 /// Internal ranked-row form (search pipeline, §7A.3 streaming split):
 /// object id + (score, name, path, in-order flag). The tuple survives the
 /// refactor so ranking semantics do not move.
-type MergedHit = (u64, (f64, String, String, bool));
+/// Match-evidence side channel carried through the merged window (doc
+/// §11.2/§32): the snippet TextStore key plus the lexical fields that
+/// matched on the merged object. `hits_from_merged` turns this into the
+/// wire `MatchEvidence` (kind + bounded snippet + extra count).
+#[derive(Debug, Clone, Default, PartialEq)]
+struct HitEvidence {
+    /// Parent object id whose TextStore body produced the snippet; `None`
+    /// when the evidence came from stored fields only. The indexer keys
+    /// bodies by the FILE object id (`TextOutcome::Put(ContentId(plan
+    /// .object_id))`), NOT by content-segment ids, so the snippet lookup
+    /// must use the parent key — a segment id would always miss.
+    snippet_key: Option<u64>,
+    /// Matched lexical fields, strongest-first (see `evidence_priority`),
+    /// deduped and capped (5 field kinds exist today).
+    fields: Vec<LexicalField>,
+    /// Other content segments of the same object that also matched.
+    extra_matches: u32,
+}
+
+impl HitEvidence {
+    /// Merge object-plane matched fields (name/path/extension).
+    fn merge_object(&mut self, matched: &[LexicalField]) {
+        for field in matched {
+            self.push_field(*field);
+        }
+    }
+
+    /// Merge the best content segment's fields plus how many sibling
+    /// segments of the same object matched indexed TEXT (bounded by plane
+    /// K). `snippet_key` is the PARENT object id (TextStore keys bodies by
+    /// object id — see `indexer::flush`); the front-most segment's body
+    /// lives under that key. Name/path-only sibling hits are not separate
+    /// textual matches (doc §32 "另有 N 处匹配" describes other places the
+    /// text matched).
+    fn merge_content(&mut self, snippet_key: u64, matched: &[LexicalField], text_match_count: u32) {
+        self.snippet_key = Some(snippet_key);
+        for field in matched {
+            self.push_field(*field);
+        }
+        if matched
+            .iter()
+            .any(|f| matches!(f, LexicalField::Body | LexicalField::Section))
+        {
+            self.extra_matches = self
+                .extra_matches
+                .saturating_add(text_match_count.saturating_sub(1));
+        }
+    }
+
+    fn push_field(&mut self, field: LexicalField) {
+        if !self.fields.contains(&field) {
+            self.fields.push(field);
+        }
+        self.fields.sort_by_key(|f| evidence_priority(*f));
+        self.fields.truncate(MAX_EVIDENCE_FIELDS);
+    }
+}
+
+/// One content-plane parent fold row (see `lexical_core_filtered`): the
+/// front-most segment decides rank/display and carries the evidence key.
+struct ContentFoldRow {
+    /// 1-based front-most segment rank.
+    rank: usize,
+    name: String,
+    path: String,
+    /// Best segment's matched fields.
+    fields: Vec<LexicalField>,
+    /// Number of content hits folded to this parent (bounded by plane K).
+    match_count: u32,
+    /// Of those, how many matched indexed text (Body/Section) — the count
+    /// that deserves a "另有 N 处匹配" line (doc §32). Sibling segments that
+    /// only matched the stored name/path are not separate textual matches.
+    text_match_count: u32,
+}
+
+/// Display priority for evidence kinds: the most explanatory field wins
+/// (doc §32 — a body snippet explains "why" better than the stored path).
+fn evidence_priority(field: LexicalField) -> u8 {
+    match field {
+        LexicalField::Body => 0,
+        LexicalField::Section => 1,
+        LexicalField::Name => 2,
+        LexicalField::Path => 3,
+        LexicalField::Extension => 4,
+    }
+}
+
+/// Hard cap on tracked matched fields per hit (today 5 field kinds).
+const MAX_EVIDENCE_FIELDS: usize = 5;
+/// Snippet fetch budget per query (doc §11.2: first-screen rows only).
+const EVIDENCE_SNIPPET_BUDGET: usize = 32;
+/// Total snippet length cap in chars (doc §11.2 example ≈ 120 chars).
+const EVIDENCE_SNIPPET_CHARS: usize = 120;
+/// Context chars kept on each side of the first hit.
+const EVIDENCE_SNIPPET_CTX: usize = 60;
+/// Byte scan window for the first query-token hit in a body (bounded I/O:
+/// matches beyond the window degrade to label-only evidence, and the count
+/// line still explains the row).
+const EVIDENCE_SCAN_BYTES: usize = 256 * 1024;
+/// Query tokens consulted for snippet centering (bounded).
+const EVIDENCE_MAX_TOKENS: usize = 16;
+
+/// Bounded query tokens for snippet centering: rerank's shared tokenizer
+/// (lowercased words + per-CJK-char), capped well below its own ceiling.
+fn evidence_tokens(query: &str) -> Vec<String> {
+    rerank::tokens_of(query)
+        .into_iter()
+        .take(EVIDENCE_MAX_TOKENS)
+        .collect()
+}
+
+/// Case-insensitive (ASCII) find of `needle` on char boundaries; CJK bytes
+/// compare exactly (case-free), so the returned byte index is always a
+/// `char` boundary of `text` and safe for `snippet_window` slicing.
+fn find_token_ci(text: &str, needle: &str) -> Option<usize> {
+    if needle.is_empty() {
+        return None;
+    }
+    let text_bytes = text.as_bytes();
+    let needle_bytes = needle.as_bytes();
+    if needle_bytes.len() > text_bytes.len() {
+        return None;
+    }
+    let last_start = text_bytes.len() - needle_bytes.len();
+    for (i, _) in text.char_indices() {
+        if i > last_start {
+            break;
+        }
+        let window = &text_bytes[i..i + needle_bytes.len()];
+        if window
+            .iter()
+            .zip(needle_bytes)
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Extracts a char-bounded window around `byte_pos` (a known token hit),
+/// keeping `ctx` chars of context on the left and filling up to `max_chars`
+/// total on the right. Char-boundary safe by construction.
+fn snippet_window(text: &str, byte_pos: usize, ctx: usize, max_chars: usize) -> String {
+    let before = &text[..byte_pos];
+    let mut left = byte_pos;
+    let mut seen = 0usize;
+    for (i, _) in before.char_indices().rev() {
+        left = i;
+        seen += 1;
+        if seen >= ctx {
+            break;
+        }
+    }
+    let after = &text[byte_pos..];
+    let mut right = byte_pos;
+    // The hit's first char is part of the window but never added below
+    // (its span starts the `after` slice), so it counts toward `total`.
+    let mut total = seen.saturating_add(1);
+    for (i, ch) in after.char_indices().skip(1) {
+        // Include the full trailing char (i is its start byte).
+        right = byte_pos + i + ch.len_utf8();
+        total += 1;
+        if total >= max_chars {
+            break;
+        }
+    }
+    text[left..right].to_owned()
+}
+
+type MergedHit = (u64, (f64, String, String, bool, HitEvidence));
 impl Engine {
     /// Opens (creating as needed) the engine planes under `data_dir`.
     pub fn open(data_dir: &Path) -> Result<Self, String> {
@@ -1753,7 +1923,17 @@ impl Engine {
             ingest_plane: false,
             dup_published: AtomicU64::new(u64::MAX),
             dup_next: AtomicU64::new(0),
-            textstore: Arc::new(ps_search::InMemoryTextStore::new(1)),
+            // Read-only textstore: evidence snippets read the ingest-written
+            // bodies without ever mutating the shared tree (ADR-EXEC-002).
+            // A missing tree degrades to an empty in-memory store so the
+            // query daemon still starts before ingest ever wrote a body.
+            textstore: match ps_search::FileTextStore::open_read_only(data_dir.join("textstore")) {
+                Ok(store) => Arc::new(store),
+                Err(e) => {
+                    eprintln!("warn: textstore open failed: {e}; evidence snippets unavailable");
+                    Arc::new(ps_search::InMemoryTextStore::new(1))
+                }
+            },
             indexers: Mutex::new(HashMap::new()),
             paused: AtomicBool::new(false),
             vectors,
@@ -2860,6 +3040,16 @@ impl Engine {
         // name/path; content-plane rows fold to their parent object and
         // reuse the parent's best (front-most) rank, keeping display
         // evidence from the object plane when both hit the same object.
+        // Match evidence (doc §11.2) is merged per object from both planes:
+        // object rows contribute stored-field matches, content rows the best
+        // segment's TextStore key + matched fields, and how many sibling
+        // segments matched ("另有 N 处匹配", doc §32).
+        let mut evidence_by_id: HashMap<u64, HitEvidence> = HashMap::with_capacity(
+            object_result
+                .hits
+                .len()
+                .saturating_add(content_result.hits.len()),
+        );
         let mut rrf: HashMap<u64, (f64, String, String)> = HashMap::with_capacity(
             object_result
                 .hits
@@ -2871,28 +3061,67 @@ impl Engine {
             rrf.entry(hit.object_id.0)
                 .and_modify(|row| row.0 += contrib)
                 .or_insert_with(|| (contrib, hit.name.clone(), hit.path.clone()));
+            evidence_by_id
+                .entry(hit.object_id.0)
+                .or_default()
+                .merge_object(&hit.matched);
         }
         // Content plane: fold segments to their owning object; the best
-        // (front-most) segment decides the parent's rank and display.
-        let mut content_best: HashMap<u64, (usize, String, String)> =
+        // (front-most) segment decides the parent's rank and display, and
+        // carries the evidence key the snippet is fetched from.
+        let mut content_fold: HashMap<u64, ContentFoldRow> =
             HashMap::with_capacity(content_result.hits.len());
         for (rank, hit) in content_result.hits.iter().enumerate() {
             let parent = hit.parent.unwrap_or(hit.object_id).0;
-            content_best
+            let row = content_fold
                 .entry(parent)
-                .or_insert_with(|| (rank + 1, hit.name.clone(), hit.path.clone()));
+                .or_insert_with(|| ContentFoldRow {
+                    rank: rank + 1,
+                    name: hit.name.clone(),
+                    path: hit.path.clone(),
+                    fields: hit.matched.clone(),
+                    match_count: 0,
+                    text_match_count: 0,
+                });
+            row.match_count = row.match_count.saturating_add(1);
+            if hit
+                .matched
+                .iter()
+                .any(|f| matches!(f, LexicalField::Body | LexicalField::Section))
+            {
+                row.text_match_count = row.text_match_count.saturating_add(1);
+            }
         }
-        for (object_id, (rank, name, path)) in content_best {
-            let contrib = rrf_contribution(rank);
+        for (object_id, row) in content_fold {
+            let contrib = rrf_contribution(row.rank);
             rrf.entry(object_id)
                 .and_modify(|row| row.0 += contrib)
-                .or_insert((contrib, name, path));
+                .or_insert((contrib, row.name, row.path));
+            // The snippet key is the PARENT object id: TextStore bodies are
+            // stored per file under `ContentId(plan.object_id)` (indexer
+            // flush), never under segment ids.
+            evidence_by_id.entry(object_id).or_default().merge_content(
+                object_id,
+                &row.fields,
+                row.text_match_count,
+            );
         }
         let mut merged: Vec<MergedHit> = rrf
             .into_iter()
             // Lexical rows carry vector_only = false: the 4D rerank may
             // use their display-name evidence (doc 附录 A.5.1).
-            .map(|(id, (score, name, path))| (id, (score, name, path, false)))
+            .map(|(id, (score, name, path))| {
+                (
+                    id,
+                    (
+                        score,
+                        name,
+                        path,
+                        false,
+                        evidence_by_id.remove(&id).unwrap_or_default(),
+                    ),
+                )
+            })
             .collect();
         merged.sort_by(|a, b| {
             b.1.0
@@ -2937,8 +3166,18 @@ impl Engine {
                     None => {
                         // Vector-only BGE row: name/path empty, `true` so
                         // the 4D rerank never lends lexical evidence to it
-                        // (doc 附录 A.5.1).
-                        merged.push((hit.object_id, (contrib, String::new(), String::new(), true)))
+                        // (doc 附录 A.5.1). No lexical evidence either; the
+                        // wire then reports the honest "semantic" kind.
+                        merged.push((
+                            hit.object_id,
+                            (
+                                contrib,
+                                String::new(),
+                                String::new(),
+                                true,
+                                HitEvidence::default(),
+                            ),
+                        ))
                     }
                 }
             }
@@ -2962,7 +3201,16 @@ impl Engine {
                     None => {
                         // Vector-only CLIP row: same `true` discipline as
                         // the BGE lane (doc 附录 A.5.1).
-                        merged.push((hit.object_id, (contrib, String::new(), String::new(), true)))
+                        merged.push((
+                            hit.object_id,
+                            (
+                                contrib,
+                                String::new(),
+                                String::new(),
+                                true,
+                                HitEvidence::default(),
+                            ),
+                        ))
                     }
                 }
             }
@@ -2978,12 +3226,12 @@ impl Engine {
         // own checkpoint -- a superseded query must not pay for a full window.
         self.check_cancel(cancel)?;
         // vector-only names/paths backfill from business truth
-        let needs_backfill = merged.iter().any(|(_, (_, name, _, _))| name.is_empty());
+        let needs_backfill = merged.iter().any(|(_, (_, name, _, _, _))| name.is_empty());
         if needs_backfill {
             if let Ok(store) = ps_business::BusinessStore::open(&self.business_path) {
                 let notes = store.list_notes().unwrap_or_default();
                 let bookmarks = store.list_bookmarks().unwrap_or_default();
-                for (id, (_, name, path, _)) in merged.iter_mut() {
+                for (id, (_, name, path, _, _)) in merged.iter_mut() {
                     if !name.is_empty() {
                         continue;
                     }
@@ -3005,7 +3253,7 @@ impl Engine {
             }
             // file rows: one bounded point lookup per unknown id; the
             // object plane stores name/path for every indexed file
-            for (id, (_, name, path, _)) in merged.iter_mut() {
+            for (id, (_, name, path, _, _)) in merged.iter_mut() {
                 // Bounded per-row checkpoint: one atomic load per row, and the
                 // object-plane point lookup below is the expensive part.
                 self.check_cancel(cancel)?;
@@ -3036,7 +3284,7 @@ impl Engine {
             // (no business truth, no object doc) is a stale row from a
             // purged plane — dropping it keeps the result list honest
             // instead of showing "(undisplayable)" placeholders.
-            merged.retain(|(_, (_, name, _, _))| !name.is_empty());
+            merged.retain(|(_, (_, name, _, _, _))| !name.is_empty());
             merged.truncate(top_k);
         }
         // Batch 4D-v1: cheap deterministic rerank of the final fused window
@@ -3050,17 +3298,110 @@ impl Engine {
         Ok(merged)
     }
 
-    fn hits_from_merged(merged: impl Iterator<Item = MergedHit>) -> Vec<SearchHit> {
+    /// Converts the merged window into first-screen `SearchHit`s and
+    /// attaches match evidence (doc §11.2/§32): the strongest matched field
+    /// becomes the primary kind, the best content segment yields a bounded
+    /// TextStore snippet, and the sibling-segment count becomes
+    /// "另有 N 处匹配". Vector-only rows with no lexical evidence report the
+    /// honest "semantic" kind.
+    fn hits_from_merged(
+        &self,
+        merged: impl Iterator<Item = MergedHit>,
+        query: &str,
+    ) -> Vec<SearchHit> {
+        let mut snippet_budget = EVIDENCE_SNIPPET_BUDGET;
         merged
-            .map(|(object_id, (score, name, path, _))| SearchHit {
-                object_id,
-                score,
-                kind: kind_of(object_id).to_owned(),
-                name,
-                path,
-                ..SearchHit::default()
+            .map(|(object_id, (score, name, path, vector_only, evidence))| {
+                let mut hit = SearchHit {
+                    object_id,
+                    score,
+                    kind: kind_of(object_id).to_owned(),
+                    name,
+                    path,
+                    ..SearchHit::default()
+                };
+                hit.evidence =
+                    self.evidence_for(&evidence, vector_only, query, &mut snippet_budget);
+                hit
             })
             .collect()
+    }
+
+    /// Builds the bounded wire evidence for one merged hit. `snippet_budget`
+    /// is decremented once per body-snippet fetch so one query never pays
+    /// more than `EVIDENCE_SNIPPET_BUDGET` TextStore reads (bounded I/O).
+    fn evidence_for(
+        &self,
+        evidence: &HitEvidence,
+        vector_only: bool,
+        query: &str,
+        snippet_budget: &mut usize,
+    ) -> Option<ps_ipc::MatchEvidence> {
+        let Some(primary) = evidence.fields.first().copied() else {
+            // Semantic-recall row: no lexical field matched, but semantic
+            // similarity is itself evidence (doc §11.2 "语义相关").
+            return vector_only.then(|| ps_ipc::MatchEvidence {
+                kind: ps_ipc::evidence_kind::SEMANTIC.to_owned(),
+                snippet: String::new(),
+                extra_matches: 0,
+            });
+        };
+        let kind = match primary {
+            LexicalField::Name => ps_ipc::evidence_kind::NAME,
+            LexicalField::Path => ps_ipc::evidence_kind::PATH,
+            LexicalField::Extension => ps_ipc::evidence_kind::EXTENSION,
+            LexicalField::Body => ps_ipc::evidence_kind::BODY,
+            LexicalField::Section => ps_ipc::evidence_kind::SECTION,
+        };
+        let snippet = if *snippet_budget > 0
+            && let Some(snippet_key) = evidence.snippet_key
+            && matches!(primary, LexicalField::Body | LexicalField::Section)
+        {
+            *snippet_budget -= 1;
+            self.snippet_for_object(snippet_key, query)
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        Some(ps_ipc::MatchEvidence {
+            kind: kind.to_owned(),
+            snippet,
+            extra_matches: u16::try_from(evidence.extra_matches).unwrap_or(u16::MAX),
+        })
+    }
+
+    /// One bounded TextStore snippet for an object's body: scans the first
+    /// `EVIDENCE_SCAN_BYTES` for the earliest query-token hit and extracts
+    /// a ~120-char window around it. The key is the PARENT object id (the
+    /// indexer stores one body per file under that id); any failure
+    /// (missing body, unreadable store, no token found) degrades to an
+    /// empty snippet — evidence labels stay honest without the text.
+    fn snippet_for_object(&self, object_id: u64, query: &str) -> Option<String> {
+        let body = self
+            .textstore
+            .get_prefix(ps_search::ContentId(object_id), EVIDENCE_SCAN_BYTES)
+            .ok()?;
+        let text = String::from_utf8_lossy(&body);
+        let tokens = evidence_tokens(query);
+        let mut first: Option<usize> = None;
+        for token in &tokens {
+            if let Some(pos) = find_token_ci(&text, token) {
+                first = Some(first.map_or(pos, |f| f.min(pos)));
+            }
+        }
+        let pos = first?;
+        Some(snippet_window(
+            &text,
+            pos,
+            EVIDENCE_SNIPPET_CTX,
+            EVIDENCE_SNIPPET_CHARS,
+        ))
+    }
+
+    /// Extracts the in-process `SearchHit.evidence` into the wire sidecar,
+    /// leaving `hits` byte-identical for older clients (ADR-IPC-WIRE-003).
+    fn take_evidence(hits: &mut [SearchHit]) -> Vec<Option<ps_ipc::MatchEvidence>> {
+        hits.iter_mut().map(|hit| hit.evidence.take()).collect()
     }
 
     #[cfg(test)]
@@ -3101,13 +3442,13 @@ impl Engine {
             self.check_cancel(cancel)?;
             let fuzzy = self.lexical_core_filtered(query, fetch, &[], cancel, true)?;
             if !fuzzy.0.is_empty() {
-                let hits =
-                    self.fold_content_hits(Self::hits_from_merged(fuzzy.0.into_iter()), top_k);
+                let hits = self
+                    .fold_content_hits(self.hits_from_merged(fuzzy.0.into_iter(), query), top_k);
                 return Ok((fuzzy.1, hits));
             }
         }
         let merged = self.semantic_fusion_with_cancel(merged, query, fetch, cancel)?;
-        let hits = self.fold_content_hits(Self::hits_from_merged(merged.into_iter()), top_k);
+        let hits = self.fold_content_hits(self.hits_from_merged(merged.into_iter(), query), top_k);
         // Cache only when no plane mutated across the query, so the stored
         // result is consistent with `sig`.
         if let Some(sig) = signature
@@ -3191,7 +3532,8 @@ impl Engine {
             // Extension-only path: no post-filter, no escalation needed.
             let fetch = Self::fold_fetch_k(top_k);
             let (generation, merged) = self.fetch_lanes(query, fetch, fetch, &lanes, cancel)?;
-            let hits = self.fold_content_hits(Self::hits_from_merged(merged.into_iter()), top_k);
+            let hits =
+                self.fold_content_hits(self.hits_from_merged(merged.into_iter(), query), top_k);
             return Ok((generation, hits));
         };
         // Metadata filters present: fetch deep, prune against state truth,
@@ -3232,7 +3574,7 @@ impl Engine {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.0.cmp(&b.0))
         });
-        let hits = self.fold_content_hits(Self::hits_from_merged(passing.into_iter()), top_k);
+        let hits = self.fold_content_hits(self.hits_from_merged(passing.into_iter(), query), top_k);
         Ok((generation, hits))
     }
 
@@ -3482,7 +3824,7 @@ impl Engine {
         allowlist: Option<&HashSet<u64>>,
         hit: &MergedHit,
     ) -> bool {
-        let (object_id, (_, _, path, _)) = hit;
+        let (object_id, (_, _, path, _, _)) = hit;
         let kind = kind_of(*object_id);
         if !plan.kinds.is_empty() && !plan.kinds.iter().any(|k| k == kind) {
             return false;
@@ -3610,7 +3952,7 @@ impl Engine {
                 .0;
         }
         let lexical_hits =
-            self.fold_content_hits(Self::hits_from_merged(merged.iter().cloned()), top_k);
+            self.fold_content_hits(self.hits_from_merged(merged.iter().cloned(), query), top_k);
         Ok((merged, lexical_hits, generation))
     }
 
@@ -3625,7 +3967,7 @@ impl Engine {
         cancel: Option<&Arc<AtomicBool>>,
     ) -> Result<Vec<SearchHit>, String> {
         let fused = self.semantic_fusion_with_cancel(merged, query, fetch, cancel)?;
-        Ok(self.fold_content_hits(Self::hits_from_merged(fused.into_iter()), top_k))
+        Ok(self.fold_content_hits(self.hits_from_merged(fused.into_iter(), query), top_k))
     }
 
     /// Doc 7A.3 burst on an incremental emitter: `Start` and `Lexical` leave
@@ -3655,18 +3997,22 @@ impl Engine {
                     return;
                 }
             };
+        let mut lexical_hits = lexical_hits;
+        let lexical_evidence = Self::take_evidence(&mut lexical_hits);
         let opening = [
             Response::StreamBatch {
                 seq: 0,
                 phase: ps_ipc::StreamPhase::Start,
                 generation,
                 hits: Vec::new(),
+                evidence: Vec::new(),
             },
             Response::StreamBatch {
                 seq: 1,
                 phase: ps_ipc::StreamPhase::Lexical,
                 generation,
                 hits: lexical_hits,
+                evidence: lexical_evidence,
             },
         ];
         for frame in opening {
@@ -3681,11 +4027,14 @@ impl Engine {
                 return;
             }
         };
+        let mut fused_hits = fused_hits;
+        let fused_evidence = Self::take_evidence(&mut fused_hits);
         emit(Response::StreamBatch {
             seq: 2,
             phase: ps_ipc::StreamPhase::Fused,
             generation,
             hits: fused_hits,
+            evidence: fused_evidence,
         });
     }
 
@@ -5075,7 +5424,14 @@ impl Engine {
                 let result = self.search_with_cancel(query, top_k, Some(&token));
                 self.end_search_token(request_id, &token);
                 emit(match result {
-                    Ok((generation, hits)) => Response::SearchFound { generation, hits },
+                    Ok((generation, mut hits)) => {
+                        let evidence = Self::take_evidence(&mut hits);
+                        Response::SearchFound {
+                            generation,
+                            hits,
+                            evidence,
+                        }
+                    }
                     Err(e) => Response::Error { message: e },
                 });
             }
@@ -5187,7 +5543,14 @@ impl Engine {
             }
             Request::Search { query, top_k } => {
                 match self.search_with_cancel(&query, top_k, cancel) {
-                    Ok((generation, hits)) => Response::SearchFound { generation, hits },
+                    Ok((generation, mut hits)) => {
+                        let evidence = Self::take_evidence(&mut hits);
+                        Response::SearchFound {
+                            generation,
+                            hits,
+                            evidence,
+                        }
+                    }
                     Err(e) => Response::Error { message: e },
                 }
             }
@@ -5196,7 +5559,14 @@ impl Engine {
                 top_k,
                 filters,
             } => match self.search_filtered_with_cancel(&query, top_k, &filters, cancel) {
-                Ok((generation, hits)) => Response::SearchFound { generation, hits },
+                Ok((generation, mut hits)) => {
+                    let evidence = Self::take_evidence(&mut hits);
+                    Response::SearchFound {
+                        generation,
+                        hits,
+                        evidence,
+                    }
+                }
                 Err(e) => Response::Error { message: e },
             },
             // Cancellation only makes sense through the request-id-aware
@@ -5216,11 +5586,15 @@ impl Engine {
                 filters,
                 cursor,
             } => match self.search_page(&query, top_k, &filters, cursor, cancel) {
-                Ok((generation, hits, next_cursor)) => Response::SearchPageFound {
-                    generation,
-                    hits,
-                    next_cursor,
-                },
+                Ok((generation, mut hits, next_cursor)) => {
+                    let evidence = Self::take_evidence(&mut hits);
+                    Response::SearchPageFound {
+                        generation,
+                        hits,
+                        next_cursor,
+                        evidence,
+                    }
+                }
                 Err(e) => Response::Error { message: e },
             },
             Request::ContentGroup { token, top_k } => match self.content_group(&token, top_k) {
@@ -6920,6 +7294,301 @@ mod tests {
         assert!(deep.is_empty(), "no file bodies indexed yet: {deep:?}");
     });
 
+    // Match Evidence (doc §11.2/§32): a content-body hit carries a labeled
+    // snippet fetched from the TextStore plus the "另有 N 处匹配" count, a
+    // name-plane hit carries the "文件名" kind without a snippet, and the
+    // IPC boundary moves the in-process field into the aligned sidecar.
+    timed_test!(
+        match_evidence_rides_content_hits_with_bounded_snippets,
+        60,
+        {
+            let engine = make_engine("match-evidence");
+            let obj = 0x1000u64;
+            let mut object_fields = HashMap::new();
+            object_fields.insert(LexicalField::Name, "年度报告.docx".to_owned());
+            object_fields.insert(LexicalField::Path, "/docs/年度报告.docx".to_owned());
+            object_fields.insert(LexicalField::Extension, "docx".to_owned());
+            apply_chunked(
+                engine.object.backend(),
+                &[IndexOp::Upsert(SearchDoc {
+                    object_id: ObjectId(obj),
+                    parent_object_id: None,
+                    fields: object_fields,
+                })],
+                "object doc",
+            )
+            .expect("object upsert");
+            // Two sibling content segments both containing "追回": the fold
+            // keeps one row whose evidence reports the other match. The
+            // TextStore body is stored under the PARENT object id exactly
+            // like the production indexer (`flush` uses plan.object_id).
+            let body = "年度项目超过250个，追回金额超过65万元，覆盖全部省份。";
+            for seg_no in 0..2u64 {
+                let seg = indexer::seg_doc_id(obj, seg_no);
+                let mut seg_fields = HashMap::new();
+                seg_fields.insert(LexicalField::Name, "年度报告.docx".to_owned());
+                seg_fields.insert(LexicalField::Path, "/docs/年度报告.docx".to_owned());
+                seg_fields.insert(LexicalField::Extension, "docx".to_owned());
+                seg_fields.insert(LexicalField::Body, body.to_owned());
+                apply_chunked(
+                    engine.content.backend(),
+                    &[IndexOp::Upsert(SearchDoc {
+                        object_id: ObjectId(seg),
+                        parent_object_id: Some(ObjectId(obj)),
+                        fields: seg_fields,
+                    })],
+                    "content doc",
+                )
+                .expect("content upsert");
+            }
+            engine
+                .textstore
+                .put(ps_search::ContentId(obj), body.as_bytes())
+                .expect("textstore put");
+            // A segment-keyed body must NOT satisfy the snippet: the lookup
+            // uses the parent key, so an indexer writing segment ids (the
+            // old wrong shape) degrades to label-only evidence instead of
+            // leaking a stale snippet.
+            engine
+                .textstore
+                .put(
+                    ps_search::ContentId(indexer::seg_doc_id(obj, 0)),
+                    "另一种没有命中查询的正文".as_bytes(),
+                )
+                .expect("textstore put");
+            // Body-plane hit: kind=body, snippet contains the query token, and
+            // the sibling match surfaces as "另有 1 处匹配".
+            let Response::SearchFound { hits, evidence, .. } = engine.handle(Request::Search {
+                query: "追回".into(),
+                top_k: 10,
+            }) else {
+                panic!("search must answer SearchFound");
+            };
+            assert_eq!(hits.len(), 1, "{hits:?}");
+            assert_eq!(evidence.len(), hits.len(), "sidecar aligned");
+            let evidence = evidence[0].as_ref().expect("content hit carries evidence");
+            assert_eq!(evidence.kind, ps_ipc::evidence_kind::BODY, "{evidence:?}");
+            assert!(
+                evidence.snippet.contains('追'),
+                "snippet must center the hit: {evidence:?}"
+            );
+            assert_eq!(evidence.extra_matches, 1, "{evidence:?}");
+
+            // Name-plane hit: stored-field evidence, no TextStore read needed.
+            let Response::SearchFound { hits, evidence, .. } = engine.handle(Request::Search {
+                query: "年度报告".into(),
+                top_k: 10,
+            }) else {
+                panic!("search must answer SearchFound");
+            };
+            assert!(!hits.is_empty(), "{hits:?}");
+            let evidence = evidence[0].as_ref().expect("name hit carries evidence");
+            assert_eq!(evidence.kind, ps_ipc::evidence_kind::NAME, "{evidence:?}");
+            assert!(evidence.snippet.is_empty(), "{evidence:?}");
+            assert_eq!(evidence.extra_matches, 0, "{evidence:?}");
+
+            // In-process path (stream/search internals) fills the serde-skip
+            // field so the sidecar extraction above is lossless.
+            let (generation, hits) = engine.search("追回", 10).expect("search");
+            assert_eq!(generation, engine.search("追回", 10).expect("search").0);
+            assert_eq!(hits.len(), 1, "{hits:?}");
+            assert!(hits[0].evidence.is_some(), "in-process evidence attached");
+        }
+    );
+
+    #[test]
+    fn evidence_for_vector_only_without_fields_reports_semantic() {
+        let engine = make_engine("evidence-vector-only");
+        let mut budget = EVIDENCE_SNIPPET_BUDGET;
+        let wire = engine
+            .evidence_for(&HitEvidence::default(), true, "查询", &mut budget)
+            .expect("vector-only row keeps evidence");
+        assert_eq!(wire.kind, ps_ipc::evidence_kind::SEMANTIC, "{wire:?}");
+        assert!(wire.snippet.is_empty(), "{wire:?}");
+        assert_eq!(wire.extra_matches, 0, "{wire:?}");
+        assert_eq!(budget, EVIDENCE_SNIPPET_BUDGET, "no textstore read");
+        // Lexical rows without any matched field must not invent evidence.
+        assert!(
+            engine
+                .evidence_for(&HitEvidence::default(), false, "查询", &mut budget)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn evidence_for_exhausted_budget_degrades_snippet_to_empty() {
+        let engine = make_engine("evidence-budget-exhausted");
+        let body = "年度项目超过250个，追回金额超过65万元。";
+        let seg = 0x42u64;
+        engine
+            .textstore
+            .put(ps_search::ContentId(seg), body.as_bytes())
+            .expect("textstore put");
+        let evidence = HitEvidence {
+            snippet_key: Some(seg),
+            fields: vec![LexicalField::Body],
+            extra_matches: 0,
+        };
+        // Budget already spent: kind stays honest, snippet degrades to empty,
+        // and the budget is never decremented below zero.
+        let mut budget = 0usize;
+        let wire = engine
+            .evidence_for(&evidence, false, "追回", &mut budget)
+            .expect("body evidence present");
+        assert_eq!(wire.kind, ps_ipc::evidence_kind::BODY, "{wire:?}");
+        assert!(wire.snippet.is_empty(), "no fetch when budget exhausted");
+        assert_eq!(budget, 0);
+    }
+
+    #[test]
+    fn evidence_for_fetches_bounded_snippet_and_decrements_budget() {
+        let engine = make_engine("evidence-snippet-fetch");
+        let body = "年度项目超过250个，追回金额超过65万元，覆盖全部省份。";
+        let seg = 0x43u64;
+        engine
+            .textstore
+            .put(ps_search::ContentId(seg), body.as_bytes())
+            .expect("textstore put");
+        let evidence = HitEvidence {
+            snippet_key: Some(seg),
+            fields: vec![LexicalField::Body],
+            extra_matches: 0,
+        };
+        let mut budget = EVIDENCE_SNIPPET_BUDGET;
+        let wire = engine
+            .evidence_for(&evidence, false, "追回", &mut budget)
+            .expect("body evidence present");
+        assert!(wire.snippet.contains("追回金额"), "{wire:?}");
+        assert_eq!(budget, EVIDENCE_SNIPPET_BUDGET - 1);
+        // Missing object: empty snippet, budget still spent once.
+        let ghost = HitEvidence {
+            snippet_key: Some(0xDEADBEEFu64),
+            fields: vec![LexicalField::Body],
+            extra_matches: 0,
+        };
+        let mut budget = EVIDENCE_SNIPPET_BUDGET;
+        let wire = engine
+            .evidence_for(&ghost, false, "追回", &mut budget)
+            .expect("body evidence present");
+        assert!(wire.snippet.is_empty(), "{wire:?}");
+        assert_eq!(budget, EVIDENCE_SNIPPET_BUDGET - 1);
+    }
+
+    #[test]
+    fn evidence_extra_matches_saturates_at_u16_max() {
+        let engine = make_engine("evidence-saturation");
+        let mut budget = EVIDENCE_SNIPPET_BUDGET;
+        let saturated = HitEvidence {
+            snippet_key: None,
+            fields: vec![LexicalField::Name],
+            extra_matches: u32::MAX,
+        };
+        let wire = engine
+            .evidence_for(&saturated, false, "x", &mut budget)
+            .expect("name evidence present");
+        assert_eq!(wire.extra_matches, u16::MAX, "{wire:?}");
+        assert!(wire.snippet.is_empty(), "no snippet key, no snippet");
+    }
+
+    #[test]
+    fn evidence_field_priority_and_merge_rules() {
+        // Body outranks Section outranks Name: the most explanatory field
+        // becomes the primary kind (doc §32).
+        let mut evidence = HitEvidence::default();
+        evidence.merge_object(&[LexicalField::Name, LexicalField::Extension]);
+        evidence.merge_content(7, &[LexicalField::Body], 1);
+        assert_eq!(
+            evidence.fields,
+            vec![
+                LexicalField::Body,
+                LexicalField::Name,
+                LexicalField::Extension
+            ],
+            "{:?}",
+            evidence.fields
+        );
+        assert_eq!(evidence.snippet_key, Some(7));
+        assert_eq!(evidence.extra_matches, 0, "single text hit, no extras");
+        // Name/path-only sibling hits must NOT inflate "另有 N 处匹配".
+        let mut name_siblings = HitEvidence::default();
+        name_siblings.merge_content(8, &[LexicalField::Body], 1);
+        name_siblings.merge_object(&[LexicalField::Name]);
+        assert_eq!(name_siblings.extra_matches, 0, "{name_siblings:?}");
+        // Three sibling text hits -> "另有 2 处匹配".
+        let mut text_siblings = HitEvidence::default();
+        text_siblings.merge_content(9, &[LexicalField::Section], 3);
+        assert_eq!(text_siblings.extra_matches, 2, "{text_siblings:?}");
+        // push_field dedupes and stays within the hard cap.
+        let mut capped = HitEvidence::default();
+        for field in [
+            LexicalField::Name,
+            LexicalField::Path,
+            LexicalField::Extension,
+            LexicalField::Body,
+            LexicalField::Section,
+            LexicalField::Name,
+        ] {
+            capped.push_field(field);
+        }
+        assert_eq!(capped.fields.len(), 5, "{:?}", capped.fields);
+    }
+
+    #[test]
+    fn find_token_ci_is_case_insensitive_ascii_and_char_boundary_safe() {
+        assert_eq!(find_token_ci("Annual Report 2024", "report"), Some(7));
+        assert_eq!(find_token_ci("Annual Report 2024", "ANNUAL"), Some(0));
+        assert_eq!(find_token_ci("no match here", "zzz"), None);
+        assert_eq!(find_token_ci("", "x"), None);
+        assert_eq!(find_token_ci("abc", ""), None);
+        assert_eq!(find_token_ci("abc", "abcd"), None);
+        // CJK: byte-exact, position is a char boundary (not mid-codepoint).
+        let text = "年度项目超过250个，追回金额超过65万元。";
+        let pos = find_token_ci(text, "追回").expect("cjk token found");
+        assert!(
+            text.is_char_boundary(pos),
+            "byte pos must be a char boundary"
+        );
+        assert!(text[pos..].starts_with("追回"), "exact byte match");
+        // A needle that only appears across a char boundary must not match
+        // (e.g. a CJK char whose trailing byte equals an ASCII letter).
+        assert_eq!(find_token_ci("é", "c3"), None);
+    }
+
+    #[test]
+    fn snippet_window_is_bounded_and_context_aware() {
+        let text = "年度项目超过250个，追回金额超过65万元，覆盖全部省份。";
+        let pos = find_token_ci(text, "追回").expect("hit");
+        let window = snippet_window(text, pos, EVIDENCE_SNIPPET_CTX, EVIDENCE_SNIPPET_CHARS);
+        assert!(
+            window.contains("追回金额"),
+            "hit stays in the window: {window}"
+        );
+        assert!(window.chars().count() <= EVIDENCE_SNIPPET_CHARS, "{window}");
+        // Tiny max: still bounded, never panics.
+        let tiny = snippet_window(text, pos, 2, 4);
+        assert!(tiny.chars().count() <= 4, "{tiny}");
+        assert!(tiny.contains('追'), "hit side preserved: {tiny}");
+        // Hit at the very start/end must not panic.
+        let head = snippet_window("追回x", 0, 60, 120);
+        assert_eq!(head, "追回x");
+        let tail = snippet_window("x追回", find_token_ci("x追回", "追回").unwrap(), 60, 120);
+        assert_eq!(tail, "x追回");
+        // Empty text edge.
+        assert_eq!(snippet_window("", 0, 60, 120), "");
+    }
+
+    #[test]
+    fn evidence_tokens_are_capped_and_lowercased() {
+        let tokens = evidence_tokens("Quarterly REPORT 年度项目");
+        assert!(tokens.iter().any(|t| t == "quarterly"), "{tokens:?}");
+        assert!(tokens.iter().any(|t| t == "report"), "{tokens:?}");
+        assert!(tokens.iter().any(|t| t == "年"), "{tokens:?}");
+        assert!(tokens.len() <= EVIDENCE_MAX_TOKENS);
+        let long = evidence_tokens(&"a ".repeat(1000));
+        assert!(long.len() <= EVIDENCE_MAX_TOKENS);
+        assert!(evidence_tokens("").is_empty());
+    }
+
     // A.5.1 (doc 附录 A.5.1): engine-level full-chain proof that a
     // name-exact lexical row is promoted above an equally-strong lexical
     // row by the 4D rerank. The query is a two-token ASCII phrase
@@ -7455,7 +8124,7 @@ mod tests {
             assert!(
                 merged
                     .iter()
-                    .all(|(_, (_, _, _, vector_only))| !vector_only),
+                    .all(|(_, (_, _, _, vector_only, _))| !vector_only),
                 "lexical rows must be flagged vector_only=false: {merged:?}"
             );
 
@@ -7467,7 +8136,7 @@ mod tests {
             let delta = |needle: &str| {
                 ranked
                     .iter()
-                    .find(|(_, (_, name, _, _))| name.starts_with(needle))
+                    .find(|(_, (_, name, _, _, _))| name.starts_with(needle))
                     .map(|h| {
                         let base = base
                             .iter()
@@ -7565,6 +8234,7 @@ mod tests {
                 phase,
                 generation,
                 hits,
+                ..
             } = frame
             else {
                 panic!("stream family must be StreamBatch, got {frame:?}")

@@ -333,6 +333,7 @@ pub fn assert_stream_contract(batches: &[Response], expect_min_hits: usize) {
             phase,
             generation,
             hits,
+            ..
         } = batch
         else {
             panic!("frame {i} not StreamBatch: {batch:?}");

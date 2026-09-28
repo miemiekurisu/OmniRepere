@@ -411,6 +411,7 @@ mod tests {
             Request::Search { .. } => Response::SearchFound {
                 generation: 0,
                 hits: vec![],
+                evidence: vec![],
             },
             Request::ScanRoot { root, .. } => Response::ScanDone { files: 0, root },
             Request::PutNote { .. } => Response::NoteStored { id: 0 },
@@ -481,6 +482,7 @@ mod tests {
             Request::SearchFiltered { .. } => Response::SearchFound {
                 generation: 0,
                 hits: vec![],
+                evidence: vec![],
             },
             Request::BackupBusiness { .. } | Request::RestoreBusiness { .. } => Response::Ack {
                 message: "mock".into(),
@@ -519,18 +521,21 @@ mod tests {
                     phase: StreamPhase::Start,
                     generation: 42,
                     hits: Vec::new(),
+                    evidence: vec![],
                 },
                 Response::StreamBatch {
                     seq: 1,
                     phase: StreamPhase::Lexical,
                     generation: 42,
                     hits: vec![hit(1, 9.0)],
+                    evidence: vec![None],
                 },
                 Response::StreamBatch {
                     seq: 2,
                     phase: StreamPhase::Fused,
                     generation: 42,
                     hits: vec![hit(1, 9.0), hit(2, 4.0)],
+                    evidence: vec![None, None],
                 },
             ];
         }
@@ -554,6 +559,7 @@ mod tests {
                     phase: StreamPhase::Start,
                     generation: 1,
                     hits: Vec::new(),
+                    evidence: vec![],
                 },
                 Response::Error {
                     message: "lexical plane exploded".into(),
@@ -573,6 +579,7 @@ mod tests {
                     phase: StreamPhase::Start,
                     generation: 1,
                     hits: Vec::new(),
+                    evidence: vec![],
                 })
                 .collect();
         }
@@ -645,6 +652,7 @@ mod tests {
                 phase: StreamPhase::Start,
                 generation: 1,
                 hits: Vec::new(),
+                evidence: vec![],
             };
             let payload = encode_message(&start).expect("encodable stub");
             for _ in 0..frames {

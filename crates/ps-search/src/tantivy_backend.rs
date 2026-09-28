@@ -826,6 +826,66 @@ fn root_query_fuzzy(
     Some(Box::new(BooleanQuery::new(root)))
 }
 
+/// Derives the matched fields for one stored hit (doc §11.2 evidence).
+/// Stored name/path/extension are checked directly against the query
+/// tokens (case-insensitive substring); content-segment docs that did not
+/// match a stored field must have matched their indexed body/section text,
+/// so they report the honest "body" label. This is a display heuristic,
+/// never identity — the snippet the engine later fetches from TextStore
+/// re-validates the match.
+fn match_evidence_fields(
+    name: &str,
+    path: &str,
+    extension: &str,
+    is_content_segment: bool,
+    tokens: &[String],
+) -> Vec<LexicalField> {
+    let mut matched = Vec::with_capacity(4);
+    for token in tokens {
+        if token.is_empty() {
+            continue;
+        }
+        if !matched.contains(&LexicalField::Name) && contains_ci(name, token) {
+            matched.push(LexicalField::Name);
+        }
+        if !matched.contains(&LexicalField::Path) && contains_ci(path, token) {
+            matched.push(LexicalField::Path);
+        }
+        if !matched.contains(&LexicalField::Extension) && extension.eq_ignore_ascii_case(token) {
+            matched.push(LexicalField::Extension);
+        }
+    }
+    if matched.is_empty() && is_content_segment && !tokens.is_empty() {
+        // The content plane's query also covers Body/Section; a segment
+        // that matched no stored field matched indexed text.
+        matched.push(LexicalField::Body);
+    }
+    matched
+}
+
+/// Case-insensitive substring check on a bounded window (names/paths are
+/// capped by the schema's tokenizer limits; a defensive 4KiB guard keeps
+/// the per-hit scan constant-time regardless of stored-string growth).
+fn contains_ci(haystack: &str, needle: &str) -> bool {
+    let haystack = &haystack[..haystack.len().min(4096)];
+    let bytes = haystack.as_bytes();
+    let needle_bytes = needle.as_bytes();
+    if needle_bytes.is_empty() || needle_bytes.len() > bytes.len() {
+        return false;
+    }
+    let last = bytes.len() - needle_bytes.len();
+    for i in 0..=last {
+        if bytes[i..i + needle_bytes.len()]
+            .iter()
+            .zip(needle_bytes)
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn build_document(schema: &SchemaHolder, doc_data: &SearchDoc) -> tantivy::TantivyDocument {
     let mut document = tantivy::TantivyDocument::default();
     document.add_u64(schema.object_id, doc_data.object_id.0);
@@ -862,6 +922,7 @@ impl TantivyBackend {
         searcher: &tantivy::Searcher,
         root: &dyn tantivy::query::Query,
         top_k: usize,
+        tokens: &[String],
     ) -> LexicalResult<Vec<LexicalHit>> {
         let results = searcher
             .search(root, &TopDocs::with_limit(top_k).order_by_score())
@@ -888,15 +949,22 @@ impl TantivyBackend {
                     .and_then(|value| value.as_str())
                     .unwrap_or_default()
                     .to_string();
+                let extension = stored
+                    .get_first(self.schema.extension)
+                    .and_then(|value| value.as_str())
+                    .unwrap_or_default()
+                    .to_string();
                 let parent = stored
                     .get_first(self.schema.parent_id)
                     .and_then(|value| value.as_u64())
                     .map(ObjectId);
+                let matched =
+                    match_evidence_fields(&name, &path, &extension, parent.is_some(), tokens);
                 Ok(LexicalHit {
                     object_id: ObjectId(id),
                     parent,
                     score: f64::from(score),
-                    matched: Vec::new(),
+                    matched,
                     name,
                     path,
                 })
@@ -1208,7 +1276,7 @@ impl SearchBackend for TantivyBackend {
                 hits: empty,
             });
         };
-        let hits = self.collect_hits(&searcher, &root, request.top_k)?;
+        let hits = self.collect_hits(&searcher, &root, request.top_k, &tokens)?;
         Ok(LexicalTopK {
             generation_id: self.generation.load(Ordering::Relaxed),
             hits,
@@ -1238,7 +1306,7 @@ impl SearchBackend for TantivyBackend {
         let Some(root) = root_query_fuzzy(&self.schema, request, &tokens) else {
             return Ok(empty(self));
         };
-        let hits = self.collect_hits(&searcher, &root, request.top_k)?;
+        let hits = self.collect_hits(&searcher, &root, request.top_k, &tokens)?;
         Ok(LexicalTopK {
             generation_id: self.generation.load(Ordering::Relaxed),
             hits,
@@ -2323,5 +2391,114 @@ mod generation_publication_tests {
             .expect("final watermark is exactly one decimal id");
         assert!((1_000..1_200).contains(&parsed));
         assert!(!dir.join(format!("{GENERATION_MARKER}.tmp")).exists());
+    }
+}
+
+#[cfg(test)]
+mod evidence_fields_tests {
+    use super::*;
+
+    fn tokens(words: &[&str]) -> Vec<String> {
+        words.iter().map(|w| w.to_string()).collect()
+    }
+
+    #[test]
+    fn name_path_and_extension_match_case_insensitively() {
+        let matched = match_evidence_fields(
+            "Annual_Report_2024.pdf",
+            "D:/docs/Annual_Report_2024.pdf",
+            "pdf",
+            false,
+            &tokens(&["annual", "pdf"]),
+        );
+        assert!(matched.contains(&LexicalField::Name));
+        assert!(matched.contains(&LexicalField::Path));
+        assert!(matched.contains(&LexicalField::Extension));
+        assert!(!matched.contains(&LexicalField::Body));
+    }
+
+    #[test]
+    fn dedupes_fields_across_repeated_tokens() {
+        let matched = match_evidence_fields(
+            "report.txt",
+            "D:/a/report.txt",
+            "txt",
+            false,
+            &tokens(&["report", "report"]),
+        );
+        let name_count = matched.iter().filter(|f| **f == LexicalField::Name).count();
+        assert_eq!(name_count, 1);
+    }
+
+    #[test]
+    fn content_segment_without_stored_match_reports_body() {
+        // A segment doc whose stored name/path do not contain the query must
+        // have matched its indexed body/section text, so the label is body.
+        let matched = match_evidence_fields(
+            "chapter-2.txt",
+            "D:/novel/chapter-2.txt",
+            "txt",
+            true,
+            &tokens(&["初雪"]),
+        );
+        assert!(matched.contains(&LexicalField::Body));
+        // Object-plane docs (parent None) never claim body from stored fields.
+        let object = match_evidence_fields(
+            "chapter-2.txt",
+            "D:/novel/chapter-2.txt",
+            "txt",
+            false,
+            &tokens(&["初雪"]),
+        );
+        assert!(object.is_empty());
+    }
+
+    #[test]
+    fn empty_or_oversized_tokens_are_ignored() {
+        let matched = match_evidence_fields("a.txt", "D:/a.txt", "txt", true, &tokens(&["", "zz"]));
+        // "zz" is not in any stored field; the empty token is skipped, but the
+        // segment heuristic still fires because the token list is non-empty.
+        assert!(matched.contains(&LexicalField::Body));
+        let no_tokens = match_evidence_fields("a.txt", "D:/a.txt", "txt", true, &tokens(&[]));
+        assert!(no_tokens.is_empty());
+    }
+
+    #[test]
+    fn extension_matches_exact_ascii_case_insensitively() {
+        let matched = match_evidence_fields(
+            "movie.MKV",
+            "D:/v/movie.MKV",
+            "MKV",
+            false,
+            &tokens(&["mkv"]),
+        );
+        assert!(matched.contains(&LexicalField::Extension));
+        // A token that is only a substring of the extension must not match.
+        let partial = match_evidence_fields(
+            "movie.mkv",
+            "D:/v/movie.mkv",
+            "mkv",
+            false,
+            &tokens(&["mk"]),
+        );
+        assert!(!partial.contains(&LexicalField::Extension));
+    }
+
+    #[test]
+    fn contains_ci_is_bounded_and_boundary_safe() {
+        assert!(contains_ci("Annual Report", "REPORT"));
+        assert!(contains_ci("annual report", "Annual"));
+        assert!(!contains_ci("no match", "zzz"));
+        assert!(!contains_ci("", "x"));
+        assert!(!contains_ci("abc", ""));
+        assert!(!contains_ci("abc", "abcd"));
+        // ASCII case folding only: high bytes are compared exactly, and a
+        // needle whose bytes are not contiguous must not match.
+        assert!(contains_ci("年度项目", "年度"));
+        assert!(!contains_ci("年度项目", "年目"));
+        assert!(!contains_ci("é", "c3"));
+        // Long haystack is scanned only to the 4KiB guard.
+        let long = "a".repeat(8192) + "NEEDLE";
+        assert!(!contains_ci(&long, "needle"));
     }
 }

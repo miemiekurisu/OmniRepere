@@ -229,6 +229,7 @@ mod tests {
             phase,
             hits: Vec::new(),
             generation: 1,
+            evidence: vec![],
         }
     }
 

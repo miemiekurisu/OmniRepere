@@ -168,6 +168,40 @@ pub struct GroupSample {
     pub path: String,
 }
 
+/// Stable evidence-kind keys carried on the wire (doc §11.2/§32). The GUI
+/// maps each key to its localized label ("正文" / "文件名" / ...).
+pub mod evidence_kind {
+    /// Matched in the stored file name.
+    pub const NAME: &str = "name";
+    /// Matched in the stored path.
+    pub const PATH: &str = "path";
+    /// Matched in the stored extension.
+    pub const EXTENSION: &str = "extension";
+    /// Matched in the extracted body text (TextStore-backed snippet).
+    pub const BODY: &str = "body";
+    /// Matched in a hierarchical section label (chapter/scene, Batch 4C).
+    pub const SECTION: &str = "section";
+    /// Semantic-recall row (vector plane) without lexical evidence.
+    pub const SEMANTIC: &str = "semantic";
+}
+
+/// One bounded piece of match evidence: the single most explanatory matched
+/// field plus a short snippet around the first hit (doc §11.2/§32). The
+/// snippet is capped at ~120 chars; empty when no text is available.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MatchEvidence {
+    /// Evidence kind key (see [`evidence_kind`]): "name" / "path" /
+    /// "extension" / "body" / "section" / "semantic".
+    pub kind: String,
+    /// Bounded snippet centered on the first match; empty when unavailable.
+    #[serde(default)]
+    pub snippet: String,
+    /// Additional matches beyond the primary one, for "另有 N 处匹配"
+    /// (doc §32). u16 keeps the wire cost bounded.
+    #[serde(default)]
+    pub extra_matches: u16,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SearchHit {
     pub object_id: u64,
@@ -185,6 +219,16 @@ pub struct SearchHit {
     /// A bounded sample of other copies for first-screen rendering.
     #[serde(default)]
     pub duplicate_sample: Vec<GroupSample>,
+    /// Why this result appeared (doc §11.2/§32): the best single evidence
+    /// plus the count of further matches. `None` when no evidence was
+    /// derivable. In-process transport only: the engine fills it, the IPC
+    /// boundary extracts it into the message-level aligned `evidence` vec
+    /// so the `SearchHit` wire shape stays byte-identical across versions
+    /// (postcard structs read exactly their own field count, so a
+    /// per-element trailing field would misalign `Vec<SearchHit>` element
+    /// 2+ for older clients — ADR-IPC-WIRE-003).
+    #[serde(skip)]
+    pub evidence: Option<MatchEvidence>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -463,6 +507,10 @@ pub enum Response {
     SearchFound {
         generation: u64,
         hits: Vec<SearchHit>,
+        /// Per-hit match evidence aligned by index with `hits` (doc §11.2/§32).
+        /// Additive trailing field: older clients ignore it (ADR-IPC-WIRE-003).
+        #[serde(default)]
+        evidence: Vec<Option<MatchEvidence>>,
     },
     /// One page of a paged search (§7A.2): `next_cursor` is `Some(offset)`
     /// while deeper hits exist, `None` on the terminal page.
@@ -470,6 +518,10 @@ pub enum Response {
         generation: u64,
         hits: Vec<SearchHit>,
         next_cursor: Option<u64>,
+        /// Per-hit match evidence aligned by index with `hits` (doc §11.2/§32).
+        /// Additive trailing field: older clients ignore it (ADR-IPC-WIRE-003).
+        #[serde(default)]
+        evidence: Vec<Option<MatchEvidence>>,
     },
     /// One frame of a streaming search reply (see [`StreamPhase`]). The
     /// terminal `Fused` frame ends the stream; its hits carry the final
@@ -479,6 +531,10 @@ pub enum Response {
         phase: StreamPhase,
         generation: u64,
         hits: Vec<SearchHit>,
+        /// Per-hit match evidence aligned by index with `hits` (doc §11.2/§32).
+        /// Additive trailing field: older clients ignore it (ADR-IPC-WIRE-003).
+        #[serde(default)]
+        evidence: Vec<Option<MatchEvidence>>,
     },
     ScanDone {
         files: u64,
@@ -1182,6 +1238,7 @@ mod tests {
             generation: 9,
             hits: vec![],
             next_cursor: Some(40),
+            evidence: vec![],
         };
         assert_eq!(message_type_of_response(&resp), MSG_SEARCH_PAGE_FOUND);
         let bytes = postcard::to_allocvec(&resp).unwrap();
@@ -1408,6 +1465,7 @@ mod tests {
                 path: "D:/a.txt".into(),
                 ..SearchHit::default()
             }],
+            evidence: vec![None],
         };
         let bytes = postcard::to_allocvec(&resp).unwrap();
         let back: Response = postcard::from_bytes(&bytes).unwrap();
@@ -1980,6 +2038,7 @@ mod tests {
             phase: StreamPhase::Lexical,
             generation: 3,
             hits: Vec::new(),
+            evidence: vec![],
         };
         assert_eq!(message_type_of_response(&resp), MSG_STREAM_BATCH);
         for (left, right) in (MSG_PING..=MSG_STREAM_BATCH).zip((MSG_PING + 1)..=MSG_STREAM_BATCH) {
@@ -2153,6 +2212,7 @@ mod tests {
                 phase,
                 generation: 33,
                 hits: vec![hit.clone()],
+                evidence: vec![None],
             };
             let bytes = postcard::to_allocvec(&batch).unwrap();
             let back: Response = postcard::from_bytes(&bytes).unwrap();
@@ -2538,5 +2598,64 @@ mod tests {
         assert_eq!(message_type_of_response(&resp), MSG_HIERARCHY_DIR_LIST);
         let bytes = postcard::to_allocvec(&resp).unwrap();
         assert_eq!(postcard::from_bytes::<Response>(&bytes).unwrap(), resp);
+    }
+
+    /// ADR-IPC-WIRE-003 for the message-level `evidence` sidecar: the
+    /// engine keeps `SearchHit` byte-identical (evidence is a `serde(skip)`
+    /// in-process field) and ships one aligned `Vec<Option<MatchEvidence>>`
+    /// as a TRAILING field of the search reply variants. An OLDER client
+    /// decodes the variant prefix (`variant, generation, hits`) and stops
+    /// before the trailing bytes (postcard reads exactly its own field
+    /// count), so mixed binaries keep working in the supported direction.
+    #[test]
+    fn search_evidence_sidecar_is_additive_trailing() {
+        let resp = Response::SearchFound {
+            generation: 9,
+            hits: vec![
+                SearchHit {
+                    object_id: 11,
+                    score: 2.5,
+                    kind: "file".into(),
+                    name: "a.txt".into(),
+                    path: "/a.txt".into(),
+                    ..SearchHit::default()
+                },
+                SearchHit {
+                    object_id: 22,
+                    ..SearchHit::default()
+                },
+            ],
+            evidence: vec![
+                Some(MatchEvidence {
+                    kind: "body".into(),
+                    snippet: "match here".into(),
+                    extra_matches: 3,
+                }),
+                None,
+            ],
+        };
+        let bytes = postcard::to_allocvec(&resp).unwrap();
+        // current shape round-trips
+        assert_eq!(postcard::from_bytes::<Response>(&bytes).unwrap(), resp);
+        // OLDER client: variant index, generation, hits — stops before the
+        // trailing evidence bytes (ADR-IPC-WIRE-003).
+        let (variant, generation, hits) =
+            postcard::from_bytes::<(usize, u64, Vec<SearchHit>)>(&bytes).unwrap();
+        assert_eq!(variant, search_found_variant_index());
+        assert_eq!(generation, 9);
+        assert_eq!(hits.len(), 2);
+        assert_eq!((hits[0].object_id, hits[0].name.as_str()), (11, "a.txt"));
+        assert_eq!(hits[1].object_id, 22);
+    }
+
+    /// Index of [`Response::SearchFound`] in the enum, mirroring postcard's
+    /// varint variant index so the compat test stays independent of serde.
+    fn search_found_variant_index() -> usize {
+        let resp = Response::SearchFound {
+            generation: 0,
+            hits: vec![],
+            evidence: vec![],
+        };
+        postcard::to_allocvec(&resp).unwrap()[0] as usize
     }
 }

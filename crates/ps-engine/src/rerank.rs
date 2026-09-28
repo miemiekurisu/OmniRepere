@@ -8,6 +8,8 @@
 //! functions; the engine calls this once per fused query on the merged
 //! window (bounded by fetch_k), never on raw corpus data.
 
+#[cfg(test)]
+use super::HitEvidence;
 use super::MergedHit;
 
 /// Exact token-in-name bonus, applied as a fraction of the current anchor.
@@ -170,7 +172,7 @@ pub(crate) fn rerank_merged(merged: Vec<MergedHit>, query: &str) -> Vec<MergedHi
         return merged;
     }
     let mut merged = merged;
-    for (_, (score, name, _path, vector_only)) in merged.iter_mut() {
+    for (_, (score, name, _path, vector_only, _evidence)) in merged.iter_mut() {
         if *vector_only {
             continue;
         }
@@ -199,7 +201,13 @@ mod tests {
     fn hit(id: u64, score: f64, name: &str, vector_only: bool) -> MergedHit {
         (
             id,
-            (score, name.to_owned(), format!("/p/{name}"), vector_only),
+            (
+                score,
+                name.to_owned(),
+                format!("/p/{name}"),
+                vector_only,
+                HitEvidence::default(),
+            ),
         )
     }
 

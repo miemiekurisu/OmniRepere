@@ -855,6 +855,21 @@ fn note_latency(slot: &AtomicU64, smoke: bool) {
 /// report a later publish as if it were the one the harness waited for, which
 /// made the first measured title stage read 197 ms for a 61 ms batch
 /// (FRAMEWORK_NOTES.md #15).
+/// Joins the wire sidecar (`Response::* evidence`) back onto each hit for
+/// in-process rendering (doc §11.2/§32). The `SearchHit` wire shape stays
+/// byte-identical across versions; the aligned vec is the additive trailing
+/// channel (ADR-IPC-WIRE-003). A shorter vec (old daemon) leaves the tail
+/// evidence-free.
+fn zip_evidence(
+    mut hits: Vec<ps_ipc::SearchHit>,
+    evidence: Vec<Option<ps_ipc::MatchEvidence>>,
+) -> Vec<ps_ipc::SearchHit> {
+    for (hit, evidence) in hits.iter_mut().zip(evidence) {
+        hit.evidence = evidence;
+    }
+    hits
+}
+
 fn note_latency_first(slot: &AtomicU64, armed: bool) {
     if armed && slot.load(Ordering::Relaxed) == 0 {
         slot.store(clock_micros(), Ordering::Relaxed);
@@ -1523,7 +1538,12 @@ impl App {
                     let generation = *generation;
                     self.stamp_first_frame();
                     match result {
-                        Ok(Response::StreamBatch { phase, hits, .. }) => {
+                        Ok(Response::StreamBatch {
+                            phase,
+                            hits,
+                            evidence,
+                            ..
+                        }) => {
                             self.backend_down = false;
                             let rank = match phase {
                                 ps_ipc::StreamPhase::Start => None,
@@ -1531,6 +1551,7 @@ impl App {
                                 ps_ipc::StreamPhase::Fused => Some(RankState::Fused),
                             };
                             if let Some(rank) = rank {
+                                let hits = zip_evidence(hits, evidence);
                                 self.runner
                                     .apply_batch(generation, rank, self.filter_hits(hits));
                             }
@@ -1564,9 +1585,9 @@ impl App {
 
     fn apply_one(&mut self, pending: Pending, response: Response) {
         match (pending, response) {
-            (Pending::Search { generation }, Response::SearchFound { hits, .. }) => {
+            (Pending::Search { generation }, Response::SearchFound { hits, evidence, .. }) => {
                 self.backend_down = false;
-                let hits = self.filter_hits(hits);
+                let hits = self.filter_hits(zip_evidence(hits, evidence));
                 self.runner
                     .apply_batch(generation, RankState::Lexical, hits.clone());
                 self.runner.apply_batch(generation, RankState::Fused, hits);
@@ -4125,7 +4146,9 @@ impl eframe::App for App {
 
 #[cfg(test)]
 mod tests {
-    use super::{EmptyStateContext, IndexStatus, empty_state_context_for, empty_state_text};
+    use super::{
+        EmptyStateContext, IndexStatus, empty_state_context_for, empty_state_text, zip_evidence,
+    };
 
     use super::{
         LAT_GENERATION, PAINT_GAP_LAST_US, UI_BUILD_LAST_US, UI_EXIT_US, dispatch_generation,
@@ -4144,6 +4167,36 @@ mod tests {
         assert_eq!(micros_to_ms(999), Some(0));
         assert_eq!(micros_to_ms(1_000), Some(1));
         assert_eq!(micros_to_ms(u64::MAX), Some(u64::MAX as u128 / 1_000));
+    }
+
+    #[test]
+    fn zip_evidence_tolerates_misaligned_sidecar_lengths() {
+        fn hit(id: u64) -> ps_ipc::SearchHit {
+            ps_ipc::SearchHit {
+                object_id: id,
+                ..ps_ipc::SearchHit::default()
+            }
+        }
+        fn evidence(kind: &str) -> Option<ps_ipc::MatchEvidence> {
+            Some(ps_ipc::MatchEvidence {
+                kind: kind.into(),
+                snippet: String::new(),
+                extra_matches: 0,
+            })
+        }
+        // Longer sidecar (new daemon) than hits: extra evidence ignored.
+        let joined = zip_evidence(vec![hit(1)], vec![evidence("name"), evidence("path")]);
+        assert_eq!(joined.len(), 1);
+        assert_eq!(joined[0].evidence.as_ref().unwrap().kind, "name");
+        // Missing sidecar entries (old daemon): tail hits stay evidence-free.
+        let joined = zip_evidence(vec![hit(1), hit(2)], vec![evidence("name")]);
+        assert_eq!(joined.len(), 2);
+        assert_eq!(joined[0].evidence.as_ref().unwrap().kind, "name");
+        assert!(joined[1].evidence.is_none(), "tail hit has no evidence");
+        // Empty sidecar entirely: nothing crashes, all hits evidence-free.
+        let joined = zip_evidence(vec![hit(1)], vec![]);
+        assert_eq!(joined.len(), 1);
+        assert!(joined[0].evidence.is_none());
     }
 
     #[test]

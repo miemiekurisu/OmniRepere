@@ -418,9 +418,13 @@ fn run(cli: Cli) -> anyhow::Result<String> {
                 }
             };
             match conn.request(request)? {
-                Response::SearchFound { generation, hits } => {
+                Response::SearchFound {
+                    generation,
+                    hits,
+                    evidence,
+                } => {
                     let mut out = format!("generation={generation} n={}\n", hits.len());
-                    for hit in hits {
+                    for (hit, evidence) in hits.into_iter().zip(evidence) {
                         let duplicate_suffix = format_duplicate_suffix(&hit);
                         out.push_str(&format!(
                             "[{}] #{:x} {:>8.4} {}{}\n      {}\n",
@@ -431,6 +435,7 @@ fn run(cli: Cli) -> anyhow::Result<String> {
                             duplicate_suffix,
                             hit.path.replace('\n', " "),
                         ));
+                        out.push_str(&format_evidence_line(evidence));
                     }
                     Ok(out)
                 }
@@ -462,6 +467,7 @@ fn run(cli: Cli) -> anyhow::Result<String> {
                     generation,
                     hits,
                     next_cursor,
+                    evidence,
                 } => {
                     let mut out = format!(
                         "generation={generation} n={} next_cursor={}\n",
@@ -470,7 +476,7 @@ fn run(cli: Cli) -> anyhow::Result<String> {
                             .map(|c| c.to_string())
                             .unwrap_or_else(|| "-".into())
                     );
-                    for hit in hits {
+                    for (hit, evidence) in hits.into_iter().zip(evidence) {
                         let duplicate_suffix = format_duplicate_suffix(&hit);
                         out.push_str(&format!(
                             "[{}] #{:x} {:>8.4} {}{}\n      {}\n",
@@ -481,6 +487,7 @@ fn run(cli: Cli) -> anyhow::Result<String> {
                             duplicate_suffix,
                             hit.path.replace('\n', " "),
                         ));
+                        out.push_str(&format_evidence_line(evidence));
                     }
                     Ok(out)
                 }
@@ -523,12 +530,13 @@ fn run(cli: Cli) -> anyhow::Result<String> {
                         phase,
                         generation,
                         hits,
+                        evidence,
                     } => {
                         out.push_str(&format!(
                             "phase {phase:?} seq={seq} generation={generation} n={}\n",
                             hits.len()
                         ));
-                        for hit in hits {
+                        for (hit, evidence) in hits.into_iter().zip(evidence) {
                             let duplicate_suffix = format_duplicate_suffix(&hit);
                             out.push_str(&format!(
                                 "[{}] #{:x} {:>8.4} {}{}\n      {}\n",
@@ -539,6 +547,7 @@ fn run(cli: Cli) -> anyhow::Result<String> {
                                 duplicate_suffix,
                                 hit.path.replace('\n', " "),
                             ));
+                            out.push_str(&format_evidence_line(evidence));
                         }
                     }
                     Response::Error { message } => bail!("stream rejected: {message}"),
@@ -1011,6 +1020,32 @@ fn parse_group_token(text: &str) -> anyhow::Result<[u8; 32]> {
     Ok(token)
 }
 
+/// Renders one match-evidence line (doc §11.2/§32): a labeled snippet
+/// plus the "另有 N 处匹配" count when the object matched more than once.
+fn format_evidence_line(evidence: Option<ps_ipc::MatchEvidence>) -> String {
+    let Some(evidence) = evidence else {
+        return String::new();
+    };
+    let label = match evidence.kind.as_str() {
+        ps_ipc::evidence_kind::NAME => "文件名",
+        ps_ipc::evidence_kind::PATH => "路径",
+        ps_ipc::evidence_kind::EXTENSION => "扩展名",
+        ps_ipc::evidence_kind::BODY => "正文",
+        ps_ipc::evidence_kind::SECTION => "章节",
+        ps_ipc::evidence_kind::SEMANTIC => "语义相关",
+        other => other,
+    };
+    let mut out = format!("      [{label}]");
+    if !evidence.snippet.is_empty() {
+        out.push_str(&format!(" \"{}\"", sanitize_cli_text(&evidence.snippet)));
+    }
+    if evidence.extra_matches > 0 {
+        out.push_str(&format!(" 另有 {} 处匹配", evidence.extra_matches));
+    }
+    out.push('\n');
+    out
+}
+
 fn format_duplicate_suffix(hit: &ps_ipc::SearchHit) -> String {
     if hit.duplicates == 0 {
         return String::new();
@@ -1130,9 +1165,9 @@ fn run_benchmark_round(
         query: query.to_owned(),
         top_k,
     })? {
-        Response::SearchFound { generation, hits } => {
-            Ok((started.elapsed(), generation, hits.len()))
-        }
+        Response::SearchFound {
+            generation, hits, ..
+        } => Ok((started.elapsed(), generation, hits.len())),
         Response::Error { message } => bail!("benchmark search rejected: {message}"),
         _ => bail!("unexpected response to benchmark search"),
     }

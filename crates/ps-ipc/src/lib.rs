@@ -9,7 +9,8 @@ pub use client::Connection;
 pub use codec::{IpcError, MAX_PAYLOAD_LEN, PROTOCOL_MAJOR, PROTOCOL_MINOR};
 pub use messages::{
     GroupSample, HierarchyDir, IndexAction, IndexStatus, MAX_EXTENSION_LEN, MAX_SEARCH_FILTERS,
-    MAX_STREAM_FRAMES, MAX_TOP_K, Request, RequestValidationError, Response, RootInfo, RootStatus,
-    SEARCH_HIT_DUPLICATE_SAMPLE_MAX, SearchFilter, SearchHit, StreamPhase,
+    MAX_STREAM_FRAMES, MAX_TOP_K, MatchEvidence, Request, RequestValidationError, Response,
+    RootInfo, RootStatus, SEARCH_HIT_DUPLICATE_SAMPLE_MAX, SearchFilter, SearchHit, StreamPhase,
+    evidence_kind,
 };
 pub use server::{Handler, MAX_CONNECTIONS, ServerShutdown, serve_forever, serve_until};

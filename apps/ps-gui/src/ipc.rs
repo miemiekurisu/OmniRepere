@@ -568,18 +568,21 @@ mod tests {
                     phase: ps_ipc::StreamPhase::Start,
                     generation: 3,
                     hits: vec![],
+                    evidence: vec![],
                 },
                 Response::StreamBatch {
                     seq: 1,
                     phase: ps_ipc::StreamPhase::Lexical,
                     generation: 3,
                     hits: vec![],
+                    evidence: vec![],
                 },
                 Response::StreamBatch {
                     seq: 2,
                     phase: ps_ipc::StreamPhase::Fused,
                     generation: 3,
                     hits: vec![],
+                    evidence: vec![],
                 },
             ],
             _ => vec![Response::Error {
@@ -671,18 +674,21 @@ mod tests {
                     phase: ps_ipc::StreamPhase::Start,
                     generation: 7,
                     hits: vec![],
+                    evidence: vec![],
                 },
                 Response::StreamBatch {
                     seq: 1,
                     phase: ps_ipc::StreamPhase::Lexical,
                     generation: 7,
                     hits: vec![],
+                    evidence: vec![],
                 },
                 Response::StreamBatch {
                     seq: 2,
                     phase: ps_ipc::StreamPhase::Fused,
                     generation: 7,
                     hits: vec![],
+                    evidence: vec![],
                 },
             ],
             Request::Ping { .. } => vec![Response::Pong {
@@ -780,6 +786,7 @@ mod tests {
                     phase: ps_ipc::StreamPhase::Fused,
                     generation: 1,
                     hits: vec![],
+                    evidence: vec![],
                 }]
             }
             Request::Ping { .. } => vec![Response::Pong {
@@ -921,6 +928,7 @@ mod tests {
                     phase: ps_ipc::StreamPhase::Fused,
                     generation: 1,
                     hits: vec![],
+                    evidence: vec![],
                 }]
             }
             _ => vec![Response::Error {

@@ -21,12 +21,16 @@ struct Inner {
 pub struct FileTextStore {
     root: PathBuf,
     max_bytes: u64,
+    /// Write access guard: the query mirror opens the same textstore
+    /// read-only (ADR-EXEC-002) so evidence snippets can read bodies the
+    /// ingest process wrote, without ever mutating the shared files.
+    read_only: bool,
     inner: Mutex<Inner>,
 }
 
 impl FileTextStore {
     /// Opens (or creates) the store directory and recomputes accounting.
-    /// Stale tmp files from crashed writes are dropped.
+    /// Stale tmp files from crashed writes are dropped. Write-capable.
     pub fn open(dir: impl Into<PathBuf>, max_bytes: u64) -> TextResult<Self> {
         let root = dir.into();
         fs::create_dir_all(&root).map_err(TextStoreError::from_io)?;
@@ -49,8 +53,44 @@ impl FileTextStore {
         Ok(Self {
             root,
             max_bytes,
+            read_only: false,
             inner: Mutex::new(Inner { used }),
         })
+    }
+
+    /// Opens the store for read-only query access (ADR-EXEC-002 query
+    /// mirror): never creates directories and never removes stale tmp
+    /// files — the query plane must not mutate the ingest-owned tree.
+    /// `put`/`delete` are rejected; `get`/`get_prefix`/`exists` read the
+    /// ingest-written bodies for evidence snippets. A missing tree (fresh
+    /// data dir, cold start) opens successfully with zero bodies.
+    pub fn open_read_only(dir: impl Into<PathBuf>) -> TextResult<Self> {
+        let root = dir.into();
+        let mut used = 0u64;
+        if let Ok(shards) = shard_entries(&root) {
+            for shard in shards {
+                for entry in dir_entries(&shard)? {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if !name.ends_with(FILE_SUFFIX) {
+                        continue;
+                    }
+                    let meta = entry.metadata().map_err(TextStoreError::from_io)?;
+                    used += meta.len();
+                }
+            }
+        }
+        Ok(Self {
+            root,
+            max_bytes: 0,
+            read_only: true,
+            inner: Mutex::new(Inner { used }),
+        })
+    }
+
+    fn reject_write(&self) -> TextResult<()> {
+        Err(TextStoreError::Other(
+            "textstore is read-only (query plane)".into(),
+        ))
     }
 
     fn path_of(&self, id: ContentId) -> (PathBuf, PathBuf) {
@@ -82,6 +122,9 @@ fn dir_entries(dir: &Path) -> TextResult<Vec<fs::DirEntry>> {
 
 impl TextStore for FileTextStore {
     fn put(&self, id: ContentId, body: &[u8]) -> TextResult<()> {
+        if self.read_only {
+            return self.reject_write();
+        }
         let len = u64::try_from(body.len())
             .map_err(|_| TextStoreError::Other("body length exceeds u64".into()))?;
         let mut inner = self.inner.lock().map_err(|_| TextStoreError::poisoned())?;
@@ -133,7 +176,27 @@ impl TextStore for FileTextStore {
         }
     }
 
+    fn get_prefix(&self, id: ContentId, max: usize) -> TextResult<Vec<u8>> {
+        use std::io::Read;
+        let (_, file) = self.path_of(id);
+        match fs::File::open(&file) {
+            Ok(handle) => {
+                let mut buf = Vec::with_capacity(max.min(64 * 1024));
+                handle
+                    .take(u64::try_from(max).unwrap_or(u64::MAX))
+                    .read_to_end(&mut buf)
+                    .map_err(TextStoreError::from_io)?;
+                Ok(buf)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(TextStoreError::NotFound(id)),
+            Err(e) => Err(TextStoreError::from_io(e)),
+        }
+    }
+
     fn delete(&self, id: ContentId) -> TextResult<()> {
+        if self.read_only {
+            return self.reject_write();
+        }
         // The lock serializes the size probe with remove/rename. Otherwise a
         // concurrent `put` could publish a new file between the probe and
         // remove, leaving the old size charged and the new body missing.
@@ -205,6 +268,45 @@ mod tests {
         store.delete(id).unwrap();
         assert!(!store.exists(id).unwrap());
         assert!(store.get(id).is_err());
+    }
+
+    #[test]
+    fn read_only_store_reads_written_bodies_and_rejects_writes() {
+        let dir = tmp_dir("read-only");
+        let writer = FileTextStore::open(&dir, 1024).unwrap();
+        let id = ContentId(11);
+        writer
+            .put(id, "小朋友 在 公园 里 看 猴子 。".as_bytes())
+            .unwrap();
+        let reader = FileTextStore::open_read_only(&dir).unwrap();
+        // Reads (and bounded prefixes) work exactly like the writer side.
+        assert!(reader.exists(id).unwrap());
+        assert_eq!(
+            reader.get(id).unwrap(),
+            "小朋友 在 公园 里 看 猴子 。".as_bytes()
+        );
+        let prefix = reader.get_prefix(id, 12).unwrap();
+        assert!(String::from_utf8_lossy(&prefix).starts_with("小朋友"));
+        assert!(reader.get(ContentId(9999)).is_err(), "missing body errors");
+        assert_eq!(
+            reader.used_bytes(),
+            writer.used_bytes(),
+            "accounting agrees"
+        );
+        // Writes are rejected, never silently dropped.
+        assert!(reader.put(ContentId(12), b"x").is_err());
+        assert!(reader.delete(id).is_err());
+        assert!(reader.exists(id).unwrap(), "delete was rejected");
+    }
+
+    #[test]
+    fn read_only_store_opens_missing_tree_without_creating_it() {
+        let dir = tmp_dir("read-only-missing");
+        let missing = dir.join("absent");
+        let reader = FileTextStore::open_read_only(&missing).unwrap();
+        assert_eq!(reader.used_bytes(), 0);
+        assert!(reader.get(ContentId(1)).is_err());
+        assert!(!missing.exists(), "read-only open must not create the tree");
     }
 
     #[test]
