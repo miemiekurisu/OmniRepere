@@ -30,6 +30,7 @@ mod picker;
 mod preview;
 mod query;
 mod settings;
+mod settings_panel;
 mod shell;
 mod shellmenu;
 mod thumbs;
@@ -40,9 +41,9 @@ mod winapi;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -182,8 +183,11 @@ fn main() -> anyhow::Result<()> {
         // Launcher is a borderless rounded search-box window (v1.2 §6.1:
         // no traditional title bar). Creation-time decorations(false) so the
         // first frame is already undecorated; Full Search re-arms them.
+        // Always-on-top is a launcher property (SS: the floating box stays in
+        // front of the program that summoned it); Full Search lowers it.
         viewport: egui::ViewportBuilder::default()
             .with_decorations(false)
+            .with_always_on_top()
             .with_resizable(false)
             .with_title("Personal Search")
             .with_inner_size(egui::vec2(
@@ -227,6 +231,18 @@ fn main() -> anyhow::Result<()> {
         options,
         Box::new(move |cc| {
             install_system_cjk_fonts(&cc.egui_ctx);
+            // The floating search box must never be OS-draggable (SS: the
+            // launcher is placed by the app, not moved by hand). The subclass
+            // lives on the root viewport and is armed per-workspace.
+            #[cfg(windows)]
+            {
+                use raw_window_handle::HasWindowHandle as _;
+                if let Ok(handle) = cc.window_handle()
+                    && let raw_window_handle::RawWindowHandle::Win32(win32) = handle.as_raw()
+                {
+                    winapi::install_launcher_no_drag(win32.hwnd.get());
+                }
+            }
             let (tray, menu_items) =
                 tray_state.map_or((None, Vec::new()), |(t, items)| (Some(t), items));
             Ok(Box::new(App::new(
@@ -494,6 +510,11 @@ struct App {
     picker_note: String,
     /// Which section asked for the last pick, so the note is not duplicated.
     picker_note_for: Option<picker::Purpose>,
+    /// Settings dialog state (its own OS window, SS two windows). Shared with
+    /// the Settings viewport; the App mirrors applied state in and drains the
+    /// dialog's commands on the main thread.
+    settings_panel: Arc<Mutex<settings_panel::Panel>>,
+    settings_cmd_rx: mpsc::Receiver<settings_panel::Cmd>,
 
     // Launcher geometry + reveal animation (v1.2 §7.2). Kept in the
     // App so the smoke opens/reads our own window without global input.
@@ -536,17 +557,12 @@ struct App {
     menu_name: Option<String>,
     /// Native IContextMenu adapter (§82), created on first use.
     shell_menu: Option<shellmenu::ShellMenu>,
-    settings_open: bool,
-    /// §29.5 shortcut capture mode: every key goes to the recorder.
-    hotkey_capture: bool,
-    hotkey_note: String,
+
     index_paused: bool,
 
     /// §82 verb-probe reply channel; `Some` only while the Settings
     /// diagnostics row is waiting on the Shell thread (never blocks the UI).
     verbs_probe: Option<mpsc::Receiver<Result<Vec<shellmenu::VerbInfo>, shellmenu::MenuError>>>,
-    /// Rendered verb-probe report, bounded by `shellmenu::MAX_VERBS` lines.
-    verb_report: Vec<String>,
 
     // Diagnostics (smoke band + title).
     smoke_mode: bool,
@@ -944,6 +960,109 @@ fn driver_labels(bits: u32) -> Vec<&'static str> {
     labels
 }
 
+/// Encodes pressed modifiers + a non-modifier egui `Key` into the canonical
+/// chord string the hotkey parser understands (SS85). Returns `None` when the
+/// key is itself a modifier (a bare chord needs one non-modifier key), or when
+/// the key has no parser representation. Escape maps to the empty string (the
+/// caller treats it as "cancel capture").
+fn chord_from_key(ui: &egui::Ui, key: egui::Key) -> Option<String> {
+    if key == egui::Key::Escape {
+        return Some(String::new());
+    }
+    let key_name = match key {
+        egui::Key::Space => "space",
+        egui::Key::Enter => "enter",
+        egui::Key::Tab => "tab",
+        egui::Key::Backspace => "backspace",
+        egui::Key::Delete => "delete",
+        egui::Key::Insert => "insert",
+        egui::Key::Home => "home",
+        egui::Key::End => "end",
+        egui::Key::PageUp => "pageup",
+        egui::Key::PageDown => "pagedown",
+        egui::Key::ArrowUp => "up",
+        egui::Key::ArrowDown => "down",
+        egui::Key::ArrowLeft => "left",
+        egui::Key::ArrowRight => "right",
+        egui::Key::Minus => "-",
+        egui::Key::Equals => "=",
+        egui::Key::OpenBracket => "[",
+        egui::Key::CloseBracket => "]",
+        egui::Key::Semicolon => ";",
+        egui::Key::Quote => "'",
+        egui::Key::Backtick => "`",
+        egui::Key::Comma => ",",
+        egui::Key::Period => ".",
+        egui::Key::Slash => "/",
+        egui::Key::Backslash => "\\",
+        egui::Key::Num0 => "0",
+        egui::Key::Num1 => "1",
+        egui::Key::Num2 => "2",
+        egui::Key::Num3 => "3",
+        egui::Key::Num4 => "4",
+        egui::Key::Num5 => "5",
+        egui::Key::Num6 => "6",
+        egui::Key::Num7 => "7",
+        egui::Key::Num8 => "8",
+        egui::Key::Num9 => "9",
+        egui::Key::A => "a",
+        egui::Key::B => "b",
+        egui::Key::C => "c",
+        egui::Key::D => "d",
+        egui::Key::E => "e",
+        egui::Key::F => "f",
+        egui::Key::G => "g",
+        egui::Key::H => "h",
+        egui::Key::I => "i",
+        egui::Key::J => "j",
+        egui::Key::K => "k",
+        egui::Key::L => "l",
+        egui::Key::M => "m",
+        egui::Key::N => "n",
+        egui::Key::O => "o",
+        egui::Key::P => "p",
+        egui::Key::Q => "q",
+        egui::Key::R => "r",
+        egui::Key::S => "s",
+        egui::Key::T => "t",
+        egui::Key::U => "u",
+        egui::Key::V => "v",
+        egui::Key::W => "w",
+        egui::Key::X => "x",
+        egui::Key::Y => "y",
+        egui::Key::Z => "z",
+        egui::Key::F1 => "f1",
+        egui::Key::F2 => "f2",
+        egui::Key::F3 => "f3",
+        egui::Key::F4 => "f4",
+        egui::Key::F5 => "f5",
+        egui::Key::F6 => "f6",
+        egui::Key::F7 => "f7",
+        egui::Key::F8 => "f8",
+        egui::Key::F9 => "f9",
+        egui::Key::F10 => "f10",
+        egui::Key::F11 => "f11",
+        egui::Key::F12 => "f12",
+        _ => return None,
+    };
+    let mut parts: Vec<&str> = Vec::with_capacity(5);
+    let mods = ui.input(|i| i.modifiers);
+    if mods.ctrl {
+        parts.push("ctrl");
+    }
+    if mods.alt {
+        parts.push("alt");
+    }
+    if mods.shift {
+        parts.push("shift");
+    }
+    if mods.command {
+        parts.push("win");
+    }
+    parts.push(key_name);
+    Some(parts.join("+"))
+}
+
 impl App {
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -1045,6 +1164,10 @@ impl App {
             settings.duplicate_hover_ms,
         ));
         let native_menu = shellmenu::native_menu_supported();
+        // Settings dialog owns a bounded command queue to the main thread; the
+        // panel state itself is shared with the Settings viewport (SS 2 windows).
+        let (settings_cmd_tx, settings_cmd_rx) = mpsc::sync_channel(settings_panel::CMD_QUEUE);
+        let settings_panel = Arc::new(Mutex::new(settings_panel::Panel::new(settings_cmd_tx)));
         let mut app = Self {
             egui_ctx,
             ipc,
@@ -1054,6 +1177,8 @@ impl App {
             _hotkey: hotkey,
             _tray: tray,
             quit_requested: false,
+            settings_panel,
+            settings_cmd_rx,
             window_shown: true,
             query_draft: String::new(),
             issued_query: String::new(),
@@ -1123,12 +1248,9 @@ impl App {
             menu_path: None,
             menu_name: None,
             shell_menu: None,
-            settings_open: false,
-            hotkey_capture: false,
-            hotkey_note: String::new(),
+
             index_paused: false,
             verbs_probe: None,
-            verb_report: Vec::new(),
             smoke_mode,
             last_title: String::new(),
             reveal_calls: 0,
@@ -1136,6 +1258,12 @@ impl App {
             reveal_err: None,
             repaint_drivers: 0,
         };
+        // The app boots directly into the Launcher workspace, which never
+        // passes through set_workspace/show_window, so arm the OS no-drag
+        // subclass here (SS: the floating box is placed by the app, never
+        // dragged by hand).
+        #[cfg(windows)]
+        winapi::set_launcher_drag_locked(true);
         app.refresh_network();
         app
     }
@@ -1535,8 +1663,14 @@ impl App {
         self.egui_ctx
             .send_viewport_cmd(egui::ViewportCommand::Visible(true));
         if self.workspace == Workspace::Launcher {
+            #[cfg(windows)]
+            winapi::set_launcher_drag_locked(true);
             self.egui_ctx
                 .send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+            self.egui_ctx
+                .send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                    egui::WindowLevel::AlwaysOnTop,
+                ));
             if self.launcher_pos.is_none() {
                 self.launcher_pos = self.compute_launcher_position();
                 if let Some(pos) = self.launcher_pos {
@@ -1565,11 +1699,11 @@ impl App {
         self.window_shown = false;
         self.quick_look = false;
         self.action_panel = false;
-        // A hidden window must not leave a menu/settings/hotkey-capture layer
-        // or a hover expansion half-open (SS30.1: hidden == no live state).
+        // A hidden window must not leave a menu layer or a hover expansion
+        // half-open (SS30.1: hidden == no live state). The Settings dialog is a
+        // separate window (SS two windows), so hiding the launcher leaves it
+        // untouched.
         self.close_menu();
-        self.settings_open = false;
-        self.hotkey_capture = false;
         self.hover_row = None;
         self.hover_child = None;
         self.selected_child = None;
@@ -1596,8 +1730,14 @@ impl App {
         match workspace {
             // Launcher: borderless rounded search-box window (v1.2 §6.1).
             Workspace::Launcher => {
+                #[cfg(windows)]
+                winapi::set_launcher_drag_locked(true);
                 self.egui_ctx
                     .send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+                self.egui_ctx
+                    .send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                        egui::WindowLevel::AlwaysOnTop,
+                    ));
                 self.egui_ctx
                     .send_viewport_cmd(egui::ViewportCommand::Resizable(false));
                 self.launcher_pos = None;
@@ -1613,8 +1753,14 @@ impl App {
             }
             // Full Search: normal decorated window (v1.2 §6.2).
             Workspace::FullSearch => {
+                #[cfg(windows)]
+                winapi::set_launcher_drag_locked(false);
                 self.egui_ctx
                     .send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+                self.egui_ctx
+                    .send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                        egui::WindowLevel::Normal,
+                    ));
                 self.egui_ctx
                     .send_viewport_cmd(egui::ViewportCommand::Resizable(true));
                 self.egui_ctx
@@ -1703,15 +1849,42 @@ impl App {
         false
     }
 
-    /// Launcher outer position: centered on the monitor under the cursor at
-    /// ~20-25% vertical (v1.2 §6.1/§43.2). Windows reads the real monitor
-    /// work-area; other platforms fall back to None (taskbar-agnostic 0,0).
+    /// Launcher outer position: anchored to the system cursor — horizontally
+    /// centred on the pointer, a small gap below it, clamped to the monitor
+    /// work-area (SS: the floating box appears where the mouse / focused
+    /// program is, like Listary/PowerToys Run). Windows reads the real cursor
+    /// and monitor work-area; other platforms fall back to None (OS default).
+    /// Centred position (logical points, primary-monitor space) for the
+    /// Settings window. Falls back to None (OS default placement) when the
+    /// work area cannot be measured.
+    #[cfg(windows)]
+    fn settings_window_position(&self) -> Option<[f32; 2]> {
+        let work = winapi::primary_workarea()?;
+        let (x, y) = launcher::center_on_work(work, 460.0, 520.0)?;
+        Some([x, y])
+    }
+
+    /// Centred position for the Settings window on non-Windows platforms:
+    /// no WinAPI measurement, so let the OS place it (default centred by
+    /// the platform anyway).
+    #[cfg(not(windows))]
+    fn settings_window_position(&self) -> Option<[f32; 2]> {
+        None
+    }
+
     fn compute_launcher_position(&self) -> Option<egui::Pos2> {
         #[cfg(windows)]
         {
-            let work = winapi::current_monitor_workarea()?;
             let floor_h = launcher::clamp_height(launcher::target_height(false, 0));
-            let (x, y) = launcher::center_position(work, launcher::LAUNCHER_W, floor_h, 0.22)?;
+            // Default home for the floating box is the middle of the screen it
+            // is summoned on (monitor under the cursor; PRIMARY fallback when
+            // the cursor cannot be read). Both work areas are logical points
+            // already divided by their monitor scale, so mixed-DPI setups
+            // cannot shift the result (SS: multi-window, measure per monitor).
+            let work = winapi::cursor_workarea_and_pos()
+                .map(|(work, _cursor)| work)
+                .or_else(winapi::primary_workarea)?;
+            let (x, y) = launcher::center_on_work(work, launcher::LAUNCHER_W, floor_h)?;
             Some(egui::pos2(x, y))
         }
         #[cfg(not(windows))]
@@ -1798,24 +1971,37 @@ impl App {
             let reply = self.verbs_probe.as_ref().map(|rx| rx.try_recv());
             match reply {
                 Some(Ok(Ok(verbs))) => {
-                    self.verb_report = verbs
+                    let lines = verbs
                         .iter()
                         .take(shellmenu::MAX_VERBS)
                         .map(|verb| format!("[{}] {} — {}", verb.offset, verb.verb, verb.title))
                         .collect();
+                    self.settings_panel
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .set_verb_report(lines);
                     self.verbs_probe = None;
+                    self.wake_settings_viewport();
                 }
                 Some(Ok(Err(err))) => {
-                    self.verb_report = vec![format!("探测失败: {err}")];
+                    self.settings_panel
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .set_verb_report(vec![format!("探测失败: {err}")]);
                     self.verbs_probe = None;
+                    self.wake_settings_viewport();
                 }
                 Some(Err(mpsc::TryRecvError::Empty)) => {
                     drivers |= drv::VERBS_PENDING;
                     ctx.request_repaint_after(Duration::from_millis(40));
                 }
                 Some(Err(mpsc::TryRecvError::Disconnected)) | None => {
-                    self.verb_report = vec!["探测线程未返回结果".to_owned()];
+                    self.settings_panel
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .set_verb_report(vec!["探测线程未返回结果".to_owned()]);
                     self.verbs_probe = None;
+                    self.wake_settings_viewport();
                 }
             }
         }
@@ -1938,12 +2124,17 @@ impl App {
     }
 
     fn open_selected(&mut self) {
-        if let Some(hit) = self.selected_hit().cloned() {
-            let path = PathBuf::from(&hit.path);
-            match shell::open(&path) {
-                Ok(()) => self.status_text = format!("已打开: {}", hit.name),
-                Err(e) => self.error_line = Some(format!("打开失败: {e}")),
-            }
+        let Some(hit) = self.selected_hit().cloned() else {
+            // No row is selected (typing raced the first batch, or the panel
+            // button was hit without a pick): say so instead of silently doing
+            // nothing, so "打开" never looks unwired.
+            self.error_line = Some("没有选中的结果，先用 ↑↓ 或点击选择一行".to_owned());
+            return;
+        };
+        let path = PathBuf::from(&hit.path);
+        match shell::open(&path) {
+            Ok(()) => self.status_text = format!("已打开: {}", hit.name),
+            Err(e) => self.error_line = Some(format!("打开失败: {e}")),
         }
     }
 
@@ -2233,14 +2424,22 @@ impl App {
     /// wedged third-party extension can never block or stall the UI.
     fn start_verb_probe(&mut self) {
         let Some(hit) = self.selected_hit().cloned() else {
-            self.verb_report = vec!["没有活动结果可探测".to_owned()];
+            self.settings_panel
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .set_verb_report(vec!["没有活动结果可探测".to_owned()]);
+            self.wake_settings_viewport();
             return;
         };
         if self.shell_menu.is_none() {
             self.shell_menu = match shellmenu::ShellMenu::new() {
                 Ok(shell_menu) => Some(shell_menu),
                 Err(err) => {
-                    self.verb_report = vec![format!("探测失败: {err}")];
+                    self.settings_panel
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .set_verb_report(vec![format!("探测失败: {err}")]);
+                    self.wake_settings_viewport();
                     return;
                 }
             };
@@ -2251,9 +2450,19 @@ impl App {
         match shell_menu.probe(std::path::Path::new(&hit.path)) {
             Ok(receiver) => {
                 self.verbs_probe = Some(receiver);
-                self.verb_report = vec!["正在枚举…".to_owned()];
+                self.settings_panel
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .set_verb_report(vec!["正在枚举…".to_owned()]);
+                self.wake_settings_viewport();
             }
-            Err(err) => self.verb_report = vec![format!("探测失败: {err}")],
+            Err(err) => {
+                self.settings_panel
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .set_verb_report(vec![format!("探测失败: {err}")]);
+                self.wake_settings_viewport();
+            }
         }
     }
 
@@ -2270,6 +2479,103 @@ impl App {
         if let Err(err) = settings::GuiSettings::save(&normalized, &self.data_dir) {
             self.error_line = Some(format!("设置保存失败: {err}"));
         }
+        // Keep the dialog's draft in lockstep with what was actually applied.
+        self.sync_settings_panel();
+    }
+
+    /// Opens the Settings dialog (its own OS window) and refreshes the draft
+    /// from applied settings.
+    fn open_settings(&mut self) {
+        self.sync_settings_panel();
+        self.settings_panel
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .open_from_app(
+                &self.settings,
+                self.hover_effective_label(),
+                self.exclusion_rule_lines(),
+            );
+        self.wake_settings_viewport();
+        note_repaint_arm();
+        self.egui_ctx.request_repaint();
+    }
+
+    /// Mirrors applied settings + display-only sections into the dialog draft
+    /// without touching `open` (used by save/cancel/persist paths).
+    fn sync_settings_panel(&self) {
+        self.settings_panel
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .sync_from_app(
+                &self.settings,
+                self.hover_effective_label(),
+                self.exclusion_rule_lines(),
+            );
+    }
+
+    /// Display-only "当前生效" duplicate hover dwell label.
+    fn hover_effective_label(&self) -> String {
+        match self.dupgate.hover().millis() {
+            Some(dwell) => format!("{dwell}ms"),
+            None => "关闭".to_owned(),
+        }
+    }
+
+    /// Display-only exclude rules with their covered-by-root flag.
+    fn exclusion_rule_lines(&self) -> Vec<settings_panel::RuleLine> {
+        self.exclusions
+            .rules()
+            .iter()
+            .map(|rule| {
+                let covered = self.roots.iter().any(|root| {
+                    self.exclusions
+                        .rule_under_root(rule, std::path::Path::new(&root.path))
+                });
+                settings_panel::RuleLine {
+                    text: rule.display().to_string(),
+                    covered,
+                }
+            })
+            .collect()
+    }
+
+    /// Wakes the Settings viewport so an App-side update (probe reply, picker
+    /// result, hotkey commit) repaints the dialog promptly.
+    fn wake_settings_viewport(&self) {
+        self.egui_ctx
+            .request_repaint_after_for(Duration::ZERO, *settings_panel::VIEWPORT_ID);
+    }
+
+    /// Drains the Settings dialog's command queue on the main thread. Every
+    /// command is human-paced and the queue is bounded (SS/AGENTS), so this
+    /// never blocks and never grows.
+    fn pump_settings(&mut self) {
+        while let Ok(cmd) = self.settings_cmd_rx.try_recv() {
+            match cmd {
+                settings_panel::Cmd::Save => {
+                    // Commit the dialog's draft: normalise + persist +
+                    // re-project (persist_settings also re-syncs the draft).
+                    self.settings = self
+                        .settings_panel
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .draft_clone();
+                    self.persist_settings();
+                }
+                settings_panel::Cmd::Cancel => self.sync_settings_panel(),
+                settings_panel::Cmd::ResetHotkey => self.restore_default_hotkey(),
+                settings_panel::Cmd::Hotkey(text) => self.commit_hotkey(&text),
+                settings_panel::Cmd::Probe => self.start_verb_probe(),
+                settings_panel::Cmd::ClearVerbs => {
+                    self.verbs_probe = None;
+                    self.settings_panel
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .clear_verb_report();
+                }
+                settings_panel::Cmd::Pick(purpose) => self.start_pick(purpose),
+            }
+        }
     }
 
     /// Opens the native folder picker (SS26). The dialog runs on its own
@@ -2283,18 +2589,27 @@ impl App {
             Ok(()) => {
                 self.picker_note.clear();
                 self.picker_note_for = Some(purpose);
+                self.settings_panel
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .set_pick_busy(true);
             }
             // "\u{76ee}\u{5f55}\u{9009}\u{62e9}\u{5668}" = folder picker
             Err(err) => {
                 self.error_line = Some(format!("\u{76ee}\u{5f55}\u{9009}\u{62e9}\u{5668}: {err}"));
             }
         }
+        self.wake_settings_viewport();
     }
 
     /// Applies a finished pick: scan roots go to the daemon, exclude
     /// directories are persisted into the settings (SS26).
     fn apply_pick(&mut self, purpose: picker::Purpose, answer: Result<Option<PathBuf>, String>) {
         self.picker_note_for = Some(purpose);
+        self.settings_panel
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .set_pick_busy(false);
         match answer {
             Ok(Some(path)) => {
                 let label = picker::leaf_label(&path);
@@ -2331,6 +2646,11 @@ impl App {
                 ));
             }
         }
+        self.settings_panel
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .set_picker_note(self.picker_note_for, self.picker_note.clone());
+        self.wake_settings_viewport();
     }
 
     /// §85 transactional hotkey update: register the new chord FIRST, only
@@ -2340,7 +2660,11 @@ impl App {
         let spec = match hotkey::HotkeySpec::parse(text) {
             Ok(spec) => spec,
             Err(err) => {
-                self.hotkey_note = format!("无效组合: {err}");
+                self.settings_panel
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .set_hotkey_note(format!("无效组合: {err}"));
+                self.wake_settings_viewport();
                 return;
             }
         };
@@ -2351,12 +2675,20 @@ impl App {
                 let previous = self._hotkey.replace(next);
                 drop(previous);
                 self.settings.hotkey = spec.display();
-                self.hotkey_note = format!("已启用 {}", self.settings.hotkey);
                 self.persist_settings();
+                self.settings_panel
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .set_hotkey_note(format!("已启用 {}", self.settings.hotkey));
+                self.wake_settings_viewport();
             }
             Err(err) => {
-                self.hotkey_note = format!("注册失败，保留 {}", self.settings.hotkey);
+                self.settings_panel
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .set_hotkey_note(format!("注册失败，保留 {}", self.settings.hotkey));
                 self.error_line = Some(format!("快捷键 {spec} 冲突: {err}"));
+                self.wake_settings_viewport();
             }
         }
     }
@@ -2551,10 +2883,10 @@ impl App {
                     self.show_window();
                 }
                 SystemEvent::Settings => {
-                    self.settings_open = true;
-                    self.show_window();
-                    note_repaint_arm();
-                    self.egui_ctx.request_repaint();
+                    // SS: settings is its own window, independent of the
+                    // floating search box, so opening it does not summon the
+                    // launcher.
+                    self.open_settings();
                 }
                 // §84 暂停索引 toggles the daemon-side gate; the label stays
                 // static because muda gives us no handle back after append
@@ -2571,6 +2903,7 @@ impl App {
 
     fn pump(&mut self, ctx: &egui::Context) {
         self.pump_sys();
+        self.pump_settings();
         self.pump_ipc();
         self.pump_thumbs(ctx);
         self.pump_preview(ctx);
@@ -2588,109 +2921,6 @@ impl App {
                 client_version: "ps-gui".into(),
             },
         );
-    }
-
-    /// Encodes pressed modifiers + a non-modifier egui `Key` into the canonical
-    /// chord string the hotkey parser understands (SS85). Returns `None` when the
-    /// key is itself a modifier (a bare chord needs one non-modifier key), or when
-    /// the key has no parser representation. Escape maps to the empty string (the
-    /// caller treats it as "cancel capture").
-    fn chord_from_key(ui: &egui::Ui, key: egui::Key) -> Option<String> {
-        if key == egui::Key::Escape {
-            return Some(String::new());
-        }
-        let key_name = match key {
-            egui::Key::Space => "space",
-            egui::Key::Enter => "enter",
-            egui::Key::Tab => "tab",
-            egui::Key::Backspace => "backspace",
-            egui::Key::Delete => "delete",
-            egui::Key::Insert => "insert",
-            egui::Key::Home => "home",
-            egui::Key::End => "end",
-            egui::Key::PageUp => "pageup",
-            egui::Key::PageDown => "pagedown",
-            egui::Key::ArrowUp => "up",
-            egui::Key::ArrowDown => "down",
-            egui::Key::ArrowLeft => "left",
-            egui::Key::ArrowRight => "right",
-            egui::Key::Minus => "-",
-            egui::Key::Equals => "=",
-            egui::Key::OpenBracket => "[",
-            egui::Key::CloseBracket => "]",
-            egui::Key::Semicolon => ";",
-            egui::Key::Quote => "'",
-            egui::Key::Backtick => "`",
-            egui::Key::Comma => ",",
-            egui::Key::Period => ".",
-            egui::Key::Slash => "/",
-            egui::Key::Backslash => "\\",
-            egui::Key::Num0 => "0",
-            egui::Key::Num1 => "1",
-            egui::Key::Num2 => "2",
-            egui::Key::Num3 => "3",
-            egui::Key::Num4 => "4",
-            egui::Key::Num5 => "5",
-            egui::Key::Num6 => "6",
-            egui::Key::Num7 => "7",
-            egui::Key::Num8 => "8",
-            egui::Key::Num9 => "9",
-            egui::Key::A => "a",
-            egui::Key::B => "b",
-            egui::Key::C => "c",
-            egui::Key::D => "d",
-            egui::Key::E => "e",
-            egui::Key::F => "f",
-            egui::Key::G => "g",
-            egui::Key::H => "h",
-            egui::Key::I => "i",
-            egui::Key::J => "j",
-            egui::Key::K => "k",
-            egui::Key::L => "l",
-            egui::Key::M => "m",
-            egui::Key::N => "n",
-            egui::Key::O => "o",
-            egui::Key::P => "p",
-            egui::Key::Q => "q",
-            egui::Key::R => "r",
-            egui::Key::S => "s",
-            egui::Key::T => "t",
-            egui::Key::U => "u",
-            egui::Key::V => "v",
-            egui::Key::W => "w",
-            egui::Key::X => "x",
-            egui::Key::Y => "y",
-            egui::Key::Z => "z",
-            egui::Key::F1 => "f1",
-            egui::Key::F2 => "f2",
-            egui::Key::F3 => "f3",
-            egui::Key::F4 => "f4",
-            egui::Key::F5 => "f5",
-            egui::Key::F6 => "f6",
-            egui::Key::F7 => "f7",
-            egui::Key::F8 => "f8",
-            egui::Key::F9 => "f9",
-            egui::Key::F10 => "f10",
-            egui::Key::F11 => "f11",
-            egui::Key::F12 => "f12",
-            _ => return None,
-        };
-        let mut parts: Vec<&str> = Vec::with_capacity(5);
-        let mods = ui.input(|i| i.modifiers);
-        if mods.ctrl {
-            parts.push("ctrl");
-        }
-        if mods.alt {
-            parts.push("alt");
-        }
-        if mods.shift {
-            parts.push("shift");
-        }
-        if mods.command {
-            parts.push("win");
-        }
-        parts.push(key_name);
-        Some(parts.join("+"))
     }
 
     // ---------- keyboard ----------
@@ -2723,37 +2953,8 @@ impl App {
             }
             return;
         }
-        // Hotkey capture within the Settings panel (SS85): the next plain
-        // chord replaces the saved one; Capture focus drops are also handled
-        // by the panel itself.
-        if self.hotkey_capture {
-            // SS85 capture: modifiers + exactly one non-modifier key. egui
-            // exposes the pressed key; maps to the same canonical chord string
-            // the parser understands, so a broken capture can never reach the
-            // OS (commit_hotkey rejects it and keeps the old chord).
-            let pressed = ui.input(|i| {
-                i.events.iter().find_map(|event| match event {
-                    egui::Event::Key {
-                        key, pressed: true, ..
-                    } => Some(*key),
-                    _ => None,
-                })
-            });
-            let chord = pressed.and_then(|key| Self::chord_from_key(ui, key));
-            if let Some(text) = chord {
-                if text.is_empty() {
-                    // Escape or a bare modifier: cancel the capture.
-                    self.hotkey_capture = false;
-                    self.hotkey_note.clear();
-                } else {
-                    self.commit_hotkey(&text);
-                    self.hotkey_capture = false;
-                }
-                self.egui_ctx.request_repaint();
-            }
-            return;
-        }
-
+        // Hotkey capture lives in the Settings window now (SS two windows):
+        // handle_keys only owns the launcher/full-search keyboard.
         if self.quick_look {
             if ui.input(|i| i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Escape)) {
                 self.quick_look = false;
@@ -2810,6 +3011,26 @@ impl App {
                     return;
                 }
             }
+        }
+        // Floating search box Tab semantics (SS): the launcher owns Tab for
+        // type switching — the box has no other Tab-highlightable spots, so a
+        // plain Tab cycles the five type chips forward and Shift+Tab goes
+        // backward (Spotlight-style). Full Search keeps egui's normal Tab
+        // traversal because it is a regular decorated window.
+        if self.workspace == Workspace::Launcher && ui.input(|i| i.key_pressed(egui::Key::Tab)) {
+            let shift = ui.input(|i| i.modifiers.shift);
+            let mods = if shift {
+                egui::Modifiers::SHIFT
+            } else {
+                egui::Modifiers::NONE
+            };
+            ui.input_mut(|i| i.consume_key(mods, egui::Key::Tab));
+            self.set_filter(if shift {
+                self.filters.prev()
+            } else {
+                self.filters.next()
+            });
+            return;
         }
 
         // Result navigation (Spotlight model: arrows stay out of the text
@@ -2917,6 +3138,20 @@ impl App {
                         .font(egui::FontId::proportional(15.0))
                         .desired_width(ui.available_width() - 64.0);
                     let resp = ui.add(edit);
+                    if self.workspace == Workspace::Launcher {
+                        // The launcher reserves Tab for type switching, so egui
+                        // focus traversal must never move focus out of the box
+                        // (SS: no extra Tab-highlightable spots).
+                        ui.memory_mut(|mem| {
+                            mem.set_focus_lock_filter(
+                                resp.id,
+                                egui::EventFilter {
+                                    tab: true,
+                                    ..Default::default()
+                                },
+                            )
+                        });
+                    }
                     let typed = resp.changed();
                     if self.focus_search {
                         resp.request_focus();
@@ -2932,11 +3167,25 @@ impl App {
                         self.mark_search_dirty(false);
                     }
                     // v1.2 §7.1: 零输入只显示搜索框 —— 清除按钮只在有文本时出现。
-                    if !self.query_draft.is_empty()
-                        && ui.button("✕").on_hover_text("清空").clicked()
-                    {
-                        self.query_draft.clear();
-                        self.mark_search_dirty(true);
+                    // Plain clickable label (Sense::CLICK without FOCUSABLE):
+                    // the floating box owns Tab and has no focusable extras.
+                    if !self.query_draft.is_empty() {
+                        let cleared = egui::Frame::NONE
+                            .inner_margin(egui::Margin::symmetric(8, 4))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new("✕")
+                                        .selectable(false)
+                                        .sense(egui::Sense::CLICK),
+                                )
+                                .on_hover_text("清空")
+                                .clicked()
+                            })
+                            .inner;
+                        if cleared {
+                            self.query_draft.clear();
+                            self.mark_search_dirty(true);
+                        }
                     }
                 })
             },
@@ -2947,12 +3196,51 @@ impl App {
         ui.horizontal(|ui| {
             for chip in filters::TYPE_FILTERS {
                 let selected = self.filters == chip;
-                if ui.selectable_label(selected, chip.label()).clicked() {
-                    self.set_filter(chip);
-                }
+                // Chips are plain clickable labels, not focusable widgets: the
+                // floating search box must have nothing Tab can highlight
+                // (SS Tab semantics). The selected pill keeps the visual of
+                // the old SelectableLabel without entering focus traversal.
+                let frame = egui::Frame::NONE
+                    .fill(if selected {
+                        ui.visuals().selection.bg_fill
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    })
+                    .corner_radius(egui::CornerRadius::same(12))
+                    .inner_margin(egui::Margin::symmetric(10, 4));
+                frame.show(ui, |ui| {
+                    let label = egui::Label::new(egui::RichText::new(chip.label()).strong().color(
+                        if selected {
+                            ui.visuals().strong_text_color()
+                        } else {
+                            ui.visuals().weak_text_color()
+                        },
+                    ))
+                    .selectable(false)
+                    .sense(egui::Sense::CLICK);
+                    if ui
+                        .add(label)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.set_filter(chip);
+                    }
+                });
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("来源").clicked() {
+                let opened = egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(8, 3))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new("来源")
+                                .selectable(false)
+                                .sense(egui::Sense::CLICK),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    })
+                    .inner;
+                if opened {
                     self.sources_open = !self.sources_open;
                     if self.sources_open {
                         self.refresh_network();
@@ -3254,7 +3542,21 @@ impl App {
                         let mut hint =
                             "↑↓ 选择 · Enter 打开 · Ctrl+Enter 显示位置 · Space 预览 · 右键菜单 · Esc 隐藏"
                                 .to_owned();
-                        if ui.button("展开为 Full Search").clicked() {
+                        // Plain clickable label: the floating box has no
+                        // focusable extras (SS Tab semantics).
+                        let expanded = egui::Frame::NONE
+                            .inner_margin(egui::Margin::symmetric(8, 3))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new("展开为 Full Search")
+                                        .selectable(false)
+                                        .sense(egui::Sense::CLICK),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            })
+                            .inner;
+                        if expanded {
                             self.set_workspace(Workspace::FullSearch);
                         }
                         if self.runner.frozen() && self.runner.phase() == RankState::Fused {
@@ -3382,9 +3684,6 @@ impl App {
         if self.menu_open {
             self.render_menu(ctx);
         }
-        if self.settings_open {
-            self.render_settings(ctx);
-        }
         if self.sources_open {
             self.render_sources(ctx);
         }
@@ -3483,221 +3782,6 @@ impl App {
         }
         if let Some(slot) = chosen {
             self.activate_menu_slot(slot);
-        }
-    }
-
-    /// Settings panel (SS29). Everything edits an in-memory copy; a
-    /// "保存" commit normalises + persists + re-projects via
-    /// [`App::persist_settings`] and feeds runtime consumers (dupgate,
-    /// exclusions) without a restart.
-    fn render_settings(&mut self, ctx: &egui::Context) {
-        let mut save = false;
-        let mut probe = false;
-        let mut cancel = false;
-        let mut reset_hotkey = false;
-        let mut pick_purpose: Option<picker::Purpose> = None;
-        egui::Window::new("设置")
-            .id(egui::Id::new("settings"))
-            .collapsible(false)
-            .resizable(false)
-            .default_size([430.0, 430.0])
-            .open(&mut self.settings_open)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.strong("全局快捷键");
-                    let text = &mut self.settings.hotkey;
-                    let edit = egui::TextEdit::singleline(text)
-                        .hint_text("ctrl+alt+space")
-                        .desired_width(160.0);
-                    let resp = ui.add(edit);
-                    if self.hotkey_capture {
-                        resp.request_focus();
-                        if resp.lost_focus() {
-                            self.hotkey_capture = false;
-                        }
-                    }
-                    if ui.button("捕获").clicked() {
-                        self.hotkey_capture = true;
-                        self.hotkey_note.clear();
-                    }
-                    if ui.button("恢复默认").clicked() {
-                        reset_hotkey = true;
-                    }
-                });
-                if self.hotkey_capture {
-                    ui.label("按下新的组合键（Esc 取消）…");
-                    views::hint_label(ui, &self.hotkey_note, true);
-                } else if !self.hotkey_note.is_empty() {
-                    views::hint_label(ui, &self.hotkey_note, true);
-                }
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label("Duplicate 悬停展开延时");
-                    let mut ms = self.settings.duplicate_hover_ms.unwrap_or(0);
-                    let labels = [
-                        ("关闭", 0u64),
-                        ("0.5s", 500),
-                        ("1.0s", 1_000),
-                        ("1.5s", 1_500),
-                        ("2.0s", 2_000),
-                        ("3.0s", 3_000),
-                    ];
-                    for (label, value) in labels {
-                        if ui
-                            .selectable_label(
-                                self.settings.duplicate_hover_ms == Some(value),
-                                label,
-                            )
-                            .clicked()
-                        {
-                            ms = value;
-                        }
-                    }
-                    let enabled = ms != 0;
-                    self.settings.duplicate_hover_ms = if enabled { Some(ms) } else { None };
-                });
-                let effective = match self.dupgate.hover().millis() {
-                    Some(dwell) => format!("{dwell}ms"),
-                    None => "关闭".to_owned(),
-                };
-                views::hint_label(ui, &format!("当前生效: {effective}（保存后应用）"), true);
-                ui.separator();
-                ui.label("排除位置（每行一个路径）");
-                let mut excludes = self.settings.exclude_dirs.join("\n");
-                egui::ScrollArea::vertical()
-                    .max_height(90.0)
-                    .show(ui, |ui| {
-                        let edit = egui::TextEdit::multiline(&mut excludes)
-                            .desired_rows(4)
-                            .desired_width(390.0);
-                        ui.add(edit);
-                    });
-                if excludes != self.settings.exclude_dirs.join("\n") {
-                    self.settings.exclude_dirs =
-                        excludes.split('\n').map(|s| s.to_owned()).collect();
-                }
-                views::hint_label(
-                    ui,
-                    &format!(
-                        "当前生效 {}/{} 条（保存后应用）",
-                        self.exclusions.len(),
-                        exclude::MAX_RULES
-                    ),
-                    true,
-                );
-                ui.horizontal(|ui| {
-                    let pick = ui.add_enabled(
-                        !self.folder_picker.is_busy(),
-                        egui::Button::new(PICK_BUTTON),
-                    );
-                    if pick.clicked() {
-                        pick_purpose = Some(picker::Purpose::ExcludeDir);
-                    }
-                    if !picker::Picker::supported() {
-                        // "\u{76f4}\u{63a5}\u{7c98}\u{8d34}\u{8def}\u{5f84}" = paste a path directly
-                        ui.label("\u{76f4}\u{63a5}\u{7c98}\u{8d34}\u{8def}\u{5f84}");
-                    }
-                });
-                if self.picker_note_for == Some(picker::Purpose::ExcludeDir)
-                    && !self.picker_note.is_empty()
-                {
-                    views::hint_label(ui, &self.picker_note, true);
-                }
-
-                for rule in self.exclusions.rules() {
-                    let covered = self.roots.iter().any(|root| {
-                        self.exclusions
-                            .rule_under_root(&rule, std::path::Path::new(&root.path))
-                    });
-                    let text = rule.display().to_string();
-                    if covered {
-                        views::hint_label(ui, &format!("· {text}"), true);
-                    } else {
-                        views::hint_label(ui, &format!("· {text} — 不在任何已配置位置下"), false);
-                    }
-                }
-                ui.separator();
-                ui.label("终端");
-                let pref_labels: [(&str, &str); 3] = [
-                    ("system", "系统默认"),
-                    ("windows-terminal", "Windows Terminal"),
-                    ("custom", "自定义命令"),
-                ];
-                let mut kind = self.settings.terminal.kind_tag().to_owned();
-                for (tag, label) in pref_labels {
-                    if ui.selectable_label(kind == tag, label).clicked() {
-                        kind = tag.to_owned();
-                    }
-                }
-                if kind == "custom" {
-                    let mut cmd = self.settings.terminal.command().to_owned();
-                    if ui
-                        .add(egui::TextEdit::singleline(&mut cmd).desired_width(390.0))
-                        .changed()
-                    {
-                        self.settings.terminal = settings::TerminalPref::Custom(cmd);
-                    }
-                }
-                self.settings.terminal =
-                    settings::TerminalPref::from_parts(&kind, self.settings.terminal.command());
-                views::hint_label(ui, &self.settings.terminal.label(), true);
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("探测系统右键菜单项 (S82)").clicked() {
-                        probe = true;
-                    }
-                    if !self.verb_report.is_empty() && ui.button("清除").clicked() {
-                        self.verb_report.clear();
-                        self.verbs_probe = None;
-                    }
-                });
-                egui::ScrollArea::vertical()
-                    .max_height(110.0)
-                    .show(ui, |ui| {
-                        for line in self.verb_report.clone() {
-                            views::hint_label(ui, &line, true);
-                        }
-                    });
-                ui.separator();
-                ui.collapsing("平台能力 (S80)", |ui| {
-                    for (tag, enabled, note) in shell::capability_notes() {
-                        let mark = if enabled { "✓" } else { "✗" };
-                        ui.horizontal(|ui| {
-                            ui.label(mark);
-                            ui.label(format!("{tag} — {note}"));
-                        });
-                    }
-                });
-                ui.separator();
-                ui.checkbox(&mut self.settings.clear_on_summon, "每次唤起清空上次 query");
-                ui.checkbox(&mut self.settings.reduced_motion, "减少动画（直接展开）");
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui.button("保存").clicked() {
-                        save = true;
-                    }
-                    if ui.button("取消").clicked() {
-                        cancel = true;
-                    }
-                });
-            });
-        if probe {
-            self.start_verb_probe();
-        }
-        if reset_hotkey {
-            self.restore_default_hotkey();
-        }
-        if cancel {
-            self.settings_open = false;
-            self.close_menu();
-        } else if save {
-            self.persist_settings();
-            self.settings_open = false;
-            self.close_menu();
-            self.egui_ctx.request_repaint();
-        }
-        if let Some(purpose) = pick_purpose {
-            self.start_pick(purpose);
         }
     }
 
@@ -3936,6 +4020,40 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // The Settings dialog is a second, independent OS window (SS two
+        // windows). Register it on EVERY pass while open — also on hidden
+        // passes — because eframe removes a child viewport that a pass never
+        // marked used (egui context.rs end_pass "never used this pass").
+        if self
+            .settings_panel
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_open()
+        {
+            let panel = Arc::clone(&self.settings_panel);
+            let mut settings_builder = egui::ViewportBuilder::default()
+                .with_title("Personal Search 设置")
+                .with_inner_size([460.0, 520.0])
+                .with_resizable(true);
+            // The Settings dialog is its own OS window (SS two windows) and
+            // defaults to the middle of the PRIMARY monitor, in that monitor's
+            // logical points (mixed-DPI safe: the child viewport's own scale is
+            // the one egui multiplies, and the primary scale equals it once the
+            // window sits on the primary monitor).
+            if let Some([x, y]) = self.settings_window_position() {
+                settings_builder = settings_builder.with_position([x, y]);
+            }
+            self.egui_ctx.show_viewport_deferred(
+                *settings_panel::VIEWPORT_ID,
+                settings_builder,
+                move |ui, _class| {
+                    let mut panel = panel
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    panel.show(ui);
+                },
+            );
+        }
         // 场景 T (doc §86): a hidden launcher must not run the UI at all.
         // eframe 0.36 does not know that: `ViewportInfo::visible()` only folds
         // `minimized`/`occluded`, never our own `ViewportCommand::Visible(false)`,

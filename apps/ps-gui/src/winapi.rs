@@ -29,7 +29,9 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use windows_sys::Win32::Foundation::{FILETIME, GetLastError, HWND, LPARAM, POINT, RECT, TRUE};
+use windows_sys::Win32::Foundation::{
+    FILETIME, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, TRUE, WPARAM,
+};
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
 use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
@@ -44,12 +46,14 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     SetFocus, VK_BACK, VK_DOWN, VK_ESCAPE, VK_F9, VK_LEFT, VK_RIGHT, VK_UP, VkKeyScanW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClientRect, GetCursorPos, GetSystemMetrics, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST,
-    IsWindow, IsWindowVisible, PostMessageW, SM_IMMENABLED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, WM_HOTKEY, WM_IME_COMPOSITION,
-    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCACTIVATE, WM_SETFOCUS,
+    CallWindowProcW, EnumWindows, GWLP_WNDPROC, GetClientRect, GetCursorPos, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, HTCAPTION, HTCLIENT, HWND_NOTOPMOST, HWND_TOPMOST, IsWindow,
+    IsWindowVisible, PostMessageW, SC_KEYMENU, SC_MOVE, SC_SIZE, SM_IMMENABLED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
+    WM_HOTKEY, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN,
+    WM_KILLFOCUS, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCHITTEST, WM_NCLBUTTONDOWN,
+    WM_SETFOCUS, WM_SYSCOMMAND,
 };
 use windows_sys::core::BOOL;
 
@@ -2484,12 +2488,149 @@ fn type_into(hwnd: HWND, text: &str) {
     }
 }
 
-/// Work-area (logical points) of the monitor containing the system cursor.
-/// Used to place the Launcher centered on the active display (v1.2 §6.1/
-/// §43.2). Physical pixels are converted with the monitor's effective DPI
-/// (§43.3). Returns None when geometry/DPI cannot be read (GUI degrades to
-/// the OS default position rather than crashing).
-pub fn current_monitor_workarea() -> Option<crate::launcher::WorkRect> {
+/// Work-area (logical points) of the PRIMARY monitor. Used as the centering
+/// fallback when the cursor position cannot be read (the floating box still
+/// needs a deterministic home screen). DPI conversion is identical to
+/// [`cursor_workarea_and_pos`] so multi-monitor scale differences cannot skew
+/// the result.
+pub fn primary_workarea() -> Option<crate::launcher::WorkRect> {
+    use windows_sys::Win32::Foundation::POINT as Pt;
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    };
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+
+    // MonitorFromPoint with the origin picks the monitor closest to (0,0) in
+    // the virtual desktop, which is the primary monitor on every layout we
+    // support (primary is the one Windows reports as the default).
+    let pt = Pt { x: 0, y: 0 };
+    // SAFETY: MonitorFromPoint takes a POINT by value; origin is always valid.
+    let mon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+    if mon.is_null() {
+        return None;
+    }
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        rcMonitor: RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
+        rcWork: RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
+        dwFlags: 0,
+    };
+    // SAFETY: GetMonitorInfoW fills the struct when cbSize is correct.
+    if unsafe { GetMonitorInfoW(mon, &mut mi) } == 0 {
+        return None;
+    }
+    let mut dpi_x = 0u32;
+    let mut dpi_y = 0u32;
+    // SAFETY: GetDpiForMonitor writes both dpi values on success (HRESULT >= 0).
+    let hr = unsafe { GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+    let dpi = if hr >= 0 && dpi_x != 0 && dpi_y != 0 {
+        dpi_x
+    } else {
+        96
+    };
+    let scale = dpi as f32 / 96.0;
+    Some(crate::launcher::WorkRect {
+        left: (mi.rcWork.left as f32 / scale).round() as i32,
+        top: (mi.rcWork.top as f32 / scale).round() as i32,
+        width: ((mi.rcWork.right - mi.rcWork.left) as f32 / scale).round() as i32,
+        height: ((mi.rcWork.bottom - mi.rcWork.top) as f32 / scale).round() as i32,
+    })
+}
+
+/// Set when the floating search box is in launcher mode: the undecorated
+/// window must never be draggable (SS: the box is placed by the app and stays
+/// put; the top strip winit reserves for the DWM shadow still hit-tests as
+/// `HTCAPTION`, which is how an OS-level drag could start). Full Search is a
+/// normal decorated window and clears this flag.
+static LAUNCHER_DRAG_LOCKED: AtomicBool = AtomicBool::new(false);
+/// Original window proc captured at install time; the subclass chain forwards
+/// every non-locked message through it (classic `CallWindowProcW` pattern).
+type WndProc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
+static OLD_PROC: OnceLock<WndProc> = OnceLock::new();
+
+/// Installs a window-proc subclass on the root viewport that, while
+/// [`set_launcher_drag_locked`] is on, forces every non-client hit-test to
+/// `HTCLIENT` and swallows move/size/system-menu commands. Everything else is
+/// forwarded untouched, so the launcher keeps the winit/eframe behaviour it
+/// already has and Full Search is a completely normal window. Installing the
+/// same hwnd twice replaces the stored old proc (idempotent).
+pub fn install_launcher_no_drag(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    // SAFETY: GWLP_WNDPROC holds a pointer-sized window-proc address; isize
+    // and fn-pointer are the same size, and the window keeps existing for the
+    // whole app lifetime (the subclass is never removed).
+    let old = unsafe {
+        std::mem::transmute::<isize, WndProc>(GetWindowLongPtrW(hwnd as HWND, GWLP_WNDPROC))
+    };
+    let _ = OLD_PROC.get_or_init(|| old);
+    // SAFETY: the window is ours (root viewport hwnd from CreationContext),
+    // the proc is a static fn with a stable address, and OLD_PROC preserves
+    // the previous chain so CallWindowProcW keeps working.
+    unsafe {
+        SetWindowLongPtrW(
+            hwnd as HWND,
+            GWLP_WNDPROC,
+            no_drag_subclass as *const () as isize,
+        );
+    }
+}
+
+/// Locks/unlocks OS-level window dragging (launcher vs Full Search). The
+/// subclass proc reads this flag on every message, so workspace switches take
+/// effect on the next message without any winit interaction.
+pub fn set_launcher_drag_locked(locked: bool) {
+    LAUNCHER_DRAG_LOCKED.store(locked, Ordering::Relaxed);
+}
+
+/// Window-proc subclass (classic `SetWindowLongPtrW` chain). While the flag is
+/// set, launcher-mode hit-testing reports the whole client area as `HTCLIENT`
+/// (no caption/border/sysmenu zones → no OS drag) and move/size/system-menu
+/// commands are dropped (blocks Alt+Space → Move and any posted caption-drag).
+unsafe extern "system" fn no_drag_subclass(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if LAUNCHER_DRAG_LOCKED.load(Ordering::Relaxed) {
+        match msg {
+            WM_NCHITTEST => return HTCLIENT as LRESULT,
+            WM_NCLBUTTONDOWN if wparam as u32 == HTCAPTION => return 0,
+            WM_SYSCOMMAND => {
+                let cmd = (wparam as u32) & 0xFFF0;
+                if cmd == SC_MOVE || cmd == SC_SIZE || cmd == SC_KEYMENU {
+                    return 0;
+                }
+            }
+            _ => {}
+        }
+    }
+    let old = OLD_PROC.get().copied();
+    // SAFETY: OLD_PROC holds the proc winit installed at window creation; it is
+    // still valid because we never remove this subclass.
+    unsafe { CallWindowProcW(old, hwnd, msg, wparam, lparam) }
+}
+
+/// Work-area (logical points) plus the cursor position (logical points) on the
+/// monitor under the cursor. This is the anchor data for the floating search
+/// box: it opens where the pointer is (SS: mouse position, else focused
+/// program position), so the caller needs both the monitor bounds and the
+/// cursor point in the same coordinate space. Physical pixels are converted
+/// with the monitor's effective DPI (§43.3). Returns None when geometry/DPI
+/// cannot be read (the GUI then degrades to the OS default position).
+pub fn cursor_workarea_and_pos() -> Option<(crate::launcher::WorkRect, (f32, f32))> {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
@@ -2542,12 +2683,14 @@ pub fn current_monitor_workarea() -> Option<crate::launcher::WorkRect> {
     let top = (mi.rcWork.top as f32 / scale).round() as i32;
     let width = ((mi.rcWork.right - mi.rcWork.left) as f32 / scale).round() as i32;
     let height = ((mi.rcWork.bottom - mi.rcWork.top) as f32 / scale).round() as i32;
-    Some(crate::launcher::WorkRect {
+    let work = crate::launcher::WorkRect {
         left,
         top,
         width,
         height,
-    })
+    };
+    let cursor = (pt.x as f32 / scale, pt.y as f32 / scale);
+    Some((work, cursor))
 }
 
 /// Runs the pointer/keyboard scenarios against the currently rendered results.

@@ -198,20 +198,23 @@ pub struct WorkRect {
     pub height: i32,
 }
 
-/// Centres a launcher horizontally on the work area and places its top at
-/// `vfrac` (0..=1) of the work height — v1.2 §6.1 recommends ~20-25%
-/// vertical on the active-display work area. Returns None when the work
-/// area reports no usable geometry.
-pub fn center_position(work: WorkRect, win_w: f32, win_h: f32, vfrac: f32) -> Option<(f32, f32)> {
-    if work.width <= 0 || work.height <= 0 {
+/// Top-left corner of a launcher centred inside a monitor work-area (SS: the
+/// floating box defaults to the middle of the screen; with several monitors the
+/// caller picks the work area of the one under the cursor and this function
+/// centres within it). Values are logical points, so per-monitor DPI scaling
+/// never shifts the result (the caller already divided by the monitor scale).
+/// Pure so it is testable on every platform. Returns None when the work area is
+/// empty or the window cannot fit inside it.
+pub fn center_on_work(work: WorkRect, win_w: f32, win_h: f32) -> Option<(f32, f32)> {
+    if work.width <= 0 || work.height <= 0 || win_w < 0.0 || win_h < 0.0 {
         return None;
     }
-    let v = vfrac.clamp(0.0, 1.0);
-    let left = work.left as f32;
-    let top = work.top as f32;
-    let x = left + (work.width as f32 - win_w) * 0.5;
-    let y = top + (work.height as f32 - win_h) * v;
-    Some((x.max(left), y.max(top)))
+    if win_w > work.width as f32 || win_h > work.height as f32 {
+        return None;
+    }
+    let x = work.left as f32 + (work.width as f32 - win_w) * 0.5;
+    let y = work.top as f32 + (work.height as f32 - win_h) * 0.5;
+    Some((x.round(), y.round()))
 }
 
 #[cfg(test)]
@@ -415,74 +418,67 @@ mod tests {
     }
 
     #[test]
-    fn center_position_centers_horizontally_and_places_vertically() {
+    fn center_on_work_centres_on_the_work_area() {
         let work = WorkRect {
-            left: 100,
-            top: 50,
+            left: 0,
+            top: 0,
             width: 1920,
-            height: 1080,
+            height: 1040,
         };
-        let (x, y) = center_position(work, 760.0, 72.0, 0.25).unwrap();
-        assert_eq!(x, 100.0 + (1920.0 - 760.0) / 2.0);
-        assert_eq!(y, 50.0 + (1080.0 - 72.0) * 0.25);
+        let (x, y) = center_on_work(work, 760.0, 72.0).unwrap();
+        assert_eq!((x, y), (580.0, 484.0));
     }
 
     #[test]
-    fn center_position_clamps_fraction_and_rejects_empty() {
+    fn center_on_work_handles_odd_remainder_with_rounding() {
         let work = WorkRect {
+            left: 0,
+            top: 0,
+            width: 1281,
+            height: 721,
+        };
+        let (x, y) = center_on_work(work, 760.0, 72.0).unwrap();
+        // 260.5 and 324.5 round half away from zero to whole points: no
+        // sub-pixel outer position.
+        assert_eq!((x, y), (261.0, 325.0));
+    }
+
+    #[test]
+    fn center_on_work_respects_negative_monitor_offsets() {
+        // A monitor left of the primary has negative logical coordinates.
+        let work = WorkRect {
+            left: -1920,
+            top: -200,
+            width: 1920,
+            height: 1040,
+        };
+        let (x, y) = center_on_work(work, 760.0, 72.0).unwrap();
+        assert_eq!((x, y), (-1920.0 + 580.0, -200.0 + 484.0));
+    }
+
+    #[test]
+    fn center_on_work_rejects_empty_or_too_small_work_area() {
+        let empty = WorkRect {
+            left: 0,
+            top: 0,
+            width: 0,
+            height: 0,
+        };
+        assert!(center_on_work(empty, 760.0, 72.0).is_none());
+        let tiny = WorkRect {
+            left: 0,
+            top: 0,
+            width: 100,
+            height: 50,
+        };
+        assert!(center_on_work(tiny, 760.0, 72.0).is_none());
+        // A window taller than the work area must not get a negative origin.
+        let short = WorkRect {
             left: 0,
             top: 0,
             width: 800,
-            height: 600,
+            height: 40,
         };
-        let (x0, y0) = center_position(work, 760.0, 100.0, 0.0).unwrap();
-        assert_eq!(x0, 20.0);
-        assert_eq!(y0, 0.0);
-        let (_x1, y1) = center_position(work, 760.0, 100.0, 1.0).unwrap();
-        assert_eq!(y1, 500.0);
-        let (x2, y2) = center_position(work, 760.0, 100.0, 999.0).unwrap();
-        assert_eq!(y2, 500.0);
-        assert_eq!(x2, 20.0);
-        assert!(
-            center_position(
-                WorkRect {
-                    left: 0,
-                    top: 0,
-                    width: 0,
-                    height: 0
-                },
-                1.0,
-                1.0,
-                0.5
-            )
-            .is_none()
-        );
-        assert!(
-            center_position(
-                WorkRect {
-                    left: 0,
-                    top: 0,
-                    width: -1,
-                    height: 5
-                },
-                1.0,
-                1.0,
-                0.5
-            )
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn center_position_never_goes_negative_for_big_window() {
-        let work = WorkRect {
-            left: 0,
-            top: 0,
-            width: 400,
-            height: 300,
-        };
-        let (x, y) = center_position(work, 760.0, 72.0, 0.22).unwrap();
-        assert!(x >= 0.0);
-        assert!(y >= 0.0);
+        assert!(center_on_work(short, 760.0, 72.0).is_none());
     }
 }

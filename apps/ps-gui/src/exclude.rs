@@ -68,11 +68,6 @@ impl Exclusions {
         }
     }
 
-    /// Number of accepted rules.
-    pub fn len(&self) -> usize {
-        self.rules.len()
-    }
-
     /// True when there is nothing to filter (fast path for the hot query loop).
     pub fn is_empty(&self) -> bool {
         self.rules.is_empty()
@@ -265,7 +260,7 @@ mod tests {
         fs::create_dir_all(&work).unwrap();
         fs::create_dir_all(base.join("workx")).unwrap();
         let rules = Exclusions::new([work.as_path()], cfg!(windows));
-        assert_eq!(rules.len(), 1);
+        assert_eq!(rules.rules().len(), 1);
         assert!(!rules.is_empty());
         assert!(rules.is_excluded(&work));
         assert!(rules.is_excluded(&work.join("note.txt")));
@@ -344,13 +339,12 @@ mod tests {
     fn relative_blank_and_duplicate_rules_are_dropped() {
         let empty = Exclusions::new(["", "   ", "."], true);
         assert!(empty.is_empty());
-        assert_eq!(empty.len(), 0);
         assert!(empty.rules().is_empty());
         // A dropped rule must never degrade into "exclude everything".
         assert!(!empty.is_excluded(Path::new("/somewhere/over/the/rainbow")));
         let ghost = tmp_path("exclude-dupe").join("Dup");
         let dupe = Exclusions::new([ghost.as_path(), ghost.as_path(), Path::new("")], true);
-        assert_eq!(dupe.len(), 1);
+        assert_eq!(dupe.rules().len(), 1);
     }
 
     #[test]
@@ -365,7 +359,7 @@ mod tests {
         for (count, want) in bounds {
             let raw: Vec<PathBuf> = (0..count).map(|i| ghost.join(format!("r{i}"))).collect();
             let set = Exclusions::new(&raw, cfg!(windows));
-            assert_eq!(set.len(), want, "input count {count}");
+            assert_eq!(set.rules().len(), want, "input count {count}");
         }
     }
 

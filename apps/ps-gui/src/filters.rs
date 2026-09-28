@@ -74,6 +74,21 @@ impl TypeFilter {
         TYPE_FILTERS.get(index).copied()
     }
 
+    /// Next chip in display order (floating-box `Tab` cycles the five type
+    /// tabs forward, SS launcher keyboard). Total on `TYPE_FILTERS`: wraps
+    /// from `Audio` back to `All`.
+    pub fn next(self) -> Self {
+        let idx = TYPE_FILTERS.iter().position(|c| *c == self).unwrap_or(0);
+        TYPE_FILTERS[(idx + 1) % TYPE_FILTERS.len()]
+    }
+
+    /// Previous chip in display order (`Shift+Tab` in the floating box).
+    /// Total on `TYPE_FILTERS`: wraps from `All` back to `Audio`.
+    pub fn prev(self) -> Self {
+        let idx = TYPE_FILTERS.iter().position(|c| *c == self).unwrap_or(0);
+        TYPE_FILTERS[(idx + TYPE_FILTERS.len() - 1) % TYPE_FILTERS.len()]
+    }
+
     /// Builds the IPC filter set (empty for `All`).
     pub fn to_filters(self) -> Vec<SearchFilter> {
         self.extensions()
@@ -98,6 +113,42 @@ pub fn is_image_path(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn next_cycles_all_five_chips_forward_and_wraps() {
+        let mut chip = TypeFilter::All;
+        let mut seen = vec![chip];
+        for _ in 0..TYPE_FILTERS.len() {
+            chip = chip.next();
+            seen.push(chip);
+        }
+        // All -> Documents -> Images -> Videos -> Audio -> All
+        assert_eq!(
+            seen,
+            vec![
+                TypeFilter::All,
+                TypeFilter::Documents,
+                TypeFilter::Images,
+                TypeFilter::Videos,
+                TypeFilter::Audio,
+                TypeFilter::All,
+            ]
+        );
+    }
+
+    #[test]
+    fn prev_is_exact_inverse_of_next() {
+        for chip in TYPE_FILTERS {
+            assert_eq!(chip.next().prev(), chip);
+            assert_eq!(chip.prev().next(), chip);
+        }
+    }
+
+    #[test]
+    fn prev_wraps_from_all_to_audio() {
+        assert_eq!(TypeFilter::All.prev(), TypeFilter::Audio);
+        assert_eq!(TypeFilter::Audio.next(), TypeFilter::All);
+    }
 
     #[test]
     fn all_is_default_and_unrestricted() {
