@@ -4758,6 +4758,7 @@ dependencies = [
  "ps-config",
  "ps-eval",
  "ps-ipc",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
