@@ -110,6 +110,15 @@ pub fn is_image_path(path: &str) -> bool {
     TypeFilter::Images.extensions().contains(&ext)
 }
 
+/// Video-path predicate (doc §63: video rows compare by scene keyframes).
+pub fn is_video_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let Some((_, ext)) = lower.rsplit_once('.') else {
+        return false;
+    };
+    TypeFilter::Videos.extensions().contains(&ext)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,6 +209,19 @@ mod tests {
         assert!(!is_image_path("C:/p/x.txt"));
         assert!(!is_image_path("C:/p/x.mp4"));
         assert!(!is_image_path("C:/p/noext"));
+    }
+
+    #[test]
+    fn is_video_path_detects_videos_and_rejects_others() {
+        assert!(is_video_path(r"W:\downloads\complete\movie\a.mp4"));
+        assert!(is_video_path("W:/downloads/complete/movie/b.MKV"));
+        assert!(is_video_path(r"C:\vids\clip.mov"));
+        assert!(is_video_path("x.webm"));
+        assert!(!is_video_path("C:/vids/clip.jpg"));
+        assert!(!is_video_path("C:/vids/clip.pdf"));
+        assert!(!is_video_path("C:/vids/noext"));
+        // A dot inside the directory is not a filename extension.
+        assert!(!is_video_path("C:/v.1/clip"));
     }
 
     #[test]

@@ -85,6 +85,9 @@ const PICK_BUTTON: &str = "\u{9009}\u{62e9}\u{76ee}\u{5f55}\u{2026}";
 const PICK_UNSUPPORTED_HINT: &str = "\u{672c}\u{5730}\u{65e0}\u{539f}\u{751f}\u{9009}\u{62e9}\u{5668}\u{ff0c}\u{8bf7}\u{8f93}\u{5165}\u{8def}\u{5f84}";
 /// Hard cap for in-flight IPC jobs (bounded queues).
 const MAX_IN_FLIGHT: usize = 64;
+/// Find-Similar answer budget (doc §63): a bounded list the daemon can scan
+/// for cheaply; the engine clamps its own side to 10_000 anyway.
+const SIMILAR_TOP_K: usize = 200;
 /// Preview thumbnail side in logical px (doc §18.4). Unlike the old
 /// high-bit id namespace (which collided with real object ids ≥ 2^63), the
 /// GUI routes preview vs row results by this side field on `ThumbResult`.
@@ -409,14 +412,29 @@ enum Workspace {
 /// Role of one in-flight IPC job, keyed by the job tag.
 #[derive(Debug)]
 enum Pending {
-    Search { generation: u64 },
+    Search {
+        generation: u64,
+    },
     Ping,
     RootList,
     IndexStatus,
     AddRoot,
-    SetRoot { id: i64, enabled: bool },
-    RemoveRoot { id: i64 },
-    IndexControl { action: IndexAction },
+    SetRoot {
+        id: i64,
+        enabled: bool,
+    },
+    RemoveRoot {
+        id: i64,
+    },
+    IndexControl {
+        action: IndexAction,
+    },
+    /// One Find-Similar answer (doc §63): SimilarTo / PhotoSimilar /
+    /// VideoSimilar all land as a hits list with the dimension label. The
+    /// generation guards stale answers from a superseded session.
+    Similar {
+        generation: u64,
+    },
 }
 
 /// The four logical Inspector tabs (doc §59): Preview / Matches / Info /
@@ -438,6 +456,23 @@ impl InspectorTab {
             (Self::Related, "相关"),
         ]
     }
+}
+
+/// One derived Find-Similar session (doc §62/§63): the source object, the
+/// comparison dimension, and the bounded answer rows. While present, the
+/// results column shows a breadcrumb + Back instead of the live stream;
+/// the original query and selection stay untouched underneath.
+struct SimilarState {
+    /// Display name of the object the user asked "more like this" from.
+    source_name: String,
+    /// Honest comparison dimension (doc §63: never one blended percent).
+    dimension: &'static str,
+    rows: Vec<ps_ipc::SearchHit>,
+    loading: bool,
+    selected: Option<usize>,
+    /// Monotonic session id: a reply only applies when it matches the
+    /// session the user is still looking at.
+    generation: u64,
 }
 
 /// Light Tier-0/1 preview binding for the selected row (§18.1).
@@ -572,6 +607,11 @@ struct App {
     saved_applied: Option<String>,
     /// One-line status for the saved-search row (success / error text).
     saved_status: Option<String>,
+    /// Active Find-Similar session (doc §62/§63); `None` = normal results.
+    similar: Option<SimilarState>,
+    /// Monotonic counter for Find-Similar sessions (starts at 0, so the
+    /// first real session is generation 1).
+    similar_generation: u64,
     /// Sender handed to a replacement hotkey (§85 transactional re-register).
     hotkey_tx: mpsc::SyncSender<()>,
     /// §26 Exclude-directories projection over returned hits.
@@ -931,6 +971,29 @@ fn info_rows(item: &PreviewItem) -> Vec<(&'static str, String)> {
     rows
 }
 
+/// Builds the Inspector PreviewItem from a hit, reading size/mtime from the
+/// live file system (best-effort: a missing file leaves them `None`). Shared
+/// by the runner-selected row and the Find-Similar session so both preview
+/// paths show identical metadata.
+fn preview_item_from_hit(hit: &ps_ipc::SearchHit) -> PreviewItem {
+    let meta = std::fs::metadata(&hit.path).ok();
+    PreviewItem {
+        object_id: hit.object_id,
+        name: hit.name.clone(),
+        kind: hit.kind.clone(),
+        path: hit.path.clone(),
+        size: meta.as_ref().and_then(|m| m.len().checked_sub(0)),
+        mtime_ms: meta.as_ref().and_then(|m| m.modified().ok()).and_then(|t| {
+            t.duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|d| d.as_millis() as i64)
+        }),
+        evidence: hit.evidence.clone(),
+        duplicates: hit.duplicates,
+        score: hit.score,
+    }
+}
+
 /// How many OTHER result rows share the selected row's parent directory
 /// (doc §59.4 same-folder relation, computed from the current stream — no
 /// extra IPC). Windows paths compare case-insensitively (doc §26).
@@ -957,6 +1020,46 @@ fn path_key(path: &std::path::Path) -> String {
     #[cfg(not(windows))]
     {
         raw
+    }
+}
+
+/// Resolves the owning root id for a hit path (doc §63 Find Similar needs
+/// `root_id`): longest enabled-root prefix wins, Windows case-insensitive.
+/// `None` when no root covers the path (e.g. a business note row).
+fn root_id_for_path(roots: &[ps_ipc::RootInfo], path: &str) -> Option<i64> {
+    let key = path_key(std::path::Path::new(path));
+    roots
+        .iter()
+        .filter(|root| root.enabled)
+        .filter_map(|root| {
+            let root_key = path_key(std::path::Path::new(&root.path));
+            // A trailing separator in the root path must not defeat the
+            // boundary check, and a sibling directory ("D:/Pictures2") must
+            // never be claimed by the "D:/Pictures" root.
+            let root_key = root_key.trim_end_matches(['/', '\\']);
+            let boundary_ok = key.len() == root_key.len()
+                || key
+                    .as_bytes()
+                    .get(root_key.len())
+                    .is_some_and(|b| *b == b'/' || *b == b'\\');
+            key.starts_with(root_key)
+                .then_some((root.path.len(), root.id))
+                .filter(|_| boundary_ok)
+        })
+        .max_by_key(|(len, _)| *len)
+        .map(|(_, id)| id)
+}
+
+/// Honest comparison dimension for Find Similar (doc §63): images compare
+/// by visual pHash, videos by scene keyframes, everything else by text
+/// SimHash. Never a blended percentage.
+fn similar_dimension_for(kind: &str, path: &str) -> &'static str {
+    if filters::is_image_path(path) {
+        "相似画面"
+    } else if kind == "video" || filters::is_video_path(path) {
+        "相似场景"
+    } else {
+        "相似文本"
     }
 }
 
@@ -1345,6 +1448,8 @@ impl App {
             save_name_draft: String::new(),
             saved_applied: None,
             saved_status: None,
+            similar: None,
+            similar_generation: 0,
             hotkey_tx,
             exclusions,
             dupgate,
@@ -1541,6 +1646,9 @@ impl App {
     /// Clears per-generation UI (preview, quick look, thumbs) after a fresh
     /// query begins or empties.
     fn clear_results(&mut self) {
+        // A fresh query invalidates the Find-Similar breadcrumb session: the
+        // underlying result stream it was browsing no longer exists (§62).
+        self.similar = None;
         self.preview_item = None;
         self.preview_texture = None;
         self.preview_loading = false;
@@ -1690,6 +1798,25 @@ impl App {
                 self.runner.apply_batch(generation, RankState::Fused, hits);
                 self.after_results();
             }
+            (Pending::Similar { generation }, Response::SimilarList { hits, .. }) => {
+                self.apply_similar(generation, hits);
+            }
+            (Pending::Similar { generation }, Response::PhotoSimilarList { hits, .. }) => {
+                self.apply_similar(generation, hits);
+            }
+            (Pending::Similar { generation }, Response::VideoSimilarList { hits, .. }) => {
+                self.apply_similar(generation, hits);
+            }
+            (Pending::Similar { generation }, Response::Error { message }) => {
+                // Daemon refused the relation query: end the loading spinner
+                // and surface the reason instead of hanging forever.
+                if let Some(sim) = self.similar.as_mut()
+                    && sim.generation == generation
+                {
+                    sim.loading = false;
+                }
+                self.error_line = Some(message);
+            }
             (Pending::Ping, Response::Pong { .. }) => {
                 self.backend_down = false;
                 self.error_line = None;
@@ -1743,6 +1870,148 @@ impl App {
                 eprintln!("ps-gui: unexpected reply {:?} for {:?}", other, pending);
             }
         }
+    }
+
+    // ---------- Find Similar session (doc §62/§63) ----------
+
+    /// Starts a Find-Similar session for the selected Inspector object. The
+    /// comparison dimension is honest per object kind (doc §63: images by
+    /// pHash, videos by scene keyframes, everything else by text SimHash);
+    /// the daemon owns the actual relation scan.
+    fn start_similar(&mut self, item: &PreviewItem) {
+        let Some(root_id) =
+            root_id_for_path(&self.roots, &item.path).and_then(|id| u64::try_from(id).ok())
+        else {
+            self.error_line = Some("该结果不属于任何已启用来源，无法查找相似项".to_owned());
+            return;
+        };
+        let dimension = similar_dimension_for(&item.kind, &item.path);
+        let request = if filters::is_image_path(&item.path) {
+            Request::PhotoSimilar {
+                root_id,
+                object_id: item.object_id,
+                top_k: SIMILAR_TOP_K,
+            }
+        } else if filters::is_video_path(&item.path) {
+            Request::VideoSimilar {
+                root_id,
+                object_id: item.object_id,
+                top_k: SIMILAR_TOP_K,
+            }
+        } else {
+            Request::SimilarTo {
+                root_id,
+                object_id: item.object_id,
+                top_k: SIMILAR_TOP_K,
+            }
+        };
+        self.similar_generation = self.similar_generation.wrapping_add(1);
+        let generation = self.similar_generation;
+        self.similar = Some(SimilarState {
+            source_name: item.name.clone(),
+            dimension,
+            rows: Vec::new(),
+            loading: true,
+            selected: None,
+            generation,
+        });
+        self.send_aux(Pending::Similar { generation }, request);
+    }
+
+    /// Applies a relation answer, guarded by the session generation: a stale
+    /// reply from a superseded session is dropped silently.
+    fn apply_similar(&mut self, generation: u64, hits: Vec<ps_ipc::SearchHit>) {
+        if !self
+            .similar
+            .as_ref()
+            .is_some_and(|s| s.generation == generation)
+        {
+            return;
+        }
+        let rows = self.filter_hits(hits);
+        if let Some(sim) = self.similar.as_mut() {
+            sim.loading = false;
+            sim.rows = rows;
+        }
+        // First answer row is selected so Enter works straight after loading;
+        // similar_select also points the Inspector at it.
+        self.similar_select(0);
+        self.egui_ctx.request_repaint();
+    }
+
+    fn exit_similar(&mut self) {
+        self.similar = None;
+        // The Inspector returns to the frozen source row underneath.
+        self.preview_gate.reset();
+        self.recompute_preview();
+        self.egui_ctx.request_repaint();
+    }
+
+    fn similar_selected(&self) -> Option<usize> {
+        self.similar.as_ref().and_then(|s| s.selected)
+    }
+
+    fn similar_hit(&self, index: usize) -> Option<&ps_ipc::SearchHit> {
+        self.similar.as_ref().and_then(|s| s.rows.get(index))
+    }
+
+    fn similar_select(&mut self, index: usize) {
+        let changed = if let Some(sim) = self.similar.as_mut() {
+            if index < sim.rows.len() && sim.selected != Some(index) {
+                sim.selected = Some(index);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if changed {
+            self.recompute_similar_preview();
+            self.egui_ctx.request_repaint();
+        }
+    }
+
+    fn similar_next(&mut self) {
+        let Some(sim) = self.similar.as_mut() else {
+            return;
+        };
+        if sim.rows.is_empty() {
+            return;
+        }
+        sim.selected = Some(match sim.selected {
+            Some(index) => (index + 1).min(sim.rows.len() - 1),
+            None => 0,
+        });
+        self.egui_ctx.request_repaint();
+    }
+
+    fn similar_prev(&mut self) {
+        let Some(sim) = self.similar.as_mut() else {
+            return;
+        };
+        if sim.rows.is_empty() {
+            return;
+        }
+        sim.selected = Some(match sim.selected {
+            Some(0) | None => 0,
+            Some(index) => index - 1,
+        });
+        self.egui_ctx.request_repaint();
+    }
+
+    fn open_similar_selected(&mut self) {
+        let Some(sim) = &self.similar else {
+            return;
+        };
+        let Some(index) = sim.selected else {
+            return;
+        };
+        let Some(hit) = sim.rows.get(index) else {
+            return;
+        };
+        let (path, name) = (hit.path.clone(), hit.name.clone());
+        self.open_target(&path, &name);
     }
 
     fn refresh_network(&mut self) {
@@ -1892,7 +2161,11 @@ impl App {
 
     /// v1.2 §7.2: FIRST BATCH 到达前 launcher 只显示搜索框（§3.4/§50.3）。
     fn launcher_has_tabs(&self) -> bool {
-        !self.runner.query().is_empty() && (!self.runner.is_empty() || !self.query_in_flight())
+        // A Find-Similar session also deserves the results column even if the
+        // underlying stream is momentarily empty.
+        self.similar.is_some()
+            || (!self.runner.query().is_empty()
+                && (!self.runner.is_empty() || !self.query_in_flight()))
     }
 
     /// Drives the launcher window height toward the content target with an
@@ -2823,24 +3096,36 @@ impl App {
     fn recompute_preview(&mut self) {
         match self.selected_hit().cloned() {
             Some(hit) => {
-                let meta = std::fs::metadata(&hit.path).ok();
-                self.preview_item = Some(PreviewItem {
-                    object_id: hit.object_id,
-                    name: hit.name.clone(),
-                    kind: hit.kind.clone(),
-                    path: hit.path.clone(),
-                    size: meta.as_ref().and_then(|m| m.len().checked_sub(0)),
-                    mtime_ms: meta.as_ref().and_then(|m| m.modified().ok()).and_then(|t| {
-                        t.duration_since(std::time::UNIX_EPOCH)
-                            .ok()
-                            .map(|d| d.as_millis() as i64)
-                    }),
-                    evidence: hit.evidence.clone(),
-                    duplicates: hit.duplicates,
-                    score: hit.score,
-                });
+                self.preview_item = Some(preview_item_from_hit(&hit));
                 self.preview_texture = None;
                 self.preview_loading = false;
+            }
+            None => {
+                self.preview_item = None;
+                self.preview_texture = None;
+                self.preview_loading = false;
+            }
+        }
+    }
+
+    /// Inspector follows the Find-Similar selection: the Preview / Matches /
+    /// Info / Related tabs and the Related "找相似" button act on the similar
+    /// row being browsed (doc §62: pivot without losing the breadcrumb).
+    fn recompute_similar_preview(&mut self) {
+        let hit = self
+            .similar
+            .as_ref()
+            .and_then(|s| s.selected.and_then(|index| s.rows.get(index)))
+            .cloned();
+        match hit {
+            Some(hit) => {
+                self.preview_item = Some(preview_item_from_hit(&hit));
+                self.preview_texture = None;
+                self.preview_loading = false;
+                // Arm the settle gate so a photo/video preview decodes after
+                // the standard debounce, like the runner-selected row.
+                self.preview_gate
+                    .on_change(Some(hit.object_id), self.now_ms());
             }
             None => {
                 self.preview_item = None;
@@ -2856,6 +3141,11 @@ impl App {
             .hits()
             .iter()
             .find(|h| h.object_id == object_id)
+            .or_else(|| {
+                self.similar
+                    .as_ref()
+                    .and_then(|s| s.rows.iter().find(|h| h.object_id == object_id))
+            })
             .cloned()
         else {
             return;
@@ -2884,12 +3174,24 @@ impl App {
 
     fn pump_preview(&mut self, ctx: &egui::Context) {
         let now_ms = (ctx.input(|i| i.time) * 1000.0) as u64;
-        let sel = self.runner.selected_id();
+        // In a Find-Similar session the breadcrumb list owns the selection;
+        // the runner underneath stays frozen so its id is never the target.
+        let sel = if self.similar.is_some() {
+            self.similar
+                .as_ref()
+                .and_then(|s| s.selected.and_then(|index| s.rows.get(index)))
+                .map(|hit| hit.object_id)
+        } else {
+            self.runner.selected_id()
+        };
         if sel != self.last_selection {
             let changed = sel != self.last_selection;
             self.last_selection = sel;
             self.preview_gate.on_change(sel, now_ms);
-            if changed {
+            // The similar session recomputes its own preview on selection
+            // change; re-running the runner-based recompute here would swap
+            // the Inspector back to the frozen source row.
+            if changed && self.similar.is_none() {
                 self.recompute_preview();
             }
         }
@@ -3154,6 +3456,45 @@ impl App {
             return;
         }
 
+        // Find-Similar session keyboard (§62): the breadcrumb list replaces
+        // the results column, so arrows/Enter act on it while it is active;
+        // Esc returns to the untouched original results (Backspace stays a
+        // text-edit key in the search box).
+        if self.similar.is_some() {
+            if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown));
+                self.active.note_key_select();
+                self.similar_next();
+                return;
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp));
+                self.active.note_key_select();
+                self.similar_prev();
+                return;
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::Enter)) && self.similar_selected().is_some() {
+                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                self.open_similar_selected();
+                return;
+            }
+            if ctrl
+                && ui.input(|i| i.key_pressed(egui::Key::C))
+                && let Some(index) = self.similar_selected()
+                && let Some(hit) = self.similar_hit(index)
+            {
+                ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::C));
+                ui.ctx().copy_text(hit.path.clone());
+                self.status_text = "已复制路径".into();
+                return;
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                self.exit_similar();
+                return;
+            }
+        }
+
         // Result navigation (Spotlight model: arrows stay out of the text
         // caret while results exist; modifiers still select text).
         if !self.runner.is_empty() {
@@ -3227,6 +3568,8 @@ impl App {
                 self.action_panel = false;
             } else if self.quick_look {
                 self.quick_look = false;
+            } else if self.similar.is_some() {
+                self.exit_similar();
             } else {
                 self.hide_window();
             }
@@ -3598,6 +3941,13 @@ impl App {
     }
 
     fn results_area(&mut self, ui: &mut egui::Ui) {
+        // A Find-Similar session owns the results column: breadcrumb + Back
+        // + the relation answer rows (§62/§63). The runner underneath keeps
+        // the original query and selection untouched.
+        if self.similar.is_some() {
+            self.similar_area(ui);
+            return;
+        }
         if self.runner.query().is_empty() {
             ui.add_space(20.0);
             ui.vertical_centered(|ui| {
@@ -3625,6 +3975,98 @@ impl App {
         let row_h = views::ROW_HEIGHT;
         self.visible_rows_budget = (ui.available_height() / row_h).ceil().max(1.0) as usize;
         self.results_rows(ui);
+    }
+
+    /// Renders the Find-Similar session (doc §62/§63): a breadcrumb line
+    /// with Back, then loading / empty / answer rows. Rows reuse the standard
+    /// `result_row` visual language; actions are replayed after the paint
+    /// pass so no `&mut self` state machine runs inside the ScrollArea.
+    fn similar_area(&mut self, ui: &mut egui::Ui) {
+        let mut exit = false;
+        ui.horizontal(|ui| {
+            let back = egui::Frame::NONE
+                .inner_margin(egui::Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new("← 返回结果")
+                            .selectable(false)
+                            .sense(egui::Sense::CLICK),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                })
+                .inner;
+            if back {
+                exit = true;
+            }
+            if let Some(sim) = &self.similar {
+                ui.label(
+                    egui::RichText::new(format!("「{}」· {}", sim.source_name, sim.dimension))
+                        .size(12.0)
+                        .color(ui.visuals().weak_text_color()),
+                );
+            }
+        });
+        if exit {
+            self.exit_similar();
+            return;
+        }
+        let (rows, selected) = match &self.similar {
+            Some(sim) if !sim.loading => (sim.rows.as_slice(), sim.selected),
+            _ => {
+                ui.add_space(14.0);
+                let text = if self.similar.as_ref().is_some_and(|s| s.loading) {
+                    "正在查找相似项…"
+                } else {
+                    "没有找到相似项（该对象尚未索引，或没有相似内容）"
+                };
+                ui.label(
+                    egui::RichText::new(text)
+                        .size(13.0)
+                        .color(ui.visuals().weak_text_color()),
+                );
+                return;
+            }
+        };
+        if rows.is_empty() {
+            ui.add_space(14.0);
+            ui.label(
+                egui::RichText::new("没有找到相似项（该对象尚未索引，或没有相似内容）")
+                    .size(13.0)
+                    .color(ui.visuals().weak_text_color()),
+            );
+            return;
+        }
+        let mut actions: Vec<(usize, views::RowAction)> = Vec::new();
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for (index, hit) in rows.iter().enumerate() {
+                    let outcome = views::result_row(ui, hit, None, selected == Some(index), None);
+                    if let Some(action) = outcome.action {
+                        actions.push((index, action));
+                    }
+                }
+            });
+        for (index, action) in actions {
+            match action {
+                views::RowAction::Select => self.similar_select(index),
+                views::RowAction::Open => {
+                    self.similar_select(index);
+                    self.open_similar_selected();
+                }
+                views::RowAction::Context => {
+                    // The four-slot menu acts on the row under the pointer,
+                    // exactly like the main result list (§20).
+                    if let Some(hit) = self.similar_hit(index) {
+                        let origin = ui.ctx().pointer_hover_pos().unwrap_or(self.menu_pos);
+                        self.open_menu_at(origin, Some(hit.path.clone()), Some(hit.name.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     /// The SS34 context for this paint pass.
@@ -3729,7 +4171,9 @@ impl App {
                     let ui = &mut cols[0];
                     ui.strong("结果");
                     ui.add_space(4.0);
-                    if !self.runner.query().is_empty() && !self.runner.is_empty() {
+                    if self.similar.is_some() {
+                        self.similar_area(ui);
+                    } else if !self.runner.query().is_empty() && !self.runner.is_empty() {
                         self.visible_rows_budget =
                             (ui.available_height() / views::ROW_HEIGHT).ceil().max(1.0) as usize;
                         self.results_rows(ui);
@@ -4065,8 +4509,18 @@ impl App {
                 }),
         );
         ui.add_space(10.0);
+        // 相似内容 (doc §17.4/§63): one honest dimension per object kind.
+        // The daemon relation planes (SimHash / pHash / scene keyframes) are
+        // wired; 同时间邻域 / 收藏与标签 remain un-wired gaps.
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("相似内容").size(12.5).strong());
+            let dimension = similar_dimension_for(&item.kind, &item.path);
+            if ui.button(format!("找{dimension}")).clicked() {
+                self.start_similar(&item);
+            }
+        });
         ui.label(
-            egui::RichText::new("相似内容 / 同时间邻域 / 收藏与标签：相关数据源尚未接线")
+            egui::RichText::new("同时间邻域 / 收藏与标签：相关数据源尚未接线")
                 .size(11.0)
                 .color(ui.visuals().weak_text_color()),
         );
@@ -4535,7 +4989,7 @@ impl eframe::App for App {
 mod tests {
     use super::{
         EmptyStateContext, IndexStatus, PreviewItem, empty_state_context_for, empty_state_text,
-        info_rows, same_folder_count, zip_evidence,
+        info_rows, root_id_for_path, same_folder_count, similar_dimension_for, zip_evidence,
     };
 
     use super::{
@@ -4611,6 +5065,68 @@ mod tests {
         // Unknown/relative path without a parent counts zero.
         assert_eq!(same_folder_count(&hits, "orphan", 1), 0);
         assert_eq!(same_folder_count(&hits, "D:/docs/a.docx", 999), 2);
+    }
+
+    #[test]
+    fn root_id_for_path_prefers_the_longest_enabled_prefix() {
+        fn root(id: i64, path: &str, enabled: bool) -> ps_ipc::RootInfo {
+            ps_ipc::RootInfo {
+                id,
+                path: path.into(),
+                label: String::new(),
+                enabled,
+            }
+        }
+        let roots = vec![
+            root(1, "D:/Pictures", true),
+            root(2, "D:/Pictures/上海野生动物园", true),
+            root(3, "D:/OneDrive", false),
+        ];
+        // Longest matching prefix wins.
+        assert_eq!(
+            root_id_for_path(&roots, "D:/Pictures/上海野生动物园/a.jpg"),
+            Some(2)
+        );
+        assert_eq!(root_id_for_path(&roots, "D:/Pictures/other/b.jpg"), Some(1));
+        // Disabled roots never own a path.
+        assert_eq!(root_id_for_path(&roots, "D:/OneDrive/求职/简历.pdf"), None);
+        // A sibling directory of a root is NOT inside it.
+        assert_eq!(root_id_for_path(&roots, "D:/Pictures2/fake.jpg"), None);
+        // No covering root.
+        assert_eq!(root_id_for_path(&roots, "E:/unrelated/c.txt"), None);
+        // A trailing separator in the root path still matches its children.
+        let trailing = vec![root(9, "D:/Trailing/", true)];
+        assert_eq!(
+            root_id_for_path(&trailing, "D:/Trailing/child/x.png"),
+            Some(9)
+        );
+        assert_eq!(root_id_for_path(&trailing, "D:/Trailing"), Some(9));
+        // Windows path comparison is case-insensitive (doc §26).
+        #[cfg(windows)]
+        assert_eq!(
+            root_id_for_path(&roots, "d:/pictures/上海野生动物园/a.jpg"),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn similar_dimension_maps_media_by_path_and_other_by_text() {
+        // Images compare visually, videos by scene keyframes.
+        assert_eq!(similar_dimension_for("file", "D:/p/IMG_1.jpg"), "相似画面");
+        assert_eq!(similar_dimension_for("file", "W:/movie/片.mkv"), "相似场景");
+        assert_eq!(
+            similar_dimension_for("video", "W:/movie/片.mkv"),
+            "相似场景"
+        );
+        // Everything else is text SimHash, including business notes.
+        assert_eq!(
+            similar_dimension_for("file", "D:/docs/报告.pdf"),
+            "相似文本"
+        );
+        assert_eq!(
+            similar_dimension_for("note", "D:/notes/idea.md"),
+            "相似文本"
+        );
     }
 
     #[test]
