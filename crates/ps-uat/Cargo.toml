@@ -14,6 +14,10 @@ test = false
 # Whole-tree process termination wrapper per OS: Job Object on Windows,
 # process-group leader on POSIX. Same UAT Drop contract on both (see lib.rs).
 process-wrap = { version = "10.0", default-features = false, features = ["std", "job-object"] }
+# Direct Win32 kill for kill_by_pid: TaskKill is an external binary that can
+# be blocked by policy/antivirus, so the single-PID kill goes through
+# OpenProcess+TerminateProcess like the rest of the tree teardown.
+windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_System_Threading"] }
 
 [target.'cfg(unix)'.dependencies]
 process-wrap = { version = "10.0", default-features = false, features = ["std", "process-group"] }

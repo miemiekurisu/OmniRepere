@@ -8,6 +8,7 @@
 #![allow(clippy::doc_markdown)]
 
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -33,27 +34,58 @@ fn uat_root(name: &str) -> PathBuf {
     dir
 }
 
-/// 2-photo fixture (red window shoe / 火车 & 斑马 content is inside the
-/// OCR bodies); AGENTS §15 data lives under _tmp, regenerable.
+/// Deterministic 2-file fixture; AGENTS §15 data lives under _tmp and is
+/// regenerable. The corpus is generated on first use so the scenarios run on
+/// a clean clone: two fixed-name, fixed-content text files give exactly
+/// 2 object docs + 2 content docs, and the 斑马 text is searchable by the
+/// lexical lane (the old binary photo corpus could not be reproduced here).
 fn fixture_photo_dir() -> PathBuf {
-    std::fs::canonicalize(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../_tmp/smoke/corpus-two"),
-    )
-    .expect("fixture root exists")
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../_tmp/smoke/corpus-two");
+    if !dir.exists() {
+        std::fs::create_dir_all(&dir).expect("create fixture root");
+        for (name, body) in [
+            (
+                "zebra-grass.txt",
+                "斑马在草地上吃草。\nThe zebra is grazing on the grass.\n",
+            ),
+            (
+                "train-platform.txt",
+                "火车进站，站台上人很多。\nThe train arrives at the platform.\n",
+            ),
+        ] {
+            std::fs::write(dir.join(name), body).expect("write fixture file");
+        }
+    }
+    std::fs::canonicalize(&dir).expect("fixture root canonicalizes")
 }
 
 /// Terminate one process by PID, hard, without touching the rest of the
-/// process tree (indexd and queryd are siblings, not parent/child).
+/// process tree (indexd and queryd are siblings, not parent/child). Uses the
+/// Win32 API directly: taskkill.exe is an external binary that policy or
+/// antivirus can block, and its "not found" exit code is ambiguous for a
+/// process that already exited between the ping and the kill.
 #[cfg(windows)]
 fn kill_by_pid(pid: u32) {
-    let status = Command::new("taskkill.exe")
-        .args(["/PID", &pid.to_string(), "/F"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .expect("taskkill.exe present on windows");
-    assert!(status.success(), "taskkill failed for pid {pid}");
+    // SAFETY: OpenProcess only reads the PID table; PROCESS_TERMINATE is the
+    //         least access that TerminateProcess accepts. A null handle means
+    //         the target is already gone (ERROR_INVALID_PARAMETER), which for
+    //         a kill is the same outcome as success.
+    let handle = unsafe {
+        windows_sys::Win32::System::Threading::OpenProcess(
+            windows_sys::Win32::System::Threading::PROCESS_TERMINATE,
+            0,
+            pid,
+        )
+    };
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: the handle was opened with PROCESS_TERMINATE above and is still
+    //         valid here; TerminateProcess never invalidates the handle.
+    let ok = unsafe { windows_sys::Win32::System::Threading::TerminateProcess(handle, 1) };
+    // SAFETY: CloseHandle matches the OpenProcess call above.
+    unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
+    assert!(ok != 0, "TerminateProcess failed for pid {pid}");
 }
 
 /// POSIX sibling kill (deliberately NOT killpg — the scenarios exercise
