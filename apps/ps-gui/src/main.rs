@@ -29,6 +29,7 @@ mod menu;
 mod picker;
 mod preview;
 mod query;
+mod saved;
 mod settings;
 mod settings_panel;
 mod shell;
@@ -254,7 +255,8 @@ fn main() -> anyhow::Result<()> {
                 hotkey,
                 hotkey_reregister,
                 gui_settings,
-                data_dir,
+                data_dir.clone(),
+                saved::SavedStore::load(&data_dir).0,
             )))
         }),
     )
@@ -559,6 +561,17 @@ struct App {
     // v1.2 §29 preferences + the data dir they persist into.
     settings: settings::GuiSettings,
     data_dir: PathBuf,
+    /// Persisted saved searches (doc §56): bounded, load-tolerant, saved on
+    /// change; the Full Search top bar re-runs a selected entry.
+    saved_store: saved::SavedStore,
+    /// Whether the "☆ 保存" name prompt is open.
+    save_open: bool,
+    /// Draft name while the save prompt is open.
+    save_name_draft: String,
+    /// Name of the saved search last applied, so 删除 targets the right row.
+    saved_applied: Option<String>,
+    /// One-line status for the saved-search row (success / error text).
+    saved_status: Option<String>,
     /// Sender handed to a replacement hotkey (§85 transactional re-register).
     hotkey_tx: mpsc::SyncSender<()>,
     /// §26 Exclude-directories projection over returned hits.
@@ -1167,6 +1180,7 @@ impl App {
         hotkey_tx: mpsc::SyncSender<()>,
         settings: settings::GuiSettings,
         data_dir: PathBuf,
+        saved_store: saved::SavedStore,
     ) -> Self {
         #[cfg(windows)]
         // The harness thread starts before this context exists, so the
@@ -1326,6 +1340,11 @@ impl App {
             launcher_inner_retries: 0,
             settings,
             data_dir,
+            saved_store,
+            save_open: false,
+            save_name_draft: String::new(),
+            saved_applied: None,
+            saved_status: None,
             hotkey_tx,
             exclusions,
             dupgate,
@@ -3701,7 +3720,9 @@ impl App {
                         self.mark_search_dirty(false);
                     }
                 });
-                ui.add_space(6.0);
+                ui.add_space(4.0);
+                self.saved_search_bar(ui);
+                ui.add_space(4.0);
                 self.filter_chips(ui);
                 ui.separator();
                 ui.columns(2, |cols| {
@@ -3720,6 +3741,129 @@ impl App {
                 });
                 self.overlays(ui.ctx());
             });
+    }
+
+    /// Saved Search row (doc §56): save the current query, list saved
+    /// entries, re-run a saved query, or delete it. All writes go through
+    /// the bounded `SavedStore` and persist atomically to the data dir.
+    fn saved_search_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let can_save = !self.query_draft.trim().is_empty();
+            let save_resp = ui.add_enabled(
+                can_save,
+                egui::Button::new(if self.save_open {
+                    "✎ 名称"
+                } else {
+                    "☆ 保存"
+                }),
+            );
+            if save_resp.clicked() {
+                self.save_open = !self.save_open;
+                if self.save_open {
+                    self.save_name_draft = self.query_draft.trim().to_owned();
+                }
+            }
+            if self.save_open {
+                let edit = egui::TextEdit::singleline(&mut self.save_name_draft)
+                    .hint_text("保存名称（默认取当前查询）")
+                    .desired_width(ui.available_width().clamp(120.0, 320.0));
+                let name_resp = ui.add(edit);
+                if name_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    self.commit_saved_search();
+                }
+                if ui.button("保存").clicked() {
+                    self.commit_saved_search();
+                }
+                if ui.button("取消").clicked() {
+                    self.save_open = false;
+                }
+            }
+            ui.separator();
+            let selected_name = self.saved_applied.clone().unwrap_or_default();
+            let combo = egui::ComboBox::from_id_salt("saved-searches")
+                .selected_text(if selected_name.is_empty() {
+                    "已保存搜索".to_owned()
+                } else {
+                    selected_name.clone()
+                })
+                .width(180.0);
+            combo.show_ui(ui, |ui| {
+                if self.saved_store.searches.is_empty() {
+                    ui.label("（暂无已保存搜索）");
+                }
+                for search in self.saved_store.searches.clone() {
+                    if ui
+                        .selectable_label(
+                            self.saved_applied.as_deref() == Some(search.name.as_str()),
+                            &search.name,
+                        )
+                        .clicked()
+                    {
+                        self.apply_saved_search(search.name.clone());
+                    }
+                }
+            });
+            if self.saved_applied.is_some() && ui.button("删除已保存").clicked() {
+                self.delete_applied_saved();
+            }
+        });
+        if let Some(status) = &self.saved_status {
+            ui.label(
+                egui::RichText::new(status)
+                    .size(11.0)
+                    .color(ui.visuals().weak_text_color()),
+            );
+        }
+    }
+
+    fn commit_saved_search(&mut self) {
+        let name = self.save_name_draft.trim().to_owned();
+        let now_ms = i64::try_from(clock_micros() / 1_000).unwrap_or(i64::MAX);
+        match self
+            .saved_store
+            .upsert(&name, &self.query_draft, "list", now_ms)
+        {
+            Ok(()) => {
+                self.saved_status = Some(format!(
+                    "已保存搜索「{}」",
+                    self.saved_store.by_name(&name).unwrap().name
+                ));
+                self.save_open = false;
+                self.saved_applied = Some(name.clone());
+                self.persist_saved();
+            }
+            Err(message) => self.saved_status = Some(message),
+        }
+    }
+
+    fn apply_saved_search(&mut self, name: String) {
+        let Some(search) = self.saved_store.by_name(&name).cloned() else {
+            self.saved_status = Some("已保存搜索不存在".to_owned());
+            return;
+        };
+        self.saved_applied = Some(name);
+        self.query_draft = search.query;
+        self.mark_search_dirty(false);
+        self.focus_search = true;
+        self.saved_status = Some(format!("已应用「{}」", search.name));
+    }
+
+    fn delete_applied_saved(&mut self) {
+        if let Some(name) = self.saved_applied.clone() {
+            if self.saved_store.remove(&name) {
+                self.saved_status = Some(format!("已删除「{name}」"));
+                self.persist_saved();
+            }
+            self.saved_applied = None;
+        }
+    }
+
+    /// Persists after a successful mutation; a write failure is surfaced as
+    /// a status line but never panics (AGENTS.md §30).
+    fn persist_saved(&mut self) {
+        if let Err(message) = self.saved_store.save(&self.data_dir) {
+            self.saved_status = Some(format!("保存失败: {message}"));
+        }
     }
 
     /// Four-tab Inspector (doc §59): Preview / Matches / Info / Related

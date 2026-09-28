@@ -1,0 +1,354 @@
+//! saved - GUI-local persisted Saved Searches (doc §56).
+//!
+//! A Saved Search stores one complete query (+ view tag) and is re-executed
+//! against the LIVE index when opened. Scope discipline matches `settings`:
+//! the GUI owns no business authority; this file only persists what the user
+//! asked to keep. Hard bounds (AGENTS.md §1/§15/§26): <= 64 searches, <= 256
+//! name chars, <= 4096 query chars, <= 32 view-tag chars, file <= 64 KiB.
+//! Loading NEVER fails: corrupt/oversize/unknown-shaped data yields the
+//! recoverable subset plus a one-line warning.
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// File name inside `data.data_dir` (never next to the executable).
+pub const SAVED_FILE: &str = "saved-searches.toml";
+/// Maximum accepted file size in bytes (OOM guard, AGENTS.md §26).
+pub const MAX_FILE_BYTES: u64 = 64 * 1024;
+/// Maximum number of persisted saved searches.
+pub const MAX_SAVED: usize = 64;
+/// Maximum characters in a saved-search name.
+pub const MAX_NAME_CHARS: usize = 256;
+/// Maximum characters in a saved query (mirrors the query clamp).
+pub const MAX_QUERY_CHARS: usize = 4_096;
+/// Maximum characters in a view tag.
+pub const MAX_VIEW_CHARS: usize = 32;
+
+/// One persisted saved search (doc §56): name + full query + view tag.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedSearch {
+    pub name: String,
+    pub query: String,
+    pub view: String,
+    /// Wall-clock ms of creation/last update, for stable ordering.
+    pub created_ms: i64,
+}
+
+/// On-disk shape; kept separate so `SavedStore` can enforce bounds while
+/// serde stays a plain mirror.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct SavedFile {
+    searches: Vec<SavedSearch>,
+}
+
+/// Bounded, load-tolerant collection of saved searches.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SavedStore {
+    pub searches: Vec<SavedSearch>,
+}
+
+impl SavedStore {
+    pub fn path(data_dir: &Path) -> PathBuf {
+        data_dir.join(SAVED_FILE)
+    }
+
+    /// Loads the store; never fails. A missing file is the normal first-run
+    /// case; a corrupt/oversize file degrades to the recoverable subset (or
+    /// defaults) plus a warning the UI can surface.
+    pub fn load(data_dir: &Path) -> (Self, Option<String>) {
+        let path = Self::path(data_dir);
+        let mut file = match std::fs::File::open(&path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return (Self::default(), None);
+            }
+            Ok(file) => file,
+            Err(err) => {
+                return (
+                    Self::default(),
+                    Some(format!("已保存搜索读取失败（{err}），已使用空列表")),
+                );
+            }
+        };
+        let mut bytes: Vec<u8> = Vec::new();
+        if let Err(err) = file
+            .by_ref()
+            .take(MAX_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+        {
+            return (
+                Self::default(),
+                Some(format!("已保存搜索读取失败（{err}），已使用空列表")),
+            );
+        }
+        let raw = match String::from_utf8(bytes) {
+            Ok(raw) if raw.len() as u64 <= MAX_FILE_BYTES => raw,
+            _ => {
+                return (
+                    Self::default(),
+                    Some("已保存搜索文件无法识别，已使用空列表".to_owned()),
+                );
+            }
+        };
+        let file = match toml::from_str::<SavedFile>(&raw) {
+            Ok(file) => file,
+            Err(_) => {
+                return (
+                    Self::default(),
+                    Some("已保存搜索文件无法解析，已使用空列表".to_owned()),
+                );
+            }
+        };
+        (Self::from_file(file), None)
+    }
+
+    /// Sanitizes raw on-disk items: bounds each field, drops empty names,
+    /// keeps the first of duplicate names, caps the list at [`MAX_SAVED`],
+    /// and preserves file order (stable display).
+    fn from_file(file: SavedFile) -> Self {
+        let mut seen = std::collections::HashSet::new();
+        let mut searches = Vec::with_capacity(file.searches.len().min(MAX_SAVED));
+        for item in file.searches {
+            let name = trim_cap(&item.name, MAX_NAME_CHARS);
+            if name.is_empty() || !seen.insert(name.clone()) {
+                continue;
+            }
+            if searches.len() >= MAX_SAVED {
+                break;
+            }
+            searches.push(SavedSearch {
+                name,
+                query: trim_cap(&item.query, MAX_QUERY_CHARS),
+                view: trim_cap(&item.view, MAX_VIEW_CHARS),
+                created_ms: item.created_ms,
+            });
+        }
+        Self { searches }
+    }
+
+    /// Adds or replaces a search. Returns an error message on invalid input
+    /// (empty name, empty query, store full with a NEW name).
+    pub fn upsert(
+        &mut self,
+        name: &str,
+        query: &str,
+        view: &str,
+        now_ms: i64,
+    ) -> Result<(), String> {
+        let name = name.trim();
+        let query = query.trim();
+        if name.is_empty() {
+            return Err("请输入搜索名称".to_owned());
+        }
+        if query.is_empty() {
+            return Err("搜索内容为空，无法保存".to_owned());
+        }
+        if name.chars().count() > MAX_NAME_CHARS {
+            return Err(format!("名称过长（最多 {MAX_NAME_CHARS} 字符）"));
+        }
+        if query.chars().count() > MAX_QUERY_CHARS {
+            return Err(format!("查询过长（最多 {MAX_QUERY_CHARS} 字符）"));
+        }
+        let name = name.to_owned();
+        let exists = self.searches.iter().any(|s| s.name == name);
+        if !exists && self.searches.len() >= MAX_SAVED {
+            return Err(format!("已保存搜索已达上限（{MAX_SAVED} 条）"));
+        }
+        let entry = SavedSearch {
+            name: name.clone(),
+            query: query.to_owned(),
+            view: trim_cap(view, MAX_VIEW_CHARS).to_owned(),
+            created_ms: now_ms,
+        };
+        if let Some(slot) = self.searches.iter_mut().find(|s| s.name == name) {
+            *slot = entry;
+        } else {
+            self.searches.push(entry);
+        }
+        Ok(())
+    }
+
+    /// Removes by exact name; returns whether anything was removed.
+    pub fn remove(&mut self, name: &str) -> bool {
+        let before = self.searches.len();
+        self.searches.retain(|s| s.name != name);
+        self.searches.len() != before
+    }
+
+    pub fn by_name(&self, name: &str) -> Option<&SavedSearch> {
+        self.searches.iter().find(|s| s.name == name)
+    }
+
+    /// Atomic bounded write (tmp + rename); mirrors `settings::GuiSettings`.
+    pub fn save(&self, data_dir: &Path) -> Result<(), String> {
+        let file = SavedFile {
+            searches: self.searches.clone(),
+        };
+        let text = toml::to_string(&file).map_err(|e| format!("序列化失败: {e}"))?;
+        if text.len() as u64 > MAX_FILE_BYTES {
+            return Err(format!("已保存搜索文件超限（{MAX_FILE_BYTES} 字节）"));
+        }
+        let path = Self::path(data_dir);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, text).map_err(|e| format!("写入失败: {e}"))?;
+        std::fs::rename(&tmp, &path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("替换失败: {e}")
+        })?;
+        Ok(())
+    }
+}
+
+/// Trims and caps a persisted string by char count.
+fn trim_cap(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_dir(name: &str) -> PathBuf {
+        let run = format!(
+            "{name}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        );
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("_tmp")
+            .join("tests")
+            .join("ps-gui-saved")
+            .join(run)
+    }
+
+    #[test]
+    fn upsert_roundtrips_through_disk() {
+        let dir = tmp_dir("roundtrip");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = SavedStore::default();
+        store
+            .upsert("宠物险报告", "宠物险 欺诈 报告", "list", 100)
+            .unwrap();
+        store.upsert("简历", "简历 陈诚", "list", 200).unwrap();
+        store.save(&dir).unwrap();
+        let (loaded, warning) = SavedStore::load(&dir);
+        assert!(warning.is_none(), "{warning:?}");
+        assert_eq!(loaded, store);
+        assert_eq!(loaded.by_name("简历").unwrap().query, "简历 陈诚");
+        // Overwrite keeps a single entry and bumps the timestamp.
+        store.upsert("简历", "简历 最新", "list", 300).unwrap();
+        assert_eq!(store.searches.len(), 2);
+        assert_eq!(store.by_name("简历").unwrap().created_ms, 300);
+        // Remove works.
+        assert!(store.remove("简历"));
+        assert!(!store.remove("简历"));
+        assert_eq!(store.searches.len(), 1);
+    }
+
+    #[test]
+    fn upsert_rejects_empty_or_oversized_input() {
+        let mut store = SavedStore::default();
+        assert!(store.upsert("", "q", "list", 1).is_err());
+        assert!(store.upsert("名字", "   ", "list", 1).is_err());
+        let long_name = "a".repeat(MAX_NAME_CHARS + 1);
+        assert!(store.upsert(&long_name, "q", "list", 1).is_err());
+        let long_query = "q".repeat(MAX_QUERY_CHARS + 1);
+        assert!(store.upsert("名字", &long_query, "list", 1).is_err());
+        assert!(store.searches.is_empty());
+        // Full store rejects a NEW name but allows an update.
+        for i in 0..MAX_SAVED {
+            store
+                .upsert(&format!("s{i}"), "q", "list", i as i64)
+                .unwrap();
+        }
+        assert!(store.upsert("new", "q", "list", 1).is_err());
+        assert!(store.upsert("s0", "q2", "list", 1).is_ok());
+        assert_eq!(store.by_name("s0").unwrap().query, "q2");
+    }
+
+    #[test]
+    fn load_degrades_corrupt_and_oversize_files() {
+        let dir = tmp_dir("corrupt");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(SavedStore::path(&dir), "not toml {{{").unwrap();
+        let (store, warning) = SavedStore::load(&dir);
+        assert!(store.searches.is_empty());
+        assert!(warning.is_some(), "corrupt file warns");
+        // Oversize file is bounded and degrades.
+        let mut store = SavedStore::default();
+        for i in 0..MAX_SAVED {
+            store
+                .upsert(&format!("s{i}"), &format!("query {i}"), "list", i as i64)
+                .unwrap();
+        }
+        store.save(&dir).unwrap();
+        // A giant non-UTF8 blob must not OOM or panic.
+        std::fs::write(
+            SavedStore::path(&dir),
+            vec![0xff; (MAX_FILE_BYTES + 4096) as usize],
+        )
+        .unwrap();
+        let (store, warning) = SavedStore::load(&dir);
+        assert!(store.searches.is_empty());
+        assert!(warning.is_some());
+        // Missing file is first-run defaults with no warning.
+        let empty = tmp_dir("missing");
+        std::fs::create_dir_all(&empty).unwrap();
+        let (store, warning) = SavedStore::load(&empty);
+        assert!(store.searches.is_empty());
+        assert!(warning.is_none());
+    }
+
+    #[test]
+    fn from_file_dedupes_names_caps_fields_and_list() {
+        let mut items = Vec::new();
+        for i in 0..(MAX_SAVED + 8) {
+            items.push(SavedSearch {
+                name: format!("dup{i}"),
+                query: "q".repeat(i),
+                view: "v".repeat(i % 3),
+                created_ms: i as i64,
+            });
+        }
+        // Duplicate names keep the first.
+        items[0].name = "same".into();
+        items[5].name = "same".into();
+        let file = SavedFile { searches: items };
+        let store = SavedStore::from_file(file);
+        assert_eq!(store.searches.len(), MAX_SAVED, "list capped");
+        assert_eq!(
+            store.searches.iter().filter(|s| s.name == "same").count(),
+            1
+        );
+        // Per-field caps apply.
+        let mut items = vec![SavedSearch {
+            name: format!("n{}", "x".repeat(MAX_NAME_CHARS + 5)),
+            query: format!("q{}", "y".repeat(MAX_QUERY_CHARS + 5)),
+            view: format!("v{}", "z".repeat(MAX_VIEW_CHARS + 5)),
+            created_ms: 1,
+        }];
+        items.push(SavedSearch {
+            name: "   ".into(),
+            query: "q".into(),
+            view: "list".into(),
+            created_ms: 2,
+        });
+        let store = SavedStore::from_file(SavedFile { searches: items });
+        assert_eq!(store.searches.len(), 1);
+        assert!(store.searches[0].name.chars().count() <= MAX_NAME_CHARS);
+        assert!(store.searches[0].query.chars().count() <= MAX_QUERY_CHARS);
+        assert!(store.searches[0].view.chars().count() <= MAX_VIEW_CHARS);
+    }
+}
