@@ -62,6 +62,18 @@ impl TypeFilter {
         self.extensions().is_empty()
     }
 
+    /// The chip a `Ctrl+<digit>` chord selects (authority doc keyboard
+    /// table: `Ctrl/⌘+1..5` = 全部/文档/图片/视频/音频). Digits outside `1..=5`, and
+    /// non-digits, yield `None` so the caller leaves the current tab alone.
+    /// Pure on purpose: winit reads the real modifier state, so the WinAPI
+    /// harness can never synthesize a Ctrl chord (FRAMEWORK_NOTES #8) — the
+    /// mapping therefore has to be proven here.
+    pub fn from_digit(digit: char) -> Option<Self> {
+        let offset = u32::from(digit).checked_sub(u32::from('1'))?;
+        let index = usize::try_from(offset).ok()?;
+        TYPE_FILTERS.get(index).copied()
+    }
+
     /// Builds the IPC filter set (empty for `All`).
     pub fn to_filters(self) -> Vec<SearchFilter> {
         self.extensions()
@@ -75,10 +87,12 @@ impl TypeFilter {
 /// image preview thumbnail path).
 pub fn is_image_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    TypeFilter::Images
-        .extensions()
-        .iter()
-        .any(|ext| lower.ends_with(&format!(".{ext}")))
+    // Extension check without a per-row allocation: this runs once per
+    // rendered row, so `format!(".{ext}")` would be a String per hit.
+    let Some((_, ext)) = lower.rsplit_once('.') else {
+        return false;
+    };
+    TypeFilter::Images.extensions().contains(&ext)
 }
 
 #[cfg(test)]
@@ -151,5 +165,31 @@ mod tests {
         assert!(TypeFilter::Videos.extensions().contains(&"mkv"));
         assert!(TypeFilter::Audio.extensions().contains(&"mp3"));
         assert!(TypeFilter::Documents.extensions().contains(&"pdf"));
+    }
+
+    #[test]
+    fn ctrl_digits_one_to_five_map_to_the_five_tabs_in_order() {
+        assert_eq!(TypeFilter::from_digit('1'), Some(TypeFilter::All));
+        assert_eq!(TypeFilter::from_digit('2'), Some(TypeFilter::Documents));
+        assert_eq!(TypeFilter::from_digit('3'), Some(TypeFilter::Images));
+        assert_eq!(TypeFilter::from_digit('4'), Some(TypeFilter::Videos));
+        assert_eq!(TypeFilter::from_digit('5'), Some(TypeFilter::Audio));
+        // Every mapped chip is a real member of the frozen tab set.
+        for digit in "12345".chars() {
+            let chip = TypeFilter::from_digit(digit).expect("1..=5 must map");
+            assert!(TYPE_FILTERS.contains(&chip));
+        }
+    }
+
+    #[test]
+    fn ctrl_digits_outside_the_tab_range_and_non_digits_map_to_nothing() {
+        // Boundary: the tab set has exactly five entries, so 0 is below and
+        // 6 above; both must leave the current tab untouched.
+        assert_eq!(TypeFilter::from_digit('0'), None);
+        assert_eq!(TypeFilter::from_digit('6'), None);
+        assert_eq!(TypeFilter::from_digit('9'), None);
+        for junk in ['a', ' ', '-', '\u{1f600}', '\u{2460}'] {
+            assert_eq!(TypeFilter::from_digit(junk), None, "input {junk:?}");
+        }
     }
 }

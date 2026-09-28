@@ -18,13 +18,20 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod active;
+mod dupgate;
+mod exclude;
 mod filters;
 mod hotkey;
 mod ipc;
 mod launcher;
+mod menu;
+mod picker;
 mod preview;
 mod query;
+mod settings;
 mod shell;
+mod shellmenu;
 mod thumbs;
 mod views;
 
@@ -33,12 +40,14 @@ mod winapi;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 use ps_ipc::{IndexAction, IndexStatus, Request, Response, RootInfo};
-use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
+use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use query::{QueryRunner, RankState};
@@ -47,10 +56,31 @@ use query::{QueryRunner, RankState};
 /// the authority doc wants lexical "as soon as the query changes", a single
 /// frame of coalescing keeps the IPC bounded without visible latency).
 const SEARCH_COALESCE: Duration = Duration::from_millis(20);
+
+/// Deadline for the bounded coalescing window. A window that is still open keeps
+/// its own deadline - pushing it back on every keystroke would starve the query
+/// for as long as the user keeps typing - while an expired or absent one starts
+/// a fresh `SEARCH_COALESCE` budget.
+fn coalesce_deadline(now: Instant, current: Option<Instant>) -> Instant {
+    match current {
+        Some(until) if until > now => until,
+        _ => now + SEARCH_COALESCE,
+    }
+}
 /// Thumb result polling cadence while thumbs are outstanding.
 const THUMB_POLL: Duration = Duration::from_millis(30);
+/// Fallback drain tick for an in-flight search. The workers wake the App with
+/// every answer, so this timer only covers a wake that never arrived and is
+/// deliberately slow: a poll quantum must never be what makes latency.
+const IPC_SAFETY_POLL: Duration = Duration::from_millis(150);
 /// Reconnect probe cadence while the daemon is unreachable.
 const RECONNECT_POLL: Duration = Duration::from_millis(1500);
+/// Polling cadence while a native folder picker owns the interaction (SS26).
+const PICK_POLL: Duration = Duration::from_millis(200);
+/// Caption shared by the two SS26 folder-picker buttons.
+const PICK_BUTTON: &str = "\u{9009}\u{62e9}\u{76ee}\u{5f55}\u{2026}";
+/// Shown where the picker lives on a platform without a native dialog (SS80).
+const PICK_UNSUPPORTED_HINT: &str = "\u{672c}\u{5730}\u{65e0}\u{539f}\u{751f}\u{9009}\u{62e9}\u{5668}\u{ff0c}\u{8bf7}\u{8f93}\u{5165}\u{8def}\u{5f84}";
 /// Hard cap for in-flight IPC jobs (bounded queues).
 const MAX_IN_FLIGHT: usize = 64;
 /// Preview thumbnail side in logical px (doc §18.4). Unlike the old
@@ -59,7 +89,70 @@ const MAX_IN_FLIGHT: usize = 64;
 const PREVIEW_SIDE: u32 = 256;
 const FULL_SIZE: [f32; 2] = [1180.0, 760.0];
 
+/// Doc SS34: why the Launcher result area is empty, sampled once per paint.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct EmptyStateContext {
+    backend_down: bool,
+    in_flight: bool,
+    offline_roots: usize,
+    paused: bool,
+    warming: bool,
+}
+
+/// Doc SS34: an empty result area names the real reason instead of looking
+/// like a broken search. Ordered by diagnostic value: a restarting backend
+/// explains every empty list, then a source that is currently unreachable,
+/// then an index that has not finished warming. Only after all of those may
+/// the Launcher say "no match", and it never blames the user or the query.
+#[must_use]
+fn empty_state_text(ctx: EmptyStateContext) -> &'static str {
+    if ctx.backend_down {
+        "搜索后端正在重启，请稍候"
+    } else if ctx.in_flight {
+        "正在搜索…"
+    } else if ctx.offline_roots > 0 {
+        "来源当前不可用，结果可能不完整"
+    } else if ctx.paused {
+        "索引已暂停，结果可能不完整"
+    } else if ctx.warming {
+        "索引仍在完善，结果可能不完整"
+    } else {
+        "没有匹配内容"
+    }
+}
+
+/// Samples the SS34 context from the last IndexStatus reply. Absent status
+/// (daemon not answering yet) is not the same as a healthy idle index: the
+/// caller still says "no match" only once a status has actually been seen,
+/// because `warming` stays false and the search itself just settled.
+#[must_use]
+fn empty_state_context_for(
+    backend_down: bool,
+    in_flight: bool,
+    status: Option<&IndexStatus>,
+) -> EmptyStateContext {
+    let Some(status) = status else {
+        return EmptyStateContext {
+            backend_down,
+            in_flight,
+            ..EmptyStateContext::default()
+        };
+    };
+    EmptyStateContext {
+        backend_down,
+        in_flight,
+        offline_roots: status.roots.iter().filter(|root| root.offline).count(),
+        paused: status.paused,
+        warming: !status.paused && (status.pending_changes > 0 || status.heavy_pending > 0),
+    }
+}
+
 fn main() -> anyhow::Result<()> {
+    // Harness-only first measurement: private bytes before eframe can create a
+    // window or a GL context, so scenario X can tell the renderer floor apart
+    // from memory the GUI itself allocated.
+    #[cfg(windows)]
+    winapi::record_pre_init_private();
     // Optional explicit config path (same fail-closed contract as the
     // daemons): `ps-gui [config.toml]`; the GUI carries no data authority.
     let config_path = std::env::args_os().nth(1).map(std::path::PathBuf::from);
@@ -70,6 +163,21 @@ fn main() -> anyhow::Result<()> {
     }
     let config = ps_config::Config::load(config_path.as_deref())?;
     let endpoint = config.ipc.endpoint_name;
+    // GUI preferences (§29) live in the same data dir the daemons own. A
+    // damaged file degrades to defaults plus a warning; it must never stop
+    // the GUI from starting (AGENTS.md §30).
+    let data_dir = config.data.data_dir.clone();
+    let (gui_settings, settings_warning) = settings::GuiSettings::load(&data_dir);
+    if let Some(warning) = &settings_warning {
+        eprintln!("ps-gui: settings degraded to defaults: {warning}");
+    }
+    // A valid PS_GUI_HOTKEY wins over the saved chord: a machine where the
+    // default belongs to another program stays testable without rewriting the
+    // user settings file (hotkey::effective_spec owns the precedence).
+    let hotkey_spec = hotkey::effective_spec(
+        std::env::var(hotkey::ENV_HOTKEY).ok().as_deref(),
+        &gui_settings.hotkey,
+    );
     let options = eframe::NativeOptions {
         // Launcher is a borderless rounded search-box window (v1.2 §6.1:
         // no traditional title bar). Creation-time decorations(false) so the
@@ -88,7 +196,7 @@ fn main() -> anyhow::Result<()> {
     // Tray on the main thread (Windows Shell_NotificationIcon contract);
     // failure degrades to a plain window, never a crash-on-start.
     let tray_state = match build_tray() {
-        Ok((tray, show_id, quit_id)) => Some((tray, show_id, quit_id)),
+        Ok((tray, menu_items)) => Some((tray, menu_items)),
         Err(e) => {
             eprintln!("ps-gui: tray unavailable ({e}); running as plain window");
             None
@@ -96,11 +204,13 @@ fn main() -> anyhow::Result<()> {
     };
 
     // Global hotkey (§7.4 Windows: RegisterHotKey fast path). Bounded +
-    // coalescing: a busy UI drops redundant summon notifications.
+    // coalescing: a busy UI drops redundant summon notifications. The extra
+    // sender is what §85 re-registration hands to the new hotkey.
     let (hotkey_tx, hotkey_rx) = mpsc::sync_channel(8);
-    let hotkey = match hotkey::GlobalHotkey::register(hotkey::default_spec(), hotkey_tx) {
+    let hotkey_reregister = hotkey_tx.clone();
+    let hotkey = match hotkey::GlobalHotkey::register(hotkey_spec, hotkey_tx) {
         Ok(hotkey) => {
-            eprintln!("ps-gui: global hotkey {} active", hotkey::default_spec());
+            eprintln!("ps-gui: global hotkey {} active", hotkey_spec.display());
             Some(hotkey)
         }
         Err(err) => {
@@ -117,18 +227,18 @@ fn main() -> anyhow::Result<()> {
         options,
         Box::new(move |cc| {
             install_system_cjk_fonts(&cc.egui_ctx);
-            let (tray, show_id, quit_id) = tray_state.map_or(
-                (None, MenuId::from("noop-show"), MenuId::from("noop-quit")),
-                |(t, s, q)| (Some(t), s, q),
-            );
+            let (tray, menu_items) =
+                tray_state.map_or((None, Vec::new()), |(t, items)| (Some(t), items));
             Ok(Box::new(App::new(
                 endpoint,
                 cc.egui_ctx.clone(),
                 tray,
-                show_id,
-                quit_id,
+                menu_items,
                 hotkey_rx,
                 hotkey,
+                hotkey_reregister,
+                gui_settings,
+                data_dir,
             )))
         }),
     )
@@ -139,17 +249,40 @@ fn main() -> anyhow::Result<()> {
 /// BLOCKING receiver thread that only wakes eframe when something happens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SystemEvent {
+    /// Summon Quick Search (hotkey, tray 搜索, tray-icon left click).
     Show,
+    /// Open the Full Search workspace (§84 打开完整搜索).
+    OpenFull,
+    /// Open the Settings window (§29 设置).
+    Settings,
+    /// Pause or resume indexing (§84 暂停索引).
+    ToggleIndexPause,
+    /// Quit the GUI only; the daemons keep running (§84).
     Quit,
+    /// Left click on the tray icon toggles Quick Search (§84).
     TrayToggle,
 }
 
-fn build_tray() -> anyhow::Result<(TrayIcon, MenuId, MenuId)> {
+/// §84 tray menu: exactly 搜索 / 打开完整搜索 / 设置 / ─── / 暂停索引 / ─── /
+/// 退出 OmniRepere GUI. Returns the menu ids routed to their SystemEvent so
+/// the bridge thread stays a pure translator.
+fn build_tray() -> anyhow::Result<(TrayIcon, Vec<(MenuId, SystemEvent)>)> {
     let menu = Menu::new();
-    let show_item = MenuItem::new("Show / Hide", true, None);
-    let quit_item = MenuItem::new("Quit", true, None);
-    menu.append_items(&[&show_item, &quit_item])
-        .map_err(|e| anyhow::anyhow!("tray menu: {e}"))?;
+    let search_item = MenuItem::new("搜索", true, None);
+    let full_item = MenuItem::new("打开完整搜索", true, None);
+    let settings_item = MenuItem::new("设置", true, None);
+    let pause_item = MenuItem::new("暂停索引", true, None);
+    let quit_item = MenuItem::new("退出 OmniRepere GUI", true, None);
+    menu.append_items(&[
+        &search_item,
+        &full_item,
+        &settings_item,
+        &PredefinedMenuItem::separator(),
+        &pause_item,
+        &PredefinedMenuItem::separator(),
+        &quit_item,
+    ])
+    .map_err(|e| anyhow::anyhow!("tray menu: {e}"))?;
     let icon = tray_icon::Icon::from_rgba(tray_icon_rgba(32), 32, 32)
         .map_err(|e| anyhow::anyhow!("tray icon: {e}"))?;
     let tray = TrayIconBuilder::new()
@@ -158,7 +291,28 @@ fn build_tray() -> anyhow::Result<(TrayIcon, MenuId, MenuId)> {
         .with_icon(icon)
         .build()
         .map_err(|e| anyhow::anyhow!("tray build: {e}"))?;
-    Ok((tray, show_item.id().clone(), quit_item.id().clone()))
+    let routed = vec![
+        (search_item.id().clone(), SystemEvent::Show),
+        (full_item.id().clone(), SystemEvent::OpenFull),
+        (settings_item.id().clone(), SystemEvent::Settings),
+        (pause_item.id().clone(), SystemEvent::ToggleIndexPause),
+        (quit_item.id().clone(), SystemEvent::Quit),
+    ];
+    Ok((tray, routed))
+}
+
+/// HWND of our own top-level window as a plain `isize`, handed to the native
+/// shell menu so it can return foreground focus after tracking (§82). `0`
+/// means "no restore target" and is always safe.
+#[cfg(windows)]
+fn own_foreground_hwnd() -> isize {
+    winapi::own_hwnd_isize()
+}
+
+/// Non-Windows has no `IContextMenu` adapter (§82), so nothing asks for this.
+#[cfg(not(windows))]
+fn own_foreground_hwnd() -> isize {
+    0
 }
 
 /// Procedural lens icon (no binary asset, license-free): blue disc with a
@@ -274,7 +428,28 @@ struct App {
     query_draft: String,
     issued_query: String,
     search_dirty: bool,
+    /// The one search the App still expects frames from, as `(tag, wire id)`;
+    /// id 0 means the worker has not reported the id yet. Held so a superseded
+    /// query can actually be stopped instead of merely ignored (§8.5).
+    search_inflight: Option<(u64, u64)>,
     coalesce_until: Option<Instant>,
+    /// Start of the live coalescing window, kept so the dispatch can report how
+    /// long the window actually held the query (smoke band slot `cq`).
+    coalesce_armed_at: Option<Instant>,
+    /// Smoke band slot `cq{N}`: milliseconds the last coalescing window really
+    /// waited before the search left the UI thread. The window itself is 20 ms
+    /// while the first-batch budget is 100 ms, so this is the slot that separates
+    /// "the event loop slept past its own deadline" from "the answer was late".
+    coalesce_wait_ms: Option<usize>,
+    /// Smoke band slot `ff{N}`: milliseconds from the moment a search left the
+    /// UI thread until the first reply frame of that request. It splits a
+    /// first-batch miss into daemon work versus GUI paint.
+    search_dispatched_at: Option<Instant>,
+    search_first_frame_ms: Option<usize>,
+    /// Smoke band slot `pw{N}`: slowest `logic` pass since the last dispatch, so
+    /// a keystroke that landed late is attributable to the UI thread instead of
+    /// to the event loop having slept.
+    pass_worst_ms: usize,
     query_generation: u64,
     filters: filters::TypeFilter,
     runner: QueryRunner,
@@ -289,6 +464,9 @@ struct App {
     thumbs: Option<thumbs::ThumbService>,
     visible_rows_budget: usize,
     scroll_target_row: Option<usize>,
+    /// Last scroll offset the result list actually used, so a keyboard
+    /// selection can scroll the minimum needed instead of jumping.
+    scroll_offset_px: f32,
 
     // Preview.
     last_selection: Option<u64>,
@@ -310,28 +488,492 @@ struct App {
     action_panel: bool,
     quick_look: bool,
     add_root_input: String,
+    /// SS26 native folder picker (Settings -> scan roots / exclude dirs).
+    folder_picker: picker::Picker,
+    /// Last picker outcome, shown under the section that asked for it.
+    picker_note: String,
+    /// Which section asked for the last pick, so the note is not duplicated.
+    picker_note_for: Option<picker::Purpose>,
 
     // Launcher geometry + reveal animation (v1.2 §7.2). Kept in the
     // App so the smoke opens/reads our own window without global input.
     reveal: launcher::RevealAnim,
     launcher_pos: Option<egui::Pos2>,
+    /// Height the launcher last asked eframe for, plus the bounded number of
+    /// re-asserts since then. A resize is new input and new input is a repaint,
+    /// so an untouched window must send nothing (SS30.1).
+    launcher_inner_h: Option<f32>,
+    launcher_inner_retries: u8,
+
+    // v1.2 §29 preferences + the data dir they persist into.
+    settings: settings::GuiSettings,
+    data_dir: PathBuf,
+    /// Sender handed to a replacement hotkey (§85 transactional re-register).
+    hotkey_tx: mpsc::SyncSender<()>,
+    /// §26 Exclude-directories projection over returned hits.
+    exclusions: exclude::Exclusions,
+    /// §13.3 Exact-Duplicate hover / pinned state machine.
+    dupgate: dupgate::DupGate,
+    /// §21.2 last-input-wins Active Result arbitration.
+    active: active::ActiveOwner,
+    /// Row / duplicate child currently under the pointer (§20: right-click
+    /// always targets the hovered row, never the keyboard selection).
+    hover_row: Option<usize>,
+    hover_child: Option<(usize, usize)>,
+    /// `RawInput::focused` of the last painted frame. This is the very signal
+    /// that cancels the duplicate dwell (doc 13.4), so the smoke band can
+    /// distinguish an unfocused window from a broken timer.
+    window_focused: bool,
+    /// Selected duplicate child object id; `Enter` opens it while set (§13.3).
+    selected_child: Option<u64>,
+    /// Four-slot menu (§20).
+    menu_open: bool,
+    /// Monotonic count of menu opens, for the diagnostics band.
+    menu_opens: usize,
+    menu_pos: egui::Pos2,
+    menu_nav: menu::MenuNav,
+    menu_path: Option<String>,
+    menu_name: Option<String>,
+    /// Native IContextMenu adapter (§82), created on first use.
+    shell_menu: Option<shellmenu::ShellMenu>,
+    settings_open: bool,
+    /// §29.5 shortcut capture mode: every key goes to the recorder.
+    hotkey_capture: bool,
+    hotkey_note: String,
+    index_paused: bool,
+
+    /// §82 verb-probe reply channel; `Some` only while the Settings
+    /// diagnostics row is waiting on the Shell thread (never blocks the UI).
+    verbs_probe: Option<mpsc::Receiver<Result<Vec<shellmenu::VerbInfo>, shellmenu::MenuError>>>,
+    /// Rendered verb-probe report, bounded by `shellmenu::MAX_VERBS` lines.
+    verb_report: Vec<String>,
 
     // Diagnostics (smoke band + title).
     smoke_mode: bool,
     last_title: String,
+    /// Scenario S counters published through the smoke title band: the
+    /// harness cannot synthesize a Ctrl modifier (winit reads the real key
+    /// state), so Reveal is driven by a smoke-only key and asserted here.
+    reveal_calls: u32,
+    reveal_ok: u32,
+    /// Why the last Reveal failed, published through the smoke band so the
+    /// harness can tell an environment denial (a restricted desktop session
+    /// refusing the shell namespace API) from a real GUI defect.
+    reveal_err: Option<String>,
+    /// Smoke band slot `drv{N}`: bit set of the subsystems that asked for the
+    /// previous frame (see [`drv`]). A visible, idle launcher must read `0`; a
+    /// bit that stays set is a repaint loop, which doc SS4 forbids, and the
+    /// harness prints the decoded names when it fails.
+    repaint_drivers: u32,
+}
+
+/// Bit set of the subsystems that are allowed to ask for the next frame.
+///
+/// The GUI is event-driven (doc SS4 forbids fixed-rate repaint), so when a frame
+/// counter moves while nobody is typing, the *identity* of the thing holding the
+/// repaint open is the only useful diagnostic. `App::logic` attributes every
+/// `request_repaint_after` it makes to one of these bits and publishes the set in
+/// the smoke band (`drv{N}`); scenario W decodes it on failure.
+/// Counts the `request_repaint` calls made from the blocking wake bridges (global
+/// hotkey, tray icon, tray menu). A counter that climbs while the launcher is idle
+/// and `drv` reads `0x0` is an event-driven wake, not a self-perpetuating frame
+/// loop, so scenario W can tell the two apart.
+static WAKE_BRIDGE_PINGS: AtomicU64 = AtomicU64::new(0);
+
+/// Reads [`WAKE_BRIDGE_PINGS`] for the smoke band.
+fn wake_bridge_pings() -> u64 {
+    WAKE_BRIDGE_PINGS.load(Ordering::Relaxed)
+}
+
+/// One token per repaint the app itself asked for, waiting to be claimed by the
+/// pass that will run it.
+///
+/// Scenario T has to decide *why* an invisible window was handed to `App::ui`,
+/// and there are only three possible causes: the app armed the pass (a product
+/// bug, doc 20 forbids it), eframe/egui armed it (the invisible-window poll of
+/// FRAMEWORK_NOTES.md #14, which user code cannot refuse), or the desktop
+/// delivered an input event. `events.is_empty()` cannot tell the first two
+/// apart, so every `request_repaint` reachable while the launcher is hidden
+/// leaves a token here and the hidden pass claims at most one of them.
+static PENDING_ARMS: AtomicUsize = AtomicUsize::new(0);
+
+/// Records that the app asked for a repaint: one relaxed add on a path that is
+/// already paying for a wake-up (AGENTS.md section 33).
+fn note_repaint_arm() {
+    PENDING_ARMS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Claims one arm token for a hidden pass. Taking at most one per pass is what
+/// keeps a burst of arms from hiding behind a single entry.
+#[cfg(windows)]
+fn take_pending_arm() -> bool {
+    PENDING_ARMS
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            value.checked_sub(1)
+        })
+        .is_ok()
+}
+
+/// Drops tokens left over from before a measurement window, so a pass the
+/// harness itself caused cannot be charged to the idle window it is about to
+/// measure.
+#[cfg(windows)]
+pub fn clear_pending_arms() {
+    PENDING_ARMS.store(0, Ordering::Relaxed);
+}
+
+/// Frame counters the WinAPI harness reads from inside this process.
+///
+/// They deliberately do *not* live in the window title: `ViewportCommand::Title`
+/// is a `SetWindowTextW`, which invalidates the window, and winit turns the
+/// resulting paint message into `RedrawRequested`. A title slot that changes
+/// every frame therefore drives the very frame loop it is meant to observe -
+/// scenario W measured 75 fps of pure instrumentation before this moved
+/// (FRAMEWORK_NOTES.md).
+static UI_PASS_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// Times `ui()` was entered while the window was hidden. eframe hands an
+/// invisible window to `App::ui` anyway (see FRAMEWORK_NOTES.md), so scenario T
+/// can tell "eframe woke us" apart from "we actually painted a frame".
+static UI_HIDDEN_PASSES: AtomicU64 = AtomicU64::new(0);
+
+/// Reads [`UI_PASS_FRAMES`]: one tick per painted frame.
+fn ui_pass_frames() -> u64 {
+    UI_PASS_FRAMES.load(Ordering::Relaxed)
+}
+
+/// Monotonic reference shared by the UI thread and the in-process WinAPI harness.
+///
+/// `Instant` only compares inside one process, and the harness deliberately runs
+/// in this very process (it reads [`UI_PASS_FRAMES`] directly), so a microsecond
+/// offset from one epoch is the cheapest way to put both sides of a latency
+/// measurement on the same clock.
+static CLOCK_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+/// Microseconds since [`CLOCK_EPOCH`], saturating.
+pub fn clock_micros() -> u64 {
+    u64::try_from(CLOCK_EPOCH.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+/// What the harness still could not see: the two halves of a painted frame that
+/// belong to neither `App::logic` nor the model.
+///
+/// `pw` on the smoke band only times `App::logic`, so scenario Z could read
+/// `pw=0ms` for a sample whose first row-carrying frame cost ~100 ms more than
+/// that: building the immediate-mode list, the glow paint and `SwapBuffers` all
+/// happen outside the one stage the band priced. `ub` is the build, `pg` is
+/// paint/present plus the wake that ended it, and together they decide whether a
+/// first-batch budget miss belongs to the app or to the presentation path
+/// (AGENTS.md section 13).
+static UI_BUILD_LAST_US: AtomicU64 = AtomicU64::new(0);
+/// Microseconds between the end of the last `App::ui` and the start of the next
+/// `App::logic`. `0` means "no full round trip measured yet".
+static PAINT_GAP_LAST_US: AtomicU64 = AtomicU64::new(0);
+/// [`clock_micros`] taken when the last `App::ui` finished, the other half of
+/// [`PAINT_GAP_LAST_US`].
+static UI_EXIT_US: AtomicU64 = AtomicU64::new(0);
+
+/// Turns a microsecond counter into the millisecond the harness prints, with
+/// `0` reserved for "never measured" so an uninstrumented pass cannot be read as
+/// a fast one.
+///
+/// Only the WinAPI harness reads it; the counters themselves stay platform-wide
+/// so a macOS/Linux harness can add its own reader without touching the app.
+#[cfg(windows)]
+fn micros_to_ms(value: u64) -> Option<u128> {
+    (value > 0).then(|| u128::from(value) / 1_000)
+}
+
+/// Charges one finished `ui()` build: `(build micros, exit stamp)`.
+fn ui_build_charge(started_us: u64, now_us: u64) -> (u64, u64) {
+    (now_us.saturating_sub(started_us), now_us)
+}
+
+/// Charges the paint/present round trip that ended with this `App::logic`, or
+/// `None` when no `ui()` has finished yet - a gap without a start is not data.
+fn paint_gap_charge(exit_us: u64, now_us: u64) -> Option<u64> {
+    (exit_us != 0).then(|| now_us.saturating_sub(exit_us))
+}
+
+/// Milliseconds the last `ui()` build cost, read in-process by the harness.
+#[cfg(windows)]
+pub fn ui_build_last_ms() -> Option<u128> {
+    micros_to_ms(UI_BUILD_LAST_US.load(Ordering::Relaxed))
+}
+
+/// Milliseconds the last paint/present round trip cost, same channel.
+#[cfg(windows)]
+pub fn paint_gap_last_ms() -> Option<u128> {
+    micros_to_ms(PAINT_GAP_LAST_US.load(Ordering::Relaxed))
+}
+
+/// The settled-query latency clock, read in-process.
+///
+/// Every stage is one relaxed store on the UI thread and nothing at all happens
+/// outside smoke mode (AGENTS.md section 33). A stage of `0` means "not reached
+/// since the last [`latency_reset`]".
+///
+/// These deliberately do *not* live in the window title: the title is an
+/// instrument of our own (see [`UI_PASS_FRAMES`]), and scenario Z measured
+/// 139-188 ms on the title channel while the in-app stages behind it only
+/// accounted for 40-90 ms, so the channel was the one unmeasured link in the
+/// chain - which is how the actual fault, a repaint deadline eframe threw away,
+/// stayed invisible (FRAMEWORK_NOTES.md #14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LatencyMarks {
+    /// Query handed to the backend.
+    pub dispatch: u64,
+    /// First reply frame of that dispatch.
+    pub first_frame: u64,
+    /// First painted pass that showed rows belonging to that dispatch.
+    pub rows: u64,
+    /// Last smoke-band publish.
+    pub title: u64,
+}
+
+/// How soon a queued title change asks for the pass that will apply it.
+///
+/// `ViewportCommand::Title` is applied on a *later* pass, and once a query has
+/// finished nothing else schedules a repaint, so the band that reports a batch
+/// could surface long after the pass that painted it. Only the smoke observer
+/// arms this, and only while a latency sample is open.
+const TITLE_ARM_POLL: Duration = Duration::from_millis(8);
+
+static LAT_DISPATCH: AtomicU64 = AtomicU64::new(0);
+static LAT_FIRST_FRAME: AtomicU64 = AtomicU64::new(0);
+static LAT_ROWS: AtomicU64 = AtomicU64::new(0);
+static LAT_TITLE: AtomicU64 = AtomicU64::new(0);
+/// The generation owned by the last smoke-mode dispatch, `0` for none.
+///
+/// The band publishes its own `g{N}`, and the harness will only let a band
+/// read answer for a keystroke when the two agree: scenario Z types the same
+/// query text in every sample and a queued title carries the previous
+/// generation, so text equality alone cannot identify a generation
+/// (FRAMEWORK_NOTES.md #15).
+static LAT_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// The newest generation a latency sample already treats as answered, `0` for
+/// no open sample.
+///
+/// [`LAT_ROWS`] is first-write-wins and one query paints twice (lexical then
+/// fused), so "rows are on screen" cannot say *which* keystroke they answer: a
+/// prefix batch that painted after the clock was armed claimed the settled
+/// query's stage, and scenario Z read a ~70 ms batch for a keystroke that had
+/// not been dispatched yet. A sample therefore names the generation it has
+/// already seen answered and only a strictly newer dispatch may claim the batch
+/// stage (FRAMEWORK_NOTES.md #19).
+static LAT_TRACK: AtomicU64 = AtomicU64::new(0);
+
+/// Reads [`LAT_GENERATION`]. Deliberately *not* part of [`latency_reset`]: the
+/// harness anchors after the keystrokes, so the settled dispatch may already
+/// have happened, and a cleared stamp would silently discard the sample.
+pub fn dispatch_generation() -> u64 {
+    LAT_GENERATION.load(Ordering::Relaxed)
+}
+
+/// Reads the whole latency clock.
+pub fn latency_marks() -> LatencyMarks {
+    LatencyMarks {
+        dispatch: LAT_DISPATCH.load(Ordering::Relaxed),
+        first_frame: LAT_FIRST_FRAME.load(Ordering::Relaxed),
+        rows: LAT_ROWS.load(Ordering::Relaxed),
+        title: LAT_TITLE.load(Ordering::Relaxed),
+    }
+}
+
+/// Empties the latency clock and arms it for one sample.
+///
+/// `answered` is the newest generation the harness has already seen on screen:
+/// a stage may only be claimed by a dispatch newer than it, which is what makes
+/// the batch stage belong to the keystroke under test rather than to a prefix of
+/// the same burst. The caller anchors on [`clock_micros`] right after this
+/// returns, because marks made by earlier query generations belong to a clock
+/// nobody is reading.
+pub fn latency_reset(answered: u64) {
+    for slot in [&LAT_DISPATCH, &LAT_FIRST_FRAME, &LAT_ROWS, &LAT_TITLE] {
+        slot.store(0, Ordering::Relaxed);
+    }
+    LAT_TRACK.store(answered, Ordering::Relaxed);
+}
+
+/// Whether the pass that is painting may claim the [`LAT_ROWS`] stage.
+///
+/// Each condition removes one way the stage could answer for a keystroke other
+/// than the one being measured:
+///
+/// - `smoke`: production pays one branch and writes nothing (AGENTS.md section 33).
+/// - `has_rows`: an empty answer is not a batch (doc section 4 prices a batch).
+/// - `dispatched != 0`: the clock is open, so a stage cannot survive a reset.
+/// - `published != 0`: a dispatch happened after the reset.
+/// - `shown_generation == published`: the rows on screen belong to that dispatch,
+///   not to an older generation whose batch arrived late (doc section 9.4).
+/// - `published > tracked`: that dispatch is the keystroke under test, not a
+///   prefix the harness already saw answered.
+fn rows_mark_armed(
+    smoke: bool,
+    shown_generation: u64,
+    has_rows: bool,
+    dispatched: u64,
+    published: u64,
+    tracked: u64,
+) -> bool {
+    smoke
+        && has_rows
+        && dispatched != 0
+        && published != 0
+        && shown_generation == published
+        && published > tracked
+}
+
+/// Stamps one latency stage. Outside smoke mode this costs one branch.
+fn note_latency(slot: &AtomicU64, smoke: bool) {
+    if smoke {
+        slot.store(clock_micros(), Ordering::Relaxed);
+    }
+}
+
+/// Stamps one latency stage only while it is still empty.
+///
+/// Two stages have to be first-write-wins. The title band keeps changing after
+/// the batch landed (`ff`, `wake`, reveal), and a last-write-wins stamp would
+/// report a later publish as if it were the one the harness waited for, which
+/// made the first measured title stage read 197 ms for a 61 ms batch
+/// (FRAMEWORK_NOTES.md #15).
+fn note_latency_first(slot: &AtomicU64, armed: bool) {
+    if armed && slot.load(Ordering::Relaxed) == 0 {
+        slot.store(clock_micros(), Ordering::Relaxed);
+    }
+}
+
+/// Virtualization counters for the WinAPI harness (scenario SC).
+///
+/// They prove the result list really is virtualized *live*, rather than only
+/// in the unit tests: `FRAME_ROWS` is how many line widgets the most recent
+/// painted frame built, `FRAME_TOP` is the index of the first of them and
+/// `FRAME_PLAN` is the size of the (capped) plan they were cut from. Posted
+/// wheels move `FRAME_TOP` while `FRAME_ROWS` stays bounded, which is exactly
+/// what doc SS47.2 asks us to demonstrate. Like the frame counters these never
+/// go through the window title - see [`UI_PASS_FRAMES`].
+static FRAME_ROWS: AtomicU64 = AtomicU64::new(0);
+static FRAME_TOP: AtomicU64 = AtomicU64::new(0);
+static FRAME_PLAN: AtomicU64 = AtomicU64::new(0);
+
+/// Publishes one virtualized frame. Called from the paint pass, so it only
+/// touches relaxed atomics and never allocates.
+fn note_frame_lines(rows: usize, top: usize, plan: usize) {
+    FRAME_ROWS.store(rows as u64, Ordering::Relaxed);
+    FRAME_TOP.store(top as u64, Ordering::Relaxed);
+    FRAME_PLAN.store(plan as u64, Ordering::Relaxed);
+}
+
+/// Reads [`FRAME_ROWS`]: lines built by the most recent painted frame.
+fn frame_rows() -> u64 {
+    FRAME_ROWS.load(Ordering::Relaxed)
+}
+
+/// Reads [`FRAME_TOP`]: index of the first line of that frame.
+fn frame_top() -> u64 {
+    FRAME_TOP.load(Ordering::Relaxed)
+}
+
+/// Reads [`FRAME_PLAN`]: rendered lines in that frame's capped plan.
+fn frame_plan() -> u64 {
+    FRAME_PLAN.load(Ordering::Relaxed)
+}
+
+/// Reads [`UI_HIDDEN_PASSES`].
+fn ui_hidden_passes() -> u64 {
+    UI_HIDDEN_PASSES.load(Ordering::Relaxed)
+}
+
+mod drv {
+    /// Duplicate-group timer that is already due, i.e. a zero-delay repaint.
+    pub const DUP_DUE: u32 = 1 << 0;
+    /// Duplicate-group timer still counting down.
+    pub const DUP_TIMER: u32 = 1 << 1;
+    /// Native Shell menu is tracking, or its STA thread has not settled.
+    pub const SHELL_BUSY: u32 = 1 << 2;
+    /// Doc SS82 verb probe reply has not arrived yet.
+    pub const VERBS_PENDING: u32 = 1 << 3;
+    /// Native folder picker dialog is still open on its own thread.
+    pub const PICKER_BUSY: u32 = 1 << 4;
+    /// A query generation is still streaming.
+    pub const QUERY_IN_FLIGHT: u32 = 1 << 5;
+    /// Thumbnail decodes outstanding.
+    pub const THUMBS_BUSY: u32 = 1 << 6;
+    /// Backend is down, so the reconnect probe owns the cadence.
+    pub const BACKEND_DOWN: u32 = 1 << 7;
+    /// Launcher reveal animation still in flight (SS7.2 growth frames).
+    pub const REVEAL: u32 = 1 << 8;
+    /// Every defined bit; anything outside it is an instrumentation bug.
+    pub const ALL: u32 = DUP_DUE
+        | DUP_TIMER
+        | SHELL_BUSY
+        | VERBS_PENDING
+        | PICKER_BUSY
+        | QUERY_IN_FLIGHT
+        | THUMBS_BUSY
+        | BACKEND_DOWN
+        | REVEAL;
+}
+
+/// Decodes the repaint-driver bit set into short stable names, in bit order.
+///
+/// Unknown bits collapse into one `?` so a mask that was never filled in cannot
+/// silently read as "no driver".
+fn driver_labels(bits: u32) -> Vec<&'static str> {
+    let table: [(u32, &'static str); 9] = [
+        (drv::DUP_DUE, "dup-due"),
+        (drv::DUP_TIMER, "dup"),
+        (drv::SHELL_BUSY, "shell"),
+        (drv::VERBS_PENDING, "verbs"),
+        (drv::PICKER_BUSY, "picker"),
+        (drv::QUERY_IN_FLIGHT, "query"),
+        (drv::THUMBS_BUSY, "thumbs"),
+        (drv::BACKEND_DOWN, "reconnect"),
+        (drv::REVEAL, "reveal"),
+    ];
+    let mut labels: Vec<&'static str> = table
+        .iter()
+        .filter(|(bit, _name)| bits & *bit != 0)
+        .map(|(_bit, name)| *name)
+        .collect();
+    if bits & !drv::ALL != 0 {
+        labels.push("?");
+    }
+    labels
 }
 
 impl App {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         endpoint: String,
         egui_ctx: egui::Context,
         tray: Option<TrayIcon>,
-        show_id: MenuId,
-        quit_id: MenuId,
+        tray_menu: Vec<(MenuId, SystemEvent)>,
         hotkey_rx: mpsc::Receiver<()>,
         hotkey: Option<hotkey::GlobalHotkey>,
+        hotkey_tx: mpsc::SyncSender<()>,
+        settings: settings::GuiSettings,
+        data_dir: PathBuf,
     ) -> Self {
-        let ipc = ipc::IpcClient::start(endpoint);
+        #[cfg(windows)]
+        // The harness thread starts before this context exists, so the
+        // synthetic pointer feed can only get its wake channel from here.
+        winapi::bind_pointer_context(&egui_ctx);
+        // Event-driven IPC wake (doc 8.5 first-batch budget): both workers push
+        // one repaint with every answer, so a batch is visible the moment it
+        // lands instead of on the next drain tick. `note_repaint_arm` leaves the
+        // token that lets scenario T charge such a pass to the app, matching the
+        // other wake bridges.
+        let ipc_wake = egui_ctx.clone();
+        let ipc = ipc::IpcClient::start_with_wake(
+            endpoint,
+            Some(std::sync::Arc::new(move || {
+                note_repaint_arm();
+                ipc_wake.request_repaint();
+            })),
+        );
 
         // --- Event-driven wake bridges (blocking receivers, §30.1). ---
         let (sys_tx, sys_rx) = mpsc::sync_channel(32);
@@ -341,6 +983,8 @@ impl App {
             .name("ps-gui-hotkey-bridge".into())
             .spawn(move || {
                 while hotkey_rx.recv().is_ok() {
+                    WAKE_BRIDGE_PINGS.fetch_add(1, Ordering::Relaxed);
+                    note_repaint_arm();
                     wake.request_repaint();
                     let _ = sys_tx_hotkey.try_send(SystemEvent::Show);
                 }
@@ -353,13 +997,19 @@ impl App {
                 .name("ps-gui-menu-bridge".into())
                 .spawn(move || {
                     while let Ok(ev) = MenuEvent::receiver().recv() {
-                        if ev.id == quit_id {
-                            wake.request_repaint();
-                            let _ = menu_sys.try_send(SystemEvent::Quit);
-                        } else if ev.id == show_id {
-                            wake.request_repaint();
-                            let _ = menu_sys.try_send(SystemEvent::Show);
-                        }
+                        // ≤ 7 items: a linear scan beats a map here and keeps
+                        // MenuId free of a Hash requirement.
+                        let Some(event) = tray_menu
+                            .iter()
+                            .find(|(id, _)| *id == ev.id)
+                            .map(|(_, event)| *event)
+                        else {
+                            continue;
+                        };
+                        WAKE_BRIDGE_PINGS.fetch_add(1, Ordering::Relaxed);
+                        note_repaint_arm();
+                        wake.request_repaint();
+                        let _ = menu_sys.try_send(event);
                     }
                 })
                 .expect("spawn menu bridge");
@@ -377,6 +1027,8 @@ impl App {
                                 ..
                             } | TrayIconEvent::DoubleClick { .. }
                         ) {
+                            WAKE_BRIDGE_PINGS.fetch_add(1, Ordering::Relaxed);
+                            note_repaint_arm();
                             wake.request_repaint();
                             let _ = tray_sys.try_send(SystemEvent::TrayToggle);
                         }
@@ -386,6 +1038,13 @@ impl App {
         }
 
         let smoke_mode = std::env::var("PS_GUI_WINAPI_SMOKE").unwrap_or_default() == "1";
+        // §26: Windows paths compare case-insensitively; the rule set is
+        // canonicalized and hard-bounded inside `exclude::Exclusions`.
+        let exclusions = exclude::Exclusions::new(&settings.exclude_dirs, cfg!(windows));
+        let dupgate = dupgate::DupGate::new(dupgate::HoverExpand::from_millis_option(
+            settings.duplicate_hover_ms,
+        ));
+        let native_menu = shellmenu::native_menu_supported();
         let mut app = Self {
             egui_ctx,
             ipc,
@@ -399,7 +1058,13 @@ impl App {
             query_draft: String::new(),
             issued_query: String::new(),
             search_dirty: false,
+            search_inflight: None,
             coalesce_until: None,
+            coalesce_armed_at: None,
+            coalesce_wait_ms: None,
+            search_dispatched_at: None,
+            search_first_frame_ms: None,
+            pass_worst_ms: 0,
             query_generation: 0,
             filters: filters::TypeFilter::All,
             runner: QueryRunner::new(50),
@@ -418,6 +1083,7 @@ impl App {
             },
             visible_rows_budget: 10,
             scroll_target_row: None,
+            scroll_offset_px: 0.0,
             last_selection: None,
             preview_gate: preview::PreviewGate::new(preview::DEFAULT_SETTLE_MS),
             preview_item: None,
@@ -433,10 +1099,42 @@ impl App {
             action_panel: false,
             quick_look: false,
             add_root_input: String::new(),
+            folder_picker: picker::Picker::new(),
+            picker_note: String::new(),
+            picker_note_for: None,
             reveal: launcher::RevealAnim::default(),
             launcher_pos: None,
+            launcher_inner_h: None,
+            launcher_inner_retries: 0,
+            settings,
+            data_dir,
+            hotkey_tx,
+            exclusions,
+            dupgate,
+            active: active::ActiveOwner::default(),
+            hover_row: None,
+            hover_child: None,
+            window_focused: false,
+            selected_child: None,
+            menu_open: false,
+            menu_opens: 0,
+            menu_pos: egui::Pos2::ZERO,
+            menu_nav: menu::MenuNav::new(native_menu),
+            menu_path: None,
+            menu_name: None,
+            shell_menu: None,
+            settings_open: false,
+            hotkey_capture: false,
+            hotkey_note: String::new(),
+            index_paused: false,
+            verbs_probe: None,
+            verb_report: Vec::new(),
             smoke_mode,
             last_title: String::new(),
+            reveal_calls: 0,
+            reveal_ok: 0,
+            reveal_err: None,
+            repaint_drivers: 0,
         };
         app.refresh_network();
         app
@@ -467,18 +1165,74 @@ impl App {
         }
         let tag = self.next_tag();
         self.pending.insert(tag, Pending::Search { generation });
-        let _ = self.ipc.send(tag, kind, request);
-        // Drain the streaming burst even if the user does nothing else.
-        self.egui_ctx
-            .request_repaint_after(Duration::from_millis(20));
+        let queued = match kind {
+            // Streaming searches carry the generation so the worker can skip
+            // one that is already stale instead of running it first (§8.5).
+            ipc::JobKind::Stream => self.ipc.send_search(tag, request, generation),
+            ipc::JobKind::One => self.ipc.send(tag, ipc::JobKind::One, request),
+        };
+        if !queued {
+            self.pending.remove(&tag);
+            self.error_line = Some("请求队列已满，稍后重试".into());
+            return;
+        }
+        self.search_inflight = Some((tag, 0));
+        self.search_dispatched_at = Some(Instant::now());
+        self.search_first_frame_ms = None;
+        self.pass_worst_ms = 0;
+        // Safety net only: the worker wakes the App per frame and
+        // `after_results` asks for the pass that paints it.
+        self.egui_ctx.request_repaint_after(IPC_SAFETY_POLL);
+    }
+
+    /// Stamps dispatch -> first reply frame once per search (smoke band `ff`).
+    fn stamp_first_frame(&mut self) {
+        let Some(started) = self.search_dispatched_at.take() else {
+            return;
+        };
+        let elapsed = started.elapsed().as_millis();
+        self.search_first_frame_ms = Some(usize::try_from(elapsed).unwrap_or(usize::MAX));
+        note_latency(&LAT_FIRST_FRAME, self.smoke_mode);
+    }
+
+    /// Drops interest in the running search and asks the daemon to stop it.
+    /// The cancel rides the auxiliary connection on purpose: the search
+    /// connection is mid-stream and the daemon reads one request at a time per
+    /// connection, so it could never see a cancel sent over the busy one.
+    /// A not-yet-started stream (id 0) is handled by the `StreamStarted` arm.
+    fn supersede_search(&mut self) {
+        let Some((stale_tag, stale_id)) = self.search_inflight.take() else {
+            return;
+        };
+        self.pending.remove(&stale_tag);
+        if stale_id != 0 {
+            self.ipc.cancel_search(stale_id);
+        }
     }
 
     fn mark_search_dirty(&mut self, force: bool) {
         self.search_dirty = true;
         if force {
             self.coalesce_until = None;
+            self.coalesce_armed_at = None;
             self.egui_ctx.request_repaint();
+            return;
         }
+        // The deadline owns the wake-up. A visible launcher that nobody else
+        // touches only repaints because of us, so without this one-shot the
+        // settled draft would wait for an unrelated frame and blow the doc 4
+        // first-batch budget (the harness clock starts at the last keystroke).
+        let now = Instant::now();
+        // A fresh window owns a fresh start stamp; a live window keeps the stamp
+        // it was armed with, exactly like it keeps its own deadline. The test
+        // mirrors `coalesce_deadline` so the stamp and the window cannot drift.
+        if self.coalesce_until.is_none_or(|until| until <= now) {
+            self.coalesce_armed_at = Some(now);
+        }
+        let until = coalesce_deadline(now, self.coalesce_until);
+        self.coalesce_until = Some(until);
+        self.egui_ctx
+            .request_repaint_after(until.saturating_duration_since(now));
     }
 
     // ---------- search dispatch ----------
@@ -487,11 +1241,22 @@ impl App {
         if !self.search_dirty {
             return;
         }
-        if let Some(until) = self.coalesce_until
-            && Instant::now() < until
-        {
-            return;
+        if let Some(until) = self.coalesce_until {
+            let now = Instant::now();
+            if now < until {
+                self.egui_ctx
+                    .request_repaint_after(until.saturating_duration_since(now));
+                return;
+            }
         }
+        self.coalesce_until = None;
+        self.coalesce_wait_ms = self
+            .coalesce_armed_at
+            .take()
+            .map(|armed| usize::try_from(armed.elapsed().as_millis()).unwrap_or(usize::MAX));
+        // Anything still running belongs to an older query: stop it before the
+        // new one is queued so it cannot hold the search worker hostage.
+        self.supersede_search();
         let query = self.query_draft.trim().to_owned();
         if query.is_empty() {
             self.query_generation = self.query_generation.wrapping_add(1);
@@ -505,8 +1270,11 @@ impl App {
         let generation = self.query_generation;
         self.runner.begin(generation, query.clone());
         self.issued_query = query.clone();
+        note_latency(&LAT_DISPATCH, self.smoke_mode);
+        if self.smoke_mode {
+            LAT_GENERATION.store(generation, Ordering::Relaxed);
+        }
         self.search_dirty = false;
-        self.coalesce_until = Some(Instant::now() + SEARCH_COALESCE);
         self.clear_results();
         let top_k = self.runner.top_k();
         let (kind, request) = if self.filters.is_unfiltered() {
@@ -538,6 +1306,11 @@ impl App {
         self.preview_loading = false;
         self.quick_look = false;
         self.action_panel = false;
+        // A menu opened against a previous query targets stale state (§20).
+        self.close_menu();
+        self.selected_child = None;
+        self.hover_row = None;
+        self.hover_child = None;
         self.last_selection = self.runner.selected_id();
         self.preview_gate.reset();
         self.preview_texture = None;
@@ -549,9 +1322,31 @@ impl App {
         if self.runner.selected_id().is_none() && !self.runner.is_empty() {
             self.runner.select_first_soft();
         }
+        // §13.4: a new round cancels every temporary expansion and forgets
+        // groups that are no longer on screen (bounded state, §15).
+        self.dupgate.on_generation(self.runner.generation());
+        self.dupgate.prune(
+            self.runner
+                .hits()
+                .iter()
+                .take(views::MAX_PARENT_LINES)
+                .map(|hit| hit.object_id),
+        );
         self.prune_thumbs();
         self.update_title();
+        note_repaint_arm();
         self.egui_ctx.request_repaint();
+    }
+
+    /// §26 Exclude directories filter returned hits inside the GUI (documented
+    /// gap: the daemon has no exclude concept yet). No rules → no copy.
+    fn filter_hits(&self, hits: Vec<ps_ipc::SearchHit>) -> Vec<ps_ipc::SearchHit> {
+        if self.exclusions.is_empty() {
+            return hits;
+        }
+        hits.into_iter()
+            .filter(|hit| !self.exclusions.is_excluded(std::path::Path::new(&hit.path)))
+            .collect()
     }
 
     // ---------- IPC reply routing ----------
@@ -560,9 +1355,15 @@ impl App {
         while let Some(reply) = self.ipc.try_recv() {
             match reply {
                 ipc::JobReply::One { tag, result } => {
+                    if self.search_inflight.is_some_and(|(t, _)| t == tag) {
+                        self.search_inflight = None;
+                    }
                     let Some(pending) = self.pending.remove(&tag) else {
                         continue;
                     };
+                    if matches!(pending, Pending::Search { .. }) {
+                        self.stamp_first_frame();
+                    }
                     match result {
                         Ok(response) => self.apply_one(pending, response),
                         Err(e) => {
@@ -571,35 +1372,62 @@ impl App {
                         }
                     }
                 }
-                ipc::JobReply::Stream { tag, result } => {
-                    let Some(Pending::Search { generation }) = self.pending.remove(&tag) else {
+                ipc::JobReply::StreamStarted { tag, request_id } => {
+                    if self.search_inflight == Some((tag, 0)) {
+                        self.search_inflight = Some((tag, request_id));
+                    } else if !self.pending.contains_key(&tag) {
+                        // Superseded before the id landed: cancel immediately so
+                        // the daemon stops working on a query nobody reads.
+                        self.ipc.cancel_search(request_id);
+                    }
+                }
+                ipc::JobReply::Stream {
+                    tag,
+                    result,
+                    terminal,
+                } => {
+                    // Frames of a superseded query land nowhere: the fresh
+                    // query owns the slot, and QueryRunner would reject the
+                    // stale generation anyway.
+                    let Some(Pending::Search { generation }) = self.pending.get(&tag) else {
                         continue;
                     };
+                    let generation = *generation;
+                    self.stamp_first_frame();
                     match result {
-                        Ok(batches) => {
+                        Ok(Response::StreamBatch { phase, hits, .. }) => {
                             self.backend_down = false;
-                            for batch in batches {
-                                match batch {
-                                    Response::StreamBatch { phase, hits, .. } => {
-                                        let rank = match phase {
-                                            ps_ipc::StreamPhase::Start => continue,
-                                            ps_ipc::StreamPhase::Lexical => RankState::Lexical,
-                                            ps_ipc::StreamPhase::Fused => RankState::Fused,
-                                        };
-                                        self.runner.apply_batch(generation, rank, hits);
-                                    }
-                                    Response::Error { message } => {
-                                        self.error_line = Some(message);
-                                    }
-                                    _ => {}
-                                }
+                            let rank = match phase {
+                                ps_ipc::StreamPhase::Start => None,
+                                ps_ipc::StreamPhase::Lexical => Some(RankState::Lexical),
+                                ps_ipc::StreamPhase::Fused => Some(RankState::Fused),
+                            };
+                            if let Some(rank) = rank {
+                                self.runner
+                                    .apply_batch(generation, rank, self.filter_hits(hits));
                             }
-                            self.after_results();
                         }
+                        Ok(Response::Error { message }) => {
+                            self.error_line = Some(message);
+                        }
+                        Ok(_) => {}
                         Err(e) => {
                             self.backend_down = true;
                             self.error_line = Some(e);
                         }
+                    }
+                    if terminal {
+                        self.pending.remove(&tag);
+                        if self.search_inflight.is_some_and(|(t, _)| t == tag) {
+                            self.search_inflight = None;
+                        }
+                        self.after_results();
+                    } else {
+                        // Handled per frame rather than after the burst so a
+                        // lexical batch is visible while the semantic phase is
+                        // still running (§9.1); the next frame may already be
+                        // on the wire, so ask for another pass.
+                        self.after_results();
                     }
                 }
             }
@@ -610,6 +1438,7 @@ impl App {
         match (pending, response) {
             (Pending::Search { generation }, Response::SearchFound { hits, .. }) => {
                 self.backend_down = false;
+                let hits = self.filter_hits(hits);
                 self.runner
                     .apply_batch(generation, RankState::Lexical, hits.clone());
                 self.runner.apply_batch(generation, RankState::Fused, hits);
@@ -631,6 +1460,9 @@ impl App {
                 self.refresh_status_text();
             }
             (Pending::IndexStatus, Response::IndexInfo { status }) => {
+                // Tray 暂停索引 keeps its label honest through daemon-side
+                // changes too (§84).
+                self.index_paused = status.paused;
                 self.index_status = Some(status);
                 self.refresh_status_text();
             }
@@ -653,6 +1485,9 @@ impl App {
                     IndexAction::Resume => "索引已恢复".to_owned(),
                     IndexAction::RescanAll => "全面重扫已开始".to_owned(),
                 };
+                if matches!(action, IndexAction::Pause | IndexAction::Resume) {
+                    self.index_paused = matches!(action, IndexAction::Pause);
+                }
                 self.refresh_network();
             }
             (_, Response::Error { message }) => {
@@ -713,9 +1548,16 @@ impl App {
         self.egui_ctx
             .send_viewport_cmd(egui::ViewportCommand::Focus);
         self.focus_search = true;
-        if !self.query_draft.is_empty() {
+        // General -> "每次唤起" (SS29): keep the previous query by default,
+        // or start from an empty box when the user chose auto-clear.
+        if self.settings.clear_on_summon {
+            self.query_draft.clear();
+            self.issued_query.clear();
+            self.mark_search_dirty(true);
+        } else if !self.query_draft.is_empty() {
             self.pending_select_all = true;
         }
+        note_repaint_arm();
         self.egui_ctx.request_repaint();
     }
 
@@ -723,6 +1565,15 @@ impl App {
         self.window_shown = false;
         self.quick_look = false;
         self.action_panel = false;
+        // A hidden window must not leave a menu/settings/hotkey-capture layer
+        // or a hover expansion half-open (SS30.1: hidden == no live state).
+        self.close_menu();
+        self.settings_open = false;
+        self.hotkey_capture = false;
+        self.hover_row = None;
+        self.hover_child = None;
+        self.selected_child = None;
+        self.active.reset_anchor();
         self.egui_ctx.memory_mut(|m| m.stop_text_input());
         self.egui_ctx
             .send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -756,6 +1607,8 @@ impl App {
                         launcher::LAUNCHER_W,
                         h,
                     )));
+                self.launcher_inner_h = Some(h);
+                self.launcher_inner_retries = 0;
                 self.reveal = launcher::RevealAnim::default();
             }
             // Full Search: normal decorated window (v1.2 §6.2).
@@ -781,7 +1634,11 @@ impl App {
     /// Drives the launcher window height toward the content target with an
     /// ease-out reveal (§7.2, 100~140 ms). A settled window schedules nothing
     /// (§30.1): only an in-flight animation repaints.
-    fn drive_launcher_geometry(&mut self, ctx: &egui::Context) {
+    ///
+    /// Returns whether the reveal asked for another frame, so `logic` can
+    /// attribute the repaint to [`drv::REVEAL`] instead of leaving scenario W
+    /// with an unexplained frame budget overrun.
+    fn drive_launcher_geometry(&mut self, ctx: &egui::Context) -> bool {
         let now_ms = (ctx.input(|i| i.time) * 1000.0) as u64;
         if self.launcher_pos.is_none() {
             self.launcher_pos = self.compute_launcher_position();
@@ -791,15 +1648,49 @@ impl App {
             }
         }
         let has_tabs = self.launcher_has_tabs();
-        let target = launcher::clamp_height(launcher::target_height(has_tabs, self.runner.len()));
+        // Content-driven height (SS7.2/SS13.3): parent rows plus any expanded
+        // duplicate children, so an opened group grows the launcher instead of
+        // pushing rows out of the visible window.
+        let content_h = if has_tabs {
+            self.plan_content_height(now_ms)
+        } else {
+            0.0
+        };
+        let target = launcher::clamp_height(launcher::target_height_for(has_tabs, content_h));
         let cur = self.reveal.current_h(now_ms);
-        self.reveal.start(cur, target, now_ms);
+        // §31.5 "reduce motion": same geometry, zero-duration reveal, so the
+        // window still lands on target without animating through frames.
+        if self.settings.reduced_motion {
+            self.reveal.start_with(cur, target, now_ms, 0);
+        } else {
+            self.reveal.start(cur, target, now_ms);
+        }
         let h = self.reveal.current_h(now_ms);
-        self.egui_ctx
-            .send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
-                launcher::LAUNCHER_W,
-                h,
-            )));
+        // Only send a resize when the target changed or the window really is the
+        // wrong size. Re-issuing the same `InnerSize` every frame makes winit
+        // report a resize, egui treats a resize as new input, and new input
+        // repaints, so an untouched launcher never goes idle (caught by harness
+        // scenario W at ~75 fps). `launcher_inner_retries` bounds the correction
+        // pass so a height the OS refuses cannot loop either.
+        let actual_h = ctx.input(|i| i.viewport().inner_rect.map(|rect| rect.height()));
+        let new_target = launcher::is_new_height_target(h, self.launcher_inner_h);
+        if new_target {
+            self.launcher_inner_h = Some(h);
+            self.launcher_inner_retries = 0;
+        }
+        if new_target
+            || (launcher::height_is_stale(h, actual_h)
+                && self.launcher_inner_retries < launcher::MAX_RESIZE_RETRY)
+        {
+            if !new_target {
+                self.launcher_inner_retries = self.launcher_inner_retries.saturating_add(1);
+            }
+            self.egui_ctx
+                .send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                    launcher::LAUNCHER_W,
+                    h,
+                )));
+        }
         if !self.reveal.settled(now_ms) {
             // Anchor the top edge so the launcher only grows downward.
             if let Some(pos) = self.launcher_pos {
@@ -807,7 +1698,9 @@ impl App {
                     .send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
             }
             ctx.request_repaint_after(Duration::from_millis(16));
+            return true;
         }
+        false
     }
 
     /// Launcher outer position: centered on the monitor under the cursor at
@@ -827,21 +1720,214 @@ impl App {
         }
     }
 
+    fn logic_inner(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        {
+            let hidden = self.is_hidden(ctx);
+            // The visible launcher lives on 16-20 ms deadlines, so it holds the
+            // 1 ms process clock and hands it straight back when hidden
+            // (`winapi::set_timer_boost`, FRAMEWORK_NOTES.md #14).
+            winapi::set_timer_boost(!hidden);
+            winapi::diag_pointer(
+                ctx,
+                hidden,
+                self.menu_open,
+                self.focus_search,
+                ui_pass_frames(),
+                self.repaint_drivers,
+            );
+        }
+        // While hidden eframe skips the UI pass but still calls `logic`; if
+        // we kept scheduling fixed-cadence repaints here the invisible window
+        // would wake ~33-50x/s. Instead drain IPC/sys only, and rely on the
+        // tray/hotkey bridges (which wake us via `request_repaint`) to resume.
+        if self.is_hidden(ctx) {
+            self.pump_sys();
+            self.pump_ipc();
+            return;
+        }
+        self.pump(ctx);
+        let mut reveal_pending = false;
+        if self.workspace == Workspace::Launcher {
+            reveal_pending = self.drive_launcher_geometry(ctx);
+        }
+        // Duplicate hover dwell / collapse grace schedules the only repaint it
+        // is allowed to (SS30.1/SS47.4): a due timer repaints exactly once.
+        let mut drivers = 0u32;
+        if reveal_pending {
+            drivers |= drv::REVEAL;
+        }
+        if self.dupgate.any_activity() {
+            let delay = self
+                .dupgate
+                .next_delay_ms(self.now_ms())
+                .unwrap_or(0)
+                .min(3000);
+            if delay == 0 {
+                drivers |= drv::DUP_DUE;
+            } else {
+                drivers |= drv::DUP_TIMER;
+            }
+            ctx.request_repaint_after(Duration::from_millis(delay));
+        }
+        // Native Shell menu: while busy one poll per frame keeps draining;
+        // the moment it settles we consume the outcome once and hand the
+        // foreground/keyboard back to the Launcher (SS21.2/SS82).
+        if let Some(shell_menu) = &self.shell_menu {
+            if shell_menu.is_busy() {
+                drivers |= drv::SHELL_BUSY;
+                ctx.request_repaint_after(Duration::from_millis(16));
+            } else if let Some(outcome) = shell_menu.poll() {
+                let error = match outcome {
+                    shellmenu::MenuOutcome::Invoked { .. } | shellmenu::MenuOutcome::Dismissed => {
+                        None
+                    }
+                    shellmenu::MenuOutcome::Failed(message) => Some(message),
+                };
+                if let Some(message) = error {
+                    self.error_line = Some(format!("系统右键菜单: {message}"));
+                }
+                // The Shell owns the foreground while tracking; give it back.
+                self.egui_ctx
+                    .send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
+        // Verb-probe replies (§82 diagnostics) arrive on their own channel:
+        // poll, never block, and stop scheduling as soon as one lands.
+        if self.verbs_probe.is_some() {
+            let reply = self.verbs_probe.as_ref().map(|rx| rx.try_recv());
+            match reply {
+                Some(Ok(Ok(verbs))) => {
+                    self.verb_report = verbs
+                        .iter()
+                        .take(shellmenu::MAX_VERBS)
+                        .map(|verb| format!("[{}] {} — {}", verb.offset, verb.verb, verb.title))
+                        .collect();
+                    self.verbs_probe = None;
+                }
+                Some(Ok(Err(err))) => {
+                    self.verb_report = vec![format!("探测失败: {err}")];
+                    self.verbs_probe = None;
+                }
+                Some(Err(mpsc::TryRecvError::Empty)) => {
+                    drivers |= drv::VERBS_PENDING;
+                    ctx.request_repaint_after(Duration::from_millis(40));
+                }
+                Some(Err(mpsc::TryRecvError::Disconnected)) | None => {
+                    self.verb_report = vec!["探测线程未返回结果".to_owned()];
+                    self.verbs_probe = None;
+                }
+            }
+        }
+        // Native folder picker (SS26): the dialog lives on its own thread, so
+        // the UI only drains the reply, hands the foreground back, and stops
+        // scheduling until the next pick starts.
+        if self.folder_picker.is_busy() {
+            drivers |= drv::PICKER_BUSY;
+            ctx.request_repaint_after(PICK_POLL);
+        } else if let Some((purpose, answer)) = self.folder_picker.poll() {
+            self.apply_pick(purpose, answer);
+            self.egui_ctx
+                .send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+
+        if self.query_in_flight() {
+            drivers |= drv::QUERY_IN_FLIGHT;
+            ctx.request_repaint_after(Duration::from_millis(20));
+        }
+        if self.thumbs_busy() {
+            drivers |= drv::THUMBS_BUSY;
+            ctx.request_repaint_after(THUMB_POLL);
+        }
+        if self.backend_down {
+            drivers |= drv::BACKEND_DOWN;
+            ctx.request_repaint_after(RECONNECT_POLL);
+            self.reconnect_probe();
+        }
+        self.repaint_drivers = drivers;
+    }
+
+    /// Renders an optional index for the smoke band as `-` or the number.
+    fn diag_slot(value: Option<usize>) -> String {
+        value.map_or_else(|| "-".to_owned(), |index| index.to_string())
+    }
+
+    /// Publishes the smoke band through the window title.
+    ///
+    /// Every slot has to be event-driven state or configuration. A slot that
+    /// moves every frame turns this into one `SetWindowTextW` per frame, and
+    /// each of those is a paint message, so the observer would drive the very
+    /// frame loop it is measuring (scenario W, FRAMEWORK_NOTES.md).
     fn update_title(&mut self) {
         let title = if self.smoke_mode {
+            // `pw` and `cq` share one argument slot so the band template needs no
+            // second placeholder line: the harness still reads them as two
+            // separate `key{N}` tokens.
+            let worst_pass = format!(
+                "{} cq{}",
+                self.pass_worst_ms,
+                Self::diag_slot(self.coalesce_wait_ms)
+            );
             format!(
-                "Personal Search · g{} n{} q{}",
+                "Personal Search · g{} n{} q{} · reveal {}/{}ms · exp{} · active {} \
+                 · sel{} hov{} dup{} dwell{} fcs{} rev{}/{} thumb{} drv{} wake{} mnu{} ctx{} cur{} slots{}{} ff{} pw{}",
                 self.runner.generation(),
                 self.runner.len(),
-                self.issued_query
+                self.issued_query,
+                self.reveal.duration_ms(),
+                launcher::REVEAL_MS,
+                self.dupgate.expanded_count(),
+                if self.active.keyboard_owns() {
+                    "kbd"
+                } else {
+                    "ptr"
+                },
+                Self::diag_slot(self.runner.selected_index()),
+                Self::diag_slot(self.hover_row),
+                self.selected_hit()
+                    .map_or(0, |hit| usize::from(hit.duplicates)),
+                self.dupgate.hover().millis().unwrap_or_default(),
+                usize::from(self.window_focused),
+                self.reveal_calls,
+                self.reveal_ok,
+                self.thumb_outstanding.len(),
+                self.repaint_drivers,
+                wake_bridge_pings(),
+                usize::from(self.menu_open),
+                self.menu_opens,
+                Self::diag_slot(self.menu_nav.cursor()),
+                self.menu_nav.actionable_count(),
+                self.reveal_err
+                    .as_ref()
+                    .map_or_else(String::new, |err| format!(" rev!{err}")),
+                Self::diag_slot(self.search_first_frame_ms),
+                worst_pass,
             )
         } else {
             "Personal Search".to_owned()
         };
         if title != self.last_title {
+            // Is a latency sample open and already past the rows pass? Then this
+            // publish is the observable counterpart of that pass, and the two
+            // numbers have to be comparable or the whole first-batch clock stays
+            // unattributable.
+            let sample_open = self.smoke_mode
+                && LAT_DISPATCH.load(Ordering::Relaxed) != 0
+                && LAT_ROWS.load(Ordering::Relaxed) != 0
+                && !self.runner.is_empty();
+            note_latency_first(&LAT_TITLE, sample_open);
             self.last_title = title.clone();
             self.egui_ctx
                 .send_viewport_cmd(egui::ViewportCommand::Title(title));
+            if sample_open {
+                // Nothing else wakes the loop once the query is done, so the
+                // queued command would wait for an unrelated message: scenario Z
+                // measured the rows pass and the band that reported it 18-103 ms
+                // apart. The observer pays one extra pass, only in smoke mode and
+                // only inside a sample, so the idle-window checks (W, T) never
+                // see it.
+                self.egui_ctx.request_repaint_after(TITLE_ARM_POLL);
+            }
         }
     }
 
@@ -863,12 +1949,23 @@ impl App {
 
     fn reveal_selected(&mut self) {
         if let Some(hit) = self.selected_hit().cloned() {
+            self.reveal_calls = self.reveal_calls.saturating_add(1);
             match shell::resolve(std::path::Path::new(&hit.path)) {
                 Ok(spec) => match shell::reveal(&spec) {
-                    Ok(()) => self.status_text = format!("已在资源管理器中显示: {}", hit.name),
-                    Err(e) => self.error_line = Some(format!("显示失败: {e}")),
+                    Ok(()) => {
+                        self.reveal_ok = self.reveal_ok.saturating_add(1);
+                        self.reveal_err = None;
+                        self.status_text = format!("已在资源管理器中显示: {}", hit.name);
+                    }
+                    Err(e) => {
+                        self.reveal_err = Some(e.to_string());
+                        self.error_line = Some(format!("显示失败: {e}"));
+                    }
                 },
-                Err(e) => self.error_line = Some(format!("显示失败: {e}")),
+                Err(e) => {
+                    self.reveal_err = Some(e.to_string());
+                    self.error_line = Some(format!("显示失败: {e}"));
+                }
             }
         }
     }
@@ -885,6 +1982,390 @@ impl App {
         if self.action_panel {
             self.quick_look = false;
         }
+    }
+
+    /// Applies a type tab (决策 7: one unified relevance stream, the tabs are
+    /// filters). Re-selecting the current tab is a no-op, so a chord cannot
+    /// churn the result stream.
+    fn set_filter(&mut self, chip: filters::TypeFilter) {
+        if self.filters != chip {
+            self.filters = chip;
+            self.mark_search_dirty(true);
+        }
+    }
+
+    // ---------- pointer / duplicate / menu / settings helpers ----------
+
+    /// The UI clock in milliseconds. The reveal animation and the duplicate
+    /// dwell/grace timers share this single clock domain, so a repaint delay
+    /// is never computed against a different base (§30.1). A non-finite or
+    /// negative `input.time` saturates to 0 through the `as u64` cast.
+    fn now_ms(&self) -> u64 {
+        (self.egui_ctx.input(|i| i.time).max(0.0) * 1000.0) as u64
+    }
+
+    /// Closes the four-slot menu layer (§20). Deliberately does not touch
+    /// focus — callers pick between [`App::restore_after_menu`] and a plain
+    /// teardown (window hide, query change).
+    fn close_menu(&mut self) {
+        self.menu_open = false;
+        self.menu_path = None;
+        self.menu_name = None;
+    }
+
+    /// §21.2: after a popup closes the query keeps focus and the keyboard
+    /// re-claims the Active Result; a stationary pointer must not keep it.
+    fn restore_after_menu(&mut self) {
+        self.close_menu();
+        self.focus_search = true;
+        self.active.restore_keyboard();
+        self.egui_ctx.request_repaint();
+    }
+
+    /// Physical screen point for a logical window-space point, used by the
+    /// native Shell menu (`TrackPopupMenuEx` works in device pixels, §82).
+    fn physical_screen_point(&self, point: egui::Pos2) -> (i32, i32) {
+        let ppp = f64::from(self.egui_ctx.pixels_per_point().max(0.25));
+        let origin = self
+            .egui_ctx
+            .input(|i| i.viewport().inner_rect.map(|rect| rect.min))
+            .unwrap_or(egui::Pos2::ZERO);
+        let x = (f64::from(origin.x) + f64::from(point.x)) * ppp;
+        let y = (f64::from(origin.y) + f64::from(point.y)) * ppp;
+        let bound = f64::from(i32::MAX) - 1.0;
+        (x.clamp(-bound, bound) as i32, y.clamp(-bound, bound) as i32)
+    }
+
+    /// Duplicate-group display state for one row, or `None` when the row has
+    /// no exact duplicates (then no chevron/badge is drawn at all, §13.1).
+    /// Child rows come from `SearchHit::duplicate_sample`, i.e. the locations
+    /// the daemon already handed over — the hover path never touches disk
+    /// (§22). Expanding the *whole* group on demand would need a second
+    /// round-trip (documented gap: `Request::Duplicates` requires a
+    /// `root_id` that a hit does not carry), so the `×N` badge stays a
+    /// truthful aggregate while the sub-list shows the sampled locations.
+    fn group_view_for(
+        &mut self,
+        object_id: u64,
+        duplicates: u16,
+        samples: usize,
+        now_ms: u64,
+    ) -> Option<views::GroupView> {
+        if duplicates == 0 {
+            return None;
+        }
+        let expanded = self.dupgate.is_expanded(object_id, now_ms);
+        Some(views::GroupView {
+            children: samples.min(views::MAX_CHILD_LINES),
+            expanded,
+            pinned: self.dupgate.state(object_id) == dupgate::GroupState::Pinned,
+        })
+    }
+
+    /// Builds the bounded line-plan input for the visible rows. Ordering
+    /// matches `runner.hits()`, truncated at `views::MAX_PARENT_LINES`.
+    fn group_plan(&mut self, now_ms: u64) -> Vec<Option<views::GroupView>> {
+        let metas: Vec<(u64, u16, usize)> = self
+            .runner
+            .hits()
+            .iter()
+            .take(views::MAX_PARENT_LINES)
+            .map(|hit| (hit.object_id, hit.duplicates, hit.duplicate_sample.len()))
+            .collect();
+        metas
+            .into_iter()
+            .map(|(object_id, duplicates, samples)| {
+                self.group_view_for(object_id, duplicates, samples, now_ms)
+            })
+            .collect()
+    }
+
+    fn open_target(&mut self, path: &str, name: &str) {
+        match shell::open(std::path::Path::new(path)) {
+            Ok(()) => self.status_text = format!("已打开: {name}"),
+            Err(err) => self.error_line = Some(format!("打开失败: {err}")),
+        }
+    }
+
+    fn reveal_target(&mut self, path: &str, name: &str) {
+        let resolved =
+            shell::resolve(std::path::Path::new(path)).and_then(|spec| shell::reveal(&spec));
+        match resolved {
+            Ok(()) => self.status_text = format!("已在文件管理器中显示: {name}"),
+            Err(err) => self.error_line = Some(format!("显示失败: {err}")),
+        }
+    }
+
+    fn open_terminal_for(&mut self, path: &str) {
+        let pref = self.settings.terminal.clone();
+        match shell::open_terminal_here(std::path::Path::new(path), &pref) {
+            Ok(()) => self.status_text = "已在此处打开终端".to_owned(),
+            Err(err) => self.error_line = Some(format!("终端启动失败: {err}")),
+        }
+    }
+
+    /// Content height of the current visible line plan (parent rows + any
+    /// expanded duplicate children), bounded by the same ceiling the renderer
+    /// uses (§7.2 content-driven grow; SS13.3 an opened group grows the
+    /// window instead of pushing rows out of sight).
+    fn plan_content_height(&mut self, now_ms: u64) -> f32 {
+        let groups = self.group_plan(now_ms);
+        let plan = views::plan_lines(&groups);
+        views::total_height(&plan)
+    }
+
+    /// object_id of a physical row: the parent hit, or the duplicate sample
+    /// child when child is set. Used to keep row-level state keyed by id
+    /// (dupgate pin/hover, thumbnails, selected child).
+    fn row_object_id(&self, parent: usize, child: Option<usize>) -> Option<u64> {
+        let hit = self.runner.hits().get(parent)?;
+        match child {
+            None => Some(hit.object_id),
+            Some(index) => hit
+                .duplicate_sample
+                .get(index)
+                .map(|sample| sample.object_id),
+        }
+    }
+
+    /// (path, name) of a physical row; the parent hit, or the duplicate
+    /// sample child when child is set (§20 the four-slot menu acts on the
+    /// row under the pointer).
+    fn row_target(&self, parent: usize, child: Option<usize>) -> Option<(String, String)> {
+        let hit = self.runner.hits().get(parent)?;
+        match child {
+            None => Some((hit.path.clone(), hit.name.clone())),
+            Some(index) => hit
+                .duplicate_sample
+                .get(index)
+                .map(|sample| (sample.path.clone(), sample.name.clone())),
+        }
+    }
+
+    /// Opens the four-slot Quick Search menu for `path`/`name` at `origin`
+    /// (§20/§21.2: the menu always targets the row under the pointer, never
+    /// the keyboard Active Result). `path` unresolved means the caller had no
+    /// physical target, which can only happen when no menu should appear.
+    fn open_menu_at(&mut self, origin: egui::Pos2, path: Option<String>, name: Option<String>) {
+        let Some(path) = path else {
+            return;
+        };
+        self.menu_pos = origin;
+        self.menu_path = Some(path);
+        self.menu_name = name;
+        // Fresh cursor every open: the menu is 5 rows, so rebuilding the nav
+        // is cheaper and dumber than carrying stale-cursor rules (§20).
+        self.menu_nav = menu::MenuNav::new(shellmenu::native_menu_supported());
+        self.menu_open = true;
+        self.menu_opens = self.menu_opens.saturating_add(1);
+        self.egui_ctx.request_repaint();
+    }
+
+    fn activate_menu_slot(&mut self, slot: menu::Slot) {
+        let target = self.menu_path.clone();
+        let name = self.menu_name.clone().unwrap_or_default();
+        if let Some(path) = target {
+            match slot {
+                menu::Slot::OpenFile => self.open_target(&path, &name),
+                menu::Slot::Reveal => self.reveal_target(&path, &name),
+                menu::Slot::Terminal => self.open_terminal_for(&path),
+                // §82: the Shell owns tracking from here on; our overlay
+                // closes first and the outcome is polled from `logic`.
+                menu::Slot::ShellMenu => self.show_native_menu(&path),
+            }
+        }
+        self.restore_after_menu();
+    }
+
+    /// Lazily starts the dedicated STA shell-menu thread (§82: never on a
+    /// query path) and queues one menu request (bounded: one at a time).
+    fn show_native_menu(&mut self, path: &str) {
+        if !shellmenu::native_menu_supported() {
+            self.error_line = Some("本平台没有系统右键菜单能力".to_owned());
+            return;
+        }
+        if self.shell_menu.is_none() {
+            self.shell_menu = match shellmenu::ShellMenu::new() {
+                Ok(shell_menu) => Some(shell_menu),
+                Err(err) => {
+                    self.error_line = Some(format!("系统右键菜单不可用: {err}"));
+                    return;
+                }
+            };
+        }
+        let Some(shell_menu) = &self.shell_menu else {
+            return;
+        };
+        let (x, y) = self.physical_screen_point(self.menu_pos);
+        let request = shellmenu::MenuRequest {
+            path: PathBuf::from(path),
+            x,
+            y,
+            restore_foreground: own_foreground_hwnd(),
+        };
+        if let Err(err) = shell_menu.show(&request) {
+            self.error_line = Some(format!("系统右键菜单: {err}"));
+        }
+    }
+
+    /// §84 暂停索引: one toggle that sends the opposite of what the daemon
+    /// last reported.
+    fn toggle_index_pause(&mut self) {
+        let action = if self.index_paused {
+            IndexAction::Resume
+        } else {
+            IndexAction::Pause
+        };
+        self.status_text = if self.index_paused {
+            "正在恢复索引…"
+        } else {
+            "正在暂停索引…"
+        }
+        .to_owned();
+        self.send_aux(
+            Pending::IndexControl { action },
+            Request::IndexControl { action },
+        );
+    }
+
+    /// §82 diagnostics only: ask the Shell thread to enumerate the verbs of
+    /// the Active Result. Fire-and-forget — `logic()` drains the reply, so a
+    /// wedged third-party extension can never block or stall the UI.
+    fn start_verb_probe(&mut self) {
+        let Some(hit) = self.selected_hit().cloned() else {
+            self.verb_report = vec!["没有活动结果可探测".to_owned()];
+            return;
+        };
+        if self.shell_menu.is_none() {
+            self.shell_menu = match shellmenu::ShellMenu::new() {
+                Ok(shell_menu) => Some(shell_menu),
+                Err(err) => {
+                    self.verb_report = vec![format!("探测失败: {err}")];
+                    return;
+                }
+            };
+        }
+        let Some(shell_menu) = &self.shell_menu else {
+            return;
+        };
+        match shell_menu.probe(std::path::Path::new(&hit.path)) {
+            Ok(receiver) => {
+                self.verbs_probe = Some(receiver);
+                self.verb_report = vec!["正在枚举…".to_owned()];
+            }
+            Err(err) => self.verb_report = vec![format!("探测失败: {err}")],
+        }
+    }
+
+    /// Normalises, persists and re-projects the settings (exclude rules and
+    /// the duplicate dwell take effect immediately, no restart).
+    fn persist_settings(&mut self) {
+        let normalized = self.settings.normalized();
+        self.settings = normalized.clone();
+        self.exclusions = exclude::Exclusions::new(&normalized.exclude_dirs, cfg!(windows));
+        self.dupgate
+            .set_hover(dupgate::HoverExpand::from_millis_option(
+                normalized.duplicate_hover_ms,
+            ));
+        if let Err(err) = settings::GuiSettings::save(&normalized, &self.data_dir) {
+            self.error_line = Some(format!("设置保存失败: {err}"));
+        }
+    }
+
+    /// Opens the native folder picker (SS26). The dialog runs on its own
+    /// thread; the UI only drains the slot later, so nothing here blocks.
+    fn start_pick(&mut self, purpose: picker::Purpose) {
+        let ctx = self.egui_ctx.clone();
+        match self
+            .folder_picker
+            .pick(purpose, move || ctx.request_repaint())
+        {
+            Ok(()) => {
+                self.picker_note.clear();
+                self.picker_note_for = Some(purpose);
+            }
+            // "\u{76ee}\u{5f55}\u{9009}\u{62e9}\u{5668}" = folder picker
+            Err(err) => {
+                self.error_line = Some(format!("\u{76ee}\u{5f55}\u{9009}\u{62e9}\u{5668}: {err}"));
+            }
+        }
+    }
+
+    /// Applies a finished pick: scan roots go to the daemon, exclude
+    /// directories are persisted into the settings (SS26).
+    fn apply_pick(&mut self, purpose: picker::Purpose, answer: Result<Option<PathBuf>, String>) {
+        self.picker_note_for = Some(purpose);
+        match answer {
+            Ok(Some(path)) => {
+                let label = picker::leaf_label(&path);
+                match purpose {
+                    picker::Purpose::ScanRoot => {
+                        // "\u{5df2}\u{6dfb}\u{52a0}" = added
+                        self.picker_note = format!("\u{5df2}\u{6dfb}\u{52a0} {label}");
+                        self.send_aux(
+                            Pending::AddRoot,
+                            Request::AddRoot {
+                                root: path.to_string_lossy().into_owned(),
+                                label,
+                            },
+                        );
+                    }
+                    picker::Purpose::ExcludeDir => {
+                        // "\u{5df2}\u{6392}\u{9664}" = excluded
+                        self.picker_note = format!("\u{5df2}\u{6392}\u{9664} {label}");
+                        self.settings
+                            .exclude_dirs
+                            .push(path.to_string_lossy().into_owned());
+                        self.persist_settings();
+                    }
+                }
+            }
+            Ok(None) => {
+                // "\u{5df2}\u{53d6}\u{6d88}" = cancelled
+                self.picker_note = "\u{5df2}\u{53d6}\u{6d88}".to_owned();
+            }
+            Err(message) => {
+                self.picker_note.clear();
+                self.error_line = Some(format!(
+                    "\u{76ee}\u{5f55}\u{9009}\u{62e9}\u{5668}: {message}"
+                ));
+            }
+        }
+    }
+
+    /// §85 transactional hotkey update: register the new chord FIRST, only
+    /// then drop the old one, then persist. On failure the old chord keeps
+    /// working and the dialog shows the conflict.
+    fn commit_hotkey(&mut self, text: &str) {
+        let spec = match hotkey::HotkeySpec::parse(text) {
+            Ok(spec) => spec,
+            Err(err) => {
+                self.hotkey_note = format!("无效组合: {err}");
+                return;
+            }
+        };
+        match hotkey::GlobalHotkey::register(spec, self.hotkey_tx.clone()) {
+            Ok(next) => {
+                // Dropping the old handle unregisters it; it happens after the
+                // new registration succeeded, so there is never a gap.
+                let previous = self._hotkey.replace(next);
+                drop(previous);
+                self.settings.hotkey = spec.display();
+                self.hotkey_note = format!("已启用 {}", self.settings.hotkey);
+                self.persist_settings();
+            }
+            Err(err) => {
+                self.hotkey_note = format!("注册失败，保留 {}", self.settings.hotkey);
+                self.error_line = Some(format!("快捷键 {spec} 冲突: {err}"));
+            }
+        }
+    }
+
+    /// Restores the platform default chord (§85: the user must always be able
+    /// to get back to it).
+    fn restore_default_hotkey(&mut self) {
+        let text = hotkey::DEFAULT_HOTKEY.to_owned();
+        self.commit_hotkey(&text);
     }
 
     // ---------- preview ----------
@@ -1062,6 +2543,23 @@ impl App {
         while let Ok(ev) = self.sys_rx.try_recv() {
             match ev {
                 SystemEvent::Show | SystemEvent::TrayToggle => self.show_window(),
+                // §84 打开完整搜索: the same query, the deep workspace.
+                SystemEvent::OpenFull => {
+                    if self.workspace != Workspace::FullSearch {
+                        self.set_workspace(Workspace::FullSearch);
+                    }
+                    self.show_window();
+                }
+                SystemEvent::Settings => {
+                    self.settings_open = true;
+                    self.show_window();
+                    note_repaint_arm();
+                    self.egui_ctx.request_repaint();
+                }
+                // §84 暂停索引 toggles the daemon-side gate; the label stays
+                // static because muda gives us no handle back after append
+                // (documented gap), but `index_paused` mirrors the truth.
+                SystemEvent::ToggleIndexPause => self.toggle_index_pause(),
                 SystemEvent::Quit => {
                     self.quit_requested = true;
                     self.egui_ctx
@@ -1092,11 +2590,169 @@ impl App {
         );
     }
 
+    /// Encodes pressed modifiers + a non-modifier egui `Key` into the canonical
+    /// chord string the hotkey parser understands (SS85). Returns `None` when the
+    /// key is itself a modifier (a bare chord needs one non-modifier key), or when
+    /// the key has no parser representation. Escape maps to the empty string (the
+    /// caller treats it as "cancel capture").
+    fn chord_from_key(ui: &egui::Ui, key: egui::Key) -> Option<String> {
+        if key == egui::Key::Escape {
+            return Some(String::new());
+        }
+        let key_name = match key {
+            egui::Key::Space => "space",
+            egui::Key::Enter => "enter",
+            egui::Key::Tab => "tab",
+            egui::Key::Backspace => "backspace",
+            egui::Key::Delete => "delete",
+            egui::Key::Insert => "insert",
+            egui::Key::Home => "home",
+            egui::Key::End => "end",
+            egui::Key::PageUp => "pageup",
+            egui::Key::PageDown => "pagedown",
+            egui::Key::ArrowUp => "up",
+            egui::Key::ArrowDown => "down",
+            egui::Key::ArrowLeft => "left",
+            egui::Key::ArrowRight => "right",
+            egui::Key::Minus => "-",
+            egui::Key::Equals => "=",
+            egui::Key::OpenBracket => "[",
+            egui::Key::CloseBracket => "]",
+            egui::Key::Semicolon => ";",
+            egui::Key::Quote => "'",
+            egui::Key::Backtick => "`",
+            egui::Key::Comma => ",",
+            egui::Key::Period => ".",
+            egui::Key::Slash => "/",
+            egui::Key::Backslash => "\\",
+            egui::Key::Num0 => "0",
+            egui::Key::Num1 => "1",
+            egui::Key::Num2 => "2",
+            egui::Key::Num3 => "3",
+            egui::Key::Num4 => "4",
+            egui::Key::Num5 => "5",
+            egui::Key::Num6 => "6",
+            egui::Key::Num7 => "7",
+            egui::Key::Num8 => "8",
+            egui::Key::Num9 => "9",
+            egui::Key::A => "a",
+            egui::Key::B => "b",
+            egui::Key::C => "c",
+            egui::Key::D => "d",
+            egui::Key::E => "e",
+            egui::Key::F => "f",
+            egui::Key::G => "g",
+            egui::Key::H => "h",
+            egui::Key::I => "i",
+            egui::Key::J => "j",
+            egui::Key::K => "k",
+            egui::Key::L => "l",
+            egui::Key::M => "m",
+            egui::Key::N => "n",
+            egui::Key::O => "o",
+            egui::Key::P => "p",
+            egui::Key::Q => "q",
+            egui::Key::R => "r",
+            egui::Key::S => "s",
+            egui::Key::T => "t",
+            egui::Key::U => "u",
+            egui::Key::V => "v",
+            egui::Key::W => "w",
+            egui::Key::X => "x",
+            egui::Key::Y => "y",
+            egui::Key::Z => "z",
+            egui::Key::F1 => "f1",
+            egui::Key::F2 => "f2",
+            egui::Key::F3 => "f3",
+            egui::Key::F4 => "f4",
+            egui::Key::F5 => "f5",
+            egui::Key::F6 => "f6",
+            egui::Key::F7 => "f7",
+            egui::Key::F8 => "f8",
+            egui::Key::F9 => "f9",
+            egui::Key::F10 => "f10",
+            egui::Key::F11 => "f11",
+            egui::Key::F12 => "f12",
+            _ => return None,
+        };
+        let mut parts: Vec<&str> = Vec::with_capacity(5);
+        let mods = ui.input(|i| i.modifiers);
+        if mods.ctrl {
+            parts.push("ctrl");
+        }
+        if mods.alt {
+            parts.push("alt");
+        }
+        if mods.shift {
+            parts.push("shift");
+        }
+        if mods.command {
+            parts.push("win");
+        }
+        parts.push(key_name);
+        Some(parts.join("+"))
+    }
+
     // ---------- keyboard ----------
 
     fn handle_keys(&mut self, ui: &egui::Ui) {
         let ctx = ui.ctx();
         let _ = ctx;
+
+        // Four-slot menu owns the keyboard while open (SS20): arrows move the
+        // highlight, Enter/Right runs the selected slot, Left/Esc closes.
+        if self.menu_open {
+            if ui.input(|i| i.key_pressed(egui::Key::Escape))
+                || ui.input(|i| i.key_pressed(egui::Key::ArrowLeft))
+            {
+                self.restore_after_menu();
+            } else if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                self.menu_nav.move_by(1);
+                self.egui_ctx.request_repaint();
+            } else if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                self.menu_nav.move_by(-1);
+                self.egui_ctx.request_repaint();
+            } else if ui.input(|i| i.key_pressed(egui::Key::Enter))
+                || ui.input(|i| i.key_pressed(egui::Key::ArrowRight))
+            {
+                if let Some(slot) = self.menu_nav.activate() {
+                    self.activate_menu_slot(slot);
+                } else {
+                    self.restore_after_menu();
+                }
+            }
+            return;
+        }
+        // Hotkey capture within the Settings panel (SS85): the next plain
+        // chord replaces the saved one; Capture focus drops are also handled
+        // by the panel itself.
+        if self.hotkey_capture {
+            // SS85 capture: modifiers + exactly one non-modifier key. egui
+            // exposes the pressed key; maps to the same canonical chord string
+            // the parser understands, so a broken capture can never reach the
+            // OS (commit_hotkey rejects it and keeps the old chord).
+            let pressed = ui.input(|i| {
+                i.events.iter().find_map(|event| match event {
+                    egui::Event::Key {
+                        key, pressed: true, ..
+                    } => Some(*key),
+                    _ => None,
+                })
+            });
+            let chord = pressed.and_then(|key| Self::chord_from_key(ui, key));
+            if let Some(text) = chord {
+                if text.is_empty() {
+                    // Escape or a bare modifier: cancel the capture.
+                    self.hotkey_capture = false;
+                    self.hotkey_note.clear();
+                } else {
+                    self.commit_hotkey(&text);
+                    self.hotkey_capture = false;
+                }
+                self.egui_ctx.request_repaint();
+            }
+            return;
+        }
 
         if self.quick_look {
             if ui.input(|i| i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Escape)) {
@@ -1135,12 +2791,33 @@ impl App {
             self.reveal_selected();
             return;
         }
+        // Doc keyboard table: `Ctrl/·+1..5` select the five fixed type tabs. The
+        // mapping is pure (`filters::TypeFilter::from_digit`) because winit reads
+        // the real modifier state, so no background harness can synthesize the
+        // chord itself (FRAMEWORK_NOTES #8).
+        if ctrl {
+            for (key, digit) in [
+                (egui::Key::Num1, '1'),
+                (egui::Key::Num2, '2'),
+                (egui::Key::Num3, '3'),
+                (egui::Key::Num4, '4'),
+                (egui::Key::Num5, '5'),
+            ] {
+                if ui.input(|i| i.key_pressed(key)) {
+                    if let Some(chip) = filters::TypeFilter::from_digit(digit) {
+                        self.set_filter(chip);
+                    }
+                    return;
+                }
+            }
+        }
 
         // Result navigation (Spotlight model: arrows stay out of the text
         // caret while results exist; modifiers still select text).
         if !self.runner.is_empty() {
             if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
                 ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown));
+                self.active.note_key_select();
                 if let Some(idx) = self.runner.select_next() {
                     self.scroll_target_row = Some(idx);
                 }
@@ -1148,6 +2825,7 @@ impl App {
             }
             if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
                 ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp));
+                self.active.note_key_select();
                 if let Some(idx) = self.runner.select_prev() {
                     self.scroll_target_row = Some(idx);
                 }
@@ -1158,11 +2836,43 @@ impl App {
                 self.open_selected();
                 return;
             }
-            // Space = Quick Look only when the query is settled (§20); while
-            // composing a new query a space is a literal character.
+            // Scenario S harness: a live Ctrl modifier cannot be synthesized
+            // through PostMessage (winit reads the real key state), so the
+            // opt-in WinAPI harness drives Reveal with an otherwise unbound
+            // function key. `smoke_mode` is false unless the harness env is
+            // set, so a normal run never sees this branch.
+            if self.smoke_mode && ui.input(|i| i.key_pressed(egui::Key::F9)) {
+                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F9));
+                self.reveal_selected();
+                return;
+            }
+            // Right Arrow: manually pin-expand the selected group if it has
+            // duplicates (SS13.3/SS21.1); Left Arrow collapses it again.
+            if ui.input(|i| i.key_pressed(egui::Key::ArrowRight))
+                && let Some(hit) = self.selected_hit()
+                && hit.duplicates > 0
+            {
+                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight));
+                self.dupgate.toggle_pinned(hit.object_id);
+                self.egui_ctx.request_repaint();
+                return;
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::ArrowLeft))
+                && let Some(hit) = self.selected_hit()
+            {
+                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft));
+                self.dupgate.collapse(hit.object_id);
+                self.egui_ctx.request_repaint();
+                return;
+            }
+            // Space = Quick Look only when the query is settled (§20): a draft
+            // still being coalesced counts as composing text, and so does a
+            // stream whose frames have not all landed (the selection may still
+            // be about to move). While composing a space is a literal character.
             if ui.input(|i| i.key_pressed(egui::Key::Space))
                 && self.selected_hit().is_some()
                 && !self.search_dirty
+                && self.search_inflight.is_none()
             {
                 ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space));
                 self.quick_look = true;
@@ -1237,9 +2947,8 @@ impl App {
         ui.horizontal(|ui| {
             for chip in filters::TYPE_FILTERS {
                 let selected = self.filters == chip;
-                if ui.selectable_label(selected, chip.label()).clicked() && !selected {
-                    self.filters = chip;
-                    self.mark_search_dirty(true);
+                if ui.selectable_label(selected, chip.label()).clicked() {
+                    self.set_filter(chip);
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1267,63 +2976,213 @@ impl App {
 
     // ---------- render: results ----------
 
+    /// Draws the virtualized result list (SS30.4). Only the lines inside the
+    /// viewport plus [`views::OVERSCAN_LINES`] get a widget tree, and the plan
+    /// itself is capped at `MAX_PARENT_LINES * (1 + MAX_CHILD_LINES)`, so a
+    /// 200-hit response can never build 200 row trees.
+    ///
+    /// This is also the single place where the pointer is observed: hover feeds
+    /// the duplicate dwell (SS13.4), pointer motion arbitrates the Active
+    /// Result (SS21.2) and every row click is collected and replayed after the
+    /// closure, so no `&mut self` state machine ever runs inside a paint pass.
     fn results_rows(&mut self, ui: &mut egui::Ui) {
-        let n = self.runner.len();
-        if n == 0 {
+        if self.runner.is_empty() {
             return;
         }
-        let row_h = views::ROW_HEIGHT;
+        let now_ms = self.now_ms();
+        // The duplicate dwell and the collapse grace advance here and nowhere
+        // else: one clock, one advance per painted frame (SS30.1).
+        let groups = self.group_plan(now_ms);
+        let plan = views::plan_lines(&groups);
+        let offsets = views::line_offsets(&plan);
+        let total_h = views::total_height(&plan);
         let viewport_h = ui.available_height().max(1.0);
-        // One-shot navigation scroll: arrow keys / selection changes arm
-        // `scroll_target_row`; it is consumed this frame so egui never
-        // re-requests a repaint just because a row is selected (authority
-        // §30.1: a静止 window must not repaint). Virtualized rows outside the
-        // viewport are reached by clamping the scroll offset directly.
-        let scroll_target = self.scroll_target_row.take();
-        let total_h = n as f32 * row_h;
         let max_offset = (total_h - viewport_h).max(0.0);
-        let scroll_area = match scroll_target {
-            Some(target) => {
-                let offset = (target as f32 * row_h).clamp(0.0, max_offset);
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .vertical_scroll_offset(offset)
-            }
-            None => egui::ScrollArea::vertical().auto_shrink([false, false]),
+        // One-shot navigation scroll: arrow keys arm `scroll_target_row` and
+        // this frame consumes it, so a selected row on its own never asks for
+        // another repaint (SS30.1).
+        let scroll_target = self.scroll_target_row.take();
+        // Minimal reveal (doc: once the user navigates, the visible region is
+        // locked): an arrow key may only move the list when the newly selected
+        // row has actually left the viewport, never jump it to the top edge.
+        let scroll_area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+        let scroll_area = match scroll_target.and_then(|row| {
+            views::parent_line_offset(&offsets, &plan, row)
+                .map(|top| (top, views::parent_block_height(&plan, row)))
+        }) {
+            Some((row_top, row_h)) => scroll_area.vertical_scroll_offset(views::reveal_offset(
+                self.scroll_offset_px,
+                row_top,
+                row_h,
+                viewport_h,
+                max_offset,
+            )),
+            None => scroll_area,
         };
-        let mut actions: Vec<(usize, views::RowAction)> = Vec::new();
-        scroll_area.show_rows(ui, row_h, n, |ui, range| {
-            for i in range {
-                let hit = &self.runner.hits()[i];
-                let selected = self.runner.selected_index() == Some(i);
-                let texture = self.thumb_textures.get(&hit.object_id);
-                if let Some(action) = views::result_row(ui, hit, texture, selected) {
-                    actions.push((i, action));
-                }
-                if selected && scroll_target == Some(i) {
-                    // Precise scroll for the rendered target row; the clamp
-                    // above handles targets still outside the viewport.
-                    ui.scroll_to_rect(
-                        egui::Rect::from_min_size(
-                            egui::pos2(
-                                ui.min_rect().left(),
-                                ui.min_rect().top() + i as f32 * row_h,
-                            ),
-                            egui::vec2(ui.available_width(), row_h),
-                        ),
-                        None,
-                    );
-                }
+        let selected = self.runner.selected_index();
+        let active_child = self.selected_child;
+        let hits = self.runner.hits();
+        // Bounded scratch: at most one entry per *rendered* line, and the
+        // rendered set is the visible range of a capped plan.
+        let mut actions: Vec<(usize, Option<usize>, views::RowAction)> = Vec::new();
+        let mut hovered_parent: Option<usize> = None;
+        let mut hovered_child: Option<(usize, usize)> = None;
+        let output = scroll_area.show_viewport(ui, |ui, viewport| {
+            if !viewport.is_positive() {
+                return;
             }
+            // The offset maths assumes a gapless stack of fixed-height lines;
+            // inherited item spacing would silently invalidate it.
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.set_height(total_h);
+            let top = if viewport.min.y.is_finite() {
+                viewport.min.y.max(0.0)
+            } else {
+                0.0
+            };
+            let height = if viewport.max.y.is_finite() {
+                (viewport.max.y - top).max(1.0)
+            } else {
+                viewport_h
+            };
+            let range = views::visible_range(&offsets, top, height);
+            // Harness scenario SC observes this frame; in-process on purpose.
+            note_frame_lines(range.len(), range.start, plan.len());
+            let content_top = ui.max_rect().top();
+            let rect = egui::Rect::from_x_y_ranges(
+                ui.max_rect().x_range(),
+                (content_top + offsets[range.start])..=(content_top + offsets[range.end]),
+            );
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .id_salt("omni-result-lines")
+                    .max_rect(rect),
+                |ui| {
+                    for index in range {
+                        match plan[index] {
+                            views::Line::Parent(parent) => {
+                                let Some(hit) = hits.get(parent) else {
+                                    continue;
+                                };
+                                let group = groups.get(parent).copied().flatten();
+                                let outcome = views::result_row(
+                                    ui,
+                                    hit,
+                                    self.thumb_textures.get(&hit.object_id),
+                                    selected == Some(parent),
+                                    group.as_ref(),
+                                );
+                                if outcome.hovered {
+                                    hovered_parent = Some(parent);
+                                }
+                                if let Some(action) = outcome.action {
+                                    actions.push((parent, None, action));
+                                }
+                            }
+                            views::Line::Child { parent, child } => {
+                                let Some(sample) = hits
+                                    .get(parent)
+                                    .and_then(|hit| hit.duplicate_sample.get(child))
+                                else {
+                                    continue;
+                                };
+                                let outcome = views::child_row(
+                                    ui,
+                                    sample,
+                                    active_child == Some(sample.object_id),
+                                );
+                                if outcome.hovered {
+                                    hovered_child = Some((parent, child));
+                                }
+                                if let Some(action) = outcome.action {
+                                    actions.push((parent, Some(child), action));
+                                }
+                            }
+                        }
+                    }
+                },
+            );
         });
-        for action in actions {
+        self.scroll_offset_px = output.state.offset.y;
+        // SS13.4: wheel, a pressed button or a lost window cancels the dwell at
+        // once; hover only ever *arms* it.
+        let cancelled = ui.input(|i| {
+            i.smooth_scroll_delta != egui::Vec2::ZERO
+                || i.pointer.any_pressed()
+                || i.pointer.any_down()
+                || !i.focused
+        });
+        let hover_id = hovered_parent
+            .and_then(|row| hits.get(row))
+            .map(|hit| hit.object_id);
+        let hover_has_duplicates = hovered_parent
+            .and_then(|row| hits.get(row))
+            .is_some_and(|hit| hit.duplicates > 0);
+        if cancelled {
+            self.dupgate.cancel_dwell(now_ms);
+        } else {
+            self.dupgate
+                .note_hover(hover_id, hover_has_duplicates, now_ms);
+        }
+        self.hover_row = hovered_parent;
+        self.hover_child = hovered_child;
+        // A child selection only exists while the pointer is still inside the
+        // sub-list; once it leaves, the parent row is the target again (SS13.3).
+        if self.hover_child.is_none() {
+            self.selected_child = None;
+        }
+        // SS21.2 last-input-wins: a pointer that actually moved takes the Active
+        // Result over exactly once; a resting cursor never steals it back.
+        let pointer = ui.ctx().pointer_hover_pos();
+        if let Some(pos) = pointer {
+            if self.active.note_pointer_motion(pos.x, pos.y)
+                && let Some(row) = hovered_parent
+            {
+                self.runner.select_index(row);
+            }
+        } else {
+            // Cursor outside the window: forget the reference so re-entry only
+            // anchors instead of teleporting the Active Result (§21.2).
+            self.active.reset_anchor();
+        }
+        for (parent, child, action) in actions {
             match action {
-                (i, views::RowAction::Select) => {
-                    self.runner.select_index(i);
+                views::RowAction::Select => {
+                    self.active.note_click();
+                    self.runner.select_index(parent);
                 }
-                (i, views::RowAction::Open) => {
-                    self.runner.select_index(i);
+                views::RowAction::Open => {
+                    self.active.note_click();
+                    self.runner.select_index(parent);
                     self.open_selected();
+                }
+                views::RowAction::ToggleGroup => {
+                    let Some(id) = self.row_object_id(parent, None) else {
+                        continue;
+                    };
+                    self.active.note_click();
+                    self.dupgate.toggle_pinned(id);
+                }
+                views::RowAction::Context | views::RowAction::ChildContext => {
+                    let target = self.row_target(parent, child);
+                    let origin = pointer.unwrap_or(self.menu_pos);
+                    if let Some((path, name)) = target {
+                        self.open_menu_at(origin, Some(path), Some(name));
+                    }
+                }
+                views::RowAction::ChildSelect | views::RowAction::ChildOpen => {
+                    let Some(id) = self.row_object_id(parent, child) else {
+                        continue;
+                    };
+                    let target = self.row_target(parent, child);
+                    self.active.note_click();
+                    self.runner.select_index(parent);
+                    self.selected_child = Some(id);
+                    if action == views::RowAction::ChildOpen
+                        && let Some((path, name)) = target
+                    {
+                        self.open_target(&path, &name);
+                    }
                 }
             }
         }
@@ -1343,12 +3202,9 @@ impl App {
         }
         if self.runner.is_empty() {
             ui.add_space(20.0);
+            // Doc SS34: an empty Launcher always says why, in user terms.
+            let text = empty_state_text(self.empty_state_context());
             ui.vertical_centered(|ui| {
-                let text = if self.query_in_flight() {
-                    "正在搜索…"
-                } else {
-                    "没有匹配内容"
-                };
                 ui.label(
                     egui::RichText::new(text)
                         .size(13.0)
@@ -1360,6 +3216,15 @@ impl App {
         let row_h = views::ROW_HEIGHT;
         self.visible_rows_budget = (ui.available_height() / row_h).ceil().max(1.0) as usize;
         self.results_rows(ui);
+    }
+
+    /// The SS34 context for this paint pass.
+    fn empty_state_context(&self) -> EmptyStateContext {
+        empty_state_context_for(
+            self.backend_down,
+            self.query_in_flight(),
+            self.index_status.as_ref(),
+        )
     }
 
     fn query_in_flight(&self) -> bool {
@@ -1514,6 +3379,12 @@ impl App {
     // ---------- overlays ----------
 
     fn overlays(&mut self, ctx: &egui::Context) {
+        if self.menu_open {
+            self.render_menu(ctx);
+        }
+        if self.settings_open {
+            self.render_settings(ctx);
+        }
         if self.sources_open {
             self.render_sources(ctx);
         }
@@ -1538,10 +3409,303 @@ impl App {
         }
     }
 
+    /// Renders the four-slot Quick Search context menu (SS20). The menu is a
+    /// small anchored popover over the results list; hover/click select, and
+    /// `activate_menu_slot` runs the action. The Shell slot is omitted when
+    /// the platform has no native menu (SS20/SS82 capability condition).
+    fn render_menu(&mut self, ctx: &egui::Context) {
+        let items = self.menu_nav.items().to_vec();
+        let cursor = self.menu_nav.cursor();
+        let mut chosen: Option<menu::Slot> = None;
+        let mut cursor_at: Option<usize> = None;
+        egui::Area::new(egui::Id::new("quick-menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(self.menu_pos)
+            .constrain(true)
+            .show(ctx, |ui| {
+                let frame = egui::Frame::popup(ui.style());
+                frame.show(ui, |ui| {
+                    let row_h = 34.0f32;
+                    for (index, item) in items.iter().enumerate() {
+                        match item {
+                            menu::Item::Separator => {
+                                ui.add_space(4.0);
+                                ui.separator();
+                                ui.add_space(4.0);
+                            }
+                            menu::Item::Action(slot) => {
+                                let selected = cursor == Some(index);
+                                // Stable per-slot ids: the four rows are
+                                // shape-identical, so auto-ids would collide
+                                // whenever a slot is hidden (§80 capability).
+                                let row = ui.push_id(slot.tag(), |ui| {
+                                    let (rect, response) = ui.allocate_exact_size(
+                                        egui::vec2(220.0, row_h),
+                                        egui::Sense::click(),
+                                    );
+                                    let fill = if selected {
+                                        ui.visuals().selection.bg_fill
+                                    } else if response.hovered() {
+                                        ui.visuals().widgets.hovered.weak_bg_fill
+                                    } else {
+                                        egui::Color32::TRANSPARENT
+                                    };
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        egui::CornerRadius::same(6),
+                                        fill,
+                                    );
+                                    ui.painter().text(
+                                        egui::pos2(rect.left() + 10.0, rect.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        slot.label(),
+                                        egui::FontId::proportional(13.5),
+                                        ui.visuals().text_color(),
+                                    );
+                                    response
+                                });
+                                if row.response.hovered() {
+                                    cursor_at = Some(index);
+                                }
+                                if row.response.clicked() {
+                                    chosen = Some(*slot);
+                                }
+                            }
+                        }
+                    }
+                });
+            });
+        if let Some(index) = cursor_at
+            && Some(index) != self.menu_nav.cursor()
+        {
+            self.menu_nav.set_cursor(index);
+            self.egui_ctx.request_repaint();
+        }
+        if let Some(slot) = chosen {
+            self.activate_menu_slot(slot);
+        }
+    }
+
+    /// Settings panel (SS29). Everything edits an in-memory copy; a
+    /// "保存" commit normalises + persists + re-projects via
+    /// [`App::persist_settings`] and feeds runtime consumers (dupgate,
+    /// exclusions) without a restart.
+    fn render_settings(&mut self, ctx: &egui::Context) {
+        let mut save = false;
+        let mut probe = false;
+        let mut cancel = false;
+        let mut reset_hotkey = false;
+        let mut pick_purpose: Option<picker::Purpose> = None;
+        egui::Window::new("设置")
+            .id(egui::Id::new("settings"))
+            .collapsible(false)
+            .resizable(false)
+            .default_size([430.0, 430.0])
+            .open(&mut self.settings_open)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong("全局快捷键");
+                    let text = &mut self.settings.hotkey;
+                    let edit = egui::TextEdit::singleline(text)
+                        .hint_text("ctrl+alt+space")
+                        .desired_width(160.0);
+                    let resp = ui.add(edit);
+                    if self.hotkey_capture {
+                        resp.request_focus();
+                        if resp.lost_focus() {
+                            self.hotkey_capture = false;
+                        }
+                    }
+                    if ui.button("捕获").clicked() {
+                        self.hotkey_capture = true;
+                        self.hotkey_note.clear();
+                    }
+                    if ui.button("恢复默认").clicked() {
+                        reset_hotkey = true;
+                    }
+                });
+                if self.hotkey_capture {
+                    ui.label("按下新的组合键（Esc 取消）…");
+                    views::hint_label(ui, &self.hotkey_note, true);
+                } else if !self.hotkey_note.is_empty() {
+                    views::hint_label(ui, &self.hotkey_note, true);
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("Duplicate 悬停展开延时");
+                    let mut ms = self.settings.duplicate_hover_ms.unwrap_or(0);
+                    let labels = [
+                        ("关闭", 0u64),
+                        ("0.5s", 500),
+                        ("1.0s", 1_000),
+                        ("1.5s", 1_500),
+                        ("2.0s", 2_000),
+                        ("3.0s", 3_000),
+                    ];
+                    for (label, value) in labels {
+                        if ui
+                            .selectable_label(
+                                self.settings.duplicate_hover_ms == Some(value),
+                                label,
+                            )
+                            .clicked()
+                        {
+                            ms = value;
+                        }
+                    }
+                    let enabled = ms != 0;
+                    self.settings.duplicate_hover_ms = if enabled { Some(ms) } else { None };
+                });
+                let effective = match self.dupgate.hover().millis() {
+                    Some(dwell) => format!("{dwell}ms"),
+                    None => "关闭".to_owned(),
+                };
+                views::hint_label(ui, &format!("当前生效: {effective}（保存后应用）"), true);
+                ui.separator();
+                ui.label("排除位置（每行一个路径）");
+                let mut excludes = self.settings.exclude_dirs.join("\n");
+                egui::ScrollArea::vertical()
+                    .max_height(90.0)
+                    .show(ui, |ui| {
+                        let edit = egui::TextEdit::multiline(&mut excludes)
+                            .desired_rows(4)
+                            .desired_width(390.0);
+                        ui.add(edit);
+                    });
+                if excludes != self.settings.exclude_dirs.join("\n") {
+                    self.settings.exclude_dirs =
+                        excludes.split('\n').map(|s| s.to_owned()).collect();
+                }
+                views::hint_label(
+                    ui,
+                    &format!(
+                        "当前生效 {}/{} 条（保存后应用）",
+                        self.exclusions.len(),
+                        exclude::MAX_RULES
+                    ),
+                    true,
+                );
+                ui.horizontal(|ui| {
+                    let pick = ui.add_enabled(
+                        !self.folder_picker.is_busy(),
+                        egui::Button::new(PICK_BUTTON),
+                    );
+                    if pick.clicked() {
+                        pick_purpose = Some(picker::Purpose::ExcludeDir);
+                    }
+                    if !picker::Picker::supported() {
+                        // "\u{76f4}\u{63a5}\u{7c98}\u{8d34}\u{8def}\u{5f84}" = paste a path directly
+                        ui.label("\u{76f4}\u{63a5}\u{7c98}\u{8d34}\u{8def}\u{5f84}");
+                    }
+                });
+                if self.picker_note_for == Some(picker::Purpose::ExcludeDir)
+                    && !self.picker_note.is_empty()
+                {
+                    views::hint_label(ui, &self.picker_note, true);
+                }
+
+                for rule in self.exclusions.rules() {
+                    let covered = self.roots.iter().any(|root| {
+                        self.exclusions
+                            .rule_under_root(&rule, std::path::Path::new(&root.path))
+                    });
+                    let text = rule.display().to_string();
+                    if covered {
+                        views::hint_label(ui, &format!("· {text}"), true);
+                    } else {
+                        views::hint_label(ui, &format!("· {text} — 不在任何已配置位置下"), false);
+                    }
+                }
+                ui.separator();
+                ui.label("终端");
+                let pref_labels: [(&str, &str); 3] = [
+                    ("system", "系统默认"),
+                    ("windows-terminal", "Windows Terminal"),
+                    ("custom", "自定义命令"),
+                ];
+                let mut kind = self.settings.terminal.kind_tag().to_owned();
+                for (tag, label) in pref_labels {
+                    if ui.selectable_label(kind == tag, label).clicked() {
+                        kind = tag.to_owned();
+                    }
+                }
+                if kind == "custom" {
+                    let mut cmd = self.settings.terminal.command().to_owned();
+                    if ui
+                        .add(egui::TextEdit::singleline(&mut cmd).desired_width(390.0))
+                        .changed()
+                    {
+                        self.settings.terminal = settings::TerminalPref::Custom(cmd);
+                    }
+                }
+                self.settings.terminal =
+                    settings::TerminalPref::from_parts(&kind, self.settings.terminal.command());
+                views::hint_label(ui, &self.settings.terminal.label(), true);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("探测系统右键菜单项 (S82)").clicked() {
+                        probe = true;
+                    }
+                    if !self.verb_report.is_empty() && ui.button("清除").clicked() {
+                        self.verb_report.clear();
+                        self.verbs_probe = None;
+                    }
+                });
+                egui::ScrollArea::vertical()
+                    .max_height(110.0)
+                    .show(ui, |ui| {
+                        for line in self.verb_report.clone() {
+                            views::hint_label(ui, &line, true);
+                        }
+                    });
+                ui.separator();
+                ui.collapsing("平台能力 (S80)", |ui| {
+                    for (tag, enabled, note) in shell::capability_notes() {
+                        let mark = if enabled { "✓" } else { "✗" };
+                        ui.horizontal(|ui| {
+                            ui.label(mark);
+                            ui.label(format!("{tag} — {note}"));
+                        });
+                    }
+                });
+                ui.separator();
+                ui.checkbox(&mut self.settings.clear_on_summon, "每次唤起清空上次 query");
+                ui.checkbox(&mut self.settings.reduced_motion, "减少动画（直接展开）");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("保存").clicked() {
+                        save = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if probe {
+            self.start_verb_probe();
+        }
+        if reset_hotkey {
+            self.restore_default_hotkey();
+        }
+        if cancel {
+            self.settings_open = false;
+            self.close_menu();
+        } else if save {
+            self.persist_settings();
+            self.settings_open = false;
+            self.close_menu();
+            self.egui_ctx.request_repaint();
+        }
+        if let Some(purpose) = pick_purpose {
+            self.start_pick(purpose);
+        }
+    }
+
     fn render_sources(&mut self, ctx: &egui::Context) {
         let mut remove: Option<i64> = None;
         let mut toggle: Option<(i64, bool)> = None;
         let mut control: Option<IndexAction> = None;
+        let mut pick_purpose: Option<picker::Purpose> = None;
         egui::Window::new("来源 / Sources")
             .id(egui::Id::new("sources"))
             .collapsible(false)
@@ -1591,21 +3755,37 @@ impl App {
                     });
                 ui.separator();
                 ui.horizontal(|ui| {
-                    ui.label("添加来源:");
+                    ui.label("\u{6dfb}\u{52a0}\u{6765}\u{6e90}:");
                     let edit = egui::TextEdit::singleline(&mut self.add_root_input)
                         .hint_text("E:\\path\\to\\folder")
-                        .desired_width(280.0);
+                        .desired_width(200.0);
                     let resp = ui.add(edit);
                     let submit = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if ui.button("添加").clicked() || submit {
+                    if ui.button("\u{6dfb}\u{52a0}").clicked() || submit {
                         let root = self.add_root_input.trim().to_owned();
                         if !root.is_empty() {
-                            let label = root.rsplit(['\\', '/']).next().unwrap_or("").to_owned();
+                            let label = picker::leaf_label(std::path::Path::new(&root));
                             self.send_aux(Pending::AddRoot, Request::AddRoot { root, label });
                             self.add_root_input.clear();
                         }
                     }
+                    let pick = ui.add_enabled(
+                        !self.folder_picker.is_busy(),
+                        egui::Button::new(PICK_BUTTON),
+                    );
+                    if pick.clicked() {
+                        pick_purpose = Some(picker::Purpose::ScanRoot);
+                    }
                 });
+                if !picker::Picker::supported() {
+                    views::hint_label(ui, PICK_UNSUPPORTED_HINT, false);
+                }
+                if self.picker_note_for == Some(picker::Purpose::ScanRoot)
+                    && !self.picker_note.is_empty()
+                {
+                    views::hint_label(ui, &self.picker_note, true);
+                }
+
                 ui.separator();
                 ui.horizontal(|ui| {
                     if ui.button("暂停索引").clicked() {
@@ -1625,6 +3805,11 @@ impl App {
                 ui.add_space(4.0);
                 views::hint_label(ui, "删除来源只移除索引，不删除原始文件", true);
             });
+        // SS26: the native picker is modal, so it starts only after the
+        // sources closure released its borrow of `self`.
+        if let Some(purpose) = pick_purpose {
+            self.start_pick(purpose);
+        }
         if let Some(id) = remove {
             self.send_aux(Pending::RemoveRoot { id }, Request::RemoveRoot { id });
         }
@@ -1716,33 +3901,86 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // While hidden eframe skips the UI pass but still calls `logic`; if
-        // we kept scheduling fixed-cadence repaints here the invisible window
-        // would wake ~33-50x/s. Instead drain IPC/sys only, and rely on the
-        // tray/hotkey bridges (which wake us via `request_repaint`) to resume.
+    /// Feeds the WinAPI harness's synthetic pointer moves into the frame.
+    ///
+    /// The only hook that runs before egui consumes the input. Injecting an
+    /// egui event (instead of a posted `WM_MOUSEMOVE`) is what lets the
+    /// harness hover rows without touching the real cursor; while the window
+    /// is hidden we stay out of the way entirely, so the harness can never
+    /// make an invisible window repaint.
+    #[cfg(windows)]
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         if self.is_hidden(ctx) {
-            self.pump_sys();
-            self.pump_ipc();
             return;
         }
-        self.pump(ctx);
-        if self.workspace == Workspace::Launcher {
-            self.drive_launcher_geometry(ctx);
+        winapi::inject_pointer_events(ctx, raw_input);
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // Timing only exists for the harness: an uninstrumented build must not
+        // pay two `Instant::now()` per pass in the hot path (AGENTS.md section 33).
+        if !self.smoke_mode {
+            self.logic_inner(ctx, frame);
+            return;
         }
-        if self.query_in_flight() {
-            ctx.request_repaint_after(Duration::from_millis(20));
+        if let Some(gap_us) = paint_gap_charge(UI_EXIT_US.load(Ordering::Relaxed), clock_micros()) {
+            PAINT_GAP_LAST_US.store(gap_us, Ordering::Relaxed);
         }
-        if self.thumbs_busy() {
-            ctx.request_repaint_after(THUMB_POLL);
-        }
-        if self.backend_down {
-            ctx.request_repaint_after(RECONNECT_POLL);
-            self.reconnect_probe();
+        let started = Instant::now();
+        self.logic_inner(ctx, frame);
+        let elapsed = started.elapsed().as_millis();
+        let elapsed = usize::try_from(elapsed).unwrap_or(usize::MAX);
+        if elapsed > self.pass_worst_ms {
+            self.pass_worst_ms = elapsed;
         }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // 场景 T (doc §86): a hidden launcher must not run the UI at all.
+        // eframe 0.36 does not know that: `ViewportInfo::visible()` only folds
+        // `minimized`/`occluded`, never our own `ViewportCommand::Visible(false)`,
+        // so eframe's "skip the pass while invisible" branch never fires and it
+        // keeps handing us a full pass at its 100 ms invisible-window cadence
+        // (FRAMEWORK_NOTES.md). The guard therefore has to live here: build
+        // nothing and above all request no further repaint - that is what lets
+        // the event loop go back to sleep.
+        if self.is_hidden(ui.ctx()) {
+            UI_HIDDEN_PASSES.fetch_add(1, Ordering::Relaxed);
+            // Scenario T wants the cause and not only the count: whatever woke a
+            // hidden window leaves one bounded trace before the pass is dropped
+            // on the floor.
+            #[cfg(windows)]
+            {
+                let app_armed = take_pending_arm();
+                ui.input(|input| winapi::note_hidden_pass_wake(&input.events, app_armed));
+            }
+            return;
+        }
+        // One pass per painted frame (scenario T asserts this stays frozen
+        // while hidden) is counted in UI_PASS_FRAMES, not in the title:
+        // "no repaint loop" (doc 场景 T / 决策 20).
+        UI_PASS_FRAMES.fetch_add(1, Ordering::Relaxed);
+        let built_at = self.smoke_mode.then(clock_micros);
+        // The rows stage has to be the painted frame and not the frame that
+        // received the batch: doc 4 budgets what the user can actually see, and
+        // a late repaint only shows up here. Every condition in
+        // [`rows_mark_armed`] is one way this stage could otherwise answer for a
+        // different keystroke than the one under test.
+        note_latency_first(
+            &LAT_ROWS,
+            rows_mark_armed(
+                self.smoke_mode,
+                self.runner.generation(),
+                !self.runner.is_empty(),
+                LAT_DISPATCH.load(Ordering::Relaxed),
+                LAT_GENERATION.load(Ordering::Relaxed),
+                LAT_TRACK.load(Ordering::Relaxed),
+            ),
+        );
+        // Publish the focus gate on the band: doc 13.4 cancels the hover dwell
+        // while the window is unfocused, so a harness run that never got the
+        // real focus must be able to say so instead of blaming the timer.
+        self.window_focused = ui.input(|input| input.focused);
         // Close-to-tray (§38D.5): X hides instead of quitting; the tray
         // Quit menu is the only real exit.
         if ui.input(|i| i.viewport().close_requested()) && !self.quit_requested {
@@ -1759,5 +3997,452 @@ impl eframe::App for App {
         }
         self.maybe_dispatch_search();
         self.update_title();
+        if let Some(built_at) = built_at {
+            let (build_us, exit_us) = ui_build_charge(built_at, clock_micros());
+            UI_BUILD_LAST_US.store(build_us, Ordering::Relaxed);
+            UI_EXIT_US.store(exit_us, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EmptyStateContext, IndexStatus, empty_state_context_for, empty_state_text};
+
+    use super::{
+        LAT_GENERATION, PAINT_GAP_LAST_US, UI_BUILD_LAST_US, UI_EXIT_US, dispatch_generation,
+        paint_gap_charge, ui_build_charge,
+    };
+    use super::{SEARCH_COALESCE, coalesce_deadline};
+    #[cfg(windows)]
+    use super::{clear_pending_arms, note_repaint_arm, take_pending_arm};
+    #[cfg(windows)]
+    use super::{micros_to_ms, paint_gap_last_ms, ui_build_last_ms};
+
+    #[test]
+    #[cfg(windows)]
+    fn micros_to_ms_keeps_zero_reserved_for_unmeasured() {
+        assert_eq!(micros_to_ms(0), None);
+        assert_eq!(micros_to_ms(999), Some(0));
+        assert_eq!(micros_to_ms(1_000), Some(1));
+        assert_eq!(micros_to_ms(u64::MAX), Some(u64::MAX as u128 / 1_000));
+    }
+
+    #[test]
+    fn dispatch_generation_reports_the_last_stamped_query() {
+        // `0` is the sentinel for "no dispatch since the process started", and
+        // query generations start at 1, so a stale band can never look settled.
+        let seen = dispatch_generation();
+        LAT_GENERATION.store(4_243, Ordering::Relaxed);
+        assert_eq!(dispatch_generation(), 4_243);
+        LAT_GENERATION.store(seen, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn ui_build_charge_never_runs_backwards() {
+        assert_eq!(ui_build_charge(10, 45), (35, 45));
+        // A clock that cannot go backwards is an invariant of `clock_micros`,
+        // but the charge is the one place a stale stamp could underflow.
+        assert_eq!(ui_build_charge(50, 20), (0, 20));
+    }
+
+    #[test]
+    fn paint_gap_charge_needs_a_previous_ui_exit() {
+        assert_eq!(paint_gap_charge(0, 500), None);
+        assert_eq!(paint_gap_charge(400, 500), Some(100));
+        assert_eq!(paint_gap_charge(600, 500), Some(0));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn frame_phase_readers_report_the_stored_counters() {
+        UI_BUILD_LAST_US.store(2_500, Ordering::Relaxed);
+        UI_EXIT_US.store(9_000, Ordering::Relaxed);
+        PAINT_GAP_LAST_US.store(0, Ordering::Relaxed);
+        assert_eq!(ui_build_last_ms(), Some(2));
+        assert_eq!(paint_gap_last_ms(), None);
+        UI_BUILD_LAST_US.store(0, Ordering::Relaxed);
+        UI_EXIT_US.store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn take_pending_arm_consumes_one_token_per_hidden_pass() {
+        clear_pending_arms();
+        assert!(
+            !take_pending_arm(),
+            "an idle app must not claim a hidden pass"
+        );
+        note_repaint_arm();
+        assert!(take_pending_arm(), "the arm the app just made is its own");
+        assert!(!take_pending_arm(), "one hidden pass claims one token");
+        note_repaint_arm();
+        note_repaint_arm();
+        clear_pending_arms();
+        assert!(
+            !take_pending_arm(),
+            "a measurement window starts with no arm debt"
+        );
+    }
+
+    #[test]
+    fn coalesce_deadline_without_a_window_arms_the_full_budget() {
+        let now = std::time::Instant::now();
+        assert_eq!(coalesce_deadline(now, None), now + SEARCH_COALESCE);
+    }
+
+    #[test]
+    fn coalesce_deadline_keeps_a_live_window_so_typing_cannot_starve_it() {
+        // The whole point of arming at the first dirty mark: a keystroke inside
+        // the window must not extend it, or a fast typist would never dispatch.
+        let now = std::time::Instant::now();
+        let armed = now + SEARCH_COALESCE;
+        let later = now + std::time::Duration::from_millis(1);
+        assert_eq!(coalesce_deadline(later, Some(armed)), armed);
+    }
+
+    #[test]
+    fn coalesce_deadline_at_the_exact_boundary_starts_a_fresh_window() {
+        // Boundary point: `until == now` is already dispatchable, so the next
+        // keystroke gets a whole budget instead of a zero-length window.
+        let now = std::time::Instant::now();
+        assert_eq!(coalesce_deadline(now, Some(now)), now + SEARCH_COALESCE);
+    }
+
+    #[test]
+    fn coalesce_deadline_after_an_expired_window_starts_a_fresh_budget() {
+        let now = std::time::Instant::now();
+        let stale = now - SEARCH_COALESCE;
+        assert_eq!(coalesce_deadline(now, Some(stale)), now + SEARCH_COALESCE);
+    }
+
+    fn root_status(id: i64, offline: bool) -> ps_ipc::RootStatus {
+        ps_ipc::RootStatus {
+            id,
+            path: format!("R:\\{id}"),
+            enabled: true,
+            needs_reconcile: false,
+            indexed_files: 1,
+            watcher_alive: true,
+            permission_denied_skipped: 0,
+            hash_reuses: 0,
+            hash_computes: 0,
+            offline,
+            offline_since_ms: if offline { 4_000 } else { 0 },
+        }
+    }
+
+    fn index_status(roots: Vec<ps_ipc::RootStatus>, paused: bool, pending: u64) -> IndexStatus {
+        IndexStatus {
+            roots,
+            object_docs: 10,
+            content_docs: 4,
+            pending_changes: pending,
+            paused,
+            heavy_pending: 0,
+            object_generation: 1,
+            content_generation: 1,
+        }
+    }
+
+    #[test]
+    fn empty_launcher_names_the_backend_restart_first() {
+        let ctx = EmptyStateContext {
+            backend_down: true,
+            in_flight: true,
+            offline_roots: 3,
+            paused: true,
+            warming: true,
+        };
+        assert_eq!(empty_state_text(ctx), "搜索后端正在重启，请稍候");
+    }
+
+    #[test]
+    fn empty_launcher_reports_an_in_flight_search_before_diagnoses() {
+        let ctx = EmptyStateContext {
+            in_flight: true,
+            offline_roots: 2,
+            paused: true,
+            warming: true,
+            ..EmptyStateContext::default()
+        };
+        assert_eq!(empty_state_text(ctx), "正在搜索…");
+    }
+
+    #[test]
+    fn empty_launcher_blames_an_offline_source_before_the_index() {
+        let ctx = EmptyStateContext {
+            offline_roots: 1,
+            paused: true,
+            warming: true,
+            ..EmptyStateContext::default()
+        };
+        assert_eq!(empty_state_text(ctx), "来源当前不可用，结果可能不完整");
+    }
+
+    #[test]
+    fn paused_index_reads_differently_from_a_warming_index() {
+        let paused = empty_state_text(EmptyStateContext {
+            paused: true,
+            ..EmptyStateContext::default()
+        });
+        let warming = empty_state_text(EmptyStateContext {
+            warming: true,
+            ..EmptyStateContext::default()
+        });
+        assert_eq!(paused, "索引已暂停，结果可能不完整");
+        assert_eq!(warming, "索引仍在完善，结果可能不完整");
+        assert_ne!(paused, warming);
+    }
+
+    #[test]
+    fn only_a_settled_online_query_may_say_no_match() {
+        assert_eq!(
+            empty_state_text(EmptyStateContext::default()),
+            "没有匹配内容"
+        );
+    }
+
+    #[test]
+    fn missing_index_status_is_not_reported_as_warming() {
+        let ctx = empty_state_context_for(false, false, None);
+        assert_eq!(
+            ctx,
+            EmptyStateContext {
+                backend_down: false,
+                in_flight: false,
+                ..EmptyStateContext::default()
+            }
+        );
+        assert!(
+            empty_state_context_for(true, true, None).backend_down,
+            "a dead backend must stay the headline even with no status"
+        );
+    }
+
+    #[test]
+    fn offline_roots_are_counted_and_heavy_work_counts_as_warming() {
+        let one_offline = index_status(vec![root_status(1, true), root_status(2, false)], false, 0);
+        let ctx = empty_state_context_for(false, false, Some(&one_offline));
+        assert_eq!(
+            (ctx.offline_roots, ctx.warming, ctx.paused),
+            (1, false, false)
+        );
+
+        let heavy = IndexStatus {
+            heavy_pending: 7,
+            ..one_offline.clone()
+        };
+        let ctx = empty_state_context_for(false, false, Some(&heavy));
+        assert!(ctx.warming, "a full heavy queue means incomplete results");
+
+        let paused_pending = index_status(vec![root_status(1, false)], true, 9);
+        let ctx = empty_state_context_for(false, false, Some(&paused_pending));
+        assert!(ctx.paused);
+        assert!(
+            !ctx.warming,
+            "a paused index must not be reported as still warming"
+        );
+
+        let pending = index_status(vec![], false, 3);
+        assert!(empty_state_context_for(false, false, Some(&pending)).warming);
+    }
+
+    use super::{
+        Ordering, UI_HIDDEN_PASSES, UI_PASS_FRAMES, WAKE_BRIDGE_PINGS, frame_plan, frame_rows,
+        frame_top, note_frame_lines, ui_hidden_passes, ui_pass_frames, wake_bridge_pings,
+    };
+    use super::{driver_labels, drv};
+
+    #[test]
+    fn harness_probes_see_every_tick_the_gui_makes() {
+        // The scenarios read these counters inside the process; they are the
+        // replacement for the frame slots that used to live in the window title,
+        // so the accessors have to observe each tick.
+        let frames = UI_PASS_FRAMES.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(ui_pass_frames(), frames + 1);
+        let hidden = UI_HIDDEN_PASSES.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(ui_hidden_passes(), hidden + 1);
+        let pings = WAKE_BRIDGE_PINGS.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(wake_bridge_pings(), pings + 1);
+    }
+    #[test]
+    fn frame_line_probe_records_the_last_virtualized_frame() {
+        // Scenario SC compares these across posted wheel messages, so a store
+        // has to be visible to a reader on another thread immediately.
+        note_frame_lines(7, 41, 128);
+        assert_eq!(frame_rows(), 7);
+        assert_eq!(frame_top(), 41);
+        assert_eq!(frame_plan(), 128);
+        note_frame_lines(0, 0, 0);
+        assert_eq!((frame_rows(), frame_top(), frame_plan()), (0, 0, 0));
+    }
+
+    use super::note_latency_first;
+    use super::rows_mark_armed;
+    use super::{
+        AtomicU64, LatencyMarks, clock_micros, latency_marks, latency_reset, note_latency,
+    };
+    use super::{LAT_DISPATCH, LAT_ROWS};
+
+    #[test]
+    fn clock_micros_never_runs_backwards() {
+        // Both ends of a latency measurement read this one clock, so a backwards
+        // read would surface as a negative stage and be silently dropped as
+        // stale - the harness would then under-report instead of fail.
+        let mut previous = clock_micros();
+        for _ in 0..64 {
+            let now = clock_micros();
+            assert!(now >= previous, "clock went backwards: {previous} -> {now}");
+            previous = now;
+        }
+    }
+
+    #[test]
+    fn note_latency_stamps_only_in_smoke_mode() {
+        // The production path pays one branch and nothing else: no clock read,
+        // no store (AGENTS.md section 33).
+        let slot = AtomicU64::new(0);
+        note_latency(&slot, false);
+        assert_eq!(slot.load(Ordering::Relaxed), 0);
+        note_latency(&slot, true);
+        assert!(slot.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn note_latency_first_keeps_the_earliest_stamp_only() {
+        // A stage that a later publish could overwrite stops being the moment the
+        // harness waited for, and outside smoke mode nothing is written at all.
+        let slot = AtomicU64::new(0);
+        note_latency_first(&slot, false);
+        assert_eq!(slot.load(Ordering::Relaxed), 0);
+        note_latency_first(&slot, true);
+        let first = slot.load(Ordering::Relaxed);
+        assert!(first > 0);
+        note_latency_first(&slot, true);
+        assert_eq!(slot.load(Ordering::Relaxed), first);
+    }
+
+    #[test]
+    fn latency_clock_round_trips_and_resets() {
+        // The harness order is reset, anchor, dispatch, paint, read. A stage that
+        // survived the reset would be read as part of this sample and reported as
+        // an impossibly fast stage, so reset has to clear all four.
+        latency_reset(0);
+        assert_eq!(
+            latency_marks(),
+            LatencyMarks {
+                dispatch: 0,
+                first_frame: 0,
+                rows: 0,
+                title: 0,
+            }
+        );
+        note_latency(&LAT_DISPATCH, true);
+        note_latency(&LAT_ROWS, true);
+        let marks = latency_marks();
+        assert!(marks.dispatch > 0);
+        assert!(marks.rows >= marks.dispatch);
+        // Untouched stages stay zero: zero is the "not reached" sentinel the
+        // harness turns into None rather than a millisecond figure.
+        assert_eq!((marks.first_frame, marks.title), (0, 0));
+        latency_reset(0);
+        assert_eq!(
+            latency_marks(),
+            LatencyMarks {
+                dispatch: 0,
+                first_frame: 0,
+                rows: 0,
+                title: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn rows_mark_needs_an_open_clock_and_rows_on_screen() {
+        // The four cheap gates first: outside smoke mode nothing is written, an
+        // empty answer is not a batch, and a closed clock or an undispatched
+        // query cannot own a stage.
+        assert!(!rows_mark_armed(false, 7, true, 9, 7, 0));
+        assert!(!rows_mark_armed(true, 7, false, 9, 7, 0));
+        assert!(!rows_mark_armed(true, 7, true, 0, 7, 0));
+        assert!(!rows_mark_armed(true, 7, true, 9, 0, 0));
+        assert!(rows_mark_armed(true, 7, true, 9, 7, 0));
+    }
+
+    #[test]
+    fn rows_mark_refuses_a_generation_that_is_not_the_one_on_screen() {
+        // A batch from an older generation is dropped by contract (doc 9.4), but
+        // the fused repaint of a *prefix* still belongs to the prefix: it must not
+        // claim the settled query's stage, so the shown generation has to equal the
+        // published one.
+        assert!(!rows_mark_armed(true, 6, true, 9, 7, 0));
+        assert!(rows_mark_armed(true, 7, true, 9, 7, 0));
+    }
+
+    #[test]
+    fn rows_mark_refuses_a_generation_the_harness_already_saw_answered() {
+        // This is the exact contamination #19 found: the clock is armed after the
+        // prefix has answered (tracked == prefix generation), and the prefix's
+        // second painted pass lands behind the arm. Only a strictly newer dispatch
+        // may claim the stage, otherwise the batch stage reports a keystroke that
+        // has not even been dispatched yet.
+        assert!(!rows_mark_armed(true, 7, true, 9, 7, 7));
+        assert!(!rows_mark_armed(true, 7, true, 9, 7, 8));
+        assert!(rows_mark_armed(true, 8, true, 9, 8, 7));
+    }
+
+    #[test]
+    fn no_driver_bits_decodes_to_no_labels() {
+        assert!(driver_labels(0).is_empty());
+    }
+
+    #[test]
+    fn every_driver_bit_has_its_own_label_and_bits_are_distinct() {
+        let bits = [
+            drv::DUP_DUE,
+            drv::DUP_TIMER,
+            drv::SHELL_BUSY,
+            drv::VERBS_PENDING,
+            drv::PICKER_BUSY,
+            drv::QUERY_IN_FLIGHT,
+            drv::THUMBS_BUSY,
+            drv::BACKEND_DOWN,
+            drv::REVEAL,
+        ];
+        let mut seen: Vec<&str> = Vec::new();
+        for bit in bits {
+            assert_eq!(bit.count_ones(), 1, "a driver bit must be a single bit");
+            let labels = driver_labels(bit);
+            assert_eq!(labels.len(), 1, "each bit needs exactly one label");
+            assert!(!labels[0].is_empty(), "labels cannot be empty");
+            assert!(
+                !seen.contains(&labels[0]),
+                "label {} collides with another driver",
+                labels[0]
+            );
+            seen.push(labels[0]);
+            assert_eq!(drv::ALL & bit, bit, "ALL must cover every driver bit");
+        }
+        assert_eq!(seen.len(), 9);
+    }
+
+    #[test]
+    fn combined_bits_decode_in_bit_order() {
+        let combined = drv::DUP_DUE | drv::THUMBS_BUSY | drv::BACKEND_DOWN;
+        assert_eq!(
+            driver_labels(combined),
+            vec!["dup-due", "thumbs", "reconnect"]
+        );
+    }
+
+    #[test]
+    fn unknown_bits_collapse_to_one_question_mark() {
+        // A mask that was never filled in must not read as "no driver".
+        assert_eq!(driver_labels(!drv::ALL), vec!["?"]);
+        assert_eq!(
+            driver_labels(drv::THUMBS_BUSY | (1 << 30)),
+            vec!["thumbs", "?"]
+        );
     }
 }

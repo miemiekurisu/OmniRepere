@@ -191,23 +191,121 @@ impl IndexService {
     }
 }
 
+/// Duplicate-plane publication cadence. One pass reads every group row, so it
+/// runs on a far slower clock than the ingest tick and only when the group
+/// plane actually moved.
+const DUP_PUBLISH_INTERVAL: Duration = Duration::from_secs(10);
+
 fn maintenance_loop(engine: Arc<crate::Engine>, config: IndexServiceConfig, stop: Arc<AtomicBool>) {
+    let mut dup_clock: Option<std::time::Instant> = None;
+    // Watcher-attach retries are clocked relative to the loop start so the
+    // gate is a plain integer comparison (deterministic, unit-testable).
+    let loop_started = std::time::Instant::now();
+    let mut attach_clock: HashMap<u64, u64> = HashMap::new();
     loop {
         if stop.load(Ordering::SeqCst) {
             return;
         }
         if !engine.is_paused() {
-            registry_step(&engine, &config);
+            let now_ms = u64::try_from(loop_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            registry_step(&engine, &config, &mut attach_clock, now_ms);
             tick_step(&engine);
+            dup_plane_step(&engine, &mut dup_clock);
         }
         std::thread::sleep(config.tick);
     }
 }
 
+/// Publishes the duplicate plane at most once per [`DUP_PUBLISH_INTERVAL`],
+/// and only when the group plane moved (the engine itself decides that).
+/// Failures are warn-and-retry on the next interval: the query mirror degrades
+/// to "no known duplicates", never to a wrong answer.
+fn dup_plane_step(engine: &Arc<crate::Engine>, clock: &mut Option<std::time::Instant>) {
+    if clock.is_some_and(|at| at.elapsed() < DUP_PUBLISH_INTERVAL) {
+        return;
+    }
+    if let Err(e) = engine.publish_dup_plane() {
+        tracing::warn!(error = %e, "duplicate plane publication deferred");
+    }
+    // Both outcomes re-arm the clock, so a persistent failure cannot turn into
+    // a full-plane scan every tick.
+    *clock = Some(std::time::Instant::now());
+}
+
+/// First watcher-attach retry delay for a root that degraded.
+const ATTACH_RETRY_FIRST_MS: u64 = 5_000;
+/// Cap for the watcher-attach retry backoff (bounded, AGENTS.md §1).
+const ATTACH_RETRY_MAX_MS: u64 = 300_000;
+/// Hard bound on the per-root attach retry clock (one entry per enabled root;
+/// the step prunes gone/disabled roots and evicts at this cap).
+const ATTACH_RETRY_ROOT_CAP: usize = 4096;
+
+/// Backoff (ms) before the next attach retry for a root that already failed
+/// `attempts` times: 5 s, then doubling up to [`ATTACH_RETRY_MAX_MS`]. The
+/// shift is clamped *before* the multiply so any attempt count stays finite.
+fn attach_retry_backoff_ms(attempts: u32) -> u64 {
+    let shift = attempts.saturating_sub(1).min(16);
+    ATTACH_RETRY_FIRST_MS
+        .saturating_mul(1_u64 << shift)
+        .min(ATTACH_RETRY_MAX_MS)
+}
+
+/// Decides whether `root_id` may dispatch another watcher attach now, arming
+/// the next due stamp when it may: 5 s, then 10 s, 20 s … up to the cap.
+/// `now_ms` is milliseconds since the maintenance loop started; the clock holds
+/// at most [`ATTACH_RETRY_ROOT_CAP`] entries and evicts the soonest-due one
+/// beyond it.
+fn attach_retry_due(
+    clock: &mut HashMap<u64, u64>,
+    root_id: u64,
+    attempts: u32,
+    now_ms: u64,
+) -> bool {
+    let step_ms = attach_retry_backoff_ms(attempts);
+    match clock.get(&root_id).copied() {
+        // First time the loop sees this root degraded: arm a full window and
+        // wait, so the first retry is not on the very next tick.
+        None => {
+            arm_attach_retry(clock, root_id, now_ms, step_ms);
+            false
+        }
+        Some(due) if now_ms < due => false,
+        Some(_) => {
+            // This call dispatches one more attempt, so the next window is
+            // already sized for attempt `attempts + 1` (5 s, 10 s, 20 s …).
+            let next = attach_retry_backoff_ms(attempts.saturating_add(1));
+            arm_attach_retry(clock, root_id, now_ms, next);
+            true
+        }
+    }
+}
+
+/// Records the next due stamp for one root, keeping the clock bounded by
+/// [`ATTACH_RETRY_ROOT_CAP`] (beyond it, one of the soonest-due entries makes
+/// room, so every root still gets periodic service).
+fn arm_attach_retry(clock: &mut HashMap<u64, u64>, root_id: u64, now_ms: u64, step_ms: u64) {
+    if clock.len() >= ATTACH_RETRY_ROOT_CAP
+        && !clock.contains_key(&root_id)
+        && let Some(soonest) = clock
+            .iter()
+            .min_by_key(|(_, due)| **due)
+            .map(|(key, _)| *key)
+    {
+        clock.remove(&soonest);
+    }
+    clock.insert(root_id, now_ms.saturating_add(step_ms));
+}
+
 /// Brings business truth (enabled roots) and the engine registry in line:
 /// register missing enabled roots, unregister those gone or disabled.
-/// Registration failures are bounded retries (next tick), never panics.
-fn registry_step(engine: &Arc<crate::Engine>, config: &IndexServiceConfig) {
+/// Registration failures are bounded retries on a doubling backoff, never
+/// panics and never one full watcher restart per tick.
+fn registry_step(
+    engine: &Arc<crate::Engine>,
+    config: &IndexServiceConfig,
+    attach_clock: &mut HashMap<u64, u64>,
+    now_ms: u64,
+) {
     let roots = match engine.list_roots() {
         Ok(roots) => roots,
         Err(e) => {
@@ -231,7 +329,17 @@ fn registry_step(engine: &Arc<crate::Engine>, config: &IndexServiceConfig) {
             tracing::warn!(root = root_id, error = %e, "unregister failed");
         }
     }
+    attach_clock.retain(|root_id, _| wanted.contains_key(root_id));
     for (root_id, path) in wanted {
+        if let Some(attach) = engine.root_attach(root_id)
+            && attach.phase == crate::AttachPhase::Degraded
+            && !attach_retry_due(attach_clock, root_id, attach.attempts, now_ms)
+        {
+            // Degraded and still inside the backoff window: keep indexing from
+            // the scan (`tick_step`) without touching the filesystem again.
+            continue;
+        }
+        engine.retry_root_attach(root_id);
         if let Err(e) = engine.register_root(
             root_id,
             std::path::PathBuf::from(&path),
@@ -321,6 +429,104 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
+
+    fn wait_attach(
+        engine: &Arc<Engine>,
+        root_id: u64,
+        want: crate::AttachPhase,
+    ) -> crate::RootAttach {
+        for _ in 0..240 {
+            if let Some(attach) = engine.root_attach(root_id)
+                && attach.phase == want
+            {
+                return attach;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!(
+            "root {root_id} never reached attach phase {want:?} (last: {:?})",
+            engine.root_attach(root_id)
+        );
+    }
+
+    #[test]
+    fn attach_retry_backoff_doubles_then_caps_without_overflow() {
+        assert_eq!(attach_retry_backoff_ms(0), ATTACH_RETRY_FIRST_MS);
+        assert_eq!(attach_retry_backoff_ms(1), 5_000);
+        assert_eq!(attach_retry_backoff_ms(2), 10_000);
+        assert_eq!(attach_retry_backoff_ms(4), 40_000);
+        assert_eq!(attach_retry_backoff_ms(9), 300_000);
+        assert_eq!(attach_retry_backoff_ms(64), ATTACH_RETRY_MAX_MS);
+        assert_eq!(attach_retry_backoff_ms(u32::MAX), ATTACH_RETRY_MAX_MS);
+    }
+
+    #[test]
+    fn attach_retry_due_waits_a_full_window_then_doubles() {
+        let mut clock: HashMap<u64, u64> = HashMap::new();
+        // First sight arms a window instead of dispatching on the next tick.
+        assert!(!attach_retry_due(&mut clock, 7, 1, 0));
+        assert!(!attach_retry_due(&mut clock, 7, 1, 4_999));
+        assert!(attach_retry_due(&mut clock, 7, 1, 5_000));
+        assert!(!attach_retry_due(&mut clock, 7, 2, 14_999));
+        assert!(attach_retry_due(&mut clock, 7, 2, 15_000));
+        // Windows are per-root.
+        assert!(!attach_retry_due(&mut clock, 8, 1, 15_000));
+        assert!(attach_retry_due(&mut clock, 8, 1, 20_000));
+    }
+
+    #[test]
+    fn attach_retry_clock_stays_bounded_at_the_root_cap() {
+        let mut clock: HashMap<u64, u64> = HashMap::new();
+        for root_id in 0..=(ATTACH_RETRY_ROOT_CAP as u64 + 4) {
+            attach_retry_due(&mut clock, root_id, 1, root_id);
+            assert!(clock.len() <= ATTACH_RETRY_ROOT_CAP, "cap breached");
+        }
+        assert_eq!(clock.len(), ATTACH_RETRY_ROOT_CAP);
+    }
+
+    timed_test!(
+        registry_step_backs_off_watcher_retries_for_a_degraded_root,
+        30,
+        {
+            let engine = make_engine("service-attach-backoff");
+            let corpus = tmp_dir("ps-engine", "service-attach-backoff-corpus");
+            std::fs::create_dir_all(&corpus).expect("corpus dir");
+            let root_id = add_root(&engine, &corpus, "gone-after-add");
+            let rid = u64::try_from(root_id).expect("positive root id");
+            std::fs::remove_dir_all(&corpus).expect("remove corpus so the watcher cannot start");
+
+            let cfg = make_config(WatchMode::PollWith(Duration::from_millis(80)));
+            let mut clock: HashMap<u64, u64> = HashMap::new();
+            registry_step(&engine, &cfg, &mut clock, 0);
+            let settled = wait_attach(&engine, rid, crate::AttachPhase::Degraded);
+            assert_eq!(settled.attempts, 1, "{settled:?}");
+
+            // Twenty ticks inside the first window: still exactly one dispatch.
+            for step in 1..20 {
+                registry_step(&engine, &cfg, &mut clock, step * 100);
+            }
+            assert_eq!(engine.root_attach(rid).map(|a| a.attempts), Some(1));
+
+            // Past the window it dispatches once more, then backs off again.
+            registry_step(&engine, &cfg, &mut clock, 6_000);
+            let second = wait_attach(&engine, rid, crate::AttachPhase::Degraded);
+            assert_eq!(engine.root_attach(rid).map(|a| a.attempts), Some(2));
+            assert_eq!(second.phase, crate::AttachPhase::Degraded, "{second:?}");
+            registry_step(&engine, &cfg, &mut clock, 6_100);
+            assert_eq!(engine.root_attach(rid).map(|a| a.attempts), Some(2));
+
+            // Disabled roots leave the retry clock alone.
+            match engine.handle(Request::SetRoot {
+                id: root_id,
+                enabled: false,
+            }) {
+                Response::Ack { .. } => {}
+                other => panic!("disable failed: {other:?}"),
+            }
+            registry_step(&engine, &cfg, &mut clock, 7_000);
+            assert!(clock.is_empty(), "clock pruned: {clock:?}");
+        }
+    );
 
     fn add_root(engine: &Engine, corpus: &std::path::Path, label: &str) -> i64 {
         let ack = engine.handle(Request::AddRoot {
@@ -453,7 +659,9 @@ mod tests {
         }
     );
 
-    timed_test!(service_registers_and_indexes_enabled_root, 30, {
+    // Watchdog = 25s of in-body poll deadlines + 30s slack; the deadlines
+    // are the failure signal, the watchdog only catches a wedged thread.
+    timed_test!(service_registers_and_indexes_enabled_root, 55, {
         let engine = make_engine("service-basic");
         let corpus = tmp_dir("ps-engine", "service-basic-corpus");
         std::fs::write(corpus.join("hello.txt"), "greetings body words").unwrap();
@@ -485,7 +693,9 @@ mod tests {
         service.stop();
     });
 
-    timed_test!(create_modify_delete_converge_through_service, 60, {
+    // Watchdog = 180s of in-body poll deadlines + 30s slack; the deadlines
+    // are the failure signal, the watchdog only catches a wedged thread.
+    timed_test!(create_modify_delete_converge_through_service, 210, {
         let engine = make_engine("service-cmd");
         let corpus = tmp_dir("ps-engine", "service-cmd-corpus");
         std::fs::write(corpus.join("alpha.txt"), "seed text".as_bytes()).unwrap();
@@ -641,7 +851,9 @@ mod tests {
         engine.policy.set_mode_override(None);
     });
 
-    timed_test!(pause_freezes_and_resume_drains, 60, {
+    // Watchdog = 110s of in-body poll deadlines + 30s slack; the deadlines
+    // are the failure signal, the watchdog only catches a wedged thread.
+    timed_test!(pause_freezes_and_resume_drains, 140, {
         let engine = make_engine("service-pause");
         let corpus = tmp_dir("ps-engine", "service-pause-corpus");
         let _corpus = std::fs::create_dir_all(&corpus);
@@ -689,7 +901,9 @@ mod tests {
         service.stop();
     });
 
-    timed_test!(remove_root_purges_docs_state_and_registry, 60, {
+    // Watchdog = 60s of in-body poll deadlines + 30s slack; the deadlines
+    // are the failure signal, the watchdog only catches a wedged thread.
+    timed_test!(remove_root_purges_docs_state_and_registry, 90, {
         let engine = make_engine("service-remove");
         let corpus = tmp_dir("ps-engine", "service-remove-corpus");
         std::fs::write(corpus.join("victim.txt"), "doomed body".as_bytes()).unwrap();
@@ -715,7 +929,9 @@ mod tests {
         service.stop();
     });
 
-    timed_test!(disabled_root_unregisters_but_keeps_data, 60, {
+    // Watchdog = 50s of in-body poll deadlines + 30s slack; the deadlines
+    // are the failure signal, the watchdog only catches a wedged thread.
+    timed_test!(disabled_root_unregisters_but_keeps_data, 80, {
         let engine = make_engine("service-disable");
         let corpus = tmp_dir("ps-engine", "service-disable-corpus");
         std::fs::write(corpus.join("kept.txt"), "persist body".as_bytes()).unwrap();

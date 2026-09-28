@@ -900,7 +900,7 @@ mod tests {
     /// Repo-internal tmp for tests (doc §15): `<repo>/_tmp/tests/ps-gui/`.
     fn tmp_path(leaf: &str) -> PathBuf {
         let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let root = crate_dir.ancestors().nth(1).expect("workspace root");
+        let root = crate_dir.ancestors().nth(2).expect("workspace root");
         root.join("_tmp").join("tests").join("ps-gui").join(leaf)
     }
 

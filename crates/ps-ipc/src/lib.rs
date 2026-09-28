@@ -12,4 +12,4 @@ pub use messages::{
     MAX_STREAM_FRAMES, MAX_TOP_K, Request, RequestValidationError, Response, RootInfo, RootStatus,
     SEARCH_HIT_DUPLICATE_SAMPLE_MAX, SearchFilter, SearchHit, StreamPhase,
 };
-pub use server::{MAX_CONNECTIONS, ServerShutdown, serve_forever, serve_until};
+pub use server::{Handler, MAX_CONNECTIONS, ServerShutdown, serve_forever, serve_until};

@@ -96,6 +96,45 @@ fn assert_fuzzy_envelope<B: SearchBackend>(backend: &B) {
         !ruled.hits.iter().any(|hit| hit.object_id.0 == 1),
         "filters must bound the fallback: {ruled:?}"
     );
+
+    // A.5.4 regression: a single CJK character sits ONE edit away from every
+    // other character, so an ASCII-shaped fuzzy envelope applied to Chinese
+    // tokens resurrected the whole index for any missed query. Fuzzy is typo
+    // tolerance for keyboard input; CJK recall lives in the A.5.4 plane.
+    let cjk_miss = backend
+        .search_fuzzy(&request("恐龙火锅", 10))
+        .expect("fuzzy cjk miss");
+    assert!(
+        cjk_miss.hits.is_empty(),
+        "CJK fuzzy must not resurrect the index: {:?}",
+        cjk_miss
+            .hits
+            .iter()
+            .map(|hit| hit.name.clone())
+            .collect::<Vec<_>>()
+    );
+    // Normal-path CJK recall is untouched: the unigram+bigram plane owns it.
+    let cjk_hit = backend.search(&request("摩托车", 10)).expect("normal cjk");
+    assert!(
+        cjk_hit.hits.iter().any(|hit| hit.object_id.0 == 2),
+        "CJK normal-path recall stays intact: {:?}",
+        cjk_hit
+            .hits
+            .iter()
+            .map(|hit| hit.name.clone())
+            .collect::<Vec<_>>()
+    );
+    // Mixed query keeps the ASCII typo envelope; CJK characters add nothing
+    // (no Chinese typo tolerance through fuzzy — known limitation).
+    let mixed = backend
+        .search_fuzzy(&request("个人searchr", 10))
+        .expect("fuzzy mixed");
+    let mixed_ids: Vec<u64> = mixed.hits.iter().map(|hit| hit.object_id.0).collect();
+    assert_eq!(
+        mixed_ids,
+        [1],
+        "ASCII typo survives the CJK guard: {mixed_ids:?}"
+    );
 }
 
 #[test]

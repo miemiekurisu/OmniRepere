@@ -17,7 +17,7 @@ use std::fmt;
 pub const DEFAULT_HOTKEY: &str = "ctrl+alt+space";
 /// Environment override for the hotkey spec. Parse failures fall back to
 /// the default — a bad value can never crash the GUI.
-const ENV_HOTKEY: &str = "PS_GUI_HOTKEY";
+pub const ENV_HOTKEY: &str = "PS_GUI_HOTKEY";
 
 /// A hotkey modifier understood by the parser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -288,29 +288,32 @@ fn parse_key(part: &str) -> Option<u16> {
     None
 }
 
-/// Override from the environment, validated; falls back to the default.
-fn resolve_spec(override_spec: Option<&str>) -> HotkeySpec {
-    match override_spec {
-        Some(raw) => match HotkeySpec::parse(raw) {
-            Ok(spec) => spec,
-            Err(err) => {
-                eprintln!("ps-gui: bad {ENV_HOTKEY}={raw} ({err}); using default {DEFAULT_HOTKEY}");
-                default_spec_unchecked()
-            }
-        },
-        None => default_spec_unchecked(),
+/// Precedence for the live chord: an explicit `PS_GUI_HOTKEY` wins over
+/// the value saved in `gui-settings.toml`, which wins over the documented
+/// default. The environment variable is the escape hatch for a chord another
+/// program already owns (and what the WinAPI harness drives), so the saved
+/// setting must never silently shadow it.
+pub fn effective_spec(env_raw: Option<&str>, saved: &str) -> HotkeySpec {
+    if let Some(raw) = env_raw {
+        match HotkeySpec::parse(raw) {
+            Ok(spec) => return spec,
+            Err(err) => eprintln!(
+                "ps-gui: bad {ENV_HOTKEY}={raw} ({err}); ignoring the environment override"
+            ),
+        }
+    }
+    match HotkeySpec::parse(saved) {
+        Ok(spec) => spec,
+        Err(err) => {
+            eprintln!("ps-gui: saved hotkey {saved:?} rejected ({err}); using {DEFAULT_HOTKEY}");
+            default_spec_unchecked()
+        }
     }
 }
 
 fn default_spec_unchecked() -> HotkeySpec {
     // The default is a compile-time constant that always parses.
     HotkeySpec::parse(DEFAULT_HOTKEY).expect("default hotkey must parse")
-}
-
-/// The active hotkey for this process: `PS_GUI_HOTKEY` if valid, else the
-/// documented default.
-pub fn default_spec() -> HotkeySpec {
-    resolve_spec(std::env::var(ENV_HOTKEY).ok().as_deref())
 }
 
 /// Live global hotkey. Registration degrades gracefully on any failure (the
@@ -370,8 +373,15 @@ impl Drop for GlobalHotkey {
     }
 }
 
+/// The live hotkey pump window address plus its message id, published so the
+/// background WinAPI harness can post `WM_HOTKEY` into our own pump (场景 T)
+/// with no real input and no global hook.
+#[cfg(windows)]
+pub(crate) use windows_impl::{HOTKEY_ID, live_hwnd_addr};
+
 #[cfg(windows)]
 mod windows_impl {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{SyncSender, sync_channel};
 
     use windows_sys::Win32::Foundation::{HWND, WPARAM};
@@ -395,6 +405,40 @@ mod windows_impl {
         pub(crate) fn hwnd(&self) -> HWND {
             self.hwnd
         }
+    }
+
+    /// Process-global address of the one live pump window. The in-process
+    /// WinAPI harness posts a `WM_HOTKEY` into the pump to prove doc 场景 T
+    /// ("hidden launcher still answers the hotkey") without touching the
+    /// user's real keyboard, so the address is published for exactly the
+    /// lifetime of one registration.
+    static PUMP_HWND: AtomicUsize = AtomicUsize::new(0);
+
+    /// Publishes `hwnd` as the live pump window (last successful registration
+    /// wins, which is what 场景 85 re-binding needs).
+    pub(super) fn publish(slot: &AtomicUsize, hwnd: usize) {
+        slot.store(hwnd, Ordering::Release);
+    }
+
+    /// Clears the slot only while it still holds `hwnd`, so a retiring pump can
+    /// never wipe a newer registration published after it stopped pumping.
+    pub(super) fn clear_if_current(slot: &AtomicUsize, hwnd: usize) {
+        let _ = slot.compare_exchange(hwnd, 0, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    /// Reads the published address; `0` means "no live pump".
+    pub(super) fn read_slot(slot: &AtomicUsize) -> Option<usize> {
+        match slot.load(Ordering::Acquire) {
+            0 => None,
+            addr => Some(addr),
+        }
+    }
+
+    /// The live pump window address, or `None` while no hotkey is registered.
+    /// Reported as a plain `usize`: the value is only meaningful together with
+    /// an `IsWindow` check on the reading thread, and `HWND` is not `Send`.
+    pub(crate) fn live_hwnd_addr() -> Option<usize> {
+        read_slot(&PUMP_HWND)
     }
 
     /// Spawns the pump thread and waits (bounded) for it to report either a
@@ -449,8 +493,12 @@ mod windows_impl {
             let _ = startup.send(Err(err));
             return;
         }
+        // Publish before reporting readiness: any reader that sees the window
+        // also sees a registered hotkey behind it.
+        publish(&PUMP_HWND, hwnd as usize);
         if startup.send(Ok(hwnd as usize)).is_err() {
             // Caller already gone (register returned early): unwind.
+            clear_if_current(&PUMP_HWND, hwnd as usize);
             // SAFETY: this thread owns the window it created.
             unsafe {
                 KeyboardAndMouse::UnregisterHotKey(hwnd, HOTKEY_ID);
@@ -459,6 +507,9 @@ mod windows_impl {
             return;
         }
         pump_loop(HOTKEY_ID, &on_press);
+        // Retire the publication before teardown so nobody posts into a window
+        // that is about to be destroyed (and a newer registration survives).
+        clear_if_current(&PUMP_HWND, hwnd as usize);
         // SAFETY: pump_loop returned because a WM_QUIT landed in this
         // thread's queue; unregister + destroy run here, on the thread that
         // created the window, where teardown is legal.
@@ -694,14 +745,21 @@ mod tests {
     }
 
     #[test]
-    fn resolve_spec_defaults_on_missing_or_invalid_override() {
+    fn effective_spec_prefers_env_then_saved_then_default() {
         let default = HotkeySpec::parse(DEFAULT_HOTKEY).unwrap();
-        assert_eq!(resolve_spec(None), default);
-        assert_eq!(resolve_spec(Some("not a valid spec")), default);
+        let f9 = HotkeySpec::parse("ctrl+alt+f9").unwrap();
+        // No override: the saved chord wins over the documented default.
+        assert_eq!(effective_spec(None, "ctrl+alt+f9"), f9);
+        // An explicit valid override beats the saved chord.
+        assert_eq!(effective_spec(Some("ctrl+alt+F9"), "ctrl+shift+f10"), f9);
+        // An unusable override falls through to the saved chord.
+        assert_eq!(effective_spec(Some("not a valid spec"), "ctrl+alt+f9"), f9);
+        // An unusable saved chord falls through to the default.
         assert_eq!(
-            resolve_spec(Some("ctrl+alt+F9")),
-            HotkeySpec::parse("ctrl+alt+f9").unwrap()
+            effective_spec(Some("not a valid spec"), "also invalid"),
+            default
         );
+        assert_eq!(effective_spec(None, "also invalid"), default);
     }
 
     #[test]
@@ -749,7 +807,9 @@ mod tests {
 
 #[cfg(all(test, windows))]
 mod win_tests {
+    use super::windows_impl::{clear_if_current, publish, read_slot};
     use super::*;
+    use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -765,6 +825,48 @@ mod win_tests {
 
     fn duplicate_spec() -> HotkeySpec {
         HotkeySpec::parse("ctrl+alt+shift+win+f23").unwrap()
+    }
+
+    #[test]
+    fn pump_slot_tracks_exactly_one_live_registration() {
+        // The CAS contract behind `PUMP_HWND`, exercised on a local slot so the
+        // process-global one stays free for the live tests.
+        let slot = AtomicUsize::new(0);
+        assert_eq!(read_slot(&slot), None);
+        publish(&slot, 0x1000);
+        assert_eq!(read_slot(&slot), Some(0x1000));
+        // A stale pump must never wipe a newer registration (settings re-bind).
+        clear_if_current(&slot, 0x2000);
+        assert_eq!(read_slot(&slot), Some(0x1000));
+        clear_if_current(&slot, 0x1000);
+        assert_eq!(read_slot(&slot), None);
+    }
+
+    #[test]
+    fn live_registration_publishes_the_pump_address_and_retires_it() {
+        let (tx, _rx) = mpsc::sync_channel(8);
+        let hotkey = GlobalHotkey::register(publish_spec(), tx).expect("register rare hotkey");
+        let mine = hotkey.inner.hwnd() as usize;
+        assert_ne!(mine, 0, "a registered pump window has a real address");
+        // Another live test may have published later (last writer wins), so the
+        // honest assertion is "a pump is published" plus "it is our window or a
+        // newer one", never strict equality under parallel test threads.
+        assert!(
+            live_hwnd_addr().is_some(),
+            "a live registration must publish the pump address"
+        );
+        drop(hotkey);
+        assert_ne!(
+            live_hwnd_addr(),
+            Some(mine),
+            "teardown must retire our own address"
+        );
+    }
+
+    /// Spec for the publication test; distinct from every other live hotkey so
+    /// parallel tests never contend for the same global registration.
+    fn publish_spec() -> HotkeySpec {
+        HotkeySpec::parse("ctrl+alt+shift+win+f21").unwrap()
     }
 
     #[test]

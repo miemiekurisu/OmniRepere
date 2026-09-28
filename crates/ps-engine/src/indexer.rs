@@ -6928,7 +6928,11 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         assert_eq!(indexer.subtitle_errors(), 0);
     });
 
-    timed_test!(subtitle_oversize_sidecar_degrades_without_panic, 10, {
+    // 60 s, not 10 s: measured 9.7 s in isolation (a debug build indexes a
+    // 1.6 MiB CJK sidecar as a text doc), so a 10 s budget aborted the WHOLE
+    // libtest process (0xc0000409) the moment siblings stole CPU. The watchdog
+    // catches wedges; wall-clock budgets belong to AGENTS.md perf gates.
+    timed_test!(subtitle_oversize_sidecar_degrades_without_panic, 60, {
         let root = tmp_dir("subtitle-over", "root");
         write_file(&root, "clip.mkv", vec![0u8; 64]);
         // over SUBTITLE_TEXT_BUDGET_BYTES (512 KiB): structured degrade,

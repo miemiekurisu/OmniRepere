@@ -22,7 +22,49 @@ pub const MAX_CONNECTIONS: usize = 32;
 /// Frame-level request id plumbed to the handler (§8.3 FrameHeader):
 /// cancellation (`Request::CancelSearch`) targets this id, so the handler
 /// receives both the decoded request and the id it was sent under.
-pub type SharedHandler = Arc<dyn Fn(Request, u64) -> Vec<Response> + Send + Sync>;
+///
+/// A handler produces one or more frames per request and hands each frame to
+/// `emit` IN ORDER as soon as it exists. That is the whole point of the trait:
+/// a streaming first batch has a latency budget of its own (doc §4/§8.5),
+/// so a handler that buffers its burst until the LAST phase finished cannot
+/// meet it. `emit` returns `Err` on the first write failure (peer gone) and
+/// the handler must stop producing -- fail-closed, so a half-delivered burst
+/// never leaves a connection in a state a later request would reuse.
+pub trait Handler: Send + Sync {
+    /// Handles `request` (received under `request_id`) and emits its frames.
+    /// The returned `Err` is the first `emit` failure, never a handler bug.
+    fn handle(
+        &self,
+        request: Request,
+        request_id: u64,
+        emit: &mut dyn FnMut(Response) -> Result<(), IpcError>,
+    ) -> Result<(), IpcError>;
+}
+
+/// Blanket adapter for the ordinary request/response shape: a handler that
+/// computes everything and returns the frames keeps working as-is. It opts out
+/// of incremental delivery on purpose -- there is nothing earlier it could
+/// have sent.
+impl<F> Handler for F
+where
+    F: Fn(Request, u64) -> Vec<Response> + Send + Sync,
+{
+    fn handle(
+        &self,
+        request: Request,
+        request_id: u64,
+        emit: &mut dyn FnMut(Response) -> Result<(), IpcError>,
+    ) -> Result<(), IpcError> {
+        for response in self(request, request_id) {
+            emit(response)?;
+        }
+        Ok(())
+    }
+}
+
+/// Shared handle for the accept loop (one thread per connection, capped by
+/// [`MAX_CONNECTIONS`]).
+pub type SharedHandler = Arc<dyn Handler>;
 
 pub fn bind_checked(endpoint_name: &str) -> Result<Listener, IpcError> {
     // Linux abstract sockets accept an empty local name; guard here so a
@@ -161,7 +203,7 @@ where
     // Streaming families (§7A.3/§38D.1) reply with a bounded frame burst
     // (<= MAX_STREAM_FRAMES by construction); every other request family
     // answers with a single frame. The handler stays a bounded producer.
-    F: Fn(Request, u64) -> Vec<Response> + Send + Sync + 'static,
+    F: Handler + 'static,
 {
     let shutdown = ServerShutdown::new(endpoint_name);
     serve_until(endpoint_name, handler, &shutdown)
@@ -175,7 +217,7 @@ pub fn serve_until<F>(
     shutdown: &ServerShutdown,
 ) -> Result<(), IpcError>
 where
-    F: Fn(Request, u64) -> Vec<Response> + Send + Sync + 'static,
+    F: Handler + 'static,
 {
     let listener = bind_checked(endpoint_name)?;
     debug!(endpoint_name, "ipc listener bound");
@@ -263,10 +305,7 @@ fn peer_identity_check(_stream: &Stream) -> Result<(), IpcError> {
 /// Handles one framed request/response session until the client disconnects
 /// cleanly or errors out. The handler receives the frame's `request_id`
 /// alongside the decoded request (cancellation correlation, §8.3).
-pub fn handle_stream(
-    mut stream: Stream,
-    handler: &dyn Fn(Request, u64) -> Vec<Response>,
-) -> Result<(), IpcError> {
+pub fn handle_stream(mut stream: Stream, handler: &dyn Handler) -> Result<(), IpcError> {
     while let Some(frame) = read_frame(&mut stream)? {
         let request: Request = decode_message(&frame.payload)?;
         let expected = message_type_of_request(&request);
@@ -279,9 +318,13 @@ pub fn handle_stream(
         // Bounded burst (streaming contract, messages.rs): every frame of
         // this family shares the request id, so a client consumes them in
         // order; the first write failure closes the connection (fail-closed).
-        for response in handler(request, frame.request_id) {
-            serve_response(&mut stream, &frame, response)?;
-        }
+        // Frames are pushed, not returned: the handler emits each one while
+        // the request is still being served, so a streaming first batch lands
+        // before the phase behind it finishes. The first write failure ends
+        // the session (fail-closed).
+        handler.handle(request, frame.request_id, &mut |response| {
+            serve_response(&mut stream, &frame, response)
+        })?;
     }
     Ok(())
 }
@@ -615,6 +658,14 @@ mod tests {
             }
             // (frames+drop): drain-cap overflow ⇒ StaleResponse; early
             // drop ⇒ ConnectionClosed — both typed & bounded.
+            //
+            // Grace period before dropping the pipe instance: on Windows a
+            // handle closed in the same instant as its last write can leave a
+            // client parked in ReadFile with neither data nor EOF (the peer
+            // vanishes mid-handshake). The frames above are small and the
+            // client reads eagerly, so a short wait makes the close observable
+            // instead of racy -- same reason the mismatch session sleeps.
+            thread::sleep(Duration::from_millis(150));
         });
     }
 
@@ -940,11 +991,16 @@ mod tests {
         thread::spawn(move || {
             let stream = listener.accept().expect("accept");
             let mut stream = stream;
-            // Craft a frame claiming MSG_PONG (a response type) as a reply;
-            // request id 1 matches the client's first request by design so the
-            // message-type check is what fires.
+            // Craft a frame claiming MSG_PONG (a response type) as a reply.
+            // Ids come from a process-wide pool, so the fake peer echoes the id
+            // of the frame the client actually sent -- that keeps the
+            // stale-id drain out of the picture and makes the message-type
+            // check the only thing that can fire.
+            let asked = crate::codec::read_frame(&mut stream)
+                .expect("read request frame")
+                .expect("request frame present");
             let payload = crate::codec::encode_message(&Request::Status).unwrap();
-            crate::codec::write_frame(&mut stream, MSG_PONG, 1, &payload).unwrap();
+            crate::codec::write_frame(&mut stream, MSG_PONG, asked.request_id, &payload).unwrap();
             thread::sleep(std::time::Duration::from_millis(200));
         });
         let mut conn = connect_retried(&endpoint, Duration::from_secs(2)).expect("connect");

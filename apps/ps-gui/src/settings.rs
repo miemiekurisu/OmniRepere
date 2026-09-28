@@ -1,0 +1,787 @@
+//! settings - GUI-local persisted preferences (v1.2 S29/S83/S85).
+//!
+//! Scope discipline: the GUI owns NO business authority, so this file only
+//! holds presentation/interaction preferences plus the *GUI-side* exclude
+//! list. Index roots stay in the daemon (via `Request::AddRoot` & friends).
+//!
+//! Hard bounds (AGENTS.md 1/15/26): <= 64 exclude entries, <= 4096 chars per
+//! entry, <= 512 chars for a custom terminal command, file <= 64 KiB. Loading
+//! NEVER fails: a corrupt/oversize/unknown-shaped file yields defaults plus a
+//! one-line warning that the Settings panel can surface.
+
+use std::fmt;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// File name inside `data.data_dir` (never next to the executable).
+pub const SETTINGS_FILE: &str = "gui-settings.toml";
+/// Temporary name used for the atomic write.
+const TMP_SUFFIX: &str = ".tmp";
+/// Maximum accepted settings file size in bytes (OOM guard, AGENTS.md S26).
+pub const MAX_FILE_BYTES: u64 = 64 * 1024;
+/// Maximum number of exclude rules.
+pub const MAX_EXCLUDE_DIRS: usize = 64;
+/// Maximum characters per exclude rule.
+pub const MAX_PATH_CHARS: usize = 4_096;
+/// Maximum characters for a persisted hotkey chord.
+pub const MAX_HOTKEY_CHARS: usize = 64;
+/// Maximum characters for a custom terminal command line.
+pub const MAX_TERMINAL_CHARS: usize = 512;
+
+/// Which terminal `Open Terminal Here` should launch (S29 Terminal / S83).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum TerminalPref {
+    /// OS default shell/host (S83: `%COMSPEC%` with a working directory).
+    #[default]
+    SystemDefault,
+    /// Explicitly Windows Terminal (`wt -d <cwd>`).
+    WindowsTerminal,
+    /// User command; the working directory is passed structurally, never
+    /// interpolated into a shell string (S83 safety rule).
+    Custom(String),
+}
+
+impl TerminalPref {
+    /// Stable on-disk tag for the preference kind.
+    pub fn kind_tag(&self) -> &'static str {
+        match self {
+            Self::SystemDefault => "system",
+            Self::WindowsTerminal => "windows-terminal",
+            Self::Custom(_) => "custom",
+        }
+    }
+
+    /// Custom command line ("" for the built-in kinds).
+    pub fn command(&self) -> &str {
+        match self {
+            Self::Custom(cmd) => cmd,
+            _ => "",
+        }
+    }
+
+    /// Parses (tag, command); unknown tags fall back to SystemDefault so a
+    /// future enum extension cannot brick the GUI (S29 "no crash on bad
+    /// settings").
+    pub fn from_parts(tag: &str, command: &str) -> Self {
+        match tag {
+            "windows-terminal" => Self::WindowsTerminal,
+            "custom" if !command.trim().is_empty() => Self::Custom(command.to_owned()),
+            _ => Self::SystemDefault,
+        }
+    }
+
+    /// User-visible label for the Settings picker.
+    pub fn label(&self) -> String {
+        match self {
+            Self::SystemDefault => "系统默认终端".to_owned(),
+            Self::WindowsTerminal => "Windows Terminal".to_owned(),
+            Self::Custom(cmd) => format!("自定义: {}", trim_for_label(cmd, 48)),
+        }
+    }
+}
+
+/// On-disk shape. `#[serde(default)]` makes every field optional so partial
+/// or forward-compatible files still load.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct SettingsFile {
+    hotkey: String,
+    /// `0` on disk means "关闭": TOML omits absent `None` fields, so a
+    /// nullable field could never persist the off state (S13.2).
+    duplicate_hover_ms: u64,
+    clear_on_summon: bool,
+    reduced_motion: bool,
+    terminal_kind: String,
+    terminal_command: String,
+    exclude_dirs: Vec<String>,
+}
+
+impl Default for SettingsFile {
+    fn default() -> Self {
+        SettingsFile {
+            hotkey: crate::hotkey::DEFAULT_HOTKEY.to_owned(),
+            duplicate_hover_ms: crate::dupgate::DEFAULT_HOVER_MS,
+            clear_on_summon: false,
+            reduced_motion: false,
+            terminal_kind: TerminalPref::SystemDefault.kind_tag().to_owned(),
+            terminal_command: String::new(),
+            exclude_dirs: Vec::new(),
+        }
+    }
+}
+
+/// In-memory, already-validated GUI settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuiSettings {
+    /// Global summon chord as `ctrl+alt+space` (S85).
+    pub hotkey: String,
+    /// `None` disables hover auto-expand (S13.2 "关闭").
+    pub duplicate_hover_ms: Option<u64>,
+    /// General -> "Launcher 每次唤起: 全选上次 query / 自动清空" (S29).
+    pub clear_on_summon: bool,
+    /// Appearance -> Reduced motion: skip the reveal animation (S31.5).
+    pub reduced_motion: bool,
+    /// Terminal preference (S83).
+    pub terminal: TerminalPref,
+    /// GUI-side exclude rules, display filter only (documented gap: the
+    /// daemon has no exclude concept yet).
+    pub exclude_dirs: Vec<String>,
+}
+
+impl Default for GuiSettings {
+    fn default() -> Self {
+        Self {
+            hotkey: crate::hotkey::DEFAULT_HOTKEY.to_owned(),
+            duplicate_hover_ms: Some(crate::dupgate::DEFAULT_HOVER_MS),
+            clear_on_summon: false,
+            reduced_motion: false,
+            terminal: TerminalPref::SystemDefault,
+            exclude_dirs: Vec::new(),
+        }
+    }
+}
+
+/// Why a save could not happen (structured, never parsed from strings).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsError {
+    /// The serialized settings exceeded [`MAX_FILE_BYTES`].
+    TooLarge(usize),
+    /// Filesystem failure with an OS description.
+    Io(String),
+}
+
+impl fmt::Display for SettingsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooLarge(size) => write!(f, "设置文件过大 ({size} 字节)"),
+            Self::Io(detail) => write!(f, "无法写入设置: {detail}"),
+        }
+    }
+}
+
+impl std::error::Error for SettingsError {}
+
+impl GuiSettings {
+    /// `<data_dir>/gui-settings.toml`.
+    pub fn path(data_dir: &Path) -> PathBuf {
+        data_dir.join(SETTINGS_FILE)
+    }
+
+    /// Loads settings, never failing. The second field is an optional
+    /// one-line user-facing warning (missing file => no warning).
+    pub fn load(data_dir: &Path) -> (Self, Option<String>) {
+        let path = Self::path(data_dir);
+        let mut file = match std::fs::File::open(&path) {
+            // Missing file is the normal first-run case: defaults, no noise.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return (Self::default(), None);
+            }
+            Ok(file) => file,
+            Err(err) => {
+                return (
+                    Self::default(),
+                    Some(format!("设置读取失败（{err}），已使用默认值")),
+                );
+            }
+        };
+        // Bounded read: checking the size first would still let the file grow
+        // between the check and the read (AGENTS.md S4 Allocation / S26 OOM).
+        let mut bytes: Vec<u8> = Vec::new();
+        if let Err(err) = file
+            .by_ref()
+            .take(MAX_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+        {
+            return (
+                Self::default(),
+                Some(format!("设置读取失败（{err}），已使用默认值")),
+            );
+        }
+        let raw = match String::from_utf8(bytes) {
+            // Oversize (the extra byte we allowed) or not UTF-8 at all.
+            Ok(raw) if raw.len() as u64 <= MAX_FILE_BYTES => raw,
+            _ => {
+                return (
+                    Self::default(),
+                    Some("设置文件无法识别，已使用默认值".to_owned()),
+                );
+            }
+        };
+        match toml::from_str::<SettingsFile>(&raw) {
+            Ok(file) => (Self::from_file(file), None),
+            Err(err) => (
+                Self::default(),
+                Some(format!("设置格式错误（{err}），已使用默认值")),
+            ),
+        }
+    }
+
+    /// Atomically writes `<data_dir>/gui-settings.toml` (temp + rename).
+    pub fn save(&self, data_dir: &Path) -> Result<(), SettingsError> {
+        let clean = self.normalized();
+        let file = clean.to_file();
+        let text =
+            toml::to_string_pretty(&file).map_err(|err| SettingsError::Io(err.to_string()))?;
+        if text.len() as u64 > MAX_FILE_BYTES {
+            return Err(SettingsError::TooLarge(text.len()));
+        }
+        std::fs::create_dir_all(data_dir).map_err(|err| SettingsError::Io(err.to_string()))?;
+        let path = Self::path(data_dir);
+        let tmp = path.with_extension(format!("toml{TMP_SUFFIX}"));
+        std::fs::write(&tmp, text).map_err(|err| SettingsError::Io(err.to_string()))?;
+        // One rename replaces the target atomically on Windows (the
+        // standard library passes `MOVEFILE_REPLACE_EXISTING`) and on POSIX,
+        // so there is deliberately no delete-first step: that would open a
+        // crash window with no settings file at all (AGENTS.md S24 atomic
+        // switch). A failed rename only cleans up the temp file and reports
+        // the OS error.
+        if let Err(err) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(SettingsError::Io(err.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Returns a copy with every field forced inside its legal range.
+    pub fn normalized(&self) -> Self {
+        Self {
+            hotkey: trim_hotkey(&self.hotkey),
+            duplicate_hover_ms: normalize_hover_ms(self.duplicate_hover_ms),
+            clear_on_summon: self.clear_on_summon,
+            reduced_motion: self.reduced_motion,
+            terminal: normalize_terminal(&self.terminal),
+            exclude_dirs: normalize_excludes(&self.exclude_dirs),
+        }
+    }
+
+    fn from_file(file: SettingsFile) -> Self {
+        Self {
+            hotkey: file.hotkey,
+            duplicate_hover_ms: crate::dupgate::HoverExpand::from_millis_option(Some(
+                file.duplicate_hover_ms,
+            ))
+            .millis(),
+            clear_on_summon: file.clear_on_summon,
+            reduced_motion: file.reduced_motion,
+            terminal: TerminalPref::from_parts(&file.terminal_kind, &file.terminal_command),
+            exclude_dirs: file.exclude_dirs,
+        }
+        .normalized()
+    }
+
+    fn to_file(&self) -> SettingsFile {
+        SettingsFile {
+            hotkey: self.hotkey.clone(),
+            duplicate_hover_ms: self.duplicate_hover_ms.unwrap_or(0),
+            clear_on_summon: self.clear_on_summon,
+            reduced_motion: self.reduced_motion,
+            terminal_kind: self.terminal.kind_tag().to_owned(),
+            terminal_command: self.terminal.command().to_owned(),
+            exclude_dirs: self.exclude_dirs.clone(),
+        }
+    }
+}
+
+/// Clamps a hover dwell into 500..=3000 ms; `Some(0)`/`None` means "关闭".
+pub fn normalize_hover_ms(value: Option<u64>) -> Option<u64> {
+    crate::dupgate::HoverExpand::from_millis_option(value).millis()
+}
+
+fn trim_hotkey(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return crate::hotkey::DEFAULT_HOTKEY.to_owned();
+    }
+    let mut out: String = trimmed.chars().flat_map(char::to_lowercase).collect();
+    if out.len() > MAX_HOTKEY_CHARS {
+        // `String::truncate` panics off a char boundary, so walk back to one
+        // first (multibyte chords are user input and must never panic us).
+        let mut cut = MAX_HOTKEY_CHARS;
+        while cut > 0 && !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.truncate(cut);
+    }
+    out
+}
+
+fn normalize_terminal(pref: &TerminalPref) -> TerminalPref {
+    match pref {
+        TerminalPref::Custom(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                TerminalPref::SystemDefault
+            } else {
+                TerminalPref::Custom(trim_forced(trimmed, MAX_TERMINAL_CHARS))
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+/// Keeps the first `max` chars of a rule list, drops blanks/dupes/over-long
+/// entries, and enforces [`MAX_EXCLUDE_DIRS`].
+fn normalize_excludes(entries: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(entries.len().min(MAX_EXCLUDE_DIRS));
+    for entry in entries {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > MAX_PATH_CHARS {
+            continue;
+        }
+        let already = out.iter().any(|kept| key_eq(kept, trimmed));
+        if already || out.len() >= MAX_EXCLUDE_DIRS {
+            continue;
+        }
+        out.push(trimmed.to_owned());
+    }
+    out
+}
+
+/// Case-insensitive ASCII key used for de-duplication only (path identity is
+/// never taken from this string - AGENTS.md S34).
+fn key_eq(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .all(|(x, y)| x.eq_ignore_ascii_case(&y))
+}
+
+/// Forces a char-count limit. Iterating `chars()` means the result always
+/// ends on a character boundary, so no truncation fix-up is needed.
+pub fn trim_forced(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
+}
+
+/// Ellipsizes a command for a label without allocating a long string.
+pub fn trim_for_label(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Repo-internal tmp for tests (AGENTS.md 15): `<repo>/_tmp/tests/ps-gui/`.
+    fn tmp_path(leaf: &str) -> PathBuf {
+        let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = crate_dir.ancestors().nth(2).expect("workspace root");
+        root.join("_tmp").join("tests").join("ps-gui").join(leaf)
+    }
+
+    /// A scratch dir that starts empty (tests create it themselves).
+    fn fresh_dir(leaf: &str) -> PathBuf {
+        let dir = tmp_path(leaf);
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn settings_file_count(dir: &Path) -> usize {
+        std::fs::read_dir(dir)
+            .map(|entries| entries.count())
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn path_appends_the_settings_file_name() {
+        let path = GuiSettings::path(Path::new("some-dir"));
+        assert_eq!(
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned()),
+            Some(SETTINGS_FILE.to_owned())
+        );
+        assert_eq!(
+            path.with_extension("toml.tmp")
+                .extension()
+                .map(|ext| ext.to_string_lossy().into_owned()),
+            Some("tmp".to_owned())
+        );
+    }
+
+    #[test]
+    fn defaults_match_the_documented_first_run_state() {
+        let fresh = GuiSettings::default();
+        assert_eq!(fresh.hotkey, crate::hotkey::DEFAULT_HOTKEY);
+        assert_eq!(
+            fresh.duplicate_hover_ms,
+            Some(crate::dupgate::DEFAULT_HOVER_MS)
+        );
+        assert!(!fresh.clear_on_summon);
+        assert!(!fresh.reduced_motion);
+        assert_eq!(fresh.terminal, TerminalPref::SystemDefault);
+        assert!(fresh.exclude_dirs.is_empty());
+        assert_eq!(fresh.normalized(), fresh);
+    }
+
+    #[test]
+    fn round_trip_preserves_every_field_and_leaves_no_temp_file() {
+        let dir = fresh_dir("settings-roundtrip");
+        let wanted = GuiSettings {
+            hotkey: "ctrl+alt+f2".to_owned(),
+            duplicate_hover_ms: Some(750),
+            clear_on_summon: true,
+            reduced_motion: true,
+            terminal: TerminalPref::Custom("pwsh -NoLogo".to_owned()),
+            exclude_dirs: vec!["D:/Work/target".to_owned(), "D:/Cache".to_owned()],
+        };
+        wanted.save(&dir).expect("save");
+        assert_eq!(settings_file_count(&dir), 1);
+        let (got, warning) = GuiSettings::load(&dir);
+        assert_eq!(got, wanted);
+        assert_eq!(warning, None);
+        // Saving again overwrites in place; still exactly one file.
+        wanted.save(&dir).expect("re-save");
+        assert_eq!(settings_file_count(&dir), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_missing_file_is_the_quiet_first_run_case() {
+        let dir = fresh_dir("settings-missing");
+        let (got, warning) = GuiSettings::load(&dir);
+        assert_eq!(got, GuiSettings::default());
+        assert_eq!(warning, None);
+    }
+
+    #[test]
+    fn corrupt_toml_falls_back_to_defaults_with_a_warning() {
+        let dir = fresh_dir("settings-corrupt");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(GuiSettings::path(&dir), b"hotkey = ").unwrap();
+        let (got, warning) = GuiSettings::load(&dir);
+        assert_eq!(got, GuiSettings::default());
+        let note = warning.expect("corrupt file must warn");
+        assert!(note.contains("格式错误"), "unexpected warning: {note}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_utf8_is_recognised_as_unreadable_not_a_crash() {
+        let dir = fresh_dir("settings-utf8");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(GuiSettings::path(&dir), [0xFF_u8, 0xFE, 0x00, 0x01, b'=']).unwrap();
+        let (got, warning) = GuiSettings::load(&dir);
+        assert_eq!(got, GuiSettings::default());
+        let note = warning.expect("bad encoding must warn");
+        assert!(
+            note.contains("无法识别") || note.contains("读取失败"),
+            "got {note}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn size_limit_is_enforced_exactly_at_the_boundary() {
+        // Exactly at the limit still parses (the bytes are one long comment).
+        let dir = fresh_dir("settings-size-at");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(GuiSettings::path(&dir), vec![b'#'; MAX_FILE_BYTES as usize]).unwrap();
+        let (got, warning) = GuiSettings::load(&dir);
+        assert_eq!(got, GuiSettings::default());
+        assert_eq!(warning, None);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // One byte past the limit is refused without reading the rest.
+        let over = fresh_dir("settings-size-over");
+        std::fs::create_dir_all(&over).unwrap();
+        std::fs::write(
+            GuiSettings::path(&over),
+            vec![b'#'; MAX_FILE_BYTES as usize + 8],
+        )
+        .unwrap();
+        let (got, warning) = GuiSettings::load(&over);
+        assert_eq!(got, GuiSettings::default());
+        let note = warning.expect("oversize file must warn");
+        assert!(note.contains("无法识别"), "got {note}");
+        std::fs::remove_dir_all(&over).unwrap();
+    }
+
+    #[test]
+    fn an_unopenable_file_warns_instead_of_failing() {
+        // A directory where the settings file belongs: open() succeeds on unix
+        // (and fails there on read), and is refused on Windows. Either way the
+        // caller must get defaults plus a one-line warning, never a panic.
+        let dir = fresh_dir("settings-isdir");
+        std::fs::create_dir_all(GuiSettings::path(&dir)).unwrap();
+        let (got, warning) = GuiSettings::load(&dir);
+        assert_eq!(got, GuiSettings::default());
+        let note = warning.expect("unreadable file must warn");
+        assert!(note.contains("设置"), "got {note}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn partial_files_fill_defaults_and_unknown_keys_are_ignored() {
+        let dir = fresh_dir("settings-partial");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            GuiSettings::path(&dir),
+            b"hotkey = \"  CTRL+ALT+F2 \"\nmystery = 7\n",
+        )
+        .unwrap();
+        let (got, warning) = GuiSettings::load(&dir);
+        assert_eq!(warning, None);
+        assert_eq!(got.hotkey, "ctrl+alt+f2");
+        assert_eq!(
+            got.duplicate_hover_ms,
+            Some(crate::dupgate::DEFAULT_HOVER_MS)
+        );
+        assert_eq!(got.terminal, TerminalPref::SystemDefault);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_disabled_dwell_round_trips_as_absent_not_zero() {
+        let dir = fresh_dir("settings-hover-none");
+        let off = GuiSettings {
+            duplicate_hover_ms: None,
+            ..GuiSettings::default()
+        };
+        off.save(&dir).expect("save");
+        let (got, warning) = GuiSettings::load(&dir);
+        assert_eq!(warning, None);
+        assert_eq!(got.duplicate_hover_ms, None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn hotkey_is_trimmed_folded_defaulted_and_bounded() {
+        let norm = |hotkey: &str| {
+            GuiSettings {
+                hotkey: hotkey.to_owned(),
+                ..GuiSettings::default()
+            }
+            .normalized()
+            .hotkey
+        };
+        assert_eq!(norm("  Ctrl+Alt+Space "), "ctrl+alt+space");
+        assert_eq!(norm(""), crate::hotkey::DEFAULT_HOTKEY);
+        assert_eq!(norm("   \u{3000}  "), crate::hotkey::DEFAULT_HOTKEY);
+        let long = "a".repeat(MAX_HOTKEY_CHARS + 36);
+        assert_eq!(norm(&long).chars().count(), MAX_HOTKEY_CHARS);
+    }
+
+    #[test]
+    fn a_multibyte_hotkey_never_truncates_off_a_char_boundary() {
+        // Regression: String::truncate panics mid-character, and '\u{2603}' is
+        // 3 bytes so the 64-byte limit lands inside one of them.
+        let raw = "\u{2603}".repeat(30);
+        let trimmed = GuiSettings {
+            hotkey: raw.clone(),
+            ..GuiSettings::default()
+        }
+        .normalized()
+        .hotkey;
+        assert!(trimmed.len() <= MAX_HOTKEY_CHARS);
+        assert!(trimmed.is_char_boundary(trimmed.len()));
+        assert_eq!(trimmed.chars().count(), 21);
+        assert!(trimmed.chars().all(|ch| ch == '\u{2603}'));
+    }
+
+    #[test]
+    fn hover_dwell_is_clamped_into_the_legal_range() {
+        assert_eq!(normalize_hover_ms(None), None);
+        assert_eq!(normalize_hover_ms(Some(0)), None);
+        assert_eq!(
+            normalize_hover_ms(Some(1)),
+            Some(crate::dupgate::HOVER_MS_MIN)
+        );
+        assert_eq!(
+            normalize_hover_ms(Some(u64::MAX)),
+            Some(crate::dupgate::HOVER_MS_MAX)
+        );
+        assert_eq!(normalize_hover_ms(Some(1_500)), Some(1_500));
+    }
+
+    #[test]
+    fn exclude_entries_are_trimmed_deduped_and_bounded() {
+        let norm = |entries: &[&str]| {
+            GuiSettings {
+                exclude_dirs: entries.iter().map(|entry| (*entry).to_owned()).collect(),
+                ..GuiSettings::default()
+            }
+            .normalized()
+            .exclude_dirs
+        };
+        assert_eq!(norm(&["", "   "]), Vec::<String>::new());
+        assert_eq!(
+            norm(&[" A ", "a", "A", "B"]),
+            vec!["A".to_owned(), "B".to_owned()]
+        );
+        let exact = "d:/".to_owned() + &"x".repeat(MAX_PATH_CHARS - 3);
+        assert_eq!(exact.chars().count(), MAX_PATH_CHARS);
+        let too_long = format!("{exact}y");
+        assert_eq!(norm(&[exact.as_str(), too_long.as_str()]).len(), 1);
+        let many: Vec<&str> = (0..MAX_EXCLUDE_DIRS + 1).map(|_| "d:/x").collect();
+        assert_eq!(norm(&many).len(), 1);
+        let distinct: Vec<String> = (0..MAX_EXCLUDE_DIRS + 20)
+            .map(|index| format!("d:/r{index}"))
+            .collect();
+        let bounded = GuiSettings {
+            exclude_dirs: distinct,
+            ..GuiSettings::default()
+        }
+        .normalized()
+        .exclude_dirs;
+        assert_eq!(bounded.len(), MAX_EXCLUDE_DIRS);
+    }
+
+    #[test]
+    fn terminal_preference_parses_every_tag_and_falls_back() {
+        assert_eq!(
+            TerminalPref::from_parts("windows-terminal", "ignored"),
+            TerminalPref::WindowsTerminal
+        );
+        assert_eq!(
+            TerminalPref::from_parts("custom", "  pwsh -NoLogo  "),
+            TerminalPref::Custom("  pwsh -NoLogo  ".to_owned())
+        );
+        assert_eq!(
+            TerminalPref::from_parts("custom", "   "),
+            TerminalPref::SystemDefault
+        );
+        assert_eq!(
+            TerminalPref::from_parts("bogus", "cmd"),
+            TerminalPref::SystemDefault
+        );
+        assert_eq!(
+            TerminalPref::from_parts("", ""),
+            TerminalPref::SystemDefault
+        );
+        assert_eq!(TerminalPref::SystemDefault.kind_tag(), "system");
+        assert_eq!(TerminalPref::WindowsTerminal.kind_tag(), "windows-terminal");
+        assert_eq!(TerminalPref::Custom("x".to_owned()).kind_tag(), "custom");
+        assert_eq!(TerminalPref::SystemDefault.command(), "");
+        assert_eq!(TerminalPref::WindowsTerminal.command(), "");
+        assert_eq!(
+            TerminalPref::Custom("cmd /k".to_owned()).command(),
+            "cmd /k"
+        );
+    }
+
+    #[test]
+    fn custom_terminal_command_is_trimmed_clamped_or_dropped() {
+        let norm = |raw: &str| {
+            GuiSettings {
+                terminal: TerminalPref::Custom(raw.to_owned()),
+                ..GuiSettings::default()
+            }
+            .normalized()
+            .terminal
+        };
+        assert_eq!(norm("   "), TerminalPref::SystemDefault);
+        assert_eq!(
+            norm("  wt -d .  "),
+            TerminalPref::Custom("wt -d .".to_owned())
+        );
+        let long = "p".repeat(MAX_TERMINAL_CHARS + 400);
+        let clamped = norm(&long);
+        let TerminalPref::Custom(command) = clamped else {
+            panic!("expected a custom terminal, got {clamped:?}");
+        };
+        assert_eq!(command.chars().count(), MAX_TERMINAL_CHARS);
+    }
+
+    #[test]
+    fn labels_are_bounded_and_mark_ellipsis() {
+        assert_eq!(TerminalPref::SystemDefault.label(), "系统默认终端");
+        assert_eq!(TerminalPref::WindowsTerminal.label(), "Windows Terminal");
+        let short = TerminalPref::Custom("pwsh".to_owned()).label();
+        assert!(short.contains("pwsh"), "got {short}");
+        assert!(!short.contains('\u{2026}'), "got {short}");
+        let long = TerminalPref::Custom("q".repeat(400)).label();
+        assert!(long.contains('\u{2026}'), "got {long}");
+        assert!(
+            long.chars().count() < 80,
+            "got {} chars",
+            long.chars().count()
+        );
+        assert_eq!(trim_for_label("abc", 10), "abc");
+        assert_eq!(trim_for_label("abcd", 3), "ab\u{2026}");
+        assert_eq!(trim_for_label("abcd", 0), "\u{2026}");
+        assert_eq!(trim_forced("abcd", 2), "ab");
+        assert_eq!(trim_forced("abc", 0), "");
+        assert_eq!(trim_forced("\u{2603}\u{2603}", 1), "\u{2603}");
+        assert_eq!(trim_forced("short", 99), "short");
+    }
+
+    #[test]
+    fn saving_a_too_large_profile_is_refused_before_touching_the_disk() {
+        let dir = fresh_dir("settings-too-large");
+        let huge = GuiSettings {
+            exclude_dirs: (0..MAX_EXCLUDE_DIRS)
+                .map(|index| format!("d:/{index:02}/{}", "x".repeat(MAX_PATH_CHARS - 8)))
+                .collect(),
+            ..GuiSettings::default()
+        };
+        let err = huge.save(&dir).expect_err("must refuse an oversized file");
+        match err {
+            SettingsError::TooLarge(size) => assert!(size > MAX_FILE_BYTES as usize),
+            other => panic!("expected TooLarge, got {other:?}"),
+        }
+        assert!(!dir.exists(), "the size guard must run before mkdir");
+        assert!(format!("{err}").contains("设置文件过大"));
+    }
+
+    #[test]
+    fn filesystem_failures_surface_as_io_errors_and_leave_no_temp() {
+        // (a) data_dir is an existing regular file -> create_dir_all fails.
+        let blocker = fresh_dir("settings-blocked");
+        std::fs::create_dir_all(&blocker).unwrap();
+        let as_file = blocker.join("not-a-dir");
+        std::fs::write(&as_file, b"x").unwrap();
+        let err = GuiSettings::default()
+            .save(&as_file)
+            .expect_err("a file cannot hold the settings dir");
+        assert!(matches!(err, SettingsError::Io(_)), "got {err:?}");
+        assert!(format!("{err}").contains("无法写入设置"));
+
+        // (b) the target slot is a directory -> rename fails, temp is cleaned.
+        let dir = fresh_dir("settings-rename-conflict");
+        std::fs::create_dir_all(GuiSettings::path(&dir)).unwrap();
+        let err = GuiSettings::default()
+            .save(&dir)
+            .expect_err("rename onto a directory must fail");
+        assert!(matches!(err, SettingsError::Io(_)), "got {err:?}");
+        assert_eq!(settings_file_count(&dir), 1, "the .tmp file must be gone");
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&blocker).unwrap();
+    }
+
+    #[test]
+    fn error_display_carries_the_offending_size() {
+        let large = SettingsError::TooLarge(70_000);
+        assert_eq!(format!("{large}"), "设置文件过大 (70000 字节)");
+        let io = SettingsError::Io("boom".to_owned());
+        assert_eq!(format!("{io}"), "无法写入设置: boom");
+        assert!(!format!("{io:?}").is_empty());
+    }
+
+    #[test]
+    fn saving_normalizes_before_writing() {
+        let dir = fresh_dir("settings-normalize-on-save");
+        let messy = GuiSettings {
+            hotkey: "  Ctrl+ALT+F7 ".to_owned(),
+            duplicate_hover_ms: Some(10),
+            clear_on_summon: false,
+            reduced_motion: false,
+            terminal: TerminalPref::Custom("   ".to_owned()),
+            exclude_dirs: vec!["  ".to_owned(), "D:/A".to_owned(), "d:/a".to_owned()],
+        };
+        messy.save(&dir).expect("save");
+        let (got, warning) = GuiSettings::load(&dir);
+        assert_eq!(warning, None);
+        assert_eq!(got.hotkey, "ctrl+alt+f7");
+        assert_eq!(got.duplicate_hover_ms, Some(crate::dupgate::HOVER_MS_MIN));
+        assert_eq!(got.terminal, TerminalPref::SystemDefault);
+        assert_eq!(got.exclude_dirs, vec!["D:/A".to_owned()]);
+        assert_eq!(got, messy.normalized());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

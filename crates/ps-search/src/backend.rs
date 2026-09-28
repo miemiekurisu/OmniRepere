@@ -112,6 +112,18 @@ pub(crate) const AND_TERMS_PHRASE_BOOST: f64 = 2.0;
 /// ranking direction agrees without changing match/no-match (doc 附录 A.5.4).
 pub(crate) const CJK_BIGRAM_BONUS: f64 = 0.5;
 
+/// §37.3 fuzzy fallback is keyboard-typo tolerance, so only ASCII word
+/// tokens are eligible. `tokenize` emits one token per CJK character, and
+/// edit distance 1 against a single character is satisfied by every other
+/// character in the corpus (byte-level in tantivy, character-level in the
+/// reference backend), so a CJK query that legitimately has no match would
+/// otherwise resurrect the whole index through the fallback. CJK recall
+/// lives in the A.5.4 unigram+bigram plane, not in fuzzy. One policy, both
+/// backends (doc 附录 A.5.4).
+pub(crate) fn fuzzy_eligible(token: &str) -> bool {
+    token.is_ascii()
+}
+
 #[derive(Debug, Clone)]
 pub struct LexicalHit {
     pub object_id: ObjectId,

@@ -3,17 +3,97 @@
 //! fixed set of visual tokens (§31) and NO internal ranking numbers (§11.4),
 //! so all numeric score/badge logic lives here and is unit-tested.
 
+use std::ops::Range;
+
 use eframe::egui;
 use ps_ipc::SearchHit;
 
 /// Standard launcher result row height in logical dp (doc §31.2: 60–72).
 pub const ROW_HEIGHT: f32 = 64.0;
 
-/// What a click on a result row requested.
+/// What a click on a result row or duplicate child row requested (doc §20 /
+/// §22 / §13.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowAction {
     Select,
     Open,
+    /// Right button: open the four-slot OmniRepere menu on this row.
+    Context,
+    /// Chevron clicked: pin / un-pin the duplicate group.
+    ToggleGroup,
+    ChildSelect,
+    ChildOpen,
+    ChildContext,
+}
+
+/// Duplicate-group display state for one parent row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupView {
+    /// Number of child location rows to render.
+    pub children: usize,
+    /// Expanded (hover or pinned).
+    pub expanded: bool,
+    /// Pinned by chevron click or Right Arrow (chevron points down).
+    pub pinned: bool,
+}
+
+/// Result of drawing one row: the action it requested plus whether the
+/// pointer was over it, which drives the duplicate hover gate (doc §13.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RowOutcome {
+    pub action: Option<RowAction>,
+    pub hovered: bool,
+}
+
+impl RowOutcome {
+    /// Outcome with no action.
+    pub fn idle(hovered: bool) -> Self {
+        Self {
+            action: None,
+            hovered,
+        }
+    }
+
+    /// Outcome requesting `action`.
+    pub fn acting(action: RowAction) -> Self {
+        Self {
+            action: Some(action),
+            hovered: true,
+        }
+    }
+}
+
+/// Backend caps `SearchHit::duplicates` at 64 additional copies; 64 means
+/// "at least 64" (doc §13.1).
+pub const DUP_SAMPLE_CAP: u16 = 64;
+
+/// Total physical locations implied by `duplicates` (parent + copies) and
+/// whether that number is a floor rather than an exact count.
+pub fn duplicate_total(duplicates: u16) -> (u32, bool) {
+    if duplicates == 0 {
+        return (0, false);
+    }
+    let total = u32::from(duplicates).saturating_add(1);
+    (total, duplicates >= DUP_SAMPLE_CAP)
+}
+
+/// `xN` / `xN+` badge text; empty when there is no duplicate group.
+pub fn duplicate_badge(duplicates: u16) -> String {
+    let (total, floored) = duplicate_total(duplicates);
+    if total == 0 {
+        return String::new();
+    }
+    if floored {
+        format!("x{total}+")
+    } else {
+        format!("x{total}")
+    }
+}
+
+/// Chevron glyph for the aggregate affordance: `>` closed, `v` open
+/// (doc §13.1 / §51.3).
+pub fn chevron_glyph(expanded: bool) -> &'static str {
+    if expanded { "⌄" } else { "›" }
 }
 
 /// Middle-ellipsizes a long path for one dense line (doc §11.3). Keeps the
@@ -110,7 +190,8 @@ pub fn result_row(
     hit: &SearchHit,
     texture: Option<&egui::TextureHandle>,
     selected: bool,
-) -> Option<RowAction> {
+    group: Option<&GroupView>,
+) -> RowOutcome {
     let height = ROW_HEIGHT;
     let width = ui.available_width();
     let (rect, _response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
@@ -191,45 +272,81 @@ pub fn result_row(
         ui.visuals().weak_text_color(),
     );
 
-    // Right-side badges (duplicate count – doc §13.1; never a score).
-    if hit.duplicates > 0 {
-        let badge = if hit.duplicates >= 64 {
-            "重复 64+".to_owned()
-        } else {
-            format!("重复 {}", hit.duplicates)
-        };
-        let badge_rect = egui::Rect::from_min_size(
-            egui::pos2(text_right - 10.0 - 56.0, rect.top() + 25.0),
-            egui::vec2(56.0, 16.0),
-        );
-        painter.rect_filled(
-            badge_rect,
-            egui::CornerRadius::same(8),
-            egui::Color32::from_rgb(70, 82, 100),
+    // Aggregate affordance "xN >" on the right (doc §13.1). The chevron is
+    // always available, even when hover-auto-expand is switched off.
+    let mut chevron_rect = None;
+    if let Some(view) = group {
+        let badge = duplicate_badge(hit.duplicates);
+        let glyph = chevron_glyph(view.expanded);
+        let chevron = egui::Rect::from_min_size(
+            egui::pos2(rect.right() - 26.0, rect.top() + (height - 24.0) / 2.0),
+            egui::vec2(24.0, 24.0),
         );
         painter.text(
-            badge_rect.center(),
+            chevron.center(),
             egui::Align2::CENTER_CENTER,
-            badge,
-            egui::FontId::proportional(10.5),
-            egui::Color32::from_rgb(210, 220, 235),
+            glyph,
+            egui::FontId::proportional(14.0),
+            if view.pinned {
+                ui.visuals().strong_text_color()
+            } else {
+                ui.visuals().weak_text_color()
+            },
         );
+        if !badge.is_empty() {
+            let badge_rect = egui::Rect::from_min_size(
+                egui::pos2(
+                    chevron.left() - 8.0 - 40.0,
+                    rect.top() + (height - 16.0) / 2.0,
+                ),
+                egui::vec2(40.0, 16.0),
+            );
+            painter.rect_filled(
+                badge_rect,
+                egui::CornerRadius::same(8),
+                egui::Color32::from_rgb(70, 82, 100),
+            );
+            painter.text(
+                badge_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                badge,
+                egui::FontId::proportional(10.5),
+                egui::Color32::from_rgb(210, 220, 235),
+            );
+        }
+        chevron_rect = Some(chevron);
     }
+
+    // The chevron is interacted after the row so it wins the hit test; the
+    // row still owns hover so leaving it starts the collapse grace (§13.3).
+    let chevron_hit = chevron_rect.is_some_and(|chevron| {
+        ui.interact(
+            chevron,
+            ui.id().with(("chevron", hit.object_id)),
+            egui::Sense::click(),
+        )
+        .clicked()
+    });
 
     let response = ui.interact(
         rect,
         ui.id().with(("row", hit.object_id)),
         egui::Sense::click(),
     );
-    if response.double_clicked() {
-        Some(RowAction::Open)
-    } else if response.clicked() {
-        Some(RowAction::Select)
-    } else {
-        None
+    if chevron_hit {
+        return RowOutcome::acting(RowAction::ToggleGroup);
     }
+    if response.secondary_clicked() {
+        return RowOutcome::acting(RowAction::Context);
+    }
+    if response.double_clicked() {
+        return RowOutcome::acting(RowAction::Open);
+    }
+    if response.clicked() {
+        return RowOutcome::acting(RowAction::Select);
+    }
+    RowOutcome::idle(response.hovered())
 }
-
 fn kind_glyph(kind: &str, path: &str) -> &'static str {
     let ext = extension(path);
     match ext.as_str() {
@@ -257,9 +374,430 @@ pub fn hint_label(ui: &mut egui::Ui, text: &str, muted: bool) {
     ui.label(egui::RichText::new(text).size(11.5).color(color));
 }
 
+/// Height of one duplicate child location row (§51.3: dense sub-list).
+pub const CHILD_ROW_HEIGHT: f32 = crate::dupgate::CHILD_ROW_H;
+
+/// Hard bound on rendered child rows per group, independent of what the
+/// backend chose to sample (AGENTS.md: every collection needs a ceiling).
+pub const MAX_CHILD_LINES: usize = 16;
+
+/// Hard bound on parent rows the line plan will accept.
+pub const MAX_PARENT_LINES: usize = 128;
+
+/// One laid-out line in the result list: a parent result row or one of the
+/// duplicate child rows hanging under it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Line {
+    Parent(usize),
+    Child { parent: usize, child: usize },
+}
+
+impl Line {
+    /// Height this line occupies.
+    pub fn height(self) -> f32 {
+        match self {
+            Self::Parent(_) => ROW_HEIGHT,
+            Self::Child { .. } => CHILD_ROW_HEIGHT,
+        }
+    }
+}
+
+/// Builds the flat line list for the parent rows in `groups`, where index
+/// `i` is the optional duplicate view of parent `i`. Both the parent count
+/// and the per-group child count are clamped, so the plan is always bounded
+/// by MAX_PARENT_LINES * (1 + MAX_CHILD_LINES) entries.
+pub fn plan_lines(groups: &[Option<GroupView>]) -> Vec<Line> {
+    let mut out: Vec<Line> = Vec::new();
+    for (index, group) in groups.iter().enumerate().take(MAX_PARENT_LINES) {
+        out.push(Line::Parent(index));
+        let Some(view) = group else { continue };
+        if !view.expanded {
+            continue;
+        }
+        for child in 0..view.children.min(MAX_CHILD_LINES) {
+            out.push(Line::Child {
+                parent: index,
+                child,
+            });
+        }
+    }
+    out
+}
+
+/// Total content height of a line plan. f32 has no checked arithmetic, so the
+/// sum is clamped to a generous GUI-space ceiling instead of running to inf.
+pub fn total_height(lines: &[Line]) -> f32 {
+    const MAX_HEIGHT: f32 = 100_000.0;
+    let mut total = 0.0f32;
+    for line in lines {
+        total += line.height();
+        if !total.is_finite() || total > MAX_HEIGHT {
+            return MAX_HEIGHT;
+        }
+    }
+    total
+}
+
+/// Extra lines rendered just outside the viewport so partially scrolled rows
+/// never appear as blank gaps (§30.4 keeps this to a small constant).
+pub const OVERSCAN_LINES: usize = 1;
+
+/// Cumulative top offsets of a line plan: `offsets[i]` is the top of line `i`
+/// and `offsets[len]` is the total content height. Length is always
+/// `lines.len() + 1`. Heights are clamped to the same ceiling as
+/// [`total_height`] so a pathological plan cannot produce an infinite offset.
+pub fn line_offsets(lines: &[Line]) -> Vec<f32> {
+    const MAX_HEIGHT: f32 = 100_000.0;
+    let mut out: Vec<f32> = Vec::with_capacity(lines.len() + 1);
+    let mut acc = 0.0f32;
+    out.push(acc);
+    for line in lines {
+        acc += line.height();
+        if !acc.is_finite() || acc > MAX_HEIGHT {
+            acc = MAX_HEIGHT;
+        }
+        out.push(acc);
+    }
+    out
+}
+
+/// Line indices that intersect a viewport of `height` logical dp starting at
+/// content-space offset `top`, plus [`OVERSCAN_LINES`] rows of slack on both
+/// ends. Offsets are non-decreasing, so two binary searches are enough; the
+/// returned range is always inside `0..rows` and non-empty whenever there is
+/// at least one line (a zero-height viewport still shows the row under `top`).
+pub fn visible_range(offsets: &[f32], top: f32, height: f32) -> Range<usize> {
+    let Some(rows) = offsets.len().checked_sub(1) else {
+        return 0..0;
+    };
+    if rows == 0 {
+        return 0..0;
+    }
+    let top = if top.is_finite() { top.max(0.0) } else { 0.0 };
+    let safe_height = if height.is_finite() {
+        height.max(0.0)
+    } else {
+        0.0
+    };
+    // f32 has no checked_add; saturating toward f32::MAX keeps the second
+    // partition_point well defined instead of comparing against inf/NaN.
+    let bottom = (top + safe_height).min(f32::MAX);
+    let at_top = offsets.partition_point(|offset| *offset <= top);
+    let start = at_top.saturating_sub(1 + OVERSCAN_LINES).min(rows - 1);
+    let below = offsets.partition_point(|offset| *offset < bottom);
+    let end = below.saturating_add(OVERSCAN_LINES).clamp(start + 1, rows);
+    start..end
+}
+
+/// Content-space top of parent row `parent`, used to scroll a keyboard
+/// selection into view. `None` when the parent has no line in the plan.
+pub fn parent_line_offset(offsets: &[f32], lines: &[Line], parent: usize) -> Option<f32> {
+    let index = lines
+        .iter()
+        .position(|line| matches!(line, Line::Parent(candidate) if *candidate == parent))?;
+    offsets.get(index).copied()
+}
+
+/// Total content height of a parent row, including the duplicate children
+/// currently expanded under it. Returns 0.0 when the plan has no line for the
+/// parent. Bounded: it walks at most the whole (already capped) plan.
+pub fn parent_block_height(lines: &[Line], parent: usize) -> f32 {
+    let Some(index) = lines
+        .iter()
+        .position(|line| matches!(line, Line::Parent(candidate) if *candidate == parent))
+    else {
+        return 0.0;
+    };
+    let mut height = 0.0f32;
+    for line in &lines[index..] {
+        if height > 0.0 && matches!(line, Line::Parent(_)) {
+            break;
+        }
+        height += line.height();
+    }
+    height
+}
+
+/// Smallest vertical scroll offset that keeps the range row_top..row_top+row_h
+/// inside the viewport. The authoritative design locks the visible region once
+/// the user has scrolled or navigated, so a keyboard selection may only move
+/// the list when the row has actually left the screen; it must never jump the
+/// selection to the top edge.
+pub fn reveal_offset(
+    current: f32,
+    row_top: f32,
+    row_h: f32,
+    viewport_h: f32,
+    max_offset: f32,
+) -> f32 {
+    let below = row_top + row_h - viewport_h;
+    let wanted = if row_top < current {
+        row_top
+    } else if below > current {
+        below
+    } else {
+        current
+    };
+    wanted.clamp(0.0, max_offset.max(0.0))
+}
+
+/// Draws one duplicate child location line (§51.3 tree glyph plus the full
+/// path, which is the only thing that distinguishes copies of one file).
+pub fn child_row(ui: &mut egui::Ui, sample: &ps_ipc::GroupSample, selected: bool) -> RowOutcome {
+    let height = CHILD_ROW_HEIGHT;
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let painter = ui.painter();
+    let indent = 50.0f32;
+    painter.text(
+        egui::pos2(rect.left() + 30.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        "└",
+        egui::FontId::proportional(11.0),
+        ui.visuals().weak_text_color(),
+    );
+    let text = path_ellipsis_middle(&sample.path, 96);
+    let text_rect = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + indent, rect.top() + 2.0),
+        egui::pos2(rect.right() - 8.0, rect.bottom() - 2.0),
+    );
+    if selected {
+        painter.rect_filled(
+            text_rect,
+            egui::CornerRadius::same(4),
+            ui.visuals().selection.bg_fill,
+        );
+    }
+    painter.with_clip_rect(text_rect).text(
+        egui::pos2(text_rect.left() + 4.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        text,
+        egui::FontId::proportional(11.5),
+        ui.visuals().text_color(),
+    );
+
+    let response = ui.interact(
+        rect,
+        ui.id().with(("dup-child", sample.object_id)),
+        egui::Sense::click(),
+    );
+    if response.secondary_clicked() {
+        return RowOutcome::acting(RowAction::ChildContext);
+    }
+    if response.double_clicked() {
+        return RowOutcome::acting(RowAction::ChildOpen);
+    }
+    if response.clicked() {
+        return RowOutcome::acting(RowAction::ChildSelect);
+    }
+    RowOutcome::idle(response.hovered())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parent_block_height_adds_children_and_stops_at_the_next_parent() {
+        let lines = [
+            Line::Parent(0),
+            Line::Child {
+                parent: 0,
+                child: 0,
+            },
+            Line::Child {
+                parent: 0,
+                child: 1,
+            },
+            Line::Parent(1),
+        ];
+        assert_eq!(
+            parent_block_height(&lines, 0),
+            ROW_HEIGHT + 2.0 * CHILD_ROW_HEIGHT
+        );
+        assert_eq!(parent_block_height(&lines, 1), ROW_HEIGHT);
+        assert_eq!(parent_block_height(&lines, 2), 0.0);
+        assert_eq!(parent_block_height(&[], 0), 0.0);
+    }
+
+    #[test]
+    fn reveal_offset_moves_only_when_the_row_left_the_viewport() {
+        // Fully visible: the visible region stays locked (doc: navigation may
+        // not reorder what the user is looking at).
+        assert_eq!(reveal_offset(100.0, 128.0, 64.0, 400.0, 600.0), 100.0);
+        // Bottom edge exactly on the fold stays put, one pixel past it scrolls.
+        assert_eq!(reveal_offset(100.0, 436.0, 64.0, 400.0, 600.0), 100.0);
+        assert_eq!(reveal_offset(100.0, 437.0, 64.0, 400.0, 600.0), 101.0);
+        // Well below the fold: scroll the minimum that shows its bottom.
+        assert_eq!(reveal_offset(100.0, 500.0, 64.0, 400.0, 600.0), 164.0);
+        // One pixel above the top edge: bring the row top back to the edge.
+        assert_eq!(reveal_offset(100.0, 100.0, 64.0, 400.0, 600.0), 100.0);
+        assert_eq!(reveal_offset(100.0, 99.0, 64.0, 400.0, 600.0), 99.0);
+        // Clamped by the scrollable range on both sides.
+        assert_eq!(reveal_offset(0.0, 900.0, 64.0, 400.0, 300.0), 300.0);
+        assert_eq!(reveal_offset(50.0, -20.0, 64.0, 400.0, 300.0), 0.0);
+        // A list shorter than the viewport cannot scroll at all.
+        assert_eq!(reveal_offset(0.0, 64.0, 64.0, 400.0, 0.0), 0.0);
+    }
+
+    fn view(children: usize, expanded: bool, pinned: bool) -> Option<GroupView> {
+        Some(GroupView {
+            children,
+            expanded,
+            pinned,
+        })
+    }
+
+    #[test]
+    fn duplicate_total_counts_parent_and_copies() {
+        assert_eq!(duplicate_total(0), (0, false));
+        assert_eq!(duplicate_total(1), (2, false));
+        assert_eq!(duplicate_total(3), (4, false));
+        assert_eq!(duplicate_total(63), (64, false));
+        assert_eq!(duplicate_total(64), (65, true));
+        assert_eq!(duplicate_total(u16::MAX), (65_536, true));
+    }
+
+    #[test]
+    fn duplicate_badge_matches_wireframe_and_floor_marker() {
+        assert_eq!(duplicate_badge(0), "");
+        assert_eq!(duplicate_badge(3), "x4");
+        assert_eq!(duplicate_badge(63), "x64");
+        assert_eq!(duplicate_badge(64), "x65+");
+    }
+
+    #[test]
+    fn chevron_glyph_points_down_only_when_open() {
+        assert_eq!(chevron_glyph(false), "›");
+        assert_eq!(chevron_glyph(true), "⌄");
+    }
+
+    #[test]
+    fn plan_lines_without_groups_is_one_line_per_parent() {
+        let lines = plan_lines(&[None, None, None]);
+        assert_eq!(
+            lines,
+            vec![Line::Parent(0), Line::Parent(1), Line::Parent(2)]
+        );
+        assert_eq!(total_height(&lines), 3.0 * ROW_HEIGHT);
+    }
+
+    #[test]
+    fn plan_lines_empty_input_is_empty() {
+        assert!(plan_lines(&[]).is_empty());
+        assert_eq!(total_height(&[]), 0.0);
+    }
+
+    #[test]
+    fn plan_lines_collapsed_group_adds_nothing() {
+        let lines = plan_lines(&[view(4, false, false), None]);
+        assert_eq!(lines, vec![Line::Parent(0), Line::Parent(1)]);
+    }
+
+    #[test]
+    fn plan_lines_expanded_group_inserts_children_after_parent() {
+        let lines = plan_lines(&[None, view(3, true, true), None]);
+        assert_eq!(
+            lines,
+            vec![
+                Line::Parent(0),
+                Line::Parent(1),
+                Line::Child {
+                    parent: 1,
+                    child: 0
+                },
+                Line::Child {
+                    parent: 1,
+                    child: 1
+                },
+                Line::Child {
+                    parent: 1,
+                    child: 2
+                },
+                Line::Parent(2),
+            ]
+        );
+        assert_eq!(
+            total_height(&lines),
+            3.0 * ROW_HEIGHT + 3.0 * CHILD_ROW_HEIGHT
+        );
+    }
+
+    #[test]
+    fn plan_lines_boundary_at_max_child_lines() {
+        let lines = plan_lines(&[view(MAX_CHILD_LINES - 1, true, false)]);
+        assert_eq!(lines.len(), MAX_CHILD_LINES);
+        let lines = plan_lines(&[view(MAX_CHILD_LINES, true, false)]);
+        assert_eq!(lines.len(), MAX_CHILD_LINES + 1);
+        let lines = plan_lines(&[view(MAX_CHILD_LINES + 1, true, false)]);
+        assert_eq!(lines.len(), MAX_CHILD_LINES + 1);
+        let lines = plan_lines(&[view(usize::MAX, true, false)]);
+        assert_eq!(lines.len(), MAX_CHILD_LINES + 1);
+    }
+
+    #[test]
+    fn plan_lines_boundary_at_max_parent_lines() {
+        let groups = vec![None; MAX_PARENT_LINES + 500];
+        let lines = plan_lines(&groups);
+        assert_eq!(lines.len(), MAX_PARENT_LINES);
+    }
+
+    #[test]
+    fn plan_lines_is_hard_bounded_for_worst_case_input() {
+        let groups = vec![view(usize::MAX, true, true); MAX_PARENT_LINES + 64];
+        let lines = plan_lines(&groups);
+        assert!(lines.len() <= MAX_PARENT_LINES * (1 + MAX_CHILD_LINES));
+        let height = total_height(&lines);
+        assert!(height.is_finite());
+        assert!(height <= 100_000.0);
+    }
+
+    #[test]
+    fn total_height_clamps_instead_of_overflowing() {
+        // A pathological plan (all parents + all children) still terminates
+        // at the GUI-space ceiling rather than inf.
+        let groups = vec![view(usize::MAX, true, true); MAX_PARENT_LINES];
+        let lines = plan_lines(&groups);
+        let height = total_height(&lines);
+        assert!(height.is_finite() && height > 0.0);
+    }
+
+    #[test]
+    fn line_height_matches_variant() {
+        assert_eq!(Line::Parent(0).height(), ROW_HEIGHT);
+        assert_eq!(
+            Line::Child {
+                parent: 0,
+                child: 3
+            }
+            .height(),
+            CHILD_ROW_HEIGHT
+        );
+        assert!(!matches!(Line::Parent(0), Line::Child { .. }));
+        assert!(matches!(
+            Line::Child {
+                parent: 0,
+                child: 0
+            },
+            Line::Child { .. }
+        ));
+    }
+
+    #[test]
+    fn row_outcome_constructors_are_consistent() {
+        let idle = RowOutcome::idle(true);
+        assert_eq!(idle.action, None);
+        assert!(idle.hovered);
+        let acting = RowOutcome::acting(RowAction::Context);
+        assert_eq!(acting.action, Some(RowAction::Context));
+        assert!(acting.hovered);
+        assert_eq!(RowOutcome::default(), RowOutcome::idle(false));
+    }
+
+    #[test]
+    fn child_row_height_matches_the_gate_constant() {
+        assert_eq!(CHILD_ROW_HEIGHT, crate::dupgate::CHILD_ROW_H);
+    }
 
     #[test]
     fn path_ellipsis_middle_keeps_short_paths() {
@@ -331,6 +869,123 @@ mod tests {
         assert_eq!(kind_glyph("note", ""), "📝");
         assert_eq!(kind_glyph("bookmark", ""), "🌐");
         assert_eq!(kind_glyph("file", "noext"), "📄");
+    }
+
+    #[test]
+    fn line_offsets_starts_at_zero_and_ends_at_total_height() {
+        let groups = [None, view(2, true, false)];
+        let lines = plan_lines(&groups);
+        let offsets = line_offsets(&lines);
+        assert_eq!(offsets.len(), lines.len() + 1);
+        assert_eq!(offsets[0], 0.0);
+        assert_eq!(offsets.last(), Some(&total_height(&lines)));
+        assert_eq!(offsets[1], ROW_HEIGHT);
+        assert_eq!(offsets[2], ROW_HEIGHT * 2.0);
+        assert_eq!(offsets[3], ROW_HEIGHT * 2.0 + CHILD_ROW_HEIGHT);
+        assert!(offsets.windows(2).all(|pair| pair[0] <= pair[1]));
+    }
+
+    #[test]
+    fn line_offsets_empty_plan_is_a_single_zero() {
+        assert_eq!(line_offsets(&[]), vec![0.0]);
+    }
+
+    #[test]
+    fn line_offsets_clamps_the_worst_case_plan() {
+        let groups = vec![view(usize::MAX, true, true); MAX_PARENT_LINES];
+        let lines = plan_lines(&groups);
+        let offsets = line_offsets(&lines);
+        assert!(offsets.iter().all(|offset| offset.is_finite()));
+        assert!(offsets.iter().all(|offset| *offset <= 100_000.0));
+        assert!(offsets.windows(2).all(|pair| pair[0] <= pair[1]));
+    }
+
+    #[test]
+    fn visible_range_without_lines_is_empty() {
+        assert_eq!(visible_range(&[], 0.0, 100.0), 0..0);
+        assert_eq!(visible_range(&[0.0], 0.0, 100.0), 0..0);
+    }
+
+    #[test]
+    fn visible_range_at_top_covers_first_screen_plus_overscan() {
+        let lines = vec![Line::Parent(0); 20];
+        let offsets = line_offsets(&lines);
+        // Viewport 3 rows tall starting at the very top: rows 0..3 are on
+        // screen, row 3 is the single overscan row.
+        assert_eq!(visible_range(&offsets, 0.0, 3.0 * ROW_HEIGHT), 0..4);
+        // Boundary-: one dp less than a full row still shows row 0.
+        assert_eq!(visible_range(&offsets, 0.0, ROW_HEIGHT - 1.0), 0..2);
+        // Boundary: exactly one row.
+        assert_eq!(visible_range(&offsets, 0.0, ROW_HEIGHT), 0..2);
+        // Boundary+: a hair past one row pulls in row 1 as visible.
+        assert_eq!(visible_range(&offsets, 0.0, ROW_HEIGHT + 1.0), 0..3);
+    }
+
+    #[test]
+    fn visible_range_scrolled_and_at_the_end_stays_in_bounds() {
+        let lines = vec![Line::Parent(0); 20];
+        let offsets = line_offsets(&lines);
+        let mid = visible_range(&offsets, 2.0 * ROW_HEIGHT, 3.0 * ROW_HEIGHT);
+        assert_eq!(mid, 1..6);
+        let last = visible_range(&offsets, 19.0 * ROW_HEIGHT, ROW_HEIGHT);
+        assert_eq!(last, 18..20);
+        // Scrolled past the end (stale offset): clamp to the final row, never
+        // an empty range that would blank the list.
+        let past = visible_range(&offsets, 5_000.0, ROW_HEIGHT);
+        assert_eq!(past, 19..20);
+        assert!(!past.is_empty());
+    }
+
+    #[test]
+    fn visible_range_zero_height_and_non_finite_inputs_stay_valid() {
+        let lines = vec![Line::Parent(0); 20];
+        let offsets = line_offsets(&lines);
+        let zero = visible_range(&offsets, 10.0 * ROW_HEIGHT, 0.0);
+        assert!(!zero.is_empty());
+        assert!(zero.contains(&10));
+        for (top, height) in [
+            (f32::NAN, 100.0),
+            (0.0, f32::NAN),
+            (-500.0, 100.0),
+            (0.0, f32::INFINITY),
+            (f32::INFINITY, f32::INFINITY),
+            (-f32::INFINITY, -1.0),
+        ] {
+            let range = visible_range(&offsets, top, height);
+            assert!(range.end <= 20, "range {range:?} escaped the plan");
+            assert!(!range.is_empty(), "range {range:?} was empty");
+        }
+    }
+
+    #[test]
+    fn visible_range_covers_every_mixed_height_row() {
+        // One expanded group among plain parents: variable line heights.
+        let groups = [view(8, true, false), None, view(3, true, true), None];
+        let lines = plan_lines(&groups);
+        let offsets = line_offsets(&lines);
+        for line_index in 0..lines.len() {
+            let top = offsets[line_index];
+            let range = visible_range(&offsets, top, ROW_HEIGHT);
+            assert!(
+                range.contains(&line_index),
+                "line {line_index} at {top} missed by {range:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parent_line_offset_maps_parent_to_content_top() {
+        let groups = [None, view(2, true, false), None];
+        let lines = plan_lines(&groups);
+        let offsets = line_offsets(&lines);
+        assert_eq!(parent_line_offset(&offsets, &lines, 0), Some(0.0));
+        assert_eq!(parent_line_offset(&offsets, &lines, 1), Some(ROW_HEIGHT));
+        assert_eq!(
+            parent_line_offset(&offsets, &lines, 2),
+            Some(2.0 * ROW_HEIGHT + 2.0 * CHILD_ROW_HEIGHT)
+        );
+        assert_eq!(parent_line_offset(&offsets, &lines, 3), None);
+        assert_eq!(parent_line_offset(&[], &[], 0), None);
     }
 
     #[test]

@@ -23,7 +23,16 @@ use crate::{
 /// so we throttle their repaints to avoid busy-looping while still
 /// processing viewport commands like `Visible(true)`.
 /// See <https://github.com/emilk/egui/issues/7776>.
-const INVISIBLE_WINDOW_REPAINT_INTERVAL: Duration = Duration::from_millis(100);
+// OMNIREPERE fork patch: upstream uses 100 ms here. That interval is also the
+// worst-case delay of `UserEvent::RequestRepaint` for a hidden window, which is
+// the wake-up path of our global-hotkey summon, so it is part of the summon
+// latency budget. 20 ms still caps an invisible window at 50 cheap repaints per
+// second (an idle-hidden app has nothing pending and stays fully asleep).
+const INVISIBLE_WINDOW_REPAINT_INTERVAL: Duration = Duration::from_millis(20);
+
+/// OMNIREPERE fork patch: how many invisible-window repaints may happen back to
+/// back before [`INVISIBLE_WINDOW_REPAINT_INTERVAL`] starts throttling them.
+const INVISIBLE_WINDOW_REPAINT_BURST: f64 = 2.0;
 
 // ----------------------------------------------------------------------------
 fn create_event_loop(native_options: &mut epi::NativeOptions) -> Result<EventLoop<UserEvent>> {
@@ -78,6 +87,7 @@ fn with_event_loop<R>(
 /// some events, but otherwise forwards events to the [`WinitApp`].
 struct WinitAppWrapper<T: WinitApp> {
     windows_next_repaint_times: HashMap<WindowId, Instant>,
+    windows_invisible_credit: HashMap<WindowId, (f64, Instant)>,
     winit_app: T,
     return_result: Result<(), crate::Error>,
     run_and_return: bool,
@@ -87,6 +97,7 @@ impl<T: WinitApp> WinitAppWrapper<T> {
     fn new(winit_app: T, run_and_return: bool) -> Self {
         Self {
             windows_next_repaint_times: HashMap::default(),
+            windows_invisible_credit: HashMap::default(),
             winit_app,
             return_result: Ok(()),
             run_and_return,
@@ -185,6 +196,56 @@ impl<T: WinitApp> WinitAppWrapper<T> {
         self.check_redraw_requests(event_loop);
     }
 
+    /// OMNIREPERE fork patch: adds the credit that accumulated since the last
+    /// update to the bucket rate-limiting repaints of invisible windows. The
+    /// credit is clamped to `[0, INVISIBLE_WINDOW_REPAINT_BURST]` so throttling
+    /// can never accumulate debt across cycles. Bounded by the number of windows.
+    fn refill_invisible_credit(&mut self, window_id: WindowId) {
+        let interval = INVISIBLE_WINDOW_REPAINT_INTERVAL.as_secs_f64();
+        if !(interval > 0.0) {
+            return;
+        }
+        let now = Instant::now();
+        let credit = self
+            .windows_invisible_credit
+            .entry(window_id)
+            .or_insert((INVISIBLE_WINDOW_REPAINT_BURST, now));
+        let elapsed = credit.1.saturating_duration_since(now).as_secs_f64();
+        credit.0 = (credit.0 + elapsed / interval).clamp(0.0, INVISIBLE_WINDOW_REPAINT_BURST);
+        credit.1 = now;
+    }
+
+    /// OMNIREPERE fork patch: earliest `Instant` at which an invisible window may
+    /// repaint again. Upstream pushes *every* request a whole interval into the
+    /// future, which makes the next poll tick the earliest possible wake-up, so a
+    /// poke that arrives shortly after the window was hidden (the global-hotkey
+    /// summon) inherits the throttle delay. The bucket keeps the busy-loop guard of
+    /// <https://github.com/emilk/egui/issues/7776>: a window that is poked after
+    /// idle paints on the current wake, a window that repaints continuously is
+    /// still capped at one paint per interval, and a throttled request is never
+    /// delayed by more than one interval.
+    fn invisible_repaint_gate(&mut self, window_id: WindowId) -> Instant {
+        let now = Instant::now();
+        self.refill_invisible_credit(window_id);
+        if self
+            .windows_invisible_credit
+            .get(&window_id)
+            .is_some_and(|credit| credit.0 >= 1.0)
+        {
+            return now;
+        }
+        now.checked_add(INVISIBLE_WINDOW_REPAINT_INTERVAL)
+            .unwrap_or(now)
+    }
+
+    /// OMNIREPERE fork patch: charges one actual repaint of an invisible window.
+    fn charge_invisible_paint(&mut self, window_id: WindowId) {
+        self.refill_invisible_credit(window_id);
+        if let Some(credit) = self.windows_invisible_credit.get_mut(&window_id) {
+            credit.0 = (credit.0 - 1.0).max(0.0);
+        }
+    }
+
     fn check_redraw_requests(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
 
@@ -222,6 +283,10 @@ impl<T: WinitApp> WinitAppWrapper<T> {
             let event_result = self.winit_app.run_ui_and_paint(event_loop, *window_id);
             self.handle_event_result(event_loop, event_result);
         }
+        // OMNIREPERE fork patch: charge the repaint to the leaky bucket.
+        for window_id in &invisible_window_ids {
+            self.charge_invisible_paint(*window_id);
+        }
 
         // Throttle any already-scheduled repaints for invisible windows
         // to avoid busy-looping. If no repaint was requested by the app,
@@ -237,9 +302,16 @@ impl<T: WinitApp> WinitAppWrapper<T> {
         }
 
         let next_repaint_time = self.windows_next_repaint_times.values().min().copied();
-        if let Some(next_repaint_time) = next_repaint_time {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(next_repaint_time));
-        }
+        // OMNIREPERE fork patch: the `Poll` above is only ever relaxed when
+        // another repaint is pending. A window that was visible when a repaint
+        // came due therefore keeps spinning at ~75 fps once the app stops
+        // asking, because nothing ever puts the loop back to sleep. With
+        // nothing pending the correct flow is `Wait`: any new repaint request
+        // arrives as a `UserEvent`, which wakes the loop by itself.
+        event_loop.set_control_flow(match next_repaint_time {
+            Some(next_repaint_time) => ControlFlow::WaitUntil(next_repaint_time),
+            None => ControlFlow::Wait,
+        });
     }
 }
 
@@ -305,7 +377,20 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
                         .winit_app
                         .egui_ctx()
                         .map_or(0, |ctx| ctx.cumulative_pass_nr_for(viewport_id));
-                    if current_pass_nr == cumulative_pass_nr
+                    // OMNIREPERE fork patch: `when` is a deadline the app asked
+                    // for, and not only an intent to repaint. Upstream treats two
+                    // newer passes as proof that the request is moot, which holds
+                    // for an immediate repaint and is wrong for a delayed one:
+                    // `request_repaint_after` is how an app arms a timer, so
+                    // dropping the event silently un-arms it and the loop parks in
+                    // `ControlFlow::Wait` until an unrelated message arrives. ps-gui
+                    // arms its search coalesce and its stream drain exactly that
+                    // way, which is how a 20 ms coalesce became the 150 ms first
+                    // batch scenario Z measured (FRAMEWORK_NOTES.md #14). A deadline
+                    // that has not passed yet is therefore never outdated; only an
+                    // expired one can be, and there the upstream reasoning holds.
+                    if when > Instant::now()
+                        || current_pass_nr == cumulative_pass_nr
                         || current_pass_nr == cumulative_pass_nr + 1
                     {
                         log::trace!("UserEvent::RequestRepaint scheduling repaint at {when:?}");
@@ -315,10 +400,14 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
                             // Throttle repaints for invisible windows to prevent
                             // high CPU usage on Windows.
                             // See: https://github.com/emilk/egui/issues/7776
-                            let when = if let Some(window) = self.winit_app.window(window_id)
-                                && is_invisible_or_minimized(&window)
-                            {
-                                when.max(Instant::now() + INVISIBLE_WINDOW_REPAINT_INTERVAL)
+                            // OMNIREPERE fork patch: rate-limit instead of delay all
+                            // (see [`WinitAppWrapper::invisible_repaint_gate`]).
+                            let hidden = self
+                                .winit_app
+                                .window(window_id)
+                                .is_some_and(|window| is_invisible_or_minimized(&window));
+                            let when = if hidden {
+                                when.max(self.invisible_repaint_gate(window_id))
                             } else {
                                 when
                             };

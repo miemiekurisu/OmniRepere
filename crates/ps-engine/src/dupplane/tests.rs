@@ -1,0 +1,1149 @@
+//! Unit tests for the read-only duplicate plane (codec bounds, publication,
+//! pruning and the query mirror). Every rejection path is exercised with a
+//! deliberately hostile buffer, per AGENTS.md SS6/SS23.
+
+use super::*;
+use crate::state::FileRecord;
+use crate::test_support::tmp_dir;
+use ps_engine_state::StateError;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+// ---------------------------------------------------------------- test scaffolding
+
+#[derive(Default)]
+struct FakeStore {
+    rows: Mutex<HashMap<Vec<u8>, Vec<u8>>>,
+    fail_get: AtomicBool,
+    fail_scan: AtomicBool,
+    scans: AtomicUsize,
+}
+
+impl FakeStore {
+    fn insert(&self, key: Vec<u8>, value: Vec<u8>) {
+        self.rows.lock().expect("rows").insert(key, value);
+    }
+
+    fn fail_get(self) -> Self {
+        self.fail_get.store(true, Ordering::Relaxed);
+        self
+    }
+
+    fn fail_scan(self) -> Self {
+        self.fail_scan.store(true, Ordering::Relaxed);
+        self
+    }
+}
+
+impl EngineStateStore for FakeStore {
+    fn get(&self, key: &[u8]) -> ps_engine_state::Result<Option<Vec<u8>>> {
+        if self.fail_get.load(Ordering::Relaxed) {
+            return Err(StateError::Other("fake get".into()));
+        }
+        Ok(self.rows.lock().expect("rows").get(key).cloned())
+    }
+
+    fn put_batch(&self, batch: &[(Vec<u8>, Vec<u8>)]) -> ps_engine_state::Result<()> {
+        let mut rows = self.rows.lock().expect("rows");
+        for (key, value) in batch {
+            rows.insert(key.clone(), value.clone());
+        }
+        Ok(())
+    }
+
+    fn remove_batch(&self, keys: &[Vec<u8>]) -> ps_engine_state::Result<()> {
+        let mut rows = self.rows.lock().expect("rows");
+        for key in keys {
+            rows.remove(key);
+        }
+        Ok(())
+    }
+
+    fn scan_range(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        max_items: usize,
+    ) -> ps_engine_state::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.scans.fetch_add(1, Ordering::Relaxed);
+        if self.fail_scan.load(Ordering::Relaxed) {
+            return Err(StateError::Other("fake scan".into()));
+        }
+        let mut out = self
+            .rows
+            .lock()
+            .expect("rows")
+            .iter()
+            .filter(|(key, _)| key.as_slice() >= start && key.as_slice() < end)
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect::<Vec<_>>();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out.truncate(max_items);
+        Ok(out)
+    }
+
+    fn entry_count(&self) -> ps_engine_state::Result<u64> {
+        Ok(self.rows.lock().expect("rows").len() as u64)
+    }
+}
+
+fn hash_of(seed: u8) -> Hash {
+    let mut hash = [0u8; 32];
+    hash[0] = seed;
+    hash
+}
+
+fn group_bytes(members: &[(u64, u64)], overflow: bool) -> Vec<u8> {
+    ContentGroupRow {
+        members: members.to_vec(),
+        overflow,
+    }
+    .encode()
+}
+
+fn state_bytes(mtime_ms: u64) -> Vec<u8> {
+    FileRecord {
+        size: 4096,
+        mtime_ms,
+        content_ver: 1,
+        parser_ver: 1,
+        seg_count: 0,
+    }
+    .encode()
+    .to_vec()
+}
+
+fn identity_bytes(path: &[u8]) -> Vec<u8> {
+    crate::identity::IdentityRecord {
+        dev: 7,
+        ino: 9,
+        hash: None,
+        path: path.to_vec(),
+        sim_hash: None,
+        photo: None,
+        audio: None,
+        video: None,
+    }
+    .encode()
+}
+
+/// Store holding one two-member group plus member state/identity rows.
+fn store_with_group(token: Hash, members: &[(u64, u64)]) -> FakeStore {
+    let store = FakeStore::default();
+    for (index, &(root, object)) in members.iter().enumerate() {
+        store.insert(
+            content_group::content_group_key(&token),
+            group_bytes(members, false),
+        );
+        store.insert(content_group::member_pointer_key(object), token.to_vec());
+        store.insert(
+            state_plane::file_key(root, object),
+            state_bytes(1_000 + index as u64),
+        );
+        store.insert(
+            identity::identity_key(root, object),
+            identity_bytes(format!("C:/dup/{object}.txt").as_bytes()),
+        );
+    }
+    store
+}
+
+fn data_dir(name: &str) -> PathBuf {
+    tmp_dir("ps-engine-dupplane", name)
+}
+
+fn snapshot_one_group() -> DupPlaneSnapshot {
+    let token = hash_of(1);
+    let mut groups = HashMap::new();
+    groups.insert(
+        token,
+        PublishedGroup {
+            members: vec![(1, 10), (1, 11)],
+            overflow: true,
+        },
+    );
+    let mut pointers = HashMap::new();
+    pointers.insert(10, token);
+    pointers.insert(11, token);
+    let mut metas = HashMap::new();
+    metas.insert(
+        (1, 10),
+        MemberMeta {
+            mtime_ms: 111,
+            path: Some(b"C:\\dup\\a.txt".to_vec()),
+        },
+    );
+    metas.insert(
+        (1, 11),
+        MemberMeta {
+            mtime_ms: 222,
+            path: None,
+        },
+    );
+    DupPlaneSnapshot {
+        revision: 7,
+        pointers,
+        groups,
+        metas,
+    }
+}
+
+fn head(revision: u64, groups: u32, metas: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(MAGIC);
+    out.push(VERSION);
+    out.extend_from_slice(&revision.to_le_bytes());
+    out.extend_from_slice(&groups.to_le_bytes());
+    out.extend_from_slice(&metas.to_le_bytes());
+    out
+}
+
+fn entry(token: Hash, overflow: u8, members: &[(u64, u64)]) -> Vec<u8> {
+    let mut out = token.to_vec();
+    out.push(overflow);
+    out.push(members.len() as u8);
+    for (root, object) in members {
+        out.extend_from_slice(&root.to_le_bytes());
+        out.extend_from_slice(&object.to_le_bytes());
+    }
+    out
+}
+
+fn meta_entry(root: u64, object: u64, mtime_ms: u64, path: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&root.to_le_bytes());
+    out.extend_from_slice(&object.to_le_bytes());
+    out.extend_from_slice(&mtime_ms.to_le_bytes());
+    out.extend_from_slice(&(path.len() as u16).to_le_bytes());
+    out.extend_from_slice(path);
+    out
+}
+
+fn snapshot_files(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .expect("mirror dir")
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+        .filter(|name| name.starts_with("psdup-") && name.ends_with(".bin"))
+        .collect();
+    names.sort();
+    names
+}
+// ---------------------------------------------------------------- codec
+
+fn hash_at(index: usize) -> Hash {
+    let mut hash = [0u8; 32];
+    hash[..8].copy_from_slice(&(index as u64).to_le_bytes());
+    hash
+}
+
+#[test]
+fn snapshot_round_trips_pointers_groups_and_metas() {
+    let original = snapshot_one_group();
+    let bytes = original.encode().expect("encode");
+    let decoded = DupPlaneSnapshot::decode(&bytes).expect("decode");
+    assert_eq!(decoded.revision(), 7);
+    assert_eq!(decoded.group_count(), 1);
+    assert_eq!(decoded.meta_count(), 2);
+    assert_eq!(decoded.pointer(10), Some(hash_of(1)));
+    assert_eq!(decoded.pointer(11), Some(hash_of(1)));
+    assert_eq!(decoded.pointer(12), None);
+    let group = decoded.group(&hash_of(1)).expect("group");
+    assert_eq!(group.members, vec![(1, 10), (1, 11)]);
+    assert!(group.overflow);
+    assert_eq!(decoded.group(&hash_of(9)), None);
+    assert_eq!(
+        decoded.member_meta(1, 10).map(|meta| meta.mtime_ms),
+        Some(111)
+    );
+    assert_eq!(
+        decoded
+            .member_meta(1, 10)
+            .and_then(|meta| meta.path.clone()),
+        Some(b"C:\\dup\\a.txt".to_vec())
+    );
+    assert_eq!(
+        decoded.member_meta(1, 11).map(|meta| meta.path.clone()),
+        Some(None)
+    );
+    assert!(decoded.member_meta(2, 10).is_none());
+}
+
+#[test]
+fn empty_snapshot_encodes_and_decodes_to_empty_lookups() {
+    let empty = DupPlaneSnapshot::default();
+    assert_eq!(empty.revision(), 0);
+    assert_eq!(empty.group_count(), 0);
+    assert_eq!(empty.meta_count(), 0);
+    assert!(empty.pointer(0).is_none());
+    assert!(empty.group(&hash_of(1)).is_none());
+    assert!(empty.member_meta(0, 0).is_none());
+    let bytes = empty.encode().expect("encode empty");
+    assert_eq!(bytes.len(), MAGIC.len() + 1 + 16);
+    let decoded = DupPlaneSnapshot::decode(&bytes).expect("decode empty");
+    assert_eq!(decoded.group_count(), 0);
+    assert_eq!(decoded.meta_count(), 0);
+}
+
+#[test]
+fn published_group_to_row_projects_members_and_overflow() {
+    let group = PublishedGroup {
+        members: vec![(3, 30)],
+        overflow: true,
+    };
+    assert_eq!(
+        group.to_row(),
+        ContentGroupRow {
+            members: vec![(3, 30)],
+            overflow: true,
+        }
+    );
+    assert_eq!(
+        PublishedGroup::default().to_row(),
+        ContentGroupRow::default()
+    );
+}
+
+#[test]
+fn decode_rejects_every_prefix_shorter_than_the_header() {
+    let bytes = snapshot_one_group().encode().expect("encode");
+    let head_len = MAGIC.len() + 1 + 8 + 8;
+    for cut in 0..head_len {
+        assert!(
+            DupPlaneSnapshot::decode(&bytes[..cut]).is_err(),
+            "prefix of {cut} bytes must not decode"
+        );
+    }
+    assert!(DupPlaneSnapshot::decode(&[]).is_err());
+}
+
+#[test]
+fn decode_rejects_bad_magic_and_unsupported_version() {
+    let mut bytes = snapshot_one_group().encode().expect("encode");
+    bytes[0] ^= 0xff;
+    assert!(
+        DupPlaneSnapshot::decode(&bytes)
+            .expect_err("magic")
+            .contains("magic")
+    );
+    let mut bytes = snapshot_one_group().encode().expect("encode");
+    bytes[MAGIC.len()] = VERSION + 1;
+    let error = DupPlaneSnapshot::decode(&bytes).expect_err("version");
+    assert!(error.contains("version"), "got {error}");
+}
+
+#[test]
+fn decode_rejects_counts_over_the_hard_caps() {
+    let groups_over = head(1, MAX_MIRROR_GROUPS as u32 + 1, 0);
+    assert!(
+        DupPlaneSnapshot::decode(&groups_over)
+            .expect_err("group cap")
+            .contains("group count")
+    );
+    let metas_over = head(1, 0, MAX_MIRROR_METAS as u32 + 1);
+    assert!(
+        DupPlaneSnapshot::decode(&metas_over)
+            .expect_err("meta cap")
+            .contains("meta count")
+    );
+}
+
+#[test]
+fn decode_rejects_counts_the_buffer_cannot_hold() {
+    // Declared counts are checked against the bytes that actually exist, so a
+    // 24-byte buffer cannot advertise a million groups.
+    let fake_groups = head(1, 10, 0);
+    assert!(
+        DupPlaneSnapshot::decode(&fake_groups)
+            .expect_err("group size")
+            .contains("file size")
+    );
+    let fake_metas = head(1, 0, 10);
+    assert!(
+        DupPlaneSnapshot::decode(&fake_metas)
+            .expect_err("meta size")
+            .contains("remaining bytes")
+    );
+}
+
+#[test]
+fn decode_rejects_a_group_with_too_many_members() {
+    let wide: Vec<(u64, u64)> = (0..=CONTENT_GROUP_MAX_MEMBERS as u64)
+        .map(|index| (1, index))
+        .collect();
+    let mut bytes = head(1, 1, 0);
+    bytes.extend_from_slice(&entry(hash_of(2), 0, &wide));
+    assert!(
+        DupPlaneSnapshot::decode(&bytes)
+            .expect_err("member cap")
+            .contains("member count")
+    );
+}
+
+#[test]
+fn decode_rejects_a_member_total_over_the_meta_cap() {
+    // Every group is legal on its own; the aggregate is what the cap protects.
+    let groups = MAX_MIRROR_METAS / CONTENT_GROUP_MAX_MEMBERS + 1;
+    let one = entry(
+        hash_of(3),
+        0,
+        &((0..64).map(|i| (1, i)).collect::<Vec<_>>()),
+    );
+    let mut bytes = head(1, groups as u32, 0);
+    bytes.reserve(groups * one.len());
+    for _ in 0..groups {
+        bytes.extend_from_slice(&one);
+    }
+    assert!(
+        DupPlaneSnapshot::decode(&bytes)
+            .expect_err("member total")
+            .contains("member total")
+    );
+}
+
+#[test]
+fn decode_rejects_every_truncation_of_a_valid_snapshot() {
+    let bytes = snapshot_one_group().encode().expect("encode");
+    for cut in (MAGIC.len() + 1 + 16)..bytes.len() {
+        assert!(
+            DupPlaneSnapshot::decode(&bytes[..cut]).is_err(),
+            "truncation at {cut} must not decode"
+        );
+    }
+}
+
+#[test]
+fn decode_rejects_an_over_long_member_path() {
+    let mut bytes = head(1, 0, 1);
+    bytes.extend_from_slice(&1u64.to_le_bytes());
+    bytes.extend_from_slice(&70u64.to_le_bytes());
+    bytes.extend_from_slice(&5u64.to_le_bytes());
+    bytes.extend_from_slice(&((ps_ipc::messages::MAX_PATH_LEN + 1) as u16).to_le_bytes());
+    assert!(
+        DupPlaneSnapshot::decode(&bytes)
+            .expect_err("path cap")
+            .contains("path length")
+    );
+}
+#[test]
+fn decode_maps_a_zero_length_path_to_the_absent_sentinel() {
+    let mut bytes = head(7, 0, 2);
+    bytes.extend_from_slice(&meta_entry(1, 10, 111, b""));
+    bytes.extend_from_slice(&meta_entry(1, 11, 222, b"C:\\dup\\b.txt"));
+    let snapshot = DupPlaneSnapshot::decode(&bytes).expect("decode");
+    assert_eq!(snapshot.meta_count(), 2);
+    assert_eq!(
+        snapshot.member_meta(1, 10).map(|meta| meta.mtime_ms),
+        Some(111)
+    );
+    assert_eq!(
+        snapshot
+            .member_meta(1, 10)
+            .and_then(|meta| meta.path.clone()),
+        None,
+        "a zero-length wire path means the identity row had no path"
+    );
+    assert_eq!(
+        snapshot
+            .member_meta(1, 11)
+            .and_then(|meta| meta.path.clone()),
+        Some(b"C:\\dup\\b.txt".to_vec())
+    );
+    assert!(snapshot.member_meta(9, 9).is_none());
+}
+
+#[test]
+fn decode_rejects_trailing_bytes_after_the_declared_entries() {
+    let mut bytes = snapshot_one_group().encode().expect("encode");
+    bytes.push(0);
+    assert!(
+        DupPlaneSnapshot::decode(&bytes)
+            .expect_err("trailing")
+            .contains("trailing bytes")
+    );
+}
+
+#[test]
+fn decode_reads_only_the_low_bit_of_the_overflow_flag() {
+    for (flag, expected) in [
+        (0u8, false),
+        (1, true),
+        (2, false),
+        (3, true),
+        (0xfe, false),
+        (0xff, true),
+    ] {
+        let mut bytes = head(4, 1, 0);
+        bytes.extend_from_slice(&entry(hash_of(5), flag, &[(1, 1), (1, 2)]));
+        let snapshot = DupPlaneSnapshot::decode(&bytes).expect("decode");
+        assert_eq!(
+            snapshot.group(&hash_of(5)).expect("group").overflow,
+            expected,
+            "flag {flag:#x}"
+        );
+    }
+}
+
+#[test]
+fn decode_lets_a_repeated_token_win_with_its_last_entry() {
+    let mut bytes = head(9, 2, 0);
+    bytes.extend_from_slice(&entry(hash_of(6), 0, &[(1, 1), (1, 2)]));
+    bytes.extend_from_slice(&entry(hash_of(6), 1, &[(1, 3), (1, 4)]));
+    let snapshot = DupPlaneSnapshot::decode(&bytes).expect("decode");
+    assert_eq!(snapshot.group_count(), 1);
+    let group = snapshot.group(&hash_of(6)).expect("group");
+    assert_eq!(group.members, vec![(1, 3), (1, 4)]);
+    assert!(group.overflow);
+    assert_eq!(snapshot.pointer(1), Some(hash_of(6)));
+    assert_eq!(snapshot.pointer(4), Some(hash_of(6)));
+}
+
+#[test]
+fn encode_rejects_structural_shapes_the_decoder_refuses() {
+    let wide = (0..=CONTENT_GROUP_MAX_MEMBERS as u64)
+        .map(|index| (1, index))
+        .collect::<Vec<_>>();
+    let mut groups = HashMap::new();
+    groups.insert(
+        hash_of(1),
+        PublishedGroup {
+            members: wide,
+            overflow: false,
+        },
+    );
+    let wide_snapshot = DupPlaneSnapshot {
+        revision: 1,
+        pointers: HashMap::new(),
+        groups,
+        metas: HashMap::new(),
+    };
+    assert!(
+        wide_snapshot
+            .encode()
+            .expect_err("member cap")
+            .contains("member count")
+    );
+
+    let mut metas = HashMap::new();
+    metas.insert(
+        (1, 1),
+        MemberMeta {
+            mtime_ms: 1,
+            path: Some(vec![b'p'; ps_ipc::messages::MAX_PATH_LEN + 1]),
+        },
+    );
+    let long_path = DupPlaneSnapshot {
+        revision: 1,
+        pointers: HashMap::new(),
+        groups: HashMap::new(),
+        metas,
+    };
+    assert!(
+        long_path
+            .encode()
+            .expect_err("path cap")
+            .contains("path length")
+    );
+}
+
+#[test]
+fn encode_refuses_to_size_a_snapshot_beyond_the_reader_cap() {
+    // Paths are at the per-entry cap, so a few thousand metas already exceed
+    // the whole-file cap. The point of the check is that the size is validated
+    // *before* the buffer is allocated.
+    let path = vec![b'p'; ps_ipc::messages::MAX_PATH_LEN];
+    let mut metas = HashMap::new();
+    let mut index = 0usize;
+    while (index * (META_ENTRY_OVERHEAD + path.len())) <= MAX_MIRROR_FILE_BYTES as usize {
+        metas.insert(
+            (index as u64, 0),
+            MemberMeta {
+                mtime_ms: 0,
+                path: Some(path.clone()),
+            },
+        );
+        index += 1;
+    }
+    let oversized = DupPlaneSnapshot {
+        revision: 1,
+        pointers: HashMap::new(),
+        groups: HashMap::new(),
+        metas,
+    };
+    assert!(
+        oversized
+            .encode()
+            .expect_err("file cap")
+            .contains("over cap")
+    );
+}
+
+#[test]
+fn encode_rejects_counts_over_the_decoder_caps() {
+    let mut groups = HashMap::new();
+    for index in 0..=MAX_MIRROR_GROUPS {
+        groups.insert(hash_at(index), PublishedGroup::default());
+    }
+    let too_many_groups = DupPlaneSnapshot {
+        revision: 1,
+        pointers: HashMap::new(),
+        groups,
+        metas: HashMap::new(),
+    };
+    assert!(
+        too_many_groups
+            .encode()
+            .expect_err("group cap")
+            .contains("group count")
+    );
+
+    let mut metas = HashMap::new();
+    for index in 0..=MAX_MIRROR_METAS as u64 {
+        metas.insert(
+            (index, 0),
+            MemberMeta {
+                mtime_ms: 0,
+                path: None,
+            },
+        );
+    }
+    let too_many_metas = DupPlaneSnapshot {
+        revision: 1,
+        pointers: HashMap::new(),
+        groups: HashMap::new(),
+        metas,
+    };
+    assert!(
+        too_many_metas
+            .encode()
+            .expect_err("meta cap")
+            .contains("meta count")
+    );
+}
+
+#[test]
+fn little_endian_readers_reject_offsets_outside_the_buffer() {
+    let bytes = [1u8, 2, 3, 4, 5, 6, 7, 8];
+    assert_eq!(
+        le_u32(&bytes, 0, "x").expect("u32"),
+        u32::from_le_bytes([1, 2, 3, 4])
+    );
+    assert_eq!(
+        le_u64(&bytes, 0, "x").expect("u64"),
+        u64::from_le_bytes([1, 2, 3, 4, 5, 6, 7, 8])
+    );
+    assert!(
+        le_u32(&bytes, 6, "x")
+            .expect_err("short u32")
+            .contains("truncated")
+    );
+    assert!(
+        le_u64(&bytes, 2, "x")
+            .expect_err("short u64")
+            .contains("truncated")
+    );
+    assert!(
+        le_u32(&bytes, usize::MAX, "x")
+            .expect_err("offset wrap")
+            .contains("offset overflow")
+    );
+    assert!(
+        le_u64(&bytes, usize::MAX, "x")
+            .expect_err("offset wrap")
+            .contains("offset overflow")
+    );
+}
+
+#[test]
+fn cursor_take_is_bounds_checked_and_counts_remaining_bytes() {
+    let mut cursor = Cursor::new(&[0u8; 8]);
+    assert_eq!(cursor.remaining(), 8);
+    assert_eq!(cursor.take(0).expect("zero take").len(), 0);
+    assert_eq!(cursor.take(3).expect("three").len(), 3);
+    assert_eq!(cursor.remaining(), 5);
+    assert!(cursor.take(6).is_none());
+    assert_eq!(cursor.remaining(), 5);
+    let mut wrapped = Cursor {
+        bytes: &[0u8; 8],
+        offset: 4,
+    };
+    assert!(wrapped.take(usize::MAX).is_none());
+    assert_eq!(wrapped.remaining(), 4);
+    assert!(Cursor::new(&[]).take(1).is_none());
+}
+// ---------------------------------------------------------------- publication
+
+#[test]
+fn publish_skips_singletons_and_publishes_multi_member_groups() {
+    let dir = data_dir("publish-basic");
+    let store = store_with_group(hash_of(1), &[(1, 10), (1, 11)]);
+    store.insert(
+        content_group::content_group_key(&hash_of(2)),
+        group_bytes(&[(1, 20)], false),
+    );
+    let report = publish_bounded(&dir, &store, 3, 64, 64).expect("publish");
+    assert_eq!(report.revision, 3);
+    assert_eq!(report.groups, 1);
+    assert_eq!(report.metas, 2);
+    assert!(!report.scan_truncated);
+    assert_eq!(report.skipped_rows, 0);
+    assert!(report.file.exists());
+    assert_eq!(
+        report.bytes,
+        std::fs::metadata(&report.file).expect("metadata").len()
+    );
+
+    let loaded = load_current(&dir).expect("load");
+    assert_eq!(loaded.revision(), 3);
+    assert_eq!(loaded.group_count(), 1);
+    assert_eq!(loaded.pointer(10), Some(hash_of(1)));
+    assert_eq!(loaded.pointer(20), None);
+    let group = loaded.group(&hash_of(1)).expect("group");
+    assert_eq!(group.members, vec![(1, 10), (1, 11)]);
+    assert!(!group.overflow);
+    assert_eq!(
+        loaded.member_meta(1, 10).map(|meta| meta.mtime_ms),
+        Some(1000)
+    );
+    assert_eq!(
+        loaded.member_meta(1, 11).and_then(|meta| meta.path.clone()),
+        Some(b"C:/dup/11.txt".to_vec())
+    );
+}
+
+#[test]
+fn publish_counts_group_rows_it_cannot_decode_as_skipped() {
+    let dir = data_dir("publish-skipped");
+    let store = store_with_group(hash_of(1), &[(1, 10), (1, 11)]);
+    store.insert(content_group::content_group_key(&hash_of(4)), vec![9, 9, 9]);
+    let report = publish_bounded(&dir, &store, 1, 64, 64).expect("publish");
+    assert_eq!(report.skipped_rows, 1);
+    assert_eq!(report.groups, 1);
+}
+
+#[test]
+fn publish_stops_at_the_row_cap_and_reports_the_truncation() {
+    let dir = data_dir("publish-row-cap");
+    let store = store_with_group(hash_of(1), &[(1, 10), (1, 11)]);
+    store.insert(
+        content_group::content_group_key(&hash_of(2)),
+        group_bytes(&[(1, 20), (1, 21)], false),
+    );
+    let report = publish_bounded(&dir, &store, 1, 1, 1).expect("publish");
+    assert_eq!(report.groups, 1);
+    assert!(report.scan_truncated);
+}
+
+#[test]
+fn publish_pages_through_every_group_exactly_once() {
+    let dir = data_dir("publish-paging");
+    let store = store_with_group(hash_of(1), &[(1, 10), (1, 11)]);
+    for seed in 2..=3u8 {
+        store.insert(
+            content_group::content_group_key(&hash_of(seed)),
+            group_bytes(&[(1, 20), (1, 21)], false),
+        );
+    }
+    let report = publish_bounded(&dir, &store, 2, 1, 1_000).expect("publish");
+    assert_eq!(report.groups, 3);
+    assert!(!report.scan_truncated);
+    // Three full pages plus the empty page that proves the walk is finished.
+    assert_eq!(store.scans.load(Ordering::Relaxed), 4);
+}
+
+#[test]
+fn publish_rejects_a_group_key_that_is_not_a_hash() {
+    let dir = data_dir("publish-bad-key");
+    let store = store_with_group(hash_of(1), &[(1, 10), (1, 11)]);
+    store.insert(
+        b"C1\x01\x02".to_vec(),
+        group_bytes(&[(1, 5), (1, 6)], false),
+    );
+    let error = publish_bounded(&dir, &store, 1, 64, 64).expect_err("bad key");
+    assert!(error.contains("key malformed"), "got {error}");
+}
+
+#[test]
+fn publish_reports_a_scan_failure_rather_than_publishing_nothing_quietly() {
+    let dir = data_dir("publish-scan-fail");
+    let store = store_with_group(hash_of(1), &[(1, 10), (1, 11)]).fail_scan();
+    let error = publish_bounded(&dir, &store, 1, 64, 64).expect_err("scan fails");
+    assert!(error.contains("scan failed"), "got {error}");
+    assert!(load_current(&dir).is_none());
+}
+
+#[test]
+fn publish_reports_a_member_row_read_failure() {
+    let dir = data_dir("publish-get-fail");
+    let store = store_with_group(hash_of(1), &[(1, 10), (1, 11)]).fail_get();
+    let error = publish_bounded(&dir, &store, 1, 64, 64).expect_err("state read fails");
+    assert!(error.contains("state read failed"), "got {error}");
+}
+
+#[test]
+fn publish_marks_a_member_without_a_state_row_with_the_fold_sentinel() {
+    let dir = data_dir("publish-no-state");
+    let store = store_with_group(hash_of(1), &[(1, 10), (1, 11)]);
+    store
+        .rows
+        .lock()
+        .expect("rows")
+        .retain(|key, _| !key.starts_with(b"o"));
+    let report = publish_bounded(&dir, &store, 1, 64, 64).expect("publish");
+    assert_eq!(report.metas, 2);
+    let loaded = load_current(&dir).expect("load");
+    assert_eq!(
+        loaded.member_meta(1, 10).map(|meta| meta.mtime_ms),
+        Some(u64::MAX),
+        "an unknown mtime must publish as the sentinel the fold uses"
+    );
+}
+
+#[test]
+fn publish_drops_members_that_have_no_identity_row() {
+    let dir = data_dir("publish-no-identity");
+    let store = store_with_group(hash_of(1), &[(1, 10), (1, 11)]);
+    store
+        .rows
+        .lock()
+        .expect("rows")
+        .retain(|key, _| key.first() != Some(&b'x'));
+    let report = publish_bounded(&dir, &store, 1, 64, 64).expect("publish");
+    assert_eq!(report.groups, 1);
+    assert_eq!(report.metas, 0);
+    let loaded = load_current(&dir).expect("load");
+    assert_eq!(loaded.pointer(10), Some(hash_of(1)));
+    assert!(loaded.member_meta(1, 10).is_none());
+}
+
+#[test]
+fn publish_clamps_nonsensical_chunk_and_cap_requests() {
+    let dir = data_dir("publish-clamps");
+    let store = store_with_group(hash_of(1), &[(1, 10), (1, 11)]);
+    let roomy = publish_bounded(&dir, &store, 1, usize::MAX, usize::MAX).expect("max caps");
+    assert_eq!(roomy.groups, 1);
+    assert!(!roomy.scan_truncated);
+    let dir2 = data_dir("publish-clamps-zero");
+    let tight = publish_bounded(&dir2, &store, 2, 0, 0).expect("zero caps");
+    assert_eq!(tight.groups, 1);
+    assert!(tight.scan_truncated, "a one-row cap must report truncation");
+}
+
+#[test]
+fn publish_keeps_two_generations_and_leaves_no_temp_files() {
+    let dir = data_dir("publish-generations");
+    let store = store_with_group(hash_of(1), &[(1, 10), (1, 11)]);
+    for revision in 1..=4u64 {
+        publish_bounded(&dir, &store, revision, 64, 64).expect("publish");
+    }
+    assert_eq!(
+        snapshot_files(&dir.join(DUP_MIRROR_DIR)),
+        vec!["psdup-3.bin".to_owned(), "psdup-4.bin".to_owned()]
+    );
+    let leftovers: Vec<String> = std::fs::read_dir(dir.join(DUP_MIRROR_DIR))
+        .expect("mirror dir")
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+        .filter(|name| name.ends_with(".tmp"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "temp files left behind: {leftovers:?}"
+    );
+}
+
+// ---------------------------------------------------------------- atomic write / prune
+
+#[test]
+fn write_atomic_renames_the_temp_and_leaves_nothing_behind() {
+    let dir = data_dir("write-atomic");
+    let temp = dir.join("a.tmp");
+    let target = dir.join("a.bin");
+    write_atomic(&temp, &target, b"hello").expect("write");
+    assert_eq!(std::fs::read(&target).expect("read"), b"hello");
+    assert!(!temp.exists());
+}
+
+#[test]
+fn write_atomic_reports_open_and_rename_failures_and_cleans_up() {
+    let dir = data_dir("write-atomic-fail");
+    let missing = dir.join("absent").join("x.tmp");
+    let error = write_atomic(&missing, &dir.join("x.bin"), b"y").expect_err("open must fail");
+    assert!(error.contains("temp open failed"), "got {error}");
+
+    let blocker = dir.join("blocker");
+    std::fs::create_dir_all(&blocker).expect("blocker dir");
+    let temp = dir.join("t.tmp");
+    let error = write_atomic(&temp, &blocker, b"y").expect_err("rename must fail");
+    assert!(error.contains("rename failed"), "got {error}");
+    assert!(!temp.exists(), "a failed rename must remove its temp file");
+}
+
+fn seed_snapshots(dir: &Path, revisions: &[u64]) {
+    std::fs::create_dir_all(dir.join(DUP_MIRROR_DIR)).expect("mirror dir");
+    for revision in revisions {
+        std::fs::write(
+            dir.join(DUP_MIRROR_DIR)
+                .join(format!("psdup-{revision}.bin")),
+            b"body",
+        )
+        .expect("seed");
+    }
+}
+
+#[test]
+fn prune_keeps_only_the_two_newest_snapshots() {
+    let dir = data_dir("prune");
+    seed_snapshots(&dir, &[1, 2, 3, 4]);
+    std::fs::write(dir.join(DUP_MIRROR_DIR).join("psdup-x.bin"), b"x").expect("noise");
+    std::fs::write(dir.join(DUP_MIRROR_DIR).join("psdup-9.bin.tmp"), b"x").expect("noise");
+    prune(&dir.join(DUP_MIRROR_DIR), 4).expect("prune");
+    assert_eq!(
+        snapshot_files(&dir.join(DUP_MIRROR_DIR)),
+        vec![
+            "psdup-3.bin".to_owned(),
+            "psdup-4.bin".to_owned(),
+            "psdup-x.bin".to_owned()
+        ]
+    );
+    assert!(dir.join(DUP_MIRROR_DIR).join("psdup-x.bin").exists());
+    assert!(dir.join(DUP_MIRROR_DIR).join("psdup-9.bin.tmp").exists());
+}
+
+#[test]
+fn prune_never_deletes_the_snapshot_named_current() {
+    let dir = data_dir("prune-current");
+    seed_snapshots(&dir, &[1, 2, 3]);
+    prune(&dir.join(DUP_MIRROR_DIR), 1).expect("prune");
+    assert_eq!(
+        snapshot_files(&dir.join(DUP_MIRROR_DIR)),
+        vec![
+            "psdup-1.bin".to_owned(),
+            "psdup-2.bin".to_owned(),
+            "psdup-3.bin".to_owned()
+        ],
+        "the current snapshot is protected even when it sorts oldest"
+    );
+}
+
+#[test]
+fn prune_reports_a_directory_it_cannot_read() {
+    let dir = data_dir("prune-missing");
+    let error = prune(&dir.join("absent"), 1).expect_err("missing dir");
+    assert!(error.contains("prune failed"), "got {error}");
+}
+
+#[test]
+fn prune_survives_a_stale_name_it_cannot_remove() {
+    let dir = data_dir("prune-stale-dir");
+    seed_snapshots(&dir, &[2, 3, 4]);
+    std::fs::create_dir_all(dir.join(DUP_MIRROR_DIR).join("psdup-1.bin")).expect("stale dir");
+    prune(&dir.join(DUP_MIRROR_DIR), 4).expect("prune tolerates an unremovable stale name");
+    assert!(dir.join(DUP_MIRROR_DIR).join("psdup-1.bin").exists());
+    assert!(!dir.join(DUP_MIRROR_DIR).join("psdup-2.bin").exists());
+}
+// ---------------------------------------------------------------- pointer file
+
+fn write_pointer(dir: &Path, revision: u64, file: &str) {
+    std::fs::create_dir_all(dir.join(DUP_MIRROR_DIR)).expect("mirror dir");
+    std::fs::write(
+        dir.join(DUP_MIRROR_DIR).join(DUP_MIRROR_CURRENT),
+        format!(
+            "{{\"revision\":{revision},\"file\":\"{file}\",\"bytes\":4,\"groups\":1,\"metas\":1}}\n"
+        ),
+    )
+    .expect("pointer");
+}
+
+#[test]
+fn load_current_fails_closed_when_nothing_or_nothing_readable_is_published() {
+    assert!(load_current(&data_dir("load-none")).is_none());
+    let dir = data_dir("load-binary");
+    std::fs::create_dir_all(dir.join(DUP_MIRROR_DIR)).expect("mirror dir");
+    std::fs::write(
+        dir.join(DUP_MIRROR_DIR).join(DUP_MIRROR_CURRENT),
+        [0xff, 0xff, 0xff],
+    )
+    .expect("binary pointer");
+    assert!(load_current(&dir).is_none());
+}
+
+#[test]
+fn load_current_refuses_pointers_that_name_anything_but_our_own_snapshots() {
+    for name in [
+        "../evil.bin",
+        "psdup-x.bin",
+        "psdup-.bin",
+        "sub/psdup-1.bin",
+        "C:\\Windows\\evil.bin",
+    ] {
+        let dir = data_dir("load-name");
+        write_pointer(&dir, 1, name);
+        std::fs::write(dir.join(DUP_MIRROR_DIR).join("psdup-1.bin"), b"body").expect("body");
+        assert!(load_current(&dir).is_none(), "{name} must never be read");
+    }
+}
+
+#[test]
+fn load_current_refuses_a_snapshot_larger_than_the_reader_cap() {
+    let dir = data_dir("load-oversize");
+    write_pointer(&dir, 9, "psdup-9.bin");
+    let file = dir.join(DUP_MIRROR_DIR).join("psdup-9.bin");
+    let handle = std::fs::File::create(&file).expect("sparse file");
+    handle
+        .set_len(MAX_MIRROR_FILE_BYTES + 1)
+        .expect("extend beyond cap");
+    drop(handle);
+    assert!(load_current(&dir).is_none());
+}
+
+#[test]
+fn load_current_requires_the_pointer_and_body_to_agree() {
+    let dir = data_dir("load-agree");
+    let body = snapshot_one_group().encode().expect("encode");
+    write_pointer(&dir, 9, "psdup-9.bin");
+    std::fs::write(dir.join(DUP_MIRROR_DIR).join("psdup-9.bin"), &body).expect("body");
+    assert!(
+        load_current(&dir).is_none(),
+        "a body whose revision disagrees is not trusted"
+    );
+
+    write_pointer(&dir, 7, "psdup-7.bin");
+    std::fs::write(dir.join(DUP_MIRROR_DIR).join("psdup-7.bin"), &body).expect("body");
+    let loaded = load_current(&dir).expect("agreeing pointer and body load");
+    assert_eq!(loaded.revision(), 7);
+
+    std::fs::write(dir.join(DUP_MIRROR_DIR).join("psdup-7.bin"), b"junk").expect("junk");
+    assert!(
+        load_current(&dir).is_none(),
+        "an undecodable body fails closed"
+    );
+
+    std::fs::remove_file(dir.join(DUP_MIRROR_DIR).join("psdup-7.bin")).expect("remove body");
+    assert!(load_current(&dir).is_none(), "a missing body fails closed");
+
+    write_pointer(&dir, 7, "psdup-7.bin");
+    std::fs::remove_file(dir.join(DUP_MIRROR_DIR).join(DUP_MIRROR_CURRENT)).expect("remove ptr");
+    assert!(
+        load_current(&dir).is_none(),
+        "a missing pointer fails closed"
+    );
+}
+
+#[test]
+fn json_helpers_reject_missing_fields_and_unparsable_values() {
+    assert_eq!(
+        json_number(r#"{"revision":42,"file":"x"}"#, "revision"),
+        Some(42)
+    );
+    assert!(json_number("{}", "revision").is_none());
+    assert!(json_number(r#"{"revision":}"#, "revision").is_none());
+    assert!(json_number(r#"{"revision":99999999999999999999999}"#, "revision").is_none());
+    assert_eq!(
+        json_string(r#"{"file":"psdup-1.bin"}"#, "file").as_deref(),
+        Some("psdup-1.bin")
+    );
+    assert!(json_string("{}", "file").is_none());
+    assert!(json_string(r#"{"file":"unclosed"#, "file").is_none());
+}
+
+// ---------------------------------------------------------------- query mirror
+
+fn age_mirror_clock(source: &MirrorSource) {
+    let mut guard = source
+        .last_probe
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = Instant::now() - Duration::from_millis(MIRROR_REFRESH_MS + 500);
+}
+
+#[test]
+fn mirror_starts_empty_and_advances_only_when_the_refresh_clock_expires() {
+    let dir = data_dir("mirror-advance");
+    let source = MirrorSource::new(&dir);
+    assert_eq!(source.snapshot().group_count(), 0);
+
+    let store = store_with_group(hash_of(1), &[(1, 10), (1, 11)]);
+    publish_bounded(&dir, &store, 5, 64, 64).expect("publish");
+    assert_eq!(
+        source.snapshot().group_count(),
+        0,
+        "a fresh clock must not re-read the pointer on every lookup"
+    );
+    age_mirror_clock(&source);
+    let advanced = source.snapshot();
+    assert_eq!(advanced.group_count(), 1);
+    assert_eq!(advanced.revision(), 5);
+    assert_eq!(DupPlane::mirror(&dir).view().pointer(10), Some(hash_of(1)));
+}
+
+#[test]
+fn mirror_keeps_the_last_good_snapshot_when_the_pointer_disappears() {
+    let dir = data_dir("mirror-keep");
+    let store = store_with_group(hash_of(1), &[(1, 10), (1, 11)]);
+    publish_bounded(&dir, &store, 6, 64, 64).expect("publish");
+    let source = MirrorSource::new(&dir);
+    assert_eq!(source.snapshot().revision(), 6);
+    std::fs::remove_file(dir.join(DUP_MIRROR_DIR).join(DUP_MIRROR_CURRENT)).expect("remove ptr");
+    age_mirror_clock(&source);
+    assert_eq!(source.snapshot().revision(), 6);
+    assert_eq!(source.snapshot().group_count(), 1);
+}
+
+#[test]
+fn refresh_due_allows_exactly_one_probe_per_interval() {
+    let clock = Mutex::new(Instant::now());
+    assert!(!refresh_due(&clock), "a brand new clock is not due");
+    *clock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Instant::now() - Duration::from_millis(MIRROR_REFRESH_MS + 500);
+    assert!(refresh_due(&clock), "an expired clock is due once");
+    assert!(
+        !refresh_due(&clock),
+        "and the probe itself resets the clock"
+    );
+}
+
+// ---------------------------------------------------------------- fold views
+
+#[test]
+fn the_fold_sees_the_same_answers_from_state_and_from_a_published_mirror() {
+    let store = store_with_group(hash_of(1), &[(1, 10), (1, 11)]);
+    let plane = DupPlane::state(Arc::new(store));
+    let view = plane.view();
+    assert_eq!(view.pointer(10), Some(hash_of(1)));
+    assert_eq!(view.pointer(99), None);
+    let row = view.group_row(&hash_of(1)).expect("state row");
+    assert_eq!(row.members, vec![(1, 10), (1, 11)]);
+    assert!(view.group_row(&hash_of(7)).is_none());
+    assert_eq!(view.member_mtime(1, 10), Some(1000));
+    assert_eq!(view.member_mtime(1, 99), None);
+    assert_eq!(view.member_path(1, 11), Some(b"C:/dup/11.txt".to_vec()));
+    assert_eq!(view.member_path(1, 99), None);
+
+    let mirror = DupView::Mirror(Arc::new(snapshot_one_group()));
+    assert_eq!(mirror.pointer(10), Some(hash_of(1)));
+    assert_eq!(mirror.pointer(99), None);
+    assert_eq!(
+        mirror.group_row(&hash_of(1)).expect("mirror row").members,
+        vec![(1, 10), (1, 11)]
+    );
+    assert!(mirror.group_row(&hash_of(7)).is_none());
+    assert_eq!(mirror.member_mtime(1, 10), Some(111));
+    assert_eq!(mirror.member_mtime(9, 9), None);
+    assert_eq!(mirror.member_path(1, 10), Some(b"C:\\dup\\a.txt".to_vec()));
+    assert_eq!(mirror.member_path(1, 11), None, "a meta without a path");
+    assert_eq!(mirror.member_path(9, 9), None);
+}
+
+#[test]
+fn the_state_plane_reports_unreadable_rows_as_unknown() {
+    let store = store_with_group(hash_of(1), &[(1, 10), (1, 11)]).fail_get();
+    let plane = DupPlane::state(Arc::new(store));
+    let view = plane.view();
+    assert_eq!(view.pointer(10), None);
+    assert_eq!(view.group_row(&hash_of(1)), None);
+    assert_eq!(view.member_mtime(1, 10), None);
+    assert_eq!(view.member_path(1, 10), None);
+}

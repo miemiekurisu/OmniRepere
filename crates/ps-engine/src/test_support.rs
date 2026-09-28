@@ -210,6 +210,15 @@ impl Drop for RunDrainer {
 
 /// Defines `#[test] fn $name` running `$body` under a watchdog of `$secs`
 /// seconds. Bodies keep plain borrows (no 'static hoops).
+///
+/// Budget rule: the watchdog is the last-resort net for an *undeadlined*
+/// wedge (a deadlock, a blocking join), so it has to stay strictly larger
+/// than the sum of every in-body poll deadline. A test that has to wait out
+/// its own deadlines is a failing test, and it must fail with the
+/// `wait_status`/`poll_until` message rather than with a watchdog `abort()`
+/// that buries it. Oversubscription here is real (nextest fans hundreds of
+/// test processes over 16 CPUs, and each test carries its own watcher and
+/// IO threads), so the convention is `sum(in-body deadlines) + 30s`.
 #[macro_export]
 macro_rules! timed_test {
     ($name:ident, $secs:expr, $body:block) => {

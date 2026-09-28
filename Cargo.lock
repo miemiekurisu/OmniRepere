@@ -4662,6 +4662,8 @@ dependencies = [
  "eframe",
  "ps-config",
  "ps-ipc",
+ "serde",
+ "toml 0.9.12+spec-1.1.0",
  "tray-icon",
  "windows 0.62.2",
  "windows-sys 0.61.2",

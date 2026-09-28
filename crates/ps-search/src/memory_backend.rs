@@ -12,7 +12,7 @@ use super::{
     LexicalTopK, MAX_BATCH_OPS, SearchBackend, SearchDoc, SearchStats,
 };
 use crate::ObjectId;
-use crate::backend::{AND_TERMS_PHRASE_BOOST, CJK_BIGRAM_BONUS, LexicalError};
+use crate::backend::{AND_TERMS_PHRASE_BOOST, CJK_BIGRAM_BONUS, LexicalError, fuzzy_eligible};
 
 pub struct MemoryBackend {
     state: RwLock<State>,
@@ -367,7 +367,13 @@ impl SearchBackend for MemoryBackend {
             .read()
             .map_err(|_| LexicalError::Backend("backend lock poisoned".into()))?;
         let query_lower = request.query.to_lowercase();
-        let query_tokens = tokenize(&query_lower);
+        // §37.3 stays ASCII-only (§`fuzzy_eligible`): single CJK characters
+        // are one edit away from every other character, so the fallback would
+        // otherwise recall the whole index for any missed Chinese query.
+        let query_tokens: Vec<String> = tokenize(&query_lower)
+            .into_iter()
+            .filter(|token| fuzzy_eligible(token))
+            .collect();
         let mut hits: Vec<LexicalHit> = state
             .docs
             .iter()

@@ -611,7 +611,20 @@ impl GlowWinitRunning<'_> {
             };
             egui_winit::update_viewport_info(&mut viewport.info, &egui_ctx, window, false);
 
-            let is_visible = viewport.info.visible().unwrap_or(true);
+            // A window hidden through `ViewportCommand::Visible(false)` is
+            // neither minimized nor occluded, so `ViewportInfo::visible()`
+            // stays `None` and would otherwise force the full egui pass +
+            // texture present for an invisible surface. Treat an actually
+            // hidden OS window as non-visible too, so eframe runs the cheap
+            // logic-only pass and never renders to a hidden surface
+            // (authority doc §30.1 idle: no repaint when nothing shows).
+            //
+            // The very first frame is exempt: eframe creates the window
+            // hidden (white-flash fix) and shows it in `post_rendering`,
+            // which only runs in the full paint path.
+            let is_visible = viewport.info.visible().unwrap_or(true)
+                && (window.is_visible().unwrap_or(true)
+                    || self.integration.initial_hidden_pending());
 
             let Some(egui_winit) = viewport.egui_winit.as_mut() else {
                 return Ok(EventResult::Wait);

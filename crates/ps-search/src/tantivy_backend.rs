@@ -37,7 +37,7 @@ use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, Term};
 use crate::backend::{
     AND_TERMS_PHRASE_BOOST, CJK_BIGRAM_BONUS, CommitToken, CompactBudget, IndexOp, LexicalError,
     LexicalField, LexicalHit, LexicalRequest, LexicalResult, LexicalTopK, MAX_BATCH_OPS, MAX_TOP_K,
-    SearchBackend, SearchDoc, SearchStats,
+    SearchBackend, SearchDoc, SearchStats, fuzzy_eligible,
 };
 use crate::memory_backend::{MIN_NGRAM, query_bigrams, tokenize};
 use crate::merge_meter::MergeRun;
@@ -790,6 +790,9 @@ fn fuzzy_distance(token: &str) -> u8 {
 /// Fuzzy variant of the root query (§37.3): per-token FuzzyTermQuery on the
 /// Name/Path fields only (bounded `fields` limit), OR-ed under the same
 /// filter AND-clause so hard filters keep ruling the fallback.
+/// ASCII tokens only ([`fuzzy_eligible`]): a CJK-only query yields no
+/// clause, so the fallback returns nothing instead of matching every CJK
+/// character in the index.
 fn root_query_fuzzy(
     schema: &SchemaHolder,
     request: &LexicalRequest,
@@ -800,6 +803,9 @@ fn root_query_fuzzy(
         let (field_id, _) = schema.pair(field);
         let boost = request.boosts.get(&field).copied().unwrap_or(1.0);
         for token in tokens {
+            if !fuzzy_eligible(token) {
+                continue;
+            }
             let term = Term::from_field_text(field_id, token);
             let fuzzy = FuzzyTermQuery::new(term, fuzzy_distance(token), false);
             clauses.push((

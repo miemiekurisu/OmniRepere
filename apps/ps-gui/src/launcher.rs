@@ -32,6 +32,7 @@ pub struct RevealAnim {
     to_h: f32,
     t0_ms: u64,
     armed: bool,
+    duration_ms: u64,
 }
 
 impl Default for RevealAnim {
@@ -41,6 +42,7 @@ impl Default for RevealAnim {
             to_h: 0.0,
             t0_ms: 0,
             armed: false,
+            duration_ms: REVEAL_MS,
         }
     }
 }
@@ -50,23 +52,46 @@ impl RevealAnim {
     /// `now_ms`. A no-op when already settled on `to_h` (keeps idle-window
     /// repaints at zero, §30.1).
     pub fn start(&mut self, cur_h: f32, to_h: f32, now_ms: u64) {
-        // Target unchanged: keep the in-flight transition (never restart the
-        // ease each frame, which would stutter while the user types).
+        self.start_with(cur_h, to_h, now_ms, REVEAL_MS);
+    }
+
+    /// [`RevealAnim::start`] with an explicit duration. `duration_ms == 0`
+    /// jumps straight to the target (§29.6 减少动态效果: every non-essential
+    /// animation is off, but the window still reaches the same final height).
+    pub fn start_with(&mut self, cur_h: f32, to_h: f32, now_ms: u64, duration_ms: u64) {
         if (self.to_h - to_h).abs() < 0.5 {
             return;
         }
+        if duration_ms == 0 {
+            self.from_h = to_h;
+            self.to_h = to_h;
+            self.t0_ms = now_ms;
+            self.duration_ms = 0;
+            self.armed = false;
+            return;
+        }
+        // Target unchanged: keep the in-flight transition (never restart the
+        // ease each frame, which would stutter while the user types).
         self.from_h = cur_h;
         self.to_h = to_h;
         self.t0_ms = now_ms;
+        // Bound the duration so a mis-configured value cannot freeze the
+        // reveal in a slow crawl (AGENTS.md: every knob is bounded).
+        self.duration_ms = duration_ms.clamp(1, 10 * REVEAL_MS);
         self.armed = true;
+    }
+
+    /// Duration the current transition runs for (0 when instant or unarmed).
+    pub fn duration_ms(&self) -> u64 {
+        self.duration_ms
     }
 
     /// Ease-out (cubic) progress 0..=1 at `now_ms`; clamps at 1 when done.
     pub fn progress(&self, now_ms: u64) -> f32 {
-        if !self.armed {
+        if !self.armed || self.duration_ms == 0 {
             return 1.0;
         }
-        let t = now_ms.saturating_sub(self.t0_ms) as f32 / REVEAL_MS as f32;
+        let t = now_ms.saturating_sub(self.t0_ms) as f32 / self.duration_ms as f32;
         if t >= 1.0 {
             1.0
         } else {
@@ -85,7 +110,10 @@ impl RevealAnim {
     }
 
     pub fn settled(&self, now_ms: u64) -> bool {
-        !self.armed || self.progress(now_ms) >= 1.0
+        if !self.armed {
+            return true;
+        }
+        now_ms.saturating_sub(self.t0_ms) >= self.duration_ms
     }
 }
 
@@ -104,11 +132,60 @@ pub fn target_height(has_tabs: bool, visible_rows: usize) -> f32 {
     h + PAD_BOTTOM
 }
 
+/// Maximum height the result list may occupy inside the launcher before the
+/// window stops growing and the list scrolls internally. Derived from the
+/// outer bound so the two numbers can never disagree (§6.1: 7~8 rows).
+pub const MAX_ROWS_H: f32 =
+    LAUNCHER_MAX_H - (PAD_TOP + SEARCH_BOX_H + BLOCK_GAP * 2.0 + TABS_H + PAD_BOTTOM);
+
+/// Content-driven sibling of [`target_height`]: `content_h` is the measured
+/// height of the laid-out result lines (row heights become variable once
+/// duplicate children expand), so an opened group grows the window instead of
+/// pushing rows out of sight. Still capped by [`MAX_ROWS_H`] + [`clamp_height`].
+pub fn target_height_for(has_tabs: bool, content_h: f32) -> f32 {
+    let safe = if content_h.is_finite() {
+        content_h.max(0.0)
+    } else {
+        0.0
+    };
+    let mut h = PAD_TOP + SEARCH_BOX_H;
+    if has_tabs {
+        h += BLOCK_GAP + TABS_H + BLOCK_GAP;
+        h += safe.min(MAX_ROWS_H);
+        h += PAD_BOTTOM;
+    }
+    clamp_height(h)
+}
+
 /// Clamps a launcher outer height to the allowed bound while preserving the
 /// box-only floor (never smaller than just the search box).
 pub fn clamp_height(h: f32) -> f32 {
     let floor = PAD_TOP + SEARCH_BOX_H + PAD_BOTTOM;
     h.clamp(floor, LAUNCHER_MAX_H)
+}
+
+/// Tolerance, in logical points, below which a reported window height already
+/// counts as the requested one: DPI rounding means an applied resize is
+/// rarely bit-exact, and re-asking for it would be a repaint.
+pub const RESIZE_TOLERANCE_PX: f32 = 1.0;
+
+/// How many times a settled window re-asserts its height after something else
+/// resized it. Bounded on purpose: a height the OS refuses to give us must not
+/// turn into a frame loop (SS4: no fixed-rate repaints).
+pub const MAX_RESIZE_RETRY: u8 = 3;
+
+/// True when the window is measurably not `want_h` tall yet. An unknown
+/// reported height (first frames) is not "stale": there is nothing to correct.
+#[must_use]
+pub fn height_is_stale(want_h: f32, actual_h: Option<f32>) -> bool {
+    actual_h.is_some_and(|actual| (actual - want_h).abs() > RESIZE_TOLERANCE_PX)
+}
+
+/// True when `want_h` differs from the height we already asked for (`last_h`),
+/// i.e. the only case in which sending another resize command is meaningful.
+#[must_use]
+pub fn is_new_height_target(want_h: f32, last_h: Option<f32>) -> bool {
+    last_h.is_none_or(|last| (last - want_h).abs() >= 0.5)
 }
 
 /// Monitor work-area (excludes OS taskbar/dock). Values in logical
@@ -160,6 +237,104 @@ mod tests {
         // With many rows the launcher must not exceed the absolute bound.
         let many = target_height(true, 1000);
         assert!(many <= LAUNCHER_MAX_H + 0.001);
+    }
+
+    #[test]
+    fn height_tolerance_absorbs_dpi_rounding_at_the_boundary() {
+        // Boundary: exactly the tolerance still counts as "already there".
+        assert!(!height_is_stale(72.0, Some(73.0)));
+        assert!(!height_is_stale(72.0, Some(71.0)));
+        // Just past it, and the other side, must re-assert.
+        assert!(height_is_stale(72.0, Some(73.01)));
+        assert!(height_is_stale(72.0, Some(70.99)));
+        // Nothing reported yet is not a mismatch to correct.
+        assert!(!height_is_stale(72.0, None));
+        assert!(!height_is_stale(72.0, Some(f32::NAN)));
+    }
+
+    #[test]
+    fn only_a_half_point_target_change_rearms_the_resize() {
+        // Sub-tolerance jitter (e.g. an easing step) is not a new target.
+        assert!(!is_new_height_target(72.0, Some(72.4)));
+        assert!(!is_new_height_target(72.0, Some(71.6)));
+        // The boundary itself and beyond is.
+        assert!(is_new_height_target(72.0, Some(72.5)));
+        assert!(is_new_height_target(72.0, Some(568.0)));
+        // First ask always goes out.
+        assert!(is_new_height_target(72.0, None));
+    }
+
+    #[test]
+    fn target_height_for_matches_row_math_and_caps() {
+        // Same number as the row-count API for plain rows.
+        for rows in 0..=7usize {
+            assert_eq!(
+                target_height_for(true, rows as f32 * ROW_HEIGHT),
+                target_height(true, rows)
+            );
+        }
+        // Box-only ignores content entirely (zero-input stays a bare box).
+        assert_eq!(target_height_for(false, 5_000.0), target_height(false, 0));
+        // Beyond the cap the launcher stops growing: internal scroll.
+        assert_eq!(target_height_for(true, MAX_ROWS_H), LAUNCHER_MAX_H);
+        assert_eq!(target_height_for(true, MAX_ROWS_H + 1.0), LAUNCHER_MAX_H);
+        assert_eq!(target_height_for(true, 1.0e9), LAUNCHER_MAX_H);
+        assert!(target_height_for(true, 1.0e9) <= LAUNCHER_MAX_H + 0.001);
+    }
+
+    #[test]
+    fn target_height_for_empty_and_bad_content_is_the_tabs_floor() {
+        let floor = PAD_TOP + SEARCH_BOX_H + BLOCK_GAP * 2.0 + TABS_H + PAD_BOTTOM;
+        assert_eq!(target_height_for(true, 0.0), floor);
+        assert_eq!(target_height_for(true, -500.0), floor);
+        assert_eq!(target_height_for(true, f32::NAN), floor);
+        // Non-finite content is rejected to the floor, never propagated.
+        assert_eq!(target_height_for(true, f32::INFINITY), floor);
+        assert_eq!(target_height_for(false, f32::NAN), target_height(false, 0));
+        // Boundary: one dp of content grows the window by exactly one dp.
+        assert_eq!(target_height_for(true, 1.0), floor + 1.0);
+    }
+
+    #[test]
+    fn reveal_reduced_motion_jumps_straight_to_target() {
+        let mut anim = RevealAnim::default();
+        anim.start_with(120.0, 400.0, 1_000, 0);
+        assert_eq!(anim.current_h(1_000), 400.0);
+        assert!(anim.settled(1_000));
+        assert_eq!(anim.duration_ms(), 0);
+    }
+
+    #[test]
+    fn reveal_custom_duration_scales_the_ease_and_stays_bounded() {
+        let mut anim = RevealAnim::default();
+        anim.start_with(0.0, 100.0, 0, 400);
+        assert_eq!(anim.duration_ms(), 400);
+        assert!(!anim.settled(399));
+        let half = anim.progress(200);
+        assert!(half > 0.4 && half < 1.0);
+        assert!(anim.settled(400));
+        assert_eq!(anim.current_h(400), 100.0);
+        // Above the hard bound the duration is clamped, never infinite.
+        let mut slow = RevealAnim::default();
+        slow.start_with(0.0, 100.0, 0, u64::MAX);
+        assert_eq!(slow.duration_ms(), 10 * REVEAL_MS);
+        assert!(slow.settled(10 * REVEAL_MS));
+        // A zero-padded duration below 1 is raised to 1, never a NaN divide.
+        let mut fast = RevealAnim::default();
+        fast.start_with(0.0, 50.0, 5, 1);
+        assert_eq!(fast.duration_ms(), 1);
+        assert!(fast.settled(6));
+        assert!(fast.current_h(6).is_finite());
+    }
+
+    #[test]
+    fn reveal_keeps_running_when_target_is_unchanged() {
+        let mut anim = RevealAnim::default();
+        anim.start(0.0, 300.0, 100);
+        // Re-arming with the same target must not restart the ease.
+        anim.start(10.0, 300.4, 110);
+        assert_eq!(anim.progress(100 + REVEAL_MS), 1.0);
+        assert_eq!(anim.current_h(100 + REVEAL_MS), 300.0);
     }
 
     #[test]

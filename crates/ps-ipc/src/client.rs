@@ -1,3 +1,7 @@
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use interprocess::local_socket::{GenericNamespaced, Stream, ToNsName as _, traits::Stream as _};
 
 use crate::codec::{IpcError, decode_message, encode_message, read_frame, write_frame};
@@ -9,7 +13,10 @@ use crate::messages::{
 #[derive(Debug)]
 pub struct Connection {
     stream: Stream,
-    next_request_id: u64,
+    /// Foreign-id frames dropped since the current stream began
+    /// (ADR-IPC-WIRE-002). Field state rather than a local counter so a
+    /// frame-by-frame reader cannot be made to drain forever.
+    stream_stale_dropped: usize,
 }
 
 /// Raw stream connect without session state; used for connection-liveness
@@ -21,17 +28,62 @@ pub fn connect_no_check(endpoint_name: &str) -> Result<Stream, IpcError> {
     Stream::connect(name).map_err(IpcError::from)
 }
 
+/// Process-global request-id pool.
+///
+/// The daemon keys search cancellation by request id alone (see
+/// `ps_engine::cancel_tokens`), and the wire id is *not* namespaced by
+/// connection, so two connections inside one client process must never hand
+/// out the same id -- otherwise a `CancelSearch` for a superseded query would
+/// cancel an unrelated live query owned by a sibling worker thread.
+static REQUEST_ID_POOL: AtomicU64 = AtomicU64::new(0);
+
+/// Mixes wall-clock nanoseconds and pid into a per-process id base so two
+/// client processes attached to one daemon do not share an id space either.
+fn mix_request_seed(nanos: u64, pid: u32) -> u64 {
+    let mut x = nanos ^ u64::from(pid).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xFF51_AF7D_ED55_8CCD);
+    x ^= x >> 29;
+    x
+}
+
+/// Stable base for this process's ids (computed once).
+fn request_id_base() -> u64 {
+    static BASE: OnceLock<u64> = OnceLock::new();
+    *BASE.get_or_init(|| {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        mix_request_seed(nanos, std::process::id())
+    })
+}
+
+/// Maps a monotonic sequence point into the process id space.
+///
+/// Bit 63 is always set: id 0 means "no request" on the wire, and pinning the
+/// high bit makes that unreachable without a branch. Uniqueness comes from the
+/// monotonic sequence, which only reuses ids after 2^63 requests.
+fn request_id_from_seq(seq: u64) -> u64 {
+    (request_id_base().wrapping_add(seq) & 0x7FFF_FFFF_FFFF_FFFF) | 0x8000_0000_0000_0000
+}
+
+/// Next process-unique request id (never 0).
+pub fn next_request_id() -> u64 {
+    let seq = REQUEST_ID_POOL.fetch_add(1, Ordering::Relaxed);
+    request_id_from_seq(seq)
+}
+
 impl Connection {
     pub fn connect(endpoint_name: &str) -> Result<Self, IpcError> {
         let stream = connect_no_check(endpoint_name)?;
         Ok(Self {
             stream,
-            next_request_id: 1,
+            stream_stale_dropped: 0,
         })
     }
     pub fn request(&mut self, request: Request) -> Result<Response, IpcError> {
-        let request_id = self.next_request_id;
-        self.next_request_id = self.next_request_id.saturating_add(1);
+        let request_id = next_request_id();
         let payload = encode_message(&request)?;
         let expected_reply_type = expected_response_type(&request);
         write_frame(
@@ -73,18 +125,18 @@ impl Connection {
         decode_message(&frame.payload)
     }
 
-    /// Streaming request (§7A.3/§38D.1): sends `request`, then reads
-    /// frames until the terminal `Fused` batch arrives. Errors keep the
-    /// typed taxonomy (no string parsing); a server that never ends its
-    /// stream trips [`IpcError::StreamTooLong`] at
-    /// [`MAX_STREAM_FRAMES`] frames — bounded reads, no client hang.
-    pub fn request_stream(&mut self, request: Request) -> Result<Vec<Response>, IpcError> {
-        let request_id = self.next_request_id;
-        self.next_request_id = self.next_request_id.saturating_add(1);
+    /// Starts a streaming request (§7A.3/§38D.1) and returns the wire id it
+    /// carries, which the caller needs for `CancelSearch`. Pair with
+    /// [`Connection::read_stream_batch`] to hand frames to the UI as they
+    /// arrive -- [`Connection::request_stream`] only delivers the whole burst
+    /// after the terminal frame, which would let a slow semantic phase delay
+    /// the first lexical batch (authority doc §8.5).
+    pub fn begin_stream(&mut self, request: Request) -> Result<u64, IpcError> {
+        let request_id = next_request_id();
         let payload = encode_message(&request)?;
-        let expected_reply_type = expected_response_type(&request);
         debug_assert_eq!(
-            expected_reply_type, MSG_STREAM_BATCH,
+            expected_response_type(&request),
+            MSG_STREAM_BATCH,
             "stream requests only"
         );
         write_frame(
@@ -93,15 +145,26 @@ impl Connection {
             request_id,
             &payload,
         )?;
-        let mut batches = Vec::new();
-        // Same session-drain contract as request(): foreign-id frames are
-        // leftovers from this connection's previous request families.
-        let mut stale_dropped = 0usize;
+        self.stream_stale_dropped = 0;
+        Ok(request_id)
+    }
+
+    /// Reads one frame of the stream opened by [`Connection::begin_stream`].
+    ///
+    /// `Ok(None)` means the peer closed before sending more (the caller decides
+    /// whether that was legal). Foreign-id frames are leftovers from earlier
+    /// request families on this connection and are dropped, bounded by
+    /// [`MAX_STREAM_FRAMES`] in total for the whole stream. Use
+    /// [`is_stream_terminal`] on the reply to know when to stop.
+    pub fn read_stream_batch(&mut self, request_id: u64) -> Result<Option<Response>, IpcError> {
         loop {
-            let frame = read_frame(&mut self.stream)?.ok_or(IpcError::ConnectionClosed)?;
+            let frame = match read_frame(&mut self.stream)? {
+                Some(frame) => frame,
+                None => return Ok(None),
+            };
             if frame.request_id != request_id {
-                stale_dropped += 1;
-                if stale_dropped > MAX_STREAM_FRAMES {
+                self.stream_stale_dropped += 1;
+                if self.stream_stale_dropped > MAX_STREAM_FRAMES {
                     return Err(IpcError::StaleResponse {
                         expected: request_id,
                         actual: frame.request_id,
@@ -110,18 +173,29 @@ impl Connection {
                 continue;
             }
             // MSG_ERROR is an allowed terminal for any request family.
-            if frame.message_type != expected_reply_type && frame.message_type != MSG_ERROR {
+            if frame.message_type != MSG_STREAM_BATCH && frame.message_type != MSG_ERROR {
                 return Err(IpcError::MessageTypeMismatch {
-                    expected: expected_reply_type,
+                    expected: MSG_STREAM_BATCH,
                     actual: frame.message_type,
                 });
             }
-            let response: Response = decode_message(&frame.payload)?;
-            let terminal = match &response {
-                Response::Error { .. } => true,
-                Response::StreamBatch { phase, .. } if *phase == StreamPhase::Fused => true,
-                _ => false,
+            return decode_message(&frame.payload).map(Some);
+        }
+    }
+
+    /// Reads the whole burst in one go (start→lexical→fused). Errors keep the
+    /// typed taxonomy (no string parsing); a server that never ends its stream
+    /// trips [`IpcError::StreamTooLong`] at [`MAX_STREAM_FRAMES`] frames —
+    /// bounded reads, no client hang.
+    pub fn request_stream(&mut self, request: Request) -> Result<Vec<Response>, IpcError> {
+        let request_id = self.begin_stream(request)?;
+        let mut batches = Vec::new();
+        loop {
+            let response = match self.read_stream_batch(request_id)? {
+                Some(response) => response,
+                None => return Err(IpcError::ConnectionClosed),
             };
+            let terminal = is_stream_terminal(&response);
             batches.push(response);
             if terminal {
                 return Ok(batches);
@@ -133,11 +207,41 @@ impl Connection {
     }
 }
 
+/// True when a stream frame ends the burst: the fused batch is the normal
+/// terminal, a typed error ends it early.
+pub fn is_stream_terminal(response: &Response) -> bool {
+    match response {
+        Response::Error { .. } => true,
+        Response::StreamBatch { phase, .. } => *phase == StreamPhase::Fused,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::codec::{HEADER_LEN, MAX_PAYLOAD_LEN};
     use crate::messages::{MSG_PING, MSG_PONG, MSG_STATUS, MSG_STATUS_REPLY};
+
+    fn stream_batch(seq: u8, phase: StreamPhase) -> Response {
+        Response::StreamBatch {
+            seq,
+            phase,
+            hits: Vec::new(),
+            generation: 1,
+        }
+    }
+
+    #[test]
+    fn stream_terminal_is_fused_or_error_only() {
+        assert!(!is_stream_terminal(&stream_batch(0, StreamPhase::Start)));
+        assert!(!is_stream_terminal(&stream_batch(1, StreamPhase::Lexical)));
+        assert!(is_stream_terminal(&stream_batch(2, StreamPhase::Fused)));
+        assert!(is_stream_terminal(&Response::Error {
+            message: "boom".into()
+        }));
+        assert!(!is_stream_terminal(&Response::Bye));
+    }
 
     #[test]
     fn header_len_is_stable() {
@@ -146,12 +250,48 @@ mod tests {
     }
 
     #[test]
-    fn request_id_increments_safely() {
-        for (next, expected) in (1u64..).zip(1..=10u64) {
-            assert_eq!(next, expected);
+    fn request_ids_are_unique_and_never_zero() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..10_000 {
+            let id = next_request_id();
+            assert_ne!(id, 0, "id 0 is reserved on the wire");
+            assert!(seen.insert(id), "duplicate request id {id}");
         }
-        let wrapped = u64::MAX.saturating_add(1);
-        assert_eq!(wrapped, u64::MAX);
+    }
+
+    #[test]
+    fn request_ids_disjoint_across_threads() {
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            handles.push(std::thread::spawn(|| {
+                (0..500).map(|_| next_request_id()).collect::<Vec<u64>>()
+            }));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for handle in handles {
+            for id in handle.join().expect("thread") {
+                assert!(seen.insert(id), "duplicate request id across threads");
+            }
+        }
+        assert_eq!(seen.len(), 4 * 500);
+    }
+
+    #[test]
+    fn request_id_seed_is_deterministic_and_input_sensitive() {
+        assert_eq!(mix_request_seed(1, 1), mix_request_seed(1, 1));
+        assert_ne!(mix_request_seed(1, 1), mix_request_seed(2, 1));
+        assert_ne!(mix_request_seed(1, 1), mix_request_seed(1, 2));
+        assert_ne!(mix_request_seed(0, 0), mix_request_seed(0, 1));
+    }
+
+    #[test]
+    fn request_id_base_is_stable_and_high_bit_pinned() {
+        assert_eq!(request_id_base(), request_id_base());
+        for seq in [0u64, 1, 4095, u64::MAX - 1, u64::MAX] {
+            let id = request_id_from_seq(seq);
+            assert_ne!(id, 0);
+            assert_ne!(id & 0x8000_0000_0000_0000, 0);
+        }
     }
 
     #[test]

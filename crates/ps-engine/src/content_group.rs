@@ -20,6 +20,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ps_engine_state::EngineStateStore;
 
@@ -119,6 +120,11 @@ pub enum GroupDelta {
 #[derive(Debug, Default)]
 pub struct ContentGroupCoordinator {
     write_lock: Mutex<()>,
+    /// Group-plane write batches issued by this process. Bounded counter that
+    /// never resets; the duplicate plane republishes only when it moves. It
+    /// restarts at 0 with the process, so a snapshot published by an earlier
+    /// run stays current until this run actually changes a group row.
+    revision: AtomicU64,
 }
 
 impl ContentGroupCoordinator {
@@ -221,6 +227,19 @@ impl ContentGroupCoordinator {
         {
             tracing::debug!(error = %e, "content group update skipped");
         }
+        if !puts.is_empty() || !removes.is_empty() {
+            // Arms the duplicate-plane publisher. A failed batch still counts:
+            // republishing unchanged content is harmless, while missing a real
+            // change would leave the query mirror stale forever.
+            self.revision.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Number of group-plane write batches applied so far. `0` means this
+    /// process has never touched a group row.
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::SeqCst)
     }
 }
 

@@ -47,6 +47,8 @@ pub enum ShellError {
     /// The platform open command could not be launched (non-Windows).
     #[cfg(not(windows))]
     OpenCommand(String),
+    /// `Open Terminal Here` could not be launched (all platforms, doc S83).
+    Terminal(String),
 }
 
 impl fmt::Display for ShellError {
@@ -69,6 +71,7 @@ impl fmt::Display for ShellError {
             }
             #[cfg(not(windows))]
             ShellError::OpenCommand(message) => write!(f, "open failed: {message}"),
+            ShellError::Terminal(message) => write!(f, "无法启动终端: {message}"),
         }
     }
 }
@@ -173,9 +176,409 @@ fn reveal_pidls(spec: &RevealSpec) -> Result<(), ShellError> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+/// macOS reveal: `open -R` is the public CLI equivalent of
+/// `NSWorkspace.activateFileViewerSelectingURLs` (S81.2) and selects the
+/// target in Finder. No Objective-C runtime dependency is introduced.
+#[cfg(target_os = "macos")]
+fn reveal_impl(spec: &RevealSpec) -> Result<(), ShellError> {
+    match std::process::Command::new("open")
+        .arg("-R")
+        .arg(&spec.select)
+        .spawn()
+    {
+        Ok(_) => Ok(()),
+        Err(err) => Err(ShellError::OpenCommand(err.to_string())),
+    }
+}
+
+/// Linux reveal (S81.3): prefer D-Bus `FileManager1.ShowItems`; on any
+/// failure degrade to "open the parent folder" with the desktop default,
+/// which is explicitly allowed to lose the selection.
+#[cfg(target_os = "linux")]
+fn reveal_impl(spec: &RevealSpec) -> Result<(), ShellError> {
+    if show_items_dbus(&spec.select).is_ok() {
+        return Ok(());
+    }
+    open_via("xdg-open", &spec.folder)
+}
+
+/// Best-effort D-Bus ShowItems through an existing bus client binary; the
+/// first available client wins and any failure means "degrade".
+#[cfg(target_os = "linux")]
+fn show_items_dbus(target: &Path) -> Result<(), ShellError> {
+    let uri = format!("file://{}", target.display());
+    let payload = format!("[\"{uri}\"]");
+    for (program, mut args) in [
+        (
+            "gdbus",
+            vec![
+                "call".to_owned(),
+                "--session".to_owned(),
+                "--dest".to_owned(),
+                "org.freedesktop.FileManager1".to_owned(),
+                "--object-path".to_owned(),
+                "/org/freedesktop/FileManager1".to_owned(),
+                "--method".to_owned(),
+                "org.freedesktop.FileManager1.ShowItems".to_owned(),
+                payload.clone(),
+                String::new(),
+            ],
+        ),
+        (
+            "dbus-send",
+            vec![
+                "--session".to_owned(),
+                "--print-reply".to_owned(),
+                "--dest=org.freedesktop.FileManager1".to_owned(),
+                "/org/freedesktop/FileManager1".to_owned(),
+                "org.freedesktop.FileManager1.ShowItems".to_owned(),
+                format!("array:string:{uri}"),
+                "string:".to_owned(),
+            ],
+        ),
+    ] {
+        let status = std::process::Command::new(program)
+            .args(&mut args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if let Ok(status) = status {
+            if status.success() {
+                return Ok(());
+            }
+        }
+    }
+    Err(ShellError::OpenCommand(
+        "FileManager1.ShowItems unavailable".to_owned(),
+    ))
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn reveal_impl(_spec: &RevealSpec) -> Result<(), ShellError> {
     Err(ShellError::UnsupportedPlatform)
+}
+
+// ---------------------------------------------------------------- S80/S83 --
+
+/// Which abstract shell verbs this platform really implements (doc S80: the
+/// UI must only offer capabilities that exist; no fake menus, no simulated
+/// keystrokes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Capabilities {
+    /// OS default handler for a file/directory.
+    pub open_target: bool,
+    /// Reveal in the file manager *and* select the target (S81).
+    pub reveal_and_select: bool,
+    /// Native `IContextMenu` host (Windows only, S82).
+    pub native_context_menu: bool,
+    /// Launch a terminal with the target directory as CWD (S83).
+    pub open_terminal_here: bool,
+    /// Tray / menu-bar resident entry (S84).
+    pub tray: bool,
+    /// Global summon hotkey (S85).
+    pub global_hotkey: bool,
+}
+
+/// The capability table for the current platform.
+pub fn capabilities() -> Capabilities {
+    #[cfg(windows)]
+    {
+        Capabilities {
+            open_target: true,
+            reveal_and_select: true,
+            native_context_menu: true,
+            open_terminal_here: true,
+            tray: true,
+            global_hotkey: true,
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Capabilities {
+            open_target: true,
+            reveal_and_select: true,
+            native_context_menu: false,
+            open_terminal_here: true,
+            tray: true,
+            global_hotkey: true,
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Capabilities {
+            open_target: true,
+            // ShowItems selects; the documented fallback only opens the
+            // parent, so selection is best-effort, hence `false` here only
+            // when no provider exists (the UI keeps the item visible because
+            // the degrade is part of the contract, S81.3).
+            reveal_and_select: true,
+            native_context_menu: false,
+            open_terminal_here: true,
+            tray: true,
+            global_hotkey: true,
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        Capabilities {
+            open_target: false,
+            reveal_and_select: false,
+            native_context_menu: false,
+            open_terminal_here: false,
+            tray: false,
+            global_hotkey: false,
+        }
+    }
+}
+
+/// One-line user-facing reason string for the Advanced/diagnostics panel.
+pub fn capability_notes() -> [(&'static str, bool, &'static str); 6] {
+    let caps = capabilities();
+    [
+        ("OpenTarget", caps.open_target, "系统默认程序打开"),
+        (
+            "RevealAndSelect",
+            caps.reveal_and_select,
+            "文件管理器中显示并选中",
+        ),
+        (
+            "NativeFileContextMenu",
+            caps.native_context_menu,
+            "系统右键菜单（仅 Windows 原生）",
+        ),
+        (
+            "OpenTerminalHere",
+            caps.open_terminal_here,
+            "在此处打开终端",
+        ),
+        ("Tray", caps.tray, "系统托盘常驻"),
+        ("GlobalHotkey", caps.global_hotkey, "全局呼出快捷键"),
+    ]
+}
+
+/// S83 target-directory rule: a directory is its own CWD, a file uses its
+/// parent; a path without a parent falls back to itself.
+pub fn terminal_cwd(path: &Path) -> PathBuf {
+    if path.is_dir() {
+        return path.to_path_buf();
+    }
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => path.to_owned(),
+    }
+}
+
+/// Splits a custom terminal command line into program + fixed arguments.
+/// Double quotes group a token; at most [`MAX_TERMINAL_ARGS`] arguments after
+/// the program (extra tokens are ignored, never queued); `None` when nothing
+/// usable remains. The target path is NEVER part of this
+/// string (it is passed as the child process CWD instead, S83 safety).
+pub const MAX_TERMINAL_ARGS: usize = 16;
+
+/// Parses a custom command line into (program, args).
+pub fn split_command_line(raw: &str) -> Option<(String, Vec<String>)> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    // The cap counts arguments, so the slot budget is program + arguments.
+    // The previous `> MAX` check inside the loop plus the trailing `pushed`
+    // rule made the bound non-monotonic: exactly MAX arguments lost one.
+    let limit = MAX_TERMINAL_ARGS.saturating_add(1);
+    for ch in raw.chars() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            c if c.is_whitespace() && !in_quotes => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                    if tokens.len() >= limit {
+                        break;
+                    }
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    // A trailing token outside quotes still fits while a slot is free.
+    if !current.is_empty() && tokens.len() < limit {
+        tokens.push(current);
+    }
+    if tokens.is_empty() {
+        return None;
+    }
+    let program = tokens.remove(0);
+    if program.is_empty() {
+        return None;
+    }
+    Some((program, tokens))
+}
+
+/// Launches a terminal whose working directory is `terminal_cwd(target)`.
+pub fn open_terminal_here(
+    target: &Path,
+    pref: &crate::settings::TerminalPref,
+) -> Result<(), ShellError> {
+    // A vanished hit (stale index) must not launch a terminal in whatever
+    // folder happens to be left; report it instead (SS31, SS83).
+    if !target.exists() {
+        return Err(ShellError::NotFound(target.to_path_buf()));
+    }
+    let cwd = terminal_cwd(target);
+    if !cwd.exists() {
+        return Err(ShellError::NotFound(cwd));
+    }
+    open_terminal_impl(&cwd, pref)
+}
+
+#[cfg(windows)]
+fn open_terminal_impl(cwd: &Path, pref: &crate::settings::TerminalPref) -> Result<(), ShellError> {
+    use std::process::Command;
+
+    use crate::settings::TerminalPref;
+
+    match pref {
+        TerminalPref::WindowsTerminal => spawn_logged(
+            Command::new("wt.exe").arg("-d").arg(cwd).current_dir(cwd),
+            "wt.exe",
+        ),
+        TerminalPref::Custom(raw) => {
+            let Some((program, args)) = split_command_line(raw) else {
+                return Err(ShellError::Terminal("自定义终端命令为空".to_owned()));
+            };
+            spawn_logged(
+                Command::new(program).args(&args).current_dir(cwd),
+                "自定义终端",
+            )
+        }
+        TerminalPref::SystemDefault => {
+            // S83: the system shell with an explicit CWD; conhost/the default
+            // terminal host takes over presentation.
+            let shell =
+                std::env::var_os("COMSPEC").unwrap_or_else(|| std::ffi::OsString::from("cmd.exe"));
+            spawn_logged(
+                Command::new(shell).arg("/K").current_dir(cwd),
+                "系统默认终端",
+            )
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn open_terminal_impl(cwd: &Path, pref: &crate::settings::TerminalPref) -> Result<(), ShellError> {
+    use std::process::Command;
+
+    use crate::settings::TerminalPref;
+
+    if let TerminalPref::Custom(raw) = pref {
+        let Some((program, args)) = split_command_line(raw) else {
+            return Err(ShellError::Terminal("自定义终端命令为空".to_owned()));
+        };
+        return spawn_logged(
+            Command::new(program).args(&args).current_dir(cwd),
+            "自定义终端",
+        );
+    }
+    if let TerminalPref::WindowsTerminal = pref {
+        return Err(ShellError::UnsupportedAction("Windows Terminal"));
+    }
+    // S83 ordered fallback list; first success wins, nothing is guessed.
+    let mut last = String::from("没有可用的终端程序");
+    for candidate in known_terminals() {
+        let mut command = Command::new(candidate.program);
+        command.args(candidate.before_dir);
+        if candidate.passes_dir() {
+            command.arg(cwd);
+        }
+        // Every candidate also inherits the process CWD, so even a terminal
+        // without a directory flag starts in the target folder (S83).
+        command.current_dir(cwd);
+        match command.spawn() {
+            Ok(_) => return Ok(()),
+            Err(err) => last = format!("{}: {err}", candidate.program),
+        }
+    }
+    Err(ShellError::Terminal(last))
+}
+
+/// One candidate terminal and how it receives a working directory.
+#[cfg(not(windows))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalCandidate {
+    /// Executable name.
+    pub program: &'static str,
+    /// Arguments emitted before the directory (may be empty).
+    pub before_dir: &'static [&'static str],
+    /// True when the directory is a plain positional argument.
+    pub dir_positional: bool,
+}
+
+#[cfg(not(windows))]
+impl TerminalCandidate {
+    /// Whether the working directory is passed explicitly (otherwise the
+    /// child inherits it from `current_dir`).
+    pub fn passes_dir(&self) -> bool {
+        self.dir_positional || !self.before_dir.is_empty()
+    }
+}
+
+/// Ordered candidate terminals per platform (doc S83 fallback chains).
+#[cfg(not(windows))]
+pub fn known_terminals() -> Vec<TerminalCandidate> {
+    #[cfg(target_os = "linux")]
+    {
+        vec![
+            TerminalCandidate {
+                program: "xdg-terminal-exec",
+                before_dir: &["--dir"],
+                dir_positional: false,
+            },
+            TerminalCandidate {
+                program: "gnome-terminal",
+                before_dir: &["--working-directory"],
+                dir_positional: false,
+            },
+            TerminalCandidate {
+                program: "konsole",
+                before_dir: &["--workdir"],
+                dir_positional: false,
+            },
+            TerminalCandidate {
+                program: "xfce4-terminal",
+                before_dir: &["--working-directory"],
+                dir_positional: false,
+            },
+            TerminalCandidate {
+                program: "x-terminal-emulator",
+                before_dir: &[],
+                dir_positional: false,
+            },
+        ]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        vec![TerminalCandidate {
+            program: "open",
+            before_dir: &["-a", "Terminal"],
+            dir_positional: true,
+        }]
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        Vec::new()
+    }
+}
+
+/// Spawns and maps the failure into `ShellError::Terminal` with the program
+/// name so the Settings "test" button can show something actionable.
+fn spawn_logged(command: &mut std::process::Command, label: &str) -> Result<(), ShellError> {
+    match command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(_) => Ok(()),
+        Err(err) => Err(ShellError::Terminal(format!("{label}: {err}"))),
+    }
 }
 
 /// Opens a hit with the OS default handler (doc §20 Primary Action).
@@ -241,10 +644,12 @@ mod tests {
     use super::*;
     use std::fs;
 
+    use crate::settings::TerminalPref;
+
     /// Repo-internal tmp for tests (doc §15): `<repo>/_tmp/tests/ps-gui/`.
     fn tmp_path(leaf: &str) -> PathBuf {
         let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let root = crate_dir.ancestors().nth(1).expect("workspace root");
+        let root = crate_dir.ancestors().nth(2).expect("workspace root");
         root.join("_tmp").join("tests").join("ps-gui").join(leaf)
     }
 
@@ -375,5 +780,116 @@ mod tests {
         let result = open(&file);
         fs::remove_dir_all(&dir).unwrap();
         result.expect("ShellExecuteW must accept an existing file");
+    }
+
+    // ---- SS83 "Open Terminal Here" ---------------------------------------
+
+    #[test]
+    fn terminal_cwd_is_the_directory_itself_or_the_parent() {
+        let dir = tmp_path("term-cwd");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("note.txt");
+        fs::write(&file, b"x").unwrap();
+        assert_eq!(terminal_cwd(&dir), dir, "a directory is its own CWD");
+        assert_eq!(terminal_cwd(&file), dir, "a file uses its parent");
+        // No usable parent: the path itself, so the caller still reports the
+        // target instead of launching inside an arbitrary directory.
+        assert_eq!(
+            terminal_cwd(Path::new("loose.txt")),
+            PathBuf::from("loose.txt")
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn split_command_line_groups_quoted_tokens() {
+        assert_eq!(
+            split_command_line("wt.exe -d tab"),
+            Some(("wt.exe".to_owned(), vec!["-d".to_owned(), "tab".to_owned()]))
+        );
+        let quoted = split_command_line("\"C:\\Program Files\\tm.exe\" -w 0").unwrap();
+        assert_eq!(quoted.0, r"C:\Program Files\tm.exe");
+        assert_eq!(quoted.1, vec!["-w".to_owned(), "0".to_owned()]);
+        assert_eq!(
+            split_command_line("only.exe").unwrap(),
+            ("only.exe".to_owned(), Vec::new())
+        );
+    }
+
+    #[test]
+    fn split_command_line_rejects_usable_free_input() {
+        assert_eq!(split_command_line(""), None);
+        assert_eq!(split_command_line("   \t \n "), None);
+    }
+
+    #[test]
+    fn split_command_line_bounds_arguments_at_the_maximum() {
+        // Boundary -1 / boundary / boundary + N of MAX_TERMINAL_ARGS arguments
+        // (the program token does not count towards the bound).
+        let build = |count: usize| {
+            let mut parts: Vec<String> = vec!["tm.exe".to_owned()];
+            parts.extend((0..count).map(|index| format!("-a{index}")));
+            parts.join(" ")
+        };
+        let below = split_command_line(&build(MAX_TERMINAL_ARGS - 1)).unwrap();
+        assert_eq!(below.1.len(), MAX_TERMINAL_ARGS - 1);
+        let exact = split_command_line(&build(MAX_TERMINAL_ARGS)).unwrap();
+        assert_eq!(exact.1.len(), MAX_TERMINAL_ARGS);
+        let above = split_command_line(&build(MAX_TERMINAL_ARGS + 4)).unwrap();
+        assert!(
+            above.1.len() <= MAX_TERMINAL_ARGS,
+            "expected the cap, got {}",
+            above.1.len()
+        );
+    }
+
+    #[test]
+    fn open_terminal_here_requires_an_existing_directory() {
+        let missing = tmp_path("term-missing");
+        let _ = fs::remove_dir_all(&missing);
+        let err = open_terminal_here(&missing, &TerminalPref::SystemDefault)
+            .expect_err("a vanished target must not launch anything");
+        assert!(matches!(err, ShellError::NotFound(_)), "{err:?}");
+        // The parent still exists, so only the target check can stop a
+        // terminal from opening inside an unrelated folder.
+        let vanished = missing.join("gone.txt");
+        assert!(matches!(
+            open_terminal_here(&vanished, &TerminalPref::SystemDefault),
+            Err(ShellError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn custom_terminal_needs_a_usable_command() {
+        let dir = tmp_path("term-empty-cmd");
+        fs::create_dir_all(&dir).unwrap();
+        let blank = TerminalPref::Custom("   ".to_owned());
+        let err =
+            open_terminal_here(&dir, &blank).expect_err("an empty custom command must not spawn");
+        assert!(matches!(err, ShellError::Terminal(_)), "{err:?}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn capability_notes_cover_the_six_documented_rows() {
+        let notes = capability_notes();
+        assert_eq!(notes.len(), 6);
+        for (tag, _, note) in &notes {
+            assert!(!tag.is_empty() && !note.is_empty(), "blank row {tag}");
+        }
+        assert!(notes.iter().any(|(tag, _, _)| *tag == "OpenTerminalHere"));
+        assert!(
+            notes
+                .iter()
+                .any(|(tag, _, _)| *tag == "NativeFileContextMenu")
+        );
+        // Only Windows has the native Shell menu; the terminal works anywhere.
+        assert_eq!(
+            notes
+                .iter()
+                .find(|(tag, _, _)| *tag == "NativeFileContextMenu")
+                .map(|(_, ok, _)| *ok),
+            Some(cfg!(windows))
+        );
     }
 }
