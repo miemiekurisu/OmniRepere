@@ -417,6 +417,27 @@ enum Pending {
     IndexControl { action: IndexAction },
 }
 
+/// The four logical Inspector tabs (doc §59): Preview / Matches / Info /
+/// Related share one selected object and request data independently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InspectorTab {
+    Preview,
+    Matches,
+    Info,
+    Related,
+}
+
+impl InspectorTab {
+    fn all() -> [(Self, &'static str); 4] {
+        [
+            (Self::Preview, "预览"),
+            (Self::Matches, "命中依据"),
+            (Self::Info, "信息"),
+            (Self::Related, "相关"),
+        ]
+    }
+}
+
 /// Light Tier-0/1 preview binding for the selected row (§18.1).
 #[derive(Clone)]
 struct PreviewItem {
@@ -426,6 +447,13 @@ struct PreviewItem {
     path: String,
     size: Option<u64>,
     mtime_ms: Option<i64>,
+    /// Match evidence of the selected row (doc §59.2 Matches): the single
+    /// best kind + snippet + further-match count carried from the engine.
+    evidence: Option<ps_ipc::MatchEvidence>,
+    /// Confirmed duplicate count (ContentIdentity group size - 1).
+    duplicates: u16,
+    /// Fused relevance score, kept for the Info tab display only.
+    score: f64,
 }
 
 struct App {
@@ -525,6 +553,8 @@ struct App {
     /// so an untouched window must send nothing (SS30.1).
     launcher_inner_h: Option<f32>,
     launcher_inner_retries: u8,
+    /// Active Inspector tab in the Full Search window (doc §59).
+    inspector_tab: InspectorTab,
 
     // v1.2 §29 preferences + the data dir they persist into.
     settings: settings::GuiSettings,
@@ -868,6 +898,53 @@ fn zip_evidence(
         hit.evidence = evidence;
     }
     hits
+}
+
+/// High-value metadata rows for the Info tab (doc §59.3). Stable key order
+/// so the panel does not jitter when the selection changes.
+fn info_rows(item: &PreviewItem) -> Vec<(&'static str, String)> {
+    let mut rows = Vec::with_capacity(7);
+    rows.push(("名称", item.name.clone()));
+    rows.push(("类型", views::kind_badge(&item.kind, &item.path).to_owned()));
+    rows.push(("路径", item.path.clone()));
+    if let Some(size) = item.size {
+        rows.push(("大小", views::format_bytes(size)));
+    }
+    if let Some(ms) = item.mtime_ms {
+        rows.push(("修改", views::format_date_ms(ms)));
+    }
+    rows.push(("相关度", format!("{:.4}", item.score)));
+    rows.push(("重复", format!("{}", item.duplicates)));
+    rows
+}
+
+/// How many OTHER result rows share the selected row's parent directory
+/// (doc §59.4 same-folder relation, computed from the current stream — no
+/// extra IPC). Windows paths compare case-insensitively (doc §26).
+fn same_folder_count(hits: &[ps_ipc::SearchHit], selected_path: &str, selected_id: u64) -> usize {
+    let Some(selected) = std::path::Path::new(selected_path).parent() else {
+        return 0;
+    };
+    let selected_key = path_key(selected);
+    hits.iter()
+        .filter(|hit| hit.object_id != selected_id)
+        .filter_map(|hit| std::path::Path::new(&hit.path).parent())
+        .filter(|parent| path_key(parent) == selected_key)
+        .count()
+}
+
+/// Normalized parent-directory key: Windows is case-insensitive, so the
+/// comparison lowercases ASCII only (non-ASCII bytes compare exactly).
+fn path_key(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    {
+        raw.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        raw
+    }
 }
 
 fn note_latency_first(slot: &AtomicU64, armed: bool) {
@@ -1233,6 +1310,7 @@ impl App {
             index_status: None,
             status_text: "正在连接索引服务…".into(),
             workspace: Workspace::Launcher,
+            inspector_tab: InspectorTab::Preview,
             focus_search: true,
             pending_select_all: false,
             sources_open: false,
@@ -2738,6 +2816,9 @@ impl App {
                             .ok()
                             .map(|d| d.as_millis() as i64)
                     }),
+                    evidence: hit.evidence.clone(),
+                    duplicates: hit.duplicates,
+                    score: hit.score,
                 });
                 self.preview_texture = None;
                 self.preview_loading = false;
@@ -3635,16 +3716,36 @@ impl App {
                         ui.label("输入关键词开始搜索");
                     }
                     let ui = &mut cols[1];
-                    self.preview_panel(ui);
+                    self.inspector_panel(ui);
                 });
                 self.overlays(ui.ctx());
             });
     }
 
-    fn preview_panel(&mut self, ui: &mut egui::Ui) {
-        ui.strong("预览");
+    /// Four-tab Inspector (doc §59): Preview / Matches / Info / Related
+    /// share the selected object; each tab requests its own data.
+    fn inspector_panel(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            for (tab, label) in InspectorTab::all() {
+                if ui
+                    .selectable_label(self.inspector_tab == tab, label)
+                    .clicked()
+                {
+                    self.inspector_tab = tab;
+                }
+            }
+        });
         ui.add_space(4.0);
-        let Some(item) = &self.preview_item else {
+        match self.inspector_tab {
+            InspectorTab::Preview => self.inspector_preview(ui),
+            InspectorTab::Matches => self.inspector_matches(ui),
+            InspectorTab::Info => self.inspector_info(ui),
+            InspectorTab::Related => self.inspector_related(ui),
+        }
+    }
+
+    fn inspector_preview(&mut self, ui: &mut egui::Ui) {
+        let Some(item) = self.preview_item.clone() else {
             ui.label(
                 egui::RichText::new("选择一条结果查看预览")
                     .size(12.0)
@@ -3661,16 +3762,6 @@ impl App {
         );
         ui.add_space(4.0);
         ui.label(egui::RichText::new(&item.path).size(12.0));
-        if let Some(size) = item.size {
-            ui.label(
-                egui::RichText::new(format!("大小: {}", views::format_bytes(size))).size(12.0),
-            );
-        }
-        if let Some(ms) = item.mtime_ms {
-            ui.label(
-                egui::RichText::new(format!("修改: {}", views::format_date_ms(ms))).size(12.0),
-            );
-        }
         ui.add_space(6.0);
         if let Some(texture) = &self.preview_texture {
             let available = ui.available_width().clamp(120.0, 420.0);
@@ -3684,8 +3775,160 @@ impl App {
                     .size(12.0)
                     .color(ui.visuals().weak_text_color()),
             );
+        } else {
+            ui.label(
+                egui::RichText::new("暂无预览（按需加载，选中稳定后请求）")
+                    .size(11.0)
+                    .color(ui.visuals().weak_text_color()),
+            );
         }
         ui.add_space(8.0);
+        self.inspector_actions(ui);
+    }
+
+    /// Matches tab (doc §59.2): the strongest matched field + snippet + the
+    /// "另有 N 处匹配" count the engine shipped with the row. Per-page hit
+    /// positions (正文 p.17 …) need backend match-position wiring and land
+    /// in a later increment; the tab states that honestly when absent.
+    fn inspector_matches(&mut self, ui: &mut egui::Ui) {
+        let Some(item) = self.preview_item.clone() else {
+            ui.label(
+                egui::RichText::new("选择一条结果查看命中依据")
+                    .size(12.0)
+                    .color(ui.visuals().weak_text_color()),
+            );
+            return;
+        };
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new(&item.name).strong().size(14.0));
+        ui.add_space(6.0);
+        match &item.evidence {
+            Some(evidence) => {
+                let line = views::evidence_line(evidence, 160);
+                ui.label(egui::RichText::new(&line).size(13.0));
+                if evidence.extra_matches > 0 {
+                    ui.add_space(2.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "同一文件正文中还有 {} 处匹配",
+                            evidence.extra_matches
+                        ))
+                        .size(11.5)
+                        .color(ui.visuals().weak_text_color()),
+                    );
+                }
+            }
+            None => {
+                ui.label(
+                    egui::RichText::new("该结果没有正文级命中依据（仅名称/路径/语义召回）")
+                        .size(11.5)
+                        .color(ui.visuals().weak_text_color()),
+                );
+            }
+        }
+        if item.duplicates > 0 {
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(format!("另有 {} 个重复副本", item.duplicates))
+                    .size(11.5)
+                    .color(ui.visuals().weak_text_color()),
+            );
+        }
+        ui.add_space(10.0);
+        ui.label(
+            egui::RichText::new("逐页命中导航（正文 p.17 …）需后端命中位置接线，后续版本提供")
+                .size(11.0)
+                .color(ui.visuals().weak_text_color()),
+        );
+    }
+
+    /// Info tab (doc §59.3): high-value metadata rows for the selected
+    /// object. Value→filter actions (Camera=… / Modified=…) are deferred;
+    /// the actionable primitives (copy path / reveal) stay live.
+    fn inspector_info(&mut self, ui: &mut egui::Ui) {
+        let Some(item) = self.preview_item.clone() else {
+            ui.label(
+                egui::RichText::new("选择一条结果查看信息")
+                    .size(12.0)
+                    .color(ui.visuals().weak_text_color()),
+            );
+            return;
+        };
+        ui.add_space(4.0);
+        let rows = info_rows(&item);
+        for (key, value) in rows {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(key.to_string())
+                        .size(11.5)
+                        .color(ui.visuals().weak_text_color()),
+                );
+                ui.label(egui::RichText::new(value).size(12.0));
+            });
+        }
+        ui.add_space(8.0);
+        self.inspector_actions(ui);
+    }
+
+    /// Related tab (doc §59.4): duplicates and same-folder rows computable
+    /// from the current result stream; un-wired relation kinds state their
+    /// absence explicitly instead of hiding behind an empty panel.
+    fn inspector_related(&mut self, ui: &mut egui::Ui) {
+        let Some(item) = self.preview_item.clone() else {
+            ui.label(
+                egui::RichText::new("选择一条结果查看相关项")
+                    .size(12.0)
+                    .color(ui.visuals().weak_text_color()),
+            );
+            return;
+        };
+        ui.add_space(4.0);
+        if item.duplicates > 0 {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} 个重复副本（ContentIdentity 同组）",
+                    item.duplicates
+                ))
+                .size(12.5),
+            );
+            if let Some(token) = &self
+                .runner
+                .hits()
+                .iter()
+                .find(|h| h.object_id == item.object_id)
+                .and_then(|h| h.group_token)
+            {
+                let short: String = token[..8.min(token.len())]
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                ui.label(
+                    egui::RichText::new(format!("组标记 {short}…"))
+                        .size(11.0)
+                        .color(ui.visuals().weak_text_color()),
+                );
+            }
+        }
+        let same_folder = same_folder_count(self.runner.hits(), &item.path, item.object_id);
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(format!("同一目录下还有 {same_folder} 条结果"))
+                .size(12.0)
+                .color(if same_folder == 0 {
+                    ui.visuals().weak_text_color()
+                } else {
+                    ui.visuals().text_color()
+                }),
+        );
+        ui.add_space(10.0);
+        ui.label(
+            egui::RichText::new("相似内容 / 同时间邻域 / 收藏与标签：相关数据源尚未接线")
+                .size(11.0)
+                .color(ui.visuals().weak_text_color()),
+        );
+    }
+
+    fn inspector_actions(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             if ui.button("打开").clicked() {
                 self.open_selected();
@@ -4147,7 +4390,8 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::{
-        EmptyStateContext, IndexStatus, empty_state_context_for, empty_state_text, zip_evidence,
+        EmptyStateContext, IndexStatus, PreviewItem, empty_state_context_for, empty_state_text,
+        info_rows, same_folder_count, zip_evidence,
     };
 
     use super::{
@@ -4167,6 +4411,62 @@ mod tests {
         assert_eq!(micros_to_ms(999), Some(0));
         assert_eq!(micros_to_ms(1_000), Some(1));
         assert_eq!(micros_to_ms(u64::MAX), Some(u64::MAX as u128 / 1_000));
+    }
+
+    #[test]
+    fn info_rows_stable_order_and_all_fields() {
+        let item = PreviewItem {
+            object_id: 7,
+            name: "报告.docx".into(),
+            kind: "file".into(),
+            path: "D:/docs/报告.docx".into(),
+            size: Some(2048),
+            mtime_ms: Some(1_600_000_000_000),
+            evidence: None,
+            duplicates: 3,
+            score: 0.1234,
+        };
+        let rows = info_rows(&item);
+        let keys: Vec<&str> = rows.iter().map(|(k, _)| *k).collect();
+        assert_eq!(
+            keys,
+            vec!["名称", "类型", "路径", "大小", "修改", "相关度", "重复"]
+        );
+        assert_eq!(rows[0].1, "报告.docx");
+        assert_eq!(rows[3].1, "2.0 KB");
+        assert_eq!(rows[5].1, "0.1234");
+        assert_eq!(rows[6].1, "3");
+        // No-size variant drops the size row but keeps the order stable.
+        let mut no_size = item;
+        no_size.size = None;
+        no_size.mtime_ms = None;
+        let keys: Vec<&str> = info_rows(&no_size).iter().map(|(k, _)| *k).collect();
+        assert_eq!(keys, vec!["名称", "类型", "路径", "相关度", "重复"]);
+    }
+
+    #[test]
+    fn same_folder_counts_siblings_excluding_self_and_other_dirs() {
+        fn hit(id: u64, path: &str) -> ps_ipc::SearchHit {
+            ps_ipc::SearchHit {
+                object_id: id,
+                path: path.into(),
+                ..ps_ipc::SearchHit::default()
+            }
+        }
+        let hits = vec![
+            hit(1, "D:/docs/a.docx"),
+            hit(2, "D:/docs/b.docx"),
+            hit(3, "D:/docs/sub/c.docx"),
+            hit(4, "E:/other/d.docx"),
+        ];
+        assert_eq!(same_folder_count(&hits, "D:/docs/a.docx", 1), 1);
+        // Case-insensitive on Windows only (doc §26); exact elsewhere.
+        #[cfg(windows)]
+        assert_eq!(same_folder_count(&hits, "d:/DOCS/a.docx", 1), 1);
+        assert_eq!(same_folder_count(&hits, "D:/docs/sub/c.docx", 3), 0);
+        // Unknown/relative path without a parent counts zero.
+        assert_eq!(same_folder_count(&hits, "orphan", 1), 0);
+        assert_eq!(same_folder_count(&hits, "D:/docs/a.docx", 999), 2);
     }
 
     #[test]
