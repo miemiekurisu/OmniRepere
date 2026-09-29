@@ -21,6 +21,7 @@ use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -30,11 +31,18 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use windows_sys::Win32::Foundation::{
-    FILETIME, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, TRUE, WPARAM,
+    FILETIME, GetLastError, GlobalFree, HWND, LPARAM, LRESULT, POINT, RECT, TRUE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
 use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows_sys::Win32::System::Ole::CF_HDROP;
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows_sys::Win32::UI::Shell::DROPFILES;
+
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetProcessIoCounters, GetProcessTimes, IO_COUNTERS,
 };
@@ -4291,9 +4299,260 @@ fn walk_selection_to(hwnd: HWND, target: usize) {
     }
 }
 
+/// Opens the system "打开方式" (Open With) dialog for one file (doc §20
+/// "Open with"). Windows 10+ ignores the registration flags, so the dialog
+/// can only choose an app to open THIS file — exactly what the action
+/// needs; `OAIF_EXEC` launches the chosen program when the user confirms.
+/// The dialog is modal, so callers must invoke it off the UI thread.
+pub fn open_with_dialog(file_path: &Path, owner_hwnd_isize: isize) -> bool {
+    use windows::Win32::UI::Shell::{OAIF_EXEC, OPENASINFO, SHOpenWithDialog};
+    use windows_sys::Win32::System::Com;
+
+    // The shell builds internal COM objects behind the dialog, so the
+    // calling thread must have COM initialized. S_OK(0) means we performed
+    // the init and MUST pair it with CoUninitialize; S_FALSE(1) means the
+    // thread was already initialized (leave it alone); anything else (e.g.
+    // an existing MTA) still works, so proceed regardless (shell.rs
+    // reveal_impl follows the same convention).
+    let co_init =
+        unsafe { Com::CoInitializeEx(std::ptr::null(), Com::COINIT_APARTMENTTHREADED as u32) };
+    let owned_com = co_init == 0;
+
+    let wide: Vec<u16> = file_path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: `wide` is a NUL-terminated wide buffer owned by this scope and
+    // SHOpenWithDialog only reads it during the call; the info struct lives
+    // on this stack frame for the same duration.
+    let info = OPENASINFO {
+        pcszFile: windows::core::PCWSTR(wide.as_ptr()),
+        pcszClass: windows::core::PCWSTR(std::ptr::null()),
+        oaifInFlags: OAIF_EXEC,
+    };
+    let owner = if owner_hwnd_isize == 0 {
+        None
+    } else {
+        Some(windows::Win32::Foundation::HWND(
+            owner_hwnd_isize as *mut core::ffi::c_void,
+        ))
+    };
+    let ok = unsafe { SHOpenWithDialog(owner, &info).is_ok() };
+    if owned_com {
+        // SAFETY: CoUninitialize only when CoInitializeEx performed the init.
+        unsafe { Com::CoUninitialize() };
+    }
+    ok
+}
+
+/// Launches the "打开方式" dialog on a detached worker thread: the dialog is
+/// modal, so it must never run on the UI thread, and at most one such dialog
+/// can be in flight at a time (the modal dialog disables its owner, so a
+/// repeat click while it is up is impossible; the flag also closes the tiny
+/// spawn window before the dialog appears). Returns false when a dialog is
+/// already showing or the thread could not be spawned.
+pub fn open_with_async(file_path: PathBuf, owner_hwnd_isize: isize) -> bool {
+    static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+    if !open_with_try_acquire(&IN_FLIGHT) {
+        return false;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("open-with".to_owned())
+        .spawn(move || {
+            let _guard = OpenWithGuard(&IN_FLIGHT);
+            open_with_dialog(&file_path, owner_hwnd_isize);
+        });
+    if spawned.is_err() {
+        open_with_release(&IN_FLIGHT);
+        return false;
+    }
+    true
+}
+
+/// Acquires the single-slot "打开方式" dialog flag; true only when the slot
+/// was free. Pure and directly testable (the static in [`open_with_async`]
+/// is just this flag).
+fn open_with_try_acquire(flag: &AtomicBool) -> bool {
+    !flag.swap(true, Ordering::AcqRel)
+}
+
+/// Releases the "打开方式" dialog slot; must pair with a successful
+/// [`open_with_try_acquire`] exactly once per dialog lifetime.
+fn open_with_release(flag: &AtomicBool) {
+    flag.store(false, Ordering::Release);
+}
+
+/// Resets the in-flight slot when the dialog thread finishes (or panics).
+struct OpenWithGuard(&'static AtomicBool);
+
+impl Drop for OpenWithGuard {
+    fn drop(&mut self) {
+        open_with_release(self.0);
+    }
+}
+
+/// Copies file paths to the clipboard as a `CF_HDROP` drag-drop list
+/// (doc §20 "Copy file"): pasting into Explorer / a terminal / an editor
+/// yields the file itself instead of a text path. Bounded critical section:
+/// a fixed retry budget for the transiently-held clipboard, and every OS
+/// handle is released on every path (the system owns `HGLOBAL` only after a
+/// successful `SetClipboardData`).
+pub fn copy_files_to_clipboard(paths: &[PathBuf]) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
+    let Some(payload) = build_drop_payload(paths) else {
+        return false;
+    };
+    // The clipboard can be transiently held by another process; retry with
+    // a short sleep under a hard bound (10 x 12 ms = 120 ms ceiling).
+    let mut opened = false;
+    for _ in 0..CLIPBOARD_OPEN_TRIES {
+        unsafe { opened = OpenClipboard(std::ptr::null_mut()) != 0 };
+        if opened {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(12));
+    }
+    if !opened {
+        return false;
+    }
+    unsafe {
+        EmptyClipboard();
+        let handle = GlobalAlloc(GMEM_MOVEABLE, payload.len());
+        if handle.is_null() {
+            CloseClipboard();
+            return false;
+        }
+        let ptr = GlobalLock(handle);
+        if ptr.is_null() {
+            GlobalFree(handle);
+            CloseClipboard();
+            return false;
+        }
+        // SAFETY: `ptr` is the locked, writable memory of `payload.len()`
+        // bytes; `payload` is a disjoint owned buffer of the same length.
+        std::ptr::copy_nonoverlapping(payload.as_ptr(), ptr.cast::<u8>(), payload.len());
+        GlobalUnlock(handle);
+        let success = !SetClipboardData(CF_HDROP.into(), handle).is_null();
+        if !success {
+            // Ownership stays with us after a failed SetClipboardData.
+            GlobalFree(handle);
+        }
+        CloseClipboard();
+        success
+    }
+}
+
+/// Builds the `CF_HDROP` byte payload: a `DROPFILES` header followed by a
+/// UTF-16 file list, each entry NUL-terminated, the whole list closed by a
+/// second NUL. Pure and deterministic; all sizing uses checked arithmetic
+/// so a pathological path list can never overflow an allocation (doc §4).
+fn build_drop_payload(paths: &[PathBuf]) -> Option<Vec<u8>> {
+    if paths.is_empty() {
+        return None;
+    }
+    let mut wide_units = 0usize;
+    for path in paths {
+        let units = path.as_os_str().encode_wide().count();
+        wide_units = wide_units.checked_add(units)?.checked_add(1)?;
+    }
+    let payload_len = size_of::<DROPFILES>()
+        .checked_add(wide_units.checked_mul(2)?)?
+        .checked_add(2)?;
+    let mut out = Vec::with_capacity(payload_len);
+    // SAFETY: `DROPFILES` is a repr(C) POD struct; copying its bytes is the
+    // canonical way to serialise it into a clipboard buffer.
+    unsafe {
+        let header = DROPFILES {
+            pFiles: size_of::<DROPFILES>() as u32,
+            pt: POINT { x: 0, y: 0 },
+            fNC: 0,
+            fWide: 1,
+        };
+        let header_bytes = std::slice::from_raw_parts(
+            (&header as *const DROPFILES).cast::<u8>(),
+            size_of::<DROPFILES>(),
+        );
+        out.extend_from_slice(header_bytes);
+    }
+    for path in paths {
+        for unit in path.as_os_str().encode_wide() {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+        out.extend_from_slice(&0u16.to_le_bytes());
+    }
+    out.extend_from_slice(&0u16.to_le_bytes());
+    Some(out)
+}
+
+/// Best-effort clipboard open retries used by [`copy_files_to_clipboard`];
+/// exported as a constant so tests can assert the bound explicitly.
+pub const CLIPBOARD_OPEN_TRIES: u32 = 10;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drop_payload_has_dropped_header_layout_and_double_nul_termination() {
+        let paths = vec![
+            PathBuf::from(r"D:\docs\a.txt"),
+            PathBuf::from(r"D:\docs\中文 文件.bin"),
+        ];
+        let payload = build_drop_payload(&paths).expect("payload builds");
+        let header = size_of::<DROPFILES>();
+        // Header: pFiles offset points past the header itself.
+        let p_files = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+        assert_eq!(p_files as usize, header);
+        // fWide lives at offset 16 (u32/u32/BOOL/BOOL layout) and must be 1.
+        let f_wide = i32::from_le_bytes(payload[16..20].try_into().unwrap());
+        assert_eq!(f_wide, 1);
+        // File list is UTF-16LE with per-entry NUL and a final double NUL.
+        let data = &payload[header..];
+        let units: Vec<u16> = data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let first_nul = units.iter().position(|u| *u == 0).unwrap();
+        let first: String = String::from_utf16(&units[..first_nul]).unwrap();
+        assert_eq!(first, r"D:\docs\a.txt");
+        let rest = &units[first_nul + 1..];
+        let second_nul = rest.iter().position(|u| *u == 0).unwrap();
+        let second: String = String::from_utf16(&rest[..second_nul]).unwrap();
+        assert_eq!(second, r"D:\docs\中文 文件.bin");
+        // After the last entry: exactly one more NUL (double termination).
+        let tail = &rest[second_nul + 1..];
+        assert_eq!(tail, &[0u16]);
+    }
+
+    #[test]
+    fn drop_payload_empty_input_is_none_and_single_path_is_legal() {
+        assert!(build_drop_payload(&[]).is_none());
+        let one = build_drop_payload(&[PathBuf::from("C:/x.txt")]).unwrap();
+        assert!(one.len() >= size_of::<DROPFILES>() + 4);
+    }
+
+    #[test]
+    fn open_with_inflight_flag_is_exclusive_and_reusable() {
+        let flag = AtomicBool::new(false);
+        assert!(open_with_try_acquire(&flag));
+        // A second acquire while in flight must fail.
+        assert!(!open_with_try_acquire(&flag));
+        open_with_release(&flag);
+        // After release the slot is reusable.
+        assert!(open_with_try_acquire(&flag));
+        open_with_release(&flag);
+    }
+
+    #[test]
+    fn clipboard_open_retries_are_bounded_and_positive() {
+        // The bound is the retry contract: never retry forever on a held
+        // clipboard, and always allow at least one immediate attempt.
+        const _: () = assert!(
+            CLIPBOARD_OPEN_TRIES >= 1 && CLIPBOARD_OPEN_TRIES <= 64,
+            "retry bound must be at least 1 and at most 64"
+        );
+    }
 
     #[test]
     fn median_ms_covers_empty_odd_and_even_sample_sets() {

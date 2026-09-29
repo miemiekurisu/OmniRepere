@@ -3100,6 +3100,113 @@ impl App {
         }
     }
 
+    /// Opens the system "打开方式" dialog for the selected file (doc §20
+    /// "Open with"). The dialog is modal, so it runs on a detached thread;
+    /// the UI thread never blocks and the result is best-effort.
+    #[cfg(windows)]
+    fn open_with_selected(&mut self) {
+        let Some(hit) = self.selected_hit().cloned() else {
+            self.error_line = Some("没有选中的结果，先用 ↑↓ 或点击选择一行".to_owned());
+            return;
+        };
+        let path = PathBuf::from(&hit.path);
+        let owner = winapi::own_hwnd_isize();
+        if winapi::open_with_async(path, owner) {
+            self.status_text = "打开方式…".into();
+        } else {
+            self.error_line = Some("打开方式对话框已在显示中".to_owned());
+        }
+    }
+
+    /// Copies the selected file itself to the clipboard as a CF_HDROP drag
+    /// list (doc §20 "Copy file") so pasting yields the file, not a path.
+    #[cfg(windows)]
+    fn copy_selected_file(&mut self) {
+        if let Some(hit) = self.selected_hit()
+            && winapi::copy_files_to_clipboard(&[PathBuf::from(&hit.path)])
+        {
+            self.status_text = "已复制文件".into();
+        } else {
+            self.error_line = Some("复制文件失败（剪贴板被占用或路径不可用）".to_owned());
+        }
+    }
+
+    /// Adds the selected result to the exclude rules (doc §20 "Exclude
+    /// path/source"), persisting and re-projecting immediately so the row
+    /// disappears from the visible stream like every other excluded path.
+    fn exclude_selected(&mut self) {
+        let Some(hit) = self.selected_hit().cloned() else {
+            return;
+        };
+        let path = std::path::Path::new(&hit.path);
+        let rule = match path.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
+            _ => path.to_path_buf(),
+        };
+        let rule_text = rule.display().to_string();
+        if self.settings.exclude_dirs.iter().any(|r| r == &rule_text) {
+            self.status_text = "已在排除列表中".into();
+            return;
+        }
+        self.settings.exclude_dirs.push(rule_text);
+        self.persist_settings();
+        // Re-project the current stream so the row disappears at once.
+        self.refresh_visible_results();
+        self.status_text = "已排除此路径".into();
+    }
+
+    /// Pins/unpins the selected result (doc §20 "Add favorite"), mirroring
+    /// the Inspector pin button so the Action Panel and the Inspector share
+    /// the same favorite source of truth.
+    fn toggle_favorite_selected(&mut self) {
+        if let Some(item) = &self.preview_item {
+            let pinned = self.recent.is_pinned(&item.path);
+            if pinned {
+                self.recent.unpin(&item.path);
+                self.status_text = "已取消固定".into();
+            } else {
+                self.recent.pin(&item.path, &item.name, &item.kind);
+                self.status_text = "已固定".into();
+            }
+            self.persist_recent();
+            self.egui_ctx.request_repaint();
+        }
+    }
+
+    /// Re-runs the current query so freshly excluded paths vanish from the
+    /// visible list (the daemon stream is authoritative; exclude rules are a
+    /// GUI-side projection, doc §26/§35).
+    fn refresh_visible_results(&mut self) {
+        let generation = self.query_generation;
+        let query = self.issued_query.clone();
+        if query.is_empty() {
+            self.clear_results();
+            return;
+        }
+        self.search_dirty = false;
+        self.clear_results();
+        let top_k = self.runner.top_k();
+        let (kind, request) = if self.filters.is_unfiltered() {
+            (
+                ipc::JobKind::Stream,
+                Request::StreamSearch {
+                    query: query.clone(),
+                    top_k,
+                },
+            )
+        } else {
+            (
+                ipc::JobKind::One,
+                Request::SearchFiltered {
+                    query,
+                    top_k,
+                    filters: self.filters.to_filters(),
+                },
+            )
+        };
+        self.send_search(generation, kind, request);
+    }
+
     fn toggle_action_panel(&mut self) {
         self.action_panel = !self.action_panel;
         if self.action_panel {
@@ -5965,6 +6072,35 @@ impl App {
                     }
                     if ui.button("复制路径").clicked() {
                         self.copy_selected_path(ctx);
+                        self.action_panel = false;
+                    }
+                    #[cfg(windows)]
+                    if ui.button("打开方式…").clicked() {
+                        self.open_with_selected();
+                        self.action_panel = false;
+                    }
+                    #[cfg(windows)]
+                    if ui.button("复制文件").clicked() {
+                        self.copy_selected_file();
+                        self.action_panel = false;
+                    }
+                    if ui.button("固定 / 取消固定").clicked() {
+                        self.toggle_favorite_selected();
+                        self.action_panel = false;
+                    }
+                    if ui.button("查找相似").clicked() {
+                        if let Some(item) = self.preview_item.clone() {
+                            self.start_similar(&item);
+                        }
+                        self.action_panel = false;
+                    }
+                    if ui.button("相关版本 / 重复").clicked() {
+                        self.inspector_tab = InspectorTab::Related;
+                        self.action_panel = false;
+                    }
+                    ui.separator();
+                    if ui.button("排除此路径").clicked() {
+                        self.exclude_selected();
                         self.action_panel = false;
                     }
                 }
