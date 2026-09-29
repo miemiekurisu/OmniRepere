@@ -1117,6 +1117,40 @@ fn gallery_cols_for(width: f32) -> usize {
         .min(GALLERY_MAX_COLS)
 }
 
+/// §26 per-source status line: online/offline, watcher health and indexed
+/// count. `needs_reconcile` (a pending full rescan) outranks the watcher
+/// state because it tells the user the numbers may be stale.
+fn source_status_line(root: &ps_ipc::RootStatus) -> String {
+    let mut out = String::with_capacity(32);
+    out.push_str(if root.offline { "离线" } else { "在线" });
+    if root.needs_reconcile {
+        out.push_str(" · 待重扫");
+    } else if !root.offline && root.watcher_alive {
+        out.push_str(" · 监视中");
+    }
+    out.push_str(&format!(" · 已索引 {}", root.indexed_files));
+    out
+}
+
+/// §26 bounded per-source detail lines (at most two): a permission-denied
+/// hint and this-session hash stats. Empty when the source is healthy.
+fn source_status_details(root: &ps_ipc::RootStatus) -> Vec<String> {
+    let mut details = Vec::with_capacity(2);
+    if root.permission_denied_skipped > 0 {
+        details.push(format!(
+            "{} 个文件因权限被跳过（见后端日志）",
+            root.permission_denied_skipped
+        ));
+    }
+    if root.hash_computes > 0 || root.hash_reuses > 0 {
+        details.push(format!(
+            "本次会话：内容哈希 计算 {} · 复用 {}",
+            root.hash_computes, root.hash_reuses
+        ));
+    }
+    details
+}
+
 fn note_latency_first(slot: &AtomicU64, armed: bool) {
     if armed && slot.load(Ordering::Relaxed) == 0 {
         slot.store(clock_micros(), Ordering::Relaxed);
@@ -5259,6 +5293,29 @@ impl App {
                                             .size(11.0)
                                             .color(ui.visuals().weak_text_color()),
                                     );
+                                    if let Some(st) =
+                                        self.index_status.as_ref().and_then(|status| {
+                                            status.roots.iter().find(|r| r.id == root.id)
+                                        })
+                                    {
+                                        let color = if st.offline {
+                                            ui.visuals().warn_fg_color
+                                        } else {
+                                            ui.visuals().weak_text_color()
+                                        };
+                                        ui.label(
+                                            egui::RichText::new(source_status_line(st))
+                                                .size(11.0)
+                                                .color(color),
+                                        );
+                                        for detail in source_status_details(st) {
+                                            ui.label(
+                                                egui::RichText::new(detail)
+                                                    .size(10.5)
+                                                    .color(ui.visuals().weak_text_color()),
+                                            );
+                                        }
+                                    }
                                 });
                                 if ui.small_button("移除").clicked() {
                                     remove = Some(root.id);
@@ -5266,7 +5323,6 @@ impl App {
                             });
                         }
                     });
-                ui.separator();
                 ui.horizontal(|ui| {
                     ui.label("\u{6dfb}\u{52a0}\u{6765}\u{6e90}:");
                     let edit = egui::TextEdit::singleline(&mut self.add_root_input)
@@ -5557,7 +5613,8 @@ mod tests {
     use super::{
         EmptyStateContext, GALLERY_CELL_W, GALLERY_GAP, GALLERY_MAX_COLS, IndexStatus, PreviewItem,
         empty_state_context_for, empty_state_text, gallery_cols_for, info_rows, root_id_for_path,
-        same_folder_count, similar_dimension_for, zip_evidence,
+        same_folder_count, similar_dimension_for, source_status_details, source_status_line,
+        zip_evidence,
     };
 
     use super::{
@@ -5712,6 +5769,80 @@ mod tests {
         );
         // Wide windows clamp to the hard max.
         assert_eq!(gallery_cols_for(10_000.0), GALLERY_MAX_COLS);
+    }
+
+    #[test]
+    fn source_status_line_reports_online_watcher_and_indexed() {
+        let root = root_status(1, false);
+        let line = source_status_line(&root);
+        assert!(line.starts_with("在线 · 监视中 · 已索引 1"), "{line}");
+        assert!(!line.contains("待重扫"), "{line}");
+    }
+
+    #[test]
+    fn source_status_line_offline_outranks_watcher_and_indexed() {
+        let mut root = root_status(2, true);
+        root.watcher_alive = true;
+        let line = source_status_line(&root);
+        assert!(line.starts_with("离线 · "), "{line}");
+        assert!(line.contains("已索引 1"), "{line}");
+        assert!(!line.contains("监视中"), "{line}");
+    }
+
+    #[test]
+    fn source_status_line_reconcile_outranks_watcher() {
+        let mut root = root_status(3, false);
+        root.needs_reconcile = true;
+        root.watcher_alive = true;
+        let line = source_status_line(&root);
+        assert!(line.contains("待重扫"), "{line}");
+        assert!(!line.contains("监视中"), "{line}");
+    }
+
+    #[test]
+    fn source_status_line_zero_indexed_still_counts() {
+        let mut root = root_status(4, false);
+        root.indexed_files = 0;
+        assert!(source_status_line(&root).contains("已索引 0"));
+    }
+
+    #[test]
+    fn source_status_details_empty_for_a_healthy_root() {
+        let root = root_status(5, false);
+        assert!(source_status_details(&root).is_empty());
+    }
+
+    #[test]
+    fn source_status_details_reports_permission_denied_skips() {
+        let mut root = root_status(6, false);
+        root.permission_denied_skipped = 7;
+        let details = source_status_details(&root);
+        assert_eq!(details.len(), 1);
+        assert!(
+            details[0].contains("7 个文件因权限被跳过"),
+            "{}",
+            details[0]
+        );
+    }
+
+    #[test]
+    fn source_status_details_reports_session_hash_stats() {
+        let mut root = root_status(7, false);
+        root.hash_computes = 9;
+        root.hash_reuses = 3;
+        let details = source_status_details(&root);
+        assert_eq!(details.len(), 1);
+        assert!(details[0].contains("计算 9"), "{}", details[0]);
+        assert!(details[0].contains("复用 3"), "{}", details[0]);
+    }
+
+    #[test]
+    fn source_status_details_caps_at_two_lines_when_both_apply() {
+        let mut root = root_status(8, true);
+        root.permission_denied_skipped = 1;
+        root.hash_computes = 2;
+        let details = source_status_details(&root);
+        assert_eq!(details.len(), 2);
     }
 
     #[test]
