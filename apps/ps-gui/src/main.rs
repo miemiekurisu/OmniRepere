@@ -35,6 +35,7 @@ mod settings;
 mod settings_panel;
 mod shell;
 mod shellmenu;
+mod sortmeta;
 mod thumbs;
 mod views;
 
@@ -653,6 +654,10 @@ struct App {
     /// Full Search results view: `true` = rules grid (doc §23.2), `false` =
     /// the default list. Launcher always stays in list view.
     gallery: bool,
+    /// User-selected result order (doc §16); Quick Search stays Relevance.
+    sort_mode: query::SortMode,
+    /// Bounded background metadata for non-Relevance sorting.
+    sortmeta: sortmeta::SortMetaStore,
     /// Sender handed to a replacement hotkey (§85 transactional re-register).
     hotkey_tx: mpsc::SyncSender<()>,
     /// §26 Exclude-directories projection over returned hits.
@@ -1542,6 +1547,8 @@ impl App {
             recent: recent_store,
             zq_selected: None,
             gallery: false,
+            sort_mode: query::SortMode::Relevance,
+            sortmeta: sortmeta::SortMetaStore::new(),
             hotkey_tx,
             exclusions,
             dupgate,
@@ -1765,7 +1772,46 @@ impl App {
         self.update_title();
     }
 
+    /// Switches the Full Search result order (doc §16). Changing the mode is
+    /// the user's explicit interaction, so it re-sorts immediately (even over
+    /// a frozen batch) and kicks off background metadata for the current
+    /// window when the new mode needs it.
+    fn set_sort_mode(&mut self, mode: query::SortMode) {
+        if self.sort_mode == mode {
+            return;
+        }
+        self.sort_mode = mode;
+        self.resort_results();
+        self.scroll_target_row = None;
+        self.egui_ctx.request_repaint();
+    }
+
+    /// Requests metadata for the visible window and re-sorts it by the
+    /// current mode. No-op for Relevance or an empty runner.
+    fn resort_results(&mut self) {
+        if self.sort_mode == query::SortMode::Relevance || self.runner.is_empty() {
+            return;
+        }
+        if self.sort_mode.needs_metadata() {
+            let hits: Vec<(u64, String)> = self
+                .runner
+                .hits()
+                .iter()
+                .map(|hit| (hit.object_id, hit.path.clone()))
+                .collect();
+            for (id, path) in hits {
+                self.sortmeta.request(id, std::path::Path::new(&path));
+            }
+        }
+        let mode = self.sort_mode;
+        let changed = self.runner.resort(mode, |id| self.sortmeta.get(id));
+        if changed {
+            self.egui_ctx.request_repaint();
+        }
+    }
+
     fn after_results(&mut self) {
+        self.resort_results();
         if self.runner.selected_id().is_none() && !self.runner.is_empty() {
             self.runner.select_first_soft();
         }
@@ -2412,6 +2458,15 @@ impl App {
             return;
         }
         self.pump(ctx);
+        // Sort metadata (doc §16): completed background stats re-sort the
+        // visible window, but never while the user is interacting (frozen).
+        if self.sort_mode.needs_metadata() && !self.runner.frozen() {
+            if !self.sortmeta.drain().is_empty() {
+                self.resort_results();
+            }
+        } else {
+            let _ = self.sortmeta.drain();
+        }
         let mut reveal_pending = false;
         if self.workspace == Workspace::Launcher {
             reveal_pending = self.drive_launcher_geometry(ctx);
@@ -4733,6 +4788,23 @@ impl App {
                         ui.strong("结果");
                         // doc §23.2/冻结决策 #10: List 默认，视觉内容可切
                         // Gallery。切换只是视图；排序/选择模型不变。
+                        // doc §16: Full Search 可切换排序；Quick Search 不提供复杂
+                        // Sort 控件。排序是视图层选择，候选仍由语义分数决定。
+                        if self.similar.is_none() {
+                            egui::ComboBox::from_id_salt("full-sort-mode")
+                                .selected_text(self.sort_mode.label())
+                                .width(80.0)
+                                .show_ui(ui, |ui| {
+                                    for mode in query::SortMode::ALL {
+                                        if ui
+                                            .selectable_label(self.sort_mode == mode, mode.label())
+                                            .clicked()
+                                        {
+                                            self.set_sort_mode(mode);
+                                        }
+                                    }
+                                });
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let list = ui.selectable_label(!self.gallery, "列表");
                             let gallery = ui.selectable_label(self.gallery, "画廊");

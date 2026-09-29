@@ -185,6 +185,22 @@ impl QueryRunner {
     /// Selects the first row WITHOUT freezing the visible order (used on
     /// first-batch arrival before the user has interacted, so the fused
     /// reorder may still slide the selection into place — doc §9.2).
+    /// Reorders the visible window to `mode` (doc §16) preserving the
+    /// selected object id and the frozen flag: a user-selected sort is the
+    /// user's own interaction, so it must not be mistaken for a backend
+    /// reorder that §9.2 would suppress. `Relevance` restores the engine
+    /// order (score desc) and needs no metadata. Returns `true` when the
+    /// visible order changed.
+    pub fn resort(&mut self, mode: SortMode, meta: impl Fn(u64) -> Option<HitSortMeta>) -> bool {
+        if self.hits.len() < 2 {
+            return false;
+        }
+        let keep = self.selected;
+        sort_hits(&mut self.hits, mode, meta);
+        self.selected = keep;
+        true
+    }
+
     pub fn select_first_soft(&mut self) -> Option<usize> {
         if self.hits.is_empty() {
             self.selected = None;
@@ -193,6 +209,119 @@ impl QueryRunner {
         self.selected = Some(self.hits[0].object_id);
         Some(0)
     }
+}
+
+/// User-selectable result order (doc §16). Full Search exposes the switch;
+/// Quick Search intentionally stays Relevance-only. The engine always ranks
+/// candidates by relevance; a non-Relevance mode only reorders the visible
+/// window client-side, so semantic score still decides who enters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortMode {
+    #[default]
+    Relevance,
+    /// Modified time, newest first.
+    Modified,
+    /// Created/taken time, newest first.
+    Created,
+    /// File name, case-insensitive ascending.
+    Name,
+    /// Byte size, largest first.
+    Size,
+}
+
+impl SortMode {
+    /// All modes in UI order (doc §16). Kept in one place so the Full Search
+    /// combo and its tests share the exact same option set.
+    pub const ALL: [SortMode; 5] = [
+        SortMode::Relevance,
+        SortMode::Modified,
+        SortMode::Created,
+        SortMode::Name,
+        SortMode::Size,
+    ];
+
+    /// Localised label exactly as specified by §16.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Relevance => "相关度",
+            Self::Modified => "修改时间",
+            Self::Created => "创建时间",
+            Self::Name => "名称",
+            Self::Size => "大小",
+        }
+    }
+
+    /// True when this mode needs per-hit filesystem metadata to order.
+    pub fn needs_metadata(self) -> bool {
+        matches!(self, Self::Modified | Self::Created | Self::Size)
+    }
+}
+
+/// Best-effort per-hit metadata used by non-Relevance sorting. Missing
+/// fields order last; the GUI fills them from a bounded background worker
+/// (`sortmeta`), never from the UI thread.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HitSortMeta {
+    pub mtime_ms: Option<u64>,
+    pub created_ms: Option<u64>,
+    pub size: Option<u64>,
+}
+
+/// `None` (missing) orders after `Some`, so fields that could not be read
+/// (offline NAS, deleted file) never jump ahead of known values.
+fn cmp_opt_desc(a: Option<u64>, b: Option<u64>) -> std::cmp::Ordering {
+    match (a, b) {
+        (Some(x), Some(y)) => y.cmp(&x),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+
+/// Relevance tie-break shared by every non-Relevance mode: higher score
+/// first, then stable object id, so the ordering is total and deterministic
+/// (doc §16: UI order follows the user choice; ties keep relevance).
+fn cmp_tie(a: &SearchHit, b: &SearchHit) -> std::cmp::Ordering {
+    b.score
+        .total_cmp(&a.score)
+        .then_with(|| a.object_id.cmp(&b.object_id))
+}
+
+/// Orders the visible window by `mode` using the provided metadata
+/// resolver. `Relevance` restores the engine order (score desc, object id
+/// as the stable tie-break — the fused rank IS score-desc). Missing
+/// metadata orders last; remaining ties break by relevance then object id.
+pub fn sort_hits(
+    hits: &mut [SearchHit],
+    mode: SortMode,
+    meta: impl Fn(u64) -> Option<HitSortMeta>,
+) {
+    if hits.len() < 2 {
+        return;
+    }
+    hits.sort_by(|a, b| {
+        let order = match mode {
+            SortMode::Relevance => cmp_tie(a, b),
+            SortMode::Modified => cmp_opt_desc(
+                meta(a.object_id).and_then(|m| m.mtime_ms),
+                meta(b.object_id).and_then(|m| m.mtime_ms),
+            ),
+            SortMode::Created => cmp_opt_desc(
+                meta(a.object_id).and_then(|m| m.created_ms),
+                meta(b.object_id).and_then(|m| m.created_ms),
+            ),
+            SortMode::Size => cmp_opt_desc(
+                meta(a.object_id).and_then(|m| m.size),
+                meta(b.object_id).and_then(|m| m.size),
+            ),
+            SortMode::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+        };
+        if mode == SortMode::Relevance {
+            order
+        } else {
+            order.then_with(|| cmp_tie(a, b))
+        }
+    });
 }
 
 #[cfg(test)]
@@ -384,5 +513,147 @@ mod tests {
         assert_eq!(r.hits()[0].object_id, 3);
         assert_eq!(r.selected_id(), Some(2));
         assert_eq!(r.selected_index(), Some(1));
+    }
+
+    fn meta(mtime: u64, created: u64, size: u64) -> HitSortMeta {
+        HitSortMeta {
+            mtime_ms: Some(mtime),
+            created_ms: Some(created),
+            size: Some(size),
+        }
+    }
+
+    #[test]
+    fn sort_mode_labels_are_localised_and_metadata_need_is_honest() {
+        assert_eq!(SortMode::Relevance.label(), "相关度");
+        assert_eq!(SortMode::Modified.label(), "修改时间");
+        assert_eq!(SortMode::Created.label(), "创建时间");
+        assert_eq!(SortMode::Name.label(), "名称");
+        assert_eq!(SortMode::Size.label(), "大小");
+        assert!(!SortMode::Relevance.needs_metadata());
+        assert!(SortMode::Modified.needs_metadata());
+        assert!(SortMode::Created.needs_metadata());
+        assert!(!SortMode::Name.needs_metadata());
+        assert!(SortMode::Size.needs_metadata());
+        assert_eq!(SortMode::ALL.len(), 5);
+    }
+
+    #[test]
+    fn sort_hits_relevance_orders_by_score_desc_then_id() {
+        let mut hits = vec![hit(2, 0.5), hit(3, 0.9), hit(1, 0.5)];
+        sort_hits(&mut hits, SortMode::Relevance, |_| None);
+        let ids: Vec<u64> = hits.iter().map(|h| h.object_id).collect();
+        assert_eq!(ids, vec![3, 1, 2]);
+    }
+
+    #[test]
+    fn sort_hits_modified_newest_first_and_missing_last() {
+        let mut hits = vec![hit(1, 0.1), hit(2, 0.2), hit(3, 0.3), hit(4, 0.4)];
+        sort_hits(&mut hits, SortMode::Modified, |id| match id {
+            1 => Some(meta(100, 0, 0)),
+            2 => Some(meta(300, 0, 0)),
+            3 => None, // missing orders last
+            4 => Some(meta(200, 0, 0)),
+            _ => None,
+        });
+        let ids: Vec<u64> = hits.iter().map(|h| h.object_id).collect();
+        assert_eq!(ids, vec![2, 4, 1, 3]);
+    }
+
+    #[test]
+    fn sort_hits_created_newest_first() {
+        let mut hits = vec![hit(1, 0.0), hit(2, 0.0), hit(3, 0.0)];
+        sort_hits(&mut hits, SortMode::Created, |id| match id {
+            1 => Some(meta(0, 700, 0)),
+            2 => Some(meta(0, 900, 0)),
+            3 => Some(meta(0, 800, 0)),
+            _ => None,
+        });
+        let ids: Vec<u64> = hits.iter().map(|h| h.object_id).collect();
+        assert_eq!(ids, vec![2, 3, 1]);
+    }
+
+    #[test]
+    fn sort_hits_name_is_case_insensitive_ascending() {
+        let mut hits = vec![hit(1, 0.0), hit(2, 0.0), hit(3, 0.0)];
+        hits[0].name = "Zebra.txt".into();
+        hits[1].name = "apple.txt".into();
+        hits[2].name = "Banana.txt".into();
+        sort_hits(&mut hits, SortMode::Name, |_| None);
+        let names: Vec<&str> = hits.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(names, vec!["apple.txt", "Banana.txt", "Zebra.txt"]);
+    }
+
+    #[test]
+    fn sort_hits_size_largest_first_and_missing_last() {
+        let mut hits = vec![hit(1, 0.0), hit(2, 0.0), hit(3, 0.0)];
+        sort_hits(&mut hits, SortMode::Size, |id| match id {
+            1 => Some(meta(0, 0, 10)),
+            2 => None,
+            3 => Some(meta(0, 0, 99)),
+            _ => None,
+        });
+        let ids: Vec<u64> = hits.iter().map(|h| h.object_id).collect();
+        assert_eq!(ids, vec![3, 1, 2]);
+    }
+
+    #[test]
+    fn sort_hits_ties_break_by_score_then_id() {
+        let mut hits = vec![hit(2, 0.4), hit(1, 0.7), hit(3, 0.4)];
+        sort_hits(&mut hits, SortMode::Modified, |id| match id {
+            1 => Some(meta(500, 0, 0)),
+            2 => Some(meta(500, 0, 0)),
+            3 => Some(meta(500, 0, 0)),
+            _ => None,
+        });
+        let ids: Vec<u64> = hits.iter().map(|h| h.object_id).collect();
+        assert_eq!(ids, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn resort_preserves_selection_and_frozen_flag() {
+        let mut r = QueryRunner::new(10);
+        r.begin(1, "q".into());
+        r.apply_batch(
+            1,
+            RankState::Lexical,
+            vec![hit(1, 0.1), hit(2, 0.9), hit(3, 0.5)],
+        );
+        r.select_index(2); // freezes and selects id 3
+        let changed = r.resort(SortMode::Size, |id| match id {
+            1 => Some(meta(0, 0, 50)),
+            2 => Some(meta(0, 0, 10)),
+            3 => Some(meta(0, 0, 5)),
+            _ => None,
+        });
+        assert!(changed);
+        assert_eq!(r.hits()[0].object_id, 1);
+        assert_eq!(r.selected_id(), Some(3));
+        assert_eq!(r.selected_index(), Some(2));
+        assert!(r.frozen());
+    }
+
+    #[test]
+    fn resort_relevance_restores_score_order() {
+        let mut r = QueryRunner::new(10);
+        r.begin(1, "q".into());
+        r.apply_batch(
+            1,
+            RankState::Lexical,
+            vec![hit(1, 0.1), hit(2, 0.9), hit(3, 0.5)],
+        );
+        let changed = r.resort(SortMode::Relevance, |_| None);
+        assert!(changed);
+        let ids: Vec<u64> = r.hits().iter().map(|h| h.object_id).collect();
+        assert_eq!(ids, vec![2, 3, 1]);
+    }
+
+    #[test]
+    fn resort_single_or_empty_does_nothing() {
+        let mut r = QueryRunner::new(10);
+        r.begin(1, "q".into());
+        assert!(!r.resort(SortMode::Size, |_| None));
+        r.apply_batch(1, RankState::Lexical, vec![hit(1, 0.0)]);
+        assert!(!r.resort(SortMode::Size, |_| None));
     }
 }
