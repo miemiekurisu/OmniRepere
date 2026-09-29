@@ -109,6 +109,57 @@ const GALLERY_MAX_COLS: usize = 6;
 const PREVIEW_SIDE: u32 = 256;
 const FULL_SIZE: [f32; 2] = [1180.0, 760.0];
 
+/// Stable display labels for the five §28 onboarding presets, in the same
+/// order as [`onboarding_preset_paths`]. Windows takes them from the shell
+/// folder enum so label and path always stay paired.
+fn onboarding_preset_labels() -> [&'static str; 5] {
+    #[cfg(windows)]
+    {
+        use winapi::KnownFolder::*;
+        [
+            Documents.label(),
+            Desktop.label(),
+            Downloads.label(),
+            Pictures.label(),
+            Videos.label(),
+        ]
+    }
+    #[cfg(not(windows))]
+    {
+        ["文档", "桌面", "下载", "图片", "视频"]
+    }
+}
+
+/// Resolves the five §28 onboarding presets in display order. Windows asks
+/// the shell for the real known folders (`SHGetKnownFolderPath`, so
+/// redirected/OneDrive folders come back exactly as the OS reports them);
+/// other platforms fall back to the well-known `$HOME` subfolders so the
+/// onboarding still offers something concrete there. Resolution happens once
+/// at startup, never per frame.
+fn onboarding_preset_paths() -> [Option<PathBuf>; 5] {
+    #[cfg(windows)]
+    {
+        use winapi::KnownFolder::*;
+        [
+            Documents.path(),
+            Desktop.path(),
+            Downloads.path(),
+            Pictures.path(),
+            Videos.path(),
+        ]
+    }
+    #[cfg(not(windows))]
+    {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let dirs = ["Documents", "Desktop", "Downloads", "Pictures", "Videos"];
+        std::array::from_fn(|i| {
+            home.as_ref()
+                .map(|home| home.join(dirs[i]))
+                .filter(|path| path.is_dir())
+        })
+    }
+}
+
 /// Doc SS34: why the Launcher result area is empty, sampled once per paint.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct EmptyStateContext {
@@ -674,6 +725,15 @@ struct App {
     /// Path of a dropped file awaiting index lookup for find-similar (§22);
     /// `None` when idle. One resolution in flight at a time.
     drop_similar: Option<String>,
+    /// First-run onboarding active (doc §28): shown while no sources have
+    /// been configured and the user has not completed or skipped it.
+    onboarding: bool,
+    /// Checked state of the five onboarding preset folders
+    /// (doc/desktop/downloads/pictures/videos; videos optional).
+    onboarding_presets: [bool; 5],
+    /// Resolved paths of the five §28 preset folders, computed once at
+    /// startup (`None` = the shell/home could not resolve that folder).
+    onboarding_paths: [Option<PathBuf>; 5],
     /// Flat selected index into the rendered zero-query lines.
     zq_selected: Option<usize>,
     /// Full Search results view: `true` = rules grid (doc §23.2), `false` =
@@ -1893,6 +1953,8 @@ impl App {
         if let Some(warning) = window_state_warning {
             eprintln!("ps-gui: {warning}");
         }
+        // §28 first-run state: derived before `settings` moves into the App.
+        let onboarding = !settings.onboarding_done;
         let mut app = Self {
             egui_ctx,
             ipc,
@@ -1973,6 +2035,9 @@ impl App {
             window_state_dirty: false,
             window_state_saved_at: None,
             drop_similar: None,
+            onboarding,
+            onboarding_presets: [true, true, true, true, false],
+            onboarding_paths: onboarding_preset_paths(),
             zq_selected: None,
             gallery: false,
             sort_mode: query::SortMode::Relevance,
@@ -6112,6 +6177,85 @@ impl App {
         }
     }
 
+    /// First-run onboarding (doc §28): welcome -> choose search locations ->
+    /// privacy note -> start. Rendered as a centered floating window over the
+    /// launcher on the very first launch while no sources exist; the preset
+    /// folders were resolved once at startup (doc §28 default suggestion:
+    /// Documents/Desktop/Downloads/Pictures checked, Videos optional).
+    fn render_onboarding(&mut self, ctx: &egui::Context) {
+        let mut start = false;
+        let mut skip = false;
+        egui::Window::new("欢迎使用 OmniRepere")
+            .id(egui::Id::new("onboarding"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_width(460.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new("所有数据仅在本地处理，不上传任何内容。")
+                        .size(13.0)
+                        .color(ui.visuals().weak_text_color()),
+                );
+                ui.separator();
+                ui.label(egui::RichText::new("选择搜索位置").strong());
+                let labels = onboarding_preset_labels();
+                for (i, path) in self.onboarding_paths.iter().enumerate() {
+                    let display = match path {
+                        Some(resolved) => resolved.to_string_lossy().into_owned(),
+                        None => "无法解析".to_owned(),
+                    };
+                    ui.checkbox(
+                        &mut self.onboarding_presets[i],
+                        format!("{}  ·  {display}", labels[i]),
+                    );
+                }
+                ui.separator();
+                ui.label("文件名搜索已可用，正在后台加入文档内容…");
+                ui.label("图片和视频理解稍后逐步完善。");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("开始搜索").clicked() {
+                        start = true;
+                    }
+                    if ui.button("跳过").clicked() {
+                        skip = true;
+                    }
+                });
+            });
+        if skip {
+            self.settings.onboarding_done = true;
+            self.persist_settings();
+            self.onboarding = false;
+            return;
+        }
+        if start {
+            // Collect the checked roots first: `send_aux` needs `&mut self`
+            // while the preset arrays are only borrowed.
+            let mut roots: Vec<(String, String)> = Vec::new();
+            for (i, checked) in self.onboarding_presets.iter().enumerate() {
+                if *checked && let Some(path) = &self.onboarding_paths[i] {
+                    let root = path.to_string_lossy().into_owned();
+                    let label = picker::leaf_label(path);
+                    roots.push((root, label));
+                }
+            }
+            let added = roots.len();
+            for (root, label) in roots {
+                self.send_aux(Pending::AddRoot, Request::AddRoot { root, label });
+            }
+            self.settings.onboarding_done = true;
+            self.persist_settings();
+            self.onboarding = false;
+            if added > 0 {
+                // doc §28: filename search is usable immediately; content and
+                // vision features finish in the background. The per-root Ack
+                // updates status_text again once the daemon replies.
+                self.status_text = format!("已添加 {added} 个搜索位置，正在后台建立索引…");
+            }
+        }
+    }
+
     fn render_sources(&mut self, ctx: &egui::Context) {
         let mut remove: Option<i64> = None;
         let mut toggle: Option<(i64, bool)> = None;
@@ -6492,6 +6636,19 @@ impl eframe::App for App {
         match self.workspace {
             Workspace::Launcher => self.render_launcher(ui),
             Workspace::FullSearch => self.render_full(ui),
+        }
+        // §28 first-run onboarding: shown over the launcher while the very
+        // first launch has no sources. If sources already exist (configured
+        // earlier / another instance) the flow is moot: mark it done so it
+        // never reappears, without showing anything.
+        if self.onboarding {
+            if self.roots.is_empty() {
+                self.render_onboarding(ui.ctx());
+            } else {
+                self.settings.onboarding_done = true;
+                self.persist_settings();
+                self.onboarding = false;
+            }
         }
         self.maybe_dispatch_search();
         self.update_title();

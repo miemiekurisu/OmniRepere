@@ -96,6 +96,9 @@ struct SettingsFile {
     /// doc §24: "使用本地访问历史优化结果" — off hides history-derived
     /// zero-query groups; pins always stay.
     use_local_history: bool,
+    /// doc §28: whether the first-run onboarding has been completed or
+    /// skipped; `false` shows it on the next launch with no sources.
+    onboarding_done: bool,
     terminal_kind: String,
     terminal_command: String,
     exclude_dirs: Vec<String>,
@@ -109,6 +112,7 @@ impl Default for SettingsFile {
             clear_on_summon: false,
             reduced_motion: false,
             use_local_history: true,
+            onboarding_done: false,
             terminal_kind: TerminalPref::SystemDefault.kind_tag().to_owned(),
             terminal_command: String::new(),
             exclude_dirs: Vec::new(),
@@ -130,6 +134,8 @@ pub struct GuiSettings {
     /// doc §24: show history-derived zero-query groups (recent opens /
     /// recent queries). Pinned items show regardless.
     pub use_local_history: bool,
+    /// doc §28: first-run onboarding shown/completed marker.
+    pub onboarding_done: bool,
     /// Terminal preference (S83).
     pub terminal: TerminalPref,
     /// GUI-side exclude rules, display filter only (documented gap: the
@@ -145,6 +151,7 @@ impl Default for GuiSettings {
             clear_on_summon: false,
             reduced_motion: false,
             use_local_history: true,
+            onboarding_done: false,
             terminal: TerminalPref::SystemDefault,
             exclude_dirs: Vec::new(),
         }
@@ -260,6 +267,7 @@ impl GuiSettings {
             clear_on_summon: self.clear_on_summon,
             reduced_motion: self.reduced_motion,
             use_local_history: self.use_local_history,
+            onboarding_done: self.onboarding_done,
             terminal: normalize_terminal(&self.terminal),
             exclude_dirs: normalize_excludes(&self.exclude_dirs),
         }
@@ -275,6 +283,7 @@ impl GuiSettings {
             clear_on_summon: file.clear_on_summon,
             reduced_motion: file.reduced_motion,
             use_local_history: file.use_local_history,
+            onboarding_done: file.onboarding_done,
             terminal: TerminalPref::from_parts(&file.terminal_kind, &file.terminal_command),
             exclude_dirs: file.exclude_dirs,
         }
@@ -288,6 +297,7 @@ impl GuiSettings {
             clear_on_summon: self.clear_on_summon,
             reduced_motion: self.reduced_motion,
             use_local_history: self.use_local_history,
+            onboarding_done: self.onboarding_done,
             terminal_kind: self.terminal.kind_tag().to_owned(),
             terminal_command: self.terminal.command().to_owned(),
             exclude_dirs: self.exclude_dirs.clone(),
@@ -439,6 +449,7 @@ mod tests {
             clear_on_summon: true,
             reduced_motion: true,
             use_local_history: true,
+            onboarding_done: true,
             terminal: TerminalPref::Custom("pwsh -NoLogo".to_owned()),
             exclude_dirs: vec!["D:/Work/target".to_owned(), "D:/Cache".to_owned()],
         };
@@ -784,6 +795,7 @@ mod tests {
             clear_on_summon: false,
             reduced_motion: false,
             use_local_history: true,
+            onboarding_done: true,
             terminal: TerminalPref::Custom("   ".to_owned()),
             exclude_dirs: vec!["  ".to_owned(), "D:/A".to_owned(), "d:/a".to_owned()],
         };

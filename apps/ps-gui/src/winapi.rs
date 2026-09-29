@@ -4342,6 +4342,70 @@ pub fn open_with_dialog(file_path: &Path, owner_hwnd_isize: isize) -> bool {
     ok
 }
 
+/// Well-known shell folders offered as one-click onboarding presets (doc
+/// §28: Documents / Desktop / Downloads / Pictures suggested, Videos
+/// optional). Resolved through `SHGetKnownFolderPath`, so the paths are
+/// exactly what the OS reports for the signed-in user (redirected folders
+/// included).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KnownFolder {
+    Documents,
+    Desktop,
+    Downloads,
+    Pictures,
+    Videos,
+}
+
+impl KnownFolder {
+    /// Resolves the folder's absolute path; `None` when the shell cannot
+    /// resolve it (unavailable/redirected folder). The returned memory is
+    /// released via `CoTaskMemFree` on every path.
+    pub fn path(self) -> Option<PathBuf> {
+        use windows_sys::Win32::System::Com::CoTaskMemFree;
+        use windows_sys::Win32::UI::Shell;
+        let id = match self {
+            Self::Documents => Shell::FOLDERID_Documents,
+            Self::Desktop => Shell::FOLDERID_Desktop,
+            Self::Downloads => Shell::FOLDERID_Downloads,
+            Self::Pictures => Shell::FOLDERID_Pictures,
+            Self::Videos => Shell::FOLDERID_Videos,
+        };
+        let mut raw: windows_sys::core::PWSTR = std::ptr::null_mut();
+        // SAFETY: `raw` is an out-parameter that SHGetKnownFolderPath writes
+        // on success and must be released with CoTaskMemFree exactly once.
+        let hr = unsafe { Shell::SHGetKnownFolderPath(&id, 0, std::ptr::null_mut(), &mut raw) };
+        if hr != 0 || raw.is_null() {
+            return None;
+        }
+        // SAFETY: on success `raw` points to a NUL-terminated UTF-16 string
+        // owned by us for this scope.
+        let path = unsafe {
+            let len = (0..).take_while(|&i| *raw.add(i) != 0).count();
+            let slice = std::slice::from_raw_parts(raw, len);
+            String::from_utf16_lossy(slice)
+        };
+        // SAFETY: `raw` came from SHGetKnownFolderPath and is still owned.
+        unsafe { CoTaskMemFree(raw.cast()) };
+        let path = PathBuf::from(path);
+        if path.as_os_str().is_empty() {
+            None
+        } else {
+            Some(path)
+        }
+    }
+
+    /// Stable display label for the onboarding preset list.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Documents => "文档",
+            Self::Desktop => "桌面",
+            Self::Downloads => "下载",
+            Self::Pictures => "图片",
+            Self::Videos => "视频",
+        }
+    }
+}
+
 /// Minimal `HasWindowHandle` over the GUI's own top-level HWND, so
 /// `drag::start_drag` (OLE DoDragDrop) can be given our window without
 /// borrowing eframe's creation context. The HWND stays valid for the whole
@@ -5731,5 +5795,43 @@ mod tests {
         );
         set_timer_boost(false);
         assert!(!timer_boost_active(), "the request must be handed back");
+    }
+
+    #[test]
+    fn known_folder_paths_resolve_to_existing_directories() {
+        let all = [
+            KnownFolder::Documents,
+            KnownFolder::Desktop,
+            KnownFolder::Downloads,
+            KnownFolder::Pictures,
+            KnownFolder::Videos,
+        ];
+        for folder in all {
+            let path = folder
+                .path()
+                .unwrap_or_else(|| panic!("{} must resolve", folder.label()));
+            assert!(
+                path.is_dir(),
+                "{} -> {} must be an existing directory",
+                folder.label(),
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn known_folder_labels_are_non_empty_and_distinct() {
+        let all = [
+            KnownFolder::Documents,
+            KnownFolder::Desktop,
+            KnownFolder::Downloads,
+            KnownFolder::Pictures,
+            KnownFolder::Videos,
+        ];
+        let mut labels: Vec<&str> = all.iter().map(|folder| folder.label()).collect();
+        assert!(labels.iter().all(|label| !label.is_empty()));
+        labels.sort_unstable();
+        labels.dedup();
+        assert_eq!(labels.len(), 5, "labels must be pairwise distinct");
     }
 }

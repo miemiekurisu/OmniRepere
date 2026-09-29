@@ -464,6 +464,7 @@ mod tests {
             clear_on_summon: true,
             reduced_motion: false,
             use_local_history: true,
+            onboarding_done: true,
             terminal: crate::settings::TerminalPref::SystemDefault,
             exclude_dirs: vec!["E:\\one".to_owned()],
         };
