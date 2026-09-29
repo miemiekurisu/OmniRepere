@@ -181,6 +181,10 @@ pub mod evidence_kind {
     pub const BODY: &str = "body";
     /// Matched in a hierarchical section label (chapter/scene, Batch 4C).
     pub const SECTION: &str = "section";
+    /// Matched in OCR-derived text (photo OCR / scanned-PDF OCR,
+    /// ADR-MODEL-002): its own field so hits are labeled "OCR"
+    /// (doc §11.2/§32) instead of the misleading generic "正文".
+    pub const OCR: &str = "ocr";
     /// Semantic-recall row (vector plane) without lexical evidence.
     pub const SEMANTIC: &str = "semantic";
 }
@@ -191,7 +195,7 @@ pub mod evidence_kind {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MatchEvidence {
     /// Evidence kind key (see [`evidence_kind`]): "name" / "path" /
-    /// "extension" / "body" / "section" / "semantic".
+    /// "extension" / "body" / "section" / "ocr" / "semantic".
     pub kind: String,
     /// Bounded snippet centered on the first match; empty when unavailable.
     #[serde(default)]

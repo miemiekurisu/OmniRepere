@@ -81,9 +81,43 @@ impl Drop for OcrBatchGuard {
 /// `section` the hierarchical label (`chapter-N[:title]`, `scene-N`) or
 /// `""` when the lane is flat (speech windows, OCR crops, photo
 /// concepts — hierarchy starts at the text/video scene layers).
+#[derive(Debug)]
 struct LaneSeg {
     section: String,
     text: String,
+    /// Text plane origin: OCR-derived lanes (photo OCR, scanned-PDF OCR)
+    /// index under the dedicated `ocr` field so evidence labels them "OCR"
+    /// (doc §11.2/§32); all other lanes use the generic `body` field.
+    origin: SegmentOrigin,
+}
+
+/// Which lexical field a segment's text is indexed under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SegmentOrigin {
+    /// OCR-derived text (photo / scanned-PDF): dedicated `ocr` field.
+    Ocr,
+    /// Extracted / subtitle / ASR / concept / caption text: `body` field.
+    Text,
+}
+
+/// Orders a photo's three lanes into one segment vec: OCR text first
+/// (indexed under the dedicated `ocr` field so evidence labels it "OCR",
+/// doc §11.2/§32), then L1 concept aliases and L2 captions (generic body).
+/// Kept pure so the lane ordering + origin tagging is unit-testable
+/// without a model plane.
+fn photo_lane_segments(ocr: &[String], concept: &[String], caption: &[String]) -> Vec<LaneSeg> {
+    let mut segments = Vec::with_capacity(ocr.len() + concept.len() + caption.len());
+    segments.extend(ocr.iter().map(|text| LaneSeg {
+        section: String::new(),
+        text: text.clone(),
+        origin: SegmentOrigin::Ocr,
+    }));
+    segments.extend(concept.iter().chain(caption.iter()).map(|text| LaneSeg {
+        section: String::new(),
+        text: text.clone(),
+        origin: SegmentOrigin::Text,
+    }));
+    segments
 }
 
 pub const MAX_SEGMENTS_PER_FILE: usize = 4_096;
@@ -2084,19 +2118,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         self.photo_segments_rowed(&ext, frame, analysis_plane.as_ref());
                     if !(ocr_segs.is_empty() && concept_segs.is_empty() && caption_segs.is_empty())
                     {
-                        let mut segments = Vec::with_capacity(
-                            ocr_segs.len() + concept_segs.len() + caption_segs.len(),
-                        );
-                        segments.extend(
-                            ocr_segs
-                                .iter()
-                                .chain(concept_segs.iter())
-                                .chain(caption_segs.iter())
-                                .map(|text| LaneSeg {
-                                    section: String::new(),
-                                    text: text.clone(),
-                                }),
-                        );
+                        let segments = photo_lane_segments(&ocr_segs, &concept_segs, &caption_segs);
                         let out = self.segment_docs_tail(
                             plan,
                             &object_doc,
@@ -2164,6 +2186,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         .map(|text| LaneSeg {
                             section: String::new(),
                             text: text.clone(),
+                            origin: SegmentOrigin::Text,
                         })
                         .collect();
                     let out = self.segment_docs_tail(
@@ -2270,6 +2293,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         segments.extend(scenes.iter().map(|scene| LaneSeg {
                             section: format!("scene-{}", scene.index),
                             text: scene.text.clone(),
+                            origin: SegmentOrigin::Text,
                         }));
                     }
                 }
@@ -2282,6 +2306,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     segments.extend(frame_segs.iter().map(|text| LaneSeg {
                         section: String::new(),
                         text: text.clone(),
+                        origin: SegmentOrigin::Text,
                     }));
                 }
                 if !subtitle_won && let Some(speech) = self.speech_segments(&ext, &plan.path) {
@@ -2289,6 +2314,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     segments.extend(speech.iter().map(|text| LaneSeg {
                         section: String::new(),
                         text: text.clone(),
+                        origin: SegmentOrigin::Text,
                     }));
                 }
                 let video_phashes = if deferred {
@@ -2473,6 +2499,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             .map(|(text, section)| LaneSeg {
                 section: section.clone(),
                 text: text.clone(),
+                origin: SegmentOrigin::Text,
             })
             .collect();
         // Scanned PDF (doc §28 Tier 0): when the born-digital text lane came up
@@ -2535,7 +2562,14 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     LexicalField::Extension,
                     object_doc.fields[&LexicalField::Extension].clone(),
                 );
-                seg_fields.insert(LexicalField::Body, segment.text.clone());
+                match segment.origin {
+                    SegmentOrigin::Ocr => {
+                        seg_fields.insert(LexicalField::Ocr, segment.text.clone());
+                    }
+                    SegmentOrigin::Text => {
+                        seg_fields.insert(LexicalField::Body, segment.text.clone());
+                    }
+                }
                 // 4C: only hierarchical lanes mint a non-empty label
                 if !segment.section.is_empty() {
                     seg_fields.insert(LexicalField::Section, segment.section.clone());
@@ -2790,6 +2824,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             segments.extend(admitted.into_iter().map(|text| LaneSeg {
                 section: String::new(),
                 text,
+                origin: SegmentOrigin::Ocr,
             }));
         }
         segments
@@ -3661,6 +3696,104 @@ mod tests {
 
     type ObjBackend = MemoryBackend;
     type ContentBackend = MemoryBackend;
+    // ---- OCR lane origin routing (doc §11.2/§32, ADR-MODEL-002) ----
+
+    #[test]
+    fn photo_lane_segments_orders_ocr_first_and_tags_origins() {
+        let segs = photo_lane_segments(
+            &["月亮很圆".to_owned(), "夜晚安静".to_owned()],
+            &["person 人 0.87".to_owned()],
+            &["一张夜晚的照片".to_owned()],
+        );
+        assert_eq!(segs.len(), 4, "{segs:?}");
+        assert_eq!(segs[0].text, "月亮很圆");
+        assert_eq!(segs[0].origin, SegmentOrigin::Ocr);
+        assert_eq!(segs[1].text, "夜晚安静");
+        assert_eq!(segs[1].origin, SegmentOrigin::Ocr);
+        assert_eq!(segs[2].text, "person 人 0.87");
+        assert_eq!(segs[2].origin, SegmentOrigin::Text);
+        assert_eq!(segs[3].text, "一张夜晚的照片");
+        assert_eq!(segs[3].origin, SegmentOrigin::Text);
+        // empty lanes stay empty without panicking
+        assert!(photo_lane_segments(&[], &[], &[]).is_empty());
+    }
+
+    #[test]
+    fn segment_docs_tail_routes_ocr_to_dedicated_field() {
+        let root = tmp_dir("ps-engine", "seg-tail-ocr");
+        let indexer = make_indexer("seg-tail-ocr", &root);
+        let plan = PlanUpsert {
+            path: root.join("paper.jpg"),
+            object_id: 9001,
+            size: 0,
+            mtime_ms: 0,
+            old: None,
+        };
+        let mut object_fields = HashMap::with_capacity(4);
+        object_fields.insert(LexicalField::Name, "paper.jpg".to_owned());
+        object_fields.insert(LexicalField::Path, "D:/p/paper.jpg".to_owned());
+        object_fields.insert(LexicalField::Extension, "jpg".to_owned());
+        object_fields.insert(LexicalField::Body, String::new());
+        let object_doc = SearchDoc {
+            object_id: ObjectId(plan.object_id),
+            parent_object_id: None,
+            fields: object_fields,
+        };
+        let mut content_ops = Vec::new();
+        let metadata = |seg_count: u32| FileRecord {
+            size: 0,
+            mtime_ms: 0,
+            content_ver: STATE_VERSION,
+            parser_ver: PARSER_VERSION,
+            seg_count,
+        };
+        let segments = vec![
+            LaneSeg {
+                section: String::new(),
+                text: "月亮很圆".to_owned(),
+                origin: SegmentOrigin::Ocr,
+            },
+            LaneSeg {
+                section: String::new(),
+                text: "person 人 0.87".to_owned(),
+                origin: SegmentOrigin::Text,
+            },
+        ];
+        let (_, ops, _, _, _) = indexer.segment_docs_tail(
+            &plan,
+            &object_doc,
+            &mut content_ops,
+            &metadata,
+            0,
+            &segments,
+            None,
+        );
+        assert_eq!(ops.len(), 2, "{ops:?}");
+        let IndexOp::Upsert(seg0) = &ops[0] else {
+            panic!("upsert expected")
+        };
+        assert_eq!(
+            seg0.fields.get(&LexicalField::Ocr).map(String::as_str),
+            Some("月亮很圆")
+        );
+        assert!(
+            !seg0.fields.contains_key(&LexicalField::Body),
+            "{:?}",
+            seg0.fields
+        );
+        let IndexOp::Upsert(seg1) = &ops[1] else {
+            panic!("upsert expected")
+        };
+        assert_eq!(
+            seg1.fields.get(&LexicalField::Body).map(String::as_str),
+            Some("person 人 0.87")
+        );
+        assert!(
+            !seg1.fields.contains_key(&LexicalField::Ocr),
+            "{:?}",
+            seg1.fields
+        );
+    }
 
     fn make_indexer(name: &str, root: &Path) -> Indexer<ObjBackend, ContentBackend> {
         make_indexer_with(

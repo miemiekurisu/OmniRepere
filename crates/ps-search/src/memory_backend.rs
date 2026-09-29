@@ -170,6 +170,7 @@ impl MemoryBackend {
             LexicalField::Extension,
             LexicalField::Body,
             LexicalField::Section,
+            LexicalField::Ocr,
         ] {
             let Some(text) = field_terms(doc, field) else {
                 continue;

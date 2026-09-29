@@ -25,6 +25,10 @@ pub enum LexicalField {
     /// Hierarchical label (doc §71 Batch 4C): `chapter-2:初雪`, `scene-3`.
     /// Word-tokenized like Body; searched in the main clause.
     Section,
+    /// OCR-derived text (photo OCR / scanned-PDF OCR, ADR-MODEL-002):
+    /// indexed in its own field so evidence can label matches "OCR"
+    /// (doc §11.2/§32) instead of the misleading generic "body".
+    Ocr,
 }
 
 #[derive(Debug, Error)]

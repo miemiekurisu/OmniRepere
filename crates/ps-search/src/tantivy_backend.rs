@@ -360,6 +360,12 @@ struct SchemaHolder {
     extension: tantivy::schema::Field,
     body: tantivy::schema::Field,
     section: tantivy::schema::Field,
+    /// Dedicated OCR-text field (photo OCR / scanned-PDF OCR,
+    /// ADR-MODEL-002). `None` when the on-disk index predates the
+    /// field: the backend falls back to `body` so old indexes keep
+    /// serving without a forced reindex (their OCR text stays labeled
+    /// "正文" until the root is reindexed).
+    ocr: Option<tantivy::schema::Field>,
 }
 
 fn build_schema() -> (Schema, SchemaHolder) {
@@ -399,6 +405,15 @@ fn build_schema() -> (Schema, SchemaHolder) {
     // `chapter-2:初雪` / `scene-3` — word-tokenized, indexed, UNSTORED
     // (labels are derivable; only hits need them at query time).
     let section = builder.add_text_field("section", body_text.clone());
+    // OCR-derived text lane (ADR-MODEL-002): word-tokenized like body,
+    // but STORED so the evidence heuristic can check "which lane matched"
+    // without re-querying (doc §11.2/§32 "OCR" label). Bounded per
+    // segment: photo/scanned-PDF OCR lines are short. Old indexes
+    // (no `ocr` slot) open gracefully with `holder.ocr = None`.
+    let ocr_text: TextOptions = TextOptions::default()
+        .set_stored()
+        .set_indexing_options(body_indexing);
+    let ocr = builder.add_text_field("ocr", ocr_text);
     (
         builder.build(),
         SchemaHolder {
@@ -411,6 +426,7 @@ fn build_schema() -> (Schema, SchemaHolder) {
             extension,
             body,
             section,
+            ocr: Some(ocr),
         },
     )
 }
@@ -422,7 +438,7 @@ fn build_schema() -> (Schema, SchemaHolder) {
 /// stored schema (positional schema means identical field order +
 /// count; a pre-4C index lacks `section` and fails this check with a
 /// typed message).
-fn ensure_schema_matches(stored: &Schema, holder: &SchemaHolder) -> LexicalResult<()> {
+fn ensure_schema_matches(stored: &Schema, holder: &mut SchemaHolder) -> LexicalResult<()> {
     let expectations: [(tantivy::schema::Field, &str); 9] = [
         (holder.object_id, "object_id"),
         (holder.parent_id, "parent_id"),
@@ -441,6 +457,26 @@ fn ensure_schema_matches(stored: &Schema, holder: &SchemaHolder) -> LexicalResul
             return Err(LexicalError::VersionMismatch(format!(
                 "stored index schema incompatible with this build (expected field `{expected}` at its slot; likely an older search-schema without the 4C `section` field) — rebuild/reindex required"
             )));
+        }
+    }
+    // OCR lane is OPTIONAL: a pre-OCR index (no `ocr` slot) opens
+    // gracefully — OCR text was written into `body` there, so old
+    // roots keep serving (labeled "正文") until reindexed. A present
+    // `ocr` slot must sit exactly where this build expects it.
+    let ocr_slot = stored
+        .fields()
+        .find(|(_, entry)| entry.name() == "ocr")
+        .map(|(field, _)| field);
+    match ocr_slot {
+        Some(field) if Some(field) == holder.ocr => {}
+        Some(field) => {
+            return Err(LexicalError::VersionMismatch(format!(
+                "stored index schema has `ocr` at an unexpected slot (expected {:?}, got {field:?}) — rebuild/reindex required",
+                holder.ocr
+            )));
+        }
+        None => {
+            holder.ocr = None;
         }
     }
     Ok(())
@@ -612,6 +648,10 @@ impl SchemaHolder {
             LexicalField::Extension => (self.extension, self.extension),
             LexicalField::Body => (self.body, self.body),
             LexicalField::Section => (self.section, self.section),
+            LexicalField::Ocr => {
+                let f = self.ocr.unwrap_or(self.body);
+                (f, f)
+            }
         }
     }
 }
@@ -652,7 +692,9 @@ fn field_clause(
     let inner: Box<dyn Query> = match tokens.len() {
         1 => match field {
             LexicalField::Extension => term_query(word_field, &tokens[0]),
-            LexicalField::Body | LexicalField::Section => term_query(word_field, &tokens[0]),
+            LexicalField::Body | LexicalField::Section | LexicalField::Ocr => {
+                term_query(word_field, &tokens[0])
+            }
             LexicalField::Name | LexicalField::Path => Box::new(BooleanQuery::new(vec![
                 (Occur::Should, term_query(word_field, &tokens[0])),
                 (Occur::Should, term_query(ngram_field, &tokens[0])),
@@ -674,7 +716,8 @@ fn field_clause(
                 LexicalField::Name
                 | LexicalField::Path
                 | LexicalField::Body
-                | LexicalField::Section => {
+                | LexicalField::Section
+                | LexicalField::Ocr => {
                     let mut clauses: Vec<(Occur, Box<dyn Query>)> =
                         Vec::with_capacity(tokens.len() + 1);
                     for token in tokens {
@@ -699,7 +742,7 @@ fn field_clause(
             // pairs outranks one that merely contains the loose char set.
             match field {
                 LexicalField::Extension => return None, // raw field, no CJK words
-                LexicalField::Body | LexicalField::Section => {
+                LexicalField::Body | LexicalField::Section | LexicalField::Ocr => {
                     let bigrams = query_bigrams(&request.query.to_lowercase());
                     if bigrams.is_empty() {
                         phrase_query(word_field, tokens)
@@ -736,7 +779,8 @@ fn field_clause(
             LexicalField::Name
             | LexicalField::Path
             | LexicalField::Body
-            | LexicalField::Section => phrase_query(word_field, tokens),
+            | LexicalField::Section
+            | LexicalField::Ocr => phrase_query(word_field, tokens),
         },
     };
     Some((
@@ -752,13 +796,19 @@ fn root_query(
     tokens: &[String],
 ) -> Option<Box<dyn Query>> {
     let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
-    for field in [
+    let mut fields: Vec<LexicalField> = vec![
         LexicalField::Name,
         LexicalField::Path,
         LexicalField::Extension,
         LexicalField::Body,
         LexicalField::Section,
-    ] {
+    ];
+    // Pre-OCR indexes lack the dedicated field: OCR text lives in
+    // `body` there, so adding an `ocr` clause would double-match terms.
+    if schema.ocr.is_some() {
+        fields.push(LexicalField::Ocr);
+    }
+    for field in fields {
         if let Some(clause) = field_clause(schema, request, field, tokens) {
             clauses.push(clause);
         }
@@ -829,14 +879,16 @@ fn root_query_fuzzy(
 /// Derives the matched fields for one stored hit (doc §11.2 evidence).
 /// Stored name/path/extension are checked directly against the query
 /// tokens (case-insensitive substring); content-segment docs that did not
-/// match a stored field must have matched their indexed body/section text,
-/// so they report the honest "body" label. This is a display heuristic,
-/// never identity — the snippet the engine later fetches from TextStore
-/// re-validates the match.
+/// match a stored field must have matched their indexed text. OCR-derived
+/// lanes (photo / scanned-PDF) report the "OCR" label when their stored
+/// `ocr` text holds a token (doc §11.2/§32); everything else reports the
+/// honest "body" label. This is a display heuristic, never identity — the
+/// snippet the engine later fetches from TextStore re-validates the match.
 fn match_evidence_fields(
     name: &str,
     path: &str,
     extension: &str,
+    ocr: &str,
     is_content_segment: bool,
     tokens: &[String],
 ) -> Vec<LexicalField> {
@@ -856,9 +908,15 @@ fn match_evidence_fields(
         }
     }
     if matched.is_empty() && is_content_segment && !tokens.is_empty() {
-        // The content plane's query also covers Body/Section; a segment
-        // that matched no stored field matched indexed text.
-        matched.push(LexicalField::Body);
+        // The content plane's query covers Body/Section/Ocr; a segment
+        // that matched no stored field matched indexed text. OCR lanes are
+        // the more specific label: a photo/scanned-PDF segment whose OCR
+        // text holds a query token reports "OCR" (doc §11.2/§32).
+        if tokens.iter().any(|t| !t.is_empty() && contains_ci(ocr, t)) {
+            matched.push(LexicalField::Ocr);
+        } else {
+            matched.push(LexicalField::Body);
+        }
     }
     matched
 }
@@ -911,6 +969,11 @@ fn build_document(schema: &SchemaHolder, doc_data: &SearchDoc) -> tantivy::Tanti
             LexicalField::Section => {
                 document.add_text(schema.section, value);
             }
+            LexicalField::Ocr => {
+                // Old indexes lack the dedicated field: OCR text falls back to
+                // `body`, preserving today's searchability with the generic label.
+                document.add_text(schema.ocr.unwrap_or(schema.body), value);
+            }
         }
     }
     document
@@ -958,8 +1021,15 @@ impl TantivyBackend {
                     .get_first(self.schema.parent_id)
                     .and_then(|value| value.as_u64())
                     .map(ObjectId);
+                let ocr = self
+                    .schema
+                    .ocr
+                    .and_then(|field| stored.get_first(field))
+                    .and_then(|value| value.as_str())
+                    .unwrap_or_default()
+                    .to_string();
                 let matched =
-                    match_evidence_fields(&name, &path, &extension, parent.is_some(), tokens);
+                    match_evidence_fields(&name, &path, &extension, &ocr, parent.is_some(), tokens);
                 Ok(LexicalHit {
                     object_id: ObjectId(id),
                     parent,
@@ -1007,12 +1077,12 @@ impl TantivyBackend {
     /// semantics. Fails on schema mismatch like a normal open.
     pub fn open_read_only(dir: &Path) -> LexicalResult<Self> {
         verify_codec(dir)?;
-        let (_schema, holder) = build_schema();
+        let (_schema, mut holder) = build_schema();
 
         let directory = tantivy::directory::MmapDirectory::open(dir)
             .map_err(|e| open_failure_error(tantivy::TantivyError::OpenDirectoryError(e)))?;
         let index = Index::open(directory).map_err(open_failure_error)?;
-        ensure_schema_matches(&index.schema(), &holder)?;
+        ensure_schema_matches(&index.schema(), &mut holder)?;
         register_tokenizers(&index);
         let reader = index
             .reader_builder()
@@ -1050,9 +1120,9 @@ impl TantivyBackend {
     /// process commits and the mirror dir appears, a daemon restart picks
     /// it up (the reload policy below also follows commits on live dirs).
     pub fn open_empty_in_memory() -> LexicalResult<Self> {
-        let (schema, holder) = build_schema();
+        let (schema, mut holder) = build_schema();
         let index = Index::create_in_ram(schema);
-        ensure_schema_matches(&index.schema(), &holder)?;
+        ensure_schema_matches(&index.schema(), &mut holder)?;
         register_tokenizers(&index);
         let reader = index
             .reader_builder()
@@ -1192,11 +1262,11 @@ impl SearchBackend for TantivyBackend {
         if fresh {
             write_codec_marker(dir)?;
         }
-        let (schema, holder) = build_schema();
+        let (schema, mut holder) = build_schema();
         let directory = tantivy::directory::MmapDirectory::open(dir)
             .map_err(|e| open_failure_error(tantivy::TantivyError::OpenDirectoryError(e)))?;
         let index = Index::open_or_create(directory, schema).map_err(open_failure_error)?;
-        ensure_schema_matches(&index.schema(), &holder)?;
+        ensure_schema_matches(&index.schema(), &mut holder)?;
 
         register_tokenizers(&index);
         let mut writer = index
@@ -1608,8 +1678,8 @@ mod schema_guard_tests {
             }
             builder.build()
         };
-        let (_ours, holder) = build_schema();
-        let err = ensure_schema_matches(&old, &holder)
+        let (_ours, mut holder) = build_schema();
+        let err = ensure_schema_matches(&old, &mut holder)
             .expect_err("missing section slot must be rejected");
         assert!(
             matches!(err, LexicalError::VersionMismatch(_)),
@@ -1621,8 +1691,8 @@ mod schema_guard_tests {
         );
         assert!(err.to_string().contains("section"), "{err}");
         // the current build's own schema passes its own holder trivially
-        let (ours, holder) = build_schema();
-        ensure_schema_matches(&ours, &holder).expect("build schema matches itself");
+        let (ours, mut holder) = build_schema();
+        ensure_schema_matches(&ours, &mut holder).expect("build schema matches itself");
         // a SHUFFLED-order schema makes slot ids misalign: guard must catch
         let rotated = {
             let mut builder = SchemaBuilder::default();
@@ -1645,12 +1715,153 @@ mod schema_guard_tests {
         };
         // same fields but `object_id`/`parent_id` numeric slots missing at
         // position 0/1 → positional check fails on the FIRST slot
-        let slot_err = ensure_schema_matches(&rotated, &holder)
+        let slot_err = ensure_schema_matches(&rotated, &mut holder)
             .expect_err("misordered numeric slots must be rejected");
         assert!(
             slot_err.to_string().contains("object_id"),
             "first mismatch calls out the expected slot: {slot_err}"
         );
+    }
+    // ---- OCR evidence field (doc §11.2/§32, ADR-MODEL-002) ----
+
+    /// The dedicated `ocr` field sits at the expected tail slot and the
+    /// build's own schema passes the open guard.
+    #[test]
+    fn new_schema_carries_ocr_field_at_expected_slot() {
+        let (ours, mut holder) = build_schema();
+        let ocr_id = ours
+            .fields()
+            .find(|(_, entry)| entry.name() == "ocr")
+            .map(|(field, _)| field)
+            .expect("new schema has ocr field");
+        assert_eq!(Some(ocr_id), holder.ocr, "holder resolves the ocr slot");
+        ensure_schema_matches(&ours, &mut holder).expect("build schema matches itself");
+        assert!(
+            holder.ocr.is_some(),
+            "guard keeps the ocr slot on new schema"
+        );
+    }
+
+    /// A pre-OCR index (no `ocr` slot) opens gracefully: the guard resolves
+    /// `holder.ocr = None` instead of failing, so old roots keep serving.
+    #[test]
+    fn pre_ocr_schema_opens_gracefully_with_ocr_none() {
+        let pre_ocr = {
+            let mut builder = SchemaBuilder::default();
+            let word = TextFieldIndexing::default()
+                .set_tokenizer("ps_simple")
+                .set_index_option(IndexRecordOption::WithFreqsAndPositions);
+            let body = TextFieldIndexing::default()
+                .set_tokenizer("ps_body")
+                .set_index_option(IndexRecordOption::WithFreqsAndPositions);
+            let opts = TextOptions::default().set_indexing_options(word);
+            let body_opts = TextOptions::default().set_indexing_options(body);
+            let numeric = NumericOptions::default().set_indexed().set_stored();
+            builder.add_u64_field("object_id", numeric.clone());
+            builder.add_u64_field("parent_id", numeric);
+            builder.add_text_field("name", opts.clone());
+            builder.add_text_field("name_n", opts.clone());
+            builder.add_text_field("path", opts.clone());
+            builder.add_text_field("path_n", opts.clone());
+            builder.add_text_field("extension", opts);
+            builder.add_text_field("body", body_opts.clone());
+            builder.add_text_field("section", body_opts);
+            builder.build()
+        };
+        let (_, mut holder) = build_schema();
+        ensure_schema_matches(&pre_ocr, &mut holder).expect("pre-OCR index stays openable");
+        assert_eq!(holder.ocr, None, "old index has no ocr slot");
+    }
+
+    /// Content-segment evidence: OCR-derived text reports the "OCR" label,
+    /// and the generic "正文" label stays the fallback for other lanes.
+    #[test]
+    fn ocr_text_reports_ocr_label_for_content_segments() {
+        let tokens = vec!["月亮".to_string()];
+        let ocr_hit = match_evidence_fields(
+            "paper.jpg",
+            "D:/p/paper.jpg",
+            "jpg",
+            "月亮很圆",
+            true,
+            &tokens,
+        );
+        assert_eq!(ocr_hit, vec![LexicalField::Ocr], "{ocr_hit:?}");
+        let body_hit =
+            match_evidence_fields("paper.jpg", "D:/p/paper.jpg", "jpg", "", true, &tokens);
+        assert_eq!(
+            body_hit,
+            vec![LexicalField::Body],
+            "no ocr text keeps body label"
+        );
+        // Object-plane docs never claim OCR/body from stored fields.
+        let object = match_evidence_fields(
+            "paper.jpg",
+            "D:/p/paper.jpg",
+            "jpg",
+            "月亮很圆",
+            false,
+            &tokens,
+        );
+        assert!(object.is_empty(), "{object:?}");
+        // OCR label only fires when the stored text actually holds a token.
+        let miss = match_evidence_fields(
+            "paper.jpg",
+            "D:/p/paper.jpg",
+            "jpg",
+            "无关文字",
+            true,
+            &tokens,
+        );
+        assert_eq!(miss, vec![LexicalField::Body], "{miss:?}");
+    }
+
+    /// Full round trip on the RAM backend: OCR text upserted into the
+    /// `ocr` field is searchable and the hit reports the OCR evidence field.
+    #[test]
+    fn ocr_field_upsert_is_searchable_and_labels_evidence() {
+        let backend = TantivyBackend::open_in_memory().expect("ram backend");
+        let mut fields = std::collections::HashMap::new();
+        fields.insert(LexicalField::Name, "paper.jpg".to_string());
+        fields.insert(LexicalField::Path, "D:/p/paper.jpg".to_string());
+        fields.insert(LexicalField::Extension, "jpg".to_string());
+        fields.insert(LexicalField::Ocr, "月亮很圆 夜晚安静".to_string());
+        backend
+            .apply_batch(&[IndexOp::Upsert(SearchDoc {
+                object_id: ObjectId(7),
+                parent_object_id: Some(ObjectId(1)),
+                fields,
+            })])
+            .expect("apply ocr doc");
+        let req = LexicalRequest {
+            query: "月亮".to_string(),
+            top_k: 10,
+            boosts: std::collections::HashMap::new(),
+            filters: Vec::new(),
+            and_terms: false,
+        };
+        let hits = backend.search(&req).expect("search").hits;
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].object_id, ObjectId(7));
+        assert_eq!(
+            hits[0].matched,
+            vec![LexicalField::Ocr],
+            "{:?}",
+            hits[0].matched
+        );
+        // A query term absent from the OCR text but present nowhere else
+        // must not match this doc through the OCR lane.
+        let miss = backend
+            .search(&LexicalRequest {
+                query: "不存在词".to_string(),
+                top_k: 10,
+                boosts: std::collections::HashMap::new(),
+                filters: Vec::new(),
+                and_terms: false,
+            })
+            .expect("search")
+            .hits;
+        assert!(miss.is_empty(), "{miss:?}");
     }
 }
 
@@ -2408,6 +2619,7 @@ mod evidence_fields_tests {
             "Annual_Report_2024.pdf",
             "D:/docs/Annual_Report_2024.pdf",
             "pdf",
+            "",
             false,
             &tokens(&["annual", "pdf"]),
         );
@@ -2423,6 +2635,7 @@ mod evidence_fields_tests {
             "report.txt",
             "D:/a/report.txt",
             "txt",
+            "",
             false,
             &tokens(&["report", "report"]),
         );
@@ -2438,6 +2651,7 @@ mod evidence_fields_tests {
             "chapter-2.txt",
             "D:/novel/chapter-2.txt",
             "txt",
+            "",
             true,
             &tokens(&["初雪"]),
         );
@@ -2447,6 +2661,7 @@ mod evidence_fields_tests {
             "chapter-2.txt",
             "D:/novel/chapter-2.txt",
             "txt",
+            "",
             false,
             &tokens(&["初雪"]),
         );
@@ -2455,11 +2670,12 @@ mod evidence_fields_tests {
 
     #[test]
     fn empty_or_oversized_tokens_are_ignored() {
-        let matched = match_evidence_fields("a.txt", "D:/a.txt", "txt", true, &tokens(&["", "zz"]));
+        let matched =
+            match_evidence_fields("a.txt", "D:/a.txt", "txt", "", true, &tokens(&["", "zz"]));
         // "zz" is not in any stored field; the empty token is skipped, but the
         // segment heuristic still fires because the token list is non-empty.
         assert!(matched.contains(&LexicalField::Body));
-        let no_tokens = match_evidence_fields("a.txt", "D:/a.txt", "txt", true, &tokens(&[]));
+        let no_tokens = match_evidence_fields("a.txt", "D:/a.txt", "txt", "", true, &tokens(&[]));
         assert!(no_tokens.is_empty());
     }
 
@@ -2469,6 +2685,7 @@ mod evidence_fields_tests {
             "movie.MKV",
             "D:/v/movie.MKV",
             "MKV",
+            "",
             false,
             &tokens(&["mkv"]),
         );
@@ -2478,6 +2695,7 @@ mod evidence_fields_tests {
             "movie.mkv",
             "D:/v/movie.mkv",
             "mkv",
+            "",
             false,
             &tokens(&["mk"]),
         );

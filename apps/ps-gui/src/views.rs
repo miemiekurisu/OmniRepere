@@ -121,6 +121,7 @@ pub fn evidence_label(kind: &str) -> &'static str {
         ps_ipc::evidence_kind::EXTENSION => "扩展名",
         ps_ipc::evidence_kind::BODY => "正文",
         ps_ipc::evidence_kind::SECTION => "章节",
+        ps_ipc::evidence_kind::OCR => "OCR",
         ps_ipc::evidence_kind::SEMANTIC => "语义相关",
         _ => "匹配",
     }
@@ -885,6 +886,7 @@ mod tests {
         assert_eq!(evidence_label(ps_ipc::evidence_kind::BODY), "正文");
         assert_eq!(evidence_label(ps_ipc::evidence_kind::SECTION), "章节");
         assert_eq!(evidence_label(ps_ipc::evidence_kind::SEMANTIC), "语义相关");
+        assert_eq!(evidence_label(ps_ipc::evidence_kind::OCR), "OCR");
         assert_eq!(evidence_label("future-kind"), "匹配");
     }
 

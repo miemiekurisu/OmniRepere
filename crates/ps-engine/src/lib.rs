@@ -1479,10 +1479,12 @@ impl HitEvidence {
         for field in matched {
             self.push_field(*field);
         }
-        if matched
-            .iter()
-            .any(|f| matches!(f, LexicalField::Body | LexicalField::Section))
-        {
+        if matched.iter().any(|f| {
+            matches!(
+                f,
+                LexicalField::Body | LexicalField::Section | LexicalField::Ocr
+            )
+        }) {
             self.extra_matches = self
                 .extra_matches
                 .saturating_add(text_match_count.saturating_sub(1));
@@ -1519,6 +1521,7 @@ struct ContentFoldRow {
 /// (doc §32 — a body snippet explains "why" better than the stored path).
 fn evidence_priority(field: LexicalField) -> u8 {
     match field {
+        LexicalField::Ocr => 0,
         LexicalField::Body => 0,
         LexicalField::Section => 1,
         LexicalField::Name => 2,
@@ -1528,7 +1531,7 @@ fn evidence_priority(field: LexicalField) -> u8 {
 }
 
 /// Hard cap on tracked matched fields per hit (today 5 field kinds).
-const MAX_EVIDENCE_FIELDS: usize = 5;
+const MAX_EVIDENCE_FIELDS: usize = 6;
 /// Snippet fetch budget per query (doc §11.2: first-screen rows only).
 const EVIDENCE_SNIPPET_BUDGET: usize = 32;
 /// Total snippet length cap in chars (doc §11.2 example ≈ 120 chars).
@@ -2964,6 +2967,9 @@ impl Engine {
         // 70A §5.1 (w1): matched ObjectInformation weight folds into the
         // Body field boost; lever/store/no-match all degrade to 1.0.
         content_boosts.insert(LexicalField::Body, self.concept_body_multiplier(query));
+        // OCR text is calibrated search text (ADR-MODEL-002): neutral 1.0
+        // boost — the concept lever applies to concept aliases only.
+        content_boosts.insert(LexicalField::Ocr, 1.0);
         let cancel_for_plane = cancel.map(Arc::clone);
         let object_request = LexicalRequest {
             query: query.to_owned(),
@@ -3084,11 +3090,12 @@ impl Engine {
                     text_match_count: 0,
                 });
             row.match_count = row.match_count.saturating_add(1);
-            if hit
-                .matched
-                .iter()
-                .any(|f| matches!(f, LexicalField::Body | LexicalField::Section))
-            {
+            if hit.matched.iter().any(|f| {
+                matches!(
+                    f,
+                    LexicalField::Body | LexicalField::Section | LexicalField::Ocr
+                )
+            }) {
                 row.text_match_count = row.text_match_count.saturating_add(1);
             }
         }
@@ -3352,11 +3359,14 @@ impl Engine {
             LexicalField::Extension => ps_ipc::evidence_kind::EXTENSION,
             LexicalField::Body => ps_ipc::evidence_kind::BODY,
             LexicalField::Section => ps_ipc::evidence_kind::SECTION,
+            LexicalField::Ocr => ps_ipc::evidence_kind::OCR,
         };
         let snippet = if *snippet_budget > 0
             && let Some(snippet_key) = evidence.snippet_key
-            && matches!(primary, LexicalField::Body | LexicalField::Section)
-        {
+            && matches!(
+                primary,
+                LexicalField::Body | LexicalField::Section | LexicalField::Ocr
+            ) {
             *snippet_budget -= 1;
             self.snippet_for_object(snippet_key, query)
                 .unwrap_or_default()
@@ -7415,6 +7425,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn evidence_for_ocr_field_reports_ocr_kind_with_snippet() {
+        let engine = make_engine("evidence-ocr-kind");
+        let body = "月亮很圆 夜晚安静 上海野生动物园";
+        let seg = 0x77u64;
+        engine
+            .textstore
+            .put(ps_search::ContentId(seg), body.as_bytes())
+            .expect("textstore put");
+        let evidence = HitEvidence {
+            snippet_key: Some(seg),
+            fields: vec![LexicalField::Ocr],
+            extra_matches: 2,
+        };
+        let mut budget = EVIDENCE_SNIPPET_BUDGET;
+        let wire = engine
+            .evidence_for(&evidence, false, "月亮", &mut budget)
+            .expect("ocr evidence present");
+        assert_eq!(wire.kind, ps_ipc::evidence_kind::OCR, "{wire:?}");
+        assert!(
+            wire.snippet.contains('月'),
+            "snippet from OCR text: {wire:?}"
+        );
+        assert_eq!(wire.extra_matches, 2, "{wire:?}");
+        assert_eq!(budget, EVIDENCE_SNIPPET_BUDGET - 1, "one textstore read");
+    }
     #[test]
     fn evidence_for_exhausted_budget_degrades_snippet_to_empty() {
         let engine = make_engine("evidence-budget-exhausted");
