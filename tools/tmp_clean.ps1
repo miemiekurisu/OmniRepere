@@ -5,8 +5,11 @@
 # contract: deleting all of _tmp must never break build or tests.
 #
 # Usage:
-#   pwsh tools/tmp_clean.ps1           # report only (sizes + cleanable list)
-#   pwsh tools/tmp_clean.ps1 -Apply    # delete the cleanable set
+#   pwsh tools/tmp_clean.ps1                 # report only (sizes + cleanable list)
+#   pwsh tools/tmp_clean.ps1 -Apply          # delete the full cleanable set (cold rebuild later)
+#   pwsh tools/tmp_clean.ps1 -PruneBuild     # delete ONLY cargo incremental caches
+#                                            # (keeps deps/*.rlib -> next build is warm, no cold rebuild)
+#   pwsh tools/tmp_clean.ps1 -SystemTemp     # report + clean the user %TEMP% junk (3rd-party build residue)
 #
 # Free-space guard: warns below LOW_FREE_GB on the repo drive. Cache/venv
 # artifacts are safe to delete while the daemon is NOT holding models open
@@ -14,7 +17,9 @@
 
 [CmdletBinding()]
 param(
-    [switch]$Apply
+    [switch]$Apply,
+    [switch]$PruneBuild,
+    [switch]$SystemTemp
 )
 
 $repo = Split-Path -Parent $PSScriptRoot
@@ -27,7 +32,52 @@ function Get-DirSizeMB([string]$path) {
         Measure-Object -Property Length -Sum).Sum) / 1MB, 1)
 }
 
-# Subdirs that are re-generatable at any time (re-download / re-run / re-test)
+# ---- PruneBuild: incremental caches only (fast, keeps rlibs warm) ----
+if ($PruneBuild) {
+    $before = (Get-PSDrive (Get-Item $repo).PSDrive.Name).Free
+    $freed = 0.0
+    foreach ($profile in @('debug', 'test', 'release')) {
+        $inc = Join-Path $tmp ("target/$profile/incremental" -replace '/', '\')
+        if (Test-Path $inc) {
+            $sz = (Get-ChildItem $inc -Recurse -File -ErrorAction SilentlyContinue |
+                Measure-Object -Property Length -Sum).Sum
+            Remove-Item -Recurse -Force $inc -ErrorAction SilentlyContinue
+            $freed += $sz
+        }
+    }
+    $after = (Get-PSDrive (Get-Item $repo).PSDrive.Name).Free
+    "PruneBuild freed: $([math]::Round($freed/1GB,2))GB (deps kept, next build stays warm)"
+    "Drive free: $([math]::Round($after/1GB,1))GB"
+    exit 0
+}
+
+# ---- SystemTemp: 3rd-party residue in the user temp dir ----
+# C/C++ build scripts (cmake/onnxruntime/opencv), cargo-install staging and
+# app updaters dump into %TEMP% and never clean up. Safe to delete (files in
+# use are skipped); run from a normal shell, no admin needed.
+$tempPatterns = @('cargo-install*', 'DingTalkUpdate_*', 'opencode*', '0ksfsyyz*', 'cg-up-*', 'vscode-stable-*')
+if ($SystemTemp) {
+    $tempRoot = [System.IO.Path]::GetFullPath($env:TEMP).TrimEnd('\') + '\'
+    $before = (Get-PSDrive C).Free
+    $freed = 0.0
+    $removed = 0
+    foreach ($pat in $tempPatterns) {
+        foreach ($item in Get-ChildItem -LiteralPath $tempRoot -Force -Filter $pat -ErrorAction SilentlyContinue) {
+            $full = [System.IO.Path]::GetFullPath($item.FullName)
+            if (-not $full.StartsWith($tempRoot, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+            $sz = (Get-ChildItem $full -Recurse -File -ErrorAction SilentlyContinue |
+                Measure-Object -Property Length -Sum).Sum
+            Remove-Item -LiteralPath $full -Recurse -Force -ErrorAction SilentlyContinue
+            if (-not (Test-Path -LiteralPath $full)) { $removed++; $freed += $sz }
+        }
+    }
+    $after = (Get-PSDrive C).Free
+    "SystemTemp removed=$removed accounted=$([math]::Round($freed/1GB,2))GB freed=$([math]::Round(($after-$before)/1GB,2))GB"
+    "C: free $([math]::Round($after/1GB,1))GB"
+    exit 0
+}
+
+# ---- default / -Apply: repo _tmp clean ----
 $cleanable = @(
     '_tmp/downloads/emb-b',          # embeddings bakeoff artifacts (ADR-MODEL-005)
     '_tmp/downloads/vlm-openvino',   # bakeoff losers (final = vlm-lamacpp)
@@ -42,7 +92,7 @@ $cleanable = @(
 )
 
 # Subdirs that must survive -Apply (live UAT + validated model artifacts)
-$Keep = $apply ? @('_tmp/smoke', '_tmp/audit', '_tmp/e2e',
+$Keep = $Apply ? @('_tmp/smoke', '_tmp/audit', '_tmp/e2e',
              '_tmp/scripts', '_tmp/bench-results', '_tmp/demo-corpus',
              '_tmp/downloads/vlm-lamacpp', '_tmp/downloads/sherpa-onnx-bin',
              '_tmp/downloads/ppocrv4', '_tmp/downloads/det-bench',
