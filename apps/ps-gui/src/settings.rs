@@ -93,6 +93,9 @@ struct SettingsFile {
     duplicate_hover_ms: u64,
     clear_on_summon: bool,
     reduced_motion: bool,
+    /// doc §24: "使用本地访问历史优化结果" — off hides history-derived
+    /// zero-query groups; pins always stay.
+    use_local_history: bool,
     terminal_kind: String,
     terminal_command: String,
     exclude_dirs: Vec<String>,
@@ -105,6 +108,7 @@ impl Default for SettingsFile {
             duplicate_hover_ms: crate::dupgate::DEFAULT_HOVER_MS,
             clear_on_summon: false,
             reduced_motion: false,
+            use_local_history: true,
             terminal_kind: TerminalPref::SystemDefault.kind_tag().to_owned(),
             terminal_command: String::new(),
             exclude_dirs: Vec::new(),
@@ -123,6 +127,9 @@ pub struct GuiSettings {
     pub clear_on_summon: bool,
     /// Appearance -> Reduced motion: skip the reveal animation (S31.5).
     pub reduced_motion: bool,
+    /// doc §24: show history-derived zero-query groups (recent opens /
+    /// recent queries). Pinned items show regardless.
+    pub use_local_history: bool,
     /// Terminal preference (S83).
     pub terminal: TerminalPref,
     /// GUI-side exclude rules, display filter only (documented gap: the
@@ -137,6 +144,7 @@ impl Default for GuiSettings {
             duplicate_hover_ms: Some(crate::dupgate::DEFAULT_HOVER_MS),
             clear_on_summon: false,
             reduced_motion: false,
+            use_local_history: true,
             terminal: TerminalPref::SystemDefault,
             exclude_dirs: Vec::new(),
         }
@@ -251,6 +259,7 @@ impl GuiSettings {
             duplicate_hover_ms: normalize_hover_ms(self.duplicate_hover_ms),
             clear_on_summon: self.clear_on_summon,
             reduced_motion: self.reduced_motion,
+            use_local_history: self.use_local_history,
             terminal: normalize_terminal(&self.terminal),
             exclude_dirs: normalize_excludes(&self.exclude_dirs),
         }
@@ -265,6 +274,7 @@ impl GuiSettings {
             .millis(),
             clear_on_summon: file.clear_on_summon,
             reduced_motion: file.reduced_motion,
+            use_local_history: file.use_local_history,
             terminal: TerminalPref::from_parts(&file.terminal_kind, &file.terminal_command),
             exclude_dirs: file.exclude_dirs,
         }
@@ -277,6 +287,7 @@ impl GuiSettings {
             duplicate_hover_ms: self.duplicate_hover_ms.unwrap_or(0),
             clear_on_summon: self.clear_on_summon,
             reduced_motion: self.reduced_motion,
+            use_local_history: self.use_local_history,
             terminal_kind: self.terminal.kind_tag().to_owned(),
             terminal_command: self.terminal.command().to_owned(),
             exclude_dirs: self.exclude_dirs.clone(),
@@ -427,6 +438,7 @@ mod tests {
             duplicate_hover_ms: Some(750),
             clear_on_summon: true,
             reduced_motion: true,
+            use_local_history: true,
             terminal: TerminalPref::Custom("pwsh -NoLogo".to_owned()),
             exclude_dirs: vec!["D:/Work/target".to_owned(), "D:/Cache".to_owned()],
         };
@@ -771,6 +783,7 @@ mod tests {
             duplicate_hover_ms: Some(10),
             clear_on_summon: false,
             reduced_motion: false,
+            use_local_history: true,
             terminal: TerminalPref::Custom("   ".to_owned()),
             exclude_dirs: vec!["  ".to_owned(), "D:/A".to_owned(), "d:/a".to_owned()],
         };

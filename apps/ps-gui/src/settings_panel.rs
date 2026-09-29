@@ -46,6 +46,9 @@ pub enum Cmd {
     Probe,
     /// Drop a running verb probe and clear its report.
     ClearVerbs,
+    /// Privacy -> 清理最近记录 (doc §29): clears recent opens/queries but
+    /// keeps the user's explicit pins.
+    ClearRecent,
     /// Open the native folder picker for the given list.
     Pick(super::picker::Purpose),
 }
@@ -217,6 +220,7 @@ impl Panel {
         let mut probe = false;
         let mut reset_hotkey = false;
         let mut clear_verbs = false;
+        let mut clear_recent = false;
         let mut pick_purpose: Option<super::picker::Purpose> = None;
         egui::CentralPanel::default().show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -378,6 +382,13 @@ impl Panel {
             ui.separator();
             ui.checkbox(&mut self.draft.clear_on_summon, "每次唤起清空上次 query");
             ui.checkbox(&mut self.draft.reduced_motion, "减少动画（直接展开）");
+            ui.checkbox(
+                &mut self.draft.use_local_history,
+                "使用本地访问历史（最近打开 / 最近搜索）",
+            );
+            if ui.button("清理最近记录").clicked() {
+                clear_recent = true;
+            }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if ui.button("保存").clicked() {
@@ -397,6 +408,9 @@ impl Panel {
         if clear_verbs {
             self.verb_report.clear();
             self.post_cmd(Cmd::ClearVerbs);
+        }
+        if clear_recent {
+            self.post_cmd(Cmd::ClearRecent);
         }
         if cancel {
             self.cancel();
@@ -449,6 +463,7 @@ mod tests {
             duplicate_hover_ms: Some(500),
             clear_on_summon: true,
             reduced_motion: false,
+            use_local_history: true,
             terminal: crate::settings::TerminalPref::SystemDefault,
             exclude_dirs: vec!["E:\\one".to_owned()],
         };
