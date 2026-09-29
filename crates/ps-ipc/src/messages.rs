@@ -232,7 +232,37 @@ pub struct MatchEvidence {
     /// (doc §32). u16 keeps the wire cost bounded.
     #[serde(default)]
     pub extra_matches: u16,
+    /// doc §40.2/§40.3: the best matching video scene's start second when
+    /// the front-most content segment came from a timed lane (subtitle or
+    /// ASR). `None` for untimed lanes and non-media hits — the row then
+    /// honestly omits the "最佳命中 hh:mm:ss" line.
+    #[serde(default)]
+    pub best_ts_secs: Option<u32>,
+    /// doc §40.2: the bounded matched-scene list (subtitle/ASR) for one
+    /// video hit, sorted by start second; empty for other kinds. The GUI
+    /// shows only the count until the user expands (§40.2 "展开后才列出
+    /// 场景"). Capped by [`SCENES_PER_EVIDENCE_MAX`].
+    #[serde(default)]
+    pub scenes: Vec<SceneView>,
 }
+
+/// One matched video scene over the wire (doc §40.2): the start second
+/// inside the media timeline plus the scene label and a bounded text
+/// sample. Text is capped at the engine; the list itself is capped by
+/// [`SCENES_PER_EVIDENCE_MAX`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SceneView {
+    /// Scene start second in the media timeline.
+    pub start_s: u32,
+    /// Hierarchical label (`scene-3`) or empty for flat ASR windows.
+    pub label: String,
+    /// Bounded scene text (subtitle dialogue / ASR window transcript).
+    pub text: String,
+}
+
+/// Hard cap on matched scenes shipped inside one [`MatchEvidence`]; keeps
+/// the aligned evidence vec bounded for a many-scene video (doc §40.2).
+pub const SCENES_PER_EVIDENCE_MAX: usize = 16;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SearchHit {
@@ -3134,6 +3164,7 @@ mod tests {
                     kind: "body".into(),
                     snippet: "match here".into(),
                     extra_matches: 3,
+                    ..Default::default()
                 }),
                 None,
             ],
@@ -3150,6 +3181,46 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert_eq!((hits[0].object_id, hits[0].name.as_str()), (11, "a.txt"));
         assert_eq!(hits[1].object_id, 22);
+    }
+
+    /// doc §40.2/§40.3: the video-scene fields ride the additive trailing
+    /// slot of `MatchEvidence`; full round-trip plus the `None`-degrade for
+    /// untimed lanes.
+    #[test]
+    fn match_evidence_video_scene_fields_roundtrip_and_degrade() {
+        let with_scenes = MatchEvidence {
+            kind: evidence_kind::BODY.into(),
+            snippet: "对白".into(),
+            extra_matches: 2,
+            best_ts_secs: Some(1_114),
+            scenes: vec![
+                SceneView {
+                    start_s: 1_114,
+                    label: "scene-3".into(),
+                    text: "对白样本".into(),
+                },
+                SceneView {
+                    start_s: 3_340,
+                    label: "scene-8".into(),
+                    text: "第二个场景".into(),
+                },
+            ],
+        };
+        let bytes = postcard::to_allocvec(&with_scenes).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<MatchEvidence>(&bytes).unwrap(),
+            with_scenes
+        );
+        // Untimed lanes keep the honest `None`/empty shape on the wire.
+        let plain = MatchEvidence {
+            kind: evidence_kind::NAME.into(),
+            ..Default::default()
+        };
+        let bytes = postcard::to_allocvec(&plain).unwrap();
+        let back = postcard::from_bytes::<MatchEvidence>(&bytes).unwrap();
+        assert_eq!(back, plain);
+        assert!(back.best_ts_secs.is_none());
+        assert!(back.scenes.is_empty());
     }
 
     /// Index of [`Response::SearchFound`] in the enum, mirroring postcard's

@@ -587,6 +587,77 @@ pub fn open(path: &Path) -> Result<(), ShellError> {
     open_impl(path)
 }
 
+/// Opens a hit with the OS default handler, optionally seeking to a media
+/// timestamp (doc §40.3 "Segment Jump"). When `secs` is `Some`, the file is
+/// handed to the default player with a seek argument when the player is a
+/// known seek-capable one (VLC / MPC-HC / MPC-BE / PotPlayer / mpv /
+/// mplayer / ffplay); any resolution failure or unknown player degrades to
+/// a plain open — the jump is best-effort by design ("平台播放器支持时").
+pub fn open_at(path: &Path, secs: Option<u32>) -> Result<(), ShellError> {
+    match secs {
+        None => open(path),
+        Some(secs) => open_at_impl(path, secs),
+    }
+}
+
+/// The seek arguments for one known player; `None` for unknown handlers so
+/// the caller falls back to a plain open. Researched against VLC
+/// `--start-time=` (VideoLAN wiki), MPC-HC/BE `/startpos hh:mm:ss`
+/// (SuperUser #1121625), PotPlayer `/seek=` (FreeTube issue #2005), mpv
+/// `--start=+` (mpv manual). Argument placement follows each player's
+/// documented order (options before the file for VLC/mpv, after for
+/// MPC/PotPlayer).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SeekCommand {
+    /// Arguments placed BEFORE the file path.
+    before: Vec<String>,
+    /// Arguments placed AFTER the file path.
+    after: Vec<String>,
+}
+
+fn player_seek_args(exe: &Path, secs: u32) -> Option<SeekCommand> {
+    let name = exe.file_stem()?.to_str()?.to_ascii_lowercase();
+    if name == "vlc" {
+        return Some(SeekCommand {
+            before: vec![format!("--start-time={secs}")],
+            after: Vec::new(),
+        });
+    }
+    if name.starts_with("mpc-hc") || name.starts_with("mpc-be") {
+        return Some(SeekCommand {
+            before: Vec::new(),
+            after: vec!["/startpos".to_owned(), hms(secs)],
+        });
+    }
+    if name.starts_with("potplayermini") {
+        return Some(SeekCommand {
+            before: Vec::new(),
+            after: vec![format!("/seek={secs}")],
+        });
+    }
+    if name == "mpv" {
+        return Some(SeekCommand {
+            before: vec![format!("--start=+{secs}")],
+            after: Vec::new(),
+        });
+    }
+    if name == "mplayer" || name == "ffplay" {
+        return Some(SeekCommand {
+            before: vec!["-ss".to_owned(), secs.to_string()],
+            after: Vec::new(),
+        });
+    }
+    None
+}
+
+/// Seconds → "HH:MM:SS" (the /startpos argument shape for MPC-HC/BE).
+fn hms(secs: u32) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
 #[cfg(windows)]
 fn open_impl(path: &Path) -> Result<(), ShellError> {
     use std::os::windows::ffi::OsStrExt;
@@ -615,6 +686,131 @@ fn open_impl(path: &Path) -> Result<(), ShellError> {
     Ok(())
 }
 
+/// Windows Segment Jump: resolve the default handler for the file and, when
+/// it is a known seek-capable player, spawn it with the timestamp; unknown
+/// or unresolvable handlers degrade to the plain open. The registry tail is
+/// read-only best-effort: any failure just means "no jump".
+#[cfg(windows)]
+fn open_at_impl(path: &Path, secs: u32) -> Result<(), ShellError> {
+    if let Some(exe) = default_handler_exe(path)
+        && let Some(seek) = player_seek_args(&exe, secs)
+    {
+        let mut command = std::process::Command::new(&exe);
+        command.args(&seek.before);
+        command.arg(path);
+        command.args(&seek.after);
+        if command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok()
+        {
+            return Ok(());
+        }
+        // The registered exe may be stale; degrade to the plain open.
+    }
+    open_impl(path)
+}
+
+/// Best-effort default-handler executable for `path` from the registry:
+/// HKCU `FileExts\.<ext>\UserChoice` ProgId (the user's pinned choice),
+/// falling back to the HKCR class association, then the open command's
+/// first token. `None` on any miss — the caller then plain-opens.
+#[cfg(windows)]
+fn default_handler_exe(path: &Path) -> Option<PathBuf> {
+    use windows_sys::Win32::System::Registry as Reg;
+
+    let ext = path.extension()?.to_str()?;
+    let user_choice =
+        format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.{ext}\UserChoice");
+    let prog_id = reg_read_string(Reg::HKEY_CURRENT_USER, &user_choice, "ProgId")
+        .or_else(|| reg_read_string(Reg::HKEY_CLASSES_ROOT, &format!(".{ext}"), ""))?;
+    let command = reg_read_string(
+        Reg::HKEY_CLASSES_ROOT,
+        &format!(r"{prog_id}\shell\open\command"),
+        "",
+    )?;
+    parse_command_exe(&command)
+}
+
+/// Reads one REG_SZ value ("" reads the key's default value); `None` on any
+/// registry miss. Read-only, bounded to a 1 KiB buffer (the open command
+/// strings are short; a longer value is truncated, still usable).
+#[cfg(windows)]
+fn reg_read_string(
+    root: windows_sys::Win32::System::Registry::HKEY,
+    subkey: &str,
+    value: &str,
+) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows_sys::Win32::System::Registry as Reg;
+
+    let subkey_wide: Vec<u16> = std::ffi::OsStr::new(subkey)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let value_wide: Vec<u16> = std::ffi::OsStr::new(value)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let mut key: Reg::HKEY = std::ptr::null_mut();
+    // SAFETY: subkey_wide is a NUL-terminated wide string owned here;
+    // KEY_READ only reads; the handle (when opened) is closed below.
+    let status =
+        unsafe { Reg::RegOpenKeyExW(root, subkey_wide.as_ptr(), 0, Reg::KEY_READ, &mut key) };
+    if status != 0 {
+        return None;
+    }
+    let mut buf = [0u16; 512];
+    let mut len = (buf.len() * 2) as u32;
+    // SAFETY: `key` is a live open key from RegOpenKeyExW; value_wide is
+    // NUL-terminated; `buf` is owned mutable storage of the declared size;
+    // a null value name reads the key's default value.
+    let status = unsafe {
+        Reg::RegQueryValueExW(
+            key,
+            if value.is_empty() {
+                std::ptr::null()
+            } else {
+                value_wide.as_ptr()
+            },
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    // SAFETY: `key` is still the live handle from RegOpenKeyExW.
+    unsafe { Reg::RegCloseKey(key) };
+    if status != 0 {
+        return None;
+    }
+    let count = usize::try_from(len / 2).unwrap_or(buf.len());
+    Some(
+        String::from_utf16_lossy(&buf[..count.min(buf.len())])
+            .trim_end_matches('\0')
+            .to_owned(),
+    )
+}
+
+/// First token of a shell open-command string, honoring double quotes
+/// (`"C:\Program Files\App\app.exe" "%1"` → `C:\Program Files\App\app.exe`).
+#[cfg(windows)]
+fn parse_command_exe(command: &str) -> Option<PathBuf> {
+    let trimmed = command.trim();
+    if let Some(after_quote) = trimmed.strip_prefix('"') {
+        let end = after_quote.find('"')?;
+        return Some(PathBuf::from(&after_quote[..end]));
+    }
+    let first = trimmed.split_whitespace().next()?;
+    if first.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(first))
+}
+
 /// Spawns `program` with `path` as the single argument for macOS/Linux.
 #[cfg(not(windows))]
 fn open_via(program: &str, path: &Path) -> Result<(), ShellError> {
@@ -637,6 +833,44 @@ fn open_impl(path: &Path) -> Result<(), ShellError> {
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn open_impl(_path: &Path) -> Result<(), ShellError> {
     Err(ShellError::UnsupportedPlatform)
+}
+
+/// Non-Windows Segment Jump: search PATH for a known seek-capable player and
+/// spawn it with the timestamp; none found degrades to the plain open.
+#[cfg(not(windows))]
+fn open_at_impl(path: &Path, secs: u32) -> Result<(), ShellError> {
+    for program in ["vlc", "mpv", "mplayer", "ffplay"] {
+        if let Some(exe) = find_on_path(program)
+            && let Some(seek) = player_seek_args(&exe, secs)
+        {
+            let mut command = std::process::Command::new(&exe);
+            command.args(&seek.before);
+            command.arg(path);
+            command.args(&seek.after);
+            if command
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+    }
+    open_impl(path)
+}
+
+#[cfg(not(windows))]
+fn find_on_path(program: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(program))
+        .find(|candidate| {
+            std::fs::metadata(candidate)
+                .map(|meta| meta.is_file())
+                .unwrap_or(false)
+        })
 }
 
 #[cfg(test)]
@@ -727,6 +961,74 @@ mod tests {
                     .contains("unsupported")
             );
         }
+    }
+
+    #[test]
+    fn player_seek_args_cover_known_players() {
+        let vlc = player_seek_args(Path::new("vlc.exe"), 90).expect("vlc");
+        assert_eq!(vlc.before, vec!["--start-time=90"]);
+        assert!(vlc.after.is_empty());
+
+        let mpc = player_seek_args(Path::new("mpc-hc64.exe"), 5_102).expect("mpc-hc");
+        assert!(mpc.before.is_empty());
+        assert_eq!(mpc.after, vec!["/startpos", "01:25:02"]);
+
+        let be = player_seek_args(Path::new("mpc-be.exe"), 5_102).expect("mpc-be");
+        assert_eq!(be.after, vec!["/startpos", "01:25:02"]);
+
+        let pot = player_seek_args(Path::new("PotPlayerMini64.exe"), 5_102).expect("pot");
+        assert!(pot.before.is_empty());
+        assert_eq!(pot.after, vec!["/seek=5102"]);
+
+        let mpv = player_seek_args(Path::new("mpv"), 90).expect("mpv");
+        assert_eq!(mpv.before, vec!["--start=+90"]);
+        assert!(mpv.after.is_empty());
+
+        let mplayer = player_seek_args(Path::new("mplayer"), 90).expect("mplayer");
+        assert_eq!(mplayer.before, vec!["-ss", "90"]);
+
+        // Unknown handler: the caller must degrade to a plain open.
+        assert!(player_seek_args(Path::new("wmplayer.exe"), 90).is_none());
+        assert!(player_seek_args(Path::new("notepad.exe"), 90).is_none());
+    }
+
+    #[test]
+    fn hms_formats_media_clock() {
+        assert_eq!(hms(0), "00:00:00");
+        assert_eq!(hms(59), "00:00:59");
+        assert_eq!(hms(60), "00:01:00");
+        assert_eq!(hms(3_599), "00:59:59");
+        assert_eq!(hms(3_600), "01:00:00");
+        assert_eq!(hms(5_102), "01:25:02");
+        // u32 covers ~49 days of media; hours grow unbounded.
+        assert_eq!(hms(86_400 * 9), "216:00:00");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn parse_command_exe_extracts_the_first_token() {
+        assert_eq!(
+            parse_command_exe(r#""C:\Program Files\VideoLAN\VLC\vlc.exe" "%1""#),
+            Some(PathBuf::from(r"C:\Program Files\VideoLAN\VLC\vlc.exe"))
+        );
+        assert_eq!(
+            parse_command_exe(r#"C:\Tools\mpc-hc.exe "file" /startpos 00:01:00"#),
+            Some(PathBuf::from(r"C:\Tools\mpc-hc.exe"))
+        );
+        assert_eq!(parse_command_exe(""), None);
+        assert_eq!(parse_command_exe("   "), None);
+    }
+
+    /// open_at(None) must be exactly the plain open: no seek machinery.
+    #[test]
+    fn open_at_without_timestamp_opens_plainly() {
+        // A plain-open on a nonexistent path surfaces the same error shape
+        // as open() would on this platform (Windows: ShellExecuteW error
+        // code; others: OpenCommand/UnsupportedPlatform).
+        let ghost = tmp_path("ghost-open-at.txt");
+        let plain = open(&ghost);
+        let via_at = open_at(&ghost, None);
+        assert_eq!(plain.is_ok(), via_at.is_ok(), "{plain:?} vs {via_at:?}");
     }
 
     /// Real reveal (opt-in, may briefly open an Explorer window). Only the

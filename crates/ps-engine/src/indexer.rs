@@ -85,6 +85,10 @@ impl Drop for OcrBatchGuard {
 struct LaneSeg {
     section: String,
     text: String,
+    /// doc §40.2/§40.3: scene start second inside the media timeline for
+    /// timed lanes (subtitle scenes / ASR windows). `None` for untimed
+    /// lanes (OCR crops, concepts, keyframe captions, plain text).
+    start_s: Option<u32>,
     /// Text plane origin: OCR-derived lanes (photo OCR, scanned-PDF OCR)
     /// index under the dedicated `ocr` field so evidence labels them "OCR"
     /// (doc §11.2/§32); all other lanes use the generic `body` field.
@@ -100,6 +104,19 @@ enum SegmentOrigin {
     Text,
 }
 
+/// One media object's segment-tail update batch (doc §40.2): the object
+/// doc, the content ops, the body `TextOutcome`, the state record, the
+/// body bytes and the timeline block (`Some` when timed lanes minted
+/// rows). A named type keeps the 6-tuple readable at every call site.
+type SegmentTailOutcome = (
+    SearchDoc,
+    Vec<IndexOp>,
+    TextOutcome,
+    FileRecord,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+);
+
 /// Orders a photo's three lanes into one segment vec: OCR text first
 /// (indexed under the dedicated `ocr` field so evidence labels it "OCR",
 /// doc §11.2/§32), then L1 concept aliases and L2 captions (generic body).
@@ -110,11 +127,13 @@ fn photo_lane_segments(ocr: &[String], concept: &[String], caption: &[String]) -
     segments.extend(ocr.iter().map(|text| LaneSeg {
         section: String::new(),
         text: text.clone(),
+        start_s: None,
         origin: SegmentOrigin::Ocr,
     }));
     segments.extend(concept.iter().chain(caption.iter()).map(|text| LaneSeg {
         section: String::new(),
         text: text.clone(),
+        start_s: None,
         origin: SegmentOrigin::Text,
     }));
     segments
@@ -434,6 +453,9 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     content_backend: Arc<CB>,
     state: Arc<dyn EngineStateStore>,
     textstore: Arc<dyn TextStore>,
+    /// doc §40.2: per-media-object timeline sidecar (segment id → scene
+    /// start/label/text), written with the TextStore bodies.
+    timeline: Arc<dyn TextStore>,
     /// Crate-visible for the engine's registry diagnostics and wiring tests
     /// (the daemon reads lane knobs back through the registered runtime).
     pub(crate) config: IndexerConfig,
@@ -527,6 +549,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         content_backend: Arc<CB>,
         state: Arc<dyn EngineStateStore>,
         textstore: Arc<dyn TextStore>,
+        timeline: Arc<dyn TextStore>,
         config: IndexerConfig,
         models: Option<Arc<crate::ModelPlane>>,
         speech: Option<Arc<crate::SpeechPlane>>,
@@ -542,6 +565,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             content_backend,
             state,
             textstore,
+            timeline,
             config: IndexerConfig {
                 scan: config.scan,
                 content: config.content,
@@ -1832,6 +1856,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         let mut content_ops: Vec<IndexOp> = Vec::new();
         let mut state_rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         let mut text_ops: Vec<(ContentId, TextOutcome)> = Vec::new();
+        let mut timeline_ops: Vec<(ContentId, TextOutcome)> = Vec::new();
         // 70A §5.1: rows drain to the ledger inside `flush`, after the
         // backends and state committed — an index crash leaves at worst a
         // stale ledger row that the next rescan overwrite fixes.
@@ -1856,7 +1881,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 photo_frame,
                 video_phashes,
                 concept_hits,
-            ) = self.build_file_docs(&plan, &mut heavy_state_rows);
+            ) = self.build_file_docs(&plan, &mut heavy_state_rows, &mut timeline_ops);
             applied += 1;
             obj_ops.push(IndexOp::Upsert(object_doc));
             content_ops.extend(file_ops);
@@ -1935,6 +1960,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     &mut content_ops,
                     &mut state_rows,
                     &mut text_ops,
+                    &mut timeline_ops,
                     &mut concept_rows,
                     &mut group_deltas,
                 )?;
@@ -1945,6 +1971,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             &mut content_ops,
             &mut state_rows,
             &mut text_ops,
+            &mut timeline_ops,
             &mut concept_rows,
             &mut group_deltas,
         )?;
@@ -1971,6 +1998,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         &self,
         plan: &PlanUpsert,
         heavy_state_rows: &mut Vec<(Vec<u8>, Vec<u8>)>,
+        timeline_ops: &mut Vec<(ContentId, TextOutcome)>,
     ) -> (
         SearchDoc,
         Vec<IndexOp>,
@@ -2183,9 +2211,10 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 if let Some(segments) = self.speech_segments(&ext, &plan.path) {
                     let lane: Vec<LaneSeg> = segments
                         .iter()
-                        .map(|text| LaneSeg {
+                        .map(|(text, start_s)| LaneSeg {
                             section: String::new(),
                             text: text.clone(),
+                            start_s: *start_s,
                             origin: SegmentOrigin::Text,
                         })
                         .collect();
@@ -2198,6 +2227,10 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         &lane,
                         None,
                     );
+                    timeline_ops.push((
+                        ContentId(plan.object_id),
+                        Self::timeline_outcome_for(&out.5, old_seg_count),
+                    ));
                     return (out.0, out.1, out.2, out.3, out.4, None, None, Vec::new());
                 }
                 // Speech lane disengaged: audio degrades metadata-only
@@ -2207,6 +2240,9 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 } else {
                     TextOutcome::Nothing
                 };
+                if old_seg_count > 0 {
+                    timeline_ops.push((ContentId(plan.object_id), TextOutcome::Remove));
+                }
                 return (
                     object_doc,
                     content_ops,
@@ -2281,8 +2317,10 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     self.video_keyframe_sample(&ext, &plan.path)
                 };
                 // 4C: subtitle cues group into SCENES (Movie → Scene);
-                // frame/ASR segments stay flat scenes-wise — no
-                // timestamps on those lanes (honest degrade).
+                // frame segments stay flat scenes-wise (keyframe sampling
+                // has no pts — visual lanes honestly carry no timeline,
+                // doc §40.2). Subtitle scenes and ASR windows DO carry
+                // their start second, feeding the timeline sidecar.
                 let mut segments: Vec<LaneSeg> = Vec::new();
                 let mut engaged = false;
                 let mut subtitle_won = false;
@@ -2293,6 +2331,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         segments.extend(scenes.iter().map(|scene| LaneSeg {
                             section: format!("scene-{}", scene.index),
                             text: scene.text.clone(),
+                            start_s: Some(scene.start_s),
                             origin: SegmentOrigin::Text,
                         }));
                     }
@@ -2306,14 +2345,16 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     segments.extend(frame_segs.iter().map(|text| LaneSeg {
                         section: String::new(),
                         text: text.clone(),
+                        start_s: None,
                         origin: SegmentOrigin::Text,
                     }));
                 }
                 if !subtitle_won && let Some(speech) = self.speech_segments(&ext, &plan.path) {
                     engaged = true;
-                    segments.extend(speech.iter().map(|text| LaneSeg {
+                    segments.extend(speech.iter().map(|(text, start_s)| LaneSeg {
                         section: String::new(),
                         text: text.clone(),
+                        start_s: *start_s,
                         origin: SegmentOrigin::Text,
                     }));
                 }
@@ -2332,6 +2373,10 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         &segments,
                         None,
                     );
+                    timeline_ops.push((
+                        ContentId(plan.object_id),
+                        Self::timeline_outcome_for(&out.5, old_seg_count),
+                    ));
                     return (
                         out.0,
                         out.1,
@@ -2351,6 +2396,9 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 } else {
                     TextOutcome::Nothing
                 };
+                if old_seg_count > 0 {
+                    timeline_ops.push((ContentId(plan.object_id), TextOutcome::Remove));
+                }
                 return (
                     object_doc,
                     content_ops,
@@ -2499,6 +2547,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             .map(|(text, section)| LaneSeg {
                 section: section.clone(),
                 text: text.clone(),
+                start_s: None,
                 origin: SegmentOrigin::Text,
             })
             .collect();
@@ -2537,18 +2586,21 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         old_seg_count: u64,
         segments: &[LaneSeg],
         vector_text: Option<&[String]>,
-    ) -> (
-        SearchDoc,
-        Vec<IndexOp>,
-        TextOutcome,
-        FileRecord,
-        Option<Vec<u8>>,
-    ) {
+    ) -> SegmentTailOutcome {
         let capped = segments.len().min(MAX_SEGMENTS_PER_FILE);
         let mut body: Option<Vec<u8>> = None;
+        let mut timeline_rows: Vec<crate::timeline::TimelineRow> = Vec::new();
         if capped > 0 {
             for (seg_no, segment) in segments.iter().take(capped).enumerate() {
                 let seg_no = u64::try_from(seg_no).unwrap_or(u64::MAX);
+                if let Some(start_s) = segment.start_s {
+                    timeline_rows.push(crate::timeline::TimelineRow {
+                        seg_id: seg_doc_id(plan.object_id, seg_no),
+                        start_s,
+                        label: segment.section.clone(),
+                        text: segment.text.clone(),
+                    });
+                }
                 let mut seg_fields = HashMap::with_capacity(5);
                 seg_fields.insert(
                     LexicalField::Name,
@@ -2613,13 +2665,27 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         // Some(empty) = photo lane without OCR text (concept-only or
         // degraded) → deliberately no vector row; None = non-photo lane →
         // no vector row (extract/speech economics decision unchanged).
+        let timeline = (!timeline_rows.is_empty()).then(|| crate::timeline::encode(&timeline_rows));
         (
             object_doc.clone(),
             std::mem::take(content_ops),
             text,
             metadata_record(u32::try_from(capped).unwrap_or(u32::MAX)),
             body,
+            timeline,
         )
+    }
+
+    /// doc §40.2: maps a freshly built timeline block to the sidecar
+    /// outcome — `Put` when timed lanes minted rows, `Remove` when a media
+    /// file that previously had a timeline now has none (lane disengaged),
+    /// `Nothing` for a file that never had one.
+    fn timeline_outcome_for(timeline: &Option<Vec<u8>>, old_seg_count: u64) -> TextOutcome {
+        match timeline {
+            Some(bytes) if !bytes.is_empty() => TextOutcome::Put(bytes.clone()),
+            _ if old_seg_count > 0 => TextOutcome::Remove,
+            _ => TextOutcome::Nothing,
+        }
     }
 
     /// One photo's content lane (#70A L0→L1): the caller decodes ONCE and
@@ -2824,6 +2890,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             segments.extend(admitted.into_iter().map(|text| LaneSeg {
                 section: String::new(),
                 text,
+                start_s: None,
                 origin: SegmentOrigin::Ocr,
             }));
         }
@@ -2972,7 +3039,10 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// file to metadata-only and bumps `speech_errors`; not-audio/video
     /// or a missing plane answers `None` so the caller falls through.
     /// Silence-only audio stays metadata-only (`Some(vec![])`).
-    fn speech_segments(&self, ext: &str, path: &Path) -> Option<Vec<String>> {
+    /// (text, start_s): the transcribed window text plus its start second
+    /// inside the decoded head (VAD sample offset / rate — the head is the
+    /// real timeline prefix, so the seconds are timeline-accurate).
+    fn speech_segments(&self, ext: &str, path: &Path) -> Option<Vec<(String, Option<u32>)>> {
         let plane = self.speech.as_ref()?;
         if !self.config.speech_index {
             return None;
@@ -3035,14 +3105,16 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             }
         };
         let windows = Self::speech_windows_for(&ranges, SPEECH_WINDOW_SAMPLES_CAP);
-        let mut segments: Vec<String> = Vec::with_capacity(windows.len());
+        let mut segments: Vec<(String, Option<u32>)> = Vec::with_capacity(windows.len());
         for (start, end) in windows {
             match plane
                 .asr
                 .transcribe(&samples[start..end], ps_model::vad::VAD_SAMPLE_RATE as i32)
             {
                 Ok(text) if !text.text.trim().is_empty() => {
-                    segments.push(text.text.trim().to_owned());
+                    let start_s = u32::try_from(start / ps_model::vad::VAD_SAMPLE_RATE as usize)
+                        .unwrap_or(u32::MAX);
+                    segments.push((text.text.trim().to_owned(), Some(start_s)));
                 }
                 Ok(_) => {}
                 Err(e) => {
@@ -3300,12 +3372,17 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         }
     }
 
+    /// Commit one indexed batch to all side planes. 8 lanes ride one flush
+    /// so they commit atomically per pass; the argument list is a fixed
+    /// lane roster, not a growing signature.
+    #[allow(clippy::too_many_arguments)]
     fn flush(
         &self,
         obj_ops: &mut Vec<IndexOp>,
         content_ops: &mut Vec<IndexOp>,
         state_rows: &mut Vec<(Vec<u8>, Vec<u8>)>,
         text_ops: &mut Vec<(ContentId, TextOutcome)>,
+        timeline_ops: &mut Vec<(ContentId, TextOutcome)>,
         concept_rows: &mut Vec<(u64, Vec<ps_concepts::ConceptHit>)>,
         group_deltas: &mut Vec<crate::content_group::GroupDelta>,
     ) -> Result<(), String> {
@@ -3323,6 +3400,24 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 TextOutcome::Remove => {
                     if let Err(e) = self.textstore.delete(id) {
                         tracing::debug!(content = %id.0, error = %e, "textstore delete skipped");
+                    }
+                }
+                TextOutcome::Nothing => {}
+            }
+        }
+        // doc §40.2 timeline sidecar: follows the same bounded write path
+        // as the TextStore bodies — Put/Remove/Nothing with degrade-only
+        // failures.
+        for (id, outcome) in timeline_ops.drain(..) {
+            match outcome {
+                TextOutcome::Put(bytes) => {
+                    if let Err(e) = self.timeline.put(id, &bytes) {
+                        tracing::debug!(content = %id.0, error = %e, "timeline put skipped");
+                    }
+                }
+                TextOutcome::Remove => {
+                    if let Err(e) = self.timeline.delete(id) {
+                        tracing::debug!(content = %id.0, error = %e, "timeline delete skipped");
                     }
                 }
                 TextOutcome::Nothing => {}
@@ -3397,6 +3492,16 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         content = %plan.object_id,
                         error = %e,
                         "textstore delete skipped"
+                    );
+                }
+                // doc §40.2: the timeline sidecar shares the object
+                // lifecycle — a deleted media file must not keep queryable
+                // scene timestamps.
+                if let Err(e) = self.timeline.delete(ContentId(plan.object_id)) {
+                    tracing::debug!(
+                        content = %plan.object_id,
+                        error = %e,
+                        "timeline delete skipped"
                     );
                 }
                 // Vector rows share the object lifecycle (BGE text rows
@@ -3751,15 +3856,17 @@ mod tests {
             LaneSeg {
                 section: String::new(),
                 text: "月亮很圆".to_owned(),
+                start_s: None,
                 origin: SegmentOrigin::Ocr,
             },
             LaneSeg {
                 section: String::new(),
                 text: "person 人 0.87".to_owned(),
+                start_s: None,
                 origin: SegmentOrigin::Text,
             },
         ];
-        let (_, ops, _, _, _) = indexer.segment_docs_tail(
+        let (_, ops, _, _, _, _) = indexer.segment_docs_tail(
             &plan,
             &object_doc,
             &mut content_ops,
@@ -3793,6 +3900,92 @@ mod tests {
             "{:?}",
             seg1.fields
         );
+    }
+
+    #[test]
+    fn segment_docs_tail_mints_timeline_block_for_timed_segments() {
+        let root = tmp_dir("ps-engine", "seg-tail-timeline");
+        let indexer = make_indexer("seg-tail-timeline", &root);
+        let plan = PlanUpsert {
+            path: root.join("movie.mkv"),
+            object_id: 4242,
+            size: 0,
+            mtime_ms: 0,
+            old: None,
+        };
+        let mut object_fields = HashMap::with_capacity(4);
+        object_fields.insert(LexicalField::Name, "movie.mkv".to_owned());
+        object_fields.insert(LexicalField::Path, "D:/p/movie.mkv".to_owned());
+        object_fields.insert(LexicalField::Extension, "mkv".to_owned());
+        object_fields.insert(LexicalField::Body, String::new());
+        let object_doc = SearchDoc {
+            object_id: ObjectId(plan.object_id),
+            parent_object_id: None,
+            fields: object_fields,
+        };
+        let metadata = |seg_count: u32| FileRecord {
+            size: 0,
+            mtime_ms: 0,
+            content_ver: STATE_VERSION,
+            parser_ver: PARSER_VERSION,
+            seg_count,
+        };
+        let segments = vec![
+            LaneSeg {
+                section: "scene-1".into(),
+                text: "act one dialogue".into(),
+                start_s: Some(42),
+                origin: SegmentOrigin::Text,
+            },
+            LaneSeg {
+                section: String::new(),
+                text: "untimed ocr crop".into(),
+                start_s: None,
+                origin: SegmentOrigin::Ocr,
+            },
+            LaneSeg {
+                section: "scene-2".into(),
+                text: "act two dialogue".into(),
+                start_s: Some(1_337),
+                origin: SegmentOrigin::Text,
+            },
+        ];
+        let (_, ops, _, _, _, timeline) = indexer.segment_docs_tail(
+            &plan,
+            &object_doc,
+            &mut Vec::new(),
+            &metadata,
+            0,
+            &segments,
+            None,
+        );
+        assert_eq!(ops.len(), 3, "{ops:?}");
+        let block = timeline.expect("timed segments mint a block");
+        let rows = crate::timeline::decode(&block).expect("block decodes");
+        assert_eq!(rows.len(), 2, "untimed segments excluded: {rows:?}");
+        assert_eq!(rows[0].seg_id, seg_doc_id(plan.object_id, 0));
+        assert_eq!(rows[0].start_s, 42);
+        assert_eq!(rows[0].label, "scene-1");
+        assert_eq!(rows[1].seg_id, seg_doc_id(plan.object_id, 2));
+        assert_eq!(rows[1].start_s, 1_337);
+        assert_eq!(rows[1].text, "act two dialogue");
+        // An untimed lane alone mints nothing.
+        let untimed = vec![LaneSeg {
+            section: String::new(),
+            text: "plain text".into(),
+            start_s: None,
+            origin: SegmentOrigin::Text,
+        }];
+        let (_, _, _, _, _, timeline) = indexer.segment_docs_tail(
+            &plan,
+            &object_doc,
+            &mut Vec::new(),
+            &metadata,
+            0,
+            &untimed,
+            None,
+        );
+        assert!(timeline.is_none(), "no timed lanes, no block");
     }
 
     fn make_indexer(name: &str, root: &Path) -> Indexer<ObjBackend, ContentBackend> {
@@ -3833,6 +4026,8 @@ mod tests {
         let dir = tmp_dir("ps-engine", name);
         let textstore: Arc<dyn TextStore> =
             Arc::new(FileTextStore::open(dir.join("textstore"), 64 * 1024 * 1024).expect("ts"));
+        let timeline: Arc<dyn TextStore> =
+            Arc::new(FileTextStore::open(dir.join("timeline"), 64 * 1024 * 1024).expect("tl"));
         Indexer::new(
             1,
             root.to_path_buf(),
@@ -3840,6 +4035,7 @@ mod tests {
             Arc::new(ContentBackend::open(Path::new(":memory:")).expect("content backend")),
             state,
             textstore,
+            timeline,
             config,
             None,
             None,
@@ -3897,6 +4093,8 @@ mod tests {
         let store = open_state_store(StateBackend::Redb, &dir).expect("state");
         let textstore: Arc<dyn TextStore> =
             Arc::new(FileTextStore::open(dir.join("textstore"), 64 * 1024 * 1024).expect("ts"));
+        let timeline: Arc<dyn TextStore> =
+            Arc::new(ps_search::InMemoryTextStore::new(64 * 1024 * 1024));
         let plane = crate::SpeechPlane {
             vad: std::sync::Mutex::new(Box::new(FakeVad { segs: vad })),
             asr,
@@ -3908,6 +4106,7 @@ mod tests {
             Arc::new(ContentBackend::open(Path::new(":memory:")).expect("content backend")),
             Arc::from(store),
             textstore,
+            timeline,
             IndexerConfig {
                 debounce_quiet: std::time::Duration::from_millis(50),
                 debounce_max: std::time::Duration::from_millis(200),
@@ -4000,6 +4199,8 @@ mod tests {
         let store = open_state_store(StateBackend::Redb, &dir).expect("state store opens");
         let textstore: Arc<dyn TextStore> =
             Arc::new(FileTextStore::open(dir.join("textstore"), 64 * 1024 * 1024).expect("ts"));
+        let timeline: Arc<dyn TextStore> =
+            Arc::new(ps_search::InMemoryTextStore::new(64 * 1024 * 1024));
         let indexer = Indexer::new(
             1,
             root.to_path_buf(),
@@ -4007,6 +4208,7 @@ mod tests {
             Arc::new(CountingBackend::new(std::sync::Arc::clone(&content_calls))),
             Arc::from(store),
             textstore,
+            timeline,
             IndexerConfig {
                 debounce_quiet: std::time::Duration::from_millis(50),
                 debounce_max: std::time::Duration::from_millis(200),
@@ -4096,6 +4298,8 @@ mod tests {
         let store = open_state_store(StateBackend::Redb, &dir).expect("state store opens");
         let textstore: Arc<dyn TextStore> =
             Arc::new(FileTextStore::open(dir.join("textstore"), 64 * 1024 * 1024).expect("ts"));
+        let timeline: Arc<dyn TextStore> =
+            Arc::new(ps_search::InMemoryTextStore::new(64 * 1024 * 1024));
         let indexer = Indexer::new(
             1,
             root.to_path_buf(),
@@ -4103,6 +4307,7 @@ mod tests {
             Arc::new(CountingBackend::new(std::sync::Arc::clone(&content_calls))),
             Arc::from(store),
             textstore,
+            timeline,
             IndexerConfig {
                 debounce_quiet: std::time::Duration::from_millis(50),
                 debounce_max: std::time::Duration::from_millis(200),
@@ -5248,6 +5453,8 @@ mod tests {
         let dir = tmp_dir("ps-engine-content-group", name);
         let textstore: Arc<dyn TextStore> =
             Arc::new(FileTextStore::open(dir.join("textstore"), 64 * 1024 * 1024).expect("ts"));
+        let timeline: Arc<dyn TextStore> =
+            Arc::new(ps_search::InMemoryTextStore::new(64 * 1024 * 1024));
         Indexer::new(
             root_id,
             root.to_path_buf(),
@@ -5255,6 +5462,7 @@ mod tests {
             Arc::new(ContentBackend::open(Path::new(":memory:")).expect("content backend")),
             state,
             textstore,
+            timeline,
             IndexerConfig {
                 debounce_quiet: std::time::Duration::from_millis(50),
                 debounce_max: std::time::Duration::from_millis(200),
@@ -6120,6 +6328,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             Arc::new(
                 FileTextStore::open(dir.join("textstore"), 64 * 1024 * 1024).expect("textstore"),
             ),
+            Arc::new(ps_search::InMemoryTextStore::new(64 * 1024 * 1024)),
             IndexerConfig {
                 debounce_quiet: std::time::Duration::from_millis(50),
                 debounce_max: std::time::Duration::from_millis(200),
@@ -7100,6 +7309,8 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         let store = open_state_store(StateBackend::Redb, &dir).expect("state");
         let textstore: Arc<dyn TextStore> =
             Arc::new(FileTextStore::open(dir.join("textstore"), 64 * 1024 * 1024).expect("ts"));
+        let timeline: Arc<dyn TextStore> =
+            Arc::new(ps_search::InMemoryTextStore::new(64 * 1024 * 1024));
         let indexer = Indexer::new(
             1,
             root.to_path_buf(),
@@ -7107,6 +7318,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             Arc::new(ContentBackend::open(Path::new(":memory:")).expect("content")),
             Arc::from(store),
             textstore,
+            timeline,
             IndexerConfig {
                 debounce_quiet: std::time::Duration::from_millis(50),
                 debounce_max: std::time::Duration::from_millis(200),
@@ -7712,6 +7924,8 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         let textstore: Arc<dyn TextStore> = Arc::new(
             FileTextStore::open(dir_store.join("textstore"), 64 * 1024 * 1024).expect("ts"),
         );
+        let timeline: Arc<dyn TextStore> =
+            Arc::new(ps_search::InMemoryTextStore::new(64 * 1024 * 1024));
         let indexer = Indexer::new(
             1,
             dir.clone(),
@@ -7719,6 +7933,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             Arc::new(ContentBackend::open(Path::new(":memory:")).expect("content")),
             Arc::from(store),
             textstore,
+            timeline,
             IndexerConfig {
                 debounce_quiet: std::time::Duration::from_millis(50),
                 debounce_max: std::time::Duration::from_millis(200),
@@ -7762,6 +7977,8 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         let store = open_state_store(StateBackend::Redb, &dir).expect("state");
         let textstore: Arc<dyn TextStore> =
             Arc::new(FileTextStore::open(dir.join("textstore"), 64 * 1024 * 1024).expect("ts"));
+        let timeline: Arc<dyn TextStore> =
+            Arc::new(ps_search::InMemoryTextStore::new(64 * 1024 * 1024));
         let plref = Arc::clone(&plane);
         let indexer = Indexer::new(
             1,
@@ -7770,6 +7987,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             Arc::new(ContentBackend::open(Path::new(":memory:")).expect("content backend")),
             Arc::from(store),
             textstore,
+            timeline,
             IndexerConfig {
                 debounce_quiet: std::time::Duration::from_millis(50),
                 debounce_max: std::time::Duration::from_millis(200),
@@ -7942,6 +8160,8 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         let store = open_state_store(StateBackend::Redb, &dir).expect("state");
         let textstore: Arc<dyn TextStore> =
             Arc::new(FileTextStore::open(dir.join("textstore"), 64 * 1024 * 1024).expect("ts"));
+        let timeline: Arc<dyn TextStore> =
+            Arc::new(ps_search::InMemoryTextStore::new(64 * 1024 * 1024));
         let indexer = Indexer::new(
             1,
             root.clone(),
@@ -7949,6 +8169,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             Arc::new(ContentBackend::open(Path::new(":memory:")).expect("content backend")),
             Arc::from(store),
             textstore,
+            timeline,
             IndexerConfig::default(),
             None,
             Some(plane),
@@ -8012,6 +8233,8 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         let store = open_state_store(StateBackend::Redb, &dir).expect("state");
         let textstore: Arc<dyn TextStore> =
             Arc::new(FileTextStore::open(dir.join("textstore"), 64 * 1024 * 1024).expect("ts"));
+        let timeline: Arc<dyn TextStore> =
+            Arc::new(ps_search::InMemoryTextStore::new(64 * 1024 * 1024));
         let indexer = Indexer::new(
             1,
             root.clone(),
@@ -8019,6 +8242,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             Arc::new(ContentBackend::open(Path::new(":memory:")).expect("content backend")),
             Arc::from(store),
             textstore,
+            timeline,
             IndexerConfig::default(),
             None,
             Some(plane),
@@ -8082,6 +8306,8 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             let store = open_state_store(StateBackend::Redb, &dir).expect("state");
             let textstore: Arc<dyn TextStore> =
                 Arc::new(FileTextStore::open(dir.join("textstore"), 64 * 1024 * 1024).expect("ts"));
+            let timeline: Arc<dyn TextStore> =
+                Arc::new(ps_search::InMemoryTextStore::new(64 * 1024 * 1024));
             Indexer::new(
                 1,
                 root.to_path_buf(),
@@ -8089,6 +8315,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
                 Arc::new(ContentBackend::open(Path::new(":memory:")).expect("content backend")),
                 Arc::from(store),
                 textstore,
+                timeline,
                 IndexerConfig::default(),
                 None,
                 Some(std::sync::Arc::clone(&plane)),
@@ -8167,6 +8394,8 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         let store = open_state_store(StateBackend::Redb, &dir).expect("state");
         let textstore: Arc<dyn TextStore> =
             Arc::new(FileTextStore::open(dir.join("textstore"), 64 * 1024 * 1024).expect("ts"));
+        let timeline: Arc<dyn TextStore> =
+            Arc::new(ps_search::InMemoryTextStore::new(64 * 1024 * 1024));
         let indexer = Indexer::new(
             1,
             root.clone(),
@@ -8174,6 +8403,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             Arc::new(ContentBackend::open(Path::new(":memory:")).expect("content backend")),
             Arc::from(store),
             textstore,
+            timeline,
             IndexerConfig::default(),
             None,
             Some(plane),

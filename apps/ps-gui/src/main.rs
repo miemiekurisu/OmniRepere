@@ -3474,7 +3474,13 @@ impl App {
             return;
         };
         let path = PathBuf::from(&hit.path);
-        match shell::open(&path) {
+        // doc §40.3: a timed video hit opens straight at its best-match
+        // timestamp when the default player supports seeking.
+        let secs = hit
+            .evidence
+            .as_ref()
+            .and_then(|evidence| evidence.best_ts_secs);
+        match shell::open_at(&path, secs) {
             Ok(()) => self.status_text = format!("已打开: {}", hit.name),
             Err(e) => self.error_line = Some(format!("打开失败: {e}")),
         }
@@ -3725,8 +3731,20 @@ impl App {
         // updates the local history so the launcher can surface it next time.
         self.recent.record_file(path, name, "file");
         self.persist_recent();
-        match shell::open(std::path::Path::new(path)) {
+        match shell::open_at(std::path::Path::new(path), None) {
             Ok(()) => self.status_text = format!("已打开: {name}"),
+            Err(err) => self.error_line = Some(format!("打开失败: {err}")),
+        }
+    }
+
+    /// doc §40.3 Segment Jump: opens the file with the default player and
+    /// seeks to `secs` when the platform player supports it (best-effort —
+    /// an unknown player degrades to a plain open).
+    fn open_target_at(&mut self, path: &str, name: &str, secs: u32) {
+        self.recent.record_file(path, name, "file");
+        self.persist_recent();
+        match shell::open_at(std::path::Path::new(path), Some(secs)) {
+            Ok(()) => self.status_text = format!("已打开并跳转: {name}"),
             Err(err) => self.error_line = Some(format!("打开失败: {err}")),
         }
     }
@@ -6463,6 +6481,50 @@ impl App {
                         .color(ui.visuals().weak_text_color()),
                     );
                 }
+                // doc §40.2/§40.3: a timed video hit lists its matched
+                // scenes (the row aggregate only shows the count) and can
+                // jump straight to the best-match timestamp.
+                if !evidence.scenes.is_empty() {
+                    ui.add_space(6.0);
+                    if let Some(best) = evidence.best_ts_secs {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("最佳命中 {}", views::format_ts(best)))
+                                    .strong()
+                                    .size(12.5),
+                            );
+                            if ui
+                                .button(format!("▶ 跳转到 {}", views::format_ts(best)))
+                                .clicked()
+                            {
+                                self.open_target_at(&item.path, &item.name, best);
+                            }
+                        });
+                    }
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(format!("{} 个相关场景", evidence.scenes.len()))
+                            .size(12.0)
+                            .color(ui.visuals().strong_text_color()),
+                    );
+                    for scene in evidence.scenes.iter() {
+                        let mut scene_line = views::format_ts(scene.start_s);
+                        if !scene.label.is_empty() {
+                            scene_line.push_str(&format!(" · {}", scene.label));
+                        }
+                        if !scene.text.is_empty() {
+                            scene_line.push_str(&format!(
+                                " — {}",
+                                views::truncate_ellipsis(&scene.text, 60)
+                            ));
+                        }
+                        ui.label(
+                            egui::RichText::new(scene_line)
+                                .size(11.5)
+                                .color(ui.visuals().weak_text_color()),
+                        );
+                    }
+                }
             }
             None => {
                 ui.label(
@@ -7731,6 +7793,7 @@ mod tests {
                 kind: kind.into(),
                 snippet: String::new(),
                 extra_matches: 0,
+                ..Default::default()
             })
         }
         // Longer sidecar (new daemon) than hits: extra evidence ignored.

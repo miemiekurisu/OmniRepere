@@ -21,8 +21,8 @@ use ps_ipc::{
 use ps_model::TextEmbedder as _;
 use ps_search::backend::{FieldFilter, MAX_BATCH_OPS};
 use ps_search::{
-    FileTextStore, IndexOp, LexicalField, LexicalRequest, LexicalTopK, ObjectId, QueryCoordinator,
-    QueryGovernor, SearchBackend, SearchDoc, TantivyBackend, TextStore,
+    ContentId, FileTextStore, IndexOp, LexicalField, LexicalRequest, LexicalTopK, ObjectId,
+    QueryCoordinator, QueryGovernor, SearchBackend, SearchDoc, TantivyBackend, TextStore,
 };
 
 pub mod content;
@@ -32,6 +32,7 @@ pub mod dupplane;
 pub mod ebook;
 pub mod heavy;
 pub mod hierarchy;
+mod timeline;
 
 /// ADR-HEAVY-001 heavy-lane constants (§9.1 bounded queue + §49 worker).
 /// Cap sized for a 100k-file storm of photos: 4096 coalesced entries at
@@ -95,6 +96,12 @@ pub fn indexd_endpoint() -> String {
 /// Hard TextStore budget, shared across every root (doc §37/§52). Bodies
 /// beyond budget are still token-searchable in the inverted index.
 const TEXTSTORE_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
+/// doc §40.2 timeline sidecar budget: bounded, much smaller than the body
+/// store — one compact block per timed media object (≤ 1 MiB; a two-hour
+/// movie's subtitle scenes are typically 20–150 KiB). 128 MiB covers a
+/// multi-thousand-video library on disk; at the cap the indexer degrades
+/// new timeline writes honestly (block skipped, row still searchable).
+const TIMELINE_BUDGET_BYTES: u64 = 128 * 1024 * 1024;
 /// Per-root pump batch ceiling (events moved per wakeup).
 const PUMP_BATCH: usize = 256;
 /// Pump flush cadence when the queue is quiet: bounded idle wakeups keep
@@ -899,6 +906,9 @@ pub struct Engine {
     business_path: PathBuf,
     state: Arc<dyn ps_engine_state::EngineStateStore>,
     textstore: Arc<dyn TextStore>,
+    /// doc §40.2: per-media-object timeline sidecar, shared with indexers
+    /// so query-time evidence can read what ingest wrote.
+    timeline: Arc<dyn TextStore>,
     /// Per-root runtime registry; mutated by register/unregister, read by
     /// status handlers and the index-service tick.
     indexers: Mutex<HashMap<u64, RootRuntime>>,
@@ -1457,6 +1467,12 @@ struct HitEvidence {
     fields: Vec<LexicalField>,
     /// Other content segments of the same object that also matched.
     extra_matches: u32,
+    /// Content-segment ids that matched indexed TEXT on this object
+    /// (front-most first, capped by [`TIMELINE_SCENE_IDS_MAX`]). Used to
+    /// resolve the doc §40.2 timeline: the front-most id yields
+    /// `best_ts_secs`, the rest the matched-scene list. Empty for
+    /// object-plane-only and untimed hits.
+    timeline_seg_ids: Vec<u64>,
 }
 
 impl HitEvidence {
@@ -1474,7 +1490,13 @@ impl HitEvidence {
     /// lives under that key. Name/path-only sibling hits are not separate
     /// textual matches (doc §32 "另有 N 处匹配" describes other places the
     /// text matched).
-    fn merge_content(&mut self, snippet_key: u64, matched: &[LexicalField], text_match_count: u32) {
+    fn merge_content(
+        &mut self,
+        snippet_key: u64,
+        matched: &[LexicalField],
+        text_match_count: u32,
+        seg_ids: Vec<u64>,
+    ) {
         self.snippet_key = Some(snippet_key);
         for field in matched {
             self.push_field(*field);
@@ -1489,6 +1511,8 @@ impl HitEvidence {
                 .extra_matches
                 .saturating_add(text_match_count.saturating_sub(1));
         }
+        self.timeline_seg_ids.extend(seg_ids);
+        self.timeline_seg_ids.truncate(TIMELINE_SCENE_IDS_MAX);
     }
 
     fn push_field(&mut self, field: LexicalField) {
@@ -1515,6 +1539,10 @@ struct ContentFoldRow {
     /// that deserves a "另有 N 处匹配" line (doc §32). Sibling segments that
     /// only matched the stored name/path are not separate textual matches.
     text_match_count: u32,
+    /// Matched content-segment ids (front-most first, capped) — the doc
+    /// §40.2 scene list + best timestamp resolve through the timeline
+    /// sidecar.
+    seg_ids: Vec<u64>,
 }
 
 /// Display priority for evidence kinds: the most explanatory field wins
@@ -1532,6 +1560,9 @@ fn evidence_priority(field: LexicalField) -> u8 {
 
 /// Hard cap on tracked matched fields per hit (today 5 field kinds).
 const MAX_EVIDENCE_FIELDS: usize = 6;
+/// doc §40.2: cap on matched segment ids carried through the evidence
+/// fold — the timeline lookup never scans more than this many ids.
+const TIMELINE_SCENE_IDS_MAX: usize = 32;
 /// Snippet fetch budget per query (doc §11.2: first-screen rows only).
 const EVIDENCE_SNIPPET_BUDGET: usize = 32;
 /// Total snippet length cap in chars (doc §11.2 example ≈ 120 chars).
@@ -1642,6 +1673,12 @@ impl Engine {
         );
         let textstore: Arc<dyn TextStore> = Arc::new(
             FileTextStore::open(data_dir.join("textstore"), TEXTSTORE_BUDGET_BYTES)
+                .map_err(|e| e.to_string())?,
+        );
+        // doc §40.2: timeline sidecar rides the same store primitive under
+        // its own bounded budget.
+        let timeline: Arc<dyn TextStore> = Arc::new(
+            FileTextStore::open(data_dir.join("timeline"), TIMELINE_BUDGET_BYTES)
                 .map_err(|e| e.to_string())?,
         );
         // Vector plane: model artifacts under $PS_MODEL_DIR or data_dir/model.
@@ -1758,6 +1795,7 @@ impl Engine {
             dup_next: AtomicU64::new(dup_seed),
             state,
             textstore,
+            timeline,
             indexers: Mutex::new(HashMap::new()),
             paused: AtomicBool::new(false),
             vectors,
@@ -1934,6 +1972,15 @@ impl Engine {
                 Ok(store) => Arc::new(store),
                 Err(e) => {
                     eprintln!("warn: textstore open failed: {e}; evidence snippets unavailable");
+                    Arc::new(ps_search::InMemoryTextStore::new(1))
+                }
+            },
+            timeline: match ps_search::FileTextStore::open_read_only(data_dir.join("timeline")) {
+                Ok(store) => Arc::new(store),
+                Err(e) => {
+                    eprintln!(
+                        "warn: timeline open failed: {e}; video scene timestamps unavailable"
+                    );
                     Arc::new(ps_search::InMemoryTextStore::new(1))
                 }
             },
@@ -3136,6 +3183,7 @@ impl Engine {
                     fields: hit.matched.clone(),
                     match_count: 0,
                     text_match_count: 0,
+                    seg_ids: Vec::new(),
                 });
             row.match_count = row.match_count.saturating_add(1);
             if hit.matched.iter().any(|f| {
@@ -3145,6 +3193,12 @@ impl Engine {
                 )
             }) {
                 row.text_match_count = row.text_match_count.saturating_add(1);
+                // doc §40.2: keep the matched segment ids (front-most
+                // first, capped) so the timeline sidecar can resolve the
+                // scene timestamps.
+                if row.seg_ids.len() < TIMELINE_SCENE_IDS_MAX {
+                    row.seg_ids.push(hit.object_id.0);
+                }
             }
         }
         for (object_id, row) in content_fold {
@@ -3159,6 +3213,7 @@ impl Engine {
                 object_id,
                 &row.fields,
                 row.text_match_count,
+                row.seg_ids,
             );
         }
         let mut merged: Vec<MergedHit> = rrf
@@ -3404,6 +3459,7 @@ impl Engine {
                 kind: ps_ipc::evidence_kind::SEMANTIC.to_owned(),
                 snippet: String::new(),
                 extra_matches: 0,
+                ..Default::default()
             });
         };
         let kind = match primary {
@@ -3426,11 +3482,59 @@ impl Engine {
         } else {
             String::new()
         };
+        // doc §40.2/§40.3: resolve the media timeline for content-matched
+        // hits (one bounded store read per hit, only for rows with matched
+        // segment ids). Absent/corrupt sidecars degrade to no timeline.
+        let (best_ts_secs, scenes) = if evidence.timeline_seg_ids.is_empty() {
+            (None, Vec::new())
+        } else {
+            evidence
+                .snippet_key
+                .map(|parent| self.timeline_for(parent, &evidence.timeline_seg_ids))
+                .unwrap_or((None, Vec::new()))
+        };
         Some(ps_ipc::MatchEvidence {
             kind: kind.to_owned(),
             snippet,
             extra_matches: u16::try_from(evidence.extra_matches).unwrap_or(u16::MAX),
+            best_ts_secs,
+            scenes,
         })
+    }
+
+    /// doc §40.2: one bounded timeline sidecar read for a media object.
+    /// Returns (best timestamp, matched scenes) resolved from the matched
+    /// segment ids — the front-most match's start second is "最佳命中",
+    /// the full matched set becomes the expandable scene list (sorted by
+    /// start, capped by the wire limit). Any store/decode failure degrades
+    /// to no timeline (honest row without timestamps).
+    fn timeline_for(&self, parent: u64, seg_ids: &[u64]) -> (Option<u32>, Vec<ps_ipc::SceneView>) {
+        let Ok(block) = self.timeline.get(ContentId(parent)) else {
+            return (None, Vec::new());
+        };
+        let Ok(rows) = crate::timeline::decode(&block) else {
+            return (None, Vec::new());
+        };
+        let mut matched: Vec<crate::timeline::TimelineRow> = rows
+            .into_iter()
+            .filter(|row| seg_ids.contains(&row.seg_id))
+            .collect();
+        matched.sort_by_key(|row| row.start_s);
+        matched.truncate(ps_ipc::SCENES_PER_EVIDENCE_MAX);
+        let best_ts = matched
+            .iter()
+            .find(|row| row.seg_id == seg_ids[0])
+            .or_else(|| matched.first())
+            .map(|row| row.start_s);
+        let scenes = matched
+            .into_iter()
+            .map(|row| ps_ipc::SceneView {
+                start_s: row.start_s,
+                label: row.label,
+                text: row.text,
+            })
+            .collect();
+        (best_ts, scenes)
     }
 
     /// One bounded TextStore snippet for an object's body: scans the first
@@ -6259,6 +6363,7 @@ impl Engine {
                     self.content.shared(),
                     Arc::clone(&self.state),
                     Arc::clone(&self.textstore),
+                    Arc::clone(&self.timeline),
                     root_config,
                     self.models.clone(),
                     self.speech.as_ref().map(std::sync::Arc::clone),
@@ -6570,6 +6675,7 @@ impl Engine {
             self.content.shared(),
             Arc::clone(&self.state),
             Arc::clone(&self.textstore),
+            Arc::clone(&self.timeline),
             IndexerConfig {
                 content_groups: Some(Arc::clone(&self.content_groups)),
                 ..IndexerConfig::default()
@@ -8032,6 +8138,7 @@ mod tests {
             snippet_key: Some(seg),
             fields: vec![LexicalField::Ocr],
             extra_matches: 2,
+            timeline_seg_ids: Vec::new(),
         };
         let mut budget = EVIDENCE_SNIPPET_BUDGET;
         let wire = engine
@@ -8058,6 +8165,7 @@ mod tests {
             snippet_key: Some(seg),
             fields: vec![LexicalField::Body],
             extra_matches: 0,
+            timeline_seg_ids: Vec::new(),
         };
         // Budget already spent: kind stays honest, snippet degrades to empty,
         // and the budget is never decremented below zero.
@@ -8083,6 +8191,7 @@ mod tests {
             snippet_key: Some(seg),
             fields: vec![LexicalField::Body],
             extra_matches: 0,
+            timeline_seg_ids: Vec::new(),
         };
         let mut budget = EVIDENCE_SNIPPET_BUDGET;
         let wire = engine
@@ -8095,6 +8204,7 @@ mod tests {
             snippet_key: Some(0xDEADBEEFu64),
             fields: vec![LexicalField::Body],
             extra_matches: 0,
+            timeline_seg_ids: Vec::new(),
         };
         let mut budget = EVIDENCE_SNIPPET_BUDGET;
         let wire = engine
@@ -8112,6 +8222,7 @@ mod tests {
             snippet_key: None,
             fields: vec![LexicalField::Name],
             extra_matches: u32::MAX,
+            timeline_seg_ids: Vec::new(),
         };
         let wire = engine
             .evidence_for(&saturated, false, "x", &mut budget)
@@ -8126,7 +8237,7 @@ mod tests {
         // becomes the primary kind (doc §32).
         let mut evidence = HitEvidence::default();
         evidence.merge_object(&[LexicalField::Name, LexicalField::Extension]);
-        evidence.merge_content(7, &[LexicalField::Body], 1);
+        evidence.merge_content(7, &[LexicalField::Body], 1, vec![]);
         assert_eq!(
             evidence.fields,
             vec![
@@ -8141,12 +8252,12 @@ mod tests {
         assert_eq!(evidence.extra_matches, 0, "single text hit, no extras");
         // Name/path-only sibling hits must NOT inflate "另有 N 处匹配".
         let mut name_siblings = HitEvidence::default();
-        name_siblings.merge_content(8, &[LexicalField::Body], 1);
+        name_siblings.merge_content(8, &[LexicalField::Body], 1, vec![]);
         name_siblings.merge_object(&[LexicalField::Name]);
         assert_eq!(name_siblings.extra_matches, 0, "{name_siblings:?}");
         // Three sibling text hits -> "另有 2 处匹配".
         let mut text_siblings = HitEvidence::default();
-        text_siblings.merge_content(9, &[LexicalField::Section], 3);
+        text_siblings.merge_content(9, &[LexicalField::Section], 3, vec![]);
         assert_eq!(text_siblings.extra_matches, 2, "{text_siblings:?}");
         // push_field dedupes and stays within the hard cap.
         let mut capped = HitEvidence::default();
@@ -8161,6 +8272,92 @@ mod tests {
             capped.push_field(field);
         }
         assert_eq!(capped.fields.len(), 5, "{:?}", capped.fields);
+    }
+
+    #[test]
+    fn evidence_for_resolves_timeline_best_ts_and_scenes() {
+        let engine = make_engine("evidence-timeline");
+        let parent = 0xA11CEu64;
+        let block = crate::timeline::encode(&[
+            crate::timeline::TimelineRow {
+                seg_id: 5_001,
+                start_s: 78,
+                label: "scene-1".into(),
+                text: "act one dialogue".into(),
+            },
+            crate::timeline::TimelineRow {
+                seg_id: 5_003,
+                start_s: 3_340,
+                label: "scene-3".into(),
+                text: "act three dialogue".into(),
+            },
+            crate::timeline::TimelineRow {
+                seg_id: 5_002,
+                start_s: 1_020,
+                label: "scene-2".into(),
+                text: "act two dialogue".into(),
+            },
+        ]);
+        engine
+            .timeline
+            .put(ps_search::ContentId(parent), &block)
+            .expect("timeline put");
+        let evidence = HitEvidence {
+            snippet_key: Some(parent),
+            fields: vec![LexicalField::Body],
+            extra_matches: 2,
+            timeline_seg_ids: vec![5_002, 5_001, 5_003],
+        };
+        let mut budget = EVIDENCE_SNIPPET_BUDGET;
+        let wire = engine
+            .evidence_for(&evidence, false, "act", &mut budget)
+            .expect("body evidence present");
+        // Front-most matched segment (5_002, start 1_020s) is 最佳命中.
+        assert_eq!(wire.best_ts_secs, Some(1_020), "{wire:?}");
+        let starts: Vec<u32> = wire.scenes.iter().map(|s| s.start_s).collect();
+        assert_eq!(
+            starts,
+            vec![78, 1_020, 3_340],
+            "scenes sorted by start: {wire:?}"
+        );
+        assert_eq!(wire.scenes[0].label, "scene-1", "{wire:?}");
+        assert_eq!(wire.scenes[2].text, "act three dialogue", "{wire:?}");
+        assert!(wire.scenes.len() <= ps_ipc::SCENES_PER_EVIDENCE_MAX);
+        // Untimed (no matched segment ids) hits carry no timeline.
+        let plain = HitEvidence {
+            snippet_key: Some(parent),
+            fields: vec![LexicalField::Name],
+            extra_matches: 0,
+            timeline_seg_ids: Vec::new(),
+        };
+        let mut budget = EVIDENCE_SNIPPET_BUDGET;
+        let wire = engine
+            .evidence_for(&plain, false, "act", &mut budget)
+            .expect("name evidence present");
+        assert_eq!(wire.best_ts_secs, None, "{wire:?}");
+        assert!(wire.scenes.is_empty(), "{wire:?}");
+    }
+
+    #[test]
+    fn evidence_timeline_corrupt_block_degrades_honestly() {
+        let engine = make_engine("evidence-timeline-corrupt");
+        let parent = 0xB0B0u64;
+        engine
+            .timeline
+            .put(ps_search::ContentId(parent), &[0xde, 0xad, 0xbe, 0xef])
+            .expect("put");
+        let evidence = HitEvidence {
+            snippet_key: Some(parent),
+            fields: vec![LexicalField::Body],
+            extra_matches: 0,
+            timeline_seg_ids: vec![1],
+        };
+        let mut budget = EVIDENCE_SNIPPET_BUDGET;
+        let wire = engine
+            .evidence_for(&evidence, false, "x", &mut budget)
+            .expect("body evidence present");
+        assert_eq!(wire.best_ts_secs, None, "corrupt block degrades: {wire:?}");
+        assert!(wire.scenes.is_empty(), "{wire:?}");
     }
 
     #[test]

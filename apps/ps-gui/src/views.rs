@@ -159,6 +159,27 @@ pub fn evidence_line(evidence: &ps_ipc::MatchEvidence, max_chars: usize) -> Stri
     truncate_ellipsis(&line, max_chars)
 }
 
+/// Seconds → "HH:MM:SS" media-timeline clock (doc §40.2). Hours grow
+/// unbounded (u32 covers ~49 days of media). Pure, locale-free.
+pub fn format_ts(secs: u32) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+/// doc §40.2 default-aggregate line for a timed video hit:
+/// "01:42:16 · 3 个相关场景". `None` when the hit carries no media
+/// timeline, so the row falls back to its location line.
+pub fn timeline_aggregate(evidence: &ps_ipc::MatchEvidence) -> Option<String> {
+    let best = evidence.best_ts_secs?;
+    Some(format!(
+        "{} · {} 个相关场景",
+        format_ts(best),
+        evidence.scenes.len()
+    ))
+}
+
 /// Human bytes ("2.8 MB", "512 B"). Bounded precision, no locale.
 pub fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
@@ -325,8 +346,14 @@ pub fn result_row(
             );
         }
     }
-    // Line 3: location (doc §11.3), always at the same baseline.
-    let line3 = path_ellipsis_middle(&hit.path, 90);
+    // Line 3: doc §40.2 — a timed video hit shows the timeline aggregate
+    // ("01:42:16 · 3 个相关场景") instead of the location line; everything
+    // else keeps the path (doc §11.3), always at the same baseline.
+    let line3 = hit
+        .evidence
+        .as_ref()
+        .and_then(timeline_aggregate)
+        .unwrap_or_else(|| path_ellipsis_middle(&hit.path, 90));
     clipped.text(
         egui::pos2(text_left, rect.top() + 47.0),
         egui::Align2::LEFT_TOP,
@@ -924,6 +951,7 @@ mod tests {
             kind: ps_ipc::evidence_kind::BODY.into(),
             snippet: "年度项目超过250个，追回金额超过65万元。".into(),
             extra_matches: 3,
+            ..Default::default()
         };
         let line = evidence_line(&body, 200);
         assert!(line.starts_with("[正文] "));
@@ -934,6 +962,7 @@ mod tests {
             kind: ps_ipc::evidence_kind::NAME.into(),
             snippet: String::new(),
             extra_matches: 0,
+            ..Default::default()
         };
         assert_eq!(evidence_line(&bare, 200), "[文件名]");
         // narrow cap applies
@@ -943,8 +972,67 @@ mod tests {
             kind: "future".into(),
             snippet: "x".into(),
             extra_matches: 0,
+            ..Default::default()
         };
         assert_eq!(evidence_line(&unknown, 200), "[匹配] x");
+    }
+
+    #[test]
+    fn format_ts_formats_media_clock() {
+        assert_eq!(format_ts(0), "00:00:00");
+        assert_eq!(format_ts(59), "00:00:59");
+        assert_eq!(format_ts(60), "00:01:00");
+        assert_eq!(format_ts(3_599), "00:59:59");
+        assert_eq!(format_ts(3_600), "01:00:00");
+        assert_eq!(format_ts(5_102), "01:25:02");
+        assert_eq!(format_ts(86_400 * 9), "216:00:00");
+    }
+
+    #[test]
+    fn timeline_aggregate_renders_best_ts_and_scene_count() {
+        let timed = ps_ipc::MatchEvidence {
+            kind: ps_ipc::evidence_kind::BODY.into(),
+            snippet: "追上那辆摩托".into(),
+            extra_matches: 0,
+            best_ts_secs: Some(5_102),
+            scenes: vec![
+                ps_ipc::SceneView {
+                    start_s: 5_102,
+                    label: "scene-3".into(),
+                    text: String::new(),
+                },
+                ps_ipc::SceneView {
+                    start_s: 6_001,
+                    label: "scene-4".into(),
+                    text: String::new(),
+                },
+                ps_ipc::SceneView {
+                    start_s: 7_220,
+                    label: String::new(),
+                    text: String::new(),
+                },
+            ],
+        };
+        assert_eq!(
+            timeline_aggregate(&timed).as_deref(),
+            Some("01:25:02 · 3 个相关场景")
+        );
+        // Untimed hits (and hits without scenes) render no aggregate line.
+        let untimed = ps_ipc::MatchEvidence {
+            best_ts_secs: None,
+            scenes: Vec::new(),
+            ..Default::default()
+        };
+        assert_eq!(timeline_aggregate(&untimed), None);
+        let no_scenes = ps_ipc::MatchEvidence {
+            best_ts_secs: Some(9),
+            scenes: Vec::new(),
+            ..Default::default()
+        };
+        assert_eq!(
+            timeline_aggregate(&no_scenes).as_deref(),
+            Some("00:00:09 · 0 个相关场景")
+        );
     }
 
     #[test]
