@@ -2001,7 +2001,10 @@ impl App {
             eprintln!("ps-gui: {warning}");
         }
         // §28 first-run state: derived before `settings` moves into the App.
-        let onboarding = !settings.onboarding_done;
+        // Smoke runs stay deterministic — they measure the launcher geometry
+        // and never touch the user's real settings, so the onboarding window
+        // is skipped there without persisting anything.
+        let onboarding = !smoke_mode && !settings.onboarding_done;
         let mut app = Self {
             egui_ctx,
             ipc,
