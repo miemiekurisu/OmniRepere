@@ -4733,6 +4733,18 @@ impl App {
                         self.open_menu_at(origin, Some(path), Some(name));
                     }
                 }
+                views::RowAction::DragOut => {
+                    self.active.note_click();
+                    if let Some((path, _)) = self.row_target(parent, child) {
+                        #[cfg(windows)]
+                        self.drag_out_row(ui, &path);
+                        #[cfg(not(windows))]
+                        {
+                            let _ = path;
+                            Self::end_drag_out(ui.ctx());
+                        }
+                    }
+                }
                 views::RowAction::ChildSelect | views::RowAction::ChildOpen => {
                     let Some(id) = self.row_object_id(parent, child) else {
                         continue;
@@ -4969,6 +4981,14 @@ impl App {
                     if let ZeroQueryRow::File { path, name, .. } = &lines[index].row {
                         let origin = ui.ctx().pointer_hover_pos().unwrap_or(self.menu_pos);
                         self.open_menu_at(origin, Some(path.clone()), Some(name.clone()));
+                    }
+                }
+                views::RowAction::DragOut => {
+                    if let ZeroQueryRow::File { path, .. } = &lines[index].row {
+                        #[cfg(windows)]
+                        self.drag_out_row(ui, path);
+                        #[cfg(not(windows))]
+                        Self::end_drag_out(ui.ctx());
                     }
                 }
                 _ => {}
@@ -5264,6 +5284,14 @@ impl App {
                     if let Some(hit) = self.similar_hit(index) {
                         let origin = ui.ctx().pointer_hover_pos().unwrap_or(self.menu_pos);
                         self.open_menu_at(origin, Some(hit.path.clone()), Some(hit.name.clone()));
+                    }
+                }
+                views::RowAction::DragOut => {
+                    if let Some(path) = self.similar_hit(index).map(|hit| hit.path.clone()) {
+                        #[cfg(windows)]
+                        self.drag_out_row(ui, &path);
+                        #[cfg(not(windows))]
+                        Self::end_drag_out(ui.ctx());
                     }
                 }
                 _ => {}
@@ -5621,6 +5649,28 @@ impl App {
                 top_k: 8,
             },
         );
+    }
+
+    /// §22 MUST drag-out: runs the OLE drag for one row's file on the UI
+    /// thread. `DoDragDrop` blocks the frame but pumps its own message loop,
+    /// so the window stays alive; on return the OS consumed the mouse-up
+    /// that egui never saw, so the pointer state is reset explicitly to
+    /// avoid a stuck drag on the next frame.
+    #[cfg(windows)]
+    fn drag_out_row(&mut self, ui: &egui::Ui, path: &str) {
+        let owner = winapi::own_hwnd_isize();
+        let result = winapi::start_file_drag_out(std::path::Path::new(path), owner);
+        Self::end_drag_out(ui.ctx());
+        if let Err(err) = result {
+            self.error_line = Some(format!("拖出失败: {err}"));
+        }
+    }
+
+    /// Resets egui's pointer state after an OS drag stole the mouse-up (the
+    /// OLE modal loop consumed it, so egui would otherwise think the button
+    /// is still down and keep the row "dragged" forever). Platform-neutral.
+    fn end_drag_out(ctx: &egui::Context) {
+        ctx.input_mut(|i| i.pointer = egui::PointerState::default());
     }
 
     /// Four-tab Inspector (doc §59): Preview / Matches / Info / Related

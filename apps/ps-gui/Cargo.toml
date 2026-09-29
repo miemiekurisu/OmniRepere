@@ -17,6 +17,10 @@ serde.workspace = true
 toml.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+# OLE DoDragDrop drag-out of file results to Explorer/desktop (doc §22).
+# Small (860 SLoC), Apache-2.0 OR MIT, maintained by the Tauri team, uses
+# the raw-window-handle 0.6 already in the tree (drag 2.1.1).
+drag = "2.1.1"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     # timeBeginPeriod/timeEndPeriod: the 1 ms clock the visible launcher holds

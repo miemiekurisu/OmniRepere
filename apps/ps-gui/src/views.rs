@@ -24,6 +24,9 @@ pub enum RowAction {
     ChildSelect,
     ChildOpen,
     ChildContext,
+    /// Primary drag crossed the egui threshold on a file row: start an OS
+    /// drag of the file out of the app (doc §22; Windows OLE DoDragDrop).
+    DragOut,
 }
 
 /// Duplicate-group display state for one parent row.
@@ -391,13 +394,19 @@ pub fn result_row(
     let response = ui.interact(
         rect,
         ui.id().with(("row", hit.object_id)),
-        egui::Sense::click(),
+        egui::Sense::click_and_drag(),
     );
     if chevron_hit {
         return RowOutcome::acting(RowAction::ToggleGroup);
     }
     if response.secondary_clicked() {
         return RowOutcome::acting(RowAction::Context);
+    }
+    // §22 drag-out: egui fires drag_started exactly once, on the frame the
+    // pointer crosses the drag threshold. The app then runs the modal OLE
+    // drag; a plain click never reaches this branch (it stays a click).
+    if response.drag_started() {
+        return RowOutcome::acting(RowAction::DragOut);
     }
     if response.double_clicked() {
         return RowOutcome::acting(RowAction::Open);
@@ -639,10 +648,14 @@ pub fn child_row(ui: &mut egui::Ui, sample: &ps_ipc::GroupSample, selected: bool
     let response = ui.interact(
         rect,
         ui.id().with(("dup-child", sample.object_id)),
-        egui::Sense::click(),
+        egui::Sense::click_and_drag(),
     );
     if response.secondary_clicked() {
         return RowOutcome::acting(RowAction::ChildContext);
+    }
+    // §22 drag-out from a duplicate-location child row too.
+    if response.drag_started() {
+        return RowOutcome::acting(RowAction::DragOut);
     }
     if response.double_clicked() {
         return RowOutcome::acting(RowAction::ChildOpen);

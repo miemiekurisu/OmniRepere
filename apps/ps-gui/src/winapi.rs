@@ -4342,6 +4342,46 @@ pub fn open_with_dialog(file_path: &Path, owner_hwnd_isize: isize) -> bool {
     ok
 }
 
+/// Minimal `HasWindowHandle` over the GUI's own top-level HWND, so
+/// `drag::start_drag` (OLE DoDragDrop) can be given our window without
+/// borrowing eframe's creation context. The HWND stays valid for the whole
+/// app lifetime (the window lives until process exit).
+pub struct OwnWindowHandle(pub isize);
+
+impl raw_window_handle::HasWindowHandle for OwnWindowHandle {
+    fn window_handle(
+        &self,
+    ) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
+        use raw_window_handle::{RawWindowHandle, Win32WindowHandle};
+        use std::num::NonZeroIsize;
+        let hwnd = NonZeroIsize::new(self.0).ok_or(raw_window_handle::HandleError::Unavailable)?;
+        let win32 = Win32WindowHandle::new(hwnd);
+        // SAFETY: `hwnd` is the live top-level window of this process and
+        // remains valid until the app exits; `borrow_raw` promises exactly
+        // that validity window.
+        Ok(unsafe { raw_window_handle::WindowHandle::borrow_raw(RawWindowHandle::Win32(win32)) })
+    }
+}
+
+/// §22 MUST drag-out: starts an OLE drag of one file to external targets
+/// (Explorer / desktop / other apps). `DoDragDrop` runs its own modal
+/// message loop on the calling thread, so the window stays alive and
+/// redraws — the standard OLE drag-source pattern (Chromium-based drop
+/// targets expect the drag on the UI thread). The `drag` crate performs
+/// `OleInitialize` once per process (STA) and canonicalizes the path, so a
+/// missing/offline file fails with a clear error instead of hanging.
+pub fn start_file_drag_out(path: &Path, owner_hwnd_isize: isize) -> Result<(), String> {
+    let item = drag::DragItem::Files(vec![path.to_path_buf()]);
+    drag::start_drag(
+        &OwnWindowHandle(owner_hwnd_isize),
+        item,
+        drag::Image::File(path.to_path_buf()),
+        |_result, _cursor| {},
+        drag::Options::default(),
+    )
+    .map_err(|e| e.to_string())
+}
+
 /// Launches the "打开方式" dialog on a detached worker thread: the dialog is
 /// modal, so it must never run on the UI thread, and at most one such dialog
 /// can be in flight at a time (the modal dialog disables its owner, so a
@@ -4530,6 +4570,23 @@ mod tests {
         assert!(build_drop_payload(&[]).is_none());
         let one = build_drop_payload(&[PathBuf::from("C:/x.txt")]).unwrap();
         assert!(one.len() >= size_of::<DROPFILES>() + 4);
+    }
+
+    #[test]
+    fn own_window_handle_exposes_the_given_hwnd_as_a_win32_handle() {
+        use raw_window_handle::HasWindowHandle as _;
+        let owner = OwnWindowHandle(0x12345);
+        let handle = owner.window_handle().expect("hwnd is non-zero");
+        let raw = handle.as_raw();
+        match raw {
+            raw_window_handle::RawWindowHandle::Win32(win32) => {
+                assert_eq!(win32.hwnd.get(), 0x12345);
+            }
+            other => panic!("expected a Win32 handle, got {other:?}"),
+        }
+        // Zero is not a valid HWND: the wrapper must refuse it.
+        let invalid = OwnWindowHandle(0);
+        assert!(invalid.window_handle().is_err());
     }
 
     #[test]
