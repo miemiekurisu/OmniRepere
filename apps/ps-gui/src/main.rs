@@ -38,6 +38,7 @@ mod shellmenu;
 mod sortmeta;
 mod thumbs;
 mod views;
+mod window_state;
 
 #[cfg(windows)]
 mod winapi;
@@ -450,6 +451,12 @@ enum Pending {
     Similar {
         generation: u64,
     },
+    /// §22 drop-in: a dropped file is resolved to its indexed hit via an
+    /// exact-path search before the Find-Similar session starts; the path
+    /// travels here so the reply can be matched and the state cleared.
+    DropSimilar {
+        path: String,
+    },
 }
 
 /// The four logical Inspector tabs (doc §59): Preview / Matches / Info /
@@ -656,6 +663,17 @@ struct App {
     /// Zero-query access history (doc §7.3/§24): recent opens, recent
     /// queries and the user's pinned set, persisted in the data dir.
     recent: recent::RecentStore,
+    /// Persisted Full Search window state (doc §43.1): window size, view
+    /// mode and the last issued query; loaded once at startup.
+    window_state: window_state::WindowState,
+    /// Whether [`Self::window_state`] has unsaved changes.
+    window_state_dirty: bool,
+    /// Last time the throttled window-state save ran (doc §30.1: no
+    /// continuous writes; at most one save per second).
+    window_state_saved_at: Option<Instant>,
+    /// Path of a dropped file awaiting index lookup for find-similar (§22);
+    /// `None` when idle. One resolution in flight at a time.
+    drop_similar: Option<String>,
     /// Flat selected index into the rendered zero-query lines.
     zq_selected: Option<usize>,
     /// Full Search results view: `true` = rules grid (doc §23.2), `false` =
@@ -1022,6 +1040,26 @@ fn info_rows(item: &PreviewItem) -> Vec<(&'static str, String)> {
     rows.push(("相关度", format!("{:.4}", item.score)));
     rows.push(("重复", format!("{}", item.duplicates)));
     rows
+}
+
+/// §22 drop-in pivot matching: the dropped path must equal the indexed
+/// hit's path. Windows paths are case-insensitive in practice (NTFS), so
+/// compare ASCII case-insensitively there; other platforms match exactly.
+fn same_file_path(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+/// Caps a dropped-file path for the find-similar lookup, mirroring the
+/// recent store's path bound (AGENTS.md: bounded allocations).
+fn trim_path_cap(path: &std::path::Path) -> String {
+    path.to_string_lossy()
+        .chars()
+        .take(window_state::MAX_PATH_CHARS)
+        .collect()
 }
 
 /// Builds the Inspector PreviewItem from a hit, reading size/mtime from the
@@ -1851,6 +1889,10 @@ impl App {
         // panel state itself is shared with the Settings viewport (SS 2 windows).
         let (settings_cmd_tx, settings_cmd_rx) = mpsc::sync_channel(settings_panel::CMD_QUEUE);
         let settings_panel = Arc::new(Mutex::new(settings_panel::Panel::new(settings_cmd_tx)));
+        let (window_state, window_state_warning) = window_state::WindowState::load(&data_dir);
+        if let Some(warning) = window_state_warning {
+            eprintln!("ps-gui: {warning}");
+        }
         let mut app = Self {
             egui_ctx,
             ipc,
@@ -1927,6 +1969,10 @@ impl App {
             rel_window: TimeWindow::default(),
             rel_mtime: Vec::new(),
             recent: recent_store,
+            window_state,
+            window_state_dirty: false,
+            window_state_saved_at: None,
+            drop_similar: None,
             zq_selected: None,
             gallery: false,
             sort_mode: query::SortMode::Relevance,
@@ -1962,6 +2008,12 @@ impl App {
         // dragged by hand).
         #[cfg(windows)]
         winapi::set_launcher_drag_locked(true);
+        // Restore persisted Full Search view state (doc §43.1): view mode
+        // and the last issued query. Smoke runs stay deterministic.
+        app.gallery = app.window_state.gallery;
+        if !app.smoke_mode {
+            app.query_draft = app.window_state.last_query.clone();
+        }
         app.refresh_network();
         app
     }
@@ -2096,6 +2148,9 @@ impl App {
         let generation = self.query_generation;
         self.runner.begin(generation, query.clone());
         self.issued_query = query.clone();
+        // §43.1: remember the last issued query for the next Full Search run.
+        let changed = self.window_state.set_last_query(&query);
+        self.window_state_dirty |= changed;
         // Zero-query panel (doc §7.3): remember real user queries; harness
         // runs (smoke_mode) must never pollute the personal history.
         if !self.smoke_mode && self.recent.record_query(&query) {
@@ -2245,6 +2300,9 @@ impl App {
                     match result {
                         Ok(response) => self.apply_one(pending, response),
                         Err(e) => {
+                            if matches!(pending, Pending::DropSimilar { .. }) {
+                                self.drop_similar = None;
+                            }
                             self.backend_down = true;
                             self.error_line = Some(e);
                         }
@@ -2345,6 +2403,30 @@ impl App {
                 {
                     sim.loading = false;
                 }
+                self.error_line = Some(message);
+            }
+            (Pending::DropSimilar { path }, Response::SearchFound { hits, .. }) => {
+                self.backend_down = false;
+                self.drop_similar = None;
+                // The drop was resolved against the live index: start the
+                // same Find-Similar session the Inspector uses. The exact
+                // path search may also surface other rows; only the dropped
+                // path itself is a valid pivot.
+                let target = hits
+                    .into_iter()
+                    .find(|hit| same_file_path(&hit.path, &path));
+                match target {
+                    Some(hit) => {
+                        let item = preview_item_from_hit(&hit);
+                        self.start_similar(&item);
+                    }
+                    None => {
+                        self.error_line = Some("该文件尚未被索引，无法查找相似项".to_owned());
+                    }
+                }
+            }
+            (Pending::DropSimilar { path: _ }, Response::Error { message }) => {
+                self.drop_similar = None;
                 self.error_line = Some(message);
             }
             (Pending::Ping, Response::Pong { .. }) => {
@@ -2680,11 +2762,12 @@ impl App {
                     ));
                 self.egui_ctx
                     .send_viewport_cmd(egui::ViewportCommand::Resizable(true));
+                let [w, h] = self
+                    .window_state
+                    .full_size
+                    .unwrap_or([FULL_SIZE[0], FULL_SIZE[1]]);
                 self.egui_ctx
-                    .send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
-                        FULL_SIZE[0],
-                        FULL_SIZE[1],
-                    )));
+                    .send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, h)));
             }
         }
     }
@@ -2840,9 +2923,20 @@ impl App {
         if self.is_hidden(ctx) {
             self.pump_sys();
             self.pump_ipc();
+            self.flush_window_state(true);
             return;
         }
         self.pump(ctx);
+        // §43.1: remember the Full Search window size while it is live; the
+        // save itself is throttled below so a resize storm writes at most
+        // once per second (§30.1).
+        if self.workspace == Workspace::FullSearch
+            && let Some(rect) = ctx.input(|i| i.viewport().inner_rect)
+            && self.window_state.set_full_size(rect.width(), rect.height())
+        {
+            self.window_state_dirty = true;
+        }
+        self.flush_window_state(false);
         // Sort metadata (doc §16): completed background stats re-sort the
         // visible window, but never while the user is interacting (frozen).
         if self.sort_mode.needs_metadata() && !self.runner.frozen() {
@@ -3979,6 +4073,7 @@ impl App {
                 SystemEvent::ToggleIndexPause => self.toggle_index_pause(),
                 SystemEvent::Quit => {
                     self.quit_requested = true;
+                    self.flush_window_state(true);
                     self.egui_ctx
                         .send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -5302,11 +5397,15 @@ impl App {
                             let gallery = ui.selectable_label(self.gallery, "画廊");
                             if gallery.clicked() {
                                 self.gallery = true;
+                                let changed = self.window_state.set_gallery(true);
+                                self.window_state_dirty |= changed;
                                 self.scroll_target_row = None;
                                 self.egui_ctx.request_repaint();
                             }
                             if list.clicked() {
                                 self.gallery = false;
+                                let changed = self.window_state.set_gallery(false);
+                                self.window_state_dirty |= changed;
                                 self.scroll_target_row = None;
                                 self.egui_ctx.request_repaint();
                             }
@@ -5463,6 +5562,65 @@ impl App {
         if let Err(message) = self.recent.save(&self.data_dir) {
             self.status_text = format!("最近记录保存失败: {message}");
         }
+    }
+
+    /// Persists window-state changes. Without `force`, at most one write per
+    /// second (doc §30.1: no continuous disk work); `force` (hide/quit)
+    /// flushes immediately. Failures degrade to a log line — the state file
+    /// is disposable and rebuilt from the live window on the next change.
+    fn flush_window_state(&mut self, force: bool) {
+        if !self.window_state_dirty {
+            return;
+        }
+        let due = force
+            || self
+                .window_state_saved_at
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(1));
+        if !due {
+            return;
+        }
+        self.window_state_saved_at = Some(Instant::now());
+        self.window_state_dirty = false;
+        if let Err(message) = self.window_state.save(&self.data_dir) {
+            eprintln!("ps-gui: 窗口状态保存失败: {message}");
+        }
+    }
+
+    /// §22 MUST drag-in: a file dropped anywhere in the GUI becomes a
+    /// find-similar entry. The daemon only knows indexed objects, so first
+    /// resolve the dropped path to its indexed hit (exact-path search, top-k
+    /// bounded), then start the same Find-Similar session the Inspector
+    /// uses. One resolution in flight at a time.
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|file| file.path().to_path_buf())
+                .collect()
+        });
+        let Some(path) = dropped.into_iter().next() else {
+            return;
+        };
+        let path_str = trim_path_cap(&path);
+        if path_str.is_empty() || self.drop_similar.is_some() {
+            return;
+        }
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.drop_similar = Some(path_str.clone());
+        self.status_text = format!("正在查找与 {name} 相似的项…");
+        self.send_aux(
+            Pending::DropSimilar {
+                path: path_str.clone(),
+            },
+            Request::Search {
+                query: path_str,
+                top_k: 8,
+            },
+        );
     }
 
     /// Four-tab Inspector (doc §59): Preview / Matches / Info / Related
@@ -6244,6 +6402,8 @@ impl eframe::App for App {
             }
             return;
         }
+        // §22 drag-in: dropped files only matter on a visible window.
+        self.handle_dropped_files(ui.ctx());
         // One pass per painted frame (scenario T asserts this stays frozen
         // while hidden) is counted in UI_PASS_FRAMES, not in the title:
         // "no repaint loop" (doc 场景 T / 决策 20).
@@ -6305,7 +6465,7 @@ mod tests {
 
     use super::{
         LAT_GENERATION, PAINT_GAP_LAST_US, UI_BUILD_LAST_US, UI_EXIT_US, dispatch_generation,
-        paint_gap_charge, ui_build_charge,
+        paint_gap_charge, same_file_path, trim_path_cap, ui_build_charge, window_state,
     };
     use super::{SEARCH_COALESCE, coalesce_deadline};
     #[cfg(windows)]
@@ -6320,6 +6480,31 @@ mod tests {
         assert_eq!(micros_to_ms(999), Some(0));
         assert_eq!(micros_to_ms(1_000), Some(1));
         assert_eq!(micros_to_ms(u64::MAX), Some(u64::MAX as u128 / 1_000));
+    }
+
+    #[test]
+    fn same_file_path_is_case_insensitive_on_windows_and_exact_elsewhere() {
+        let a = "E:\\Pictures\\中\\1-1.jpg";
+        let b = "e:\\pictures\\中\\1-1.JPG";
+        if cfg!(windows) {
+            assert!(same_file_path(a, b));
+            assert!(!same_file_path(a, "D:\\other.jpg"));
+        } else {
+            assert!(!same_file_path(a, b));
+        }
+        assert!(same_file_path(a, a));
+        assert!(!same_file_path("", a));
+    }
+
+    #[test]
+    fn trim_path_cap_never_cuts_a_code_point_and_keeps_short_paths() {
+        let short = std::path::Path::new("E:\\x\\y.txt");
+        assert_eq!(trim_path_cap(short), "E:\\x\\y.txt");
+        let long_path = format!("E:\\{}", "€".repeat(3_000));
+        let long = std::path::Path::new(&long_path);
+        let capped = trim_path_cap(long);
+        assert_eq!(capped.chars().count(), window_state::MAX_PATH_CHARS);
+        assert!(capped.ends_with("€"));
     }
 
     #[test]
