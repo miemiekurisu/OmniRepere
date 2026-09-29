@@ -424,6 +424,7 @@ mod tests {
                 collections: vec![],
             },
             Request::CreateCollection { .. } => Response::CollectionStored { id: 1 },
+            Request::ListCollectionFiles { .. } => Response::CollectionFilesList { files: vec![] },
             Request::Shutdown => Response::Bye,
             Request::UpdateNote { .. }
             | Request::DeleteNote { .. }

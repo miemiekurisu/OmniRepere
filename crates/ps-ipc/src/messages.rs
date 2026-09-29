@@ -91,6 +91,10 @@ pub const MSG_CREATE_COLLECTION: u16 = 69;
 pub const MSG_COLLECTION_STORED: u16 = 70;
 /// Reply rows for [`Request::GetFileCollections`] (lightweight references).
 pub const MSG_FILE_COLLECTIONS_LIST: u16 = 71;
+/// doc §25.2: the member file paths inside one collection (window list).
+pub const MSG_LIST_COLLECTION_FILES: u16 = 72;
+/// Reply rows for [`Request::ListCollectionFiles`].
+pub const MSG_COLLECTION_FILES_LIST: u16 = 73;
 
 /// Hard cursor ceiling for paged search (§7A.2 bounded queries): deeper
 /// offset pages must be narrowed by filters, not walked blindly.
@@ -388,6 +392,11 @@ pub enum Request {
         title: String,
         description: String,
     },
+    /// doc §25.2: the member file paths inside one collection, insertion
+    /// order. Answers [`Response::CollectionFilesList`].
+    ListCollectionFiles {
+        collection_id: i64,
+    },
     PutBookmark {
         title: String,
         url: String,
@@ -665,6 +674,10 @@ pub enum Response {
     CollectionStored {
         id: i64,
     },
+    /// doc §25.2: the member file paths inside one collection.
+    CollectionFilesList {
+        files: Vec<String>,
+    },
     Error {
         message: String,
     },
@@ -849,6 +862,7 @@ impl Request {
                 validate_business_text(description)?;
                 Ok(())
             }
+            Request::ListCollectionFiles { collection_id } => validate_positive_id(*collection_id),
             Request::PutBookmark { title, url, .. } => {
                 if title.is_empty() {
                     return Err(EmptyTitle);
@@ -1166,6 +1180,7 @@ pub fn message_type_of_request(request: &Request) -> u16 {
         Request::AddFileToCollection { .. } => MSG_ADD_FILE_TO_COLLECTION,
         Request::RemoveFileFromCollection { .. } => MSG_REMOVE_FILE_FROM_COLLECTION,
         Request::CreateCollection { .. } => MSG_CREATE_COLLECTION,
+        Request::ListCollectionFiles { .. } => MSG_LIST_COLLECTION_FILES,
         Request::PutBookmark { .. } => MSG_PUT_BOOKMARK,
         Request::DeleteBookmark { .. } => MSG_DELETE_BOOKMARK,
         Request::AddRoot { .. } => MSG_ADD_ROOT,
@@ -1213,6 +1228,7 @@ pub fn message_type_of_response(response: &Response) -> u16 {
         Response::CollectionList { .. } => MSG_COLLECTION_LIST,
         Response::FileCollections { .. } => MSG_FILE_COLLECTIONS_LIST,
         Response::CollectionStored { .. } => MSG_COLLECTION_STORED,
+        Response::CollectionFilesList { .. } => MSG_COLLECTION_FILES_LIST,
         Response::Error { .. } => MSG_ERROR,
         Response::Ack { .. } => MSG_ACK,
         Response::RootList { .. } => MSG_ROOT_LIST,
@@ -1249,6 +1265,7 @@ pub fn expected_response_type(request: &Request) -> u16 {
         Request::AddFileToCollection { .. } => MSG_ACK,
         Request::RemoveFileFromCollection { .. } => MSG_ACK,
         Request::CreateCollection { .. } => MSG_COLLECTION_STORED,
+        Request::ListCollectionFiles { .. } => MSG_COLLECTION_FILES_LIST,
         Request::PutBookmark { .. } => MSG_ACK,
         Request::DeleteBookmark { .. } => MSG_ACK,
         Request::AddRoot { .. } => MSG_ACK,
@@ -1997,6 +2014,15 @@ mod tests {
             .validate()
             .is_ok()
         );
+        assert!(matches!(
+            Request::ListCollectionFiles { collection_id: 0 }.validate(),
+            Err(RequestValidationError::InvalidId(0))
+        ));
+        assert!(
+            Request::ListCollectionFiles { collection_id: 1 }
+                .validate()
+                .is_ok()
+        );
         assert!(Request::ListCollections.validate().is_ok());
 
         // Wire round-trips.
@@ -2029,6 +2055,9 @@ mod tests {
                 }],
             },
             Response::CollectionStored { id: 3 },
+            Response::CollectionFilesList {
+                files: vec![r"D:\docs\a.txt".into()],
+            },
         ] {
             let back: Response =
                 postcard::from_bytes(&postcard::to_allocvec(&resp).unwrap()).unwrap();
@@ -2056,6 +2085,8 @@ mod tests {
             MSG_CREATE_COLLECTION,
             MSG_COLLECTION_STORED,
             MSG_FILE_COLLECTIONS_LIST,
+            MSG_LIST_COLLECTION_FILES,
+            MSG_COLLECTION_FILES_LIST,
         ] {
             assert!((MSG_PING..=MSG_HIERARCHY_DIR_LIST).all(|seen| seen != id));
         }
@@ -2072,6 +2103,8 @@ mod tests {
             MSG_CREATE_COLLECTION,
             MSG_COLLECTION_STORED,
             MSG_FILE_COLLECTIONS_LIST,
+            MSG_LIST_COLLECTION_FILES,
+            MSG_COLLECTION_FILES_LIST,
         ];
         for (index, id) in all_new.iter().enumerate() {
             assert!(all_new[..index].iter().all(|seen| seen != id));
@@ -2164,6 +2197,14 @@ mod tests {
             MSG_COLLECTION_STORED
         );
         assert_eq!(
+            message_type_of_request(&Request::ListCollectionFiles { collection_id: 1 }),
+            MSG_LIST_COLLECTION_FILES
+        );
+        assert_eq!(
+            expected_response_type(&Request::ListCollectionFiles { collection_id: 1 }),
+            MSG_COLLECTION_FILES_LIST
+        );
+        assert_eq!(
             message_type_of_response(&Response::CollectionList {
                 collections: vec![],
             }),
@@ -2174,6 +2215,10 @@ mod tests {
                 collections: vec![],
             }),
             MSG_FILE_COLLECTIONS_LIST
+        );
+        assert_eq!(
+            message_type_of_response(&Response::CollectionFilesList { files: vec![] }),
+            MSG_COLLECTION_FILES_LIST
         );
         assert_eq!(
             message_type_of_response(&Response::CollectionStored { id: 1 }),

@@ -327,6 +327,7 @@ mod tests {
                 title: "collection".into(),
                 description: String::new(),
             },
+            Request::ListCollectionFiles { collection_id: 1 },
             Request::PutBookmark {
                 title: "link".into(),
                 url: "https://example.invalid".into(),

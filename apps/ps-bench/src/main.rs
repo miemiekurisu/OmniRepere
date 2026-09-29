@@ -170,6 +170,7 @@ fn handler_single(request: Request) -> ps_ipc::Response {
         | Request::AddFileToCollection { .. }
         | Request::RemoveFileFromCollection { .. }
         | Request::CreateCollection { .. }
+        | Request::ListCollectionFiles { .. }
         | Request::PutBookmark { .. }
         | Request::DeleteBookmark { .. }
         | Request::PutCollection { .. }

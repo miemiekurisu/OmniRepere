@@ -4390,6 +4390,16 @@ impl Engine {
             .map_err(|e| e.to_string())
     }
 
+    /// The member file paths inside one collection, insertion order
+    /// (doc §25.2 collection window member list).
+    fn list_collection_files(&self, collection_id: i64) -> Result<Vec<String>, String> {
+        let store =
+            ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
+        store
+            .list_collection_files(collection_id)
+            .map_err(|e| e.to_string())
+    }
+
     fn put_schedule(
         &self,
         title: &str,
@@ -5925,6 +5935,12 @@ impl Engine {
             Request::CreateCollection { title, description } => {
                 match self.put_collection(&title, &description) {
                     Ok(id) => Response::CollectionStored { id },
+                    Err(e) => Response::Error { message: e },
+                }
+            }
+            Request::ListCollectionFiles { collection_id } => {
+                match self.list_collection_files(collection_id) {
+                    Ok(files) => Response::CollectionFilesList { files },
                     Err(e) => Response::Error { message: e },
                 }
             }
@@ -7610,6 +7626,11 @@ mod tests {
             panic!("{response:?}");
         };
         assert_eq!(collections[0].member_count, 1);
+        let response = engine.handle(Request::ListCollectionFiles { collection_id: id });
+        let Response::CollectionFilesList { files } = response else {
+            panic!("{response:?}");
+        };
+        assert_eq!(files, vec![path.to_owned()]);
 
         // Remove: Ack; GetFileCollections is empty again; count back to 0.
         let response = engine.handle(Request::RemoveFileFromCollection {
@@ -7630,6 +7651,11 @@ mod tests {
             panic!("{response:?}");
         };
         assert_eq!(collections[0].member_count, 0);
+        let response = engine.handle(Request::ListCollectionFiles { collection_id: id });
+        assert!(matches!(
+            response,
+            Response::CollectionFilesList { files } if files.is_empty()
+        ));
 
         // Removing an absent binding is an Error, not a silent Ack.
         let response = engine.handle(Request::RemoveFileFromCollection {
@@ -7761,6 +7787,11 @@ mod tests {
         };
         assert_eq!(collections.len(), 1);
         assert_eq!(collections[0].id, collection_id);
+        let response = engine.handle(Request::ListCollectionFiles { collection_id });
+        let Response::CollectionFilesList { files } = response else {
+            panic!("{response:?}");
+        };
+        assert_eq!(files, vec![path.to_owned()]);
     }
 
     #[test]
