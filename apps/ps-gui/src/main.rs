@@ -518,6 +518,33 @@ enum Pending {
     },
     /// doc §25.3: remove the note for the selected file path.
     DeleteFileNote,
+    /// doc §25.2: all collections with member counts (window + Inspector).
+    ListCollections,
+    /// doc §25.2: the collections referencing the selected file path.
+    GetFileCollections {
+        path: String,
+    },
+    /// doc §25.2: add the selected file path to one collection.
+    AddFileToCollection {
+        collection_id: i64,
+        path: String,
+    },
+    /// doc §25.2: remove the selected file path from one collection.
+    RemoveFileFromCollection {
+        collection_id: i64,
+        path: String,
+    },
+    /// doc §25.2: create a collection from the window drafts; a pending
+    /// Inspector "新建并加入" follows automatically after the reply.
+    CreateCollection,
+    /// doc §25.2: delete one collection (member bindings cascade).
+    DeleteCollection {
+        id: i64,
+    },
+    /// doc §25.2: the member file paths inside one collection.
+    ListCollectionFiles {
+        collection_id: i64,
+    },
 }
 
 /// The four logical Inspector tabs (doc §59): Preview / Matches / Info /
@@ -763,6 +790,34 @@ struct App {
     file_note_loading: bool,
     /// True while a PutFileNote is in flight (disables the save button).
     file_note_saving: bool,
+    /// doc §25.2: all collections (window list + Inspector combo), newest
+    /// update first.
+    collections: Vec<ps_ipc::CollectionView>,
+    /// True between firing ListCollections and its reply.
+    collections_loading: bool,
+    /// Whether the Collections window is open.
+    collections_open: bool,
+    /// Create-collection form drafts.
+    collection_draft_title: String,
+    collection_draft_description: String,
+    /// True while a CreateCollection is in flight (disables 创建).
+    collection_creating: bool,
+    /// The collection whose member file list is open in the window.
+    collection_viewing: Option<i64>,
+    /// Member file paths of `collection_viewing`, if loaded.
+    collection_files: Vec<String>,
+    collection_files_loading: bool,
+    /// doc §25.2 Inspector 收藏: the collections referencing the selected
+    /// file. `None` while loading or when the path has no memberships.
+    file_collections: Vec<ps_ipc::CollectionRefView>,
+    /// The file path `file_collections` refers to; guards stale replies.
+    file_collections_path: Option<String>,
+    file_collections_loading: bool,
+    /// Combo selection for "加入收藏": `None` = create a new collection.
+    file_collection_pick: Option<i64>,
+    /// Path awaiting a CreateCollection reply so it can be added to the
+    /// freshly created collection (Inspector "新建并加入").
+    pending_add_to_new: Option<String>,
     /// Flat selected index into the rendered zero-query lines.
     zq_selected: Option<usize>,
     /// Full Search results view: `true` = rules grid (doc §23.2), `false` =
@@ -2096,6 +2151,20 @@ impl App {
             file_note_editing: false,
             file_note_loading: false,
             file_note_saving: false,
+            collections: Vec::new(),
+            collections_loading: false,
+            collections_open: false,
+            collection_draft_title: String::new(),
+            collection_draft_description: String::new(),
+            collection_creating: false,
+            collection_viewing: None,
+            collection_files: Vec::new(),
+            collection_files_loading: false,
+            file_collections: Vec::new(),
+            file_collections_path: None,
+            file_collections_loading: false,
+            file_collection_pick: None,
+            pending_add_to_new: None,
             zq_selected: None,
             gallery: false,
             sort_mode: query::SortMode::Relevance,
@@ -2631,6 +2700,90 @@ impl App {
             }
             (Pending::DeleteFileNote, Response::Error { message }) => {
                 self.error_line = Some(message);
+            }
+            // doc §25.2 Collections: replies apply only when the tracked
+            // selection/path still matches, mirroring the file-note guard.
+            (Pending::ListCollections, Response::CollectionList { collections }) => {
+                self.collections = collections;
+                self.collections_loading = false;
+            }
+            (Pending::GetFileCollections { path }, Response::FileCollections { collections }) => {
+                if self.file_collections_path.as_deref() == Some(path.as_str()) {
+                    self.file_collections = collections;
+                    self.file_collections_loading = false;
+                }
+            }
+            (
+                Pending::AddFileToCollection {
+                    collection_id,
+                    path,
+                },
+                Response::Ack { .. },
+            ) => {
+                self.status_text = format!("已加入收藏 #{collection_id}");
+                self.file_collection_pick = None;
+                self.refresh_collections();
+                if self.file_collections_path.as_deref() == Some(path.as_str()) {
+                    self.request_file_collections(&path);
+                }
+            }
+            (
+                Pending::RemoveFileFromCollection {
+                    collection_id,
+                    path,
+                },
+                Response::Ack { .. },
+            ) => {
+                self.status_text = format!("已从收藏 #{collection_id} 移除");
+                self.refresh_collections();
+                if self.file_collections_path.as_deref() == Some(path.as_str()) {
+                    self.request_file_collections(&path);
+                }
+            }
+            (Pending::CreateCollection, Response::CollectionStored { id }) => {
+                self.collection_creating = false;
+                self.status_text = format!("已创建收藏 #{id}");
+                if let Some(path) = self.pending_add_to_new.take() {
+                    self.send_aux(
+                        Pending::AddFileToCollection {
+                            collection_id: id,
+                            path: path.clone(),
+                        },
+                        Request::AddFileToCollection {
+                            collection_id: id,
+                            path,
+                        },
+                    );
+                } else {
+                    self.refresh_collections();
+                }
+                self.collection_draft_title.clear();
+                self.collection_draft_description.clear();
+            }
+            (Pending::CreateCollection, Response::Error { message }) => {
+                self.collection_creating = false;
+                self.pending_add_to_new = None;
+                self.error_line = Some(message);
+            }
+            (Pending::DeleteCollection { id }, Response::Ack { .. }) => {
+                self.status_text = format!("已删除收藏 #{id}");
+                if self.collection_viewing == Some(id) {
+                    self.collection_viewing = None;
+                    self.collection_files.clear();
+                }
+                self.refresh_collections();
+                if let Some(path) = self.file_collections_path.clone() {
+                    self.request_file_collections(&path);
+                }
+            }
+            (
+                Pending::ListCollectionFiles { collection_id },
+                Response::CollectionFilesList { files },
+            ) => {
+                if self.collection_viewing == Some(collection_id) {
+                    self.collection_files = files;
+                    self.collection_files_loading = false;
+                }
             }
             (_, Response::Error { message }) => {
                 self.error_line = Some(message);
@@ -4053,6 +4206,53 @@ impl App {
         );
     }
 
+    /// doc §25.2: reload the collection list (window + Inspector combo).
+    /// One request in flight at a time; a mutation reply calls this again
+    /// after the previous list already settled.
+    fn refresh_collections(&mut self) {
+        if self.collections_loading {
+            return;
+        }
+        self.collections_loading = true;
+        self.send_aux(Pending::ListCollections, Request::ListCollections);
+    }
+
+    /// doc §25.2: tracks the collections of the newly selected file.
+    /// Invalidates first so an in-flight reply for an old path cannot land
+    /// on a new selection; non-file rows show nothing.
+    fn refresh_file_collections_for_selection(&mut self) {
+        self.file_collections = Vec::new();
+        self.file_collections_path = None;
+        self.file_collections_loading = false;
+        let Some(hit) = self.selected_hit().cloned() else {
+            return;
+        };
+        if hit.kind != "file" {
+            return;
+        }
+        let path = hit.path;
+        self.file_collections_path = Some(path.clone());
+        self.file_collections_loading = true;
+        self.request_file_collections(&path);
+    }
+
+    /// doc §25.2: fires GetFileCollections for `path` when it is still the
+    /// tracked selection (used after add/remove so the Inspector refreshes).
+    fn request_file_collections(&mut self, path: &str) {
+        if self.file_collections_path.as_deref() != Some(path) {
+            return;
+        }
+        self.file_collections_loading = true;
+        self.send_aux(
+            Pending::GetFileCollections {
+                path: path.to_owned(),
+            },
+            Request::GetFileCollections {
+                path: path.to_owned(),
+            },
+        );
+    }
+
     /// Inspector follows the Find-Similar selection: the Preview / Matches /
     /// Info / Related tabs and the Related "找相似" button act on the similar
     /// row being browsed (doc §62: pivot without losing the breadcrumb).
@@ -4141,6 +4341,8 @@ impl App {
                 // doc §25.3: track the note of the newly selected file so
                 // the Inspector 备注 section never shows a stale attachment.
                 self.refresh_file_note_for_selection();
+                // doc §25.2: same guard for the Inspector 收藏 section.
+                self.refresh_file_collections_for_selection();
             }
         }
         if sel.is_some()
@@ -4336,6 +4538,9 @@ impl App {
         }
         if self.sources_open && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.sources_open = false;
+        }
+        if self.collections_open && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.collections_open = false;
         }
         if self.action_panel {
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -4730,6 +4935,24 @@ impl App {
                     self.sources_open = !self.sources_open;
                     if self.sources_open {
                         self.refresh_network();
+                    }
+                }
+                let collections_opened = egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(8, 3))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new("收藏")
+                                .selectable(false)
+                                .sense(egui::Sense::CLICK),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    })
+                    .inner;
+                if collections_opened {
+                    self.collections_open = !self.collections_open;
+                    if self.collections_open {
+                        self.refresh_collections();
                     }
                 }
                 let (color, label) = self.connection_indicator();
@@ -5952,6 +6175,7 @@ impl App {
             ui.add_space(10.0);
             ui.separator();
             self.inspector_note(ui);
+            self.inspector_collections(ui);
         }
     }
 
@@ -6068,6 +6292,144 @@ impl App {
             return;
         };
         self.send_aux(Pending::DeleteFileNote, Request::DeleteFileNote { path });
+    }
+
+    /// doc §25.2 Inspector 收藏: the collections referencing the selected
+    /// file, with add/remove. The collection list for the combo is loaded
+    /// lazily; "新建收藏…" creates from the shared drafts and chains the add.
+    fn inspector_collections(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(10.0);
+        ui.separator();
+        ui.label(egui::RichText::new("收藏").strong().size(12.5));
+        if self.collections.is_empty() && !self.collections_loading {
+            self.refresh_collections();
+        }
+        if self.file_collections_loading {
+            ui.label(
+                egui::RichText::new("加载收藏…")
+                    .size(11.5)
+                    .color(ui.visuals().weak_text_color()),
+            );
+            return;
+        }
+        if self.file_collections.is_empty() {
+            ui.label(
+                egui::RichText::new("尚未加入任何收藏")
+                    .size(11.5)
+                    .color(ui.visuals().weak_text_color()),
+            );
+        } else {
+            let mut remove: Option<(i64, String)> = None;
+            for coll in &self.file_collections {
+                ui.horizontal(|ui| {
+                    let title = coll.title.clone();
+                    ui.label(egui::RichText::new(title).strong().size(12.0));
+                    if ui.small_button("移除").clicked()
+                        && let Some(path) = self.file_collections_path.clone()
+                    {
+                        remove = Some((coll.id, path));
+                    }
+                });
+            }
+            if let Some((collection_id, path)) = remove {
+                self.send_aux(
+                    Pending::RemoveFileFromCollection {
+                        collection_id,
+                        path: path.clone(),
+                    },
+                    Request::RemoveFileFromCollection {
+                        collection_id,
+                        path,
+                    },
+                );
+            }
+        }
+        // Add row: pick an existing collection or draft a new one.
+        ui.horizontal(|ui| {
+            let mut pick = self.file_collection_pick;
+            let selected_text = match pick {
+                Some(id) => self
+                    .collections
+                    .iter()
+                    .find(|c| c.id == id)
+                    .map(|c| c.title.clone())
+                    .unwrap_or_else(|| "新建收藏…".to_owned()),
+                None => "新建收藏…".to_owned(),
+            };
+            egui::ComboBox::from_id_salt("inspector-collection-pick")
+                .width(150.0)
+                .selected_text(selected_text)
+                .show_ui(ui, |ui| {
+                    if ui.selectable_label(pick.is_none(), "新建收藏…").clicked() {
+                        pick = None;
+                    }
+                    for coll in &self.collections {
+                        let title = coll.title.clone();
+                        if ui.selectable_label(pick == Some(coll.id), title).clicked() {
+                            pick = Some(coll.id);
+                        }
+                    }
+                });
+            self.file_collection_pick = pick;
+            if ui
+                .add_enabled(!self.collection_creating, egui::Button::new("加入收藏"))
+                .clicked()
+            {
+                self.add_selected_to_collection();
+            }
+        });
+        if self.file_collection_pick.is_none() {
+            ui.label(
+                egui::RichText::new("新收藏标题 / 描述")
+                    .size(11.0)
+                    .color(ui.visuals().weak_text_color()),
+            );
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.collection_draft_title)
+                        .hint_text("标题")
+                        .desired_width(140.0),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.collection_draft_description)
+                        .hint_text("描述（可选）")
+                        .desired_width(180.0),
+                );
+            });
+        }
+    }
+
+    /// doc §25.2: adds the tracked file to the picked collection, or
+    /// creates a new one from the drafts and chains the add on its reply.
+    fn add_selected_to_collection(&mut self) {
+        let Some(path) = self.file_collections_path.clone() else {
+            return;
+        };
+        if let Some(collection_id) = self.file_collection_pick {
+            self.send_aux(
+                Pending::AddFileToCollection {
+                    collection_id,
+                    path: path.clone(),
+                },
+                Request::AddFileToCollection {
+                    collection_id,
+                    path,
+                },
+            );
+            return;
+        }
+        let title = self.collection_draft_title.trim().to_owned();
+        if title.is_empty() {
+            self.error_line = Some("新收藏标题不能为空".to_owned());
+            return;
+        }
+        self.pending_add_to_new = Some(path);
+        self.collection_creating = true;
+        let description = std::mem::take(&mut self.collection_draft_description);
+        self.send_aux(
+            Pending::CreateCollection,
+            Request::CreateCollection { title, description },
+        );
     }
 
     /// Matches tab (doc §59.2): the strongest matched field + snippet + the
@@ -6346,6 +6708,9 @@ impl App {
         }
         if self.sources_open {
             self.render_sources(ctx);
+        }
+        if self.collections_open {
+            self.render_collections(ctx);
         }
         if self.action_panel {
             self.render_action_panel(ctx);
@@ -6668,6 +7033,158 @@ impl App {
             self.send_aux(
                 Pending::IndexControl { action },
                 Request::IndexControl { action },
+            );
+        }
+    }
+
+    /// doc §25.2: the Collections window — create, delete, and inspect the
+    /// member file list of one collection. Lightweight references only; the
+    /// list always reflects the daemon's business DB.
+    fn render_collections(&mut self, ctx: &egui::Context) {
+        let mut create = false;
+        let mut delete: Option<i64> = None;
+        let mut view: Option<i64> = None;
+        let mut close_members = false;
+        egui::Window::new("收藏 / Collections")
+            .id(egui::Id::new("collections"))
+            .collapsible(false)
+            .resizable(true)
+            .default_size([520.0, 430.0])
+            .show(ctx, |ui| {
+                if self.collections_loading {
+                    ui.label(
+                        egui::RichText::new("加载收藏…")
+                            .size(11.5)
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                }
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .max_height(200.0)
+                    .show(ui, |ui| {
+                        if self.collections.is_empty() && !self.collections_loading {
+                            ui.label("还没有收藏，在下方创建一个");
+                        }
+                        for coll in &self.collections {
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    let title = coll.title.clone();
+                                    ui.label(egui::RichText::new(title).strong());
+                                    if !coll.description.is_empty() {
+                                        let description = coll.description.clone();
+                                        ui.label(
+                                            egui::RichText::new(description)
+                                                .size(11.0)
+                                                .color(ui.visuals().weak_text_color()),
+                                        );
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{} 个文件",
+                                            coll.member_count
+                                        ))
+                                        .size(10.5)
+                                        .color(ui.visuals().weak_text_color()),
+                                    );
+                                });
+                                if ui.small_button("成员").clicked() {
+                                    view = Some(coll.id);
+                                }
+                                if ui.small_button("删除").clicked() {
+                                    delete = Some(coll.id);
+                                }
+                            });
+                        }
+                    });
+                if let Some(id) = self.collection_viewing {
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("收藏 #{id} 的文件"))
+                                .strong()
+                                .size(11.5),
+                        );
+                        if ui.small_button("关闭成员列表").clicked() {
+                            close_members = true;
+                        }
+                    });
+                    if self.collection_files_loading {
+                        ui.label(
+                            egui::RichText::new("加载成员…")
+                                .size(11.0)
+                                .color(ui.visuals().weak_text_color()),
+                        );
+                    } else if self.collection_files.is_empty() {
+                        ui.label(
+                            egui::RichText::new("（空集合）")
+                                .size(11.0)
+                                .color(ui.visuals().weak_text_color()),
+                        );
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .max_height(120.0)
+                            .show(ui, |ui| {
+                                for file in &self.collection_files {
+                                    ui.label(file);
+                                }
+                            });
+                    }
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("新建：");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.collection_draft_title)
+                            .hint_text("标题")
+                            .desired_width(110.0),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.collection_draft_description)
+                            .hint_text("描述（可选）")
+                            .desired_width(170.0),
+                    );
+                    if ui
+                        .add_enabled(!self.collection_creating, egui::Button::new("创建"))
+                        .clicked()
+                    {
+                        create = true;
+                    }
+                });
+                views::hint_label(ui, "收藏只保存文件引用，不复制文件", true);
+            });
+        if close_members {
+            self.collection_viewing = None;
+            self.collection_files.clear();
+        }
+        if create {
+            let title = self.collection_draft_title.trim().to_owned();
+            if title.is_empty() {
+                self.error_line = Some("收藏标题不能为空".to_owned());
+            } else {
+                self.collection_creating = true;
+                let description = std::mem::take(&mut self.collection_draft_description);
+                self.send_aux(
+                    Pending::CreateCollection,
+                    Request::CreateCollection { title, description },
+                );
+            }
+        }
+        if let Some(id) = delete {
+            self.send_aux(
+                Pending::DeleteCollection { id },
+                Request::DeleteCollection { id },
+            );
+        }
+        if let Some(id) = view
+            && self.collection_viewing != Some(id)
+        {
+            self.collection_viewing = Some(id);
+            self.collection_files.clear();
+            self.collection_files_loading = true;
+            self.send_aux(
+                Pending::ListCollectionFiles { collection_id: id },
+                Request::ListCollectionFiles { collection_id: id },
             );
         }
     }
