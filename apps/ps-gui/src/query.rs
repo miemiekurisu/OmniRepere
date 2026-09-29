@@ -201,6 +201,17 @@ impl QueryRunner {
         true
     }
 
+    /// Selects the row whose object id equals `id` (doc §59.4: Inspector
+    /// relation rows pivot the runner selection), freezing the visible order
+    /// like every explicit selection. Returns the resulting row index, or
+    /// `None` when no visible row carries that id.
+    pub fn select_by_id(&mut self, id: u64) -> Option<usize> {
+        let index = self.hits.iter().position(|h| h.object_id == id)?;
+        self.selected = Some(id);
+        self.frozen = true;
+        Some(index)
+    }
+
     pub fn select_first_soft(&mut self) -> Option<usize> {
         if self.hits.is_empty() {
             self.selected = None;

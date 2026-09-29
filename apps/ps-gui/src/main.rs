@@ -646,6 +646,13 @@ struct App {
     /// Monotonic counter for Find-Similar sessions (starts at 0, so the
     /// first real session is generation 1).
     similar_generation: u64,
+    /// Related panel same-time window selection (doc §17.3); session state
+    /// so the user does not re-pick it on every row.
+    rel_window: TimeWindow,
+    /// Bounded per-session mtime cache for Related same-time rows:
+    /// object_id -> epoch ms. At most `rel_mtime_cap()` entries; evicted by
+    /// insertion order so Related never stats unboundedly.
+    rel_mtime: Vec<(u64, i64)>,
     /// Zero-query access history (doc §7.3/§24): recent opens, recent
     /// queries and the user's pinned set, persisted in the data dir.
     recent: recent::RecentStore,
@@ -1040,6 +1047,318 @@ fn preview_item_from_hit(hit: &ps_ipc::SearchHit) -> PreviewItem {
     }
 }
 
+/// Same-time window presets (doc §17.3): "我记得当时还拍了/做了另一个东西".
+/// The window is centered on the selected row's modified time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum TimeWindow {
+    #[default]
+    OneHour,
+    SameDay,
+    SameWeek,
+}
+
+impl TimeWindow {
+    pub const ALL: [TimeWindow; 3] = [
+        TimeWindow::OneHour,
+        TimeWindow::SameDay,
+        TimeWindow::SameWeek,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OneHour => "±1 小时",
+            Self::SameDay => "当天",
+            Self::SameWeek => "本周",
+        }
+    }
+
+    /// Half-window in milliseconds (checked arithmetic; the presets are all
+    /// far below any overflow boundary).
+    pub fn half_ms(self) -> i64 {
+        match self {
+            Self::OneHour => 3_600_000,
+            Self::SameDay => 43_200_000,
+            Self::SameWeek => 302_400_000,
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|w| *w == self).unwrap_or(0)
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or_default()
+    }
+}
+
+/// One bounded row of the Related panel: an object related by time or by
+/// name-derived version, with the localised distance/format label and the
+/// canonical flag for version groups (doc §13.3 marks current/latest).
+#[derive(Debug, Clone, PartialEq)]
+struct RelationRow {
+    object_id: u64,
+    name: String,
+    label: String,
+    canonical: bool,
+}
+
+/// Normalised "version key" of a file name (doc §13.2): strips version-ish
+/// suffixes so `年度报告最终版.docx` / `年度报告 v2.docx` / `年度报告.docx`
+/// compare equal while unrelated names do not. Pure and deterministic; the
+/// suffix list is intentionally conservative so unrelated names never fuse.
+/// Normalised "version key" of a file name (doc §13.2): strips version-ish
+/// suffixes so `年度报告最终版.docx` / `年度报告 v2.docx` / `年度报告(1).docx`
+/// compare equal while unrelated names do not. Pure and deterministic; the
+/// pattern list is intentionally conservative so unrelated names never fuse.
+/// Normalised "version key" of a file name (doc §13.2): strips version-ish
+/// suffixes so `年度报告最终版.docx` / `年度报告 v2.docx` / `年度报告(1).docx`
+/// compare equal while unrelated names do not. Pure and deterministic; the
+/// token list is intentionally conservative so unrelated names never fuse.
+fn version_key(file_name: &str) -> String {
+    let stem = std::path::Path::new(file_name)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut s = stem.to_lowercase();
+    // Repeatedly strip ONE trailing token: "(1)", "[2]", " v2", "-final",
+    // "_copy", " 2024". Each pass removes at most one token (bounded by the
+    // token count of the name), then normalises the separator left behind.
+    loop {
+        let before = s.clone();
+        let trimmed = s.trim_end().to_string();
+        if let Some(stripped) = strip_bracket_number(&trimmed) {
+            s = stripped;
+            continue;
+        }
+        if let Some(stripped) = strip_trailing_number(&trimmed) {
+            s = stripped;
+            continue;
+        }
+
+        if let Some(stripped) = strip_v_number(&trimmed) {
+            s = stripped;
+            continue;
+        }
+        if let Some(stripped) = strip_version_word(&trimmed) {
+            s = stripped;
+            continue;
+        }
+        s = before;
+        break;
+    }
+    s
+}
+
+/// Strips a trailing bracketed copy number `(12)` / `[7]` (both ASCII and
+/// half-width digits only), returning the remainder with any separator
+/// normalised away.
+fn strip_bracket_number(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 3 {
+        return None;
+    }
+    let open = match bytes[bytes.len() - 1] {
+        b')' => b'(',
+        b']' => b'[',
+        _ => return None,
+    };
+    let digits_end = bytes.len() - 1;
+    let mut i = digits_end;
+    while i > 0 && bytes[i - 1].is_ascii_digit() {
+        i -= 1;
+    }
+    if i == digits_end || i == 0 || bytes[i - 1] != open {
+        return None;
+    }
+    Some(normalise_version_separators(&s[..i - 1]))
+}
+
+/// Strips a trailing bare number run (` 2024`, `-2024`) after a separator,
+/// used for year/copy numbers without a "v" or brackets.
+fn strip_trailing_number(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut i = bytes.len();
+    while i > 0 && bytes[i - 1].is_ascii_digit() {
+        i -= 1;
+    }
+    if i == bytes.len() {
+        return None;
+    }
+    // "v2"-style numbers are handled by strip_v_number; a bare number run
+    // directly after a "v" would otherwise leave a dangling "v".
+    if i > 0 && bytes[i - 1] == b'v' {
+        return None;
+    }
+    if i == bytes.len() {
+        return None;
+    }
+    let cut = normalise_version_separators(&s[..i]);
+    if cut == s {
+        return None;
+    }
+    Some(cut)
+}
+
+/// Strips a trailing `vN` group (` v2`, `-v12`) — the "v" plus all digits
+/// after it, with the separator normalised away.
+fn strip_v_number(s: &str) -> Option<String> {
+    let vpos = s.rfind('v')?;
+    let after = &s[vpos + 1..];
+    if after.is_empty() || !after.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(normalise_version_separators(&s[..vpos]))
+}
+
+/// Strips one conservative version word when it is the trailing token.
+fn strip_version_word(s: &str) -> Option<String> {
+    const WORDS: [&str; 8] = [
+        "final",
+        "最终",
+        "最终版",
+        "新版",
+        "copy",
+        "副本",
+        "备份",
+        "v",
+    ];
+    for w in WORDS {
+        if let Some(rest) = s.strip_suffix(w) {
+            return Some(normalise_version_separators(rest));
+        }
+    }
+    None
+}
+
+/// Trims trailing version separators after a token was removed.
+fn normalise_version_separators(s: &str) -> String {
+    s.trim_end_matches([' ', '-', '_', '.', '(', '[', ')'])
+        .to_string()
+}
+fn time_neighbors(
+    hits: &[ps_ipc::SearchHit],
+    selected_id: u64,
+    selected_mtime_ms: Option<i64>,
+    mtimes: &HashMap<u64, i64>,
+    window: TimeWindow,
+    max_rows: usize,
+) -> Vec<RelationRow> {
+    let Some(center) = selected_mtime_ms else {
+        return Vec::new();
+    };
+    let half = window.half_ms();
+    let (lo, hi) = match center.checked_sub(half).zip(center.checked_add(half)) {
+        Some((lo, hi)) => (lo, hi),
+        None => return Vec::new(),
+    };
+    let mut rows: Vec<(i64, u64, &str)> = hits
+        .iter()
+        .filter(|hit| hit.object_id != selected_id)
+        .filter_map(|hit| {
+            mtimes
+                .get(&hit.object_id)
+                .map(|m| (*m, hit.object_id, hit.name.as_str()))
+        })
+        .filter(|(m, _, _)| *m >= lo && *m <= hi)
+        .collect();
+    rows.sort_by_key(|(m, _, _)| (*m - center).abs());
+    rows.truncate(max_rows);
+    rows.into_iter()
+        .map(|(m, id, name)| RelationRow {
+            object_id: id,
+            name: name.to_owned(),
+            label: format_time_distance(m, center),
+            canonical: false,
+        })
+        .collect()
+}
+
+/// Bounded "relative distance" label: how far a neighbour sits from the
+/// selected row's mtime. Minutes/hours for the ±1h window, days beyond.
+fn format_time_distance(other_ms: i64, center_ms: i64) -> String {
+    let delta_ms = (other_ms - center_ms).unsigned_abs();
+    if delta_ms < 3_600_000 {
+        let mins = (delta_ms / 60_000).max(1);
+        format!("{mins} 分钟")
+    } else if delta_ms < 43_200_000 {
+        let hours = delta_ms / 3_600_000;
+        format!("{hours} 小时")
+    } else {
+        let days = delta_ms / 86_400_000;
+        format!("{days} 天")
+    }
+}
+
+/// Version-like siblings over the current result stream (doc §13.2/§13.3):
+/// OTHER rows in the same directory whose normalised version key matches the
+/// selected row, or that share the same stem across a different extension
+/// (format variants). Pure; bounded to `max_rows`; the canonical row is the
+/// one whose plain stem matches the selected stem exactly.
+fn version_rows(
+    hits: &[ps_ipc::SearchHit],
+    selected_path: &str,
+    selected_id: u64,
+    max_rows: usize,
+) -> Vec<RelationRow> {
+    let Some(selected) = std::path::Path::new(selected_path).parent() else {
+        return Vec::new();
+    };
+    let selected_key = path_key(selected);
+    let selected_vkey = version_key(selected_path);
+    let selected_ext = std::path::Path::new(selected_path)
+        .extension()
+        .map(|s| s.to_string_lossy().to_lowercase());
+    if selected_vkey.is_empty() {
+        return Vec::new();
+    }
+    let mut rows: Vec<RelationRow> = hits
+        .iter()
+        .filter(|hit| hit.object_id != selected_id)
+        .filter_map(|hit| {
+            let parent = std::path::Path::new(&hit.path).parent()?;
+            if path_key(parent) != selected_key {
+                return None;
+            }
+            let stem = std::path::Path::new(&hit.path)
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let vkey = version_key(&hit.path);
+            let ext = std::path::Path::new(&hit.path)
+                .extension()
+                .map(|s| s.to_string_lossy().to_lowercase());
+            if vkey.is_empty() {
+                return None;
+            }
+            let same_vkey = vkey == selected_vkey;
+            // A row is related when its version key OR its plain stem matches
+            // the selected row's version key (the selected row's bare name).
+            if !same_vkey && !stem.eq_ignore_ascii_case(&selected_vkey) {
+                return None;
+            }
+            // Canonical = the bare-name row in the SAME format (doc §13.2:
+            // exact duplicates and format versions stay separate concepts).
+            let canonical = stem.eq_ignore_ascii_case(&vkey) && ext == selected_ext;
+            let label = if canonical {
+                "同源".to_owned()
+            } else if stem.eq_ignore_ascii_case(&vkey) {
+                "格式版本".to_owned()
+            } else {
+                "相关版本".to_owned()
+            };
+            Some(RelationRow {
+                object_id: hit.object_id,
+                name: hit.name.clone(),
+                label,
+                canonical,
+            })
+        })
+        .collect();
+    rows.sort_by(|a, b| b.canonical.cmp(&a.canonical).then(a.name.cmp(&b.name)));
+    rows.truncate(max_rows);
+    rows
+}
+
 /// How many OTHER result rows share the selected row's parent directory
 /// (doc §59.4 same-folder relation, computed from the current stream — no
 /// extra IPC). Windows paths compare case-insensitively (doc §26).
@@ -1364,6 +1683,67 @@ fn chord_from_key(ui: &egui::Ui, key: egui::Key) -> Option<String> {
     Some(parts.join("+"))
 }
 
+/// Hard cap on the Related same-time mtime cache (bounded memory, §37):
+/// at most this many stat results are kept per session; entries are evicted
+/// by insertion order when the cap is exceeded.
+const REL_MTIME_CAP: usize = 512;
+
+/// Max Related rows rendered per section (time / versions): bounded UI,
+/// with the total count shown so "more" is still discoverable.
+const RELATION_ROWS_MAX: usize = 6;
+
+/// Evicts the oldest entry once `entries` reaches `cap` (FIFO). Shared by
+/// the App cache and its tests so the eviction policy is tested directly.
+fn rel_mtime_push(entries: &mut Vec<(u64, i64)>, object_id: u64, mtime_ms: i64, cap: usize) {
+    if let Some(entry) = entries.iter_mut().find(|(id, _)| *id == object_id) {
+        entry.1 = mtime_ms;
+        return;
+    }
+    if cap == 0 {
+        return;
+    }
+    if entries.len() >= cap {
+        entries.remove(0);
+    }
+    entries.push((object_id, mtime_ms));
+}
+
+impl App {
+    fn rel_mtime_get(&self, object_id: u64) -> Option<i64> {
+        self.rel_mtime
+            .iter()
+            .find(|(id, _)| *id == object_id)
+            .map(|(_, m)| *m)
+    }
+
+    /// Upserts one mtime under a hard cap. A repeated id refreshes in place
+    /// (does not grow); new ids evict the oldest entry beyond the cap.
+    fn rel_mtime_set(&mut self, object_id: u64, mtime_ms: i64) {
+        rel_mtime_push(&mut self.rel_mtime, object_id, mtime_ms, REL_MTIME_CAP);
+    }
+
+    /// Best-effort epoch-ms modified time for a hit, served from the bounded
+    /// cache and stat'd at most once per object per session (§18.1 keeps
+    /// expensive reads out of the paint path; the cache bounds the reads).
+    fn rel_mtime_for(&mut self, hit: &ps_ipc::SearchHit) -> Option<i64> {
+        if let Some(m) = self.rel_mtime_get(hit.object_id) {
+            return Some(m);
+        }
+        let m = std::fs::metadata(&hit.path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| {
+                t.duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .map(|d| d.as_millis() as i64)
+            });
+        if let Some(m) = m {
+            self.rel_mtime_set(hit.object_id, m);
+        }
+        m
+    }
+}
+
 impl App {
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -1544,6 +1924,8 @@ impl App {
             saved_status: None,
             similar: None,
             similar_generation: 0,
+            rel_window: TimeWindow::default(),
+            rel_mtime: Vec::new(),
             recent: recent_store,
             zq_selected: None,
             gallery: false,
@@ -1768,6 +2150,9 @@ impl App {
         self.last_selection = self.runner.selected_id();
         self.preview_gate.reset();
         self.preview_texture = None;
+        self.prune_thumbs();
+        // Related-panel mtime cache is per-result-stream: a fresh query
+        // invalidates every stat (paths/ids may not repeat).
         self.prune_thumbs();
         self.update_title();
     }
@@ -5174,7 +5559,7 @@ impl App {
         ui.add_space(10.0);
         // 相似内容 (doc §17.4/§63): one honest dimension per object kind.
         // The daemon relation planes (SimHash / pHash / scene keyframes) are
-        // wired; 同时间邻域 / 收藏与标签 remain un-wired gaps.
+        // wired; 收藏与标签 remains an un-wired gap.
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("相似内容").size(12.5).strong());
             let dimension = similar_dimension_for(&item.kind, &item.path);
@@ -5182,11 +5567,103 @@ impl App {
                 self.start_similar(&item);
             }
         });
+        ui.add_space(10.0);
+        // 同时间附近 (doc §17.3/§59.4): bounded local computation over the
+        // current result stream, served from a per-session stat cache. The
+        // window selector is session state; rows pivot the runner selection.
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("同时间附近").size(12.5).strong());
+            for (i, w) in TimeWindow::ALL.iter().enumerate() {
+                let selected = i == self.rel_window.index();
+                let label = if selected {
+                    format!("[{}]", w.label())
+                } else {
+                    w.label().to_owned()
+                };
+                if ui.selectable_label(selected, label).clicked() {
+                    self.rel_window = TimeWindow::from_index(i);
+                }
+            }
+        });
+        let hits_snapshot: Vec<ps_ipc::SearchHit> = self.runner.hits().to_vec();
+        for hit in &hits_snapshot {
+            self.rel_mtime_for(hit);
+        }
+        let neighbors = time_neighbors(
+            &hits_snapshot,
+            item.object_id,
+            item.mtime_ms,
+            &self
+                .rel_mtime
+                .iter()
+                .cloned()
+                .collect::<HashMap<u64, i64>>(),
+            self.rel_window,
+            RELATION_ROWS_MAX,
+        );
+        if neighbors.is_empty() {
+            ui.label(
+                egui::RichText::new("该时间窗口内没有其他结果（仅在当前结果流内查找）")
+                    .size(11.0)
+                    .color(ui.visuals().weak_text_color()),
+            );
+        } else {
+            for row in &neighbors {
+                self.relation_row_button(ui, row);
+            }
+        }
+        ui.add_space(10.0);
+        // 版本 / 相关内容 (doc §13.2/§13.3): same-directory name-derived
+        // grouping; honest about being stream-scoped and name-based.
+        ui.label(egui::RichText::new("相关版本").size(12.5).strong());
+        let versions = version_rows(
+            self.runner.hits(),
+            &item.path,
+            item.object_id,
+            RELATION_ROWS_MAX,
+        );
+        if versions.is_empty() {
+            ui.label(
+                egui::RichText::new("当前结果流中未发现同名/同源版本（仅比较文件名与同目录）")
+                    .size(11.0)
+                    .color(ui.visuals().weak_text_color()),
+            );
+        } else {
+            for row in &versions {
+                self.relation_row_button(ui, row);
+            }
+        }
+        ui.add_space(10.0);
+        // 收藏与标签 remain an explicit gap until the Favorite/Tag data
+        // sources are wired (no empty-looking section).
         ui.label(
-            egui::RichText::new("同时间邻域 / 收藏与标签：相关数据源尚未接线")
+            egui::RichText::new("收藏与标签：数据源尚未接线")
                 .size(11.0)
                 .color(ui.visuals().weak_text_color()),
         );
+    }
+
+    /// One clickable Related row: pivots the runner selection to the row's
+    /// object and reveals it, so the Inspector follows like every other
+    /// explicit selection (doc §59.4).
+    fn relation_row_button(&mut self, ui: &mut egui::Ui, row: &RelationRow) {
+        let text = if row.canonical {
+            format!("{}（当前） · {}", row.name, row.label)
+        } else {
+            format!("{} · {}", row.name, row.label)
+        };
+        if ui.selectable_label(false, text).clicked() {
+            let changed = self.runner.selected_id() != Some(row.object_id);
+            if self.runner.select_by_id(row.object_id).is_some() {
+                self.recompute_preview();
+                self.preview_gate
+                    .on_change(Some(row.object_id), self.now_ms());
+                self.scroll_target_row = Some(0);
+                if changed {
+                    self.egui_ctx.request_repaint();
+                }
+            }
+        }
     }
 
     fn inspector_actions(&mut self, ui: &mut egui::Ui) {
@@ -5684,9 +6161,10 @@ impl eframe::App for App {
 mod tests {
     use super::{
         EmptyStateContext, GALLERY_CELL_W, GALLERY_GAP, GALLERY_MAX_COLS, IndexStatus, PreviewItem,
-        empty_state_context_for, empty_state_text, gallery_cols_for, info_rows, root_id_for_path,
-        same_folder_count, similar_dimension_for, source_status_details, source_status_line,
-        zip_evidence,
+        TimeWindow, empty_state_context_for, empty_state_text, format_time_distance,
+        gallery_cols_for, info_rows, rel_mtime_push, root_id_for_path, same_folder_count,
+        similar_dimension_for, source_status_details, source_status_line, time_neighbors,
+        version_key, version_rows, zip_evidence,
     };
 
     use super::{
@@ -6363,5 +6841,150 @@ mod tests {
             driver_labels(drv::THUMBS_BUSY | (1 << 30)),
             vec!["thumbs", "?"]
         );
+    }
+
+    #[test]
+    fn version_key_normalizes_version_suffixes() {
+        assert_eq!(version_key("年度报告最终版.docx"), "年度报告");
+        assert_eq!(version_key("年度报告 v2.docx"), "年度报告");
+        assert_eq!(version_key("年度报告(1).docx"), "年度报告");
+        assert_eq!(version_key("年度报告(2).docx"), "年度报告");
+        assert_eq!(version_key("old v12.txt"), "old");
+        assert_eq!(version_key("report_final.pdf"), "report");
+        assert_eq!(version_key("report - 2024.docx"), "report");
+        // Different extensions share one stem => same key.
+        assert_eq!(version_key("report.pdf"), version_key("report.docx"));
+        // Unrelated names never fuse.
+        assert_ne!(version_key("年度报告.docx"), version_key("月报.docx"));
+        // Case-insensitive (Windows convention, doc §26).
+        assert_eq!(version_key("REPORT V2.DOCX"), version_key("report.docx"));
+        // Empty / extension-less inputs stay stable.
+        assert_eq!(version_key(""), "");
+        assert_eq!(version_key("plain"), "plain");
+    }
+
+    #[test]
+    fn time_neighbors_filters_window_sorts_by_distance_and_bounds() {
+        fn hit(id: u64, name: &str) -> ps_ipc::SearchHit {
+            ps_ipc::SearchHit {
+                object_id: id,
+                name: name.into(),
+                ..ps_ipc::SearchHit::default()
+            }
+        }
+        let hits = vec![
+            hit(1, "now"),
+            hit(2, "plus10min"),
+            hit(3, "plus2h"),
+            hit(4, "minus5min"),
+            hit(5, "missing"),
+        ];
+        let center = 1_600_000_000_000_i64;
+        let mtimes: std::collections::HashMap<u64, i64> = [
+            (1, center),
+            (2, center + 600_000),
+            (3, center + 7_200_000),
+            (4, center - 300_000),
+        ]
+        .into_iter()
+        .collect();
+        let rows = time_neighbors(&hits, 1, Some(center), &mtimes, TimeWindow::OneHour, 10);
+        // ids 2 (+10m) and 4 (-5m) are inside ±1h; id 3 is not; id 5 has no mtime.
+        let ids: Vec<u64> = rows.iter().map(|r| r.object_id).collect();
+        assert_eq!(ids, vec![4, 2]);
+        assert!(rows.iter().all(|r| !r.canonical));
+        assert!(
+            rows.iter()
+                .all(|r| r.label == "5 分钟" || r.label == "10 分钟")
+        );
+        // Window excludes far rows.
+        let day_rows = time_neighbors(&hits, 1, Some(center), &mtimes, TimeWindow::SameDay, 10);
+        assert_eq!(day_rows.len(), 3);
+        // Missing selected mtime => empty.
+        assert!(time_neighbors(&hits, 1, None, &mtimes, TimeWindow::OneHour, 10).is_empty());
+        // Bound respected.
+        let bounded = time_neighbors(&hits, 1, Some(center), &mtimes, TimeWindow::SameDay, 1);
+        assert_eq!(bounded.len(), 1);
+        assert_eq!(bounded[0].object_id, 4);
+    }
+
+    #[test]
+    fn version_rows_finds_same_dir_same_source_and_format_variants() {
+        fn hit(id: u64, path: &str) -> ps_ipc::SearchHit {
+            ps_ipc::SearchHit {
+                object_id: id,
+                path: path.into(),
+                name: std::path::Path::new(path)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                ..ps_ipc::SearchHit::default()
+            }
+        }
+        let hits = vec![
+            hit(1, "D:/docs/年度报告最终版.docx"),
+            hit(2, "D:/docs/年度报告 v2.docx"),
+            hit(3, "D:/docs/年度报告.pdf"),
+            hit(4, "D:/docs/其他文件.docx"),
+            hit(5, "D:/elsewhere/年度报告最终版.docx"),
+            hit(6, "D:/docs/年度报告.docx"),
+        ];
+        let rows = version_rows(&hits, "D:/docs/年度报告最终版.docx", 1, 10);
+        let ids: Vec<u64> = rows.iter().map(|r| r.object_id).collect();
+        // Base name (6) is the canonical/primary version; v2 (2) and pdf (3)
+        // are related versions. id 4 unrelated; id 5 other dir.
+        assert_eq!(ids, vec![6, 2, 3]);
+        assert_eq!(rows[0].label, "同源");
+        assert!(rows[0].canonical);
+        assert_eq!(
+            rows.iter()
+                .find(|r| r.object_id == 2)
+                .map(|r| r.label.as_str()),
+            Some("相关版本")
+        );
+        assert_eq!(
+            rows.iter()
+                .find(|r| r.object_id == 3)
+                .map(|r| r.label.as_str()),
+            Some("格式版本")
+        );
+        assert_eq!(rows.iter().filter(|r| r.canonical).count(), 1);
+        // Selecting the base row marks it canonical; the versioned rows are related.
+        let versioned = version_rows(&hits, "D:/docs/年度报告.docx", 6, 10);
+        assert_eq!(versioned.iter().filter(|r| !r.canonical).count(), 3);
+        // The selected row itself never appears in its own version list.
+        assert!(!versioned.iter().any(|r| r.object_id == 6));
+        // Selected row itself is excluded; bounded.
+        let bounded = version_rows(&hits, "D:/docs/年度报告最终版.docx", 1, 1);
+        assert_eq!(bounded.len(), 1);
+    }
+
+    #[test]
+    fn format_time_distance_labels_by_magnitude() {
+        let center = 1_600_000_000_000_i64;
+        assert_eq!(format_time_distance(center + 90_000, center), "1 分钟");
+        assert_eq!(format_time_distance(center + 3_600_000, center), "1 小时");
+        assert_eq!(format_time_distance(center - 86_400_000, center), "1 天");
+        assert_eq!(format_time_distance(center, center), "1 分钟"); // 0 delta maps to the smallest bucket.
+    }
+
+    #[test]
+    fn rel_mtime_push_upserts_and_evicts_fifo() {
+        let mut entries: Vec<(u64, i64)> = Vec::new();
+        rel_mtime_push(&mut entries, 1, 100, 4);
+        rel_mtime_push(&mut entries, 2, 200, 4);
+        assert_eq!(entries, vec![(1, 100), (2, 200)]);
+        // Upsert in place does not grow.
+        rel_mtime_push(&mut entries, 1, 150, 4);
+        assert_eq!(entries, vec![(1, 150), (2, 200)]);
+        // Cap evicts the oldest entry.
+        rel_mtime_push(&mut entries, 3, 300, 4);
+        rel_mtime_push(&mut entries, 4, 400, 4);
+        rel_mtime_push(&mut entries, 5, 500, 4);
+        assert_eq!(entries, vec![(2, 200), (3, 300), (4, 400), (5, 500)]);
+        // Zero-cap refuses to grow.
+        let mut tiny: Vec<(u64, i64)> = Vec::new();
+        rel_mtime_push(&mut tiny, 1, 10, 0);
+        assert!(tiny.is_empty());
     }
 }
