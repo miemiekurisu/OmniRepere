@@ -67,6 +67,14 @@ pub const MSG_CONTENT_GROUP_LIST: u16 = 57;
 pub const MSG_HIERARCHY_DIRS: u16 = 58;
 /// Reply rows for [`Request::HierarchyDirs`].
 pub const MSG_HIERARCHY_DIR_LIST: u16 = 59;
+/// doc §25.3: upsert the short note attached to one file path.
+pub const MSG_PUT_FILE_NOTE: u16 = 60;
+/// doc §25.3: read the note attached to one file path.
+pub const MSG_GET_FILE_NOTE: u16 = 61;
+/// doc §25.3: remove the note attached to one file path.
+pub const MSG_DELETE_FILE_NOTE: u16 = 62;
+/// Reply carrying the file note (or `None`) for [`Request::GetFileNote`].
+pub const MSG_FILE_NOTE_REPLY: u16 = 63;
 
 /// Hard cursor ceiling for paged search (§7A.2 bounded queries): deeper
 /// offset pages must be narrowed by filters, not walked blindly.
@@ -320,6 +328,23 @@ pub enum Request {
     DeleteNote {
         id: i64,
     },
+    /// doc §25.3: upsert the short note attached to `path` (one note per
+    /// file). Answers [`Response::NoteStored`].
+    PutFileNote {
+        path: String,
+        title: String,
+        body: String,
+    },
+    /// doc §25.3: the note attached to `path`, if any. Answers
+    /// [`Response::FileNote`].
+    GetFileNote {
+        path: String,
+    },
+    /// doc §25.3: remove the note attached to `path`. Answers
+    /// [`Response::Ack`].
+    DeleteFileNote {
+        path: String,
+    },
     PutBookmark {
         title: String,
         url: String,
@@ -496,6 +521,18 @@ pub struct HierarchyDir {
     pub hits: u32,
 }
 
+/// One file note as returned over the wire (doc §25.3). Identity is the
+/// binding id; `path` is the file the note is attached to.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileNoteView {
+    pub id: i64,
+    pub path: String,
+    pub title: String,
+    pub body: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Response {
     Pong {
@@ -546,6 +583,11 @@ pub enum Response {
     },
     NoteStored {
         id: i64,
+    },
+    /// doc §25.3: the note attached to a file path, or `None` when the path
+    /// has no note yet.
+    FileNote {
+        note: Option<FileNoteView>,
     },
     Error {
         message: String,
@@ -702,6 +744,17 @@ impl Request {
                 Ok(())
             }
             Request::DeleteNote { .. } | Request::DeleteBookmark { .. } => Ok(()),
+            Request::PutFileNote { path, title, body } => {
+                validate_path(path)?;
+                if title.is_empty() {
+                    return Err(EmptyTitle);
+                }
+                if body.len() > MAX_NOTE_BODY {
+                    return Err(NoteTooLarge(body.len()));
+                }
+                Ok(())
+            }
+            Request::GetFileNote { path } | Request::DeleteFileNote { path } => validate_path(path),
             Request::PutBookmark { title, url, .. } => {
                 if title.is_empty() {
                     return Err(EmptyTitle);
@@ -1011,6 +1064,9 @@ pub fn message_type_of_request(request: &Request) -> u16 {
         Request::PutNote { .. } => MSG_PUT_NOTE,
         Request::UpdateNote { .. } => MSG_UPDATE_NOTE,
         Request::DeleteNote { .. } => MSG_DELETE_NOTE,
+        Request::PutFileNote { .. } => MSG_PUT_FILE_NOTE,
+        Request::GetFileNote { .. } => MSG_GET_FILE_NOTE,
+        Request::DeleteFileNote { .. } => MSG_DELETE_FILE_NOTE,
         Request::PutBookmark { .. } => MSG_PUT_BOOKMARK,
         Request::DeleteBookmark { .. } => MSG_DELETE_BOOKMARK,
         Request::AddRoot { .. } => MSG_ADD_ROOT,
@@ -1054,6 +1110,7 @@ pub fn message_type_of_response(response: &Response) -> u16 {
         Response::SearchPageFound { .. } => MSG_SEARCH_PAGE_FOUND,
         Response::ScanDone { .. } => MSG_SCAN_REPLY,
         Response::NoteStored { .. } => MSG_NOTE_REPLY,
+        Response::FileNote { .. } => MSG_FILE_NOTE_REPLY,
         Response::Error { .. } => MSG_ERROR,
         Response::Ack { .. } => MSG_ACK,
         Response::RootList { .. } => MSG_ROOT_LIST,
@@ -1082,6 +1139,9 @@ pub fn expected_response_type(request: &Request) -> u16 {
         Request::PutNote { .. } => MSG_NOTE_REPLY,
         Request::UpdateNote { .. } => MSG_ACK,
         Request::DeleteNote { .. } => MSG_ACK,
+        Request::PutFileNote { .. } => MSG_NOTE_REPLY,
+        Request::GetFileNote { .. } => MSG_FILE_NOTE_REPLY,
+        Request::DeleteFileNote { .. } => MSG_ACK,
         Request::PutBookmark { .. } => MSG_ACK,
         Request::DeleteBookmark { .. } => MSG_ACK,
         Request::AddRoot { .. } => MSG_ACK,
@@ -1711,11 +1771,96 @@ mod tests {
     }
 
     #[test]
+    fn file_note_validation_and_wire_roundtrip() {
+        // Path and title are required; body is bounded by MAX_NOTE_BODY.
+        assert!(matches!(
+            Request::PutFileNote {
+                path: String::new(),
+                title: "t".into(),
+                body: "b".into(),
+            }
+            .validate(),
+            Err(RequestValidationError::EmptyPath)
+        ));
+        let long_path = "p".repeat(MAX_PATH_LEN + 1);
+        assert!(matches!(
+            Request::GetFileNote { path: long_path }.validate(),
+            Err(RequestValidationError::PathTooLong(_))
+        ));
+        assert!(matches!(
+            Request::PutFileNote {
+                path: r"D:\x".into(),
+                title: String::new(),
+                body: "b".into(),
+            }
+            .validate(),
+            Err(RequestValidationError::EmptyTitle)
+        ));
+        assert!(matches!(
+            Request::PutFileNote {
+                path: r"D:\x".into(),
+                title: "t".into(),
+                body: "b".repeat(MAX_NOTE_BODY + 1),
+            }
+            .validate(),
+            Err(RequestValidationError::NoteTooLarge(_))
+        ));
+        let ok = Request::PutFileNote {
+            path: r"D:\x".into(),
+            title: "t".into(),
+            body: "b".repeat(MAX_NOTE_BODY),
+        };
+        assert!(ok.validate().is_ok());
+
+        // Wire round-trips: request and reply survive postcard unchanged.
+        let req: Request = ok;
+        let req_back: Request =
+            postcard::from_bytes(&postcard::to_allocvec(&req).unwrap()).unwrap();
+        assert_eq!(req_back, req);
+        let view = FileNoteView {
+            id: 7,
+            path: r"D:\docs\a.txt".into(),
+            title: "注意".into(),
+            body: "正文".into(),
+            created_at_ms: 1,
+            updated_at_ms: 2,
+        };
+        for resp in [
+            Response::FileNote { note: None },
+            Response::FileNote { note: Some(view) },
+        ] {
+            let back: Response =
+                postcard::from_bytes(&postcard::to_allocvec(&resp).unwrap()).unwrap();
+            assert_eq!(back, resp);
+        }
+        assert_eq!(
+            message_type_of_request(&Request::DeleteFileNote {
+                path: r"D:\x".into(),
+            }),
+            MSG_DELETE_FILE_NOTE
+        );
+        assert_eq!(
+            message_type_of_request(&Request::GetFileNote {
+                path: r"D:\x".into(),
+            }),
+            MSG_GET_FILE_NOTE
+        );
+    }
+
+    #[test]
     fn new_message_types_are_distinct_stable_values() {
         for (left, right) in
             (MSG_PING..=MSG_HIERARCHY_DIR_LIST).zip((MSG_PING + 1)..=MSG_HIERARCHY_DIR_LIST)
         {
             assert_ne!(left, right);
+        }
+        for id in [
+            MSG_PUT_FILE_NOTE,
+            MSG_GET_FILE_NOTE,
+            MSG_DELETE_FILE_NOTE,
+            MSG_FILE_NOTE_REPLY,
+        ] {
+            assert!((MSG_PING..=MSG_HIERARCHY_DIR_LIST).all(|seen| seen != id));
         }
         assert_eq!(
             message_type_of_request(&Request::HierarchyDirs {
@@ -1723,6 +1868,38 @@ mod tests {
                 top_k: 1
             }),
             MSG_HIERARCHY_DIRS
+        );
+        assert_eq!(
+            message_type_of_request(&Request::PutFileNote {
+                path: r"D:\docs\a.txt".into(),
+                title: "t".into(),
+                body: "b".into(),
+            }),
+            MSG_PUT_FILE_NOTE
+        );
+        assert_eq!(
+            expected_response_type(&Request::PutFileNote {
+                path: r"D:\docs\a.txt".into(),
+                title: "t".into(),
+                body: "b".into(),
+            }),
+            MSG_NOTE_REPLY
+        );
+        assert_eq!(
+            expected_response_type(&Request::GetFileNote {
+                path: r"D:\docs\a.txt".into(),
+            }),
+            MSG_FILE_NOTE_REPLY
+        );
+        assert_eq!(
+            expected_response_type(&Request::DeleteFileNote {
+                path: r"D:\docs\a.txt".into(),
+            }),
+            MSG_ACK
+        );
+        assert_eq!(
+            message_type_of_response(&Response::FileNote { note: None }),
+            MSG_FILE_NOTE_REPLY
         );
         assert_eq!(
             expected_response_type(&Request::HierarchyDirs {

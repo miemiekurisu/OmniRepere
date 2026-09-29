@@ -2621,6 +2621,37 @@ impl Engine {
         (IndexOp::Upsert(object_doc), content_ops)
     }
 
+    /// Projection for a file-attached note (doc §25.3): the note object keeps
+    /// its `notes://` identity but its Path field is the ATTACHED FILE path,
+    /// so a note hit displays (and opens) the file it annotates. Content
+    /// segments mirror [`Self::note_docs`] so the note text stays searchable.
+    fn file_note_docs(
+        note_id: i64,
+        title: &str,
+        body: &str,
+        path: &str,
+    ) -> (IndexOp, Vec<IndexOp>) {
+        let note_obj = ObjectId(note_object_id(note_id));
+        let object_doc = SearchDoc {
+            object_id: note_obj,
+            parent_object_id: None,
+            fields: Self::object_fields(title, path, "", ""),
+        };
+        let segments = content::chunk_paragraphs(&format!("{title}\n{body}"), NOTE_CHUNK_CHARS)
+            .into_iter()
+            .take(MAX_NOTE_SEGMENTS);
+        let mut content_ops = Vec::new();
+        for (seg_no, segment) in segments.enumerate() {
+            let seg_no = u64::try_from(seg_no).unwrap_or(u64::MAX);
+            content_ops.push(IndexOp::Upsert(SearchDoc {
+                object_id: ObjectId(seg_doc_id(note_obj.0, seg_no)),
+                parent_object_id: Some(note_obj),
+                fields: Self::object_fields(title, path, "", &segment),
+            }));
+        }
+        (IndexOp::Upsert(object_doc), content_ops)
+    }
+
     fn delete_note_ops(note_id: i64) -> (IndexOp, Vec<IndexOp>) {
         let note_obj = note_object_id(note_id);
         (
@@ -2687,8 +2718,25 @@ impl Engine {
             ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
         let mut obj_ops: Vec<IndexOp> = Vec::new();
         let mut content_ops: Vec<IndexOp> = Vec::new();
+        // doc §25.3: file-attached notes project with their file path; the
+        // standalone loop below skips the note_ids that have a binding.
+        let file_notes = store.list_file_notes().map_err(|e| e.to_string())?;
+        let bound_ids: HashSet<i64> = file_notes.iter().map(|note| note.note_id).collect();
         for note in store.list_notes().map_err(|e| e.to_string())? {
+            if bound_ids.contains(&note.id) {
+                continue;
+            }
             let (object_op, seg_ops) = Self::note_docs(note.id, &note.title, &note.body);
+            obj_ops.push(object_op);
+            content_ops.extend(seg_ops);
+        }
+        for file_note in &file_notes {
+            let (object_op, seg_ops) = Self::file_note_docs(
+                file_note.note_id,
+                &file_note.title,
+                &file_note.body,
+                &file_note.path,
+            );
             obj_ops.push(object_op);
             content_ops.extend(seg_ops);
         }
@@ -3247,7 +3295,12 @@ impl Engine {
                         && let Some(note) = notes.iter().find(|n| note_object_id(n.id) == id)
                     {
                         *name = note.title.clone();
-                        *path = format!("notes://{}", note.id);
+                        // doc §25.3: a file-attached note carries the file it
+                        // annotates, so the hit opens the real file.
+                        *path = match store.file_path_for_note(note.id) {
+                            Ok(Some(file_path)) => file_path,
+                            _ => format!("notes://{}", note.id),
+                        };
                         continue;
                     }
                     if id & BOOKMARK_ID_PREFIX == BOOKMARK_ID_PREFIX
@@ -4119,6 +4172,87 @@ impl Engine {
                 "content index delete note",
             )?;
             self.drop_object_vector(note_object_id(note_id));
+        }
+        Ok(changed)
+    }
+
+    // ---- file notes (doc §25.3) ----
+
+    /// Upserts the short note attached to `path` (one note per file). The
+    /// note is projected with the file path as its Path field, so the note
+    /// text is searchable and the hit opens the annotated file.
+    fn put_file_note(&self, path: &str, title: &str, body: &str) -> Result<i64, String> {
+        let _guard = self.business_guard();
+        let store =
+            ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
+        let binding_id = store
+            .put_file_note(path, title, body)
+            .map_err(|e| e.to_string())?;
+        let note = store
+            .get_file_note(path)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "file note disappeared after write".to_owned())?;
+        let (object_op, content_ops) =
+            Self::file_note_docs(note.note_id, &note.title, &note.body, &note.path);
+        // Bounded stale-segment cleanup (an update may have fewer segments),
+        // then the fresh projection.
+        let (_, stale_content) = Self::delete_note_ops(note.note_id);
+        let mut merged_content: Vec<IndexOp> =
+            Vec::with_capacity(stale_content.len() + content_ops.len());
+        merged_content.extend(stale_content);
+        merged_content.extend(content_ops);
+        apply_chunked(
+            self.object.backend(),
+            &[object_op],
+            "object index put file note",
+        )?;
+        apply_chunked(
+            self.content.backend(),
+            &merged_content,
+            "content index put file note",
+        )?;
+        self.embed_object(note_object_id(note.note_id), &format!("{title}\n{body}"));
+        Ok(binding_id)
+    }
+
+    /// The note attached to `path`, if any, as the wire view.
+    fn get_file_note(&self, path: &str) -> Result<Option<ps_ipc::FileNoteView>, String> {
+        let store =
+            ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
+        let note = store.get_file_note(path).map_err(|e| e.to_string())?;
+        Ok(note.map(|note| ps_ipc::FileNoteView {
+            id: note.id,
+            path: note.path,
+            title: note.title,
+            body: note.body,
+            created_at_ms: note.created_at_ms,
+            updated_at_ms: note.updated_at_ms,
+        }))
+    }
+
+    /// Removes the note attached to `path` and its search projection.
+    fn delete_file_note(&self, path: &str) -> Result<bool, String> {
+        let _guard = self.business_guard();
+        let store =
+            ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
+        let note = store.get_file_note(path).map_err(|e| e.to_string())?;
+        let Some(note) = note else {
+            return Ok(false);
+        };
+        let changed = store.delete_file_note(path).map_err(|e| e.to_string())?;
+        if changed {
+            let (object_op, content_ops) = Self::delete_note_ops(note.note_id);
+            apply_chunked(
+                self.object.backend(),
+                &[object_op],
+                "object index delete file note",
+            )?;
+            apply_chunked(
+                self.content.backend(),
+                &content_ops,
+                "content index delete file note",
+            )?;
+            self.drop_object_vector(note_object_id(note.note_id));
         }
         Ok(changed)
     }
@@ -5678,6 +5812,25 @@ impl Engine {
                 },
                 Err(e) => Response::Error { message: e },
             },
+            Request::PutFileNote { path, title, body } => {
+                match self.put_file_note(&path, &title, &body) {
+                    Ok(id) => Response::NoteStored { id },
+                    Err(e) => Response::Error { message: e },
+                }
+            }
+            Request::GetFileNote { path } => match self.get_file_note(&path) {
+                Ok(note) => Response::FileNote { note },
+                Err(e) => Response::Error { message: e },
+            },
+            Request::DeleteFileNote { path } => match self.delete_file_note(&path) {
+                Ok(true) => Response::Ack {
+                    message: format!("file note for {path} deleted"),
+                },
+                Ok(false) => Response::Error {
+                    message: format!("no note attached to {path}"),
+                },
+                Err(e) => Response::Error { message: e },
+            },
             Request::PutBookmark { title, url, note } => {
                 match self.put_bookmark(&title, &url, &note) {
                     Ok(id) => Response::NoteStored { id },
@@ -7198,6 +7351,122 @@ mod tests {
             Response::Ack { message } => assert_eq!(message, "no active search 9999"),
             other => panic!("cancel of unknown id must Ack: {other:?}"),
         }
+    }
+
+    #[test]
+    fn file_note_upsert_get_search_delete_and_restart() {
+        let dir = tmp_dir("ps-engine", "file-note-lifecycle");
+        let engine = Engine::open(&dir).unwrap();
+        let path = r"E:\docs\策略.txt";
+
+        // Upsert creates the binding and answers NoteStored.
+        let responses = engine.handle(Request::PutFileNote {
+            path: path.into(),
+            title: "工作要点".into(),
+            body: "下季度主攻移动端".into(),
+        });
+        let Response::NoteStored { id } = responses else {
+            panic!("{responses:?}");
+        };
+        assert!(id > 0);
+
+        // Get returns the note for the path.
+        let responses = engine.handle(Request::GetFileNote { path: path.into() });
+        let Response::FileNote { note } = responses else {
+            panic!("{responses:?}");
+        };
+        let note = note.expect("note present after upsert");
+        assert_eq!(note.path, path);
+        assert_eq!(note.title, "工作要点");
+        assert_eq!(note.body, "下季度主攻移动端");
+
+        // Searching the note text returns the note row carrying the FILE
+        // path (doc §25.3: note is searchable; the hit opens the file).
+        let responses = engine.handle(Request::Search {
+            query: "移动端".into(),
+            top_k: 5,
+        });
+        let hits = expect_hits(responses);
+        assert_eq!(hits.len(), 1, "note text must be searchable");
+        assert_eq!(hits[0].path, path);
+        assert_eq!(hits[0].name, "工作要点");
+
+        // Upsert again: same binding, updated body, fresh projection.
+        let responses = engine.handle(Request::PutFileNote {
+            path: path.into(),
+            title: "工作要点".into(),
+            body: "改投桌面端".into(),
+        });
+        let Response::NoteStored { id: again } = responses else {
+            panic!("{responses:?}");
+        };
+        assert_eq!(id, again, "upsert must not duplicate the binding");
+        let responses = engine.handle(Request::Search {
+            query: "桌面端".into(),
+            top_k: 5,
+        });
+        let hits = expect_hits(responses);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, path);
+
+        // Delete: Ack; Get is None; search no longer finds the note text.
+        let response = engine.handle(Request::DeleteFileNote { path: path.into() });
+        match &response {
+            Response::Ack { .. } => {}
+            other => panic!("delete must Ack: {other:?}"),
+        }
+        let response = engine.handle(Request::GetFileNote { path: path.into() });
+        assert!(matches!(response, Response::FileNote { note: None }));
+        let response = engine.handle(Request::Search {
+            query: "桌面端".into(),
+            top_k: 5,
+        });
+        assert!(expect_hits(response).is_empty(), "deleted note must vanish");
+
+        // Restart: release the Tantivy lock, then the business truth and the
+        // re-projected index agree.
+        drop(engine);
+        let engine = Engine::open(&dir).unwrap();
+        let response = engine.handle(Request::GetFileNote { path: path.into() });
+        assert!(matches!(response, Response::FileNote { note: None }));
+    }
+
+    #[test]
+    fn file_note_delete_missing_and_missing_get_are_errors_and_none() {
+        let engine = make_engine("file-note-missing");
+        let path = r"E:\never\indexed.txt";
+        let response = engine.handle(Request::GetFileNote { path: path.into() });
+        assert!(matches!(response, Response::FileNote { note: None }));
+        let response = engine.handle(Request::DeleteFileNote { path: path.into() });
+        match &response {
+            Response::Error { message } => assert!(message.contains("no note")),
+            other => panic!("delete of absent note must Error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn file_note_search_projection_survives_restart() {
+        let dir = tmp_dir("ps-engine", "file-note-restart");
+        let path = r"E:\docs\会议.md";
+        {
+            let engine = Engine::open(&dir).unwrap();
+            let response = engine.handle(Request::PutFileNote {
+                path: path.into(),
+                title: "周会".into(),
+                body: "确定下周三发布计划".into(),
+            });
+            assert!(matches!(response, Response::NoteStored { .. }));
+        }
+        // A fresh process must re-project the file note with its path.
+        let engine = Engine::open(&dir).unwrap();
+        let responses = engine.handle(Request::Search {
+            query: "发布计划".into(),
+            top_k: 5,
+        });
+        let hits = expect_hits(responses);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, path);
+        assert_eq!(hits[0].name, "周会");
     }
 
     #[test]

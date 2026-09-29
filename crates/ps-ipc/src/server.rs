@@ -415,9 +415,12 @@ mod tests {
             },
             Request::ScanRoot { root, .. } => Response::ScanDone { files: 0, root },
             Request::PutNote { .. } => Response::NoteStored { id: 0 },
+            Request::PutFileNote { .. } => Response::NoteStored { id: 1 },
+            Request::GetFileNote { .. } => Response::FileNote { note: None },
             Request::Shutdown => Response::Bye,
             Request::UpdateNote { .. }
             | Request::DeleteNote { .. }
+            | Request::DeleteFileNote { .. }
             | Request::PutBookmark { .. }
             | Request::DeleteBookmark { .. }
             | Request::PutCollection { .. }

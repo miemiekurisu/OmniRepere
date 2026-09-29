@@ -162,6 +162,9 @@ fn handler_single(request: Request) -> ps_ipc::Response {
         | Request::PutNote { .. }
         | Request::UpdateNote { .. }
         | Request::DeleteNote { .. }
+        | Request::PutFileNote { .. }
+        | Request::GetFileNote { .. }
+        | Request::DeleteFileNote { .. }
         | Request::PutBookmark { .. }
         | Request::DeleteBookmark { .. }
         | Request::PutCollection { .. }

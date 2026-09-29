@@ -300,6 +300,17 @@ mod tests {
                 body: "body".into(),
             },
             Request::DeleteNote { id: 1 },
+            Request::PutFileNote {
+                path: r"D:\docs\a.txt".into(),
+                title: "t".into(),
+                body: "b".into(),
+            },
+            Request::GetFileNote {
+                path: r"D:\docs\a.txt".into(),
+            },
+            Request::DeleteFileNote {
+                path: r"D:\docs\a.txt".into(),
+            },
             Request::PutBookmark {
                 title: "link".into(),
                 url: "https://example.invalid".into(),

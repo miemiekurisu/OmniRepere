@@ -7,10 +7,10 @@
 
 use std::path::Path;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 /// Current schema version; every incompatible change requires a migration fn.
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 pub type Result<T> = std::result::Result<T, BusinessError>;
 
@@ -24,6 +24,20 @@ pub enum BusinessError {
 
 pub struct Note {
     pub id: i64,
+    pub title: String,
+    pub body: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// A short note attached to one file (authority doc §25.3). One note per
+/// path (`note_files.path` is UNIQUE): the note body lives in `notes`, the
+/// binding row records which file it belongs to.
+pub struct FileNote {
+    pub id: i64,
+    /// `notes.id` this binding points at (the search projection identity).
+    pub note_id: i64,
+    pub path: String,
     pub title: String,
     pub body: String,
     pub created_at_ms: i64,
@@ -207,6 +221,18 @@ CREATE TABLE movie_files (
 CREATE INDEX idx_movie_files_movie ON movie_files (movie_id);
 ";
 
+/// doc §25.3: one short note per file. The note body lives in `notes`; this
+/// binding row records which file it is attached to. `path` is UNIQUE so a
+/// re-save upserts instead of duplicating.
+const MIGRATE_V4_TO_V5: &str = "
+CREATE TABLE note_files (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    path          TEXT NOT NULL UNIQUE,
+    note_id       INTEGER NOT NULL REFERENCES notes (id) ON DELETE CASCADE,
+    created_at_ms INTEGER NOT NULL
+);
+";
+
 const MIGRATE_V1_TO_V2: &str = "
 CREATE TABLE settings_new (
     id    INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -254,9 +280,9 @@ impl BusinessStore {
         let mut version = current;
         if version == 0 {
             self.conn.execute_batch(&format!(
-                "BEGIN; {SCHEMA_V2} {MIGRATE_V2_TO_V3} {MIGRATE_V3_TO_V4} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+                "BEGIN; {SCHEMA_V2} {MIGRATE_V2_TO_V3} {MIGRATE_V3_TO_V4} {MIGRATE_V4_TO_V5} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
             ))?;
-            version = 4;
+            version = SCHEMA_VERSION;
         }
         if version == 1 {
             self.conn.execute_batch(&format!(
@@ -275,6 +301,12 @@ impl BusinessStore {
                 "BEGIN; {MIGRATE_V3_TO_V4} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
             ))?;
             version = 4;
+        }
+        if version == 4 {
+            self.conn.execute_batch(&format!(
+                "BEGIN; {MIGRATE_V4_TO_V5} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+            ))?;
+            version = 5;
         }
         if version != SCHEMA_VERSION {
             return Err(BusinessError::Validation(format!(
@@ -356,6 +388,133 @@ impl BusinessStore {
     pub fn delete_note(&self, id: i64) -> Result<bool> {
         let changed = self.conn.execute("DELETE FROM notes WHERE id = ?1", [id])?;
         Ok(changed > 0)
+    }
+
+    // ---- file notes (doc §25.3) ----
+
+    /// Upserts the short note attached to `path` (one note per file). Returns
+    /// the binding id. Creating or updating the note and its binding commit
+    /// atomically.
+    pub fn put_file_note(&self, path: &str, title: &str, body: &str) -> Result<i64> {
+        validate_non_empty("file note path", path)?;
+        validate_non_empty("file note title", title)?;
+        let tx = self.conn.unchecked_transaction()?;
+        let now = Self::now_ms();
+        let existing: Option<i64> = tx
+            .query_row(
+                "SELECT note_id FROM note_files WHERE path = ?1",
+                [path],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let note_id = match existing {
+            Some(note_id) => {
+                tx.execute(
+                    "UPDATE notes SET title = ?1, body = ?2, updated_at_ms = ?3 WHERE id = ?4",
+                    rusqlite::params![title, body, now, note_id],
+                )?;
+                note_id
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO notes (title, body, created_at_ms, updated_at_ms) VALUES (?1, ?2, ?3, ?3)",
+                    rusqlite::params![title, body, now],
+                )?;
+                tx.last_insert_rowid()
+            }
+        };
+        tx.execute(
+            "INSERT INTO note_files (path, note_id, created_at_ms) VALUES (?1, ?2, ?3)
+             ON CONFLICT(path) DO UPDATE SET note_id = excluded.note_id",
+            rusqlite::params![path, note_id, now],
+        )?;
+        // `last_insert_rowid` is unreliable after an ON CONFLICT update, so
+        // read the binding id back (always present after the upsert).
+        let binding_id: i64 =
+            tx.query_row("SELECT id FROM note_files WHERE path = ?1", [path], |row| {
+                row.get(0)
+            })?;
+        tx.commit()?;
+        Ok(binding_id)
+    }
+
+    /// The note attached to `path`, if any.
+    pub fn get_file_note(&self, path: &str) -> Result<Option<FileNote>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT f.id, f.note_id, f.path, n.title, n.body, n.created_at_ms, n.updated_at_ms
+             FROM note_files f JOIN notes n ON n.id = f.note_id
+             WHERE f.path = ?1",
+        )?;
+        let mut rows = stmt.query_map([path], |row| {
+            Ok(FileNote {
+                id: row.get(0)?,
+                note_id: row.get(1)?,
+                path: row.get(2)?,
+                title: row.get(3)?,
+                body: row.get(4)?,
+                created_at_ms: row.get(5)?,
+                updated_at_ms: row.get(6)?,
+            })
+        })?;
+        rows.next().transpose().map_err(BusinessError::from)
+    }
+
+    /// Removes the note attached to `path` (binding and its note). Returns
+    /// whether anything was deleted.
+    pub fn delete_file_note(&self, path: &str) -> Result<bool> {
+        let tx = self.conn.unchecked_transaction()?;
+        let note_id: Option<i64> = tx
+            .query_row(
+                "SELECT note_id FROM note_files WHERE path = ?1",
+                [path],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(note_id) = note_id else {
+            return Ok(false);
+        };
+        tx.execute("DELETE FROM note_files WHERE path = ?1", [path])?;
+        // The note is bound 1:1 to this path, so it is orphaned once the
+        // binding is gone; delete it with the binding.
+        tx.execute("DELETE FROM notes WHERE id = ?1", [note_id])?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// All file notes, newest binding first (engine restart projection).
+    pub fn list_file_notes(&self) -> Result<Vec<FileNote>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT f.id, f.note_id, f.path, n.title, n.body, n.created_at_ms, n.updated_at_ms
+             FROM note_files f JOIN notes n ON n.id = f.note_id
+             ORDER BY f.id DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(FileNote {
+                id: row.get(0)?,
+                note_id: row.get(1)?,
+                path: row.get(2)?,
+                title: row.get(3)?,
+                body: row.get(4)?,
+                created_at_ms: row.get(5)?,
+                updated_at_ms: row.get(6)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(BusinessError::from)
+    }
+
+    /// The file path a standalone note is attached to, if any (used by the
+    /// search backfill so a note hit can carry its file path).
+    pub fn file_path_for_note(&self, note_id: i64) -> Result<Option<String>> {
+        let path: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT path FROM note_files WHERE note_id = ?1",
+                [note_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(path)
     }
 
     // ---- bookmarks ----
@@ -1376,5 +1535,119 @@ mod tests {
         assert!(store.bind_movie_file(id + 999, r"D:\x").is_err());
         assert!(store.delete_movie(id).unwrap());
         assert!(store.list_movie_files(id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn migration_v4_to_v5_preserves_entities_and_enables_file_notes() {
+        let dir = tmp_run_dir("v4-to-v5");
+        let file = dir.join("business.db");
+        {
+            // Genuine v4 build: v2 schema + v3/v4 tables + marker + seed.
+            let raw = Connection::open(&file).unwrap();
+            raw.pragma_update(None, "journal_mode", "WAL").unwrap();
+            raw.execute_batch(&format!(
+                "BEGIN; {SCHEMA_V2} {MIGRATE_V2_TO_V3} {MIGRATE_V3_TO_V4} PRAGMA user_version = 4; COMMIT;"
+            ))
+            .unwrap();
+            raw.execute(
+                "INSERT INTO notes (title, body, created_at_ms, updated_at_ms) VALUES ('old', '', 1, 1)",
+                [],
+            )
+            .unwrap();
+        }
+        let store = BusinessStore::open(&file).unwrap();
+        assert_eq!(store.list_notes().unwrap()[0].title, "old");
+        let version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        // The v5 table is live: a file note can be written after migration.
+        let id = store.put_file_note(r"D:\docs\a.txt", "注意", "a").unwrap();
+        assert_eq!(
+            store.get_file_note(r"D:\docs\a.txt").unwrap().unwrap().id,
+            id
+        );
+    }
+
+    #[test]
+    fn file_note_upsert_creates_then_updates_in_place() {
+        let store = BusinessStore::in_memory().unwrap();
+        let first = store
+            .put_file_note(r"D:\docs\a.txt", "注意", "初版")
+            .unwrap();
+        let second = store
+            .put_file_note(r"D:\docs\a.txt", "注意2", "改过")
+            .unwrap();
+        // Same binding row, updated note body.
+        assert_eq!(first, second);
+        let note = store.get_file_note(r"D:\docs\a.txt").unwrap().unwrap();
+        assert_eq!(note.title, "注意2");
+        assert_eq!(note.body, "改过");
+        assert_eq!(store.list_file_notes().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn file_note_get_missing_is_none_and_fields_roundtrip() {
+        let store = BusinessStore::in_memory().unwrap();
+        assert!(store.get_file_note(r"D:\missing.txt").unwrap().is_none());
+        store
+            .put_file_note(r"D:\docs\b.txt", "标题", "正文")
+            .unwrap();
+        let note = store.get_file_note(r"D:\docs\b.txt").unwrap().unwrap();
+        assert_eq!(note.path, r"D:\docs\b.txt");
+        assert_eq!(note.title, "标题");
+        assert_eq!(note.body, "正文");
+        assert!(note.created_at_ms > 0);
+        assert!(note.updated_at_ms >= note.created_at_ms);
+        assert_eq!(
+            store.file_path_for_note(note.id).unwrap().as_deref(),
+            Some(r"D:\docs\b.txt")
+        );
+    }
+
+    #[test]
+    fn file_note_delete_removes_binding_and_note_then_reports_absent() {
+        let store = BusinessStore::in_memory().unwrap();
+        store.put_file_note(r"D:\docs\c.txt", "t", "b").unwrap();
+        assert!(store.delete_file_note(r"D:\docs\c.txt").unwrap());
+        assert!(!store.delete_file_note(r"D:\docs\c.txt").unwrap());
+        assert!(store.get_file_note(r"D:\docs\c.txt").unwrap().is_none());
+        // The bound note is gone from `notes` too (1:1 ownership).
+        assert!(store.list_notes().unwrap().is_empty());
+    }
+
+    #[test]
+    fn file_note_validation_rejects_empty_path_and_title() {
+        let store = BusinessStore::in_memory().unwrap();
+        assert!(store.put_file_note("", "t", "b").is_err());
+        assert!(store.put_file_note(r"D:\x", "", "b").is_err());
+        assert!(store.put_file_note(r"D:\x", " ", "b").is_err());
+        // Empty body is legal (a note can be just a title).
+        assert!(store.put_file_note(r"D:\x", "t", "").is_ok());
+    }
+
+    #[test]
+    fn deleting_the_note_cascades_its_file_binding() {
+        let store = BusinessStore::in_memory().unwrap();
+        store.put_file_note(r"D:\docs\d.txt", "t", "b").unwrap();
+        let note_id = store.get_file_note(r"D:\docs\d.txt").unwrap().unwrap().id;
+        assert!(store.delete_note(note_id).unwrap());
+        assert!(store.get_file_note(r"D:\docs\d.txt").unwrap().is_none());
+        assert!(store.list_file_notes().unwrap().is_empty());
+    }
+
+    #[test]
+    fn list_file_notes_orders_by_newest_binding() {
+        let store = BusinessStore::in_memory().unwrap();
+        store.put_file_note(r"D:\a.txt", "a", "").unwrap();
+        store.put_file_note(r"D:\b.txt", "b", "").unwrap();
+        let paths: Vec<String> = store
+            .list_file_notes()
+            .unwrap()
+            .into_iter()
+            .map(|note| note.path)
+            .collect();
+        assert_eq!(paths, [r"D:\b.txt".to_owned(), r"D:\a.txt".to_owned()]);
     }
 }
