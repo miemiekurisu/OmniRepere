@@ -1,2 +1,9 @@
 [alias]
 xtask = "run --package xtask --release --"
+
+# Build output lives under <repo>/_tmp/target so it is covered by the
+# "everything under _tmp is regenerateable" hygiene contract: deleting _tmp
+# never breaks the source tree, and the 40+ GB debug/coverage dirs that
+# previously grew at <repo>/target are now cleanable with the rest of _tmp.
+[build]
+target-dir = "_tmp/target"

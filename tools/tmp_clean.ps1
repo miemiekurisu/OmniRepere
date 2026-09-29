@@ -34,6 +34,7 @@ $cleanable = @(
     '_tmp/downloads/vlm-ortgenai',   # bakeoff losers (final = vlm-lamacpp)
     '_tmp/vengenai',                 # probe/bakeoff python venvs (rebuildable)
     '_tmp/tests',                    # old test run dirs (generator rewrites)
+    '_tmp/target',                   # cargo build output (target-dir in .cargo/config.toml)
     '_tmp/debug',                    # debug builds / scratch binaries
     '_tmp/bench',                    # benchmark intermediates
     '_tmp/dolphin-test',             # ASR experiments
@@ -64,7 +65,7 @@ $drive = (Get-Item $repo).PSDrive.Name
 $freeGB = [math]::Round((Get-PSDrive $drive).Free / 1GB, 1)
 "Drive ${drive}: free ${freeGB}GB"
 if ($freeGB -lt $LOW_FREE_GB) {
-    Write-Warning "Free space below ${LOW_FREE_GB}GB - run with -Apply, then clear cargo target/: cargo clean or prune target/debug"
+    Write-Warning "Free space below ${LOW_FREE_GB}GB - run with -Apply; cargo output lives in _tmp/target now and is part of the cleanable set"
 }
 
 if ($Apply) {
