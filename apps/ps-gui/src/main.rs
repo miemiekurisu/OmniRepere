@@ -508,6 +508,16 @@ enum Pending {
     DropSimilar {
         path: String,
     },
+    /// doc §25.3: the note attached to the selected file path.
+    GetFileNote {
+        path: String,
+    },
+    /// doc §25.3: save the note for the selected file path.
+    PutFileNote {
+        path: String,
+    },
+    /// doc §25.3: remove the note for the selected file path.
+    DeleteFileNote,
 }
 
 /// The four logical Inspector tabs (doc §59): Preview / Matches / Info /
@@ -737,6 +747,22 @@ struct App {
     /// doc §21.1 `/`: the filter chips row is normally hidden while the
     /// search box is empty; this flag keeps it open once revealed.
     filters_revealed: bool,
+    /// doc §25.3: the note attached to the currently selected file path
+    /// (Inspector 备注 section). `None` while loading or when the path has
+    /// no note yet.
+    file_note: Option<ps_ipc::FileNoteView>,
+    /// The file path `file_note` refers to; `None` when no selection is
+    /// tracked. Used to invalidate the Inspector when the selection moves.
+    file_note_path: Option<String>,
+    /// Edit buffers for a new/updated note (title + body).
+    file_note_title_draft: String,
+    file_note_body_draft: String,
+    /// Whether the 备注 editor is open for the selected file.
+    file_note_editing: bool,
+    /// True between firing GetFileNote and its reply (shows "加载备注…").
+    file_note_loading: bool,
+    /// True while a PutFileNote is in flight (disables the save button).
+    file_note_saving: bool,
     /// Flat selected index into the rendered zero-query lines.
     zq_selected: Option<usize>,
     /// Full Search results view: `true` = rules grid (doc §23.2), `false` =
@@ -1145,6 +1171,24 @@ fn preview_item_from_hit(hit: &ps_ipc::SearchHit) -> PreviewItem {
         evidence: hit.evidence.clone(),
         duplicates: hit.duplicates,
         score: hit.score,
+    }
+}
+
+/// Default title for a newly-created file note (doc §25.3): the file's
+/// stem, falling back to the file name, then the path itself. The user can
+/// always change it before saving.
+#[must_use]
+fn default_note_title(path: &str) -> String {
+    let path = std::path::Path::new(path);
+    let name = path
+        .file_stem()
+        .or_else(|| path.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if name.is_empty() {
+        path.to_string_lossy().into_owned()
+    } else {
+        name
     }
 }
 
@@ -2042,6 +2086,13 @@ impl App {
             onboarding_presets: [true, true, true, true, false],
             onboarding_paths: onboarding_preset_paths(),
             filters_revealed: false,
+            file_note: None,
+            file_note_path: None,
+            file_note_title_draft: String::new(),
+            file_note_body_draft: String::new(),
+            file_note_editing: false,
+            file_note_loading: false,
+            file_note_saving: false,
             zq_selected: None,
             gallery: false,
             sort_mode: query::SortMode::Relevance,
@@ -2543,6 +2594,40 @@ impl App {
                     self.index_paused = matches!(action, IndexAction::Pause);
                 }
                 self.refresh_network();
+            }
+            // doc §25.3 Inspector 备注: a reply for a superseded selection
+            // (user already moved on) must not land on the new row, so it is
+            // applied only when the tracked path still matches.
+            (Pending::GetFileNote { path }, Response::FileNote { note }) => {
+                if self.file_note_path.as_deref() == Some(path.as_str()) {
+                    self.file_note_loading = false;
+                    self.file_note = note;
+                    if let Some(note) = &self.file_note {
+                        self.file_note_title_draft = note.title.clone();
+                        self.file_note_body_draft = note.body.clone();
+                    }
+                }
+            }
+            (Pending::PutFileNote { path }, Response::NoteStored { .. }) => {
+                self.file_note_saving = false;
+                self.file_note_editing = false;
+                self.status_text = "备注已保存".to_owned();
+                self.send_aux(
+                    Pending::GetFileNote { path: path.clone() },
+                    Request::GetFileNote { path },
+                );
+            }
+            (Pending::PutFileNote { .. }, Response::Error { message }) => {
+                self.file_note_saving = false;
+                self.error_line = Some(message);
+            }
+            (Pending::DeleteFileNote, Response::Ack { .. }) => {
+                self.file_note = None;
+                self.file_note_editing = false;
+                self.status_text = "备注已删除".to_owned();
+            }
+            (Pending::DeleteFileNote, Response::Error { message }) => {
+                self.error_line = Some(message);
             }
             (_, Response::Error { message }) => {
                 self.error_line = Some(message);
@@ -3939,6 +4024,32 @@ impl App {
         }
     }
 
+    /// doc §25.3: tracks the note of the newly selected file. Invalidates
+    /// the Inspector 备注 state first (so an in-flight reply for an old path
+    /// cannot land on a new selection), then fires GetFileNote for file
+    /// rows. Non-file rows (notes, bookmarks, folders, business objects)
+    /// simply show nothing.
+    fn refresh_file_note_for_selection(&mut self) {
+        self.file_note = None;
+        self.file_note_path = None;
+        self.file_note_editing = false;
+        self.file_note_saving = false;
+        self.file_note_loading = false;
+        let Some(hit) = self.selected_hit().cloned() else {
+            return;
+        };
+        if hit.kind != "file" {
+            return;
+        }
+        let path = hit.path;
+        self.file_note_path = Some(path.clone());
+        self.file_note_loading = true;
+        self.send_aux(
+            Pending::GetFileNote { path: path.clone() },
+            Request::GetFileNote { path },
+        );
+    }
+
     /// Inspector follows the Find-Similar selection: the Preview / Matches /
     /// Info / Related tabs and the Related "找相似" button act on the similar
     /// row being browsed (doc §62: pivot without losing the breadcrumb).
@@ -4024,6 +4135,9 @@ impl App {
             // the Inspector back to the frozen source row.
             if changed && self.similar.is_none() {
                 self.recompute_preview();
+                // doc §25.3: track the note of the newly selected file so
+                // the Inspector 备注 section never shows a stale attachment.
+                self.refresh_file_note_for_selection();
             }
         }
         if sel.is_some()
@@ -5829,6 +5943,128 @@ impl App {
         }
         ui.add_space(8.0);
         self.inspector_actions(ui);
+        // doc §25.3: the 备注 section is file-only (notes/bookmarks/folders
+        // have their own identities and no physical file to attach to).
+        if item.kind == "file" {
+            ui.add_space(10.0);
+            ui.separator();
+            self.inspector_note(ui);
+        }
+    }
+
+    /// doc §25.3 Inspector 备注: shows the note attached to the selected
+    /// file, with inline editing (添加/编辑/保存/删除). The note is fetched
+    /// once per settled selection by `refresh_file_note_for_selection`.
+    fn inspector_note(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("备注").strong().size(12.5));
+        if self.file_note_loading {
+            ui.label(
+                egui::RichText::new("加载备注…")
+                    .size(11.5)
+                    .color(ui.visuals().weak_text_color()),
+            );
+            return;
+        }
+        if self.file_note_editing {
+            ui.label(
+                egui::RichText::new("标题")
+                    .size(11.5)
+                    .color(ui.visuals().weak_text_color()),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.file_note_title_draft)
+                    .desired_width(f32::INFINITY),
+            );
+            ui.label(
+                egui::RichText::new("内容")
+                    .size(11.5)
+                    .color(ui.visuals().weak_text_color()),
+            );
+            ui.add(
+                egui::TextEdit::multiline(&mut self.file_note_body_draft)
+                    .desired_rows(4)
+                    .desired_width(f32::INFINITY),
+            );
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!self.file_note_saving, egui::Button::new("保存"))
+                    .clicked()
+                {
+                    self.save_file_note();
+                }
+                if ui.button("取消").clicked() {
+                    self.file_note_editing = false;
+                }
+            });
+            return;
+        }
+        match &self.file_note {
+            Some(note) => {
+                let title = note.title.clone();
+                let body = note.body.clone();
+                ui.label(egui::RichText::new(&title).strong().size(12.0));
+                if !body.is_empty() {
+                    ui.label(
+                        egui::RichText::new(&body)
+                            .size(12.0)
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("编辑").clicked() {
+                        self.file_note_title_draft = title;
+                        self.file_note_body_draft = body;
+                        self.file_note_editing = true;
+                    }
+                    if ui.button("删除").clicked() {
+                        self.delete_file_note();
+                    }
+                });
+            }
+            None => {
+                ui.label(
+                    egui::RichText::new("暂无备注")
+                        .size(11.5)
+                        .color(ui.visuals().weak_text_color()),
+                );
+                if ui.button("添加备注").clicked() {
+                    self.file_note_title_draft = self
+                        .file_note_path
+                        .as_deref()
+                        .map(default_note_title)
+                        .unwrap_or_default();
+                    self.file_note_body_draft.clear();
+                    self.file_note_editing = true;
+                }
+            }
+        }
+    }
+
+    /// Sends the edited note to the daemon (doc §25.3 upsert). The title
+    /// cannot be empty; the body is bounded by the IPC layer.
+    fn save_file_note(&mut self) {
+        let Some(path) = self.file_note_path.clone() else {
+            return;
+        };
+        let title = self.file_note_title_draft.trim().to_owned();
+        if title.is_empty() {
+            self.error_line = Some("备注标题不能为空".to_owned());
+            return;
+        }
+        let body = std::mem::take(&mut self.file_note_body_draft);
+        self.file_note_saving = true;
+        self.send_aux(
+            Pending::PutFileNote { path: path.clone() },
+            Request::PutFileNote { path, title, body },
+        );
+    }
+
+    /// Removes the note attached to the tracked file (doc §25.3).
+    fn delete_file_note(&mut self) {
+        let Some(path) = self.file_note_path.clone() else {
+            return;
+        };
+        self.send_aux(Pending::DeleteFileNote, Request::DeleteFileNote { path });
     }
 
     /// Matches tab (doc §59.2): the strongest matched field + snippet + the
@@ -6693,10 +6929,10 @@ impl eframe::App for App {
 mod tests {
     use super::{
         EmptyStateContext, GALLERY_CELL_W, GALLERY_GAP, GALLERY_MAX_COLS, IndexStatus, PreviewItem,
-        TimeWindow, empty_state_context_for, empty_state_text, format_time_distance,
-        gallery_cols_for, info_rows, rel_mtime_push, root_id_for_path, same_folder_count,
-        similar_dimension_for, source_status_details, source_status_line, time_neighbors,
-        version_key, version_rows, zip_evidence,
+        TimeWindow, default_note_title, empty_state_context_for, empty_state_text,
+        format_time_distance, gallery_cols_for, info_rows, rel_mtime_push, root_id_for_path,
+        same_folder_count, similar_dimension_for, source_status_details, source_status_line,
+        time_neighbors, version_key, version_rows, zip_evidence,
     };
 
     use super::{
@@ -6741,6 +6977,16 @@ mod tests {
         let capped = trim_path_cap(long);
         assert_eq!(capped.chars().count(), window_state::MAX_PATH_CHARS);
         assert!(capped.ends_with("€"));
+    }
+
+    #[test]
+    fn default_note_title_uses_stem_then_name_then_path() {
+        assert_eq!(default_note_title(r"E:\docs\策略.txt"), "策略");
+        assert_eq!(default_note_title("E:\\noext"), "noext");
+        // A trailing separator has no name component: the path stands in.
+        let dir = default_note_title(r"E:\docs\");
+        assert!(!dir.is_empty());
+        assert_eq!(default_note_title(""), "");
     }
 
     #[test]
