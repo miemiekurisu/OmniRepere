@@ -406,7 +406,7 @@ pub fn result_row(
     }
     RowOutcome::idle(response.hovered())
 }
-fn kind_glyph(kind: &str, path: &str) -> &'static str {
+pub fn kind_glyph(kind: &str, path: &str) -> &'static str {
     let ext = extension(path);
     match ext.as_str() {
         "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "heic" => "🖼",

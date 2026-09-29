@@ -7,3 +7,4 @@
 **/_tmp/
 /data/
 /testfile_but_nocommit/
+/third_party/*/target/

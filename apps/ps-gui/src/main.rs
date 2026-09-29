@@ -91,6 +91,16 @@ const MAX_IN_FLIGHT: usize = 64;
 const SIMILAR_TOP_K: usize = 200;
 /// Height of one zero-query group header label (doc §7.3).
 const ZQ_HEADER_H: f32 = 24.0;
+/// Gallery cell width in logical dp (doc §23.2: fixed rules grid).
+const GALLERY_CELL_W: f32 = 176.0;
+/// Gallery cell image-area height.
+const GALLERY_IMG_H: f32 = 116.0;
+/// Gallery cell text-area height (name + kind badge).
+const GALLERY_TEXT_H: f32 = 42.0;
+/// Gap between gallery cells.
+const GALLERY_GAP: f32 = 8.0;
+/// Maximum gallery columns (wider windows keep large, readable cells).
+const GALLERY_MAX_COLS: usize = 6;
 /// Preview thumbnail side in logical px (doc §18.4). Unlike the old
 /// high-bit id namespace (which collided with real object ids ≥ 2^63), the
 /// GUI routes preview vs row results by this side field on `ThumbResult`.
@@ -640,6 +650,9 @@ struct App {
     recent: recent::RecentStore,
     /// Flat selected index into the rendered zero-query lines.
     zq_selected: Option<usize>,
+    /// Full Search results view: `true` = rules grid (doc §23.2), `false` =
+    /// the default list. Launcher always stays in list view.
+    gallery: bool,
     /// Sender handed to a replacement hotkey (§85 transactional re-register).
     hotkey_tx: mpsc::SyncSender<()>,
     /// §26 Exclude-directories projection over returned hits.
@@ -1091,6 +1104,19 @@ fn similar_dimension_for(kind: &str, path: &str) -> &'static str {
     }
 }
 
+/// Number of gallery columns for a given content width (doc §23.2): a fixed
+/// rules grid, clamped to [`GALLERY_MAX_COLS`]; degenerate/negative widths
+/// yield a single column so the grid never divides by zero.
+fn gallery_cols_for(width: f32) -> usize {
+    if width.is_nan() || width <= 0.0 {
+        return 1;
+    }
+    (((width + GALLERY_GAP) / (GALLERY_CELL_W + GALLERY_GAP))
+        .floor()
+        .max(1.0) as usize)
+        .min(GALLERY_MAX_COLS)
+}
+
 fn note_latency_first(slot: &AtomicU64, armed: bool) {
     if armed && slot.load(Ordering::Relaxed) == 0 {
         slot.store(clock_micros(), Ordering::Relaxed);
@@ -1481,6 +1507,7 @@ impl App {
             similar_generation: 0,
             recent: recent_store,
             zq_selected: None,
+            gallery: false,
             hotkey_tx,
             exclusions,
             dupgate,
@@ -3576,21 +3603,51 @@ impl App {
         // Result navigation (Spotlight model: arrows stay out of the text
         // caret while results exist; modifiers still select text).
         if !self.runner.is_empty() {
-            if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
-                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown));
-                self.active.note_key_select();
-                if let Some(idx) = self.runner.select_next() {
-                    self.scroll_target_row = Some(idx);
+            if self.gallery {
+                // Gallery grid (doc §23.2): Right/Down step forward, Left/Up
+                // step back; vertical arrows move a full row.
+                let cols = gallery_cols_for(ui.available_width());
+                if ui.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+                    ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight));
+                    self.active.note_key_select();
+                    self.gallery_select_by(1);
+                    return;
                 }
-                return;
-            }
-            if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
-                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp));
-                self.active.note_key_select();
-                if let Some(idx) = self.runner.select_prev() {
-                    self.scroll_target_row = Some(idx);
+                if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                    ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown));
+                    self.active.note_key_select();
+                    self.gallery_select_by(cols as i64);
+                    return;
                 }
-                return;
+                if ui.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+                    ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft));
+                    self.active.note_key_select();
+                    self.gallery_select_by(-1);
+                    return;
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                    ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp));
+                    self.active.note_key_select();
+                    self.gallery_select_by(-(cols as i64));
+                    return;
+                }
+            } else {
+                if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                    ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown));
+                    self.active.note_key_select();
+                    if let Some(idx) = self.runner.select_next() {
+                        self.scroll_target_row = Some(idx);
+                    }
+                    return;
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                    ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp));
+                    self.active.note_key_select();
+                    if let Some(idx) = self.runner.select_prev() {
+                        self.scroll_target_row = Some(idx);
+                    }
+                    return;
+                }
             }
             if ui.input(|i| i.key_pressed(egui::Key::Enter)) && self.selected_hit().is_some() {
                 ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
@@ -4243,6 +4300,176 @@ impl App {
         }
     }
 
+    // ---------- gallery view (doc §23.2) ----------
+
+    /// Moves the runner selection by `delta` grid cells (clamped, no wrap),
+    /// arming the one-shot scroll reveal for the newly selected cell.
+    fn gallery_select_by(&mut self, delta: i64) {
+        let count = self.runner.hits().len();
+        if count == 0 {
+            return;
+        }
+        let current = self.runner.selected_index().unwrap_or(0) as i64;
+        let target = (current + delta).clamp(0, (count - 1) as i64) as usize;
+        if let Some(index) = self.runner.select_index(target) {
+            self.scroll_target_row = Some(index);
+        }
+    }
+
+    /// Renders Full Search results as a virtualized rules grid (doc §23.2):
+    /// fixed cell size, no waterfall; only visible cells are laid out and
+    /// their thumbnails come from the shared row-thumb service, so switching
+    /// list/gallery reuses already-decoded textures.
+    fn gallery_rows(&mut self, ui: &mut egui::Ui) {
+        let hits = self.runner.hits();
+        if hits.is_empty() {
+            return;
+        }
+        let cols = gallery_cols_for(ui.available_width());
+        let cell_w = (ui.available_width() - GALLERY_GAP * (cols as f32 - 1.0)) / cols as f32;
+        let cell_h = GALLERY_IMG_H + GALLERY_TEXT_H;
+        let stride = cell_h + GALLERY_GAP;
+        let rows = hits.len().div_ceil(cols);
+        let total_h = rows as f32 * stride;
+        let viewport_h = ui.available_height().max(1.0);
+        let max_offset = (total_h - viewport_h).max(0.0);
+        let selected = self.runner.selected_index();
+        let scroll_target = self.scroll_target_row.take();
+        let mut scroll_area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+        if let Some(index) = scroll_target {
+            let row = (index / cols) as f32;
+            scroll_area = scroll_area.vertical_scroll_offset((row * stride).min(max_offset));
+        }
+        let mut actions: Vec<(usize, views::RowAction)> = Vec::new();
+        let mut visible = 0usize;
+        scroll_area.show_viewport(ui, |ui, viewport| {
+            if !viewport.is_positive() {
+                return;
+            }
+            ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+            ui.set_height(total_h);
+            let top = viewport.min.y.max(0.0);
+            let height = (viewport.max.y - top).max(1.0);
+            let first_row = (top / stride).floor() as usize;
+            let last_row = (((top + height) / stride).ceil() as usize).min(rows);
+            let content_top = ui.max_rect().top();
+            let left = ui.max_rect().left();
+            for row in first_row..last_row {
+                for col in 0..cols {
+                    let index = row * cols + col;
+                    let Some(hit) = hits.get(index) else {
+                        break;
+                    };
+                    visible += 1;
+                    let rect = egui::Rect::from_min_size(
+                        egui::pos2(
+                            left + col as f32 * (cell_w + GALLERY_GAP),
+                            content_top + row as f32 * stride,
+                        ),
+                        egui::vec2(cell_w, cell_h),
+                    );
+                    let img_rect =
+                        egui::Rect::from_min_size(rect.min, egui::vec2(cell_w, GALLERY_IMG_H));
+                    let painter = ui.painter();
+                    let bg = if selected == Some(index) {
+                        ui.visuals().selection.bg_fill
+                    } else if ui.visuals().dark_mode {
+                        egui::Color32::from_rgb(32, 34, 38)
+                    } else {
+                        egui::Color32::WHITE
+                    };
+                    painter.rect_filled(rect, egui::CornerRadius::same(8), bg);
+                    match self.thumb_textures.get(&hit.object_id) {
+                        Some(texture) => {
+                            painter.image(
+                                texture.id(),
+                                img_rect,
+                                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                                egui::Color32::WHITE,
+                            );
+                        }
+                        None => {
+                            painter.rect_filled(
+                                img_rect,
+                                egui::CornerRadius::same(8),
+                                ui.visuals().extreme_bg_color,
+                            );
+                            painter.text(
+                                img_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                views::kind_glyph(&hit.kind, &hit.path),
+                                egui::FontId::proportional(30.0),
+                                egui::Color32::from_rgb(150, 160, 175),
+                            );
+                        }
+                    }
+                    if selected == Some(index) {
+                        painter.rect_stroke(
+                            rect,
+                            egui::CornerRadius::same(8),
+                            egui::Stroke::new(1.5, ui.visuals().selection.stroke.color),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    let text_rect = egui::Rect::from_min_size(
+                        egui::pos2(rect.left() + 6.0, img_rect.bottom() + 4.0),
+                        egui::vec2(cell_w - 12.0, GALLERY_TEXT_H - 8.0),
+                    );
+                    let clipped = painter.with_clip_rect(text_rect);
+                    clipped.text(
+                        text_rect.left_top(),
+                        egui::Align2::LEFT_TOP,
+                        &hit.name,
+                        egui::FontId::proportional(12.5),
+                        ui.visuals().strong_text_color(),
+                    );
+                    clipped.text(
+                        egui::pos2(text_rect.left(), text_rect.top() + 18.0),
+                        egui::Align2::LEFT_TOP,
+                        views::kind_badge(&hit.kind, &hit.path),
+                        egui::FontId::proportional(10.5),
+                        ui.visuals().weak_text_color(),
+                    );
+                    let response = ui.interact(
+                        rect,
+                        ui.id().with(("gallery", hit.object_id)),
+                        egui::Sense::click(),
+                    );
+                    if response.double_clicked() {
+                        actions.push((index, views::RowAction::Open));
+                    } else if response.clicked() {
+                        actions.push((index, views::RowAction::Select));
+                    } else if response.secondary_clicked() {
+                        actions.push((index, views::RowAction::Context));
+                    }
+                }
+            }
+        });
+        // Feed the row-thumb budget with what the grid actually showed plus a
+        // small overscan, so scrolling the gallery keeps thumbs ahead (§30.2).
+        self.visible_rows_budget = visible.saturating_add(6).max(1);
+        for (index, action) in actions {
+            match action {
+                views::RowAction::Select => {
+                    self.active.note_click();
+                    self.runner.select_index(index);
+                }
+                views::RowAction::Open => {
+                    self.active.note_click();
+                    self.runner.select_index(index);
+                    self.open_selected();
+                }
+                views::RowAction::Context => {
+                    if let Some(hit) = self.runner.hits().get(index) {
+                        let origin = ui.ctx().pointer_hover_pos().unwrap_or(self.menu_pos);
+                        self.open_menu_at(origin, Some(hit.path.clone()), Some(hit.name.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn results_area(&mut self, ui: &mut egui::Ui) {
         // A Find-Similar session owns the results column: breadcrumb + Back
         // + the relation answer rows (§62/§63). The runner underneath keeps
@@ -4468,14 +4695,37 @@ impl App {
                 ui.separator();
                 ui.columns(2, |cols| {
                     let ui = &mut cols[0];
-                    ui.strong("结果");
+                    ui.horizontal(|ui| {
+                        ui.strong("结果");
+                        // doc §23.2/冻结决策 #10: List 默认，视觉内容可切
+                        // Gallery。切换只是视图；排序/选择模型不变。
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let list = ui.selectable_label(!self.gallery, "列表");
+                            let gallery = ui.selectable_label(self.gallery, "画廊");
+                            if gallery.clicked() {
+                                self.gallery = true;
+                                self.scroll_target_row = None;
+                                self.egui_ctx.request_repaint();
+                            }
+                            if list.clicked() {
+                                self.gallery = false;
+                                self.scroll_target_row = None;
+                                self.egui_ctx.request_repaint();
+                            }
+                        });
+                    });
                     ui.add_space(4.0);
                     if self.similar.is_some() {
                         self.similar_area(ui);
                     } else if !self.runner.query().is_empty() && !self.runner.is_empty() {
-                        self.visible_rows_budget =
-                            (ui.available_height() / views::ROW_HEIGHT).ceil().max(1.0) as usize;
-                        self.results_rows(ui);
+                        if self.gallery {
+                            self.gallery_rows(ui);
+                        } else {
+                            self.visible_rows_budget =
+                                (ui.available_height() / views::ROW_HEIGHT).ceil().max(1.0)
+                                    as usize;
+                            self.results_rows(ui);
+                        }
                     } else {
                         ui.label("输入关键词开始搜索");
                     }
@@ -5305,8 +5555,9 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::{
-        EmptyStateContext, IndexStatus, PreviewItem, empty_state_context_for, empty_state_text,
-        info_rows, root_id_for_path, same_folder_count, similar_dimension_for, zip_evidence,
+        EmptyStateContext, GALLERY_CELL_W, GALLERY_GAP, GALLERY_MAX_COLS, IndexStatus, PreviewItem,
+        empty_state_context_for, empty_state_text, gallery_cols_for, info_rows, root_id_for_path,
+        same_folder_count, similar_dimension_for, zip_evidence,
     };
 
     use super::{
@@ -5444,6 +5695,23 @@ mod tests {
             similar_dimension_for("note", "D:/notes/idea.md"),
             "相似文本"
         );
+    }
+
+    #[test]
+    fn gallery_cols_fit_the_width_and_never_divide_by_zero() {
+        assert_eq!(gallery_cols_for(0.0), 1);
+        assert_eq!(gallery_cols_for(-10.0), 1);
+        assert_eq!(gallery_cols_for(f32::NAN), 1);
+        assert_eq!(gallery_cols_for(f32::INFINITY), GALLERY_MAX_COLS);
+        // One cell + gap fits exactly.
+        assert_eq!(gallery_cols_for(GALLERY_CELL_W + GALLERY_GAP), 1);
+        // Two cells + one gap.
+        assert_eq!(
+            gallery_cols_for(GALLERY_CELL_W * 2.0 + GALLERY_GAP * 2.0),
+            2
+        );
+        // Wide windows clamp to the hard max.
+        assert_eq!(gallery_cols_for(10_000.0), GALLERY_MAX_COLS);
     }
 
     #[test]
