@@ -734,6 +734,9 @@ struct App {
     /// Resolved paths of the five §28 preset folders, computed once at
     /// startup (`None` = the shell/home could not resolve that folder).
     onboarding_paths: [Option<PathBuf>; 5],
+    /// doc §21.1 `/`: the filter chips row is normally hidden while the
+    /// search box is empty; this flag keeps it open once revealed.
+    filters_revealed: bool,
     /// Flat selected index into the rendered zero-query lines.
     zq_selected: Option<usize>,
     /// Full Search results view: `true` = rules grid (doc §23.2), `false` =
@@ -2038,6 +2041,7 @@ impl App {
             onboarding,
             onboarding_presets: [true, true, true, true, false],
             onboarding_paths: onboarding_preset_paths(),
+            filters_revealed: false,
             zq_selected: None,
             gallery: false,
             sort_mode: query::SortMode::Relevance,
@@ -2763,6 +2767,10 @@ impl App {
         self.window_shown = false;
         self.quick_look = false;
         self.action_panel = false;
+        // The `/`-revealed chips row is a per-summon state: the next summon
+        // returns to the minimal empty box (§7.1) unless the user reveals it
+        // again.
+        self.filters_revealed = false;
         // A hidden window must not leave a menu layer or a hover expansion
         // half-open (SS30.1: hidden == no live state). The Settings dialog is a
         // separate window (SS two windows), so hiding the launcher leaves it
@@ -2841,8 +2849,10 @@ impl App {
     fn launcher_has_tabs(&self) -> bool {
         // A zero-query panel (doc §7.3) and a Find-Similar session both
         // deserve the results column even when the stream is momentarily
-        // empty.
-        self.zero_query_active()
+        // empty. `/` (doc §21.1) reveals the filter chips row even with an
+        // empty box, which also needs the expanded geometry.
+        self.filters_revealed
+            || self.zero_query_active()
             || self.similar.is_some()
             || (!self.runner.query().is_empty()
                 && (!self.runner.is_empty() || !self.query_in_flight()))
@@ -4226,6 +4236,25 @@ impl App {
         if ctrl && ui.input(|i| i.key_pressed(egui::Key::L)) {
             self.focus_search = true;
             self.pending_select_all = true;
+            return;
+        }
+        // Doc keyboard table §21.1: `/` opens the filter entry while the
+        // box is empty (the chips row is hidden in the empty box-only
+        // state). Both the key event and the text event are dropped, so the
+        // slash opens the filters instead of being typed; Full Search keeps
+        // its always-visible chips and types `/` normally.
+        if self.workspace == Workspace::Launcher
+            && self.query_draft.is_empty()
+            && ui.input(|i| i.key_pressed(egui::Key::Slash))
+        {
+            ui.input_mut(|i| {
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Slash);
+                i.events
+                    .retain(|event| !matches!(event, egui::Event::Text(text) if text == "/"));
+            });
+            self.filters_revealed = true;
+            self.focus_search = true;
+            self.egui_ctx.request_repaint();
             return;
         }
         if ctrl && ui.input(|i| i.key_pressed(egui::Key::C)) && self.selected_hit().is_some() {
