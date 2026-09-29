@@ -75,6 +75,22 @@ pub const MSG_GET_FILE_NOTE: u16 = 61;
 pub const MSG_DELETE_FILE_NOTE: u16 = 62;
 /// Reply carrying the file note (or `None`) for [`Request::GetFileNote`].
 pub const MSG_FILE_NOTE_REPLY: u16 = 63;
+/// doc §25.2: list all collections with member counts.
+pub const MSG_LIST_COLLECTIONS: u16 = 64;
+/// Reply rows for [`Request::ListCollections`] / [`Request::GetFileCollections`].
+pub const MSG_COLLECTION_LIST: u16 = 65;
+/// doc §25.2: add one file reference to a collection.
+pub const MSG_ADD_FILE_TO_COLLECTION: u16 = 66;
+/// doc §25.2: remove one file reference from a collection.
+pub const MSG_REMOVE_FILE_FROM_COLLECTION: u16 = 67;
+/// doc §25.2: which collections reference a file path.
+pub const MSG_GET_FILE_COLLECTIONS: u16 = 68;
+/// doc §25.2: create a collection (answers [`Response::CollectionStored`]).
+pub const MSG_CREATE_COLLECTION: u16 = 69;
+/// Reply carrying the id of a freshly created collection.
+pub const MSG_COLLECTION_STORED: u16 = 70;
+/// Reply rows for [`Request::GetFileCollections`] (lightweight references).
+pub const MSG_FILE_COLLECTIONS_LIST: u16 = 71;
 
 /// Hard cursor ceiling for paged search (§7A.2 bounded queries): deeper
 /// offset pages must be narrowed by filters, not walked blindly.
@@ -345,6 +361,33 @@ pub enum Request {
     DeleteFileNote {
         path: String,
     },
+    /// doc §25.2: all collections with member counts. Answers
+    /// [`Response::CollectionList`].
+    ListCollections,
+    /// doc §25.2: the collections that reference `path`. Answers
+    /// [`Response::FileCollections`].
+    GetFileCollections {
+        path: String,
+    },
+    /// doc §25.2: add one logical file reference to a collection. Answers
+    /// [`Response::Ack`].
+    AddFileToCollection {
+        collection_id: i64,
+        path: String,
+    },
+    /// doc §25.2: remove one logical file reference from a collection.
+    /// Answers [`Response::Ack`].
+    RemoveFileFromCollection {
+        collection_id: i64,
+        path: String,
+    },
+    /// doc §25.2: create a collection. Answers
+    /// [`Response::CollectionStored`] (the legacy `PutCollection` keeps its
+    /// Ack so old clients stay on the wire contract).
+    CreateCollection {
+        title: String,
+        description: String,
+    },
     PutBookmark {
         title: String,
         url: String,
@@ -533,6 +576,27 @@ pub struct FileNoteView {
     pub updated_at_ms: i64,
 }
 
+/// One collection as returned over the wire (doc §25.2): the logical
+/// reference set plus its current member count.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CollectionView {
+    pub id: i64,
+    pub title: String,
+    pub description: String,
+    pub member_count: i64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// A collection reference for one file (doc §25.2 "哪个收藏里有这个文件"):
+/// identity + display only — counts and timestamps belong to the panel view.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CollectionRefView {
+    pub id: i64,
+    pub title: String,
+    pub description: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Response {
     Pong {
@@ -588,6 +652,18 @@ pub enum Response {
     /// has no note yet.
     FileNote {
         note: Option<FileNoteView>,
+    },
+    /// doc §25.2: all collections (or the subset referencing one file).
+    CollectionList {
+        collections: Vec<CollectionView>,
+    },
+    /// doc §25.2: the collections referencing one file path.
+    FileCollections {
+        collections: Vec<CollectionRefView>,
+    },
+    /// doc §25.2: the id of a freshly created collection.
+    CollectionStored {
+        id: i64,
     },
     Error {
         message: String,
@@ -755,6 +831,24 @@ impl Request {
                 Ok(())
             }
             Request::GetFileNote { path } | Request::DeleteFileNote { path } => validate_path(path),
+            Request::ListCollections => Ok(()),
+            Request::GetFileCollections { path } => validate_path(path),
+            Request::AddFileToCollection {
+                collection_id,
+                path,
+            }
+            | Request::RemoveFileFromCollection {
+                collection_id,
+                path,
+            } => {
+                validate_positive_id(*collection_id)?;
+                validate_path(path)
+            }
+            Request::CreateCollection { title, description } => {
+                validate_short_title(title)?;
+                validate_business_text(description)?;
+                Ok(())
+            }
             Request::PutBookmark { title, url, .. } => {
                 if title.is_empty() {
                     return Err(EmptyTitle);
@@ -1067,6 +1161,11 @@ pub fn message_type_of_request(request: &Request) -> u16 {
         Request::PutFileNote { .. } => MSG_PUT_FILE_NOTE,
         Request::GetFileNote { .. } => MSG_GET_FILE_NOTE,
         Request::DeleteFileNote { .. } => MSG_DELETE_FILE_NOTE,
+        Request::ListCollections => MSG_LIST_COLLECTIONS,
+        Request::GetFileCollections { .. } => MSG_GET_FILE_COLLECTIONS,
+        Request::AddFileToCollection { .. } => MSG_ADD_FILE_TO_COLLECTION,
+        Request::RemoveFileFromCollection { .. } => MSG_REMOVE_FILE_FROM_COLLECTION,
+        Request::CreateCollection { .. } => MSG_CREATE_COLLECTION,
         Request::PutBookmark { .. } => MSG_PUT_BOOKMARK,
         Request::DeleteBookmark { .. } => MSG_DELETE_BOOKMARK,
         Request::AddRoot { .. } => MSG_ADD_ROOT,
@@ -1111,6 +1210,9 @@ pub fn message_type_of_response(response: &Response) -> u16 {
         Response::ScanDone { .. } => MSG_SCAN_REPLY,
         Response::NoteStored { .. } => MSG_NOTE_REPLY,
         Response::FileNote { .. } => MSG_FILE_NOTE_REPLY,
+        Response::CollectionList { .. } => MSG_COLLECTION_LIST,
+        Response::FileCollections { .. } => MSG_FILE_COLLECTIONS_LIST,
+        Response::CollectionStored { .. } => MSG_COLLECTION_STORED,
         Response::Error { .. } => MSG_ERROR,
         Response::Ack { .. } => MSG_ACK,
         Response::RootList { .. } => MSG_ROOT_LIST,
@@ -1142,6 +1244,11 @@ pub fn expected_response_type(request: &Request) -> u16 {
         Request::PutFileNote { .. } => MSG_NOTE_REPLY,
         Request::GetFileNote { .. } => MSG_FILE_NOTE_REPLY,
         Request::DeleteFileNote { .. } => MSG_ACK,
+        Request::ListCollections => MSG_COLLECTION_LIST,
+        Request::GetFileCollections { .. } => MSG_FILE_COLLECTIONS_LIST,
+        Request::AddFileToCollection { .. } => MSG_ACK,
+        Request::RemoveFileFromCollection { .. } => MSG_ACK,
+        Request::CreateCollection { .. } => MSG_COLLECTION_STORED,
         Request::PutBookmark { .. } => MSG_ACK,
         Request::DeleteBookmark { .. } => MSG_ACK,
         Request::AddRoot { .. } => MSG_ACK,
@@ -1848,6 +1955,88 @@ mod tests {
     }
 
     #[test]
+    fn collection_requests_validate_and_roundtrip() {
+        // CreateCollection: title required, description bounded.
+        assert!(matches!(
+            Request::CreateCollection {
+                title: String::new(),
+                description: String::new(),
+            }
+            .validate(),
+            Err(RequestValidationError::EmptyTitle)
+        ));
+        assert!(matches!(
+            Request::CreateCollection {
+                title: "t".into(),
+                description: "d".repeat(MAX_BUSINESS_TEXT_LEN + 1),
+            }
+            .validate(),
+            Err(RequestValidationError::TextTooLarge(_))
+        ));
+        // Member ops: positive collection id + non-empty bounded path.
+        assert!(matches!(
+            Request::AddFileToCollection {
+                collection_id: 0,
+                path: r"D:\x".into(),
+            }
+            .validate(),
+            Err(RequestValidationError::InvalidId(0))
+        ));
+        assert!(matches!(
+            Request::RemoveFileFromCollection {
+                collection_id: 1,
+                path: String::new(),
+            }
+            .validate(),
+            Err(RequestValidationError::EmptyPath)
+        ));
+        assert!(
+            Request::GetFileCollections {
+                path: r"D:\x".into(),
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(Request::ListCollections.validate().is_ok());
+
+        // Wire round-trips.
+        let req: Request = Request::AddFileToCollection {
+            collection_id: 3,
+            path: r"D:\docs\a.txt".into(),
+        };
+        let back: Request = postcard::from_bytes(&postcard::to_allocvec(&req).unwrap()).unwrap();
+        assert_eq!(back, req);
+        let view = CollectionView {
+            id: 3,
+            title: "电影".into(),
+            description: "待看".into(),
+            member_count: 2,
+            created_at_ms: 1,
+            updated_at_ms: 2,
+        };
+        for resp in [
+            Response::CollectionList {
+                collections: vec![],
+            },
+            Response::CollectionList {
+                collections: vec![view.clone()],
+            },
+            Response::FileCollections {
+                collections: vec![CollectionRefView {
+                    id: 3,
+                    title: "电影".into(),
+                    description: "待看".into(),
+                }],
+            },
+            Response::CollectionStored { id: 3 },
+        ] {
+            let back: Response =
+                postcard::from_bytes(&postcard::to_allocvec(&resp).unwrap()).unwrap();
+            assert_eq!(back, resp);
+        }
+    }
+
+    #[test]
     fn new_message_types_are_distinct_stable_values() {
         for (left, right) in
             (MSG_PING..=MSG_HIERARCHY_DIR_LIST).zip((MSG_PING + 1)..=MSG_HIERARCHY_DIR_LIST)
@@ -1859,8 +2048,33 @@ mod tests {
             MSG_GET_FILE_NOTE,
             MSG_DELETE_FILE_NOTE,
             MSG_FILE_NOTE_REPLY,
+            MSG_LIST_COLLECTIONS,
+            MSG_COLLECTION_LIST,
+            MSG_ADD_FILE_TO_COLLECTION,
+            MSG_REMOVE_FILE_FROM_COLLECTION,
+            MSG_GET_FILE_COLLECTIONS,
+            MSG_CREATE_COLLECTION,
+            MSG_COLLECTION_STORED,
+            MSG_FILE_COLLECTIONS_LIST,
         ] {
             assert!((MSG_PING..=MSG_HIERARCHY_DIR_LIST).all(|seen| seen != id));
+        }
+        let all_new = [
+            MSG_PUT_FILE_NOTE,
+            MSG_GET_FILE_NOTE,
+            MSG_DELETE_FILE_NOTE,
+            MSG_FILE_NOTE_REPLY,
+            MSG_LIST_COLLECTIONS,
+            MSG_COLLECTION_LIST,
+            MSG_ADD_FILE_TO_COLLECTION,
+            MSG_REMOVE_FILE_FROM_COLLECTION,
+            MSG_GET_FILE_COLLECTIONS,
+            MSG_CREATE_COLLECTION,
+            MSG_COLLECTION_STORED,
+            MSG_FILE_COLLECTIONS_LIST,
+        ];
+        for (index, id) in all_new.iter().enumerate() {
+            assert!(all_new[..index].iter().all(|seen| seen != id));
         }
         assert_eq!(
             message_type_of_request(&Request::HierarchyDirs {
@@ -1900,6 +2114,70 @@ mod tests {
         assert_eq!(
             message_type_of_response(&Response::FileNote { note: None }),
             MSG_FILE_NOTE_REPLY
+        );
+        assert_eq!(
+            message_type_of_request(&Request::ListCollections),
+            MSG_LIST_COLLECTIONS
+        );
+        assert_eq!(
+            message_type_of_request(&Request::GetFileCollections {
+                path: r"D:\a.txt".into(),
+            }),
+            MSG_GET_FILE_COLLECTIONS
+        );
+        assert_eq!(
+            message_type_of_request(&Request::AddFileToCollection {
+                collection_id: 1,
+                path: r"D:\a.txt".into(),
+            }),
+            MSG_ADD_FILE_TO_COLLECTION
+        );
+        assert_eq!(
+            message_type_of_request(&Request::RemoveFileFromCollection {
+                collection_id: 1,
+                path: r"D:\a.txt".into(),
+            }),
+            MSG_REMOVE_FILE_FROM_COLLECTION
+        );
+        assert_eq!(
+            message_type_of_request(&Request::CreateCollection {
+                title: "t".into(),
+                description: String::new(),
+            }),
+            MSG_CREATE_COLLECTION
+        );
+        assert_eq!(
+            expected_response_type(&Request::ListCollections),
+            MSG_COLLECTION_LIST
+        );
+        assert_eq!(
+            expected_response_type(&Request::GetFileCollections {
+                path: r"D:\a.txt".into(),
+            }),
+            MSG_FILE_COLLECTIONS_LIST
+        );
+        assert_eq!(
+            expected_response_type(&Request::CreateCollection {
+                title: "t".into(),
+                description: String::new(),
+            }),
+            MSG_COLLECTION_STORED
+        );
+        assert_eq!(
+            message_type_of_response(&Response::CollectionList {
+                collections: vec![],
+            }),
+            MSG_COLLECTION_LIST
+        );
+        assert_eq!(
+            message_type_of_response(&Response::FileCollections {
+                collections: vec![],
+            }),
+            MSG_FILE_COLLECTIONS_LIST
+        );
+        assert_eq!(
+            message_type_of_response(&Response::CollectionStored { id: 1 }),
+            MSG_COLLECTION_STORED
         );
         assert_eq!(
             expected_response_type(&Request::HierarchyDirs {

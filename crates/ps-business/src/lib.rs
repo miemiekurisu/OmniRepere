@@ -10,7 +10,7 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension};
 
 /// Current schema version; every incompatible change requires a migration fn.
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 pub type Result<T> = std::result::Result<T, BusinessError>;
 
@@ -59,6 +59,24 @@ pub struct Collection {
     pub description: String,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+}
+
+/// A collection plus the number of files it currently references (doc
+/// §25.2: lightweight logical references, no file copies).
+pub struct CollectionWithCount {
+    pub id: i64,
+    pub title: String,
+    pub description: String,
+    pub member_count: i64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// A collection a given file has been added to (doc §25.2).
+pub struct CollectionRef {
+    pub id: i64,
+    pub title: String,
+    pub description: String,
 }
 
 pub struct ScheduleEntry {
@@ -233,6 +251,20 @@ CREATE TABLE note_files (
 );
 ";
 
+/// doc §25.2: lightweight collections hold logical file references only —
+/// no copies. A file may belong to many collections, so the key is the pair
+/// `(collection_id, path)`; the path index answers "which collections is
+/// this file in?".
+const MIGRATE_V5_TO_V6: &str = "
+CREATE TABLE collection_files (
+    collection_id INTEGER NOT NULL REFERENCES collections (id) ON DELETE CASCADE,
+    path          TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (collection_id, path)
+);
+CREATE INDEX idx_collection_files_path ON collection_files (path);
+";
+
 const MIGRATE_V1_TO_V2: &str = "
 CREATE TABLE settings_new (
     id    INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -280,7 +312,7 @@ impl BusinessStore {
         let mut version = current;
         if version == 0 {
             self.conn.execute_batch(&format!(
-                "BEGIN; {SCHEMA_V2} {MIGRATE_V2_TO_V3} {MIGRATE_V3_TO_V4} {MIGRATE_V4_TO_V5} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+                "BEGIN; {SCHEMA_V2} {MIGRATE_V2_TO_V3} {MIGRATE_V3_TO_V4} {MIGRATE_V4_TO_V5} {MIGRATE_V5_TO_V6} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
             ))?;
             version = SCHEMA_VERSION;
         }
@@ -307,6 +339,12 @@ impl BusinessStore {
                 "BEGIN; {MIGRATE_V4_TO_V5} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
             ))?;
             version = 5;
+        }
+        if version == 5 {
+            self.conn.execute_batch(&format!(
+                "BEGIN; {MIGRATE_V5_TO_V6} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+            ))?;
+            version = 6;
         }
         if version != SCHEMA_VERSION {
             return Err(BusinessError::Validation(format!(
@@ -605,6 +643,94 @@ impl BusinessStore {
             .conn
             .execute("DELETE FROM collections WHERE id = ?1", [id])?;
         Ok(changed > 0)
+    }
+
+    // ---- collection file bindings (doc §25.2) ----
+
+    /// Adds `path` to a collection (idempotent). Fails cleanly when the
+    /// collection does not exist or the path is empty.
+    pub fn add_file_to_collection(&self, collection_id: i64, path: &str) -> Result<bool> {
+        validate_non_empty("collection file path", path)?;
+        let exists: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM collections WHERE id = ?1)",
+                [collection_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !exists {
+            return Err(BusinessError::Validation(format!(
+                "collection {collection_id} does not exist"
+            )));
+        }
+        let now = Self::now_ms();
+        let changed = self.conn.execute(
+            "INSERT OR IGNORE INTO collection_files (collection_id, path, created_at_ms)
+             VALUES (?1, ?2, ?3)",
+            rusqlite::params![collection_id, path, now],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Removes `path` from a collection. Returns whether anything changed.
+    pub fn remove_file_from_collection(&self, collection_id: i64, path: &str) -> Result<bool> {
+        let changed = self.conn.execute(
+            "DELETE FROM collection_files WHERE collection_id = ?1 AND path = ?2",
+            rusqlite::params![collection_id, path],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// The files referenced by a collection, insertion order.
+    pub fn list_collection_files(&self, collection_id: i64) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT path FROM collection_files WHERE collection_id = ?1 ORDER BY created_at_ms, path",
+        )?;
+        let rows = stmt.query_map([collection_id], |row| row.get(0))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(BusinessError::from)
+    }
+
+    /// Every collection that references `path` (doc §25.2: "哪个收藏里有这
+    /// 个文件").
+    pub fn file_collections(&self, path: &str) -> Result<Vec<CollectionRef>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT c.id, c.title, c.description
+             FROM collection_files f JOIN collections c ON c.id = f.collection_id
+             WHERE f.path = ?1 ORDER BY c.title",
+        )?;
+        let rows = stmt.query_map([path], |row| {
+            Ok(CollectionRef {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                description: row.get(2)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(BusinessError::from)
+    }
+
+    /// All collections with their member counts, newest update first.
+    pub fn list_collections_with_counts(&self) -> Result<Vec<CollectionWithCount>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT c.id, c.title, c.description, c.created_at_ms, c.updated_at_ms,
+                    (SELECT COUNT(*) FROM collection_files f WHERE f.collection_id = c.id)
+             FROM collections c ORDER BY c.updated_at_ms DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(CollectionWithCount {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                description: row.get(2)?,
+                created_at_ms: row.get(3)?,
+                updated_at_ms: row.get(4)?,
+                member_count: row.get(5)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(BusinessError::from)
     }
 
     // ---- schedule ----
@@ -1202,6 +1328,79 @@ mod tests {
         assert_eq!(list[0].title, "movies");
         assert!(store.delete_collection(id).unwrap());
         assert_eq!(store.list_collections().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn migration_v5_to_v6_preserves_entities_and_enables_collection_files() {
+        let dir = tmp_run_dir("v5-to-v6");
+        let file = dir.join("business.db");
+        {
+            // Genuine v5 build: v2 schema + v3/v4/v5 tables + a seed collection.
+            let raw = Connection::open(&file).unwrap();
+            raw.pragma_update(None, "journal_mode", "WAL").unwrap();
+            raw.execute_batch(&format!(
+                "BEGIN; {SCHEMA_V2} {MIGRATE_V2_TO_V3} {MIGRATE_V3_TO_V4} {MIGRATE_V4_TO_V5} PRAGMA user_version = 5; COMMIT;"
+            ))
+            .unwrap();
+            raw.execute(
+                "INSERT INTO collections (title, description, created_at_ms, updated_at_ms) VALUES ('old', '', 1, 1)",
+                [],
+            )
+            .unwrap();
+        }
+        let store = BusinessStore::open(&file).unwrap();
+        assert_eq!(store.list_collections().unwrap()[0].title, "old");
+        let version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        // The v6 table is live after migration.
+        let id = store.list_collections().unwrap()[0].id;
+        assert!(store.add_file_to_collection(id, r"D:\a.txt").unwrap());
+        assert_eq!(store.list_collection_files(id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn collection_file_bindings_are_many_to_many_and_idempotent() {
+        let store = BusinessStore::in_memory().unwrap();
+        let a = store.add_collection("a", "").unwrap();
+        let b = store.add_collection("b", "").unwrap();
+        assert!(store.add_file_to_collection(a, r"D:\x.txt").unwrap());
+        // Re-adding is a no-op.
+        assert!(!store.add_file_to_collection(a, r"D:\x.txt").unwrap());
+        // One file can live in several collections.
+        assert!(store.add_file_to_collection(b, r"D:\x.txt").unwrap());
+        assert_eq!(
+            store.list_collection_files(a).unwrap(),
+            [r"D:\x.txt".to_owned()]
+        );
+        let refs = store.file_collections(r"D:\x.txt").unwrap();
+        assert_eq!(refs.len(), 2);
+        assert!(refs.iter().any(|r| r.id == a));
+        // Removal is exact per collection.
+        assert!(store.remove_file_from_collection(a, r"D:\x.txt").unwrap());
+        assert!(!store.remove_file_from_collection(a, r"D:\x.txt").unwrap());
+        let refs = store.file_collections(r"D:\x.txt").unwrap();
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].id, b);
+    }
+
+    #[test]
+    fn collection_file_bindings_validate_and_cascade() {
+        let store = BusinessStore::in_memory().unwrap();
+        assert!(store.add_file_to_collection(999, r"D:\x.txt").is_err());
+        assert!(store.add_file_to_collection(1, "").is_err());
+        let id = store.add_collection("c", "").unwrap();
+        store.add_file_to_collection(id, r"D:\a.txt").unwrap();
+        store.add_file_to_collection(id, r"D:\b.txt").unwrap();
+        let counts = store.list_collections_with_counts().unwrap();
+        assert_eq!(counts.len(), 1);
+        assert_eq!(counts[0].member_count, 2);
+        // Deleting the collection cascades its bindings.
+        assert!(store.delete_collection(id).unwrap());
+        assert!(store.list_collection_files(id).unwrap().is_empty());
+        assert_eq!(store.list_collections_with_counts().unwrap().len(), 0);
     }
 
     #[test]

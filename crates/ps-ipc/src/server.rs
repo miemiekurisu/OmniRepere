@@ -417,10 +417,19 @@ mod tests {
             Request::PutNote { .. } => Response::NoteStored { id: 0 },
             Request::PutFileNote { .. } => Response::NoteStored { id: 1 },
             Request::GetFileNote { .. } => Response::FileNote { note: None },
+            Request::ListCollections => Response::CollectionList {
+                collections: vec![],
+            },
+            Request::GetFileCollections { .. } => Response::FileCollections {
+                collections: vec![],
+            },
+            Request::CreateCollection { .. } => Response::CollectionStored { id: 1 },
             Request::Shutdown => Response::Bye,
             Request::UpdateNote { .. }
             | Request::DeleteNote { .. }
             | Request::DeleteFileNote { .. }
+            | Request::AddFileToCollection { .. }
+            | Request::RemoveFileFromCollection { .. }
             | Request::PutBookmark { .. }
             | Request::DeleteBookmark { .. }
             | Request::PutCollection { .. }

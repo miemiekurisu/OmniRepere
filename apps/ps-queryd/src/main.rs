@@ -311,6 +311,22 @@ mod tests {
             Request::DeleteFileNote {
                 path: r"D:\docs\a.txt".into(),
             },
+            Request::ListCollections,
+            Request::GetFileCollections {
+                path: r"D:\docs\a.txt".into(),
+            },
+            Request::AddFileToCollection {
+                collection_id: 1,
+                path: r"D:\docs\a.txt".into(),
+            },
+            Request::RemoveFileFromCollection {
+                collection_id: 1,
+                path: r"D:\docs\a.txt".into(),
+            },
+            Request::CreateCollection {
+                title: "collection".into(),
+                description: String::new(),
+            },
             Request::PutBookmark {
                 title: "link".into(),
                 url: "https://example.invalid".into(),

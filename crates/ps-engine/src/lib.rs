@@ -4331,6 +4331,65 @@ impl Engine {
         Ok(changed)
     }
 
+    /// All collections with their member counts, newest update first
+    /// (doc §25.2 panel view).
+    fn list_collections_with_counts(&self) -> Result<Vec<ps_ipc::CollectionView>, String> {
+        let store =
+            ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
+        let rows = store
+            .list_collections_with_counts()
+            .map_err(|e| e.to_string())?;
+        Ok(rows
+            .into_iter()
+            .map(|row| ps_ipc::CollectionView {
+                id: row.id,
+                title: row.title,
+                description: row.description,
+                member_count: row.member_count,
+                created_at_ms: row.created_at_ms,
+                updated_at_ms: row.updated_at_ms,
+            })
+            .collect())
+    }
+
+    /// The collections that reference `path` (doc §25.2 "哪个收藏里有这个
+    /// 文件").
+    fn file_collections(&self, path: &str) -> Result<Vec<ps_ipc::CollectionRefView>, String> {
+        let store =
+            ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
+        let rows = store.file_collections(path).map_err(|e| e.to_string())?;
+        Ok(rows
+            .into_iter()
+            .map(|row| ps_ipc::CollectionRefView {
+                id: row.id,
+                title: row.title,
+                description: row.description,
+            })
+            .collect())
+    }
+
+    /// Adds one logical file reference to a collection; no file copy
+    /// (doc §25.2). Returns whether a new binding was created.
+    fn add_file_to_collection(&self, collection_id: i64, path: &str) -> Result<bool, String> {
+        let _guard = self.business_guard();
+        let store =
+            ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
+        store
+            .add_file_to_collection(collection_id, path)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Removes one logical file reference from a collection. Returns
+    /// whether a binding was removed.
+    fn remove_file_from_collection(&self, collection_id: i64, path: &str) -> Result<bool, String> {
+        let _guard = self.business_guard();
+        let store =
+            ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
+        store
+            .remove_file_from_collection(collection_id, path)
+            .map_err(|e| e.to_string())
+    }
+
     fn put_schedule(
         &self,
         title: &str,
@@ -5831,6 +5890,44 @@ impl Engine {
                 },
                 Err(e) => Response::Error { message: e },
             },
+            Request::ListCollections => match self.list_collections_with_counts() {
+                Ok(collections) => Response::CollectionList { collections },
+                Err(e) => Response::Error { message: e },
+            },
+            Request::GetFileCollections { path } => match self.file_collections(&path) {
+                Ok(collections) => Response::FileCollections { collections },
+                Err(e) => Response::Error { message: e },
+            },
+            Request::AddFileToCollection {
+                collection_id,
+                path,
+            } => match self.add_file_to_collection(collection_id, &path) {
+                Ok(true) => Response::Ack {
+                    message: format!("{path} added to collection {collection_id}"),
+                },
+                Ok(false) => Response::Ack {
+                    message: format!("{path} already in collection {collection_id}"),
+                },
+                Err(e) => Response::Error { message: e },
+            },
+            Request::RemoveFileFromCollection {
+                collection_id,
+                path,
+            } => match self.remove_file_from_collection(collection_id, &path) {
+                Ok(true) => Response::Ack {
+                    message: format!("{path} removed from collection {collection_id}"),
+                },
+                Ok(false) => Response::Error {
+                    message: format!("{path} not in collection {collection_id}"),
+                },
+                Err(e) => Response::Error { message: e },
+            },
+            Request::CreateCollection { title, description } => {
+                match self.put_collection(&title, &description) {
+                    Ok(id) => Response::CollectionStored { id },
+                    Err(e) => Response::Error { message: e },
+                }
+            }
             Request::PutBookmark { title, url, note } => {
                 match self.put_bookmark(&title, &url, &note) {
                     Ok(id) => Response::NoteStored { id },
@@ -7467,6 +7564,203 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].path, path);
         assert_eq!(hits[0].name, "周会");
+    }
+
+    #[test]
+    fn collection_member_flow_create_list_add_get_remove() {
+        let engine = make_engine("collection-flow");
+        let path = r"E:\docs\电影清单.txt";
+
+        // Create answers CollectionStored; ListCollections shows 0 members.
+        let response = engine.handle(Request::CreateCollection {
+            title: "待看".into(),
+            description: "周末看".into(),
+        });
+        let Response::CollectionStored { id } = response else {
+            panic!("{response:?}");
+        };
+        assert!(id > 0);
+        let response = engine.handle(Request::ListCollections);
+        let Response::CollectionList { collections } = response else {
+            panic!("{response:?}");
+        };
+        assert_eq!(collections.len(), 1);
+        assert_eq!(collections[0].id, id);
+        assert_eq!(collections[0].title, "待看");
+        assert_eq!(collections[0].member_count, 0);
+
+        // Add the file (Ack), GetFileCollections shows it, count becomes 1.
+        let response = engine.handle(Request::AddFileToCollection {
+            collection_id: id,
+            path: path.into(),
+        });
+        match &response {
+            Response::Ack { .. } => {}
+            other => panic!("add must Ack: {other:?}"),
+        }
+        let response = engine.handle(Request::GetFileCollections { path: path.into() });
+        let Response::FileCollections { collections } = response else {
+            panic!("{response:?}");
+        };
+        assert_eq!(collections.len(), 1);
+        assert_eq!(collections[0].id, id);
+        assert_eq!(collections[0].title, "待看");
+        let response = engine.handle(Request::ListCollections);
+        let Response::CollectionList { collections } = response else {
+            panic!("{response:?}");
+        };
+        assert_eq!(collections[0].member_count, 1);
+
+        // Remove: Ack; GetFileCollections is empty again; count back to 0.
+        let response = engine.handle(Request::RemoveFileFromCollection {
+            collection_id: id,
+            path: path.into(),
+        });
+        match &response {
+            Response::Ack { .. } => {}
+            other => panic!("remove must Ack: {other:?}"),
+        }
+        let response = engine.handle(Request::GetFileCollections { path: path.into() });
+        assert!(matches!(
+            response,
+            Response::FileCollections { collections } if collections.is_empty()
+        ));
+        let response = engine.handle(Request::ListCollections);
+        let Response::CollectionList { collections } = response else {
+            panic!("{response:?}");
+        };
+        assert_eq!(collections[0].member_count, 0);
+
+        // Removing an absent binding is an Error, not a silent Ack.
+        let response = engine.handle(Request::RemoveFileFromCollection {
+            collection_id: id,
+            path: path.into(),
+        });
+        match &response {
+            Response::Error { message } => assert!(message.contains("not in collection")),
+            other => panic!("remove of absent binding must Error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn collection_many_to_many_and_missing_collection_errors() {
+        let engine = make_engine("collection-m2m");
+        let file_a = r"E:\docs\a.txt";
+        let file_b = r"E:\docs\b.txt";
+
+        let Response::CollectionStored { id: first } = engine.handle(Request::CreateCollection {
+            title: "工作".into(),
+            description: String::new(),
+        }) else {
+            panic!("create first");
+        };
+        let Response::CollectionStored { id: second } = engine.handle(Request::CreateCollection {
+            title: "旅行".into(),
+            description: String::new(),
+        }) else {
+            panic!("create second");
+        };
+        assert_ne!(first, second);
+
+        // One file in two collections; another file in only one.
+        for id in [first, second] {
+            assert!(matches!(
+                engine.handle(Request::AddFileToCollection {
+                    collection_id: id,
+                    path: file_a.into(),
+                }),
+                Response::Ack { .. }
+            ));
+        }
+        assert!(matches!(
+            engine.handle(Request::AddFileToCollection {
+                collection_id: first,
+                path: file_b.into(),
+            }),
+            Response::Ack { .. }
+        ));
+
+        // GetFileCollections for a: both collections; for b: only first.
+        let Response::FileCollections { collections } =
+            engine.handle(Request::GetFileCollections {
+                path: file_a.into(),
+            })
+        else {
+            panic!("file collections a");
+        };
+        let mut ids: Vec<i64> = collections.iter().map(|c| c.id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![first, second]);
+        let Response::FileCollections { collections } =
+            engine.handle(Request::GetFileCollections {
+                path: file_b.into(),
+            })
+        else {
+            panic!("file collections b");
+        };
+        assert_eq!(collections.len(), 1);
+        assert_eq!(collections[0].id, first);
+
+        // Counts reflect the many-to-many shape.
+        let Response::CollectionList { collections } = engine.handle(Request::ListCollections)
+        else {
+            panic!("list");
+        };
+        assert_eq!(collections.len(), 2);
+        let by_id: std::collections::HashMap<i64, i64> =
+            collections.iter().map(|c| (c.id, c.member_count)).collect();
+        assert_eq!(by_id[&first], 2);
+        assert_eq!(by_id[&second], 1);
+
+        // Adding to a missing collection fails cleanly.
+        let response = engine.handle(Request::AddFileToCollection {
+            collection_id: 9999,
+            path: file_a.into(),
+        });
+        match &response {
+            Response::Error { message } => assert!(message.contains("does not exist")),
+            other => panic!("add to missing collection must Error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn collection_refs_survive_restart() {
+        let dir = tmp_dir("ps-engine", "collection-restart");
+        let path = r"E:\docs\续集.txt";
+        let collection_id;
+        {
+            let engine = Engine::open(&dir).unwrap();
+            let response = engine.handle(Request::CreateCollection {
+                title: "书单".into(),
+                description: "读过的".into(),
+            });
+            let Response::CollectionStored { id } = response else {
+                panic!("{response:?}");
+            };
+            collection_id = id;
+            assert!(matches!(
+                engine.handle(Request::AddFileToCollection {
+                    collection_id: id,
+                    path: path.into(),
+                }),
+                Response::Ack { .. }
+            ));
+        }
+        // A fresh process reads the persisted bindings.
+        let engine = Engine::open(&dir).unwrap();
+        let response = engine.handle(Request::ListCollections);
+        let Response::CollectionList { collections } = response else {
+            panic!("{response:?}");
+        };
+        assert_eq!(collections.len(), 1);
+        assert_eq!(collections[0].id, collection_id);
+        assert_eq!(collections[0].member_count, 1);
+        let response = engine.handle(Request::GetFileCollections { path: path.into() });
+        let Response::FileCollections { collections } = response else {
+            panic!("{response:?}");
+        };
+        assert_eq!(collections.len(), 1);
+        assert_eq!(collections[0].id, collection_id);
     }
 
     #[test]
