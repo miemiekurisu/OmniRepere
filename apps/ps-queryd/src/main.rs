@@ -63,9 +63,17 @@ fn main() -> anyhow::Result<()> {
         &config.ipc.endpoint_name,
         move |request, request_id| {
             match &request {
-                // Read family: served from the local mirror (unconditional
+                // Read family served from the local mirror (unconditional
                 // query priority, ADR-EXEC-002 §3). StreamSearch replies
                 // with its Start→Lexical→Fused burst (§7A.3/§38D.1).
+                //
+                // Identity-plane reads (Similar/PhotoSimilar/PhotoDupes/
+                // VideoSimilar/PhotoMetadataSearch) are deliberately NOT
+                // local: the query mirror's state plane is empty
+                // (ADR-EXEC-002 §2), so those requests must reach the
+                // ingest process that owns the identity rows. They fall
+                // through to `forward` below like every other
+                // single-writer-domain request.
                 request if should_serve_locally(request) => {
                     engine_for_handler.handle_with_request_id(request.clone(), request_id)
                 }
@@ -107,12 +115,7 @@ fn should_serve_locally(request: &Request) -> bool {
             | Request::StreamSearch { .. }
             | Request::ContentGroup { .. }
             | Request::Duplicates { .. }
-            | Request::SimilarTo { .. }
-            | Request::PhotoSimilar { .. }
-            | Request::PhotoDupes { .. }
-            | Request::VideoSimilar { .. }
             | Request::PhotoPreview { .. }
-            | Request::PhotoMetadataSearch { .. }
             | Request::HierarchyDirs { .. }
     )
 }
