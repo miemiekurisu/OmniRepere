@@ -1655,8 +1655,8 @@ fn root_id_for_path(roots: &[ps_ipc::RootInfo], path: &str) -> Option<i64> {
 /// One clickable 所在位置 crumb (doc §17.1): `label` is the displayed
 /// segment, `prefix` the full path up to that level, `filterable` true only
 /// for the owning root (the sole level the IPC can express today, via
-/// `RootId`). Deeper segments render for orientation; their hard filtering
-/// needs a directory filter the protocol does not expose yet.
+/// `RootId`); each directory below it filters by `SearchFilter::PathPrefix`
+/// (doc §17.1, both toggleable from the Related breadcrumb).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LocationCrumb {
     label: String,
@@ -1666,10 +1666,11 @@ struct LocationCrumb {
     root_id: Option<u64>,
 }
 
-/// Breadcrumb chain for a hit path: owning root (label + filterable), then
-/// each directory below it, then the file name (never filterable). Falls
-/// back to the bare path when no enabled root covers it (business rows).
-/// Pure: no filesystem I/O, labels come from the path's own components.
+/// Breadcrumb chain for a hit path: owning root (label + RootId filterable),
+/// each directory below it (PathPrefix filterable, doc §17.1), then the file
+/// name (never filterable). Falls back to the bare path when no enabled root
+/// covers it (business rows). Pure: no filesystem I/O, labels come from the
+/// path's own components.
 fn location_crumbs(roots: &[ps_ipc::RootInfo], path: &str) -> Vec<LocationCrumb> {
     let key = path_key(std::path::Path::new(path));
     let root = roots
@@ -1704,6 +1705,7 @@ fn location_crumbs(roots: &[ps_ipc::RootInfo], path: &str) -> Vec<LocationCrumb>
         });
     }
     let skip = root.map_or(0, |r| std::path::Path::new(&r.path).components().count());
+    let total = std::path::Path::new(path).components().count();
     let mut prefix = root.map_or_else(String::new, |r| r.path.clone());
     for (i, component) in std::path::Path::new(path).components().enumerate() {
         let part = component.as_os_str().to_string_lossy();
@@ -1716,10 +1718,15 @@ fn location_crumbs(roots: &[ps_ipc::RootInfo], path: &str) -> Vec<LocationCrumb>
         } else {
             format!("{prefix}{}{label}", std::path::MAIN_SEPARATOR)
         };
+        // doc §17.1: within a scanned root every segment below it is a
+        // directory and becomes a PathPrefix filter target; only the final
+        // file-name component is orientation (a file is not a directory
+        // filter). Paths no enabled root covers stay orientation-only.
+        let is_file_component = i + 1 == total;
         crumbs.push(LocationCrumb {
             label,
             prefix: next.clone(),
-            filterable: false,
+            filterable: root.is_some() && !is_file_component,
             root_id: None,
         });
         prefix = next;
@@ -2481,24 +2488,25 @@ impl App {
         self.search_dirty = false;
         self.clear_results();
         let top_k = self.runner.top_k();
-        let (kind, request) = if self.filters.is_unfiltered() {
-            (
-                ipc::JobKind::Stream,
-                Request::StreamSearch {
-                    query: query.clone(),
-                    top_k,
-                },
-            )
-        } else {
-            (
-                ipc::JobKind::One,
-                Request::SearchFiltered {
-                    query,
-                    top_k,
-                    filters: self.build_filters(),
-                },
-            )
-        };
+        let (kind, request) =
+            if !Self::search_needs_filtered_path(self.filters, self.meta_filter.is_active()) {
+                (
+                    ipc::JobKind::Stream,
+                    Request::StreamSearch {
+                        query: query.clone(),
+                        top_k,
+                    },
+                )
+            } else {
+                (
+                    ipc::JobKind::One,
+                    Request::SearchFiltered {
+                        query,
+                        top_k,
+                        filters: self.build_filters(),
+                    },
+                )
+            };
         self.send_search(generation, kind, request);
     }
 
@@ -2668,7 +2676,7 @@ impl App {
                             }
                         }
                         Ok(Response::Error { message }) => {
-                            self.error_line = Some(message);
+                            self.error_line = Some(Self::friendly_backend_message(&message));
                         }
                         Ok(_) => {}
                         Err(e) => {
@@ -2912,7 +2920,7 @@ impl App {
                 }
             }
             (_, Response::Error { message }) => {
-                self.error_line = Some(message);
+                self.error_line = Some(Self::friendly_backend_message(&message));
             }
             (pending, other) => {
                 eprintln!("ps-gui: unexpected reply {:?} for {:?}", other, pending);
@@ -3728,24 +3736,25 @@ impl App {
         self.search_dirty = false;
         self.clear_results();
         let top_k = self.runner.top_k();
-        let (kind, request) = if self.filters.is_unfiltered() {
-            (
-                ipc::JobKind::Stream,
-                Request::StreamSearch {
-                    query: query.clone(),
-                    top_k,
-                },
-            )
-        } else {
-            (
-                ipc::JobKind::One,
-                Request::SearchFiltered {
-                    query,
-                    top_k,
-                    filters: self.build_filters(),
-                },
-            )
-        };
+        let (kind, request) =
+            if !Self::search_needs_filtered_path(self.filters, self.meta_filter.is_active()) {
+                (
+                    ipc::JobKind::Stream,
+                    Request::StreamSearch {
+                        query: query.clone(),
+                        top_k,
+                    },
+                )
+            } else {
+                (
+                    ipc::JobKind::One,
+                    Request::SearchFiltered {
+                        query,
+                        top_k,
+                        filters: self.build_filters(),
+                    },
+                )
+            };
         self.send_search(generation, kind, request);
     }
 
@@ -3778,6 +3787,24 @@ impl App {
 
     /// The IPC filter set: type-chip extensions OR'd together, then the
     /// doc §15.2 meta filters (time/root/extension/size) ANDed on top.
+    /// doc §15.2/§17.1: meta filters (time / root / size / directory prefix
+    /// / extension box) force the filtered one-shot path — StreamSearch has
+    /// no filter lanes and must never silently drop them.
+    fn search_needs_filtered_path(chip: filters::TypeFilter, meta_active: bool) -> bool {
+        !chip.is_unfiltered() || meta_active
+    }
+
+    /// Maps known backend error strings to user-facing Chinese. doc §17.1:
+    /// a pre-`path_raw` index must answer the directory-prefix filter loudly
+    /// ("reindex required"), never with silent empty results.
+    fn friendly_backend_message(message: &str) -> String {
+        if message.contains("path_raw") && message.contains("reindex") {
+            "目录过滤需要当前索引支持：请重新索引后再使用目录过滤".to_owned()
+        } else {
+            message.to_owned()
+        }
+    }
+
     fn build_filters(&self) -> Vec<ps_ipc::SearchFilter> {
         let now_ms = i64::try_from(self.now_ms()).unwrap_or(i64::MAX);
         let meta_extensions = self.meta_filter.extension_list();
@@ -6824,10 +6851,9 @@ impl App {
         };
         ui.add_space(4.0);
         // doc §17.1 所在位置: a clickable breadcrumb. The root crumb maps
-        // to a real RootId filter (engine-backed, surfaced in the chips row
-        // and removable there / via 清除); deeper segments are orientation
-        // only — a directory-level hard filter needs an IPC filter the
-        // backend does not expose yet (honest degradation, §17.1 note).
+        // to a real RootId filter and every subdirectory crumb to a real
+        // PathPrefix filter (engine-backed, surfaced in the chips row and
+        // removable there / via 清除).
         let crumbs = location_crumbs(&self.roots, &item.path);
         ui.add_space(2.0);
         ui.label(egui::RichText::new("所在位置").size(12.5).strong());
@@ -6863,8 +6889,50 @@ impl App {
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
                     {
-                        // Toggle: clicking the active root clears the filter.
+                        // Toggle: clicking the active root clears the filter,
+                        // and any directory prefix from a sibling crumb too
+                        // (a stale prefix under another root would AND to
+                        // nothing).
+                        self.meta_filter.path_prefix = None;
                         self.meta_filter.root_id = if active { None } else { Some(root_id) };
+                        self.mark_search_dirty(true);
+                    }
+                } else if crumb.filterable {
+                    // doc §17.1 所在位置: a subdirectory crumb maps to a real
+                    // PathPrefix filter (engine-backed, chips row + 清除 can
+                    // remove it).
+                    let active =
+                        self.meta_filter.path_prefix.as_deref() == Some(crumb.prefix.as_str());
+                    let label = if active {
+                        format!("[{}]", crumb.label)
+                    } else {
+                        crumb.label.clone()
+                    };
+                    if ui
+                        .add(
+                            egui::Label::new(egui::RichText::new(label).size(12.0).color(
+                                if active {
+                                    ui.visuals().selection.stroke.color
+                                } else {
+                                    ui.visuals().hyperlink_color
+                                },
+                            ))
+                            .selectable(false)
+                            .sense(egui::Sense::CLICK),
+                        )
+                        .on_hover_text("按此目录过滤（chips 中可撤销）")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        // Toggle; a stale root filter is dropped so the
+                        // prefix is the sole location lane (AND semantics
+                        // stay intuitive: one location filter at a time).
+                        self.meta_filter.root_id = None;
+                        self.meta_filter.path_prefix = if active {
+                            None
+                        } else {
+                            Some(crumb.prefix.clone())
+                        };
                         self.mark_search_dirty(true);
                     }
                 } else {
@@ -8250,7 +8318,8 @@ mod tests {
             plain,
             vec![
                 ("D:/Pictures".to_owned(), true, Some(1)),
-                ("上海野生动物园".to_owned(), false, None),
+                // doc §17.1: subdirectories are PathPrefix-filterable now.
+                ("上海野生动物园".to_owned(), true, None),
                 ("1-1.jpg".to_owned(), false, None),
             ]
         );
@@ -8278,10 +8347,71 @@ mod tests {
         assert_eq!(exact.len(), 1);
         assert!(exact[0].filterable);
         assert_eq!(exact[0].root_id, Some(1));
+        // A two-level directory chain: every directory crumb filterable,
+        // only the terminal file name is not.
+        let nested = location_crumbs(&roots, "D:/Pictures/上海野生动物园/内层/1-1.jpg");
+        let nested_plain: Vec<(String, bool)> = nested
+            .iter()
+            .map(|c| (c.label.clone(), c.filterable))
+            .collect();
+        assert_eq!(
+            nested_plain,
+            vec![
+                ("D:/Pictures".to_owned(), true),
+                ("上海野生动物园".to_owned(), true),
+                ("内层".to_owned(), true),
+                ("1-1.jpg".to_owned(), false),
+            ]
+        );
+        // Directory prefixes accumulate the full path up to that segment.
+        assert_eq!(
+            nested[2].prefix,
+            format!(
+                "D:/Pictures{}{}{}{}",
+                std::path::MAIN_SEPARATOR,
+                "上海野生动物园",
+                std::path::MAIN_SEPARATOR,
+                "内层"
+            )
+        );
         // Business rows (no covering root) never offer a filter crumb.
         let note = location_crumbs(&roots, "note:42");
         assert_eq!(note.len(), 1);
         assert!(!note[0].filterable);
+    }
+
+    #[test]
+    fn search_dispatch_keeps_meta_filters_out_of_the_streaming_path() {
+        use crate::filters::TypeFilter;
+        // No type chip and no meta filter: pure stream, as before.
+        assert!(!crate::App::search_needs_filtered_path(
+            TypeFilter::All,
+            false
+        ));
+        // A type chip forces the filtered one-shot path.
+        assert!(crate::App::search_needs_filtered_path(
+            TypeFilter::Images,
+            false
+        ));
+        // Any active meta lane (time / root / size / directory prefix /
+        // extension box) forces it too — StreamSearch has no filter lanes.
+        assert!(crate::App::search_needs_filtered_path(
+            TypeFilter::All,
+            true
+        ));
+    }
+
+    #[test]
+    fn friendly_backend_message_translates_the_reindex_requirement() {
+        // doc §17.1: the pre-path_raw index answers loudly; the GUI must
+        // surface it as a user-facing hint, never as a silent empty stream.
+        let raw = "directory-prefix filter needs the `path_raw` index field — reindex required";
+        let friendly = crate::App::friendly_backend_message(raw);
+        assert!(friendly.contains("重新索引"), "{friendly}");
+        assert!(friendly.contains("目录过滤"), "{friendly}");
+        // Unrelated backend messages pass through untouched.
+        let other = "too many active searches (max 8)";
+        assert_eq!(crate::App::friendly_backend_message(other), other);
     }
 
     #[test]

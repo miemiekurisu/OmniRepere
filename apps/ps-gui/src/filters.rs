@@ -87,6 +87,10 @@ pub struct MetaFilter {
     /// Explicit window end (epoch ms, inclusive end-of-day).
     pub time_end_ms: Option<i64>,
     pub root_id: Option<u64>,
+    /// doc §17.1 所在位置: a directory-prefix filter (one prefix, AND with
+    /// the other lanes). Set from the Related breadcrumb's subdirectory
+    /// crumbs; cleared like every other meta lane via 清除 or a re-click.
+    pub path_prefix: Option<String>,
     /// Comma-separated ASCII extensions; empty = all. Lowercased at parse.
     pub extension: String,
     pub size_min: Option<u64>,
@@ -99,6 +103,7 @@ impl MetaFilter {
             || self.time_start_ms.is_some()
             || self.time_end_ms.is_some()
             || self.root_id.is_some()
+            || self.path_prefix.is_some()
             || !self.extension.is_empty()
             || self.size_min.is_some()
             || self.size_max.is_some()
@@ -119,7 +124,7 @@ impl MetaFilter {
     }
 
     pub fn to_filters(&self, now_ms: i64) -> Vec<SearchFilter> {
-        let mut out = Vec::with_capacity(5);
+        let mut out = Vec::with_capacity(6);
         if self.time == TimePreset::Custom {
             if let Some(start) = self.time_start_ms {
                 out.push(SearchFilter::MTimeStart(start));
@@ -132,6 +137,9 @@ impl MetaFilter {
         }
         if let Some(root_id) = self.root_id {
             out.push(SearchFilter::RootId(root_id));
+        }
+        if let Some(prefix) = &self.path_prefix {
+            out.push(SearchFilter::PathPrefix(prefix.clone()));
         }
         for extension in self.extension_list() {
             out.push(SearchFilter::Extension(extension));
@@ -168,6 +176,16 @@ impl MetaFilter {
         }
         if let Some(max) = self.size_max {
             parts.push(format!("小于 {}", format_bytes_for_filter(max)));
+        }
+        if let Some(prefix) = &self.path_prefix {
+            // Compact chip label: the deepest directory name (full prefix
+            // is visible on the breadcrumb hover, removable via 清除).
+            let label = std::path::Path::new(prefix)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| prefix.clone());
+            parts.push(format!("目录 {label}"));
         }
         if !self.extension.is_empty() {
             parts.push(self.extension.to_ascii_lowercase());
@@ -550,6 +568,7 @@ mod tests {
         let m = MetaFilter {
             time: TimePreset::Today,
             root_id: Some(7),
+            path_prefix: Some("D:/Pictures/上海野生动物园".into()),
             extension: "PDF, Docx, ".into(),
             size_min: Some(5 * 1024 * 1024),
             size_max: Some(100 * 1024 * 1024),
@@ -559,6 +578,12 @@ mod tests {
         let f = m.to_filters(1_700_000_000_000);
         assert!(f.iter().any(|x| matches!(x, SearchFilter::MTimeStart(_))));
         assert!(f.iter().any(|x| matches!(x, SearchFilter::RootId(7))));
+        assert!(
+            f.contains(&SearchFilter::PathPrefix(
+                "D:/Pictures/上海野生动物园".into()
+            )),
+            "doc §17.1 directory prefix must ride the filtered request"
+        );
         assert_eq!(
             f.iter()
                 .filter(|x| matches!(x, SearchFilter::Extension(_)))
@@ -594,6 +619,7 @@ mod tests {
     fn meta_filter_summary_and_clear_are_stable() {
         let mut m = MetaFilter {
             time: TimePreset::Week,
+            path_prefix: Some("D:/Pictures/上海野生动物园".into()),
             size_min: Some(5 * 1024 * 1024),
             size_max: Some(100 * 1024 * 1024),
             ..Default::default()
@@ -602,9 +628,34 @@ mod tests {
         assert!(summary.contains("本周"), "{summary}");
         assert!(summary.contains("5MB"), "{summary}");
         assert!(summary.contains("100MB"), "{summary}");
+        // doc §17.1: the directory chip shows the deepest segment only.
+        assert!(summary.contains("目录 上海野生动物园"), "{summary}");
         m.clear();
         assert!(!m.is_active());
         assert_eq!(m.summary(), "");
+    }
+
+    #[test]
+    fn path_prefix_alone_is_active_and_emits_a_directory_filter() {
+        let m = MetaFilter {
+            path_prefix: Some("D:/Pictures/上海野生动物园".into()),
+            ..Default::default()
+        };
+        assert!(m.is_active());
+        let f = m.to_filters(1_700_000_000_000);
+        assert_eq!(
+            f,
+            vec![SearchFilter::PathPrefix(
+                "D:/Pictures/上海野生动物园".into()
+            )]
+        );
+        // A bare drive root yields the drive letter as its chip label.
+        let root = MetaFilter {
+            path_prefix: Some("D:/".into()),
+            ..Default::default()
+        };
+        assert!(root.summary().contains("目录 D:"), "{}", root.summary());
+        assert!(!MetaFilter::default().is_active());
     }
 
     #[test]
