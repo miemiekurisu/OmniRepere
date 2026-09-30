@@ -51,8 +51,8 @@ use windows_sys::Win32::UI::Input::Ime::{
     GCS_RESULTSTR, ImmGetContext, ImmReleaseContext, ImmSetCompositionStringW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    SetFocus, VK_BACK, VK_DOWN, VK_ESCAPE, VK_F9, VK_F10, VK_F11, VK_F12, VK_LEFT, VK_RIGHT, VK_UP,
-    VkKeyScanW,
+    SetFocus, VK_BACK, VK_DOWN, VK_ESCAPE, VK_F7, VK_F9, VK_F10, VK_F11, VK_F12, VK_LEFT, VK_RIGHT,
+    VK_UP, VkKeyScanW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, EnumWindows, GWLP_WNDPROC, GetClientRect, GetCursorPos, GetSystemMetrics,
@@ -590,6 +590,9 @@ fn run(queries: &[&str], dup_query: &str) {
     // Scenario GL (doc §23.2 / 场景 C): the Full Search Gallery grid toggle
     // and its rules-grid arrow navigation.
     board.record("GL", scenario_full_gallery(hwnd, &onscreen));
+    // Scenario SI (doc §17.4/§63 / 场景 F): Find-Similar on the dup-group
+    // head, keyboard navigation, and Escape back to the original results.
+    board.record("SI", scenario_similar(hwnd, dup_query));
     // Scenario W runs here: the launcher is visible with results on screen and
     // the pointer scenarios are over, which is exactly the state a user leaves
     // it in - so this is where an idle repaint loop would show up.
@@ -3339,6 +3342,77 @@ fn scenario_full_gallery(hwnd: HWND, query: &str) -> Outcome {
         ("gallery-toggled-off", off.is_some()),
     ];
     budget_verdict("GL", &checks)
+}
+
+/// Scenario SI (doc §17.4/§63 / 场景 F): Find-Similar. The smoke-mode F7 runs
+/// the same `start_similar` the Inspector's 找相似 button calls, pivoting on
+/// the Active Result. The pivot is walked onto the ContentIdentity group head
+/// (band `dup > 0`), whose byte-identical siblings must come back through the
+/// engine's SimHash plane; the band then proves the session opened, the rows
+/// arrived, ArrowDown moves the similar selection, and Escape returns to the
+/// untouched original results.
+fn scenario_similar(hwnd: HWND, dup_query: &str) -> Outcome {
+    if !drive_query(hwnd, dup_query) {
+        println!("PS_GUI_WINAPI_SMOKE SI SKIP: could not load the dup set {dup_query}");
+        return Outcome::Skip;
+    }
+    // Walk the selection onto a row the band reports as a duplicate group head.
+    let mut pivot = None;
+    for _ in 0..(MAX_ROW_WALK * 2) {
+        let title = read_title(hwnd);
+        if band_usize(&title, "dup").is_some_and(|dups| dups > 0) {
+            pivot = band_slot(&title, "sel");
+            break;
+        }
+        press_key(hwnd, VK_DOWN);
+        std::thread::sleep(KEY_STEP);
+    }
+    let Some(pivot) = pivot else {
+        println!(
+            "PS_GUI_WINAPI_SMOKE SI SKIP: no duplicate group row to pivot on; title={}",
+            read_title(hwnd)
+        );
+        return Outcome::Skip;
+    };
+    press_key(hwnd, VK_F7);
+    let active = wait_band(hwnd, BAND_TIMEOUT, |title| {
+        band_usize(title, "sim").filter(|v| *v == 1).map(|_| ())
+    });
+    if active.is_none() {
+        println!(
+            "PS_GUI_WINAPI_SMOKE SI FAIL: Similar session never opened; title={}",
+            read_title(hwnd)
+        );
+        return Outcome::Fail;
+    }
+    // The byte-identical siblings must arrive (SimHash distance 0).
+    let rows = wait_band(hwnd, BAND_TIMEOUT * 2, |title| {
+        band_usize(title, "simn").filter(|n| *n >= 2)
+    });
+    // ArrowDown moves the similar selection one step.
+    let base = band_usize(&read_title(hwnd), "simsel");
+    press_key(hwnd, VK_DOWN);
+    std::thread::sleep(MOVE_SETTLE);
+    let after = band_usize(&read_title(hwnd), "simsel");
+    let nav = rows.is_some() && base.is_some() && after.is_some_and(|a| a == base.unwrap_or(0) + 1);
+    // Escape exits the session; the original result set stays on screen.
+    press_key(hwnd, VK_ESCAPE);
+    let exited = wait_band(hwnd, BAND_TIMEOUT, |title| {
+        band_usize(title, "sim").filter(|v| *v == 0).map(|_| ())
+    });
+    let (_g, n) = parse_diag(&read_title(hwnd)).unwrap_or((0, 0));
+    println!(
+        "PS_GUI_WINAPI_SMOKE SI pivot={pivot} sim_on={} rows={rows:?} simsel={base:?}->{after:?} nav={nav} exited={} results={n}",
+        active.is_some(),
+        exited.is_some()
+    );
+    let checks: [(&str, bool); 4] = [
+        ("similar-session-opened", active.is_some()),
+        ("similar-rows-arrived", rows.is_some()),
+        ("similar-arrow-navigation", nav),
+        ("escape-returns-to-results", exited.is_some() && n >= 12),
+    ];
+    budget_verdict("SI", &checks)
 }
 
 /// Scenario U (doc §82 / 场景 U): prove the whole native Shell chain really

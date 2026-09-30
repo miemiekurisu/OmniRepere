@@ -1629,6 +1629,74 @@ fn path_key(path: &std::path::Path) -> String {
     }
 }
 
+/// Lexically normalises a source-root path into the canonical form the engine
+/// indexes with, so a root stored by an older client as
+/// `crates\ps-uat\..\..\_tmp\x` still matches the hit
+/// `D:\...\_tmp\x\file.txt`: `.`/`..` segments collapse, the `\\?\` device
+/// prefix is dropped, separators unify, and Windows folds case. Pure (no IO):
+/// comparing must never depend on the path still existing (offline source).
+fn normalize_path_key(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    let raw = {
+        let owned;
+        let mut view = raw.as_str();
+        if let Some(rest) = view.strip_prefix(r"\\?\UNC\") {
+            owned = format!("\\\\{rest}");
+            view = &owned;
+        } else if let Some(rest) = view.strip_prefix(r"\\?\") {
+            owned = rest.to_owned();
+            view = &owned;
+        }
+        view.to_lowercase()
+    };
+    #[cfg(not(windows))]
+    let raw = raw;
+    let mut parts: Vec<String> = Vec::new();
+    let mut absolute = false;
+    for component in std::path::Path::new(&raw).components() {
+        match component {
+            std::path::Component::Prefix(prefix) => {
+                parts.push(prefix.as_os_str().to_string_lossy().into_owned());
+            }
+            std::path::Component::RootDir => absolute = true,
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                // `..` above a drive/UNC/root prefix is a no-op (Windows
+                // resolves it to the root itself); otherwise pop the previous
+                // segment.
+                if parts.len() > 1 {
+                    parts.pop();
+                }
+            }
+            std::path::Component::Normal(part) => {
+                parts.push(part.to_string_lossy().into_owned());
+            }
+        }
+    }
+    let mut out = String::new();
+    for (index, part) in parts.iter().enumerate() {
+        if index > 0 {
+            out.push(std::path::MAIN_SEPARATOR);
+        }
+        out.push_str(part);
+    }
+    if absolute {
+        if out.is_empty() {
+            out.push(std::path::MAIN_SEPARATOR);
+        }
+        #[cfg(not(windows))]
+        if !out.starts_with(std::path::MAIN_SEPARATOR) {
+            out.insert(0, std::path::MAIN_SEPARATOR);
+        }
+        #[cfg(windows)]
+        if parts.len() == 1 && parts[0].ends_with(':') {
+            out.push(std::path::MAIN_SEPARATOR);
+        }
+    }
+    out
+}
+
 /// Resolves the owning root id for a hit path (doc §63 Find Similar needs
 /// `root_id`): longest enabled-root prefix wins, Windows case-insensitive.
 /// `None` when no root covers the path (e.g. a business note row).
@@ -2772,7 +2840,19 @@ impl App {
                 self.reconnect_inflight = false;
             }
             (Pending::RootList, Response::RootList { roots }) => {
-                self.roots = roots;
+                // Roots can arrive from any client with a non-canonical path
+                // (a `..`-laden AddRoot), while hits are always indexed with
+                // the canonical form; normalize once here so every downstream
+                // comparison (Find Similar root id, 所在位置 crumbs, exclude
+                // coverage) sees one representation (smoke scenario SI caught
+                // the mismatch).
+                self.roots = roots
+                    .into_iter()
+                    .map(|mut root| {
+                        root.path = normalize_path_key(std::path::Path::new(&root.path));
+                        root
+                    })
+                    .collect();
                 self.refresh_status_text();
             }
             (Pending::IndexStatus, Response::IndexInfo { status }) => {
@@ -3537,7 +3617,7 @@ impl App {
             );
             format!(
                 "Personal Search · ws{} · g{} n{} q{} · reveal {}/{}ms · exp{} · active {} \
-                 · sel{} hov{} dup{} dwell{} fcs{} rev{}/{} thumb{} drv{} wake{} mnu{} ctx{} cur{} slots{}{} ff{} pw{} gal{} cols{}",
+                 · sel{} hov{} dup{} dwell{} fcs{} rev{}/{} thumb{} drv{} wake{} mnu{} ctx{} cur{} slots{}{} ff{} pw{} gal{} cols{} sim{} simsel{} simn{}",
                 if self.workspace == Workspace::FullSearch {
                     'F'
                 } else {
@@ -3576,6 +3656,14 @@ impl App {
                 worst_pass,
                 usize::from(self.gallery),
                 self.gallery_cols,
+                usize::from(self.similar.is_some()),
+                self.similar
+                    .as_ref()
+                    .and_then(|session| session.selected)
+                    .unwrap_or(0),
+                self.similar
+                    .as_ref()
+                    .map_or(0, |session| session.rows.len()),
             )
         } else {
             "Personal Search".to_owned()
@@ -4941,6 +5029,18 @@ impl App {
                 self.window_state_dirty |= changed;
                 self.scroll_target_row = None;
                 self.egui_ctx.request_repaint();
+                return;
+            }
+            // Scenario SI harness: Find-Similar (doc §17.4/§63) is entered
+            // through the Inspector's 找相似 button or a file drop - neither
+            // can be driven by the harness without a real pointer
+            // (FRAMEWORK_NOTES #8) - so the smoke-mode F7 runs the same
+            // `start_similar` on the Active Result.
+            if ui.input(|i| i.key_pressed(egui::Key::F7)) {
+                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F7));
+                if let Some(hit) = self.selected_hit().cloned() {
+                    self.start_similar(&preview_item_from_hit(&hit));
+                }
                 return;
             }
         }
@@ -8215,9 +8315,10 @@ mod tests {
     use super::{
         EmptyStateContext, GALLERY_CELL_W, GALLERY_GAP, GALLERY_MAX_COLS, IndexStatus, PreviewItem,
         TimeWindow, default_note_title, empty_state_context_for, empty_state_text,
-        format_time_distance, gallery_cols_for, info_rows, location_crumbs, rel_mtime_push,
-        root_id_for_path, same_folder_count, similar_dimension_for, source_status_details,
-        source_status_line, time_neighbors, version_key, version_rows, zip_evidence,
+        format_time_distance, gallery_cols_for, info_rows, location_crumbs, normalize_path_key,
+        rel_mtime_push, root_id_for_path, same_folder_count, similar_dimension_for,
+        source_status_details, source_status_line, time_neighbors, version_key, version_rows,
+        zip_evidence,
     };
 
     use super::{
@@ -8370,6 +8471,57 @@ mod tests {
             root_id_for_path(&roots, "d:/pictures/上海野生动物园/a.jpg"),
             Some(2)
         );
+    }
+
+    #[test]
+    fn normalize_path_key_collapses_dot_dot_segments() {
+        // A root stored as `crates\ps-uat\..\..\_tmp\x` must compare equal to
+        // the canonical hit `...\_tmp\x\file.txt` (smoke scenario SI).
+        #[cfg(windows)]
+        {
+            let root = normalize_path_key(std::path::Path::new(
+                r"D:\workspace\github\personal_search\crates\ps-uat\..\..\_tmp\e2e\corpus",
+            ));
+            let hit = normalize_path_key(std::path::Path::new(
+                r"D:\workspace\github\personal_search\_tmp\e2e\corpus\1-1-002.txt",
+            ));
+            assert!(hit.starts_with(&root));
+            assert!(hit.as_bytes().get(root.len()).is_some_and(|b| *b == b'\\'));
+        }
+        #[cfg(not(windows))]
+        {
+            let root = normalize_path_key(std::path::Path::new("/a/b/c/../..//d"));
+            let hit = normalize_path_key(std::path::Path::new("/a/d/file.txt"));
+            assert!(hit.starts_with(&root));
+        }
+    }
+
+    #[test]
+    fn normalize_path_key_drops_device_prefix_and_keeps_roots() {
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                normalize_path_key(std::path::Path::new(r"\\?\D:\docs\a\b")),
+                r"d:\docs\a\b"
+            );
+            assert_eq!(
+                normalize_path_key(std::path::Path::new(r"\\?\UNC\server\share\x")),
+                r"\\server\share\x"
+            );
+            assert_eq!(
+                normalize_path_key(std::path::Path::new(r"D:\..\docs")),
+                r"d:\docs"
+            );
+            assert_eq!(normalize_path_key(std::path::Path::new(r"D:\")), r"d:\");
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                normalize_path_key(std::path::Path::new("/a/b/../c")),
+                "/a/c"
+            );
+            assert_eq!(normalize_path_key(std::path::Path::new("/")), "/");
+        }
     }
 
     #[test]
