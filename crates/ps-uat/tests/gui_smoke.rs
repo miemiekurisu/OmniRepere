@@ -31,6 +31,12 @@ const ENV_QUERY2: &str = "PS_GUI_WINAPI_SMOKE_QUERY2";
 const ENV_QUERY3: &str = "PS_GUI_WINAPI_SMOKE_QUERY3";
 const ENV_IDLE_S: &str = "PS_GUI_WINAPI_SMOKE_IDLE_S";
 const ENV_GUI_BIN: &str = "PS_GUI_BIN";
+/// Opt-in §47.1 large-dataset phase: when set to a positive integer N, the
+/// corpus gains N tiny text files under `large/`, each carrying the common
+/// token `omni`, and the harness queries are overridden to `omni` so the
+/// launcher measures first-batch latency against N logical entries (10 万 /
+/// 100 万 / 1000 万 per doc §47.1).
+const ENV_LARGE_FILES: &str = "PS_GUI_SMOKE_LARGE_FILES";
 
 /// Query that must produce a scrollable (> 12 rows) result set; the harness
 /// drives the pointer scenarios on the LAST query (see winapi.rs: it passes
@@ -46,6 +52,17 @@ const DUP_FILES: usize = 15;
 /// Budgets (bounded; AGENTS §36): corpus convergence, harness verdict wait.
 const CONVERGE_BUDGET: Duration = Duration::from_secs(120);
 const SMOKE_BUDGET: Duration = Duration::from_secs(600);
+
+/// The common token every large-corpus file carries (§47.1 query fan-out).
+const LARGE_TOKEN: &str = "omni";
+
+/// `PS_GUI_SMOKE_LARGE_FILES` as a count, or 0 when the phase is off.
+fn large_fixture_count() -> usize {
+    std::env::var(ENV_LARGE_FILES)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0)
+}
 
 /// Resolves the release `ps-gui.exe` like `ps-uat::bin_dir`: explicit env
 /// wins, then the configured target dir candidates, then the default.
@@ -105,6 +122,22 @@ fn materialize_corpus(root: &Path) {
         };
         std::fs::write(root.join(format!("1-1-{i:03}.txt")), content).expect("write dup fixture");
     }
+    // §47.1 large phase: N tiny files under `large/`, one common token. A
+    // subdirectory keeps the small fixtures (and their queries) intact, so
+    // the same scoreboard also re-verifies dup/related behaviour with a large
+    // index present.
+    let large = large_fixture_count();
+    if large > 0 {
+        let dir = root.join("large");
+        std::fs::create_dir(&dir).expect("create large corpus dir");
+        for index in 0..large {
+            std::fs::write(
+                dir.join(format!("L{index:06}.txt")),
+                format!("{LARGE_TOKEN}-latency-token row {index}"),
+            )
+            .expect("write large fixture");
+        }
+    }
 }
 
 fn search_hits(endpoint: &str, query: &str, top_k: usize) -> Vec<ps_ipc::SearchHit> {
@@ -117,6 +150,35 @@ fn search_hits(endpoint: &str, query: &str, top_k: usize) -> Vec<ps_ipc::SearchH
         panic!("search must return SearchFound, got {response:?}");
     };
     hits
+}
+
+/// Bounded wait until the OBJECT plane holds every corpus file
+/// (`object_docs >= expected`). The generic `wait_docs` gate counts object +
+/// content together, so with a large corpus it can trip while the object
+/// walk is still mid-flight (observed at 100k: converged at object=61000)
+/// and the small-fixture assertions below would race the remaining files.
+fn wait_object_docs(
+    endpoint: &str,
+    expected: u64,
+    budget: Duration,
+) -> Result<ps_ipc::IndexStatus, String> {
+    let deadline = Instant::now() + budget;
+    loop {
+        let response = request(endpoint, Duration::from_secs(5), || Request::IndexStatus)?;
+        let ps_ipc::Response::IndexInfo { status } = response else {
+            return Err(format!("unexpected response to IndexStatus: {response:?}"));
+        };
+        if status.object_docs >= expected {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "object-doc timeout: object={} content={} pending={} (want object {expected})",
+                status.object_docs, status.content_docs, status.pending_changes
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(600));
+    }
 }
 
 #[test]
@@ -159,8 +221,39 @@ fn e2e_gui_winapi_smoke_scoreboard() {
         "{response:?}"
     );
 
-    let total = u64::try_from(ROW_RICH_FILES + 12 + DUP_FILES).expect("fixture count fits u64");
-    wait_docs(&endpoint, total, CONVERGE_BUDGET).expect("corpus converges");
+    let large = large_fixture_count();
+    let total =
+        u64::try_from(ROW_RICH_FILES + 12 + DUP_FILES + large).expect("fixture count fits u64");
+    // Large corpora index for a while; scale the bounded wait with the count.
+    let converge = if large > 0 {
+        CONVERGE_BUDGET.saturating_add(Duration::from_secs(
+            u64::try_from(large).unwrap_or(u64::MAX) / 200,
+        ))
+    } else {
+        CONVERGE_BUDGET
+    };
+    // Content segments and the object walk both commit on their own cadence;
+    // every later large-phase gate shares ONE wall-clock budget end so the
+    // whole phase stays inside `converge` (AGENTS 36 bounded waits).
+    let large_budget_end =
+        (large > 0).then(|| Instant::now() + converge.saturating_sub(Duration::from_secs(5)));
+    let converged = wait_docs(&endpoint, total, converge).expect("corpus converges");
+    println!(
+        "PS_GUI_WINAPI_SMOKE converged object={} content={} pending={}",
+        converged.object_docs, converged.content_docs, converged.pending_changes
+    );
+    if let Some(deadline) = large_budget_end {
+        let object_gate = wait_object_docs(
+            &endpoint,
+            total,
+            deadline.saturating_duration_since(Instant::now()),
+        )
+        .expect("object plane converges");
+        println!(
+            "PS_GUI_WINAPI_SMOKE object-gate object={} content={} pending={}",
+            object_gate.object_docs, object_gate.content_docs, object_gate.pending_changes
+        );
+    }
 
     // The corpus must actually satisfy the harness: a scrollable row-rich
     // set and a top duplicate row. Loud failure here beats a skip-laden
@@ -171,6 +264,48 @@ fn e2e_gui_winapi_smoke_scoreboard() {
         "row-rich query {ROW_RICH_QUERY} returned {} hits (want >= 12)",
         row_rich.len()
     );
+    if large > 0 {
+        // Content segments commit on their own plane cadence; the doc-count
+        // gate above can legally trip on object docs alone, so poll bounded
+        // for the content fan-out instead of a one-shot race (doc 47.1).
+        let fan_deadline = large_budget_end.expect("large phase sets a deadline");
+        let mut fan = Vec::new();
+        let mut last_status = None;
+        while Instant::now() < fan_deadline {
+            fan = search_hits(&endpoint, LARGE_TOKEN, 32);
+            if fan.len() >= 32 {
+                break;
+            }
+            let _ = request(&endpoint, Duration::from_secs(5), || Request::IndexStatus)
+                .ok()
+                .and_then(|response| match response {
+                    ps_ipc::Response::IndexInfo { status } => {
+                        last_status = Some(status);
+                        Some(())
+                    }
+                    _ => None,
+                });
+            std::thread::sleep(Duration::from_millis(1000));
+        }
+        assert!(
+            fan.len() >= 32,
+            "large query {LARGE_TOKEN} returned {} hits (want >= 32); last status object={} content={} pending={}",
+            fan.len(),
+            last_status
+                .as_ref()
+                .map_or_else(|| "?".to_owned(), |s| s.object_docs.to_string()),
+            last_status
+                .as_ref()
+                .map_or_else(|| "?".to_owned(), |s| s.content_docs.to_string()),
+            last_status
+                .as_ref()
+                .map_or_else(|| "?".to_owned(), |s| s.pending_changes.to_string()),
+        );
+        println!(
+            "PS_GUI_WINAPI_SMOKE large={large} docs={total} query={LARGE_TOKEN} fanned={}",
+            fan.len()
+        );
+    }
     // The duplicate plane publishes on a ~10 s cadence and the query mirror
     // refreshes every ~2 s, so the first search can legally predate the
     // group. Poll bounded until the group appears (or the budget dies).
@@ -191,11 +326,25 @@ fn e2e_gui_winapi_smoke_scoreboard() {
 
     // Launch the real GUI with the harness env; the harness posts into its
     // own message queue and exits the process with its verdict.
+    // §47.1: the large phase drives the launcher against the common token so
+    // first-batch latency (scenario Z) and memory (X) measure the big index.
+    let (q1, q2) = if large > 0 {
+        (LARGE_TOKEN, LARGE_TOKEN)
+    } else {
+        (ROW_RICH_QUERY, "drive")
+    };
+    let smoke_budget = if large > 0 {
+        SMOKE_BUDGET.saturating_add(Duration::from_secs(
+            u64::try_from(large).unwrap_or(u64::MAX) / 200,
+        ))
+    } else {
+        SMOKE_BUDGET
+    };
     let child = Command::new(&gui)
         .arg(data_dir.join("uat.toml"))
         .env(ENV_RUN, "1")
-        .env(ENV_QUERY, ROW_RICH_QUERY)
-        .env(ENV_QUERY2, "drive")
+        .env(ENV_QUERY, q1)
+        .env(ENV_QUERY2, q2)
         .env(ENV_QUERY3, DUP_QUERY)
         .env(ENV_IDLE_S, "2")
         .stdout(Stdio::piped())
@@ -238,7 +387,7 @@ fn e2e_gui_winapi_smoke_scoreboard() {
         });
     }
 
-    let deadline = Instant::now() + SMOKE_BUDGET;
+    let deadline = Instant::now() + smoke_budget;
     let status = loop {
         if let Some(status) = guard.0.try_wait().expect("try_wait") {
             break status;
@@ -246,7 +395,7 @@ fn e2e_gui_winapi_smoke_scoreboard() {
         if Instant::now() >= deadline {
             let _ = guard.0.kill();
             let _ = guard.0.wait();
-            panic!("ps-gui smoke exceeded {SMOKE_BUDGET:?}; stdout below");
+            panic!("ps-gui smoke exceeded {smoke_budget:?}; stdout below");
         }
         std::thread::sleep(Duration::from_millis(250));
     };
