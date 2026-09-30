@@ -84,10 +84,7 @@ fn assert_fuzzy_envelope<B: SearchBackend>(backend: &B) {
     assert!(far.hits.is_empty(), "far queries stay empty: {far:?}");
     // Hard filters still rule the fallback (jpg != png).
     let filtered = LexicalRequest {
-        filters: vec![FieldFilter {
-            field: LexicalField::Extension,
-            value: "jpg".to_string(),
-        }],
+        filters: vec![FieldFilter::exact(LexicalField::Extension, "jpg")],
         and_terms: false,
         ..request("personal-search-engin", 10)
     };

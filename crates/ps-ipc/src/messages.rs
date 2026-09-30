@@ -173,6 +173,12 @@ pub enum SearchFilter {
     SizeMin(u64),
     /// Inclusive size window end (bytes); repeats AND via min().
     SizeMax(u64),
+    /// Directory-prefix restriction (doc §17.1 所在位置): every hit path
+    /// must live under this directory (recursive, boundary-exact). AND with
+    /// the other filter lanes; requires the engine's `path_raw` index lane
+    /// (a pre-`path_raw` index answers with a reindex error, never silent
+    /// empty results).
+    PathPrefix(String),
 }
 
 /// Engine-known object kinds (display vocabulary of `SearchHit.kind`).
@@ -813,6 +819,8 @@ pub enum RequestValidationError {
     FilterKindTooLong(usize),
     MtimeRangeReversed,
     SizeRangeReversed,
+    /// Path-prefix filter was empty, too long, or carried a NUL byte.
+    InvalidPathPrefixFilter,
 }
 
 /// Kind strings are fixed vocabulary; the bound only rejects absurd input
@@ -1184,6 +1192,12 @@ fn validate_search_filters(filters: &[SearchFilter]) -> Result<(), RequestValida
             SearchFilter::SizeMax(bytes) => {
                 size_max = Some(size_max.map_or(*bytes, |acc| acc.min(*bytes)))
             }
+            SearchFilter::PathPrefix(prefix) => {
+                if prefix.trim().is_empty() || prefix.len() > MAX_PATH_LEN || prefix.contains('\0')
+                {
+                    return Err(RequestValidationError::InvalidPathPrefixFilter);
+                }
+            }
         }
     }
     if let (Some(start), Some(end)) = (mtime_start, mtime_end)
@@ -1408,6 +1422,30 @@ mod tests {
             top_k: 5,
             filters: vec![F::SizeMin(100), F::SizeMin(500), F::SizeMax(300)],
         };
+        // doc §17.1 PathPrefix: real prefixes pass, empty/NUL/oversize are
+        // rejected typed.
+        let ok_prefix = Request::SearchFiltered {
+            query: "q".into(),
+            top_k: 5,
+            filters: vec![F::PathPrefix("D:/Pictures/上海野生动物园".into())],
+        };
+        assert_eq!(ok_prefix.validate(), Ok(()));
+        for bad in [
+            F::PathPrefix("   ".into()),
+            F::PathPrefix("a\0b".into()),
+            F::PathPrefix("x".repeat(super::MAX_PATH_LEN + 1)),
+        ] {
+            assert_eq!(
+                Request::SearchFiltered {
+                    query: "q".into(),
+                    top_k: 5,
+                    filters: vec![bad.clone()],
+                }
+                .validate(),
+                Err(RequestValidationError::InvalidPathPrefixFilter),
+                "must reject {bad:?}"
+            );
+        }
         assert_eq!(
             contradictory.validate(),
             Err(RequestValidationError::SizeRangeReversed)

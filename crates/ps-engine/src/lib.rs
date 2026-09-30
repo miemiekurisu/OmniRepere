@@ -3909,7 +3909,9 @@ impl Engine {
         let mut plan = FileFilterPlan::default();
         for filter in filters {
             match filter {
-                SearchFilter::Extension(_) | SearchFilter::Kind(_) => {}
+                SearchFilter::Extension(_)
+                | SearchFilter::Kind(_)
+                | SearchFilter::PathPrefix(_) => {}
                 SearchFilter::RootId(root_id) => {
                     plan.root_ids.push(*root_id);
                 }
@@ -4063,10 +4065,16 @@ impl Engine {
                     // case-folding here would miss indexed terms).
                     let extension = extension.to_ascii_lowercase();
                     if seen.insert(extension.clone()) {
-                        mapped.push(FieldFilter {
-                            field: LexicalField::Extension,
-                            value: extension,
-                        });
+                        mapped.push(FieldFilter::exact(LexicalField::Extension, extension));
+                    }
+                }
+                SearchFilter::PathPrefix(prefix) => {
+                    // doc §17.1 directory filtering: a raw path-range AND
+                    // clause (the backends normalize + enforce the
+                    // directory boundary). Multiple prefixes AND (every
+                    // prefix must hold).
+                    if !prefix.trim().is_empty() {
+                        mapped.push(FieldFilter::path_prefix(prefix.trim()));
                     }
                 }
                 // Metadata filters are engine-side (resolve_file_filters).
@@ -8621,6 +8629,63 @@ mod tests {
             filters: Vec::new(),
         }));
         assert_eq!(hits.len(), 2, "{hits:?}");
+    });
+
+    timed_test!(search_filtered_path_prefix_filters_by_directory, 60, {
+        // doc §17.1 所在位置: a directory-prefix filter restricts the hit
+        // stream to that subtree, never claiming string-prefix siblings.
+        let engine = make_engine("search-filtered-prefix");
+        let corpus_raw = tmp_dir("ps-engine", "search-filtered-prefix-corpus");
+        std::fs::create_dir_all(&corpus_raw).expect("corpus");
+        // tmp_dir may contain ".." segments; canonicalize so the filter
+        // prefix matches the engine's stored absolute display paths.
+        let corpus = std::fs::canonicalize(&corpus_raw).expect("canonical corpus");
+        let sub = corpus.join("上海野生动物园");
+        let sibling = corpus.join("上海野生动物园2");
+        std::fs::create_dir_all(&sub).expect("subdir");
+        std::fs::create_dir_all(&sibling).expect("sibling");
+        std::fs::write(sub.join("shared-deep.txt"), b"query token").expect("deep");
+        std::fs::write(sibling.join("shared-other.txt"), b"query token").expect("other");
+        let scan = engine.handle(Request::ScanRoot {
+            root: corpus.to_string_lossy().into_owned(),
+        });
+        assert!(
+            matches!(scan, Response::ScanDone { files: 2, .. }),
+            "{scan:?}"
+        );
+
+        let probe = expect_hits(engine.handle(Request::SearchFiltered {
+            query: "shared".into(),
+            top_k: 10,
+            filters: Vec::new(),
+        }));
+        assert_eq!(probe.len(), 2, "{probe:?}");
+        let hits = expect_hits(engine.handle(Request::SearchFiltered {
+            query: "shared".into(),
+            top_k: 10,
+            filters: vec![SearchFilter::PathPrefix(sub.to_string_lossy().into_owned())],
+        }));
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(hits[0].path.ends_with("shared-deep.txt"), "{hits:?}");
+
+        // The root prefix covers both subtrees.
+        let hits = expect_hits(engine.handle(Request::SearchFiltered {
+            query: "shared".into(),
+            top_k: 10,
+            filters: vec![SearchFilter::PathPrefix(
+                corpus.to_string_lossy().into_owned(),
+            )],
+        }));
+        assert_eq!(hits.len(), 2, "{hits:?}");
+
+        // A nonexistent directory matches nothing (still a typed-valid
+        // filter, no crash, no whole-index fallback).
+        let hits = expect_hits(engine.handle(Request::SearchFiltered {
+            query: "shared".into(),
+            top_k: 10,
+            filters: vec![SearchFilter::PathPrefix("C:/No/Such/Dir".into())],
+        }));
+        assert!(hits.is_empty(), "{hits:?}");
     });
 
     /// Forges the state truth (identity row + FileRecord) behind one

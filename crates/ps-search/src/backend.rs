@@ -82,11 +82,75 @@ pub enum IndexOp {
     Delete(ObjectId),
 }
 
-/// Field-weighted equality filter; all filters AND together.
+/// Field-weighted equality filter; all filters AND together. `prefix`
+/// switches the filter to directory-prefix semantics (doc §17.1 所在位置):
+/// the value is normalized to a directory boundary before matching, so
+/// `D:\Pictures\sub` matches every file below it but never the sibling
+/// `D:\Pictures\sub2`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FieldFilter {
     pub field: LexicalField,
     pub value: String,
+    /// True = directory-prefix match instead of exact term equality.
+    pub prefix: bool,
+}
+
+impl FieldFilter {
+    /// Exact single-term equality (extension / raw field filters).
+    pub fn exact(field: LexicalField, value: impl Into<String>) -> Self {
+        Self {
+            field,
+            value: value.into(),
+            prefix: false,
+        }
+    }
+
+    /// Directory-prefix semantics (doc §17.1).
+    pub fn path_prefix(value: impl Into<String>) -> Self {
+        Self {
+            field: LexicalField::Path,
+            value: value.into(),
+            prefix: true,
+        }
+    }
+}
+
+/// Canonical raw-path form for directory-prefix filtering (doc §17.1):
+/// trailing separators trimmed, both separator styles folded to the
+/// platform separator, and on Windows ASCII-lowercased so the term
+/// dictionary stays case-insensitive like the filesystem. Filter
+/// application appends the platform separator to enforce the directory
+/// boundary (`sub` must not claim sibling `sub2`).
+///
+/// On Windows, verbatim `\\?\` prefixes (returned by `canonicalize`,
+/// `GetFinalPathNameByHandle`, ...) are stripped so a user-typed prefix
+/// and an index term produced from a cleaned display path compare equal;
+/// `\\?\UNC\` maps back to the `\\server\share` form.
+pub fn normalize_raw_path(path: &str) -> String {
+    let stripped = {
+        #[cfg(windows)]
+        {
+            if let Some(rest) = path.strip_prefix("\\\\?\\UNC\\") {
+                format!("\\\\{rest}")
+            } else if let Some(rest) = path.strip_prefix("\\\\?\\") {
+                rest.to_owned()
+            } else {
+                path.to_owned()
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            path
+        }
+    };
+    let trimmed = stripped.trim_end_matches(['/', '\\']);
+    let sep = std::path::MAIN_SEPARATOR.to_string();
+    let mut out = trimmed.replace(['/', '\\'], &sep);
+    #[cfg(windows)]
+    {
+        out.make_ascii_lowercase();
+    }
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -251,6 +315,23 @@ pub trait SearchBackend: Send + Sync {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn normalize_raw_path_folds_separators_and_lowercases_on_windows() {
+        let sep = std::path::MAIN_SEPARATOR;
+        let expected = format!("d:{sep}pictures{sep}sub");
+        assert_eq!(normalize_raw_path("D:/Pictures/sub/"), expected);
+        assert_eq!(normalize_raw_path("D:\\Pictures\\sub\\"), expected);
+        // Verbatim prefixes (canonicalize / GetFinalPathNameByHandle) are
+        // stripped so they compare equal to cleaned display paths.
+        assert_eq!(normalize_raw_path("\\\\?\\D:/Pictures/sub/"), expected);
+        let unc = format!("\\\\server{sep}share");
+        assert_eq!(normalize_raw_path("\\\\?\\UNC\\server\\share"), unc);
+        // Empty and separator-only inputs stay safe (no panic, no absurd
+        // growth): the caller guards meaningful prefixes upstream.
+        assert_eq!(normalize_raw_path(""), "");
+        assert_eq!(normalize_raw_path("/"), "");
+    }
 
     struct DefaultFuzzyBackend;
 

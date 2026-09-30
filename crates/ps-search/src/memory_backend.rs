@@ -12,7 +12,9 @@ use super::{
     LexicalTopK, MAX_BATCH_OPS, SearchBackend, SearchDoc, SearchStats,
 };
 use crate::ObjectId;
-use crate::backend::{AND_TERMS_PHRASE_BOOST, CJK_BIGRAM_BONUS, LexicalError, fuzzy_eligible};
+use crate::backend::{
+    AND_TERMS_PHRASE_BOOST, CJK_BIGRAM_BONUS, LexicalError, fuzzy_eligible, normalize_raw_path,
+};
 
 pub struct MemoryBackend {
     state: RwLock<State>,
@@ -150,9 +152,20 @@ impl MemoryBackend {
     /// contains the query as: exact token set, prefix, or CJK substring.
     fn matches(doc: &SearchDoc, request: &LexicalRequest) -> Option<(f64, Vec<LexicalField>)> {
         for filter in &request.filters {
-            let value = doc.fields.get(&filter.field)?;
-            if value != &filter.value {
-                return None;
+            if filter.prefix {
+                // doc §17.1 directory-prefix: normalized boundary match over
+                // the stored path (mirrors the tantivy `path_raw` range).
+                let value = doc.fields.get(&LexicalField::Path)?;
+                let mut prefix = normalize_raw_path(&filter.value);
+                prefix.push(std::path::MAIN_SEPARATOR);
+                if !normalize_raw_path(value).starts_with(&prefix) {
+                    return None;
+                }
+            } else {
+                let value = doc.fields.get(&filter.field)?;
+                if value != &filter.value {
+                    return None;
+                }
             }
         }
         let query_lower = request.query.to_lowercase();
@@ -385,9 +398,18 @@ impl SearchBackend for MemoryBackend {
             .iter()
             .filter_map(|(id, doc_data)| {
                 for filter in &request.filters {
-                    let value = doc_data.fields.get(&filter.field)?;
-                    if value != &filter.value {
-                        return None;
+                    if filter.prefix {
+                        let value = doc_data.fields.get(&LexicalField::Path)?;
+                        let mut prefix = normalize_raw_path(&filter.value);
+                        prefix.push(std::path::MAIN_SEPARATOR);
+                        if !normalize_raw_path(value).starts_with(&prefix) {
+                            return None;
+                        }
+                    } else {
+                        let value = doc_data.fields.get(&filter.field)?;
+                        if value != &filter.value {
+                            return None;
+                        }
                     }
                 }
                 let mut total = 0.0f64;

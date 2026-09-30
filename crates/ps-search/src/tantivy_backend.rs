@@ -19,11 +19,12 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use std::ops::Bound;
 use tantivy::collector::TopDocs;
 use tantivy::index::{SegmentId as TantivySegmentId, SegmentMeta};
 use tantivy::indexer::{LogMergePolicy, MergeCandidate, MergePolicy, NoMergePolicy};
 use tantivy::query::{
-    BooleanQuery, BoostQuery, FuzzyTermQuery, Occur, PhraseQuery, Query, TermQuery,
+    BooleanQuery, BoostQuery, FuzzyTermQuery, Occur, PhraseQuery, Query, RangeQuery, TermQuery,
 };
 use tantivy::schema::{
     IndexRecordOption, NumericOptions, Schema, SchemaBuilder, TextFieldIndexing, TextOptions,
@@ -35,9 +36,10 @@ use tantivy::tokenizer::{
 use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, Term};
 
 use crate::backend::{
-    AND_TERMS_PHRASE_BOOST, CJK_BIGRAM_BONUS, CommitToken, CompactBudget, IndexOp, LexicalError,
-    LexicalField, LexicalHit, LexicalRequest, LexicalResult, LexicalTopK, MAX_BATCH_OPS, MAX_TOP_K,
-    SearchBackend, SearchDoc, SearchStats, fuzzy_eligible,
+    AND_TERMS_PHRASE_BOOST, CJK_BIGRAM_BONUS, CommitToken, CompactBudget, FieldFilter, IndexOp,
+    LexicalError, LexicalField, LexicalHit, LexicalRequest, LexicalResult, LexicalTopK,
+    MAX_BATCH_OPS, MAX_TOP_K, SearchBackend, SearchDoc, SearchStats, fuzzy_eligible,
+    normalize_raw_path,
 };
 use crate::memory_backend::{MIN_NGRAM, query_bigrams, tokenize};
 use crate::merge_meter::MergeRun;
@@ -366,6 +368,11 @@ struct SchemaHolder {
     /// serving without a forced reindex (their OCR text stays labeled
     /// "正文" until the root is reindexed).
     ocr: Option<tantivy::schema::Field>,
+    /// Raw full-path term dictionary for directory-prefix filters (doc
+    /// §17.1). Optional: pre-`path_raw` indexes open with `None` and a
+    /// prefix filter fails loudly ("reindex required") instead of silently
+    /// matching nothing.
+    path_raw: Option<tantivy::schema::Field>,
 }
 
 fn build_schema() -> (Schema, SchemaHolder) {
@@ -389,7 +396,7 @@ fn build_schema() -> (Schema, SchemaHolder) {
     let ngram_text: TextOptions = TextOptions::default().set_indexing_options(ngram_indexing);
     let string_stored: TextOptions = TextOptions::default()
         .set_stored()
-        .set_indexing_options(raw_indexing);
+        .set_indexing_options(raw_indexing.clone());
     let mut builder = SchemaBuilder::default();
     let object_id = builder.add_u64_field("object_id", numeric.clone());
     // parent_id: owning object for content-segment docs; stored for hit
@@ -422,6 +429,14 @@ fn build_schema() -> (Schema, SchemaHolder) {
         .set_stored()
         .set_indexing_options(body_indexing);
     let ocr = builder.add_text_field("ocr", ocr_text);
+    // Raw path term (doc §17.1): the whole path as ONE term, normalized
+    // (`normalize_raw_path`) and filter-only — never tokenized, never
+    // stored, never queried as a lexical clause. RangeQuery over this
+    // field implements directory-prefix filtering.
+    let path_raw = builder.add_text_field(
+        "path_raw",
+        TextOptions::default().set_indexing_options(raw_indexing),
+    );
     (
         builder.build(),
         SchemaHolder {
@@ -435,6 +450,7 @@ fn build_schema() -> (Schema, SchemaHolder) {
             body,
             section,
             ocr: Some(ocr),
+            path_raw: Some(path_raw),
         },
     )
 }
@@ -485,6 +501,25 @@ fn ensure_schema_matches(stored: &Schema, holder: &mut SchemaHolder) -> LexicalR
         }
         None => {
             holder.ocr = None;
+        }
+    }
+    // `path_raw` is likewise optional: a pre-`path_raw` index keeps serving
+    // every query; directory-prefix filters on it fail loudly at query
+    // time (see `root_query`).
+    let path_raw_slot = stored
+        .fields()
+        .find(|(_, entry)| entry.name() == "path_raw")
+        .map(|(field, _)| field);
+    match path_raw_slot {
+        Some(field) if Some(field) == holder.path_raw => {}
+        Some(field) => {
+            return Err(LexicalError::VersionMismatch(format!(
+                "stored index schema has `path_raw` at an unexpected slot (expected {:?}, got {field:?}) — rebuild/reindex required",
+                holder.path_raw
+            )));
+        }
+        None => {
+            holder.path_raw = None;
         }
     }
     Ok(())
@@ -802,7 +837,7 @@ fn root_query(
     schema: &SchemaHolder,
     request: &LexicalRequest,
     tokens: &[String],
-) -> Option<Box<dyn Query>> {
+) -> LexicalResult<Option<Box<dyn Query>>> {
     let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
     let mut fields: Vec<LexicalField> = vec![
         LexicalField::Name,
@@ -822,15 +857,12 @@ fn root_query(
         }
     }
     if clauses.is_empty() {
-        return None;
+        return Ok(None);
     }
     let main = BooleanQuery::new(clauses);
     let mut root: Vec<(Occur, Box<dyn Query>)> = vec![(Occur::Must, Box::new(main))];
-    for filter in &request.filters {
-        let (field, _) = schema.pair(filter.field);
-        root.push((Occur::Must, term_query(field, &filter.value)));
-    }
-    Some(Box::new(BooleanQuery::new(root)))
+    append_filter_clauses(schema, &mut root, &request.filters)?;
+    Ok(Some(Box::new(BooleanQuery::new(root))))
 }
 
 /// Hard edit-distance ceiling (§37.3). Long tokens may stretch to 2; short
@@ -855,7 +887,7 @@ fn root_query_fuzzy(
     schema: &SchemaHolder,
     request: &LexicalRequest,
     tokens: &[String],
-) -> Option<Box<dyn Query>> {
+) -> LexicalResult<Option<Box<dyn Query>>> {
     let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
     for field in [LexicalField::Name, LexicalField::Path] {
         let (field_id, _) = schema.pair(field);
@@ -873,15 +905,45 @@ fn root_query_fuzzy(
         }
     }
     if clauses.is_empty() {
-        return None;
+        return Ok(None);
     }
     let main = BooleanQuery::new(clauses);
     let mut root: Vec<(Occur, Box<dyn Query>)> = vec![(Occur::Must, Box::new(main))];
-    for filter in &request.filters {
-        let (field, _) = schema.pair(filter.field);
-        root.push((Occur::Must, term_query(field, &filter.value)));
+    append_filter_clauses(schema, &mut root, &request.filters)?;
+    Ok(Some(Box::new(BooleanQuery::new(root))))
+}
+
+/// ANDs the hard filters onto a root query. Prefix filters (doc §17.1
+/// directory filtering) use a RangeQuery over the normalized `path_raw`
+/// terms; every other filter is an exact term AND.
+fn append_filter_clauses(
+    schema: &SchemaHolder,
+    root: &mut Vec<(Occur, Box<dyn Query>)>,
+    filters: &[FieldFilter],
+) -> LexicalResult<()> {
+    for filter in filters {
+        if filter.prefix {
+            let raw = schema.path_raw.ok_or_else(|| {
+                LexicalError::VersionMismatch(
+                    "directory-prefix filter needs the `path_raw` index field — reindex required"
+                        .into(),
+                )
+            })?;
+            let mut prefix = normalize_raw_path(&filter.value);
+            prefix.push(std::path::MAIN_SEPARATOR);
+            root.push((
+                Occur::Must,
+                Box::new(RangeQuery::new(
+                    Bound::Included(term_of(raw, &prefix)),
+                    Bound::Included(term_of(raw, &format!("{prefix}\u{10FFFF}"))),
+                )),
+            ));
+        } else {
+            let (field, _) = schema.pair(filter.field);
+            root.push((Occur::Must, term_query(field, &filter.value)));
+        }
     }
-    Some(Box::new(BooleanQuery::new(root)))
+    Ok(())
 }
 
 /// Derives the matched fields for one stored hit (doc §11.2 evidence).
@@ -967,6 +1029,12 @@ fn build_document(schema: &SchemaHolder, doc_data: &SearchDoc) -> tantivy::Tanti
             LexicalField::Path => {
                 document.add_text(schema.path, value);
                 document.add_text(schema.path_n, value);
+                // Directory-prefix term dictionary (doc §17.1); written
+                // only when the on-disk index carries the field (old
+                // indexes open with `path_raw = None`).
+                if let Some(raw) = schema.path_raw {
+                    document.add_text(raw, normalize_raw_path(value));
+                }
             }
             LexicalField::Extension => {
                 document.add_text(schema.extension, value);
@@ -1354,7 +1422,7 @@ impl SearchBackend for TantivyBackend {
         }
         self.reader.reload().map_err(engine_error)?;
         let searcher = self.reader.searcher();
-        let Some(root) = root_query(&self.schema, request, &tokens) else {
+        let Some(root) = root_query(&self.schema, request, &tokens)? else {
             return Ok(LexicalTopK {
                 generation_id: self.generation.load(Ordering::Relaxed),
                 hits: empty,
@@ -1387,7 +1455,7 @@ impl SearchBackend for TantivyBackend {
         }
         self.reader.reload().map_err(engine_error)?;
         let searcher = self.reader.searcher();
-        let Some(root) = root_query_fuzzy(&self.schema, request, &tokens) else {
+        let Some(root) = root_query_fuzzy(&self.schema, request, &tokens)? else {
             return Ok(empty(self));
         };
         let hits = self.collect_hits(&searcher, &root, request.top_k, &tokens)?;
@@ -2732,5 +2800,74 @@ mod evidence_fields_tests {
         // Long haystack is scanned only to the 4KiB guard.
         let long = "a".repeat(8192) + "NEEDLE";
         assert!(!contains_ci(&long, "needle"));
+    }
+}
+
+#[cfg(test)]
+mod prefix_filter_tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../_tmp/tests/ps-search/prefix")
+            .join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// doc §17.1: on an index without the `path_raw` lane (written before
+    /// this field existed) a prefix filter must FAIL loudly with a typed
+    /// reindex error, never silently return zero results.
+    #[test]
+    fn prefix_filter_without_path_raw_fails_loudly() {
+        let backend = TantivyBackend::open(&scratch("no-raw")).unwrap();
+        let mut fields = std::collections::HashMap::new();
+        fields.insert(LexicalField::Name, "deep.txt".into());
+        fields.insert(
+            LexicalField::Path,
+            "D:/Pictures/上海野生动物园/2026/1.jpg".into(),
+        );
+        backend
+            .apply_batch(&[IndexOp::Upsert(SearchDoc {
+                object_id: ObjectId(70),
+                parent_object_id: None,
+                fields,
+            })])
+            .unwrap();
+        // Simulate a pre-`path_raw` index: the slot resolves to None on
+        // open, exactly as `ensure_schema_matches` does for legacy dirs.
+        let backend = {
+            let mut b = backend;
+            b.schema.path_raw = None;
+            b
+        };
+        let req = LexicalRequest {
+            query: "1.jpg".into(),
+            top_k: 10,
+            boosts: std::collections::HashMap::new(),
+            filters: vec![FieldFilter::path_prefix("D:/Pictures/上海野生动物园")],
+            and_terms: false,
+        };
+        let err = backend
+            .search(&req)
+            .expect_err("missing path_raw must reject prefix filters");
+        assert!(
+            matches!(err, LexicalError::VersionMismatch(_)),
+            "typed reindex error expected: {err:?}"
+        );
+        assert!(
+            err.to_string().contains("reindex"),
+            "message points at the remedy: {err}"
+        );
+    }
+
+    /// The `path_raw` slot is populated by `build_document` and served by
+    /// the range query, so a freshly created index answers prefix filters
+    /// (the on-disk contract test covers both backends end-to-end).
+    #[test]
+    fn fresh_index_writes_and_serves_path_raw() {
+        let backend = TantivyBackend::open(&scratch("fresh-raw")).unwrap();
+        assert!(backend.schema.path_raw.is_some());
     }
 }

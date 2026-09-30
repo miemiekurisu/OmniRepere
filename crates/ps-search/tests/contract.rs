@@ -308,15 +308,84 @@ fn filters_cut_candidates<B: SearchBackend>(open: fn(&Path) -> Result<B, Lexical
         query: "photo".into(),
         top_k: 10,
         boosts: HashMap::new(),
-        filters: vec![FieldFilter {
-            field: LexicalField::Extension,
-            value: "png".into(),
-        }],
+        filters: vec![FieldFilter::exact(LexicalField::Extension, "png")],
         and_terms: false,
     };
     let result = backend.search(&req).unwrap();
     assert_eq!(result.hits.len(), 1);
     assert_eq!(result.hits[0].object_id, ObjectId(41));
+}
+
+/// doc §17.1 directory-prefix filter: nested files match, sibling
+/// directories do not, and the match is case-insensitive on Windows.
+fn directory_prefix_filter_contract<B: SearchBackend>(open: fn(&Path) -> Result<B, LexicalError>) {
+    let backend = open(&unique_test_dir("s-prefix")).unwrap();
+    backend
+        .apply_batch(&[
+            IndexOp::Upsert(doc(
+                70,
+                &[
+                    (LexicalField::Name, "deep.txt".into()),
+                    (
+                        LexicalField::Path,
+                        "D:/Pictures/上海野生动物园/2026/1.jpg".into(),
+                    ),
+                ],
+            )),
+            IndexOp::Upsert(doc(
+                71,
+                &[
+                    (LexicalField::Name, "sibling.txt".into()),
+                    (
+                        LexicalField::Path,
+                        "D:/Pictures/上海野生动物园2/1.jpg".into(),
+                    ),
+                ],
+            )),
+            IndexOp::Upsert(doc(
+                72,
+                &[
+                    (LexicalField::Name, "other.txt".into()),
+                    (LexicalField::Path, "E:/Elsewhere/a.jpg".into()),
+                ],
+            )),
+        ])
+        .unwrap();
+    let base = LexicalRequest {
+        query: "1.jpg".into(),
+        top_k: 10,
+        boosts: HashMap::new(),
+        filters: vec![FieldFilter::path_prefix("D:/Pictures/上海野生动物园")],
+        and_terms: false,
+    };
+    let result = backend.search(&base).unwrap();
+    assert_eq!(
+        result.hits.len(),
+        1,
+        "only the nested doc survives: {result:?}"
+    );
+    assert_eq!(result.hits[0].object_id, ObjectId(70));
+    // A prefix that is also a string prefix of a sibling must not claim it.
+    let root_photo = LexicalRequest {
+        filters: vec![FieldFilter::path_prefix("D:/Pictures")],
+        ..base.clone()
+    };
+    let result = backend.search(&root_photo).unwrap();
+    assert_eq!(
+        result.hits.len(),
+        2,
+        "Pictures + Pictures2 are distinct: {result:?}"
+    );
+    // Windows path comparison is case-insensitive (doc §26).
+    #[cfg(windows)]
+    {
+        let mixed_case = LexicalRequest {
+            filters: vec![FieldFilter::path_prefix("d:/PICTURES/上海野生动物园")],
+            ..base.clone()
+        };
+        let result = backend.search(&mixed_case).unwrap();
+        assert_eq!(result.hits.len(), 1);
+    }
 }
 
 fn update_delete_reinsert_roundtrip<B: SearchBackend>(open: fn(&Path) -> Result<B, LexicalError>) {
@@ -767,6 +836,11 @@ macro_rules! contract_suite {
             #[test]
             fn filters_cut_candidates() {
                 super::filters_cut_candidates::<$backend>(<$backend>::open);
+            }
+
+            #[test]
+            fn directory_prefix_filter_contract() {
+                super::directory_prefix_filter_contract::<$backend>(<$backend>::open);
             }
 
             #[test]
