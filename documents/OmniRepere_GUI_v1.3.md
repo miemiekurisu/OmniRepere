@@ -1,13 +1,13 @@
 # OmniRepere GUI 唯一权威设计文档
 
-**文档版本：v1.2**  
-**日期：2026-09-25**  
-**状态：GUI 产品与交互设计唯一权威基线（Authoritative，替代 v1.0 / v1.1）**  
+**文档版本：v1.3**  
+**日期：2026-09-30**  
+**状态：GUI 产品与交互设计唯一权威基线（Authoritative，替代 v1.0 / v1.1 / v1.2）**  
 **适用范围：Windows / macOS / Linux Desktop**  
-**不包含：具体 GUI 框架选型、渲染后端实现细节、业务后端算法实现**
+**不包含：具体 GUI 框架选型、具体 CPU/原生 2D 绘制后端选型细节、业务后端算法实现**
 
 
-> **v1.2 核心修订：** Quick Search 正式冻结为“托盘常驻、快捷键只弹出搜索框、输入后结果卷轴式展开”的极简 Launcher。视觉采用低装饰、圆角、轻阴影；复杂功能全部延迟到结果、悬停、上下文菜单、Settings 或 Full Search。Exact duplicate 支持可配置悬停聚合；文件定位、系统 Shell 菜单和终端动作采用平台能力适配。
+> **v1.3 核心修订：** 本版严格以 v1.2 为底稿做最小变更，仅修正前端渲染/资源模型：OmniRepere GUI 冻结为 **GPU-free application frontend**，应用自身不创建或持有 GPU 图形上下文、Device、Surface、VRAM 资源，也不以 OpenGL / Direct3D / Vulkan / Metal / WebGPU 等 GPU API 作为 GUI 运行前提。操作系统桌面合成器是否使用硬件加速属于系统行为，不计入 OmniRepere 前端依赖。除与该约束直接冲突的术语和验收项外，v1.2 的功能、布局、交互、跨平台动作、快捷键、托盘、重复聚合、Settings 与 Full Search 设计全部保持不变。
 
 ---
 
@@ -65,12 +65,12 @@ OmniRepere 的 GUI 不是传统文件管理器，也不是聊天机器人界面�
 2. **搜索质量与目标可识别性**
 3. **最少操作步骤**
 4. **低认知负担**
-5. **低 CPU / RAM / GPU / IO 占用**
+5. **低 CPU / RAM / IO 占用，应用自身无 GPU 依赖**
 6. **跨模态结果的一致体验**
 7. **高级能力可发现但不干扰普通用户**
 8. **视觉美观与品牌表达**
 
-视觉效果不得以持续 GPU 合成、频繁动画、全量缩略图解码或持续轮询为代价。
+视觉效果不得以额外图形运行时、频繁动画、全量缩略图解码或持续轮询为代价。圆角、阴影、Tab、Hover 和短时展开动效必须能由轻量 CPU/原生 2D 绘制完成。
 
 ---
 
@@ -155,8 +155,29 @@ Recent / Frequent / Pinned / Continue 仍可作为 Full Search / Library 的重�
 
 - GUI 内存预算指 GUI 自身，不包括 daemon、搜索索引 mmap、模型权重。
 - UI 禁止用 60 FPS 常驻动画维持“现代感”。
-- GPU 使用必须是事件驱动式，窗口隐藏时不得持续提交帧。
+- GUI 应用进程 MUST NOT 初始化或持有应用侧 GPU 图形上下文、Device、Surface 或显存缓存；系统桌面合成器的硬件加速不属于 OmniRepere 前端依赖。
 - 所有缓存必须有上限和淘汰策略。
+
+## 4.1 GPU-free 应用前端硬约束
+
+该约束用于定义 **OmniRepere 自身进程** 的实现边界，不试图控制 Windows DWM、macOS WindowServer、Wayland/X11 compositor 等操作系统桌面合成行为。
+
+发布版 GUI MUST：
+
+- 使用 CPU 软件栅格或操作系统原生 2D 绘制路径完成搜索框、文字、图标、圆角、边框、阴影、列表、Tab、Hover 与短时 clip/height 展开；
+- 在没有可用独立 GPU、GPU 驱动异常或图形加速被系统禁用时，核心 Launcher / Full Search 仍可正常启动和使用；
+- 将图片、关键帧、PDF 页等预览视为 **CPU 内存中的 bounded decoded bitmap / preview buffer**，继续遵守本章既有缓存预算；
+- 保持事件驱动绘制：静止时无 repaint loop，隐藏时不执行 UI 绘制；
+- 将所有图形资源生命周期限制在 UI 可见/需要范围内，关闭 Preview、Gallery 或窗口后可回收对应位图和解码缓存。
+
+发布版 GUI MUST NOT：
+
+- 创建 OpenGL / Direct3D / Vulkan / Metal / WebGPU 图形上下文、Device、Queue、SwapChain/Surface 作为 OmniRepere GUI 的绘制路径；
+- 依赖 `wgpu`、`glow` 或等价 GPU renderer 才能启动主界面；
+- 为 Launcher/Full Search 建立应用侧 VRAM 预算或纹理常驻策略；
+- 因为圆角、阴影、简单过渡动画而引入独立 GPU 渲染运行时。
+
+允许：操作系统自己的窗口合成器、字体系统、系统文件预览组件或外部默认播放器在系统内部使用硬件加速。该行为由操作系统/外部程序管理，不改变 OmniRepere GUI 的 GPU-free 应用架构。
 
 ---
 
@@ -217,7 +238,7 @@ L3  Organize / Reuse
 - L1 仅对当前选择加载。
 - L2 仅在用户显式打开面板、切换视图或执行探索动作后加载。
 - L3 使用持久化轻量状态；不得在每次 Launcher 唤起时全量加载。
-- 任何 L2/L3 功能关闭后，其解码器、纹理、大对象和查询任务 MUST 可释放。
+- 任何 L2/L3 功能关闭后，其解码器、位图/预览缓存、大对象和查询任务 MUST 可释放。
 
 这套分层用于解决“功能丰富”和“极低资源”之间的冲突：**功能数量可以很多，常驻活动能力必须很少。**
 
@@ -2086,7 +2107,7 @@ selected_result_id
 - CPU；
 - wakeups；
 - disk IO；
-- GPU；
+- 应用侧图形上下文/设备数量（必须为 0）；
 - memory growth。
 
 **任何持续增长或周期性高频 wakeup 都视为缺陷。**
@@ -2201,7 +2222,7 @@ Windows/macOS/Linux 全平台完成搜索、Preview、Context、版本/重复、
 
 # 50. 冻结决策清单
 
-以下决策在 v1.2 冻结：
+以下决策在 v1.3 冻结：
 
 1. **桌面版 Tray/Menu Bar 常驻；Launcher 平时完全隐藏。**
 2. **Global Hotkey 只弹出单一圆角搜索框。**
@@ -2927,7 +2948,7 @@ Scope 以 chip 显示，可一键清除。
 
 `Back` 恢复：query、filters、view、selected_result_id 和近似 scroll anchor。
 
-历史仅保存结构状态，不保存完整结果快照和纹理。
+历史仅保存结构状态，不保存完整结果快照和大位图缓存。
 
 ---
 
@@ -2959,8 +2980,8 @@ Scope 以 chip 显示，可一键清除。
 ```text
 Base UI state                目标 <= 20 MB
 Search/session state         目标 <= 8 MB
-Launcher texture cache       <= 32 MB
-Full Search texture cache    <= 64 MB
+Launcher decoded bitmap cache <= 32 MB
+Full Search decoded bitmap cache <= 64 MB
 Preview transient buffers    默认 <= 64 MB，可按任务临时提高后回落
 History/saved-query state    MB 级以内
 ```
@@ -2977,7 +2998,7 @@ History/saved-query state    MB 级以内
 
 ---
 
-# 74. 当前 ps-gui 源码与 v1.2 目标差距
+# 74. 当前 ps-gui 源码与 v1.3 目标差距
 
 基于 2026-09-25 提供的前端源码，以下性能骨架应保留：
 
@@ -2994,7 +3015,21 @@ History/saved-query state    MB 级以内
 - event-driven repaint；
 - hidden-to-tray idle 近 0 CPU 方向。
 
-### v1.2 P0：先完成极简 Launcher 产品化
+### v1.3 唯一新增架构差异：渲染 Host 去 GPU 化
+
+2026-09-25 源码快照中的业务 UI 状态机、查询、IPC、托盘、热键、Preview gate、缩略图任务、Shell adapter 与结果交互逻辑继续保留。GPU-free 修订只要求替换/隔离当前应用侧 GPU renderer/window render host。
+
+当前源码快照包含 `eframe`，并带有针对 `wgpu_integration.rs` 的 vendored patch；该路径与 v1.3 的 GPU-free 硬约束冲突。迁移时 SHOULD：
+
+1. 保持 `App`/ViewModel、`QueryRunner`、IPC、filter、active-result、duplicate hover 状态机、tray/hotkey/shell 逻辑的数据结构和行为不变；
+2. 把窗口生命周期、输入事件、CPU/原生 2D painter 做成可替换 Host 层；
+3. 逐步替换 `eframe::run_native` / wgpu paint path，而不是重写搜索与交互业务；
+4. 图片/Preview 缓存沿用现有 bounded 异步机制，只把 GPU texture 表达改成 CPU decoded bitmap/native image handle；
+5. 迁移完成的验收条件是：进程不创建应用侧 GPU context/device/surface，现有功能和性能 SLA 不退化。
+
+这项差异属于 **集中式渲染层调整**，不改变 v1.2 已冻结的产品功能和用户交互。
+
+### v1.3 P0：先完成极简 Launcher 产品化
 
 1. Tray/Menu Bar 正式常驻生命周期。
 2. Hotkey 唤起时只显示 search box。
@@ -3192,7 +3227,7 @@ Session C 比较版本
 | File Buffer | 高 | 极低 | 必须 |
 | Timeline | 中高 | 按需 | 应当 |
 | Custom columns | 中高 | 低 | 应当 |
-| Animated transitions | 低 | 持续 GPU 风险 | 默认禁用/极少 |
+| Animated transitions | 低 | 持续 repaint / wakeup 风险 | 默认禁用/极少 |
 | Live waveform for every audio row | 低 | 高 | 禁止 |
 | Auto video preview on hover | 低 | 高 | 禁止 |
 | Always-on AI assistant panel | 低/偏离目标 | 高 | 禁止 |
@@ -3492,7 +3527,7 @@ Launcher hidden 10 min
 - 多结果可以收集、比较、批量处理；
 - 查询可以保存、复用、组织；
 - 文档/图片/视频/音频都能在打开原应用前判断命中位置；
-- 上述高级能力未使用时，不显著增加空闲 CPU、IO、GPU 和内存。
+- 上述高级能力未使用时，不显著增加空闲 CPU、IO 和内存，并保持应用侧 GPU 依赖为 0。
 
 当用户评价 OmniRepere 时，目标体验应是：
 
@@ -3501,4 +3536,79 @@ Launcher hidden 10 min
 如果某项 GUI 功能增加了视觉复杂度、持续资源占用或操作步骤，却没有明显提高“找到正确内容”的速度与确定性，应当删除或降级为次级功能。
 
 这条原则高于装饰性视觉、功能数量和技术展示。
+
+---
+
+# 90. v1.2 → v1.3 最小变更对齐表
+
+本节用于已经按 v1.2 开发的代码快速核对。除下表列出的项目外，v1.2 原有设计视为 **原样继承**。
+
+| 范围 | v1.2 | v1.3 | 对现有业务实现影响 |
+|---|---|---|---|
+| 产品功能 | Quick Search / Full Search、托盘、Tab、重复聚合、右键、Settings、Inspector 等 | **不变** | 无 |
+| Launcher 交互 | 快捷键只弹搜索框，输入后生长 | **不变** | 无 |
+| 结果与查询状态机 | streaming、generation drop、visible-order freeze | **不变** | 无 |
+| 平台 Shell | Open / Reveal / Windows native context menu / Terminal | **不变** | 无 |
+| 快捷键 | 可配置、事务式替换 | **不变** | 无 |
+| 扫描/排除目录 | Settings 可维护 | **不变** | 无 |
+| Full Search 高级能力 | Sessions / Builder / Inspector / Context / Similar / Buffer | **不变** | 无 |
+| 图片缓存术语 | texture cache | decoded bitmap cache | 类型/命名调整；预算不变 |
+| 资源目标 | CPU/RAM/IO + 曾允许应用 GPU renderer | CPU/RAM/IO；**应用 GPU 依赖=0** | Render Host 需要调整 |
+| Idle 验收 | CPU/wakeup/IO/GPU/memory | CPU/wakeup/IO/memory + app graphics context/device=0 | 测试项调整 |
+| 动画风险 | GPU 持续提交风险 | repaint/wakeup 风险 | 动画参数不变 |
+| Framework | 文档未指定，但源码使用 eframe/wgpu 路径 | 文档仍不指定框架；实现必须提供 CPU/原生 2D 路径 | 仅渲染层迁移 |
+
+## 90.1 明确保持不变的 v1.2 冻结项
+
+以下项目 **不因 v1.3 修订重新设计**：
+
+1. 托盘/Menu Bar 常驻；
+2. Global Hotkey 只弹单一圆角搜索框；
+3. 零输入无 Recent/Tab/结果空壳；
+4. 输入后固定五类 Tab + 卷轴式结果生长；
+5. Quick Search 最大 7~8 个可见结果并内部滚动；
+6. last-input-wins Active Result；
+7. Exact Duplicate `×N + chevron`、1 秒默认 hover-expand、manual pinned expand；
+8. Quick Search 四项右键菜单及平台 capability 策略；
+9. Reveal & Select 三平台实现语义；
+10. 扫描/排除目录设置；
+11. 自定义全局快捷键；
+12. Match Evidence、Inspector、Context Lens、Find Similar；
+13. Search Sessions / Saved Search / File Buffer / Advanced Builder；
+14. Preview 分层、可取消、不可由 hover 触发重处理；
+15. Lexical first / semantic refine / visible-order freeze；
+16. 内存预算的数量级和 bounded cache 原则；
+17. 所有跨平台 Shell 与终端动作设计；
+18. 所有既有 UX 验收场景 O~T。
+
+## 90.2 开发迁移边界
+
+若当前实现已经完成约 80%，本次修订建议只把以下模块列入强制迁移范围：
+
+```text
+Window / Render Host
+    ├─ GPU renderer initialization
+    ├─ frame presentation
+    ├─ image upload/texture abstraction
+    └─ application-owned graphics resource lifecycle
+```
+
+以下模块原则上 **不进入重写范围**：
+
+```text
+Query / IPC
+Search state machine
+Result model
+Ranking/refine handling
+Tray / global hotkey
+Settings data model
+Duplicate expansion state
+PlatformShellAdapter
+Preview scheduling / cancellation
+Thumbnail scheduling / LRU policy
+Keyboard/mouse interaction semantics
+Full Search product logic
+```
+
+如果渲染 Host 更换迫使上述业务层大量重写，应优先增加 adapter/compatibility layer，而不是借 v1.3 重新设计 GUI 业务架构。
 
