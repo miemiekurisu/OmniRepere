@@ -18,15 +18,19 @@ pub enum TimePreset {
     Week,
     Month,
     Year,
+    /// Explicit `YYYY-MM-DD` range carried by `MetaFilter.time_start_ms` /
+    /// `time_end_ms` (doc §15.2 时间·自定义); no automatic window.
+    Custom,
 }
 
 /// Presets in display order.
-pub const TIME_PRESETS: [TimePreset; 5] = [
+pub const TIME_PRESETS: [TimePreset; 6] = [
     TimePreset::All,
     TimePreset::Today,
     TimePreset::Week,
     TimePreset::Month,
     TimePreset::Year,
+    TimePreset::Custom,
 ];
 
 impl TimePreset {
@@ -37,20 +41,22 @@ impl TimePreset {
             TimePreset::Week => "本周",
             TimePreset::Month => "本月",
             TimePreset::Year => "今年",
+            TimePreset::Custom => "自定义",
         }
     }
 
-    /// Local midnight of the window start in epoch ms; `All` and any
-    /// calendar/clock edge (DST gap, impossible date) yield `None` (unbounded).
+    /// Local midnight of the window start in epoch ms; `All`/`Custom` and
+    /// any calendar/clock edge (DST gap, impossible date) yield `None`
+    /// (unbounded / explicit range instead).
     pub fn window_start(self, now_ms: i64) -> Option<i64> {
         use chrono::{Datelike, Local, TimeZone};
-        if self == TimePreset::All {
+        if matches!(self, TimePreset::All | TimePreset::Custom) {
             return None;
         }
         let now = Local.timestamp_millis_opt(now_ms).single()?;
         let date = now.date_naive();
         let start_date = match self {
-            TimePreset::All => return None,
+            TimePreset::All | TimePreset::Custom => return None,
             TimePreset::Today => date,
             TimePreset::Week => {
                 let dow = i64::from(date.weekday().num_days_from_monday());
@@ -75,6 +81,11 @@ impl TimePreset {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MetaFilter {
     pub time: TimePreset,
+    /// Explicit window start (epoch ms, local date parsed to midnight);
+    /// honored only when `time == Custom`.
+    pub time_start_ms: Option<i64>,
+    /// Explicit window end (epoch ms, inclusive end-of-day).
+    pub time_end_ms: Option<i64>,
     pub root_id: Option<u64>,
     /// Comma-separated ASCII extensions; empty = all. Lowercased at parse.
     pub extension: String,
@@ -85,6 +96,8 @@ pub struct MetaFilter {
 impl MetaFilter {
     pub fn is_active(&self) -> bool {
         self.time != TimePreset::All
+            || self.time_start_ms.is_some()
+            || self.time_end_ms.is_some()
             || self.root_id.is_some()
             || !self.extension.is_empty()
             || self.size_min.is_some()
@@ -107,7 +120,14 @@ impl MetaFilter {
 
     pub fn to_filters(&self, now_ms: i64) -> Vec<SearchFilter> {
         let mut out = Vec::with_capacity(5);
-        if let Some(start) = self.time.window_start(now_ms) {
+        if self.time == TimePreset::Custom {
+            if let Some(start) = self.time_start_ms {
+                out.push(SearchFilter::MTimeStart(start));
+            }
+            if let Some(end) = self.time_end_ms {
+                out.push(SearchFilter::MTimeEnd(end));
+            }
+        } else if let Some(start) = self.time.window_start(now_ms) {
             out.push(SearchFilter::MTimeStart(start));
         }
         if let Some(root_id) = self.root_id {
@@ -131,7 +151,16 @@ impl MetaFilter {
             return String::new();
         }
         let mut parts: Vec<String> = Vec::with_capacity(4);
-        if self.time != TimePreset::All {
+        if self.time == TimePreset::Custom {
+            match (self.time_start_ms, self.time_end_ms) {
+                (Some(start), Some(end)) => {
+                    parts.push(format!("{}~{}", fmt_date_ms(start), fmt_date_ms(end)));
+                }
+                (Some(start), None) => parts.push(format!("{} 起", fmt_date_ms(start))),
+                (None, Some(end)) => parts.push(format!("{} 止", fmt_date_ms(end))),
+                (None, None) => parts.push("自定义".to_owned()),
+            }
+        } else if self.time != TimePreset::All {
             parts.push(self.time.label().to_owned());
         }
         if let Some(min) = self.size_min {
@@ -163,6 +192,42 @@ pub fn effective_extensions(chip: &[&str], meta: &[String]) -> Vec<String> {
             .filter(|ext| chip.contains(&ext.as_str()))
             .cloned()
             .collect()
+    }
+}
+
+/// Local `YYYY-MM-DD` display for an epoch-ms instant (custom time range
+/// summaries). Falls back to the epoch number on clock-edge instants.
+fn fmt_date_ms(ms: i64) -> String {
+    use chrono::{Local, TimeZone};
+    Local
+        .timestamp_millis_opt(ms)
+        .single()
+        .map(|dt| dt.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|| ms.to_string())
+}
+
+/// Parses a `YYYY-MM-DD` draft into a local-time window edge in epoch ms:
+/// `end_of_day = false` → that day's midnight, `true` → the last millisecond
+/// of that calendar day (inclusive, DST-safe via next-day arithmetic).
+/// Malformed/empty input yields `None`.
+pub fn parse_date_ms(input: &str, end_of_day: bool) -> Option<i64> {
+    use chrono::{Local, TimeZone};
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let date = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").ok()?;
+    if end_of_day {
+        let next = date.succ_opt()?;
+        let next_midnight = Local
+            .from_local_datetime(&next.and_hms_opt(0, 0, 0)?)
+            .single()?;
+        Some(next_midnight.timestamp_millis() - 1)
+    } else {
+        let midnight = Local
+            .from_local_datetime(&date.and_hms_opt(0, 0, 0)?)
+            .single()?;
+        Some(midnight.timestamp_millis())
     }
 }
 
@@ -488,6 +553,7 @@ mod tests {
             extension: "PDF, Docx, ".into(),
             size_min: Some(5 * 1024 * 1024),
             size_max: Some(100 * 1024 * 1024),
+            ..Default::default()
         };
         assert!(m.is_active());
         let f = m.to_filters(1_700_000_000_000);
@@ -539,5 +605,58 @@ mod tests {
         m.clear();
         assert!(!m.is_active());
         assert_eq!(m.summary(), "");
+    }
+
+    #[test]
+    fn custom_time_range_builds_mtime_filters_and_summary() {
+        let mut m = MetaFilter {
+            time: TimePreset::Custom,
+            time_start_ms: Some(1_700_000_000_000),
+            time_end_ms: Some(1_700_100_000_000),
+            ..Default::default()
+        };
+        assert!(m.is_active());
+        let f = m.to_filters(1_700_000_000_000);
+        assert!(f.contains(&SearchFilter::MTimeStart(1_700_000_000_000)));
+        assert!(f.contains(&SearchFilter::MTimeEnd(1_700_100_000_000)));
+        assert!(m.summary().contains("~"), "{}", m.summary());
+        // Presets never emit the explicit range; Custom never auto-windows.
+        m.time = TimePreset::Today;
+        let f = m.to_filters(1_700_000_000_000);
+        assert!(!f.iter().any(|x| matches!(x, SearchFilter::MTimeEnd(_))));
+        assert!(TimePreset::Custom.window_start(1_700_000_000_000).is_none());
+        // Clearing resets the explicit range too.
+        m.clear();
+        assert_eq!(m.time, TimePreset::All);
+        assert!(m.time_start_ms.is_none() && m.time_end_ms.is_none());
+        assert!(!m.is_active());
+    }
+
+    #[test]
+    fn parse_date_ms_handles_days_inclusive_edges_and_garbage() {
+        // Start edge = that day's local midnight.
+        let start = parse_date_ms("2026-09-30", false).expect("valid start");
+        let end = parse_date_ms("2026-09-30", true).expect("valid end");
+        assert!(start < end);
+        // The inclusive end sits inside the following calendar day.
+        use chrono::{Datelike, Local, TimeZone, Timelike};
+        let start_dt = Local.timestamp_millis_opt(start).single().unwrap();
+        let end_dt = Local.timestamp_millis_opt(end).single().unwrap();
+        assert_eq!(start_dt.day(), 30);
+        // The inclusive end is the last millisecond of the same calendar day.
+        assert_eq!((end_dt.month(), end_dt.day()), (9, 30));
+        assert_eq!(
+            (end_dt.hour(), end_dt.minute(), end_dt.second()),
+            (23, 59, 59)
+        );
+        // A whole-day range covers less than 48h and more than 23h.
+        assert!(end - start <= 48 * 3600 * 1000);
+        assert!(end - start > 23 * 3600 * 1000);
+        // Malformed inputs are rejected, never panicking.
+        assert!(parse_date_ms("", false).is_none());
+        assert!(parse_date_ms("  ", true).is_none());
+        assert!(parse_date_ms("2026-13-01", false).is_none());
+        assert!(parse_date_ms("2026-09-30 12:00", false).is_none());
+        assert!(parse_date_ms("not a date", false).is_none());
     }
 }

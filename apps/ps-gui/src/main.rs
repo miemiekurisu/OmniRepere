@@ -671,6 +671,9 @@ struct App {
     /// churns the active filter.
     filter_size_min_mb: String,
     filter_size_max_mb: String,
+    /// Custom time-range draft inputs (YYYY-MM-DD); parsed on apply.
+    filter_time_start: String,
+    filter_time_end: String,
     runner: QueryRunner,
     backend_down: bool,
     reconnect_inflight: bool,
@@ -2205,6 +2208,8 @@ impl App {
             meta_filter_open: false,
             filter_size_min_mb: String::new(),
             filter_size_max_mb: String::new(),
+            filter_time_start: String::new(),
+            filter_time_end: String::new(),
             runner: QueryRunner::new(50),
             backend_down: false,
             reconnect_inflight: false,
@@ -7194,6 +7199,38 @@ impl App {
                             }
                         }
                     });
+                    // doc §15.2 时间·自定义: an explicit YYYY-MM-DD window
+                    // (engine MTimeStart/MTimeEnd). Typing either date and
+                    // pressing 应用 switches the time dimension to 自定义.
+                    if self.meta_filter.time == filters::TimePreset::Custom {
+                        ui.horizontal(|ui| {
+                            ui.label("从");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.filter_time_start)
+                                    .hint_text("2026-09-01")
+                                    .desired_width(112.0),
+                            );
+                            ui.label("到");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.filter_time_end)
+                                    .hint_text("2026-09-30")
+                                    .desired_width(112.0),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            for (label, days) in [("最近7天", 7u32), ("最近30天", 30)] {
+                                if ui.small_button(label).clicked() {
+                                    let now = i64::try_from(self.now_ms()).unwrap_or(i64::MAX);
+                                    let start = now.saturating_sub(i64::from(days) * 86_400_000);
+                                    self.meta_filter.time_start_ms = Some(start);
+                                    self.meta_filter.time_end_ms = Some(now);
+                                    self.filter_time_start.clear();
+                                    self.filter_time_end.clear();
+                                    dirty = true;
+                                }
+                            }
+                        });
+                    }
                     ui.add_space(6.0);
                     ui.label(
                         egui::RichText::new("来源")
@@ -7263,6 +7300,32 @@ impl App {
                                 .desired_width(110.0),
                         );
                     });
+                    ui.add_space(6.0);
+                    // doc §15.2 内容来源 / 关系: the authority panel lists
+                    // these groups, but the backend SearchFilter vocabulary
+                    // has no match-plane or relation dimension yet. Rendered
+                    // as honest placeholders instead of dead controls.
+                    ui.label(
+                        egui::RichText::new("内容来源")
+                            .size(11.0)
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                    views::hint_label(
+                        ui,
+                        "OCR / ASR / image semantic / note —— 后端暂无对应过滤",
+                        true,
+                    );
+                    ui.add_space(2.0);
+                    ui.label(
+                        egui::RichText::new("关系")
+                            .size(11.0)
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                    views::hint_label(
+                        ui,
+                        "有重复 / 有版本 / 收藏 / 有笔记 —— 后端暂无对应过滤",
+                        true,
+                    );
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui.button("应用").clicked() {
@@ -7273,6 +7336,8 @@ impl App {
                             self.meta_filter.clear();
                             self.filter_size_min_mb.clear();
                             self.filter_size_max_mb.clear();
+                            self.filter_time_start.clear();
+                            self.filter_time_end.clear();
                             dirty = true;
                         }
                         if ui.button("关闭").clicked() {
@@ -7288,12 +7353,19 @@ impl App {
         }
     }
 
-    /// Commits the size-range MB drafts into the active meta filter (bytes).
+    /// Commits the size-range MB and custom date drafts into the active meta
+    /// filter. A parseable date draft also switches the time dimension to
+    /// 自定义 so the typed range is never silently ignored.
     fn apply_meta_filter_drafts(&mut self) {
         self.meta_filter.size_min =
             parse_size_mb(&self.filter_size_min_mb).map(|mb| mb.saturating_mul(1024 * 1024));
         self.meta_filter.size_max =
             parse_size_mb(&self.filter_size_max_mb).map(|mb| mb.saturating_mul(1024 * 1024));
+        self.meta_filter.time_start_ms = filters::parse_date_ms(&self.filter_time_start, false);
+        self.meta_filter.time_end_ms = filters::parse_date_ms(&self.filter_time_end, true);
+        if self.meta_filter.time_start_ms.is_some() || self.meta_filter.time_end_ms.is_some() {
+            self.meta_filter.time = filters::TimePreset::Custom;
+        }
     }
 
     /// First-run onboarding (doc §28): welcome -> choose search locations ->
