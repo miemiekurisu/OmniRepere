@@ -15,6 +15,7 @@ raw-window-handle = "0.6"
 tray-icon = "0.25.0"
 serde.workspace = true
 toml.workspace = true
+chrono.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 # OLE DoDragDrop drag-out of file results to Explorer/desktop (doc §22).

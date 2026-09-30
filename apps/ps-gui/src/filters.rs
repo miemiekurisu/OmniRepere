@@ -6,6 +6,179 @@
 
 use ps_ipc::SearchFilter;
 
+/// doc §15.2 time preset: a local-timezone calendar window (今天/本周/本月/
+/// 今年). `All` disables the dimension. The start instant is computed from
+/// the local date at `now_ms`, so a query at 23:59 still covers the whole
+/// current day and the week always begins Monday.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TimePreset {
+    #[default]
+    All,
+    Today,
+    Week,
+    Month,
+    Year,
+}
+
+/// Presets in display order.
+pub const TIME_PRESETS: [TimePreset; 5] = [
+    TimePreset::All,
+    TimePreset::Today,
+    TimePreset::Week,
+    TimePreset::Month,
+    TimePreset::Year,
+];
+
+impl TimePreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            TimePreset::All => "全部",
+            TimePreset::Today => "今天",
+            TimePreset::Week => "本周",
+            TimePreset::Month => "本月",
+            TimePreset::Year => "今年",
+        }
+    }
+
+    /// Local midnight of the window start in epoch ms; `All` and any
+    /// calendar/clock edge (DST gap, impossible date) yield `None` (unbounded).
+    pub fn window_start(self, now_ms: i64) -> Option<i64> {
+        use chrono::{Datelike, Local, TimeZone};
+        if self == TimePreset::All {
+            return None;
+        }
+        let now = Local.timestamp_millis_opt(now_ms).single()?;
+        let date = now.date_naive();
+        let start_date = match self {
+            TimePreset::All => return None,
+            TimePreset::Today => date,
+            TimePreset::Week => {
+                let dow = i64::from(date.weekday().num_days_from_monday());
+                date.checked_sub_signed(chrono::Duration::days(dow))?
+            }
+            TimePreset::Month => date.with_day(1)?,
+            TimePreset::Year => chrono::NaiveDate::from_ymd_opt(date.year(), 1, 1)?,
+        };
+        let midnight = start_date.and_hms_opt(0, 0, 0)?;
+        Local
+            .from_local_datetime(&midnight)
+            .single()
+            .map(|dt| dt.timestamp_millis())
+    }
+}
+
+/// doc §15.2 additional hard filters composed with the type chips: time
+/// window, indexed root, extension list and size range. Every dimension is
+/// optional; `is_active` drives the "筛选" button state and the summary
+/// line, `to_filters` builds the IPC set (time/size/root AND together,
+/// repeated extensions OR — engine semantics, doc §7A.2).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MetaFilter {
+    pub time: TimePreset,
+    pub root_id: Option<u64>,
+    /// Comma-separated ASCII extensions; empty = all. Lowercased at parse.
+    pub extension: String,
+    pub size_min: Option<u64>,
+    pub size_max: Option<u64>,
+}
+
+impl MetaFilter {
+    pub fn is_active(&self) -> bool {
+        self.time != TimePreset::All
+            || self.root_id.is_some()
+            || !self.extension.is_empty()
+            || self.size_min.is_some()
+            || self.size_max.is_some()
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Parsed, bounded extension list (empty = unbounded).
+    pub fn extension_list(&self) -> Vec<String> {
+        self.extension
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase())
+            .collect()
+    }
+
+    pub fn to_filters(&self, now_ms: i64) -> Vec<SearchFilter> {
+        let mut out = Vec::with_capacity(5);
+        if let Some(start) = self.time.window_start(now_ms) {
+            out.push(SearchFilter::MTimeStart(start));
+        }
+        if let Some(root_id) = self.root_id {
+            out.push(SearchFilter::RootId(root_id));
+        }
+        for extension in self.extension_list() {
+            out.push(SearchFilter::Extension(extension));
+        }
+        if let Some(min) = self.size_min {
+            out.push(SearchFilter::SizeMin(min));
+        }
+        if let Some(max) = self.size_max {
+            out.push(SearchFilter::SizeMax(max));
+        }
+        out
+    }
+
+    /// Short summary for the chip ("今天 · 大于 5MB"), empty when inactive.
+    pub fn summary(&self) -> String {
+        if !self.is_active() {
+            return String::new();
+        }
+        let mut parts: Vec<String> = Vec::with_capacity(4);
+        if self.time != TimePreset::All {
+            parts.push(self.time.label().to_owned());
+        }
+        if let Some(min) = self.size_min {
+            parts.push(format!("大于 {}", format_bytes_for_filter(min)));
+        }
+        if let Some(max) = self.size_max {
+            parts.push(format!("小于 {}", format_bytes_for_filter(max)));
+        }
+        if !self.extension.is_empty() {
+            parts.push(self.extension.to_ascii_lowercase());
+        }
+        if parts.is_empty() && self.root_id.is_some() {
+            parts.push("指定来源".to_owned());
+        }
+        parts.join(" · ")
+    }
+}
+
+/// doc §15.2: the extension box refines the active type chip (AND), while
+/// the engine ORs repeated `Extension` filters. `meta` must be non-empty;
+/// returns the effective set: the meta list when no chip restricts
+/// extensions, otherwise the intersection. An empty result means the
+/// combination can never match.
+pub fn effective_extensions(chip: &[&str], meta: &[String]) -> Vec<String> {
+    if chip.is_empty() {
+        meta.to_vec()
+    } else {
+        meta.iter()
+            .filter(|ext| chip.contains(&ext.as_str()))
+            .cloned()
+            .collect()
+    }
+}
+
+/// Compact byte label for the filter summary ("5MB"). Localized-free, like
+/// the rest of the display layer.
+fn format_bytes_for_filter(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        let mb = bytes as f64 / (1024.0 * 1024.0);
+        format!("{mb:.0}MB")
+    } else if bytes >= 1024 {
+        format!("{}KB", bytes / 1024)
+    } else {
+        format!("{bytes}B")
+    }
+}
+
 /// User-facing type chip on the unified stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TypeFilter {
@@ -264,5 +437,107 @@ mod tests {
         for junk in ['a', ' ', '-', '\u{1f600}', '\u{2460}'] {
             assert_eq!(TypeFilter::from_digit(junk), None, "input {junk:?}");
         }
+    }
+
+    #[test]
+    fn time_preset_all_is_unbounded_and_others_land_at_local_midnight() {
+        assert_eq!(TimePreset::All.window_start(1_700_000_000_000), None);
+        for preset in [
+            TimePreset::Today,
+            TimePreset::Week,
+            TimePreset::Month,
+            TimePreset::Year,
+        ] {
+            let now = 1_700_000_000_000i64;
+            let start = preset.window_start(now).expect("window start");
+            assert!(start <= now, "{preset:?} start {start} > now {now}");
+            assert!(
+                now - start < 370 * 24 * 3600 * 1000,
+                "{preset:?} window implausibly old: {start}"
+            );
+        }
+        // The window is local-midnight aligned and covers the full calendar
+        // day containing `now` (DST-safe via chrono's calendar arithmetic).
+        let now = 1_700_000_000_000i64;
+        let today = TimePreset::Today.window_start(now).expect("today start");
+        use chrono::{TimeZone, Timelike};
+        let start_dt = chrono::Local
+            .timestamp_millis_opt(today)
+            .single()
+            .expect("valid local midnight");
+        assert_eq!(
+            (start_dt.hour(), start_dt.minute(), start_dt.second()),
+            (0, 0, 0)
+        );
+        let now_dt = chrono::Local
+            .timestamp_millis_opt(now)
+            .single()
+            .expect("valid now");
+        assert!(start_dt <= now_dt);
+        assert!(
+            now_dt < start_dt + chrono::Duration::days(1),
+            "window must not escape the calendar day"
+        );
+    }
+
+    #[test]
+    fn meta_filter_builds_combined_ipc_filters() {
+        let m = MetaFilter {
+            time: TimePreset::Today,
+            root_id: Some(7),
+            extension: "PDF, Docx, ".into(),
+            size_min: Some(5 * 1024 * 1024),
+            size_max: Some(100 * 1024 * 1024),
+        };
+        assert!(m.is_active());
+        let f = m.to_filters(1_700_000_000_000);
+        assert!(f.iter().any(|x| matches!(x, SearchFilter::MTimeStart(_))));
+        assert!(f.iter().any(|x| matches!(x, SearchFilter::RootId(7))));
+        assert_eq!(
+            f.iter()
+                .filter(|x| matches!(x, SearchFilter::Extension(_)))
+                .count(),
+            2,
+            "pdf + docx, blank dropped, lowercased"
+        );
+        assert!(f.contains(&SearchFilter::SizeMin(5 * 1024 * 1024)));
+        assert!(f.contains(&SearchFilter::SizeMax(100 * 1024 * 1024)));
+        // Default stays fully inactive and yields no filters.
+        let idle = MetaFilter::default();
+        assert!(!idle.is_active());
+        assert!(idle.to_filters(1_700_000_000_000).is_empty());
+        assert_eq!(idle.summary(), "");
+    }
+
+    #[test]
+    fn effective_extensions_intersects_with_the_active_chip() {
+        // No chip restrictions: the meta list passes through unchanged.
+        let meta = vec!["pdf".to_owned(), "png".to_owned()];
+        assert_eq!(
+            effective_extensions(&[], &meta),
+            vec!["pdf".to_owned(), "png".to_owned()]
+        );
+        // Inside the Documents chip: only the overlapping extensions stay.
+        let chip = TypeFilter::Documents.extensions();
+        assert_eq!(effective_extensions(chip, &meta), vec!["pdf".to_owned()]);
+        // Disjoint chips yield an empty set (combination can never match).
+        assert!(effective_extensions(chip, &["mp4".to_owned()]).is_empty());
+    }
+
+    #[test]
+    fn meta_filter_summary_and_clear_are_stable() {
+        let mut m = MetaFilter {
+            time: TimePreset::Week,
+            size_min: Some(5 * 1024 * 1024),
+            size_max: Some(100 * 1024 * 1024),
+            ..Default::default()
+        };
+        let summary = m.summary();
+        assert!(summary.contains("本周"), "{summary}");
+        assert!(summary.contains("5MB"), "{summary}");
+        assert!(summary.contains("100MB"), "{summary}");
+        m.clear();
+        assert!(!m.is_active());
+        assert_eq!(m.summary(), "");
     }
 }

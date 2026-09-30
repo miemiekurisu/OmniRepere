@@ -662,6 +662,15 @@ struct App {
     pass_worst_ms: usize,
     query_generation: u64,
     filters: filters::TypeFilter,
+    /// doc §15.2 additional filters (time window / root / extension / size
+    /// range) composed with the type chip into the IPC filter set.
+    meta_filter: filters::MetaFilter,
+    /// Floating "更多筛选" panel visibility (session state, §43.1).
+    meta_filter_open: bool,
+    /// Size-range draft inputs in MB; parsed only on apply so typing never
+    /// churns the active filter.
+    filter_size_min_mb: String,
+    filter_size_max_mb: String,
     runner: QueryRunner,
     backend_down: bool,
     reconnect_inflight: bool,
@@ -1176,6 +1185,21 @@ fn is_text_evidence_kind(kind: &str) -> bool {
         kind,
         ps_ipc::evidence_kind::BODY | ps_ipc::evidence_kind::SECTION | ps_ipc::evidence_kind::OCR
     )
+}
+
+/// Parses a non-negative MB value for the doc §15.2 size filter; blank and
+/// invalid input mean "unbounded". Saturating to u64 keeps hostile input
+/// bounded (a pathological "1e300" clamps instead of overflowing).
+fn parse_size_mb(input: &str) -> Option<u64> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let value: f64 = trimmed.parse().ok()?;
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    Some(value.min(u64::MAX as f64) as u64)
 }
 
 /// High-value metadata rows for the Info tab (doc §59.3). Stable key order
@@ -2094,6 +2118,10 @@ impl App {
             pass_worst_ms: 0,
             query_generation: 0,
             filters: filters::TypeFilter::All,
+            meta_filter: filters::MetaFilter::default(),
+            meta_filter_open: false,
+            filter_size_min_mb: String::new(),
+            filter_size_max_mb: String::new(),
             runner: QueryRunner::new(50),
             backend_down: false,
             reconnect_inflight: false,
@@ -2379,7 +2407,7 @@ impl App {
                 Request::SearchFiltered {
                     query,
                     top_k,
-                    filters: self.filters.to_filters(),
+                    filters: self.build_filters(),
                 },
             )
         };
@@ -3626,7 +3654,7 @@ impl App {
                 Request::SearchFiltered {
                     query,
                     top_k,
-                    filters: self.filters.to_filters(),
+                    filters: self.build_filters(),
                 },
             )
         };
@@ -3658,6 +3686,40 @@ impl App {
     /// negative `input.time` saturates to 0 through the `as u64` cast.
     fn now_ms(&self) -> u64 {
         (self.egui_ctx.input(|i| i.time).max(0.0) * 1000.0) as u64
+    }
+
+    /// The IPC filter set: type-chip extensions OR'd together, then the
+    /// doc §15.2 meta filters (time/root/extension/size) ANDed on top.
+    fn build_filters(&self) -> Vec<ps_ipc::SearchFilter> {
+        let now_ms = i64::try_from(self.now_ms()).unwrap_or(i64::MAX);
+        let meta_extensions = self.meta_filter.extension_list();
+        // doc §15.2: the extension box refines the type chips (AND). The
+        // engine ORs repeated Extension filters, so the intersection is
+        // computed here; an empty intersection is expressed as an extension
+        // no indexed file can carry (zero matches on both lanes).
+        let mut filters = if meta_extensions.is_empty() {
+            self.filters.to_filters()
+        } else {
+            let narrowed =
+                filters::effective_extensions(self.filters.extensions(), &meta_extensions);
+            if narrowed.is_empty() {
+                // Empty intersection: no extension can satisfy both lanes.
+                vec![ps_ipc::SearchFilter::Extension("\u{1}no-match".to_owned())]
+            } else {
+                narrowed
+                    .into_iter()
+                    .map(ps_ipc::SearchFilter::Extension)
+                    .collect()
+            }
+        };
+        let mut meta_rest: Vec<ps_ipc::SearchFilter> = self
+            .meta_filter
+            .to_filters(now_ms)
+            .into_iter()
+            .filter(|f| !matches!(f, ps_ipc::SearchFilter::Extension(_)))
+            .collect();
+        filters.append(&mut meta_rest);
+        filters
     }
 
     /// Closes the four-slot menu layer (§20). Deliberately does not touch
@@ -4947,6 +5009,42 @@ impl App {
                 });
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // doc §15.2: the "更多筛选" toggle opens the floating panel
+                // (time / source / extension / size). The label shows a
+                // summary once a meta filter is active, like the type chips
+                // it is a plain clickable label — nothing Tab-focusable.
+                let meta_active = self.meta_filter.is_active();
+                let meta_label = if meta_active {
+                    let summary = self.meta_filter.summary();
+                    if summary.is_empty() {
+                        "筛选".to_owned()
+                    } else {
+                        format!("筛选: {summary}")
+                    }
+                } else {
+                    "筛选".to_owned()
+                };
+                let meta_opened = egui::Frame::NONE
+                    .fill(if meta_active {
+                        ui.visuals().selection.bg_fill
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    })
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(8, 3))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(meta_label)
+                                .selectable(false)
+                                .sense(egui::Sense::CLICK),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    })
+                    .inner;
+                if meta_opened {
+                    self.meta_filter_open = !self.meta_filter_open;
+                }
                 let opened = egui::Frame::NONE
                     .inner_margin(egui::Margin::symmetric(8, 3))
                     .show(ui, |ui| {
@@ -6813,6 +6911,9 @@ impl App {
         if self.quick_look {
             self.render_quick_look(ctx);
         }
+        if self.meta_filter_open {
+            self.render_meta_filter_panel(ctx);
+        }
         if let Some(err) = self.error_line.clone() {
             egui::Window::new("注意")
                 .id(egui::Id::new("error-banner"))
@@ -6903,6 +7004,145 @@ impl App {
         if let Some(slot) = chosen {
             self.activate_menu_slot(slot);
         }
+    }
+
+    /// doc §15.2 floating "更多筛选" panel: time preset, indexed root,
+    /// extension list and size range. Time/root apply instantly (each click
+    /// re-runs the query through `mark_search_dirty`); the extension and
+    /// size drafts commit on 应用 so typing never churns the stream.
+    fn render_meta_filter_panel(&mut self, ctx: &egui::Context) {
+        let anchor = self
+            .launcher_pos
+            .unwrap_or_else(|| egui::pos2(160.0, 120.0));
+        let mut dirty = false;
+        egui::Area::new(egui::Id::new("meta-filter-panel"))
+            .order(egui::Order::Foreground)
+            .constrain(true)
+            .fixed_pos(egui::pos2(anchor.x + 12.0, anchor.y + 78.0))
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_width(340.0);
+                    ui.label(egui::RichText::new("更多筛选").strong().size(12.5));
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new("时间")
+                            .size(11.0)
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                    ui.horizontal(|ui| {
+                        for preset in filters::TIME_PRESETS {
+                            let selected = self.meta_filter.time == preset;
+                            let label = if selected {
+                                format!("[{}]", preset.label())
+                            } else {
+                                preset.label().to_owned()
+                            };
+                            if ui.selectable_label(selected, label).clicked() {
+                                self.meta_filter.time = preset;
+                                dirty = true;
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new("来源")
+                            .size(11.0)
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                    let mut pick = self.meta_filter.root_id;
+                    let selected_text = match pick {
+                        Some(id) => self
+                            .roots
+                            .iter()
+                            .find(|root| u64::try_from(root.id).ok() == Some(id))
+                            .map(|root| root.label.clone())
+                            .unwrap_or_else(|| "指定来源".to_owned()),
+                        None => "全部来源".to_owned(),
+                    };
+                    let root_pick_changed = egui::ComboBox::from_id_salt("meta-filter-root")
+                        .width(320.0)
+                        .selected_text(selected_text)
+                        .show_ui(ui, |ui| {
+                            let mut changed = false;
+                            if ui.selectable_label(pick.is_none(), "全部来源").clicked() {
+                                pick = None;
+                                changed = true;
+                            }
+                            for root in &self.roots {
+                                let id = u64::try_from(root.id).ok();
+                                let label = format!("{} · {}", root.label, root.path);
+                                if ui.selectable_label(pick == id, label).clicked() {
+                                    pick = id;
+                                    changed = true;
+                                }
+                            }
+                            changed
+                        })
+                        .inner;
+                    if root_pick_changed == Some(true) {
+                        self.meta_filter.root_id = pick;
+                        dirty = true;
+                    }
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new("扩展名（逗号分隔）")
+                            .size(11.0)
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.meta_filter.extension)
+                            .hint_text("pdf, docx")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new("大小范围（MB）")
+                            .size(11.0)
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label("从");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.filter_size_min_mb)
+                                .desired_width(110.0),
+                        );
+                        ui.label("到");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.filter_size_max_mb)
+                                .desired_width(110.0),
+                        );
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("应用").clicked() {
+                            self.apply_meta_filter_drafts();
+                            dirty = true;
+                        }
+                        if ui.button("清除").clicked() {
+                            self.meta_filter.clear();
+                            self.filter_size_min_mb.clear();
+                            self.filter_size_max_mb.clear();
+                            dirty = true;
+                        }
+                        if ui.button("关闭").clicked() {
+                            self.meta_filter_open = false;
+                        }
+                    });
+                    ui.add_space(2.0);
+                    views::hint_label(ui, "筛选与类型 chips 叠加（AND）", false);
+                });
+            });
+        if dirty {
+            self.mark_search_dirty(true);
+        }
+    }
+
+    /// Commits the size-range MB drafts into the active meta filter (bytes).
+    fn apply_meta_filter_drafts(&mut self) {
+        self.meta_filter.size_min =
+            parse_size_mb(&self.filter_size_min_mb).map(|mb| mb.saturating_mul(1024 * 1024));
+        self.meta_filter.size_max =
+            parse_size_mb(&self.filter_size_max_mb).map(|mb| mb.saturating_mul(1024 * 1024));
     }
 
     /// First-run onboarding (doc §28): welcome -> choose search locations ->

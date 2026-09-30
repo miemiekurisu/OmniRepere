@@ -37,6 +37,9 @@ license = "GPL-3.0-or-later"
 anyhow = "1"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
+# Local-timezone day/week/month/year window starts for the doc §15.2 time
+# preset filter (GUI-only; mature MIT/Apache-2.0, no transitive surprises).
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 widestring = "1.2.1"
 interprocess = "2"
