@@ -51,7 +51,8 @@ use windows_sys::Win32::UI::Input::Ime::{
     GCS_RESULTSTR, ImmGetContext, ImmReleaseContext, ImmSetCompositionStringW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    SetFocus, VK_BACK, VK_DOWN, VK_ESCAPE, VK_F9, VK_LEFT, VK_RIGHT, VK_UP, VkKeyScanW,
+    SetFocus, VK_BACK, VK_DOWN, VK_ESCAPE, VK_F9, VK_F10, VK_F11, VK_LEFT, VK_RIGHT, VK_UP,
+    VkKeyScanW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, EnumWindows, GWLP_WNDPROC, GetClientRect, GetCursorPos, GetSystemMetrics,
@@ -106,6 +107,9 @@ const SEARCH_HWND_TIMEOUT: Duration = Duration::from_secs(15);
 const RESULT_TIMEOUT: Duration = Duration::from_secs(20);
 const POLL_STEP: Duration = Duration::from_millis(150);
 const BAND_TIMEOUT: Duration = Duration::from_secs(4);
+/// Workspace-switch geometry budget (scenario G): the decorated full-size
+/// resize and the borderless launcher shrink both land asynchronously.
+const GEOMETRY_BUDGET: Duration = Duration::from_secs(3);
 /// Delay between injected key posts; long enough for the GUI thread to
 /// finalize one key before the next arrives.
 const KEY_STEP: Duration = Duration::from_millis(60);
@@ -578,6 +582,11 @@ fn run(queries: &[&str], dup_query: &str) {
         queries.last().copied().unwrap_or(DEFAULT_QUERY),
         dup_query,
     );
+    // Scenario G (doc §6.2 / 场景 G): Full Search is the same OS window in a
+    // decorated full-size workspace. It must still type, navigate and return;
+    // it runs before W because it ends settled in the launcher with a row-rich
+    // set, which is exactly the state W is supposed to measure.
+    board.record("G", scenario_full_search(hwnd, &onscreen));
     // Scenario W runs here: the launcher is visible with results on screen and
     // the pointer scenarios are over, which is exactly the state a user leaves
     // it in - so this is where an idle repaint loop would show up.
@@ -2421,6 +2430,39 @@ fn window_height(hwnd: HWND) -> i32 {
     r.bottom - r.top
 }
 
+/// Reads the outer width (px) of our own window (GetWindowRect).
+fn window_width(hwnd: HWND) -> i32 {
+    let mut rect = std::mem::MaybeUninit::zeroed();
+    // SAFETY: GetWindowRect writes the RECT on success; checked below.
+    if unsafe { GetWindowRect(hwnd, rect.as_mut_ptr()) } == 0 {
+        return 0;
+    }
+    let r = unsafe { rect.assume_init() };
+    r.right - r.left
+}
+
+/// Non-client chrome of our own window in px: (outer-client) both axes.
+/// A decorated window has a positive height (title bar) and usually a small
+/// width (border); the borderless launcher measures 0x0 (FRAMEWORK_NOTES #10).
+fn window_chrome(hwnd: HWND) -> (i32, i32) {
+    let mut rect = std::mem::MaybeUninit::zeroed();
+    // SAFETY: GetWindowRect writes the RECT on success; checked below.
+    if unsafe { GetWindowRect(hwnd, rect.as_mut_ptr()) } == 0 {
+        return (0, 0);
+    }
+    let r = unsafe { rect.assume_init() };
+    let mut client = std::mem::MaybeUninit::zeroed();
+    // SAFETY: GetClientRect writes the RECT on success; checked below.
+    if unsafe { GetClientRect(hwnd, client.as_mut_ptr()) } == 0 {
+        return (0, 0);
+    }
+    let c = unsafe { client.assume_init() };
+    (
+        (r.right - r.left).saturating_sub(c.right - c.left),
+        (r.bottom - r.top).saturating_sub(c.bottom - c.top),
+    )
+}
+
 /// Polls the reveal until the height is stable across 3 consecutive reads
 /// (returns the last height) or the timeout elapses. §7.2 animation is
 /// 120ms; a settled launcher stays still so the reported value is final.
@@ -3154,6 +3196,80 @@ fn scenario_reveal(hwnd: HWND) -> Outcome {
     Outcome::Fail
 }
 
+/// Scenario G (doc §6.2 / 场景 G): Full Search is the same OS window switched
+/// to a decorated, full-size workspace. The harness drives the switch with the
+/// smoke-mode F10/F11 keys - the same `set_workspace` the tray's "打开完整搜索"
+/// and the launcher's expand hint invoke - then verifies the observable
+/// contract: the window becomes decorated and wide, typing still reaches the
+/// box and produces results, arrow navigation still moves the selection, and
+/// F11 returns to the borderless box-only launcher at its original width.
+fn scenario_full_search(hwnd: HWND, query: &str) -> Outcome {
+    let start_w = window_width(hwnd);
+    let (_start_cw, start_ch) = window_chrome(hwnd);
+    press_key(hwnd, VK_F10);
+    let landed = wait_band(hwnd, BAND_TIMEOUT, |title| {
+        band_workspace(title).filter(|full| *full).map(|_| ())
+    });
+    if landed.is_none() {
+        println!(
+            "PS_GUI_WINAPI_SMOKE G FAIL: Full Search never engaged; title={}",
+            read_title(hwnd)
+        );
+        return Outcome::Fail;
+    }
+    // The decorated resize lands asynchronously; poll until the width actually
+    // grew (FULL_SIZE 1180 vs the 760 launcher, so the comparison holds at any
+    // DPI) or the geometry budget dies.
+    let grew = wait_until(GEOMETRY_BUDGET, || window_width(hwnd) > start_w + 64);
+    let full_w = window_width(hwnd);
+    let (_full_cw, full_ch) = window_chrome(hwnd);
+    let wide = grew && full_w > start_w + 64;
+    let decorated = full_ch > 4;
+    // Type a row-rich query and wait for the band to prove results.
+    let _ = clear_search(hwnd);
+    type_into(hwnd, query);
+    let results = wait_results(hwnd, query);
+    let (_g, n) = parse_diag(&read_title(hwnd)).unwrap_or((0, 0));
+    let typing_ok = results && n >= 3;
+    // Arrow navigation still moves the selection in the full workspace.
+    let base = band_slot(&read_title(hwnd), "sel");
+    press_key(hwnd, VK_DOWN);
+    press_key(hwnd, VK_DOWN);
+    std::thread::sleep(MOVE_SETTLE);
+    let after = band_slot(&read_title(hwnd), "sel");
+    let nav_ok = base.zip(after).is_some_and(|(b, a)| a == b + 2)
+        && band_keyboard_owns(&read_title(hwnd)) == Some(true);
+    // Back to the launcher: borderless, box-only width again.
+    press_key(hwnd, VK_F11);
+    let back = wait_band(hwnd, BAND_TIMEOUT, |title| {
+        band_workspace(title).filter(|full| !*full).map(|_| ())
+    });
+    // The borderless resize lands asynchronously too; poll for the width to
+    // come back before judging the chrome (a mid-transition read would blame a
+    // transient resize for a state that is already over).
+    let back_w = if back.is_some() {
+        wait_until(GEOMETRY_BUDGET, || {
+            (window_width(hwnd) - start_w).unsigned_abs() <= 8
+        });
+        window_width(hwnd)
+    } else {
+        window_width(hwnd)
+    };
+    let (_back_cw, back_ch) = window_chrome(hwnd);
+    let boxed = back.is_some() && (back_w - start_w).abs() <= 8 && back_ch <= 4;
+    println!(
+        "PS_GUI_WINAPI_SMOKE G start={start_w}x{start_ch} full={full_w}x{full_ch} wide={wide} decorated={decorated} rows={n} nav={nav_ok} back_w={back_w} chrome={back_ch} boxed={boxed}"
+    );
+    let checks: [(&str, bool); 5] = [
+        ("workspace-switched-to-full", landed.is_some()),
+        ("full-window-decorated-wide", wide && decorated),
+        ("typing-reaches-full-box", typing_ok),
+        ("arrows-navigate-full-results", nav_ok),
+        ("returned-to-box-only", boxed),
+    ];
+    budget_verdict("G", &checks)
+}
+
 /// Scenario U (doc §82 / 场景 U): prove the whole native Shell chain really
 /// runs - PIDL from path, `SHBindToParent`, `GetUIObjectOf`, then
 /// `QueryContextMenu` - by enumerating the verbs of a file that certainly
@@ -3379,6 +3495,16 @@ fn band_keyboard_owns(title: &str) -> Option<bool> {
         .split([' ', '\u{b7}'])
         .find(|token| *token == "kbd" || *token == "ptr")
         .map(|token| token == "kbd")
+}
+
+/// Reads the workspace slot (`wsL` = Launcher, `wsF` = Full Search). The body
+/// is a letter, so `band_value` (digits only) cannot serve it; the token is
+/// matched whole, like `band_keyboard_owns`.
+fn band_workspace(title: &str) -> Option<bool> {
+    title
+        .split([' ', '\u{b7}'])
+        .find(|token| *token == "wsL" || *token == "wsF")
+        .map(|token| token == "wsF")
 }
 
 /// Reads the free-text `rev!{error}` slot written when the last Reveal failed.
@@ -5361,6 +5487,26 @@ mod tests {
             Some(false)
         );
         assert_eq!(band_keyboard_owns("Personal Search"), None);
+    }
+
+    #[test]
+    fn band_workspace_maps_ws_l_and_ws_f() {
+        assert_eq!(band_workspace(SAMPLE_BAND), None);
+        assert_eq!(
+            band_workspace("Personal Search \u{b7} wsF \u{b7} g3"),
+            Some(true)
+        );
+        assert_eq!(
+            band_workspace("Personal Search \u{b7} wsL \u{b7} g3"),
+            Some(false)
+        );
+        assert_eq!(band_workspace("Personal Search"), None);
+        // A look-alike token (e.g. a query that starts with `ws`) is not the
+        // slot: the slot is matched whole.
+        assert_eq!(
+            band_workspace("Personal Search \u{b7} qwsF \u{b7} g3"),
+            None
+        );
     }
 
     #[test]

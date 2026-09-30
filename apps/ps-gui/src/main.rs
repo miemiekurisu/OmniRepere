@@ -3531,8 +3531,13 @@ impl App {
                 Self::diag_slot(self.coalesce_wait_ms)
             );
             format!(
-                "Personal Search · g{} n{} q{} · reveal {}/{}ms · exp{} · active {} \
+                "Personal Search · ws{} · g{} n{} q{} · reveal {}/{}ms · exp{} · active {} \
                  · sel{} hov{} dup{} dwell{} fcs{} rev{}/{} thumb{} drv{} wake{} mnu{} ctx{} cur{} slots{}{} ff{} pw{}",
+                if self.workspace == Workspace::FullSearch {
+                    'F'
+                } else {
+                    'L'
+                },
                 self.runner.generation(),
                 self.runner.len(),
                 self.issued_query,
@@ -4893,6 +4898,29 @@ impl App {
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
                 self.exit_similar();
+                return;
+            }
+        }
+
+        // Scenario G harness: the WinAPI harness cannot click the tray's
+        // "打开完整搜索" nor the launcher's expand hint without moving the
+        // user's pointer (FRAMEWORK_NOTES #8), so the opt-in harness drives
+        // the workspace switch with F10/F11 - the same `set_workspace` the
+        // tray menu and the hint invoke. `smoke_mode` is false unless the
+        // harness env is set, so a normal run never sees this branch.
+        if self.smoke_mode {
+            if ui.input(|i| i.key_pressed(egui::Key::F10)) {
+                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F10));
+                if self.workspace != Workspace::FullSearch {
+                    self.set_workspace(Workspace::FullSearch);
+                }
+                return;
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::F11)) {
+                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F11));
+                if self.workspace != Workspace::Launcher {
+                    self.set_workspace(Workspace::Launcher);
+                }
                 return;
             }
         }
