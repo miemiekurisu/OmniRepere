@@ -339,6 +339,11 @@ impl SearchBackend for MemoryBackend {
                     parent: doc_data.parent_object_id,
                     score,
                     matched,
+                    section: doc_data
+                        .fields
+                        .get(&LexicalField::Section)
+                        .filter(|s| !s.is_empty())
+                        .cloned(),
                     name,
                     path,
                 })
@@ -411,6 +416,11 @@ impl SearchBackend for MemoryBackend {
                     parent: doc_data.parent_object_id,
                     score: total,
                     matched,
+                    section: doc_data
+                        .fields
+                        .get(&LexicalField::Section)
+                        .filter(|s| !s.is_empty())
+                        .cloned(),
                     name,
                     path,
                 })

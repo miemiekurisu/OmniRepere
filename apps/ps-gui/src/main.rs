@@ -1168,6 +1168,16 @@ fn zip_evidence(
     hits
 }
 
+/// True when the evidence kind is a text-lane kind that carries a PDF page
+/// anchor once the object is reindexed (doc §18.3). Name/path/extension
+/// and semantic-recall kinds never page-anchor.
+fn is_text_evidence_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        ps_ipc::evidence_kind::BODY | ps_ipc::evidence_kind::SECTION | ps_ipc::evidence_kind::OCR
+    )
+}
+
 /// High-value metadata rows for the Info tab (doc §59.3). Stable key order
 /// so the panel does not jitter when the selection changes.
 fn info_rows(item: &PreviewItem) -> Vec<(&'static str, String)> {
@@ -6165,6 +6175,20 @@ impl App {
         );
         ui.add_space(4.0);
         ui.label(egui::RichText::new(&item.path).size(12.0));
+        // doc §18.3: the hit page/section + bounded snippet (with the PDF
+        // page anchor) rides the preview header so a document hit explains
+        // itself before the actions/note sections.
+        if let Some(evidence) = &item.evidence {
+            let line = views::evidence_line(evidence, 220);
+            if !line.is_empty() {
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(&line)
+                        .size(12.0)
+                        .color(ui.visuals().strong_text_color().gamma_multiply(0.9)),
+                );
+            }
+        }
         ui.add_space(6.0);
         if let Some(texture) = &self.preview_texture {
             let available = ui.available_width().clamp(120.0, 420.0);
@@ -6542,12 +6566,21 @@ impl App {
                     .color(ui.visuals().weak_text_color()),
             );
         }
-        ui.add_space(10.0);
-        ui.label(
-            egui::RichText::new("逐页命中导航（正文 p.17 …）需后端命中位置接线，后续版本提供")
-                .size(11.0)
-                .color(ui.visuals().weak_text_color()),
-        );
+        // doc §18.3 page anchor: the "第 N 页" line rides the evidence
+        // line above when the PDF page lane shipped one. Pre-reindex
+        // indexes (unstored section) honestly note the missing anchor.
+        if item
+            .evidence
+            .as_ref()
+            .is_some_and(|e| e.page_no.is_none() && is_text_evidence_kind(&e.kind))
+        {
+            ui.add_space(10.0);
+            ui.label(
+                egui::RichText::new("该正文命中暂无页码锚点（PDF 重新索引后提供逐页导航）")
+                    .size(11.0)
+                    .color(ui.visuals().weak_text_color()),
+            );
+        }
     }
 
     /// Info tab (doc §59.3): high-value metadata rows for the selected

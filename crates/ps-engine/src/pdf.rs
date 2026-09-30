@@ -53,6 +53,12 @@ pub struct ExtractionOutcome {
     pub pages_parsed: usize,
     pub pages_total: usize,
     pub truncated: bool,
+    /// Byte offset (char-boundary safe, inside `text`) where each parsed
+    /// page's text starts, in PDF page order (1-based page N starts at
+    /// `page_starts[N-1]`). Pages whose text was dropped by the budget or
+    /// that carried no text still occupy their slot so the caller can map
+    /// a body offset back to a PDF page (doc 12.2/18.3 hit-page nav).
+    pub page_starts: Vec<usize>,
 }
 
 /// Extracts at most `budget` UTF-8 bytes from an already input-capped PDF
@@ -90,6 +96,7 @@ pub fn extract_pdf_text(bytes: &[u8], budget: usize) -> Result<ExtractionOutcome
     let mut remaining = budget;
     let mut truncated = page_numbers.len() < pages_total;
     let mut pages_parsed = 0usize;
+    let mut page_starts: Vec<usize> = Vec::with_capacity(page_numbers.len());
 
     for page_number in page_numbers {
         let page_text =
@@ -104,6 +111,7 @@ pub fn extract_pdf_text(bytes: &[u8], budget: usize) -> Result<ExtractionOutcome
         let page_text = clean_pdf_text(&page_text);
         let take = bounded_char_prefix(&page_text, remaining);
         let produced_more_than_budget = take.len() < page_text.len();
+        page_starts.push(text.len());
         text.push_str(take);
         pages_parsed += 1;
         remaining = remaining.saturating_sub(take.len());
@@ -122,6 +130,7 @@ pub fn extract_pdf_text(bytes: &[u8], budget: usize) -> Result<ExtractionOutcome
         pages_parsed,
         pages_total,
         truncated,
+        page_starts,
     })
 }
 
@@ -640,6 +649,7 @@ mod tests {
             pages_parsed: 2,
             pages_total: 3,
             truncated: true,
+            page_starts: vec![0],
         };
         assert_eq!(out.to_string(), "3 bytes, pages=2/3");
     }
@@ -710,6 +720,21 @@ mod tests {
             out.text.find("alpha") < out.text.find("beta"),
             "{:?}",
             out.text
+        );
+        assert_eq!(out.page_starts.len(), 2, "{:?}", out.page_starts);
+        assert!(
+            out.page_starts[0] < out.page_starts[1],
+            "{:?}",
+            out.page_starts
+        );
+        assert_eq!(
+            &out.text[out.page_starts[1]..],
+            "beta",
+            "page 2 offset slices page 2 text"
+        );
+        assert!(
+            out.text[out.page_starts[0]..out.page_starts[1]].starts_with("alpha"),
+            "page 1 offset slices page 1 text (trailing separator allowed)"
         );
     }
 

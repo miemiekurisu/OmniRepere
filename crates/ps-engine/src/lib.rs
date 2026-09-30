@@ -1465,6 +1465,10 @@ struct HitEvidence {
     /// Matched lexical fields, strongest-first (see `evidence_priority`),
     /// deduped and capped (5 field kinds exist today).
     fields: Vec<LexicalField>,
+    /// 1-based PDF page of the front-most content hit (`page-N` section),
+    /// when the content plane carried a page section (doc §12.2/§18.3).
+    /// `None` for non-PDF lanes and unstored-section indexes.
+    page_no: Option<u32>,
     /// Other content segments of the same object that also matched.
     extra_matches: u32,
     /// Content-segment ids that matched indexed TEXT on this object
@@ -1496,8 +1500,12 @@ impl HitEvidence {
         matched: &[LexicalField],
         text_match_count: u32,
         seg_ids: Vec<u64>,
+        section: Option<String>,
     ) {
         self.snippet_key = Some(snippet_key);
+        if self.page_no.is_none() {
+            self.page_no = section.and_then(|s| page_no_from_section(&s));
+        }
         for field in matched {
             self.push_field(*field);
         }
@@ -1543,6 +1551,21 @@ struct ContentFoldRow {
     /// §40.2 scene list + best timestamp resolve through the timeline
     /// sidecar.
     seg_ids: Vec<u64>,
+    /// Section label of the front-most matched segment (`page-17` for the
+    /// PDF page lane); front-most wins, later sibling hits do not override.
+    section: Option<String>,
+}
+
+/// Parses a `page-<N>` section label into its 1-based page number. Any
+/// other label (chapter/scene/flat) yields `None` — the anchor line stays
+/// PDF-only. Bounded: u32 parse cannot overflow a sane page count and a
+/// malicious label simply yields `None`.
+fn page_no_from_section(section: &str) -> Option<u32> {
+    let digits = section.strip_prefix("page-")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 /// Display priority for evidence kinds: the most explanatory field wins
@@ -3184,6 +3207,7 @@ impl Engine {
                     match_count: 0,
                     text_match_count: 0,
                     seg_ids: Vec::new(),
+                    section: hit.section.clone(),
                 });
             row.match_count = row.match_count.saturating_add(1);
             if hit.matched.iter().any(|f| {
@@ -3214,6 +3238,7 @@ impl Engine {
                 &row.fields,
                 row.text_match_count,
                 row.seg_ids,
+                row.section,
             );
         }
         let mut merged: Vec<MergedHit> = rrf
@@ -3499,6 +3524,7 @@ impl Engine {
             extra_matches: u16::try_from(evidence.extra_matches).unwrap_or(u16::MAX),
             best_ts_secs,
             scenes,
+            page_no: evidence.page_no,
         })
     }
 
@@ -8139,6 +8165,7 @@ mod tests {
             fields: vec![LexicalField::Ocr],
             extra_matches: 2,
             timeline_seg_ids: Vec::new(),
+            page_no: None,
         };
         let mut budget = EVIDENCE_SNIPPET_BUDGET;
         let wire = engine
@@ -8166,6 +8193,7 @@ mod tests {
             fields: vec![LexicalField::Body],
             extra_matches: 0,
             timeline_seg_ids: Vec::new(),
+            page_no: None,
         };
         // Budget already spent: kind stays honest, snippet degrades to empty,
         // and the budget is never decremented below zero.
@@ -8176,6 +8204,89 @@ mod tests {
         assert_eq!(wire.kind, ps_ipc::evidence_kind::BODY, "{wire:?}");
         assert!(wire.snippet.is_empty(), "no fetch when budget exhausted");
         assert_eq!(budget, 0);
+    }
+
+    #[test]
+    fn page_no_from_section_parses_pdf_pages_only() {
+        assert_eq!(page_no_from_section("page-17"), Some(17));
+        assert_eq!(page_no_from_section("page-1"), Some(1));
+        assert_eq!(page_no_from_section("chapter-2:初雪"), None);
+        assert_eq!(page_no_from_section("scene-3"), None);
+        assert_eq!(page_no_from_section("page-"), None);
+        assert_eq!(page_no_from_section("page-abc"), None);
+        assert_eq!(page_no_from_section("page-12x"), None);
+        assert_eq!(page_no_from_section(""), None);
+        assert_eq!(page_no_from_section("page-99999999999999999999"), None);
+        assert_eq!(page_no_from_section("  page-7"), None, "no leading spaces");
+    }
+
+    #[test]
+    fn pdf_page_section_rides_content_evidence() {
+        let engine = make_engine("pdf-page-anchor");
+        let obj = 0x70_01u64;
+        let mut object_fields = HashMap::new();
+        object_fields.insert(LexicalField::Name, "年报.pdf".to_owned());
+        object_fields.insert(LexicalField::Path, "/docs/年报.pdf".to_owned());
+        object_fields.insert(LexicalField::Extension, "pdf".to_owned());
+        apply_chunked(
+            engine.object.backend(),
+            &[IndexOp::Upsert(SearchDoc {
+                object_id: ObjectId(obj),
+                parent_object_id: None,
+                fields: object_fields,
+            })],
+            "object doc",
+        )
+        .expect("object upsert");
+        // Two PDF page segments: page-3 holds the query token, page-9 does
+        // not. The front-most match's section must surface as page_no=3.
+        let pages = [
+            (0u64, "page-3", "年度项目超过250个，追回金额超过65万元。"),
+            (1u64, "page-9", "附录：统计口径说明。"),
+        ];
+        for (seg_no, section, body) in pages {
+            let seg = indexer::seg_doc_id(obj, seg_no);
+            let mut seg_fields = HashMap::new();
+            seg_fields.insert(LexicalField::Name, "年报.pdf".to_owned());
+            seg_fields.insert(LexicalField::Path, "/docs/年报.pdf".to_owned());
+            seg_fields.insert(LexicalField::Extension, "pdf".to_owned());
+            seg_fields.insert(LexicalField::Body, body.to_owned());
+            seg_fields.insert(LexicalField::Section, section.to_owned());
+            apply_chunked(
+                engine.content.backend(),
+                &[IndexOp::Upsert(SearchDoc {
+                    object_id: ObjectId(seg),
+                    parent_object_id: Some(ObjectId(obj)),
+                    fields: seg_fields,
+                })],
+                "content doc",
+            )
+            .expect("content upsert");
+        }
+        let body = pages
+            .iter()
+            .map(|(_, _, text)| *text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        engine
+            .textstore
+            .put(ps_search::ContentId(obj), body.as_bytes())
+            .expect("textstore put");
+        let Response::SearchFound { hits, evidence, .. } = engine.handle(Request::Search {
+            query: "追回金额".into(),
+            top_k: 10,
+        }) else {
+            panic!("search must answer SearchFound");
+        };
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        let ev = evidence
+            .into_iter()
+            .flatten()
+            .next()
+            .expect("evidence present");
+        assert_eq!(ev.kind, ps_ipc::evidence_kind::BODY, "{ev:?}");
+        assert_eq!(ev.page_no, Some(3), "{ev:?}");
+        assert!(ev.snippet.contains("追回金额"), "{ev:?}");
     }
 
     #[test]
@@ -8192,6 +8303,7 @@ mod tests {
             fields: vec![LexicalField::Body],
             extra_matches: 0,
             timeline_seg_ids: Vec::new(),
+            page_no: None,
         };
         let mut budget = EVIDENCE_SNIPPET_BUDGET;
         let wire = engine
@@ -8205,6 +8317,7 @@ mod tests {
             fields: vec![LexicalField::Body],
             extra_matches: 0,
             timeline_seg_ids: Vec::new(),
+            page_no: None,
         };
         let mut budget = EVIDENCE_SNIPPET_BUDGET;
         let wire = engine
@@ -8223,6 +8336,7 @@ mod tests {
             fields: vec![LexicalField::Name],
             extra_matches: u32::MAX,
             timeline_seg_ids: Vec::new(),
+            page_no: None,
         };
         let wire = engine
             .evidence_for(&saturated, false, "x", &mut budget)
@@ -8237,7 +8351,7 @@ mod tests {
         // becomes the primary kind (doc §32).
         let mut evidence = HitEvidence::default();
         evidence.merge_object(&[LexicalField::Name, LexicalField::Extension]);
-        evidence.merge_content(7, &[LexicalField::Body], 1, vec![]);
+        evidence.merge_content(7, &[LexicalField::Body], 1, vec![], None);
         assert_eq!(
             evidence.fields,
             vec![
@@ -8252,12 +8366,12 @@ mod tests {
         assert_eq!(evidence.extra_matches, 0, "single text hit, no extras");
         // Name/path-only sibling hits must NOT inflate "另有 N 处匹配".
         let mut name_siblings = HitEvidence::default();
-        name_siblings.merge_content(8, &[LexicalField::Body], 1, vec![]);
+        name_siblings.merge_content(8, &[LexicalField::Body], 1, vec![], None);
         name_siblings.merge_object(&[LexicalField::Name]);
         assert_eq!(name_siblings.extra_matches, 0, "{name_siblings:?}");
         // Three sibling text hits -> "另有 2 处匹配".
         let mut text_siblings = HitEvidence::default();
-        text_siblings.merge_content(9, &[LexicalField::Section], 3, vec![]);
+        text_siblings.merge_content(9, &[LexicalField::Section], 3, vec![], None);
         assert_eq!(text_siblings.extra_matches, 2, "{text_siblings:?}");
         // push_field dedupes and stays within the hard cap.
         let mut capped = HitEvidence::default();
@@ -8307,6 +8421,7 @@ mod tests {
             fields: vec![LexicalField::Body],
             extra_matches: 2,
             timeline_seg_ids: vec![5_002, 5_001, 5_003],
+            page_no: None,
         };
         let mut budget = EVIDENCE_SNIPPET_BUDGET;
         let wire = engine
@@ -8329,6 +8444,7 @@ mod tests {
             fields: vec![LexicalField::Name],
             extra_matches: 0,
             timeline_seg_ids: Vec::new(),
+            page_no: None,
         };
         let mut budget = EVIDENCE_SNIPPET_BUDGET;
         let wire = engine
@@ -8351,6 +8467,7 @@ mod tests {
             fields: vec![LexicalField::Body],
             extra_matches: 0,
             timeline_seg_ids: vec![1],
+            page_no: None,
         };
         let mut budget = EVIDENCE_SNIPPET_BUDGET;
         let wire = engine

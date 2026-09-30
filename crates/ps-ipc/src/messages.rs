@@ -244,6 +244,13 @@ pub struct MatchEvidence {
     /// 场景"). Capped by [`SCENES_PER_EVIDENCE_MAX`].
     #[serde(default)]
     pub scenes: Vec<SceneView>,
+    /// doc §12.2/§18.3: 1-based PDF page holding the first body hit when
+    /// the front-most content segment came from the PDF page lane
+    /// (`page-N` section). `None` for other kinds and pre-reindex
+    /// unstored-section indexes — the row then honestly omits the
+    /// "第 N 页" line.
+    #[serde(default)]
+    pub page_no: Option<u32>,
 }
 
 /// One matched video scene over the wire (doc §40.2): the start second
@@ -3193,6 +3200,7 @@ mod tests {
             snippet: "对白".into(),
             extra_matches: 2,
             best_ts_secs: Some(1_114),
+            page_no: None,
             scenes: vec![
                 SceneView {
                     start_s: 1_114,
@@ -3210,6 +3218,29 @@ mod tests {
         assert_eq!(
             postcard::from_bytes::<MatchEvidence>(&bytes).unwrap(),
             with_scenes
+        );
+        // The PDF page anchor round-trips like the scene fields and stays
+        // additive for old clients (doc §12.2/§18.3).
+        let paged = MatchEvidence {
+            kind: evidence_kind::BODY.into(),
+            snippet: "保险".into(),
+            extra_matches: 0,
+            page_no: Some(17),
+            ..Default::default()
+        };
+        let bytes = postcard::to_allocvec(&paged).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<MatchEvidence>(&bytes).unwrap(),
+            paged
+        );
+        let plain = MatchEvidence {
+            page_no: None,
+            ..Default::default()
+        };
+        let bytes = postcard::to_allocvec(&plain).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<MatchEvidence>(&bytes).unwrap(),
+            plain
         );
         // Untimed lanes keep the honest `None`/empty shape on the wire.
         let plain = MatchEvidence {

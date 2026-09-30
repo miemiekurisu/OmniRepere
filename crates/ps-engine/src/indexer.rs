@@ -2850,7 +2850,12 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             return Vec::new();
         };
         let mut segments: Vec<LaneSeg> = Vec::new();
+        // Real 1-based page number: `pages` holds one slot per page but
+        // degraded pages `continue` past the loop, so the enumerate index
+        // must NOT double as the page number.
+        let mut page_no = 0u32;
         for page in pages {
+            page_no = page_no.saturating_add(1);
             let Some(jpeg) = page else { continue };
             let rgb = match image::load_from_memory(&jpeg) {
                 Ok(img) => img.to_rgb8(),
@@ -2888,7 +2893,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 self.config.ocr_min_body_chars,
             );
             segments.extend(admitted.into_iter().map(|text| LaneSeg {
-                section: String::new(),
+                section: format!("page-{page_no}"),
                 text,
                 start_s: None,
                 origin: SegmentOrigin::Ocr,

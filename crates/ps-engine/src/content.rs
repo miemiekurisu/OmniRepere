@@ -132,27 +132,36 @@ pub fn extract(path: &Path, ext: &str, limits: &ContentLimits) -> Result<Extract
         bytes.truncate(usize::try_from(limits.max_file_bytes).unwrap_or(usize::MAX));
     }
     let lowered = ext.to_ascii_lowercase();
-    let (plain, text_truncated) = if lowered == "htm" || lowered == "html" {
+    // `page_starts` is only `Some` for PDFs: byte offsets in `plain` where
+    // each PDF page's text starts (1-based page N at index N-1), so the
+    // page lane can mint `page-N` sections and the GUI can show the hit
+    // page (doc §12.2/§18.3). Other lanes chunk hierarchically as before.
+    let (plain, text_truncated, page_starts) = if lowered == "htm" || lowered == "html" {
         let text = String::from_utf8_lossy(&bytes);
-        (html_to_text(&text), false)
+        (html_to_text(&text), false, None)
     } else if lowered == "pdf" {
         let budget = usize::try_from(limits.max_file_bytes).unwrap_or(usize::MAX);
         let extracted = crate::pdf::extract_pdf_text(&bytes, budget)?;
-        (extracted.text, extracted.truncated)
+        let page_starts = (!extracted.page_starts.is_empty()).then_some(extracted.page_starts);
+        (extracted.text, extracted.truncated, page_starts)
     } else if lowered == "epub" {
         let budget = usize::try_from(limits.max_file_bytes).unwrap_or(usize::MAX);
         let extracted = crate::ebook::extract_epub(&bytes, budget)?;
-        (extracted.text, extracted.truncated)
+        (extracted.text, extracted.truncated, None)
     } else if let Some(_format) = crate::office::format_for(&lowered) {
         // registry-driven container kinds: budget = the same鲜 cap as the
         // container read, chars (not bytes) since output is text
         let budget = usize::try_from(limits.max_file_bytes).unwrap_or(usize::MAX);
-        crate::office::extract_office(&bytes, &lowered, budget)?
+        let (text, truncated) = crate::office::extract_office(&bytes, &lowered, budget)?;
+        (text, truncated, None)
     } else {
         let text = String::from_utf8_lossy(&bytes);
-        (text.into_owned(), false)
+        (text.into_owned(), false, None)
     };
-    let hierarchical = chunk_hierarchical(&plain, limits.chunk_chars);
+    let hierarchical = match page_starts {
+        Some(starts) => pdf_page_chunks(&plain, &starts, limits.chunk_chars),
+        None => chunk_hierarchical(&plain, limits.chunk_chars),
+    };
     let (segments, sections): (Vec<String>, Vec<String>) = hierarchical
         .into_iter()
         .map(|chunk| (chunk.body, chunk.section))
@@ -162,6 +171,35 @@ pub fn extract(path: &Path, ext: &str, limits: &ContentLimits) -> Result<Extract
         sections,
         truncated: truncated || text_truncated,
     })
+}
+
+/// PDF page lane (doc §12.2/§18.3): each PDF page is chunked on its own so
+/// no chunk crosses a page boundary, and every chunk carries its exact
+/// `page-N` section. Pages that produced no text keep their slot (page
+/// numbering stays truthful) but mint no chunks.
+#[must_use]
+fn pdf_page_chunks(text: &str, page_starts: &[usize], chunk_chars: usize) -> Vec<HiChunk> {
+    let mut out: Vec<HiChunk> = Vec::new();
+    for (page_no, &start) in page_starts.iter().enumerate() {
+        let end = page_starts.get(page_no + 1).copied().unwrap_or(text.len());
+        if start > end || end > text.len() {
+            continue;
+        }
+        let page_text = text[start..end].trim();
+        if page_text.is_empty() {
+            continue;
+        }
+        let section = format!("page-{}", page_no + 1);
+        out.extend(
+            chunk_paragraphs(page_text, chunk_chars)
+                .into_iter()
+                .map(|body| HiChunk {
+                    section: section.clone(),
+                    body,
+                }),
+        );
+    }
+    out
 }
 
 /// One hierarchical chunk: `section` is the 4C label (`chapter-N[:title]`)
@@ -862,6 +900,69 @@ mod tests {
         );
         assert!(hi("", 8).is_empty());
     });
+
+    // ---- PDF page lane (doc §12.2/§18.3) ------------------------------
+
+    timed_test!(pdf_page_chunks_mint_page_sections_per_page, 30, {
+        let text = "第一页正文\n第二页正文";
+        let page2 = text.find("第二页正文").expect("page 2 present");
+        let starts = vec![0, page2];
+        let chunks = pdf_page_chunks(text, &starts, 64);
+        assert_eq!(chunks.len(), 2, "{chunks:?}");
+        assert_eq!(chunks[0].section, "page-1");
+        assert!(chunks[0].body.contains("第一页正文"), "{chunks:?}");
+        assert_eq!(chunks[1].section, "page-2");
+        assert!(chunks[1].body.contains("第二页正文"), "{chunks:?}");
+    });
+
+    timed_test!(
+        pdf_page_chunks_keep_true_page_numbers_across_empty_pages,
+        30,
+        {
+            // Page 2 carries no text: its slot keeps page numbering truthful
+            // (page-3 below must NOT become page-2).
+            let text = "第一页\n第三页";
+            let page3 = text.find("第三页").expect("page 3 present");
+            let starts = vec![0, page3, page3];
+            let chunks = pdf_page_chunks(text, &starts, 64);
+            assert_eq!(chunks.len(), 2, "{chunks:?}");
+            assert_eq!(chunks[0].section, "page-1");
+            assert_eq!(chunks[1].section, "page-3", "{chunks:?}");
+        }
+    );
+
+    timed_test!(
+        pdf_page_chunks_split_oversized_pages_and_guard_offsets,
+        30,
+        {
+            // One oversized paragraph hard-splits but every piece keeps the page
+            // label; corrupt offsets degrade to no chunks instead of panicking.
+            let long = "词".repeat(40);
+            let text = format!("{long}\n短尾");
+            let tail = text.find("短尾").expect("tail present");
+            let starts = vec![0, tail];
+            let chunks = pdf_page_chunks(&text, &starts, 16);
+            assert!(chunks.len() >= 2, "{chunks:?}");
+            let page1: Vec<&HiChunk> = chunks
+                .iter()
+                .filter(|chunk| chunk.section == "page-1")
+                .collect();
+            assert!(page1.len() > 1, "{chunks:?}");
+            assert!(
+                page1.iter().all(|chunk| chunk.body.chars().count() <= 16),
+                "{chunks:?}"
+            );
+            assert!(
+                chunks.iter().any(|chunk| chunk.section == "page-2"),
+                "{chunks:?}"
+            );
+            assert!(
+                pdf_page_chunks(&text, &[999], 16).is_empty(),
+                "out-of-range start degrades to empty"
+            );
+            assert!(pdf_page_chunks("", &[], 16).is_empty());
+        }
+    );
 
     timed_test!(hierarchical_two_headings_mint_labeled_chapters, 30, {
         let text = "开头无标题文字\n# 初雪\n雪落无声\n漫天皆白\n# 转折\n风向变了\n";

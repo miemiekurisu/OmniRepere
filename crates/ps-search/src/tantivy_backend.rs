@@ -401,10 +401,18 @@ fn build_schema() -> (Schema, SchemaHolder) {
     let path_n = builder.add_text_field("path_n", ngram_text);
     let extension = builder.add_text_field("extension", string_stored);
     let body = builder.add_text_field("body", body_text.clone());
-    // 4C section label (doc §71 "Book → Chapter", "Movie → Scene"):
-    // `chapter-2:初雪` / `scene-3` — word-tokenized, indexed, UNSTORED
-    // (labels are derivable; only hits need them at query time).
-    let section = builder.add_text_field("section", body_text.clone());
+    // 4C section label (doc §71 "Book → Chapter", "Movie → Scene",
+    // "PDF → Page"): `chapter-2:初雪` / `scene-3` / `page-17` —
+    // word-tokenized, indexed, STORED so a content hit can surface its
+    // section (PDF hit-page nav, doc §12.2/§18.3). Older unstored-section
+    // indexes still open: stored reads yield `None` and the anchor line is
+    // honestly omitted until reindex.
+    let section = builder.add_text_field(
+        "section",
+        TextOptions::default()
+            .set_stored()
+            .set_indexing_options(body_indexing.clone()),
+    );
     // OCR-derived text lane (ADR-MODEL-002): word-tokenized like body,
     // but STORED so the evidence heuristic can check "which lane matched"
     // without re-querying (doc §11.2/§32 "OCR" label). Bounded per
@@ -1028,6 +1036,11 @@ impl TantivyBackend {
                     .and_then(|value| value.as_str())
                     .unwrap_or_default()
                     .to_string();
+                let section = stored
+                    .get_first(self.schema.section)
+                    .and_then(|value| value.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
                 let matched =
                     match_evidence_fields(&name, &path, &extension, &ocr, parent.is_some(), tokens);
                 Ok(LexicalHit {
@@ -1035,6 +1048,7 @@ impl TantivyBackend {
                     parent,
                     score: f64::from(score),
                     matched,
+                    section,
                     name,
                     path,
                 })

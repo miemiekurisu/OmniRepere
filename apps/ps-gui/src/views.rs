@@ -144,13 +144,23 @@ pub fn truncate_ellipsis(text: &str, max_chars: usize) -> String {
     out
 }
 
-/// Builds the one-line evidence string ("[正文] …snippet… 另有 N 处匹配"),
-/// bounded to `max_chars` chars (doc §11.2/§32 display rule).
+/// Builds the one-line evidence string ("[正文] 第 17 页 · …snippet… 另有 N
+/// 处匹配"), bounded to `max_chars` chars (doc §11.2/§12.2/§32 display
+/// rule). The PDF page anchor rides before the snippet exactly like the
+/// doc §12.2 card: `第 17 页 · "…保险中介机构……"`.
 pub fn evidence_line(evidence: &ps_ipc::MatchEvidence, max_chars: usize) -> String {
     let label = evidence_label(&evidence.kind);
     let mut line = format!("[{label}]");
+    if let Some(page_no) = evidence.page_no {
+        line.push_str(&format!(" 第 {page_no} 页"));
+        if !evidence.snippet.is_empty() {
+            line.push_str(" · ");
+        }
+    }
     if !evidence.snippet.is_empty() {
-        line.push(' ');
+        if evidence.page_no.is_none() {
+            line.push(' ');
+        }
         line.push_str(evidence.snippet.as_str());
     }
     if evidence.extra_matches > 0 {
@@ -975,6 +985,27 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(evidence_line(&unknown, 200), "[匹配] x");
+        // doc §12.2/§18.3: the PDF page anchor rides before the snippet and
+        // keeps its position when the snippet is empty.
+        let paged = ps_ipc::MatchEvidence {
+            kind: ps_ipc::evidence_kind::BODY.into(),
+            snippet: "保险中介机构".into(),
+            extra_matches: 1,
+            page_no: Some(17),
+            ..Default::default()
+        };
+        assert_eq!(
+            evidence_line(&paged, 200),
+            "[正文] 第 17 页 · 保险中介机构 另有 1 处匹配"
+        );
+        let paged_bare = ps_ipc::MatchEvidence {
+            kind: ps_ipc::evidence_kind::BODY.into(),
+            snippet: String::new(),
+            extra_matches: 0,
+            page_no: Some(3),
+            ..Default::default()
+        };
+        assert_eq!(evidence_line(&paged_bare, 200), "[正文] 第 3 页");
     }
 
     #[test]
@@ -995,6 +1026,7 @@ mod tests {
             snippet: "追上那辆摩托".into(),
             extra_matches: 0,
             best_ts_secs: Some(5_102),
+            page_no: None,
             scenes: vec![
                 ps_ipc::SceneView {
                     start_s: 5_102,

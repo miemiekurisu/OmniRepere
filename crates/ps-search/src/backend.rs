@@ -136,6 +136,12 @@ pub struct LexicalHit {
     pub score: f64,
     /// Fields whose text actually matched this hit.
     pub matched: Vec<LexicalField>,
+    /// The 4C section label of a content-segment doc (`page-17`,
+    /// `chapter-2:初雪`) when the backing index stored one. `None` for
+    /// object-plane hits and pre-stored-section indexes — the engine then
+    /// simply omits the hit-page/§18.3 anchor line. Display only; identity
+    /// stays `object_id`.
+    pub section: Option<String>,
     /// Display projection from stored fields (engine best effort; identity
     /// is `object_id`, these strings are never used as identity, doc §34).
     pub name: String,
@@ -265,6 +271,7 @@ mod tests {
                     parent: None,
                     score: 1.0,
                     matched: vec![LexicalField::Name],
+                    section: None,
                     name: request.query.clone(),
                     path: "/default-fuzzy".into(),
                 }],
