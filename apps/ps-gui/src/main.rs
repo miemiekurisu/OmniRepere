@@ -6738,14 +6738,14 @@ impl App {
                 self.relation_row_button(ui, row);
             }
         }
-        ui.add_space(10.0);
-        // 收藏与标签 remain an explicit gap until the Favorite/Tag data
-        // sources are wired (no empty-looking section).
-        ui.label(
-            egui::RichText::new("收藏与标签：数据源尚未接线")
-                .size(11.0)
-                .color(ui.visuals().weak_text_color()),
-        );
+        // doc §25.2: collections referencing the selected file — the same
+        // favorite source of truth as the Preview tab, surfaced here as
+        // the "belongs to" related dimension (doc §17/§25). Notes are
+        // edited in the Preview tab (doc §25.3); there is no separate tag
+        // entity in the authority doc.
+        if item.kind == "file" {
+            self.inspector_collections(ui);
+        }
     }
 
     /// One clickable Related row: pivots the runner selection to the row's
@@ -7378,7 +7378,72 @@ impl App {
                 } else if filters::is_image_path(&item.path) {
                     ui.label("图片预览未就绪，请再次选择该结果");
                 } else {
-                    ui.label("该类型暂无富预览（v0.1 为基础元数据预览）");
+                    // doc §19: non-image Quick Look renders the bounded
+                    // match evidence — PDF hit page/snippet, video best
+                    // timestamp + scenes, audio transcript snippet — instead
+                    // of a bare "no rich preview" line. Absent evidence
+                    // honestly degrades to the metadata-only note.
+                    match &item.evidence {
+                        Some(evidence) => {
+                            let line = views::evidence_line(evidence, 240);
+                            if !line.is_empty() {
+                                ui.label(egui::RichText::new(&line).size(12.5));
+                            }
+                            if let Some(best) = evidence.best_ts_secs {
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "最佳命中 {}",
+                                            views::format_ts(best)
+                                        ))
+                                        .strong()
+                                        .size(12.5),
+                                    );
+                                    if ui
+                                        .button(format!("▶ 跳转到 {}", views::format_ts(best)))
+                                        .clicked()
+                                    {
+                                        self.open_target_at(&item.path, &item.name, best);
+                                    }
+                                });
+                            }
+                            for scene in &evidence.scenes {
+                                let mut scene_line = views::format_ts(scene.start_s);
+                                if !scene.label.is_empty() {
+                                    scene_line.push_str(&format!(" · {}", scene.label));
+                                }
+                                if !scene.text.is_empty() {
+                                    scene_line.push_str(&format!(
+                                        " — {}",
+                                        views::truncate_ellipsis(&scene.text, 80)
+                                    ));
+                                }
+                                ui.label(
+                                    egui::RichText::new(scene_line)
+                                        .size(11.5)
+                                        .color(ui.visuals().weak_text_color()),
+                                );
+                            }
+                            if line.is_empty()
+                                && evidence.scenes.is_empty()
+                                && evidence.best_ts_secs.is_none()
+                            {
+                                ui.label(
+                                    egui::RichText::new("该类型暂无富预览（基础元数据预览）")
+                                        .size(11.0)
+                                        .color(ui.visuals().weak_text_color()),
+                                );
+                            }
+                        }
+                        None => {
+                            ui.label(
+                                egui::RichText::new("该类型暂无富预览（基础元数据预览）")
+                                    .size(11.0)
+                                    .color(ui.visuals().weak_text_color()),
+                            );
+                        }
+                    }
                 }
                 ui.add_space(6.0);
                 views::hint_label(ui, "Space / Esc 关闭", true);
