@@ -1649,6 +1649,89 @@ fn root_id_for_path(roots: &[ps_ipc::RootInfo], path: &str) -> Option<i64> {
         .map(|(_, id)| id)
 }
 
+/// One clickable 所在位置 crumb (doc §17.1): `label` is the displayed
+/// segment, `prefix` the full path up to that level, `filterable` true only
+/// for the owning root (the sole level the IPC can express today, via
+/// `RootId`). Deeper segments render for orientation; their hard filtering
+/// needs a directory filter the protocol does not expose yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LocationCrumb {
+    label: String,
+    prefix: String,
+    filterable: bool,
+    /// Owning root id, present only for the filterable root crumb.
+    root_id: Option<u64>,
+}
+
+/// Breadcrumb chain for a hit path: owning root (label + filterable), then
+/// each directory below it, then the file name (never filterable). Falls
+/// back to the bare path when no enabled root covers it (business rows).
+/// Pure: no filesystem I/O, labels come from the path's own components.
+fn location_crumbs(roots: &[ps_ipc::RootInfo], path: &str) -> Vec<LocationCrumb> {
+    let key = path_key(std::path::Path::new(path));
+    let root = roots
+        .iter()
+        .filter(|root| root.enabled)
+        .filter_map(|root| {
+            let root_key = path_key(std::path::Path::new(&root.path));
+            let root_key = root_key.trim_end_matches(['/', '\\']);
+            let boundary_ok = key.len() == root_key.len()
+                || key
+                    .as_bytes()
+                    .get(root_key.len())
+                    .is_some_and(|b| *b == b'/' || *b == b'\\');
+            key.starts_with(root_key)
+                .then_some((root_key.len(), root))
+                .filter(|_| boundary_ok)
+        })
+        .max_by_key(|(len, _)| *len)
+        .map(|(_, root)| root);
+    let mut crumbs: Vec<LocationCrumb> = Vec::new();
+    if let Some(root) = root {
+        let label = if root.label.is_empty() {
+            root.path.clone()
+        } else {
+            root.label.clone()
+        };
+        crumbs.push(LocationCrumb {
+            label,
+            prefix: root.path.clone(),
+            filterable: true,
+            root_id: u64::try_from(root.id).ok(),
+        });
+    }
+    let skip = root.map_or(0, |r| std::path::Path::new(&r.path).components().count());
+    let mut prefix = root.map_or_else(String::new, |r| r.path.clone());
+    for (i, component) in std::path::Path::new(path).components().enumerate() {
+        let part = component.as_os_str().to_string_lossy();
+        if part.is_empty() || i < skip || matches!(component, std::path::Component::RootDir) {
+            continue;
+        }
+        let label = part.into_owned();
+        let next = if prefix.is_empty() {
+            label.clone()
+        } else {
+            format!("{prefix}{}{label}", std::path::MAIN_SEPARATOR)
+        };
+        crumbs.push(LocationCrumb {
+            label,
+            prefix: next.clone(),
+            filterable: false,
+            root_id: None,
+        });
+        prefix = next;
+    }
+    if crumbs.is_empty() {
+        crumbs.push(LocationCrumb {
+            label: path.to_owned(),
+            prefix: path.to_owned(),
+            filterable: false,
+            root_id: None,
+        });
+    }
+    crumbs
+}
+
 /// Honest comparison dimension for Find Similar (doc §63): images compare
 /// by visual pHash, videos by scene keyframes, everything else by text
 /// SimHash. Never a blended percentage.
@@ -5015,7 +5098,20 @@ impl App {
                 // it is a plain clickable label — nothing Tab-focusable.
                 let meta_active = self.meta_filter.is_active();
                 let meta_label = if meta_active {
-                    let summary = self.meta_filter.summary();
+                    let mut summary = self.meta_filter.summary();
+                    // Resolve the abstract "指定来源" marker to the real root
+                    // label (doc §17.1 crumbs set this filter from Related).
+                    if let Some(root) = self
+                        .roots
+                        .iter()
+                        .find(|root| u64::try_from(root.id).ok() == self.meta_filter.root_id)
+                    {
+                        if summary.contains("指定来源") {
+                            summary = summary.replacen("指定来源", &root.label, 1);
+                        } else if !summary.is_empty() {
+                            summary = format!("{} · {summary}", root.label);
+                        }
+                    }
                     if summary.is_empty() {
                         "筛选".to_owned()
                     } else {
@@ -6722,6 +6818,61 @@ impl App {
             return;
         };
         ui.add_space(4.0);
+        // doc §17.1 所在位置: a clickable breadcrumb. The root crumb maps
+        // to a real RootId filter (engine-backed, surfaced in the chips row
+        // and removable there / via 清除); deeper segments are orientation
+        // only — a directory-level hard filter needs an IPC filter the
+        // backend does not expose yet (honest degradation, §17.1 note).
+        let crumbs = location_crumbs(&self.roots, &item.path);
+        ui.add_space(2.0);
+        ui.label(egui::RichText::new("所在位置").size(12.5).strong());
+        ui.horizontal_wrapped(|ui| {
+            for (i, crumb) in crumbs.iter().enumerate() {
+                if i > 0 {
+                    ui.label(
+                        egui::RichText::new("›")
+                            .size(11.0)
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                }
+                if let Some(root_id) = crumb.root_id {
+                    let active = self.meta_filter.root_id == Some(root_id);
+                    let label = if active {
+                        format!("[{}]", crumb.label)
+                    } else {
+                        crumb.label.clone()
+                    };
+                    if ui
+                        .add(
+                            egui::Label::new(egui::RichText::new(label).size(12.0).color(
+                                if active {
+                                    ui.visuals().selection.stroke.color
+                                } else {
+                                    ui.visuals().hyperlink_color
+                                },
+                            ))
+                            .selectable(false)
+                            .sense(egui::Sense::CLICK),
+                        )
+                        .on_hover_text("按此来源筛选（chips 中可撤销）")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        // Toggle: clicking the active root clears the filter.
+                        self.meta_filter.root_id = if active { None } else { Some(root_id) };
+                        self.mark_search_dirty(true);
+                    }
+                } else {
+                    ui.label(
+                        egui::RichText::new(&crumb.label)
+                            .size(12.0)
+                            .color(ui.visuals().text_color()),
+                    )
+                    .on_hover_text(&crumb.prefix);
+                }
+            }
+        });
+        ui.add_space(8.0);
         if item.duplicates > 0 {
             ui.label(
                 egui::RichText::new(format!(
@@ -7850,9 +8001,9 @@ mod tests {
     use super::{
         EmptyStateContext, GALLERY_CELL_W, GALLERY_GAP, GALLERY_MAX_COLS, IndexStatus, PreviewItem,
         TimeWindow, default_note_title, empty_state_context_for, empty_state_text,
-        format_time_distance, gallery_cols_for, info_rows, rel_mtime_push, root_id_for_path,
-        same_folder_count, similar_dimension_for, source_status_details, source_status_line,
-        time_neighbors, version_key, version_rows, zip_evidence,
+        format_time_distance, gallery_cols_for, info_rows, location_crumbs, rel_mtime_push,
+        root_id_for_path, same_folder_count, similar_dimension_for, source_status_details,
+        source_status_line, time_neighbors, version_key, version_rows, zip_evidence,
     };
 
     use super::{
@@ -8005,6 +8156,60 @@ mod tests {
             root_id_for_path(&roots, "d:/pictures/上海野生动物园/a.jpg"),
             Some(2)
         );
+    }
+
+    #[test]
+    fn location_crumbs_lead_with_the_owning_root_then_directory_chain() {
+        fn root(id: i64, path: &str, enabled: bool) -> ps_ipc::RootInfo {
+            ps_ipc::RootInfo {
+                id,
+                path: path.into(),
+                label: String::new(),
+                enabled,
+            }
+        }
+        let roots = vec![root(1, "D:/Pictures", true), root(3, "D:/OneDrive", false)];
+        let crumbs = location_crumbs(&roots, "D:/Pictures/上海野生动物园/1-1.jpg");
+        let plain: Vec<(String, bool, Option<u64>)> = crumbs
+            .iter()
+            .map(|c| (c.label.clone(), c.filterable, c.root_id))
+            .collect();
+        assert_eq!(
+            plain,
+            vec![
+                ("D:/Pictures".to_owned(), true, Some(1)),
+                ("上海野生动物园".to_owned(), false, None),
+                ("1-1.jpg".to_owned(), false, None),
+            ]
+        );
+        assert_eq!(crumbs[0].prefix, "D:/Pictures");
+        // Deeper prefixes accumulate the full path up to that segment.
+        assert_eq!(
+            crumbs[1].prefix,
+            format!(
+                "D:/Pictures{}{}",
+                std::path::MAIN_SEPARATOR,
+                "上海野生动物园"
+            )
+        );
+        // A disabled root is not credited: the chain shows the raw path
+        // segments with no filterable crumb (D: / OneDrive / 求职 / 简历.pdf).
+        let fallback = location_crumbs(&roots, "D:/OneDrive/求职/简历.pdf");
+        assert!(
+            fallback.len() >= 3,
+            "unexpected fallback crumbs: {fallback:?}"
+        );
+        assert!(fallback.iter().all(|c| !c.filterable));
+        assert_eq!(fallback.last().map(|c| c.label.as_str()), Some("简历.pdf"));
+        // The path itself being the root yields a single filterable crumb.
+        let exact = location_crumbs(&roots, "D:/Pictures");
+        assert_eq!(exact.len(), 1);
+        assert!(exact[0].filterable);
+        assert_eq!(exact[0].root_id, Some(1));
+        // Business rows (no covering root) never offer a filter crumb.
+        let note = location_crumbs(&roots, "note:42");
+        assert_eq!(note.len(), 1);
+        assert!(!note[0].filterable);
     }
 
     #[test]
