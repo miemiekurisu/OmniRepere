@@ -6664,7 +6664,7 @@ impl App {
         ui.add_space(10.0);
         // 相似内容 (doc §17.4/§63): one honest dimension per object kind.
         // The daemon relation planes (SimHash / pHash / scene keyframes) are
-        // wired; 收藏与标签 remains an un-wired gap.
+        // wired; favorites live in the 收藏 section below (doc §25.2).
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("相似内容").size(12.5).strong());
             let dimension = similar_dimension_for(&item.kind, &item.path);
