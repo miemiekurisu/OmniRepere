@@ -23,7 +23,7 @@ use std::fs;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -2863,6 +2863,13 @@ fn run_pointer_scenarios(
         board.record("V", Outcome::Skip);
     }
 
+    // Scenario CL: Primary clicks on the widgets egui actually renders (a
+    // result row, the 画廊/列表 toggle, the sort combo and an option, the
+    // filter chips) - real hit-testing, no keyboard shortcuts, no real
+    // mouse. Runs here so the synthetic pointer feed is still armed; it ends
+    // back in the launcher exactly where the pointer scenarios leave off.
+    board.record("CL", scenario_clicks(hwnd, &onscreen));
+
     board.record("U", scenario_shell_chain());
     if std::env::var(ENV_REVEAL).unwrap_or_default() == "1" {
         board.record("S", scenario_reveal(hwnd));
@@ -3415,6 +3422,164 @@ fn scenario_similar(hwnd: HWND, dup_query: &str) -> Outcome {
     budget_verdict("SI", &checks)
 }
 
+/// Delivers a Primary-button click at client (x, y) through the in-process
+/// feed: press and release in separate frames, like a human click. Only the
+/// in-process feed is used, for the same reason as [`right_click`] - a posted
+/// `WM_LBUTTONDOWN` would make winit `SetCapture` our window and redirect the
+/// user's mouse.
+fn click_at(x: i32, y: i32) -> bool {
+    if !queue_pointer_button_for(x, y, true, egui::PointerButton::Primary) {
+        return false;
+    }
+    // Press and release in separate frames, like a human click.
+    std::thread::sleep(MOVE_SETTLE);
+    queue_pointer_button_for(x, y, false, egui::PointerButton::Primary)
+}
+
+/// Requests a Primary click on the GUI-recorded zone `zone` and waits until
+/// the GUI drained it (the `clk` counter moves), so the effect assertion that
+/// follows measures the click itself, never a keyboard shortcut.
+fn click_zone(zone: &'static str) -> bool {
+    if !request_named_click(zone) {
+        println!("PS_GUI_WINAPI_SMOKE CL WARN: named click {zone} not armed");
+        return false;
+    }
+    let before = click_drained();
+    wait_until(CLICK_SETTLE, || click_drained() > before)
+}
+
+/// How long a named click has to be drained by the GUI.
+const CLICK_SETTLE: Duration = Duration::from_secs(3);
+
+/// Scenario CL (real clicks on rendered widgets, doc §16/§23.2/§10/§21.2):
+/// Primary clicks are delivered in-process at the exact centres of the
+/// widgets egui renders - a result row, the 画廊/列表 toggle, the sort combo
+/// and one of its options, and the filter chips. Every click goes through
+/// egui's real hit-testing and click detection; the effect is read back from
+/// the band, so a miss (wrong rect, covered widget, disabled state) fails
+/// loudly instead of passing through a keyboard shortcut. The user's real
+/// mouse is never moved or captured (FRAMEWORK_NOTES #8, extended to the
+/// primary button).
+fn scenario_clicks(hwnd: HWND, query: &str) -> Outcome {
+    if pointer_mode() != Some(PointerMode::Synthetic) {
+        println!("PS_GUI_WINAPI_SMOKE CL SKIP: named clicks need the synthetic pointer instrument");
+        return Outcome::Skip;
+    }
+    if !drive_query(hwnd, query) {
+        println!("PS_GUI_WINAPI_SMOKE CL SKIP: could not load the row set {query}");
+        return Outcome::Skip;
+    }
+    let Some((cw, ch, ppp)) = pointer_geometry(hwnd) else {
+        println!("PS_GUI_WINAPI_SMOKE CL SKIP: client geometry unreadable");
+        return Outcome::Skip;
+    };
+    // Row click in the launcher: clicking row 2 must select it (doc §21.2).
+    let top_px = row_scan_top(ppp);
+    let mid = cw / 2;
+    let away_y = (top_px / 2).max(4);
+    let row_selected = locate_row_retry(hwnd, cw, ch, top_px, 2, ppp, true).is_some_and(|y2| {
+        move_mouse(hwnd, mid, y2);
+        let clicked = click_at(mid, y2);
+        std::thread::sleep(MOVE_SETTLE);
+        move_mouse(hwnd, mid, away_y);
+        std::thread::sleep(MOVE_SETTLE);
+        clicked
+            && wait_band(hwnd, BAND_TIMEOUT, |title| {
+                band_slot(title, "sel").filter(|sel| *sel == 2).map(|_| ())
+            })
+            .is_some()
+    });
+    // Gallery toggle and the sort combo live in Full Search (doc §23.2/§16).
+    press_key(hwnd, VK_F10);
+    let full = wait_band(hwnd, BAND_TIMEOUT, |title| {
+        band_workspace(title).filter(|full| *full).map(|_| ())
+    })
+    .is_some();
+    if !full {
+        println!(
+            "PS_GUI_WINAPI_SMOKE CL FAIL: Full Search never engaged for clicks; title={}",
+            read_title(hwnd)
+        );
+        return Outcome::Fail;
+    }
+    // 画廊 toggle: the grid must come up with its published column count.
+    let gal_on = click_zone("gal")
+        && wait_band(hwnd, BAND_TIMEOUT, |title| {
+            band_usize(title, "gal").filter(|v| *v == 1).map(|_| ())
+        })
+        .is_some()
+        && band_usize(&read_title(hwnd), "cols").is_some_and(|cols| cols >= 2);
+    // 列表 toggle: back to the list view.
+    let gal_off = click_zone("list")
+        && wait_band(hwnd, BAND_TIMEOUT, |title| {
+            band_usize(title, "gal").filter(|v| *v == 0).map(|_| ())
+        })
+        .is_some();
+    // Sort combo: clicking it opens the popup (pop=1), then clicking the
+    // 名称 option applies it (sort=3) and closes the popup again.
+    let sort_opened = click_zone("sort")
+        && wait_band(hwnd, BAND_TIMEOUT, |title| {
+            band_usize(title, "pop").filter(|v| *v == 1).map(|_| ())
+        })
+        .is_some();
+    let sort_changed = sort_opened
+        && click_zone("sort-3")
+        && wait_band(hwnd, BAND_TIMEOUT, |title| {
+            band_usize(title, "sort").filter(|v| *v == 3).map(|_| ())
+        })
+        .is_some();
+    // Filter chips: 图片 empties the txt corpus, 文档 restores it, 全部
+    // returns to the unfiltered set (doc §10/§23).
+    let chip_images = click_zone("chip-img")
+        && wait_band(hwnd, BAND_TIMEOUT, |title| {
+            (band_usize(title, "tf") == Some(2)).then_some(true)
+        })
+        .is_some()
+        && wait_band(hwnd, BAND_TIMEOUT, |title| {
+            (band_usize(title, "n") == Some(0)).then_some(true)
+        })
+        .is_some();
+    let chip_docs = click_zone("chip-doc")
+        && wait_band(hwnd, BAND_TIMEOUT, |title| {
+            (band_usize(title, "tf") == Some(1)).then_some(true)
+        })
+        .is_some()
+        && wait_band(hwnd, BAND_TIMEOUT, |title| {
+            band_usize(title, "n").filter(|n| *n >= 12).map(|_| ())
+        })
+        .is_some();
+    let chip_all = click_zone("chip-all")
+        && wait_band(hwnd, BAND_TIMEOUT, |title| {
+            (band_usize(title, "tf") == Some(0)).then_some(true)
+        })
+        .is_some();
+    // Back to the launcher for the scenarios that follow.
+    press_key(hwnd, VK_F11);
+    let _ = wait_band(hwnd, BAND_TIMEOUT, |title| {
+        band_workspace(title).filter(|full| !*full).map(|_| ())
+    });
+    // Park the pointer above the rows: the resting re-assert must never hover
+    // a launcher row while scenario W counts idle wakes next.
+    move_mouse(hwnd, mid, away_y);
+    std::thread::sleep(MOVE_SETTLE);
+    println!(
+        "PS_GUI_WINAPI_SMOKE CL row={row_selected} gal_on={gal_on} gal_off={gal_off} \
+         sort_open={sort_opened} sort_change={sort_changed} chip_img={chip_images} \
+         chip_doc={chip_docs} chip_all={chip_all} drained={}",
+        click_drained()
+    );
+    let checks: [(&str, bool); 7] = [
+        ("row-click-selects", row_selected),
+        ("gallery-toggle-click", gal_on),
+        ("gallery-list-click", gal_off),
+        ("sort-combo-click-opens", sort_opened),
+        ("sort-option-click-applies", sort_changed),
+        ("filter-chip-click-filters", chip_images && chip_docs),
+        ("filter-chip-all-resets", chip_all),
+    ];
+    budget_verdict("CL", &checks)
+}
+
 /// Scenario U (doc §82 / 场景 U): prove the whole native Shell chain really
 /// runs - PIDL from path, `SHBindToParent`, `GetUIObjectOf`, then
 /// `QueryContextMenu` - by enumerating the verbs of a file that certainly
@@ -3842,6 +4007,16 @@ static POINTER_CTX: OnceLock<egui::Context> = OnceLock::new();
 static IME_PENDING: Mutex<Option<VecDeque<egui::Event>>> = Mutex::new(None);
 /// Hard cap for that queue; a run only ever needs one.
 const MAX_QUEUED_IME_EVENTS: usize = 4;
+/// One armed "Primary-click this GUI-recorded zone" request. The harness names
+/// a widget zone (e.g. `"gal"`), the GUI drains it in `raw_input_hook` at the
+/// widget's centre, and egui hit-testing then behaves exactly as if the user
+/// clicked there - with no OS message, so winit never captures the real mouse
+/// (FRAMEWORK_NOTES #8, extended to the primary button).
+static CLICK_PENDING: AtomicBool = AtomicBool::new(false);
+static CLICK_REQUEST: Mutex<Option<(&'static str, u64, bool)>> = Mutex::new(None);
+/// Monotonic drained-click counter (band `clk`): proves the GUI consumed a
+/// request, so a missing effect is a product bug, never a missed click.
+static CLICK_DRAINED: AtomicU64 = AtomicU64::new(0);
 
 /// Pending synthetic pointer moves, in client *pixels*: egui points depend on
 /// the scale of the frame that consumes them, so the queue must not bake them
@@ -3849,7 +4024,7 @@ const MAX_QUEUED_IME_EVENTS: usize = 4;
 #[derive(Default)]
 struct PointerStream {
     moves: VecDeque<(i32, i32)>,
-    buttons: VecDeque<(i32, i32, bool)>,
+    buttons: VecDeque<(i32, i32, bool, egui::PointerButton)>,
     rest: Option<(i32, i32)>,
 }
 
@@ -3860,6 +4035,13 @@ impl PointerStream {
             self.moves.pop_front();
         }
         self.moves.push_back((x, y));
+        self.rest = Some((x, y));
+    }
+
+    /// Repositions the resting point without queuing a move: the next frame's
+    /// re-assert then keeps the pointer over the same widget, so a press and
+    /// its release always stay within egui's `max_click_dist`.
+    fn park(&mut self, x: i32, y: i32) {
         self.rest = Some((x, y));
     }
 
@@ -3889,24 +4071,28 @@ impl PointerStream {
         self.rest.map(|(x, y)| pointer_point(x, y, ppp))
     }
 
-    /// Queues one synthetic button event and parks the pointer on it, so the
-    /// press and the release are both seen over the same widget.
-    fn queue_button(&mut self, x: i32, y: i32, pressed: bool) {
+    /// Queues one synthetic button event for `button` and parks the pointer on
+    /// it, so the press and the release are both seen over the same widget.
+    fn queue_button(&mut self, x: i32, y: i32, pressed: bool, button: egui::PointerButton) {
         if self.buttons.len() >= MAX_QUEUED_POINTER_BUTTONS {
             self.buttons.pop_front();
         }
-        self.buttons.push_back((x, y, pressed));
+        self.buttons.push_back((x, y, pressed, button));
         self.rest = Some((x, y));
     }
 
-    /// Drains at most `max` queued button events as `(point, pressed)`.
-    fn drain_buttons(&mut self, ppp: f32, max: usize) -> Vec<(egui::Pos2, bool)> {
-        let mut out: Vec<(egui::Pos2, bool)> = Vec::new();
+    /// Drains at most `max` queued button events as `(point, pressed, button)`.
+    fn drain_buttons(
+        &mut self,
+        ppp: f32,
+        max: usize,
+    ) -> Vec<(egui::Pos2, bool, egui::PointerButton)> {
+        let mut out: Vec<(egui::Pos2, bool, egui::PointerButton)> = Vec::new();
         while out.len() < max {
-            let Some((x, y, pressed)) = self.buttons.pop_front() else {
+            let Some((x, y, pressed, button)) = self.buttons.pop_front() else {
                 break;
             };
-            out.push((pointer_point(x, y, ppp), pressed));
+            out.push((pointer_point(x, y, ppp), pressed, button));
         }
         out
     }
@@ -3991,16 +4177,31 @@ pub fn queue_pointer_move(x: i32, y: i32) -> bool {
     true
 }
 
-/// Queues a synthetic button event. `false` means the synthetic feed is not
-/// armed; the OS path is refused for buttons on purpose - see [`right_click`].
+/// Queues a synthetic secondary-button event. `false` means the synthetic feed
+/// is not armed; the OS path is refused for buttons on purpose - see
+/// [`right_click`].
 pub fn queue_pointer_button(x: i32, y: i32, pressed: bool) -> bool {
+    queue_pointer_button_for(x, y, pressed, egui::PointerButton::Secondary)
+}
+
+/// Queues a synthetic button event for an explicit button. `false` means the
+/// synthetic feed is not armed; the OS path is refused for buttons on purpose,
+/// because winit answers a posted button-down with `SetCapture` for our window
+/// (`capture_mouse` in `winit::platform_impl::windows::event_loop`), which
+/// redirects the *user's* mouse to us until the matching release.
+pub fn queue_pointer_button_for(
+    x: i32,
+    y: i32,
+    pressed: bool,
+    button: egui::PointerButton,
+) -> bool {
     if pointer_mode() != Some(PointerMode::Synthetic) {
         return false;
     }
     {
         let mut guard = pointer_stream();
         let stream = guard.get_or_insert_with(PointerStream::default);
-        stream.queue_button(x, y, pressed);
+        stream.queue_button(x, y, pressed, button);
     }
     POINTER_LIVE.store(true, Ordering::SeqCst);
     if let Some(ctx) = POINTER_CTX.get() {
@@ -4010,10 +4211,91 @@ pub fn queue_pointer_button(x: i32, y: i32, pressed: bool) -> bool {
 }
 
 /// Drains at most `max` synthetic button events, already in egui points.
-pub fn drain_pointer_buttons(ppp: f32, max: usize) -> Vec<(egui::Pos2, bool)> {
+pub fn drain_pointer_buttons(ppp: f32, max: usize) -> Vec<(egui::Pos2, bool, egui::PointerButton)> {
     pointer_stream()
         .as_mut()
         .map_or_else(Vec::new, |stream| stream.drain_buttons(ppp, max))
+}
+
+/// Arms one Primary click on the GUI-recorded zone `zone`. `false` means the
+/// synthetic feed is not armed; named clicks never use the OS path.
+pub fn request_named_click(zone: &'static str) -> bool {
+    if pointer_mode() != Some(PointerMode::Synthetic) {
+        return false;
+    }
+    let seq = CLICK_DRAINED.load(Ordering::SeqCst).wrapping_add(1);
+    *CLICK_REQUEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((zone, seq, false));
+    CLICK_PENDING.store(true, Ordering::SeqCst);
+    if let Some(ctx) = POINTER_CTX.get() {
+        ctx.request_repaint();
+    }
+    true
+}
+
+/// How many named clicks the GUI has drained so far (band `clk`).
+pub fn click_drained() -> u64 {
+    CLICK_DRAINED.load(Ordering::SeqCst)
+}
+
+/// Drains the armed named click when it names `zone`: a Primary press on the
+/// first frame, the release on the next (egui registers the click on release,
+/// see `InputState::button_clicked`), then the drained counter moves. `false`
+/// means the request was not ours this frame, so the caller keeps iterating
+/// its zones.
+pub fn drain_named_click(
+    zone: &'static str,
+    rect: egui::Rect,
+    ctx: &egui::Context,
+    raw_input: &mut egui::RawInput,
+) -> bool {
+    if !CLICK_PENDING.load(Ordering::Relaxed) {
+        return false;
+    }
+    let mut guard = CLICK_REQUEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((want, seq, pressed)) = *guard else {
+        CLICK_PENDING.store(false, Ordering::SeqCst);
+        return false;
+    };
+    if want != zone {
+        return false;
+    }
+    let center = rect.center();
+    if !pressed {
+        // Press frame: move onto the widget, press, and schedule the release
+        // frame so the click always completes even if the harness stops.
+        raw_input.events.push(egui::Event::PointerMoved(center));
+        raw_input.events.push(egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        // Park the synthetic feed on the click point: the resting re-assert of
+        // the release frame must not move the pointer past egui's
+        // `max_click_dist` (that would cancel the click before the release).
+        let ppp = ctx.pixels_per_point();
+        if let Some(stream) = pointer_stream().as_mut() {
+            stream.park((center.x * ppp) as i32, (center.y * ppp) as i32);
+        }
+        *guard = Some((want, seq, true));
+        ctx.request_repaint();
+    } else {
+        // Release frame: the click completes and the request is consumed.
+        raw_input.events.push(egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        *guard = None;
+        CLICK_PENDING.store(false, Ordering::SeqCst);
+        CLICK_DRAINED.fetch_add(1, Ordering::SeqCst);
+    }
+    true
 }
 
 /// Binds the context used to wake the UI thread. First binder wins: a second,
@@ -4037,10 +4319,10 @@ pub fn inject_pointer_events(ctx: &egui::Context, raw_input: &mut egui::RawInput
     }
     // `egui::InputState` takes the pointer position out of the button event
     // itself, so a queued press can never be applied at the wrong point.
-    for (point, pressed) in drain_pointer_buttons(ppp, MAX_QUEUED_POINTER_BUTTONS) {
+    for (point, pressed, button) in drain_pointer_buttons(ppp, MAX_QUEUED_POINTER_BUTTONS) {
         raw_input.events.push(egui::Event::PointerButton {
             pos: point,
-            button: egui::PointerButton::Secondary,
+            button,
             pressed,
             modifiers: egui::Modifiers::NONE,
         });
@@ -5379,15 +5661,16 @@ mod tests {
         assert_eq!(
             drain_pointer_buttons(1.0, 4),
             vec![
-                (egui::pos2(12.0, 34.0), true),
-                (egui::pos2(12.0, 34.0), false),
+                (egui::pos2(12.0, 34.0), true, egui::PointerButton::Secondary),
+                (
+                    egui::pos2(12.0, 34.0),
+                    false,
+                    egui::PointerButton::Secondary
+                ),
             ]
         );
         // Each queued event is consumed exactly once.
-        assert_eq!(
-            drain_pointer_buttons(1.0, 4),
-            Vec::<(egui::Pos2, bool)>::new()
-        );
+        assert!(drain_pointer_buttons(1.0, 4).is_empty());
         disarm_pointer_stream();
         assert!(drain_pointer_buttons(1.0, 4).is_empty());
     }
@@ -5440,6 +5723,93 @@ mod tests {
     }
 
     #[test]
+    fn queue_pointer_button_for_carries_the_chosen_button() {
+        let _guard = pointer_test_guard();
+        disarm_pointer_stream();
+        set_pointer_mode(PointerMode::Synthetic);
+        assert!(queue_pointer_button_for(
+            4,
+            7,
+            true,
+            egui::PointerButton::Primary
+        ));
+        assert!(queue_pointer_button_for(
+            4,
+            7,
+            false,
+            egui::PointerButton::Primary
+        ));
+        assert_eq!(
+            drain_pointer_buttons(1.0, 4),
+            vec![
+                (egui::pos2(4.0, 7.0), true, egui::PointerButton::Primary),
+                (egui::pos2(4.0, 7.0), false, egui::PointerButton::Primary),
+            ]
+        );
+        disarm_pointer_stream();
+    }
+
+    #[test]
+    fn request_named_click_is_inert_until_synthetic_is_armed() {
+        let _guard = pointer_test_guard();
+        disarm_pointer_stream();
+        assert!(!request_named_click("gal"));
+        set_pointer_mode(PointerMode::Os);
+        assert!(
+            !request_named_click("gal"),
+            "OS mode must not arm named clicks"
+        );
+        set_pointer_mode(PointerMode::Synthetic);
+        assert!(request_named_click("gal"));
+        disarm_pointer_stream();
+    }
+
+    #[test]
+    fn drain_named_click_presses_then_releases_across_frames() {
+        let _guard = pointer_test_guard();
+        let ctx = egui::Context::default();
+        disarm_pointer_stream();
+        set_pointer_mode(PointerMode::Synthetic);
+        let rect = egui::Rect::from_min_max(egui::pos2(10.0, 20.0), egui::pos2(40.0, 50.0));
+        assert!(request_named_click("gal"));
+        let before = click_drained();
+        // Press frame.
+        let mut frame = egui::RawInput::default();
+        assert!(drain_named_click("gal", rect, &ctx, &mut frame));
+        assert_eq!(
+            frame.events,
+            vec![
+                egui::Event::PointerMoved(egui::pos2(25.0, 35.0)),
+                egui::Event::PointerButton {
+                    pos: egui::pos2(25.0, 35.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        );
+        assert_eq!(click_drained(), before);
+        // Release frame: the click completes and the counter moves.
+        let mut frame = egui::RawInput::default();
+        assert!(drain_named_click("gal", rect, &ctx, &mut frame));
+        assert_eq!(
+            frame.events,
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(25.0, 35.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        );
+        assert_eq!(click_drained(), before + 1);
+        // The request is consumed: no further drain.
+        let mut frame = egui::RawInput::default();
+        assert!(!drain_named_click("gal", rect, &ctx, &mut frame));
+        assert!(frame.events.is_empty());
+        disarm_pointer_stream();
+    }
+
+    #[test]
     fn right_click_refuses_to_run_without_the_synthetic_feed() {
         let _guard = pointer_test_guard();
         disarm_pointer_stream();
@@ -5453,7 +5823,10 @@ mod tests {
         assert!(right_click(4, 5));
         assert_eq!(
             drain_pointer_buttons(1.0, 4),
-            vec![(egui::pos2(4.0, 5.0), true), (egui::pos2(4.0, 5.0), false),]
+            vec![
+                (egui::pos2(4.0, 5.0), true, egui::PointerButton::Secondary),
+                (egui::pos2(4.0, 5.0), false, egui::PointerButton::Secondary),
+            ]
         );
         disarm_pointer_stream();
     }

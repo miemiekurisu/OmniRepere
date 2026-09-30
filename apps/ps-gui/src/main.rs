@@ -839,6 +839,15 @@ struct App {
     /// view is active. Published on the smoke band so the harness can verify
     /// grid navigation steps one cell per Right/Left and one row per Down/Up.
     gallery_cols: usize,
+    /// Smoke-mode widget zones: name -> last rendered rect in egui points.
+    /// The WinAPI harness clicks them by name through the in-process Primary
+    /// feed (`winapi::request_named_click`), so a "real click" goes through
+    /// egui's actual hit-testing without ever touching the user's mouse.
+    smoke_zones: HashMap<&'static str, egui::Rect>,
+    /// Full Search sort popup on screen right now (band `pop`): reset before
+    /// the combo renders each frame and set while its options are visible, so
+    /// the harness can wait for the popup before clicking an option zone.
+    sort_popup_open: bool,
     /// User-selected result order (doc §16); Quick Search stays Relevance.
     sort_mode: query::SortMode,
     /// Bounded background metadata for non-Relevance sorting.
@@ -2373,6 +2382,8 @@ impl App {
             zq_selected: None,
             gallery: false,
             gallery_cols: 0,
+            smoke_zones: HashMap::new(),
+            sort_popup_open: false,
             sort_mode: query::SortMode::Relevance,
             sortmeta: sortmeta::SortMetaStore::new(),
             hotkey_tx,
@@ -3617,7 +3628,7 @@ impl App {
             );
             format!(
                 "Personal Search · ws{} · g{} n{} q{} · reveal {}/{}ms · exp{} · active {} \
-                 · sel{} hov{} dup{} dwell{} fcs{} rev{}/{} thumb{} drv{} wake{} mnu{} ctx{} cur{} slots{}{} ff{} pw{} gal{} cols{} sim{} simsel{} simn{}",
+                 · sel{} hov{} dup{} dwell{} fcs{} rev{}/{} thumb{} drv{} wake{} mnu{} ctx{} cur{} slots{}{} ff{} pw{} gal{} cols{} sim{} simsel{} simn{} clk{} tf{} sort{} pop{}",
                 if self.workspace == Workspace::FullSearch {
                     'F'
                 } else {
@@ -3664,6 +3675,16 @@ impl App {
                 self.similar
                     .as_ref()
                     .map_or(0, |session| session.rows.len()),
+                winapi::click_drained(),
+                filters::TYPE_FILTERS
+                    .iter()
+                    .position(|candidate| *candidate == self.filters)
+                    .unwrap_or(0),
+                query::SortMode::ALL
+                    .iter()
+                    .position(|candidate| *candidate == self.sort_mode)
+                    .unwrap_or(0),
+                usize::from(self.sort_popup_open),
             )
         } else {
             "Personal Search".to_owned()
@@ -5248,6 +5269,25 @@ impl App {
         );
     }
 
+    /// Records a smoke-mode click zone: the last rendered rect of one named
+    /// widget. A no-op outside smoke runs, so production pays nothing.
+    fn record_zone(&mut self, zone: &'static str, rect: egui::Rect) {
+        if self.smoke_mode {
+            self.smoke_zones.insert(zone, rect);
+        }
+    }
+
+    /// Zone name of a type chip for the smoke harness (scenario CL).
+    fn chip_zone(chip: filters::TypeFilter) -> &'static str {
+        match chip {
+            filters::TypeFilter::All => "chip-all",
+            filters::TypeFilter::Documents => "chip-doc",
+            filters::TypeFilter::Images => "chip-img",
+            filters::TypeFilter::Videos => "chip-vid",
+            filters::TypeFilter::Audio => "chip-aud",
+        }
+    }
+
     fn filter_chips(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             for chip in filters::TYPE_FILTERS {
@@ -5274,11 +5314,11 @@ impl App {
                     ))
                     .selectable(false)
                     .sense(egui::Sense::CLICK);
-                    if ui
+                    let response = ui
                         .add(label)
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    self.record_zone(Self::chip_zone(chip), response.rect);
+                    if response.clicked() {
                         self.set_filter(chip);
                     }
                 });
@@ -5321,13 +5361,15 @@ impl App {
                     .corner_radius(egui::CornerRadius::same(10))
                     .inner_margin(egui::Margin::symmetric(8, 3))
                     .show(ui, |ui| {
-                        ui.add(
-                            egui::Label::new(meta_label)
-                                .selectable(false)
-                                .sense(egui::Sense::CLICK),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
+                        let response = ui
+                            .add(
+                                egui::Label::new(meta_label)
+                                    .selectable(false)
+                                    .sense(egui::Sense::CLICK),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        self.record_zone("chip-meta", response.rect);
+                        response.clicked()
                     })
                     .inner;
                 if meta_opened {
@@ -6268,23 +6310,32 @@ impl App {
                         // doc §16: Full Search 可切换排序；Quick Search 不提供复杂
                         // Sort 控件。排序是视图层选择，候选仍由语义分数决定。
                         if self.similar.is_none() {
-                            egui::ComboBox::from_id_salt("full-sort-mode")
+                            self.sort_popup_open = false;
+                            let sort_response = egui::ComboBox::from_id_salt("full-sort-mode")
                                 .selected_text(self.sort_mode.label())
                                 .width(80.0)
                                 .show_ui(ui, |ui| {
-                                    for mode in query::SortMode::ALL {
-                                        if ui
-                                            .selectable_label(self.sort_mode == mode, mode.label())
-                                            .clicked()
-                                        {
-                                            self.set_sort_mode(mode);
+                                    self.sort_popup_open = true;
+                                    const SORT_ZONES: [&str; 5] =
+                                        ["sort-0", "sort-1", "sort-2", "sort-3", "sort-4"];
+                                    for (index, mode) in query::SortMode::ALL.iter().enumerate() {
+                                        let response = ui.selectable_label(
+                                            self.sort_mode == *mode,
+                                            mode.label(),
+                                        );
+                                        self.record_zone(SORT_ZONES[index], response.rect);
+                                        if response.clicked() {
+                                            self.set_sort_mode(*mode);
                                         }
                                     }
                                 });
+                            self.record_zone("sort", sort_response.response.rect);
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let list = ui.selectable_label(!self.gallery, "列表");
                             let gallery = ui.selectable_label(self.gallery, "画廊");
+                            self.record_zone("list", list.rect);
+                            self.record_zone("gal", gallery.rect);
                             if gallery.clicked() {
                                 self.gallery = true;
                                 let changed = self.window_state.set_gallery(true);
@@ -8170,6 +8221,15 @@ impl eframe::App for App {
             return;
         }
         winapi::inject_pointer_events(ctx, raw_input);
+        // Scenario CL: drain one armed named click at the recorded widget
+        // rect, so the click lands on the widget egui actually renders.
+        if self.smoke_mode {
+            for (zone, rect) in &self.smoke_zones {
+                if winapi::drain_named_click(zone, *rect, ctx, raw_input) {
+                    break;
+                }
+            }
+        }
     }
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
