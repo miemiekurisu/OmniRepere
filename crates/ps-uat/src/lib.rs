@@ -59,9 +59,27 @@ impl Drop for Daemons {
 }
 
 fn bin_dir() -> PathBuf {
-    std::env::var_os("PS_UAT_BIN_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/release"))
+    if let Some(dir) = std::env::var_os("PS_UAT_BIN_DIR") {
+        return PathBuf::from(dir);
+    }
+    // The repo's `.cargo/config.toml` moves the target dir under `_tmp`; the
+    // default `target/release` is probed too so the gate also works on a
+    // stock checkout. `CARGO_TARGET_DIR` (shell-set) wins over both.
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR") {
+        candidates.push(PathBuf::from(dir).join("release"));
+    }
+    candidates.push(repo.join("target/release"));
+    candidates.push(repo.join("_tmp/target/release"));
+    let suffix = if cfg!(windows) { ".exe" } else { "" };
+    candidates
+        .into_iter()
+        .find(|dir| {
+            dir.join(format!("personal-indexd{suffix}")).exists()
+                && dir.join(format!("personal-queryd{suffix}")).exists()
+        })
+        .unwrap_or_else(|| repo.join("target/release"))
 }
 
 fn exe(dir: &Path, name: &str) -> PathBuf {
