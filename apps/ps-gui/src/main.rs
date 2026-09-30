@@ -835,6 +835,10 @@ struct App {
     /// Full Search results view: `true` = rules grid (doc §23.2), `false` =
     /// the default list. Launcher always stays in list view.
     gallery: bool,
+    /// Gallery columns of the last painted grid (doc §23.2); 0 while the list
+    /// view is active. Published on the smoke band so the harness can verify
+    /// grid navigation steps one cell per Right/Left and one row per Down/Up.
+    gallery_cols: usize,
     /// User-selected result order (doc §16); Quick Search stays Relevance.
     sort_mode: query::SortMode,
     /// Bounded background metadata for non-Relevance sorting.
@@ -2300,6 +2304,7 @@ impl App {
             pending_add_to_new: None,
             zq_selected: None,
             gallery: false,
+            gallery_cols: 0,
             sort_mode: query::SortMode::Relevance,
             sortmeta: sortmeta::SortMetaStore::new(),
             hotkey_tx,
@@ -3532,7 +3537,7 @@ impl App {
             );
             format!(
                 "Personal Search · ws{} · g{} n{} q{} · reveal {}/{}ms · exp{} · active {} \
-                 · sel{} hov{} dup{} dwell{} fcs{} rev{}/{} thumb{} drv{} wake{} mnu{} ctx{} cur{} slots{}{} ff{} pw{}",
+                 · sel{} hov{} dup{} dwell{} fcs{} rev{}/{} thumb{} drv{} wake{} mnu{} ctx{} cur{} slots{}{} ff{} pw{} gal{} cols{}",
                 if self.workspace == Workspace::FullSearch {
                     'F'
                 } else {
@@ -3569,6 +3574,8 @@ impl App {
                     .map_or_else(String::new, |err| format!(" rev!{err}")),
                 Self::diag_slot(self.search_first_frame_ms),
                 worst_pass,
+                usize::from(self.gallery),
+                self.gallery_cols,
             )
         } else {
             "Personal Search".to_owned()
@@ -4923,6 +4930,19 @@ impl App {
                 }
                 return;
             }
+            // Scenario GL harness: mirrors the 画廊/列表 click handler (the
+            // harness cannot click the toggle without a real pointer,
+            // FRAMEWORK_NOTES #8), so the smoke-mode F12 flips the gallery
+            // exactly the way the selectable_label would.
+            if ui.input(|i| i.key_pressed(egui::Key::F12)) {
+                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F12));
+                self.gallery = !self.gallery;
+                let changed = self.window_state.set_gallery(self.gallery);
+                self.window_state_dirty |= changed;
+                self.scroll_target_row = None;
+                self.egui_ctx.request_repaint();
+                return;
+            }
         }
 
         // Result navigation (Spotlight model: arrows stay out of the text
@@ -4930,8 +4950,12 @@ impl App {
         if !self.runner.is_empty() {
             if self.gallery {
                 // Gallery grid (doc §23.2): Right/Down step forward, Left/Up
-                // step back; vertical arrows move a full row.
-                let cols = gallery_cols_for(ui.available_width());
+                // step back; vertical arrows move a full row. The step must
+                // match the *rendered* grid: `gallery_rows` lays the cells out
+                // in the left results column, while `ui.available_width()` here
+                // is the whole window - recomputing from it produced a 6-cell
+                // row step on a 3-column grid (caught by smoke scenario GL).
+                let cols = self.gallery_cols.max(1);
                 if ui.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
                     ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight));
                     self.active.note_key_select();
@@ -5746,6 +5770,7 @@ impl App {
             return;
         }
         let cols = gallery_cols_for(ui.available_width());
+        self.gallery_cols = cols;
         let cell_w = (ui.available_width() - GALLERY_GAP * (cols as f32 - 1.0)) / cols as f32;
         let cell_h = GALLERY_IMG_H + GALLERY_TEXT_H;
         let stride = cell_h + GALLERY_GAP;

@@ -51,7 +51,7 @@ use windows_sys::Win32::UI::Input::Ime::{
     GCS_RESULTSTR, ImmGetContext, ImmReleaseContext, ImmSetCompositionStringW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    SetFocus, VK_BACK, VK_DOWN, VK_ESCAPE, VK_F9, VK_F10, VK_F11, VK_LEFT, VK_RIGHT, VK_UP,
+    SetFocus, VK_BACK, VK_DOWN, VK_ESCAPE, VK_F9, VK_F10, VK_F11, VK_F12, VK_LEFT, VK_RIGHT, VK_UP,
     VkKeyScanW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -587,6 +587,9 @@ fn run(queries: &[&str], dup_query: &str) {
     // it runs before W because it ends settled in the launcher with a row-rich
     // set, which is exactly the state W is supposed to measure.
     board.record("G", scenario_full_search(hwnd, &onscreen));
+    // Scenario GL (doc §23.2 / 场景 C): the Full Search Gallery grid toggle
+    // and its rules-grid arrow navigation.
+    board.record("GL", scenario_full_gallery(hwnd, &onscreen));
     // Scenario W runs here: the launcher is visible with results on screen and
     // the pointer scenarios are over, which is exactly the state a user leaves
     // it in - so this is where an idle repaint loop would show up.
@@ -3268,6 +3271,74 @@ fn scenario_full_search(hwnd: HWND, query: &str) -> Outcome {
         ("returned-to-box-only", boxed),
     ];
     budget_verdict("G", &checks)
+}
+
+/// Scenario GL (doc §23.2 / 场景 C): Full Search's Gallery is a rules grid.
+/// The smoke-mode F12 mirrors the 画廊/列表 click handler, the band reports the
+/// gallery flag and the grid's own column count, and arrow keys must step the
+/// selection one cell per Right/Left and one full row per Down/Up. Ends back
+/// in the launcher so later scenarios keep their precondition.
+fn scenario_full_gallery(hwnd: HWND, query: &str) -> Outcome {
+    press_key(hwnd, VK_F10);
+    let landed = wait_band(hwnd, BAND_TIMEOUT, |title| {
+        band_workspace(title).filter(|full| *full).map(|_| ())
+    });
+    if landed.is_none() {
+        println!(
+            "PS_GUI_WINAPI_SMOKE GL SKIP: Full Search never engaged; title={}",
+            read_title(hwnd)
+        );
+        return Outcome::Skip;
+    }
+    // Ensure a row-rich query is on screen in the full workspace.
+    let _ = clear_search(hwnd);
+    type_into(hwnd, query);
+    if !wait_results(hwnd, query) {
+        println!("PS_GUI_WINAPI_SMOKE GL FAIL: no results in Full Search for {query}");
+        return Outcome::Fail;
+    }
+    let (_g, n) = parse_diag(&read_title(hwnd)).unwrap_or((0, 0));
+    // Toggle Gallery on and read the app-published column count.
+    press_key(hwnd, VK_F12);
+    let on = wait_band(hwnd, BAND_TIMEOUT, |title| {
+        band_usize(title, "gal").filter(|v| *v == 1).map(|_| ())
+    });
+    let cols = band_usize(&read_title(hwnd), "cols");
+    let cols_ok = on.is_some() && cols.is_some_and(|cols| cols >= 2);
+    // Grid navigation: Right steps one cell, Down steps one full row. The
+    // step must be exactly the grid's own column count, so a stale or wrong
+    // column count cannot masquerade as correct navigation.
+    let base = band_slot(&read_title(hwnd), "sel").unwrap_or(0);
+    press_key(hwnd, VK_RIGHT);
+    std::thread::sleep(MOVE_SETTLE);
+    let right = band_slot(&read_title(hwnd), "sel");
+    press_key(hwnd, VK_DOWN);
+    std::thread::sleep(MOVE_SETTLE);
+    let down = band_slot(&read_title(hwnd), "sel");
+    let step = cols.unwrap_or(0);
+    let nav_ok = on.is_some() && right == Some(base + 1) && down == Some(base + 1 + step);
+    // Toggle back off and confirm the flag.
+    press_key(hwnd, VK_F12);
+    let off = wait_band(hwnd, BAND_TIMEOUT, |title| {
+        band_usize(title, "gal").filter(|v| *v == 0).map(|_| ())
+    });
+    // Back to the launcher (borderless box) for the scenarios that follow.
+    press_key(hwnd, VK_F11);
+    let _ = wait_band(hwnd, BAND_TIMEOUT, |title| {
+        band_workspace(title).filter(|full| !*full).map(|_| ())
+    });
+    println!(
+        "PS_GUI_WINAPI_SMOKE GL rows={n} gal_on={} cols={cols:?} right={right:?} down={down:?} step={step} gal_off={}",
+        on.is_some(),
+        off.is_some()
+    );
+    let checks: [(&str, bool); 4] = [
+        ("gallery-toggled-on", on.is_some()),
+        ("grid-columns-are-a-grid", cols_ok),
+        ("grid-arrow-navigation", nav_ok),
+        ("gallery-toggled-off", off.is_some()),
+    ];
+    budget_verdict("GL", &checks)
 }
 
 /// Scenario U (doc §82 / 场景 U): prove the whole native Shell chain really
