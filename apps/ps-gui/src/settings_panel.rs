@@ -77,6 +77,10 @@ pub struct Panel {
     picker_note: String,
     picker_note_for: Option<super::picker::Purpose>,
     pick_busy: bool,
+    /// Live monitor list for the launcher-position picker: (physical key,
+    /// display label). Empty on platforms without monitor enumeration, which
+    /// hides every option except "follow the pointer".
+    launcher_monitors: Vec<(String, String)>,
     cmd_tx: mpsc::SyncSender<Cmd>,
 }
 
@@ -93,6 +97,7 @@ impl Panel {
             picker_note: String::new(),
             picker_note_for: None,
             pick_busy: false,
+            launcher_monitors: Vec::new(),
             cmd_tx,
         }
     }
@@ -108,10 +113,11 @@ impl Panel {
         applied: &crate::settings::GuiSettings,
         hover_effective: String,
         rules: Vec<RuleLine>,
+        launcher_monitors: Vec<(String, String)>,
     ) {
         self.open = true;
         self.hotkey_capture = false;
-        self.sync_from_app(applied, hover_effective, rules);
+        self.sync_from_app(applied, hover_effective, rules, launcher_monitors);
     }
 
     /// Refreshes the editable draft and display-only sections from applied
@@ -121,10 +127,12 @@ impl Panel {
         applied: &crate::settings::GuiSettings,
         hover_effective: String,
         rules: Vec<RuleLine>,
+        launcher_monitors: Vec<(String, String)>,
     ) {
         self.draft = applied.clone();
         self.hover_effective = hover_effective;
         self.rules = rules;
+        self.launcher_monitors = launcher_monitors;
     }
 
     /// Clone of the current edit draft (what a Save should commit).
@@ -354,6 +362,44 @@ impl Panel {
                 crate::settings::TerminalPref::from_parts(&kind, self.draft.terminal.command());
             super::views::hint_label(ui, &self.draft.terminal.label(), true);
             ui.separator();
+            ui.label("搜索框位置");
+            let mut chosen = match &self.draft.launcher {
+                crate::settings::LauncherPlacement::FollowPointer => 0usize,
+                crate::settings::LauncherPlacement::Screen(key) => self
+                    .launcher_monitors
+                    .iter()
+                    .position(|(candidate, _)| candidate == key)
+                    .map(|index| index + 1)
+                    .unwrap_or(0),
+            };
+            let selected_text = if chosen == 0 {
+                "跟随鼠标（默认）".to_owned()
+            } else {
+                self.launcher_monitors
+                    .get(chosen - 1)
+                    .map(|(_, label)| label.clone())
+                    .unwrap_or_else(|| "跟随鼠标（默认）".to_owned())
+            };
+            egui::ComboBox::from_id_salt("launcher-placement")
+                .selected_text(selected_text)
+                .width(360.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut chosen, 0usize, "跟随鼠标（默认）");
+                    for (index, (_, label)) in self.launcher_monitors.iter().enumerate() {
+                        ui.selectable_value(&mut chosen, index + 1, label);
+                    }
+                });
+            if chosen == 0 {
+                self.draft.launcher = crate::settings::LauncherPlacement::FollowPointer;
+            } else if let Some((key, _)) = self.launcher_monitors.get(chosen - 1) {
+                self.draft.launcher = crate::settings::LauncherPlacement::Screen(key.clone());
+            }
+            super::views::hint_label(
+                ui,
+                "默认在鼠标所在屏幕正中间；固定到某块屏幕后记住该位置（多屏/横竖屏自动适配）",
+                true,
+            );
+            ui.separator();
             ui.horizontal(|ui| {
                 if ui.button("探测系统右键菜单项 (S82)").clicked() {
                     probe = true;
@@ -467,6 +513,7 @@ mod tests {
             onboarding_done: true,
             terminal: crate::settings::TerminalPref::SystemDefault,
             exclude_dirs: vec!["E:\\one".to_owned()],
+            launcher: crate::settings::LauncherPlacement::FollowPointer,
         };
         panel.open_from_app(
             &applied,
@@ -475,12 +522,15 @@ mod tests {
                 text: "E:\\one".to_owned(),
                 covered: true,
             }],
+            vec![("0,0,1,1".to_owned(), "屏幕 1".to_owned())],
         );
         assert!(panel.is_open());
         assert_eq!(panel.draft_clone(), applied);
         assert_eq!(panel.hover_effective, "500ms");
         assert_eq!(panel.rules.len(), 1);
         assert!(panel.rules[0].covered);
+        assert_eq!(panel.launcher_monitors.len(), 1);
+        assert_eq!(panel.launcher_monitors[0].1, "屏幕 1");
     }
 
     #[test]
@@ -488,9 +538,28 @@ mod tests {
         let (mut panel, _rx) = panel_and_rx();
         panel.set_hotkey_note("已启用 ctrl+alt+space".to_owned());
         let applied = crate::settings::GuiSettings::default();
-        panel.sync_from_app(&applied, "关闭".to_owned(), Vec::new());
+        panel.sync_from_app(&applied, "关闭".to_owned(), Vec::new(), Vec::new());
         assert_eq!(panel.draft_clone(), applied);
         assert_eq!(panel.hotkey_note, "已启用 ctrl+alt+space");
+    }
+
+    #[test]
+    fn sync_from_app_keeps_launcher_screen_draft_when_monitor_still_live() {
+        let (mut panel, _rx) = panel_and_rx();
+        let applied = crate::settings::GuiSettings {
+            launcher: crate::settings::LauncherPlacement::Screen("0,0,1920,1080".to_owned()),
+            ..crate::settings::GuiSettings::default()
+        };
+        panel.sync_from_app(
+            &applied,
+            "关闭".to_owned(),
+            Vec::new(),
+            vec![
+                ("0,0,1920,1080".to_owned(), "屏幕 1".to_owned()),
+                ("-1440,-640,-288,1378".to_owned(), "屏幕 2".to_owned()),
+            ],
+        );
+        assert_eq!(panel.draft_clone(), applied);
     }
 
     #[test]

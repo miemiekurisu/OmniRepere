@@ -3210,12 +3210,15 @@ impl App {
                 .send_viewport_cmd(egui::ViewportCommand::WindowLevel(
                     egui::WindowLevel::AlwaysOnTop,
                 ));
-            if self.launcher_pos.is_none() {
-                self.launcher_pos = self.compute_launcher_position();
-                if let Some(pos) = self.launcher_pos {
-                    self.egui_ctx
-                        .send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
-                }
+            // Re-evaluate the home screen on EVERY summon: the floating box
+            // follows the pointer across monitors (SS position; a one-shot
+            // memo here froze the launcher on its first screen). A pinned
+            // screen from Settings resolves to the same position each time,
+            // so the box only moves when the user's placement changed.
+            self.launcher_pos = self.launcher_placement_position();
+            if let Some(pos) = self.launcher_pos {
+                self.egui_ctx
+                    .send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
             }
         }
         self.egui_ctx
@@ -3339,7 +3342,7 @@ impl App {
     fn drive_launcher_geometry(&mut self, ctx: &egui::Context) -> bool {
         let now_ms = (ctx.input(|i| i.time) * 1000.0) as u64;
         if self.launcher_pos.is_none() {
-            self.launcher_pos = self.compute_launcher_position();
+            self.launcher_pos = self.launcher_placement_position();
             if let Some(pos) = self.launcher_pos {
                 self.egui_ctx
                     .send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
@@ -3401,11 +3404,6 @@ impl App {
         false
     }
 
-    /// Launcher outer position: anchored to the system cursor — horizontally
-    /// centred on the pointer, a small gap below it, clamped to the monitor
-    /// work-area (SS: the floating box appears where the mouse / focused
-    /// program is, like Listary/PowerToys Run). Windows reads the real cursor
-    /// and monitor work-area; other platforms fall back to None (OS default).
     /// Centred position (logical points, primary-monitor space) for the
     /// Settings window. Falls back to None (OS default placement) when the
     /// work area cannot be measured.
@@ -3424,25 +3422,41 @@ impl App {
         None
     }
 
-    fn compute_launcher_position(&self) -> Option<egui::Pos2> {
+    /// Launcher outer position: centred on the target monitor's work area in
+    /// logical points. The target is the Settings-pinned screen when set,
+    /// otherwise the monitor under the pointer, then the foreground window's
+    /// monitor, then the primary (SS: the box opens where the mouse is, like
+    /// Listary/PowerToys Run; user ruling 2026-09-30: multi-monitor default =
+    /// centre of the pointer's screen, portrait/landscape aware). Non-Windows
+    /// platforms let the OS place it.
+    fn launcher_placement_position(&self) -> Option<egui::Pos2> {
         #[cfg(windows)]
         {
+            let work = self.launcher_work_area()?;
             let floor_h = launcher::clamp_height(launcher::target_height(false, 0));
-            // Default home for the floating box is the middle of the screen it
-            // is summoned on (monitor under the cursor; PRIMARY fallback when
-            // the cursor cannot be read). Both work areas are logical points
-            // already divided by their monitor scale, so mixed-DPI setups
-            // cannot shift the result (SS: multi-window, measure per monitor).
-            let work = winapi::cursor_workarea_and_pos()
-                .map(|(work, _cursor)| work)
-                .or_else(winapi::primary_workarea)?;
-            let (x, y) = launcher::center_on_work(work, launcher::LAUNCHER_W, floor_h)?;
+            let (x, y) = launcher::center_or_clamp_on_work(work, launcher::LAUNCHER_W, floor_h);
             Some(egui::pos2(x, y))
         }
         #[cfg(not(windows))]
         {
             None
         }
+    }
+
+    /// Target monitor work area for the launcher (Windows). A pinned screen
+    /// that is still attached wins; a stale key (monitor unplugged) or the
+    /// default follows the pointer, then the foreground window, then primary.
+    #[cfg(windows)]
+    fn launcher_work_area(&self) -> Option<crate::launcher::WorkRect> {
+        if let crate::settings::LauncherPlacement::Screen(key) = &self.settings.launcher {
+            if let Some(work) = winapi::workarea_by_physical_key(key) {
+                return Some(work);
+            }
+        }
+        winapi::cursor_workarea_and_pos()
+            .map(|(work, _)| work)
+            .or_else(winapi::foreground_monitor_workarea)
+            .or_else(winapi::primary_workarea)
     }
 
     fn logic_inner(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -4278,6 +4292,7 @@ impl App {
                 &self.settings,
                 self.hover_effective_label(),
                 self.exclusion_rule_lines(),
+                self.launcher_monitor_labels(),
             );
         self.wake_settings_viewport();
         note_repaint_arm();
@@ -4294,7 +4309,39 @@ impl App {
                 &self.settings,
                 self.hover_effective_label(),
                 self.exclusion_rule_lines(),
+                self.launcher_monitor_labels(),
             );
+    }
+
+    /// Live monitor list for the launcher-position picker: (physical key,
+    /// display label). The label carries resolution, orientation and the
+    /// primary marker so a vertical (portrait) screen is unambiguous.
+    #[cfg(windows)]
+    fn launcher_monitor_labels(&self) -> Vec<(String, String)> {
+        winapi::enum_monitors()
+            .into_iter()
+            .enumerate()
+            .map(|(index, mon)| {
+                let width = mon.physical.2 - mon.physical.0;
+                let height = mon.physical.3 - mon.physical.1;
+                let orientation = if width >= height { "横屏" } else { "竖屏" };
+                let primary = if mon.primary { " · 主屏" } else { "" };
+                (
+                    winapi::physical_key(&mon),
+                    format!(
+                        "屏幕 {} · {width}×{height} · {orientation}{primary}",
+                        index + 1
+                    ),
+                )
+            })
+            .collect()
+    }
+
+    /// No monitor enumeration outside Windows: the picker only offers the
+    /// default "follow the pointer" option.
+    #[cfg(not(windows))]
+    fn launcher_monitor_labels(&self) -> Vec<(String, String)> {
+        Vec::new()
     }
 
     /// Display-only "当前生效" duplicate hover dwell label.

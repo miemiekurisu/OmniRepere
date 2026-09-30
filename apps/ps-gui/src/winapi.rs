@@ -541,6 +541,12 @@ fn run(queries: &[&str], dup_query: &str) {
     // Scenario O: borderless + box-only sized, measured by the OS itself.
     board.record("geom", Outcome::Pass);
 
+    // Scenario POS (SS position, user ruling 2026-09-30): the floating box
+    // must open centred on the monitor under the pointer. Regression guard
+    // for the once-cached launcher position that froze the box on its first
+    // screen, and for wrong-monitor picks on multi-monitor layouts.
+    board.record("POS", check_launcher_position(hwnd));
+
     // --- Drive the search scenarios through our own message queue. ---
     // SAFETY: SetFocus only changes focus within this process's UI; we skip
     // it when the window is not foreground to never steal the user's focus.
@@ -622,6 +628,44 @@ fn run(queries: &[&str], dup_query: &str) {
     let hidden = scenario_hidden_idle(hwnd);
     board.record("T", hidden);
     finish(&board);
+}
+
+/// Scenario POS: compares the launcher window centre with the cursor
+/// monitor's work-area centre, both in logical points (the window rect is
+/// divided by its own DPI, the work area arrives pre-divided). Tolerance
+/// covers DPI rounding; a frozen or wrong-screen placement shows up as a
+/// large dx/dy instead of a silent geometry pass.
+fn check_launcher_position(hwnd: HWND) -> Outcome {
+    let mut rect = std::mem::MaybeUninit::zeroed();
+    // SAFETY: GetWindowRect writes the RECT on success; checked below.
+    if unsafe { GetWindowRect(hwnd, rect.as_mut_ptr()) } == 0 {
+        println!("PS_GUI_WINAPI_SMOKE POS SKIP: window rect unreadable");
+        return Outcome::Skip;
+    }
+    let r = unsafe { rect.assume_init() };
+    // SAFETY: GetDpiForWindow needs only a valid HWND we already hold.
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    let scale = (dpi as f32 / 96.0).max(0.1);
+    let cx = ((r.left + r.right) as f32 * 0.5) / scale;
+    let cy = ((r.top + r.bottom) as f32 * 0.5) / scale;
+    let Some((work, _cursor)) = cursor_workarea_and_pos() else {
+        println!("PS_GUI_WINAPI_SMOKE POS SKIP: cursor work area unreadable");
+        return Outcome::Skip;
+    };
+    let want_x = work.left as f32 + work.width as f32 * 0.5;
+    let want_y = work.top as f32 + work.height as f32 * 0.5;
+    let dx = (cx - want_x).abs();
+    let dy = (cy - want_y).abs();
+    println!(
+        "PS_GUI_WINAPI_SMOKE POS rect=({},{},{},{}) center=({cx:.0},{cy:.0}) want=({want_x:.0},{want_y:.0}) dx={dx:.0} dy={dy:.0} scale={scale:.2}",
+        r.left, r.top, r.right, r.bottom
+    );
+    if dx > 48.0 || dy > 48.0 {
+        println!("PS_GUI_WINAPI_SMOKE POS FAIL: launcher not centred on the pointer's monitor");
+        Outcome::Fail
+    } else {
+        Outcome::Pass
+    }
 }
 
 /// Polls the band until its `q` slot reads exactly `query`, i.e. the typed text
@@ -2606,6 +2650,175 @@ pub fn primary_workarea() -> Option<crate::launcher::WorkRect> {
         width: ((mi.rcWork.right - mi.rcWork.left) as f32 / scale).round() as i32,
         height: ((mi.rcWork.bottom - mi.rcWork.top) as f32 / scale).round() as i32,
     })
+}
+
+/// Logical work area + effective scale of one monitor handle. `None` when
+/// the handle is invalid or its info cannot be read.
+fn monitor_metrics(mon: isize) -> Option<(crate::launcher::WorkRect, f32)> {
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        rcMonitor: RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
+        rcWork: RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
+        dwFlags: 0,
+    };
+    // SAFETY: GetMonitorInfoW fills the struct when cbSize is correct.
+    if unsafe { GetMonitorInfoW(mon as _, &mut mi) } == 0 {
+        return None;
+    }
+    let mut dpi_x = 0u32;
+    let mut dpi_y = 0u32;
+    // SAFETY: GetDpiForMonitor writes both dpi values on success (HRESULT >= 0).
+    let hr = unsafe { GetDpiForMonitor(mon as _, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+    let dpi = if hr >= 0 && dpi_x != 0 && dpi_y != 0 {
+        dpi_x
+    } else {
+        96
+    };
+    let scale = dpi as f32 / 96.0;
+    let work = crate::launcher::WorkRect {
+        left: (mi.rcWork.left as f32 / scale).round() as i32,
+        top: (mi.rcWork.top as f32 / scale).round() as i32,
+        width: ((mi.rcWork.right - mi.rcWork.left) as f32 / scale).round() as i32,
+        height: ((mi.rcWork.bottom - mi.rcWork.top) as f32 / scale).round() as i32,
+    };
+    Some((work, scale))
+}
+
+/// One enumerated monitor in the virtual desktop.
+#[derive(Debug, Clone, Copy)]
+pub struct MonitorInfo {
+    /// Physical bounds of the monitor (`rcMonitor`). This is the identity
+    /// key used for a pinned launcher screen: stable across enumeration
+    /// order and scale changes, unlike an ordinal.
+    pub physical: (i32, i32, i32, i32),
+    /// Work area in logical points (already divided by this monitor's scale).
+    pub logical: crate::launcher::WorkRect,
+    /// True for the primary monitor.
+    pub primary: bool,
+}
+
+unsafe extern "system" fn enum_mon_cb(
+    mon: windows_sys::Win32::Graphics::Gdi::HMONITOR,
+    _hdc: windows_sys::Win32::Graphics::Gdi::HDC,
+    _rect: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+    // SAFETY: EnumDisplayMonitors hands back the exact context pointer the
+    // caller passed (`&mut Vec<MonitorInfo>`), valid for this callback call.
+    let out = unsafe { &mut *(lparam as *mut Vec<MonitorInfo>) };
+    if let Some((logical, _scale)) = monitor_metrics(mon as isize) {
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            rcMonitor: RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            rcWork: RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            dwFlags: 0,
+        };
+        // SAFETY: the callback only runs for a valid handle handed to us by
+        // EnumDisplayMonitors; GetMonitorInfoW fills the struct.
+        if unsafe { GetMonitorInfoW(mon, &mut mi) } != 0 {
+            out.push(MonitorInfo {
+                physical: (
+                    mi.rcMonitor.left,
+                    mi.rcMonitor.top,
+                    mi.rcMonitor.right,
+                    mi.rcMonitor.bottom,
+                ),
+                logical,
+                primary: mi.dwFlags & 1 != 0, // MONITORINFOF_PRIMARY
+            });
+        }
+    }
+    TRUE
+}
+
+/// Every monitor, sorted by logical (left, top) so the Settings picker
+/// ordinal is deterministic for a given layout.
+pub fn enum_monitors() -> Vec<MonitorInfo> {
+    use windows_sys::Win32::Graphics::Gdi::EnumDisplayMonitors;
+    let mut out: Vec<MonitorInfo> = Vec::new();
+    // SAFETY: EnumDisplayMonitors calls our callback with valid handles and
+    // the context pointer we hand it; the callback only reads monitor info.
+    unsafe {
+        EnumDisplayMonitors(
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            Some(enum_mon_cb),
+            &mut out as *mut Vec<MonitorInfo> as isize,
+        );
+    }
+    out.sort_by_key(|mon| (mon.logical.top, mon.logical.left));
+    out
+}
+
+/// Work area of the monitor under the foreground window (the fallback when
+/// the pointer's monitor cannot be read). None when there is no foreground
+/// window or its monitor cannot be measured.
+pub fn foreground_monitor_workarea() -> Option<crate::launcher::WorkRect> {
+    use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    // SAFETY: GetForegroundWindow returns the foreground hwnd or null.
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_null() {
+        return None;
+    }
+    // SAFETY: MonitorFromWindow takes the hwnd by value; null handled above.
+    let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    if mon.is_null() {
+        return None;
+    }
+    monitor_metrics(mon as isize).map(|(work, _)| work)
+}
+
+/// Canonical identity of a monitor's physical bounds ("L,T,R,B"); this is
+/// the persisted key of a pinned launcher screen.
+#[must_use]
+pub fn physical_key(mon: &MonitorInfo) -> String {
+    format!(
+        "{},{},{},{}",
+        mon.physical.0, mon.physical.1, mon.physical.2, mon.physical.3
+    )
+}
+
+/// Resolves a persisted physical key to the live monitor work area, or None
+/// when the monitor is gone (the caller then falls back to the pointer).
+pub fn workarea_by_physical_key(key: &str) -> Option<crate::launcher::WorkRect> {
+    let parts: Vec<&str> = key.split(',').collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    let rect = (
+        parts[0].parse::<i32>().ok()?,
+        parts[1].parse::<i32>().ok()?,
+        parts[2].parse::<i32>().ok()?,
+        parts[3].parse::<i32>().ok()?,
+    );
+    enum_monitors()
+        .into_iter()
+        .find(|mon| mon.physical == rect)
+        .map(|mon| mon.logical)
 }
 
 /// Set when the floating search box is in launcher mode: the undecorated

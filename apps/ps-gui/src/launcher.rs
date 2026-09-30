@@ -217,6 +217,39 @@ pub fn center_on_work(work: WorkRect, win_w: f32, win_h: f32) -> Option<(f32, f3
     Some((x.round(), y.round()))
 }
 
+/// Centres the window inside the work area when it fits; when the window is
+/// LARGER than the work area on one axis (a narrow portrait monitor at high
+/// DPI can be narrower than the 760 dp launcher), pins that axis to the work
+/// edge instead of returning None like [`center_on_work`]. The window then
+/// stays as much on-screen as its size allows instead of falling back to the
+/// OS default placement (SS position on mixed portrait/landscape layouts).
+/// Same logical-point coordinate space as [`center_on_work`].
+#[must_use]
+pub fn center_or_clamp_on_work(work: WorkRect, win_w: f32, win_h: f32) -> (f32, f32) {
+    if work.width <= 0 || work.height <= 0 {
+        return (0.0, 0.0);
+    }
+    let win_w = win_w.max(0.0);
+    let win_h = win_h.max(0.0);
+    let x = if win_w >= work.width as f32 {
+        work.left as f32
+    } else {
+        (work.left as f32 + (work.width as f32 - win_w) * 0.5).clamp(
+            work.left as f32,
+            work.left as f32 + work.width as f32 - win_w,
+        )
+    };
+    let y = if win_h >= work.height as f32 {
+        work.top as f32
+    } else {
+        (work.top as f32 + (work.height as f32 - win_h) * 0.5).clamp(
+            work.top as f32,
+            work.top as f32 + work.height as f32 - win_h,
+        )
+    };
+    (x.round(), y.round())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -480,5 +513,56 @@ mod tests {
             height: 40,
         };
         assert!(center_on_work(short, 760.0, 72.0).is_none());
+    }
+
+    #[test]
+    fn center_or_clamp_centres_a_fitting_window() {
+        let work = WorkRect {
+            left: 0,
+            top: 0,
+            width: 1000,
+            height: 800,
+        };
+        let (x, y) = center_or_clamp_on_work(work, 760.0, 72.0);
+        assert_eq!((x, y), (120.0, 364.0));
+    }
+
+    #[test]
+    fn center_or_clamp_pins_a_narrow_portrait_work_area() {
+        // 720 dp portrait work area is narrower than the 760 dp launcher:
+        // the x axis pins to the work edge, y still centres.
+        let work = WorkRect {
+            left: 100,
+            top: 40,
+            width: 720,
+            height: 1800,
+        };
+        let (x, y) = center_or_clamp_on_work(work, 760.0, 72.0);
+        assert_eq!((x, y), (100.0, 904.0));
+    }
+
+    #[test]
+    fn center_or_clamp_pins_a_shallow_landscape_work_area() {
+        // A landscape monitor too short for the expanded launcher pins y.
+        let work = WorkRect {
+            left: -1440,
+            top: -640,
+            width: 1152,
+            height: 500,
+        };
+        let (x, y) = center_or_clamp_on_work(work, 760.0, 620.0);
+        assert_eq!((x, y), (-1244.0, -640.0));
+    }
+
+    #[test]
+    fn center_or_clamp_keeps_negative_monitor_offsets() {
+        let work = WorkRect {
+            left: -1440,
+            top: -640,
+            width: 1152,
+            height: 2018,
+        };
+        let (x, y) = center_or_clamp_on_work(work, 760.0, 72.0);
+        assert_eq!((x, y), (-1244.0, 333.0));
     }
 }

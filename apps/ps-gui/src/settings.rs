@@ -82,6 +82,36 @@ impl TerminalPref {
     }
 }
 
+/// Where the floating search box opens (SS position). [`Self::FollowPointer`]
+/// is the default: the monitor under the mouse, falling back to the
+/// foreground window's monitor, then the primary. [`Self::Screen`] pins the
+/// box to one monitor by its physical-bounds key (see `winapi::physical_key`);
+/// a stale key (monitor unplugged) degrades back to [`Self::FollowPointer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LauncherPlacement {
+    FollowPointer,
+    Screen(String),
+}
+
+impl LauncherPlacement {
+    /// Stable on-disk form: "" = follow the pointer, "screen:<key>" = pinned.
+    pub fn to_storage(&self) -> String {
+        match self {
+            Self::FollowPointer => String::new(),
+            Self::Screen(key) => format!("screen:{key}"),
+        }
+    }
+
+    /// Parses the on-disk form; unknown values fall back to FollowPointer so
+    /// a future extension cannot brick the GUI (S29 "no crash on bad settings").
+    pub fn from_storage(raw: &str) -> Self {
+        match raw.strip_prefix("screen:") {
+            Some(key) if !key.is_empty() => Self::Screen(key.to_owned()),
+            _ => Self::FollowPointer,
+        }
+    }
+}
+
 /// On-disk shape. `#[serde(default)]` makes every field optional so partial
 /// or forward-compatible files still load.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,6 +132,7 @@ struct SettingsFile {
     terminal_kind: String,
     terminal_command: String,
     exclude_dirs: Vec<String>,
+    launcher_screen: String,
 }
 
 impl Default for SettingsFile {
@@ -116,6 +147,7 @@ impl Default for SettingsFile {
             terminal_kind: TerminalPref::SystemDefault.kind_tag().to_owned(),
             terminal_command: String::new(),
             exclude_dirs: Vec::new(),
+            launcher_screen: String::new(),
         }
     }
 }
@@ -141,6 +173,9 @@ pub struct GuiSettings {
     /// GUI-side exclude rules, display filter only (documented gap: the
     /// daemon has no exclude concept yet).
     pub exclude_dirs: Vec<String>,
+    /// Where the launcher opens: follow the pointer (default) or a pinned
+    /// monitor by physical-bounds key.
+    pub launcher: LauncherPlacement,
 }
 
 impl Default for GuiSettings {
@@ -154,6 +189,7 @@ impl Default for GuiSettings {
             onboarding_done: false,
             terminal: TerminalPref::SystemDefault,
             exclude_dirs: Vec::new(),
+            launcher: LauncherPlacement::FollowPointer,
         }
     }
 }
@@ -270,6 +306,7 @@ impl GuiSettings {
             onboarding_done: self.onboarding_done,
             terminal: normalize_terminal(&self.terminal),
             exclude_dirs: normalize_excludes(&self.exclude_dirs),
+            launcher: normalize_launcher(&self.launcher),
         }
     }
 
@@ -286,6 +323,7 @@ impl GuiSettings {
             onboarding_done: file.onboarding_done,
             terminal: TerminalPref::from_parts(&file.terminal_kind, &file.terminal_command),
             exclude_dirs: file.exclude_dirs,
+            launcher: LauncherPlacement::from_storage(&file.launcher_screen),
         }
         .normalized()
     }
@@ -301,6 +339,23 @@ impl GuiSettings {
             terminal_kind: self.terminal.kind_tag().to_owned(),
             terminal_command: self.terminal.command().to_owned(),
             exclude_dirs: self.exclude_dirs.clone(),
+            launcher_screen: self.launcher.to_storage(),
+        }
+    }
+}
+
+/// Bounds the persisted launcher placement (a physical-bounds key is short;
+/// the cap defends against a corrupted settings file).
+pub fn normalize_launcher(placement: &LauncherPlacement) -> LauncherPlacement {
+    match placement {
+        LauncherPlacement::FollowPointer => LauncherPlacement::FollowPointer,
+        LauncherPlacement::Screen(key) => {
+            let bounded: String = key.chars().take(64).collect();
+            if bounded.is_empty() {
+                LauncherPlacement::FollowPointer
+            } else {
+                LauncherPlacement::Screen(bounded)
+            }
         }
     }
 }
@@ -437,6 +492,7 @@ mod tests {
         assert!(!fresh.reduced_motion);
         assert_eq!(fresh.terminal, TerminalPref::SystemDefault);
         assert!(fresh.exclude_dirs.is_empty());
+        assert_eq!(fresh.launcher, LauncherPlacement::FollowPointer);
         assert_eq!(fresh.normalized(), fresh);
     }
 
@@ -452,6 +508,7 @@ mod tests {
             onboarding_done: true,
             terminal: TerminalPref::Custom("pwsh -NoLogo".to_owned()),
             exclude_dirs: vec!["D:/Work/target".to_owned(), "D:/Cache".to_owned()],
+            launcher: LauncherPlacement::Screen("0,0,2560,1440".to_owned()),
         };
         wanted.save(&dir).expect("save");
         assert_eq!(settings_file_count(&dir), 1);
@@ -462,6 +519,44 @@ mod tests {
         wanted.save(&dir).expect("re-save");
         assert_eq!(settings_file_count(&dir), 1);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn launcher_placement_storage_round_trips_both_kinds() {
+        assert_eq!(
+            LauncherPlacement::FollowPointer,
+            LauncherPlacement::from_storage(&LauncherPlacement::FollowPointer.to_storage())
+        );
+        let pinned = LauncherPlacement::Screen("0,0,2560,1440".to_owned());
+        assert_eq!(
+            pinned,
+            LauncherPlacement::from_storage(&pinned.to_storage())
+        );
+        assert_eq!(pinned.to_storage(), "screen:0,0,2560,1440");
+    }
+
+    #[test]
+    fn launcher_placement_rejects_stale_or_garbled_keys() {
+        // Unknown tags and empty keys degrade to FollowPointer (S29).
+        assert_eq!(
+            LauncherPlacement::from_storage(""),
+            LauncherPlacement::FollowPointer
+        );
+        assert_eq!(
+            LauncherPlacement::from_storage("screen:"),
+            LauncherPlacement::FollowPointer
+        );
+        assert_eq!(
+            LauncherPlacement::from_storage("nonsense"),
+            LauncherPlacement::FollowPointer
+        );
+        // Oversized keys are bounded, never grown (AGENTS.md allocation).
+        let huge = format!("screen:{}", "1,".repeat(1024));
+        let bounded = normalize_launcher(&LauncherPlacement::from_storage(&huge));
+        let LauncherPlacement::Screen(key) = bounded else {
+            panic!("long key stays a Screen after bounding");
+        };
+        assert!(key.chars().count() <= 64);
     }
 
     #[test]
@@ -798,6 +893,7 @@ mod tests {
             onboarding_done: true,
             terminal: TerminalPref::Custom("   ".to_owned()),
             exclude_dirs: vec!["  ".to_owned(), "D:/A".to_owned(), "d:/a".to_owned()],
+            launcher: LauncherPlacement::Screen("0,0,1,1".to_owned()),
         };
         messy.save(&dir).expect("save");
         let (got, warning) = GuiSettings::load(&dir);
