@@ -662,6 +662,11 @@ fn wait_results(hwnd: HWND, query: &str) -> bool {
 /// the final character behind (band then read `qeta` for the next scenario).
 /// Bounded by `MAX_CLEAR_POSTS`; returns whether the empty box was confirmed.
 fn clear_search(hwnd: HWND) -> bool {
+    // Parity with `type_into`: re-assert window focus before the first key,
+    // so a focus state an earlier scenario left behind cannot starve the
+    // backspace burst (posted keys only reach egui while this window owns
+    // keyboard focus).
+    let _ = unsafe { SetFocus(hwnd) };
     for _ in 0..MAX_CLEAR_POSTS {
         match band_query(&read_title(hwnd)) {
             Some("") => return true,
@@ -2857,7 +2862,13 @@ fn row_scan_top(ppp: f32) -> i32 {
 /// prints why it gave up, so a skip names the missing precondition.
 fn drive_query(hwnd: HWND, query: &str) -> bool {
     if !clear_search(hwnd) {
-        println!("PS_GUI_WINAPI_SMOKE drive SKIP: box never cleared for {query}");
+        // The band is the only witness: without it "box never cleared"
+        // cannot be split into a focus loss, a dropped key, or a stale
+        // title channel (same philosophy as scenario Q's failure print).
+        println!(
+            "PS_GUI_WINAPI_SMOKE drive SKIP: box never cleared for {query}; band={}",
+            read_title(hwnd)
+        );
         return false;
     }
     type_into(hwnd, query);
@@ -3014,12 +3025,15 @@ fn scenario_duplicate_hover(hwnd: HWND, cw: i32, ch: i32, top_px: i32, ppp: f32)
     // pointer-capability gate: the backend boundary (every row reports
     // duplicates=0) is the more important finding and must not hide behind a
     // restricted desktop session.
-    // Walk from the top with the keyboard until a row reports duplicates.
-    for _ in 0..MAX_ROW_WALK {
-        press_key(hwnd, VK_UP);
-    }
+    // Walk to the top with the keyboard first: `select_prev` wraps at the
+    // head, so a fixed UP burst can land mid-list (and then miss the
+    // duplicate row entirely) whenever the result set is larger than
+    // `MAX_ROW_WALK`. Walking to row 0 makes the sweep below deterministic.
+    walk_selection_to(hwnd, 0);
     let mut target: Option<usize> = None;
-    for _ in 0..MAX_ROW_WALK {
+    // Sweep the whole set (plus the wrap) so a duplicate row at ANY index is
+    // read; `MAX_ROW_WALK * 2` bounds the sweep on every supported list size.
+    for _ in 0..(MAX_ROW_WALK * 2) {
         let title = read_title(hwnd);
         if band_slot(&title, "dup").is_some_and(|dups| dups > 0) {
             target = band_slot(&title, "sel");

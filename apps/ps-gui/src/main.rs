@@ -5037,12 +5037,20 @@ impl App {
                     if self.workspace == Workspace::Launcher {
                         // The launcher reserves Tab for type switching, so egui
                         // focus traversal must never move focus out of the box
-                        // (SS: no extra Tab-highlightable spots).
+                        // (SS: no extra Tab-highlightable spots). egui 0.36's
+                        // arrow-key focus navigation would otherwise move the
+                        // keyboard focus to the result row under the cursor the
+                        // moment the user pressed Down to navigate the list, and
+                        // subsequent typing would stop reaching the box; the
+                        // arrows (and Tab) stay owned by the app's own list
+                        // navigation (Spotlight model).
                         ui.memory_mut(|mem| {
                             mem.set_focus_lock_filter(
                                 resp.id,
                                 egui::EventFilter {
                                     tab: true,
+                                    horizontal_arrows: true,
+                                    vertical_arrows: true,
                                     ..Default::default()
                                 },
                             )
@@ -6067,6 +6075,19 @@ impl App {
                         .font(egui::FontId::proportional(15.0))
                         .desired_width(ui.available_width() - 40.0);
                     let resp = ui.add(edit);
+                    // Same focus-lock as the launcher: egui 0.36 moves keyboard
+                    // focus on plain arrow keys, which would tear the caret out
+                    // of the box while the user navigates the result list.
+                    ui.memory_mut(|mem| {
+                        mem.set_focus_lock_filter(
+                            resp.id,
+                            egui::EventFilter {
+                                horizontal_arrows: true,
+                                vertical_arrows: true,
+                                ..Default::default()
+                            },
+                        )
+                    });
                     let typed = resp.changed();
                     if self.focus_search {
                         resp.request_focus();
