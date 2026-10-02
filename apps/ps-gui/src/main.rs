@@ -500,6 +500,11 @@ enum Workspace {
     FullSearch,
 }
 
+/// GUI-side hard bound for daemon capability discovery. The current daemon
+/// sends a small static list, but a hostile/stale backend must not grow this
+/// state without limit.
+const MAX_DAEMON_CAPABILITIES: usize = 64;
+
 /// Role of one in-flight IPC job, keyed by the job tag.
 #[derive(Debug)]
 enum Pending {
@@ -507,6 +512,7 @@ enum Pending {
         generation: u64,
     },
     Ping,
+    Capabilities,
     RootList,
     IndexStatus,
     AddRoot,
@@ -704,6 +710,8 @@ struct App {
     ipc_endpoint: String,
     backend_down: bool,
     reconnect_inflight: bool,
+    /// Real capabilities advertised by the connected daemon (§29 diagnostics).
+    daemon_capabilities: Vec<String>,
     error_line: Option<String>,
 
     // Result rendering.
@@ -2339,6 +2347,7 @@ impl App {
             ipc,
             next_tag: 1,
             pending: HashMap::new(),
+            daemon_capabilities: Vec::new(),
             sys_rx,
             _hotkey: hotkey,
             _tray: tray,
@@ -2928,6 +2937,7 @@ impl App {
                 self.error_line = None;
                 self.reconnect_inflight = false;
                 self.refresh_network();
+                self.send_aux(Pending::Capabilities, Request::Capabilities);
                 self.mark_search_dirty(false);
             }
             (Pending::Ping, Response::Error { message }) => {
@@ -2958,6 +2968,13 @@ impl App {
                 self.index_paused = status.paused;
                 self.index_status = Some(status);
                 self.refresh_status_text();
+                self.sync_settings_panel();
+            }
+            (Pending::Capabilities, Response::CapabilitiesList { capabilities }) => {
+                self.daemon_capabilities = capabilities
+                    .into_iter()
+                    .take(MAX_DAEMON_CAPABILITIES)
+                    .collect();
                 self.sync_settings_panel();
             }
             (Pending::AddRoot, Response::Ack { message }) => {
@@ -4575,6 +4592,7 @@ impl App {
             index_paused: self.index_paused,
             data_dir: self.data_dir.display().to_string(),
             ipc_endpoint: self.ipc_endpoint.clone(),
+            daemon_capabilities: self.daemon_capabilities.clone(),
             autostart_supported: cfg!(windows),
             autostart_active: self.autostart_active,
         }

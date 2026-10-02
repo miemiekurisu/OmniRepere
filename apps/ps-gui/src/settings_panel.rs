@@ -96,6 +96,8 @@ pub struct PanelDisplay {
     pub data_dir: String,
     /// Display-only IPC endpoint for the diagnostics card.
     pub ipc_endpoint: String,
+    /// Real daemon-reported capabilities for the diagnostics card.
+    pub daemon_capabilities: Vec<String>,
     /// Whether this build has an OS login-launch adapter.
     pub autostart_supported: bool,
     /// Display-only actual OS registration state.
@@ -135,6 +137,8 @@ pub struct Panel {
     data_dir: String,
     /// Display-only IPC endpoint for the diagnostics card.
     ipc_endpoint: String,
+    /// Real daemon-reported capabilities for the diagnostics card.
+    daemon_capabilities: Vec<String>,
     /// Display-only adapter availability and actual OS registration.
     autostart_supported: bool,
     autostart_active: bool,
@@ -171,6 +175,7 @@ impl Panel {
             index_paused: false,
             data_dir: String::new(),
             ipc_endpoint: String::new(),
+            daemon_capabilities: Vec::new(),
             autostart_supported: false,
             autostart_active: false,
             scan_note: String::new(),
@@ -209,6 +214,7 @@ impl Panel {
             index_paused,
             data_dir,
             ipc_endpoint,
+            daemon_capabilities,
             autostart_supported,
             autostart_active,
         }: PanelDisplay,
@@ -224,6 +230,7 @@ impl Panel {
         self.index_paused = index_paused;
         self.data_dir = data_dir;
         self.ipc_endpoint = ipc_endpoint;
+        self.daemon_capabilities = daemon_capabilities;
         self.autostart_supported = autostart_supported;
         self.autostart_active = autostart_active;
         if backend_down {
@@ -684,6 +691,11 @@ impl Panel {
                 );
                 super::views::hint_label(ui, &format!("数据目录: {}", self.data_dir), true);
                 super::views::hint_label(ui, &format!("IPC: {}", self.ipc_endpoint), true);
+                if self.daemon_capabilities.is_empty() {
+                    super::views::hint_label(ui, "后台能力: 未知", !self.backend_down);
+                } else {
+                    super::views::hint_label(ui, &daemon_capability_line(&self.daemon_capabilities), true);
+                }
                 if ui.button("立即检测后台").clicked() {
                     probe_backend = true;
                 }
@@ -966,6 +978,20 @@ fn settings_card(ui: &mut egui::Ui, title: &str, subtitle: &str, body: impl FnOn
         });
 }
 
+/// Formats daemon capabilities into one bounded UI line. The hard display cap
+/// protects the fixed settings surface from a future oversized protocol list.
+#[must_use]
+fn daemon_capability_line(capabilities: &[String]) -> String {
+    const MAX_SHOWN: usize = 24;
+    let shown = capabilities.len().min(MAX_SHOWN);
+    let mut text = format!("后台能力 ({}): ", capabilities.len());
+    text.push_str(&capabilities[..shown].join(", "));
+    if capabilities.len() > MAX_SHOWN {
+        text.push_str(", …");
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -973,6 +999,19 @@ mod tests {
     fn panel_and_rx() -> (Panel, mpsc::Receiver<Cmd>) {
         let (tx, rx) = mpsc::sync_channel(32);
         (Panel::new(tx), rx)
+    }
+
+    #[test]
+    fn daemon_capability_line_is_bounded_and_labeled() {
+        assert_eq!(daemon_capability_line(&[]), "后台能力 (0): ");
+        let capabilities = (0..25)
+            .map(|index| format!("cap-{index}"))
+            .collect::<Vec<_>>();
+        let line = daemon_capability_line(&capabilities);
+        assert!(line.starts_with("后台能力 (25): "));
+        assert!(line.contains("cap-23"));
+        assert!(!line.contains("cap-24"));
+        assert!(line.ends_with(", …"));
     }
 
     #[test]
@@ -998,6 +1037,7 @@ mod tests {
                 index_paused: false,
                 data_dir: String::new(),
                 ipc_endpoint: String::new(),
+                daemon_capabilities: Vec::new(),
                 autostart_supported: true,
                 autostart_active: false,
             },
@@ -1073,6 +1113,7 @@ mod tests {
                 index_paused: false,
                 data_dir: String::new(),
                 ipc_endpoint: String::new(),
+                daemon_capabilities: Vec::new(),
                 autostart_supported: true,
                 autostart_active: false,
             },
@@ -1111,6 +1152,7 @@ mod tests {
                 index_paused: false,
                 data_dir: String::new(),
                 ipc_endpoint: String::new(),
+                daemon_capabilities: Vec::new(),
                 autostart_supported: true,
                 autostart_active: false,
             },
@@ -1144,6 +1186,7 @@ mod tests {
                 index_paused: true,
                 data_dir: "D:/tmp".to_owned(),
                 ipc_endpoint: "test".to_owned(),
+                daemon_capabilities: Vec::new(),
                 autostart_supported: true,
                 autostart_active: false,
             },
@@ -1177,6 +1220,7 @@ mod tests {
                 index_paused: false,
                 data_dir: String::new(),
                 ipc_endpoint: String::new(),
+                daemon_capabilities: Vec::new(),
                 autostart_supported: true,
                 autostart_active: false,
             },
