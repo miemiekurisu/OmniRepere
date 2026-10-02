@@ -4714,11 +4714,17 @@ impl App {
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .clear_verb_report();
                 }
-                settings_panel::Cmd::ClearRecent => {
-                    self.recent.clear_history();
+                settings_panel::Cmd::ClearSearchHistory => {
+                    self.recent.clear_search_history();
                     self.persist_recent();
                     self.zq_selected = None;
-                    self.set_settings_note("已清理最近记录".to_owned());
+                    self.set_settings_note("已清理搜索历史".to_owned());
+                }
+                settings_panel::Cmd::ClearRecentFiles => {
+                    self.recent.clear_recent_files();
+                    self.persist_recent();
+                    self.zq_selected = None;
+                    self.set_settings_note("已清理最近打开记录".to_owned());
                 }
                 settings_panel::Cmd::Pick(purpose) => self.start_pick(purpose),
                 settings_panel::Cmd::AddScanRoot(path) => {

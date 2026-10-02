@@ -278,11 +278,16 @@ impl RecentStore {
         }
     }
 
-    /// Clears opened-file and query history; pinned items survive (doc §29
-    /// "清理搜索历史" never touches the user's explicit pins).
-    pub fn clear_history(&mut self) {
-        self.recent_files.clear();
+    /// Clears query history only; pinned items survive (doc §29 "清理搜索
+    /// 历史" never touches the user's explicit pins).
+    pub fn clear_search_history(&mut self) {
         self.recent_queries.clear();
+    }
+
+    /// Clears opened-file history only; pinned items survive because they are
+    /// explicit user favourites rather than automatic access history.
+    pub fn clear_recent_files(&mut self) {
+        self.recent_files.clear();
     }
 }
 
@@ -418,14 +423,26 @@ mod tests {
     }
 
     #[test]
-    fn clear_history_keeps_pins() {
+    fn clear_search_history_keeps_files_and_pins() {
         let mut store = RecentStore::default();
         store.record_file("D:/f/a.txt", "a", "file");
         store.record_query("hello");
         store.pin("D:/p/b.png", "b", "file");
-        store.clear_history();
-        assert!(store.recent_files.is_empty());
+        store.clear_search_history();
         assert!(store.recent_queries.is_empty());
+        assert_eq!(store.pinned.len(), 1);
+        assert_eq!(store.recent_files.len(), 1);
+    }
+
+    #[test]
+    fn clear_recent_files_keeps_queries_and_pins() {
+        let mut store = RecentStore::default();
+        store.record_file("D:/f/a.txt", "a", "file");
+        store.record_query("hello");
+        store.pin("D:/p/b.png", "b", "file");
+        store.clear_recent_files();
+        assert!(store.recent_files.is_empty());
+        assert_eq!(store.recent_queries.len(), 1);
         assert_eq!(store.pinned.len(), 1);
     }
 

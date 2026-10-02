@@ -47,9 +47,12 @@ pub enum Cmd {
     Probe,
     /// Drop a running verb probe and clear its report.
     ClearVerbs,
-    /// Privacy -> 清理最近记录 (doc §29): clears recent opens/queries but
-    /// keeps the user's explicit pins.
-    ClearRecent,
+    /// Privacy -> 清理搜索历史 (doc §29): clears recent queries but keeps
+    /// recent opens and the user's explicit pins.
+    ClearSearchHistory,
+    /// Privacy -> 清理最近打开记录 (doc §29): clears recent opens but keeps
+    /// recent queries and the user's explicit pins.
+    ClearRecentFiles,
     /// Open the native folder picker for the given list.
     Pick(super::picker::Purpose),
     /// Add the trimmed path to the daemon's scan roots.
@@ -359,7 +362,8 @@ impl Panel {
         let mut probe = false;
         let mut reset_hotkey = false;
         let mut clear_verbs = false;
-        let mut clear_recent = false;
+        let mut clear_search_history = false;
+        let mut clear_recent_files = false;
         let mut test_terminal = false;
         let mut probe_backend = false;
         let mut pick_purpose: Option<super::picker::Purpose> = None;
@@ -714,8 +718,11 @@ impl Panel {
                 &mut self.draft.use_local_history,
                 "使用本地访问历史（最近打开 / 最近搜索）",
             );
-            if ui.button("清理最近记录").clicked() {
-                clear_recent = true;
+            if ui.add_enabled(self.draft.use_local_history, egui::Button::new("清理搜索历史")).clicked() {
+                clear_search_history = true;
+            }
+            if ui.add_enabled(self.draft.use_local_history, egui::Button::new("清理最近打开记录")).clicked() {
+                clear_recent_files = true;
             }
             ui.separator();
             // SS29 Appearance / SS31.6: theme choice plus the resolved result,
@@ -763,8 +770,11 @@ impl Panel {
             self.verb_report.clear();
             self.post_cmd(Cmd::ClearVerbs);
         }
-        if clear_recent {
-            self.post_cmd(Cmd::ClearRecent);
+        if clear_search_history {
+            self.post_cmd(Cmd::ClearSearchHistory);
+        }
+        if clear_recent_files {
+            self.post_cmd(Cmd::ClearRecentFiles);
         }
         if test_terminal {
             self.post_cmd(Cmd::TestTerminal(self.draft.terminal.clone()));
