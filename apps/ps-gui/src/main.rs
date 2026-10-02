@@ -2511,6 +2511,13 @@ impl App {
 
     // ---------- tags / sends ----------
 
+    fn search_options(&self) -> ps_ipc::SearchOptions {
+        ps_ipc::SearchOptions {
+            fuzzy: self.settings.fuzzy_search,
+            semantic: self.settings.semantic_search,
+        }
+    }
+
     fn next_tag(&mut self) -> u64 {
         self.next_tag = self.next_tag.wrapping_add(1).max(1);
         self.next_tag
@@ -2670,18 +2677,20 @@ impl App {
         {
             (
                 ipc::JobKind::Stream,
-                Request::StreamSearch {
+                Request::StreamSearchOptions {
                     query: query.clone(),
                     top_k,
+                    options: self.search_options(),
                 },
             )
         } else {
             (
                 ipc::JobKind::One,
-                Request::SearchFiltered {
+                Request::SearchFilteredOptions {
                     query,
                     top_k,
                     filters: self.build_filters(),
+                    options: self.search_options(),
                 },
             )
         };
@@ -4083,18 +4092,20 @@ impl App {
         {
             (
                 ipc::JobKind::Stream,
-                Request::StreamSearch {
+                Request::StreamSearchOptions {
                     query: query.clone(),
                     top_k,
+                    options: self.search_options(),
                 },
             )
         } else {
             (
                 ipc::JobKind::One,
-                Request::SearchFiltered {
+                Request::SearchFilteredOptions {
                     query,
                     top_k,
                     filters: self.build_filters(),
+                    options: self.search_options(),
                 },
             )
         };

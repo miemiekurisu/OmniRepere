@@ -110,9 +110,11 @@ fn should_serve_locally(request: &Request) -> bool {
             | Request::ListRoots
             | Request::Search { .. }
             | Request::SearchFiltered { .. }
+            | Request::SearchFilteredOptions { .. }
             | Request::SearchPage { .. }
             | Request::CancelSearch { .. }
             | Request::StreamSearch { .. }
+            | Request::StreamSearchOptions { .. }
             | Request::ContentGroup { .. }
             | Request::Duplicates { .. }
             | Request::PhotoPreview { .. }
@@ -223,6 +225,12 @@ mod tests {
                 top_k: 1,
                 filters: Vec::new(),
             },
+            Request::SearchFilteredOptions {
+                query: "query".into(),
+                top_k: 1,
+                filters: Vec::new(),
+                options: ps_ipc::SearchOptions::default(),
+            },
             Request::SearchPage {
                 query: "query".into(),
                 top_k: 1,
@@ -233,6 +241,11 @@ mod tests {
             Request::StreamSearch {
                 query: "query".into(),
                 top_k: 1,
+            },
+            Request::StreamSearchOptions {
+                query: "query".into(),
+                top_k: 1,
+                options: ps_ipc::SearchOptions::default(),
             },
             Request::ContentGroup {
                 token: [0; 32],

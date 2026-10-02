@@ -102,6 +102,10 @@ pub const MSG_CLEAR_PREVIEW_CACHE: u16 = 74;
 pub const MSG_CLEAR_NOTES: u16 = 75;
 /// doc §29: remove every bookmark. This answers [`Response::Ack`].
 pub const MSG_CLEAR_BOOKMARKS: u16 = 76;
+/// Search-settings-aware streaming request; replies use MSG_STREAM_BATCH.
+pub const MSG_STREAM_SEARCH_OPTIONS: u16 = 77;
+/// Search-settings-aware filtered search; replies use MSG_SEARCH_REPLY.
+pub const MSG_SEARCH_FILTERED_OPTIONS: u16 = 78;
 
 /// Hard cursor ceiling for paged search (§7A.2 bounded queries): deeper
 /// offset pages must be narrowed by filters, not walked blindly.
@@ -283,6 +287,24 @@ pub struct SceneView {
 /// Hard cap on matched scenes shipped inside one [`MatchEvidence`]; keeps
 /// the aligned evidence vec bounded for a many-scene video (doc §40.2).
 pub const SCENES_PER_EVIDENCE_MAX: usize = 16;
+
+/// Explicit behavior controls for a stream search. Defaults preserve the
+/// historical engine contract: fuzzy is a bounded empty-result fallback and
+/// semantic fusion is the terminal refinement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchOptions {
+    pub fuzzy: bool,
+    pub semantic: bool,
+}
+
+impl Default for SearchOptions {
+    fn default() -> Self {
+        Self {
+            fuzzy: true,
+            semantic: true,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SearchHit {
@@ -511,6 +533,14 @@ pub enum Request {
         query: String,
         top_k: usize,
     },
+    /// Search-settings-aware streaming query. A separate wire variant (not
+    /// trailing fields on `StreamSearch`) preserves the old client/daemon
+    /// frame shapes.
+    StreamSearchOptions {
+        query: String,
+        top_k: usize,
+        options: SearchOptions,
+    },
     PutCollection {
         title: String,
         description: String,
@@ -554,6 +584,14 @@ pub enum Request {
         query: String,
         top_k: usize,
         filters: Vec<SearchFilter>,
+    },
+    /// Search-settings-aware filtered query. A separate wire variant
+    /// preserves the old `SearchFiltered` client/daemon frame shape.
+    SearchFilteredOptions {
+        query: String,
+        top_k: usize,
+        filters: Vec<SearchFilter>,
+        options: SearchOptions,
     },
     /// Business-plane snapshot (Batch 0B gate). Target file must not exist;
     /// the daemon serializes this against business writes.
@@ -862,6 +900,7 @@ impl Request {
             }
             Request::Search { query, top_k }
             | Request::StreamSearch { query, top_k }
+            | Request::StreamSearchOptions { query, top_k, .. }
             | Request::HierarchyDirs { query, top_k } => {
                 if query.is_empty() {
                     return Err(EmptyQuery);
@@ -1053,6 +1092,26 @@ impl Request {
                 query,
                 top_k,
                 filters,
+            } => {
+                if query.is_empty() {
+                    return Err(EmptyQuery);
+                }
+                if query.len() > MAX_QUERY_LEN {
+                    return Err(QueryTooLong(query.len()));
+                }
+                if *top_k == 0 || *top_k > MAX_TOP_K {
+                    return Err(TopKTooLarge(*top_k));
+                }
+                if filters.len() > MAX_SEARCH_FILTERS {
+                    return Err(TooManySearchFilters(filters.len()));
+                }
+                validate_search_filters(filters)
+            }
+            Request::SearchFilteredOptions {
+                query,
+                top_k,
+                filters,
+                ..
             } => {
                 if query.is_empty() {
                     return Err(EmptyQuery);
@@ -1263,6 +1322,7 @@ pub fn message_type_of_request(request: &Request) -> u16 {
         Request::PhotoDupes { .. } => MSG_PHOTO_DUPES,
         Request::VideoSimilar { .. } => MSG_VIDEO_SIMILAR,
         Request::StreamSearch { .. } => MSG_STREAM_SEARCH,
+        Request::StreamSearchOptions { .. } => MSG_STREAM_SEARCH_OPTIONS,
         Request::PutCollection { .. } => MSG_PUT_COLLECTION,
         Request::DeleteCollection { .. } => MSG_DELETE_COLLECTION,
         Request::PutSchedule { .. } => MSG_PUT_SCHEDULE,
@@ -1272,6 +1332,7 @@ pub fn message_type_of_request(request: &Request) -> u16 {
         Request::PhotoPreview { .. } => MSG_PHOTO_PREVIEW,
         Request::PhotoMetadataSearch { .. } => MSG_PHOTO_METADATA_SEARCH,
         Request::SearchFiltered { .. } => MSG_SEARCH_FILTERED,
+        Request::SearchFilteredOptions { .. } => MSG_SEARCH_FILTERED_OPTIONS,
         Request::BackupBusiness { .. } => MSG_BUSINESS_BACKUP,
         Request::RestoreBusiness { .. } => MSG_BUSINESS_RESTORE,
         Request::Capabilities => MSG_CAPABILITIES,
@@ -1324,6 +1385,7 @@ pub fn expected_response_type(request: &Request) -> u16 {
         Request::Shutdown => MSG_BYE,
         Request::Search { .. } => MSG_SEARCH_REPLY,
         Request::StreamSearch { .. } => MSG_STREAM_BATCH,
+        Request::StreamSearchOptions { .. } => MSG_STREAM_BATCH,
         Request::ScanRoot { .. } => MSG_SCAN_REPLY,
         Request::PutNote { .. } => MSG_NOTE_REPLY,
         Request::UpdateNote { .. } => MSG_ACK,
@@ -1353,6 +1415,7 @@ pub fn expected_response_type(request: &Request) -> u16 {
         Request::PhotoPreview { .. } => MSG_PHOTO_PREVIEW_PATH,
         Request::PhotoMetadataSearch { .. } => MSG_PHOTO_METADATA_LIST,
         Request::SearchFiltered { .. } => MSG_SEARCH_REPLY,
+        Request::SearchFilteredOptions { .. } => MSG_SEARCH_REPLY,
         Request::SearchPage { .. } => MSG_SEARCH_PAGE_FOUND,
         Request::Capabilities => MSG_CAPABILITIES_LIST,
         Request::CancelSearch { .. } => MSG_ACK,
@@ -1702,6 +1765,21 @@ mod tests {
             ],
         };
         assert_eq!(message_type_of_request(&req), MSG_SEARCH_FILTERED);
+        assert_eq!(expected_response_type(&req), MSG_SEARCH_REPLY);
+        let bytes = postcard::to_allocvec(&req).unwrap();
+        assert_eq!(postcard::from_bytes::<Request>(&bytes).unwrap(), req);
+        assert_eq!(req.validate(), Ok(()));
+
+        let req = Request::SearchFilteredOptions {
+            query: "摩托车".into(),
+            top_k: 20,
+            filters: vec![
+                SearchFilter::Extension("mp4".into()),
+                SearchFilter::Extension("pdf".into()),
+            ],
+            options: SearchOptions::default(),
+        };
+        assert_eq!(message_type_of_request(&req), MSG_SEARCH_FILTERED_OPTIONS);
         assert_eq!(expected_response_type(&req), MSG_SEARCH_REPLY);
         let bytes = postcard::to_allocvec(&req).unwrap();
         assert_eq!(postcard::from_bytes::<Request>(&bytes).unwrap(), req);
@@ -2660,9 +2738,67 @@ mod tests {
     }
 
     #[test]
+    fn stream_search_options_validates_and_roundtrips() {
+        for options in [
+            SearchOptions::default(),
+            SearchOptions {
+                fuzzy: true,
+                semantic: false,
+            },
+            SearchOptions {
+                fuzzy: false,
+                semantic: true,
+            },
+            SearchOptions {
+                fuzzy: false,
+                semantic: false,
+            },
+        ] {
+            assert!(
+                Request::StreamSearchOptions {
+                    query: "斑马".into(),
+                    top_k: 1,
+                    options,
+                }
+                .validate()
+                .is_ok()
+            );
+            assert!(matches!(
+                Request::StreamSearchOptions {
+                    query: String::new(),
+                    top_k: 1,
+                    options,
+                }
+                .validate(),
+                Err(RequestValidationError::EmptyQuery)
+            ));
+            assert!(matches!(
+                Request::StreamSearchOptions {
+                    query: "a".into(),
+                    top_k: 0,
+                    options,
+                }
+                .validate(),
+                Err(RequestValidationError::TopKTooLarge(0))
+            ));
+            let request = Request::StreamSearchOptions {
+                query: "斑马".into(),
+                top_k: MAX_TOP_K,
+                options,
+            };
+            let bytes = postcard::to_allocvec(&request).unwrap();
+            assert_eq!(postcard::from_bytes::<Request>(&bytes).unwrap(), request);
+            assert_eq!(message_type_of_request(&request), MSG_STREAM_SEARCH_OPTIONS);
+            assert_eq!(expected_response_type(&request), MSG_STREAM_BATCH);
+        }
+    }
+
+    #[test]
     fn stream_message_types_are_distinct_and_typed() {
         assert_eq!(MSG_STREAM_SEARCH, MSG_VIDEO_SIMILAR_LIST + 1);
         assert_eq!(MSG_STREAM_BATCH, MSG_STREAM_SEARCH + 1);
+        assert_eq!(MSG_STREAM_SEARCH_OPTIONS, MSG_CLEAR_BOOKMARKS + 1);
+        assert_eq!(MSG_SEARCH_FILTERED_OPTIONS, MSG_STREAM_SEARCH_OPTIONS + 1);
         let req = Request::StreamSearch {
             query: "x".into(),
             top_k: 5,

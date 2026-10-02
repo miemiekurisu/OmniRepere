@@ -196,6 +196,10 @@ struct SettingsFile {
     /// nullable field could never persist the off state (S13.2).
     duplicate_hover_ms: u64,
     duplicate_badge: bool,
+    #[serde(default = "default_enabled_search")]
+    fuzzy_search: bool,
+    #[serde(default = "default_enabled_search")]
+    semantic_search: bool,
     clear_on_summon: bool,
     reduced_motion: bool,
     /// doc §24: "使用本地访问历史优化结果" — off hides history-derived
@@ -225,6 +229,8 @@ impl Default for SettingsFile {
             hotkey: crate::hotkey::DEFAULT_HOTKEY.to_owned(),
             duplicate_hover_ms: crate::dupgate::DEFAULT_HOVER_MS,
             duplicate_badge: true,
+            fuzzy_search: true,
+            semantic_search: true,
             clear_on_summon: false,
             reduced_motion: false,
             use_local_history: true,
@@ -253,6 +259,11 @@ pub struct GuiSettings {
     pub duplicate_hover_ms: Option<u64>,
     /// Search -> whether Exact Duplicate rows show the aggregate count badge.
     pub duplicate_badge: bool,
+    /// Search -> one bounded fuzzy fallback when the exact lexical ranking
+    /// is empty. Off turns the retry off at the daemon boundary.
+    pub fuzzy_search: bool,
+    /// Search -> terminal semantic refine. Off keeps the lexical ranking.
+    pub semantic_search: bool,
     /// General -> "Launcher 每次唤起: 全选上次 query / 自动清空" (S29).
     pub clear_on_summon: bool,
     /// Appearance -> Reduced motion: skip the reveal animation (S31.5).
@@ -291,6 +302,8 @@ impl Default for GuiSettings {
             hotkey: crate::hotkey::DEFAULT_HOTKEY.to_owned(),
             duplicate_hover_ms: Some(crate::dupgate::DEFAULT_HOVER_MS),
             duplicate_badge: true,
+            fuzzy_search: true,
+            semantic_search: true,
             clear_on_summon: false,
             reduced_motion: false,
             use_local_history: true,
@@ -307,6 +320,10 @@ impl Default for GuiSettings {
             ui_density: UiDensity::default(),
         }
     }
+}
+
+fn default_enabled_search() -> bool {
+    true
 }
 
 /// Why a save could not happen (structured, never parsed from strings).
@@ -416,6 +433,8 @@ impl GuiSettings {
             hotkey: trim_hotkey(&self.hotkey),
             duplicate_hover_ms: normalize_hover_ms(self.duplicate_hover_ms),
             duplicate_badge: self.duplicate_badge,
+            fuzzy_search: self.fuzzy_search,
+            semantic_search: self.semantic_search,
             clear_on_summon: self.clear_on_summon,
             reduced_motion: self.reduced_motion,
             use_local_history: self.use_local_history,
@@ -441,6 +460,8 @@ impl GuiSettings {
             ))
             .millis(),
             duplicate_badge: file.duplicate_badge,
+            fuzzy_search: file.fuzzy_search,
+            semantic_search: file.semantic_search,
             clear_on_summon: file.clear_on_summon,
             reduced_motion: file.reduced_motion,
             use_local_history: file.use_local_history,
@@ -465,6 +486,8 @@ impl GuiSettings {
             hotkey: self.hotkey.clone(),
             duplicate_hover_ms: self.duplicate_hover_ms.unwrap_or(0),
             duplicate_badge: self.duplicate_badge,
+            fuzzy_search: self.fuzzy_search,
+            semantic_search: self.semantic_search,
             clear_on_summon: self.clear_on_summon,
             reduced_motion: self.reduced_motion,
             use_local_history: self.use_local_history,
@@ -667,6 +690,8 @@ mod tests {
             hotkey: "ctrl+alt+f2".to_owned(),
             duplicate_hover_ms: Some(750),
             duplicate_badge: false,
+            fuzzy_search: false,
+            semantic_search: false,
             clear_on_summon: true,
             reduced_motion: true,
             use_local_history: true,
@@ -920,6 +945,8 @@ mod tests {
             got.duplicate_hover_ms,
             Some(crate::dupgate::DEFAULT_HOVER_MS)
         );
+        assert!(got.fuzzy_search);
+        assert!(got.semantic_search);
         assert_eq!(got.terminal, TerminalPref::SystemDefault);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1158,6 +1185,8 @@ mod tests {
             hotkey: "  Ctrl+ALT+F7 ".to_owned(),
             duplicate_hover_ms: Some(10),
             duplicate_badge: false,
+            fuzzy_search: false,
+            semantic_search: false,
             clear_on_summon: false,
             reduced_motion: false,
             use_local_history: true,

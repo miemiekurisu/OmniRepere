@@ -3719,15 +3719,32 @@ impl Engine {
         top_k: usize,
         filters: &[SearchFilter],
         cancel: Option<&Arc<AtomicBool>>,
+        options: ps_ipc::SearchOptions,
     ) -> Result<(u64, Vec<SearchHit>), String> {
         let lanes = Self::extension_filters(filters);
         let Some(plan) = self.resolve_file_filters(filters)? else {
             if lanes.is_empty() {
-                return self.search_with_cancel(query, top_k, cancel);
+                if options.semantic {
+                    return self.search_with_cancel(query, top_k, cancel);
+                }
+                let fetch = Self::fold_fetch_k(top_k);
+                let (_merged, hits, generation) =
+                    self.lexical_stage(query, fetch, top_k, cancel, options.fuzzy)?;
+                return Ok((generation, hits));
             }
             // Extension-only path: no post-filter, no escalation needed.
             let fetch = Self::fold_fetch_k(top_k);
-            let (generation, merged) = self.fetch_lanes(query, fetch, fetch, &lanes, cancel)?;
+            let (generation, merged) = self.fetch_lanes(
+                query,
+                fetch,
+                fetch,
+                &lanes,
+                cancel,
+                ps_ipc::SearchOptions {
+                    fuzzy: options.fuzzy,
+                    semantic: false,
+                },
+            )?;
             let hits =
                 self.fold_content_hits(self.hits_from_merged(merged.into_iter(), query), top_k);
             return Ok((generation, hits));
@@ -3742,8 +3759,17 @@ impl Engine {
         let mut generation = 0;
         let mut passing: Vec<MergedHit> = Vec::new();
         for _round in 0..3 {
-            let (round_gen, round_hits) =
-                self.fetch_lanes(query, fetch_target, depth, &lanes, cancel)?;
+            let (round_gen, round_hits) = self.fetch_lanes(
+                query,
+                fetch_target,
+                depth,
+                &lanes,
+                cancel,
+                ps_ipc::SearchOptions {
+                    fuzzy: options.fuzzy,
+                    semantic: options.semantic,
+                },
+            )?;
             generation = generation.max(round_gen);
             let mut round_passing: Vec<MergedHit> = Vec::new();
             for hit in round_hits {
@@ -3785,6 +3811,7 @@ impl Engine {
         fetch_depth: usize,
         lanes: &[FieldFilter],
         cancel: Option<&Arc<AtomicBool>>,
+        options: ps_ipc::SearchOptions,
     ) -> Result<(u64, Vec<MergedHit>), String> {
         let mut merged: Vec<MergedHit> = Vec::new();
         let mut generation = 0;
@@ -3797,9 +3824,12 @@ impl Engine {
             let (fused, bulk_generation) =
                 self.lexical_core_filtered(query, fetch_depth, &[], cancel, false)?;
             generation = generation.max(bulk_generation);
-            let fused =
-                self.semantic_fusion_with_cancel(fused, query, fetch_depth.max(top_k), cancel)?;
-            if fused.is_empty() {
+            let fused = if options.semantic {
+                self.semantic_fusion_with_cancel(fused, query, fetch_depth.max(top_k), cancel)?
+            } else {
+                fused
+            };
+            if fused.is_empty() && options.fuzzy {
                 self.check_cancel(cancel)?;
                 let (fuzzy, fuzzy_generation) =
                     self.lexical_core_filtered(query, fetch_depth, &[], cancel, true)?;
@@ -3837,7 +3867,7 @@ impl Engine {
                     fetch_depth,
                     std::slice::from_ref(filter),
                     cancel,
-                    true,
+                    options.fuzzy,
                 )?;
                 generation = generation.max(lane_generation);
                 for hit in lane {
@@ -3886,7 +3916,13 @@ impl Engine {
             .saturating_add(top_k)
             .saturating_add(1)
             .min(ps_ipc::MAX_TOP_K);
-        let (generation, hits) = self.search_filtered_with_cancel(query, depth, filters, cancel)?;
+        let (generation, hits) = self.search_filtered_with_cancel(
+            query,
+            depth,
+            filters,
+            cancel,
+            ps_ipc::SearchOptions::default(),
+        )?;
         if offset >= hits.len() {
             // Terminal/empty page — an honest empty answer, not an error.
             return Ok((generation, Vec::new(), None));
@@ -4127,8 +4163,9 @@ impl Engine {
         // (lexical first batch + semantic fusion) runs foreground.
         let _fg = enter_foreground_query(&self.policy);
         let fetch = Self::fold_fetch_k(top_k);
-        let (merged, lexical_hits, generation) = self.lexical_stage(query, fetch, top_k, cancel)?;
-        let fused_hits = self.semantic_stage(merged, query, fetch, top_k, cancel)?;
+        let (merged, lexical_hits, generation) =
+            self.lexical_stage(query, fetch, top_k, cancel, true)?;
+        let fused_hits = self.semantic_stage(merged, query, fetch, top_k, cancel, true)?;
         Ok((generation, lexical_hits, fused_hits))
     }
 
@@ -4143,13 +4180,14 @@ impl Engine {
         fetch: usize,
         top_k: usize,
         cancel: Option<&Arc<AtomicBool>>,
+        allow_fuzzy: bool,
     ) -> Result<(Vec<MergedHit>, Vec<SearchHit>, u64), String> {
         self.check_cancel(cancel)?;
         let (mut merged, generation) =
             self.lexical_core_filtered(query, fetch, &[], cancel, false)?;
         // §37.3: the stream keeps the same min-batch contract; a zero
         // lexical batch gets ONE bounded fuzzy retry before shipping.
-        if merged.is_empty() {
+        if allow_fuzzy && merged.is_empty() {
             self.check_cancel(cancel)?;
             merged = self
                 .lexical_core_filtered(query, fetch, &[], cancel, true)?
@@ -4169,8 +4207,13 @@ impl Engine {
         fetch: usize,
         top_k: usize,
         cancel: Option<&Arc<AtomicBool>>,
+        enable_semantic: bool,
     ) -> Result<Vec<SearchHit>, String> {
-        let fused = self.semantic_fusion_with_cancel(merged, query, fetch, cancel)?;
+        let fused = if enable_semantic {
+            self.semantic_fusion_with_cancel(merged, query, fetch, cancel)?
+        } else {
+            merged
+        };
         Ok(self.fold_content_hits(self.hits_from_merged(fused.into_iter(), query), top_k))
     }
 
@@ -4187,6 +4230,7 @@ impl Engine {
         query: &str,
         top_k: usize,
         cancel: Option<&Arc<AtomicBool>>,
+        options: ps_ipc::SearchOptions,
         emit: &mut dyn FnMut(Response) -> bool,
     ) {
         // §49: the whole stream runs foreground, including the part after the
@@ -4194,7 +4238,7 @@ impl Engine {
         let _fg = enter_foreground_query(&self.policy);
         let fetch = Self::fold_fetch_k(top_k);
         let (merged, lexical_hits, generation) =
-            match self.lexical_stage(query, fetch, top_k, cancel) {
+            match self.lexical_stage(query, fetch, top_k, cancel, options.fuzzy) {
                 Ok(phase) => phase,
                 Err(error) => {
                     emit(Response::Error { message: error });
@@ -4224,13 +4268,14 @@ impl Engine {
                 return;
             }
         }
-        let fused_hits = match self.semantic_stage(merged, query, fetch, top_k, cancel) {
-            Ok(hits) => hits,
-            Err(error) => {
-                emit(Response::Error { message: error });
-                return;
-            }
-        };
+        let fused_hits =
+            match self.semantic_stage(merged, query, fetch, top_k, cancel, options.semantic) {
+                Ok(hits) => hits,
+                Err(error) => {
+                    emit(Response::Error { message: error });
+                    return;
+                }
+            };
         let mut fused_hits = fused_hits;
         let fused_evidence = Self::take_evidence(&mut fused_hits);
         emit(Response::StreamBatch {
@@ -5815,7 +5860,25 @@ impl Engine {
                     emit(Self::quota_error());
                     return;
                 };
-                self.stream_burst_with_cancel_emit(&query, top_k, Some(&token), emit);
+                self.stream_burst_with_cancel_emit(
+                    &query,
+                    top_k,
+                    Some(&token),
+                    ps_ipc::SearchOptions::default(),
+                    emit,
+                );
+                self.end_search_token(request_id, &token);
+            }
+            Request::StreamSearchOptions {
+                query,
+                top_k,
+                options,
+            } => {
+                let Some(token) = self.begin_search_token(request_id) else {
+                    emit(Self::quota_error());
+                    return;
+                };
+                self.stream_burst_with_cancel_emit(&query, top_k, Some(&token), options, emit);
                 self.end_search_token(request_id, &token);
             }
             Request::Search { ref query, top_k } => {
@@ -5960,7 +6023,29 @@ impl Engine {
                 query,
                 top_k,
                 filters,
-            } => match self.search_filtered_with_cancel(&query, top_k, &filters, cancel) {
+            } => match self.search_filtered_with_cancel(
+                &query,
+                top_k,
+                &filters,
+                cancel,
+                ps_ipc::SearchOptions::default(),
+            ) {
+                Ok((generation, mut hits)) => {
+                    let evidence = Self::take_evidence(&mut hits);
+                    Response::SearchFound {
+                        generation,
+                        hits,
+                        evidence,
+                    }
+                }
+                Err(e) => Response::Error { message: e },
+            },
+            Request::SearchFilteredOptions {
+                query,
+                top_k,
+                filters,
+                options,
+            } => match self.search_filtered_with_cancel(&query, top_k, &filters, cancel, options) {
                 Ok((generation, mut hits)) => {
                     let evidence = Self::take_evidence(&mut hits);
                     Response::SearchFound {
@@ -6053,7 +6138,7 @@ impl Engine {
                     message: "preview cache is unavailable".to_owned(),
                 },
             },
-            Request::StreamSearch { .. } => Response::Error {
+            Request::StreamSearch { .. } | Request::StreamSearchOptions { .. } => Response::Error {
                 message: "StreamSearch is a streaming family: serve it via handle_stream"
                     .to_owned(),
             },
@@ -9499,6 +9584,144 @@ mod tests {
             panic!("{:?}", frames[2]);
         };
         assert_eq!(hits.len(), 4, "all four docs, capped at corpus size");
+    });
+
+    timed_test!(stream_options_matches_legacy_default, 60, {
+        let engine = make_engine("stream-options-default");
+        engine
+            .put_note("zebra engine guide", "throttle body notes")
+            .expect("note");
+        let legacy = engine.handle_stream(Request::StreamSearch {
+            query: "zebra".into(),
+            top_k: 10,
+        });
+        let options = engine.handle_stream(Request::StreamSearchOptions {
+            query: "zebra".into(),
+            top_k: 10,
+            options: ps_ipc::SearchOptions::default(),
+        });
+        assert_eq!(legacy.len(), options.len());
+        for (legacy_frame, options_frame) in legacy.iter().zip(options.iter()) {
+            assert_eq!(legacy_frame, options_frame);
+        }
+    });
+
+    timed_test!(stream_options_fuzzy_off_stops_near_miss_fallback, 60, {
+        let engine = make_engine("stream-options-fuzzy-off");
+        engine
+            .put_note("png bitmap engine review", "engine body text")
+            .expect("note");
+        let default = engine.handle_stream(Request::StreamSearchOptions {
+            query: "enbine".into(),
+            top_k: 10,
+            options: ps_ipc::SearchOptions::default(),
+        });
+        let Response::StreamBatch {
+            hits: default_hits, ..
+        } = &default[2]
+        else {
+            panic!("terminal stream frame expected: {:?}", default[2]);
+        };
+        assert!(
+            !default_hits.is_empty(),
+            "default fallback recovers the hit"
+        );
+
+        let off = engine.handle_stream(Request::StreamSearchOptions {
+            query: "enbine".into(),
+            top_k: 10,
+            options: ps_ipc::SearchOptions {
+                fuzzy: false,
+                semantic: true,
+            },
+        });
+        let Response::StreamBatch {
+            hits: lexical_hits, ..
+        } = &off[1]
+        else {
+            panic!("lexical stream frame expected: {:?}", off[1]);
+        };
+        let Response::StreamBatch {
+            hits: fused_hits, ..
+        } = &off[2]
+        else {
+            panic!("fused stream frame expected: {:?}", off[2]);
+        };
+        assert!(lexical_hits.is_empty());
+        assert!(fused_hits.is_empty());
+    });
+
+    timed_test!(stream_options_semantic_off_keeps_lexical_candidates, 60, {
+        let engine = make_engine("stream-options-semantic-off");
+        engine
+            .put_note("zebra engine guide", "throttle body notes")
+            .expect("note");
+        let off = engine.handle_stream(Request::StreamSearchOptions {
+            query: "zebra".into(),
+            top_k: 10,
+            options: ps_ipc::SearchOptions {
+                fuzzy: true,
+                semantic: false,
+            },
+        });
+        let Response::StreamBatch {
+            hits: lexical_hits, ..
+        } = &off[1]
+        else {
+            panic!("lexical stream frame expected: {:?}", off[1]);
+        };
+        let Response::StreamBatch {
+            hits: fused_hits, ..
+        } = &off[2]
+        else {
+            panic!("fused stream frame expected: {:?}", off[2]);
+        };
+        assert!(!lexical_hits.is_empty());
+        assert_eq!(
+            lexical_hits
+                .iter()
+                .map(|hit| hit.object_id)
+                .collect::<std::collections::BTreeSet<_>>(),
+            fused_hits
+                .iter()
+                .map(|hit| hit.object_id)
+                .collect::<std::collections::BTreeSet<_>>(),
+            "semantic off must keep the same lexical candidate set"
+        );
+    });
+
+    timed_test!(search_filtered_options_control_fuzzy_fallback, 60, {
+        let engine = make_engine("filtered-options-fuzzy");
+        engine
+            .put_note("png bitmap engine review", "engine body text")
+            .expect("note");
+        let off = engine.handle(Request::SearchFilteredOptions {
+            query: "enbine".into(),
+            top_k: 10,
+            filters: vec![],
+            options: ps_ipc::SearchOptions {
+                fuzzy: false,
+                semantic: false,
+            },
+        });
+        let Response::SearchFound { hits, .. } = off else {
+            panic!("search response expected: {off:?}");
+        };
+        assert!(hits.is_empty(), "fuzzy off must stop fallback: {hits:?}");
+
+        let default = engine.handle(Request::SearchFilteredOptions {
+            query: "enbine".into(),
+            top_k: 10,
+            filters: vec![],
+            options: ps_ipc::SearchOptions::default(),
+        });
+        let Response::SearchFound { hits, .. } = default else {
+            panic!("search response expected: {default:?}");
+        };
+        assert!(
+            hits.iter().all(|hit| hit.name.contains("engine")),
+            "default fallback recovers the hit: {hits:?}"
+        );
     });
 
     // Single-frame misuse guard: `Engine::handle` never serves the

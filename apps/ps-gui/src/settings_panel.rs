@@ -518,6 +518,13 @@ impl Panel {
                 &mut self.draft.duplicate_badge,
                 "显示 Exact Duplicate 数量 badge",
             );
+            ui.checkbox(&mut self.draft.fuzzy_search, "启用模糊兜底");
+            ui.checkbox(&mut self.draft.semantic_search, "启用语义精排");
+            super::views::hint_label(
+                ui,
+                "模糊兜底只在词法结果为空时执行一次；语义精排在词法结果后补强。",
+                true,
+            );
             ui.separator();
             ui.label("排除位置（每行一个路径）");
             let mut excludes = self.draft.exclude_dirs.join("\n");
@@ -1156,6 +1163,8 @@ mod tests {
             hotkey: "ctrl+alt+space".to_owned(),
             duplicate_hover_ms: Some(500),
             duplicate_badge: false,
+            fuzzy_search: false,
+            semantic_search: true,
             clear_on_summon: true,
             reduced_motion: false,
             use_local_history: true,

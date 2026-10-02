@@ -390,7 +390,7 @@ mod tests {
 
     fn handle_request_single(request: Request) -> Response {
         match request {
-            Request::StreamSearch { .. } => Response::Error {
+            Request::StreamSearch { .. } | Request::StreamSearchOptions { .. } => Response::Error {
                 message: "mock stream server uses handle_stream_request".into(),
             },
             Request::CancelSearch { request_id } => Response::Ack {
@@ -496,11 +496,13 @@ mod tests {
                 generation: 0,
                 hits: vec![],
             },
-            Request::SearchFiltered { .. } => Response::SearchFound {
-                generation: 0,
-                hits: vec![],
-                evidence: vec![],
-            },
+            Request::SearchFiltered { .. } | Request::SearchFilteredOptions { .. } => {
+                Response::SearchFound {
+                    generation: 0,
+                    hits: vec![],
+                    evidence: vec![],
+                }
+            }
             Request::BackupBusiness { .. } | Request::RestoreBusiness { .. } => Response::Ack {
                 message: "mock".into(),
             },
@@ -523,7 +525,7 @@ mod tests {
     /// Streaming server stub (contract test, §7A.3/§38D.1): one request →
     /// Start(empty)+Lexical(1 hit)+Fused(2 hits) burst, ids shared.
     fn handle_stream_request(request: Request, _request_id: u64) -> Vec<Response> {
-        if let Request::StreamSearch { .. } = request {
+        if let Request::StreamSearch { .. } | Request::StreamSearchOptions { .. } = request {
             let hit = |id: u64, score: f64| crate::messages::SearchHit {
                 object_id: id,
                 score,
@@ -569,7 +571,10 @@ mod tests {
     /// Error mid-stream: an MSG_ERROR terminal converts to a typed
     /// Response::Error frame terminating the burst (no connection hung).
     fn error_terminating_handler(request: Request, _request_id: u64) -> Vec<Response> {
-        if matches!(request, Request::StreamSearch { .. }) {
+        if matches!(
+            request,
+            Request::StreamSearch { .. } | Request::StreamSearchOptions { .. }
+        ) {
             return vec![
                 Response::StreamBatch {
                     seq: 0,
@@ -589,7 +594,10 @@ mod tests {
     /// Protocol-abuse server: > MAX_STREAM_FRAMES frames, no terminal —
     /// client must fail bounded (StreamTooLong), never hang.
     fn runaway_handler(request: Request, _request_id: u64) -> Vec<Response> {
-        if matches!(request, Request::StreamSearch { .. }) {
+        if matches!(
+            request,
+            Request::StreamSearch { .. } | Request::StreamSearchOptions { .. }
+        ) {
             return (0..(MAX_STREAM_FRAMES as u8) + 2)
                 .map(|seq| Response::StreamBatch {
                     seq,
@@ -804,9 +812,32 @@ mod tests {
                 MSG_SEARCH_REPLY,
             ),
             (
+                Request::SearchFilteredOptions {
+                    query: "q".into(),
+                    top_k: 1,
+                    filters: vec![],
+                    options: crate::messages::SearchOptions {
+                        fuzzy: false,
+                        semantic: true,
+                    },
+                },
+                MSG_SEARCH_REPLY,
+            ),
+            (
                 Request::StreamSearch {
                     query: "q".into(),
                     top_k: 1,
+                },
+                MSG_STREAM_BATCH,
+            ),
+            (
+                Request::StreamSearchOptions {
+                    query: "q".into(),
+                    top_k: 1,
+                    options: crate::messages::SearchOptions {
+                        fuzzy: false,
+                        semantic: true,
+                    },
                 },
                 MSG_STREAM_BATCH,
             ),
