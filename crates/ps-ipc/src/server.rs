@@ -446,6 +446,9 @@ mod tests {
             | Request::ClearPreviewCache => Response::Ack {
                 message: "mock".into(),
             },
+            Request::ClearNotes | Request::ClearBookmarks => Response::Ack {
+                message: "mock".into(),
+            },
             Request::ListRoots => Response::RootList {
                 roots: vec![crate::messages::RootInfo {
                     id: 1,

@@ -428,6 +428,19 @@ impl BusinessStore {
         Ok(changed > 0)
     }
 
+    /// Deletes every note and file-note binding in one transaction. The
+    /// returned rows are the pre-delete identities needed to remove search
+    /// projections; the database write itself remains atomic.
+    pub fn clear_notes(&self) -> Result<(Vec<Note>, Vec<FileNote>)> {
+        let notes = self.list_notes()?;
+        let file_notes = self.list_file_notes()?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM note_files", [])?;
+        tx.execute("DELETE FROM notes", [])?;
+        tx.commit()?;
+        Ok((notes, file_notes))
+    }
+
     // ---- file notes (doc §25.3) ----
 
     /// Upserts the short note attached to `path` (one note per file). Returns
@@ -607,6 +620,16 @@ impl BusinessStore {
             .conn
             .execute("DELETE FROM bookmarks WHERE id = ?1", [id])?;
         Ok(changed > 0)
+    }
+
+    /// Deletes every bookmark in one transaction. Returned rows preserve the
+    /// identities required to remove search projections atomically.
+    pub fn clear_bookmarks(&self) -> Result<Vec<Bookmark>> {
+        let bookmarks = self.list_bookmarks()?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM bookmarks", [])?;
+        tx.commit()?;
+        Ok(bookmarks)
     }
 
     // ---- collections ----
@@ -1297,6 +1320,21 @@ mod tests {
     }
 
     #[test]
+    fn clear_notes_removes_standalone_and_file_notes() {
+        let store = BusinessStore::in_memory().unwrap();
+        store.add_note("standalone", "body").unwrap();
+        store
+            .put_file_note(r"D:\docs\a.txt", "attached", "body")
+            .unwrap();
+        let (notes, file_notes) = store.clear_notes().unwrap();
+        assert_eq!(notes.len(), 2);
+        assert_eq!(file_notes.len(), 1);
+        assert_eq!(file_notes[0].path, r"D:\docs\a.txt");
+        assert_eq!(store.list_notes().unwrap().len(), 0);
+        assert_eq!(store.list_file_notes().unwrap().len(), 0);
+    }
+
+    #[test]
     fn empty_note_title_rejected() {
         let store = BusinessStore::in_memory().unwrap();
         assert!(store.add_note("  ", "x").is_err());
@@ -1315,6 +1353,20 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].url, "https://rust-lang.org");
         assert!(store.delete_bookmark(id).unwrap());
+        assert_eq!(store.list_bookmarks().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn clear_bookmarks_removes_every_bookmark() {
+        let store = BusinessStore::in_memory().unwrap();
+        store
+            .add_bookmark("one", "https://one.invalid", "")
+            .unwrap();
+        store
+            .add_bookmark("two", "https://two.invalid", "")
+            .unwrap();
+        let bookmarks = store.clear_bookmarks().unwrap();
+        assert_eq!(bookmarks.len(), 2);
         assert_eq!(store.list_bookmarks().unwrap().len(), 0);
     }
 

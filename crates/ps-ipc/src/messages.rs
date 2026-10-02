@@ -98,6 +98,10 @@ pub const MSG_COLLECTION_FILES_LIST: u16 = 73;
 /// doc §29: invalidate all regenerable preview files in the ingest-owned
 /// cache. This answers [`Response::Ack`].
 pub const MSG_CLEAR_PREVIEW_CACHE: u16 = 74;
+/// doc §29: remove every note (including file-note bindings).
+pub const MSG_CLEAR_NOTES: u16 = 75;
+/// doc §29: remove every bookmark. This answers [`Response::Ack`].
+pub const MSG_CLEAR_BOOKMARKS: u16 = 76;
 
 /// Hard cursor ceiling for paged search (§7A.2 bounded queries): deeper
 /// offset pages must be narrowed by filters, not walked blindly.
@@ -607,6 +611,11 @@ pub enum Request {
     /// doc §29: remove every derived preview cache entry. The request is
     /// owned by the ingest process and answers [`Response::Ack`].
     ClearPreviewCache,
+    /// doc §29: remove every standalone and file-attached note. Owned by
+    /// ingest because the business write and index projection are one unit.
+    ClearNotes,
+    /// doc §29: remove every bookmark. Owned by ingest for the same reason.
+    ClearBookmarks,
 }
 
 /// One directory row of [`Response::HierarchyDirList`]: the strongest child
@@ -885,6 +894,7 @@ impl Request {
                 Ok(())
             }
             Request::DeleteNote { .. } | Request::DeleteBookmark { .. } => Ok(()),
+            Request::ClearNotes | Request::ClearBookmarks => Ok(()),
             Request::PutFileNote { path, title, body } => {
                 validate_path(path)?;
                 if title.is_empty() {
@@ -1270,6 +1280,8 @@ pub fn message_type_of_request(request: &Request) -> u16 {
         Request::ContentGroup { .. } => MSG_CONTENT_GROUP,
         Request::HierarchyDirs { .. } => MSG_HIERARCHY_DIRS,
         Request::ClearPreviewCache => MSG_CLEAR_PREVIEW_CACHE,
+        Request::ClearNotes => MSG_CLEAR_NOTES,
+        Request::ClearBookmarks => MSG_CLEAR_BOOKMARKS,
     }
 }
 
@@ -1347,6 +1359,7 @@ pub fn expected_response_type(request: &Request) -> u16 {
         Request::ContentGroup { .. } => MSG_CONTENT_GROUP_LIST,
         Request::HierarchyDirs { .. } => MSG_HIERARCHY_DIR_LIST,
         Request::ClearPreviewCache => MSG_ACK,
+        Request::ClearNotes | Request::ClearBookmarks => MSG_ACK,
         Request::PutCollection { .. }
         | Request::DeleteCollection { .. }
         | Request::PutSchedule { .. }
@@ -1576,6 +1589,24 @@ mod tests {
             postcard::from_bytes::<Request>(&bytes).unwrap(),
             Request::ClearPreviewCache
         );
+    }
+
+    #[test]
+    fn clear_business_data_wire_roundtrip() {
+        for request in [Request::ClearNotes, Request::ClearBookmarks] {
+            assert_eq!(
+                message_type_of_request(&request),
+                if request == Request::ClearNotes {
+                    MSG_CLEAR_NOTES
+                } else {
+                    MSG_CLEAR_BOOKMARKS
+                }
+            );
+            assert_eq!(expected_response_type(&request), MSG_ACK);
+            assert_eq!(request.validate(), Ok(()));
+            let bytes = postcard::to_allocvec(&request).unwrap();
+            assert_eq!(postcard::from_bytes::<Request>(&bytes).unwrap(), request);
+        }
     }
 
     #[test]

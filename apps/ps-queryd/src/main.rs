@@ -374,6 +374,8 @@ mod tests {
                 top_k: 1,
             },
             Request::ClearPreviewCache,
+            Request::ClearNotes,
+            Request::ClearBookmarks,
         ];
         assert!(!requests.iter().any(should_serve_locally));
     }

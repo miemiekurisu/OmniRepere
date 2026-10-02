@@ -56,6 +56,12 @@ pub enum Cmd {
     /// Privacy -> 清理预览缓存 (doc §29): sends the real ingest-owned cache
     /// invalidation request; derived previews are regenerated on demand.
     ClearPreviewCache,
+    /// Privacy -> 清理 Notes (doc §29): forwards the destructive clear to
+    /// ingest after an explicit second click.
+    ClearNotes,
+    /// Privacy -> 清理 Bookmarks (doc §29): forwards the destructive clear
+    /// to ingest after an explicit second click.
+    ClearBookmarks,
     /// Open the native folder picker for the given list.
     Pick(super::picker::Purpose),
     /// Add the trimmed path to the daemon's scan roots.
@@ -107,6 +113,13 @@ pub struct PanelDisplay {
     pub autostart_active: bool,
 }
 
+/// Privacy cleanup action waiting for its destructive second click.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClearKind {
+    Notes,
+    Bookmarks,
+}
+
 /// Settings dialog state shared between the Settings viewport and the App.
 ///
 /// `open` and the edit draft are owned here; the App mirrors applied state in
@@ -154,6 +167,8 @@ pub struct Panel {
     settings_note: String,
     /// Root id awaiting a second "确认移除" click; `None` otherwise.
     confirm_remove: Option<i64>,
+    /// Privacy cleanup awaiting a second click; `None` otherwise.
+    confirm_clear: Option<ClearKind>,
     cmd_tx: mpsc::SyncSender<Cmd>,
 }
 
@@ -164,6 +179,18 @@ impl Panel {
                 .daemon_capabilities
                 .iter()
                 .any(|capability| capability == "preview-cache-clear")
+    }
+
+    fn clear_supported(&self, kind: ClearKind) -> bool {
+        let capability = match kind {
+            ClearKind::Notes => "clear-notes",
+            ClearKind::Bookmarks => "clear-bookmarks",
+        };
+        !self.backend_down
+            && self
+                .daemon_capabilities
+                .iter()
+                .any(|candidate| candidate == capability)
     }
 
     pub fn new(cmd_tx: mpsc::SyncSender<Cmd>) -> Self {
@@ -193,6 +220,7 @@ impl Panel {
             scan_root_input: String::new(),
             settings_note: String::new(),
             confirm_remove: None,
+            confirm_clear: None,
             cmd_tx,
         }
     }
@@ -246,6 +274,7 @@ impl Panel {
         self.autostart_active = autostart_active;
         if backend_down {
             self.confirm_remove = None;
+            self.confirm_clear = None;
         }
     }
 
@@ -383,6 +412,8 @@ impl Panel {
         let mut clear_search_history = false;
         let mut clear_recent_files = false;
         let mut clear_preview_cache = false;
+        let mut confirm_clear: Option<ClearKind> = None;
+        let mut cancel_clear = false;
         let mut test_terminal = false;
         let mut probe_backend = false;
         let mut pick_purpose: Option<super::picker::Purpose> = None;
@@ -757,6 +788,29 @@ impl Panel {
             {
                 clear_preview_cache = true;
             }
+            ui.separator();
+            ui.label("业务数据");
+            for kind in [ClearKind::Notes, ClearKind::Bookmarks] {
+                let enabled = self.clear_supported(kind);
+                if self.confirm_clear == Some(kind) {
+                    if ui.add_enabled(enabled, egui::Button::new("确认全部删除")).clicked() {
+                        confirm_clear = Some(kind);
+                        self.confirm_clear = None;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancel_clear = true;
+                    }
+                } else {
+                    let label = match kind {
+                        ClearKind::Notes => "清理 Notes",
+                        ClearKind::Bookmarks => "清理 Bookmarks",
+                    };
+                    if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                        self.confirm_clear = Some(kind);
+                    }
+                }
+            }
+            super::views::hint_label(ui, "Notes 同时删除独立笔记和文件附注；操作不可恢复。", true);
             super::views::hint_label(
                 ui,
                 "仅删除可再生成的图片预览，不删除原始文件；需要后台已连接。",
@@ -816,6 +870,15 @@ impl Panel {
         }
         if clear_preview_cache {
             self.post_cmd(Cmd::ClearPreviewCache);
+        }
+        if let Some(kind) = confirm_clear {
+            self.post_cmd(match kind {
+                ClearKind::Notes => Cmd::ClearNotes,
+                ClearKind::Bookmarks => Cmd::ClearBookmarks,
+            });
+        }
+        if cancel_clear {
+            self.confirm_clear = None;
         }
         if test_terminal {
             self.post_cmd(Cmd::TestTerminal(self.draft.terminal.clone()));

@@ -1860,6 +1860,8 @@ impl Engine {
             "fuzzy",
             "hierarchy-dirs",
             "preview-cache-clear",
+            "clear-notes",
+            "clear-bookmarks",
         ]
     }
 
@@ -4315,6 +4317,34 @@ impl Engine {
         Ok(changed)
     }
 
+    fn clear_notes(&self) -> Result<(usize, usize), String> {
+        let _guard = self.business_guard();
+        let store =
+            ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
+        let (notes, file_notes) = store.clear_notes().map_err(|e| e.to_string())?;
+        let mut object_ops = Vec::with_capacity(notes.len());
+        let mut content_ops = Vec::new();
+        for note in &notes {
+            let (object_op, seg_ops) = Self::delete_note_ops(note.id);
+            object_ops.push(object_op);
+            content_ops.extend(seg_ops);
+        }
+        apply_chunked(
+            self.object.backend(),
+            &object_ops,
+            "object index clear notes",
+        )?;
+        apply_chunked(
+            self.content.backend(),
+            &content_ops,
+            "content index clear notes",
+        )?;
+        for note in &notes {
+            self.drop_object_vector(note_object_id(note.id));
+        }
+        Ok((notes.len(), file_notes.len()))
+    }
+
     // ---- file notes (doc §25.3) ----
 
     /// Upserts the short note attached to `path` (one note per file). The
@@ -4431,6 +4461,26 @@ impl Engine {
             self.drop_object_vector(bookmark_object_id(bookmark_id));
         }
         Ok(changed)
+    }
+
+    fn clear_bookmarks(&self) -> Result<usize, String> {
+        let _guard = self.business_guard();
+        let store =
+            ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
+        let bookmarks = store.clear_bookmarks().map_err(|e| e.to_string())?;
+        let object_ops: Vec<IndexOp> = bookmarks
+            .iter()
+            .map(|bookmark| IndexOp::Delete(ObjectId(bookmark_object_id(bookmark.id))))
+            .collect();
+        apply_chunked(
+            self.object.backend(),
+            &object_ops,
+            "object index clear bookmarks",
+        )?;
+        for bookmark in &bookmarks {
+            self.drop_object_vector(bookmark_object_id(bookmark.id));
+        }
+        Ok(bookmarks.len())
     }
 
     fn put_collection(&self, title: &str, description: &str) -> Result<i64, String> {
@@ -6033,6 +6083,12 @@ impl Engine {
                 },
                 Err(e) => Response::Error { message: e },
             },
+            Request::ClearNotes => match self.clear_notes() {
+                Ok((notes, file_notes)) => Response::Ack {
+                    message: format!("cleared {notes} notes and {file_notes} file notes"),
+                },
+                Err(e) => Response::Error { message: e },
+            },
             Request::PutFileNote { path, title, body } => {
                 match self.put_file_note(&path, &title, &body) {
                     Ok(id) => Response::NoteStored { id },
@@ -6108,6 +6164,12 @@ impl Engine {
                 },
                 Ok(false) => Response::Error {
                     message: format!("bookmark {id} not found"),
+                },
+                Err(e) => Response::Error { message: e },
+            },
+            Request::ClearBookmarks => match self.clear_bookmarks() {
+                Ok(count) => Response::Ack {
+                    message: format!("cleared {count} bookmarks"),
                 },
                 Err(e) => Response::Error { message: e },
             },
@@ -7116,6 +7178,8 @@ mod tests {
         assert!(caps.contains(&"fuzzy"));
         assert!(caps.contains(&"hierarchy-dirs"));
         assert!(caps.contains(&"preview-cache-clear"));
+        assert!(caps.contains(&"clear-notes"));
+        assert!(caps.contains(&"clear-bookmarks"));
         let mut sorted = caps.to_vec();
         let before = sorted.len();
         sorted.sort_unstable();
@@ -9585,6 +9649,67 @@ mod tests {
             }))
             .iter()
             .all(|hit| hit.kind != "bookmark")
+        );
+    });
+
+    timed_test!(clear_notes_and_bookmarks_remove_projections, 60, {
+        let engine = make_engine("clear-business-data");
+        assert!(matches!(
+            engine.handle(Request::PutNote {
+                title: "clear standalone".into(),
+                body: "unique note body".into(),
+            }),
+            Response::NoteStored { .. }
+        ));
+        assert!(matches!(
+            engine.handle(Request::PutFileNote {
+                path: r"D:\docs\clear-note.txt".into(),
+                title: "clear file note".into(),
+                body: "unique file note body".into(),
+            }),
+            Response::NoteStored { .. }
+        ));
+        assert!(matches!(
+            engine.handle(Request::PutBookmark {
+                title: "clear bookmark".into(),
+                url: "https://example.invalid".into(),
+                note: String::new(),
+            }),
+            Response::NoteStored { .. }
+        ));
+
+        assert!(
+            expect_hits(engine.handle(Request::Search {
+                query: "unique note body".into(),
+                top_k: 10,
+            }))
+            .iter()
+            .any(|hit| hit.kind == "note")
+        );
+        assert!(
+            expect_hits(engine.handle(Request::Search {
+                query: "clear bookmark".into(),
+                top_k: 10,
+            }))
+            .iter()
+            .any(|hit| hit.kind == "bookmark")
+        );
+
+        assert!(message_of(engine.handle(Request::ClearNotes)).contains("cleared"));
+        assert!(message_of(engine.handle(Request::ClearBookmarks)).contains("cleared"));
+        assert!(
+            expect_hits(engine.handle(Request::Search {
+                query: "unique note body".into(),
+                top_k: 10,
+            }))
+            .is_empty()
+        );
+        assert!(
+            expect_hits(engine.handle(Request::Search {
+                query: "clear bookmark".into(),
+                top_k: 10,
+            }))
+            .is_empty()
         );
     });
 

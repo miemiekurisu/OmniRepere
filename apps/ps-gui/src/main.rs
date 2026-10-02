@@ -514,6 +514,8 @@ enum Pending {
     Ping,
     Capabilities,
     ClearPreviewCache,
+    ClearNotes,
+    ClearBookmarks,
     RootList,
     IndexStatus,
     AddRoot,
@@ -2984,6 +2986,18 @@ impl App {
             (Pending::ClearPreviewCache, Response::Error { message }) => {
                 self.set_settings_note(Self::friendly_backend_message(&message));
             }
+            (Pending::ClearNotes, Response::Ack { .. }) => {
+                self.set_settings_note("已清理全部 Notes".to_owned());
+            }
+            (Pending::ClearNotes, Response::Error { message }) => {
+                self.set_settings_note(Self::friendly_backend_message(&message));
+            }
+            (Pending::ClearBookmarks, Response::Ack { .. }) => {
+                self.set_settings_note("已清理全部 Bookmarks".to_owned());
+            }
+            (Pending::ClearBookmarks, Response::Error { message }) => {
+                self.set_settings_note(Self::friendly_backend_message(&message));
+            }
             (Pending::AddRoot, Response::Ack { message }) => {
                 self.status_text = format!("已添加来源: {message}");
                 self.set_scan_note(self.status_text.clone());
@@ -4753,6 +4767,12 @@ impl App {
                 }
                 settings_panel::Cmd::ClearPreviewCache => {
                     self.send_aux(Pending::ClearPreviewCache, Request::ClearPreviewCache);
+                }
+                settings_panel::Cmd::ClearNotes => {
+                    self.send_aux(Pending::ClearNotes, Request::ClearNotes);
+                }
+                settings_panel::Cmd::ClearBookmarks => {
+                    self.send_aux(Pending::ClearBookmarks, Request::ClearBookmarks);
                 }
                 settings_panel::Cmd::Pick(purpose) => self.start_pick(purpose),
                 settings_panel::Cmd::AddScanRoot(path) => {
