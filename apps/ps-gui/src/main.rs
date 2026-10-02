@@ -19,6 +19,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod active;
+mod autostart;
 mod dupgate;
 mod eframe;
 mod exclude;
@@ -767,6 +768,9 @@ struct App {
 
     // v1.2 §29 preferences + the data dir they persist into.
     settings: settings::GuiSettings,
+    /// Actual OS login-launch registration; Settings displays this, not just
+    /// the preference file (v1.3 S29).
+    autostart_active: bool,
     data_dir: PathBuf,
     /// Persisted saved searches (doc §56): bounded, load-tolerant, saved on
     /// change; the Full Search top bar re-runs a selected entry.
@@ -2312,6 +2316,7 @@ impl App {
         // §26: Windows paths compare case-insensitively; the rule set is
         // canonicalized and hard-bounded inside `exclude::Exclusions`.
         let exclusions = exclude::Exclusions::new(&settings.exclude_dirs, cfg!(windows));
+        let autostart_active = autostart::status().unwrap_or(false);
         let dupgate = dupgate::DupGate::new(dupgate::HoverExpand::from_millis_option(
             settings.duplicate_hover_ms,
         ));
@@ -2403,6 +2408,7 @@ impl App {
             launcher_inner_retries: 0,
             overlay_demand_h: 0.0,
             settings,
+            autostart_active,
             data_dir,
             saved_store,
             save_open: false,
@@ -4518,6 +4524,8 @@ impl App {
             index_paused: self.index_paused,
             data_dir: self.data_dir.display().to_string(),
             ipc_endpoint: self.ipc_endpoint.clone(),
+            autostart_supported: cfg!(windows),
+            autostart_active: self.autostart_active,
         }
     }
 
@@ -4608,6 +4616,21 @@ impl App {
         while let Ok(cmd) = self.settings_cmd_rx.try_recv() {
             match cmd {
                 settings_panel::Cmd::Save => {
+                    let desired = self
+                        .settings_panel
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .draft_clone()
+                        .launch_at_login;
+                    let actual = autostart::status().unwrap_or(self.settings.launch_at_login);
+                    if desired != actual {
+                        if let Err(err) = autostart::set_enabled(desired) {
+                            self.set_settings_note(format!("开机启动保存失败: {err}"));
+                            self.sync_settings_panel();
+                            continue;
+                        }
+                        self.autostart_active = desired;
+                    }
                     // Commit the dialog's draft: normalise + persist +
                     // re-project (persist_settings also re-syncs the draft).
                     self.settings = self
@@ -4621,6 +4644,11 @@ impl App {
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
                             .close_from_app();
+                    }
+                    if saved && desired != actual && self.settings.launch_at_login != desired {
+                        let _ = autostart::set_enabled(!desired);
+                        self.autostart_active = !desired;
+                        self.set_settings_note("设置保存失败，已恢复开机启动状态".to_owned());
                     }
                     self.wake_settings_viewport();
                 }

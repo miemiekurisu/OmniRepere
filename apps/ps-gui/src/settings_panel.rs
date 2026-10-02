@@ -93,6 +93,10 @@ pub struct PanelDisplay {
     pub data_dir: String,
     /// Display-only IPC endpoint for the diagnostics card.
     pub ipc_endpoint: String,
+    /// Whether this build has an OS login-launch adapter.
+    pub autostart_supported: bool,
+    /// Display-only actual OS registration state.
+    pub autostart_active: bool,
 }
 
 /// Settings dialog state shared between the Settings viewport and the App.
@@ -128,6 +132,9 @@ pub struct Panel {
     data_dir: String,
     /// Display-only IPC endpoint for the diagnostics card.
     ipc_endpoint: String,
+    /// Display-only adapter availability and actual OS registration.
+    autostart_supported: bool,
+    autostart_active: bool,
     /// Latest scan-root operation feedback, set only by App IPC replies.
     scan_note: String,
     /// Path being typed for a new scan root.
@@ -161,6 +168,8 @@ impl Panel {
             index_paused: false,
             data_dir: String::new(),
             ipc_endpoint: String::new(),
+            autostart_supported: false,
+            autostart_active: false,
             scan_note: String::new(),
             scan_root_input: String::new(),
             settings_note: String::new(),
@@ -197,6 +206,8 @@ impl Panel {
             index_paused,
             data_dir,
             ipc_endpoint,
+            autostart_supported,
+            autostart_active,
         }: PanelDisplay,
     ) {
         self.draft = applied.clone();
@@ -210,6 +221,8 @@ impl Panel {
         self.index_paused = index_paused;
         self.data_dir = data_dir;
         self.ipc_endpoint = ipc_endpoint;
+        self.autostart_supported = autostart_supported;
+        self.autostart_active = autostart_active;
         if backend_down {
             self.confirm_remove = None;
         }
@@ -638,8 +651,19 @@ impl Panel {
                 }
             });
             ui.add_space(8.0);
-            settings_card(ui, "隐私与外观", "控制本地痕迹和整体主题", |ui| {
-                ui.checkbox(&mut self.draft.clear_on_summon, "每次唤起清空上次 query");
+        settings_card(ui, "隐私与外观", "控制本地痕迹和整体主题", |ui| {
+            if self.autostart_supported {
+                ui.checkbox(
+                    &mut self.draft.launch_at_login,
+                    format!(
+                        "开机启动（当前系统状态: {}）",
+                        if self.autostart_active { "已启用" } else { "未启用" }
+                    ),
+                );
+            } else {
+                ui.label("开机启动: 当前平台暂不支持");
+            }
+            ui.checkbox(&mut self.draft.clear_on_summon, "每次唤起清空上次 query");
             ui.checkbox(&mut self.draft.reduced_motion, "减少动画（直接展开）");
             ui.checkbox(
                 &mut self.draft.use_local_history,
@@ -919,6 +943,8 @@ mod tests {
                 index_paused: false,
                 data_dir: String::new(),
                 ipc_endpoint: String::new(),
+                autostart_supported: true,
+                autostart_active: false,
             },
         );
         panel.save();
@@ -949,6 +975,7 @@ mod tests {
             max_results: 123,
             search_coalesce_ms: 45,
             terminal: crate::settings::TerminalPref::SystemDefault,
+            launch_at_login: false,
             exclude_dirs: vec!["E:\\one".to_owned()],
             launcher: crate::settings::LauncherPlacement::FollowPointer,
             theme: crate::theme::ThemeChoice::default(),
@@ -988,6 +1015,8 @@ mod tests {
                 index_paused: false,
                 data_dir: String::new(),
                 ipc_endpoint: String::new(),
+                autostart_supported: true,
+                autostart_active: false,
             },
         );
         assert!(panel.is_open());
@@ -1024,6 +1053,8 @@ mod tests {
                 index_paused: false,
                 data_dir: String::new(),
                 ipc_endpoint: String::new(),
+                autostart_supported: true,
+                autostart_active: false,
             },
         );
         assert_eq!(panel.draft_clone(), applied);
@@ -1055,6 +1086,8 @@ mod tests {
                 index_paused: true,
                 data_dir: "D:/tmp".to_owned(),
                 ipc_endpoint: "test".to_owned(),
+                autostart_supported: true,
+                autostart_active: false,
             },
         );
         assert!(panel.backend_down);
@@ -1086,6 +1119,8 @@ mod tests {
                 index_paused: false,
                 data_dir: String::new(),
                 ipc_endpoint: String::new(),
+                autostart_supported: true,
+                autostart_active: false,
             },
         );
         assert_eq!(panel.draft_clone(), applied);

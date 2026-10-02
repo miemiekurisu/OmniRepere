@@ -172,6 +172,7 @@ struct SettingsFile {
     search_coalesce_ms: u64,
     terminal_kind: String,
     terminal_command: String,
+    launch_at_login: bool,
     exclude_dirs: Vec<String>,
     launcher_screen: String,
     /// Appearance -> theme tag: `system` (default) | `light` | `dark`
@@ -193,6 +194,7 @@ impl Default for SettingsFile {
             search_coalesce_ms: 5,
             terminal_kind: TerminalPref::SystemDefault.kind_tag().to_owned(),
             terminal_command: String::new(),
+            launch_at_login: false,
             exclude_dirs: Vec::new(),
             launcher_screen: String::new(),
             theme: crate::theme::ThemeChoice::default().tag().to_owned(),
@@ -221,6 +223,8 @@ pub struct GuiSettings {
     pub search_coalesce_ms: u64,
     /// Terminal preference (S83).
     pub terminal: TerminalPref,
+    /// General -> launch the GUI when the current user logs in (S29).
+    pub launch_at_login: bool,
     /// GUI-side exclude rules, display filter only (documented gap: the
     /// daemon has no exclude concept yet).
     pub exclude_dirs: Vec<String>,
@@ -246,6 +250,7 @@ impl Default for GuiSettings {
             max_results: 50,
             search_coalesce_ms: 5,
             terminal: TerminalPref::SystemDefault,
+            launch_at_login: false,
             exclude_dirs: Vec::new(),
             launcher: LauncherPlacement::FollowPointer,
             theme: crate::theme::ThemeChoice::default(),
@@ -367,6 +372,7 @@ impl GuiSettings {
             max_results: self.max_results.clamp(1, MAX_RESULTS),
             search_coalesce_ms: self.search_coalesce_ms.min(MAX_COALESCE_MS),
             terminal: normalize_terminal(&self.terminal),
+            launch_at_login: self.launch_at_login,
             exclude_dirs: normalize_excludes(&self.exclude_dirs),
             launcher: normalize_launcher(&self.launcher),
             theme: self.theme,
@@ -388,6 +394,7 @@ impl GuiSettings {
             max_results: file.max_results,
             search_coalesce_ms: file.search_coalesce_ms,
             terminal: TerminalPref::from_parts(&file.terminal_kind, &file.terminal_command),
+            launch_at_login: file.launch_at_login,
             exclude_dirs: file.exclude_dirs,
             launcher: LauncherPlacement::from_storage(&file.launcher_screen),
 
@@ -409,6 +416,7 @@ impl GuiSettings {
             search_coalesce_ms: self.search_coalesce_ms,
             terminal_kind: self.terminal.kind_tag().to_owned(),
             terminal_command: self.terminal.command().to_owned(),
+            launch_at_login: self.launch_at_login,
             exclude_dirs: self.exclude_dirs.clone(),
             launcher_screen: self.launcher.to_storage(),
 
@@ -604,6 +612,7 @@ mod tests {
             max_results: 123,
             search_coalesce_ms: 45,
             terminal: TerminalPref::Custom("pwsh -NoLogo".to_owned()),
+            launch_at_login: true,
             exclude_dirs: vec!["D:/Work/target".to_owned(), "D:/Cache".to_owned()],
             launcher: LauncherPlacement::Screen("0,0,2560,1440".to_owned()),
             theme: crate::theme::ThemeChoice::Light,
@@ -1058,6 +1067,7 @@ mod tests {
             terminal: TerminalPref::Custom("   ".to_owned()),
             max_results: 0,
             search_coalesce_ms: MAX_COALESCE_MS + 1,
+            launch_at_login: false,
             exclude_dirs: vec!["  ".to_owned(), "D:/A".to_owned(), "d:/a".to_owned()],
             launcher: LauncherPlacement::Screen("0,0,1,1".to_owned()),
             theme: crate::theme::ThemeChoice::default(),
