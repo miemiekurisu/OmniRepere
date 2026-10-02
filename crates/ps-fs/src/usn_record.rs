@@ -152,6 +152,7 @@ fn chain_below_root(
     dirs: &HashMap<u64, DirNode>,
     mut frn: u64,
     root_frn: u64,
+    include_hidden: bool,
 ) -> Option<(Vec<String>, u32)> {
     // Bounded by the number of distinct dirs; a parent cycle can only loop
     // through dirs, so visiting more than dirs.len() nodes means a cycle.
@@ -163,7 +164,7 @@ fn chain_below_root(
             return None; // parent cycle: impossible on healthy NTFS
         }
         let node = dirs.get(&frn)?;
-        if node.hidden {
+        if node.hidden && !include_hidden {
             hidden_in_chain = true;
         }
         names.push(node.name.clone());
@@ -217,7 +218,7 @@ pub(crate) fn emit_under_root(
         if *frn == root_frn {
             continue; // already counted as the root visit
         }
-        if chain_below_root(dirs, *frn, root_frn).is_some() {
+        if chain_below_root(dirs, *frn, root_frn, limits.include_hidden).is_some() {
             summary.dirs_visited += 1;
         }
     }
@@ -228,12 +229,17 @@ pub(crate) fn emit_under_root(
         if record.attributes & UsnRecord::FILE_ATTRIBUTE_DIRECTORY != 0 {
             continue;
         }
-        if record.name.starts_with('.') || record.attributes & UsnRecord::FILE_ATTRIBUTE_HIDDEN != 0
-        {
+        let hidden = record.name.starts_with('.')
+            || record.attributes & UsnRecord::FILE_ATTRIBUTE_HIDDEN != 0;
+        if hidden && !limits.include_hidden {
             continue;
         }
-        let Some((names, parent_depth)) = chain_below_root(dirs, record.parent_reference, root_frn)
-        else {
+        let Some((names, parent_depth)) = chain_below_root(
+            dirs,
+            record.parent_reference,
+            root_frn,
+            limits.include_hidden,
+        ) else {
             continue;
         };
         if parent_depth > limits.max_depth {
@@ -547,6 +553,7 @@ mod tests {
         ScanLimits {
             max_files,
             max_depth,
+            include_hidden: false,
         }
     }
 

@@ -59,6 +59,8 @@ pub struct ScannedFile {
 pub struct ScanLimits {
     pub max_files: u64,
     pub max_depth: u32,
+    /// Index dot-prefixed (POSIX) and Windows-hidden files/directories.
+    pub include_hidden: bool,
 }
 
 impl Default for ScanLimits {
@@ -66,6 +68,7 @@ impl Default for ScanLimits {
         Self {
             max_files: 1_000_000,
             max_depth: 64,
+            include_hidden: false,
         }
     }
 }
@@ -199,7 +202,9 @@ fn scan_walk_read_dir(
             let file_name = file_name_lossy(&path);
             // Hidden dirs AND files are skipped wholesale (privacy default);
             // event consumers apply the same rule so both stay consistent.
-            if file_name.starts_with('.') || hidden_attribute(&path) {
+            let hidden =
+                file_name.starts_with('.') || (!limits.include_hidden && hidden_attribute(&path));
+            if hidden {
                 continue;
             }
             if file_type.is_dir() {
@@ -364,6 +369,7 @@ mod tests {
         let limits = ScanLimits {
             max_files: 10,
             max_depth: 8,
+            include_hidden: false,
         };
         let mut visitor = Collector {
             files: Vec::new(),
@@ -422,6 +428,33 @@ mod tests {
         let (summary, files) = collect(&root);
         assert_eq!(summary.files_visited, 1);
         assert_eq!(files, vec!["visible.txt".to_owned()]);
+    }
+
+    #[test]
+    fn scanner_hidden_policy_includes_hidden_files_and_directories() {
+        let root = tmp_root("dot-hidden-included");
+        fs::write(root.join("visible.txt"), b"x").unwrap();
+        fs::write(root.join(".hidden.txt"), b"x").unwrap();
+        fs::create_dir_all(root.join(".config")).unwrap();
+        fs::write(root.join(".config").join("inside.txt"), b"x").unwrap();
+
+        let mut visitor = Collector {
+            files: Vec::new(),
+            stop_after: None,
+            seen: 0,
+        };
+        let summary = scan_tree(
+            &root,
+            &ScanLimits {
+                include_hidden: true,
+                ..ScanLimits::default()
+            },
+            &mut visitor,
+        )
+        .unwrap();
+        assert_eq!(summary.files_visited, 3);
+        assert!(visitor.files.contains(&".hidden.txt".to_owned()));
+        assert!(visitor.files.contains(&"inside.txt".to_owned()));
     }
 
     #[cfg(windows)]
@@ -497,6 +530,7 @@ mod tests {
                 &ScanLimits {
                     max_files: 10,
                     max_depth,
+                    include_hidden: false,
                 },
                 &mut visitor,
             )

@@ -99,6 +99,7 @@ pub(crate) fn scan_walk(
             // Hidden dirs AND files are skipped wholesale (privacy default);
             // event consumers apply the same rule so both stay consistent.
             let hidden = entry.hidden || file_name.starts_with('.');
+            let hidden = hidden && !limits.include_hidden;
             if hidden {
                 continue;
             }
@@ -436,6 +437,44 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn portable_walk_hidden_policy_includes_hidden_file() {
+        use std::process::Command;
+
+        let root = tmp_root("windows-hidden-included");
+        let visible = root.join("visible.txt");
+        let hidden = root.join("hidden.txt");
+        fs::write(&visible, b"x").unwrap();
+        fs::write(&hidden, b"x").unwrap();
+        let hidden_ok = Command::new("attrib")
+            .args(["+h", &hidden.to_string_lossy()])
+            .status()
+            .is_ok_and(|status| status.success());
+        if !hidden_ok {
+            eprintln!("skip: attrib is unavailable on this Windows host");
+            return;
+        }
+
+        let mut collector = Collector::default();
+        let summary = scan_walk(
+            &root,
+            &ScanLimits {
+                include_hidden: true,
+                ..ScanLimits::default()
+            },
+            &mut collector,
+        )
+        .unwrap();
+        assert_eq!(summary.files_visited, 2);
+        assert!(
+            collector
+                .files
+                .iter()
+                .any(|path| path.ends_with("hidden.txt"))
+        );
+    }
+
     #[test]
     fn wide_name_stops_at_nul_and_handles_full_buffer() {
         assert_eq!(
@@ -559,6 +598,7 @@ mod tests {
         let limits = ScanLimits {
             max_files: 10,
             max_depth: 8,
+            include_hidden: false,
         };
         let mut collector = Collector::default();
         let summary = scan_walk(&root, &limits, &mut collector).unwrap();
@@ -579,6 +619,7 @@ mod tests {
                 &ScanLimits {
                     max_files: 10,
                     max_depth,
+                    include_hidden: false,
                 },
                 &mut collector,
             )

@@ -2949,6 +2949,14 @@ impl App {
                 self.backend_down = false;
                 self.error_line = None;
                 self.reconnect_inflight = false;
+                self.send_aux(
+                    Pending::IndexControl {
+                        action: IndexAction::SetIncludeHidden(self.settings.index_hidden_files),
+                    },
+                    Request::IndexControl {
+                        action: IndexAction::SetIncludeHidden(self.settings.index_hidden_files),
+                    },
+                );
                 self.refresh_network();
                 self.send_aux(Pending::Capabilities, Request::Capabilities);
                 self.mark_search_dirty(false);
@@ -2978,8 +2986,10 @@ impl App {
             (Pending::IndexStatus, Response::IndexInfo { status }) => {
                 // Tray 暂停索引 keeps its label honest through daemon-side
                 // changes too (§84).
+                let include_hidden = status.include_hidden;
                 self.index_paused = status.paused;
                 self.index_status = Some(status);
+                self.settings.index_hidden_files = include_hidden;
                 self.refresh_status_text();
                 self.sync_settings_panel();
             }
@@ -3032,6 +3042,10 @@ impl App {
                     IndexAction::Pause => "索引已暂停".to_owned(),
                     IndexAction::Resume => "索引已恢复".to_owned(),
                     IndexAction::RescanAll => "全面重扫已开始".to_owned(),
+                    IndexAction::SetIncludeHidden(include_hidden) => {
+                        self.settings.index_hidden_files = include_hidden;
+                        "隐藏文件索引策略已应用".to_owned()
+                    }
                 };
                 if matches!(action, IndexAction::Pause | IndexAction::Resume) {
                     self.index_paused = matches!(action, IndexAction::Pause);
@@ -4623,6 +4637,12 @@ impl App {
             index_summary: self.settings_index_summary(),
             backend_down: self.backend_down,
             index_paused: self.index_paused,
+            backend_include_hidden: self
+                .index_status
+                .as_ref()
+                .map_or(self.settings.index_hidden_files, |status| {
+                    status.include_hidden
+                }),
             data_dir: self.data_dir.display().to_string(),
             ipc_endpoint: self.ipc_endpoint.clone(),
             daemon_capabilities: self.daemon_capabilities.clone(),
@@ -9555,6 +9575,7 @@ mod tests {
             pending_changes: pending,
             paused,
             heavy_pending: 0,
+            include_hidden: false,
             object_generation: 1,
             content_generation: 1,
         }

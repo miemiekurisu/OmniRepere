@@ -158,6 +158,10 @@ pub enum IndexAction {
     /// maintenance ticks. Heavy by design; bounded work happens in the
     /// background, never inside the IPC handler.
     RescanAll,
+    /// Backend-owned hidden-file indexing switch. Applying a change arms
+    /// every live root's reconcile so newly included or newly excluded
+    /// files converge through the normal bounded maintenance path.
+    SetIncludeHidden(bool),
 }
 
 /// Structured hard filter used by `Request::SearchFiltered`/`SearchPage`.
@@ -392,6 +396,9 @@ pub struct IndexStatus {
     pub object_generation: u64,
     #[serde(default)]
     pub content_generation: u64,
+    /// Current backend hidden-file indexing policy (trailing v3 field).
+    #[serde(default)]
+    pub include_hidden: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2521,6 +2528,7 @@ mod tests {
                 paused: false,
                 object_generation: 42,
                 content_generation: 77,
+                include_hidden: false,
             },
         };
         let resp_back: Response =
@@ -2549,16 +2557,25 @@ mod tests {
             pending_changes: 3,
             heavy_pending: 4,
             paused: false,
+            include_hidden: true,
             object_generation: u64::MAX,
             content_generation: 88,
         };
         let bytes = postcard::to_allocvec(&status).unwrap();
         assert_eq!(postcard::from_bytes::<IndexStatus>(&bytes).unwrap(), status);
-        // An OLDER client decodes the 6-field prefix and ignores the two
-        // trailing generation u64s (ADR-IPC-WIRE-003), exactly like
-        // `heavy_pending` before/offline after.
-        let (roots, object_docs, content_docs, pending_changes, paused, heavy_pending) =
-            postcard::from_bytes::<(Vec<RootStatus>, u64, u64, u64, bool, u64)>(&bytes).unwrap();
+        // A client from before the policy field decodes through
+        // `heavy_pending` and ignores every later v3 field
+        // (ADR-IPC-WIRE-003).
+        let (
+            roots,
+            object_docs,
+            content_docs,
+            pending_changes,
+            paused,
+            heavy_pending,
+            object_generation,
+        ) = postcard::from_bytes::<(Vec<RootStatus>, u64, u64, u64, bool, u64, u64)>(&bytes)
+            .unwrap();
         assert_eq!(roots.len(), 1);
         assert_eq!(roots[0].id, 7);
         assert_eq!(
@@ -2567,10 +2584,22 @@ mod tests {
                 content_docs,
                 pending_changes,
                 paused,
-                heavy_pending
+                heavy_pending,
+                object_generation
             ),
-            (1, 2, 3, false, 4)
+            (1, 2, 3, false, 4, u64::MAX)
         );
+    }
+
+    #[test]
+    fn hidden_file_policy_action_roundtrips() {
+        for include_hidden in [false, true] {
+            let request = Request::IndexControl {
+                action: IndexAction::SetIncludeHidden(include_hidden),
+            };
+            let bytes = postcard::to_allocvec(&request).unwrap();
+            assert_eq!(postcard::from_bytes::<Request>(&bytes).unwrap(), request);
+        }
     }
 
     #[test]

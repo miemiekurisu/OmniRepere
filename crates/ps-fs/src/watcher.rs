@@ -139,7 +139,7 @@ fn normalize_event(event: &notify::Event, out: &mut Vec<WatchEvent>) {
 /// (on Windows) by a hidden attribute on itself or any ancestor directory.
 /// Keeping the scan and watcher filters aligned prevents hidden-file events
 /// from resurrecting entries that the scanner intentionally skips.
-pub fn hidden_below_root(root: &Path, path: &Path) -> bool {
+pub fn hidden_below_root(root: &Path, path: &Path, include_hidden: bool) -> bool {
     let Ok(relative) = path.strip_prefix(root) else {
         return false;
     };
@@ -148,7 +148,7 @@ pub fn hidden_below_root(root: &Path, path: &Path) -> bool {
             .to_str()
             .is_some_and(|s| s.starts_with('.') && s != ".." && s != ".")
     });
-    if dot_hidden {
+    if dot_hidden && !include_hidden {
         return true;
     }
     #[cfg(windows)]
@@ -164,7 +164,7 @@ pub fn hidden_below_root(root: &Path, path: &Path) -> bool {
                 _ => {}
             }
             ancestor.push(component.as_os_str());
-            if crate::hidden_attribute(&ancestor) {
+            if !include_hidden && crate::hidden_attribute(&ancestor) {
                 return true;
             }
         }
@@ -627,17 +627,28 @@ mod tests {
     #[test]
     fn hidden_below_root_component_checks() {
         let root = PathBuf::from("/data");
-        assert!(!hidden_below_root(&root, &root));
-        assert!(!hidden_below_root(&root, &root.join("visible.txt")));
-        assert!(hidden_below_root(&root, &root.join(".config").join("x")));
+        assert!(!hidden_below_root(&root, &root, false));
+        assert!(!hidden_below_root(&root, &root.join("visible.txt"), false));
         assert!(hidden_below_root(
             &root,
-            &root.join("sub").join(".git").join("y")
+            &root.join(".config").join("x"),
+            false
+        ));
+        assert!(hidden_below_root(
+            &root,
+            &root.join("sub").join(".git").join("y"),
+            false
+        ));
+        assert!(!hidden_below_root(
+            &root,
+            &root.join(".config").join("x"),
+            true
         ));
         // parent-ish names don't hide
         assert!(!hidden_below_root(
             &root,
-            &root.join("..").join("elsewhere")
+            &root.join("..").join("elsewhere"),
+            false
         ));
     }
 

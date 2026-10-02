@@ -913,6 +913,8 @@ pub struct Engine {
     /// status handlers and the index-service tick.
     indexers: Mutex<HashMap<u64, RootRuntime>>,
     paused: AtomicBool,
+    /// Backend-owned hidden-file indexing policy shared by all roots.
+    include_hidden: AtomicBool,
     /// Vector plane (Batch 3B). Present only when model artifacts load;
     /// absent keeps the engine lexical-only with zero behavior drift.
     vectors: Option<Arc<ps_vectors::FlatStore>>,
@@ -1821,6 +1823,7 @@ impl Engine {
             timeline,
             indexers: Mutex::new(HashMap::new()),
             paused: AtomicBool::new(false),
+            include_hidden: AtomicBool::new(false),
             vectors,
             embedder,
             models,
@@ -2012,6 +2015,7 @@ impl Engine {
             },
             indexers: Mutex::new(HashMap::new()),
             paused: AtomicBool::new(false),
+            include_hidden: AtomicBool::new(false),
             vectors,
             embedder,
             models,
@@ -2882,8 +2886,12 @@ impl Engine {
     fn scan_root(&self, root: &str) -> Result<u64, String> {
         let root_path = PathBuf::from(root);
         let mut ingest = service::IndexIngestVisitor::new(self.object.backend());
-        let summary = ps_fs::scan_tree(&root_path, &ps_fs::ScanLimits::default(), &mut ingest)
-            .map_err(|e| e.to_string())?;
+        let scan_limits = ps_fs::ScanLimits {
+            include_hidden: self.include_hidden.load(Ordering::SeqCst),
+            ..ps_fs::ScanLimits::default()
+        };
+        let summary =
+            ps_fs::scan_tree(&root_path, &scan_limits, &mut ingest).map_err(|e| e.to_string())?;
         // Warn-and-continue policy (ADR-SEARCH-002): failed batches were
         // skipped in the visitor; the tail flush failure stays a warn, gaps
         // are healed by the next rescan (watcher reconcile or user re-run).
@@ -5774,6 +5782,7 @@ impl Engine {
             content_docs,
             pending_changes: u64::try_from(pending_changes).unwrap_or(u64::MAX),
             paused: self.paused.load(Ordering::SeqCst),
+            include_hidden: self.include_hidden.load(Ordering::SeqCst),
             heavy_pending: self.durable_heavy_pending()?,
             object_generation,
             content_generation,
@@ -6307,6 +6316,14 @@ impl Engine {
                     },
                     Err(e) => Response::Error { message: e },
                 },
+                IndexAction::SetIncludeHidden(include_hidden) => {
+                    let changed = self.set_include_hidden(include_hidden);
+                    Response::Ack {
+                        message: format!(
+                            "hidden file indexing {include_hidden}; roots reconciled: {changed}"
+                        ),
+                    }
+                }
             },
             Request::IndexStatus => match self.index_status() {
                 Ok(status) => Response::IndexInfo { status },
@@ -6479,6 +6496,26 @@ impl Engine {
         self.paused.load(Ordering::SeqCst)
     }
 
+    /// Applies the backend-owned hidden-file switch to every live root. A
+    /// real policy change arms reconcile; enabling adds hidden rows and
+    /// disabling lets the next complete scan tombstone previous ones.
+    fn set_include_hidden(&self, include_hidden: bool) -> usize {
+        if self.include_hidden.swap(include_hidden, Ordering::SeqCst) == include_hidden {
+            return 0;
+        }
+        let registry = self
+            .indexers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        registry
+            .values()
+            .filter(|runtime| runtime.indexer.set_include_hidden(include_hidden))
+            .map(|runtime| {
+                runtime.indexer.mark_needs_reconcile();
+            })
+            .count()
+    }
+
     /// Snapshot of live root ids (for the index-service registry diff).
     pub(crate) fn registered_roots(&self) -> Result<Vec<u64>, String> {
         let registry = self
@@ -6517,6 +6554,7 @@ impl Engine {
         // No queue = artifacts absent/unsupported = preserve synchronous
         // indexing configuration.
         let mut root_config = root_config;
+        root_config.include_hidden = self.include_hidden.load(Ordering::SeqCst);
         let heavy_available = self.heavy_queue.is_some();
         root_config.photo_heavy_async = heavy_available;
         // B6: when a shared heavy queue is live, videos defer their
@@ -6731,6 +6769,9 @@ impl Engine {
                 runtime.attach_attempts = runtime.attach_attempts.saturating_add(1);
             }
             return Ok(());
+        }
+        if indexer.set_include_hidden(self.include_hidden.load(Ordering::SeqCst)) {
+            indexer.mark_needs_reconcile();
         }
         Ok(())
     }
@@ -10256,12 +10297,14 @@ mod tests {
             paused,
             object_generation,
             content_generation,
+            include_hidden,
         } = status;
         assert!(roots.is_empty());
         assert_eq!(object_docs, 0);
         assert_eq!(content_docs, 0);
         assert_eq!(pending_changes, 0);
         assert_eq!(heavy_pending, 0);
+        assert!(!include_hidden);
         // Fresh engine with no commits yet: the watermark reads back the
         // in-RAM starting generation (doc §74 GP-1).
         assert_eq!(object_generation, 1);

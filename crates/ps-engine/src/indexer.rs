@@ -282,6 +282,8 @@ const MAX_DEBOUNCE_MAX: std::time::Duration = std::time::Duration::from_secs(3_6
 #[derive(Debug, Clone)]
 pub struct IndexerConfig {
     pub scan: ps_fs::ScanLimits,
+    /// Runtime-controlled hidden file indexing policy.
+    pub include_hidden: bool,
     pub content: ContentLimits,
     /// Hard cap on coalesced pending entries per root.
     pub max_pending: usize,
@@ -393,6 +395,7 @@ impl Default for IndexerConfig {
     fn default() -> Self {
         Self {
             scan: ps_fs::ScanLimits::default(),
+            include_hidden: false,
             content: ContentLimits {
                 max_file_bytes: 25 * 1024 * 1024,
                 chunk_chars: 1_200,
@@ -534,6 +537,9 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     // Test-only sweep trigger; layout differs under cfg(test) by design.
     #[cfg(test)]
     sweep_forced: std::sync::atomic::AtomicBool,
+    /// Runtime hidden-file switch; scan and watcher filters read the same
+    /// source so reconcile cannot resurrect entries enqueue would drop.
+    include_hidden: AtomicBool,
 }
 
 impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
@@ -568,6 +574,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             timeline,
             config: IndexerConfig {
                 scan: config.scan,
+                include_hidden: config.include_hidden,
                 content: config.content,
                 max_pending: config.max_pending.max(1),
                 ingest_chunk_ops: config.ingest_chunk_ops.clamp(1, MAX_BATCH_OPS),
@@ -643,6 +650,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             concepts,
             preview: Mutex::new(None),
             concept_errors: AtomicU64::new(0),
+            include_hidden: AtomicBool::new(config.include_hidden),
             ocr_errors: AtomicU64::new(0),
             meta_cache: crate::decoded_meta::DecodedMetaCache::new(),
             l1_errors: AtomicU64::new(0),
@@ -679,6 +687,17 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
 
     pub fn indexed_files(&self) -> u64 {
         self.indexed_files.load(Ordering::Relaxed)
+    }
+
+    /// Sets hidden-file indexing and reports whether policy changed. The
+    /// caller arms reconcile so previously indexed entries converge away.
+    pub fn set_include_hidden(&self, include_hidden: bool) -> bool {
+        self.include_hidden.swap(include_hidden, Ordering::SeqCst) != include_hidden
+    }
+
+    #[must_use]
+    pub fn includes_hidden(&self) -> bool {
+        self.include_hidden.load(Ordering::SeqCst)
     }
 
     /// Files whose extraction failed (unreadable etc.) since process start.
@@ -825,7 +844,12 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         for (path, kind) in events {
-            if !path.starts_with(&self.root_path) || ps_fs::hidden_below_root(&self.root_path, path)
+            if !path.starts_with(&self.root_path)
+                || ps_fs::hidden_below_root(
+                    &self.root_path,
+                    path,
+                    self.include_hidden.load(Ordering::SeqCst),
+                )
             {
                 continue;
             }
@@ -923,7 +947,11 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         let mut scan_ok = false;
         {
             let mut visitor = RowVisitor { rows: &mut rows };
-            match ps_fs::scan_tree(&self.root_path, &self.config.scan, &mut visitor) {
+            let scan_limits = ps_fs::ScanLimits {
+                include_hidden: self.include_hidden.load(Ordering::SeqCst),
+                ..self.config.scan
+            };
+            match ps_fs::scan_tree(&self.root_path, &scan_limits, &mut visitor) {
                 Ok(summary) => {
                     scan_ok = true;
                     truncated = summary.truncated;
@@ -4468,6 +4496,40 @@ mod tests {
         }
         total
     }
+
+    timed_test!(hidden_indexing_policy_reconciles_both_directions, 10, {
+        let root = tmp_dir("hidden-policy", "root");
+        write_file(&root, "visible.txt", "alpha visible text");
+        write_file(&root, ".secret.txt", "beta hidden text");
+        let indexer = make_indexer("hidden-policy", &root);
+
+        indexer.reconcile().expect("baseline reconcile succeeds");
+        assert_eq!(indexer.indexed_files(), 1);
+        assert_eq!(state_file_count(&indexer), 1);
+        assert_eq!(object_query(&indexer, "visible", 10).len(), 1);
+        assert!(object_query(&indexer, "secret", 10).is_empty());
+
+        assert!(indexer.set_include_hidden(true));
+        indexer.mark_needs_reconcile();
+        assert!(indexer.needs_reconcile());
+        let added = indexer.reconcile().expect("enable reconcile succeeds");
+        assert_eq!(added.files_seen, 2);
+        assert_eq!(added.deleted, 0);
+        assert_eq!(indexer.indexed_files(), 2);
+        assert_eq!(state_file_count(&indexer), 2);
+        assert_eq!(object_query(&indexer, "secret", 10).len(), 1);
+
+        assert!(indexer.set_include_hidden(false));
+        indexer.mark_needs_reconcile();
+        assert!(indexer.needs_reconcile());
+        let removed = indexer.reconcile().expect("disable reconcile succeeds");
+        assert_eq!(removed.files_seen, 1);
+        assert_eq!(removed.deleted, 1);
+        assert_eq!(indexer.indexed_files(), 1);
+        assert_eq!(state_file_count(&indexer), 1);
+        assert!(object_query(&indexer, "secret", 10).is_empty());
+        assert_eq!(object_query(&indexer, "visible", 10).len(), 1);
+    });
 
     fn assert_fresh_indexer_accessors(indexer: &Indexer<ObjBackend, ContentBackend>, root: &Path) {
         assert_eq!(indexer.root_id(), 1);

@@ -215,6 +215,7 @@ struct SettingsFile {
     default_open: String,
     default_root_id: Option<u64>,
     launch_at_login: bool,
+    index_hidden_files: bool,
     exclude_dirs: Vec<String>,
     launcher_screen: String,
     /// Appearance -> theme tag: `system` (default) | `light` | `dark`
@@ -242,6 +243,7 @@ impl Default for SettingsFile {
             default_open: OpenAction::default().tag().to_owned(),
             default_root_id: None,
             launch_at_login: false,
+            index_hidden_files: false,
             exclude_dirs: Vec::new(),
             launcher_screen: String::new(),
             theme: crate::theme::ThemeChoice::default().tag().to_owned(),
@@ -283,6 +285,8 @@ pub struct GuiSettings {
     pub default_open: OpenAction,
     /// General -> launch the GUI when the current user logs in (S29).
     pub launch_at_login: bool,
+    /// Real backend indexing policy for dot-prefixed/Windows-hidden files.
+    pub index_hidden_files: bool,
     /// GUI-side exclude rules, display filter only (documented gap: the
     /// daemon has no exclude concept yet).
     pub exclude_dirs: Vec<String>,
@@ -314,6 +318,7 @@ impl Default for GuiSettings {
             terminal: TerminalPref::SystemDefault,
             default_open: OpenAction::Open,
             launch_at_login: false,
+            index_hidden_files: false,
             exclude_dirs: Vec::new(),
             launcher: LauncherPlacement::FollowPointer,
             theme: crate::theme::ThemeChoice::default(),
@@ -445,6 +450,7 @@ impl GuiSettings {
             terminal: normalize_terminal(&self.terminal),
             default_open: self.default_open,
             launch_at_login: self.launch_at_login,
+            index_hidden_files: self.index_hidden_files,
             exclude_dirs: normalize_excludes(&self.exclude_dirs),
             launcher: normalize_launcher(&self.launcher),
             theme: self.theme,
@@ -472,6 +478,7 @@ impl GuiSettings {
             terminal: TerminalPref::from_parts(&file.terminal_kind, &file.terminal_command),
             default_open: OpenAction::from_tag(&file.default_open),
             launch_at_login: file.launch_at_login,
+            index_hidden_files: file.index_hidden_files,
             exclude_dirs: file.exclude_dirs,
             launcher: LauncherPlacement::from_storage(&file.launcher_screen),
 
@@ -499,6 +506,7 @@ impl GuiSettings {
             terminal_command: self.terminal.command().to_owned(),
             default_open: self.default_open.tag().to_owned(),
             launch_at_login: self.launch_at_login,
+            index_hidden_files: self.index_hidden_files,
             exclude_dirs: self.exclude_dirs.clone(),
             launcher_screen: self.launcher.to_storage(),
 
@@ -679,6 +687,7 @@ mod tests {
         assert_eq!(fresh.terminal, TerminalPref::SystemDefault);
         assert_eq!(fresh.default_open, OpenAction::Open);
         assert!(fresh.exclude_dirs.is_empty());
+        assert!(!fresh.index_hidden_files);
         assert_eq!(fresh.launcher, LauncherPlacement::FollowPointer);
         assert_eq!(fresh.normalized(), fresh);
     }
@@ -702,6 +711,7 @@ mod tests {
             terminal: TerminalPref::Custom("pwsh -NoLogo".to_owned()),
             default_open: OpenAction::Reveal,
             launch_at_login: true,
+            index_hidden_files: true,
             exclude_dirs: vec!["D:/Work/target".to_owned(), "D:/Cache".to_owned()],
             launcher: LauncherPlacement::Screen("0,0,2560,1440".to_owned()),
             theme: crate::theme::ThemeChoice::Light,
@@ -1201,6 +1211,7 @@ mod tests {
             launcher: LauncherPlacement::Screen("0,0,1,1".to_owned()),
             theme: crate::theme::ThemeChoice::default(),
             ui_density: UiDensity::Compact,
+            index_hidden_files: false,
         };
         messy.save(&dir).expect("save");
         let (got, warning) = GuiSettings::load(&dir);

@@ -66,6 +66,7 @@ fn run_scan(root: &Path) -> (u64, ScanSummary, std::time::Duration) {
         &ScanLimits {
             max_files: u64::MAX,
             max_depth: 128,
+            include_hidden: false,
         },
         &mut visitor,
     )

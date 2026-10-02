@@ -103,6 +103,8 @@ pub struct PanelDisplay {
     pub backend_down: bool,
     /// Latest daemon-reported pause state for the index controls.
     pub index_paused: bool,
+    /// Latest daemon-reported hidden-file indexing policy.
+    pub backend_include_hidden: bool,
     /// Display-only data directory for the diagnostics card.
     pub data_dir: String,
     /// Display-only IPC endpoint for the diagnostics card.
@@ -151,6 +153,7 @@ pub struct Panel {
     index_summary: String,
     backend_down: bool,
     index_paused: bool,
+    backend_include_hidden: bool,
     /// Display-only data directory for the diagnostics card.
     data_dir: String,
     /// Display-only IPC endpoint for the diagnostics card.
@@ -213,6 +216,7 @@ impl Panel {
             index_summary: String::new(),
             backend_down: false,
             index_paused: false,
+            backend_include_hidden: false,
             data_dir: String::new(),
             ipc_endpoint: String::new(),
             daemon_capabilities: Vec::new(),
@@ -253,6 +257,7 @@ impl Panel {
             index_summary,
             backend_down,
             index_paused,
+            backend_include_hidden,
             data_dir,
             ipc_endpoint,
             daemon_capabilities,
@@ -269,6 +274,7 @@ impl Panel {
         self.index_summary = index_summary;
         self.backend_down = backend_down;
         self.index_paused = index_paused;
+        self.backend_include_hidden = backend_include_hidden;
         self.data_dir = data_dir;
         self.ipc_endpoint = ipc_endpoint;
         self.daemon_capabilities = daemon_capabilities;
@@ -1043,6 +1049,29 @@ impl Panel {
             super::views::hint_label(ui, &self.picker_note, true);
         }
         ui.separator();
+        if ui
+            .add_enabled(
+                !self.backend_down,
+                egui::Checkbox::new(&mut self.draft.index_hidden_files, "索引隐藏文件"),
+            )
+            .changed()
+        {
+            self.post_cmd(Cmd::IndexControl(IndexAction::SetIncludeHidden(
+                self.draft.index_hidden_files,
+            )));
+        }
+        super::views::hint_label(
+            ui,
+            if self.backend_down {
+                "后台未连接，开关尚未应用"
+            } else if self.draft.index_hidden_files == self.backend_include_hidden {
+                "当前已生效"
+            } else {
+                "正在应用并重新校准…"
+            },
+            true,
+        );
+        ui.separator();
 
         if add_root {
             let root = self.scan_root_input.trim().to_owned();
@@ -1143,6 +1172,7 @@ mod tests {
                 index_summary: String::new(),
                 backend_down: false,
                 index_paused: false,
+                backend_include_hidden: false,
                 data_dir: String::new(),
                 ipc_endpoint: String::new(),
                 daemon_capabilities: Vec::new(),
@@ -1188,6 +1218,7 @@ mod tests {
             launcher: crate::settings::LauncherPlacement::FollowPointer,
             theme: crate::theme::ThemeChoice::default(),
             ui_density: crate::settings::UiDensity::Compact,
+            index_hidden_files: false,
         };
         let roots = vec![ps_ipc::RootInfo {
             id: 1,
@@ -1221,6 +1252,7 @@ mod tests {
                 index_summary: "对象 0 · 内容 0".to_owned(),
                 backend_down: false,
                 index_paused: false,
+                backend_include_hidden: false,
                 data_dir: String::new(),
                 ipc_endpoint: String::new(),
                 daemon_capabilities: Vec::new(),
@@ -1260,6 +1292,7 @@ mod tests {
                 index_summary: String::new(),
                 backend_down: false,
                 index_paused: false,
+                backend_include_hidden: false,
                 data_dir: String::new(),
                 ipc_endpoint: String::new(),
                 daemon_capabilities: Vec::new(),
@@ -1314,6 +1347,7 @@ mod tests {
                 index_summary: "后台服务未连接".to_owned(),
                 backend_down: true,
                 index_paused: true,
+                backend_include_hidden: false,
                 data_dir: "D:/tmp".to_owned(),
                 ipc_endpoint: "test".to_owned(),
                 daemon_capabilities: Vec::new(),
@@ -1348,6 +1382,7 @@ mod tests {
                 index_summary: String::new(),
                 backend_down: false,
                 index_paused: false,
+                backend_include_hidden: false,
                 data_dir: String::new(),
                 ipc_endpoint: String::new(),
                 daemon_capabilities: Vec::new(),
