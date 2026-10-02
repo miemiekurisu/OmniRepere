@@ -109,6 +109,30 @@ impl PreviewCache {
         &self.dir
     }
 
+    /// Removes every generated preview entry. The cache is regenerable, so
+    /// this only invalidates derived data and never touches source photos.
+    pub fn clear(&self) -> Result<(), PreviewError> {
+        if self.mode != PreviewMode::Generate {
+            return Err(PreviewError::Unsupported);
+        }
+
+        let mut state = self.lock_state();
+        let files = self.collect_files()?;
+        state.initialized = true;
+        state.entries = files.len();
+        state.bytes = files.iter().try_fold(0u64, |total, file| {
+            total.checked_add(file.bytes).ok_or(PreviewError::Limit)
+        })?;
+
+        for file in files {
+            let file_bytes = file.bytes;
+            self.remove_file(file)?;
+            state.entries = state.entries.saturating_sub(1);
+            state.bytes = state.bytes.saturating_sub(file_bytes);
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn entry_path(&self, object_id: u64) -> PathBuf {
         self.dir.join(format!("{object_id:016x}.jpg"))
@@ -609,6 +633,41 @@ mod tests {
         assert_eq!(updated, entry);
         assert_ne!(fs::read(&entry).expect("read preview"), first_bytes);
         assert_eq!(count(&cache), 1);
+    }
+
+    #[test]
+    fn clear_removes_generated_entries_and_ignores_foreign_files() {
+        let root = tmp_dir("clear");
+        let source = root.join("source.png");
+        write_photo(&source, 16, 10);
+        let cache = PreviewCache::open_generate(&root).expect("generate cache");
+        cache.ensure(1, &source).expect("first preview");
+        cache.ensure(2, &source).expect("second preview");
+        let foreign = cache.dir().join("foreign.txt");
+        fs::write(&foreign, b"keep").expect("write foreign file");
+
+        cache.clear().expect("clear generated preview cache");
+
+        assert!(!cache.entry_path(1).exists());
+        assert!(!cache.entry_path(2).exists());
+        assert!(foreign.exists());
+        let state = cache.lock_state();
+        assert!(state.initialized);
+        assert_eq!(state.entries, 0);
+        assert_eq!(state.bytes, 0);
+    }
+
+    #[test]
+    fn read_only_cache_cannot_be_cleared() {
+        let root = tmp_dir("clear-read-only");
+        let source = root.join("source.png");
+        write_photo(&source, 16, 10);
+        let generator = PreviewCache::open_generate(&root).expect("generate cache");
+        generator.ensure(3, &source).expect("preview");
+        let cache = PreviewCache::open_read_only(&root).expect("read-only cache");
+
+        assert!(matches!(cache.clear(), Err(PreviewError::Unsupported)));
+        assert!(cache.entry_path(3).exists());
     }
 
     #[test]

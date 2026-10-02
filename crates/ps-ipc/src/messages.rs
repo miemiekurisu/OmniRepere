@@ -95,6 +95,9 @@ pub const MSG_FILE_COLLECTIONS_LIST: u16 = 71;
 pub const MSG_LIST_COLLECTION_FILES: u16 = 72;
 /// Reply rows for [`Request::ListCollectionFiles`].
 pub const MSG_COLLECTION_FILES_LIST: u16 = 73;
+/// doc §29: invalidate all regenerable preview files in the ingest-owned
+/// cache. This answers [`Response::Ack`].
+pub const MSG_CLEAR_PREVIEW_CACHE: u16 = 74;
 
 /// Hard cursor ceiling for paged search (§7A.2 bounded queries): deeper
 /// offset pages must be narrowed by filters, not walked blindly.
@@ -601,6 +604,9 @@ pub enum Request {
         query: String,
         top_k: usize,
     },
+    /// doc §29: remove every derived preview cache entry. The request is
+    /// owned by the ingest process and answers [`Response::Ack`].
+    ClearPreviewCache,
 }
 
 /// One directory row of [`Response::HierarchyDirList`]: the strongest child
@@ -837,7 +843,8 @@ impl Request {
             | Request::Shutdown
             | Request::ListRoots
             | Request::IndexStatus
-            | Request::Capabilities => Ok(()),
+            | Request::Capabilities
+            | Request::ClearPreviewCache => Ok(()),
             Request::CancelSearch { request_id } => {
                 if *request_id == 0 {
                     return Err(RequestValidationError::InvalidId(0));
@@ -1262,6 +1269,7 @@ pub fn message_type_of_request(request: &Request) -> u16 {
         Request::SearchPage { .. } => MSG_SEARCH_PAGE,
         Request::ContentGroup { .. } => MSG_CONTENT_GROUP,
         Request::HierarchyDirs { .. } => MSG_HIERARCHY_DIRS,
+        Request::ClearPreviewCache => MSG_CLEAR_PREVIEW_CACHE,
     }
 }
 
@@ -1338,6 +1346,7 @@ pub fn expected_response_type(request: &Request) -> u16 {
         Request::CancelSearch { .. } => MSG_ACK,
         Request::ContentGroup { .. } => MSG_CONTENT_GROUP_LIST,
         Request::HierarchyDirs { .. } => MSG_HIERARCHY_DIR_LIST,
+        Request::ClearPreviewCache => MSG_ACK,
         Request::PutCollection { .. }
         | Request::DeleteCollection { .. }
         | Request::PutSchedule { .. }
@@ -1552,6 +1561,21 @@ mod tests {
             MSG_CAPABILITIES_LIST
         );
         assert_eq!(Request::Capabilities.validate(), Ok(()));
+    }
+
+    #[test]
+    fn clear_preview_cache_wire_roundtrip() {
+        assert_eq!(
+            message_type_of_request(&Request::ClearPreviewCache),
+            MSG_CLEAR_PREVIEW_CACHE
+        );
+        assert_eq!(expected_response_type(&Request::ClearPreviewCache), MSG_ACK);
+        assert_eq!(Request::ClearPreviewCache.validate(), Ok(()));
+        let bytes = postcard::to_allocvec(&Request::ClearPreviewCache).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<Request>(&bytes).unwrap(),
+            Request::ClearPreviewCache
+        );
     }
 
     #[test]
@@ -2162,6 +2186,7 @@ mod tests {
             MSG_FILE_COLLECTIONS_LIST,
             MSG_LIST_COLLECTION_FILES,
             MSG_COLLECTION_FILES_LIST,
+            MSG_CLEAR_PREVIEW_CACHE,
         ] {
             assert!((MSG_PING..=MSG_HIERARCHY_DIR_LIST).all(|seen| seen != id));
         }
@@ -2180,6 +2205,7 @@ mod tests {
             MSG_FILE_COLLECTIONS_LIST,
             MSG_LIST_COLLECTION_FILES,
             MSG_COLLECTION_FILES_LIST,
+            MSG_CLEAR_PREVIEW_CACHE,
         ];
         for (index, id) in all_new.iter().enumerate() {
             assert!(all_new[..index].iter().all(|seen| seen != id));

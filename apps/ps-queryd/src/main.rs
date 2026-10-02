@@ -243,40 +243,8 @@ mod tests {
                 object_id: 2,
                 top_k: 1,
             },
-            Request::SimilarTo {
-                root_id: 1,
-                object_id: 2,
-                top_k: 1,
-            },
-            Request::PhotoSimilar {
-                root_id: 1,
-                object_id: 2,
-                top_k: 1,
-            },
-            Request::PhotoDupes {
-                root_id: 1,
-                top_k: 1,
-            },
-            Request::VideoSimilar {
-                root_id: 1,
-                object_id: 2,
-                top_k: 1,
-            },
             Request::PhotoPreview {
                 path: "photo.jpg".into(),
-            },
-            Request::PhotoMetadataSearch {
-                root_id: 1,
-                capture_start_ms: None,
-                capture_end_ms: None,
-                gps_lat_e7: None,
-                gps_lon_e7: None,
-                radius_m: None,
-                sharpness_min: None,
-                sharpness_max: None,
-                exposure_min: None,
-                exposure_max: None,
-                top_k: 1,
             },
             Request::HierarchyDirs {
                 query: "query".into(),
@@ -373,6 +341,39 @@ mod tests {
             Request::RestoreBusiness {
                 path: "backup.db".into(),
             },
+            Request::SimilarTo {
+                root_id: 1,
+                object_id: 2,
+                top_k: 1,
+            },
+            Request::PhotoSimilar {
+                root_id: 1,
+                object_id: 2,
+                top_k: 1,
+            },
+            Request::PhotoDupes {
+                root_id: 1,
+                top_k: 1,
+            },
+            Request::VideoSimilar {
+                root_id: 1,
+                object_id: 2,
+                top_k: 1,
+            },
+            Request::PhotoMetadataSearch {
+                root_id: 1,
+                capture_start_ms: None,
+                capture_end_ms: None,
+                gps_lat_e7: None,
+                gps_lon_e7: None,
+                radius_m: None,
+                sharpness_min: None,
+                sharpness_max: None,
+                exposure_min: None,
+                exposure_max: None,
+                top_k: 1,
+            },
+            Request::ClearPreviewCache,
         ];
         assert!(!requests.iter().any(should_serve_locally));
     }

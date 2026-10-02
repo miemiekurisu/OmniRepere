@@ -1859,6 +1859,7 @@ impl Engine {
             "cursor",
             "fuzzy",
             "hierarchy-dirs",
+            "preview-cache-clear",
         ]
     }
 
@@ -5989,6 +5990,19 @@ impl Engine {
                     .map(|name| (*name).to_owned())
                     .collect(),
             },
+            Request::ClearPreviewCache => match self.preview.as_ref() {
+                Some(preview) => match preview.clear() {
+                    Ok(()) => Response::Ack {
+                        message: "preview cache cleared".to_owned(),
+                    },
+                    Err(e) => Response::Error {
+                        message: format!("preview cache clear failed: {e}"),
+                    },
+                },
+                None => Response::Error {
+                    message: "preview cache is unavailable".to_owned(),
+                },
+            },
             Request::StreamSearch { .. } => Response::Error {
                 message: "StreamSearch is a streaming family: serve it via handle_stream"
                     .to_owned(),
@@ -7101,6 +7115,7 @@ mod tests {
         assert!(caps.contains(&"cursor"));
         assert!(caps.contains(&"fuzzy"));
         assert!(caps.contains(&"hierarchy-dirs"));
+        assert!(caps.contains(&"preview-cache-clear"));
         let mut sorted = caps.to_vec();
         let before = sorted.len();
         sorted.sort_unstable();
@@ -7110,6 +7125,15 @@ mod tests {
             before,
             "capabilities must be unique: {caps:?}"
         );
+    }
+
+    #[test]
+    fn clear_preview_cache_answers_ack_for_ingest_engine() {
+        let engine = make_engine("clear-preview-cache");
+        assert!(matches!(
+            engine.handle(Request::ClearPreviewCache),
+            Response::Ack { .. }
+        ));
     }
 
     /// Windows portable walker canonicalizes scanned paths (resolving the

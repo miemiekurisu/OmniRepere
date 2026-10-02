@@ -442,7 +442,8 @@ mod tests {
             | Request::AddRoot { .. }
             | Request::RemoveRoot { .. }
             | Request::SetRoot { .. }
-            | Request::IndexControl { .. } => Response::Ack {
+            | Request::IndexControl { .. }
+            | Request::ClearPreviewCache => Response::Ack {
                 message: "mock".into(),
             },
             Request::ListRoots => Response::RootList {

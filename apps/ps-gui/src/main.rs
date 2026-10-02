@@ -513,6 +513,7 @@ enum Pending {
     },
     Ping,
     Capabilities,
+    ClearPreviewCache,
     RootList,
     IndexStatus,
     AddRoot,
@@ -2977,6 +2978,12 @@ impl App {
                     .collect();
                 self.sync_settings_panel();
             }
+            (Pending::ClearPreviewCache, Response::Ack { .. }) => {
+                self.set_settings_note("已清理 Preview cache".to_owned());
+            }
+            (Pending::ClearPreviewCache, Response::Error { message }) => {
+                self.set_settings_note(Self::friendly_backend_message(&message));
+            }
             (Pending::AddRoot, Response::Ack { message }) => {
                 self.status_text = format!("已添加来源: {message}");
                 self.set_scan_note(self.status_text.clone());
@@ -4743,6 +4750,9 @@ impl App {
                     self.persist_recent();
                     self.zq_selected = None;
                     self.set_settings_note("已清理最近打开记录".to_owned());
+                }
+                settings_panel::Cmd::ClearPreviewCache => {
+                    self.send_aux(Pending::ClearPreviewCache, Request::ClearPreviewCache);
                 }
                 settings_panel::Cmd::Pick(purpose) => self.start_pick(purpose),
                 settings_panel::Cmd::AddScanRoot(path) => {

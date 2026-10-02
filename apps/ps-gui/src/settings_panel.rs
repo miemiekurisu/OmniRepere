@@ -53,6 +53,9 @@ pub enum Cmd {
     /// Privacy -> 清理最近打开记录 (doc §29): clears recent opens but keeps
     /// recent queries and the user's explicit pins.
     ClearRecentFiles,
+    /// Privacy -> 清理预览缓存 (doc §29): sends the real ingest-owned cache
+    /// invalidation request; derived previews are regenerated on demand.
+    ClearPreviewCache,
     /// Open the native folder picker for the given list.
     Pick(super::picker::Purpose),
     /// Add the trimmed path to the daemon's scan roots.
@@ -155,6 +158,14 @@ pub struct Panel {
 }
 
 impl Panel {
+    fn preview_cache_clear_supported(&self) -> bool {
+        !self.backend_down
+            && self
+                .daemon_capabilities
+                .iter()
+                .any(|capability| capability == "preview-cache-clear")
+    }
+
     pub fn new(cmd_tx: mpsc::SyncSender<Cmd>) -> Self {
         Self {
             open: false,
@@ -371,6 +382,7 @@ impl Panel {
         let mut clear_verbs = false;
         let mut clear_search_history = false;
         let mut clear_recent_files = false;
+        let mut clear_preview_cache = false;
         let mut test_terminal = false;
         let mut probe_backend = false;
         let mut pick_purpose: Option<super::picker::Purpose> = None;
@@ -736,6 +748,20 @@ impl Panel {
             if ui.add_enabled(self.draft.use_local_history, egui::Button::new("清理最近打开记录")).clicked() {
                 clear_recent_files = true;
             }
+            if ui
+                .add_enabled(
+                    self.preview_cache_clear_supported(),
+                    egui::Button::new("清理预览缓存"),
+                )
+                .clicked()
+            {
+                clear_preview_cache = true;
+            }
+            super::views::hint_label(
+                ui,
+                "仅删除可再生成的图片预览，不删除原始文件；需要后台已连接。",
+                true,
+            );
             ui.separator();
             // SS29 Appearance / SS31.6: theme choice plus the resolved result,
             // so "follow the system" is never a mystery (labels, not colour).
@@ -787,6 +813,9 @@ impl Panel {
         }
         if clear_recent_files {
             self.post_cmd(Cmd::ClearRecentFiles);
+        }
+        if clear_preview_cache {
+            self.post_cmd(Cmd::ClearPreviewCache);
         }
         if test_terminal {
             self.post_cmd(Cmd::TestTerminal(self.draft.terminal.clone()));
@@ -1166,6 +1195,26 @@ mod tests {
         let (mut panel, _rx) = panel_and_rx();
         panel.set_scan_note("已添加来源 E:\\one".to_owned());
         assert_eq!(panel.scan_note, "已添加来源 E:\\one");
+    }
+
+    #[test]
+    fn clear_preview_cache_command_is_forwarded_to_app() {
+        let (panel, rx) = panel_and_rx();
+        panel.post_cmd(Cmd::ClearPreviewCache);
+        assert_eq!(rx.try_recv(), Ok(Cmd::ClearPreviewCache));
+    }
+
+    #[test]
+    fn preview_cache_clear_is_gated_by_real_daemon_capability() {
+        let (mut panel, _rx) = panel_and_rx();
+        assert!(!panel.preview_cache_clear_supported());
+        panel.backend_down = false;
+        panel.daemon_capabilities = vec!["stream".to_owned()];
+        assert!(!panel.preview_cache_clear_supported());
+        panel.daemon_capabilities = vec!["preview-cache-clear".to_owned()];
+        assert!(panel.preview_cache_clear_supported());
+        panel.backend_down = true;
+        assert!(!panel.preview_cache_clear_supported());
     }
 
     #[test]
