@@ -20,6 +20,7 @@
 
 mod active;
 mod autostart;
+mod diagnostics;
 mod dupgate;
 mod eframe;
 mod exclude;
@@ -4819,6 +4820,25 @@ impl App {
                     let note = match shell::open_terminal_here(&self.data_dir, &terminal) {
                         Ok(()) => "终端测试已启动".to_owned(),
                         Err(err) => format!("终端测试失败: {err}"),
+                    };
+                    self.set_settings_note(note);
+                }
+                settings_panel::Cmd::ExportDiagnostics => {
+                    let note = match diagnostics::export(
+                        &self.data_dir,
+                        !self.backend_down,
+                        &self.ipc_endpoint,
+                        &self.settings_index_summary(),
+                        &self.daemon_capabilities,
+                        cfg!(windows),
+                        self.autostart_active,
+                    ) {
+                        Ok(exported) => format!(
+                            "诊断已导出: {}（{} 字节）",
+                            exported.path.display(),
+                            exported.bytes
+                        ),
+                        Err(err) => format!("诊断导出失败: {err}"),
                     };
                     self.set_settings_note(note);
                 }

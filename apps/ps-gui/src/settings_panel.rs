@@ -78,6 +78,8 @@ pub enum Cmd {
     TestTerminal(crate::settings::TerminalPref),
     /// Ask the App to send an immediate IPC ping to the live daemon pair.
     ProbeBackend,
+    /// Export a privacy-safe read-only diagnostics snapshot.
+    ExportDiagnostics,
 }
 
 /// One displayed exclude rule plus whether a configured root covers it.
@@ -416,6 +418,7 @@ impl Panel {
         let mut cancel_clear = false;
         let mut test_terminal = false;
         let mut probe_backend = false;
+        let mut export_diagnostics = false;
         let mut pick_purpose: Option<super::picker::Purpose> = None;
         egui::Panel::bottom("settings-actions").show(ui, |ui| {
             ui.add_space(6.0);
@@ -749,6 +752,9 @@ impl Panel {
                 if ui.button("立即检测后台").clicked() {
                     probe_backend = true;
                 }
+                if ui.button("导出诊断").clicked() {
+                    export_diagnostics = true;
+                }
             });
             ui.add_space(8.0);
         settings_card(ui, "隐私与外观", "控制本地痕迹和整体主题", |ui| {
@@ -892,6 +898,9 @@ impl Panel {
         }
         if probe_backend {
             self.post_cmd(Cmd::ProbeBackend);
+        }
+        if export_diagnostics {
+            self.post_cmd(Cmd::ExportDiagnostics);
         }
         if cancel {
             self.cancel();
