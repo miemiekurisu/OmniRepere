@@ -523,6 +523,36 @@ impl Panel {
                 );
             });
             ui.horizontal(|ui| {
+                ui.label("默认范围");
+                if ui.selectable_label(self.draft.default_root_id.is_none(), "全部位置").clicked() {
+                    self.draft.default_root_id = None;
+                }
+                for root in &self.roots {
+                    let root_id = u64::try_from(root.id).ok();
+                    let active = self.draft.default_root_id == root_id;
+                    if ui.selectable_label(active, &root.label).clicked()
+                        && let Some(root_id) = root_id
+                    {
+                        self.draft.default_root_id = Some(root_id);
+                    }
+                }
+            });
+            let default_root_exists = self
+                .roots
+                .iter()
+                .any(|root| u64::try_from(root.id).ok() == self.draft.default_root_id);
+            super::views::hint_label(
+                ui,
+                if self.roots.is_empty() {
+                    "后台尚未返回扫描位置；当前会搜索全部可用内容。"
+                } else if !default_root_exists {
+                    "默认扫描位置已不存在；当前实际搜索全部位置，保存前请重新选择。"
+                } else {
+                    "新输入默认只在这个扫描位置内搜索，可用 / 面板临时更换范围。"
+                },
+                true,
+            );
+            ui.horizontal(|ui| {
                 ui.label("输入合并延迟");
                 let mut ms = self.draft.search_coalesce_ms;
                 ui.add(
@@ -985,6 +1015,7 @@ mod tests {
             onboarding_done: true,
             max_results: 123,
             search_coalesce_ms: 45,
+            default_root_id: None,
             terminal: crate::settings::TerminalPref::SystemDefault,
             default_open: crate::settings::OpenAction::Open,
             launch_at_login: false,

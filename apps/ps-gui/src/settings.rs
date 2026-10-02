@@ -208,6 +208,7 @@ struct SettingsFile {
     terminal_kind: String,
     terminal_command: String,
     default_open: String,
+    default_root_id: Option<u64>,
     launch_at_login: bool,
     exclude_dirs: Vec<String>,
     launcher_screen: String,
@@ -231,6 +232,7 @@ impl Default for SettingsFile {
             terminal_kind: TerminalPref::SystemDefault.kind_tag().to_owned(),
             terminal_command: String::new(),
             default_open: OpenAction::default().tag().to_owned(),
+            default_root_id: None,
             launch_at_login: false,
             exclude_dirs: Vec::new(),
             launcher_screen: String::new(),
@@ -258,6 +260,8 @@ pub struct GuiSettings {
     pub onboarding_done: bool,
     pub max_results: usize,
     pub search_coalesce_ms: u64,
+    /// Search -> default root scope (§29). `None` searches every indexed root.
+    pub default_root_id: Option<u64>,
     /// Terminal preference (S83).
     pub terminal: TerminalPref,
     /// General -> default Enter / double-click action (S29).
@@ -288,6 +292,7 @@ impl Default for GuiSettings {
             onboarding_done: false,
             max_results: 50,
             search_coalesce_ms: 5,
+            default_root_id: None,
             terminal: TerminalPref::SystemDefault,
             default_open: OpenAction::Open,
             launch_at_login: false,
@@ -411,6 +416,7 @@ impl GuiSettings {
             onboarding_done: self.onboarding_done,
             max_results: self.max_results.clamp(1, MAX_RESULTS),
             search_coalesce_ms: self.search_coalesce_ms.min(MAX_COALESCE_MS),
+            default_root_id: self.default_root_id,
             terminal: normalize_terminal(&self.terminal),
             default_open: self.default_open,
             launch_at_login: self.launch_at_login,
@@ -434,6 +440,7 @@ impl GuiSettings {
             onboarding_done: file.onboarding_done,
             max_results: file.max_results,
             search_coalesce_ms: file.search_coalesce_ms,
+            default_root_id: file.default_root_id,
             terminal: TerminalPref::from_parts(&file.terminal_kind, &file.terminal_command),
             default_open: OpenAction::from_tag(&file.default_open),
             launch_at_login: file.launch_at_login,
@@ -456,6 +463,7 @@ impl GuiSettings {
             onboarding_done: self.onboarding_done,
             max_results: self.max_results,
             search_coalesce_ms: self.search_coalesce_ms,
+            default_root_id: self.default_root_id,
             terminal_kind: self.terminal.kind_tag().to_owned(),
             terminal_command: self.terminal.command().to_owned(),
             default_open: self.default_open.tag().to_owned(),
@@ -636,6 +644,7 @@ mod tests {
         assert!(!fresh.reduced_motion);
         assert_eq!(fresh.max_results, 50);
         assert_eq!(fresh.search_coalesce_ms, 5);
+        assert_eq!(fresh.default_root_id, None);
         assert_eq!(fresh.terminal, TerminalPref::SystemDefault);
         assert_eq!(fresh.default_open, OpenAction::Open);
         assert!(fresh.exclude_dirs.is_empty());
@@ -655,6 +664,7 @@ mod tests {
             onboarding_done: true,
             max_results: 123,
             search_coalesce_ms: 45,
+            default_root_id: Some(2),
             terminal: TerminalPref::Custom("pwsh -NoLogo".to_owned()),
             default_open: OpenAction::Reveal,
             launch_at_login: true,
@@ -711,6 +721,7 @@ mod tests {
         let mut settings = GuiSettings {
             max_results: 0,
             search_coalesce_ms: MAX_COALESCE_MS + 1,
+            default_root_id: Some(7),
             ..GuiSettings::default()
         };
         let normalized = settings.normalized();
@@ -1144,6 +1155,7 @@ mod tests {
             terminal: TerminalPref::Custom("   ".to_owned()),
             max_results: 0,
             search_coalesce_ms: MAX_COALESCE_MS + 1,
+            default_root_id: Some(9),
             default_open: OpenAction::Open,
             launch_at_login: false,
             exclude_dirs: vec!["  ".to_owned(), "D:/A".to_owned(), "d:/a".to_owned()],

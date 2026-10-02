@@ -2653,25 +2653,26 @@ impl App {
         self.search_dirty = false;
         self.clear_results();
         let top_k = self.runner.top_k();
-        let (kind, request) =
-            if !Self::search_needs_filtered_path(self.filters, self.meta_filter.is_active()) {
-                (
-                    ipc::JobKind::Stream,
-                    Request::StreamSearch {
-                        query: query.clone(),
-                        top_k,
-                    },
-                )
-            } else {
-                (
-                    ipc::JobKind::One,
-                    Request::SearchFiltered {
-                        query,
-                        top_k,
-                        filters: self.build_filters(),
-                    },
-                )
-            };
+        let (kind, request) = if self.effective_root_id().is_none()
+            && !Self::search_needs_filtered_path(self.filters, self.meta_filter.is_active())
+        {
+            (
+                ipc::JobKind::Stream,
+                Request::StreamSearch {
+                    query: query.clone(),
+                    top_k,
+                },
+            )
+        } else {
+            (
+                ipc::JobKind::One,
+                Request::SearchFiltered {
+                    query,
+                    top_k,
+                    filters: self.build_filters(),
+                },
+            )
+        };
         self.send_search(generation, kind, request);
     }
 
@@ -4039,25 +4040,26 @@ impl App {
         self.search_dirty = false;
         self.clear_results();
         let top_k = self.runner.top_k();
-        let (kind, request) =
-            if !Self::search_needs_filtered_path(self.filters, self.meta_filter.is_active()) {
-                (
-                    ipc::JobKind::Stream,
-                    Request::StreamSearch {
-                        query: query.clone(),
-                        top_k,
-                    },
-                )
-            } else {
-                (
-                    ipc::JobKind::One,
-                    Request::SearchFiltered {
-                        query,
-                        top_k,
-                        filters: self.build_filters(),
-                    },
-                )
-            };
+        let (kind, request) = if self.effective_root_id().is_none()
+            && !Self::search_needs_filtered_path(self.filters, self.meta_filter.is_active())
+        {
+            (
+                ipc::JobKind::Stream,
+                Request::StreamSearch {
+                    query: query.clone(),
+                    top_k,
+                },
+            )
+        } else {
+            (
+                ipc::JobKind::One,
+                Request::SearchFiltered {
+                    query,
+                    top_k,
+                    filters: self.build_filters(),
+                },
+            )
+        };
         self.send_search(generation, kind, request);
     }
 
@@ -4095,6 +4097,34 @@ impl App {
     /// no filter lanes and must never silently drop them.
     fn search_needs_filtered_path(chip: filters::TypeFilter, meta_active: bool) -> bool {
         !chip.is_unfiltered() || meta_active
+    }
+
+    /// Effective indexed-root scope: an explicit / filter wins over the
+    /// Settings default, so changing the default never silently rewrites a
+    /// user's current filtered view (§29).
+    fn effective_root_id(&self) -> Option<u64> {
+        Self::effective_root_id_for(self.meta_filter.root_id, self.configured_default_root_id())
+    }
+
+    fn effective_root_id_for(meta_root: Option<u64>, default_root: Option<u64>) -> Option<u64> {
+        meta_root.or(default_root)
+    }
+
+    /// A stale Settings root must not become a permanent empty-result trap.
+    /// Treat unknown ids as unscoped until the user picks a live root.
+    fn configured_default_root_id(&self) -> Option<u64> {
+        Self::configured_default_root_id_for(self.settings.default_root_id, &self.roots)
+    }
+
+    fn configured_default_root_id_for(
+        default_root_id: Option<u64>,
+        roots: &[ps_ipc::RootInfo],
+    ) -> Option<u64> {
+        let default_root_id = default_root_id?;
+        roots
+            .iter()
+            .any(|root| u64::try_from(root.id).ok() == Some(default_root_id))
+            .then_some(default_root_id)
     }
 
     /// Maps known backend error strings to user-facing Chinese. doc §17.1:
@@ -4142,6 +4172,11 @@ impl App {
             .into_iter()
             .filter(|f| !matches!(f, ps_ipc::SearchFilter::Extension(_)))
             .collect();
+        if self.meta_filter.root_id.is_none()
+            && let Some(root_id) = self.configured_default_root_id()
+        {
+            meta_rest.push(ps_ipc::SearchFilter::RootId(root_id));
+        }
         filters.append(&mut meta_rest);
         filters
     }
@@ -4451,6 +4486,7 @@ impl App {
     /// tells the Save action whether the settings viewport may close.
     fn persist_settings(&mut self) -> bool {
         let normalized = self.settings.normalized();
+        let root_scope_changed = normalized.default_root_id != self.settings.default_root_id;
         self.settings = normalized.clone();
         self.exclusions = exclude::Exclusions::new(&normalized.exclude_dirs, cfg!(windows));
         views::set_density(normalized.ui_density);
@@ -4471,6 +4507,9 @@ impl App {
             return false;
         } else {
             self.set_settings_note("设置已保存".to_owned());
+        }
+        if root_scope_changed {
+            self.mark_search_dirty(true);
         }
         // Keep the dialog's draft in lockstep with what was actually applied.
         self.sync_settings_panel();
@@ -9087,6 +9126,44 @@ mod tests {
             TypeFilter::All,
             true
         ));
+    }
+
+    #[test]
+    fn effective_root_scope_prefers_explicit_filter_over_default() {
+        let none = crate::App::effective_root_id_for(None, None);
+        let default_only = crate::App::effective_root_id_for(None, Some(2));
+        let explicit_wins = crate::App::effective_root_id_for(Some(7), Some(2));
+        let explicit_matches_default = crate::App::effective_root_id_for(Some(2), Some(2));
+
+        assert_eq!(none, None);
+        assert_eq!(default_only, Some(2));
+        assert_eq!(explicit_wins, Some(7));
+        assert_eq!(explicit_matches_default, Some(2));
+    }
+
+    #[test]
+    fn stale_default_root_scope_falls_back_to_all_locations() {
+        fn root(id: i64) -> ps_ipc::RootInfo {
+            ps_ipc::RootInfo {
+                id,
+                path: String::new(),
+                label: String::new(),
+                enabled: true,
+            }
+        }
+        let roots = vec![root(2), root(3)];
+        assert_eq!(
+            crate::App::configured_default_root_id_for(Some(2), &roots),
+            Some(2)
+        );
+        assert_eq!(
+            crate::App::configured_default_root_id_for(Some(99), &roots),
+            None
+        );
+        assert_eq!(
+            crate::App::configured_default_root_id_for(None, &roots),
+            None
+        );
     }
 
     #[test]
