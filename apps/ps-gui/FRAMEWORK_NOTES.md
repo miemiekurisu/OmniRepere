@@ -493,13 +493,9 @@ is a black blob" verdict. A full-screen grab is never evidence about ps-gui's ap
 
 ## Remaining documented gaps (v1.3 §31.2 / §29)
 
-- `launcher.rs` `SEARCH_BOX_H = 48` against §31.2 Search height 56 (§6.1 band 54~58), and
-  `TABS_H = 36` against §31.2 Type tab height 30. Both shift the whole reveal curve and the
-  harness geometry expectations, so they need their own pass instead of a constant edit.
-- §29 standard/compact density toggle: not implemented.
 - Outer radius 16 / shadow blur 18~24: see #25.
-- AGENTS.md §5 100 % line/region coverage for `active/dupgate/exclude/menu/settings/shellmenu`
-  is not yet proven with `cargo llvm-cov`.
+- AGENTS.md §5 100 percent line/region coverage is not yet proven. A 2026-10-02 cargo llvm-cov
+  run measured 53.64 percent lines and 61.12 percent functions for all 28 ps-gui source files.
 
 ## Patch direction
 Windows-UAT findings (missing typing->search wiring, wild-pointer in the smoke probe,
