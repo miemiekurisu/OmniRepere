@@ -460,6 +460,10 @@ impl Panel {
                 &format!("当前生效: {}（保存后应用）", self.hover_effective),
                 true,
             );
+            ui.checkbox(
+                &mut self.draft.duplicate_badge,
+                "显示 Exact Duplicate 数量 badge",
+            );
             ui.separator();
             ui.label("排除位置（每行一个路径）");
             let mut excludes = self.draft.exclude_dirs.join("\n");
@@ -1009,6 +1013,7 @@ mod tests {
         let applied = crate::settings::GuiSettings {
             hotkey: "ctrl+alt+space".to_owned(),
             duplicate_hover_ms: Some(500),
+            duplicate_badge: false,
             clear_on_summon: true,
             reduced_motion: false,
             use_local_history: true,

@@ -420,6 +420,7 @@ pub fn result_row(
     texture: Option<&egui::TextureHandle>,
     selected: bool,
     group: Option<&GroupView>,
+    show_duplicate_badge: bool,
 ) -> RowOutcome {
     let height = row_height();
     let width = ui.available_width();
@@ -525,7 +526,11 @@ pub fn result_row(
     // always available, even when hover-auto-expand is switched off.
     let mut chevron_rect = None;
     if let Some(view) = group {
-        let badge = duplicate_badge(hit.duplicates);
+        let badge = if show_duplicate_badge {
+            duplicate_badge(hit.duplicates)
+        } else {
+            String::new()
+        };
         let glyph = chevron_glyph(view.expanded);
         let chevron = egui::Rect::from_min_size(
             egui::pos2(rect.right() - 26.0, rect.top() + (height - 24.0) / 2.0),

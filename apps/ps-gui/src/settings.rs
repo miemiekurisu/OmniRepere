@@ -195,6 +195,7 @@ struct SettingsFile {
     /// `0` on disk means "关闭": TOML omits absent `None` fields, so a
     /// nullable field could never persist the off state (S13.2).
     duplicate_hover_ms: u64,
+    duplicate_badge: bool,
     clear_on_summon: bool,
     reduced_motion: bool,
     /// doc §24: "使用本地访问历史优化结果" — off hides history-derived
@@ -223,6 +224,7 @@ impl Default for SettingsFile {
         SettingsFile {
             hotkey: crate::hotkey::DEFAULT_HOTKEY.to_owned(),
             duplicate_hover_ms: crate::dupgate::DEFAULT_HOVER_MS,
+            duplicate_badge: true,
             clear_on_summon: false,
             reduced_motion: false,
             use_local_history: true,
@@ -249,6 +251,8 @@ pub struct GuiSettings {
     pub hotkey: String,
     /// `None` disables hover auto-expand (S13.2 "关闭").
     pub duplicate_hover_ms: Option<u64>,
+    /// Search -> whether Exact Duplicate rows show the aggregate count badge.
+    pub duplicate_badge: bool,
     /// General -> "Launcher 每次唤起: 全选上次 query / 自动清空" (S29).
     pub clear_on_summon: bool,
     /// Appearance -> Reduced motion: skip the reveal animation (S31.5).
@@ -286,6 +290,7 @@ impl Default for GuiSettings {
         Self {
             hotkey: crate::hotkey::DEFAULT_HOTKEY.to_owned(),
             duplicate_hover_ms: Some(crate::dupgate::DEFAULT_HOVER_MS),
+            duplicate_badge: true,
             clear_on_summon: false,
             reduced_motion: false,
             use_local_history: true,
@@ -410,6 +415,7 @@ impl GuiSettings {
         Self {
             hotkey: trim_hotkey(&self.hotkey),
             duplicate_hover_ms: normalize_hover_ms(self.duplicate_hover_ms),
+            duplicate_badge: self.duplicate_badge,
             clear_on_summon: self.clear_on_summon,
             reduced_motion: self.reduced_motion,
             use_local_history: self.use_local_history,
@@ -434,6 +440,7 @@ impl GuiSettings {
                 file.duplicate_hover_ms,
             ))
             .millis(),
+            duplicate_badge: file.duplicate_badge,
             clear_on_summon: file.clear_on_summon,
             reduced_motion: file.reduced_motion,
             use_local_history: file.use_local_history,
@@ -457,6 +464,7 @@ impl GuiSettings {
         SettingsFile {
             hotkey: self.hotkey.clone(),
             duplicate_hover_ms: self.duplicate_hover_ms.unwrap_or(0),
+            duplicate_badge: self.duplicate_badge,
             clear_on_summon: self.clear_on_summon,
             reduced_motion: self.reduced_motion,
             use_local_history: self.use_local_history,
@@ -658,6 +666,7 @@ mod tests {
         let wanted = GuiSettings {
             hotkey: "ctrl+alt+f2".to_owned(),
             duplicate_hover_ms: Some(750),
+            duplicate_badge: false,
             clear_on_summon: true,
             reduced_motion: true,
             use_local_history: true,
@@ -1148,6 +1157,7 @@ mod tests {
         let messy = GuiSettings {
             hotkey: "  Ctrl+ALT+F7 ".to_owned(),
             duplicate_hover_ms: Some(10),
+            duplicate_badge: false,
             clear_on_summon: false,
             reduced_motion: false,
             use_local_history: true,

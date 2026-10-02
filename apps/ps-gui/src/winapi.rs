@@ -56,8 +56,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_RIGHT, VK_UP, VkKeyScanW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, EnumWindows, GWLP_WNDPROC, GetClientRect, GetCursorPos, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    CallWindowProcW, EnumWindows, GWLP_WNDPROC, GetClientRect, GetCursorPos, GetForegroundWindow,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, HTCAPTION, HTCLIENT, HWND_NOTOPMOST, HWND_TOPMOST, IsWindow,
     IsWindowVisible, PostMessageW, SC_KEYMENU, SC_MOVE, SC_SIZE, SM_IMMENABLED, SW_SHOWNA,
     SWP_ASYNCWINDOWPOS, SWP_DEFERERASE, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE,
@@ -5128,35 +5128,41 @@ pub fn os_summon_visible_window() -> bool {
     // UI thread without making the hotkey pump wait for it. `SW_SHOWNA`
     // avoids stealing activation; `ViewportCommand::Focus` owns foreground.
     // SAFETY: `hwnd` is the launcher window validated above.
-    let requested = unsafe { ShowWindowAsync(hwnd, SW_SHOWNA) } != 0;
+    let requested = unsafe { ShowWindowAsync(hwnd, SW_SHOWNA) != 0 };
     // SAFETY: `hwnd` is the launcher window validated above. The hotkey pump
     //        owns a different thread from the launcher, so `ASYNCWINDOWPOS`
     //        keeps this summon from synchronously blocking behind a sleeping
     //        UI thread; position is deferred to the same posted queue.
-    let positioned = unsafe {
-        SetWindowPos(
-            hwnd,
-            std::ptr::null_mut(),
-            target.0,
-            target.1,
-            0,
-            0,
-            SWP_NOSIZE
-                | SWP_NOZORDER
-                | SWP_NOACTIVATE
-                | SWP_ASYNCWINDOWPOS
-                | SWP_SHOWWINDOW
-                | SWP_NOCOPYBITS
-                | SWP_DEFERERASE
-                | SWP_NOSENDCHANGING,
-        ) != 0
+    let positioned = if target == (rect.left, rect.top) {
+        true
+    } else {
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                target.0,
+                target.1,
+                0,
+                0,
+                SWP_NOSIZE
+                    | SWP_NOZORDER
+                    | SWP_NOACTIVATE
+                    | SWP_ASYNCWINDOWPOS
+                    | SWP_SHOWWINDOW
+                    | SWP_NOCOPYBITS
+                    | SWP_DEFERERASE
+                    | SWP_NOSENDCHANGING,
+            ) != 0
+        }
     };
-    if requested && positioned {
+    let foregrounded = if unsafe { GetForegroundWindow() } == hwnd {
+        true
+    } else {
         // SAFETY: `hwnd` is a live launcher window. A failed foreground change
         //        is acceptable; `ViewportCommand::Focus` remains the fallback.
-        unsafe { SetForegroundWindow(hwnd) };
-    }
-    requested && positioned
+        unsafe { SetForegroundWindow(hwnd) != 0 }
+    };
+    requested && positioned && foregrounded
 }
 
 /// Moves the launcher in Windows virtual-desktop physical pixels without

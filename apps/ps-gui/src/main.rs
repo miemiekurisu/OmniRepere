@@ -5922,6 +5922,7 @@ impl App {
                                     self.thumb_textures.get(&hit.object_id),
                                     selected == Some(parent),
                                     group.as_ref(),
+                                    self.settings.duplicate_badge,
                                 );
                                 if outcome.hovered {
                                     hovered_parent = Some(parent);
@@ -6211,8 +6212,14 @@ impl App {
                                 path: path.clone(),
                                 ..ps_ipc::SearchHit::default()
                             };
-                            let outcome =
-                                views::result_row(ui, &hit, None, selected == Some(index), None);
+                            let outcome = views::result_row(
+                                ui,
+                                &hit,
+                                None,
+                                selected == Some(index),
+                                None,
+                                false,
+                            );
                             if let Some(action) = outcome.action {
                                 actions.push((index, action));
                             }
@@ -6556,7 +6563,14 @@ impl App {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for (index, hit) in rows.iter().enumerate() {
-                    let outcome = views::result_row(ui, hit, None, selected == Some(index), None);
+                    let outcome = views::result_row(
+                        ui,
+                        hit,
+                        None,
+                        selected == Some(index),
+                        None,
+                        self.settings.duplicate_badge,
+                    );
                     if let Some(action) = outcome.action {
                         actions.push((index, action));
                     }
