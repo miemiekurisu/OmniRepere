@@ -3906,6 +3906,10 @@ impl App {
             self.error_line = Some("没有选中的结果，先用 ↑↓ 或点击选择一行".to_owned());
             return;
         };
+        if self.settings.default_open == settings::OpenAction::Reveal {
+            self.reveal_selected();
+            return;
+        }
         let path = PathBuf::from(&hit.path);
         // doc §40.3: a timed video hit opens straight at its best-match
         // timestamp when the default player supports seeking.
@@ -4223,6 +4227,10 @@ impl App {
         // updates the local history so the launcher can surface it next time.
         self.recent.record_file(path, name, "file");
         self.persist_recent();
+        if self.settings.default_open == settings::OpenAction::Reveal {
+            self.reveal_target(path, name);
+            return;
+        }
         match shell::open_at(std::path::Path::new(path), None) {
             Ok(()) => self.status_text = format!("已打开: {name}"),
             Err(err) => self.error_line = Some(format!("打开失败: {err}")),
@@ -4235,6 +4243,10 @@ impl App {
     fn open_target_at(&mut self, path: &str, name: &str, secs: u32) {
         self.recent.record_file(path, name, "file");
         self.persist_recent();
+        if self.settings.default_open == settings::OpenAction::Reveal {
+            self.reveal_target(path, name);
+            return;
+        }
         match shell::open_at(std::path::Path::new(path), Some(secs)) {
             Ok(()) => self.status_text = format!("已打开并跳转: {name}"),
             Err(err) => self.error_line = Some(format!("打开失败: {err}")),

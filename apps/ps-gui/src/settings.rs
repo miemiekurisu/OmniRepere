@@ -84,6 +84,41 @@ impl TerminalPref {
     }
 }
 
+/// Which action Enter / double-click performs on a selected file (S29).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OpenAction {
+    #[default]
+    Open,
+    Reveal,
+}
+
+impl OpenAction {
+    pub const ALL: [Self; 2] = [Self::Open, Self::Reveal];
+
+    /// Stable on-disk tag; unknown values read back as `Open`.
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Reveal => "reveal",
+        }
+    }
+
+    pub fn from_tag(raw: &str) -> Self {
+        match raw {
+            "reveal" => Self::Reveal,
+            _ => Self::Open,
+        }
+    }
+
+    /// Settings picker label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Open => "打开文件",
+            Self::Reveal => "显示位置",
+        }
+    }
+}
+
 /// Where the floating search box opens (SS position). [`Self::FollowPointer`]
 /// is the default: the monitor under the mouse, falling back to the
 /// foreground window's monitor, then the primary. [`Self::Screen`] pins the
@@ -172,6 +207,7 @@ struct SettingsFile {
     search_coalesce_ms: u64,
     terminal_kind: String,
     terminal_command: String,
+    default_open: String,
     launch_at_login: bool,
     exclude_dirs: Vec<String>,
     launcher_screen: String,
@@ -194,6 +230,7 @@ impl Default for SettingsFile {
             search_coalesce_ms: 5,
             terminal_kind: TerminalPref::SystemDefault.kind_tag().to_owned(),
             terminal_command: String::new(),
+            default_open: OpenAction::default().tag().to_owned(),
             launch_at_login: false,
             exclude_dirs: Vec::new(),
             launcher_screen: String::new(),
@@ -223,6 +260,8 @@ pub struct GuiSettings {
     pub search_coalesce_ms: u64,
     /// Terminal preference (S83).
     pub terminal: TerminalPref,
+    /// General -> default Enter / double-click action (S29).
+    pub default_open: OpenAction,
     /// General -> launch the GUI when the current user logs in (S29).
     pub launch_at_login: bool,
     /// GUI-side exclude rules, display filter only (documented gap: the
@@ -250,6 +289,7 @@ impl Default for GuiSettings {
             max_results: 50,
             search_coalesce_ms: 5,
             terminal: TerminalPref::SystemDefault,
+            default_open: OpenAction::Open,
             launch_at_login: false,
             exclude_dirs: Vec::new(),
             launcher: LauncherPlacement::FollowPointer,
@@ -372,6 +412,7 @@ impl GuiSettings {
             max_results: self.max_results.clamp(1, MAX_RESULTS),
             search_coalesce_ms: self.search_coalesce_ms.min(MAX_COALESCE_MS),
             terminal: normalize_terminal(&self.terminal),
+            default_open: self.default_open,
             launch_at_login: self.launch_at_login,
             exclude_dirs: normalize_excludes(&self.exclude_dirs),
             launcher: normalize_launcher(&self.launcher),
@@ -394,6 +435,7 @@ impl GuiSettings {
             max_results: file.max_results,
             search_coalesce_ms: file.search_coalesce_ms,
             terminal: TerminalPref::from_parts(&file.terminal_kind, &file.terminal_command),
+            default_open: OpenAction::from_tag(&file.default_open),
             launch_at_login: file.launch_at_login,
             exclude_dirs: file.exclude_dirs,
             launcher: LauncherPlacement::from_storage(&file.launcher_screen),
@@ -416,6 +458,7 @@ impl GuiSettings {
             search_coalesce_ms: self.search_coalesce_ms,
             terminal_kind: self.terminal.kind_tag().to_owned(),
             terminal_command: self.terminal.command().to_owned(),
+            default_open: self.default_open.tag().to_owned(),
             launch_at_login: self.launch_at_login,
             exclude_dirs: self.exclude_dirs.clone(),
             launcher_screen: self.launcher.to_storage(),
@@ -594,6 +637,7 @@ mod tests {
         assert_eq!(fresh.max_results, 50);
         assert_eq!(fresh.search_coalesce_ms, 5);
         assert_eq!(fresh.terminal, TerminalPref::SystemDefault);
+        assert_eq!(fresh.default_open, OpenAction::Open);
         assert!(fresh.exclude_dirs.is_empty());
         assert_eq!(fresh.launcher, LauncherPlacement::FollowPointer);
         assert_eq!(fresh.normalized(), fresh);
@@ -612,6 +656,7 @@ mod tests {
             max_results: 123,
             search_coalesce_ms: 45,
             terminal: TerminalPref::Custom("pwsh -NoLogo".to_owned()),
+            default_open: OpenAction::Reveal,
             launch_at_login: true,
             exclude_dirs: vec!["D:/Work/target".to_owned(), "D:/Cache".to_owned()],
             launcher: LauncherPlacement::Screen("0,0,2560,1440".to_owned()),
@@ -626,6 +671,38 @@ mod tests {
         // Saving again overwrites in place; still exactly one file.
         wanted.save(&dir).expect("re-save");
         assert_eq!(settings_file_count(&dir), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn open_action_tags_round_trip_and_unknown_values_fall_back() {
+        for action in OpenAction::ALL {
+            assert_eq!(OpenAction::from_tag(action.tag()), action);
+        }
+        assert_eq!(OpenAction::from_tag("bogus"), OpenAction::Open);
+    }
+
+    #[test]
+    fn open_action_persists_and_unknown_disk_tag_is_safe() {
+        let dir = fresh_dir("settings-open-action");
+        let wanted = GuiSettings {
+            default_open: OpenAction::Reveal,
+            ..GuiSettings::default()
+        };
+        wanted.save(&dir).expect("save");
+        let raw = std::fs::read_to_string(GuiSettings::path(&dir)).expect("read");
+        assert!(raw.contains("default_open = \"reveal\""), "{raw}");
+        let (got, warning) = GuiSettings::load(&dir);
+        assert_eq!(warning, None);
+        assert_eq!(got.default_open, OpenAction::Reveal);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let dir = fresh_dir("settings-open-action-bogus");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(GuiSettings::path(&dir), "default_open = \"shell\"\n").expect("write");
+        let (got, warning) = GuiSettings::load(&dir);
+        assert_eq!(warning, None);
+        assert_eq!(got.default_open, OpenAction::Open);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1067,6 +1144,7 @@ mod tests {
             terminal: TerminalPref::Custom("   ".to_owned()),
             max_results: 0,
             search_coalesce_ms: MAX_COALESCE_MS + 1,
+            default_open: OpenAction::Open,
             launch_at_login: false,
             exclude_dirs: vec!["  ".to_owned(), "D:/A".to_owned(), "d:/a".to_owned()],
             launcher: LauncherPlacement::Screen("0,0,1,1".to_owned()),

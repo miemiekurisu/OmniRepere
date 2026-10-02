@@ -652,6 +652,17 @@ impl Panel {
             });
             ui.add_space(8.0);
         settings_card(ui, "隐私与外观", "控制本地痕迹和整体主题", |ui| {
+            ui.label("默认打开方式");
+            for action in crate::settings::OpenAction::ALL {
+                if ui
+                    .selectable_label(self.draft.default_open == action, action.label())
+                    .clicked()
+                {
+                    self.draft.default_open = action;
+                }
+            }
+            super::views::hint_label(ui, "Enter / 双击使用；显示位置在文件管理器中定位结果。", true);
+            ui.separator();
             if self.autostart_supported {
                 ui.checkbox(
                     &mut self.draft.launch_at_login,
@@ -975,6 +986,7 @@ mod tests {
             max_results: 123,
             search_coalesce_ms: 45,
             terminal: crate::settings::TerminalPref::SystemDefault,
+            default_open: crate::settings::OpenAction::Open,
             launch_at_login: false,
             exclude_dirs: vec!["E:\\one".to_owned()],
             launcher: crate::settings::LauncherPlacement::FollowPointer,
