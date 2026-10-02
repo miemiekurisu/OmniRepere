@@ -4075,11 +4075,17 @@ impl App {
             _ => path.to_path_buf(),
         };
         let rule_text = rule.display().to_string();
-        if self.settings.exclude_dirs.iter().any(|r| r == &rule_text) {
+        if self
+            .settings
+            .exclude_dirs
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&rule_text))
+        {
             self.status_text = "已在排除列表中".into();
             return;
         }
         self.settings.exclude_dirs.push(rule_text);
+        self.apply_exclude_rules();
         self.persist_settings();
         // Re-project the current stream so the row disappears at once.
         self.refresh_visible_results();
@@ -4104,9 +4110,22 @@ impl App {
         }
     }
 
+    /// Sends the current exclude policy to the backend, then re-runs the
+    /// current query so newly excluded paths vanish from the visible list.
+    fn apply_exclude_rules(&mut self) {
+        self.exclusions = Exclusions::new(&self.settings.exclude_dirs, cfg!(windows));
+        self.send_aux(
+            Pending::IndexControl {
+                action: IndexAction::SetExcludeDirs(self.settings.exclude_dirs.clone()),
+            },
+            Request::IndexControl {
+                action: IndexAction::SetExcludeDirs(self.settings.exclude_dirs.clone()),
+            },
+        );
+    }
+
     /// Re-runs the current query so freshly excluded paths vanish from the
-    /// visible list (the daemon stream is authoritative; exclude rules are a
-    /// GUI-side projection, doc §26/§35).
+    /// visible list.
     fn refresh_visible_results(&mut self) {
         let generation = self.query_generation;
         let query = self.issued_query.clone();
@@ -4948,10 +4967,28 @@ impl App {
                     picker::Purpose::ExcludeDir => {
                         // "\u{5df2}\u{6392}\u{9664}" = excluded
                         self.picker_note = format!("\u{5df2}\u{6392}\u{9664} {label}");
-                        self.settings
+                        let rule_text = path.to_string_lossy().into_owned();
+                        let added = if self
+                            .settings
                             .exclude_dirs
-                            .push(path.to_string_lossy().into_owned());
-                        self.persist_settings();
+                            .iter()
+                            .any(|rule| rule.eq_ignore_ascii_case(&rule_text))
+                        {
+                            self.picker_note = "该路径已在排除列表中".to_owned();
+                            false
+                        } else if self.settings.exclude_dirs.len() >= ps_fs::MAX_RULES {
+                            self.picker_note = format!("排除规则最多 {} 条", ps_fs::MAX_RULES);
+                            false
+                        } else {
+                            self.picker_note = format!("已排除 {label}");
+                            self.settings.exclude_dirs.push(rule_text);
+                            self.apply_exclude_rules();
+                            self.refresh_visible_results();
+                            true
+                        };
+                        if added {
+                            self.persist_settings();
+                        }
                     }
                 }
             }

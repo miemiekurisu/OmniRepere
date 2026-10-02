@@ -142,6 +142,10 @@ pub struct Panel {
     picker_note: String,
     picker_note_for: Option<super::picker::Purpose>,
     pick_busy: bool,
+    /// New exclude rule currently being typed.
+    exclude_input: String,
+    /// Bounded validation feedback for the exclude editor.
+    exclude_note: String,
     /// Live monitor list for the launcher-position picker: (physical key,
     /// display label). Empty on platforms without monitor enumeration, which
     /// hides every option except "follow the pointer".
@@ -211,6 +215,8 @@ impl Panel {
             picker_note: String::new(),
             picker_note_for: None,
             pick_busy: false,
+            exclude_input: String::new(),
+            exclude_note: String::new(),
             launcher_monitors: Vec::new(),
             roots: Vec::new(),
             root_statuses: Vec::new(),
@@ -281,6 +287,8 @@ impl Panel {
         self.daemon_capabilities = daemon_capabilities;
         self.autostart_supported = autostart_supported;
         self.autostart_active = autostart_active;
+        self.exclude_input.clear();
+        self.exclude_note.clear();
         if backend_down {
             self.confirm_remove = None;
             self.confirm_clear = None;
@@ -359,6 +367,43 @@ impl Panel {
         self.post_cmd(Cmd::Save);
     }
 
+    /// Validates one newly typed exclude rule before allowing it into the
+    /// bounded draft list.
+    fn validated_exclude_rule(&mut self, raw: &str) -> Option<String> {
+        let rule = raw.trim();
+        if rule.is_empty() {
+            self.exclude_note = "排除路径不能为空".to_owned();
+            return None;
+        }
+        if rule.contains('\0') {
+            self.exclude_note = "排除路径不能包含 NUL 字符".to_owned();
+            return None;
+        }
+        if rule.chars().count() > crate::settings::MAX_PATH_CHARS {
+            self.exclude_note = format!("排除路径最长 {} 个字符", crate::settings::MAX_PATH_CHARS);
+            return None;
+        }
+        if !std::path::Path::new(rule).is_absolute() {
+            self.exclude_note = "排除路径必须是绝对路径".to_owned();
+            return None;
+        }
+        if self
+            .draft
+            .exclude_dirs
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(rule))
+        {
+            self.exclude_note = "该排除路径已存在".to_owned();
+            return None;
+        }
+        if self.draft.exclude_dirs.len() >= crate::settings::MAX_EXCLUDE_DIRS {
+            self.exclude_note = format!("排除规则最多 {} 条", crate::settings::MAX_EXCLUDE_DIRS);
+            return None;
+        }
+        self.exclude_note.clear();
+        Some(rule.to_owned())
+    }
+
     /// Cancel: discard the draft and close the window.
     fn cancel(&mut self) {
         self.open = false;
@@ -427,6 +472,8 @@ impl Panel {
         let mut probe_backend = false;
         let mut export_diagnostics = false;
         let mut pick_purpose: Option<super::picker::Purpose> = None;
+        let mut add_exclude = false;
+        let mut remove_exclude: Option<usize> = None;
         egui::Panel::bottom("settings-actions").show(ui, |ui| {
             ui.add_space(6.0);
             ui.separator();
@@ -536,29 +583,48 @@ impl Panel {
                 true,
             );
             ui.separator();
-            ui.label("排除位置（每行一个路径）");
-            let mut excludes = self.draft.exclude_dirs.join("\n");
+            ui.label("排除位置");
             egui::ScrollArea::vertical()
                 .max_height(90.0)
                 .show(ui, |ui| {
-                    let edit = egui::TextEdit::multiline(&mut excludes)
-                        .desired_rows(4)
-                        .desired_width(430.0);
-                    ui.add(edit);
+                    if self.draft.exclude_dirs.is_empty() {
+                        super::views::hint_label(ui, "尚未添加排除路径。", true);
+                    }
+                    for (index, rule) in self.draft.exclude_dirs.clone().into_iter().enumerate() {
+                        ui.horizontal_wrapped(|ui| {
+                            let covered = self
+                                .rules
+                                .iter()
+                                .any(|line| line.text == rule && line.covered);
+                            super::views::hint_label(ui, &format!("· {rule}"), covered);
+                            if ui.small_button("移除").clicked() {
+                                remove_exclude = Some(index);
+                            }
+                        });
+                    }
                 });
-            if excludes != self.draft.exclude_dirs.join("\n") {
-                self.draft.exclude_dirs = excludes.split('\n').map(|s| s.to_owned()).collect();
-            }
             super::views::hint_label(
                 ui,
                 &format!(
                     "当前生效 {}/{} 条（保存后应用）",
-                    self.rules.len(),
+                    self.draft.exclude_dirs.len(),
                     MAX_RULES
                 ),
                 true,
             );
             ui.horizontal(|ui| {
+                let edit = egui::TextEdit::singleline(&mut self.exclude_input)
+                    .hint_text("C:\\path\\to\\exclude")
+                    .desired_width(320.0);
+                let response = ui.add(edit);
+                let submit = response.lost_focus()
+                    && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                let can_add = !self.pick_busy
+                    && self.draft.exclude_dirs.len() < MAX_RULES
+                    && !self.exclude_input.trim().is_empty();
+                if ui.add_enabled(can_add, egui::Button::new("添加")).clicked() || submit {
+                    add_exclude = true;
+                }
                 let pick = ui.add_enabled(!self.pick_busy, egui::Button::new(super::PICK_BUTTON));
                 if pick.clicked() {
                     pick_purpose = Some(super::picker::Purpose::ExcludeDir);
@@ -574,16 +640,8 @@ impl Panel {
                 super::views::hint_label(ui, &self.picker_note, true);
             }
 
-            for rule in &self.rules {
-                if rule.covered {
-                    super::views::hint_label(ui, &format!("· {}", rule.text), true);
-                } else {
-                    super::views::hint_label(
-                        ui,
-                        &format!("· {} — 不在任何已配置位置下", rule.text),
-                        false,
-                    );
-                }
+            if !self.exclude_note.is_empty() {
+                super::views::hint_label(ui, &self.exclude_note, false);
             }
             ui.separator();
             ui.label("搜索行为");
@@ -916,6 +974,19 @@ impl Panel {
         }
         if let Some(purpose) = pick_purpose {
             self.post_cmd(Cmd::Pick(purpose));
+        }
+        if let Some(index) = remove_exclude
+            && index < self.draft.exclude_dirs.len()
+        {
+            self.draft.exclude_dirs.remove(index);
+            self.exclude_note = "已从草稿移除；保存后生效".to_owned();
+        }
+        if add_exclude {
+            let input = self.exclude_input.clone();
+            if let Some(rule) = self.validated_exclude_rule(&input) {
+                self.draft.exclude_dirs.push(rule);
+                self.exclude_input.clear();
+            }
         }
     }
 
@@ -1330,6 +1401,58 @@ mod tests {
         assert!(panel.preview_cache_clear_supported());
         panel.backend_down = true;
         assert!(!panel.preview_cache_clear_supported());
+    }
+
+    #[test]
+    fn exclude_rule_validation_accepts_trimmed_absolute_path() {
+        let (mut panel, _rx) = panel_and_rx();
+        assert_eq!(
+            panel.validated_exclude_rule("  d:/notes  "),
+            Some("d:/notes".to_owned())
+        );
+        assert!(panel.exclude_note.is_empty());
+    }
+
+    #[test]
+    fn exclude_rule_validation_rejects_empty_relative_and_nul_paths() {
+        let (mut panel, _rx) = panel_and_rx();
+        assert_eq!(panel.validated_exclude_rule("   "), None);
+        assert_eq!(panel.exclude_note, "排除路径不能为空");
+
+        assert_eq!(panel.validated_exclude_rule("notes"), None);
+        assert_eq!(panel.exclude_note, "排除路径必须是绝对路径");
+
+        let nul_path = format!("d:/a{}b", '\0');
+        assert_eq!(panel.validated_exclude_rule(&nul_path), None);
+        assert_eq!(panel.exclude_note, "排除路径不能包含 NUL 字符");
+    }
+
+    #[test]
+    fn exclude_rule_validation_rejects_duplicate_and_limit() {
+        let (mut panel, _rx) = panel_and_rx();
+        panel.draft.exclude_dirs = vec!["d:/notes".to_owned()];
+        assert_eq!(panel.validated_exclude_rule("D:/NOTES"), None);
+        assert_eq!(panel.exclude_note, "该排除路径已存在");
+
+        panel.draft.exclude_dirs = (0..crate::settings::MAX_EXCLUDE_DIRS)
+            .map(|index| format!("d:/exclude-{index}"))
+            .collect();
+        assert_eq!(panel.validated_exclude_rule("d:/new"), None);
+        assert_eq!(
+            panel.exclude_note,
+            format!("排除规则最多 {} 条", crate::settings::MAX_EXCLUDE_DIRS)
+        );
+    }
+
+    #[test]
+    fn exclude_rule_validation_rejects_paths_over_character_limit() {
+        let (mut panel, _rx) = panel_and_rx();
+        let path = format!("d:/{}", "x".repeat(crate::settings::MAX_PATH_CHARS));
+        assert_eq!(panel.validated_exclude_rule(&path), None);
+        assert_eq!(
+            panel.exclude_note,
+            format!("排除路径最长 {} 个字符", crate::settings::MAX_PATH_CHARS)
+        );
     }
 
     #[test]
