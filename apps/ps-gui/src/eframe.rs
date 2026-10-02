@@ -179,6 +179,8 @@ pub fn run_native<'app>(
     app_creator: AppCreator<'app>,
 ) -> Result<()> {
     let mut event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
+    #[cfg(windows)]
+    event_loop.listen_device_events(winit::event_loop::DeviceEvents::Never);
     let proxy = event_loop.create_proxy();
 
     let host = HostApp::new(native_options, app_creator, proxy);

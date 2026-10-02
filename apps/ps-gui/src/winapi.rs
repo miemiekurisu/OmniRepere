@@ -59,9 +59,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, EnumWindows, GWLP_WNDPROC, GetClientRect, GetCursorPos, GetSystemMetrics,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, HTCAPTION, HTCLIENT, HWND_NOTOPMOST, HWND_TOPMOST, IsWindow,
-    IsWindowVisible, PostMessageW, SC_KEYMENU, SC_MOVE, SC_SIZE, SM_IMMENABLED, SWP_DEFERERASE,
-    SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, WM_HOTKEY,
+    IsWindowVisible, PostMessageW, SC_KEYMENU, SC_MOVE, SC_SIZE, SM_IMMENABLED, SW_SHOWNA,
+    SWP_ASYNCWINDOWPOS, SWP_DEFERERASE, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, WM_HOTKEY,
     WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP,
     WM_KILLFOCUS, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCHITTEST, WM_NCLBUTTONDOWN,
     WM_SETFOCUS, WM_SYSCOMMAND,
@@ -1612,6 +1613,13 @@ fn scenario_toggle_cycles(hwnd: HWND) -> Outcome {
         return Outcome::Skip;
     }
     let mut samples: Vec<u128> = Vec::with_capacity(TOGGLE_CYCLES);
+    // `wait_poll` asks for 1 ms steps, but Windows rounds unsolicited waits to
+    // the 15.625 ms system tick. The visible launcher holds a 1 ms clock; Y
+    // deliberately measures while hidden, so the harness owns a balanced boost
+    // around only this measurement instead of charging the clock to the app.
+    // SAFETY: `timeBeginPeriod`/`timeEndPeriod` take only a period value, are
+    // documented as callable from any thread, and are balanced in this scope.
+    let clock_granted = unsafe { timeBeginPeriod(TIMER_TICK_MS) } == TIMERR_NO_ERROR;
     for cycle in 0..TOGGLE_CYCLES {
         // Every sample starts hidden: the budget clock starts when the user
         // presses the hotkey, not when an already visible window re-centres.
@@ -1624,6 +1632,11 @@ fn scenario_toggle_cycles(hwnd: HWND) -> Outcome {
             return Outcome::Fail;
         };
         samples.push(elapsed.as_millis());
+    }
+    // SAFETY: paired with the `timeBeginPeriod` above; winmm permits extra
+    // `End` requests only when they balance a successful `Begin`.
+    if clock_granted {
+        unsafe { timeEndPeriod(TIMER_TICK_MS) };
     }
     // Leave the Launcher hidden: that is the state a user expects between
     // summons, and the next scenario summons through `ensure_visible` anyway.
@@ -5111,10 +5124,16 @@ pub fn os_summon_visible_window() -> bool {
             }
         }
     }
-    // SAFETY: `hwnd` is the launcher window validated above. `SW_SHOWNA`
-    //        and one combined position/show call avoid an activation round
-    //        trip and a second user32 transition before state-sync.
-    let shown = unsafe {
+    // The async show request posts to the launcher's own queue and wakes the
+    // UI thread without making the hotkey pump wait for it. `SW_SHOWNA`
+    // avoids stealing activation; `ViewportCommand::Focus` owns foreground.
+    // SAFETY: `hwnd` is the launcher window validated above.
+    let requested = unsafe { ShowWindowAsync(hwnd, SW_SHOWNA) } != 0;
+    // SAFETY: `hwnd` is the launcher window validated above. The hotkey pump
+    //        owns a different thread from the launcher, so `ASYNCWINDOWPOS`
+    //        keeps this summon from synchronously blocking behind a sleeping
+    //        UI thread; position is deferred to the same posted queue.
+    let positioned = unsafe {
         SetWindowPos(
             hwnd,
             std::ptr::null_mut(),
@@ -5125,18 +5144,19 @@ pub fn os_summon_visible_window() -> bool {
             SWP_NOSIZE
                 | SWP_NOZORDER
                 | SWP_NOACTIVATE
+                | SWP_ASYNCWINDOWPOS
                 | SWP_SHOWWINDOW
                 | SWP_NOCOPYBITS
                 | SWP_DEFERERASE
                 | SWP_NOSENDCHANGING,
         ) != 0
     };
-    if shown {
+    if requested && positioned {
         // SAFETY: `hwnd` is a live launcher window. A failed foreground change
         //        is acceptable; `ViewportCommand::Focus` remains the fallback.
         unsafe { SetForegroundWindow(hwnd) };
     }
-    shown
+    requested && positioned
 }
 
 /// Moves the launcher in Windows virtual-desktop physical pixels without
