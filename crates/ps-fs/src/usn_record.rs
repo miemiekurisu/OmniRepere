@@ -251,6 +251,9 @@ pub(crate) fn emit_under_root(
             return summary;
         }
         let path = build_path(root, &names, &record.name);
+        if limits.exclusions.is_excluded(&path) {
+            continue;
+        }
         let meta = match fetch_meta(&path) {
             Ok(meta) => meta,
             Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -338,7 +341,9 @@ pub(crate) fn enumeration_is_plausible(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Exclusions;
     use proptest::prelude::*;
+    use std::sync::Arc;
 
     /// Fake metadata: deterministic size derived from the file name, no
     /// timestamps — proves the fetcher seam is actually used.
@@ -554,6 +559,7 @@ mod tests {
             max_files,
             max_depth,
             include_hidden: false,
+            exclusions: Arc::default(),
         }
     }
 
@@ -669,6 +675,36 @@ mod tests {
         );
         assert_eq!(summary.files_visited, 1);
         assert_eq!(visitor.files[0].file_name, "ok.txt");
+    }
+
+    #[test]
+    fn emit_under_excluded_directory_is_skipped() {
+        let dirs = dir_map(&[(300, ROOT, "skip", false)]);
+        let files = [file_rec(1, 300, "x.txt"), file_rec(2, ROOT, "y.txt")];
+        let root = if cfg!(windows) {
+            PathBuf::from("C:/tmp/root")
+        } else {
+            PathBuf::from("/tmp/root")
+        };
+        let scan_limits = ScanLimits {
+            exclusions: Arc::new(Exclusions::new(
+                [root.join("skip").display().to_string()],
+                cfg!(windows),
+            )),
+            ..ScanLimits::default()
+        };
+        let mut visitor = Collector { files: Vec::new() };
+        let summary = emit_under_root(
+            &dirs,
+            files.into_iter(),
+            ROOT,
+            &root,
+            &scan_limits,
+            &mut fake_meta,
+            &mut visitor,
+        );
+        assert_eq!(summary.files_visited, 1);
+        assert_eq!(visitor.files[0].file_name, "y.txt");
     }
 
     #[test]

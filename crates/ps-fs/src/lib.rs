@@ -22,6 +22,7 @@ pub use watcher::{
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use thiserror::Error;
@@ -55,12 +56,14 @@ pub struct ScannedFile {
 }
 
 /// Resource bounds (doc §5: bounded everything).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ScanLimits {
     pub max_files: u64,
     pub max_depth: u32,
     /// Index dot-prefixed (POSIX) and Windows-hidden files/directories.
     pub include_hidden: bool,
+    /// Backend-owned excluded roots, constructed once per policy change.
+    pub exclusions: Arc<Exclusions>,
 }
 
 impl Default for ScanLimits {
@@ -69,6 +72,7 @@ impl Default for ScanLimits {
             max_files: 1_000_000,
             max_depth: 64,
             include_hidden: false,
+            exclusions: Arc::new(Exclusions::default()),
         }
     }
 }
@@ -99,8 +103,10 @@ pub trait ScanVisitor {
     fn visit(&mut self, file: &ScannedFile) -> bool;
 }
 
+mod exclude;
 mod usn_record;
 
+pub use exclude::{Exclusions, MAX_RULES};
 pub use usn_record::{UsnRecord, parse_usn_record};
 
 #[cfg(windows)]
@@ -176,6 +182,9 @@ fn scan_walk_read_dir(
         truncated: false,
         permission_denied: 0,
     };
+    if limits.exclusions.is_excluded(root) {
+        return Ok(summary);
+    }
     // Explicit stack: no unbounded recursion; depth capped by max_depth.
     let mut stack: Vec<(PathBuf, u32)> = vec![(root.to_path_buf(), 0)];
     while let Some((dir, depth)) = stack.pop() {
@@ -205,6 +214,9 @@ fn scan_walk_read_dir(
             let hidden =
                 file_name.starts_with('.') || (!limits.include_hidden && hidden_attribute(&path));
             if hidden {
+                continue;
+            }
+            if limits.exclusions.is_excluded(&entry.path) {
                 continue;
             }
             if file_type.is_dir() {
@@ -370,6 +382,7 @@ mod tests {
             max_files: 10,
             max_depth: 8,
             include_hidden: false,
+            ..ScanLimits::default()
         };
         let mut visitor = Collector {
             files: Vec::new(),
@@ -382,6 +395,29 @@ mod tests {
         assert_eq!(summary.files_visited, 10);
         assert_eq!(visitor.seen, 10);
         assert_eq!(visitor.files.len(), 10);
+    }
+
+    #[test]
+    fn scanner_prunes_excluded_subtrees() {
+        let root = tmp_root("exclude");
+        fs::create_dir_all(root.join("跳过")).unwrap();
+        fs::write(root.join("跳过").join("secret.txt"), b"x").unwrap();
+        fs::write(root.join("visible.txt"), b"x").unwrap();
+        let limits = ScanLimits {
+            exclusions: Arc::new(Exclusions::new(
+                [root.join("跳过").display().to_string()],
+                cfg!(windows),
+            )),
+            ..ScanLimits::default()
+        };
+        let mut visitor = Collector {
+            files: Vec::new(),
+            stop_after: None,
+            seen: 0,
+        };
+        let summary = scan_tree(&root, &limits, &mut visitor).unwrap();
+        assert_eq!(summary.files_visited, 1);
+        assert_eq!(visitor.files, vec!["visible.txt".to_string()]);
     }
 
     #[test]
@@ -531,6 +567,7 @@ mod tests {
                     max_files: 10,
                     max_depth,
                     include_hidden: false,
+                    ..ScanLimits::default()
                 },
                 &mut visitor,
             )

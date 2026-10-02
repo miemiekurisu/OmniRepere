@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 ps-ipc.workspace = true
+ps-fs.workspace = true
 ps-config.workspace = true
 egui.workspace = true
 egui-winit.workspace = true

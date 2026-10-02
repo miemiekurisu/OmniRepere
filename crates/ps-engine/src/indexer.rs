@@ -20,10 +20,11 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::SystemTime;
 
 use ps_engine_state::{EngineStateStore, StateError};
+use ps_fs::Exclusions;
 use ps_search::backend::{IndexOp, LexicalField, MAX_BATCH_OPS, SearchBackend, SearchDoc};
 use ps_search::{ContentId, ObjectId, TextStore};
 
@@ -282,6 +283,8 @@ const MAX_DEBOUNCE_MAX: std::time::Duration = std::time::Duration::from_secs(3_6
 #[derive(Debug, Clone)]
 pub struct IndexerConfig {
     pub scan: ps_fs::ScanLimits,
+    /// Live exclude policy. Swap the inner `Arc`, never rebuild a watcher.
+    pub exclusions: Arc<RwLock<Arc<Exclusions>>>,
     /// Runtime-controlled hidden file indexing policy.
     pub include_hidden: bool,
     pub content: ContentLimits,
@@ -395,6 +398,7 @@ impl Default for IndexerConfig {
     fn default() -> Self {
         Self {
             scan: ps_fs::ScanLimits::default(),
+            exclusions: Arc::new(RwLock::new(Arc::new(Exclusions::default()))),
             include_hidden: false,
             content: ContentLimits {
                 max_file_bytes: 25 * 1024 * 1024,
@@ -540,6 +544,8 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     /// Runtime hidden-file switch; scan and watcher filters read the same
     /// source so reconcile cannot resurrect entries enqueue would drop.
     include_hidden: AtomicBool,
+    /// Live exclude policy shared with pump and every reconcile scan.
+    exclusions: Arc<RwLock<Arc<Exclusions>>>,
 }
 
 impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
@@ -574,6 +580,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             timeline,
             config: IndexerConfig {
                 scan: config.scan,
+                exclusions: config.exclusions.clone(),
                 include_hidden: config.include_hidden,
                 content: config.content,
                 max_pending: config.max_pending.max(1),
@@ -651,6 +658,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             preview: Mutex::new(None),
             concept_errors: AtomicU64::new(0),
             include_hidden: AtomicBool::new(config.include_hidden),
+            exclusions: config.exclusions.clone(),
             ocr_errors: AtomicU64::new(0),
             meta_cache: crate::decoded_meta::DecodedMetaCache::new(),
             l1_errors: AtomicU64::new(0),
@@ -947,8 +955,14 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         let mut scan_ok = false;
         {
             let mut visitor = RowVisitor { rows: &mut rows };
+            let exclusions = self
+                .exclusions
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
             let scan_limits = ps_fs::ScanLimits {
                 include_hidden: self.include_hidden.load(Ordering::SeqCst),
+                exclusions,
                 ..self.config.scan
             };
             match ps_fs::scan_tree(&self.root_path, &scan_limits, &mut visitor) {
@@ -4529,6 +4543,40 @@ mod tests {
         assert_eq!(state_file_count(&indexer), 1);
         assert!(object_query(&indexer, "secret", 10).is_empty());
         assert_eq!(object_query(&indexer, "visible", 10).len(), 1);
+    });
+
+    timed_test!(exclude_policy_reconciles_both_directions, 10, {
+        let root = tmp_dir("exclude-policy", "root");
+        let excluded = root.join("skip");
+        std::fs::create_dir_all(&excluded).unwrap();
+        write_file(&excluded, "secret.txt", "secret excluded text");
+        write_file(&root, "visible.txt", "visible text");
+        let indexer = make_indexer("exclude-policy", &root);
+
+        indexer.reconcile().expect("baseline reconcile succeeds");
+        assert_eq!(indexer.indexed_files(), 2);
+        assert_eq!(object_query(&indexer, "secret", 10).len(), 1);
+
+        *indexer.exclusions.write().expect("exclude policy lock") = Arc::new(Exclusions::new(
+            [excluded.display().to_string()],
+            cfg!(windows),
+        ));
+        indexer.mark_needs_reconcile();
+        let removed = indexer.reconcile().expect("exclude reconcile succeeds");
+        assert_eq!(removed.files_seen, 1);
+        assert_eq!(removed.deleted, 1);
+        assert_eq!(indexer.indexed_files(), 1);
+        assert_eq!(state_file_count(&indexer), 1);
+        assert!(object_query(&indexer, "secret", 10).is_empty());
+
+        *indexer.exclusions.write().expect("exclude policy lock") = Arc::new(Exclusions::default());
+        indexer.mark_needs_reconcile();
+        let restored = indexer.reconcile().expect("restore reconcile succeeds");
+        assert_eq!(restored.files_seen, 2);
+        assert_eq!(restored.deleted, 0);
+        assert_eq!(indexer.indexed_files(), 2);
+        assert_eq!(state_file_count(&indexer), 2);
+        assert_eq!(object_query(&indexer, "secret", 10).len(), 1);
     });
 
     fn assert_fresh_indexer_accessors(indexer: &Indexer<ObjBackend, ContentBackend>, root: &Path) {

@@ -7,12 +7,12 @@
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-use ps_fs::{ChangeSource, UsnCursor, WatchEventKind as FsWatchEventKind, WatchMode};
+use ps_fs::{ChangeSource, Exclusions, UsnCursor, WatchEventKind as FsWatchEventKind, WatchMode};
 
 use ps_ipc::{
     HierarchyDir, IndexAction, IndexStatus, PROTOCOL_MAJOR, PROTOCOL_MINOR, Request, Response,
@@ -915,6 +915,9 @@ pub struct Engine {
     paused: AtomicBool,
     /// Backend-owned hidden-file indexing policy shared by all roots.
     include_hidden: AtomicBool,
+    /// Backend-owned exclude policy shared by all roots. The inner `Arc` is
+    /// swapped atomically so scans and pumps never clone the rule set.
+    exclusions: Arc<RwLock<Arc<Exclusions>>>,
     /// Vector plane (Batch 3B). Present only when model artifacts load;
     /// absent keeps the engine lexical-only with zero behavior drift.
     vectors: Option<Arc<ps_vectors::FlatStore>>,
@@ -1824,6 +1827,7 @@ impl Engine {
             indexers: Mutex::new(HashMap::new()),
             paused: AtomicBool::new(false),
             include_hidden: AtomicBool::new(false),
+            exclusions: Arc::new(RwLock::new(Arc::new(Exclusions::default()))),
             vectors,
             embedder,
             models,
@@ -2016,6 +2020,7 @@ impl Engine {
             indexers: Mutex::new(HashMap::new()),
             paused: AtomicBool::new(false),
             include_hidden: AtomicBool::new(false),
+            exclusions: Arc::new(RwLock::new(Arc::new(Exclusions::default()))),
             vectors,
             embedder,
             models,
@@ -2886,8 +2891,14 @@ impl Engine {
     fn scan_root(&self, root: &str) -> Result<u64, String> {
         let root_path = PathBuf::from(root);
         let mut ingest = service::IndexIngestVisitor::new(self.object.backend());
+        let exclusions = self
+            .exclusions
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         let scan_limits = ps_fs::ScanLimits {
             include_hidden: self.include_hidden.load(Ordering::SeqCst),
+            exclusions,
             ..ps_fs::ScanLimits::default()
         };
         let summary =
@@ -5783,6 +5794,14 @@ impl Engine {
             pending_changes: u64::try_from(pending_changes).unwrap_or(u64::MAX),
             paused: self.paused.load(Ordering::SeqCst),
             include_hidden: self.include_hidden.load(Ordering::SeqCst),
+            exclude_dirs: self
+                .exclusions
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .rules()
+                .into_iter()
+                .map(|rule| rule.to_string_lossy().into_owned())
+                .collect(),
             heavy_pending: self.durable_heavy_pending()?,
             object_generation,
             content_generation,
@@ -6324,6 +6343,12 @@ impl Engine {
                         ),
                     }
                 }
+                IndexAction::SetExcludeDirs(rules) => {
+                    let changed = self.set_exclusions(&rules);
+                    Response::Ack {
+                        message: format!("exclude rules applied; roots reconciled: {changed}"),
+                    }
+                }
             },
             Request::IndexStatus => match self.index_status() {
                 Ok(status) => Response::IndexInfo { status },
@@ -6516,6 +6541,38 @@ impl Engine {
             .count()
     }
 
+    /// Applies the backend-owned exclude policy to every live root. A real
+    /// policy change arms reconcile; newly excluded rows are tombstoned by
+    /// the next complete scan, and newly allowed rows are re-indexed there.
+    fn set_exclusions(&self, rules: &[String]) -> usize {
+        let next = Arc::new(Exclusions::new(
+            rules.iter().map(String::as_str),
+            cfg!(windows),
+        ));
+        let mut current = self
+            .exclusions
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let changed = if **current == *next {
+            false
+        } else {
+            *current = Arc::clone(&next);
+            true
+        };
+        drop(current);
+        if !changed {
+            return 0;
+        }
+        let registry = self
+            .indexers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        registry
+            .values()
+            .map(|runtime| runtime.indexer.mark_needs_reconcile())
+            .count()
+    }
+
     /// Snapshot of live root ids (for the index-service registry diff).
     pub(crate) fn registered_roots(&self) -> Result<Vec<u64>, String> {
         let registry = self
@@ -6555,6 +6612,7 @@ impl Engine {
         // indexing configuration.
         let mut root_config = root_config;
         root_config.include_hidden = self.include_hidden.load(Ordering::SeqCst);
+        root_config.exclusions = Arc::clone(&self.exclusions);
         let heavy_available = self.heavy_queue.is_some();
         root_config.photo_heavy_async = heavy_available;
         // B6: when a shared heavy queue is live, videos defer their
@@ -6692,6 +6750,7 @@ impl Engine {
                     let event_queue = Arc::clone(source.queue());
                     let reconcile = source.reconcile_flag();
                     let policy = Arc::clone(&engine.policy);
+                    let exclusions = Arc::clone(&engine.exclusions);
                     let cursor_persist = source.journal_cursor_slot().map(|slot| {
                         JournalCursorPersist::new(slot, Arc::clone(&engine.state), attach_root_id)
                     });
@@ -6703,6 +6762,7 @@ impl Engine {
                                 reconcile,
                                 indexer_for_attach,
                                 policy,
+                                exclusions,
                                 cursor_persist,
                             )
                         }) {
@@ -6957,6 +7017,7 @@ fn pump_loop(
     reconcile: Arc<std::sync::atomic::AtomicBool>,
     indexer: Arc<Indexer<TantivyBackend, TantivyBackend>>,
     policy: Arc<ResourcePolicy>,
+    exclusions: Arc<RwLock<Arc<Exclusions>>>,
     mut cursor: Option<JournalCursorPersist>,
 ) {
     // §49.4 auxiliary priority: pump is background work on every platform
@@ -6971,8 +7032,15 @@ fn pump_loop(
             continue;
         }
         let batch = event_queue.take_batch_timeout(PUMP_BATCH, PUMP_WAKEUP);
+        let exclusions = exclusions
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         let mut pending: Vec<(PathBuf, indexer::PendingKind)> = Vec::with_capacity(batch.len());
         for event in batch {
+            if exclusions.is_excluded(&event.path) {
+                continue;
+            }
             pending.push((
                 event.path,
                 match event.kind {
@@ -10298,6 +10366,8 @@ mod tests {
             object_generation,
             content_generation,
             include_hidden,
+            exclude_dirs,
+            ..
         } = status;
         assert!(roots.is_empty());
         assert_eq!(object_docs, 0);
@@ -10305,6 +10375,7 @@ mod tests {
         assert_eq!(pending_changes, 0);
         assert_eq!(heavy_pending, 0);
         assert!(!include_hidden);
+        assert!(exclude_dirs.is_empty());
         // Fresh engine with no commits yet: the watermark reads back the
         // in-RAM starting generation (doc §74 GP-1).
         assert_eq!(object_generation, 1);

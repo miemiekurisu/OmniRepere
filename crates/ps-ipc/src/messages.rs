@@ -145,8 +145,9 @@ pub const MAX_LABEL_LEN: usize = 256;
 pub const MAX_URL_LEN: usize = 8_192;
 pub const MAX_ROOTS: usize = 1_024;
 pub const MAX_BUSINESS_TEXT_LEN: usize = MAX_NOTE_BODY;
+pub const MAX_EXCLUDE_RULES: usize = 64;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IndexAction {
     /// Stop applying background changes; events still coalesce (bounded).
     Pause,
@@ -162,6 +163,10 @@ pub enum IndexAction {
     /// every live root's reconcile so newly included or newly excluded
     /// files converge through the normal bounded maintenance path.
     SetIncludeHidden(bool),
+    /// Backend-owned directory exclusion policy. The engine canonicalizes
+    /// rules once, prunes full scans, and drops watcher events under any
+    /// excluded directory. A changed policy arms reconcile on every root.
+    SetExcludeDirs(Vec<String>),
 }
 
 /// Structured hard filter used by `Request::SearchFiltered`/`SearchPage`.
@@ -399,6 +404,10 @@ pub struct IndexStatus {
     /// Current backend hidden-file indexing policy (trailing v3 field).
     #[serde(default)]
     pub include_hidden: bool,
+    /// Current backend exclude rules in canonical display order (trailing
+    /// v3 field). Older clients ignore it (ADR-IPC-WIRE-003).
+    #[serde(default)]
+    pub exclude_dirs: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -881,6 +890,8 @@ pub enum RequestValidationError {
     SizeRangeReversed,
     /// Path-prefix filter was empty, too long, or carried a NUL byte.
     InvalidPathPrefixFilter,
+    TooManyExcludeRules(usize),
+    InvalidExcludeRule,
 }
 
 /// Kind strings are fixed vocabulary; the bound only rejects absurd input
@@ -990,9 +1001,25 @@ impl Request {
                 }
                 Ok(())
             }
-            Request::RemoveRoot { .. } | Request::SetRoot { .. } | Request::IndexControl { .. } => {
+            Request::RemoveRoot { .. } | Request::SetRoot { .. } => Ok(()),
+            Request::IndexControl {
+                action: IndexAction::SetExcludeDirs(rules),
+            } => {
+                if rules.len() > MAX_EXCLUDE_RULES {
+                    return Err(TooManyExcludeRules(rules.len()));
+                }
+                for rule in rules {
+                    if rule.is_empty()
+                        || rule.contains('\0')
+                        || rule.len() > MAX_PATH_LEN
+                        || !std::path::Path::new(rule).is_absolute()
+                    {
+                        return Err(InvalidExcludeRule);
+                    }
+                }
                 Ok(())
             }
+            Request::IndexControl { .. } => Ok(()),
             Request::Duplicates { root_id, top_k, .. }
             | Request::SimilarTo { root_id, top_k, .. }
             | Request::PhotoSimilar { root_id, top_k, .. }
@@ -2526,6 +2553,7 @@ mod tests {
                 pending_changes: 5,
                 heavy_pending: 3,
                 paused: false,
+                exclude_dirs: Vec::new(),
                 object_generation: 42,
                 content_generation: 77,
                 include_hidden: false,
@@ -2558,6 +2586,7 @@ mod tests {
             heavy_pending: 4,
             paused: false,
             include_hidden: true,
+            exclude_dirs: vec!["C:/excluded".to_owned()],
             object_generation: u64::MAX,
             content_generation: 88,
         };
@@ -2599,6 +2628,60 @@ mod tests {
             };
             let bytes = postcard::to_allocvec(&request).unwrap();
             assert_eq!(postcard::from_bytes::<Request>(&bytes).unwrap(), request);
+        }
+    }
+
+    #[test]
+    fn exclude_policy_action_roundtrips() {
+        let request = Request::IndexControl {
+            action: IndexAction::SetExcludeDirs(vec!["C:/skip".into(), "D:/材料".into()]),
+        };
+        let bytes = postcard::to_allocvec(&request).unwrap();
+        assert_eq!(postcard::from_bytes::<Request>(&bytes).unwrap(), request);
+    }
+
+    #[test]
+    fn exclude_policy_validation_covers_count_and_rule_boundaries() {
+        let root = if cfg!(windows) { "C:/" } else { "/" };
+        let valid = |count: usize| {
+            (0..count)
+                .map(|index| format!("{root}excluded-{index}"))
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            Request::IndexControl {
+                action: IndexAction::SetExcludeDirs(valid(0))
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            Request::IndexControl {
+                action: IndexAction::SetExcludeDirs(valid(MAX_EXCLUDE_RULES))
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(matches!(
+            Request::IndexControl {
+                action: IndexAction::SetExcludeDirs(valid(MAX_EXCLUDE_RULES + 1))
+            }
+            .validate(),
+            Err(RequestValidationError::TooManyExcludeRules(count)) if count == MAX_EXCLUDE_RULES + 1
+        ));
+        for rule in [
+            String::new(),
+            "relative/path".to_owned(),
+            "C:/nul\0path".to_owned(),
+            "x".repeat(MAX_PATH_LEN + 1),
+        ] {
+            assert!(matches!(
+                Request::IndexControl {
+                    action: IndexAction::SetExcludeDirs(vec![rule])
+                }
+                .validate(),
+                Err(RequestValidationError::InvalidExcludeRule)
+            ));
         }
     }
 

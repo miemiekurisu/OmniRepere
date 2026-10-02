@@ -466,6 +466,7 @@ mod tests {
                     heavy_pending: 0,
                     paused: false,
                     include_hidden: false,
+                    exclude_dirs: Vec::new(),
                     object_generation: 0,
                     content_generation: 0,
                 },

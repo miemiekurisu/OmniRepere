@@ -13,9 +13,10 @@
 //! and `try_send`-only, so a wedged settings pass can neither grow memory nor
 //! block; all user-edited text is bounded by the same limits as the old
 //! in-window panel (hotkey parse rejects, exclude list capped by
-//! `exclude::MAX_RULES`, verb report capped by `shellmenu::MAX_VERBS`).
+//! `MAX_RULES`, verb report capped by `shellmenu::MAX_VERBS`).
 
 use crate::eframe::egui;
+use ps_fs::MAX_RULES;
 use ps_ipc::IndexAction;
 use std::sync::LazyLock;
 use std::sync::mpsc;
@@ -553,7 +554,7 @@ impl Panel {
                 &format!(
                     "当前生效 {}/{} 条（保存后应用）",
                     self.rules.len(),
-                    super::exclude::MAX_RULES
+                    MAX_RULES
                 ),
                 true,
             );

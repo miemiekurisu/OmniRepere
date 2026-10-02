@@ -4013,6 +4013,7 @@ dependencies = [
  "egui",
  "egui-winit",
  "ps-config",
+ "ps-fs",
  "ps-ipc",
  "raw-window-handle",
  "serde",

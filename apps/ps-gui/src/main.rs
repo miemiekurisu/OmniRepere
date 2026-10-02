@@ -23,7 +23,7 @@ mod autostart;
 mod diagnostics;
 mod dupgate;
 mod eframe;
-mod exclude;
+use ps_fs::Exclusions;
 mod filters;
 mod hotkey;
 mod ipc;
@@ -902,7 +902,7 @@ struct App {
     /// Sender handed to a replacement hotkey (§85 transactional re-register).
     hotkey_tx: mpsc::SyncSender<()>,
     /// §26 Exclude-directories projection over returned hits.
-    exclusions: exclude::Exclusions,
+    exclusions: Exclusions,
     /// §13.3 Exact-Duplicate hover / pinned state machine.
     dupgate: dupgate::DupGate,
     /// §21.2 last-input-wins Active Result arbitration.
@@ -2326,8 +2326,8 @@ impl App {
         let smoke_mode = std::env::var("PS_GUI_WINAPI_SMOKE").unwrap_or_default() == "1";
         set_key_latency_enabled(smoke_mode);
         // §26: Windows paths compare case-insensitively; the rule set is
-        // canonicalized and hard-bounded inside `exclude::Exclusions`.
-        let exclusions = exclude::Exclusions::new(&settings.exclude_dirs, cfg!(windows));
+        // canonicalized and hard-bounded inside `Exclusions`.
+        let exclusions = Exclusions::new(&settings.exclude_dirs, cfg!(windows));
         let autostart_active = autostart::status().unwrap_or(false);
         let dupgate = dupgate::DupGate::new(dupgate::HoverExpand::from_millis_option(
             settings.duplicate_hover_ms,
@@ -2957,6 +2957,14 @@ impl App {
                         action: IndexAction::SetIncludeHidden(self.settings.index_hidden_files),
                     },
                 );
+                self.send_aux(
+                    Pending::IndexControl {
+                        action: IndexAction::SetExcludeDirs(self.settings.exclude_dirs.clone()),
+                    },
+                    Request::IndexControl {
+                        action: IndexAction::SetExcludeDirs(self.settings.exclude_dirs.clone()),
+                    },
+                );
                 self.refresh_network();
                 self.send_aux(Pending::Capabilities, Request::Capabilities);
                 self.mark_search_dirty(false);
@@ -3045,6 +3053,13 @@ impl App {
                     IndexAction::SetIncludeHidden(include_hidden) => {
                         self.settings.index_hidden_files = include_hidden;
                         "隐藏文件索引策略已应用".to_owned()
+                    }
+                    IndexAction::SetExcludeDirs(ref rules) => {
+                        self.settings.exclude_dirs = rules.clone();
+                        self.exclusions =
+                            Exclusions::new(&self.settings.exclude_dirs, cfg!(windows));
+                        self.refresh_visible_results();
+                        "排除目录策略已应用".to_owned()
                     }
                 };
                 if matches!(action, IndexAction::Pause | IndexAction::Resume) {
@@ -4493,7 +4508,9 @@ impl App {
         }
         .to_owned();
         self.send_aux(
-            Pending::IndexControl { action },
+            Pending::IndexControl {
+                action: action.clone(),
+            },
             Request::IndexControl { action },
         );
     }
@@ -4552,7 +4569,15 @@ impl App {
         let normalized = self.settings.normalized();
         let root_scope_changed = normalized.default_root_id != self.settings.default_root_id;
         self.settings = normalized.clone();
-        self.exclusions = exclude::Exclusions::new(&normalized.exclude_dirs, cfg!(windows));
+        self.exclusions = Exclusions::new(&normalized.exclude_dirs, cfg!(windows));
+        self.send_aux(
+            Pending::IndexControl {
+                action: IndexAction::SetExcludeDirs(normalized.exclude_dirs.clone()),
+            },
+            Request::IndexControl {
+                action: IndexAction::SetExcludeDirs(normalized.exclude_dirs.clone()),
+            },
+        );
         views::set_density(normalized.ui_density);
         self.runner.set_top_k(normalized.max_results);
         self.dupgate
@@ -4832,7 +4857,9 @@ impl App {
                 }
                 settings_panel::Cmd::IndexControl(action) => {
                     self.send_aux(
-                        Pending::IndexControl { action },
+                        Pending::IndexControl {
+                            action: action.clone(),
+                        },
                         Request::IndexControl { action },
                     );
                 }
@@ -8426,7 +8453,9 @@ impl App {
         }
         if let Some(action) = control {
             self.send_aux(
-                Pending::IndexControl { action },
+                Pending::IndexControl {
+                    action: action.clone(),
+                },
                 Request::IndexControl { action },
             );
         }
@@ -9576,6 +9605,7 @@ mod tests {
             paused,
             heavy_pending: 0,
             include_hidden: false,
+            exclude_dirs: Vec::new(),
             object_generation: 1,
             content_generation: 1,
         }

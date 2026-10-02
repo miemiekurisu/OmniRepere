@@ -1,15 +1,15 @@
-//! exclude - matches user "排除位置" rules against result paths (v1.2 S26).
+//! exclude - matches user "排除位置" rules against scanned paths (v1.2 S26).
 //!
-//! Priority and semantics (S26): an exclude rule beats every scan rule, paths
-//! are canonicalized before comparison, and case sensitivity follows the
+//! Priority and semantics (S26): an exclude rule beats every scan rule. Rules
+//! are canonicalized before construction, and case sensitivity follows the
 //! platform (Windows/macOS case-insensitive, Linux case-sensitive). Separator
 //! style is normalised so `D:/Work/target` and `D:\Work\target` are the same
 //! rule.
 //!
-//! KNOWN GAP (documented, deliberate): the daemon has no exclude concept yet
-//! (`Request` only carries AddRoot/ListRoots/RemoveRoot/SetRoot), so the GUI
-//! applies these rules as a *display* filter on incoming batches. When the
-//! backend grows an exclude store the same `Exclusions` type moves there.
+//! The engine owns this matcher as backend truth: full scans prune excluded
+//! subtrees and watcher events are dropped before they can resurrect stale
+//! rows. Matching uses already-built path components and never performs
+//! `canonicalize()` per file on the scan/watcher hot path.
 //!
 //! Comparison keys are UTF-16 units on Windows and raw bytes on unix, so no
 //! lossy conversion ever happens (AGENTS.md S34: never key identity off a
@@ -80,10 +80,19 @@ impl Exclusions {
 
     /// Index of the first rule that covers `path` (S26 shows the owning rule).
     pub fn matching(&self, path: &Path) -> Option<usize> {
-        let parts = parts_of(&canonical(path), self.case_insensitive);
+        let parts = self.matching_parts(path);
         self.rules
             .iter()
             .position(|rule| is_prefix(&rule.parts, &parts))
+    }
+
+    /// Component keys for a live path without touching the filesystem.
+    ///
+    /// Rules are canonicalized once at construction. Scan/watcher paths are
+    /// real enumerated paths; textual verbatim stripping is sufficient and
+    /// keeps matching allocation- and I/O-bounded.
+    fn matching_parts(&self, path: &Path) -> Vec<Vec<u16>> {
+        parts_of(&strip_verbatim(path), self.case_insensitive)
     }
 
     /// Whether a result path must be hidden.

@@ -67,6 +67,9 @@ pub(crate) fn scan_walk(
         truncated: false,
         permission_denied: 0,
     };
+    if limits.exclusions.is_excluded(root) {
+        return Ok(summary);
+    }
     // Explicit stack: no unbounded recursion; depth capped by max_depth.
     let mut stack: Vec<(PathBuf, u32)> = vec![(root.to_path_buf(), 0)];
     while let Some((dir, depth)) = stack.pop() {
@@ -101,6 +104,9 @@ pub(crate) fn scan_walk(
             let hidden = entry.hidden || file_name.starts_with('.');
             let hidden = hidden && !limits.include_hidden;
             if hidden {
+                continue;
+            }
+            if limits.exclusions.is_excluded(&entry.path) {
                 continue;
             }
             if entry.is_dir {
@@ -336,6 +342,7 @@ fn filetime_to_system(ft: FILETIME) -> Option<SystemTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     fn tmp_root(name: &str) -> PathBuf {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -599,12 +606,32 @@ mod tests {
             max_files: 10,
             max_depth: 8,
             include_hidden: false,
+            ..ScanLimits::default()
         };
         let mut collector = Collector::default();
         let summary = scan_walk(&root, &limits, &mut collector).unwrap();
         assert!(summary.truncated);
         assert_eq!(summary.files_visited, 10);
         assert_eq!(collector.files.len(), 10);
+    }
+
+    #[test]
+    fn excluded_subtree_is_pruned_before_enumeration() {
+        let root = tmp_root("exclude");
+        fs::create_dir_all(root.join("skip")).unwrap();
+        fs::write(root.join("skip").join("hidden.txt"), b"x").unwrap();
+        fs::write(root.join("keep.txt"), b"x").unwrap();
+        let limits = ScanLimits {
+            exclusions: Arc::new(crate::Exclusions::new(
+                [root.join("skip").display().to_string()],
+                cfg!(windows),
+            )),
+            ..ScanLimits::default()
+        };
+        let mut collector = Collector::default();
+        let summary = scan_walk(&root, &limits, &mut collector).unwrap();
+        assert_eq!(summary.files_visited, 1);
+        assert_eq!(collector.files, vec!["keep.txt".to_owned()]);
     }
 
     #[test]
@@ -620,6 +647,7 @@ mod tests {
                     max_files: 10,
                     max_depth,
                     include_hidden: false,
+                    ..ScanLimits::default()
                 },
                 &mut collector,
             )
