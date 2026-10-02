@@ -8,13 +8,13 @@
 //! everywhere; macOS/X11/portal adapters are roadmap (doc §7.4).
 //!
 //! A global hotkey deliberately requires at least one modifier
-//! (`ctrl+alt+space` default, overridable via `PS_GUI_HOTKEY`): a bare key
+//! (`alt+2` default, overridable via `PS_GUI_HOTKEY`): a bare key
 //! would shadow every keystroke process-wide.
 
 use std::fmt;
 
 /// Default hotkey that summons the search window.
-pub const DEFAULT_HOTKEY: &str = "ctrl+alt+space";
+pub const DEFAULT_HOTKEY: &str = "alt+2";
 /// Environment override for the hotkey spec. Parse failures fall back to
 /// the default — a bad value can never crash the GUI.
 pub const ENV_HOTKEY: &str = "PS_GUI_HOTKEY";
@@ -385,6 +385,9 @@ mod windows_impl {
     use std::sync::mpsc::{SyncSender, sync_channel};
 
     use windows_sys::Win32::Foundation::{HWND, WPARAM};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+    };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse;
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
@@ -478,6 +481,9 @@ mod windows_impl {
         on_press: SyncSender<()>,
         startup: SyncSender<Result<usize, HotkeyError>>,
     ) {
+        // SAFETY: GetCurrentThread returns a pseudo-handle valid on this
+        // thread; SetThreadPriority only adjusts its scheduling priority.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
         // SAFETY: this dedicated thread is the one that will pump the
         // message-only window for its whole lifetime.
         let hwnd = match unsafe { create_message_window() } {
@@ -588,6 +594,10 @@ mod windows_impl {
                 return;
             }
             if msg.message == wm::WM_HOTKEY && msg.wParam == id as WPARAM {
+                // The pump thread already owns the OS event that proves the
+                // summon was requested. Showing here removes one thread hop;
+                // the bounded channel only synchronizes egui state afterwards.
+                crate::winapi::os_summon_visible_window();
                 let _ = on_press.try_send(());
             }
         }
@@ -607,7 +617,7 @@ mod tests {
     use super::*;
 
     const ROUND_TRIP: &[&str] = &[
-        "ctrl+alt+space",
+        "alt+2",
         "ctrl+shift+a",
         "alt+9",
         "win+f24",
@@ -624,8 +634,8 @@ mod tests {
     #[test]
     fn parse_default_hotkey_is_expected() {
         let spec = HotkeySpec::parse(DEFAULT_HOTKEY).unwrap();
-        assert_eq!(spec.vk, 0x20); // VK_SPACE
-        assert_eq!(spec.mods.0, 0x01 | 0x02); // alt + ctrl
+        assert_eq!(spec.vk, 0x32); // VK_2
+        assert_eq!(spec.mods.0, 0x01); // alt
         assert_eq!(spec.display(), DEFAULT_HOTKEY);
     }
 

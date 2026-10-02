@@ -187,18 +187,15 @@ mod tests {
 
     #[test]
     fn missing_file_loads_defaults_without_warning() {
-        let dir = std::env::temp_dir().join(format!("ws-missing-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch::scratch("ws-missing");
         let (state, warning) = WindowState::load(&dir);
         assert_eq!(state, WindowState::default());
         assert!(warning.is_none());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn save_then_load_roundtrips_exact_state() {
-        let dir = std::env::temp_dir().join(format!("ws-round-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch::scratch("ws-round");
         let mut state = WindowState::default();
         assert!(state.set_full_size(1200.0, 800.0));
         assert!(state.set_gallery(true));
@@ -207,13 +204,11 @@ mod tests {
         let (loaded, warning) = WindowState::load(&dir);
         assert_eq!(loaded, state);
         assert!(warning.is_none());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn load_ignores_corrupt_and_oversize_files_with_warning() {
-        let dir = std::env::temp_dir().join(format!("ws-corrupt-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch::scratch("ws-corrupt");
         std::fs::write(WindowState::path(&dir), "not toml at all {{{").unwrap();
         let (state, warning) = WindowState::load(&dir);
         assert_eq!(state, WindowState::default());
@@ -227,7 +222,6 @@ mod tests {
         let (state, warning) = WindowState::load(&dir);
         assert_eq!(state, WindowState::default());
         assert!(warning.is_some());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

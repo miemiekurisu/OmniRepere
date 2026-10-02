@@ -45,7 +45,10 @@ widestring = "1.2.1"
 interprocess = "2"
 libc = "0.2"
 tantivy = "0.26"
-eframe = "0.36"
+egui = { version = "0.36", default-features = false, features = ["bytemuck", "default_fonts"] }
+egui-winit = { version = "0.36", default-features = false, features = ["clipboard"] }
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
+softbuffer = "0.4"
 toml = "0.9"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -82,11 +85,5 @@ ps-eval = { path = "crates/ps-eval" }
 # re-auditing the patch against the next upstream release.
 [patch.crates-io]
 tantivy = { path = "third_party/tantivy-0.26.1" }
-# Vendored eframe with a minimal hidden-window patch (see
-# apps/ps-gui/FRAMEWORK_NOTES.md): hidden-to-tray windows take the cheap
-# logic-only pass instead of running the full UI pass + present on an
-# invisible surface, keeping idle CPU at ~0.
-eframe = { path = "third_party/eframe-0.36.1" }
-
 [profile.release]
 lto = "thin"

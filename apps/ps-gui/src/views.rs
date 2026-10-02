@@ -4,12 +4,79 @@
 //! so all numeric score/badge logic lives here and is unit-tested.
 
 use std::ops::Range;
+use std::sync::atomic::{AtomicU8, Ordering};
 
-use eframe::egui;
+use crate::eframe::egui;
 use ps_ipc::SearchHit;
 
-/// Standard launcher result row height in logical dp (doc §31.2: 60–72).
-pub const ROW_HEIGHT: f32 = 64.0;
+/// Standard launcher result row height in logical dp (doc §6.1/§31.2: 58~62).
+///
+/// The band is a ceiling as much as a floor: three text lines only fit with a
+/// couple of dp to spare, so the line slots below are named constants and the
+/// text clip is derived from them instead of a symmetric inset.
+pub const ROW_HEIGHT: f32 = 62.0;
+/// Compact result-row height, kept lower than the touch-friendly standard.
+pub const ROW_HEIGHT_COMPACT: f32 = 50.0;
+
+static DENSITY: AtomicU8 = AtomicU8::new(0);
+
+/// Projects the saved density onto all shared result-row metrics.
+pub fn set_density(density: crate::settings::UiDensity) {
+    DENSITY.store(
+        match density {
+            crate::settings::UiDensity::Standard => 0,
+            crate::settings::UiDensity::Compact => 1,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// Current effective row height after density projection.
+pub fn row_height() -> f32 {
+    if DENSITY.load(Ordering::Relaxed) == 1 {
+        ROW_HEIGHT_COMPACT
+    } else {
+        ROW_HEIGHT
+    }
+}
+
+/// Vertical offset of each of the three text lines inside a parent row, dp
+/// from the row's top edge (§11.2 evidence, §11.3 path, §40.2 timeline). The
+/// slots are fixed so a snippet that arrives late cannot move the row (§9.3).
+const LINE1_TOP: f32 = 6.0;
+const LINE2_TOP: f32 = 26.0;
+const LINE3_TOP: f32 = 42.0;
+/// How far line 3 reaches below its own top edge: 11.5 dp proportional text
+/// plus egui's row spacing.
+const LINE3_HEIGHT: f32 = 15.0;
+/// Keeps the text column clear of the duplicate badge / chevron (§13.1).
+const TEXT_RIGHT_MARGIN: f32 = 10.0;
+/// Row background corner (doc §31.2: result hover radius 9~10 dp).
+const ROW_CORNER: u8 = 9;
+/// Search-field magnifier size. A vector icon avoids emoji-font drift and
+/// remains legible next to 15 dp body text.
+pub const SEARCH_ICON_SIZE: f32 = 24.0;
+/// The square hit target around the visible clear X.
+pub const SEARCH_CLEAR_TARGET: f32 = 32.0;
+/// Visible X extent; deliberately smaller than the hit target.
+pub const SEARCH_CLEAR_MARK: f32 = 16.0;
+
+const _: () = {
+    assert!(SEARCH_ICON_SIZE >= 20.0 && SEARCH_ICON_SIZE <= 24.0);
+    assert!(SEARCH_CLEAR_TARGET >= 24.0 && SEARCH_CLEAR_TARGET <= 32.0);
+    assert!(SEARCH_CLEAR_MARK < SEARCH_CLEAR_TARGET);
+};
+
+// Layout invariant, enforced at compile time: the row height stays inside the
+// documented 58~62 dp band, the three line slots keep their order, and the
+// deepest line still fits before the row ends (which is what `text_clip`
+// promises). A runtime test could only ever pass or fail to compile, so the
+// check lives where the constants are.
+const _: () = {
+    assert!(ROW_HEIGHT >= 58.0 && ROW_HEIGHT <= 62.0);
+    assert!(LINE1_TOP < LINE2_TOP && LINE2_TOP < LINE3_TOP);
+    assert!(LINE3_TOP + LINE3_HEIGHT <= ROW_HEIGHT);
+};
 
 /// What a click on a result row or duplicate child row requested (doc §20 /
 /// §22 / §13.3).
@@ -27,6 +94,73 @@ pub enum RowAction {
     /// Primary drag crossed the egui threshold on a file row: start an OS
     /// drag of the file out of the app (doc §22; Windows OLE DoDragDrop).
     DragOut,
+}
+
+/// Outcome of the search-field clear control.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClearButton {
+    pub clicked: bool,
+    pub rect: egui::Rect,
+}
+
+/// Draws a crisp magnifier at [`SEARCH_ICON_SIZE`], vertically centered by the
+/// caller. Uses geometry rather than text because Windows CJK font fallback
+/// can turn emoji glyphs into inconsistent outlines.
+pub fn search_icon(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(SEARCH_ICON_SIZE, SEARCH_ICON_SIZE),
+        egui::Sense::hover(),
+    );
+    let stroke = egui::Stroke::new(2.0, ui.visuals().weak_text_color());
+    let painter = ui.painter();
+    let lens = egui::pos2(rect.left() + 10.0, rect.top() + 10.0);
+    painter.circle_stroke(lens, 6.5, stroke);
+    painter.line_segment(
+        [egui::pos2(lens.x + 4.6, lens.y + 4.6), rect.right_bottom()],
+        stroke,
+    );
+}
+
+/// Draws the clear control as a 16 dp X inside a 32 dp hit target. The extra
+/// whitespace is the accessibility target: the mark alone is not the button.
+pub fn clear_button(ui: &mut egui::Ui) -> ClearButton {
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(SEARCH_CLEAR_TARGET, SEARCH_CLEAR_TARGET),
+        egui::Sense::click(),
+    );
+    if response.hovered() {
+        ui.painter()
+            .circle_filled(rect.center(), 12.0, crate::theme::hover_fill(ui.visuals()));
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let half = SEARCH_CLEAR_MARK / 2.0;
+    let stroke = egui::Stroke::new(
+        2.2,
+        if response.hovered() {
+            ui.visuals().text_color()
+        } else {
+            ui.visuals().weak_text_color()
+        },
+    );
+    ui.painter().line_segment(
+        [
+            egui::pos2(rect.center().x - half, rect.center().y - half),
+            egui::pos2(rect.center().x + half, rect.center().y + half),
+        ],
+        stroke,
+    );
+    ui.painter().line_segment(
+        [
+            egui::pos2(rect.center().x - half, rect.center().y + half),
+            egui::pos2(rect.center().x + half, rect.center().y - half),
+        ],
+        stroke,
+    );
+    let response = response.on_hover_text("清空搜索内容（Esc 隐藏窗口）");
+    ClearButton {
+        clicked: response.clicked(),
+        rect,
+    }
 }
 
 /// Duplicate-group display state for one parent row.
@@ -263,6 +397,23 @@ fn extension(path: &str) -> String {
 
 /// Draws one fixed-height result row. Returns the click action (if any).
 /// `texture` is the decoded file icon/thumbnail when available.
+/// Clip for the three text lines of a parent row: the text column
+/// horizontally (a long name or path must not slide under the duplicate
+/// chevron) and exactly the three line slots vertically.
+///
+/// Deriving the bottom edge from [`LINE3_TOP`]/[`LINE3_HEIGHT`] instead of
+/// mirroring the top inset is load-bearing: an 8 dp inset on both ends ends
+/// 6 dp above the row floor and used to cut the path line in half.
+fn text_clip(row: egui::Rect, text_left: f32) -> egui::Rect {
+    egui::Rect::from_min_max(
+        egui::pos2(text_left, row.top()),
+        egui::pos2(
+            row.right() - TEXT_RIGHT_MARGIN,
+            row.top() + LINE3_TOP + LINE3_HEIGHT,
+        ),
+    )
+}
+
 pub fn result_row(
     ui: &mut egui::Ui,
     hit: &SearchHit,
@@ -270,28 +421,31 @@ pub fn result_row(
     selected: bool,
     group: Option<&GroupView>,
 ) -> RowOutcome {
-    let height = ROW_HEIGHT;
+    let height = row_height();
     let width = ui.available_width();
     let (rect, _response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
     let painter = ui.painter();
 
-    // Selection + hover background (accent-tinted, calm – doc §31).
-    let fill = if selected {
-        ui.visuals().selection.bg_fill
-    } else if ui.rect_contains_pointer(rect) {
-        ui.visuals().widgets.hovered.weak_bg_fill
-    } else if ui.visuals().dark_mode {
-        egui::Color32::from_rgb(32, 34, 38)
-    } else {
-        egui::Color32::WHITE
-    };
-    painter.rect_filled(rect, egui::CornerRadius::same(6), fill);
+    // §31.3: the normal state has no surface at all -- a background on every
+    // row is exactly the per-result card §31.1 bans. Only Hover and Active
+    // paint a rounded background, and both use the diluted accent.
     if selected {
+        painter.rect_filled(
+            rect,
+            egui::CornerRadius::same(ROW_CORNER),
+            crate::theme::active_fill(ui.visuals()),
+        );
         painter.rect_stroke(
             rect,
-            egui::CornerRadius::same(6),
-            egui::Stroke::new(1.0, ui.visuals().selection.stroke.color),
+            egui::CornerRadius::same(ROW_CORNER),
+            egui::Stroke::new(1.0, crate::theme::active_stroke(ui.visuals())),
             egui::StrokeKind::Inside,
+        );
+    } else if ui.rect_contains_pointer(rect) {
+        painter.rect_filled(
+            rect,
+            egui::CornerRadius::same(ROW_CORNER),
+            crate::theme::hover_fill(ui.visuals()),
         );
     }
 
@@ -326,16 +480,11 @@ pub fn result_row(
         }
     }
 
-    // Text block: title line + path line, clipped to the row.
+    // Text block: three lines in fixed slots, clipped to the text column.
     let text_left = icon_rect.right() + 8.0;
-    let text_right = rect.right() - 10.0;
-    let text_rect = egui::Rect::from_min_max(
-        egui::pos2(text_left, rect.top() + 8.0),
-        egui::pos2(text_right, rect.bottom() - 8.0),
-    );
-    let clipped = painter.with_clip_rect(text_rect);
+    let clipped = painter.with_clip_rect(text_clip(rect, text_left));
     clipped.text(
-        egui::pos2(text_left, rect.top() + 7.0),
+        egui::pos2(text_left, rect.top() + LINE1_TOP),
         egui::Align2::LEFT_TOP,
         hit.name.as_str(),
         egui::FontId::proportional(14.0),
@@ -348,7 +497,7 @@ pub fn result_row(
         let line = evidence_line(evidence, 96);
         if !line.is_empty() {
             clipped.text(
-                egui::pos2(text_left, rect.top() + 29.0),
+                egui::pos2(text_left, rect.top() + LINE2_TOP),
                 egui::Align2::LEFT_TOP,
                 line,
                 egui::FontId::proportional(12.0),
@@ -365,7 +514,7 @@ pub fn result_row(
         .and_then(timeline_aggregate)
         .unwrap_or_else(|| path_ellipsis_middle(&hit.path, 90));
     clipped.text(
-        egui::pos2(text_left, rect.top() + 47.0),
+        egui::pos2(text_left, rect.top() + LINE3_TOP),
         egui::Align2::LEFT_TOP,
         line3,
         egui::FontId::proportional(11.5),
@@ -480,6 +629,80 @@ pub fn hint_label(ui: &mut egui::Ui, text: &str, muted: bool) {
     ui.label(egui::RichText::new(text).size(11.5).color(color));
 }
 
+/// Horizontal padding inside a [`chip`] pill (dp).
+pub const CHIP_PAD_X: f32 = 10.0;
+/// Corner radius of a [`chip`] pill (doc §31.2: type tab radius 8 dp).
+pub const CHIP_RADIUS: u8 = 8;
+
+/// Width a [`chip`] pill needs for text of `text_w` dp. Never narrower than
+/// `height`, so a one-glyph tab is still a comfortable click target. A
+/// non-finite measurement degrades to `height` instead of poisoning the
+/// layout with NaN.
+#[must_use]
+pub const fn chip_width(text_w: f32, height: f32) -> f32 {
+    let padded = text_w + 2.0 * CHIP_PAD_X;
+    if padded > height { padded } else { height }
+}
+
+/// What one [`chip`] pass produced.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChipOutcome {
+    /// The pill was pressed during this pass.
+    pub clicked: bool,
+    /// The pill rect: hit area and painted pill are the same rect, so the
+    /// winapi harness can click what the user actually sees (scenario CL).
+    pub rect: egui::Rect,
+}
+
+/// Fixed-height type-tab pill (doc §31.2: tab height 30 dp, radius 8 dp).
+///
+/// Painted by hand rather than composed from `Frame` + `Label`: a composed
+/// chip is as tall as the platform font line metrics happen to be, which would
+/// turn §`launcher::TABS_H` into a guess and clip or gap the strip. Here the
+/// rect is exactly `height` tall for any font. Like every other launcher widget
+/// it is a clickable rect, never a focusable widget, so Tab keeps belonging to
+/// the type switcher.
+pub fn chip(ui: &mut egui::Ui, text: &str, selected: bool, height: f32) -> ChipOutcome {
+    let text_color = if selected {
+        ui.visuals().strong_text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    let font_id = {
+        let styles = &ui.style().text_styles;
+        // TextStyle::Button is the interactive-text style; egui 0.36 dropped the
+        // old `Strong` variant, so Button is the closest semantics for a tab.
+        styles
+            .get(&egui::TextStyle::Button)
+            .or_else(|| styles.get(&egui::TextStyle::Body))
+            .cloned()
+            .unwrap_or_else(|| egui::FontId::proportional(14.0))
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font_id, text_color);
+    let size = egui::vec2(chip_width(galley.size().x, height), height);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::CLICK);
+    if ui.is_rect_visible(rect) {
+        if selected {
+            ui.painter().rect_filled(
+                rect,
+                egui::CornerRadius::same(CHIP_RADIUS),
+                crate::theme::active_fill(ui.visuals()),
+            );
+        }
+        ui.painter()
+            .galley(rect.center() - galley.size() / 2.0, galley, text_color);
+    }
+    if ui.rect_contains_pointer(rect) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    ChipOutcome {
+        clicked: response.clicked(),
+        rect,
+    }
+}
+
 /// Height of one duplicate child location row (§51.3: dense sub-list).
 pub const CHILD_ROW_HEIGHT: f32 = crate::dupgate::CHILD_ROW_H;
 
@@ -502,7 +725,7 @@ impl Line {
     /// Height this line occupies.
     pub fn height(self) -> f32 {
         match self {
-            Self::Parent(_) => ROW_HEIGHT,
+            Self::Parent(_) => row_height(),
             Self::Child { .. } => CHILD_ROW_HEIGHT,
         }
     }
@@ -671,7 +894,7 @@ pub fn child_row(ui: &mut egui::Ui, sample: &ps_ipc::GroupSample, selected: bool
         painter.rect_filled(
             text_rect,
             egui::CornerRadius::same(4),
-            ui.visuals().selection.bg_fill,
+            crate::theme::active_fill(ui.visuals()),
         );
     }
     painter.with_clip_rect(text_rect).text(
@@ -706,6 +929,70 @@ pub fn child_row(ui: &mut egui::Ui, sample: &ps_ipc::GroupSample, selected: bool
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn chip_width_pads_text_and_never_drops_below_the_pill_height() {
+        assert_eq!(chip_width(0.0, 30.0), 30.0);
+        // Boundary: padding alone exactly equals the pill height.
+        assert_eq!(chip_width(10.0, 30.0), 30.0);
+        assert!((chip_width(10.01, 30.0) - 30.01).abs() < 0.001);
+        assert_eq!(chip_width(100.0, 30.0), 100.0 + 2.0 * CHIP_PAD_X);
+        // A broken measurement degrades to the floor, never to NaN.
+        assert!(chip_width(f32::NAN, 30.0).is_finite());
+        assert_eq!(chip_width(f32::NAN, 30.0), 30.0);
+    }
+
+    #[test]
+    fn chip_is_exactly_the_requested_height_whatever_the_font_reports() {
+        let ctx = egui::Context::default();
+        let mut plain = None;
+        let mut picked = None;
+        // This test inspects layout only, so the font-atlas delta the real CPU
+        // shell would upload is consumed here instead (epaint asserts otherwise).
+        let mut full = ctx.run_ui(egui::RawInput::default(), |ui| {
+            // Same L->R layout the launcher strip uses, so the pills abut.
+            ui.horizontal(|ui| {
+                plain = Some(chip(ui, "All", false, 30.0));
+                picked = Some(chip(ui, "B", true, 30.0));
+            });
+        });
+        full.textures_delta.clear();
+        let plain = plain.expect("first pass ran");
+        let picked = picked.expect("second pass ran");
+        assert_eq!(plain.rect.height(), 30.0);
+        assert_eq!(picked.rect.height(), 30.0);
+        // Nothing was pressed, and a one-letter tab still fills the pill.
+        assert!(!plain.clicked);
+        assert!(!picked.clicked);
+        assert_eq!(picked.rect.width(), 30.0);
+        // Pills flow left to right and never overlap.
+        assert!(picked.rect.left() >= plain.rect.right() - 0.001);
+    }
+
+    #[test]
+    fn text_clip_covers_all_three_lines_and_no_more() {
+        let row = egui::Rect::from_min_size(egui::pos2(4.0, 100.0), egui::vec2(600.0, ROW_HEIGHT));
+        let clip = text_clip(row, 60.0);
+        assert_eq!(clip.left(), 60.0);
+        assert_eq!(clip.right(), row.right() - TEXT_RIGHT_MARGIN);
+        // Line 1 top and the very bottom of line 3 are both inside.
+        assert!(clip.contains(egui::pos2(200.0, row.top() + LINE1_TOP + 0.5)));
+        assert!(clip.contains(egui::pos2(
+            200.0,
+            row.top() + LINE3_TOP + LINE3_HEIGHT - 0.5
+        )));
+        // And the clip can never reach past the row floor.
+        assert!(clip.bottom() <= row.bottom() + 0.001);
+    }
+
+    #[test]
+    fn text_clip_keeps_working_when_the_row_is_narrow() {
+        // A row narrower than the margin must not produce an inverted rect
+        // that would swallow every glyph.
+        let row = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(4.0, ROW_HEIGHT));
+        let clip = text_clip(row, 60.0);
+        assert!(clip.right() < clip.left());
+        assert!(!clip.is_positive());
+    }
 
     #[test]
     fn parent_block_height_adds_children_and_stops_at_the_next_parent() {

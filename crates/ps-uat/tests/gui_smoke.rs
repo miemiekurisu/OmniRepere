@@ -37,13 +37,20 @@ const ENV_GUI_BIN: &str = "PS_GUI_BIN";
 /// launcher measures first-batch latency against N logical entries (10 万 /
 /// 100 万 / 1000 万 per doc §47.1).
 const ENV_LARGE_FILES: &str = "PS_GUI_SMOKE_LARGE_FILES";
+/// By default the isolated smoke run pins the launcher to the primary screen,
+/// so repeated automated runs do not appear to move the window as the operator
+/// moves the mouse across monitors. Set this to `1` to restore the production
+/// FollowPointer default and explicitly exercise monitor-under-pointer placement.
+const ENV_FOLLOW_POINTER: &str = "PS_GUI_SMOKE_FOLLOW_POINTER";
 
 /// Query that must produce a scrollable (> 12 rows) result set; the harness
 /// drives the pointer scenarios on the LAST query (see winapi.rs: it passes
 /// `queries.last()` as the row-rich set), so the q2 fixture owns the bulk.
 const ROW_RICH_QUERY: &str = "drive";
-/// Query whose top row must carry an exact-duplicate group (scenarios R/V).
-const DUP_QUERY: &str = "1-1";
+/// Query that must carry the exact-duplicate group (scenarios R/V). The
+/// member name is deliberately specific: broad `1-1` matches 15 fixtures and
+/// can legitimately push the three-copy group past the first screen.
+const DUP_QUERY: &str = "1-1-001";
 /// Number of `Drive*` fixtures; >= 12 keeps scenario SC/Q off the 3-row floor.
 const ROW_RICH_FILES: usize = 16;
 /// Number of `1-1*` fixtures; 3 share identical bytes for the ContentIdentity
@@ -152,6 +159,64 @@ fn search_hits(endpoint: &str, query: &str, top_k: usize) -> Vec<ps_ipc::SearchH
     hits
 }
 
+/// Canonical physical-bounds key of the primary monitor for the pinned smoke
+/// settings. This uses the same `L,T,R,B` monitor identity as the GUI Settings
+/// picker, so the persisted value stays stable for a given monitor layout.
+#[cfg(windows)]
+fn primary_monitor_physical_key() -> Option<String> {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::{LPARAM, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{
+        EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
+
+    unsafe extern "system" fn primary_monitor_callback(
+        _monitor: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        lparam: LPARAM,
+    ) -> windows_sys::core::BOOL {
+        let key = unsafe { &mut *(lparam as *mut Option<String>) };
+        unsafe {
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                rcMonitor: RECT::default(),
+                rcWork: RECT::default(),
+                dwFlags: 0,
+            };
+            // SAFETY: `info` is a correctly sized MONITORINFO and is filled by
+            // the OS before use; the callback receives a valid monitor handle.
+            if GetMonitorInfoW(_monitor, &mut info) == 0 {
+                return 1;
+            }
+            if info.dwFlags & MONITORINFOF_PRIMARY != 0 {
+                *key = Some(format!(
+                    "{},{},{},{}",
+                    info.rcMonitor.left,
+                    info.rcMonitor.top,
+                    info.rcMonitor.right,
+                    info.rcMonitor.bottom
+                ));
+            }
+            1
+        }
+    }
+
+    let mut key = None;
+    // SAFETY: The callback context points to `key`, which outlives the bounded
+    // synchronous enumeration call.
+    unsafe {
+        EnumDisplayMonitors(
+            null_mut(),
+            null_mut(),
+            Some(primary_monitor_callback),
+            &mut key as *mut Option<String> as isize,
+        );
+    }
+    key
+}
+
 /// Bounded wait until the OBJECT plane holds every corpus file
 /// (`object_docs >= expected`). The generic `wait_docs` gate counts object +
 /// content together, so with a large corpus it can trip while the object
@@ -207,6 +272,20 @@ fn e2e_gui_winapi_smoke_scoreboard() {
     let corpus = base.join("corpus");
     std::fs::create_dir(&corpus).expect("create corpus dir");
     materialize_corpus(&corpus);
+
+    #[cfg(windows)]
+    if std::env::var(ENV_FOLLOW_POINTER).unwrap_or_default() == "1" {
+        println!("PS_GUI_WINAPI_SMOKE LAUNCHER_MODE=follow-pointer (explicit smoke override)");
+    } else if let Some(key) = primary_monitor_physical_key() {
+        std::fs::write(
+            data_dir.join("gui-settings.toml"),
+            format!("launcher_screen = \"screen:{key}\"\n"),
+        )
+        .expect("write pinned smoke launcher settings");
+        println!("PS_GUI_WINAPI_SMOKE LAUNCHER_MODE=pinned-primary screen={key}");
+    } else {
+        println!("PS_GUI_WINAPI_SMOKE LAUNCHER_MODE=follow-pointer (primary key unavailable)");
+    }
 
     let daemons: Daemons = spawn_pair(&data_dir).expect("spawn daemon pair");
     let endpoint = daemons.query_endpoint.clone();

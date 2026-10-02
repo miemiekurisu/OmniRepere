@@ -28,12 +28,13 @@ use std::sync::mpsc;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use eframe::egui;
+use crate::eframe::egui;
 
 use windows_sys::Win32::Foundation::{
     FILETIME, GetLastError, GlobalFree, HWND, LPARAM, LRESULT, POINT, RECT, TRUE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
 use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -51,16 +52,17 @@ use windows_sys::Win32::UI::Input::Ime::{
     GCS_RESULTSTR, ImmGetContext, ImmReleaseContext, ImmSetCompositionStringW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    SetFocus, VK_BACK, VK_DOWN, VK_ESCAPE, VK_F7, VK_F9, VK_F10, VK_F11, VK_F12, VK_LEFT, VK_RIGHT,
-    VK_UP, VkKeyScanW,
+    SetFocus, VK_BACK, VK_DOWN, VK_ESCAPE, VK_F7, VK_F9, VK_F10, VK_F11, VK_F12, VK_LEFT, VK_MENU,
+    VK_RIGHT, VK_UP, VkKeyScanW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, EnumWindows, GWLP_WNDPROC, GetClientRect, GetCursorPos, GetSystemMetrics,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, HTCAPTION, HTCLIENT, HWND_NOTOPMOST, HWND_TOPMOST, IsWindow,
-    IsWindowVisible, PostMessageW, SC_KEYMENU, SC_MOVE, SC_SIZE, SM_IMMENABLED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
-    WM_HOTKEY, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN,
+    IsWindowVisible, PostMessageW, SC_KEYMENU, SC_MOVE, SC_SIZE, SM_IMMENABLED, SWP_DEFERERASE,
+    SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, WM_HOTKEY,
+    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP,
     WM_KILLFOCUS, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCHITTEST, WM_NCLBUTTONDOWN,
     WM_SETFOCUS, WM_SYSCOMMAND,
 };
@@ -137,8 +139,8 @@ const MAX_LOCATE_RETRIES: usize = 3;
 /// never keeps a hover. Reporting SKIP is honest; reporting FAIL would blame
 /// the GUI for a restricted desktop session.
 const POINTER_SKIP_REASON: &str = concat!(
-    "cannot park the physical cursor inside the window ",
-    "(desktop cursor read/move denied - run the harness in a normal desktop session)"
+    "physical cursor is not already inside the window ",
+    "(refusing to move the launcher - run the harness with the cursor over the launcher)"
 );
 /// Hard cap on backspaces posted to clear the search box (queries are clamped
 /// to 16 chars, so this is slack, not a real bound; AGENTS.md bounded loops).
@@ -410,6 +412,29 @@ fn finish(board: &Scoreboard) {
     std::process::exit(i32::from(failed > 0));
 }
 
+/// Releases Alt through the smoke process's own window before exiting.
+///
+/// `RegisterHotKey` consumes the physical `alt+2` sequence, so the test host
+/// can otherwise leave the UI's modifier state behind after the final hotkey
+/// summon. This is harness cleanup only: it never touches real global input.
+fn release_smoke_alt(hwnd: HWND) {
+    if unsafe { IsWindow(hwnd) } == 0 {
+        return;
+    }
+    // SAFETY: PostMessageW appends to this process's own launcher queue. The
+    //        final bits mark WM_KEYUP as a repeat=0, released-key event.
+    let released = unsafe {
+        PostMessageW(
+            hwnd,
+            WM_KEYUP,
+            usize::from(VK_MENU),
+            ((1usize << 30) | (1usize << 31)) as isize,
+        )
+    };
+    let _ = released;
+    std::thread::sleep(Duration::from_millis(120));
+}
+
 /// Starts the harness on a background thread when the env switch is set.
 /// The returned handle is only kept for process lifetime; nothing drains it.
 pub fn maybe_start() {
@@ -532,7 +557,8 @@ fn run(queries: &[&str], dup_query: &str) {
         finish(&board);
         return;
     }
-    if !(60..=240).contains(&h) {
+    // §6.1/§31.2: the zero-input launcher is the search box itself at 54~58 dp.
+    if !(54..=58).contains(&h) {
         println!("PS_GUI_WINAPI_SMOKE FAIL: zero-input window height {h} not box-only");
         board.record("geom", Outcome::Fail);
         finish(&board);
@@ -627,6 +653,7 @@ fn run(queries: &[&str], dup_query: &str) {
     // cannot tolerate, and it re-summons through the hotkey on the way out.
     let hidden = scenario_hidden_idle(hwnd);
     board.record("T", hidden);
+    release_smoke_alt(hwnd);
     finish(&board);
 }
 
@@ -643,13 +670,18 @@ fn check_launcher_position(hwnd: HWND) -> Outcome {
         return Outcome::Skip;
     }
     let r = unsafe { rect.assume_init() };
-    // SAFETY: GetDpiForWindow needs only a valid HWND we already hold.
-    let dpi = unsafe { GetDpiForWindow(hwnd) };
-    let scale = (dpi as f32 / 96.0).max(0.1);
-    let cx = ((r.left + r.right) as f32 * 0.5) / scale;
-    let cy = ((r.top + r.bottom) as f32 * 0.5) / scale;
-    let Some((work, _cursor)) = cursor_workarea_and_pos() else {
-        println!("PS_GUI_WINAPI_SMOKE POS SKIP: cursor work area unreadable");
+    let cx = (r.left + r.right) as f32 * 0.5;
+    let cy = (r.top + r.bottom) as f32 * 0.5;
+    let follow_pointer = std::env::var("PS_GUI_SMOKE_FOLLOW_POINTER").unwrap_or_default() == "1";
+    let Some((work, scale)) = (if follow_pointer {
+        cursor_physical_workarea()
+    } else {
+        primary_physical_workarea()
+    }) else {
+        println!(
+            "PS_GUI_WINAPI_SMOKE POS SKIP: {} work area unreadable",
+            if follow_pointer { "cursor" } else { "primary" }
+        );
         return Outcome::Skip;
     };
     let want_x = work.left as f32 + work.width as f32 * 0.5;
@@ -661,7 +693,14 @@ fn check_launcher_position(hwnd: HWND) -> Outcome {
         r.left, r.top, r.right, r.bottom
     );
     if dx > 48.0 || dy > 48.0 {
-        println!("PS_GUI_WINAPI_SMOKE POS FAIL: launcher not centred on the pointer's monitor");
+        println!(
+            "PS_GUI_WINAPI_SMOKE POS FAIL: launcher not centred on the {} monitor",
+            if follow_pointer {
+                "pointer"
+            } else {
+                "pinned primary"
+            }
+        );
         Outcome::Fail
     } else {
         Outcome::Pass
@@ -1699,6 +1738,7 @@ fn scenario_typing_burst(hwnd: HWND, settled: &str) -> Outcome {
     // The same clock read in-process, so a slow first batch can say *which*
     // link was slow instead of only that the title took a while to change
     // (FRAMEWORK_NOTES.md #14).
+    let mut stage_key: Vec<u128> = Vec::with_capacity(SETTLE_SAMPLES);
     let mut stage_dispatch: Vec<u128> = Vec::with_capacity(SETTLE_SAMPLES);
     let mut stage_first_frame: Vec<u128> = Vec::with_capacity(SETTLE_SAMPLES);
     let mut stage_rows: Vec<u128> = Vec::with_capacity(SETTLE_SAMPLES);
@@ -1755,6 +1795,7 @@ fn scenario_typing_burst(hwnd: HWND, settled: &str) -> Outcome {
             publish_lags.push(title_ms - rows_ms);
         }
         for (slot, mark) in [
+            (&mut stage_key, marks.key_input),
             (&mut stage_dispatch, marks.dispatch),
             (&mut stage_first_frame, marks.first_frame),
             (&mut stage_rows, marks.rows),
@@ -1771,7 +1812,7 @@ fn scenario_typing_burst(hwnd: HWND, settled: &str) -> Outcome {
         println!(
             "PS_GUI_WINAPI_SMOKE Z sample{sample} key_repaint_median={:?}ms \
              key_repaint_all={:?}ms passes={sample_passes} band_cq={:?}ms band_ff={:?} band_worst_pass={:?}ms \
-             stage_dispatch={:?}ms stage_first_frame={:?}ms stage_rows={:?}ms stage_title={:?}ms \
+             stage_key={:?}ms stage_dispatch={:?}ms stage_first_frame={:?}ms stage_rows={:?}ms stage_title={:?}ms \
              build={:?}ms paint_gap={:?}ms trace={:?} tail_build={:?}ms tail_gap={:?}ms",
             median_ms(&tail.repaint_ms),
             // The median hides a slow final key, and the final key is exactly what
@@ -1782,6 +1823,7 @@ fn scenario_typing_burst(hwnd: HWND, settled: &str) -> Outcome {
             band_usize(&title, "cq"),
             band_usize(&title, "ff"),
             band_usize(&title, "pw"),
+            latency_ms(marks.key_input, anchor_us),
             latency_ms(marks.dispatch, anchor_us),
             latency_ms(marks.first_frame, anchor_us),
             latency_ms(marks.rows, anchor_us),
@@ -1819,7 +1861,8 @@ fn scenario_typing_burst(hwnd: HWND, settled: &str) -> Outcome {
     // The stages get their own line: they are the diagnosis, while the budget is
     // still scored on the observed title wait.
     println!(
-        "PS_GUI_WINAPI_SMOKE Z stages dispatch={stage_dispatch_med:?}ms first_frame={stage_first_frame_med:?}ms rows={stage_rows_med:?}ms title={stage_title_med:?}ms publish_lag={:?}ms batches={}/{} rows_n={}",
+        "PS_GUI_WINAPI_SMOKE Z stages key={:?}ms dispatch={stage_dispatch_med:?}ms first_frame={stage_first_frame_med:?}ms rows={stage_rows_med:?}ms title={stage_title_med:?}ms publish_lag={:?}ms batches={}/{} rows_n={}",
+        median_ms(&stage_key),
         median_ms(&publish_lags),
         batches.len(),
         SETTLE_SAMPLES,
@@ -2443,13 +2486,15 @@ unsafe extern "system" fn probe_stub(hwnd: HWND, lparam: LPARAM) -> BOOL {
         return TRUE; // skip hidden helper windows
     }
     // Skip the 16x16 tray-icon window: require a real GUI client area.
+    // The zero-input launcher is deliberately only 56px tall, so 64px would
+    // reject the real root window before the harness can type into it.
     let mut rect = std::mem::MaybeUninit::zeroed();
     // SAFETY: GetWindowRect writes the RECT on success; checked below.
     if unsafe { GetWindowRect(hwnd, rect.as_mut_ptr()) } == 0 {
         return TRUE;
     }
     let r = unsafe { rect.assume_init() };
-    if r.right - r.left >= 64 && r.bottom - r.top >= 64 {
+    if r.right - r.left >= 48 && r.bottom - r.top >= 48 {
         res.found = hwnd;
         return 0; // stop enumerating: this is the main GUI window
     }
@@ -2654,7 +2699,9 @@ pub fn primary_workarea() -> Option<crate::launcher::WorkRect> {
 
 /// Logical work area + effective scale of one monitor handle. `None` when
 /// the handle is invalid or its info cannot be read.
-fn monitor_metrics(mon: isize) -> Option<(crate::launcher::WorkRect, f32)> {
+fn monitor_metrics(
+    mon: isize,
+) -> Option<(crate::launcher::WorkRect, crate::launcher::WorkRect, f32)> {
     use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
     use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
     let mut mi = MONITORINFO {
@@ -2687,13 +2734,19 @@ fn monitor_metrics(mon: isize) -> Option<(crate::launcher::WorkRect, f32)> {
         96
     };
     let scale = dpi as f32 / 96.0;
-    let work = crate::launcher::WorkRect {
+    let logical = crate::launcher::WorkRect {
         left: (mi.rcWork.left as f32 / scale).round() as i32,
         top: (mi.rcWork.top as f32 / scale).round() as i32,
         width: ((mi.rcWork.right - mi.rcWork.left) as f32 / scale).round() as i32,
         height: ((mi.rcWork.bottom - mi.rcWork.top) as f32 / scale).round() as i32,
     };
-    Some((work, scale))
+    let physical = crate::launcher::WorkRect {
+        left: mi.rcWork.left,
+        top: mi.rcWork.top,
+        width: mi.rcWork.right - mi.rcWork.left,
+        height: mi.rcWork.bottom - mi.rcWork.top,
+    };
+    Some((logical, physical, scale))
 }
 
 /// One enumerated monitor in the virtual desktop.
@@ -2705,6 +2758,11 @@ pub struct MonitorInfo {
     pub physical: (i32, i32, i32, i32),
     /// Work area in logical points (already divided by this monitor's scale).
     pub logical: crate::launcher::WorkRect,
+    /// Effective OS scale factor (`effective DPI / 96`).
+    pub scale: f32,
+    /// Work area in virtual-desktop physical pixels. This is the coordinate
+    /// space accepted by `SetWindowPos`/winit's physical positioning API.
+    pub physical_work: crate::launcher::WorkRect,
     /// True for the primary monitor.
     pub primary: bool,
 }
@@ -2719,7 +2777,7 @@ unsafe extern "system" fn enum_mon_cb(
     // SAFETY: EnumDisplayMonitors hands back the exact context pointer the
     // caller passed (`&mut Vec<MonitorInfo>`), valid for this callback call.
     let out = unsafe { &mut *(lparam as *mut Vec<MonitorInfo>) };
-    if let Some((logical, _scale)) = monitor_metrics(mon as isize) {
+    if let Some((logical, physical, scale)) = monitor_metrics(mon as isize) {
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             rcMonitor: RECT {
@@ -2747,6 +2805,8 @@ unsafe extern "system" fn enum_mon_cb(
                     mi.rcMonitor.bottom,
                 ),
                 logical,
+                scale,
+                physical_work: physical,
                 primary: mi.dwFlags & 1 != 0, // MONITORINFOF_PRIMARY
             });
         }
@@ -2776,7 +2836,7 @@ pub fn enum_monitors() -> Vec<MonitorInfo> {
 /// Work area of the monitor under the foreground window (the fallback when
 /// the pointer's monitor cannot be read). None when there is no foreground
 /// window or its monitor cannot be measured.
-pub fn foreground_monitor_workarea() -> Option<crate::launcher::WorkRect> {
+pub fn foreground_physical_workarea() -> Option<(crate::launcher::WorkRect, f32)> {
     use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
     use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     // SAFETY: GetForegroundWindow returns the foreground hwnd or null.
@@ -2789,7 +2849,7 @@ pub fn foreground_monitor_workarea() -> Option<crate::launcher::WorkRect> {
     if mon.is_null() {
         return None;
     }
-    monitor_metrics(mon as isize).map(|(work, _)| work)
+    monitor_metrics(mon as isize).map(|(_logical, physical, scale)| (physical, scale))
 }
 
 /// Canonical identity of a monitor's physical bounds ("L,T,R,B"); this is
@@ -2804,7 +2864,7 @@ pub fn physical_key(mon: &MonitorInfo) -> String {
 
 /// Resolves a persisted physical key to the live monitor work area, or None
 /// when the monitor is gone (the caller then falls back to the pointer).
-pub fn workarea_by_physical_key(key: &str) -> Option<crate::launcher::WorkRect> {
+pub fn workarea_physical_by_physical_key(key: &str) -> Option<(crate::launcher::WorkRect, f32)> {
     let parts: Vec<&str> = key.split(',').collect();
     if parts.len() != 4 {
         return None;
@@ -2818,7 +2878,17 @@ pub fn workarea_by_physical_key(key: &str) -> Option<crate::launcher::WorkRect> 
     enum_monitors()
         .into_iter()
         .find(|mon| mon.physical == rect)
-        .map(|mon| mon.logical)
+        .map(|mon| (mon.physical_work, mon.scale))
+}
+
+/// Physical work area and scale of the primary monitor, for global window
+/// placement. Enumerating the small, bounded monitor set is clearer than a
+/// second WinAPI/DPI code path and keeps the scale identical to the picker.
+pub fn primary_physical_workarea() -> Option<(crate::launcher::WorkRect, f32)> {
+    enum_monitors()
+        .into_iter()
+        .find(|mon| mon.primary)
+        .map(|mon| (mon.physical_work, mon.scale))
 }
 
 /// Set when the floating search box is in launcher mode: the undecorated
@@ -2827,6 +2897,63 @@ pub fn workarea_by_physical_key(key: &str) -> Option<crate::launcher::WorkRect> 
 /// `HTCAPTION`, which is how an OS-level drag could start). Full Search is a
 /// normal decorated window and clears this flag.
 static LAUNCHER_DRAG_LOCKED: AtomicBool = AtomicBool::new(false);
+/// Bounded mirror of the pinned launcher screen persisted in Settings. The
+/// hotkey pump cannot await the UI thread, so the fast OS summon reads this
+/// mirror instead of re-reading the settings file on every keypress.
+static PINNED_LAUNCHER_KEY: Mutex<Option<String>> = Mutex::new(None);
+const MAX_LAUNCHER_KEY_CHARS: usize = 128;
+
+/// Publishes the pinned monitor key used by both the normal UI summon and the
+/// hotkey fast path. `None` restores the FollowPointer default.
+pub fn set_pinned_launcher_key(key: Option<&str>) {
+    let bounded = key
+        .filter(|key| !key.is_empty())
+        .map(|key| key.chars().take(MAX_LAUNCHER_KEY_CHARS).collect::<String>());
+    if let Ok(mut pinned) = PINNED_LAUNCHER_KEY.lock() {
+        *pinned = bounded;
+    }
+}
+
+#[must_use]
+fn pinned_launcher_key() -> Option<String> {
+    PINNED_LAUNCHER_KEY.lock().ok().and_then(|key| key.clone())
+}
+
+/// Centres a physical window rect in a physical work area without overflow.
+fn center_rect_on_work(work: crate::launcher::WorkRect, width: i32, height: i32) -> (i32, i32) {
+    let width = width.max(0);
+    let height = height.max(0);
+    let x = if width == 0 || work.width < width {
+        work.left
+    } else {
+        work.left + (work.width - width) / 2
+    };
+    let y = if height == 0 || work.height < height {
+        work.top
+    } else {
+        work.top + (work.height - height) / 2
+    };
+    (x, y)
+}
+
+/// The minimal launcher footprint used to anchor a fast summon. Using the
+/// hidden window's current rect would make the visible top-left depend on
+/// stale expanded content; this matches the position computed by the UI's
+/// first launcher frame.
+fn launcher_floor_size_physical(scale: f32) -> (i32, i32) {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+    .clamp(0.25, 8.0);
+    let height = crate::launcher::clamp_height(crate::launcher::target_height(false, 0));
+    #[allow(clippy::cast_possible_truncation)]
+    (
+        (crate::launcher::LAUNCHER_W * scale).round() as i32,
+        (height * scale).round() as i32,
+    )
+}
 /// Original window proc captured at install time; the subclass chain forwards
 /// every non-locked message through it (classic `CallWindowProcW` pattern).
 type WndProc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
@@ -2857,6 +2984,45 @@ pub fn install_launcher_no_drag(hwnd: isize) {
             hwnd as HWND,
             GWLP_WNDPROC,
             no_drag_subclass as *const () as isize,
+        );
+    }
+}
+
+/// Shapes the launcher as one rounded outer surface and suppresses DWM's
+/// border. This avoids nesting a rounded search box inside a square opaque
+/// window. Windows 10 rejects the preference and remains square by design.
+#[cfg(windows)]
+pub fn apply_launcher_window_shape(hwnd: isize) {
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+        DwmSetWindowAttribute,
+    };
+    if hwnd == 0 {
+        return;
+    }
+    let hwnd = hwnd as HWND;
+    let preference = DWMWCP_ROUND;
+    let border = DWMWA_COLOR_NONE;
+    let Ok(preference_attribute) = u32::try_from(DWMWA_WINDOW_CORNER_PREFERENCE) else {
+        return;
+    };
+    let Ok(border_attribute) = u32::try_from(DWMWA_BORDER_COLOR) else {
+        return;
+    };
+    // SAFETY: `hwnd` was validated by the caller; both values are plain u32
+    //        attributes and the pointers point to stable locals for the call.
+    unsafe {
+        _ = DwmSetWindowAttribute(
+            hwnd,
+            preference_attribute,
+            &preference as *const _ as *const core::ffi::c_void,
+            u32::try_from(size_of_val(&preference)).unwrap_or(0),
+        );
+        _ = DwmSetWindowAttribute(
+            hwnd,
+            border_attribute,
+            &border as *const _ as *const core::ffi::c_void,
+            u32::try_from(size_of_val(&border)).unwrap_or(0),
         );
     }
 }
@@ -2897,14 +3063,12 @@ unsafe extern "system" fn no_drag_subclass(
     unsafe { CallWindowProcW(old, hwnd, msg, wparam, lparam) }
 }
 
-/// Work-area (logical points) plus the cursor position (logical points) on the
-/// monitor under the cursor. This is the anchor data for the floating search
-/// box: it opens where the pointer is (SS: mouse position, else focused
-/// program position), so the caller needs both the monitor bounds and the
-/// cursor point in the same coordinate space. Physical pixels are converted
-/// with the monitor's effective DPI (§43.3). Returns None when geometry/DPI
+/// Work-area (physical pixels) and effective scale of the monitor under the
+/// cursor. This is the anchor data for global launcher placement: mixed-DPI
+/// virtual-desktop coordinates must stay physical, while the logical launcher
+/// size is multiplied by this monitor's scale. Returns None when geometry/DPI
 /// cannot be read (the GUI then degrades to the OS default position).
-pub fn cursor_workarea_and_pos() -> Option<(crate::launcher::WorkRect, (f32, f32))> {
+pub fn cursor_physical_workarea() -> Option<(crate::launcher::WorkRect, f32)> {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
@@ -2953,18 +3117,13 @@ pub fn cursor_workarea_and_pos() -> Option<(crate::launcher::WorkRect, (f32, f32
         96
     };
     let scale = dpi as f32 / 96.0;
-    let left = (mi.rcWork.left as f32 / scale).round() as i32;
-    let top = (mi.rcWork.top as f32 / scale).round() as i32;
-    let width = ((mi.rcWork.right - mi.rcWork.left) as f32 / scale).round() as i32;
-    let height = ((mi.rcWork.bottom - mi.rcWork.top) as f32 / scale).round() as i32;
     let work = crate::launcher::WorkRect {
-        left,
-        top,
-        width,
-        height,
+        left: mi.rcWork.left,
+        top: mi.rcWork.top,
+        width: mi.rcWork.right - mi.rcWork.left,
+        height: mi.rcWork.bottom - mi.rcWork.top,
     };
-    let cursor = (pt.x as f32 / scale, pt.y as f32 / scale);
-    Some((work, cursor))
+    Some((work, scale))
 }
 
 /// Runs the pointer/keyboard scenarios against the currently rendered results.
@@ -3052,7 +3211,6 @@ fn run_pointer_scenarios(
 
     // Phase 2 - duplicate-bearing set.
     if drive_query(hwnd, dup_query) {
-        onscreen = dup_query.to_owned();
         match pointer_geometry(hwnd) {
             Some((cw, ch, ppp)) => {
                 let top_px = row_scan_top(ppp);
@@ -3076,6 +3234,13 @@ fn run_pointer_scenarios(
         board.record("V", Outcome::Skip);
     }
 
+    // Restore the row-rich set before widget-click scenarios. The duplicate
+    // phase can legitimately narrow the result to one group head; CL, G and
+    // GL all require several rows (row selection, navigation and grids), so
+    // leaving that narrow set on screen conflates data shape with UI failures.
+    if !drive_query(hwnd, row_rich) {
+        println!("PS_GUI_WINAPI_SMOKE WARN: failed to restore row-rich query {row_rich} before CL");
+    }
     // Scenario CL: Primary clicks on the widgets egui actually renders (a
     // result row, the 画廊/列表 toggle, the sort combo and an option, the
     // filter chips) - real hit-testing, no keyboard shortcuts, no real
@@ -3198,6 +3363,19 @@ fn wait_list_quiet(hwnd: HWND) -> bool {
     settled
 }
 
+/// Waits until the debug band's `sel` slot reads `expect`.
+///
+/// Arrow scenarios post one key, wait for the band to move, and only then post
+/// the next. `egui::InputState::key_pressed` is per pass rather than a counter,
+/// so two `WM_KEYDOWN` messages that land inside one pass are a single key edge:
+/// posting both blind would measure the harness's own scheduling instead of the
+/// app (the same hazard as the instantaneous band read in scenario R).
+fn wait_selection_is(hwnd: HWND, expect: usize) -> bool {
+    wait_band(hwnd, BAND_TIMEOUT, |title| {
+        (band_slot(title, "sel") == Some(expect)).then_some(true)
+    })
+    .is_some()
+}
 /// Scenario Q (doc §21.2 / 场景 Q): two arrows select the third row, a *resting*
 /// pointer must not steal the Active Result, and real pointer motion must take
 /// it over exactly once.
@@ -3226,15 +3404,23 @@ fn scenario_key_mouse(hwnd: HWND, cw: i32, ch: i32, top_px: i32, ppp: f32) -> Ou
         // A pointer that moved before the harness started may own the row
         // already; any key hands ownership back to the keyboard.
         press_key(hwnd, VK_DOWN);
+        // Await that key before reading the baseline, or `base` is the row from
+        // before it and every later expectation is off by one.
+        let _ = wait_band(hwnd, BAND_TIMEOUT, |title| {
+            (band_keyboard_owns(title) == Some(true)).then_some(true)
+        });
     }
     let Some(base) = band_slot(&read_title(hwnd), "sel") else {
         println!("PS_GUI_WINAPI_SMOKE Q FAIL: no selection to start from");
         return Outcome::Fail;
     };
+    // One arrow at a time, each awaited: see [`wait_selection_is`].
     press_key(hwnd, VK_DOWN);
+    let first = wait_selection_is(hwnd, base + 1);
     press_key(hwnd, VK_DOWN);
+    let second = wait_selection_is(hwnd, base + 2);
     let after = band_slot(&read_title(hwnd), "sel");
-    let arrows_ok = after == Some(base + 2) && band_keyboard_owns(&read_title(hwnd)) == Some(true);
+    let arrows_ok = first && second && band_keyboard_owns(&read_title(hwnd)) == Some(true);
     // Several idle frames with no injected message at all: a resting cursor
     // must never pull the Active Result back to the row it sits on.
     std::thread::sleep(Duration::from_millis(700));
@@ -3262,7 +3448,8 @@ fn scenario_key_mouse(hwnd: HWND, cw: i32, ch: i32, top_px: i32, ppp: f32) -> Ou
     })
     .is_some();
     println!(
-        "PS_GUI_WINAPI_SMOKE Q arrows={arrows_ok} resting={resting_ok} takeover={takeover} (base={base} after={after:?} resting_sel={resting:?} y0={y0} y1={y1})"
+        "PS_GUI_WINAPI_SMOKE Q arrows={arrows_ok} resting={resting_ok} takeover={takeover} \
+         (base={base} steps={first}/{second} after={after:?} resting_sel={resting:?} y0={y0} y1={y1})"
     );
     let outcome = scored(arrows_ok && resting_ok && takeover);
     println!("PS_GUI_WINAPI_SMOKE Q verdict={}", outcome.label());
@@ -3364,7 +3551,14 @@ fn scenario_duplicate_hover(hwnd: HWND, cw: i32, ch: i32, top_px: i32, ppp: f32)
     // Pin through the keyboard (Arrow Right), then leave: the group must stay.
     walk_selection_to(hwnd, row);
     press_key(hwnd, VK_RIGHT);
-    let pinned = band_usize(&read_title(hwnd), "exp").unwrap_or(0) > 0;
+    // The band is republished per pass, so a single read taken the moment the
+    // key is posted races a pass that has not run yet; the pin is polled like
+    // the hover-expand above it. `stayed` still proves it survives the mouse
+    // leaving the row.
+    let pinned = wait_band(hwnd, BAND_TIMEOUT, |title| {
+        (band_usize(title, "exp").unwrap_or(0) > 0).then_some(true)
+    })
+    .is_some();
     move_mouse(hwnd, mid, away_y);
     std::thread::sleep(COLLAPSE_WAIT);
     let stayed = band_usize(&read_title(hwnd), "exp").unwrap_or(0) > 0;
@@ -3457,14 +3651,24 @@ fn scenario_full_search(hwnd: HWND, query: &str) -> Outcome {
     let results = wait_results(hwnd, query);
     let (_g, n) = parse_diag(&read_title(hwnd)).unwrap_or((0, 0));
     let typing_ok = results && n >= 3;
-    // Arrow navigation still moves the selection in the full workspace.
+    // Arrow navigation still moves the selection in the full workspace. Each
+    // press is awaited before the next is posted: two WM_KEYDOWN messages that
+    // land inside one egui pass are a single key edge by egui's per-pass
+    // semantics, so posting both blind measures the harness's own scheduling,
+    // not the app (walking with re-reads is what `walk_selection_to` does for
+    // the same reason).
     let base = band_slot(&read_title(hwnd), "sel");
-    press_key(hwnd, VK_DOWN);
-    press_key(hwnd, VK_DOWN);
-    std::thread::sleep(MOVE_SETTLE);
+    let mut nav_sel = false;
+    if let Some(base) = base {
+        press_key(hwnd, VK_DOWN);
+        let first = wait_selection_is(hwnd, base + 1);
+        press_key(hwnd, VK_DOWN);
+        let second = wait_selection_is(hwnd, base + 2);
+        nav_sel = first && second;
+    }
     let after = band_slot(&read_title(hwnd), "sel");
-    let nav_ok = base.zip(after).is_some_and(|(b, a)| a == b + 2)
-        && band_keyboard_owns(&read_title(hwnd)) == Some(true);
+    let nav_kbd = band_keyboard_owns(&read_title(hwnd)) == Some(true);
+    let nav_ok = nav_sel && nav_kbd;
     // Back to the launcher: borderless, box-only width again.
     press_key(hwnd, VK_F11);
     let back = wait_band(hwnd, BAND_TIMEOUT, |title| {
@@ -3484,7 +3688,9 @@ fn scenario_full_search(hwnd: HWND, query: &str) -> Outcome {
     let (_back_cw, back_ch) = window_chrome(hwnd);
     let boxed = back.is_some() && (back_w - start_w).abs() <= 8 && back_ch <= 4;
     println!(
-        "PS_GUI_WINAPI_SMOKE G start={start_w}x{start_ch} full={full_w}x{full_ch} wide={wide} decorated={decorated} rows={n} nav={nav_ok} back_w={back_w} chrome={back_ch} boxed={boxed}"
+        "PS_GUI_WINAPI_SMOKE G start={start_w}x{start_ch} full={full_w}x{full_ch} wide={wide} \
+         decorated={decorated} rows={n} nav={nav_ok} sel={base:?}->{after:?} kbd={nav_kbd} \
+         back_w={back_w} chrome={back_ch} boxed={boxed}"
     );
     let checks: [(&str, bool); 5] = [
         ("workspace-switched-to-full", landed.is_some()),
@@ -3576,6 +3782,7 @@ fn scenario_similar(hwnd: HWND, dup_query: &str) -> Outcome {
         println!("PS_GUI_WINAPI_SMOKE SI SKIP: could not load the dup set {dup_query}");
         return Outcome::Skip;
     }
+    let original_n = parse_diag(&read_title(hwnd)).unwrap_or((0, 0)).1;
     // Walk the selection onto a row the band reports as a duplicate group head.
     let mut pivot = None;
     for _ in 0..(MAX_ROW_WALK * 2) {
@@ -3630,7 +3837,10 @@ fn scenario_similar(hwnd: HWND, dup_query: &str) -> Outcome {
         ("similar-session-opened", active.is_some()),
         ("similar-rows-arrived", rows.is_some()),
         ("similar-arrow-navigation", nav),
-        ("escape-returns-to-results", exited.is_some() && n >= 12),
+        (
+            "escape-returns-to-results",
+            exited.is_some() && n == original_n,
+        ),
     ];
     budget_verdict("SI", &checks)
 }
@@ -4230,6 +4440,10 @@ static CLICK_REQUEST: Mutex<Option<(&'static str, u64, bool)>> = Mutex::new(None
 /// Monotonic drained-click counter (band `clk`): proves the GUI consumed a
 /// request, so a missing effect is a product bug, never a missed click.
 static CLICK_DRAINED: AtomicU64 = AtomicU64::new(0);
+/// One layout-settle pass before the first press. Popups can move their child
+/// widgets after the sizing pass, so clicking the first-published rect would
+/// miss; this keeps named clicks using the rect the user would really see.
+static CLICK_LAYOUT_SETTLE: AtomicBool = AtomicBool::new(false);
 
 /// Pending synthetic pointer moves, in client *pixels*: egui points depend on
 /// the scale of the frame that consumes them, so the queue must not bake them
@@ -4441,6 +4655,7 @@ pub fn request_named_click(zone: &'static str) -> bool {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((zone, seq, false));
     CLICK_PENDING.store(true, Ordering::SeqCst);
+    CLICK_LAYOUT_SETTLE.store(true, Ordering::SeqCst);
     if let Some(ctx) = POINTER_CTX.get() {
         ctx.request_repaint();
     }
@@ -4474,6 +4689,13 @@ pub fn drain_named_click(
         return false;
     };
     if want != zone {
+        return false;
+    }
+    if CLICK_LAYOUT_SETTLE
+        .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        ctx.request_repaint();
         return false;
     }
     let center = rect.center();
@@ -4566,11 +4788,10 @@ fn scored(pass: bool) -> Outcome {
 /// `ENV_POINTER` forces `os` or `synthetic`; the default is `synthetic`. The
 /// in-process feed is deterministic and never reads, moves or chases the
 /// desktop cursor, so an automated run stays honest on a live desktop. The OS
-/// path is opt-in for a dedicated, idle session: it moves *our window* under
-/// the stationary cursor to prove the real winit `WM_MOUSEMOVE` decode, but a
-/// user who moves the mouse mid-run sends the window chasing the cursor and
-/// wipes every injected hover (observed live), so auto-selecting it cannot be
-/// deterministic.
+/// path is opt-in for a dedicated, idle session and only accepts a cursor that
+/// is already inside the launcher: it never moves the window, so the pinned
+/// placement invariant is preserved while exercising real `WM_MOUSEMOVE`
+/// decode.
 fn choose_pointer_mode(hwnd: HWND) -> PointerMode {
     let requested = std::env::var(ENV_POINTER)
         .unwrap_or_default()
@@ -4584,7 +4805,7 @@ fn choose_pointer_mode(hwnd: HWND) -> PointerMode {
         }
         "synthetic" => arm_pointer_mode(PointerMode::Synthetic),
         "os" => {
-            if park_cursor_inside(hwnd) {
+            if cursor_is_inside(hwnd) {
                 arm_pointer_mode(PointerMode::Os)
             } else {
                 println!(
@@ -4651,18 +4872,6 @@ fn cursor_is_inside(hwnd: HWND) -> bool {
         && cx < origin.x + c.right
         && cy >= origin.y + c.top
         && cy < origin.y + c.bottom
-}
-
-/// Window origin that puts the cursor at one third width / one quarter height
-/// inside a window of the given rect, so the box, the tabs and the whole list
-/// stay reachable from it.
-fn park_target(cursor: (i32, i32), rect: &RECT) -> Option<(i32, i32)> {
-    let w = rect.right.checked_sub(rect.left)?;
-    let h = rect.bottom.checked_sub(rect.top)?;
-    if w <= 0 || h <= 0 {
-        return None;
-    }
-    Some((cursor.0 - w / 3, cursor.1 - h / 4))
 }
 
 /// Prints one harness trace line when `ENV_DIAG` is on.
@@ -4804,81 +5013,6 @@ impl std::fmt::Write for WakeLabelWriter<'_> {
     }
 }
 
-/// Moves the *window* (never the pointer) so the stationary physical cursor
-/// ends up inside our client area.
-///
-/// Why this is needed: winit calls `TrackMouseEvent(TME_LEAVE)` on every
-/// pointer enter, and Windows posts an immediate `WM_MOUSELEAVE` when the real
-/// cursor is outside the window. egui then receives `PointerMoved` and
-/// `PointerGone` in the same pass, `hover_pos()` collapses to `None`, and no
-/// result row can ever be hovered. With the cursor genuinely inside, no
-/// spurious leave is generated; the injected `WM_MOUSEMOVE` coordinates still
-/// decide which row is hovered, and the user's pointer never moves.
-fn park_cursor_inside(hwnd: HWND) -> bool {
-    let Some((cx, cy)) = cursor_pos() else {
-        return false;
-    };
-    let mut rect = std::mem::MaybeUninit::<RECT>::uninit();
-    // SAFETY: GetWindowRect writes the RECT on success; checked below.
-    if unsafe { GetWindowRect(hwnd, rect.as_mut_ptr()) } == 0 {
-        park_diag(&format!(
-            "PARK GetWindowRect failed: {}",
-            io::Error::last_os_error()
-        ));
-        return false;
-    }
-    let r = unsafe { rect.assume_init() };
-    let Some((x, y)) = park_target((cx, cy), &r) else {
-        park_diag("PARK reject non-positive rect");
-        return false;
-    };
-    // SAFETY: SetWindowPos with SWP_NOSIZE/SWP_NOZORDER only needs a valid
-    //        HWND; a null insert-after handle is ignored for those flags. It
-    //        returns no status in windows-sys 0.61, so the move is verified.
-    unsafe {
-        SetWindowPos(
-            hwnd,
-            std::ptr::null_mut(),
-            x,
-            y,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-    }
-    let parked = cursor_is_inside(hwnd);
-    let after = {
-        let mut r2 = std::mem::MaybeUninit::<RECT>::uninit();
-        // SAFETY: GetWindowRect writes the RECT on success; checked by the
-        //        fallback below.
-        if unsafe { GetWindowRect(hwnd, r2.as_mut_ptr()) } == 0 {
-            "unreadable".to_owned()
-        } else {
-            {
-                let a = unsafe { r2.assume_init() };
-                format!("({},{}->{},{})", a.left, a.top, a.right, a.bottom)
-            }
-        }
-    };
-    park_diag(&format!(
-        "PARK cursor=({cx},{cy}) before=({},{}->{},{}) target=({x},{y}) after={after} inside={parked}",
-        r.left, r.top, r.right, r.bottom
-    ));
-    parked
-}
-
-/// Keeps the physical cursor inside the window before every injected move,
-/// bounded to one re-park per probe and silently giving up when it cannot.
-fn ensure_cursor_parked(hwnd: HWND) {
-    if pointer_mode() == Some(PointerMode::Synthetic) {
-        // This mode never reads or needs the desktop cursor.
-        return;
-    }
-    if !cursor_is_inside(hwnd) {
-        let _ = park_cursor_inside(hwnd);
-    }
-}
-
 /// Env-gated pointer trace called once per GUI frame. A resting cursor prints
 /// one line, so the output stays bounded no matter how long the run is.
 pub fn diag_pointer(
@@ -4937,6 +5071,104 @@ fn trace_changed(line: &str) -> bool {
     }
 }
 
+/// Shows and centres the launcher on the cursor's monitor without waiting for
+/// egui's hidden-window command queue. A pinned Settings screen wins over the
+/// cursor so the fast hotkey path cannot disagree with `show_window`.
+#[cfg(windows)]
+pub fn os_summon_visible_window() -> bool {
+    let Some(addr) = crate::hotkey::live_hwnd_addr() else {
+        return false;
+    };
+    let hwnd = addr as HWND;
+    if unsafe { IsWindow(hwnd) } == 0 {
+        return false;
+    }
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+        return false;
+    }
+    let pinned = pinned_launcher_key()
+        .as_deref()
+        .and_then(crate::winapi::workarea_physical_by_physical_key);
+    let mut target = (rect.left, rect.top);
+    if let Some((work, scale)) = pinned {
+        let (width, height) = launcher_floor_size_physical(scale);
+        target = center_rect_on_work(work, width, height);
+    } else {
+        let mut cursor = POINT { x: 0, y: 0 };
+        if unsafe { GetCursorPos(&mut cursor) } != 0 {
+            let monitor = unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) };
+            if !monitor.is_null()
+                && let Some((_logical, work, scale)) = monitor_metrics(monitor as isize)
+            {
+                let (width, height) = launcher_floor_size_physical(scale);
+                target = center_rect_on_work(work, width, height);
+            }
+        }
+    }
+    // SAFETY: `hwnd` is the launcher window validated above. `SW_SHOWNA`
+    //        and one combined position/show call avoid an activation round
+    //        trip and a second user32 transition before state-sync.
+    let shown = unsafe {
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            target.0,
+            target.1,
+            0,
+            0,
+            SWP_NOSIZE
+                | SWP_NOZORDER
+                | SWP_NOACTIVATE
+                | SWP_SHOWWINDOW
+                | SWP_NOCOPYBITS
+                | SWP_DEFERERASE
+                | SWP_NOSENDCHANGING,
+        ) != 0
+    };
+    if shown {
+        // SAFETY: `hwnd` is a live launcher window. A failed foreground change
+        //        is acceptable; `ViewportCommand::Focus` remains the fallback.
+        unsafe { SetForegroundWindow(hwnd) };
+    }
+    shown
+}
+
+/// Moves the launcher in Windows virtual-desktop physical pixels without
+/// waiting for egui's hidden-window command queue. This bypasses
+/// `ViewportCommand::OuterPosition`, whose logical points are multiplied by the
+/// current window scale and therefore misplace mixed-DPI multi-monitor moves.
+#[cfg(windows)]
+pub fn place_launcher_at_physical(x: i32, y: i32) -> bool {
+    let Some(addr) = crate::hotkey::live_hwnd_addr() else {
+        return false;
+    };
+    let hwnd = addr as HWND;
+    if unsafe { IsWindow(hwnd) } == 0 {
+        return false;
+    }
+    // SAFETY: `hwnd` was validated above; `SWP_NOSIZE/SWP_NOZORDER` leave the
+    //        size and Z order unchanged, and a null insert-after handle is
+    //        ignored for those flags.
+    let placed = unsafe {
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    };
+    placed != 0
+}
+
 /// Packs a client coordinate pair the way MAKELPARAM does. Client sizes are
 /// far below 65 536 px, so the truncation is structural, not a real bound.
 fn make_lparam(x: i32, y: i32) -> LPARAM {
@@ -4983,7 +5215,6 @@ fn right_click(x: i32, y: i32) -> bool {
 /// band shows no hover at all, which is never a legitimate state for a probe on
 /// a stacked row list, so it cannot mask a real miss.
 fn probe_hover(hwnd: HWND, x: i32, y: i32) -> Option<usize> {
-    ensure_cursor_parked(hwnd);
     for _ in 0..MAX_PROBE_RETRIES {
         move_mouse(hwnd, x, y);
         std::thread::sleep(MOVE_SETTLE);
@@ -5138,8 +5369,10 @@ pub enum KnownFolder {
 
 impl KnownFolder {
     /// Resolves the folder's absolute path; `None` when the shell cannot
-    /// resolve it (unavailable/redirected folder). The returned memory is
-    /// released via `CoTaskMemFree` on every path.
+    /// resolve it at all. Resolution never verifies or creates the directory,
+    /// so the caller must still check existence before offering the path to
+    /// the user. The returned memory is released via `CoTaskMemFree` on every
+    /// path.
     pub fn path(self) -> Option<PathBuf> {
         use windows_sys::Win32::System::Com::CoTaskMemFree;
         use windows_sys::Win32::UI::Shell;
@@ -5153,7 +5386,20 @@ impl KnownFolder {
         let mut raw: windows_sys::core::PWSTR = std::ptr::null_mut();
         // SAFETY: `raw` is an out-parameter that SHGetKnownFolderPath writes
         // on success and must be released with CoTaskMemFree exactly once.
-        let hr = unsafe { Shell::SHGetKnownFolderPath(&id, 0, std::ptr::null_mut(), &mut raw) };
+        // KF_FLAG_DONT_VERIFY: ask the shell for the path it has on record and
+        // nothing more. The default (0) CREATES a missing folder as a side
+        // effect - a read-only GUI must never do that - and returns
+        // ERROR_FILE_NOT_FOUND for a folder the user relocated or removed,
+        // which would hide a preset that is otherwise perfectly usable.
+        // Callers decide visibility by checking `is_dir()` themselves.
+        let hr = unsafe {
+            Shell::SHGetKnownFolderPath(
+                &id,
+                Shell::KF_FLAG_DONT_VERIFY as u32,
+                std::ptr::null_mut(),
+                &mut raw,
+            )
+        };
         if hr != 0 || raw.is_null() {
             return None;
         }
@@ -5747,39 +5993,6 @@ mod tests {
     }
 
     #[test]
-    fn park_target_puts_the_cursor_inside_the_window() {
-        let rect = RECT {
-            left: 100,
-            top: 200,
-            right: 860,
-            bottom: 820,
-        };
-        let (x, y) = park_target((900, 700), &rect).expect("positive rect");
-        // Cursor lands at a third of the width and a quarter of the height.
-        assert_eq!((900 - x, 700 - y), (253, 155));
-        assert!(x < 900 && 900 < x + (rect.right - rect.left));
-        assert!(y < 700 && 700 < y + (rect.bottom - rect.top));
-    }
-
-    #[test]
-    fn park_target_rejects_non_positive_and_overflowing_rects() {
-        let empty = RECT {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 10,
-        };
-        assert_eq!(park_target((5, 5), &empty), None);
-        let inverted = RECT {
-            left: i32::MAX,
-            top: 0,
-            right: -1,
-            bottom: 10,
-        };
-        assert_eq!(park_target((5, 5), &inverted), None);
-    }
-
-    #[test]
     fn clamp_query_keeps_ascii_and_bounds() {
         assert_eq!(clamp_query("abc"), "abc");
         assert_eq!(clamp_query("中文"), DEFAULT_QUERY);
@@ -5978,7 +6191,7 @@ mod tests {
     }
 
     #[test]
-    fn drain_named_click_presses_then_releases_across_frames() {
+    fn drain_named_click_settles_presses_then_releases_across_frames() {
         let _guard = pointer_test_guard();
         let ctx = egui::Context::default();
         disarm_pointer_stream();
@@ -5987,6 +6200,11 @@ mod tests {
         assert!(request_named_click("gal"));
         let before = click_drained();
         // Press frame.
+        let mut frame = egui::RawInput::default();
+        assert!(!drain_named_click("gal", rect, &ctx, &mut frame));
+        assert_eq!(frame.events, Vec::<egui::Event>::new(),);
+        assert_eq!(click_drained(), before);
+        // Press frame after the requested settle pass.
         let mut frame = egui::RawInput::default();
         assert!(drain_named_click("gal", rect, &ctx, &mut frame));
         assert_eq!(
@@ -6358,6 +6576,54 @@ mod tests {
     }
 
     #[test]
+    fn center_rect_on_work_centers_inside_the_monitor() {
+        let work = crate::launcher::WorkRect {
+            left: 1920,
+            top: -100,
+            width: 800,
+            height: 600,
+        };
+        assert_eq!(center_rect_on_work(work, 200, 100), (2220, 150));
+    }
+
+    #[test]
+    fn center_rect_on_work_clamps_too_large_windows_and_bad_scales() {
+        let work = crate::launcher::WorkRect {
+            left: 10,
+            top: 20,
+            width: 300,
+            height: 200,
+        };
+        assert_eq!(center_rect_on_work(work, 400, 500), (10, 20));
+        assert_eq!(center_rect_on_work(work, -1, -1), (10, 20));
+    }
+
+    #[test]
+    fn launcher_floor_size_matches_ui_and_clamps_bad_scale() {
+        let height = crate::launcher::clamp_height(crate::launcher::target_height(false, 0));
+        assert_eq!(launcher_floor_size_physical(1.0), (760, height as i32));
+        assert_eq!(
+            launcher_floor_size_physical(0.0),
+            launcher_floor_size_physical(1.0)
+        );
+        assert_eq!(
+            launcher_floor_size_physical(9.0),
+            launcher_floor_size_physical(8.0)
+        );
+    }
+
+    #[test]
+    fn pinned_launcher_key_is_bounded_and_optional() {
+        let _guard = pointer_test_guard();
+        set_pinned_launcher_key(None);
+        assert!(pinned_launcher_key().is_none());
+        set_pinned_launcher_key(Some(&"m".repeat(256)));
+        let key = pinned_launcher_key();
+        assert_eq!(key.as_deref().map(str::len), Some(MAX_LAUNCHER_KEY_CHARS));
+        set_pinned_launcher_key(None);
+    }
+
+    #[test]
     fn pointer_point_divides_by_pixels_per_point_like_egui_winit_does() {
         assert_eq!(pointer_point(100, 200, 1.0), egui::pos2(100.0, 200.0));
         assert_eq!(pointer_point(150, 300, 1.5), egui::pos2(100.0, 200.0));
@@ -6688,8 +6954,13 @@ mod tests {
         assert!(!timer_boost_active(), "the request must be handed back");
     }
 
+    /// Contract: every preset resolves to an absolute path, and resolution has
+    /// no filesystem side effect. Existence is deliberately NOT part of the
+    /// contract - a user can redirect or remove a known folder, and
+    /// `KF_FLAG_DONT_VERIFY` still reports the recorded path - so the onboarding
+    /// preset list is what filters those out with `is_dir()`.
     #[test]
-    fn known_folder_paths_resolve_to_existing_directories() {
+    fn known_folder_paths_resolve_to_absolute_paths_without_verifying() {
         let all = [
             KnownFolder::Documents,
             KnownFolder::Desktop,
@@ -6702,8 +6973,8 @@ mod tests {
                 .path()
                 .unwrap_or_else(|| panic!("{} must resolve", folder.label()));
             assert!(
-                path.is_dir(),
-                "{} -> {} must be an existing directory",
+                path.is_absolute(),
+                "{} -> {} must be an absolute path",
                 folder.label(),
                 path.display()
             );

@@ -3,19 +3,41 @@
 //! 超过最大高度后内部滚动). Pure logic with an injectable ms clock so the
 //! animation and height math are fully unit-tested (AGENTS.md §5/§11).
 
-use crate::views::ROW_HEIGHT;
+use crate::views::row_height;
 
-/// Vertical padding around the search box (dp).
-pub const PAD_TOP: f32 = 12.0;
-/// Height of the search box row, outer margin included (dp; §6.1 54~58 box
-/// itself, plus the frame padding that separates it from the window edge).
-pub const SEARCH_BOX_H: f32 = 48.0;
-/// Type-tab strip height (dp, §7.3 "约 30 dp" + padding).
-pub const TABS_H: f32 = 36.0;
+/// Vertical padding around the search box (dp). Zero because the box is the
+/// launcher's only outer surface in box-only mode; a separate inset frame is
+/// deliberately not painted around it.
+pub const PAD_TOP: f32 = 0.0;
+/// Height of the search box itself (dp; §31.2 Search height 56, §6.1 band
+/// 54~58). The box is the whole row: the renderer paints it edge to edge, so
+/// there is no second frame padding that could disagree with the number.
+pub const SEARCH_BOX_H: f32 = 56.0;
+/// Type-tab strip height (dp; §31.2 Type tab height 30). The strip is exactly
+/// one pill tall and the pill is drawn at exactly [`TAB_ITEM_H`], so the height
+/// math and the painted tab can never disagree.
+pub const TABS_H: f32 = 30.0;
+/// Height of one type-tab pill (dp) -- deliberately the same number as
+/// [`TABS_H`]: the strip is the pill, nothing else adds to that row.
+pub const TAB_ITEM_H: f32 = TABS_H;
+/// Keyboard-hint footer under the result list (dp). The launcher window is
+/// borderless, so a footer that is not part of the height math does not push
+/// the window taller -- it gets clipped by the viewport. Counted here so the
+/// hint row is rendered in full.
+pub const HINT_H: f32 = 22.0;
 /// Gap between logical blocks inside the launcher (dp).
 pub const BLOCK_GAP: f32 = 6.0;
-/// Bottom padding under the last result row (dp).
-pub const PAD_BOTTOM: f32 = 12.0;
+/// Horizontal inner padding in whole dp (egui 0.36 [`egui::Margin`] is integer,
+/// so the layout margin and the layout maths below share one source of truth).
+pub const PAD_X_DP: i8 = 12;
+/// Horizontal inner padding for everything that sits inside the launcher
+/// (dp; §31.2 "Horizontal inner padding 10~12 dp"). The search box is the
+/// launcher's outer surface and stays edge to edge; chips, result rows and the
+/// footer are inset by this much on both sides.
+pub const PAD_X: f32 = PAD_X_DP as f32;
+/// Bottom padding under the last result row (dp). The launcher's outer
+/// surface owns all edge space, so this stays zero to avoid a visible frame.
+pub const PAD_BOTTOM: f32 = 0.0;
 /// Launcher outer width (dp; §6.1 720~760 → 760).
 pub const LAUNCHER_W: f32 = 760.0;
 /// Launcher max outer height (dp; §6.1 550~620 → 620).
@@ -24,6 +46,20 @@ pub const LAUNCHER_MAX_H: f32 = 620.0;
 pub const MAX_VISIBLE_ROWS: usize = 7;
 /// Reveal animation duration in ms (§7.2 100~140 → 120).
 pub const REVEAL_MS: u64 = 120;
+
+// Compile-time spec guards: the documented bands are part of the contract, so a
+// tweak that leaves them must fail the build rather than the eye test.
+const _: () = {
+    // §6.1 search box 54~58 dp, §31.2 Search height 56 dp.
+    assert!(SEARCH_BOX_H >= 54.0 && SEARCH_BOX_H <= 58.0);
+    // §31.2 Type tab height 30 dp; strip and pill are one and the same height.
+    assert!(TABS_H >= 28.0 && TABS_H <= 32.0);
+    assert!(TAB_ITEM_H == TABS_H);
+    // §6.1 7~8 visible rows must fit inside the capped window, footer included.
+    assert!(MAX_ROWS_H >= MAX_VISIBLE_ROWS as f32 * crate::views::ROW_HEIGHT_COMPACT);
+    // §31.2 Horizontal inner padding 10~12 dp.
+    assert!(PAD_X >= 10.0 && PAD_X <= 12.0);
+};
 
 /// One height transition of the reveal animation.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -117,17 +153,30 @@ impl RevealAnim {
     }
 }
 
+/// Height the type-tab strip adds under the search box: gap + strip + gap.
+#[must_use]
+pub const fn tabs_section_h() -> f32 {
+    BLOCK_GAP + TABS_H + BLOCK_GAP
+}
+
+/// Height the keyboard-hint footer adds under the result list.
+#[must_use]
+pub const fn footer_section_h() -> f32 {
+    BLOCK_GAP + HINT_H
+}
+
 /// Target launcher outer height for the current state.
 ///
 /// `has_tabs`: FIRST BATCH arrived (tabs + rows revealed).
 /// `visible_rows`: total rows in the result list (clamped to the max visible
 /// before internal scrolling kicks in).
 pub fn target_height(has_tabs: bool, visible_rows: usize) -> f32 {
-    let rows_h = (visible_rows.min(MAX_VISIBLE_ROWS) as f32) * ROW_HEIGHT;
+    let rows_h = (visible_rows.min(MAX_VISIBLE_ROWS) as f32) * row_height();
     let mut h = PAD_TOP + SEARCH_BOX_H;
     if has_tabs {
-        h += BLOCK_GAP + TABS_H + BLOCK_GAP;
+        h += tabs_section_h();
         h += rows_h;
+        h += footer_section_h();
     }
     h + PAD_BOTTOM
 }
@@ -136,7 +185,7 @@ pub fn target_height(has_tabs: bool, visible_rows: usize) -> f32 {
 /// window stops growing and the list scrolls internally. Derived from the
 /// outer bound so the two numbers can never disagree (§6.1: 7~8 rows).
 pub const MAX_ROWS_H: f32 =
-    LAUNCHER_MAX_H - (PAD_TOP + SEARCH_BOX_H + BLOCK_GAP * 2.0 + TABS_H + PAD_BOTTOM);
+    LAUNCHER_MAX_H - (PAD_TOP + SEARCH_BOX_H + tabs_section_h() + footer_section_h() + PAD_BOTTOM);
 
 /// Content-driven sibling of [`target_height`]: `content_h` is the measured
 /// height of the laid-out result lines (row heights become variable once
@@ -150,9 +199,9 @@ pub fn target_height_for(has_tabs: bool, content_h: f32) -> f32 {
     };
     let mut h = PAD_TOP + SEARCH_BOX_H;
     if has_tabs {
-        h += BLOCK_GAP + TABS_H + BLOCK_GAP;
+        h += tabs_section_h();
         h += safe.min(MAX_ROWS_H);
-        h += PAD_BOTTOM;
+        h += footer_section_h() + PAD_BOTTOM;
     }
     clamp_height(h)
 }
@@ -162,6 +211,26 @@ pub fn target_height_for(has_tabs: bool, content_h: f32) -> f32 {
 pub fn clamp_height(h: f32) -> f32 {
     let floor = PAD_TOP + SEARCH_BOX_H + PAD_BOTTOM;
     h.clamp(floor, LAUNCHER_MAX_H)
+}
+
+/// Extra room an anchored overlay needs on top of its own measured height.
+/// The launcher window is borderless and shares its viewport with every
+/// overlay, so a banner is clipped by the very window it floats in; the error
+/// banner also sits 8 dp off the bottom edge (§31.2 inner padding 10~12).
+pub const OVERLAY_MARGIN: f32 = 8.0;
+
+/// Outer launcher height needed to show an overlay of `demand_h` without
+/// clipping it. The content-driven height alone is not enough: there is no
+/// title bar and no separate overlay surface, so a bottom- or centre-anchored
+/// banner/window gets cut off by the viewport. Non-positive or non-finite
+/// demand means "no overlay this frame" and asks for nothing. Capped by
+/// [`LAUNCHER_MAX_H`] like every other launcher height.
+#[must_use]
+pub fn height_for_overlay(demand_h: f32) -> f32 {
+    if !demand_h.is_finite() || demand_h <= 0.0 {
+        return 0.0;
+    }
+    (demand_h + OVERLAY_MARGIN * 2.0).min(LAUNCHER_MAX_H)
 }
 
 /// Tolerance, in logical points, below which a reported window height already
@@ -305,7 +374,7 @@ mod tests {
         // Same number as the row-count API for plain rows.
         for rows in 0..=7usize {
             assert_eq!(
-                target_height_for(true, rows as f32 * ROW_HEIGHT),
+                target_height_for(true, rows as f32 * row_height()),
                 target_height(true, rows)
             );
         }
@@ -320,7 +389,7 @@ mod tests {
 
     #[test]
     fn target_height_for_empty_and_bad_content_is_the_tabs_floor() {
-        let floor = PAD_TOP + SEARCH_BOX_H + BLOCK_GAP * 2.0 + TABS_H + PAD_BOTTOM;
+        let floor = PAD_TOP + SEARCH_BOX_H + tabs_section_h() + footer_section_h() + PAD_BOTTOM;
         assert_eq!(target_height_for(true, 0.0), floor);
         assert_eq!(target_height_for(true, -500.0), floor);
         assert_eq!(target_height_for(true, f32::NAN), floor);
@@ -380,7 +449,7 @@ mod tests {
         assert!(with_tabs_zero_rows > box_only);
         assert_eq!(
             with_tabs_zero_rows - box_only,
-            BLOCK_GAP + TABS_H + BLOCK_GAP
+            tabs_section_h() + footer_section_h()
         );
     }
 
@@ -390,6 +459,70 @@ mod tests {
         assert_eq!(clamp_height(1e9), LAUNCHER_MAX_H);
         let mid = PAD_TOP + SEARCH_BOX_H + PAD_BOTTOM + 40.0;
         assert_eq!(clamp_height(mid), mid);
+    }
+
+    #[test]
+    fn footer_and_strip_are_each_counted_once_in_the_target_height() {
+        // One more row is exactly one more ROW_HEIGHT: neither the strip nor
+        // the footer may be counted per row, nor forgotten altogether.
+        assert_eq!(
+            target_height(true, 2) - target_height(true, 1),
+            crate::views::ROW_HEIGHT
+        );
+        assert_eq!(
+            target_height(true, 0),
+            PAD_TOP + SEARCH_BOX_H + tabs_section_h() + footer_section_h() + PAD_BOTTOM
+        );
+        // Boundary: a box-only launcher has neither strip nor footer.
+        assert_eq!(target_height(false, 0), target_height(false, 400));
+        assert_eq!(
+            target_height(false, 0) + tabs_section_h() + footer_section_h(),
+            target_height(true, 0)
+        );
+    }
+
+    #[test]
+    fn horizontal_padding_is_one_number_in_both_units() {
+        // egui margins are integers; the layout maths and the painted inset may
+        // never drift apart.
+        assert_eq!(PAD_X, PAD_X_DP as f32);
+        assert!((10.0..=12.0).contains(&PAD_X));
+    }
+
+    #[test]
+    fn max_visible_rows_still_fit_once_the_footer_is_counted() {
+        // The window cap is derived from the same sections the renderer draws:
+        // the documented 7 rows must survive the cap, not be clipped by it.
+        assert!(MAX_ROWS_H >= MAX_VISIBLE_ROWS as f32 * crate::views::ROW_HEIGHT_COMPACT);
+        assert!(target_height(true, MAX_VISIBLE_ROWS) <= LAUNCHER_MAX_H + 0.001);
+        // Content-driven and row-count APIs agree while the content still fits
+        // the row budget; past it only the content view keeps growing, and it
+        // saturates exactly at the documented outer cap.
+        assert_eq!(
+            target_height_for(true, MAX_VISIBLE_ROWS as f32 * crate::views::ROW_HEIGHT),
+            target_height(true, MAX_VISIBLE_ROWS)
+        );
+        assert_eq!(target_height_for(true, MAX_ROWS_H), LAUNCHER_MAX_H);
+        // The leftover slack is under one row, i.e. at most a partially visible
+        // 8th row -- which is exactly the §6.1 "7~8 rows" band.
+        let slack = MAX_ROWS_H - MAX_VISIBLE_ROWS as f32 * crate::views::ROW_HEIGHT;
+        assert!((0.0..crate::views::ROW_HEIGHT).contains(&slack));
+    }
+
+    #[test]
+    fn height_for_overlay_ignores_missing_demand() {
+        assert_eq!(height_for_overlay(0.0), 0.0);
+        assert_eq!(height_for_overlay(-1.0), 0.0);
+        assert_eq!(height_for_overlay(f32::NAN), 0.0);
+        assert_eq!(height_for_overlay(f32::INFINITY), 0.0);
+    }
+
+    #[test]
+    fn height_for_overlay_adds_margin_and_respects_cap() {
+        assert_eq!(height_for_overlay(100.0), 100.0 + OVERLAY_MARGIN * 2.0);
+        assert!(height_for_overlay(0.5) > 0.0);
+        assert_eq!(height_for_overlay(1.0e9), LAUNCHER_MAX_H);
+        assert_eq!(height_for_overlay(LAUNCHER_MAX_H), LAUNCHER_MAX_H);
     }
 
     #[test]

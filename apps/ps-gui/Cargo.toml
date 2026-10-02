@@ -8,7 +8,9 @@ license.workspace = true
 anyhow.workspace = true
 ps-ipc.workspace = true
 ps-config.workspace = true
-eframe.workspace = true
+egui.workspace = true
+egui-winit.workspace = true
+winit.workspace = true
 # WindowHandle extraction for the launcher no-drag subclass
 # (winit already pulls this exact 0.6.x crate; enabling no new package).
 raw-window-handle = "0.6"
@@ -16,6 +18,13 @@ tray-icon = "0.25.0"
 serde.workspace = true
 toml.workspace = true
 chrono.workspace = true
+
+[target.'cfg(not(windows))'.dependencies]
+# Off Windows the presenter is softbuffer. On Windows presentation goes
+# through crate::painter (a DIB section plus BitBlt) and softbuffer is not
+# compiled at all, which is the structural guarantee that the Windows path
+# cannot depend on a surface or swapchain (FRAMEWORK_NOTES.md #26).
+softbuffer.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 # OLE DoDragDrop drag-out of file results to Explorer/desktop (doc §22).
@@ -40,6 +49,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_System_ProcessStatus",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_UI_HiDpi",
 ] }

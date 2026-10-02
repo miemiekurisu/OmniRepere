@@ -20,15 +20,20 @@
 
 mod active;
 mod dupgate;
+mod eframe;
 mod exclude;
 mod filters;
 mod hotkey;
 mod ipc;
 mod launcher;
 mod menu;
+/// Windows-only GDI presentation path (FRAMEWORK_NOTES.md #26).
+#[cfg(windows)]
+mod painter;
 mod picker;
 mod preview;
 mod query;
+mod raster;
 mod recent;
 mod saved;
 mod settings;
@@ -36,16 +41,20 @@ mod settings_panel;
 mod shell;
 mod shellmenu;
 mod sortmeta;
+mod theme;
 mod thumbs;
 mod views;
 mod window_state;
+
+#[cfg(test)]
+mod scratch;
 
 #[cfg(windows)]
 mod winapi;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -60,18 +69,17 @@ use query::{QueryRunner, RankState};
 /// Minimum gap between search dispatches (bounded coalescing, AGENTS.md §36;
 /// the authority doc wants lexical "as soon as the query changes", a single
 /// frame of coalescing keeps the IPC bounded without visible latency).
-const SEARCH_COALESCE: Duration = Duration::from_millis(20);
-
 /// Deadline for the bounded coalescing window. A window that is still open keeps
 /// its own deadline - pushing it back on every keystroke would starve the query
 /// for as long as the user keeps typing - while an expired or absent one starts
-/// a fresh `SEARCH_COALESCE` budget.
-fn coalesce_deadline(now: Instant, current: Option<Instant>) -> Instant {
+/// a fresh user-configured budget. A zero budget dispatches every dirty mark.
+fn coalesce_deadline(now: Instant, current: Option<Instant>, coalesce_ms: u64) -> Instant {
     match current {
         Some(until) if until > now => until,
-        _ => now + SEARCH_COALESCE,
+        _ => now + Duration::from_millis(coalesce_ms),
     }
 }
+
 /// Thumb result polling cadence while thumbs are outstanding.
 const THUMB_POLL: Duration = Duration::from_millis(30);
 /// Fallback drain tick for an in-flight search. The workers wake the App with
@@ -139,13 +147,17 @@ fn onboarding_preset_labels() -> [&'static str; 5] {
 fn onboarding_preset_paths() -> [Option<PathBuf>; 5] {
     #[cfg(windows)]
     {
-        use winapi::KnownFolder::*;
+        use winapi::KnownFolder;
+        // Known-folder resolution does not verify the directory (it must not
+        // create one either), so a folder the user moved or removed still
+        // resolves. Onboarding only ever offers directories that exist.
+        let resolve = |folder: KnownFolder| folder.path().filter(|path| path.is_dir());
         [
-            Documents.path(),
-            Desktop.path(),
-            Downloads.path(),
-            Pictures.path(),
-            Videos.path(),
+            resolve(KnownFolder::Documents),
+            resolve(KnownFolder::Desktop),
+            resolve(KnownFolder::Downloads),
+            resolve(KnownFolder::Pictures),
+            resolve(KnownFolder::Videos),
         ]
     }
     #[cfg(not(windows))]
@@ -239,6 +251,12 @@ fn main() -> anyhow::Result<()> {
     // the GUI from starting (AGENTS.md §30).
     let data_dir = config.data.data_dir.clone();
     let (gui_settings, settings_warning) = settings::GuiSettings::load(&data_dir);
+    views::set_density(gui_settings.ui_density);
+    #[cfg(windows)]
+    winapi::set_pinned_launcher_key(match &gui_settings.launcher {
+        settings::LauncherPlacement::Screen(key) => Some(key),
+        settings::LauncherPlacement::FollowPointer => None,
+    });
     if let Some(warning) = &settings_warning {
         eprintln!("ps-gui: settings degraded to defaults: {warning}");
     }
@@ -264,7 +282,6 @@ fn main() -> anyhow::Result<()> {
                 launcher::LAUNCHER_W,
                 launcher::clamp_height(launcher::target_height(false, 0)),
             )),
-        ..Default::default()
     };
 
     // Tray on the main thread (Windows Shell_NotificationIcon contract);
@@ -311,6 +328,7 @@ fn main() -> anyhow::Result<()> {
                     && let raw_window_handle::RawWindowHandle::Win32(win32) = handle.as_raw()
                 {
                     winapi::install_launcher_no_drag(win32.hwnd.get());
+                    winapi::apply_launcher_window_shape(win32.hwnd.get());
                 }
             }
             let (tray, menu_items) =
@@ -456,6 +474,11 @@ fn install_system_cjk_fonts(ctx: &egui::Context) {
     }
     ctx.set_fonts(fonts);
 }
+
+/// Corner radius used by Full Search's embedded input. The floating launcher
+/// itself is rounded by DWM and owns one uniform surface, so its search row no
+/// longer draws a second rounded box or outline.
+const SEARCH_BOX_RADIUS: u8 = 8;
 
 /// Selects the whole search-box text (used on re-show — doc §7.4).
 fn select_all_text(ctx: &egui::Context, id: egui::Id, char_len: usize) {
@@ -655,6 +678,7 @@ struct App {
     /// UI thread until the first reply frame of that request. It splits a
     /// first-batch miss into daemon work versus GUI paint.
     search_dispatched_at: Option<Instant>,
+    search_last_dispatch_at: Option<Instant>,
     search_first_frame_ms: Option<usize>,
     /// Smoke band slot `pw{N}`: slowest `logic` pass since the last dispatch, so
     /// a keystroke that landed late is attributable to the UI thread instead of
@@ -675,6 +699,8 @@ struct App {
     filter_time_start: String,
     filter_time_end: String,
     runner: QueryRunner,
+    /// Display-only diagnostics copy of the configured IPC endpoint.
+    ipc_endpoint: String,
     backend_down: bool,
     reconnect_inflight: bool,
     error_line: Option<String>,
@@ -731,6 +757,11 @@ struct App {
     /// so an untouched window must send nothing (SS30.1).
     launcher_inner_h: Option<f32>,
     launcher_inner_retries: u8,
+    /// Height the overlays measured last frame need so the borderless launcher
+    /// does not clip them: the launcher viewport is the only surface an overlay
+    /// gets (v1.3 SS6.1). Reset at the top of every overlay pass, so a closed
+    /// banner stops holding the window open one frame later.
+    overlay_demand_h: f32,
     /// Active Inspector tab in the Full Search window (doc §59).
     inspector_tab: InspectorTab,
 
@@ -1060,6 +1091,8 @@ pub fn paint_gap_last_ms() -> Option<u128> {
 /// stayed invisible (FRAMEWORK_NOTES.md #14).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LatencyMarks {
+    /// A pressed key reached the custom eframe event handler.
+    pub key_input: u64,
     /// Query handed to the backend.
     pub dispatch: u64,
     /// First reply frame of that dispatch.
@@ -1079,6 +1112,7 @@ pub struct LatencyMarks {
 const TITLE_ARM_POLL: Duration = Duration::from_millis(8);
 
 static LAT_DISPATCH: AtomicU64 = AtomicU64::new(0);
+static LAT_KEY_INPUT: AtomicU64 = AtomicU64::new(0);
 static LAT_FIRST_FRAME: AtomicU64 = AtomicU64::new(0);
 static LAT_ROWS: AtomicU64 = AtomicU64::new(0);
 static LAT_TITLE: AtomicU64 = AtomicU64::new(0);
@@ -1103,6 +1137,9 @@ static LAT_GENERATION: AtomicU64 = AtomicU64::new(0);
 /// stage (FRAMEWORK_NOTES.md #19).
 static LAT_TRACK: AtomicU64 = AtomicU64::new(0);
 
+/// Smoke-only gate for the extra key clock read; false in production.
+static KEY_LATENCY_ENABLED: AtomicBool = AtomicBool::new(false);
+
 /// Reads [`LAT_GENERATION`]. Deliberately *not* part of [`latency_reset`]: the
 /// harness anchors after the keystrokes, so the settled dispatch may already
 /// have happened, and a cleared stamp would silently discard the sample.
@@ -1113,6 +1150,7 @@ pub fn dispatch_generation() -> u64 {
 /// Reads the whole latency clock.
 pub fn latency_marks() -> LatencyMarks {
     LatencyMarks {
+        key_input: LAT_KEY_INPUT.load(Ordering::Relaxed),
         dispatch: LAT_DISPATCH.load(Ordering::Relaxed),
         first_frame: LAT_FIRST_FRAME.load(Ordering::Relaxed),
         rows: LAT_ROWS.load(Ordering::Relaxed),
@@ -1129,10 +1167,31 @@ pub fn latency_marks() -> LatencyMarks {
 /// returns, because marks made by earlier query generations belong to a clock
 /// nobody is reading.
 pub fn latency_reset(answered: u64) {
-    for slot in [&LAT_DISPATCH, &LAT_FIRST_FRAME, &LAT_ROWS, &LAT_TITLE] {
+    for slot in [
+        &LAT_KEY_INPUT,
+        &LAT_DISPATCH,
+        &LAT_FIRST_FRAME,
+        &LAT_ROWS,
+        &LAT_TITLE,
+    ] {
         slot.store(0, Ordering::Relaxed);
     }
     LAT_TRACK.store(answered, Ordering::Relaxed);
+}
+
+/// Enables the smoke-only key-delivery stage before the harness starts.
+pub fn set_key_latency_enabled(enabled: bool) {
+    KEY_LATENCY_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+/// Stamps the first pressed key handled after a latency reset.
+///
+/// This is the missing boundary between a harness `PostMessageW` and the
+/// existing dispatch clock; production input pays one relaxed boolean read.
+pub fn note_key_input_latency(pressed: bool) {
+    if KEY_LATENCY_ENABLED.load(Ordering::Relaxed) && pressed {
+        LAT_KEY_INPUT.store(clock_micros(), Ordering::Relaxed);
+    }
 }
 
 /// Whether the pass that is painting may claim the [`LAT_ROWS`] stage.
@@ -2177,6 +2236,7 @@ impl App {
         // token that lets scenario T charge such a pass to the app, matching the
         // other wake bridges.
         let ipc_wake = egui_ctx.clone();
+        let ipc_endpoint = endpoint.clone();
         let ipc = ipc::IpcClient::start_with_wake(
             endpoint,
             Some(std::sync::Arc::new(move || {
@@ -2248,6 +2308,7 @@ impl App {
         }
 
         let smoke_mode = std::env::var("PS_GUI_WINAPI_SMOKE").unwrap_or_default() == "1";
+        set_key_latency_enabled(smoke_mode);
         // §26: Windows paths compare case-insensitively; the rule set is
         // canonicalized and hard-bounded inside `exclude::Exclusions`.
         let exclusions = exclude::Exclusions::new(&settings.exclude_dirs, cfg!(windows));
@@ -2288,6 +2349,7 @@ impl App {
             coalesce_armed_at: None,
             coalesce_wait_ms: None,
             search_dispatched_at: None,
+            search_last_dispatch_at: None,
             search_first_frame_ms: None,
             pass_worst_ms: 0,
             query_generation: 0,
@@ -2299,6 +2361,7 @@ impl App {
             filter_time_start: String::new(),
             filter_time_end: String::new(),
             runner: QueryRunner::new(50),
+            ipc_endpoint,
             backend_down: false,
             reconnect_inflight: false,
             error_line: None,
@@ -2338,6 +2401,7 @@ impl App {
             launcher_pos: None,
             launcher_inner_h: None,
             launcher_inner_retries: 0,
+            overlay_demand_h: 0.0,
             settings,
             data_dir,
             saved_store,
@@ -2465,11 +2529,16 @@ impl App {
         }
         self.search_inflight = Some((tag, 0));
         self.search_dispatched_at = Some(Instant::now());
+        self.search_last_dispatch_at = Some(Instant::now());
         self.search_first_frame_ms = None;
         self.pass_worst_ms = 0;
         // Safety net only: the worker wakes the App per frame and
-        // `after_results` asks for the pass that paints it.
-        self.egui_ctx.request_repaint_after(IPC_SAFETY_POLL);
+        // `after_results` asks for the pass that paints it. A hidden window
+        // must not arm a timer (or keep an old stream alive just for a UI
+        // update); showing the window is the explicit resume event.
+        if !self.is_hidden(&self.egui_ctx) {
+            self.egui_ctx.request_repaint_after(IPC_SAFETY_POLL);
+        }
     }
 
     /// Stamps dispatch -> first reply frame once per search (smoke band `ff`).
@@ -2499,10 +2568,14 @@ impl App {
 
     fn mark_search_dirty(&mut self, force: bool) {
         self.search_dirty = true;
-        if force {
+        let hidden = self.is_hidden(&self.egui_ctx);
+        let coalesce_ms = self.settings.search_coalesce_ms;
+        if force || coalesce_ms == 0 {
             self.coalesce_until = None;
             self.coalesce_armed_at = None;
-            self.egui_ctx.request_repaint();
+            if !hidden {
+                self.egui_ctx.request_repaint();
+            }
             return;
         }
         // The deadline owns the wake-up. A visible launcher that nobody else
@@ -2516,10 +2589,12 @@ impl App {
         if self.coalesce_until.is_none_or(|until| until <= now) {
             self.coalesce_armed_at = Some(now);
         }
-        let until = coalesce_deadline(now, self.coalesce_until);
+        let until = coalesce_deadline(now, self.coalesce_until, coalesce_ms);
         self.coalesce_until = Some(until);
-        self.egui_ctx
-            .request_repaint_after(until.saturating_duration_since(now));
+        if !hidden {
+            self.egui_ctx
+                .request_repaint_after(until.saturating_duration_since(now));
+        }
     }
 
     // ---------- search dispatch ----------
@@ -2677,8 +2752,10 @@ impl App {
         );
         self.prune_thumbs();
         self.update_title();
-        note_repaint_arm();
-        self.egui_ctx.request_repaint();
+        if !self.is_hidden(&self.egui_ctx) {
+            note_repaint_arm();
+            self.egui_ctx.request_repaint();
+        }
     }
 
     /// §26 Exclude directories filter returned hits inside the GUI (documented
@@ -2765,7 +2842,7 @@ impl App {
                         Ok(_) => {}
                         Err(e) => {
                             self.backend_down = true;
-                            self.error_line = Some(e);
+                            self.error_line = Some(Self::friendly_backend_message(&e));
                         }
                     }
                     if terminal {
@@ -2844,10 +2921,11 @@ impl App {
                 self.error_line = None;
                 self.reconnect_inflight = false;
                 self.refresh_network();
+                self.mark_search_dirty(false);
             }
             (Pending::Ping, Response::Error { message }) => {
                 self.backend_down = true;
-                self.error_line = Some(message);
+                self.error_line = Some(Self::friendly_backend_message(&message));
                 self.reconnect_inflight = false;
             }
             (Pending::RootList, Response::RootList { roots }) => {
@@ -2865,6 +2943,7 @@ impl App {
                     })
                     .collect();
                 self.refresh_status_text();
+                self.sync_settings_panel();
             }
             (Pending::IndexStatus, Response::IndexInfo { status }) => {
                 // Tray 暂停索引 keeps its label honest through daemon-side
@@ -2872,19 +2951,26 @@ impl App {
                 self.index_paused = status.paused;
                 self.index_status = Some(status);
                 self.refresh_status_text();
+                self.sync_settings_panel();
             }
             (Pending::AddRoot, Response::Ack { message }) => {
                 self.status_text = format!("已添加来源: {message}");
+                self.set_scan_note(self.status_text.clone());
                 self.refresh_network();
+                self.sync_settings_panel();
             }
             (Pending::SetRoot { id, enabled }, Response::Ack { .. }) => {
                 self.status_text =
                     format!("来源 #{id} 已{}", if enabled { "启用" } else { "停用" });
+                self.set_scan_note(self.status_text.clone());
                 self.refresh_network();
+                self.sync_settings_panel();
             }
             (Pending::RemoveRoot { id }, Response::Ack { .. }) => {
                 self.status_text = format!("已移除来源 #{id}");
+                self.set_scan_note(self.status_text.clone());
                 self.refresh_network();
+                self.sync_settings_panel();
             }
             (Pending::IndexControl { action }, Response::Ack { .. }) => {
                 self.status_text = match action {
@@ -2894,6 +2980,9 @@ impl App {
                 };
                 if matches!(action, IndexAction::Pause | IndexAction::Resume) {
                     self.index_paused = matches!(action, IndexAction::Pause);
+                }
+                if matches!(action, IndexAction::RescanAll) {
+                    self.set_scan_note(self.status_text.clone());
                 }
                 self.refresh_network();
             }
@@ -3014,6 +3103,27 @@ impl App {
                     self.collection_files = files;
                     self.collection_files_loading = false;
                 }
+            }
+            (Pending::AddRoot, Response::Error { message }) => {
+                self.set_scan_note(format!("添加位置失败: {message}"));
+                self.error_line = Some(Self::friendly_backend_message(&message));
+            }
+            (Pending::SetRoot { id, .. }, Response::Error { message }) => {
+                self.set_scan_note(format!("更新位置 #{id} 失败: {message}"));
+                self.error_line = Some(Self::friendly_backend_message(&message));
+            }
+            (Pending::RemoveRoot { id }, Response::Error { message }) => {
+                self.set_scan_note(format!("移除位置 #{id} 失败: {message}"));
+                self.error_line = Some(Self::friendly_backend_message(&message));
+            }
+            (
+                Pending::IndexControl {
+                    action: IndexAction::RescanAll,
+                },
+                Response::Error { message },
+            ) => {
+                self.set_scan_note(format!("全面重扫失败: {message}"));
+                self.error_line = Some(Self::friendly_backend_message(&message));
             }
             (_, Response::Error { message }) => {
                 self.error_line = Some(Self::friendly_backend_message(&message));
@@ -3211,12 +3321,23 @@ impl App {
                     egui::WindowLevel::AlwaysOnTop,
                 ));
             // Re-evaluate the home screen on EVERY summon: the floating box
-            // follows the pointer across monitors (SS position; a one-shot
-            // memo here froze the launcher on its first screen). A pinned
-            // screen from Settings resolves to the same position each time,
-            // so the box only moves when the user's placement changed.
+            // resolves the placement rule on every summon (SS position; a
+            // one-shot memo here froze the launcher on its first screen).
+            // FollowPointer chooses the monitor under the cursor; a pinned
+            // screen from Settings resolves to the same position each time.
             self.launcher_pos = self.launcher_placement_position();
             if let Some(pos) = self.launcher_pos {
+                #[cfg(windows)]
+                {
+                    // Keep this on the same physical-coordinate path as the
+                    // hotkey fast summon; OuterPosition is logical and can
+                    // re-anchor the box across mixed-DPI screens.
+                    let _placed = winapi::place_launcher_at_physical(
+                        pos.x.round() as i32,
+                        pos.y.round() as i32,
+                    );
+                }
+                #[cfg(not(windows))]
                 self.egui_ctx
                     .send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
             }
@@ -3254,6 +3375,10 @@ impl App {
         self.hover_child = None;
         self.selected_child = None;
         self.active.reset_anchor();
+        // A stream left running behind a hidden window is unowned work: the
+        // worker would keep reading frames and every one would wake an
+        // invisible UI. Cancel now; showing the window resumes the draft.
+        self.supersede_search();
         self.egui_ctx.memory_mut(|m| m.stop_text_input());
         self.egui_ctx
             .send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -3339,11 +3464,29 @@ impl App {
     /// Returns whether the reveal asked for another frame, so `logic` can
     /// attribute the repaint to [`drv::REVEAL`] instead of leaving scenario W
     /// with an unexplained frame budget overrun.
+    /// Records how much vertical space an overlay asked for this frame. Only
+    /// finite, positive measurements count and the largest of the frame wins:
+    /// overlays share the launcher viewport, so the tallest one decides whether
+    /// anything is clipped.
+    fn note_overlay_demand(&mut self, h: f32) {
+        if h.is_finite() && h > self.overlay_demand_h {
+            self.overlay_demand_h = h;
+        }
+    }
+
     fn drive_launcher_geometry(&mut self, ctx: &egui::Context) -> bool {
         let now_ms = (ctx.input(|i| i.time) * 1000.0) as u64;
         if self.launcher_pos.is_none() {
             self.launcher_pos = self.launcher_placement_position();
             if let Some(pos) = self.launcher_pos {
+                #[cfg(windows)]
+                {
+                    let _placed = winapi::place_launcher_at_physical(
+                        pos.x.round() as i32,
+                        pos.y.round() as i32,
+                    );
+                }
+                #[cfg(not(windows))]
                 self.egui_ctx
                     .send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
             }
@@ -3357,7 +3500,13 @@ impl App {
         } else {
             0.0
         };
-        let target = launcher::clamp_height(launcher::target_height_for(has_tabs, content_h));
+        // An overlay floats inside this same borderless viewport, so the window
+        // has to be tall enough for it too, or the banner/onboarding card gets
+        // cut off at the top. Both measure their own height, which never
+        // depends on the window height, so this cannot oscillate.
+        let overlay_h = launcher::height_for_overlay(self.overlay_demand_h);
+        let target =
+            launcher::clamp_height(launcher::target_height_for(has_tabs, content_h).max(overlay_h));
         let cur = self.reveal.current_h(now_ms);
         // §31.5 "reduce motion": same geometry, zero-duration reveal, so the
         // window still lands on target without animating through frames.
@@ -3366,7 +3515,7 @@ impl App {
         } else {
             self.reveal.start(cur, target, now_ms);
         }
-        let h = self.reveal.current_h(now_ms);
+        let h = launcher::clamp_height(self.reveal.current_h(now_ms));
         // Only send a resize when the target changed or the window really is the
         // wrong size. Re-issuing the same `InnerSize` every frame makes winit
         // report a resize, egui treats a resize as new input, and new input
@@ -3422,19 +3571,25 @@ impl App {
         None
     }
 
-    /// Launcher outer position: centred on the target monitor's work area in
-    /// logical points. The target is the Settings-pinned screen when set,
-    /// otherwise the monitor under the pointer, then the foreground window's
-    /// monitor, then the primary (SS: the box opens where the mouse is, like
+    /// Launcher outer position in Windows global physical pixels. This is the
+    /// only coordinate system that is valid across mixed-DPI monitors: per-
+    /// monitor logical origins cannot be combined into one virtual-desktop
+    /// position. The target is the Settings-pinned screen when set, otherwise
+    /// the monitor under the pointer, then the foreground window's monitor,
+    /// then the primary (SS: the box opens where the mouse is, like
     /// Listary/PowerToys Run; user ruling 2026-09-30: multi-monitor default =
     /// centre of the pointer's screen, portrait/landscape aware). Non-Windows
     /// platforms let the OS place it.
     fn launcher_placement_position(&self) -> Option<egui::Pos2> {
         #[cfg(windows)]
         {
-            let work = self.launcher_work_area()?;
+            let (work, scale) = self.launcher_work_area_and_scale()?;
             let floor_h = launcher::clamp_height(launcher::target_height(false, 0));
-            let (x, y) = launcher::center_or_clamp_on_work(work, launcher::LAUNCHER_W, floor_h);
+            let (x, y) = launcher::center_or_clamp_on_work(
+                work,
+                launcher::LAUNCHER_W * scale,
+                floor_h * scale,
+            );
             Some(egui::pos2(x, y))
         }
         #[cfg(not(windows))]
@@ -3447,16 +3602,15 @@ impl App {
     /// that is still attached wins; a stale key (monitor unplugged) or the
     /// default follows the pointer, then the foreground window, then primary.
     #[cfg(windows)]
-    fn launcher_work_area(&self) -> Option<crate::launcher::WorkRect> {
-        if let crate::settings::LauncherPlacement::Screen(key) = &self.settings.launcher {
-            if let Some(work) = winapi::workarea_by_physical_key(key) {
-                return Some(work);
-            }
+    fn launcher_work_area_and_scale(&self) -> Option<(crate::launcher::WorkRect, f32)> {
+        if let crate::settings::LauncherPlacement::Screen(key) = &self.settings.launcher
+            && let Some(work) = winapi::workarea_physical_by_physical_key(key)
+        {
+            return Some(work);
         }
-        winapi::cursor_workarea_and_pos()
-            .map(|(work, _)| work)
-            .or_else(winapi::foreground_monitor_workarea)
-            .or_else(winapi::primary_workarea)
+        winapi::cursor_physical_workarea()
+            .or_else(winapi::foreground_physical_workarea)
+            .or_else(winapi::primary_physical_workarea)
     }
 
     fn logic_inner(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -3486,6 +3640,10 @@ impl App {
             self.flush_window_state(true);
             return;
         }
+        // doc SS29 Appearance / SS31.6: keep egui's theme in step with the
+        // saved choice and the live OS theme. `apply` is a no-op while nothing
+        // changes, so an idle launcher still schedules zero repaints (SS30.1).
+        theme::ThemeChoice::apply(ctx, self.settings.theme);
         self.pump(ctx);
         // §43.1: remember the Full Search window size while it is live; the
         // save itself is throttled below so a resize storm writes at most
@@ -3933,7 +4091,13 @@ impl App {
     /// a pre-`path_raw` index must answer the directory-prefix filter loudly
     /// ("reindex required"), never with silent empty results.
     fn friendly_backend_message(message: &str) -> String {
-        if message.contains("path_raw") && message.contains("reindex") {
+        let lowered = message.to_ascii_lowercase();
+        if lowered.starts_with("io error:")
+            || lowered.contains("connection closed by peer")
+            || lowered.contains("server connection limit reached")
+        {
+            format!("后台搜索连接不可用，正在自动重连（{message}）")
+        } else if message.contains("path_raw") && message.contains("reindex") {
             "目录过滤需要当前索引支持：请重新索引后再使用目录过滤".to_owned()
         } else {
             message.to_owned()
@@ -4265,52 +4429,112 @@ impl App {
     }
 
     /// Normalises, persists and re-projects the settings (exclude rules and
-    /// the duplicate dwell take effect immediately, no restart).
-    fn persist_settings(&mut self) {
+    /// the duplicate dwell take effect immediately, no restart). The boolean
+    /// tells the Save action whether the settings viewport may close.
+    fn persist_settings(&mut self) -> bool {
         let normalized = self.settings.normalized();
         self.settings = normalized.clone();
         self.exclusions = exclude::Exclusions::new(&normalized.exclude_dirs, cfg!(windows));
+        views::set_density(normalized.ui_density);
+        self.runner.set_top_k(normalized.max_results);
         self.dupgate
             .set_hover(dupgate::HoverExpand::from_millis_option(
                 normalized.duplicate_hover_ms,
             ));
+        #[cfg(windows)]
+        winapi::set_pinned_launcher_key(match &normalized.launcher {
+            settings::LauncherPlacement::Screen(key) => Some(key),
+            settings::LauncherPlacement::FollowPointer => None,
+        });
         if let Err(err) = settings::GuiSettings::save(&normalized, &self.data_dir) {
             self.error_line = Some(format!("设置保存失败: {err}"));
+            self.set_settings_note(format!("设置保存失败: {err}"));
+            self.sync_settings_panel();
+            return false;
+        } else {
+            self.set_settings_note("设置已保存".to_owned());
         }
         // Keep the dialog's draft in lockstep with what was actually applied.
         self.sync_settings_panel();
+        true
     }
 
     /// Opens the Settings dialog (its own OS window) and refreshes the draft
     /// from applied settings.
     fn open_settings(&mut self) {
         self.sync_settings_panel();
+        let display = self.settings_display();
         self.settings_panel
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .open_from_app(
-                &self.settings,
-                self.hover_effective_label(),
-                self.exclusion_rule_lines(),
-                self.launcher_monitor_labels(),
-            );
+            .open_from_app(&self.settings, display);
         self.wake_settings_viewport();
         note_repaint_arm();
         self.egui_ctx.request_repaint();
     }
 
+    /// User-facing live summary for the Settings scan-location section. This
+    /// is display-only: the daemon remains the authority for root state.
+    fn settings_index_summary(&self) -> String {
+        if self.backend_down {
+            return "后台服务未连接，位置列表可能不是最新。".to_owned();
+        }
+        let Some(status) = &self.index_status else {
+            return "正在读取索引状态…".to_owned();
+        };
+        let state = if self.index_paused {
+            "已暂停"
+        } else {
+            "运行中"
+        };
+        format!(
+            "索引 {state} · 对象 {} · 内容 {} · 待处理 {} · 重型任务 {}",
+            status.object_docs, status.content_docs, status.pending_changes, status.heavy_pending
+        )
+    }
+
     /// Mirrors applied settings + display-only sections into the dialog draft
     /// without touching `open` (used by save/cancel/persist paths).
     fn sync_settings_panel(&self) {
+        let display = self.settings_display();
         self.settings_panel
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .sync_from_app(
-                &self.settings,
-                self.hover_effective_label(),
-                self.exclusion_rule_lines(),
-                self.launcher_monitor_labels(),
-            );
+            .sync_from_app(&self.settings, display);
+    }
+
+    fn settings_display(&self) -> settings_panel::PanelDisplay {
+        settings_panel::PanelDisplay {
+            hover_effective: self.hover_effective_label(),
+            rules: self.exclusion_rule_lines(),
+            launcher_monitors: self.launcher_monitor_labels(),
+            roots: self.roots.clone(),
+            root_statuses: self
+                .index_status
+                .as_ref()
+                .map_or_else(Vec::new, |status| status.roots.clone()),
+            index_summary: self.settings_index_summary(),
+            backend_down: self.backend_down,
+            index_paused: self.index_paused,
+            data_dir: self.data_dir.display().to_string(),
+            ipc_endpoint: self.ipc_endpoint.clone(),
+        }
+    }
+
+    fn set_scan_note(&self, note: String) {
+        self.settings_panel
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .set_scan_note(note);
+        self.wake_settings_viewport();
+    }
+
+    fn set_settings_note(&self, note: String) {
+        self.settings_panel
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .set_settings_note(note);
+        self.wake_settings_viewport();
     }
 
     /// Live monitor list for the launcher-position picker: (physical key,
@@ -4391,7 +4615,14 @@ impl App {
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .draft_clone();
-                    self.persist_settings();
+                    let saved = self.persist_settings();
+                    if saved {
+                        self.settings_panel
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .close_from_app();
+                    }
+                    self.wake_settings_viewport();
                 }
                 settings_panel::Cmd::Cancel => self.sync_settings_panel(),
                 settings_panel::Cmd::ResetHotkey => self.restore_default_hotkey(),
@@ -4408,8 +4639,50 @@ impl App {
                     self.recent.clear_history();
                     self.persist_recent();
                     self.zq_selected = None;
+                    self.set_settings_note("已清理最近记录".to_owned());
                 }
                 settings_panel::Cmd::Pick(purpose) => self.start_pick(purpose),
+                settings_panel::Cmd::AddScanRoot(path) => {
+                    let label = picker::leaf_label(std::path::Path::new(&path));
+                    self.send_aux(Pending::AddRoot, Request::AddRoot { root: path, label });
+                }
+                settings_panel::Cmd::ToggleScanRoot { id, enabled } => {
+                    self.send_aux(
+                        Pending::SetRoot { id, enabled },
+                        Request::SetRoot { id, enabled },
+                    );
+                }
+                settings_panel::Cmd::RemoveScanRoot(id) => {
+                    self.send_aux(Pending::RemoveRoot { id }, Request::RemoveRoot { id });
+                }
+                settings_panel::Cmd::RescanAll => {
+                    self.send_aux(
+                        Pending::IndexControl {
+                            action: IndexAction::RescanAll,
+                        },
+                        Request::IndexControl {
+                            action: IndexAction::RescanAll,
+                        },
+                    );
+                }
+                settings_panel::Cmd::IndexControl(action) => {
+                    self.send_aux(
+                        Pending::IndexControl { action },
+                        Request::IndexControl { action },
+                    );
+                }
+                settings_panel::Cmd::TestTerminal(terminal) => {
+                    let note = match shell::open_terminal_here(&self.data_dir, &terminal) {
+                        Ok(()) => "终端测试已启动".to_owned(),
+                        Err(err) => format!("终端测试失败: {err}"),
+                    };
+                    self.set_settings_note(note);
+                }
+                settings_panel::Cmd::ProbeBackend => {
+                    self.reconnect_inflight = false;
+                    self.reconnect_probe();
+                    self.set_settings_note("正在探测后台连接…".to_owned());
+                }
             }
         }
     }
@@ -5231,28 +5504,57 @@ impl App {
     // ---------- render: shared header ----------
 
     fn search_bar(&mut self, ui: &mut egui::Ui) {
-        // Fixed-height rounded search box row (v1.2 §6.1: 54~58 dp box).
+        // The launcher has one outer surface: the DWM-rounded window owns the
+        // corners and CentralPanel owns the fill. Full Search keeps an inset,
+        // rounded input; egui's focus ring remains off in both cases.
         let (rect, _) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), launcher::SEARCH_BOX_H),
             egui::Sense::hover(),
         );
-        ui.painter().rect_filled(
-            rect,
-            egui::CornerRadius::same(16),
-            ui.visuals().extreme_bg_color,
-        );
-        let inner = rect.shrink(6.0);
+        let inner = rect.shrink(8.0);
+        if self.workspace == Workspace::FullSearch {
+            let painter = ui.painter();
+            painter.rect_filled(
+                inner,
+                SEARCH_BOX_RADIUS,
+                crate::theme::search_field_fill(ui.visuals()),
+            );
+            painter.rect_stroke(
+                inner,
+                SEARCH_BOX_RADIUS,
+                egui::Stroke::new(1.0, crate::theme::search_field_stroke(ui.visuals())),
+                egui::StrokeKind::Inside,
+            );
+        }
         ui.scope_builder(
             egui::UiBuilder::new()
                 .max_rect(inner)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
             |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("🔎");
+                    views::search_icon(ui);
                     let edit = egui::TextEdit::singleline(&mut self.query_draft)
                         .hint_text("搜索电脑上的任何内容…")
                         .font(egui::FontId::proportional(15.0))
-                        .desired_width(ui.available_width() - 64.0);
+                        .desired_width(ui.available_width() - 64.0)
+                        // A custom frame is the only way in egui 0.36 to stop
+                        // TextEdit painting its bright selection-coloured focus
+                        // ring: with `frame.is_some()` egui leaves the frame we
+                        // chose alone, so the box keeps one 1 px low-contrast
+                        // border in both focus states (§31.2).
+                        .frame(
+                            egui::Frame::NONE
+                                .fill(egui::Color32::TRANSPARENT)
+                                .corner_radius(egui::CornerRadius::same(
+                                    if self.workspace == Workspace::Launcher {
+                                        0
+                                    } else {
+                                        SEARCH_BOX_RADIUS
+                                    },
+                                ))
+                                .inner_margin(egui::Margin::symmetric(6, 0))
+                                .stroke(egui::Stroke::NONE),
+                        );
                     let resp = ui.add(edit);
                     if self.workspace == Workspace::Launcher {
                         // The launcher reserves Tab for type switching, so egui
@@ -5291,22 +5593,9 @@ impl App {
                         self.mark_search_dirty(false);
                     }
                     // v1.2 §7.1: 零输入只显示搜索框 —— 清除按钮只在有文本时出现。
-                    // Plain clickable label (Sense::CLICK without FOCUSABLE):
-                    // the floating box owns Tab and has no focusable extras.
                     if !self.query_draft.is_empty() {
-                        let cleared = egui::Frame::NONE
-                            .inner_margin(egui::Margin::symmetric(8, 4))
-                            .show(ui, |ui| {
-                                ui.add(
-                                    egui::Label::new("✕")
-                                        .selectable(false)
-                                        .sense(egui::Sense::CLICK),
-                                )
-                                .on_hover_text("清空")
-                                .clicked()
-                            })
-                            .inner;
-                        if cleared {
+                        let clear = views::clear_button(ui);
+                        if clear.clicked {
                             self.query_draft.clear();
                             self.mark_search_dirty(true);
                         }
@@ -5343,32 +5632,15 @@ impl App {
                 // floating search box must have nothing Tab can highlight
                 // (SS Tab semantics). The selected pill keeps the visual of
                 // the old SelectableLabel without entering focus traversal.
-                let frame = egui::Frame::NONE
-                    .fill(if selected {
-                        ui.visuals().selection.bg_fill
-                    } else {
-                        egui::Color32::TRANSPARENT
-                    })
-                    .corner_radius(egui::CornerRadius::same(12))
-                    .inner_margin(egui::Margin::symmetric(10, 4));
-                frame.show(ui, |ui| {
-                    let label = egui::Label::new(egui::RichText::new(chip.label()).strong().color(
-                        if selected {
-                            ui.visuals().strong_text_color()
-                        } else {
-                            ui.visuals().weak_text_color()
-                        },
-                    ))
-                    .selectable(false)
-                    .sense(egui::Sense::CLICK);
-                    let response = ui
-                        .add(label)
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    self.record_zone(Self::chip_zone(chip), response.rect);
-                    if response.clicked() {
-                        self.set_filter(chip);
-                    }
-                });
+                // Fixed 30 dp pill (§31.2 tab height 30 / radius 8): painted by
+                // views::chip so the strip is exactly launcher::TABS_H tall for
+                // any font. Still a clickable rect, never a focusable widget --
+                // the floating box has nothing Tab can highlight.
+                let outcome = views::chip(ui, chip.label(), selected, launcher::TAB_ITEM_H);
+                self.record_zone(Self::chip_zone(chip), outcome.rect);
+                if outcome.clicked {
+                    self.set_filter(chip);
+                }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // doc §15.2: the "更多筛选" toggle opens the floating panel
@@ -5401,7 +5673,7 @@ impl App {
                 };
                 let meta_opened = egui::Frame::NONE
                     .fill(if meta_active {
-                        ui.visuals().selection.bg_fill
+                        crate::theme::active_fill(ui.visuals())
                     } else {
                         egui::Color32::TRANSPARENT
                     })
@@ -5740,7 +6012,7 @@ impl App {
             .filter(|&&n| n > 0)
             .count();
         (groups as f32) * ZQ_HEADER_H
-            + (pinned + recent_rows + query_rows) as f32 * views::ROW_HEIGHT
+            + (pinned + recent_rows + query_rows) as f32 * views::row_height()
     }
 
     /// Owned row list for rendering, in display order. Bounded (≤ 12 rows).
@@ -5867,23 +6139,26 @@ impl App {
                             }
                         }
                         ZeroQueryRow::Query(query) => {
-                            let height = views::ROW_HEIGHT;
+                            let height = views::row_height();
                             let width = ui.available_width();
                             let (rect, response) = ui.allocate_exact_size(
                                 egui::vec2(width, height),
                                 egui::Sense::click(),
                             );
-                            let fill = if selected == Some(index) {
-                                ui.visuals().selection.bg_fill
+                            // §31.3: surface only on Hover/Active.
+                            if selected == Some(index) {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    egui::CornerRadius::same(6),
+                                    crate::theme::active_fill(ui.visuals()),
+                                );
                             } else if ui.rect_contains_pointer(rect) {
-                                ui.visuals().widgets.hovered.weak_bg_fill
-                            } else if ui.visuals().dark_mode {
-                                egui::Color32::from_rgb(32, 34, 38)
-                            } else {
-                                egui::Color32::WHITE
-                            };
-                            ui.painter()
-                                .rect_filled(rect, egui::CornerRadius::same(6), fill);
+                                ui.painter().rect_filled(
+                                    rect,
+                                    egui::CornerRadius::same(6),
+                                    crate::theme::hover_fill(ui.visuals()),
+                                );
+                            }
                             ui.painter().text(
                                 egui::pos2(rect.left() + 12.0, rect.center().y),
                                 egui::Align2::LEFT_CENTER,
@@ -6005,14 +6280,13 @@ impl App {
                     let img_rect =
                         egui::Rect::from_min_size(rect.min, egui::vec2(cell_w, GALLERY_IMG_H));
                     let painter = ui.painter();
-                    let bg = if selected == Some(index) {
-                        ui.visuals().selection.bg_fill
-                    } else if ui.visuals().dark_mode {
-                        egui::Color32::from_rgb(32, 34, 38)
-                    } else {
-                        egui::Color32::WHITE
-                    };
-                    painter.rect_filled(rect, egui::CornerRadius::same(8), bg);
+                    if selected == Some(index) {
+                        painter.rect_filled(
+                            rect,
+                            egui::CornerRadius::same(8),
+                            crate::theme::active_fill(ui.visuals()),
+                        );
+                    }
                     match self.thumb_textures.get(&hit.object_id) {
                         Some(texture) => {
                             painter.image(
@@ -6041,7 +6315,7 @@ impl App {
                         painter.rect_stroke(
                             rect,
                             egui::CornerRadius::same(8),
-                            egui::Stroke::new(1.5, ui.visuals().selection.stroke.color),
+                            egui::Stroke::new(1.0, crate::theme::active_stroke(ui.visuals())),
                             egui::StrokeKind::Inside,
                         );
                     }
@@ -6132,7 +6406,7 @@ impl App {
             });
             return;
         }
-        let row_h = views::ROW_HEIGHT;
+        let row_h = views::row_height();
         self.visible_rows_budget = (ui.available_height() / row_h).ceil().max(1.0) as usize;
         self.results_rows(ui);
     }
@@ -6256,20 +6530,33 @@ impl App {
 
     fn render_launcher(&mut self, ui: &mut egui::Ui) {
         let settings = ui.style().clone();
+        let mut frame = egui::Frame::central_panel(&settings).inner_margin(egui::Margin::ZERO);
+        frame.fill = ui.visuals().extreme_bg_color;
         // v1.2 §7.1/§50.3: 零输入（及 FIRST BATCH 前）Launcher 只显示搜索框。
         let box_only = !self.launcher_has_tabs();
         egui::CentralPanel::default()
-            .frame(egui::Frame::central_panel(&settings).inner_margin(egui::Margin::ZERO))
+            .frame(frame)
             .show(ui, |ui| {
-                ui.add_space(launcher::PAD_TOP);
                 self.search_bar(ui);
                 if !box_only {
                     ui.add_space(launcher::BLOCK_GAP);
+                    // §31.2: everything inside the outer surface carries 10~12
+                    // dp of horizontal inner padding; the search box above is
+                    // that outer surface and deliberately stays edge to edge.
+                    egui::Frame::NONE
+                        .inner_margin(egui::Margin::symmetric(launcher::PAD_X_DP, 0))
+                        .show(ui, |ui| {
                     self.filter_chips(ui);
                     ui.add_space(launcher::BLOCK_GAP);
                     self.results_area(ui);
                     ui.add_space(launcher::BLOCK_GAP);
-                    ui.horizontal(|ui| {
+                    // Fixed-height footer: launcher::HINT_H is exactly what the
+                    // window height math counts, so the hint row is neither
+                    // clipped by the borderless viewport nor free to stretch it.
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), launcher::HINT_H),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
                         let mut hint =
                             "↑↓ 选择 · Enter 打开 · Ctrl+Enter 显示位置 · Space 预览 · 右键菜单 · Esc 隐藏"
                                 .to_owned();
@@ -6294,9 +6581,10 @@ impl App {
                             hint.push_str(" · 已锁定本轮排序");
                         }
                         views::hint_label(ui, &hint, true);
-                    });
+                        },
+                    );
+                        });
                 }
-                ui.add_space(launcher::PAD_BOTTOM);
                 self.overlays(ui.ctx());
             });
     }
@@ -6406,9 +6694,10 @@ impl App {
                         if self.gallery {
                             self.gallery_rows(ui);
                         } else {
-                            self.visible_rows_budget =
-                                (ui.available_height() / views::ROW_HEIGHT).ceil().max(1.0)
-                                    as usize;
+                            self.visible_rows_budget = (ui.available_height() / views::row_height())
+                                .ceil()
+                                .max(1.0)
+                                as usize;
                             self.results_rows(ui);
                         }
                     } else {
@@ -7149,7 +7438,7 @@ impl App {
                         .add(
                             egui::Label::new(egui::RichText::new(label).size(12.0).color(
                                 if active {
-                                    ui.visuals().selection.stroke.color
+                                    crate::theme::accent_text(ui.visuals())
                                 } else {
                                     ui.visuals().hyperlink_color
                                 },
@@ -7184,7 +7473,7 @@ impl App {
                         .add(
                             egui::Label::new(egui::RichText::new(label).size(12.0).color(
                                 if active {
-                                    ui.visuals().selection.stroke.color
+                                    crate::theme::accent_text(ui.visuals())
                                 } else {
                                     ui.visuals().hyperlink_color
                                 },
@@ -7392,6 +7681,10 @@ impl App {
     // ---------- overlays ----------
 
     fn overlays(&mut self, ctx: &egui::Context) {
+        // Overlays re-measure themselves every frame; the geometry driver
+        // consumes the previous frame's demand (one frame of lag, absorbed by
+        // the reveal easing).
+        self.overlay_demand_h = 0.0;
         if self.menu_open {
             self.render_menu(ctx);
         }
@@ -7411,7 +7704,7 @@ impl App {
             self.render_meta_filter_panel(ctx);
         }
         if let Some(err) = self.error_line.clone() {
-            egui::Window::new("注意")
+            let shown = egui::Window::new("注意")
                 .id(egui::Id::new("error-banner"))
                 .collapsible(false)
                 .resizable(false)
@@ -7422,6 +7715,9 @@ impl App {
                         self.error_line = None;
                     }
                 });
+            if let Some(shown) = shown {
+                self.note_overlay_demand(shown.response.rect.height());
+            }
         }
     }
 
@@ -7460,9 +7756,9 @@ impl App {
                                         egui::Sense::click(),
                                     );
                                     let fill = if selected {
-                                        ui.visuals().selection.bg_fill
+                                        crate::theme::active_fill(ui.visuals())
                                     } else if response.hovered() {
-                                        ui.visuals().widgets.hovered.weak_bg_fill
+                                        crate::theme::hover_fill(ui.visuals())
                                     } else {
                                         egui::Color32::TRANSPARENT
                                     };
@@ -7716,7 +8012,7 @@ impl App {
     fn render_onboarding(&mut self, ctx: &egui::Context) {
         let mut start = false;
         let mut skip = false;
-        egui::Window::new("欢迎使用 OmniRepere")
+        let shown = egui::Window::new("欢迎使用 OmniRepere")
             .id(egui::Id::new("onboarding"))
             .collapsible(false)
             .resizable(false)
@@ -7754,6 +8050,9 @@ impl App {
                     }
                 });
             });
+        if let Some(shown) = shown {
+            self.note_overlay_demand(shown.response.rect.height());
+        }
         if skip {
             self.settings.onboarding_done = true;
             self.persist_settings();
@@ -8312,7 +8611,7 @@ impl eframe::App for App {
             let panel = Arc::clone(&self.settings_panel);
             let mut settings_builder = egui::ViewportBuilder::default()
                 .with_title("Personal Search 设置")
-                .with_inner_size([460.0, 520.0])
+                .with_inner_size([620.0, 680.0])
                 .with_resizable(true);
             // The Settings dialog is its own OS window (SS two windows) and
             // defaults to the middle of the PRIMARY monitor, in that monitor's
@@ -8341,7 +8640,13 @@ impl eframe::App for App {
         // (FRAMEWORK_NOTES.md). The guard therefore has to live here: build
         // nothing and above all request no further repaint - that is what lets
         // the event loop go back to sleep.
-        if self.is_hidden(ui.ctx()) {
+        // The root window is created hidden so the first CPU raster can land
+        // before it is shown. That synthetic "invisible" state must not hit
+        // the hidden-launcher guard: if it did, the app would return before
+        // painting, and `post_rendering` would never have a first frame to
+        // show. Exactly one boot pass is exempt.
+        let initial_boot_frame = UI_PASS_FRAMES.load(Ordering::Relaxed) == 0;
+        if self.is_hidden(ui.ctx()) && !initial_boot_frame {
             UI_HIDDEN_PASSES.fetch_add(1, Ordering::Relaxed);
             // Scenario T wants the cause and not only the count: whatever woke a
             // hidden window leaves one bounded trace before the pass is dropped
@@ -8419,6 +8724,16 @@ impl eframe::App for App {
 
 #[cfg(test)]
 mod tests {
+    /// A resolved known folder is not necessarily there (SS28: users relocate
+    /// Documents/Pictures to another disk and remove the local one), so the
+    /// preset list must only ever contain existing directories.
+    #[test]
+    fn onboarding_presets_only_offer_existing_directories() {
+        use super::onboarding_preset_paths;
+        for path in onboarding_preset_paths().into_iter().flatten() {
+            assert!(path.is_dir(), "preset {} must exist", path.display());
+        }
+    }
     use super::{
         EmptyStateContext, GALLERY_CELL_W, GALLERY_GAP, GALLERY_MAX_COLS, IndexStatus, PreviewItem,
         TimeWindow, default_note_title, empty_state_context_for, empty_state_text,
@@ -8432,9 +8747,9 @@ mod tests {
         LAT_GENERATION, PAINT_GAP_LAST_US, UI_BUILD_LAST_US, UI_EXIT_US, dispatch_generation,
         paint_gap_charge, same_file_path, trim_path_cap, ui_build_charge, window_state,
     };
-    use super::{SEARCH_COALESCE, coalesce_deadline};
     #[cfg(windows)]
     use super::{clear_pending_arms, note_repaint_arm, take_pending_arm};
+    use super::{coalesce_deadline, settings};
     #[cfg(windows)]
     use super::{micros_to_ms, paint_gap_last_ms, ui_build_last_ms};
 
@@ -8748,6 +9063,19 @@ mod tests {
     }
 
     #[test]
+    fn friendly_backend_message_maps_transport_errors_to_reconnect_state() {
+        let raw = "io error: ... (os error 2)";
+        let friendly = crate::App::friendly_backend_message(raw);
+        assert!(friendly.contains("后台搜索连接不可用"));
+        assert!(friendly.contains("自动重连"));
+        assert!(friendly.contains(raw));
+        assert_eq!(
+            crate::App::friendly_backend_message("connection closed by peer"),
+            "后台搜索连接不可用，正在自动重连（connection closed by peer）"
+        );
+    }
+
+    #[test]
     fn similar_dimension_maps_media_by_path_and_other_by_text() {
         // Images compare visually, videos by scene keyframes.
         assert_eq!(similar_dimension_for("file", "D:/p/IMG_1.jpg"), "相似画面");
@@ -8949,7 +9277,11 @@ mod tests {
     #[test]
     fn coalesce_deadline_without_a_window_arms_the_full_budget() {
         let now = std::time::Instant::now();
-        assert_eq!(coalesce_deadline(now, None), now + SEARCH_COALESCE);
+        assert_eq!(coalesce_deadline(now, None, 0), now);
+        assert_eq!(
+            coalesce_deadline(now, None, settings::MAX_COALESCE_MS),
+            now + std::time::Duration::from_millis(settings::MAX_COALESCE_MS)
+        );
     }
 
     #[test]
@@ -8957,9 +9289,9 @@ mod tests {
         // The whole point of arming at the first dirty mark: a keystroke inside
         // the window must not extend it, or a fast typist would never dispatch.
         let now = std::time::Instant::now();
-        let armed = now + SEARCH_COALESCE;
+        let armed = now + std::time::Duration::from_millis(5);
         let later = now + std::time::Duration::from_millis(1);
-        assert_eq!(coalesce_deadline(later, Some(armed)), armed);
+        assert_eq!(coalesce_deadline(later, Some(armed), 200), armed);
     }
 
     #[test]
@@ -8967,14 +9299,20 @@ mod tests {
         // Boundary point: `until == now` is already dispatchable, so the next
         // keystroke gets a whole budget instead of a zero-length window.
         let now = std::time::Instant::now();
-        assert_eq!(coalesce_deadline(now, Some(now)), now + SEARCH_COALESCE);
+        assert_eq!(
+            coalesce_deadline(now, Some(now), 5),
+            now + std::time::Duration::from_millis(5)
+        );
     }
 
     #[test]
     fn coalesce_deadline_after_an_expired_window_starts_a_fresh_budget() {
         let now = std::time::Instant::now();
-        let stale = now - SEARCH_COALESCE;
-        assert_eq!(coalesce_deadline(now, Some(stale)), now + SEARCH_COALESCE);
+        let stale = now - std::time::Duration::from_millis(5);
+        assert_eq!(
+            coalesce_deadline(now, Some(stale), 5),
+            now + std::time::Duration::from_millis(5)
+        );
     }
 
     fn root_status(id: i64, offline: bool) -> ps_ipc::RootStatus {
@@ -9193,6 +9531,7 @@ mod tests {
         assert_eq!(
             latency_marks(),
             LatencyMarks {
+                key_input: 0,
                 dispatch: 0,
                 first_frame: 0,
                 rows: 0,
@@ -9211,6 +9550,7 @@ mod tests {
         assert_eq!(
             latency_marks(),
             LatencyMarks {
+                key_input: 0,
                 dispatch: 0,
                 first_frame: 0,
                 rows: 0,
@@ -9450,5 +9790,81 @@ mod tests {
         let mut tiny: Vec<(u64, i64)> = Vec::new();
         rel_mtime_push(&mut tiny, 1, 10, 0);
         assert!(tiny.is_empty());
+    }
+
+    #[test]
+    fn combo_popup_option_clicks_after_layout_settle() {
+        let ctx = egui::Context::default();
+        let mut selected = 0_usize;
+        let combo_rect = std::cell::RefCell::new(None::<egui::Rect>);
+        let option_rect = std::cell::RefCell::new(None::<egui::Rect>);
+        let mut run = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(300.0, 300.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |root| {
+                let response = egui::ComboBox::from_id_salt("synthetic-combo")
+                    .selected_text(selected.to_string())
+                    .show_ui(root, |ui| {
+                        for index in 0..5 {
+                            let option = ui.selectable_label(selected == index, index.to_string());
+                            if index == 3 {
+                                *option_rect.borrow_mut() = Some(option.rect);
+                            }
+                            if option.clicked() {
+                                selected = index;
+                            }
+                        }
+                    });
+                *combo_rect.borrow_mut() = Some(response.response.rect);
+            });
+            output.textures_delta.clear();
+        };
+        run(Vec::new());
+        let combo = combo_rect
+            .borrow()
+            .expect("first pass renders combo")
+            .center();
+        run(vec![
+            egui::Event::PointerMoved(combo),
+            egui::Event::PointerButton {
+                pos: combo,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        run(vec![egui::Event::PointerButton {
+            pos: combo,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        run(Vec::new());
+        let option = option_rect
+            .borrow()
+            .expect("popup renders options")
+            .center();
+        run(vec![
+            egui::Event::PointerMoved(option),
+            egui::Event::PointerButton {
+                pos: option,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        run(vec![egui::Event::PointerButton {
+            pos: option,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert_eq!(selected, 3);
     }
 }

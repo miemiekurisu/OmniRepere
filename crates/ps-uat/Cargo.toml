@@ -17,7 +17,7 @@ process-wrap = { version = "10.0", default-features = false, features = ["std", 
 # Direct Win32 kill for kill_by_pid: TaskKill is an external binary that can
 # be blocked by policy/antivirus, so the single-PID kill goes through
 # OpenProcess+TerminateProcess like the rest of the tree teardown.
-windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_System_Threading"] }
+windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(unix)'.dependencies]
 process-wrap = { version = "10.0", default-features = false, features = ["std", "process-group"] }

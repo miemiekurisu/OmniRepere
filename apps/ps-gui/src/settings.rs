@@ -29,6 +29,8 @@ pub const MAX_PATH_CHARS: usize = 4_096;
 pub const MAX_HOTKEY_CHARS: usize = 64;
 /// Maximum characters for a custom terminal command line.
 pub const MAX_TERMINAL_CHARS: usize = 512;
+pub const MAX_RESULTS: usize = 200;
+pub const MAX_COALESCE_MS: u64 = 200;
 
 /// Which terminal `Open Terminal Here` should launch (S29 Terminal / S83).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -67,7 +69,7 @@ impl TerminalPref {
     pub fn from_parts(tag: &str, command: &str) -> Self {
         match tag {
             "windows-terminal" => Self::WindowsTerminal,
-            "custom" if !command.trim().is_empty() => Self::Custom(command.to_owned()),
+            "custom" => Self::Custom(command.to_owned()),
             _ => Self::SystemDefault,
         }
     }
@@ -91,6 +93,43 @@ impl TerminalPref {
 pub enum LauncherPlacement {
     FollowPointer,
     Screen(String),
+}
+
+/// Result-list visual density. `Standard` is the product default; `Compact`
+/// trades breathing room for more visible rows on small screens.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UiDensity {
+    #[default]
+    Standard,
+    Compact,
+}
+
+impl UiDensity {
+    /// Every density choice, in Settings display order.
+    pub const ALL: [Self; 2] = [Self::Standard, Self::Compact];
+
+    /// Stable on-disk tag; unknown values read back as `Standard`.
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Compact => "compact",
+        }
+    }
+
+    pub fn from_tag(raw: &str) -> Self {
+        match raw {
+            "compact" => Self::Compact,
+            _ => Self::Standard,
+        }
+    }
+
+    /// Settings picker label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "标准",
+            Self::Compact => "紧凑",
+        }
+    }
 }
 
 impl LauncherPlacement {
@@ -129,10 +168,16 @@ struct SettingsFile {
     /// doc §28: whether the first-run onboarding has been completed or
     /// skipped; `false` shows it on the next launch with no sources.
     onboarding_done: bool,
+    max_results: usize,
+    search_coalesce_ms: u64,
     terminal_kind: String,
     terminal_command: String,
     exclude_dirs: Vec<String>,
     launcher_screen: String,
+    /// Appearance -> theme tag: `system` (default) | `light` | `dark`
+    /// (doc v1.3 SS29 Appearance, SS31.6 follow-system Light/Dark).
+    theme: String,
+    ui_density: String,
 }
 
 impl Default for SettingsFile {
@@ -144,10 +189,14 @@ impl Default for SettingsFile {
             reduced_motion: false,
             use_local_history: true,
             onboarding_done: false,
+            max_results: 50,
+            search_coalesce_ms: 5,
             terminal_kind: TerminalPref::SystemDefault.kind_tag().to_owned(),
             terminal_command: String::new(),
             exclude_dirs: Vec::new(),
             launcher_screen: String::new(),
+            theme: crate::theme::ThemeChoice::default().tag().to_owned(),
+            ui_density: UiDensity::default().tag().to_owned(),
         }
     }
 }
@@ -155,7 +204,7 @@ impl Default for SettingsFile {
 /// In-memory, already-validated GUI settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuiSettings {
-    /// Global summon chord as `ctrl+alt+space` (S85).
+    /// Global summon chord as `alt+2` (S85).
     pub hotkey: String,
     /// `None` disables hover auto-expand (S13.2 "关闭").
     pub duplicate_hover_ms: Option<u64>,
@@ -168,6 +217,8 @@ pub struct GuiSettings {
     pub use_local_history: bool,
     /// doc §28: first-run onboarding shown/completed marker.
     pub onboarding_done: bool,
+    pub max_results: usize,
+    pub search_coalesce_ms: u64,
     /// Terminal preference (S83).
     pub terminal: TerminalPref,
     /// GUI-side exclude rules, display filter only (documented gap: the
@@ -176,6 +227,11 @@ pub struct GuiSettings {
     /// Where the launcher opens: follow the pointer (default) or a pinned
     /// monitor by physical-bounds key.
     pub launcher: LauncherPlacement,
+    /// Appearance -> theme (doc v1.3 SS29): follow the system, or force
+    /// light/dark. Resolved against the live OS theme by [`crate::theme`].
+    pub theme: crate::theme::ThemeChoice,
+    /// Appearance -> result-list density (doc SS29).
+    pub ui_density: UiDensity,
 }
 
 impl Default for GuiSettings {
@@ -187,9 +243,13 @@ impl Default for GuiSettings {
             reduced_motion: false,
             use_local_history: true,
             onboarding_done: false,
+            max_results: 50,
+            search_coalesce_ms: 5,
             terminal: TerminalPref::SystemDefault,
             exclude_dirs: Vec::new(),
             launcher: LauncherPlacement::FollowPointer,
+            theme: crate::theme::ThemeChoice::default(),
+            ui_density: UiDensity::default(),
         }
     }
 }
@@ -304,9 +364,13 @@ impl GuiSettings {
             reduced_motion: self.reduced_motion,
             use_local_history: self.use_local_history,
             onboarding_done: self.onboarding_done,
+            max_results: self.max_results.clamp(1, MAX_RESULTS),
+            search_coalesce_ms: self.search_coalesce_ms.min(MAX_COALESCE_MS),
             terminal: normalize_terminal(&self.terminal),
             exclude_dirs: normalize_excludes(&self.exclude_dirs),
             launcher: normalize_launcher(&self.launcher),
+            theme: self.theme,
+            ui_density: self.ui_density,
         }
     }
 
@@ -321,9 +385,14 @@ impl GuiSettings {
             reduced_motion: file.reduced_motion,
             use_local_history: file.use_local_history,
             onboarding_done: file.onboarding_done,
+            max_results: file.max_results,
+            search_coalesce_ms: file.search_coalesce_ms,
             terminal: TerminalPref::from_parts(&file.terminal_kind, &file.terminal_command),
             exclude_dirs: file.exclude_dirs,
             launcher: LauncherPlacement::from_storage(&file.launcher_screen),
+
+            theme: crate::theme::ThemeChoice::from_tag(&file.theme),
+            ui_density: UiDensity::from_tag(&file.ui_density),
         }
         .normalized()
     }
@@ -336,10 +405,15 @@ impl GuiSettings {
             reduced_motion: self.reduced_motion,
             use_local_history: self.use_local_history,
             onboarding_done: self.onboarding_done,
+            max_results: self.max_results,
+            search_coalesce_ms: self.search_coalesce_ms,
             terminal_kind: self.terminal.kind_tag().to_owned(),
             terminal_command: self.terminal.command().to_owned(),
             exclude_dirs: self.exclude_dirs.clone(),
             launcher_screen: self.launcher.to_storage(),
+
+            theme: self.theme.tag().to_owned(),
+            ui_density: self.ui_density.tag().to_owned(),
         }
     }
 }
@@ -481,6 +555,25 @@ mod tests {
     }
 
     #[test]
+    fn density_round_trips_and_unknown_tags_fall_back() {
+        let dir = fresh_dir("settings-density");
+        let wanted = GuiSettings {
+            ui_density: UiDensity::Compact,
+            ..GuiSettings::default()
+        };
+        wanted.save(&dir).expect("save density");
+        let (got, warning) = GuiSettings::load(&dir);
+        assert_eq!(got.ui_density, UiDensity::Compact);
+        assert!(warning.is_none());
+
+        let path = GuiSettings::path(&dir);
+        std::fs::write(&path, "ui_density = \"bogus\"\n").expect("write raw settings");
+        let (got, warning) = GuiSettings::load(&dir);
+        assert_eq!(got.ui_density, UiDensity::Standard);
+        assert!(warning.is_none());
+    }
+
+    #[test]
     fn defaults_match_the_documented_first_run_state() {
         let fresh = GuiSettings::default();
         assert_eq!(fresh.hotkey, crate::hotkey::DEFAULT_HOTKEY);
@@ -490,6 +583,8 @@ mod tests {
         );
         assert!(!fresh.clear_on_summon);
         assert!(!fresh.reduced_motion);
+        assert_eq!(fresh.max_results, 50);
+        assert_eq!(fresh.search_coalesce_ms, 5);
         assert_eq!(fresh.terminal, TerminalPref::SystemDefault);
         assert!(fresh.exclude_dirs.is_empty());
         assert_eq!(fresh.launcher, LauncherPlacement::FollowPointer);
@@ -506,9 +601,13 @@ mod tests {
             reduced_motion: true,
             use_local_history: true,
             onboarding_done: true,
+            max_results: 123,
+            search_coalesce_ms: 45,
             terminal: TerminalPref::Custom("pwsh -NoLogo".to_owned()),
             exclude_dirs: vec!["D:/Work/target".to_owned(), "D:/Cache".to_owned()],
             launcher: LauncherPlacement::Screen("0,0,2560,1440".to_owned()),
+            theme: crate::theme::ThemeChoice::Light,
+            ui_density: UiDensity::Compact,
         };
         wanted.save(&dir).expect("save");
         assert_eq!(settings_file_count(&dir), 1);
@@ -518,6 +617,71 @@ mod tests {
         // Saving again overwrites in place; still exactly one file.
         wanted.save(&dir).expect("re-save");
         assert_eq!(settings_file_count(&dir), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn search_limits_are_normalized_on_every_boundary() {
+        let mut settings = GuiSettings {
+            max_results: 0,
+            search_coalesce_ms: MAX_COALESCE_MS + 1,
+            ..GuiSettings::default()
+        };
+        let normalized = settings.normalized();
+        assert_eq!(normalized.max_results, 1);
+        assert_eq!(normalized.search_coalesce_ms, MAX_COALESCE_MS);
+
+        settings.max_results = MAX_RESULTS;
+        settings.search_coalesce_ms = 0;
+        assert_eq!(settings.normalized(), settings);
+
+        settings.max_results = MAX_RESULTS + 1;
+        assert_eq!(settings.normalized().max_results, MAX_RESULTS);
+    }
+
+    #[test]
+    fn theme_defaults_to_following_the_system() {
+        let dir = fresh_dir("settings-theme-default");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let (got, warning) = GuiSettings::load(&dir);
+        assert_eq!(warning, None);
+        assert_eq!(got.theme, crate::theme::ThemeChoice::System);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn theme_round_trips_through_its_disk_tag() {
+        for choice in crate::theme::ThemeChoice::ALL {
+            let dir = fresh_dir("settings-theme-roundtrip");
+            let wanted = GuiSettings {
+                theme: choice,
+                ..GuiSettings::default()
+            };
+            wanted.save(&dir).expect("save");
+            let raw = std::fs::read_to_string(GuiSettings::path(&dir)).expect("read");
+            assert!(
+                raw.contains(&format!("theme = \"{}\"", choice.tag())),
+                "{raw}"
+            );
+            let (got, warning) = GuiSettings::load(&dir);
+            assert_eq!(warning, None);
+            assert_eq!(got.theme, choice);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_unknown_theme_tag_follows_the_system() {
+        let dir = fresh_dir("settings-theme-bogus");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(
+            GuiSettings::path(&dir),
+            "hotkey = \"ctrl+alt+space\"\ntheme = \"neon\"\n",
+        )
+        .expect("write");
+        let (got, warning) = GuiSettings::load(&dir);
+        assert_eq!(warning, None);
+        assert_eq!(got.theme, crate::theme::ThemeChoice::System);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -762,7 +926,7 @@ mod tests {
         );
         assert_eq!(
             TerminalPref::from_parts("custom", "   "),
-            TerminalPref::SystemDefault
+            TerminalPref::Custom("   ".to_owned())
         );
         assert_eq!(
             TerminalPref::from_parts("bogus", "cmd"),
@@ -892,8 +1056,12 @@ mod tests {
             use_local_history: true,
             onboarding_done: true,
             terminal: TerminalPref::Custom("   ".to_owned()),
+            max_results: 0,
+            search_coalesce_ms: MAX_COALESCE_MS + 1,
             exclude_dirs: vec!["  ".to_owned(), "D:/A".to_owned(), "d:/a".to_owned()],
             launcher: LauncherPlacement::Screen("0,0,1,1".to_owned()),
+            theme: crate::theme::ThemeChoice::default(),
+            ui_density: UiDensity::Compact,
         };
         messy.save(&dir).expect("save");
         let (got, warning) = GuiSettings::load(&dir);

@@ -4,6 +4,15 @@
 No GUI-lib switch unless a major architecture problem appears. Deficiencies found
 during Windows UAT are recorded here; prefer fixing/patching in place.
 
+**Renderer decision (2026-10-01, authority doc v1.3 §4.1):** the widget/layout framework is
+unchanged (`egui 0.36` + `egui-winit 0.36` + `winit 0.30.13`) and the GUI library has
+not been switched. Only eframe's *presentation layer* was replaced, because both of its
+backends (`wgpu`, `glow`) require a GPU device and this project has no GPU route at all:
+ps-gui now presents through the local `src/eframe.rs` CPU shell (`crate::raster` +
+`softbuffer`/GDI BitBlt). `third_party/eframe-0.36.1`, the vendored copy behind #4, #12,
+#14 and #15, is deleted; each of those four patches is re-implemented in the shell, so no
+finding was lost, only relocated.
+
 ## Observed deficiencies & workarounds
 
 1. **winit 0.30.13 doubles synthetic text input.**
@@ -61,6 +70,10 @@ during Windows UAT are recorded here; prefer fixing/patching in place.
    - Re-verified 2026-09-26 after the full O-T rerun (T, 2 s hidden):
      `frames 1135->1135`, `wakes 0->0`, process CPU 0 ms (budget 25 ms),
      read ops/bytes 0/0, hotkey summon 122 ms.
+   - Superseded 2026-10-01: the vendored eframe copy no longer exists. The same
+     first-frame-while-hidden rule is implemented in `src/eframe.rs`
+     (`initial_hidden_pending`), and the ps-gui-side gate that keeps a hidden window out
+     of `App::ui` is unchanged, so the measured zero-frame idle still holds.
 
 5. **egui thumbnail/preview ids are plain `u64`; no free high-bit namespace.**
    Our old `PREVIEW_HIGH = 1<<63` tag for preview requests collided with real
@@ -356,12 +369,145 @@ during Windows UAT are recorded here; prefer fixing/patching in place.
     blocking window message (a shared-memory band, or a documented read-only
     accessor), so observation cannot become the measured cost.
 
+20. **eframe 0.36 has no non-GPU presentation path, so its renderer layer was
+    replaced in-tree (framework kept).** `eframe::run_native` builds either a `wgpu`
+    device or a `glow` context; there is no software backend to select, and #17 already
+    measured what that costs: 454.7-456.9 MiB of private bytes owned by the renderer and
+    the display-driver ICD before the first query. v1.3 §4.1 forbids a GPU context in
+    this process at all, so the renderer is now ours:
+  - `apps/ps-gui/src/eframe.rs` re-implements only the eframe surface ps-gui uses
+    (`NativeOptions`/`ViewportClass`, `Frame`, `App` with `logic`/`ui`/`raw_input_hook`/
+    `on_exit`, `CreationContext`, `run_native`) over `egui-winit` + `crate::raster` +
+    `softbuffer`. Input, viewport commands, IME and window management still come from
+    `egui-winit`/`winit`, so egui is used exactly as upstream intends and a future
+    upstream egui bump stays plausible. It replicates eframe 0.36.1 event-loop semantics,
+    including the hidden-window repaint throttle #14 relies on.
+  - The four vendored patches (#4 first frame while hidden, #12/#14 deferred-repaint
+    scheduling, #15 title ordering) live in the shell now; `[patch.crates-io]` keeps only
+    the tantivy entry.
+  - Measured after the migration (release build, launcher settled, 12 s idle):
+    private bytes **52.3 MiB**, working set 71.0 MiB, growth 0.0 MiB, CPU delta 0.00 s.
+    Against #17 that is the 455 MiB floor gone, and doc §4's memory target stops
+    needing a floor exemption in scenario X.
+
+21. **egui 0.36 merged the default white texture into the font atlas, so solid fills
+    go through a filtered atlas - and a custom sampler must clamp.** `TextureManager`
+    registers `TextureId::Managed(0)` as one 2048x32 atlas whose white pixel shares the
+    texture with glyph coverage, with `TextureOptions::default().magnification == Linear`.
+    Naive bilinear at `uv = 0` needs the texel at index `-0.5`; extrapolating with the
+    negative weight instead of clamping reads a neighbour under repeat/wrap semantics, so
+    fills came back tinted by whatever glyph texel sat next to the white pixel.
+  - Fix: `sample_bilinear` clamps its taps to the edge (CLAMP_TO_EDGE) and maps NaN or
+    out-of-range uv onto the clamped texel.
+  - Regression: `raster::tests::bilinear_clamps_at_the_edge_instead_of_extrapolating`.
+
+22. **`ecolor::Color32` is premultiplied internally in 0.36 and no longer implements
+    `Display`.** The tessellator emits premultiplied vertex colors and the font atlas is
+    premultiplied, so a CPU pipeline has to interpolate and composite in premultiplied
+    space or antialiased glyph edges pick up dark fringes. Textures and the framebuffer are
+    therefore premultiplied RGBA8 (`blend_pixel` is premultiplied SrcOver) and
+    `write_xrgb` drops alpha only on the last step into softbuffer's XRGB8888 surface.
+    Minor API note for traces: no `Display`/`hex()` on `Color32` in 0.36, so the four
+    bytes are formatted by hand.
+
+23. **egui's tessellator does not promise triangle winding, and normalizing it wrong
+    produced the "whole UI is black" report.** `draw_triangle` normalized winding by
+    swapping `v1`/`v2` *after* computing `area2 = cross(v0.pos, v1.pos, v2.pos)`, so
+    `inv_area = 1/area2` kept the negative sign. Every clockwise triangle then interpolated
+    with barycentric weights that sum to **-1**. The observed arithmetic matched to the
+    byte: egui's selection blue (0,92,128) over the 27,27,27 panel came out as (54,0,0),
+    i.e. luminance plausible and hue destroyed - which is why the first visual report was
+    "one black blob" while the layout was actually correct.
+  - Fix: take the absolute area after the swap (`area2 = |cross|`, early-out on 0), the
+    standard contract for a rasterizer fed by someone else's tessellator.
+  - Lesson for anything that consumes tessellated meshes: winding is not a contract, and a
+    signed `inv_area` is a hue bug that tests on symmetric triangles will not catch.
+  - Regression: `raster::tests::winding_does_not_change_the_composited_color` (same quad,
+    both windings, must composite to the identical color and keep a pure fill pure).
+
+24. **egui has no overlay surface outside the app window, so on a borderless launcher an
+    `egui::Window` is clipped by its own host window.** The launcher is deliberately
+    borderless and content-height (v1.3 §6.1) while the §28 onboarding card and the error
+    banner are ordinary `egui::Window`s laid out in the same viewport. At 760x72 a ~267 dp
+    card showed ~40 dp of itself, and the bottom-anchored banner can lose its top on a
+    single repaint.
+  - App-side fix: measure the overlay that was actually shown (`Window::show` returns the
+    final rect, from `area.end`) and size the launcher as
+    `max(content height, launcher::height_for_overlay(demand))`, with `OVERLAY_MARGIN` 8 dp
+    per side. The measurement never depends on the window height, so the loop cannot
+    oscillate, and a closed overlay stops holding the window open one frame later.
+  - Verified with window-only capture: the first-run card now renders 760x283 with title,
+    privacy line, all five presets, both status lines and both buttons visible.
+  - Upstream wish: a per-overlay viewport API that can be positioned and animated without
+    each overlay becoming a second OS window with its own focus story.
+
+25. **No per-pixel alpha means two §31.2 numbers are approximated, not implemented.**
+    `softbuffer` presents an opaque XRGB8888 surface through GDI, so the doc's 16 dp outer
+    radius and 18~24 blur shadow cannot be honest: inside an opaque window a shadow is just
+    a dark halo and a corner radius is a lie outside the client area. Current compromise -
+    square window corners, radius applied to the content, 1 px border, no painted shadow.
+    `DWMWA_WINDOW_CORNER_PREFERENCE` would give real rounded corners on Win11 for free, but
+    it is a compositor-policy choice rather than a rendering one, so it waits for an
+    explicit decision.
+
+26. **softbuffer 0.4.8 leaves freshly exposed client pixels unpainted (black band), and winit 0.30
+    cannot repair them - replaced on Windows by the in-house GDI painter (`src/painter.rs`).**
+    Symptom: the bottom of the launcher rendered as a solid dark band right after the reveal, i.e.
+    exactly when the window is tallest, on the CPU path where "black" is the colour of freshly
+    allocated DIB memory rather than a GPU failure. Two upstream facts, both verified in the
+    registry sources, are required at once:
+    - winit 0.30.13 `platform_impl/windows/event_loop.rs::register_window_classes` registers the
+      window class with `hbrBackground: 0`. `DefWindowProc` therefore has no brush to erase newly
+      exposed client pixels with, so nothing in the platform will ever paint them.
+    - softbuffer 0.4.8 `backends/win32.rs::present_with_damage` BitBlts *only* its own surface
+      rectangle and then calls `ValidateRect(hwnd, NULL)`. That marks pixels it never wrote as
+      clean, and it also cancels the `WM_PAINT` that our code could have used to fix them.
+    Trigger: doc 43.4 makes the launcher height content-driven, so `process_viewport_commands`
+    grows the client area *after* the paint pass. Window-only capture proof:
+    `_tmp/shots/variantD2/frame-35_760x614.png` had 137 fully dark rows from row 477, while
+    `frame-01_760x620.png` (before the grow) was correct.
+    - Workaround, in `src/painter.rs`: per window, one top-down 32 bpp DIB section sized
+      `max(frame, client)`, presented with a single `BitBlt` plus at most two `FillRect` pad bands,
+      and a `SetWindowProc` subclass that repaints from that DIB on `WM_PAINT`/`WM_SIZE`. Every
+      client pixel is then something we drew. Bounded at 8 windows / 16 777 216 px.
+    - Notes found while wiring it: after forwarding `WM_PAINT` the update region is already
+      validated, so a repaint must use `GetDC` (`BeginPaint` would return an empty rect); and the
+      subclass must *not* restore the previous proc at `WM_NCDESTROY`, because another subclass
+      (`winapi::install_launcher_no_drag`) may already be chained above ours.
+    - `WM_PRINTCLIENT` is deliberately not implemented: keeping `PrintWindow` on the DWM path
+      preserves an honest observation channel for the visual harness.
+    - Off Windows the softbuffer path is untouched, so `softbuffer` is now a
+      `[target.'cfg(not(windows))'.dependencies]` entry - the Windows dependency graph can no
+      longer even link a surface or swapchain.
+    - Upstream wishes: softbuffer should BitBlt the whole validated client area or damage-validate
+      only what it wrote; winit should register a background brush (or document that a
+      softbuffer-fed window must own `WM_ERASEBKGND`/`WM_PAINT` itself).
+
+## Visual audit rule (window-only capture)
+
+Screenshots for ps-gui come from `PrintWindow(hwnd, PW_RENDERFULLCONTENT)` cropped to the
+window rect (`_tmp/scripts/snap2.py`, driven by `_tmp/scripts/audit_loop.py`). BitBlt of the
+same rect from the screen returns black inside the harness session, and any desktop-level
+capture drags in whatever is behind a dark UI - that has already produced one false "the UI
+is a black blob" verdict. A full-screen grab is never evidence about ps-gui's appearance.
+
+## Remaining documented gaps (v1.3 §31.2 / §29)
+
+- `launcher.rs` `SEARCH_BOX_H = 48` against §31.2 Search height 56 (§6.1 band 54~58), and
+  `TABS_H = 36` against §31.2 Type tab height 30. Both shift the whole reveal curve and the
+  harness geometry expectations, so they need their own pass instead of a constant edit.
+- §29 standard/compact density toggle: not implemented.
+- Outer radius 16 / shadow blur 18~24: see #25.
+- AGENTS.md §5 100 % line/region coverage for `active/dupgate/exclude/menu/settings/shellmenu`
+  is not yet proven with `cargo llvm-cov`.
+
 ## Patch direction
-Windows-UAT findings (missing typing->search wiring, wild-pointer in the smoke
-probe, hidden-start first-frame gate) were fixed in ps-gui code plus the four
-surgical eframe patches listed in #4, #12, #14 and #15 (kept in the vendored
-copy; `[patch.crates-io]` points at `third_party/eframe-0.36.1`). No major
-architecture defect found that would justify a GUI-lib switch. Scenario W's
-75 fps loop was ours, not the framework's (#11): a diagnostic that wrote the
-window title once per frame. Fixed in ps-gui by reading frame counters inside
-the process; the vendored eframe copy is unchanged by that fix.
+Windows-UAT findings (missing typing->search wiring, wild-pointer in the smoke probe,
+hidden-start first-frame gate) were fixed in ps-gui code plus the four surgical eframe
+patches listed in #4, #12, #14 and #15. Since 2026-10-01 those four live in the local CPU
+shell (`src/eframe.rs`) instead of a vendored eframe copy, because v1.3 §4.1 rules out
+eframe's GPU backends; the vendored copy is deleted and `[patch.crates-io]` keeps only the
+tantivy entry. No major architecture defect was found in egui or winit that would justify a
+GUI-lib switch, and the switch remains out of scope by instruction. Scenario W's 75 fps loop
+was ours, not the framework's (#11): a diagnostic that wrote the window title once per
+frame, fixed by reading frame counters inside the process.

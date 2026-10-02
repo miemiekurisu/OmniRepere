@@ -10,6 +10,12 @@ Workspace in-code third-party dependency inventory.
   `MODEL_BOM.json`.
 - Vendored code under `third_party/` keeps its upstream license
   (currently vendored Tantivy 0.26.1, MIT, unmodified).
+- **Stale as of 2026-10-01:** this inventory predates the ps-gui CPU renderer migration
+  (`apps/ps-gui/FRAMEWORK_NOTES.md` #20). Dropping `eframe` removed its GPU stack from the
+  graph (`wgpu`, `ash`, `glow`, `accesskit*` and the GPU-side `winit` features), so the
+  rows below over-report and no longer match `Cargo.lock`. Regenerate with
+  `cargo deny list --format json` at the next license review. `raw-window-handle` and
+  `softbuffer` (both already listed above, Zlib) are now direct ps-gui dependencies.
 
 | License | Crates |
 |---|---|

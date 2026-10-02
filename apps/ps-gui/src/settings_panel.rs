@@ -15,7 +15,8 @@
 //! in-window panel (hotkey parse rejects, exclude list capped by
 //! `exclude::MAX_RULES`, verb report capped by `shellmenu::MAX_VERBS`).
 
-use eframe::egui;
+use crate::eframe::egui;
+use ps_ipc::IndexAction;
 use std::sync::LazyLock;
 use std::sync::mpsc;
 
@@ -51,6 +52,20 @@ pub enum Cmd {
     ClearRecent,
     /// Open the native folder picker for the given list.
     Pick(super::picker::Purpose),
+    /// Add the trimmed path to the daemon's scan roots.
+    AddScanRoot(String),
+    /// Enable/disable one daemon scan root.
+    ToggleScanRoot { id: i64, enabled: bool },
+    /// Remove one daemon scan root.
+    RemoveScanRoot(i64),
+    /// Ask the daemon to discard per-file state and rescan every root.
+    RescanAll,
+    /// Pause or resume daemon indexing without closing Settings.
+    IndexControl(IndexAction),
+    /// Launch the draft terminal preference for a bounded smoke test.
+    TestTerminal(crate::settings::TerminalPref),
+    /// Ask the App to send an immediate IPC ping to the live daemon pair.
+    ProbeBackend,
 }
 
 /// One displayed exclude rule plus whether a configured root covers it.
@@ -58,6 +73,26 @@ pub enum Cmd {
 pub struct RuleLine {
     pub text: String,
     pub covered: bool,
+}
+
+/// Display-only state mirrored from the App on open and after IPC refreshes.
+#[derive(Debug, Clone)]
+pub struct PanelDisplay {
+    pub hover_effective: String,
+    pub rules: Vec<RuleLine>,
+    pub launcher_monitors: Vec<(String, String)>,
+    pub roots: Vec<ps_ipc::RootInfo>,
+    pub root_statuses: Vec<ps_ipc::RootStatus>,
+    pub index_summary: String,
+    /// Whether the daemon connection is currently unhealthy. Root writes are
+    /// disabled while this is true so the UI cannot pretend they succeeded.
+    pub backend_down: bool,
+    /// Latest daemon-reported pause state for the index controls.
+    pub index_paused: bool,
+    /// Display-only data directory for the diagnostics card.
+    pub data_dir: String,
+    /// Display-only IPC endpoint for the diagnostics card.
+    pub ipc_endpoint: String,
 }
 
 /// Settings dialog state shared between the Settings viewport and the App.
@@ -81,6 +116,27 @@ pub struct Panel {
     /// display label). Empty on platforms without monitor enumeration, which
     /// hides every option except "follow the pointer".
     launcher_monitors: Vec<(String, String)>,
+    /// Display-only live daemon roots for direct Settings maintenance.
+    roots: Vec<ps_ipc::RootInfo>,
+    /// Display-only live per-root status joined by root id.
+    root_statuses: Vec<ps_ipc::RootStatus>,
+    /// One-line live index summary; empty when the backend has not replied.
+    index_summary: String,
+    backend_down: bool,
+    index_paused: bool,
+    /// Display-only data directory for the diagnostics card.
+    data_dir: String,
+    /// Display-only IPC endpoint for the diagnostics card.
+    ipc_endpoint: String,
+    /// Latest scan-root operation feedback, set only by App IPC replies.
+    scan_note: String,
+    /// Path being typed for a new scan root.
+    scan_root_input: String,
+    /// Display-only feedback for settings-side state changes (e.g. privacy
+    /// cleanup). IPC scan-root feedback continues to use `scan_note`.
+    settings_note: String,
+    /// Root id awaiting a second "确认移除" click; `None` otherwise.
+    confirm_remove: Option<i64>,
     cmd_tx: mpsc::SyncSender<Cmd>,
 }
 
@@ -98,6 +154,17 @@ impl Panel {
             picker_note_for: None,
             pick_busy: false,
             launcher_monitors: Vec::new(),
+            roots: Vec::new(),
+            root_statuses: Vec::new(),
+            index_summary: String::new(),
+            backend_down: false,
+            index_paused: false,
+            data_dir: String::new(),
+            ipc_endpoint: String::new(),
+            scan_note: String::new(),
+            scan_root_input: String::new(),
+            settings_note: String::new(),
+            confirm_remove: None,
             cmd_tx,
         }
     }
@@ -108,16 +175,10 @@ impl Panel {
     }
 
     /// Opens the dialog and refreshes the draft from applied settings.
-    pub fn open_from_app(
-        &mut self,
-        applied: &crate::settings::GuiSettings,
-        hover_effective: String,
-        rules: Vec<RuleLine>,
-        launcher_monitors: Vec<(String, String)>,
-    ) {
+    pub fn open_from_app(&mut self, applied: &crate::settings::GuiSettings, display: PanelDisplay) {
         self.open = true;
         self.hotkey_capture = false;
-        self.sync_from_app(applied, hover_effective, rules, launcher_monitors);
+        self.sync_from_app(applied, display);
     }
 
     /// Refreshes the editable draft and display-only sections from applied
@@ -125,14 +186,33 @@ impl Panel {
     pub fn sync_from_app(
         &mut self,
         applied: &crate::settings::GuiSettings,
-        hover_effective: String,
-        rules: Vec<RuleLine>,
-        launcher_monitors: Vec<(String, String)>,
+        PanelDisplay {
+            hover_effective,
+            rules,
+            launcher_monitors,
+            roots,
+            root_statuses,
+            index_summary,
+            backend_down,
+            index_paused,
+            data_dir,
+            ipc_endpoint,
+        }: PanelDisplay,
     ) {
         self.draft = applied.clone();
         self.hover_effective = hover_effective;
         self.rules = rules;
         self.launcher_monitors = launcher_monitors;
+        self.roots = roots;
+        self.root_statuses = root_statuses;
+        self.index_summary = index_summary;
+        self.backend_down = backend_down;
+        self.index_paused = index_paused;
+        self.data_dir = data_dir;
+        self.ipc_endpoint = ipc_endpoint;
+        if backend_down {
+            self.confirm_remove = None;
+        }
     }
 
     /// Clone of the current edit draft (what a Save should commit).
@@ -161,6 +241,38 @@ impl Panel {
         self.pick_busy = busy;
     }
 
+    pub fn set_scan_note(&mut self, note: String) {
+        self.scan_note = note;
+    }
+
+    pub fn set_settings_note(&mut self, note: String) {
+        self.settings_note = note;
+    }
+
+    fn root_status_line(&self, root: &ps_ipc::RootInfo) -> String {
+        let Some(status) = self
+            .root_statuses
+            .iter()
+            .find(|candidate| candidate.id == root.id)
+        else {
+            return "状态读取中…".to_owned();
+        };
+        let mut parts = vec![format!("已索引 {}", status.indexed_files)];
+        if status.offline {
+            parts.push("当前离线".to_owned());
+        }
+        if !status.watcher_alive {
+            parts.push("文件监控异常".to_owned());
+        }
+        if status.needs_reconcile {
+            parts.push("待校准".to_owned());
+        }
+        if status.permission_denied_skipped > 0 {
+            parts.push(format!("权限跳过 {}", status.permission_denied_skipped));
+        }
+        parts.join(" · ")
+    }
+
     fn post_cmd(&self, cmd: Cmd) {
         // Bounded + non-blocking by design: a full queue means the main
         // viewport is already carrying the latest intent (settings UI is
@@ -168,9 +280,9 @@ impl Panel {
         let _ = self.cmd_tx.try_send(cmd);
     }
 
-    /// Save: commit the draft and close the window.
+    /// Save: ask the App to commit the draft. The window stays open if
+    /// persistence fails, so the error remains visible to the user.
     fn save(&mut self) {
-        self.open = false;
         self.hotkey_capture = false;
         self.post_cmd(Cmd::Save);
     }
@@ -180,6 +292,12 @@ impl Panel {
         self.open = false;
         self.hotkey_capture = false;
         self.post_cmd(Cmd::Cancel);
+    }
+
+    /// Closes after the App has proven that the save succeeded.
+    pub fn close_from_app(&mut self) {
+        self.open = false;
+        self.hotkey_capture = false;
     }
 
     /// Renders the Settings window body for its own viewport.
@@ -229,58 +347,101 @@ impl Panel {
         let mut reset_hotkey = false;
         let mut clear_verbs = false;
         let mut clear_recent = false;
+        let mut test_terminal = false;
+        let mut probe_backend = false;
         let mut pick_purpose: Option<super::picker::Purpose> = None;
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.strong("全局快捷键");
-                let text = &mut self.draft.hotkey;
-                let edit = egui::TextEdit::singleline(text)
-                    .hint_text("ctrl+alt+space")
-                    .desired_width(160.0);
-                let resp = ui.add(edit);
-                if self.hotkey_capture {
-                    resp.request_focus();
-                    if resp.lost_focus() {
-                        self.hotkey_capture = false;
-                    }
-                }
-                if ui.button("捕获").clicked() {
-                    self.hotkey_capture = true;
-                    self.hotkey_note.clear();
-                }
-                if ui.button("恢复默认").clicked() {
-                    reset_hotkey = true;
-                }
-            });
-            if self.hotkey_capture {
-                ui.label("按下新的组合键（Esc 取消）…");
-                super::views::hint_label(ui, &self.hotkey_note, true);
-            } else if !self.hotkey_note.is_empty() {
-                super::views::hint_label(ui, &self.hotkey_note, true);
-            }
+        egui::Panel::bottom("settings-actions").show(ui, |ui| {
+            ui.add_space(6.0);
             ui.separator();
-            ui.horizontal(|ui| {
-                ui.label("Duplicate 悬停展开延时");
-                let mut ms = self.draft.duplicate_hover_ms.unwrap_or(0);
-                let labels = [
-                    ("关闭", 0u64),
-                    ("0.5s", 500),
-                    ("1.0s", 1_000),
-                    ("1.5s", 1_500),
-                    ("2.0s", 2_000),
-                    ("3.0s", 3_000),
-                ];
-                for (label, value) in labels {
-                    if ui
-                        .selectable_label(self.draft.duplicate_hover_ms == Some(value), label)
-                        .clicked()
-                    {
-                        ms = value;
-                    }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new("保存")
+                            .fill(crate::theme::active_fill(ui.visuals()))
+                            .corner_radius(egui::CornerRadius::same(8)),
+                    )
+                    .clicked()
+                {
+                    save = true;
                 }
-                let enabled = ms != 0;
-                self.draft.duplicate_hover_ms = if enabled { Some(ms) } else { None };
+                if ui
+                    .add(egui::Button::new("取消").corner_radius(egui::CornerRadius::same(8)))
+                    .clicked()
+                {
+                    cancel = true;
+                }
+                if !self.settings_note.is_empty() {
+                    super::views::hint_label(ui, &self.settings_note, false);
+                }
             });
+        });
+        egui::CentralPanel::default().show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    settings_card(
+                        ui,
+                        "扫描位置",
+                        "添加、启停、移除来源并控制索引",
+                        |ui| self.scan_root_section(ui),
+                    );
+            ui.add_space(8.0);
+            settings_card(ui, "全局快捷键", "捕获新的组合键后立即注册并保存", |ui| {
+                ui.horizontal(|ui| {
+                    let text = &mut self.draft.hotkey;
+                    let edit = egui::TextEdit::singleline(text)
+                        .hint_text("alt+2")
+                        .desired_width(160.0);
+                    let resp = ui.add(edit);
+                    if self.hotkey_capture {
+                        resp.request_focus();
+                        if resp.lost_focus() {
+                            self.hotkey_capture = false;
+                        }
+                    }
+                    if ui.button("捕获").clicked() {
+                        self.hotkey_capture = true;
+                        self.hotkey_note.clear();
+                    }
+                    if ui.button("恢复默认").clicked() {
+                        reset_hotkey = true;
+                    }
+                });
+                if self.hotkey_capture {
+                    ui.label("按下新的组合键（Esc 取消）…");
+                    super::views::hint_label(ui, &self.hotkey_note, true);
+                } else if !self.hotkey_note.is_empty() {
+                    super::views::hint_label(ui, &self.hotkey_note, true);
+                }
+            });
+            ui.add_space(8.0);
+            settings_card(
+                ui,
+                "搜索与过滤",
+                "控制结果数量、输入节流、终端和弹出位置",
+                |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Duplicate 悬停展开延时");
+                    let mut ms = self.draft.duplicate_hover_ms.unwrap_or(0);
+                    let labels = [
+                        ("关闭", 0u64),
+                        ("0.5s", 500),
+                        ("1.0s", 1_000),
+                        ("1.5s", 1_500),
+                        ("2.0s", 2_000),
+                        ("3.0s", 3_000),
+                    ];
+                    for (label, value) in labels {
+                        if ui
+                            .selectable_label(self.draft.duplicate_hover_ms == Some(value), label)
+                            .clicked()
+                        {
+                            ms = value;
+                        }
+                    }
+                    let enabled = ms != 0;
+                    self.draft.duplicate_hover_ms = if enabled { Some(ms) } else { None };
+                });
             super::views::hint_label(
                 ui,
                 &format!("当前生效: {}（保存后应用）", self.hover_effective),
@@ -294,7 +455,7 @@ impl Panel {
                 .show(ui, |ui| {
                     let edit = egui::TextEdit::multiline(&mut excludes)
                         .desired_rows(4)
-                        .desired_width(390.0);
+                        .desired_width(430.0);
                     ui.add(edit);
                 });
             if excludes != self.draft.exclude_dirs.join("\n") {
@@ -337,6 +498,31 @@ impl Panel {
                 }
             }
             ui.separator();
+            ui.label("搜索行为");
+            ui.horizontal(|ui| {
+                ui.label("最大结果数");
+                ui.add(
+                    egui::Slider::new(
+                        &mut self.draft.max_results,
+                        1..=crate::settings::MAX_RESULTS,
+                    )
+                    .suffix(" 条"),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label("输入合并延迟");
+                let mut ms = self.draft.search_coalesce_ms;
+                ui.add(
+                    egui::Slider::new(&mut ms, 0..=crate::settings::MAX_COALESCE_MS).suffix(" ms"),
+                );
+                self.draft.search_coalesce_ms = ms;
+            });
+            super::views::hint_label(
+                ui,
+                "延迟越高越能合并连续输入、降低 IPC 压力；0 表示每个新输入立即查询。",
+                true,
+            );
+            ui.separator();
             ui.label("终端");
             let pref_labels: [(&str, &str); 3] = [
                 ("system", "系统默认"),
@@ -352,7 +538,7 @@ impl Panel {
             if kind == "custom" {
                 let mut cmd = self.draft.terminal.command().to_owned();
                 if ui
-                    .add(egui::TextEdit::singleline(&mut cmd).desired_width(390.0))
+                    .add(egui::TextEdit::singleline(&mut cmd).desired_width(430.0))
                     .changed()
                 {
                     self.draft.terminal = crate::settings::TerminalPref::Custom(cmd);
@@ -360,7 +546,17 @@ impl Panel {
             }
             self.draft.terminal =
                 crate::settings::TerminalPref::from_parts(&kind, self.draft.terminal.command());
-            super::views::hint_label(ui, &self.draft.terminal.label(), true);
+            if ui.button("测试终端").clicked() {
+                test_terminal = true;
+            }
+            let custom_blank = self.draft.terminal.kind_tag() == "custom"
+                && self.draft.terminal.command().trim().is_empty();
+            let terminal_hint = if custom_blank {
+                "自定义命令未填写；保存后将回退系统默认。".to_owned()
+            } else {
+                self.draft.terminal.label()
+            };
+            super::views::hint_label(ui, &terminal_hint, true);
             ui.separator();
             ui.label("搜索框位置");
             let mut chosen = match &self.draft.launcher {
@@ -382,7 +578,7 @@ impl Panel {
             };
             egui::ComboBox::from_id_salt("launcher-placement")
                 .selected_text(selected_text)
-                .width(360.0)
+                .width(430.0)
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut chosen, 0usize, "跟随鼠标（默认）");
                     for (index, (_, label)) in self.launcher_monitors.iter().enumerate() {
@@ -399,15 +595,16 @@ impl Panel {
                 "默认在鼠标所在屏幕正中间；固定到某块屏幕后记住该位置（多屏/横竖屏自动适配）",
                 true,
             );
-            ui.separator();
-            ui.horizontal(|ui| {
+                },
+            );
+            ui.add_space(8.0);
+            settings_card(ui, "系统集成", "右键动作探测与当前平台能力", |ui| {
                 if ui.button("探测系统右键菜单项 (S82)").clicked() {
                     probe = true;
                 }
                 if !self.verb_report.is_empty() && ui.button("清除").clicked() {
                     clear_verbs = true;
                 }
-            });
             egui::ScrollArea::vertical()
                 .max_height(110.0)
                 .show(ui, |ui| {
@@ -425,8 +622,24 @@ impl Panel {
                     });
                 }
             });
-            ui.separator();
-            ui.checkbox(&mut self.draft.clear_on_summon, "每次唤起清空上次 query");
+                },
+            );
+            ui.add_space(8.0);
+            settings_card(ui, "后台服务", "只读诊断和主动重连探测；GUI 不启动后台", |ui| {
+                super::views::hint_label(
+                    ui,
+                    &format!("状态: {}", if self.backend_down { "未连接（自动探测中）" } else { "已连接" }),
+                    self.backend_down,
+                );
+                super::views::hint_label(ui, &format!("数据目录: {}", self.data_dir), true);
+                super::views::hint_label(ui, &format!("IPC: {}", self.ipc_endpoint), true);
+                if ui.button("立即检测后台").clicked() {
+                    probe_backend = true;
+                }
+            });
+            ui.add_space(8.0);
+            settings_card(ui, "隐私与外观", "控制本地痕迹和整体主题", |ui| {
+                ui.checkbox(&mut self.draft.clear_on_summon, "每次唤起清空上次 query");
             ui.checkbox(&mut self.draft.reduced_motion, "减少动画（直接展开）");
             ui.checkbox(
                 &mut self.draft.use_local_history,
@@ -435,15 +648,41 @@ impl Panel {
             if ui.button("清理最近记录").clicked() {
                 clear_recent = true;
             }
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui.button("保存").clicked() {
-                    save = true;
+            ui.separator();
+            // SS29 Appearance / SS31.6: theme choice plus the resolved result,
+            // so "follow the system" is never a mystery (labels, not colour).
+            ui.label("外观");
+            for choice in crate::theme::ThemeChoice::ALL {
+                if ui
+                    .selectable_label(self.draft.theme == choice, choice.label())
+                    .clicked()
+                {
+                    self.draft.theme = choice;
                 }
-                if ui.button("取消").clicked() {
-                    cancel = true;
+            }
+            super::views::hint_label(
+                ui,
+                &format!(
+                    "当前外观：{}",
+                    crate::theme::ThemeChoice::effective_label(ui.ctx())
+                ),
+                true,
+            );
+            ui.separator();
+            ui.label("结果行密度");
+            for density in crate::settings::UiDensity::ALL {
+                if ui
+                    .selectable_label(self.draft.ui_density == density, density.label())
+                    .clicked()
+                {
+                    self.draft.ui_density = density;
                 }
-            });
+            }
+            super::views::hint_label(ui, "紧凑模式显示更多结果行，保存后立即应用。", true);
+                },
+            );
+            ui.add_space(8.0);
+                });
         });
         if probe {
             self.post_cmd(Cmd::Probe);
@@ -458,6 +697,12 @@ impl Panel {
         if clear_recent {
             self.post_cmd(Cmd::ClearRecent);
         }
+        if test_terminal {
+            self.post_cmd(Cmd::TestTerminal(self.draft.terminal.clone()));
+        }
+        if probe_backend {
+            self.post_cmd(Cmd::ProbeBackend);
+        }
         if cancel {
             self.cancel();
         } else if save {
@@ -467,6 +712,179 @@ impl Panel {
             self.post_cmd(Cmd::Pick(purpose));
         }
     }
+
+    fn scan_root_section(&mut self, ui: &mut egui::Ui) {
+        let mut add_root = false;
+        let mut toggle_root: Option<(i64, bool)> = None;
+        let mut remove_root: Option<i64> = None;
+        let mut rescan = false;
+        let mut pick_root = false;
+        let mut index_control = None;
+
+        super::views::hint_label(ui, &self.index_summary, true);
+        if self.backend_down {
+            super::views::hint_label(
+                ui,
+                "后台服务未连接；来源操作已暂停，请等待重新连接。",
+                false,
+            );
+        }
+        if !self.scan_note.is_empty() {
+            super::views::hint_label(ui, &self.scan_note, true);
+        }
+        egui::ScrollArea::vertical()
+            .max_height(104.0)
+            .show(ui, |ui| {
+                if self.roots.is_empty() {
+                    super::views::hint_label(
+                        ui,
+                        "还没有扫描位置；添加后即可搜索其中的文件。",
+                        true,
+                    );
+                }
+                for root in self.roots.clone() {
+                    let mut enabled = root.enabled;
+                    ui.horizontal(|ui| {
+                        let toggle = ui
+                            .add_enabled(!self.backend_down, egui::Checkbox::new(&mut enabled, ""));
+                        if toggle.changed() && enabled != root.enabled {
+                            toggle_root = Some((root.id, enabled));
+                        }
+                        ui.vertical(|ui| {
+                            let label = if root.label.is_empty() {
+                                &root.path
+                            } else {
+                                &root.label
+                            };
+                            ui.label(label);
+                            if !root.label.is_empty() {
+                                super::views::hint_label(ui, &root.path, true);
+                            }
+                            super::views::hint_label(ui, &self.root_status_line(&root), true);
+                            for status in self
+                                .root_statuses
+                                .iter()
+                                .filter(|status| status.id == root.id)
+                                .flat_map(crate::source_status_details)
+                            {
+                                super::views::hint_label(ui, &status, true);
+                            }
+                        });
+                        if self.confirm_remove == Some(root.id) {
+                            if ui.small_button("确认移除").clicked() {
+                                remove_root = Some(root.id);
+                                self.confirm_remove = None;
+                            }
+                            if ui.small_button("取消").clicked() {
+                                self.confirm_remove = None;
+                            }
+                        } else if ui
+                            .add_enabled(!self.backend_down, egui::Button::new("移除"))
+                            .clicked()
+                        {
+                            self.confirm_remove = Some(root.id);
+                        }
+                    });
+                }
+            });
+        ui.horizontal(|ui| {
+            let edit = egui::TextEdit::singleline(&mut self.scan_root_input)
+                .hint_text("E:\\path\\to\\folder")
+                .desired_width(340.0);
+            let response = ui.add_enabled(!self.backend_down, edit);
+            let submit =
+                response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if ui
+                .add_enabled(!self.backend_down, egui::Button::new("添加"))
+                .clicked()
+                || submit
+            {
+                add_root = true;
+            }
+            if ui
+                .add_enabled(
+                    !self.backend_down && !self.pick_busy,
+                    egui::Button::new(super::PICK_BUTTON),
+                )
+                .clicked()
+            {
+                pick_root = true;
+            }
+            if ui
+                .add_enabled(!self.backend_down, egui::Button::new("全面重扫"))
+                .clicked()
+            {
+                rescan = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            let action = if self.index_paused {
+                IndexAction::Resume
+            } else {
+                IndexAction::Pause
+            };
+            let label = if self.index_paused {
+                "恢复索引"
+            } else {
+                "暂停索引"
+            };
+            if ui
+                .add_enabled(!self.backend_down, egui::Button::new(label))
+                .clicked()
+            {
+                index_control = Some(action);
+            }
+        });
+        if !super::picker::Picker::supported() {
+            super::views::hint_label(ui, "此平台暂无系统目录选择器，可直接粘贴路径。", true);
+        }
+        if self.picker_note_for == Some(super::picker::Purpose::ScanRoot)
+            && !self.picker_note.is_empty()
+        {
+            super::views::hint_label(ui, &self.picker_note, true);
+        }
+        ui.separator();
+
+        if add_root {
+            let root = self.scan_root_input.trim().to_owned();
+            if !root.is_empty() {
+                self.post_cmd(Cmd::AddScanRoot(root));
+            }
+            self.scan_root_input.clear();
+        }
+        if let Some((id, enabled)) = toggle_root {
+            self.post_cmd(Cmd::ToggleScanRoot { id, enabled });
+        }
+        if let Some(id) = remove_root {
+            self.post_cmd(Cmd::RemoveScanRoot(id));
+        }
+        if rescan {
+            self.post_cmd(Cmd::RescanAll);
+        }
+        if pick_root {
+            self.post_cmd(Cmd::Pick(super::picker::Purpose::ScanRoot));
+        }
+        if let Some(action) = index_control {
+            self.post_cmd(Cmd::IndexControl(action));
+        }
+    }
+}
+
+fn settings_card(ui: &mut egui::Ui, title: &str, subtitle: &str, body: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::NONE
+        .fill(crate::theme::settings_card_fill(ui.visuals()))
+        .stroke(egui::Stroke::new(
+            1.0,
+            crate::theme::settings_card_stroke(ui.visuals()),
+        ))
+        .corner_radius(egui::CornerRadius::same(12))
+        .inner_margin(egui::Margin::same(14))
+        .show(ui, |ui| {
+            ui.strong(title);
+            super::views::hint_label(ui, subtitle, true);
+            ui.add_space(8.0);
+            body(ui);
+        });
 }
 
 #[cfg(test)]
@@ -486,11 +904,28 @@ mod tests {
     }
 
     #[test]
-    fn save_posts_cmd_and_closes() {
+    fn save_posts_cmd_and_stays_open_until_app_confirms() {
         let (mut panel, rx) = panel_and_rx();
+        panel.open_from_app(
+            &crate::settings::GuiSettings::default(),
+            PanelDisplay {
+                hover_effective: String::new(),
+                rules: Vec::new(),
+                launcher_monitors: Vec::new(),
+                roots: Vec::new(),
+                root_statuses: Vec::new(),
+                index_summary: String::new(),
+                backend_down: false,
+                index_paused: false,
+                data_dir: String::new(),
+                ipc_endpoint: String::new(),
+            },
+        );
         panel.save();
-        assert!(!panel.is_open());
+        assert!(panel.is_open());
         assert_eq!(rx.try_recv(), Ok(Cmd::Save));
+        panel.close_from_app();
+        assert!(!panel.is_open());
     }
 
     #[test]
@@ -511,18 +946,49 @@ mod tests {
             reduced_motion: false,
             use_local_history: true,
             onboarding_done: true,
+            max_results: 123,
+            search_coalesce_ms: 45,
             terminal: crate::settings::TerminalPref::SystemDefault,
             exclude_dirs: vec!["E:\\one".to_owned()],
             launcher: crate::settings::LauncherPlacement::FollowPointer,
+            theme: crate::theme::ThemeChoice::default(),
+            ui_density: crate::settings::UiDensity::Compact,
         };
+        let roots = vec![ps_ipc::RootInfo {
+            id: 1,
+            path: "E:\\one".to_owned(),
+            label: "one".to_owned(),
+            enabled: true,
+        }];
         panel.open_from_app(
             &applied,
-            "500ms".to_owned(),
-            vec![RuleLine {
-                text: "E:\\one".to_owned(),
-                covered: true,
-            }],
-            vec![("0,0,1,1".to_owned(), "屏幕 1".to_owned())],
+            PanelDisplay {
+                hover_effective: "500ms".to_owned(),
+                rules: vec![RuleLine {
+                    text: "E:\\one".to_owned(),
+                    covered: true,
+                }],
+                launcher_monitors: vec![("0,0,1,1".to_owned(), "屏幕 1".to_owned())],
+                roots,
+                root_statuses: vec![ps_ipc::RootStatus {
+                    id: 1,
+                    path: "E:\\one".to_owned(),
+                    enabled: true,
+                    needs_reconcile: false,
+                    indexed_files: 7,
+                    watcher_alive: true,
+                    hash_reuses: 0,
+                    hash_computes: 0,
+                    permission_denied_skipped: 2,
+                    offline: false,
+                    offline_since_ms: 0,
+                }],
+                index_summary: "对象 0 · 内容 0".to_owned(),
+                backend_down: false,
+                index_paused: false,
+                data_dir: String::new(),
+                ipc_endpoint: String::new(),
+            },
         );
         assert!(panel.is_open());
         assert_eq!(panel.draft_clone(), applied);
@@ -531,6 +997,13 @@ mod tests {
         assert!(panel.rules[0].covered);
         assert_eq!(panel.launcher_monitors.len(), 1);
         assert_eq!(panel.launcher_monitors[0].1, "屏幕 1");
+        assert_eq!(panel.roots.len(), 1);
+        assert_eq!(panel.roots[0].path, "E:\\one");
+        assert_eq!(
+            panel.root_status_line(&panel.roots[0]),
+            "已索引 7 · 权限跳过 2"
+        );
+        assert_eq!(panel.index_summary, "对象 0 · 内容 0");
     }
 
     #[test]
@@ -538,9 +1011,56 @@ mod tests {
         let (mut panel, _rx) = panel_and_rx();
         panel.set_hotkey_note("已启用 ctrl+alt+space".to_owned());
         let applied = crate::settings::GuiSettings::default();
-        panel.sync_from_app(&applied, "关闭".to_owned(), Vec::new(), Vec::new());
+        panel.sync_from_app(
+            &applied,
+            PanelDisplay {
+                hover_effective: "关闭".to_owned(),
+                rules: Vec::new(),
+                launcher_monitors: Vec::new(),
+                roots: Vec::new(),
+                root_statuses: Vec::new(),
+                index_summary: String::new(),
+                backend_down: false,
+                index_paused: false,
+                data_dir: String::new(),
+                ipc_endpoint: String::new(),
+            },
+        );
         assert_eq!(panel.draft_clone(), applied);
         assert_eq!(panel.hotkey_note, "已启用 ctrl+alt+space");
+    }
+
+    #[test]
+    fn scan_note_roundtrips_for_ipc_feedback() {
+        let (mut panel, _rx) = panel_and_rx();
+        panel.set_scan_note("已添加来源 E:\\one".to_owned());
+        assert_eq!(panel.scan_note, "已添加来源 E:\\one");
+    }
+
+    #[test]
+    fn sync_from_app_refreshes_backend_state_and_cancels_remove_confirmation() {
+        let (mut panel, _rx) = panel_and_rx();
+        panel.confirm_remove = Some(7);
+        panel.set_settings_note("已清理最近记录".to_owned());
+        panel.sync_from_app(
+            &crate::settings::GuiSettings::default(),
+            PanelDisplay {
+                hover_effective: "关闭".to_owned(),
+                rules: Vec::new(),
+                launcher_monitors: Vec::new(),
+                roots: Vec::new(),
+                root_statuses: Vec::new(),
+                index_summary: "后台服务未连接".to_owned(),
+                backend_down: true,
+                index_paused: true,
+                data_dir: "D:/tmp".to_owned(),
+                ipc_endpoint: "test".to_owned(),
+            },
+        );
+        assert!(panel.backend_down);
+        assert!(panel.index_paused);
+        assert_eq!(panel.confirm_remove, None);
+        assert_eq!(panel.settings_note, "已清理最近记录");
     }
 
     #[test]
@@ -552,12 +1072,21 @@ mod tests {
         };
         panel.sync_from_app(
             &applied,
-            "关闭".to_owned(),
-            Vec::new(),
-            vec![
-                ("0,0,1920,1080".to_owned(), "屏幕 1".to_owned()),
-                ("-1440,-640,-288,1378".to_owned(), "屏幕 2".to_owned()),
-            ],
+            PanelDisplay {
+                hover_effective: "关闭".to_owned(),
+                rules: Vec::new(),
+                launcher_monitors: vec![
+                    ("0,0,1920,1080".to_owned(), "屏幕 1".to_owned()),
+                    ("-1440,-640,-288,1378".to_owned(), "屏幕 2".to_owned()),
+                ],
+                roots: Vec::new(),
+                root_statuses: Vec::new(),
+                index_summary: String::new(),
+                backend_down: false,
+                index_paused: false,
+                data_dir: String::new(),
+                ipc_endpoint: String::new(),
+            },
         );
         assert_eq!(panel.draft_clone(), applied);
     }

@@ -72,6 +72,11 @@ impl QueryRunner {
         self.top_k
     }
 
+    /// Re-applies a settings change without dropping an in-flight generation.
+    pub fn set_top_k(&mut self, top_k: usize) {
+        self.top_k = top_k.clamp(1, Self::HARD_TOP_K);
+    }
+
     pub fn hits(&self) -> &[SearchHit] {
         &self.hits
     }
