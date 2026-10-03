@@ -106,7 +106,15 @@ impl SearchSessions {
         self.tabs
             .iter()
             .map(|session| {
-                let mut label = session.query.trim().chars().take(16).collect::<String>();
+                let mut label = if session.query.trim().is_empty() {
+                    session
+                        .similar_pivot
+                        .as_ref()
+                        .map(|pivot| format!("相似 · {}", pivot.name))
+                        .unwrap_or_else(|| format!("Session {}", session.id))
+                } else {
+                    session.query.trim().chars().take(16).collect::<String>()
+                };
                 if label.is_empty() {
                     label = format!("Session {}", session.id);
                 }
@@ -565,6 +573,18 @@ mod tests {
         assert!(sessions.tabs[1].query.is_empty());
         sessions.select(0);
         assert_eq!(sessions.labels(), ["annual report", "Session 2"]);
+    }
+
+    #[test]
+    fn empty_query_labels_a_similar_session_by_pivot_name() {
+        let mut sessions = SearchSessions::default();
+        sessions.tabs[0].similar_pivot = Some(SimilarPivot::new(
+            9,
+            "风险分析报告.docx".to_owned(),
+            "document".to_owned(),
+            "D:/reports/report.docx".to_owned(),
+        ));
+        assert_eq!(sessions.labels()[0], "相似 · 风险分析报告.docx");
     }
 
     #[test]
