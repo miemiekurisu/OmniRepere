@@ -114,6 +114,14 @@ pub const MSG_SCHEDULE_LIST: u16 = 80;
 pub const MSG_MODEL_STATUS: u16 = 81;
 /// Reply rows for [`Request::ModelStatus`].
 pub const MSG_MODEL_STATUS_REPLY: u16 = 82;
+/// doc §56: list persisted dynamic query definitions.
+pub const MSG_LIST_SMART_COLLECTIONS: u16 = 83;
+/// Reply rows for [`Request::ListSmartCollections`].
+pub const MSG_SMART_COLLECTION_LIST: u16 = 84;
+/// Create/update a dynamic query definition; answers [`Response::Ack`].
+pub const MSG_PUT_SMART_COLLECTION: u16 = 85;
+/// Delete a dynamic query definition; answers [`Response::Ack`].
+pub const MSG_DELETE_SMART_COLLECTION: u16 = 86;
 
 /// Hard cursor ceiling for paged search (§7A.2 bounded queries): deeper
 /// offset pages must be narrowed by filters, not walked blindly.
@@ -583,6 +591,17 @@ pub enum Request {
         title: String,
         description: String,
     },
+    /// doc §56 Smart Collection: persist a live query definition. Re-saving
+    /// the same title updates it atomically.
+    PutSmartCollection {
+        title: String,
+        query: String,
+    },
+    /// List persisted dynamic query definitions.
+    ListSmartCollections,
+    DeleteSmartCollection {
+        id: i64,
+    },
     /// doc §25.2: the member file paths inside one collection, insertion
     /// order. Answers [`Response::CollectionFilesList`].
     ListCollectionFiles {
@@ -838,6 +857,17 @@ pub struct CollectionRefView {
     pub description: String,
 }
 
+/// A dynamic collection is a persisted query definition. Results are always
+/// re-executed, so the view intentionally has no member/result count.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmartCollectionView {
+    pub id: i64,
+    pub title: String,
+    pub query: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Response {
     Pong {
@@ -905,6 +935,10 @@ pub enum Response {
     /// doc §25.2: the id of a freshly created collection.
     CollectionStored {
         id: i64,
+    },
+    /// Bounded dynamic query definitions, newest update first.
+    SmartCollectionList {
+        collections: Vec<SmartCollectionView>,
     },
     /// doc §25.2: the member file paths inside one collection.
     CollectionFilesList {
@@ -1109,6 +1143,18 @@ impl Request {
                 validate_business_text(description)?;
                 Ok(())
             }
+            Request::PutSmartCollection { title, query } => {
+                validate_short_title(title)?;
+                if query.is_empty() {
+                    return Err(RequestValidationError::EmptyQuery);
+                }
+                if query.len() > MAX_QUERY_LEN {
+                    return Err(RequestValidationError::QueryTooLong(query.len()));
+                }
+                Ok(())
+            }
+            Request::ListSmartCollections => Ok(()),
+            Request::DeleteSmartCollection { id } => validate_positive_id(*id),
             Request::ListCollectionFiles { collection_id } => validate_positive_id(*collection_id),
             Request::PutBookmark { title, url, .. } => {
                 if title.is_empty() {
@@ -1477,6 +1523,9 @@ pub fn message_type_of_request(request: &Request) -> u16 {
         Request::RemoveFileFromCollection { .. } => MSG_REMOVE_FILE_FROM_COLLECTION,
         Request::CreateCollection { .. } => MSG_CREATE_COLLECTION,
         Request::ListCollectionFiles { .. } => MSG_LIST_COLLECTION_FILES,
+        Request::PutSmartCollection { .. } => MSG_PUT_SMART_COLLECTION,
+        Request::ListSmartCollections => MSG_LIST_SMART_COLLECTIONS,
+        Request::DeleteSmartCollection { .. } => MSG_DELETE_SMART_COLLECTION,
         Request::PutBookmark { .. } => MSG_PUT_BOOKMARK,
         Request::DeleteBookmark { .. } => MSG_DELETE_BOOKMARK,
         Request::AddRoot { .. } => MSG_ADD_ROOT,
@@ -1532,6 +1581,7 @@ pub fn message_type_of_response(response: &Response) -> u16 {
         Response::FileCollections { .. } => MSG_FILE_COLLECTIONS_LIST,
         Response::CollectionStored { .. } => MSG_COLLECTION_STORED,
         Response::CollectionFilesList { .. } => MSG_COLLECTION_FILES_LIST,
+        Response::SmartCollectionList { .. } => MSG_SMART_COLLECTION_LIST,
         Response::ScheduleList { .. } => MSG_SCHEDULE_LIST,
         Response::Error { .. } => MSG_ERROR,
         Response::Ack { .. } => MSG_ACK,
@@ -1572,6 +1622,9 @@ pub fn expected_response_type(request: &Request) -> u16 {
         Request::RemoveFileFromCollection { .. } => MSG_ACK,
         Request::CreateCollection { .. } => MSG_COLLECTION_STORED,
         Request::ListCollectionFiles { .. } => MSG_COLLECTION_FILES_LIST,
+        Request::PutSmartCollection { .. } => MSG_ACK,
+        Request::ListSmartCollections => MSG_SMART_COLLECTION_LIST,
+        Request::DeleteSmartCollection { .. } => MSG_ACK,
         Request::PutBookmark { .. } => MSG_ACK,
         Request::DeleteBookmark { .. } => MSG_ACK,
         Request::AddRoot { .. } => MSG_ACK,
@@ -2470,6 +2523,72 @@ mod tests {
             Request::ListCollectionFiles { collection_id: 1 }
                 .validate()
                 .is_ok()
+        );
+        assert!(matches!(
+            Request::PutSmartCollection {
+                title: String::new(),
+                query: "q".into(),
+            }
+            .validate(),
+            Err(RequestValidationError::EmptyTitle)
+        ));
+        assert!(matches!(
+            Request::PutSmartCollection {
+                title: "recent".into(),
+                query: String::new(),
+            }
+            .validate(),
+            Err(RequestValidationError::EmptyQuery)
+        ));
+        assert!(matches!(
+            Request::PutSmartCollection {
+                title: "recent".into(),
+                query: "q".repeat(MAX_QUERY_LEN + 1),
+            }
+            .validate(),
+            Err(RequestValidationError::QueryTooLong(_))
+        ));
+        assert!(matches!(
+            Request::DeleteSmartCollection { id: 0 }.validate(),
+            Err(RequestValidationError::InvalidId(0))
+        ));
+        assert!(Request::ListSmartCollections.validate().is_ok());
+        assert!(
+            Request::PutSmartCollection {
+                title: "recent".into(),
+                query: "mtime:>today".into(),
+            }
+            .validate()
+            .is_ok()
+        );
+        for request in [
+            Request::PutSmartCollection {
+                title: "recent".into(),
+                query: "mtime:>today".into(),
+            },
+            Request::ListSmartCollections,
+            Request::DeleteSmartCollection { id: 2 },
+        ] {
+            let bytes = postcard::to_allocvec(&request).unwrap();
+            let back: Request = postcard::from_bytes(&bytes).unwrap();
+            assert_eq!(back, request);
+        }
+        assert_eq!(
+            message_type_of_request(&Request::ListSmartCollections),
+            MSG_LIST_SMART_COLLECTIONS
+        );
+        assert_eq!(
+            message_type_of_response(&Response::SmartCollectionList {
+                collections: Vec::new(),
+            }),
+            MSG_SMART_COLLECTION_LIST
+        );
+        assert_eq!(
+            expected_response_type(&Request::PutSmartCollection {
+                title: "recent".into(),
+                query: "mtime:>today".into(),
+            }),
+            MSG_ACK
         );
         assert!(Request::ListCollections.validate().is_ok());
 

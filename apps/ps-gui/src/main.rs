@@ -607,6 +607,8 @@ enum Pending {
     },
     /// doc §25.2: bounded schedule list for the management window.
     ListSchedule,
+    PutSmartCollection,
+    ListSmartCollections,
     /// doc §25.2: create one schedule row from the window drafts.
     PutSchedule,
     /// doc §25.2: delete one schedule row after the window requests it.
@@ -616,6 +618,9 @@ enum Pending {
     /// doc §25.2: the member file paths inside one collection.
     ListCollectionFiles {
         collection_id: i64,
+    },
+    DeleteSmartCollection {
+        id: i64,
     },
 }
 
@@ -862,6 +867,18 @@ struct App {
     template_values: Vec<(String, String)>,
     /// One-line status for the template row (success / error text).
     template_status: Option<String>,
+    /// Persisted live-query definitions (doc §56 Smart Collection).
+    smart_collections: Vec<ps_ipc::SmartCollectionView>,
+    /// Whether the Smart Collection list request is in flight.
+    smart_collections_loading: bool,
+    /// Whether the save-name prompt is open.
+    smart_open: bool,
+    /// Draft title while the save prompt is open.
+    smart_name_draft: String,
+    /// Selected dynamic-collection id; deletion targets this row.
+    smart_selected: Option<i64>,
+    /// One-line status for the Smart Collection row.
+    smart_status: Option<String>,
     /// Active Find-Similar session (doc §62/§63); `None` = normal results.
     similar: Option<SimilarState>,
     /// Monotonic counter for Find-Similar sessions (starts at 0, so the
@@ -2551,6 +2568,12 @@ impl App {
             template_name_draft: String::new(),
             template_selected: None,
             template_values: Vec::new(),
+            smart_collections: Vec::new(),
+            smart_collections_loading: false,
+            smart_open: false,
+            smart_name_draft: String::new(),
+            smart_selected: None,
+            smart_status: None,
             template_status: None,
             similar: None,
             similar_generation: 0,
@@ -3560,6 +3583,22 @@ impl App {
             (Pending::ListSchedule, Response::ScheduleList { entries }) => {
                 self.schedules = entries;
                 self.schedules_loading = false;
+            }
+            (Pending::ListSmartCollections, Response::SmartCollectionList { collections }) => {
+                self.smart_collections = collections;
+                self.smart_collections_loading = false;
+                self.smart_status = None;
+            }
+            (Pending::PutSmartCollection, Response::Ack { .. }) => {
+                self.smart_status = Some("已保存动态集合".to_owned());
+                self.smart_open = false;
+                self.smart_name_draft.clear();
+                self.send_aux(Pending::ListSmartCollections, Request::ListSmartCollections);
+            }
+            (Pending::DeleteSmartCollection { id }, Response::Ack { .. }) => {
+                self.smart_status = Some(format!("已删除动态集合 #{id}"));
+                self.smart_selected = None;
+                self.send_aux(Pending::ListSmartCollections, Request::ListSmartCollections);
             }
             (Pending::PutSchedule, Response::Ack { .. }) => {
                 self.schedule_creating = false;
@@ -8346,6 +8385,7 @@ impl App {
             );
         }
         self.template_search_bar(ui);
+        self.smart_collection_search_bar(ui);
     }
 
     fn commit_snippet(&mut self) {
@@ -8570,6 +8610,131 @@ impl App {
         if let Err(message) = self.template_store.save(&self.data_dir) {
             self.template_status = Some(format!("保存失败: {message}"));
         }
+    }
+
+    /// Smart Collection row (doc §56): persist the current live query and
+    /// re-execute it later. This is deliberately backend-backed so multiple
+    /// sessions see the same dynamic definitions.
+    fn smart_collection_search_bar(&mut self, ui: &mut egui::Ui) {
+        let save_resp = ui.add(egui::Button::new(if self.smart_open {
+            "✎ 动态"
+        } else {
+            "◈ 动态集合"
+        }));
+        if save_resp.clicked() {
+            self.smart_open = !self.smart_open;
+            if self.smart_open && self.smart_collections.is_empty() {
+                self.refresh_smart_collections();
+            }
+            if self.smart_open {
+                self.smart_name_draft = self.query_draft.trim().to_owned();
+            }
+        }
+        if self.smart_open {
+            let edit = egui::TextEdit::singleline(&mut self.smart_name_draft)
+                .hint_text("动态集合名称")
+                .desired_width(ui.available_width().clamp(120.0, 320.0));
+            let name_resp = ui.add(edit);
+            if name_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                self.commit_smart_collection();
+            }
+            if ui.button("保存").clicked() {
+                self.commit_smart_collection();
+            }
+            if ui.button("取消").clicked() {
+                self.smart_open = false;
+            }
+        }
+        ui.separator();
+        let selected = self
+            .smart_collections
+            .iter()
+            .find(|collection| Some(collection.id) == self.smart_selected)
+            .cloned();
+        let combo = egui::ComboBox::from_id_salt("smart-collections")
+            .selected_text(
+                selected.map_or_else(|| "动态集合".to_owned(), |collection| collection.title),
+            )
+            .width(150.0);
+        combo.show_ui(ui, |ui| {
+            if self.smart_collections_loading && self.smart_collections.is_empty() {
+                ui.label("（加载中…）");
+            } else if self.smart_collections.is_empty() {
+                ui.label("（暂无动态集合）");
+            }
+            for collection in self.smart_collections.clone() {
+                if ui
+                    .selectable_label(
+                        self.smart_selected == Some(collection.id),
+                        &collection.title,
+                    )
+                    .clicked()
+                {
+                    self.smart_selected = Some(collection.id);
+                    self.smart_status = Some(format!("已选择「{}」", collection.title));
+                }
+            }
+        });
+        if self.smart_selected.is_some() && ui.button("执行").clicked() {
+            self.execute_smart_collection();
+        }
+        if self.smart_selected.is_some()
+            && ui.button("删除").clicked()
+            && let Some(id) = self.smart_selected
+        {
+            self.send_aux(
+                Pending::DeleteSmartCollection { id },
+                Request::DeleteSmartCollection { id },
+            );
+        }
+        if let Some(status) = &self.smart_status {
+            ui.label(
+                egui::RichText::new(status)
+                    .size(11.0)
+                    .color(ui.visuals().weak_text_color()),
+            );
+        }
+    }
+
+    fn refresh_smart_collections(&mut self) {
+        if !self.smart_collections_loading {
+            self.smart_collections_loading =
+                self.send_aux(Pending::ListSmartCollections, Request::ListSmartCollections);
+        }
+    }
+
+    fn commit_smart_collection(&mut self) {
+        let title = self.smart_name_draft.trim().to_owned();
+        let query = self.query_draft.trim().to_owned();
+        if title.is_empty() || query.is_empty() {
+            self.smart_status = Some("名称和查询不能为空".to_owned());
+            return;
+        }
+        self.send_aux(
+            Pending::PutSmartCollection,
+            Request::PutSmartCollection { title, query },
+        );
+    }
+
+    fn execute_smart_collection(&mut self) {
+        let Some(id) = self.smart_selected else {
+            self.smart_status = Some("未选择动态集合".to_owned());
+            return;
+        };
+        let Some(collection) = self
+            .smart_collections
+            .iter()
+            .find(|collection| collection.id == id)
+            .cloned()
+        else {
+            self.smart_status = Some("动态集合不存在".to_owned());
+            return;
+        };
+        self.query_draft = collection.query;
+        self.set_meta_filter(filters::MetaFilter::default());
+        self.mark_search_dirty(false);
+        self.focus_search = true;
+        self.smart_status = Some(format!("已执行「{}」", collection.title));
     }
 
     fn commit_saved_search(&mut self) {

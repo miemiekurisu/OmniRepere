@@ -170,6 +170,9 @@ fn handler_single(request: Request) -> ps_ipc::Response {
         | Request::AddFileToCollection { .. }
         | Request::RemoveFileFromCollection { .. }
         | Request::CreateCollection { .. }
+        | Request::PutSmartCollection { .. }
+        | Request::ListSmartCollections
+        | Request::DeleteSmartCollection { .. }
         | Request::ListCollectionFiles { .. }
         | Request::PutBookmark { .. }
         | Request::DeleteBookmark { .. }
@@ -189,13 +192,19 @@ fn handler_single(request: Request) -> ps_ipc::Response {
         | Request::SimilarTo { .. }
         | Request::PhotoSimilar { .. }
         | Request::VideoSimilar { .. }
+        | Request::StreamSearchOptions { .. }
         | Request::PhotoDupes { .. }
         | Request::PhotoPreview { .. }
         | Request::PhotoMetadataSearch { .. }
         | Request::SearchFiltered { .. }
+        | Request::SearchFilteredOptions { .. }
         | Request::BackupBusiness { .. }
         | Request::RestoreBusiness { .. }
         | Request::ContentGroup { .. }
+        | Request::ClearPreviewCache
+        | Request::ClearNotes
+        | Request::ClearBookmarks
+        | Request::ModelStatus
         | Request::HierarchyDirs { .. }
         | Request::IndexStatus => ps_ipc::Response::Error {
             message: String::from("unsupported for bench"),

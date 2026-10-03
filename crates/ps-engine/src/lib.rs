@@ -4846,6 +4846,43 @@ impl Engine {
             .collect())
     }
 
+    /// Dynamic collection definitions (doc §56). Opening one executes its
+    /// stored query/filter through the existing search machinery, so this is
+    /// a definition list only — never a result snapshot.
+    fn list_smart_collections(&self) -> Result<Vec<ps_ipc::SmartCollectionView>, String> {
+        let store =
+            ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
+        let rows = store.list_smart_collections().map_err(|e| e.to_string())?;
+        Ok(rows
+            .into_iter()
+            .map(|row| ps_ipc::SmartCollectionView {
+                id: row.id,
+                title: row.title,
+                query: row.query,
+                created_at_ms: row.created_at_ms,
+                updated_at_ms: row.updated_at_ms,
+            })
+            .collect())
+    }
+
+    fn put_smart_collection(&self, title: &str, query: &str) -> Result<i64, String> {
+        let _guard = self.business_guard();
+        let mut store =
+            ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
+        store
+            .put_smart_collection(title, query)
+            .map_err(|e| e.to_string())
+    }
+
+    fn delete_smart_collection(&self, collection_id: i64) -> Result<bool, String> {
+        let _guard = self.business_guard();
+        let store =
+            ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
+        store
+            .delete_smart_collection(collection_id)
+            .map_err(|e| e.to_string())
+    }
+
     /// The collections that reference `path` (doc §25.2 "哪个收藏里有这个
     /// 文件").
     fn file_collections(&self, path: &str) -> Result<Vec<ps_ipc::CollectionRefView>, String> {
@@ -6534,6 +6571,27 @@ impl Engine {
                     Err(e) => Response::Error { message: e },
                 }
             }
+            Request::PutSmartCollection { title, query } => {
+                match self.put_smart_collection(&title, &query) {
+                    Ok(id) => Response::Ack {
+                        message: format!("smart collection {id} stored"),
+                    },
+                    Err(e) => Response::Error { message: e },
+                }
+            }
+            Request::ListSmartCollections => match self.list_smart_collections() {
+                Ok(collections) => Response::SmartCollectionList { collections },
+                Err(e) => Response::Error { message: e },
+            },
+            Request::DeleteSmartCollection { id } => match self.delete_smart_collection(id) {
+                Ok(true) => Response::Ack {
+                    message: format!("smart collection {id} deleted"),
+                },
+                Ok(false) => Response::Error {
+                    message: format!("smart collection {id} not found"),
+                },
+                Err(e) => Response::Error { message: e },
+            },
             Request::PutBookmark { title, url, note } => {
                 match self.put_bookmark(&title, &url, &note) {
                     Ok(id) => Response::NoteStored { id },
@@ -8505,6 +8563,46 @@ mod tests {
             Response::Error { message } => assert!(message.contains("not in collection")),
             other => panic!("remove of absent binding must Error: {other:?}"),
         }
+    }
+
+    #[test]
+    fn smart_collection_definitions_create_update_and_delete() {
+        let engine = make_engine("smart-collection-flow");
+        let Response::SmartCollectionList { collections: empty } =
+            engine.handle(Request::ListSmartCollections)
+        else {
+            panic!("empty smart list must answer SmartCollectionList");
+        };
+        assert!(empty.is_empty());
+
+        assert!(
+            message_of(engine.handle(Request::PutSmartCollection {
+                title: "recent".into(),
+                query: "mtime:>today".into(),
+            }))
+            .contains("smart collection 1 stored")
+        );
+        let updated_message = message_of(engine.handle(Request::PutSmartCollection {
+            title: "recent".into(),
+            query: "kind:image".into(),
+        }));
+        assert_eq!(updated_message, "smart collection 1 stored");
+        let Response::SmartCollectionList { collections } =
+            engine.handle(Request::ListSmartCollections)
+        else {
+            panic!("populated smart list must answer SmartCollectionList");
+        };
+        assert_eq!(collections.len(), 1);
+        assert_eq!(collections[0].query, "kind:image");
+        assert!(
+            message_of(engine.handle(Request::DeleteSmartCollection { id: 1 })).contains("deleted")
+        );
+        let Response::SmartCollectionList { collections } =
+            engine.handle(Request::ListSmartCollections)
+        else {
+            panic!("remaining smart list must answer SmartCollectionList");
+        };
+        assert!(collections.is_empty());
     }
 
     #[test]

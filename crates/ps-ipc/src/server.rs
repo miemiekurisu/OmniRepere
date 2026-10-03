@@ -425,6 +425,15 @@ mod tests {
             },
             Request::CreateCollection { .. } => Response::CollectionStored { id: 1 },
             Request::ListCollectionFiles { .. } => Response::CollectionFilesList { files: vec![] },
+            Request::PutSmartCollection { title, query } => Response::Ack {
+                message: format!("mock stored smart collection {title}: {query}"),
+            },
+            Request::ListSmartCollections => Response::SmartCollectionList {
+                collections: vec![],
+            },
+            Request::DeleteSmartCollection { id } => Response::Ack {
+                message: format!("mock deleted smart collection {id}"),
+            },
             Request::ListSchedule => Response::ScheduleList { entries: vec![] },
             Request::Shutdown => Response::Bye,
             Request::UpdateNote { .. }
