@@ -937,6 +937,9 @@ struct App {
     /// Full Search results view: `true` = rules grid (doc §23.2), `false` =
     /// the default list. Launcher always stays in list view.
     gallery: bool,
+    /// Full Search metadata table view (doc §57.2); Gallery wins if both
+    /// persisted flags are somehow true.
+    details: bool,
     /// Gallery columns of the last painted grid (doc §23.2); 0 while the list
     /// view is active. Published on the smoke band so the harness can verify
     /// grid navigation steps one cell per Right/Left and one row per Down/Up.
@@ -2552,6 +2555,7 @@ impl App {
             pending_add_to_new: None,
             zq_selected: None,
             gallery: false,
+            details: false,
             gallery_cols: 0,
             smoke_zones: HashMap::new(),
             sort_popup_open: false,
@@ -2591,6 +2595,7 @@ impl App {
         // Restore persisted Full Search view state (doc §43.1): view mode
         // and the last issued query. Smoke runs stay deterministic.
         app.gallery = app.window_state.gallery;
+        app.details = app.window_state.details && !app.gallery;
         let has_restored_session = app
             .search_sessions
             .tabs
@@ -2610,6 +2615,7 @@ impl App {
             app.filter_size_max_mb = session.filter_size_max_mb;
             app.sort_mode = session.sort_mode;
             app.gallery = session.gallery;
+            app.details = session.details && !session.gallery;
             app.last_selection = session.selected_id;
         }
         app.refresh_network();
@@ -2852,6 +2858,7 @@ impl App {
         session.filter_size_max_mb = self.filter_size_max_mb.clone();
         session.sort_mode = self.sort_mode;
         session.gallery = self.gallery;
+        session.details = self.details;
         session.selected_id = self.runner.selected_id();
         session.similar_pivot = self.similar.as_ref().map(|similar| similar.source.clone());
     }
@@ -2867,6 +2874,7 @@ impl App {
         self.filter_size_max_mb = session.filter_size_max_mb;
         self.sort_mode = session.sort_mode;
         self.gallery = session.gallery;
+        self.details = session.details && !session.gallery;
         self.issued_query.clear();
         self.clear_results();
         self.last_selection = session.selected_id;
@@ -2884,6 +2892,19 @@ impl App {
         self.capture_search_session();
         self.search_sessions.select(index);
         self.apply_search_session();
+    }
+
+    /// Switches among the three Full Search views. The window-level flags are
+    /// kept mutually exclusive here so legacy Gallery persisted state and a
+    /// future legacy Details flag cannot both claim the results column.
+    fn set_result_view(&mut self, gallery: bool, details: bool) {
+        self.gallery = gallery;
+        self.details = details && !gallery;
+        let gallery_changed = self.window_state.set_gallery(gallery);
+        let details_changed = self.window_state.set_details(self.details);
+        self.window_state_dirty |= gallery_changed || details_changed;
+        self.scroll_target_row = None;
+        self.egui_ctx.request_repaint();
     }
 
     fn new_search_session(&mut self) {
@@ -2997,7 +3018,7 @@ impl App {
         if self.sort_mode == query::SortMode::Relevance || self.runner.is_empty() {
             return;
         }
-        if self.sort_mode.needs_metadata() {
+        if self.sort_mode.needs_metadata() || self.details {
             let hits: Vec<(u64, String)> = self
                 .runner
                 .hits()
@@ -4062,9 +4083,13 @@ impl App {
         self.flush_window_state(false);
         // Sort metadata (doc §16): completed background stats re-sort the
         // visible window, but never while the user is interacting (frozen).
-        if self.sort_mode.needs_metadata() && !self.runner.frozen() {
+        if (self.sort_mode.needs_metadata() || self.details) && !self.runner.frozen() {
             if !self.sortmeta.drain().is_empty() {
-                self.resort_results();
+                if self.sort_mode.needs_metadata() {
+                    self.resort_results();
+                } else {
+                    self.egui_ctx.request_repaint();
+                }
             }
         } else {
             let _ = self.sortmeta.drain();
@@ -7615,9 +7640,78 @@ impl App {
             });
             return;
         }
-        let row_h = views::row_height();
-        self.visible_rows_budget = (ui.available_height() / row_h).ceil().max(1.0) as usize;
-        self.results_rows(ui);
+        if self.details {
+            self.details_table(ui);
+        } else {
+            let row_h = views::row_height();
+            self.visible_rows_budget = (ui.available_height() / row_h).ceil().max(1.0) as usize;
+            self.results_rows(ui);
+        }
+    }
+
+    /// Full Search Details/Table (doc §57.2): a sticky metadata header plus
+    /// virtualized fixed-height rows. Actions are collected and replayed after
+    /// the ScrollArea closes, matching the list/gallery state machine.
+    fn details_table(&mut self, ui: &mut egui::Ui) {
+        if self.runner.is_empty() {
+            return;
+        }
+        views::table_header(ui);
+        let selected = self.runner.selected_index();
+        let hits = self.runner.hits();
+        let mut actions: Vec<(usize, views::RowAction)> = Vec::new();
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show_rows(ui, views::TABLE_ROW_HEIGHT, hits.len(), |ui, row_range| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for index in row_range {
+                    let Some(hit) = hits.get(index) else {
+                        continue;
+                    };
+                    let meta = self.sortmeta.get(hit.object_id);
+                    let stale = query::indexed_file_is_stale(hit, meta);
+                    let outcome = views::table_row(ui, hit, meta, selected == Some(index), stale);
+                    if let Some(action) = outcome.action {
+                        actions.push((index, action));
+                    }
+                }
+            });
+        for (index, action) in actions {
+            match action {
+                views::RowAction::Select => {
+                    self.active.note_click();
+                    self.runner.select_index(index);
+                    self.selected_child = None;
+                    self.egui_ctx.request_repaint();
+                }
+                views::RowAction::Open => {
+                    self.active.note_click();
+                    self.runner.select_index(index);
+                    self.selected_child = None;
+                    if let Some((path, name)) = self.row_target(index, None) {
+                        self.open_target(&path, &name);
+                    }
+                }
+                views::RowAction::Context => {
+                    if let Some(hit) = self.runner.hits().get(index) {
+                        let origin = ui.ctx().pointer_hover_pos().unwrap_or(self.menu_pos);
+                        self.open_menu_at(origin, Some(hit.path.clone()), Some(hit.name.clone()));
+                    }
+                }
+                views::RowAction::DragOut => {
+                    if let Some(path) = self.runner.hits().get(index).map(|hit| hit.path.clone()) {
+                        #[cfg(windows)]
+                        self.drag_out_row(ui, &path);
+                        #[cfg(not(windows))]
+                        Self::end_drag_out(ui.ctx());
+                    }
+                }
+                views::RowAction::ChildOpen
+                | views::RowAction::ToggleGroup
+                | views::RowAction::ChildSelect
+                | views::RowAction::ChildContext => {}
+            }
+        }
     }
 
     /// Renders the Find-Similar session (doc §62/§63): a breadcrumb line
@@ -7887,23 +7981,20 @@ impl App {
                             self.record_zone("sort", sort_response.response.rect);
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let details = ui.selectable_label(self.details, "表格");
                             let list = ui.selectable_label(!self.gallery, "列表");
                             let gallery = ui.selectable_label(self.gallery, "画廊");
+                            self.record_zone("tab", details.rect);
                             self.record_zone("list", list.rect);
                             self.record_zone("gal", gallery.rect);
                             if gallery.clicked() {
-                                self.gallery = true;
-                                let changed = self.window_state.set_gallery(true);
-                                self.window_state_dirty |= changed;
-                                self.scroll_target_row = None;
-                                self.egui_ctx.request_repaint();
+                                self.set_result_view(true, false);
                             }
                             if list.clicked() {
-                                self.gallery = false;
-                                let changed = self.window_state.set_gallery(false);
-                                self.window_state_dirty |= changed;
-                                self.scroll_target_row = None;
-                                self.egui_ctx.request_repaint();
+                                self.set_result_view(false, false);
+                            }
+                            if details.clicked() {
+                                self.set_result_view(false, true);
                             }
                         });
                     });
@@ -7913,6 +8004,8 @@ impl App {
                     } else if !self.runner.query().is_empty() && !self.runner.is_empty() {
                         if self.gallery {
                             self.gallery_rows(ui);
+                        } else if self.details {
+                            self.details_table(ui);
                         } else {
                             self.visible_rows_budget = (ui.available_height() / views::row_height())
                                 .ceil()

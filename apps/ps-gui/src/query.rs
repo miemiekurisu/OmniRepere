@@ -283,6 +283,28 @@ pub struct HitSortMeta {
     pub size: Option<u64>,
 }
 
+/// Compares live filesystem metadata with the indexed file snapshot.
+/// Missing live metadata means deleted/offline; a different mtime or size
+/// means changed since indexing. Unknown indexed metadata stays honest as
+/// "not provably stale" so an older daemon cannot create false warnings.
+#[must_use]
+pub fn indexed_file_is_stale(hit: &SearchHit, live: Option<HitSortMeta>) -> bool {
+    if hit.kind != "file" {
+        return false;
+    }
+    let Some(live) = live else {
+        return hit.indexed_mtime_ms.is_some() || hit.indexed_size.is_some();
+    };
+    match (hit.indexed_mtime_ms, hit.indexed_size) {
+        (Some(indexed_mtime), _) if live.mtime_ms.is_some_and(|mtime| mtime != indexed_mtime) => {
+            true
+        }
+        (_, Some(indexed_size)) if live.size.is_some_and(|size| size != indexed_size) => true,
+        (Some(_), _) if live.mtime_ms.is_none() && live.size.is_none() => true,
+        _ => false,
+    }
+}
+
 /// `None` (missing) orders after `Some`, so fields that could not be read
 /// (offline NAS, deleted file) never jump ahead of known values.
 fn cmp_opt_desc(a: Option<u64>, b: Option<u64>) -> std::cmp::Ordering {
@@ -537,6 +559,37 @@ mod tests {
             created_ms: Some(created),
             size: Some(size),
         }
+    }
+
+    #[test]
+    fn indexed_file_staleness_covers_missing_changed_and_unknown() {
+        let mut indexed = hit(1, 1.0);
+        indexed.indexed_mtime_ms = Some(100);
+        indexed.indexed_size = Some(20);
+        assert!(!indexed_file_is_stale(&indexed, Some(meta(100, 1, 20))));
+        assert!(indexed_file_is_stale(
+            &indexed,
+            Some(HitSortMeta {
+                mtime_ms: None,
+                created_ms: None,
+                size: None,
+            })
+        ));
+        assert!(indexed_file_is_stale(&indexed, Some(meta(101, 1, 20))));
+        assert!(indexed_file_is_stale(
+            &indexed,
+            Some(HitSortMeta {
+                mtime_ms: Some(100),
+                created_ms: None,
+                size: Some(21),
+            })
+        ));
+        indexed.indexed_mtime_ms = None;
+        indexed.indexed_size = None;
+        assert!(!indexed_file_is_stale(&indexed, None));
+        indexed.kind = "note".into();
+        indexed.indexed_mtime_ms = Some(100);
+        assert!(!indexed_file_is_stale(&indexed, None));
     }
 
     #[test]

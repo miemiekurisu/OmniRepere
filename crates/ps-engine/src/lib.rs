@@ -982,6 +982,11 @@ pub(crate) const MAX_ACTIVE_SEARCHES: usize = 256;
 /// cliff (§6 bounded scans).
 pub(crate) const FILE_FILTER_SCAN_ROWS: usize = 100_000;
 
+/// Bounded point lookups used to expose indexed-file snapshots on one
+/// search. The normal GUI window is 200 rows; this leaves margin without
+/// letting a 10k result request turn into a full state scan.
+pub(crate) const SEARCH_HIT_INDEXED_META_LOOKUPS: usize = 512;
+
 /// §7A.2 metadata-filter plan resolved per query: repeated variant values
 /// were already AND-reduced in the resolver; repeated kinds/roots keep OR
 /// semantics.
@@ -3572,14 +3577,39 @@ impl Engine {
         query: &str,
     ) -> Vec<SearchHit> {
         let mut snippet_budget = EVIDENCE_SNIPPET_BUDGET;
+        let mut root_paths: Option<HashMap<String, u64>> = None;
+        let mut indexed_meta_lookups = 0usize;
         merged
             .map(|(object_id, (score, name, path, vector_only, evidence))| {
+                let mut indexed_size = None;
+                let mut indexed_mtime_ms = None;
+                if kind_of(object_id) == "file" {
+                    indexed_meta_lookups += 1;
+                    if indexed_meta_lookups <= SEARCH_HIT_INDEXED_META_LOOKUPS {
+                        if root_paths.is_none() {
+                            root_paths = Some(Self::normalized_root_paths_for_metadata(
+                                &self.business_path,
+                            ));
+                        }
+                        if let Some(record) = Self::indexed_file_record(
+                            self.state.as_ref(),
+                            root_paths.as_ref().unwrap_or(&HashMap::new()),
+                            object_id,
+                            &path,
+                        ) {
+                            indexed_size = Some(record.size);
+                            indexed_mtime_ms = Some(record.mtime_ms);
+                        }
+                    }
+                }
                 let mut hit = SearchHit {
                     object_id,
                     score,
                     kind: kind_of(object_id).to_owned(),
                     name,
                     path,
+                    indexed_size,
+                    indexed_mtime_ms,
                     ..SearchHit::default()
                 };
                 hit.evidence =
@@ -3587,6 +3617,38 @@ impl Engine {
                 hit
             })
             .collect()
+    }
+
+    fn normalized_root_paths_for_metadata(business_path: &std::path::Path) -> HashMap<String, u64> {
+        let Ok(store) = ps_business::BusinessStore::open(business_path) else {
+            return HashMap::new();
+        };
+        store
+            .list_source_roots()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|root| {
+                let root_id = u64::try_from(root.id).ok()?;
+                let path = ps_fs::lexical_normalize(Path::new(&root.path));
+                Some((path.to_string_lossy().into_owned(), root_id))
+            })
+            .collect()
+    }
+
+    fn indexed_file_record(
+        store: &dyn ps_engine_state::EngineStateStore,
+        root_paths: &HashMap<String, u64>,
+        object_id: u64,
+        path: &str,
+    ) -> Option<crate::state::FileRecord> {
+        let normalized = ps_fs::lexical_normalize(std::path::Path::new(path));
+        let root_id = root_paths
+            .iter()
+            .find(|(root_path, _)| normalized.starts_with(std::path::Path::new(root_path.as_str())))
+            .map(|(_, root_id)| *root_id)?;
+        crate::state::state_get(store, root_id, object_id)
+            .ok()
+            .flatten()
     }
 
     /// Builds the bounded wire evidence for one merged hit. `snippet_budget`
@@ -7657,6 +7719,65 @@ mod tests {
     fn make_engine(name: &str) -> Engine {
         let dir = tmp_dir("ps-engine", name);
         Engine::open(&dir).expect("engine opens")
+    }
+
+    #[test]
+    fn indexed_search_hits_carry_the_file_snapshot() {
+        let engine = make_engine("indexed-hit-metadata");
+        let corpus = tmp_dir("ps-engine", "indexed-hit-metadata-corpus");
+        std::fs::create_dir_all(&corpus).expect("corpus dir");
+        let file = corpus.join("snapshot.txt");
+        std::fs::write(&file, b"snapshot probe").expect("write");
+        match engine.handle(Request::AddRoot {
+            root: corpus.to_string_lossy().into_owned(),
+            label: "stale".into(),
+        }) {
+            Response::Ack { .. } => {}
+            other => panic!("add root failed: {other:?}"),
+        }
+        match engine.handle(Request::ScanRoot {
+            root: corpus.to_string_lossy().into_owned(),
+        }) {
+            Response::ScanDone { files: 1, .. } => {}
+            other => panic!("scan failed: {other:?}"),
+        }
+        let search = |engine: &Engine| match engine.handle(Request::Search {
+            query: "snapshot".into(),
+            top_k: 1,
+        }) {
+            Response::SearchFound { hits, .. } => hits.into_iter().next(),
+            other => panic!("search failed: {other:?}"),
+        };
+        let root_id = {
+            let store = ps_business::BusinessStore::open(&engine.business_path)
+                .expect("business store opens");
+            u64::try_from(store.list_source_roots().expect("roots")[0].id)
+                .expect("root id fits u64")
+        };
+        let object_id = path_object_id(&file);
+        let snapshot = crate::state::FileRecord {
+            size: "snapshot probe".len() as u64,
+            mtime_ms: 1_745_000_000_000,
+            ..crate::state::FileRecord::ZERO
+        };
+        engine
+            .state
+            .put_batch(&[(
+                crate::state::file_key(root_id, object_id),
+                snapshot.encode().to_vec(),
+            )])
+            .expect("seed indexed metadata");
+        std::fs::write(&file, b"snapshot probe changed size").expect("grow file");
+        let indexed_hit = search(&engine).expect("indexed metadata projects");
+        assert_eq!(
+            indexed_hit.indexed_size,
+            Some("snapshot probe".len() as u64)
+        );
+        assert_eq!(indexed_hit.indexed_mtime_ms, Some(1_745_000_000_000));
+
+        let stale_hit = search(&engine).expect("old indexed row still resolves");
+        assert_eq!(stale_hit.indexed_size, Some("snapshot probe".len() as u64));
+        assert_eq!(stale_hit.indexed_mtime_ms, Some(1_745_000_000_000));
     }
 
     fn put_content_group_for_fold(

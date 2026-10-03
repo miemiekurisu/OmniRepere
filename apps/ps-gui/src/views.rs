@@ -636,6 +636,176 @@ pub fn result_row(
     }
     RowOutcome::idle(response.hovered())
 }
+
+/// Width of a Details/Table result row.
+pub const TABLE_ROW_HEIGHT: f32 = 28.0;
+/// Height of the sticky Details/Table header.
+pub const TABLE_HEADER_HEIGHT: f32 = 30.0;
+
+/// Fixed column layout for one Details/Table width. Names stay dominant;
+/// compact metadata columns prevent a long path from hiding modified time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableColumns {
+    pub name: egui::Rect,
+    pub kind: egui::Rect,
+    pub modified: egui::Rect,
+    pub size: egui::Rect,
+    pub path: egui::Rect,
+}
+
+impl TableColumns {
+    #[must_use]
+    pub fn for_width(x0: f32, width: f32) -> Self {
+        // A GUI width is normally finite, but a hostile/numeric edge input
+        // must not create infinite cell geometry (AGENTS.md §6.4).
+        let width = if width.is_finite() {
+            width.clamp(520.0, 100_000.0)
+        } else {
+            520.0
+        };
+        let kind_w = 68.0;
+        let modified_w = 116.0;
+        let size_w = 64.0;
+        let name_w = (width * 0.32).clamp(120.0, 260.0);
+        let path_w = (width - name_w - kind_w - modified_w - size_w).max(120.0);
+        let mut x = x0;
+        let mut column = |w: f32| {
+            let rect = egui::Rect::from_x_y_ranges(x..=(x + w), 0.0..=0.0);
+            x += w;
+            rect
+        };
+        let name = column(name_w);
+        let kind = column(kind_w);
+        let modified = column(modified_w);
+        let size = column(size_w);
+        let path = column(path_w);
+        Self {
+            name,
+            kind,
+            modified,
+            size,
+            path,
+        }
+    }
+}
+
+/// Local time for the Details/Table modified column.
+#[must_use]
+pub fn format_table_time(epoch_ms: Option<u64>) -> String {
+    epoch_ms
+        .and_then(|value| i64::try_from(value).ok())
+        .map(format_datetime_ms)
+        .unwrap_or_else(|| "—".to_owned())
+}
+
+/// Draws the sticky Details/Table header. Sorting remains owned by the shared
+/// SortMode control so there is only one query ordering authority.
+pub fn table_header(ui: &mut egui::Ui) {
+    let width = ui.available_width();
+    let (rect, _response) =
+        ui.allocate_exact_size(egui::vec2(width, TABLE_HEADER_HEIGHT), egui::Sense::hover());
+    ui.painter().rect_filled(
+        rect,
+        egui::CornerRadius::same(6),
+        ui.visuals().faint_bg_color,
+    );
+    paint_table_columns(
+        ui,
+        rect,
+        &TableColumns::for_width(rect.left(), rect.width()),
+        ["名称", "类型", "修改时间", "大小", "路径"],
+    );
+}
+
+fn paint_table_columns(ui: &egui::Ui, rect: egui::Rect, columns: &TableColumns, values: [&str; 5]) {
+    let rects = [
+        columns.name,
+        columns.kind,
+        columns.modified,
+        columns.size,
+        columns.path,
+    ];
+    for (column, value) in rects.iter().zip(values) {
+        let cell = egui::Rect::from_x_y_ranges(
+            column.x_range(),
+            (rect.top() + 4.0)..=(rect.bottom() - 4.0),
+        );
+        ui.painter().with_clip_rect(cell).text(
+            cell.left_top(),
+            egui::Align2::LEFT_TOP,
+            value,
+            egui::FontId::proportional(11.5),
+            ui.visuals().weak_text_color(),
+        );
+    }
+}
+
+/// Draws one fixed-height Details/Table row. No thumbnails are decoded: this
+/// view is explicitly for scanning metadata across many results.
+pub fn table_row(
+    ui: &mut egui::Ui,
+    hit: &SearchHit,
+    meta: Option<crate::query::HitSortMeta>,
+    selected: bool,
+    stale: bool,
+) -> RowOutcome {
+    let width = ui.available_width();
+    let (rect, _response) =
+        ui.allocate_exact_size(egui::vec2(width, TABLE_ROW_HEIGHT), egui::Sense::hover());
+    let painter = ui.painter();
+    if selected {
+        painter.rect_filled(
+            rect,
+            egui::CornerRadius::same(4),
+            crate::theme::active_fill(ui.visuals()),
+        );
+    } else if ui.rect_contains_pointer(rect) {
+        painter.rect_filled(
+            rect,
+            egui::CornerRadius::same(4),
+            crate::theme::hover_fill(ui.visuals()),
+        );
+    }
+    let modified = format_table_time(meta.and_then(|meta| meta.mtime_ms));
+    let size = meta
+        .and_then(|meta| meta.size)
+        .map(format_bytes)
+        .unwrap_or_else(|| "—".to_owned());
+    paint_table_columns(
+        ui,
+        rect,
+        &TableColumns::for_width(rect.left(), rect.width()),
+        [
+            hit.name.as_str(),
+            if stale {
+                "⚠ 文件"
+            } else {
+                kind_glyph(&hit.kind, &hit.path)
+            },
+            modified.as_str(),
+            size.as_str(),
+            hit.path.as_str(),
+        ],
+    );
+    let response = ui.interact(
+        rect,
+        ui.id().with(("table-row", hit.object_id)),
+        egui::Sense::click_and_drag(),
+    );
+    if response.secondary_clicked() {
+        return RowOutcome::acting(RowAction::Context);
+    }
+    if response.drag_started() {
+        return RowOutcome::acting(RowAction::DragOut);
+    }
+    if response.double_clicked() {
+        return RowOutcome::acting(RowAction::Open);
+    }
+    if response.clicked() {
+        return RowOutcome::acting(RowAction::Select);
+    }
+    RowOutcome::idle(response.hovered())
+}
 pub fn kind_glyph(kind: &str, path: &str) -> &'static str {
     let ext = extension(path);
     match ext.as_str() {
@@ -1539,6 +1709,33 @@ mod tests {
             let range = visible_range(&offsets, top, height);
             assert!(range.end <= 20, "range {range:?} escaped the plan");
             assert!(!range.is_empty(), "range {range:?} was empty");
+        }
+    }
+
+    #[test]
+    fn table_columns_stay_ordered_and_inside_the_layout_width() {
+        for width in [
+            0.0,
+            -10.0,
+            f32::NAN,
+            f32::INFINITY,
+            520.0,
+            1_200.0,
+            100_000.0,
+        ] {
+            let columns = TableColumns::for_width(12.0, width);
+            let rects = [
+                columns.name,
+                columns.kind,
+                columns.modified,
+                columns.size,
+                columns.path,
+            ];
+            for pair in rects.windows(2) {
+                assert!(pair[0].right() <= pair[1].left());
+            }
+            assert!(rects.iter().all(|rect| rect.left() >= 12.0));
+            assert!(rects.iter().all(|rect| rect.right() <= 12.0 + 100_000.0));
         }
     }
 

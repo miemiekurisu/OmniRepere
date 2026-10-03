@@ -405,6 +405,13 @@ pub struct SearchHit {
     /// 2+ for older clients — ADR-IPC-WIRE-003).
     #[serde(skip)]
     pub evidence: Option<MatchEvidence>,
+    /// File size at indexing time; `None` for non-files and older engines.
+    #[serde(default)]
+    pub indexed_size: Option<u64>,
+    /// File mtime (ms) at indexing time; `None` for non-files and older
+    /// engines. The GUI compares this snapshot with live filesystem stat.
+    #[serde(default)]
+    pub indexed_mtime_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3354,6 +3361,22 @@ mod tests {
         let bytes = postcard::to_allocvec(&req).unwrap();
         let back: Request = postcard::from_bytes(&bytes).unwrap();
         assert_eq!(back, req);
+    }
+
+    #[test]
+    fn indexed_hit_metadata_roundtrips() {
+        let mut hit = SearchHit {
+            object_id: 9,
+            score: 1.0,
+            kind: "file".into(),
+            name: "a.txt".into(),
+            path: "/a.txt".into(),
+            ..SearchHit::default()
+        };
+        hit.indexed_size = Some(42);
+        hit.indexed_mtime_ms = Some(123_456);
+        let bytes = postcard::to_allocvec(&hit).unwrap();
+        assert_eq!(postcard::from_bytes::<SearchHit>(&bytes).unwrap(), hit);
     }
 
     #[test]

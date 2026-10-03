@@ -48,6 +48,7 @@ pub struct SearchSession {
     pub filter_size_max_mb: String,
     pub sort_mode: SortMode,
     pub gallery: bool,
+    pub details: bool,
     pub selected_id: Option<u64>,
     pub similar_pivot: Option<SimilarPivot>,
 }
@@ -66,6 +67,7 @@ impl Default for SearchSession {
             filter_size_max_mb: String::new(),
             sort_mode: SortMode::Relevance,
             gallery: false,
+            details: false,
             selected_id: None,
             similar_pivot: None,
         }
@@ -210,6 +212,8 @@ struct PersistedSession {
     filter_size_max_mb: String,
     sort_mode: String,
     gallery: bool,
+    #[serde(default)]
+    details: bool,
     selected_id: Option<u64>,
     #[serde(default)]
     similar: Option<SimilarPivot>,
@@ -415,6 +419,7 @@ fn session_from_persisted(item: PersistedSession) -> Option<SearchSession> {
         filter_size_max_mb: trim_cap(&item.filter_size_max_mb, MAX_FILTER_DRAFT_CHARS),
         sort_mode,
         gallery: item.gallery,
+        details: item.details,
         selected_id: item.selected_id,
         similar_pivot: item.similar.filter(SimilarPivot::is_valid),
     })
@@ -459,6 +464,7 @@ fn persisted_from_session(session: &SearchSession) -> PersistedSession {
         filter_size_max_mb: trim_cap(&session.filter_size_max_mb, MAX_FILTER_DRAFT_CHARS),
         sort_mode: sort_mode_tag(session.sort_mode).to_owned(),
         gallery: session.gallery,
+        details: session.details,
         selected_id: session.selected_id,
         similar: session.similar_pivot.clone(),
     }
@@ -578,6 +584,7 @@ mod tests {
             filter_size_min_mb: "1".to_owned(),
             sort_mode: SortMode::Modified,
             gallery: true,
+            details: false,
             selected_id: Some(12),
             ..SearchSession::default()
         }
@@ -694,6 +701,21 @@ mod tests {
         assert_eq!(loaded.next_id, 4);
         assert_eq!(loaded.active_index, 0);
         assert_eq!(loaded.tabs[1].meta_filter.extension, "pdf, txt");
+    }
+
+    #[test]
+    fn save_and_load_restores_the_details_view() {
+        let dir = tmp_dir("details-roundtrip");
+        let mut sessions = SearchSessions::default();
+        sessions.tabs[0].pinned = true;
+        sessions.tabs[0].gallery = false;
+        sessions.tabs[0].details = true;
+        SearchSessionStore.save(&dir, &sessions).unwrap();
+        let (loaded, warning) = SearchSessionStore::load(&dir);
+        assert_eq!(warning, None);
+        assert_eq!(loaded.tabs, sessions.tabs);
+        assert!(loaded.tabs[0].details);
+        assert!(!loaded.tabs[0].gallery);
     }
 
     #[test]
