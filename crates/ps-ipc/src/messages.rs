@@ -248,6 +248,16 @@ pub enum SearchFilter {
     /// business-plane collection. Repeats are idempotent and AND with all
     /// other lanes.
     InAnyCollection,
+    /// Source restriction: retain objects with OCR-derived content. Repeats
+    /// are idempotent and AND with all other lanes.
+    HasOcr,
+    /// Source restriction: retain objects with ASR transcript content.
+    /// Repeats are idempotent and AND with all other lanes.
+    HasAsr,
+    /// Source restriction: retain objects with image/video semantic text
+    /// (concept/caption lanes). Repeats are idempotent and AND with all
+    /// other lanes.
+    HasImageSemantic,
 }
 
 /// Engine-known object kinds (display vocabulary of `SearchHit.kind`).
@@ -1383,7 +1393,10 @@ fn validate_search_filters(filters: &[SearchFilter]) -> Result<(), RequestValida
             }
             SearchFilter::HasDuplicates
             | SearchFilter::HasNotes
-            | SearchFilter::InAnyCollection => {}
+            | SearchFilter::InAnyCollection
+            | SearchFilter::HasOcr
+            | SearchFilter::HasAsr
+            | SearchFilter::HasImageSemantic => {}
         }
     }
     if let (Some(start), Some(end)) = (mtime_start, mtime_end)
@@ -3745,6 +3758,19 @@ mod tests {
         assert_eq!(back, plain);
         assert!(back.best_ts_secs.is_none());
         assert!(back.scenes.is_empty());
+    }
+
+    #[test]
+    fn search_filter_source_variants_roundtrip() {
+        let filters = vec![
+            SearchFilter::HasOcr,
+            SearchFilter::HasAsr,
+            SearchFilter::HasImageSemantic,
+        ];
+        let bytes = postcard::to_allocvec(&filters).expect("encode source filters");
+        let back =
+            postcard::from_bytes::<Vec<SearchFilter>>(&bytes).expect("decode source filters");
+        assert_eq!(back, filters);
     }
 
     /// Index of [`Response::SearchFound`] in the enum, mirroring postcard's

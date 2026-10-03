@@ -368,6 +368,11 @@ struct SchemaHolder {
     /// serving without a forced reindex (their OCR text stays labeled
     /// "正文" until the root is reindexed).
     ocr: Option<tantivy::schema::Field>,
+    /// Filter-only source existence tags. Optional for legacy indexes; old
+    /// objects answer "no source" rather than pretending the filter is off.
+    source_ocr: Option<tantivy::schema::Field>,
+    source_asr: Option<tantivy::schema::Field>,
+    source_image_semantic: Option<tantivy::schema::Field>,
     /// Raw full-path term dictionary for directory-prefix filters (doc
     /// §17.1). Optional: pre-`path_raw` indexes open with `None` and a
     /// prefix filter fails loudly ("reindex required") instead of silently
@@ -429,6 +434,10 @@ fn build_schema() -> (Schema, SchemaHolder) {
         .set_stored()
         .set_indexing_options(body_indexing);
     let ocr = builder.add_text_field("ocr", ocr_text);
+    let source_tag = TextOptions::default().set_indexing_options(raw_indexing.clone());
+    let source_ocr = builder.add_text_field("source_ocr", source_tag.clone());
+    let source_asr = builder.add_text_field("source_asr", source_tag.clone());
+    let source_image_semantic = builder.add_text_field("source_image_semantic", source_tag);
     // Raw path term (doc §17.1): the whole path as ONE term, normalized
     // (`normalize_raw_path`) and filter-only — never tokenized, never
     // stored, never queried as a lexical clause. RangeQuery over this
@@ -451,6 +460,9 @@ fn build_schema() -> (Schema, SchemaHolder) {
             section,
             ocr: Some(ocr),
             path_raw: Some(path_raw),
+            source_ocr: Some(source_ocr),
+            source_asr: Some(source_asr),
+            source_image_semantic: Some(source_image_semantic),
         },
     )
 }
@@ -520,6 +532,28 @@ fn ensure_schema_matches(stored: &Schema, holder: &mut SchemaHolder) -> LexicalR
         }
         None => {
             holder.path_raw = None;
+        }
+    }
+    for (slot, name) in [
+        (&mut holder.source_ocr, "source_ocr"),
+        (&mut holder.source_asr, "source_asr"),
+        (&mut holder.source_image_semantic, "source_image_semantic"),
+    ] {
+        let stored_slot = stored
+            .fields()
+            .find(|(_, entry)| entry.name() == name)
+            .map(|(field, _)| field);
+        match stored_slot {
+            Some(field) if Some(field) == *slot => {}
+            Some(field) => {
+                return Err(LexicalError::VersionMismatch(format!(
+                    "stored index schema has `{name}` at an unexpected slot (expected {:?}, got {field:?}) — rebuild/reindex required",
+                    slot
+                )));
+            }
+            None => {
+                *slot = None;
+            }
         }
     }
     Ok(())
@@ -695,6 +729,9 @@ impl SchemaHolder {
                 let f = self.ocr.unwrap_or(self.body);
                 (f, f)
             }
+            LexicalField::SourceOcr
+            | LexicalField::SourceAsr
+            | LexicalField::SourceImageSemantic => (self.body, self.body),
         }
     }
 }
@@ -730,6 +767,12 @@ fn field_clause(
     field: LexicalField,
     tokens: &[String],
 ) -> Option<(Occur, Box<dyn Query>)> {
+    if matches!(
+        field,
+        LexicalField::SourceOcr | LexicalField::SourceAsr | LexicalField::SourceImageSemantic
+    ) {
+        return None;
+    }
     let (word_field, ngram_field) = schema.pair(field);
     let boost = request.boosts.get(&field).copied().unwrap_or(1.0);
     let inner: Box<dyn Query> = match tokens.len() {
@@ -743,6 +786,9 @@ fn field_clause(
                 (Occur::Should, term_query(ngram_field, &tokens[0])),
             ]
                 as Vec<(Occur, Box<dyn Query>)>)),
+            LexicalField::SourceOcr
+            | LexicalField::SourceAsr
+            | LexicalField::SourceImageSemantic => return None,
         },
         _ if request.and_terms && tokens.iter().all(|t| t.is_ascii()) => {
             // A.5.3 AND-of-terms (doc 附录 A.5.3): every token must match
@@ -775,6 +821,9 @@ fn field_clause(
                     ));
                     Box::new(BooleanQuery::new(clauses))
                 }
+                LexicalField::SourceOcr
+                | LexicalField::SourceAsr
+                | LexicalField::SourceImageSemantic => return None,
             }
         }
         _ if has_non_ascii(tokens) => {
@@ -813,6 +862,9 @@ fn field_clause(
                     ]
                         as Vec<(Occur, Box<dyn Query>)>))
                 }
+                LexicalField::SourceOcr
+                | LexicalField::SourceAsr
+                | LexicalField::SourceImageSemantic => return None,
             }
         }
 
@@ -824,6 +876,9 @@ fn field_clause(
             | LexicalField::Body
             | LexicalField::Section
             | LexicalField::Ocr => phrase_query(word_field, tokens),
+            LexicalField::SourceOcr
+            | LexicalField::SourceAsr
+            | LexicalField::SourceImageSemantic => return None,
         },
     };
     Some((
@@ -939,7 +994,27 @@ fn append_filter_clauses(
                 )),
             ));
         } else {
-            let (field, _) = schema.pair(filter.field);
+            let field = match filter.field {
+                LexicalField::SourceOcr => schema.source_ocr.ok_or_else(|| {
+                    LexicalError::VersionMismatch(
+                        "OCR source filter needs the `source_ocr` index field — reindex required"
+                            .into(),
+                    )
+                })?,
+                LexicalField::SourceAsr => schema.source_asr.ok_or_else(|| {
+                    LexicalError::VersionMismatch(
+                        "ASR source filter needs the `source_asr` index field — reindex required"
+                            .into(),
+                    )
+                })?,
+                LexicalField::SourceImageSemantic => schema.source_image_semantic.ok_or_else(|| {
+                    LexicalError::VersionMismatch(
+                        "image semantic source filter needs the `source_image_semantic` index field — reindex required"
+                            .into(),
+                    )
+                })?,
+                field => schema.pair(field).0,
+            };
             root.push((Occur::Must, term_query(field, &filter.value)));
         }
     }
@@ -1049,6 +1124,21 @@ fn build_document(schema: &SchemaHolder, doc_data: &SearchDoc) -> tantivy::Tanti
                 // Old indexes lack the dedicated field: OCR text falls back to
                 // `body`, preserving today's searchability with the generic label.
                 document.add_text(schema.ocr.unwrap_or(schema.body), value);
+            }
+            LexicalField::SourceOcr => {
+                if let Some(field) = schema.source_ocr {
+                    document.add_text(field, value);
+                }
+            }
+            LexicalField::SourceAsr => {
+                if let Some(field) = schema.source_asr {
+                    document.add_text(field, value);
+                }
+            }
+            LexicalField::SourceImageSemantic => {
+                if let Some(field) = schema.source_image_semantic {
+                    document.add_text(field, value);
+                }
             }
         }
     }
@@ -1855,6 +1945,50 @@ mod schema_guard_tests {
         assert_eq!(holder.ocr, None, "old index has no ocr slot");
     }
 
+    #[test]
+    fn pre_source_schema_opens_but_source_filter_requires_reindex() {
+        let pre_source = {
+            let mut builder = SchemaBuilder::default();
+            let word = TextFieldIndexing::default()
+                .set_tokenizer("ps_simple")
+                .set_index_option(IndexRecordOption::WithFreqsAndPositions);
+            let body = TextFieldIndexing::default()
+                .set_tokenizer("ps_body")
+                .set_index_option(IndexRecordOption::WithFreqsAndPositions);
+            let numeric = NumericOptions::default().set_indexed().set_stored();
+            builder.add_u64_field("object_id", numeric.clone());
+            builder.add_u64_field("parent_id", numeric);
+            for name in ["name", "name_n", "path", "path_n", "extension"] {
+                builder.add_text_field(
+                    name,
+                    TextOptions::default().set_indexing_options(word.clone()),
+                );
+            }
+            builder.add_text_field(
+                "body",
+                TextOptions::default().set_indexing_options(body.clone()),
+            );
+            builder.add_text_field("section", TextOptions::default().set_indexing_options(body));
+            builder.build()
+        };
+        let (_, mut holder) = build_schema();
+        ensure_schema_matches(&pre_source, &mut holder).expect("pre-source index stays openable");
+        assert_eq!(holder.source_ocr, None);
+        assert_eq!(holder.source_asr, None);
+        assert_eq!(holder.source_image_semantic, None);
+
+        let fresh_holder = holder;
+        let mut root = Vec::new();
+        let err = append_filter_clauses(
+            &fresh_holder,
+            &mut root,
+            &[FieldFilter::exact(LexicalField::SourceOcr, "1")],
+        )
+        .expect_err("missing source field must reject the filter");
+        assert!(matches!(err, LexicalError::VersionMismatch(_)), "{err}");
+        assert!(err.to_string().contains("reindex"), "{err}");
+    }
+
     /// Content-segment evidence: OCR-derived text reports the "OCR" label,
     /// and the generic "正文" label stays the fallback for other lanes.
     #[test]
@@ -1944,6 +2078,47 @@ mod schema_guard_tests {
             .expect("search")
             .hits;
         assert!(miss.is_empty(), "{miss:?}");
+    }
+
+    #[test]
+    fn source_tag_filters_cut_lexical_results() {
+        let backend = TantivyBackend::open_in_memory().expect("ram backend");
+        for object_id in 1..=3u64 {
+            let mut fields = std::collections::HashMap::new();
+            fields.insert(LexicalField::Name, "media".to_string());
+            fields.insert(LexicalField::Path, format!("D:/media/{object_id}.bin"));
+            let source = match object_id {
+                1 => LexicalField::SourceOcr,
+                2 => LexicalField::SourceAsr,
+                _ => LexicalField::SourceImageSemantic,
+            };
+            fields.insert(source, "1".to_string());
+            backend
+                .apply_batch(&[IndexOp::Upsert(SearchDoc {
+                    object_id: ObjectId(object_id),
+                    parent_object_id: Some(ObjectId(object_id)),
+                    fields,
+                })])
+                .expect("apply tagged doc");
+        }
+        for (source, object_id) in [
+            (LexicalField::SourceOcr, 1),
+            (LexicalField::SourceAsr, 2),
+            (LexicalField::SourceImageSemantic, 3),
+        ] {
+            let hits = backend
+                .search(&LexicalRequest {
+                    query: "media".to_string(),
+                    top_k: 10,
+                    boosts: std::collections::HashMap::new(),
+                    filters: vec![FieldFilter::exact(source, "1")],
+                    and_terms: false,
+                })
+                .expect("source-filtered search")
+                .hits;
+            assert_eq!(hits.len(), 1, "{source:?}: {hits:?}");
+            assert_eq!(hits[0].object_id, ObjectId(object_id), "{source:?}");
+        }
     }
 }
 

@@ -101,7 +101,11 @@ struct LaneSeg {
 enum SegmentOrigin {
     /// OCR-derived text (photo / scanned-PDF): dedicated `ocr` field.
     Ocr,
-    /// Extracted / subtitle / ASR / concept / caption text: `body` field.
+    /// ASR transcript text: `body` field plus `source_asr`.
+    Asr,
+    /// Concept/caption text: `body` field plus `source_image_semantic`.
+    Semantic,
+    /// Extracted / subtitle text: `body` field.
     Text,
 }
 
@@ -135,7 +139,7 @@ fn photo_lane_segments(ocr: &[String], concept: &[String], caption: &[String]) -
         section: String::new(),
         text: text.clone(),
         start_s: None,
-        origin: SegmentOrigin::Text,
+        origin: SegmentOrigin::Semantic,
     }));
     segments
 }
@@ -1369,10 +1373,14 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         }
         if let Some(frame_segs) = frame_segs {
             let take = frame_segs.len().min(VIDEO_VISUAL_SEGS_MAX);
+            if take > 0 {
+                object_fields.insert(LexicalField::SourceImageSemantic, "1".to_owned());
+            }
             for (i, text) in frame_segs.iter().take(take).enumerate() {
                 let mut fields = HashMap::with_capacity(5);
                 fields.extend(object_fields.clone());
                 fields.insert(LexicalField::Body, text.clone());
+                fields.insert(LexicalField::SourceImageSemantic, "1".to_owned());
                 ops.push(IndexOp::Upsert(SearchDoc {
                     object_id: ObjectId(seg_doc_id(
                         object_id,
@@ -1384,6 +1392,15 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             }
         }
         apply_bounded(self.content_backend.as_ref(), &ops, "video visual block")?;
+        apply_bounded(
+            self.object_backend.as_ref(),
+            &[IndexOp::Upsert(SearchDoc {
+                object_id: ObjectId(object_id),
+                parent_object_id: None,
+                fields: object_fields,
+            })],
+            "video object projection",
+        )?;
 
         // pHash identity tail: merge phashes into the existing probe record.
         // No probe record → no tail — parity with the synchronous lane
@@ -2076,7 +2093,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         // Retrieval-only body asset of the OBJECT doc: decoded filename
         // variants. Display (stored `name`) and identity never include it.
         fields.insert(LexicalField::Body, name_variants.join(" "));
-        let object_doc = SearchDoc {
+        let mut object_doc = SearchDoc {
             object_id: ObjectId(plan.object_id),
             parent_object_id: None,
             fields,
@@ -2191,7 +2208,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         let segments = photo_lane_segments(&ocr_segs, &concept_segs, &caption_segs);
                         let out = self.segment_docs_tail(
                             plan,
-                            &object_doc,
+                            &mut object_doc,
                             &mut content_ops,
                             &metadata_record,
                             old_seg_count,
@@ -2257,12 +2274,12 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                             section: String::new(),
                             text: text.clone(),
                             start_s: *start_s,
-                            origin: SegmentOrigin::Text,
+                            origin: SegmentOrigin::Asr,
                         })
                         .collect();
                     let out = self.segment_docs_tail(
                         plan,
-                        &object_doc,
+                        &mut object_doc,
                         &mut content_ops,
                         &metadata_record,
                         old_seg_count,
@@ -2388,7 +2405,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         section: String::new(),
                         text: text.clone(),
                         start_s: None,
-                        origin: SegmentOrigin::Text,
+                        origin: SegmentOrigin::Semantic,
                     }));
                 }
                 if !subtitle_won && let Some(speech) = self.speech_segments(&ext, &plan.path) {
@@ -2397,7 +2414,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         section: String::new(),
                         text: text.clone(),
                         start_s: *start_s,
-                        origin: SegmentOrigin::Text,
+                        origin: SegmentOrigin::Asr,
                     }));
                 }
                 let video_phashes = if deferred {
@@ -2408,7 +2425,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 if engaged {
                     let out = self.segment_docs_tail(
                         plan,
-                        &object_doc,
+                        &mut object_doc,
                         &mut content_ops,
                         &metadata_record,
                         old_seg_count,
@@ -2601,7 +2618,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         }
         let out = self.segment_docs_tail(
             plan,
-            &object_doc,
+            &mut object_doc,
             &mut content_ops,
             &metadata_record,
             old_seg_count,
@@ -2622,7 +2639,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     fn segment_docs_tail(
         &self,
         plan: &PlanUpsert,
-        object_doc: &SearchDoc,
+        object_doc: &mut SearchDoc,
         content_ops: &mut Vec<IndexOp>,
         metadata_record: &impl Fn(u32) -> FileRecord,
         old_seg_count: u64,
@@ -2659,6 +2676,15 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 match segment.origin {
                     SegmentOrigin::Ocr => {
                         seg_fields.insert(LexicalField::Ocr, segment.text.clone());
+                        seg_fields.insert(LexicalField::SourceOcr, "1".to_owned());
+                    }
+                    SegmentOrigin::Asr => {
+                        seg_fields.insert(LexicalField::Body, segment.text.clone());
+                        seg_fields.insert(LexicalField::SourceAsr, "1".to_owned());
+                    }
+                    SegmentOrigin::Semantic => {
+                        seg_fields.insert(LexicalField::Body, segment.text.clone());
+                        seg_fields.insert(LexicalField::SourceImageSemantic, "1".to_owned());
                     }
                     SegmentOrigin::Text => {
                         seg_fields.insert(LexicalField::Body, segment.text.clone());
@@ -2673,6 +2699,29 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     parent_object_id: Some(ObjectId(plan.object_id)),
                     fields: seg_fields,
                 }));
+            }
+            for source in [
+                LexicalField::SourceOcr,
+                LexicalField::SourceAsr,
+                LexicalField::SourceImageSemantic,
+            ] {
+                object_doc.fields.remove(&source);
+            }
+            if segments[..capped].iter().any(|segment| {
+                matches!(
+                    segment.origin,
+                    SegmentOrigin::Ocr | SegmentOrigin::Asr | SegmentOrigin::Semantic
+                )
+            }) {
+                for segment in &segments[..capped] {
+                    let source = match segment.origin {
+                        SegmentOrigin::Ocr => LexicalField::SourceOcr,
+                        SegmentOrigin::Asr => LexicalField::SourceAsr,
+                        SegmentOrigin::Semantic => LexicalField::SourceImageSemantic,
+                        SegmentOrigin::Text => continue,
+                    };
+                    object_doc.fields.insert(source, "1".to_owned());
+                }
             }
             body = Some(
                 segments[..capped]
@@ -3886,7 +3935,7 @@ mod tests {
         object_fields.insert(LexicalField::Path, "D:/p/paper.jpg".to_owned());
         object_fields.insert(LexicalField::Extension, "jpg".to_owned());
         object_fields.insert(LexicalField::Body, String::new());
-        let object_doc = SearchDoc {
+        let mut object_doc = SearchDoc {
             object_id: ObjectId(plan.object_id),
             parent_object_id: None,
             fields: object_fields,
@@ -3915,7 +3964,7 @@ mod tests {
         ];
         let (_, ops, _, _, _, _) = indexer.segment_docs_tail(
             &plan,
-            &object_doc,
+            &mut object_doc,
             &mut content_ops,
             &metadata,
             0,
@@ -3950,6 +3999,130 @@ mod tests {
     }
 
     #[test]
+    fn segment_docs_tail_sets_and_clears_object_source_tags() {
+        let root = tmp_dir("ps-engine", "seg-tail-source-tags");
+        let indexer = make_indexer("seg-tail-source-tags", &root);
+        let plan = PlanUpsert {
+            path: root.join("media.bin"),
+            object_id: 4243,
+            size: 0,
+            mtime_ms: 0,
+            old: None,
+        };
+        let mut object_fields = HashMap::with_capacity(4);
+        object_fields.insert(LexicalField::Name, "media.bin".to_owned());
+        object_fields.insert(LexicalField::Path, "D:/p/media.bin".to_owned());
+        object_fields.insert(LexicalField::Extension, "bin".to_owned());
+        object_fields.insert(LexicalField::Body, String::new());
+        object_fields.insert(LexicalField::SourceOcr, "stale".to_owned());
+        let mut object_doc = SearchDoc {
+            object_id: ObjectId(plan.object_id),
+            parent_object_id: None,
+            fields: object_fields,
+        };
+        let metadata = |seg_count: u32| FileRecord {
+            size: 0,
+            mtime_ms: 0,
+            content_ver: STATE_VERSION,
+            parser_ver: PARSER_VERSION,
+            seg_count,
+        };
+        let segments = vec![
+            LaneSeg {
+                section: String::new(),
+                text: "ocr".to_owned(),
+                start_s: None,
+                origin: SegmentOrigin::Ocr,
+            },
+            LaneSeg {
+                section: String::new(),
+                text: "asr".to_owned(),
+                start_s: Some(1),
+                origin: SegmentOrigin::Asr,
+            },
+            LaneSeg {
+                section: String::new(),
+                text: "semantic".to_owned(),
+                start_s: None,
+                origin: SegmentOrigin::Semantic,
+            },
+            LaneSeg {
+                section: String::new(),
+                text: "text".to_owned(),
+                start_s: None,
+                origin: SegmentOrigin::Text,
+            },
+        ];
+        let (mut updated, ops, _, _, _, _) = indexer.segment_docs_tail(
+            &plan,
+            &mut object_doc,
+            &mut Vec::new(),
+            &metadata,
+            0,
+            &segments,
+            None,
+        );
+        assert_eq!(
+            updated
+                .fields
+                .get(&LexicalField::SourceOcr)
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            updated
+                .fields
+                .get(&LexicalField::SourceAsr)
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            updated
+                .fields
+                .get(&LexicalField::SourceImageSemantic)
+                .map(String::as_str),
+            Some("1")
+        );
+        for op in &ops {
+            let IndexOp::Upsert(segment) = op else {
+                panic!("upsert expected: {op:?}");
+            };
+            let expected = match segment.fields.get(&LexicalField::Ocr) {
+                Some(_) => LexicalField::SourceOcr,
+                None => match segment.fields.get(&LexicalField::Body).map(String::as_str) {
+                    Some("asr") => LexicalField::SourceAsr,
+                    Some("semantic") => LexicalField::SourceImageSemantic,
+                    _ => continue,
+                },
+            };
+            assert_eq!(segment.fields.get(&expected).map(String::as_str), Some("1"));
+        }
+
+        let (updated, ops, _, _, _, _) = indexer.segment_docs_tail(
+            &plan,
+            &mut updated,
+            &mut Vec::new(),
+            &metadata,
+            0,
+            &[LaneSeg {
+                section: String::new(),
+                text: "plain".to_owned(),
+                start_s: None,
+                origin: SegmentOrigin::Text,
+            }],
+            None,
+        );
+        assert_eq!(ops.len(), 1);
+        assert!(!updated.fields.contains_key(&LexicalField::SourceOcr));
+        assert!(!updated.fields.contains_key(&LexicalField::SourceAsr));
+        assert!(
+            !updated
+                .fields
+                .contains_key(&LexicalField::SourceImageSemantic)
+        );
+    }
+
+    #[test]
     fn segment_docs_tail_mints_timeline_block_for_timed_segments() {
         let root = tmp_dir("ps-engine", "seg-tail-timeline");
         let indexer = make_indexer("seg-tail-timeline", &root);
@@ -3965,7 +4138,7 @@ mod tests {
         object_fields.insert(LexicalField::Path, "D:/p/movie.mkv".to_owned());
         object_fields.insert(LexicalField::Extension, "mkv".to_owned());
         object_fields.insert(LexicalField::Body, String::new());
-        let object_doc = SearchDoc {
+        let mut object_doc = SearchDoc {
             object_id: ObjectId(plan.object_id),
             parent_object_id: None,
             fields: object_fields,
@@ -3999,7 +4172,7 @@ mod tests {
         ];
         let (_, ops, _, _, _, timeline) = indexer.segment_docs_tail(
             &plan,
-            &object_doc,
+            &mut object_doc,
             &mut Vec::new(),
             &metadata,
             0,
@@ -4025,7 +4198,7 @@ mod tests {
         }];
         let (_, _, _, _, _, timeline) = indexer.segment_docs_tail(
             &plan,
-            &object_doc,
+            &mut object_doc,
             &mut Vec::new(),
             &metadata,
             0,
@@ -8935,6 +9108,26 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
                 .map(|h| (h.name.as_str(), h.parent))
                 .collect::<Vec<_>>()
         );
+        let object_hits = indexer
+            .object_backend
+            .search(&LexicalRequest {
+                query: "scene".to_owned(),
+                top_k: 10,
+                boosts: HashMap::new(),
+                filters: vec![ps_search::backend::FieldFilter::exact(
+                    LexicalField::SourceImageSemantic,
+                    "1",
+                )],
+                and_terms: false,
+            })
+            .expect("object source search");
+        assert!(
+            object_hits
+                .hits
+                .iter()
+                .any(|hit| hit.object_id == ObjectId(object_id)),
+            "{object_hits:?}"
+        );
         assert!(
             !heavy_pending_exists(&indexer, object_id),
             "completion clears the durable video backlog"
@@ -8982,6 +9175,20 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             .video_heavy_rescan(&off)
             .expect("disengaged lane is a no-op");
         assert_eq!(quiet.frame_errors(), 0, "disengaged lane must not probe");
+        let source_hits = quiet
+            .object_backend
+            .search(&LexicalRequest {
+                query: "lane-off".to_owned(),
+                top_k: 10,
+                boosts: HashMap::new(),
+                filters: vec![ps_search::backend::FieldFilter::exact(
+                    LexicalField::SourceImageSemantic,
+                    "1",
+                )],
+                and_terms: false,
+            })
+            .expect("object source search");
+        assert!(source_hits.hits.is_empty(), "{source_hits:?}");
 
         // Decoder present but the file is corrupt: the probe degrades to an
         // empty sample (counted once) instead of panicking, and the visual

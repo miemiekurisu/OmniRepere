@@ -29,6 +29,10 @@ pub enum LexicalField {
     /// indexed in its own field so evidence can label matches "OCR"
     /// (doc §11.2/§32) instead of the misleading generic "body".
     Ocr,
+    /// Filter-only existence tags (`"1"`); never searched or scored.
+    SourceOcr,
+    SourceAsr,
+    SourceImageSemantic,
 }
 
 #[derive(Debug, Error)]

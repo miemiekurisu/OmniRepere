@@ -599,4 +599,56 @@ mod tests {
         // present → 1.0 + 3 * 0.5 = 2.5, proving the bigram bonus applied.
         assert!((hit.0 - 2.5).abs() < 1e-9, "score {0}", hit.0);
     }
+
+    #[test]
+    fn source_tags_are_exact_filters_and_never_match_query_text() {
+        use crate::backend::FieldFilter;
+
+        let backend = MemoryBackend::open(Path::new("memory")).expect("memory backend");
+        for object_id in 1..=3u64 {
+            let mut fields = HashMap::new();
+            fields.insert(LexicalField::Name, "media".to_owned());
+            fields.insert(LexicalField::Path, format!("D:/media/{object_id}.bin"));
+            let source = match object_id {
+                1 => LexicalField::SourceOcr,
+                2 => LexicalField::SourceAsr,
+                _ => LexicalField::SourceImageSemantic,
+            };
+            fields.insert(source, "1".to_owned());
+            backend
+                .apply_batch(&[IndexOp::Upsert(SearchDoc {
+                    object_id: ObjectId(object_id),
+                    parent_object_id: None,
+                    fields,
+                })])
+                .expect("upsert tagged doc");
+        }
+        for (source, object_id) in [
+            (LexicalField::SourceOcr, 1),
+            (LexicalField::SourceAsr, 2),
+            (LexicalField::SourceImageSemantic, 3),
+        ] {
+            let hits = backend
+                .search(&LexicalRequest {
+                    query: "media".to_owned(),
+                    top_k: 10,
+                    boosts: HashMap::new(),
+                    filters: vec![FieldFilter::exact(source, "1")],
+                    and_terms: false,
+                })
+                .expect("search source filter");
+            assert_eq!(hits.hits.len(), 1, "{source:?}: {hits:?}");
+            assert_eq!(hits.hits[0].object_id, ObjectId(object_id));
+        }
+        let text_hits = backend
+            .search(&LexicalRequest {
+                query: "1".to_owned(),
+                top_k: 10,
+                boosts: HashMap::new(),
+                filters: Vec::new(),
+                and_terms: false,
+            })
+            .expect("query source tag");
+        assert!(text_hits.hits.is_empty(), "{text_hits:?}");
+    }
 }

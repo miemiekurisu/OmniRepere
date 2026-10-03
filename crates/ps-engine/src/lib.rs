@@ -1601,6 +1601,9 @@ fn page_no_from_section(section: &str) -> Option<u32> {
 fn evidence_priority(field: LexicalField) -> u8 {
     match field {
         LexicalField::Ocr => 0,
+        LexicalField::SourceOcr | LexicalField::SourceAsr | LexicalField::SourceImageSemantic => {
+            u8::MAX
+        }
         LexicalField::Body => 0,
         LexicalField::Section => 1,
         LexicalField::Name => 2,
@@ -3540,6 +3543,9 @@ impl Engine {
             LexicalField::Body => ps_ipc::evidence_kind::BODY,
             LexicalField::Section => ps_ipc::evidence_kind::SECTION,
             LexicalField::Ocr => ps_ipc::evidence_kind::OCR,
+            LexicalField::SourceOcr
+            | LexicalField::SourceAsr
+            | LexicalField::SourceImageSemantic => ps_ipc::evidence_kind::SEMANTIC,
         };
         let snippet = if *snippet_budget > 0
             && let Some(snippet_key) = evidence.snippet_key
@@ -3994,7 +4000,10 @@ impl Engine {
             match filter {
                 SearchFilter::Extension(_)
                 | SearchFilter::Kind(_)
-                | SearchFilter::PathPrefix(_) => {}
+                | SearchFilter::PathPrefix(_)
+                | SearchFilter::HasOcr
+                | SearchFilter::HasAsr
+                | SearchFilter::HasImageSemantic => {}
                 SearchFilter::HasDuplicates => {
                     plan.has_duplicates = true;
                 }
@@ -4212,6 +4221,21 @@ impl Engine {
                     // prefix must hold).
                     if !prefix.trim().is_empty() {
                         mapped.push(FieldFilter::path_prefix(prefix.trim()));
+                    }
+                }
+                SearchFilter::HasOcr => {
+                    if seen.insert("source_ocr".to_owned()) {
+                        mapped.push(FieldFilter::exact(LexicalField::SourceOcr, "1"));
+                    }
+                }
+                SearchFilter::HasAsr => {
+                    if seen.insert("source_asr".to_owned()) {
+                        mapped.push(FieldFilter::exact(LexicalField::SourceAsr, "1"));
+                    }
+                }
+                SearchFilter::HasImageSemantic => {
+                    if seen.insert("source_image_semantic".to_owned()) {
+                        mapped.push(FieldFilter::exact(LexicalField::SourceImageSemantic, "1"));
                     }
                 }
                 // Metadata filters are engine-side (resolve_file_filters).
@@ -9073,6 +9097,24 @@ mod tests {
         }));
         assert_eq!(hits.len(), 2, "{hits:?}");
     });
+
+    #[test]
+    fn source_filters_map_once_to_lexical_hard_filters() {
+        let mapped = Engine::extension_filters(&[
+            SearchFilter::HasOcr,
+            SearchFilter::HasOcr,
+            SearchFilter::HasAsr,
+            SearchFilter::HasImageSemantic,
+        ]);
+        assert_eq!(
+            mapped,
+            vec![
+                FieldFilter::exact(LexicalField::SourceOcr, "1"),
+                FieldFilter::exact(LexicalField::SourceAsr, "1"),
+                FieldFilter::exact(LexicalField::SourceImageSemantic, "1"),
+            ]
+        );
+    }
 
     timed_test!(search_filtered_path_prefix_filters_by_directory, 60, {
         // doc §17.1 所在位置: a directory-prefix filter restricts the hit
