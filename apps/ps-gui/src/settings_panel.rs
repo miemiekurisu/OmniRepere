@@ -919,11 +919,7 @@ impl Panel {
                 );
                 super::views::hint_label(ui, &format!("数据目录: {}", self.data_dir), true);
                 super::views::hint_label(ui, &format!("IPC: {}", self.ipc_endpoint), true);
-                if self.daemon_capabilities.is_empty() {
-                    super::views::hint_label(ui, "后台能力: 未知", !self.backend_down);
-                } else {
-                    super::views::hint_label(ui, &daemon_capability_line(&self.daemon_capabilities), true);
-                }
+                super::views::hint_label(ui, &daemon_capability_state_line(&self.daemon_capabilities, self.backend_down), true);
                 if ui.button("立即检测后台").clicked() {
                     probe_backend = true;
                 }
@@ -1517,6 +1513,19 @@ fn daemon_capability_line(capabilities: &[String]) -> String {
     text
 }
 
+/// Distinguishes "not connected yet" from a connected daemon that legitimately
+/// advertised no capabilities; empty is not treated as an unknown failure.
+#[must_use]
+fn daemon_capability_state_line(capabilities: &[String], backend_down: bool) -> String {
+    if backend_down {
+        "后台能力: 后台未连接".to_owned()
+    } else if capabilities.is_empty() {
+        "后台能力: 后台未上报能力列表".to_owned()
+    } else {
+        daemon_capability_line(capabilities)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1537,6 +1546,26 @@ mod tests {
         assert!(line.contains("cap-23"));
         assert!(!line.contains("cap-24"));
         assert!(line.ends_with(", …"));
+    }
+
+    #[test]
+    fn daemon_capability_state_distinguishes_down_and_empty_report() {
+        assert_eq!(
+            daemon_capability_state_line(&[], true),
+            "后台能力: 后台未连接"
+        );
+        assert_eq!(
+            daemon_capability_state_line(&[], false),
+            "后台能力: 后台未上报能力列表"
+        );
+        assert_eq!(
+            daemon_capability_state_line(&["stream".to_owned()], true),
+            "后台能力: 后台未连接"
+        );
+        assert_eq!(
+            daemon_capability_state_line(&["stream".to_owned()], false),
+            "后台能力 (1): stream"
+        );
     }
 
     #[test]
