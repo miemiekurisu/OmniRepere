@@ -676,6 +676,9 @@ struct PreviewItem {
     path: String,
     size: Option<u64>,
     mtime_ms: Option<i64>,
+    /// One-shot selected-row check for indexed files that vanished, moved or
+    /// became unavailable after indexing. This never stats the search path.
+    live_missing: bool,
     /// Match evidence of the selected row (doc §59.2 Matches): the single
     /// best kind + snippet + further-match count carried from the engine.
     evidence: Option<ps_ipc::MatchEvidence>,
@@ -1396,6 +1399,7 @@ fn preview_item_from_hit(hit: &ps_ipc::SearchHit) -> PreviewItem {
                 .ok()
                 .map(|d| d.as_millis() as i64)
         }),
+        live_missing: hit.kind == "file" && meta.is_none(),
         evidence: hit.evidence.clone(),
         duplicates: hit.duplicates,
         score: hit.score,
@@ -1417,6 +1421,17 @@ fn default_note_title(path: &str) -> String {
         path.to_string_lossy().into_owned()
     } else {
         name
+    }
+}
+
+/// Returns the Inspector notice for an indexed file whose live path is no
+/// longer available. Non-file business rows and virtual objects are excluded.
+#[must_use]
+fn stale_file_notice(item: &PreviewItem) -> Option<&'static str> {
+    if item.kind == "file" && item.live_missing {
+        Some("索引记录仍存在；文件可能已删除、移动或离线。")
+    } else {
+        None
     }
 }
 
@@ -8587,6 +8602,13 @@ impl App {
             return;
         };
         ui.add_space(4.0);
+        if let Some(notice) = stale_file_notice(&item) {
+            ui.label(
+                egui::RichText::new(notice)
+                    .size(11.5)
+                    .color(ui.visuals().error_fg_color),
+            );
+        }
         let rows = info_rows(&item);
         for (key, value) in rows {
             ui.horizontal(|ui| {
@@ -10220,9 +10242,9 @@ mod tests {
         EmptyStateContext, GALLERY_CELL_W, GALLERY_GAP, GALLERY_MAX_COLS, IndexStatus, PreviewItem,
         TimeWindow, default_note_title, empty_state_context_for, empty_state_text,
         format_time_distance, gallery_cols_for, info_rows, location_crumbs, normalize_path_key,
-        rel_mtime_push, root_id_for_path, same_folder_count, similar_dimension_for,
-        source_status_details, source_status_line, time_neighbors, version_key, version_rows,
-        zip_evidence,
+        preview_item_from_hit, rel_mtime_push, root_id_for_path, same_folder_count,
+        similar_dimension_for, source_status_details, source_status_line, stale_file_notice,
+        time_neighbors, version_key, version_rows, zip_evidence,
     };
 
     use super::{
@@ -10280,6 +10302,60 @@ mod tests {
     }
 
     #[test]
+    fn preview_item_marks_missing_file_and_non_file_paths_omit_notice() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("workspace root")
+            .join("_tmp/tests/ps-gui/stale-preview");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let live = dir.join("live.txt");
+        std::fs::write(&live, b"ok").unwrap();
+
+        let missing_hit = ps_ipc::SearchHit {
+            object_id: 1,
+            path: dir.join("missing.txt").to_string_lossy().into_owned(),
+            name: "missing.txt".into(),
+            kind: "file".into(),
+            ..ps_ipc::SearchHit::default()
+        };
+        let missing = preview_item_from_hit(&missing_hit);
+        assert!(missing.live_missing);
+        assert_eq!(
+            stale_file_notice(&missing),
+            Some("索引记录仍存在；文件可能已删除、移动或离线。")
+        );
+
+        let live_hit = ps_ipc::SearchHit {
+            object_id: 2,
+            path: live.to_string_lossy().into_owned(),
+            name: "live.txt".into(),
+            kind: "file".into(),
+            ..ps_ipc::SearchHit::default()
+        };
+        let live_item = preview_item_from_hit(&live_hit);
+        assert!(!live_item.live_missing);
+        assert_eq!(stale_file_notice(&live_item), None);
+
+        let note = PreviewItem {
+            object_id: 3,
+            name: "note".into(),
+            kind: "note".into(),
+            path: dir.join("missing-note").to_string_lossy().into_owned(),
+            size: None,
+            mtime_ms: None,
+            live_missing: true,
+            evidence: None,
+            duplicates: 0,
+            score: 0.0,
+        };
+        assert_eq!(stale_file_notice(&note), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn info_rows_stable_order_and_all_fields() {
         let item = PreviewItem {
             object_id: 7,
@@ -10288,6 +10364,7 @@ mod tests {
             path: "D:/docs/报告.docx".into(),
             size: Some(2048),
             mtime_ms: Some(1_600_000_000_000),
+            live_missing: false,
             evidence: None,
             duplicates: 3,
             score: 0.1234,
