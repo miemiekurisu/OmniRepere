@@ -227,6 +227,8 @@ struct PersistedMetaFilter {
     size_max: Option<u64>,
     #[serde(default)]
     has_duplicates: bool,
+    #[serde(default)]
+    has_notes: bool,
     include_files: bool,
     include_notes: bool,
     include_bookmarks: bool,
@@ -381,6 +383,7 @@ fn session_from_persisted(item: PersistedSession) -> Option<SearchSession> {
         size_min: item.meta.size_min,
         size_max: item.meta.size_max,
         has_duplicates: item.meta.has_duplicates,
+        has_notes: item.meta.has_notes,
         include_files: item.meta.include_files,
         include_notes: item.meta.include_notes,
         include_bookmarks: item.meta.include_bookmarks,
@@ -426,6 +429,7 @@ fn persisted_from_session(session: &SearchSession) -> PersistedSession {
             size_min: session.meta_filter.size_min,
             size_max: session.meta_filter.size_max,
             has_duplicates: session.meta_filter.has_duplicates,
+            has_notes: session.meta_filter.has_notes,
             include_files: session.meta_filter.include_files,
             include_notes: session.meta_filter.include_notes,
             include_bookmarks: session.meta_filter.include_bookmarks,
@@ -550,6 +554,7 @@ mod tests {
                 path_prefix: Some("D:/reports".to_owned()),
                 extension: "pdf, txt".to_owned(),
                 has_duplicates: true,
+                has_notes: true,
                 ..MetaFilter::default()
             },
             filter_time_start: "2026-01-01".to_owned(),

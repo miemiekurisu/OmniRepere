@@ -554,6 +554,29 @@ impl BusinessStore {
             .map_err(BusinessError::from)
     }
 
+    /// Paths that currently have at least one attached file note. The
+    /// `limit` is an allocation guard; exceeding it is a caller-visible
+    /// validation error rather than a silently truncated answer.
+    pub fn noted_paths_limited(&self, limit: usize) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path FROM note_files ORDER BY path LIMIT ?1")?;
+        let raw_limit = i64::try_from(limit)
+            .map_err(|_| BusinessError::Validation("note path limit overflow".to_owned()))?;
+        let fetch_limit = raw_limit
+            .checked_add(1)
+            .ok_or_else(|| BusinessError::Validation("note path limit overflow".to_owned()))?;
+        let rows = stmt.query_map([fetch_limit], |row| row.get(0))?;
+        let mut paths = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        if paths.len() > limit {
+            return Err(BusinessError::Validation(format!(
+                "note relation filter exceeds {limit} paths"
+            )));
+        }
+        paths.sort();
+        Ok(paths)
+    }
+
     /// The file path a standalone note is attached to, if any (used by the
     /// search backfill so a note hit can carry its file path).
     pub fn file_path_for_note(&self, note_id: i64) -> Result<Option<String>> {
@@ -1900,5 +1923,19 @@ mod tests {
             .map(|note| note.path)
             .collect();
         assert_eq!(paths, [r"D:\b.txt".to_owned(), r"D:\a.txt".to_owned()]);
+    }
+
+    #[test]
+    fn noted_paths_limited_lists_each_bound_file_once() {
+        let store = BusinessStore::in_memory().unwrap();
+        assert!(store.noted_paths_limited(2).unwrap().is_empty());
+        store.put_file_note(r"D:\a.txt", "a", "").unwrap();
+        store.put_file_note(r"D:\b.txt", "b", "").unwrap();
+        store.put_file_note(r"D:\a.txt", "a updated", "").unwrap();
+        assert_eq!(
+            store.noted_paths_limited(2).unwrap(),
+            vec![r"D:\a.txt".to_owned(), r"D:\b.txt".to_owned()]
+        );
+        assert!(store.noted_paths_limited(1).is_err());
     }
 }

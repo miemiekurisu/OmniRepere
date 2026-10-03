@@ -240,6 +240,10 @@ pub enum SearchFilter {
     /// content group with at least one additional copy. Repeats are
     /// idempotent and AND with all other lanes.
     HasDuplicates,
+    /// Relation restriction (doc §15.2 关系): retain only file rows backed
+    /// by a business-plane file note. Repeats are idempotent and AND with
+    /// all other lanes.
+    HasNotes,
 }
 
 /// Engine-known object kinds (display vocabulary of `SearchHit.kind`).
@@ -1373,7 +1377,7 @@ fn validate_search_filters(filters: &[SearchFilter]) -> Result<(), RequestValida
                     return Err(RequestValidationError::InvalidPathPrefixFilter);
                 }
             }
-            SearchFilter::HasDuplicates => {}
+            SearchFilter::HasDuplicates | SearchFilter::HasNotes => {}
         }
     }
     if let (Some(start), Some(end)) = (mtime_start, mtime_end)
@@ -1924,17 +1928,17 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_relation_filter_round_trips_and_validates() {
+    fn relation_filters_round_trip_and_validate() {
         for request in [
             Request::SearchFiltered {
                 query: "x".into(),
                 top_k: 1,
-                filters: vec![SearchFilter::HasDuplicates],
+                filters: vec![SearchFilter::HasDuplicates, SearchFilter::HasNotes],
             },
             Request::SearchFilteredOptions {
                 query: "x".into(),
                 top_k: 1,
-                filters: vec![SearchFilter::HasDuplicates],
+                filters: vec![SearchFilter::HasDuplicates, SearchFilter::HasNotes],
                 options: SearchOptions::default(),
             },
         ] {

@@ -1001,6 +1001,10 @@ struct FileFilterPlan {
     /// Any duplicate-relation edge present (drives the duplicate-plane
     /// post-filter; file rows only).
     has_duplicates: bool,
+    /// Any note-relation edge present; paths come from the business truth.
+    has_notes: bool,
+    /// Business truth's current noted-file paths. Unknown paths no-match.
+    noted_paths: HashSet<String>,
 }
 
 /// Routes drained jobs to their root's indexer (weak refs — unregister
@@ -3990,6 +3994,9 @@ impl Engine {
                 SearchFilter::HasDuplicates => {
                     plan.has_duplicates = true;
                 }
+                SearchFilter::HasNotes => {
+                    plan.has_notes = true;
+                }
                 SearchFilter::RootId(root_id) => {
                     plan.root_ids.push(*root_id);
                 }
@@ -4022,6 +4029,7 @@ impl Engine {
             && plan.kinds.is_empty()
             && !plan.time_size_present
             && !plan.has_duplicates
+            && !plan.has_notes
         {
             return Ok(None);
         }
@@ -4034,6 +4042,15 @@ impl Engine {
                         .insert(root_id, root_path.to_string_lossy().into_owned());
                 }
             }
+        }
+        if plan.has_notes {
+            let store =
+                ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
+            plan.noted_paths = store
+                .noted_paths_limited(FILE_FILTER_SCAN_ROWS)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .collect();
         }
         Ok(Some(plan))
     }
@@ -4146,6 +4163,9 @@ impl Engine {
                 return false;
             }
         }
+        if plan.has_notes && (kind != "file" || !plan.noted_paths.contains(path.as_str())) {
+            return false;
+        }
         true
     }
 
@@ -4179,7 +4199,8 @@ impl Engine {
                 | SearchFilter::MTimeEnd(_)
                 | SearchFilter::SizeMin(_)
                 | SearchFilter::SizeMax(_)
-                | SearchFilter::HasDuplicates => {}
+                | SearchFilter::HasDuplicates
+                | SearchFilter::HasNotes => {}
             }
         }
         mapped
@@ -9371,6 +9392,63 @@ mod tests {
         assert_eq!(filtered[0].kind, "file", "{filtered:?}");
         assert_eq!(filtered[0].duplicates, 1, "{filtered:?}");
         assert_eq!(filtered[0].duplicate_sample.len(), 1, "{filtered:?}");
+    });
+
+    timed_test!(note_relation_filter_hard_cut, 60, {
+        let engine = Arc::new(make_engine("note-filter"));
+        let dir = tmp_dir("ps-engine", "note-filter-corpus");
+        let noted = dir.join("手册noted.txt");
+        let unnoted = dir.join("手册plain.txt");
+        std::fs::write(&noted, b"noted content").expect("noted file");
+        std::fs::write(&unnoted, b"plain content").expect("plain file");
+
+        let scan = engine.handle(Request::ScanRoot {
+            root: dir.to_string_lossy().into_owned(),
+        });
+        assert!(
+            matches!(scan, Response::ScanDone { files: 2, .. }),
+            "{scan:?}"
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let path = loop {
+            let hits = expect_hits(engine.handle(Request::Search {
+                query: "手册".into(),
+                top_k: 20,
+            }));
+            if hits.len() == 2 {
+                let path = hits
+                    .iter()
+                    .find(|hit| hit.path.ends_with("手册noted.txt"))
+                    .map(|hit| hit.path.clone())
+                    .expect("noted candidate");
+                break path;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "file search did not converge: {hits:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+
+        let response = engine.handle(Request::PutFileNote {
+            path,
+            title: "注意".into(),
+            body: "业务权威备注".into(),
+        });
+        assert!(
+            matches!(response, Response::NoteStored { .. }),
+            "{response:?}"
+        );
+
+        let filtered = expect_hits(engine.handle(Request::SearchFiltered {
+            query: "手册".into(),
+            top_k: 20,
+            filters: vec![SearchFilter::HasNotes],
+        }));
+        assert_eq!(filtered.len(), 1, "{filtered:?}");
+        assert_eq!(filtered[0].kind, "file", "{filtered:?}");
+        assert!(filtered[0].path.ends_with("手册noted.txt"), "{filtered:?}");
     });
 
     fn assert_all_kinds(hits: &[SearchHit]) {
