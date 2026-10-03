@@ -23,6 +23,7 @@ mod autostart;
 mod diagnostics;
 mod dupgate;
 mod eframe;
+mod file_buffer;
 use ps_fs::Exclusions;
 mod filters;
 mod hotkey;
@@ -56,7 +57,7 @@ mod scratch;
 #[cfg(windows)]
 mod winapi;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -86,89 +87,7 @@ fn coalesce_deadline(now: Instant, current: Option<Instant>, coalesce_ms: u64) -
 
 /// Thumb result polling cadence while thumbs are outstanding.
 const THUMB_POLL: Duration = Duration::from_millis(30);
-/// Hard reference cap for the cross-query File Buffer. The buffer stores
-/// identity/path references only; it never reads or caches file contents.
-const FILE_BUFFER_MAX_ITEMS: usize = 64;
-
-/// A bounded, cross-query set of indexed file references.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-struct FileBuffer {
-    items: VecDeque<FileBufferItem>,
-}
-
-impl FileBuffer {
-    fn len(&self) -> usize {
-        self.items.len()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.items.is_empty()
-    }
-
-    fn items(&self) -> &VecDeque<FileBufferItem> {
-        &self.items
-    }
-
-    fn toggle(
-        &mut self,
-        object_id: u64,
-        name: String,
-        path: String,
-    ) -> Result<FileBufferChange, FileBufferFull> {
-        if self.remove(object_id) {
-            return Ok(FileBufferChange::Removed);
-        }
-        if self.items.len() >= FILE_BUFFER_MAX_ITEMS {
-            return Err(FileBufferFull);
-        }
-        self.items.push_back(FileBufferItem {
-            object_id,
-            name,
-            path,
-        });
-        Ok(FileBufferChange::Added)
-    }
-
-    fn remove(&mut self, object_id: u64) -> bool {
-        let before = self.items.len();
-        self.items.retain(|item| item.object_id != object_id);
-        before != self.items.len()
-    }
-
-    fn clear(&mut self) {
-        self.items.clear();
-    }
-
-    fn paths(&self) -> Vec<&str> {
-        self.items.iter().map(|item| item.path.as_str()).collect()
-    }
-
-    fn names(&self) -> Vec<&str> {
-        self.items.iter().map(|item| item.name.as_str()).collect()
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FileBufferItem {
-    object_id: u64,
-    name: String,
-    path: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FileBufferChange {
-    Added,
-    Removed,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileBufferFull;
-
-impl core::fmt::Display for FileBufferFull {
-    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(formatter, "文件缓冲已满（最多 {FILE_BUFFER_MAX_ITEMS} 项）")
-    }
-}
+use file_buffer::{FileBuffer, FileBufferChange, FileBufferStore};
 
 use search_sessions::{SearchSessionStore, SearchSessions};
 /// Fallback drain tick for an in-flight search. The workers wake the App with
@@ -4412,6 +4331,7 @@ impl App {
         let mut reveal_all = false;
         let mut copy_paths = false;
         let mut copy_names = false;
+        let mut export_items = false;
         let mut add_to_collection = false;
         let mut selected_collection = self.file_collection_pick;
         egui::Window::new("文件缓冲 / File Buffer")
@@ -4435,6 +4355,9 @@ impl App {
                         }
                         if ui.button("复制名称").clicked() {
                             copy_names = true;
+                        }
+                        if ui.button("导出列表").clicked() {
+                            export_items = true;
                         }
                         if ui.button("清空").clicked() {
                             self.file_buffer.clear();
@@ -4500,6 +4423,19 @@ impl App {
         if copy_names {
             ctx.copy_text(self.file_buffer.names().join("\n"));
             self.status_text = "已复制缓冲名称".to_owned();
+        }
+        if export_items {
+            match FileBufferStore::export(&self.data_dir, &self.file_buffer) {
+                Ok(exported) => {
+                    self.status_text = format!(
+                        "已导出 {} 项: {}（{} 字节）",
+                        self.file_buffer.len(),
+                        exported.path.display(),
+                        exported.bytes
+                    );
+                }
+                Err(error) => self.error_line = Some(error.to_string()),
+            }
         }
         if open_all {
             let items: Vec<_> = self.file_buffer.items().iter().cloned().collect();
@@ -9928,6 +9864,8 @@ impl eframe::App for App {
 
 #[cfg(test)]
 mod tests {
+    use crate::file_buffer::FILE_BUFFER_MAX_ITEMS;
+
     #[test]
     fn file_buffer_empty_has_no_references() {
         let buffer = super::FileBuffer::default();
@@ -9970,7 +9908,7 @@ mod tests {
     #[test]
     fn file_buffer_rejects_above_hard_capacity() {
         let mut buffer = super::FileBuffer::default();
-        for object_id in 0..u64::try_from(super::FILE_BUFFER_MAX_ITEMS - 1).unwrap() {
+        for object_id in 0..u64::try_from(FILE_BUFFER_MAX_ITEMS - 1).unwrap() {
             let path = format!("D:/files/{object_id}");
             buffer
                 .toggle(object_id, object_id.to_string(), path)
@@ -9979,24 +9917,24 @@ mod tests {
         buffer
             .toggle(64, "64".to_owned(), "D:/files/64".to_owned())
             .unwrap();
-        assert_eq!(buffer.len(), super::FILE_BUFFER_MAX_ITEMS);
+        assert_eq!(buffer.len(), FILE_BUFFER_MAX_ITEMS);
         assert!(
             buffer
                 .toggle(65, "65".to_owned(), "D:/files/65".to_owned())
                 .is_err()
         );
-        assert_eq!(buffer.len(), super::FILE_BUFFER_MAX_ITEMS);
+        assert_eq!(buffer.len(), FILE_BUFFER_MAX_ITEMS);
         assert!(buffer.remove(64));
         buffer
             .toggle(65, "65".to_owned(), "D:/files/65".to_owned())
             .unwrap();
-        assert_eq!(buffer.len(), super::FILE_BUFFER_MAX_ITEMS);
+        assert_eq!(buffer.len(), FILE_BUFFER_MAX_ITEMS);
     }
 
     #[test]
     fn file_buffer_full_error_names_the_limit() {
         assert_eq!(
-            super::FileBufferFull.to_string(),
+            crate::file_buffer::FileBufferFull.to_string(),
             "文件缓冲已满（最多 64 项）"
         );
     }
