@@ -15,8 +15,8 @@ use std::time::Instant;
 use ps_fs::{ChangeSource, Exclusions, UsnCursor, WatchEventKind as FsWatchEventKind, WatchMode};
 
 use ps_ipc::{
-    HierarchyDir, IndexAction, IndexStatus, PROTOCOL_MAJOR, PROTOCOL_MINOR, Request, Response,
-    RootInfo, RootStatus, SearchFilter, SearchHit,
+    HierarchyDir, IndexAction, IndexMode, IndexStatus, PROTOCOL_MAJOR, PROTOCOL_MINOR, Request,
+    Response, RootInfo, RootStatus, SearchFilter, SearchHit,
 };
 use ps_model::TextEmbedder as _;
 use ps_search::backend::{FieldFilter, MAX_BATCH_OPS};
@@ -1188,6 +1188,13 @@ impl ResourcePolicy {
         self.override_mode.store(code, Ordering::SeqCst);
     }
 
+    /// The user-selected override; `None` means signal-driven auto. This is
+    /// status truth, distinct from the signal-dependent effective mode.
+    #[must_use]
+    pub fn mode_override(&self) -> Option<ps_exec::governor::GovernorMode> {
+        self.decode_override()
+    }
+
     /// Refreshes the cached signals: CPU busy over the last tick window,
     /// battery/AC and available memory (both cached by the platform
     /// reader cost — read every refresh, they are file/FFI reads).
@@ -1869,6 +1876,7 @@ impl Engine {
             "preview-cache-clear",
             "clear-notes",
             "clear-bookmarks",
+            "governor-mode",
         ]
     }
 
@@ -5802,6 +5810,11 @@ impl Engine {
                 .into_iter()
                 .map(|rule| rule.to_string_lossy().into_owned())
                 .collect(),
+            index_mode: match self.policy.mode_override() {
+                Some(ps_exec::governor::GovernorMode::Eco) => IndexMode::Quiet,
+                Some(ps_exec::governor::GovernorMode::Aggressive) => IndexMode::Fast,
+                _ => IndexMode::Auto,
+            },
             heavy_pending: self.durable_heavy_pending()?,
             object_generation,
             content_generation,
@@ -6347,6 +6360,17 @@ impl Engine {
                     let changed = self.set_exclusions(&rules);
                     Response::Ack {
                         message: format!("exclude rules applied; roots reconciled: {changed}"),
+                    }
+                }
+                IndexAction::SetIndexMode(mode) => {
+                    let override_mode = match mode {
+                        IndexMode::Auto => None,
+                        IndexMode::Quiet => Some(ps_exec::governor::GovernorMode::Eco),
+                        IndexMode::Fast => Some(ps_exec::governor::GovernorMode::Aggressive),
+                    };
+                    self.policy.set_mode_override(override_mode);
+                    Response::Ack {
+                        message: format!("index mode set to {}", mode.tag()),
                     }
                 }
             },
@@ -10389,6 +10413,31 @@ mod tests {
             other => panic!("{other:?}"),
         };
         assert!(status.paused);
+    });
+
+    timed_test!(index_mode_controls_policy_override_and_status, 60, {
+        let engine = make_engine("index-mode");
+        assert_eq!(engine.policy.mode_override(), None);
+        let status_mode = |engine: &Engine| match engine.handle(Request::IndexStatus) {
+            Response::IndexInfo { status } => status.index_mode,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(status_mode(&engine), IndexMode::Auto);
+
+        for (mode, expected) in [
+            (IndexMode::Quiet, Some(ps_exec::governor::GovernorMode::Eco)),
+            (
+                IndexMode::Fast,
+                Some(ps_exec::governor::GovernorMode::Aggressive),
+            ),
+            (IndexMode::Auto, None),
+        ] {
+            drop(engine.handle(Request::IndexControl {
+                action: IndexAction::SetIndexMode(mode),
+            }));
+            assert_eq!(engine.policy.mode_override(), expected);
+            assert_eq!(status_mode(&engine), mode);
+        }
     });
 
     timed_test!(index_status_reports_durable_heavy_backlog_count, 60, {

@@ -2965,6 +2965,7 @@ impl App {
                         action: IndexAction::SetExcludeDirs(self.settings.exclude_dirs.clone()),
                     },
                 );
+                self.send_index_mode(self.settings.index_mode);
                 self.refresh_network();
                 self.send_aux(Pending::Capabilities, Request::Capabilities);
                 self.mark_search_dirty(false);
@@ -2996,6 +2997,7 @@ impl App {
                 // changes too (§84).
                 let include_hidden = status.include_hidden;
                 self.index_paused = status.paused;
+                self.settings.index_mode = status.index_mode;
                 self.index_status = Some(status);
                 self.settings.index_hidden_files = include_hidden;
                 self.refresh_status_text();
@@ -3006,6 +3008,7 @@ impl App {
                     .into_iter()
                     .take(MAX_DAEMON_CAPABILITIES)
                     .collect();
+                self.send_index_mode(self.settings.index_mode);
                 self.sync_settings_panel();
             }
             (Pending::ClearPreviewCache, Response::Ack { .. }) => {
@@ -3060,6 +3063,10 @@ impl App {
                             Exclusions::new(&self.settings.exclude_dirs, cfg!(windows));
                         self.refresh_visible_results();
                         "排除目录策略已应用".to_owned()
+                    }
+                    IndexAction::SetIndexMode(mode) => {
+                        self.settings.index_mode = mode;
+                        format!("索引模式已切换为 {}", mode.tag())
                     }
                 };
                 if matches!(action, IndexAction::Pause | IndexAction::Resume) {
@@ -4597,6 +4604,7 @@ impl App {
                 action: IndexAction::SetExcludeDirs(normalized.exclude_dirs.clone()),
             },
         );
+        self.send_index_mode(normalized.index_mode);
         views::set_density(normalized.ui_density);
         self.runner.set_top_k(normalized.max_results);
         self.dupgate
@@ -4687,6 +4695,11 @@ impl App {
                 .map_or(self.settings.index_hidden_files, |status| {
                     status.include_hidden
                 }),
+            backend_index_mode: self
+                .index_status
+                .as_ref()
+                .map_or(self.settings.index_mode, |status| status.index_mode),
+            governor_mode_supported: self.governor_mode_supported(),
             data_dir: self.data_dir.display().to_string(),
             ipc_endpoint: self.ipc_endpoint.clone(),
             daemon_capabilities: self.daemon_capabilities.clone(),
@@ -4709,6 +4722,27 @@ impl App {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .set_settings_note(note);
         self.wake_settings_viewport();
+    }
+
+    #[must_use]
+    fn governor_mode_supported(&self) -> bool {
+        self.daemon_capabilities
+            .iter()
+            .any(|capability| capability == "governor-mode")
+    }
+
+    fn send_index_mode(&mut self, mode: ps_ipc::IndexMode) {
+        if !self.governor_mode_supported() {
+            return;
+        }
+        self.send_aux(
+            Pending::IndexControl {
+                action: IndexAction::SetIndexMode(mode),
+            },
+            Request::IndexControl {
+                action: IndexAction::SetIndexMode(mode),
+            },
+        );
     }
 
     /// Live monitor list for the launcher-position picker: (physical key,
@@ -9694,6 +9728,7 @@ mod tests {
             heavy_pending: 0,
             include_hidden: false,
             exclude_dirs: Vec::new(),
+            index_mode: ps_ipc::IndexMode::Auto,
             object_generation: 1,
             content_generation: 1,
         }

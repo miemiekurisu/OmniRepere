@@ -167,6 +167,39 @@ pub enum IndexAction {
     /// rules once, prunes full scans, and drops watcher events under any
     /// excluded directory. A changed policy arms reconcile on every root.
     SetExcludeDirs(Vec<String>),
+    /// User-selected resource-policy mode. `Auto` removes the override so
+    /// the governor follows live battery/CPU/memory signals again.
+    SetIndexMode(IndexMode),
+}
+
+/// Bounded user-facing background-work policy. Manual Pause/Resume remains a
+/// separate gate so restoring Auto does not accidentally resume a paused index.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IndexMode {
+    #[default]
+    Auto,
+    Quiet,
+    Fast,
+}
+
+impl IndexMode {
+    #[must_use]
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Quiet => "quiet",
+            Self::Fast => "fast",
+        }
+    }
+
+    #[must_use]
+    pub fn from_tag(tag: &str) -> Self {
+        match tag {
+            "quiet" => Self::Quiet,
+            "fast" => Self::Fast,
+            _ => Self::Auto,
+        }
+    }
 }
 
 /// Structured hard filter used by `Request::SearchFiltered`/`SearchPage`.
@@ -408,6 +441,10 @@ pub struct IndexStatus {
     /// v3 field). Older clients ignore it (ADR-IPC-WIRE-003).
     #[serde(default)]
     pub exclude_dirs: Vec<String>,
+    /// User-selected governor mode, not the signal-driven effective tier
+    /// (trailing v3 field). Older clients ignore it (ADR-IPC-WIRE-003).
+    #[serde(default)]
+    pub index_mode: IndexMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2557,6 +2594,7 @@ mod tests {
                 object_generation: 42,
                 content_generation: 77,
                 include_hidden: false,
+                index_mode: IndexMode::Auto,
             },
         };
         let resp_back: Response =
@@ -2589,6 +2627,7 @@ mod tests {
             exclude_dirs: vec!["C:/excluded".to_owned()],
             object_generation: u64::MAX,
             content_generation: 88,
+            index_mode: IndexMode::Fast,
         };
         let bytes = postcard::to_allocvec(&status).unwrap();
         assert_eq!(postcard::from_bytes::<IndexStatus>(&bytes).unwrap(), status);
@@ -2638,6 +2677,19 @@ mod tests {
         };
         let bytes = postcard::to_allocvec(&request).unwrap();
         assert_eq!(postcard::from_bytes::<Request>(&bytes).unwrap(), request);
+    }
+
+    #[test]
+    fn index_mode_tags_roundtrip_and_unknown_falls_back_to_auto() {
+        for mode in [IndexMode::Auto, IndexMode::Quiet, IndexMode::Fast] {
+            assert_eq!(IndexMode::from_tag(mode.tag()), mode);
+            let request = Request::IndexControl {
+                action: IndexAction::SetIndexMode(mode),
+            };
+            let bytes = postcard::to_allocvec(&request).unwrap();
+            assert_eq!(postcard::from_bytes::<Request>(&bytes).unwrap(), request);
+        }
+        assert_eq!(IndexMode::from_tag("unknown"), IndexMode::Auto);
     }
 
     #[test]

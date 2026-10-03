@@ -469,6 +469,7 @@ mod tests {
                     exclude_dirs: Vec::new(),
                     object_generation: 0,
                     content_generation: 0,
+                    index_mode: crate::messages::IndexMode::Auto,
                 },
             },
             Request::Duplicates { .. } => Response::DuplicateList {

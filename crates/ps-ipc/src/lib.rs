@@ -9,7 +9,7 @@ pub use client::Connection;
 pub use codec::{IpcError, MAX_PAYLOAD_LEN, PROTOCOL_MAJOR, PROTOCOL_MINOR};
 pub use messages::{
     CollectionRefView, CollectionView, FileNoteView, GroupSample, HierarchyDir, IndexAction,
-    IndexStatus, MAX_EXTENSION_LEN, MAX_SEARCH_FILTERS, MAX_STREAM_FRAMES, MAX_TOP_K,
+    IndexMode, IndexStatus, MAX_EXTENSION_LEN, MAX_SEARCH_FILTERS, MAX_STREAM_FRAMES, MAX_TOP_K,
     MatchEvidence, Request, RequestValidationError, Response, RootInfo, RootStatus,
     SCENES_PER_EVIDENCE_MAX, SEARCH_HIT_DUPLICATE_SAMPLE_MAX, SceneView, SearchFilter, SearchHit,
     SearchOptions, StreamPhase, evidence_kind,

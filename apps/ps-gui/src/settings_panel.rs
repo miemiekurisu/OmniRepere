@@ -108,6 +108,11 @@ pub struct PanelDisplay {
     pub index_paused: bool,
     /// Latest daemon-reported hidden-file indexing policy.
     pub backend_include_hidden: bool,
+    /// Latest daemon-reported governor mode (Auto when an older daemon does
+    /// not publish this additive field).
+    pub backend_index_mode: ps_ipc::IndexMode,
+    /// Whether the live daemon advertises the bounded governor-mode control.
+    pub governor_mode_supported: bool,
     /// Display-only data directory for the diagnostics card.
     pub data_dir: String,
     /// Display-only IPC endpoint for the diagnostics card.
@@ -161,6 +166,8 @@ pub struct Panel {
     backend_down: bool,
     index_paused: bool,
     backend_include_hidden: bool,
+    backend_index_mode: ps_ipc::IndexMode,
+    governor_mode_supported: bool,
     /// Display-only data directory for the diagnostics card.
     data_dir: String,
     /// Display-only IPC endpoint for the diagnostics card.
@@ -228,6 +235,8 @@ impl Panel {
             backend_down: false,
             index_paused: false,
             backend_include_hidden: false,
+            backend_index_mode: ps_ipc::IndexMode::Auto,
+            governor_mode_supported: false,
             data_dir: String::new(),
             ipc_endpoint: String::new(),
             daemon_capabilities: Vec::new(),
@@ -271,6 +280,8 @@ impl Panel {
             backend_down,
             index_paused,
             backend_include_hidden,
+            backend_index_mode,
+            governor_mode_supported,
             data_dir,
             ipc_endpoint,
             daemon_capabilities,
@@ -288,6 +299,8 @@ impl Panel {
         self.backend_down = backend_down;
         self.index_paused = index_paused;
         self.backend_include_hidden = backend_include_hidden;
+        self.backend_index_mode = backend_index_mode;
+        self.governor_mode_supported = governor_mode_supported;
         self.data_dir = data_dir;
         self.ipc_endpoint = ipc_endpoint;
         self.daemon_capabilities = daemon_capabilities;
@@ -1176,6 +1189,49 @@ impl Panel {
             true,
         );
         ui.separator();
+        ui.label("索引性能模式");
+        let mode_options = [
+            (ps_ipc::IndexMode::Auto, "自适应"),
+            (ps_ipc::IndexMode::Quiet, "安静"),
+            (ps_ipc::IndexMode::Fast, "快速索引"),
+        ];
+        let mut mode_change: Option<ps_ipc::IndexMode> = None;
+        for (mode, label) in mode_options {
+            let selected = self.draft.index_mode == mode;
+            let text = if selected {
+                egui::RichText::new(label).strong()
+            } else {
+                egui::RichText::new(label).weak()
+            };
+            if ui
+                .add_enabled(
+                    !self.backend_down && self.governor_mode_supported,
+                    egui::Button::new(text).corner_radius(egui::CornerRadius::same(8)),
+                )
+                .clicked()
+                && !selected
+            {
+                self.draft.index_mode = mode;
+                mode_change = Some(mode);
+            }
+        }
+        if let Some(mode) = mode_change {
+            self.post_cmd(Cmd::IndexControl(IndexAction::SetIndexMode(mode)));
+        }
+        super::views::hint_label(
+            ui,
+            if self.backend_down {
+                "后台未连接，模式尚未应用"
+            } else if !self.governor_mode_supported {
+                "当前后台不支持模式切换"
+            } else if self.draft.index_mode == self.backend_index_mode {
+                "当前已生效"
+            } else {
+                "正在应用…"
+            },
+            true,
+        );
+        ui.separator();
 
         if add_root {
             let root = self.scan_root_input.trim().to_owned();
@@ -1277,6 +1333,8 @@ mod tests {
                 backend_down: false,
                 index_paused: false,
                 backend_include_hidden: false,
+                backend_index_mode: ps_ipc::IndexMode::Auto,
+                governor_mode_supported: false,
                 data_dir: String::new(),
                 ipc_endpoint: String::new(),
                 daemon_capabilities: Vec::new(),
@@ -1323,6 +1381,7 @@ mod tests {
             theme: crate::theme::ThemeChoice::default(),
             ui_density: crate::settings::UiDensity::Compact,
             index_hidden_files: false,
+            index_mode: ps_ipc::IndexMode::Auto,
         };
         let roots = vec![ps_ipc::RootInfo {
             id: 1,
@@ -1357,6 +1416,8 @@ mod tests {
                 backend_down: false,
                 index_paused: false,
                 backend_include_hidden: false,
+                backend_index_mode: ps_ipc::IndexMode::Auto,
+                governor_mode_supported: false,
                 data_dir: String::new(),
                 ipc_endpoint: String::new(),
                 daemon_capabilities: Vec::new(),
@@ -1397,6 +1458,8 @@ mod tests {
                 backend_down: false,
                 index_paused: false,
                 backend_include_hidden: false,
+                backend_index_mode: ps_ipc::IndexMode::Auto,
+                governor_mode_supported: false,
                 data_dir: String::new(),
                 ipc_endpoint: String::new(),
                 daemon_capabilities: Vec::new(),
@@ -1504,6 +1567,8 @@ mod tests {
                 backend_down: true,
                 index_paused: true,
                 backend_include_hidden: false,
+                backend_index_mode: ps_ipc::IndexMode::Auto,
+                governor_mode_supported: false,
                 data_dir: "D:/tmp".to_owned(),
                 ipc_endpoint: "test".to_owned(),
                 daemon_capabilities: Vec::new(),
@@ -1539,6 +1604,8 @@ mod tests {
                 backend_down: false,
                 index_paused: false,
                 backend_include_hidden: false,
+                backend_index_mode: ps_ipc::IndexMode::Auto,
+                governor_mode_supported: false,
                 data_dir: String::new(),
                 ipc_endpoint: String::new(),
                 daemon_capabilities: Vec::new(),
