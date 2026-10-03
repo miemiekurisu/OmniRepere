@@ -42,6 +42,8 @@ pub enum Cmd {
     Cancel,
     /// Restore the platform default hotkey chord.
     ResetHotkey,
+    /// Restore all editable settings to safe defaults after confirmation.
+    ResetAll,
     /// Hotkey capture finished with a canonical chord string.
     Hotkey(String),
     /// Enumerate shell verbs of the current Active Result (S82).
@@ -179,6 +181,8 @@ pub struct Panel {
     confirm_remove: Option<i64>,
     /// Privacy cleanup awaiting a second click; `None` otherwise.
     confirm_clear: Option<ClearKind>,
+    /// Full settings reset awaiting its destructive second click.
+    confirm_reset_all: bool,
     cmd_tx: mpsc::SyncSender<Cmd>,
 }
 
@@ -234,6 +238,7 @@ impl Panel {
             settings_note: String::new(),
             confirm_remove: None,
             confirm_clear: None,
+            confirm_reset_all: false,
             cmd_tx,
         }
     }
@@ -247,6 +252,7 @@ impl Panel {
     pub fn open_from_app(&mut self, applied: &crate::settings::GuiSettings, display: PanelDisplay) {
         self.open = true;
         self.hotkey_capture = false;
+        self.confirm_reset_all = false;
         self.sync_from_app(applied, display);
     }
 
@@ -289,6 +295,7 @@ impl Panel {
         self.autostart_active = autostart_active;
         self.exclude_input.clear();
         self.exclude_note.clear();
+        self.confirm_reset_all = false;
         if backend_down {
             self.confirm_remove = None;
             self.confirm_clear = None;
@@ -471,6 +478,8 @@ impl Panel {
         let mut test_terminal = false;
         let mut probe_backend = false;
         let mut export_diagnostics = false;
+        let mut reset_all = false;
+        let mut cancel_reset_all = false;
         let mut pick_purpose: Option<super::picker::Purpose> = None;
         let mut add_exclude = false;
         let mut remove_exclude: Option<usize> = None;
@@ -925,6 +934,23 @@ impl Panel {
                 }
             }
             super::views::hint_label(ui, "紧凑模式显示更多结果行，保存后立即应用。", true);
+            ui.separator();
+            if self.confirm_reset_all {
+                if ui.button("\u{786e}\u{8ba4}\u{6062}\u{590d}\u{9ed8}\u{8ba4}").clicked() {
+                    reset_all = true;
+                    self.confirm_reset_all = false;
+                }
+                if ui.button("\u{53d6}\u{6d88}").clicked() {
+                    cancel_reset_all = true;
+                }
+            } else if ui.button("\u{6062}\u{590d}\u{9ed8}\u{8ba4}\u{8bbe}\u{7f6e}").clicked() {
+                self.confirm_reset_all = true;
+            }
+            super::views::hint_label(
+                ui,
+                "\u{6062}\u{590d}\u{9ed8}\u{8ba4}\u{504f}\u{597d}\u{4e0e}\u{7d22}\u{5f15}\u{3001}\u{7b14}\u{8bb0}\u{3001}\u{6536}\u{85cf}\u{6570}\u{636e}\u{65e0}\u{5173}\u{3002}",
+                true,
+            );
                 },
             );
             ui.add_space(8.0);
@@ -935,6 +961,12 @@ impl Panel {
         }
         if reset_hotkey {
             self.post_cmd(Cmd::ResetHotkey);
+        }
+        if reset_all {
+            self.post_cmd(Cmd::ResetAll);
+        }
+        if cancel_reset_all {
+            self.confirm_reset_all = false;
         }
         if clear_verbs {
             self.verb_report.clear();

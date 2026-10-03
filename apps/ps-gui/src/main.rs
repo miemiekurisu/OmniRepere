@@ -4820,6 +4820,46 @@ impl App {
                 }
                 settings_panel::Cmd::Cancel => self.sync_settings_panel(),
                 settings_panel::Cmd::ResetHotkey => self.restore_default_hotkey(),
+                settings_panel::Cmd::ResetAll => {
+                    let mut autostart_was_active = false;
+                    match autostart::status() {
+                        Ok(active) if cfg!(windows) => autostart_was_active = active,
+                        Ok(_) => {}
+                        Err(err) => {
+                            self.set_settings_note(format!("读取开机启动状态失败: {err}"));
+                            self.wake_settings_viewport();
+                            continue;
+                        }
+                    }
+                    let keep_onboarding_done = self.settings.onboarding_done;
+                    self.settings = settings::GuiSettings {
+                        onboarding_done: keep_onboarding_done,
+                        ..settings::GuiSettings::default()
+                    };
+                    let reset_saved = self.persist_settings();
+                    if reset_saved {
+                        self.send_aux(
+                            Pending::IndexControl {
+                                action: IndexAction::SetIncludeHidden(false),
+                            },
+                            Request::IndexControl {
+                                action: IndexAction::SetIncludeHidden(false),
+                            },
+                        );
+                        if autostart_was_active {
+                            if let Err(err) = autostart::set_enabled(false) {
+                                self.set_settings_note(format!(
+                                    "设置已恢复，但关闭开机启动失败: {err}"
+                                ));
+                                self.wake_settings_viewport();
+                                continue;
+                            }
+                            self.autostart_active = false;
+                        }
+                        self.set_settings_note("已恢复默认设置".to_owned());
+                    }
+                    self.wake_settings_viewport();
+                }
                 settings_panel::Cmd::Hotkey(text) => self.commit_hotkey(&text),
                 settings_panel::Cmd::Probe => self.start_verb_probe(),
                 settings_panel::Cmd::ClearVerbs => {
