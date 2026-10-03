@@ -6084,7 +6084,12 @@ impl App {
                     let edit = egui::TextEdit::singleline(&mut self.query_draft)
                         .hint_text("搜索电脑上的任何内容…")
                         .font(egui::FontId::proportional(15.0))
-                        .desired_width(ui.available_width() - 64.0)
+                        .desired_width(
+                            ui.available_width()
+                                - views::SEARCH_ICON_SIZE
+                                - views::SEARCH_CLEAR_TARGET
+                                - 8.0,
+                        )
                         // A custom frame is the only way in egui 0.36 to stop
                         // TextEdit painting its bright selection-coloured focus
                         // ring: with `frame.is_some()` egui leaves the frame we

@@ -55,15 +55,15 @@ const TEXT_RIGHT_MARGIN: f32 = 10.0;
 const ROW_CORNER: u8 = 9;
 /// Search-field magnifier size. A vector icon avoids emoji-font drift and
 /// remains legible next to 15 dp body text.
-pub const SEARCH_ICON_SIZE: f32 = 24.0;
+pub const SEARCH_ICON_SIZE: f32 = 28.0;
 /// The square hit target around the visible clear X.
-pub const SEARCH_CLEAR_TARGET: f32 = 32.0;
+pub const SEARCH_CLEAR_TARGET: f32 = 36.0;
 /// Visible X extent; deliberately smaller than the hit target.
-pub const SEARCH_CLEAR_MARK: f32 = 16.0;
+pub const SEARCH_CLEAR_MARK: f32 = 20.0;
 
 const _: () = {
-    assert!(SEARCH_ICON_SIZE >= 20.0 && SEARCH_ICON_SIZE <= 24.0);
-    assert!(SEARCH_CLEAR_TARGET >= 24.0 && SEARCH_CLEAR_TARGET <= 32.0);
+    assert!(SEARCH_ICON_SIZE >= 24.0 && SEARCH_ICON_SIZE <= 28.0);
+    assert!(SEARCH_CLEAR_TARGET >= 28.0 && SEARCH_CLEAR_TARGET <= 36.0);
     assert!(SEARCH_CLEAR_MARK < SEARCH_CLEAR_TARGET);
 };
 
@@ -113,10 +113,13 @@ pub fn search_icon(ui: &mut egui::Ui) {
     );
     let stroke = egui::Stroke::new(2.0, ui.visuals().weak_text_color());
     let painter = ui.painter();
-    let lens = egui::pos2(rect.left() + 10.0, rect.top() + 10.0);
-    painter.circle_stroke(lens, 6.5, stroke);
+    let lens = rect.center() - egui::vec2(2.0, 2.0);
+    painter.circle_stroke(lens, 7.25, stroke);
     painter.line_segment(
-        [egui::pos2(lens.x + 4.6, lens.y + 4.6), rect.right_bottom()],
+        [
+            lens + egui::vec2(5.2, 5.2),
+            rect.right_bottom() - egui::vec2(2.0, 2.0),
+        ],
         stroke,
     );
 }
@@ -130,12 +133,12 @@ pub fn clear_button(ui: &mut egui::Ui) -> ClearButton {
     );
     if response.hovered() {
         ui.painter()
-            .circle_filled(rect.center(), 12.0, crate::theme::hover_fill(ui.visuals()));
+            .circle_filled(rect.center(), 13.0, crate::theme::hover_fill(ui.visuals()));
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let half = SEARCH_CLEAR_MARK / 2.0;
     let stroke = egui::Stroke::new(
-        2.2,
+        2.4,
         if response.hovered() {
             ui.visuals().text_color()
         } else {
