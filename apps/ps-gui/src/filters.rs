@@ -101,6 +101,12 @@ pub struct MetaFilter {
     pub has_notes: bool,
     /// doc §15.2 关系: only files belonging to any business collection.
     pub in_any_collection: bool,
+    /// Content-source restriction: object has OCR-derived text.
+    pub has_ocr: bool,
+    /// Content-source restriction: object has ASR transcript text.
+    pub has_asr: bool,
+    /// Content-source restriction: object has image/video semantic text.
+    pub has_image_semantic: bool,
     pub include_files: bool,
     pub include_notes: bool,
     pub include_bookmarks: bool,
@@ -133,6 +139,9 @@ impl MetaFilter {
             || self.has_duplicates
             || self.has_notes
             || self.in_any_collection
+            || self.has_ocr
+            || self.has_asr
+            || self.has_image_semantic
             || self.include_files
             || self.include_notes
             || self.include_bookmarks
@@ -191,6 +200,15 @@ impl MetaFilter {
         if self.in_any_collection {
             out.push(SearchFilter::InAnyCollection);
         }
+        if self.has_ocr {
+            out.push(SearchFilter::HasOcr);
+        }
+        if self.has_asr {
+            out.push(SearchFilter::HasAsr);
+        }
+        if self.has_image_semantic {
+            out.push(SearchFilter::HasImageSemantic);
+        }
         if let Some(kinds) = self.selected_kinds() {
             out.extend(
                 kinds
@@ -233,6 +251,15 @@ impl MetaFilter {
         }
         if self.in_any_collection {
             parts.push("在收藏".to_owned());
+        }
+        if self.has_ocr {
+            parts.push("OCR".to_owned());
+        }
+        if self.has_asr {
+            parts.push("ASR".to_owned());
+        }
+        if self.has_image_semantic {
+            parts.push("图像语义".to_owned());
         }
         if let Some(prefix) = &self.path_prefix {
             // Compact chip label: the deepest directory name (full prefix
@@ -806,6 +833,44 @@ mod tests {
         assert_eq!(m.summary(), "在收藏");
         m.clear();
         assert!(!m.is_active());
+        assert_eq!(m.summary(), "");
+    }
+
+    #[test]
+    fn content_source_filters_are_active_and_emit_exact_tags() {
+        let mut m = MetaFilter::default();
+        assert!(!m.is_active());
+        assert!(m.to_filters(0).is_empty());
+
+        m.has_ocr = true;
+        assert!(m.is_active());
+        assert_eq!(m.to_filters(0), vec![SearchFilter::HasOcr]);
+        assert_eq!(m.summary(), "OCR");
+
+        m.has_ocr = false;
+        m.has_asr = true;
+        assert_eq!(m.to_filters(0), vec![SearchFilter::HasAsr]);
+        assert_eq!(m.summary(), "ASR");
+
+        m.has_asr = false;
+        m.has_image_semantic = true;
+        assert_eq!(m.to_filters(0), vec![SearchFilter::HasImageSemantic]);
+        assert_eq!(m.summary(), "图像语义");
+
+        m.has_ocr = true;
+        m.has_asr = true;
+        assert_eq!(
+            m.to_filters(0),
+            vec![
+                SearchFilter::HasOcr,
+                SearchFilter::HasAsr,
+                SearchFilter::HasImageSemantic
+            ]
+        );
+        assert_eq!(m.summary(), "OCR · ASR · 图像语义");
+        m.clear();
+        assert!(!m.is_active());
+        assert!(m.to_filters(0).is_empty());
         assert_eq!(m.summary(), "");
     }
 

@@ -231,6 +231,12 @@ struct PersistedMetaFilter {
     has_notes: bool,
     #[serde(default)]
     in_any_collection: bool,
+    #[serde(default)]
+    has_ocr: bool,
+    #[serde(default)]
+    has_asr: bool,
+    #[serde(default)]
+    has_image_semantic: bool,
     include_files: bool,
     include_notes: bool,
     include_bookmarks: bool,
@@ -387,6 +393,9 @@ fn session_from_persisted(item: PersistedSession) -> Option<SearchSession> {
         has_duplicates: item.meta.has_duplicates,
         has_notes: item.meta.has_notes,
         in_any_collection: item.meta.in_any_collection,
+        has_ocr: item.meta.has_ocr,
+        has_asr: item.meta.has_asr,
+        has_image_semantic: item.meta.has_image_semantic,
         include_files: item.meta.include_files,
         include_notes: item.meta.include_notes,
         include_bookmarks: item.meta.include_bookmarks,
@@ -434,6 +443,9 @@ fn persisted_from_session(session: &SearchSession) -> PersistedSession {
             has_duplicates: session.meta_filter.has_duplicates,
             has_notes: session.meta_filter.has_notes,
             in_any_collection: session.meta_filter.in_any_collection,
+            has_ocr: session.meta_filter.has_ocr,
+            has_asr: session.meta_filter.has_asr,
+            has_image_semantic: session.meta_filter.has_image_semantic,
             include_files: session.meta_filter.include_files,
             include_notes: session.meta_filter.include_notes,
             include_bookmarks: session.meta_filter.include_bookmarks,
@@ -703,6 +715,53 @@ mod tests {
         assert_eq!(pivot.kind, "document");
         assert_eq!(pivot.path, "D:/reports/风险分析报告.docx");
         assert!(pivot.name.chars().count() <= 256);
+    }
+
+    #[test]
+    fn save_and_load_restores_content_source_filters() {
+        let dir = tmp_dir("source-filters");
+        let mut session = pinned_session(1, "media");
+        session.meta_filter.has_ocr = true;
+        session.meta_filter.has_asr = true;
+        session.meta_filter.has_image_semantic = true;
+        let sessions = SearchSessions {
+            next_id: 2,
+            active_index: 0,
+            tabs: vec![session],
+        };
+        SearchSessionStore.save(&dir, &sessions).unwrap();
+        let (loaded, warning) = SearchSessionStore::load(&dir);
+        assert_eq!(warning, None);
+        let meta = &loaded.tabs[0].meta_filter;
+        assert!(meta.has_ocr && meta.has_asr && meta.has_image_semantic);
+    }
+
+    #[test]
+    fn legacy_sessions_default_missing_content_source_filters() {
+        let dir = tmp_dir("legacy-source-filters");
+        let sessions = SearchSessions {
+            next_id: 2,
+            active_index: 0,
+            tabs: vec![pinned_session(1, "legacy")],
+        };
+        SearchSessionStore.save(&dir, &sessions).unwrap();
+        let path = SearchSessionStore::path(&dir);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let text = text
+            .lines()
+            .filter(|line| {
+                !(line.starts_with("has_ocr = ")
+                    || line.starts_with("has_asr = ")
+                    || line.starts_with("has_image_semantic = "))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, text).unwrap();
+        let (loaded, warning) = SearchSessionStore::load(&dir);
+        assert_eq!(warning, None);
+        let meta = &loaded.tabs[0].meta_filter;
+        assert!(!meta.has_ocr && !meta.has_asr && !meta.has_image_semantic);
+        assert!(meta.has_duplicates);
     }
 
     #[test]

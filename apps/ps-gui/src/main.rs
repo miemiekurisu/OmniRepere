@@ -9114,16 +9114,28 @@ impl App {
                         }
                     });
                     ui.add_space(6.0);
-                    // doc §15.2 内容来源 / 关系: the authority panel lists
-                    // this group, but the backend SearchFilter vocabulary
-                    // has no match-plane dimension yet. Rendered as an
-                    // honest placeholder instead of a dead control.
                     ui.label(
                         egui::RichText::new("内容来源")
                             .size(11.0)
                             .color(ui.visuals().weak_text_color()),
                     );
-                    views::hint_label(ui, "OCR / ASR / image semantic —— 后端暂无对应过滤", true);
+                    ui.horizontal_wrapped(|ui| {
+                        let mut has_ocr = self.meta_filter.has_ocr;
+                        if ui.checkbox(&mut has_ocr, "OCR").changed() {
+                            self.meta_filter.has_ocr = has_ocr;
+                            dirty = true;
+                        }
+                        let mut has_asr = self.meta_filter.has_asr;
+                        if ui.checkbox(&mut has_asr, "ASR").changed() {
+                            self.meta_filter.has_asr = has_asr;
+                            dirty = true;
+                        }
+                        let mut has_image_semantic = self.meta_filter.has_image_semantic;
+                        if ui.checkbox(&mut has_image_semantic, "图像语义").changed() {
+                            self.meta_filter.has_image_semantic = has_image_semantic;
+                            dirty = true;
+                        }
+                    });
                     ui.add_space(2.0);
                     ui.label(
                         egui::RichText::new("关系")
