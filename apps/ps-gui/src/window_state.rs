@@ -1,5 +1,6 @@
 //! window_state — GUI-local persisted Full Search window state (doc §43.1):
-//! the window size, the list/gallery view mode and the last query draft.
+//! the window size, the list/gallery/timeline/details view mode and the last
+//! query draft.
 //!
 //! Persistence mirrors `recent`/`saved`: loading NEVER fails (missing file
 //! is the normal first run, corrupt/oversize data degrades to defaults plus
@@ -38,6 +39,8 @@ struct WindowStateShape {
     gallery: Option<bool>,
     #[serde(default)]
     details: Option<bool>,
+    #[serde(default)]
+    timeline: Option<bool>,
     last_query: Option<String>,
 }
 
@@ -48,8 +51,10 @@ pub struct WindowState {
     pub full_size: Option<[f32; 2]>,
     /// `true` = Gallery view, `false` = the default List view.
     pub gallery: bool,
-    /// `true` = Details/Table view; Gallery takes precedence when set.
+    /// `true` = Details/Table view; Gallery/Timeline take precedence when set.
     pub details: bool,
+    /// `true` = Timeline view; it takes precedence over Gallery and Details.
+    pub timeline: bool,
     /// Last issued query, restored into the search draft on the next run.
     pub last_query: String,
 }
@@ -99,6 +104,7 @@ impl WindowState {
                     .map(|(w, h)| [clamp_finite(w, MIN_W, MAX_W), clamp_finite(h, MIN_H, MAX_H)]);
                 let gallery = shape.gallery.unwrap_or(false);
                 let details = shape.details.unwrap_or(false);
+                let timeline = shape.timeline.unwrap_or(false);
                 let last_query = shape
                     .last_query
                     .map(|q| trim_cap(&q, MAX_QUERY_CHARS))
@@ -108,6 +114,7 @@ impl WindowState {
                         full_size,
                         gallery,
                         details,
+                        timeline,
                         last_query,
                     },
                     None,
@@ -126,6 +133,7 @@ impl WindowState {
             full_size: self.full_size.map(|[w, h]| (w, h)),
             gallery: Some(self.gallery),
             details: Some(self.details),
+            timeline: Some(self.timeline),
             last_query: Some(trim_cap(&self.last_query, MAX_QUERY_CHARS)),
         };
         let text = toml::to_string(&shape).map_err(|e| format!("序列化失败: {e}"))?;
@@ -167,6 +175,15 @@ impl WindowState {
             return false;
         }
         self.details = details;
+        true
+    }
+
+    /// Records the Timeline mode; returns whether it actually changed.
+    pub fn set_timeline(&mut self, timeline: bool) -> bool {
+        if self.timeline == timeline {
+            return false;
+        }
+        self.timeline = timeline;
         true
     }
 
@@ -215,6 +232,7 @@ mod tests {
         let mut state = WindowState::default();
         assert!(state.set_full_size(1200.0, 800.0));
         assert!(state.set_gallery(true));
+        assert!(state.set_timeline(true));
         assert!(!state.set_details(false));
         assert!(state.set_last_query("宠物险 欺诈"));
         state.save(&dir).unwrap();

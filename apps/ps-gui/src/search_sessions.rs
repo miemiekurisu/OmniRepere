@@ -49,6 +49,7 @@ pub struct SearchSession {
     pub sort_mode: SortMode,
     pub gallery: bool,
     pub details: bool,
+    pub timeline: bool,
     pub selected_id: Option<u64>,
     pub similar_pivot: Option<SimilarPivot>,
 }
@@ -68,6 +69,7 @@ impl Default for SearchSession {
             sort_mode: SortMode::Relevance,
             gallery: false,
             details: false,
+            timeline: false,
             selected_id: None,
             similar_pivot: None,
         }
@@ -214,6 +216,8 @@ struct PersistedSession {
     gallery: bool,
     #[serde(default)]
     details: bool,
+    #[serde(default)]
+    timeline: bool,
     selected_id: Option<u64>,
     #[serde(default)]
     similar: Option<SimilarPivot>,
@@ -420,6 +424,7 @@ fn session_from_persisted(item: PersistedSession) -> Option<SearchSession> {
         sort_mode,
         gallery: item.gallery,
         details: item.details,
+        timeline: item.timeline,
         selected_id: item.selected_id,
         similar_pivot: item.similar.filter(SimilarPivot::is_valid),
     })
@@ -465,6 +470,7 @@ fn persisted_from_session(session: &SearchSession) -> PersistedSession {
         sort_mode: sort_mode_tag(session.sort_mode).to_owned(),
         gallery: session.gallery,
         details: session.details,
+        timeline: session.timeline,
         selected_id: session.selected_id,
         similar: session.similar_pivot.clone(),
     }
@@ -716,6 +722,21 @@ mod tests {
         assert_eq!(loaded.tabs, sessions.tabs);
         assert!(loaded.tabs[0].details);
         assert!(!loaded.tabs[0].gallery);
+    }
+
+    #[test]
+    fn save_and_load_restores_the_timeline_view() {
+        let dir = tmp_dir("timeline-roundtrip");
+        let mut sessions = SearchSessions::default();
+        sessions.tabs[0].pinned = true;
+        sessions.tabs[0].timeline = true;
+        SearchSessionStore.save(&dir, &sessions).unwrap();
+        let (loaded, warning) = SearchSessionStore::load(&dir);
+        assert_eq!(warning, None);
+        assert_eq!(loaded.tabs, sessions.tabs);
+        assert!(loaded.tabs[0].timeline);
+        assert!(!loaded.tabs[0].gallery);
+        assert!(!loaded.tabs[0].details);
     }
 
     #[test]
