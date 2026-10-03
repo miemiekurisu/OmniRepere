@@ -48,6 +48,7 @@ mod shell;
 mod shellmenu;
 mod snippets;
 mod sortmeta;
+mod templates;
 mod theme;
 mod thumbs;
 mod timeline;
@@ -367,6 +368,7 @@ fn main() -> anyhow::Result<()> {
                 saved::SavedStore::load(&data_dir).0,
                 recent::RecentStore::load(&data_dir).0,
                 snippets::SnippetStore::load(&data_dir).0,
+                templates::TemplateStore::load(&data_dir).0,
             )))
         }),
     )
@@ -847,6 +849,19 @@ struct App {
     snippet_applied: Option<String>,
     /// One-line status for the snippet row (success / error text).
     snippet_status: Option<String>,
+    /// Persisted query structures (doc §56): bounded, load-tolerant, saved
+    /// on change; the Full Search top bar expands a selected template.
+    template_store: templates::TemplateStore,
+    /// Whether the template name prompt is open.
+    template_open: bool,
+    /// Draft name while the template prompt is open.
+    template_name_draft: String,
+    /// Selected template awaiting placeholder input; `None` = normal saved UI.
+    template_selected: Option<String>,
+    /// One value per distinct placeholder, in first-seen order.
+    template_values: Vec<(String, String)>,
+    /// One-line status for the template row (success / error text).
+    template_status: Option<String>,
     /// Active Find-Similar session (doc §62/§63); `None` = normal results.
     similar: Option<SimilarState>,
     /// Monotonic counter for Find-Similar sessions (starts at 0, so the
@@ -2329,6 +2344,7 @@ impl App {
         saved_store: saved::SavedStore,
         recent_store: recent::RecentStore,
         snippet_store: snippets::SnippetStore,
+        template_store: templates::TemplateStore,
     ) -> Self {
         #[cfg(windows)]
         // The harness thread starts before this context exists, so the
@@ -2530,6 +2546,12 @@ impl App {
             snippet_name_draft: String::new(),
             snippet_applied: None,
             snippet_status: None,
+            template_store,
+            template_open: false,
+            template_name_draft: String::new(),
+            template_selected: None,
+            template_values: Vec::new(),
+            template_status: None,
             similar: None,
             similar_generation: 0,
             rel_window: TimeWindow::default(),
@@ -8323,6 +8345,7 @@ impl App {
                     .color(ui.visuals().weak_text_color()),
             );
         }
+        self.template_search_bar(ui);
     }
 
     fn commit_snippet(&mut self) {
@@ -8370,6 +8393,182 @@ impl App {
     fn persist_snippets(&mut self) {
         if let Err(message) = self.snippet_store.save(&self.data_dir) {
             self.snippet_status = Some(format!("保存失败: {message}"));
+        }
+    }
+
+    /// Query Template row (doc §56): save the current query as a bounded
+    /// `{placeholder}` structure, prompt for each distinct field, then expand
+    /// and execute one live query.
+    fn template_search_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let can_save = templates::valid_template_count(&self.query_draft);
+            let save_resp = ui.add_enabled(
+                can_save,
+                egui::Button::new(if self.template_open {
+                    "✎ 名称"
+                } else {
+                    "◐ 模板"
+                }),
+            );
+            if save_resp.clicked() {
+                self.template_open = !self.template_open;
+                if self.template_open {
+                    self.template_name_draft = self.query_draft.trim().to_owned();
+                }
+            }
+            if self.template_open {
+                let edit = egui::TextEdit::singleline(&mut self.template_name_draft)
+                    .hint_text("模板名称（查询需含 {占位符}）")
+                    .desired_width(ui.available_width().clamp(120.0, 320.0));
+                let name_resp = ui.add(edit);
+                if name_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    self.commit_template();
+                }
+                if ui.button("保存").clicked() {
+                    self.commit_template();
+                }
+                if ui.button("取消").clicked() {
+                    self.template_open = false;
+                }
+            }
+            ui.separator();
+            let selected_name = self.template_selected.clone().unwrap_or_default();
+            let combo = egui::ComboBox::from_id_salt("query-templates")
+                .selected_text(if selected_name.is_empty() {
+                    "查询模板".to_owned()
+                } else {
+                    selected_name.clone()
+                })
+                .width(150.0);
+            combo.show_ui(ui, |ui| {
+                if self.template_store.templates.is_empty() {
+                    ui.label("（暂无查询模板）");
+                }
+                for template in self.template_store.templates.clone() {
+                    if ui
+                        .selectable_label(
+                            self.template_selected.as_deref() == Some(template.name.as_str()),
+                            &template.name,
+                        )
+                        .clicked()
+                    {
+                        self.select_template(template.name.clone());
+                    }
+                }
+            });
+            if self.template_selected.is_some() && ui.button("执行模板").clicked() {
+                self.execute_template();
+            }
+            if self.template_selected.is_some() && ui.button("删除模板").clicked() {
+                self.delete_selected_template();
+            }
+        });
+        if self.template_selected.is_some() && !self.template_values.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                for index in 0..self.template_values.len() {
+                    let label = self.template_values[index].0.clone();
+                    let mut value = self.template_values[index].1.clone();
+                    let response = ui.add(
+                        egui::TextEdit::singleline(&mut value)
+                            .hint_text(label.clone())
+                            .desired_width(120.0),
+                    );
+                    if response.changed() {
+                        self.template_values[index].1 = value;
+                    }
+                }
+            });
+        }
+        if let Some(status) = &self.template_status {
+            ui.label(
+                egui::RichText::new(status)
+                    .size(11.0)
+                    .color(ui.visuals().weak_text_color()),
+            );
+        }
+    }
+
+    fn select_template(&mut self, name: String) {
+        let Some(template) = self.template_store.by_name(&name).cloned() else {
+            self.template_status = Some("查询模板不存在".to_owned());
+            return;
+        };
+        self.template_selected = Some(name);
+        self.template_values = templates::placeholders(&template.query)
+            .into_iter()
+            .map(|placeholder| (placeholder, String::new()))
+            .collect();
+        self.template_status = Some(format!("已选择「{}」", template.name));
+    }
+
+    fn commit_template(&mut self) {
+        let name = self.template_name_draft.trim().to_owned();
+        let now_ms = i64::try_from(clock_micros() / 1_000).unwrap_or(i64::MAX);
+        let view = if self.gallery {
+            "gallery"
+        } else if self.details {
+            "details"
+        } else if self.timeline {
+            "timeline"
+        } else {
+            "list"
+        };
+        match self.template_store.upsert(
+            &name,
+            &self.query_draft,
+            view,
+            Some(self.meta_filter.clone()),
+            now_ms,
+        ) {
+            Ok(()) => {
+                self.template_status = Some(format!("已保存模板「{name}」"));
+                self.template_open = false;
+                self.select_template(name.clone());
+                self.persist_templates();
+            }
+            Err(message) => self.template_status = Some(message),
+        }
+    }
+
+    fn execute_template(&mut self) {
+        let Some(selected) = self.template_selected.clone() else {
+            self.template_status = Some("未选择查询模板".to_owned());
+            return;
+        };
+        let Some(template) = self.template_store.by_name(&selected).cloned() else {
+            self.template_status = Some("查询模板不存在".to_owned());
+            return;
+        };
+        self.query_draft = templates::fill_template(&template.query, &self.template_values);
+        self.set_meta_filter(template.filter.clone().unwrap_or_default());
+        self.set_result_view_with_timeline(
+            template.view == "gallery",
+            template.view == "details",
+            template.view == "timeline",
+        );
+        self.mark_search_dirty(false);
+        self.focus_search = true;
+        self.template_selected = None;
+        self.template_values.clear();
+        self.template_status = Some(format!("已执行「{}」", template.name));
+    }
+
+    fn delete_selected_template(&mut self) {
+        if let Some(name) = self.template_selected.clone() {
+            if self.template_store.remove(&name) {
+                self.template_status = Some(format!("已删除「{name}」"));
+                self.persist_templates();
+            }
+            self.template_selected = None;
+            self.template_values.clear();
+        }
+    }
+
+    /// Persists after a successful template mutation; a write failure is
+    /// surfaced as a status line but never panics (AGENTS.md §30).
+    fn persist_templates(&mut self) {
+        if let Err(message) = self.template_store.save(&self.data_dir) {
+            self.template_status = Some(format!("保存失败: {message}"));
         }
     }
 
