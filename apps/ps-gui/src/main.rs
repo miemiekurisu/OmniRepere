@@ -4352,6 +4352,8 @@ impl App {
         let mut reveal_all = false;
         let mut copy_paths = false;
         let mut copy_names = false;
+        #[cfg(windows)]
+        let mut copy_files = false;
         let mut export_items = false;
         let mut add_to_collection = false;
         let mut add_tag = false;
@@ -4380,6 +4382,10 @@ impl App {
                         }
                         if ui.button("复制名称").clicked() {
                             copy_names = true;
+                        }
+                        #[cfg(windows)]
+                        if ui.button("复制文件").clicked() {
+                            copy_files = true;
                         }
                         if ui.button("导出列表").clicked() {
                             export_items = true;
@@ -4505,6 +4511,20 @@ impl App {
         if copy_names {
             ctx.copy_text(self.file_buffer.names().join("\n"));
             self.status_text = "已复制缓冲名称".to_owned();
+        }
+        #[cfg(windows)]
+        if copy_files {
+            let paths: Vec<PathBuf> = self
+                .file_buffer
+                .paths()
+                .into_iter()
+                .map(PathBuf::from)
+                .collect();
+            if winapi::copy_files_to_clipboard(&paths) {
+                self.status_text = format!("已复制 {} 个文件", paths.len());
+            } else {
+                self.error_line = Some("复制文件失败（剪贴板被占用或路径不可用）".to_owned());
+            }
         }
         if export_items {
             match FileBufferStore::export(&self.data_dir, &self.file_buffer) {
