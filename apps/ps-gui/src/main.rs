@@ -39,6 +39,7 @@ mod query;
 mod raster;
 mod recent;
 mod saved;
+mod search_sessions;
 mod settings;
 mod settings_panel;
 mod shell;
@@ -169,137 +170,7 @@ impl core::fmt::Display for FileBufferFull {
     }
 }
 
-/// Hard session cap; inactive sessions hold lightweight query state only.
-const SEARCH_SESSION_MAX: usize = 8;
-
-/// A Full Search session captures enough lightweight state to restore one
-/// line of inquiry. Results, thumbnails, decoders and preview textures are
-/// intentionally not copied.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SearchSession {
-    id: u64,
-    pinned: bool,
-    query: String,
-    type_filter: filters::TypeFilter,
-    meta_filter: filters::MetaFilter,
-    filter_time_start: String,
-    filter_time_end: String,
-    filter_size_min_mb: String,
-    filter_size_max_mb: String,
-    sort_mode: query::SortMode,
-    gallery: bool,
-    selected_id: Option<u64>,
-}
-
-impl Default for SearchSession {
-    fn default() -> Self {
-        Self {
-            id: 1,
-            pinned: false,
-            query: String::new(),
-            type_filter: filters::TypeFilter::All,
-            meta_filter: filters::MetaFilter::default(),
-            filter_time_start: String::new(),
-            filter_time_end: String::new(),
-            filter_size_min_mb: String::new(),
-            filter_size_max_mb: String::new(),
-            sort_mode: query::SortMode::Relevance,
-            gallery: false,
-            selected_id: None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SearchSessions {
-    next_id: u64,
-    active_index: usize,
-    tabs: Vec<SearchSession>,
-}
-
-impl Default for SearchSessions {
-    fn default() -> Self {
-        Self {
-            next_id: 1,
-            active_index: 0,
-            tabs: vec![SearchSession::default()],
-        }
-    }
-}
-
-impl SearchSessions {
-    fn active_index(&self) -> usize {
-        self.active_index
-    }
-
-    fn active(&self) -> &SearchSession {
-        &self.tabs[self.active_index]
-    }
-
-    fn active_mut(&mut self) -> &mut SearchSession {
-        &mut self.tabs[self.active_index]
-    }
-
-    fn labels(&self) -> Vec<String> {
-        self.tabs
-            .iter()
-            .map(|session| {
-                let mut label = session.query.trim().chars().take(16).collect::<String>();
-                if label.is_empty() {
-                    label = format!("Session {}", session.id);
-                }
-                if session.pinned {
-                    label.insert(0, '★');
-                }
-                label
-            })
-            .collect()
-    }
-
-    fn can_create(&self) -> bool {
-        self.tabs.len() < SEARCH_SESSION_MAX
-    }
-
-    fn create(&mut self) -> Result<(), SearchSessionsFull> {
-        if !self.can_create() {
-            return Err(SearchSessionsFull);
-        }
-        let id = self.next_id.checked_add(1).ok_or(SearchSessionsFull)?;
-        self.next_id = id;
-        self.tabs.push(SearchSession {
-            id,
-            ..SearchSession::default()
-        });
-        self.active_index = self.tabs.len().saturating_sub(1);
-        Ok(())
-    }
-
-    fn select(&mut self, index: usize) {
-        if index < self.tabs.len() {
-            self.active_index = index;
-        }
-    }
-
-    fn close_active(&mut self) -> bool {
-        if self.tabs.len() == 1 {
-            return false;
-        }
-        self.tabs.remove(self.active_index);
-        if self.active_index >= self.tabs.len() {
-            self.active_index = self.tabs.len().saturating_sub(1);
-        }
-        true
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SearchSessionsFull;
-
-impl core::fmt::Display for SearchSessionsFull {
-    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(formatter, "搜索会话已满（最多 {SEARCH_SESSION_MAX} 个）")
-    }
-}
+use search_sessions::{SearchSessionStore, SearchSessions};
 /// Fallback drain tick for an in-flight search. The workers wake the App with
 /// every answer, so this timer only covers a wake that never arrived and is
 /// deliberately slow: a poll quantum must never be what makes latency.
@@ -2589,6 +2460,10 @@ impl App {
         if let Some(warning) = window_state_warning {
             eprintln!("ps-gui: {warning}");
         }
+        let (restored_sessions, search_sessions_warning) = SearchSessionStore::load(&data_dir);
+        if let Some(warning) = search_sessions_warning {
+            eprintln!("ps-gui: {warning}");
+        }
         // §28 first-run state: derived before `settings` moves into the App.
         // Smoke runs stay deterministic — they measure the launcher geometry
         // and never touch the user's real settings, so the onboarding window
@@ -2719,7 +2594,7 @@ impl App {
             schedule_creating: false,
             file_buffer: FileBuffer::default(),
             file_buffer_open: false,
-            search_sessions: SearchSessions::default(),
+            search_sessions: restored_sessions,
             pending_add_to_new: None,
             zq_selected: None,
             gallery: false,
@@ -2762,8 +2637,26 @@ impl App {
         // Restore persisted Full Search view state (doc §43.1): view mode
         // and the last issued query. Smoke runs stay deterministic.
         app.gallery = app.window_state.gallery;
-        if !app.smoke_mode {
+        let has_restored_session = app
+            .search_sessions
+            .tabs
+            .iter()
+            .any(|session| session.pinned);
+        if !app.smoke_mode && has_restored_session {
             app.query_draft = app.window_state.last_query.clone();
+        }
+        if !app.smoke_mode {
+            let session = app.search_sessions.active().clone();
+            app.query_draft = session.query;
+            app.filters = session.type_filter;
+            app.meta_filter = session.meta_filter;
+            app.filter_time_start = session.filter_time_start;
+            app.filter_time_end = session.filter_time_end;
+            app.filter_size_min_mb = session.filter_size_min_mb;
+            app.filter_size_max_mb = session.filter_size_max_mb;
+            app.sort_mode = session.sort_mode;
+            app.gallery = session.gallery;
+            app.last_selection = session.selected_id;
         }
         app.refresh_network();
         app
@@ -3051,14 +2944,34 @@ impl App {
             return;
         }
         self.apply_search_session();
+        if let Err(error) = SearchSessionStore.save(&self.data_dir, &self.search_sessions) {
+            self.error_line = Some(format!("保存固定搜索会话失败: {error}"));
+        }
+    }
+
+    fn toggle_search_session_pin(&mut self) {
+        self.capture_search_session();
+        let pinned = !self.search_sessions.active().pinned;
+        self.search_sessions.active_mut().pinned = pinned;
+        if let Err(error) = SearchSessionStore.save(&self.data_dir, &self.search_sessions) {
+            self.error_line = Some(format!("保存固定搜索会话失败: {error}"));
+            return;
+        }
+        self.status_text = if pinned {
+            "已固定当前搜索会话，重启后会恢复".to_owned()
+        } else {
+            "已取消固定搜索会话".to_owned()
+        };
     }
 
     fn search_session_bar(&mut self, ui: &mut egui::Ui) {
         let labels = self.search_sessions.labels();
         let active_index = self.search_sessions.active_index();
+        let active_pinned = self.search_sessions.active().pinned;
         let mut selected: Option<usize> = None;
         let mut new_session = false;
         let mut close_session = false;
+        let mut toggle_pin = false;
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("会话").strong().size(11.5));
             for (index, label) in labels.iter().enumerate() {
@@ -3066,6 +2979,18 @@ impl App {
                 if response.clicked() {
                     selected = Some(index);
                 }
+            }
+            let pin_label = if active_pinned { "★" } else { "☆" };
+            if ui
+                .button(pin_label)
+                .on_hover_text(if active_pinned {
+                    "取消固定当前搜索会话"
+                } else {
+                    "固定当前搜索会话，重启后会恢复"
+                })
+                .clicked()
+            {
+                toggle_pin = true;
             }
             if ui
                 .add_enabled(self.search_sessions.can_create(), egui::Button::new("+"))
@@ -3088,6 +3013,9 @@ impl App {
         }
         if close_session {
             self.close_search_session();
+        }
+        if toggle_pin {
+            self.toggle_search_session_pin();
         }
     }
 
@@ -10070,85 +9998,6 @@ mod tests {
         assert_eq!(
             super::FileBufferFull.to_string(),
             "文件缓冲已满（最多 64 项）"
-        );
-    }
-
-    #[test]
-    fn search_sessions_start_with_one_bounded_tab() {
-        let sessions = super::SearchSessions::default();
-        assert_eq!(sessions.active_index(), 0);
-        assert_eq!(sessions.tabs.len(), 1);
-        assert_eq!(sessions.labels(), ["Session 1"]);
-    }
-
-    #[test]
-    fn search_sessions_create_stores_lightweight_state() {
-        let mut sessions = super::SearchSessions::default();
-        sessions.tabs[0].query = "annual report".to_owned();
-        sessions.create().unwrap();
-        assert_eq!(sessions.active_index(), 1);
-        assert!(sessions.tabs[1].query.is_empty());
-        sessions.select(0);
-        assert_eq!(sessions.labels(), ["annual report", "Session 2"]);
-    }
-
-    #[test]
-    fn search_sessions_reject_above_hard_capacity() {
-        let mut sessions = super::SearchSessions::default();
-        while sessions.can_create() {
-            sessions.create().unwrap();
-        }
-        assert_eq!(sessions.tabs.len(), super::SEARCH_SESSION_MAX);
-        assert_eq!(sessions.create().err(), Some(super::SearchSessionsFull));
-        assert_eq!(sessions.tabs.len(), super::SEARCH_SESSION_MAX);
-    }
-
-    #[test]
-    fn search_sessions_select_ignores_invalid_index() {
-        let mut sessions = super::SearchSessions::default();
-        sessions.select(1);
-        assert_eq!(sessions.active_index(), 0);
-        sessions.select(usize::MAX);
-        assert_eq!(sessions.active_index(), 0);
-    }
-
-    #[test]
-    fn search_sessions_close_keeps_at_least_one_and_clamps_active() {
-        let mut sessions = super::SearchSessions::default();
-        assert!(!sessions.close_active());
-        assert_eq!(sessions.tabs.len(), 1);
-        sessions.create().unwrap();
-        sessions.create().unwrap();
-        sessions.select(2);
-        assert!(sessions.close_active());
-        assert_eq!(sessions.active_index(), 1);
-        assert!(sessions.close_active());
-        assert_eq!((sessions.active_index(), sessions.tabs.len()), (0, 1));
-        assert!(!sessions.close_active());
-    }
-
-    #[test]
-    fn search_session_labels_truncate_by_chars_and_mark_pins() {
-        let session = super::SearchSession {
-            query: "é".repeat(20),
-            ..Default::default()
-        };
-        let mut sessions = super::SearchSessions {
-            next_id: 2,
-            active_index: 0,
-            tabs: vec![session],
-        };
-        assert_eq!(sessions.labels()[0], "é".repeat(16));
-        sessions.tabs[0].query.clear();
-        sessions.tabs[0].pinned = true;
-        assert_eq!(sessions.labels(), ["★Session 1"]);
-    }
-
-    #[test]
-    fn search_sessions_full_error_names_the_limit() {
-        assert_eq!(
-            super::SearchSessionsFull.to_string(),
-            "搜索会话已满（最多 8 个）"
         );
     }
 
