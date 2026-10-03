@@ -1,10 +1,11 @@
 //! Bounded cross-query file references and privacy-safe result exports.
 
 use chrono::Local;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fs;
 use std::io;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Hard reference cap for the cross-query File Buffer. The buffer stores
@@ -15,6 +16,9 @@ const MAX_NAME_ATTEMPTS: u32 = 999;
 const TMP_SUFFIX: &str = ".tmp";
 pub const MAX_TAGS_PER_ITEM: usize = 8;
 pub const MAX_TAG_CHARS: usize = 24;
+const MAX_STATE_BYTES: u64 = 128 * 1024;
+const MAX_PERSISTED_NAME_CHARS: usize = 1024;
+const MAX_PERSISTED_PATH_CHARS: usize = ps_ipc::messages::MAX_PATH_LEN;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FileBuffer {
@@ -199,6 +203,21 @@ struct ExportItem<'a> {
 
 pub struct FileBufferStore;
 
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedFile {
+    version: u32,
+    items: Vec<PersistedItem>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedItem {
+    object_id: u64,
+    name: String,
+    path: String,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
 impl FileBufferStore {
     pub fn export(
         data_dir: &Path,
@@ -273,6 +292,129 @@ impl FileBufferStore {
     }
 }
 
+impl FileBufferStore {
+    pub fn load(data_dir: &Path) -> (FileBuffer, Option<String>) {
+        let path = data_dir.join("file-buffer").join("state.json");
+        let mut file = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return (FileBuffer::default(), None);
+            }
+            Err(err) => {
+                return (
+                    FileBuffer::default(),
+                    Some(format!("文件缓冲读取失败（{err}），已使用空缓冲")),
+                );
+            }
+        };
+        let mut bytes: Vec<u8> = Vec::new();
+        if let Err(err) = file
+            .by_ref()
+            .take(MAX_STATE_BYTES + 1)
+            .read_to_end(&mut bytes)
+        {
+            return (
+                FileBuffer::default(),
+                Some(format!("文件缓冲读取失败（{err}），已使用空缓冲")),
+            );
+        }
+        if bytes.len() as u64 > MAX_STATE_BYTES {
+            return (
+                FileBuffer::default(),
+                Some("文件缓冲状态过大，已使用空缓冲".to_owned()),
+            );
+        }
+        let Ok(file) = serde_json::from_slice::<PersistedFile>(&bytes) else {
+            return (
+                FileBuffer::default(),
+                Some("文件缓冲状态无法解析，已使用空缓冲".to_owned()),
+            );
+        };
+        if file.version != 1 {
+            return (
+                FileBuffer::default(),
+                Some("文件缓冲状态版本不支持，已使用空缓冲".to_owned()),
+            );
+        }
+        (Self::from_persisted(file.items), None)
+    }
+
+    fn from_persisted(items: Vec<PersistedItem>) -> FileBuffer {
+        let mut buffer = FileBuffer::default();
+        let mut seen = std::collections::HashSet::new();
+        for item in items {
+            if buffer.len() >= FILE_BUFFER_MAX_ITEMS {
+                break;
+            }
+            if item.object_id == 0 || item.path.trim().is_empty() || !seen.insert(item.object_id) {
+                continue;
+            }
+            let name = trim_char_cap(&item.name, MAX_PERSISTED_NAME_CHARS);
+            let path = item.path;
+            if path.len() > MAX_PERSISTED_PATH_CHARS || path.contains('\0') {
+                continue;
+            }
+            let mut tags = Vec::new();
+            for raw_tag in item.tags {
+                if let Ok(tag) = normalize_tag(&raw_tag)
+                    && !tags.iter().any(|existing| existing == &tag)
+                {
+                    tags.push(tag);
+                }
+                if tags.len() == MAX_TAGS_PER_ITEM {
+                    break;
+                }
+            }
+            buffer.items.push_back(FileBufferItem {
+                object_id: item.object_id,
+                name,
+                path,
+                tags,
+            });
+        }
+        buffer
+    }
+
+    pub fn save(data_dir: &Path, buffer: &FileBuffer) -> Result<(), String> {
+        let directory = data_dir.join("file-buffer");
+        fs::create_dir_all(&directory).map_err(|err| err.to_string())?;
+        let file = PersistedFile {
+            version: 1,
+            items: buffer
+                .items()
+                .iter()
+                .map(|item| PersistedItem {
+                    object_id: item.object_id,
+                    name: item.name.clone(),
+                    path: item.path.clone(),
+                    tags: item.tags.clone(),
+                })
+                .collect(),
+        };
+        let bytes =
+            serde_json::to_vec(&file).map_err(|err| format!("文件缓冲序列化失败: {err}"))?;
+        if bytes.len() as u64 > MAX_STATE_BYTES {
+            return Err(format!("文件缓冲状态超过上限 {} 字节", MAX_STATE_BYTES));
+        }
+        let path = directory.join("state.json");
+        let temporary = directory.join(format!("state.json{TMP_SUFFIX}"));
+        fs::write(&temporary, bytes).map_err(|err| err.to_string())?;
+        if let Err(err) = fs::rename(&temporary, &path) {
+            let _ = fs::remove_file(&temporary);
+            return Err(err.to_string());
+        }
+        Ok(())
+    }
+}
+
+fn trim_char_cap(value: &str, max_chars: usize) -> String {
+    value
+        .char_indices()
+        .nth(max_chars)
+        .map_or(value, |(index, _)| &value[..index])
+        .to_owned()
+}
+
 fn timestamped_stem(timestamp: &chrono::DateTime<Local>) -> String {
     format!("ps-file-buffer-{}", timestamp.format("%Y%m%d-%H%M%S"))
 }
@@ -299,6 +441,96 @@ mod tests {
 
     fn fixed_timestamp() -> chrono::DateTime<Local> {
         Local.with_ymd_and_hms(2026, 10, 3, 9, 30, 0).unwrap()
+    }
+
+    fn persisted_item(object_id: u64) -> PersistedItem {
+        PersistedItem {
+            object_id,
+            name: format!("file-{object_id}"),
+            path: format!("D:/file-{object_id}"),
+            tags: vec!["重点".to_owned(), "重点".to_owned(), "  ".to_owned()],
+        }
+    }
+
+    #[test]
+    fn state_saves_and_loads_tags() {
+        let dir = tmp_dir("state-save-load");
+        fs::create_dir_all(&dir).unwrap();
+        let mut buffer = FileBuffer::default();
+        buffer
+            .toggle(1, "报告.pdf".to_owned(), "D:/docs/报告.pdf".to_owned())
+            .unwrap();
+        buffer.tag_all("重点").unwrap();
+        FileBufferStore::save(&dir, &buffer).unwrap();
+        let (restored, warning) = FileBufferStore::load(&dir);
+        assert_eq!(restored, buffer);
+        assert_eq!(warning, None);
+        assert_eq!(restored.items[0].tags, vec!["重点".to_owned()]);
+    }
+
+    #[test]
+    fn state_load_bounds_and_sanitizes_items() {
+        let mut items = vec![persisted_item(0), persisted_item(1)];
+        items[0].path = String::new();
+        items[1].tags = vec![String::new()];
+        items.push(persisted_item(1));
+        items[2].tags = vec![String::new()];
+        items.push(persisted_item(2));
+        items[3].tags = vec!["  重点  ".to_owned()];
+        let buffer = FileBufferStore::from_persisted(items);
+        assert_eq!(buffer.len(), 2);
+        assert_eq!(buffer.items[0].object_id, 1);
+        assert!(buffer.items[0].tags.is_empty());
+        assert_eq!(buffer.items[1].object_id, 2);
+        assert_eq!(buffer.items[1].tags, vec!["重点".to_owned()]);
+    }
+
+    #[test]
+    fn state_load_caps_persisted_capacity() {
+        let items = (0..FILE_BUFFER_MAX_ITEMS as u64 + 1)
+            .map(persisted_item)
+            .collect();
+        let buffer = FileBufferStore::from_persisted(items);
+        assert_eq!(buffer.len(), FILE_BUFFER_MAX_ITEMS);
+    }
+
+    #[test]
+    fn state_load_reports_corrupt_and_unknown_version() {
+        let dir = tmp_dir("state-corrupt");
+        let state_dir = dir.join("file-buffer");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::write(state_dir.join("state.json"), b"{not-json").unwrap();
+        let (_, warning) = FileBufferStore::load(&dir);
+        assert_eq!(
+            warning,
+            Some("文件缓冲状态无法解析，已使用空缓冲".to_owned())
+        );
+        fs::write(
+            state_dir.join("state.json"),
+            serde_json::to_vec(&PersistedFile {
+                version: 0,
+                items: Vec::new(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let (_, warning) = FileBufferStore::load(&dir);
+        assert_eq!(
+            warning,
+            Some("文件缓冲状态版本不支持，已使用空缓冲".to_owned())
+        );
+    }
+
+    #[test]
+    fn state_load_rejects_oversize_file() {
+        let dir = tmp_dir("state-oversize");
+        let state_dir = dir.join("file-buffer");
+        fs::create_dir_all(&state_dir).unwrap();
+        let bytes = vec![b' '; usize::try_from(MAX_STATE_BYTES).unwrap() + 1];
+        fs::write(state_dir.join("state.json"), bytes).unwrap();
+        let (buffer, warning) = FileBufferStore::load(&dir);
+        assert!(buffer.is_empty());
+        assert_eq!(warning, Some("文件缓冲状态过大，已使用空缓冲".to_owned()));
     }
 
     fn tmp_dir(test_name: &str) -> PathBuf {

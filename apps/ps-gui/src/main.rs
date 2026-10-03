@@ -2385,6 +2385,10 @@ impl App {
         if let Some(warning) = search_sessions_warning {
             eprintln!("ps-gui: {warning}");
         }
+        let (file_buffer_store, file_buffer_warning) = FileBufferStore::load(&data_dir);
+        if let Some(warning) = file_buffer_warning {
+            eprintln!("ps-gui: {warning}");
+        }
         // §28 first-run state: derived before `settings` moves into the App.
         // Smoke runs stay deterministic — they measure the launcher geometry
         // and never touch the user's real settings, so the onboarding window
@@ -2513,7 +2517,7 @@ impl App {
             schedule_end_draft: String::new(),
             schedule_note_draft: String::new(),
             schedule_creating: false,
-            file_buffer: FileBuffer::default(),
+            file_buffer: file_buffer_store,
             file_buffer_tag: String::new(),
             file_buffer_open: false,
             search_sessions: restored_sessions,
@@ -4313,9 +4317,11 @@ impl App {
         {
             Ok(FileBufferChange::Added) => {
                 self.status_text = format!("已加入文件缓冲: {}", hit.name);
+                self.persist_file_buffer();
             }
             Ok(FileBufferChange::Removed) => {
                 self.status_text = format!("已移出文件缓冲: {}", hit.name);
+                self.persist_file_buffer();
             }
             Err(error) => {
                 self.error_line = Some(error.to_string());
@@ -4341,6 +4347,7 @@ impl App {
                 );
             } else if ui.button("清空").clicked() {
                 self.file_buffer.clear();
+                self.persist_file_buffer();
                 self.status_text = "文件缓冲已清空".to_owned();
             }
         });
@@ -4394,6 +4401,7 @@ impl App {
                         }
                         if ui.button("清空").clicked() {
                             self.file_buffer.clear();
+                            self.persist_file_buffer();
                             self.status_text = "文件缓冲已清空".to_owned();
                         }
                     });
@@ -4521,6 +4529,7 @@ impl App {
         self.file_buffer_tag = tag_draft;
         if let Some(object_id) = remove_id {
             self.file_buffer.remove(object_id);
+            self.persist_file_buffer();
         }
         if add_tag {
             match self.file_buffer.tag_all(&self.file_buffer_tag) {
@@ -4546,6 +4555,9 @@ impl App {
             } else {
                 format!("已清除 {count} 个缓冲项的标签")
             };
+        }
+        if add_tag || remove_tag || clear_buffer_tags {
+            self.persist_file_buffer();
         }
         if copy_paths {
             ctx.copy_text(self.file_buffer.paths().join("\n"));
@@ -7964,6 +7976,12 @@ impl App {
     fn persist_recent(&mut self) {
         if let Err(message) = self.recent.save(&self.data_dir) {
             self.status_text = format!("最近记录保存失败: {message}");
+        }
+    }
+
+    fn persist_file_buffer(&mut self) {
+        if let Err(message) = FileBufferStore::save(&self.data_dir, &self.file_buffer) {
+            self.error_line = Some(format!("文件缓冲保存失败: {message}"));
         }
     }
 
