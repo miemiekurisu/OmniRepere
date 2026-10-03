@@ -89,7 +89,7 @@ fn coalesce_deadline(now: Instant, current: Option<Instant>, coalesce_ms: u64) -
 const THUMB_POLL: Duration = Duration::from_millis(30);
 use file_buffer::{FileBuffer, FileBufferChange, FileBufferStore};
 
-use search_sessions::{SearchSessionStore, SearchSessions};
+use search_sessions::{SearchSessionStore, SearchSessions, SimilarPivot};
 /// Fallback drain tick for an in-flight search. The workers wake the App with
 /// every answer, so this timer only covers a wake that never arrived and is
 /// deliberately slow: a poll quantum must never be what makes latency.
@@ -630,8 +630,8 @@ impl InspectorTab {
 /// results column shows a breadcrumb + Back instead of the live stream;
 /// the original query and selection stay untouched underneath.
 struct SimilarState {
-    /// Display name of the object the user asked "more like this" from.
-    source_name: String,
+    /// Bounded identity of the object the user asked "more like this" from.
+    source: SimilarPivot,
     /// Honest comparison dimension (doc §63: never one blended percent).
     dimension: &'static str,
     rows: Vec<ps_ipc::SearchHit>,
@@ -2818,6 +2818,7 @@ impl App {
         session.sort_mode = self.sort_mode;
         session.gallery = self.gallery;
         session.selected_id = self.runner.selected_id();
+        session.similar_pivot = self.similar.as_ref().map(|similar| similar.source.clone());
     }
 
     fn apply_search_session(&mut self) {
@@ -2835,6 +2836,9 @@ impl App {
         self.clear_results();
         self.last_selection = session.selected_id;
         self.search_dirty = true;
+        if let Some(pivot) = session.similar_pivot {
+            self.start_similar_pivot(pivot);
+        }
         self.egui_ctx.request_repaint();
     }
 
@@ -3482,36 +3486,50 @@ impl App {
     /// pHash, videos by scene keyframes, everything else by text SimHash);
     /// the daemon owns the actual relation scan.
     fn start_similar(&mut self, item: &PreviewItem) {
+        if root_id_for_path(&self.roots, &item.path).is_none() {
+            self.error_line = Some("该结果不属于任何已启用来源，无法查找相似项".to_owned());
+            return;
+        }
+        let pivot = SimilarPivot::new(
+            item.object_id,
+            item.name.clone(),
+            item.kind.clone(),
+            item.path.clone(),
+        );
+        self.start_similar_pivot(pivot);
+    }
+
+    fn start_similar_pivot(&mut self, pivot: SimilarPivot) {
         let Some(root_id) =
-            root_id_for_path(&self.roots, &item.path).and_then(|id| u64::try_from(id).ok())
+            root_id_for_path(&self.roots, &pivot.path).and_then(|id| u64::try_from(id).ok())
         else {
             self.error_line = Some("该结果不属于任何已启用来源，无法查找相似项".to_owned());
             return;
         };
-        let dimension = similar_dimension_for(&item.kind, &item.path);
-        let request = if filters::is_image_path(&item.path) {
+        let dimension = similar_dimension_for(&pivot.kind, &pivot.path);
+        let request = if filters::is_image_path(&pivot.path) {
             Request::PhotoSimilar {
                 root_id,
-                object_id: item.object_id,
+                object_id: pivot.object_id,
                 top_k: SIMILAR_TOP_K,
             }
-        } else if filters::is_video_path(&item.path) {
+        } else if filters::is_video_path(&pivot.path) {
             Request::VideoSimilar {
                 root_id,
-                object_id: item.object_id,
+                object_id: pivot.object_id,
                 top_k: SIMILAR_TOP_K,
             }
         } else {
             Request::SimilarTo {
                 root_id,
-                object_id: item.object_id,
+                object_id: pivot.object_id,
                 top_k: SIMILAR_TOP_K,
             }
         };
         self.similar_generation = self.similar_generation.wrapping_add(1);
         let generation = self.similar_generation;
         self.similar = Some(SimilarState {
-            source_name: item.name.clone(),
+            source: pivot,
             dimension,
             rows: Vec::new(),
             loading: true,
@@ -7405,7 +7423,7 @@ impl App {
             }
             if let Some(sim) = &self.similar {
                 ui.label(
-                    egui::RichText::new(format!("「{}」· {}", sim.source_name, sim.dimension))
+                    egui::RichText::new(format!("「{}」· {}", sim.source.name, sim.dimension))
                         .size(12.0)
                         .color(ui.visuals().weak_text_color()),
                 );

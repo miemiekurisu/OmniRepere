@@ -27,6 +27,10 @@ const MAX_FILTER_DRAFT_CHARS: usize = 32;
 const MAX_PATH_CHARS: usize = 4_096;
 /// Maximum characters in a comma-separated extension list.
 const MAX_EXTENSION_CHARS: usize = 256;
+/// Maximum persisted display name for a Find Similar pivot.
+const MAX_SIMILAR_NAME_CHARS: usize = 256;
+/// Maximum persisted object-kind tag for a Find Similar pivot.
+const MAX_SIMILAR_KIND_CHARS: usize = 32;
 
 /// A Full Search session captures enough lightweight state to restore one
 /// line of inquiry. Results, thumbnails, decoders and preview textures are
@@ -45,6 +49,7 @@ pub struct SearchSession {
     pub sort_mode: SortMode,
     pub gallery: bool,
     pub selected_id: Option<u64>,
+    pub similar_pivot: Option<SimilarPivot>,
 }
 
 impl Default for SearchSession {
@@ -62,6 +67,7 @@ impl Default for SearchSession {
             sort_mode: SortMode::Relevance,
             gallery: false,
             selected_id: None,
+            similar_pivot: None,
         }
     }
 }
@@ -157,6 +163,32 @@ impl core::fmt::Display for SearchSessionsFull {
     }
 }
 
+/// The only Find-Similar state stored with a session: enough identity to
+/// request fresh relation results again. Result rows are intentionally not
+/// persisted and never become session authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimilarPivot {
+    pub object_id: u64,
+    pub name: String,
+    pub kind: String,
+    pub path: String,
+}
+
+impl SimilarPivot {
+    pub fn new(object_id: u64, name: String, kind: String, path: String) -> Self {
+        Self {
+            object_id,
+            name: trim_cap(&name, MAX_SIMILAR_NAME_CHARS),
+            kind: trim_cap(&kind, MAX_SIMILAR_KIND_CHARS),
+            path: trim_cap(&path, MAX_PATH_CHARS),
+        }
+    }
+
+    fn is_valid(&self) -> bool {
+        self.object_id != 0 && !self.kind.trim().is_empty() && !self.path.trim().is_empty()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct PersistedSession {
     id: u64,
@@ -171,6 +203,8 @@ struct PersistedSession {
     sort_mode: String,
     gallery: bool,
     selected_id: Option<u64>,
+    #[serde(default)]
+    similar: Option<SimilarPivot>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -356,6 +390,7 @@ fn session_from_persisted(item: PersistedSession) -> Option<SearchSession> {
         sort_mode,
         gallery: item.gallery,
         selected_id: item.selected_id,
+        similar_pivot: item.similar.filter(SimilarPivot::is_valid),
     })
 }
 
@@ -393,6 +428,7 @@ fn persisted_from_session(session: &SearchSession) -> PersistedSession {
         sort_mode: sort_mode_tag(session.sort_mode).to_owned(),
         gallery: session.gallery,
         selected_id: session.selected_id,
+        similar: session.similar_pivot.clone(),
     }
 }
 
@@ -611,6 +647,50 @@ mod tests {
         assert_eq!(loaded.next_id, 4);
         assert_eq!(loaded.active_index, 0);
         assert_eq!(loaded.tabs[1].meta_filter.extension, "pdf, txt");
+    }
+
+    #[test]
+    fn save_and_load_restores_a_bounded_similar_pivot() {
+        let dir = tmp_dir("similar-roundtrip");
+        let mut sessions = SearchSessions::default();
+        sessions.tabs[0].pinned = true;
+        sessions.tabs[0].similar_pivot = Some(SimilarPivot::new(
+            42,
+            "风险分析报告.docx".repeat(30),
+            "document".to_owned(),
+            "D:/reports/风险分析报告.docx".to_owned(),
+        ));
+        SearchSessionStore.save(&dir, &sessions).unwrap();
+        let (loaded, warning) = SearchSessionStore::load(&dir);
+        assert_eq!(warning, None);
+        let pivot = loaded.tabs[0].similar_pivot.as_ref().unwrap();
+        assert_eq!(pivot.object_id, 42);
+        assert_eq!(pivot.kind, "document");
+        assert_eq!(pivot.path, "D:/reports/风险分析报告.docx");
+        assert!(pivot.name.chars().count() <= 256);
+    }
+
+    #[test]
+    fn invalid_similar_pivot_falls_back_to_a_plain_session() {
+        let dir = tmp_dir("invalid-similar");
+        let mut sessions = SearchSessions::default();
+        sessions.tabs[0].pinned = true;
+        sessions.tabs[0].similar_pivot = Some(SimilarPivot::new(
+            0,
+            "bad".to_owned(),
+            "file".to_owned(),
+            "D:/bad".to_owned(),
+        ));
+        SearchSessionStore.save(&dir, &sessions).unwrap();
+        let (loaded, _) = SearchSessionStore::load(&dir);
+        assert_eq!(loaded.tabs[0].similar_pivot, None);
+    }
+
+    #[test]
+    fn blank_similar_path_is_invalid() {
+        let pivot = SimilarPivot::new(1, "name".to_owned(), "file".to_owned(), "   ".to_owned());
+        assert_eq!(pivot.path, "");
+        assert!(!pivot.is_valid());
     }
 
     #[test]
