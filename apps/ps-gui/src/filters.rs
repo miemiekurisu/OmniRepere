@@ -166,6 +166,7 @@ impl MetaFilter {
             || self.include_settings
     }
 
+    #[cfg(test)]
     pub fn clear(&mut self) {
         *self = Self::default();
     }

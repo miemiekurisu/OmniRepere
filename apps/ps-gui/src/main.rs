@@ -46,6 +46,7 @@ mod settings;
 mod settings_panel;
 mod shell;
 mod shellmenu;
+mod snippets;
 mod sortmeta;
 mod theme;
 mod thumbs;
@@ -365,6 +366,7 @@ fn main() -> anyhow::Result<()> {
                 data_dir.clone(),
                 saved::SavedStore::load(&data_dir).0,
                 recent::RecentStore::load(&data_dir).0,
+                snippets::SnippetStore::load(&data_dir).0,
             )))
         }),
     )
@@ -834,6 +836,17 @@ struct App {
     saved_applied: Option<String>,
     /// One-line status for the saved-search row (success / error text).
     saved_status: Option<String>,
+    /// Persisted reusable metadata filters (doc §56): bounded, load-tolerant,
+    /// saved on change; the Full Search top bar applies a selected entry.
+    snippet_store: snippets::SnippetStore,
+    /// Whether the reusable-filter name prompt is open.
+    snippet_open: bool,
+    /// Draft name while the snippet prompt is open.
+    snippet_name_draft: String,
+    /// Name of the snippet last applied, so 删除 targets the right row.
+    snippet_applied: Option<String>,
+    /// One-line status for the snippet row (success / error text).
+    snippet_status: Option<String>,
     /// Active Find-Similar session (doc §62/§63); `None` = normal results.
     similar: Option<SimilarState>,
     /// Monotonic counter for Find-Similar sessions (starts at 0, so the
@@ -2315,6 +2328,7 @@ impl App {
         data_dir: PathBuf,
         saved_store: saved::SavedStore,
         recent_store: recent::RecentStore,
+        snippet_store: snippets::SnippetStore,
     ) -> Self {
         #[cfg(windows)]
         // The harness thread starts before this context exists, so the
@@ -2511,6 +2525,11 @@ impl App {
             save_name_draft: String::new(),
             saved_applied: None,
             saved_status: None,
+            snippet_store,
+            snippet_open: false,
+            snippet_name_draft: String::new(),
+            snippet_applied: None,
+            snippet_status: None,
             similar: None,
             similar_generation: 0,
             rel_window: TimeWindow::default(),
@@ -2618,7 +2637,7 @@ impl App {
             let session = app.search_sessions.active().clone();
             app.query_draft = session.query;
             app.filters = session.type_filter;
-            app.meta_filter = session.meta_filter;
+            app.set_meta_filter(session.meta_filter);
             app.filter_time_start = session.filter_time_start;
             app.filter_time_end = session.filter_time_end;
             app.filter_size_min_mb = session.filter_size_min_mb;
@@ -2751,6 +2770,15 @@ impl App {
         }
     }
 
+    /// Centralizes filter restoration so an empty restored filter cannot
+    /// leave a stale "applied snippet" indicator behind.
+    fn set_meta_filter(&mut self, filter: filters::MetaFilter) {
+        if !filter.is_active() {
+            self.snippet_applied = None;
+        }
+        self.meta_filter = filter;
+    }
+
     // ---------- search dispatch ----------
 
     fn maybe_dispatch_search(&mut self) {
@@ -2879,7 +2907,7 @@ impl App {
         let session = self.search_sessions.active().clone();
         self.query_draft = session.query;
         self.filters = session.type_filter;
-        self.meta_filter = session.meta_filter;
+        self.set_meta_filter(session.meta_filter);
         self.filter_time_start = session.filter_time_start;
         self.filter_time_end = session.filter_time_end;
         self.filter_size_min_mb = session.filter_size_min_mb;
@@ -8221,6 +8249,128 @@ impl App {
                     .color(ui.visuals().weak_text_color()),
             );
         }
+        self.snippet_search_bar(ui);
+    }
+
+    /// Query Snippet row (doc §56): save the current metadata filter as a
+    /// reusable fragment, apply one fragment to the live search, or delete
+    /// it. This intentionally does not capture the query, view, or scope.
+    fn snippet_search_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let can_save = self.meta_filter.is_active();
+            let save_resp = ui.add_enabled(
+                can_save,
+                egui::Button::new(if self.snippet_open {
+                    "✎ 名称"
+                } else {
+                    "◈ 片段"
+                }),
+            );
+            if save_resp.clicked() {
+                self.snippet_open = !self.snippet_open;
+                if self.snippet_open {
+                    self.snippet_name_draft.clear();
+                }
+            }
+            if self.snippet_open {
+                let edit = egui::TextEdit::singleline(&mut self.snippet_name_draft)
+                    .hint_text("片段名称（例如：工作文档）")
+                    .desired_width(ui.available_width().clamp(120.0, 320.0));
+                let name_resp = ui.add(edit);
+                if name_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    self.commit_snippet();
+                }
+                if ui.button("保存").clicked() {
+                    self.commit_snippet();
+                }
+                if ui.button("取消").clicked() {
+                    self.snippet_open = false;
+                }
+            }
+            ui.separator();
+            let selected_name = self.snippet_applied.clone().unwrap_or_default();
+            let combo = egui::ComboBox::from_id_salt("query-snippets")
+                .selected_text(if selected_name.is_empty() {
+                    "查询片段".to_owned()
+                } else {
+                    selected_name.clone()
+                })
+                .width(150.0);
+            combo.show_ui(ui, |ui| {
+                if self.snippet_store.snippets.is_empty() {
+                    ui.label("（暂无查询片段）");
+                }
+                for snippet in self.snippet_store.snippets.clone() {
+                    if ui
+                        .selectable_label(
+                            self.snippet_applied.as_deref() == Some(snippet.name.as_str()),
+                            &snippet.name,
+                        )
+                        .clicked()
+                    {
+                        self.apply_snippet(snippet.name.clone());
+                    }
+                }
+            });
+            if self.snippet_applied.is_some() && ui.button("清除/删除片段").clicked() {
+                self.clear_applied_snippet();
+            }
+        });
+        if let Some(status) = &self.snippet_status {
+            ui.label(
+                egui::RichText::new(status)
+                    .size(11.0)
+                    .color(ui.visuals().weak_text_color()),
+            );
+        }
+    }
+
+    fn commit_snippet(&mut self) {
+        let name = self.snippet_name_draft.trim().to_owned();
+        let now_ms = i64::try_from(clock_micros() / 1_000).unwrap_or(i64::MAX);
+        match self
+            .snippet_store
+            .upsert(&name, self.meta_filter.clone(), now_ms)
+        {
+            Ok(()) => {
+                self.snippet_status = Some(format!("已保存片段「{name}」"));
+                self.snippet_open = false;
+                self.snippet_applied = Some(name.clone());
+                self.persist_snippets();
+            }
+            Err(message) => self.snippet_status = Some(message),
+        }
+    }
+
+    fn apply_snippet(&mut self, name: String) {
+        let Some(snippet) = self.snippet_store.by_name(&name).cloned() else {
+            self.snippet_status = Some("查询片段不存在".to_owned());
+            return;
+        };
+        self.snippet_applied = Some(name);
+        self.set_meta_filter(snippet.filter);
+        self.mark_search_dirty(false);
+        self.snippet_status = Some(format!("已应用「{}」", snippet.name));
+    }
+
+    fn clear_applied_snippet(&mut self) {
+        if let Some(name) = self.snippet_applied.clone() {
+            if self.snippet_store.remove(&name) {
+                self.snippet_status = Some(format!("已删除「{name}」"));
+                self.persist_snippets();
+            }
+            self.snippet_applied = None;
+            self.set_meta_filter(filters::MetaFilter::default());
+            self.mark_search_dirty(false);
+        }
+    }
+
+    /// Persists after a successful snippet mutation; a write failure is
+    /// surfaced as a status line but never panics (AGENTS.md §30).
+    fn persist_snippets(&mut self) {
+        if let Err(message) = self.snippet_store.save(&self.data_dir) {
+            self.snippet_status = Some(format!("保存失败: {message}"));
+        }
     }
 
     fn commit_saved_search(&mut self) {
@@ -8262,7 +8412,7 @@ impl App {
         };
         self.saved_applied = Some(name);
         self.query_draft = search.query;
-        self.meta_filter = search.filter.clone().unwrap_or_default();
+        self.set_meta_filter(search.filter.clone().unwrap_or_default());
         self.set_result_view_with_timeline(
             search.view == "gallery",
             search.view == "details",
@@ -9523,7 +9673,7 @@ impl App {
                             dirty = true;
                         }
                         if ui.button("清除").clicked() {
-                            self.meta_filter.clear();
+                            self.set_meta_filter(filters::MetaFilter::default());
                             self.filter_size_min_mb.clear();
                             self.filter_size_max_mb.clear();
                             self.filter_time_start.clear();
