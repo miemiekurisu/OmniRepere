@@ -110,6 +110,10 @@ pub const MSG_SEARCH_FILTERED_OPTIONS: u16 = 78;
 pub const MSG_LIST_SCHEDULE: u16 = 79;
 /// Reply rows for [`Request::ListSchedule`].
 pub const MSG_SCHEDULE_LIST: u16 = 80;
+/// Read-only model lane availability for Settings diagnostics.
+pub const MSG_MODEL_STATUS: u16 = 81;
+/// Reply rows for [`Request::ModelStatus`].
+pub const MSG_MODEL_STATUS_REPLY: u16 = 82;
 
 /// Hard cursor ceiling for paged search (§7A.2 bounded queries): deeper
 /// offset pages must be narrowed by filters, not walked blindly.
@@ -473,6 +477,27 @@ pub struct IndexStatus {
     pub index_mode: IndexMode,
 }
 
+/// One model lane's honest availability. `ready` means the daemon can use
+/// it now or open it on demand; `detail` stays display-only and bounded by
+/// the small fixed vocabulary produced by the engine.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelLaneStatus {
+    pub ready: bool,
+    pub detail: String,
+}
+
+/// Fixed set of model lanes reported by the daemon. Availability is state
+/// at reply time; heavy lanes may be lazily loaded later.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelStatus {
+    pub bge: ModelLaneStatus,
+    pub ocr: ModelLaneStatus,
+    pub det: ModelLaneStatus,
+    pub clip: ModelLaneStatus,
+    pub vlm: ModelLaneStatus,
+    pub asr: ModelLaneStatus,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Request {
     Ping {
@@ -736,6 +761,8 @@ pub enum Request {
     ClearNotes,
     /// doc §29: remove every bookmark. Owned by ingest for the same reason.
     ClearBookmarks,
+    /// Read-only model lane status for Settings diagnostics.
+    ModelStatus,
 }
 
 /// One directory row of [`Response::HierarchyDirList`]: the strongest child
@@ -937,6 +964,10 @@ pub enum Response {
         query: String,
         dirs: Vec<HierarchyDir>,
     },
+    /// Model lane availability for [`Request::ModelStatus`].
+    ModelStatus {
+        status: ModelStatus,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1033,7 +1064,7 @@ impl Request {
                 Ok(())
             }
             Request::DeleteNote { .. } | Request::DeleteBookmark { .. } => Ok(()),
-            Request::ClearNotes | Request::ClearBookmarks => Ok(()),
+            Request::ClearNotes | Request::ClearBookmarks | Request::ModelStatus => Ok(()),
             Request::PutFileNote { path, title, body } => {
                 validate_path(path)?;
                 if title.is_empty() {
@@ -1450,6 +1481,7 @@ pub fn message_type_of_request(request: &Request) -> u16 {
         Request::DeleteCollection { .. } => MSG_DELETE_COLLECTION,
         Request::PutSchedule { .. } => MSG_PUT_SCHEDULE,
         Request::ListSchedule => MSG_LIST_SCHEDULE,
+        Request::ModelStatus => MSG_MODEL_STATUS,
         Request::DeleteSchedule { .. } => MSG_DELETE_SCHEDULE,
         Request::PutSetting { .. } => MSG_PUT_SETTING,
         Request::DeleteSetting { .. } => MSG_DELETE_SETTING,
@@ -1500,6 +1532,7 @@ pub fn message_type_of_response(response: &Response) -> u16 {
         Response::CapabilitiesList { .. } => MSG_CAPABILITIES_LIST,
         Response::ContentGroupList { .. } => MSG_CONTENT_GROUP_LIST,
         Response::HierarchyDirList { .. } => MSG_HIERARCHY_DIR_LIST,
+        Response::ModelStatus { .. } => MSG_MODEL_STATUS_REPLY,
     }
 }
 
@@ -1548,6 +1581,7 @@ pub fn expected_response_type(request: &Request) -> u16 {
         Request::HierarchyDirs { .. } => MSG_HIERARCHY_DIR_LIST,
         Request::ClearPreviewCache => MSG_ACK,
         Request::ClearNotes | Request::ClearBookmarks => MSG_ACK,
+        Request::ModelStatus => MSG_MODEL_STATUS_REPLY,
         Request::ListSchedule => MSG_SCHEDULE_LIST,
         Request::PutCollection { .. }
         | Request::DeleteCollection { .. }
@@ -1763,6 +1797,42 @@ mod tests {
             MSG_CAPABILITIES_LIST
         );
         assert_eq!(Request::Capabilities.validate(), Ok(()));
+    }
+
+    #[test]
+    fn model_status_wire_validation_and_roundtrip() {
+        assert_eq!(
+            message_type_of_request(&Request::ModelStatus),
+            MSG_MODEL_STATUS
+        );
+        assert_eq!(
+            expected_response_type(&Request::ModelStatus),
+            MSG_MODEL_STATUS_REPLY
+        );
+        assert_eq!(Request::ModelStatus.validate(), Ok(()));
+        assert_eq!(
+            postcard::from_bytes::<Request>(&postcard::to_allocvec(&Request::ModelStatus).unwrap())
+                .unwrap(),
+            Request::ModelStatus
+        );
+
+        let lane = |ready: bool, detail: &str| ModelLaneStatus {
+            ready,
+            detail: detail.into(),
+        };
+        let resp = Response::ModelStatus {
+            status: ModelStatus {
+                bge: lane(true, "已装载"),
+                ocr: lane(false, "已关闭"),
+                det: lane(true, "工件就绪，按需装载"),
+                clip: lane(false, "重型车道已关闭"),
+                vlm: lane(false, "VLM未配置"),
+                asr: lane(true, "已装载"),
+            },
+        };
+        assert_eq!(message_type_of_response(&resp), MSG_MODEL_STATUS_REPLY);
+        let bytes = postcard::to_allocvec(&resp).unwrap();
+        assert_eq!(postcard::from_bytes::<Response>(&bytes).unwrap(), resp);
     }
 
     #[test]

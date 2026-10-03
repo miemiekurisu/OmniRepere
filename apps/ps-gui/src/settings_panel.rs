@@ -128,6 +128,8 @@ pub struct PanelDisplay {
     pub ipc_endpoint: String,
     /// Real daemon-reported capabilities for the diagnostics card.
     pub daemon_capabilities: Vec<String>,
+    /// Latest model lane availability from the daemon.
+    pub model_status: Option<ps_ipc::ModelStatus>,
     /// Whether this build has an OS login-launch adapter.
     pub autostart_supported: bool,
     /// Display-only actual OS registration state.
@@ -192,6 +194,8 @@ pub struct Panel {
     ipc_endpoint: String,
     /// Real daemon-reported capabilities for the diagnostics card.
     daemon_capabilities: Vec<String>,
+    /// Latest model lane availability from the daemon.
+    model_status: Option<ps_ipc::ModelStatus>,
     /// Display-only adapter availability and actual OS registration.
     autostart_supported: bool,
     autostart_active: bool,
@@ -274,6 +278,7 @@ impl Panel {
             data_dir: String::new(),
             ipc_endpoint: String::new(),
             daemon_capabilities: Vec::new(),
+            model_status: None,
             autostart_supported: false,
             autostart_active: false,
             tray_supported: false,
@@ -323,6 +328,7 @@ impl Panel {
             data_dir,
             ipc_endpoint,
             daemon_capabilities,
+            model_status,
             autostart_supported,
             autostart_active,
             tray_supported,
@@ -343,6 +349,7 @@ impl Panel {
         self.data_dir = data_dir;
         self.ipc_endpoint = ipc_endpoint;
         self.daemon_capabilities = daemon_capabilities;
+        self.model_status = model_status;
         self.autostart_supported = autostart_supported;
         self.autostart_active = autostart_active;
         self.tray_supported = tray_supported;
@@ -920,6 +927,29 @@ impl Panel {
                 super::views::hint_label(ui, &format!("数据目录: {}", self.data_dir), true);
                 super::views::hint_label(ui, &format!("IPC: {}", self.ipc_endpoint), true);
                 super::views::hint_label(ui, &daemon_capability_state_line(&self.daemon_capabilities, self.backend_down), true);
+                if let Some(status) = &self.model_status {
+                    for (name, lane) in [
+                        ("BGE", &status.bge),
+                        ("OCR", &status.ocr),
+                        ("PicoDet", &status.det),
+                        ("CLIP", &status.clip),
+                        ("VLM", &status.vlm),
+                        ("ASR", &status.asr),
+                    ] {
+                        let mark = if lane.ready { "✓" } else { "✗" };
+                        super::views::hint_label(
+                            ui,
+                            &format!("模型 {name}: {mark} {}", lane.detail),
+                            true,
+                        );
+                    }
+                } else {
+                    super::views::hint_label(
+                        ui,
+                        "模型状态: 读取中或后台未连接",
+                        self.backend_down,
+                    );
+                }
                 if ui.button("立即检测后台").clicked() {
                     probe_backend = true;
                 }
@@ -1598,6 +1628,7 @@ mod tests {
                 autostart_supported: true,
                 autostart_active: false,
                 tray_supported: false,
+                model_status: None,
             },
         );
         panel.save();
@@ -1685,6 +1716,7 @@ mod tests {
                 autostart_supported: true,
                 autostart_active: false,
                 tray_supported: false,
+                model_status: None,
             },
         );
         assert!(panel.is_open());
@@ -1708,6 +1740,13 @@ mod tests {
         let (mut panel, _rx) = panel_and_rx();
         panel.set_hotkey_note("已启用 ctrl+alt+space".to_owned());
         let applied = crate::settings::GuiSettings::default();
+        let model_status = ps_ipc::ModelStatus {
+            bge: ps_ipc::ModelLaneStatus {
+                ready: true,
+                detail: "已加载".to_owned(),
+            },
+            ..ps_ipc::ModelStatus::default()
+        };
         panel.sync_from_app(
             &applied,
             PanelDisplay {
@@ -1728,10 +1767,15 @@ mod tests {
                 autostart_supported: true,
                 autostart_active: false,
                 tray_supported: false,
+                model_status: Some(model_status),
             },
         );
         assert_eq!(panel.draft_clone(), applied);
         assert_eq!(panel.hotkey_note, "已启用 ctrl+alt+space");
+        assert_eq!(
+            panel.model_status.map(|status| status.bge.detail),
+            Some("已加载".to_owned())
+        );
     }
 
     #[test]
@@ -1876,6 +1920,7 @@ mod tests {
                 autostart_supported: true,
                 autostart_active: false,
                 tray_supported: false,
+                model_status: None,
             },
         );
         assert!(panel.backend_down);
@@ -1914,6 +1959,7 @@ mod tests {
                 autostart_supported: true,
                 autostart_active: false,
                 tray_supported: false,
+                model_status: None,
             },
         );
         assert_eq!(panel.draft_clone(), applied);

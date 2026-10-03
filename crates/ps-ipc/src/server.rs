@@ -523,6 +523,16 @@ mod tests {
                 query,
                 dirs: vec![],
             },
+            Request::ModelStatus => Response::ModelStatus {
+                status: crate::messages::ModelStatus {
+                    bge: crate::messages::ModelLaneStatus::default(),
+                    ocr: crate::messages::ModelLaneStatus::default(),
+                    det: crate::messages::ModelLaneStatus::default(),
+                    clip: crate::messages::ModelLaneStatus::default(),
+                    vlm: crate::messages::ModelLaneStatus::default(),
+                    asr: crate::messages::ModelLaneStatus::default(),
+                },
+            },
         }
     }
 

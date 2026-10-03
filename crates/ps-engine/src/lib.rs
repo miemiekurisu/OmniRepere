@@ -15,8 +15,9 @@ use std::time::Instant;
 use ps_fs::{ChangeSource, Exclusions, UsnCursor, WatchEventKind as FsWatchEventKind, WatchMode};
 
 use ps_ipc::{
-    HierarchyDir, IndexAction, IndexMode, IndexStatus, PROTOCOL_MAJOR, PROTOCOL_MINOR, Request,
-    Response, RootInfo, RootStatus, SearchFilter, SearchHit,
+    HierarchyDir, IndexAction, IndexMode, IndexStatus, ModelLaneStatus, ModelStatus,
+    PROTOCOL_MAJOR, PROTOCOL_MINOR, Request, Response, RootInfo, RootStatus, SearchFilter,
+    SearchHit,
 };
 use ps_model::TextEmbedder as _;
 use ps_search::backend::{FieldFilter, MAX_BATCH_OPS};
@@ -1897,6 +1898,78 @@ impl Engine {
             "clear-bookmarks",
             "governor-mode",
         ]
+    }
+
+    /// Settings diagnostics only: report the model lanes this daemon can
+    /// actually use. Heavy lanes are artifact-ready rather than "loaded",
+    /// because the worker opens and unloads those sessions lazily.
+    #[must_use]
+    pub fn model_status(&self) -> ModelStatus {
+        let heavy_enabled = Self::heavy_lanes_enabled();
+        let bge_ready = self.embedder.is_some();
+        let ocr_ready = Self::heavy_ocr_artifacts_present(self.data_dir.as_path());
+        let det_ready = self
+            .models
+            .as_ref()
+            .is_some_and(|plane| plane.det.is_some());
+        let clip_ready = Self::heavy_clip_artifacts_present(self.data_dir.as_path());
+        let vlm_ready = Self::heavy_vlm_artifacts_present();
+        let asr_ready = self.speech.is_some();
+        let ocr_gate_off = std::env::var_os(OCR_GATE_ENV).is_some_and(|value| value == "0");
+        let det_gate_off = std::env::var_os(L1_GATE_ENV).is_some_and(|value| value == "0");
+        let clip_gate_off = std::env::var_os(L2_CLIP_GATE_ENV).is_some_and(|value| value == "0");
+        let asr_gate_off = std::env::var_os(ASR_GATE_ENV).is_some_and(|value| value == "0");
+
+        ModelStatus {
+            bge: Self::model_lane_status(bge_ready, bge_ready, false, true, "BGE"),
+            ocr: Self::model_lane_status(false, ocr_ready, ocr_gate_off, heavy_enabled, "OCR"),
+            det: Self::model_lane_status(
+                det_ready,
+                det_ready || Self::heavy_det_artifacts_present(self.data_dir.as_path()),
+                det_gate_off,
+                heavy_enabled,
+                "PicoDet",
+            ),
+            clip: Self::model_lane_status(false, clip_ready, clip_gate_off, heavy_enabled, "CLIP"),
+            vlm: Self::model_lane_status(false, vlm_ready, false, true, "VLM"),
+            asr: Self::model_lane_status(asr_ready, asr_ready, asr_gate_off, true, "ASR"),
+        }
+    }
+
+    /// Pure model-lane projector shared by diagnostics and tests.
+    fn model_lane_status(
+        loaded: bool,
+        ready: bool,
+        gate_off: bool,
+        heavy_enabled: bool,
+        name: &str,
+    ) -> ModelLaneStatus {
+        if loaded {
+            ModelLaneStatus {
+                ready: true,
+                detail: "已装载".to_owned(),
+            }
+        } else if gate_off {
+            ModelLaneStatus {
+                ready: false,
+                detail: "已关闭".to_owned(),
+            }
+        } else if ready && !heavy_enabled {
+            ModelLaneStatus {
+                ready: false,
+                detail: "重型车道已关闭".to_owned(),
+            }
+        } else if ready {
+            ModelLaneStatus {
+                ready: true,
+                detail: "工件就绪，按需装载".to_owned(),
+            }
+        } else {
+            ModelLaneStatus {
+                ready: false,
+                detail: format!("{name}未配置"),
+            }
+        }
     }
 
     /// Query mirror (ADR-EXEC-002): a search-family engine without any
@@ -6281,6 +6354,9 @@ impl Engine {
                     .map(|name| (*name).to_owned())
                     .collect(),
             },
+            Request::ModelStatus => Response::ModelStatus {
+                status: self.model_status(),
+            },
             Request::ClearPreviewCache => match self.preview.as_ref() {
                 Some(preview) => match preview.clear() {
                     Ok(()) => Response::Ack {
@@ -7437,6 +7513,38 @@ mod tests {
     #[test]
     fn concept_matcher_absent_store_is_neutral() {
         assert_eq!(concept_body_multiplier_from(None, "斑马在草原"), 1.0);
+    }
+
+    #[test]
+    fn model_lane_status_reports_loaded_gate_disabled_and_lazy_states() {
+        let lane = |loaded, ready, gate_off, heavy| {
+            Engine::model_lane_status(loaded, ready, gate_off, heavy, "Lane")
+        };
+        assert_eq!(lane(true, false, false, false).detail, "已装载");
+        assert!(lane(true, false, false, false).ready);
+        assert_eq!(lane(false, true, true, true).detail, "已关闭");
+        assert!(!lane(false, true, true, true).ready);
+        assert_eq!(lane(false, true, false, false).detail, "重型车道已关闭");
+        assert!(!lane(false, true, false, false).ready);
+        assert_eq!(lane(false, true, false, true).detail, "工件就绪，按需装载");
+        assert!(lane(false, true, false, true).ready);
+        assert_eq!(lane(false, false, false, true).detail, "Lane未配置");
+        assert!(!lane(false, false, false, true).ready);
+    }
+
+    #[test]
+    fn model_status_reports_at_least_the_semantic_query_lane_state() {
+        let engine = make_engine("model-status");
+        let status = engine.model_status();
+        assert_eq!(status.bge.ready, engine.embedder.is_some());
+        assert_eq!(
+            status.det.ready,
+            engine
+                .models
+                .as_ref()
+                .is_some_and(|plane| plane.det.is_some())
+        );
+        assert_eq!(status.asr.ready, engine.speech.is_some());
     }
 
     #[test]

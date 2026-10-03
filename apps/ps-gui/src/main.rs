@@ -519,6 +519,11 @@ enum Workspace {
 /// state without limit.
 const MAX_DAEMON_CAPABILITIES: usize = 64;
 
+/// GUI-side hard bound on model-lane diagnostic detail strings. The daemon
+/// owns a fixed vocabulary; this stops a stale/hostile reply from growing
+/// Settings state.
+const MAX_MODEL_LANE_DETAIL: usize = 80;
+
 /// Role of one in-flight IPC job, keyed by the job tag.
 #[derive(Debug)]
 enum Pending {
@@ -527,6 +532,7 @@ enum Pending {
     },
     Ping,
     Capabilities,
+    ModelStatus,
     ClearPreviewCache,
     ClearNotes,
     ClearBookmarks,
@@ -739,6 +745,8 @@ struct App {
     reconnect_inflight: bool,
     /// Real capabilities advertised by the connected daemon (§29 diagnostics).
     daemon_capabilities: Vec<String>,
+    /// Latest model lane availability, refreshed with capabilities.
+    model_status: Option<ps_ipc::ModelStatus>,
     error_line: Option<String>,
 
     // Result rendering.
@@ -2400,6 +2408,7 @@ impl App {
             next_tag: 1,
             pending: HashMap::new(),
             daemon_capabilities: Vec::new(),
+            model_status: None,
             sys_rx,
             _hotkey: hotkey,
             tray,
@@ -3191,6 +3200,7 @@ impl App {
                 self.send_index_mode(self.settings.index_mode);
                 self.refresh_network();
                 self.send_aux(Pending::Capabilities, Request::Capabilities);
+                self.send_aux(Pending::ModelStatus, Request::ModelStatus);
                 self.mark_search_dirty(false);
             }
             (Pending::Ping, Response::Error { message }) => {
@@ -3232,6 +3242,16 @@ impl App {
                     .take(MAX_DAEMON_CAPABILITIES)
                     .collect();
                 self.send_index_mode(self.settings.index_mode);
+                self.sync_settings_panel();
+            }
+            (Pending::ModelStatus, Response::ModelStatus { mut status }) => {
+                status.bge.detail.truncate(MAX_MODEL_LANE_DETAIL);
+                status.ocr.detail.truncate(MAX_MODEL_LANE_DETAIL);
+                status.det.detail.truncate(MAX_MODEL_LANE_DETAIL);
+                status.clip.detail.truncate(MAX_MODEL_LANE_DETAIL);
+                status.vlm.detail.truncate(MAX_MODEL_LANE_DETAIL);
+                status.asr.detail.truncate(MAX_MODEL_LANE_DETAIL);
+                self.model_status = Some(status);
                 self.sync_settings_panel();
             }
             (Pending::ClearPreviewCache, Response::Ack { .. }) => {
@@ -5404,6 +5424,7 @@ impl App {
             data_dir: self.data_dir.display().to_string(),
             ipc_endpoint: self.ipc_endpoint.clone(),
             daemon_capabilities: self.daemon_capabilities.clone(),
+            model_status: self.model_status.clone(),
             autostart_supported: cfg!(windows),
             autostart_active: self.autostart_active,
             tray_supported: self.tray.is_some(),
