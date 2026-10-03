@@ -55,7 +55,7 @@ mod scratch;
 #[cfg(windows)]
 mod winapi;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -85,6 +85,89 @@ fn coalesce_deadline(now: Instant, current: Option<Instant>, coalesce_ms: u64) -
 
 /// Thumb result polling cadence while thumbs are outstanding.
 const THUMB_POLL: Duration = Duration::from_millis(30);
+/// Hard reference cap for the cross-query File Buffer. The buffer stores
+/// identity/path references only; it never reads or caches file contents.
+const FILE_BUFFER_MAX_ITEMS: usize = 64;
+
+/// A bounded, cross-query set of indexed file references.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct FileBuffer {
+    items: VecDeque<FileBufferItem>,
+}
+
+impl FileBuffer {
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    fn items(&self) -> &VecDeque<FileBufferItem> {
+        &self.items
+    }
+
+    fn toggle(
+        &mut self,
+        object_id: u64,
+        name: String,
+        path: String,
+    ) -> Result<FileBufferChange, FileBufferFull> {
+        if self.remove(object_id) {
+            return Ok(FileBufferChange::Removed);
+        }
+        if self.items.len() >= FILE_BUFFER_MAX_ITEMS {
+            return Err(FileBufferFull);
+        }
+        self.items.push_back(FileBufferItem {
+            object_id,
+            name,
+            path,
+        });
+        Ok(FileBufferChange::Added)
+    }
+
+    fn remove(&mut self, object_id: u64) -> bool {
+        let before = self.items.len();
+        self.items.retain(|item| item.object_id != object_id);
+        before != self.items.len()
+    }
+
+    fn clear(&mut self) {
+        self.items.clear();
+    }
+
+    fn paths(&self) -> Vec<&str> {
+        self.items.iter().map(|item| item.path.as_str()).collect()
+    }
+
+    fn names(&self) -> Vec<&str> {
+        self.items.iter().map(|item| item.name.as_str()).collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileBufferItem {
+    object_id: u64,
+    name: String,
+    path: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileBufferChange {
+    Added,
+    Removed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileBufferFull;
+
+impl core::fmt::Display for FileBufferFull {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(formatter, "文件缓冲已满（最多 {FILE_BUFFER_MAX_ITEMS} 项）")
+    }
+}
 /// Fallback drain tick for an in-flight search. The workers wake the App with
 /// every answer, so this timer only covers a wake that never arrived and is
 /// deliberately slow: a poll quantum must never be what makes latency.
@@ -901,6 +984,10 @@ struct App {
     schedule_end_draft: String,
     schedule_note_draft: String,
     schedule_creating: bool,
+    /// doc §64: bounded file references retained across queries; GUI-local
+    /// staging state with no file contents and no business authority.
+    file_buffer: FileBuffer,
+    file_buffer_open: bool,
     /// Path awaiting a CreateCollection reply so it can be added to the
     /// freshly created collection (Inspector "新建并加入").
     pending_add_to_new: Option<String>,
@@ -2496,6 +2583,8 @@ impl App {
             schedule_end_draft: String::new(),
             schedule_note_draft: String::new(),
             schedule_creating: false,
+            file_buffer: FileBuffer::default(),
+            file_buffer_open: false,
             pending_add_to_new: None,
             zq_selected: None,
             gallery: false,
@@ -4111,6 +4200,203 @@ impl App {
                 }
             }
         }
+    }
+
+    fn toggle_selected_file_buffer(&mut self) {
+        let Some(hit) = self.selected_hit().cloned() else {
+            self.error_line = Some("没有选中的结果，先用 ↑↓ 或点击选择一行".to_owned());
+            return;
+        };
+        match self
+            .file_buffer
+            .toggle(hit.object_id, hit.name.clone(), hit.path.clone())
+        {
+            Ok(FileBufferChange::Added) => {
+                self.status_text = format!("已加入文件缓冲: {}", hit.name);
+            }
+            Ok(FileBufferChange::Removed) => {
+                self.status_text = format!("已移出文件缓冲: {}", hit.name);
+            }
+            Err(error) => {
+                self.error_line = Some(error.to_string());
+            }
+        }
+    }
+
+    fn file_buffer_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!("缓冲 · {} 项", self.file_buffer.len()))
+                    .strong()
+                    .size(11.5),
+            );
+            if ui.button("查看").clicked() {
+                self.file_buffer_open = true;
+            }
+            if self.file_buffer.is_empty() {
+                ui.label(
+                    egui::RichText::new("暂无文件")
+                        .size(11.0)
+                        .color(ui.visuals().weak_text_color()),
+                );
+            } else if ui.button("清空").clicked() {
+                self.file_buffer.clear();
+                self.status_text = "文件缓冲已清空".to_owned();
+            }
+        });
+    }
+
+    fn render_file_buffer(&mut self, ctx: &egui::Context) {
+        let mut remove_id: Option<u64> = None;
+        let mut open_all = false;
+        let mut reveal_all = false;
+        let mut copy_paths = false;
+        let mut copy_names = false;
+        let mut add_to_collection = false;
+        let mut selected_collection = self.file_collection_pick;
+        egui::Window::new("文件缓冲 / File Buffer")
+            .id(egui::Id::new("file-buffer"))
+            .collapsible(false)
+            .resizable(true)
+            .default_size([520.0, 420.0])
+            .show(ctx, |ui| {
+                if self.file_buffer.is_empty() {
+                    ui.label("缓冲为空；在结果上选择“加入 / 移除缓冲”");
+                } else {
+                    ui.horizontal(|ui| {
+                        if ui.button("打开全部").clicked() {
+                            open_all = true;
+                        }
+                        if ui.button("显示位置").clicked() {
+                            reveal_all = true;
+                        }
+                        if ui.button("复制路径").clicked() {
+                            copy_paths = true;
+                        }
+                        if ui.button("复制名称").clicked() {
+                            copy_names = true;
+                        }
+                        if ui.button("清空").clicked() {
+                            self.file_buffer.clear();
+                            self.status_text = "文件缓冲已清空".to_owned();
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("file-buffer-collection")
+                            .selected_text(
+                                self.collections
+                                    .iter()
+                                    .find(|collection| Some(collection.id) == selected_collection)
+                                    .map(|collection| collection.title.clone())
+                                    .unwrap_or_else(|| "选择收藏".to_owned()),
+                            )
+                            .show_ui(ui, |ui| {
+                                for collection in &self.collections {
+                                    ui.selectable_value(
+                                        &mut selected_collection,
+                                        Some(collection.id),
+                                        &collection.title,
+                                    );
+                                }
+                            });
+                        if ui
+                            .add_enabled(
+                                selected_collection.is_some(),
+                                egui::Button::new("加入收藏"),
+                            )
+                            .clicked()
+                        {
+                            add_to_collection = true;
+                        }
+                    });
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for item in self.file_buffer.items() {
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new(&item.name).strong().size(12.0));
+                                    ui.label(
+                                        egui::RichText::new(&item.path)
+                                            .size(11.0)
+                                            .color(ui.visuals().weak_text_color()),
+                                    );
+                                    if ui.small_button("移除").clicked() {
+                                        remove_id = Some(item.object_id);
+                                    }
+                                });
+                            }
+                        });
+                }
+            });
+        if let Some(object_id) = remove_id {
+            self.file_buffer.remove(object_id);
+        }
+        if copy_paths {
+            ctx.copy_text(self.file_buffer.paths().join("\n"));
+            self.status_text = "已复制缓冲路径".to_owned();
+        }
+        if copy_names {
+            ctx.copy_text(self.file_buffer.names().join("\n"));
+            self.status_text = "已复制缓冲名称".to_owned();
+        }
+        if open_all {
+            let items: Vec<_> = self.file_buffer.items().iter().cloned().collect();
+            let mut failed = 0usize;
+            for item in &items {
+                if shell::open_at(std::path::Path::new(&item.path), None).is_err() {
+                    failed = failed.saturating_add(1);
+                }
+            }
+            self.status_text = if failed == 0 {
+                format!("已打开 {}/{} 个文件", items.len(), items.len())
+            } else {
+                format!("已打开 {} 个文件，{} 个失败", items.len() - failed, failed)
+            };
+        }
+        if reveal_all {
+            let items: Vec<_> = self.file_buffer.items().iter().cloned().collect();
+            let mut failed = 0usize;
+            for item in items {
+                let result = shell::resolve(std::path::Path::new(&item.path))
+                    .and_then(|spec| shell::reveal(&spec));
+                if result.is_err() {
+                    failed = failed.saturating_add(1);
+                }
+            }
+            self.status_text = if failed == 0 {
+                format!("已显示 {} 个位置", self.file_buffer.len())
+            } else {
+                format!(
+                    "已显示 {} 个位置，{} 个失败",
+                    self.file_buffer.len() - failed,
+                    failed
+                )
+            };
+        }
+        if add_to_collection && let Some(collection_id) = selected_collection {
+            let items: Vec<_> = self.file_buffer.items().iter().cloned().collect();
+            let mut queued = 0usize;
+            for item in items {
+                if self.send_aux(
+                    Pending::AddFileToCollection {
+                        collection_id,
+                        path: item.path.clone(),
+                    },
+                    Request::AddFileToCollection {
+                        collection_id,
+                        path: item.path,
+                    },
+                ) {
+                    queued = queued.saturating_add(1);
+                } else {
+                    break;
+                }
+            }
+            self.status_text = format!("已提交 {queued} 个文件加入收藏");
+        }
+        self.file_collection_pick = selected_collection;
     }
 
     fn copy_selected_path(&mut self, ctx: &egui::Context) {
@@ -7219,6 +7505,8 @@ impl App {
                 ui.add_space(4.0);
                 self.saved_search_bar(ui);
                 ui.add_space(4.0);
+                self.file_buffer_bar(ui);
+                ui.add_space(4.0);
                 self.filter_chips(ui);
                 ui.separator();
                 ui.columns(2, |cols| {
@@ -8282,6 +8570,9 @@ impl App {
         if self.schedules_open {
             self.render_schedules(ctx);
         }
+        if self.file_buffer_open {
+            self.render_file_buffer(ctx);
+        }
         if self.action_panel {
             self.render_action_panel(ctx);
         }
@@ -9138,6 +9429,9 @@ impl App {
                         self.open_selected();
                         self.action_panel = false;
                     }
+                    if ui.button("加入 / 移除缓冲").clicked() {
+                        self.toggle_selected_file_buffer();
+                    }
                     if ui.button("显示位置 (Explorer)").clicked() {
                         self.reveal_selected();
                         self.action_panel = false;
@@ -9462,6 +9756,79 @@ impl eframe::App for App {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn file_buffer_empty_has_no_references() {
+        let buffer = super::FileBuffer::default();
+        assert!(buffer.is_empty());
+        assert_eq!(buffer.len(), 0);
+        assert!(buffer.paths().is_empty());
+        assert!(buffer.names().is_empty());
+    }
+
+    #[test]
+    fn file_buffer_toggle_adds_and_removes_by_object_id() {
+        let mut buffer = super::FileBuffer::default();
+        assert_eq!(
+            buffer
+                .toggle(7, "note.md".to_owned(), "D:/notes/note.md".to_owned())
+                .ok(),
+            Some(super::FileBufferChange::Added)
+        );
+        assert_eq!(buffer.paths(), ["D:/notes/note.md"]);
+        assert_eq!(buffer.names(), ["note.md"]);
+        assert_eq!(
+            buffer
+                .toggle(7, "renamed.md".to_owned(), "D:/new.md".to_owned())
+                .ok(),
+            Some(super::FileBufferChange::Removed)
+        );
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn file_buffer_remove_missing_returns_false_and_clear_drops_all() {
+        let mut buffer = super::FileBuffer::default();
+        assert!(!buffer.remove(1));
+        buffer.toggle(1, "a".to_owned(), "D:/a".to_owned()).unwrap();
+        buffer.toggle(2, "b".to_owned(), "D:/b".to_owned()).unwrap();
+        buffer.clear();
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn file_buffer_rejects_above_hard_capacity() {
+        let mut buffer = super::FileBuffer::default();
+        for object_id in 0..u64::try_from(super::FILE_BUFFER_MAX_ITEMS - 1).unwrap() {
+            let path = format!("D:/files/{object_id}");
+            buffer
+                .toggle(object_id, object_id.to_string(), path)
+                .unwrap();
+        }
+        buffer
+            .toggle(64, "64".to_owned(), "D:/files/64".to_owned())
+            .unwrap();
+        assert_eq!(buffer.len(), super::FILE_BUFFER_MAX_ITEMS);
+        assert!(
+            buffer
+                .toggle(65, "65".to_owned(), "D:/files/65".to_owned())
+                .is_err()
+        );
+        assert_eq!(buffer.len(), super::FILE_BUFFER_MAX_ITEMS);
+        assert!(buffer.remove(64));
+        buffer
+            .toggle(65, "65".to_owned(), "D:/files/65".to_owned())
+            .unwrap();
+        assert_eq!(buffer.len(), super::FILE_BUFFER_MAX_ITEMS);
+    }
+
+    #[test]
+    fn file_buffer_full_error_names_the_limit() {
+        assert_eq!(
+            super::FileBufferFull.to_string(),
+            "文件缓冲已满（最多 64 项）"
+        );
+    }
+
     /// A resolved known folder is not necessarily there (SS28: users relocate
     /// Documents/Pictures to another disk and remove the local one), so the
     /// preset list must only ever contain existing directories.
