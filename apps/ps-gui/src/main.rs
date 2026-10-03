@@ -87,7 +87,7 @@ fn coalesce_deadline(now: Instant, current: Option<Instant>, coalesce_ms: u64) -
 
 /// Thumb result polling cadence while thumbs are outstanding.
 const THUMB_POLL: Duration = Duration::from_millis(30);
-use file_buffer::{FileBuffer, FileBufferChange, FileBufferStore};
+use file_buffer::{FileBuffer, FileBufferChange, FileBufferStore, FileBufferTagError};
 
 use search_sessions::{SearchSessionStore, SearchSessions, SimilarPivot};
 /// Fallback drain tick for an in-flight search. The workers wake the App with
@@ -909,6 +909,8 @@ struct App {
     /// doc §64: bounded file references retained across queries; GUI-local
     /// staging state with no file contents and no business authority.
     file_buffer: FileBuffer,
+    /// Draft for the File Buffer batch tag input.
+    file_buffer_tag: String,
     file_buffer_open: bool,
     /// doc §54: bounded Full Search inquiry tabs; no inactive result stores.
     search_sessions: SearchSessions,
@@ -2512,6 +2514,7 @@ impl App {
             schedule_note_draft: String::new(),
             schedule_creating: false,
             file_buffer: FileBuffer::default(),
+            file_buffer_tag: String::new(),
             file_buffer_open: false,
             search_sessions: restored_sessions,
             pending_add_to_new: None,
@@ -4351,7 +4354,11 @@ impl App {
         let mut copy_names = false;
         let mut export_items = false;
         let mut add_to_collection = false;
+        let mut add_tag = false;
+        let mut remove_tag = false;
+        let mut clear_buffer_tags = false;
         let mut selected_collection = self.file_collection_pick;
+        let mut tag_draft = self.file_buffer_tag.clone();
         egui::Window::new("文件缓冲 / File Buffer")
             .id(egui::Id::new("file-buffer"))
             .collapsible(false)
@@ -4380,6 +4387,30 @@ impl App {
                         if ui.button("清空").clicked() {
                             self.file_buffer.clear();
                             self.status_text = "文件缓冲已清空".to_owned();
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label("批量标签");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut tag_draft)
+                                .desired_width(180.0)
+                                .hint_text("最多 24 个字符"),
+                        );
+                        if ui
+                            .add_enabled(!tag_draft.trim().is_empty(), egui::Button::new("添加"))
+                            .clicked()
+                        {
+                            add_tag = true;
+                        }
+                        if ui
+                            .add_enabled(!tag_draft.trim().is_empty(), egui::Button::new("移除"))
+                            .clicked()
+                        {
+                            remove_tag = true;
+                        }
+                        if ui.button("清除全部标签").clicked() {
+                            clear_buffer_tags = true;
                         }
                     });
                     ui.add_space(6.0);
@@ -4418,6 +4449,13 @@ impl App {
                             for item in self.file_buffer.items() {
                                 ui.horizontal(|ui| {
                                     ui.label(egui::RichText::new(&item.name).strong().size(12.0));
+                                    for tag in &item.tags {
+                                        ui.label(
+                                            egui::RichText::new(format!("#{tag}"))
+                                                .size(10.0)
+                                                .color(ui.visuals().weak_text_color()),
+                                        );
+                                    }
                                     ui.label(
                                         egui::RichText::new(&item.path)
                                             .size(11.0)
@@ -4431,8 +4469,34 @@ impl App {
                         });
                 }
             });
+        self.file_buffer_tag = tag_draft;
         if let Some(object_id) = remove_id {
             self.file_buffer.remove(object_id);
+        }
+        if add_tag {
+            match self.file_buffer.tag_all(&self.file_buffer_tag) {
+                Ok(0) => self.status_text = "所有缓冲项已带该标签".to_owned(),
+                Ok(count) => self.status_text = format!("已为 {count} 个缓冲项添加标签"),
+                Err(FileBufferTagError::TooManyTags) => {
+                    self.error_line = Some(FileBufferTagError::TooManyTags.to_string());
+                }
+                Err(error) => self.error_line = Some(error.to_string()),
+            }
+        }
+        if remove_tag {
+            match self.file_buffer.remove_tag_all(&self.file_buffer_tag) {
+                Ok(0) => self.status_text = "没有缓冲项带有该标签".to_owned(),
+                Ok(count) => self.status_text = format!("已从 {count} 个缓冲项移除标签"),
+                Err(error) => self.error_line = Some(error.to_string()),
+            }
+        }
+        if clear_buffer_tags {
+            let count = self.file_buffer.clear_tags();
+            self.status_text = if count == 0 {
+                "缓冲项没有标签".to_owned()
+            } else {
+                format!("已清除 {count} 个缓冲项的标签")
+            };
         }
         if copy_paths {
             ctx.copy_text(self.file_buffer.paths().join("\n"));

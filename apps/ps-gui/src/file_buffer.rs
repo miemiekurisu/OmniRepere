@@ -13,6 +13,8 @@ pub const FILE_BUFFER_MAX_ITEMS: usize = 64;
 const MAX_EXPORT_BYTES: u64 = 1024 * 1024;
 const MAX_NAME_ATTEMPTS: u32 = 999;
 const TMP_SUFFIX: &str = ".tmp";
+pub const MAX_TAGS_PER_ITEM: usize = 8;
+pub const MAX_TAG_CHARS: usize = 24;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FileBuffer {
@@ -48,6 +50,7 @@ impl FileBuffer {
             object_id,
             name,
             path,
+            tags: Vec::new(),
         });
         Ok(FileBufferChange::Added)
     }
@@ -60,6 +63,47 @@ impl FileBuffer {
 
     pub fn clear(&mut self) {
         self.items.clear();
+    }
+
+    pub fn tag_all(&mut self, raw_tag: &str) -> Result<usize, FileBufferTagError> {
+        if self.items.is_empty() {
+            return Ok(0);
+        }
+        let tag = normalize_tag(raw_tag)?;
+        let target_has_capacity = |item: &FileBufferItem| {
+            item.tags.len() < MAX_TAGS_PER_ITEM || item.tags.iter().any(|existing| existing == &tag)
+        };
+        if !self.items.iter().all(target_has_capacity) {
+            return Err(FileBufferTagError::TooManyTags);
+        }
+        let mut changed = 0usize;
+        for item in &mut self.items {
+            if !item.tags.iter().any(|existing| existing == &tag) {
+                item.tags.push(tag.clone());
+                changed = changed.saturating_add(1);
+            }
+        }
+        Ok(changed)
+    }
+
+    pub fn remove_tag_all(&mut self, raw_tag: &str) -> Result<usize, FileBufferTagError> {
+        let tag = normalize_tag(raw_tag)?;
+        let mut changed = 0usize;
+        for item in &mut self.items {
+            let before = item.tags.len();
+            item.tags.retain(|existing| existing != &tag);
+            changed = changed.saturating_add((before != item.tags.len()) as usize);
+        }
+        Ok(changed)
+    }
+
+    pub fn clear_tags(&mut self) -> usize {
+        let mut changed = 0usize;
+        for item in &mut self.items {
+            changed = changed.saturating_add(!item.tags.is_empty() as usize);
+            item.tags.clear();
+        }
+        changed
     }
 
     pub fn paths(&self) -> Vec<&str> {
@@ -76,6 +120,7 @@ pub struct FileBufferItem {
     pub object_id: u64,
     pub name: String,
     pub path: String,
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +131,34 @@ pub enum FileBufferChange {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileBufferFull;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileBufferTagError {
+    Empty,
+    TooLong,
+    TooManyTags,
+}
+
+impl core::fmt::Display for FileBufferTagError {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Empty => write!(formatter, "标签不能为空"),
+            Self::TooLong => write!(formatter, "标签最多 {MAX_TAG_CHARS} 个字符"),
+            Self::TooManyTags => write!(formatter, "每项最多 {MAX_TAGS_PER_ITEM} 个标签"),
+        }
+    }
+}
+
+fn normalize_tag(raw_tag: &str) -> Result<String, FileBufferTagError> {
+    let tag = raw_tag.trim();
+    if tag.is_empty() {
+        return Err(FileBufferTagError::Empty);
+    }
+    if tag.chars().count() > MAX_TAG_CHARS {
+        return Err(FileBufferTagError::TooLong);
+    }
+    Ok(tag.to_owned())
+}
 
 impl core::fmt::Display for FileBufferFull {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -121,6 +194,7 @@ struct ExportItem<'a> {
     object_id: u64,
     name: &'a str,
     path: &'a str,
+    tags: &'a [String],
 }
 
 pub struct FileBufferStore;
@@ -147,6 +221,7 @@ impl FileBufferStore {
                 object_id: item.object_id,
                 name: &item.name,
                 path: &item.path,
+                tags: &item.tags,
             })
             .map_err(|err| FileBufferExportError::Io(err.to_string()))?;
             text.push_str(&line);
@@ -298,6 +373,80 @@ mod tests {
         assert!(exported.path.starts_with(dir.join("file-buffer")));
         assert_eq!(exported.bytes, 0);
         assert_eq!(fs::read(&exported.path).unwrap(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn tag_all_trims_adds_once_and_reports_unchanged_items() {
+        let mut buffer = buffer();
+        assert_eq!(buffer.tag_all("  重要  ").unwrap(), 2);
+        assert!(
+            buffer
+                .items()
+                .iter()
+                .all(|item| item.tags == vec!["重要".to_owned()])
+        );
+        assert_eq!(buffer.tag_all("重要").unwrap(), 0);
+    }
+
+    #[test]
+    fn tag_all_rejects_empty_and_overlong_tags() {
+        let mut buffer = buffer();
+        assert_eq!(
+            buffer.tag_all("   ").unwrap_err(),
+            FileBufferTagError::Empty
+        );
+        let boundary = "标".repeat(MAX_TAG_CHARS);
+        assert_eq!(buffer.tag_all(&boundary).unwrap(), 2);
+        let over = "标".repeat(MAX_TAG_CHARS + 1);
+        assert_eq!(
+            buffer.tag_all(&over).unwrap_err(),
+            FileBufferTagError::TooLong
+        );
+    }
+
+    #[test]
+    fn tag_all_enforces_tag_count_without_partial_update() {
+        let mut buffer = buffer();
+        buffer.items[0].tags = (0..MAX_TAGS_PER_ITEM)
+            .map(|index| format!("{index}"))
+            .collect();
+        buffer.items[1].tags = (0..MAX_TAGS_PER_ITEM - 1)
+            .map(|index| format!("{index}"))
+            .collect();
+        assert_eq!(
+            buffer.tag_all("new").unwrap_err(),
+            FileBufferTagError::TooManyTags
+        );
+        assert_eq!(buffer.items[1].tags.len(), MAX_TAGS_PER_ITEM - 1);
+        buffer.items[0].tags[0] = "new".to_owned();
+        buffer.items[1].tags.push("new".to_owned());
+        assert_eq!(buffer.tag_all("new").unwrap(), 0);
+    }
+
+    #[test]
+    fn remove_tag_all_and_clear_tags_are_bounded_and_count_changes() {
+        let mut buffer = buffer();
+        buffer.tag_all("work").unwrap();
+        assert_eq!(buffer.remove_tag_all("missing").unwrap(), 0);
+        assert_eq!(buffer.remove_tag_all("  work  ").unwrap(), 2);
+        assert!(buffer.items().iter().all(|item| item.tags.is_empty()));
+        assert_eq!(buffer.remove_tag_all("work").unwrap(), 0);
+        assert_eq!(buffer.clear_tags(), 0);
+        buffer.tag_all("work").unwrap();
+        assert_eq!(buffer.clear_tags(), 2);
+        assert_eq!(buffer.clear_tags(), 0);
+    }
+
+    #[test]
+    fn export_includes_bounded_tags() {
+        let mut buffer = buffer();
+        buffer.tag_all("工作").unwrap();
+        buffer.items[0].tags.push("review".to_owned());
+        let dir = tmp_dir("export-tags");
+        let exported = FileBufferStore::export_at(&dir, &buffer, &fixed_timestamp()).unwrap();
+        let text = fs::read_to_string(&exported.path).unwrap();
+        assert!(text.contains(r#""tags":["工作","review"]"#));
+        assert!(text.contains(r#""tags":["工作"]"#));
     }
 
     #[test]
