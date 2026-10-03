@@ -168,6 +168,138 @@ impl core::fmt::Display for FileBufferFull {
         write!(formatter, "文件缓冲已满（最多 {FILE_BUFFER_MAX_ITEMS} 项）")
     }
 }
+
+/// Hard session cap; inactive sessions hold lightweight query state only.
+const SEARCH_SESSION_MAX: usize = 8;
+
+/// A Full Search session captures enough lightweight state to restore one
+/// line of inquiry. Results, thumbnails, decoders and preview textures are
+/// intentionally not copied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SearchSession {
+    id: u64,
+    pinned: bool,
+    query: String,
+    type_filter: filters::TypeFilter,
+    meta_filter: filters::MetaFilter,
+    filter_time_start: String,
+    filter_time_end: String,
+    filter_size_min_mb: String,
+    filter_size_max_mb: String,
+    sort_mode: query::SortMode,
+    gallery: bool,
+    selected_id: Option<u64>,
+}
+
+impl Default for SearchSession {
+    fn default() -> Self {
+        Self {
+            id: 1,
+            pinned: false,
+            query: String::new(),
+            type_filter: filters::TypeFilter::All,
+            meta_filter: filters::MetaFilter::default(),
+            filter_time_start: String::new(),
+            filter_time_end: String::new(),
+            filter_size_min_mb: String::new(),
+            filter_size_max_mb: String::new(),
+            sort_mode: query::SortMode::Relevance,
+            gallery: false,
+            selected_id: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SearchSessions {
+    next_id: u64,
+    active_index: usize,
+    tabs: Vec<SearchSession>,
+}
+
+impl Default for SearchSessions {
+    fn default() -> Self {
+        Self {
+            next_id: 1,
+            active_index: 0,
+            tabs: vec![SearchSession::default()],
+        }
+    }
+}
+
+impl SearchSessions {
+    fn active_index(&self) -> usize {
+        self.active_index
+    }
+
+    fn active(&self) -> &SearchSession {
+        &self.tabs[self.active_index]
+    }
+
+    fn active_mut(&mut self) -> &mut SearchSession {
+        &mut self.tabs[self.active_index]
+    }
+
+    fn labels(&self) -> Vec<String> {
+        self.tabs
+            .iter()
+            .map(|session| {
+                let mut label = session.query.trim().chars().take(16).collect::<String>();
+                if label.is_empty() {
+                    label = format!("Session {}", session.id);
+                }
+                if session.pinned {
+                    label.insert(0, '★');
+                }
+                label
+            })
+            .collect()
+    }
+
+    fn can_create(&self) -> bool {
+        self.tabs.len() < SEARCH_SESSION_MAX
+    }
+
+    fn create(&mut self) -> Result<(), SearchSessionsFull> {
+        if !self.can_create() {
+            return Err(SearchSessionsFull);
+        }
+        let id = self.next_id.checked_add(1).ok_or(SearchSessionsFull)?;
+        self.next_id = id;
+        self.tabs.push(SearchSession {
+            id,
+            ..SearchSession::default()
+        });
+        self.active_index = self.tabs.len().saturating_sub(1);
+        Ok(())
+    }
+
+    fn select(&mut self, index: usize) {
+        if index < self.tabs.len() {
+            self.active_index = index;
+        }
+    }
+
+    fn close_active(&mut self) -> bool {
+        if self.tabs.len() == 1 {
+            return false;
+        }
+        self.tabs.remove(self.active_index);
+        if self.active_index >= self.tabs.len() {
+            self.active_index = self.tabs.len().saturating_sub(1);
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SearchSessionsFull;
+
+impl core::fmt::Display for SearchSessionsFull {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(formatter, "搜索会话已满（最多 {SEARCH_SESSION_MAX} 个）")
+    }
+}
 /// Fallback drain tick for an in-flight search. The workers wake the App with
 /// every answer, so this timer only covers a wake that never arrived and is
 /// deliberately slow: a poll quantum must never be what makes latency.
@@ -988,6 +1120,8 @@ struct App {
     /// staging state with no file contents and no business authority.
     file_buffer: FileBuffer,
     file_buffer_open: bool,
+    /// doc §54: bounded Full Search inquiry tabs; no inactive result stores.
+    search_sessions: SearchSessions,
     /// Path awaiting a CreateCollection reply so it can be added to the
     /// freshly created collection (Inspector "新建并加入").
     pending_add_to_new: Option<String>,
@@ -2585,6 +2719,7 @@ impl App {
             schedule_creating: false,
             file_buffer: FileBuffer::default(),
             file_buffer_open: false,
+            search_sessions: SearchSessions::default(),
             pending_add_to_new: None,
             zq_selected: None,
             gallery: false,
@@ -2857,6 +2992,103 @@ impl App {
         // invalidates every stat (paths/ids may not repeat).
         self.prune_thumbs();
         self.update_title();
+    }
+
+    fn capture_search_session(&mut self) {
+        let session = self.search_sessions.active_mut();
+        session.query = self.query_draft.clone();
+        session.type_filter = self.filters;
+        session.meta_filter = self.meta_filter.clone();
+        session.filter_time_start = self.filter_time_start.clone();
+        session.filter_time_end = self.filter_time_end.clone();
+        session.filter_size_min_mb = self.filter_size_min_mb.clone();
+        session.filter_size_max_mb = self.filter_size_max_mb.clone();
+        session.sort_mode = self.sort_mode;
+        session.gallery = self.gallery;
+        session.selected_id = self.runner.selected_id();
+    }
+
+    fn apply_search_session(&mut self) {
+        let session = self.search_sessions.active().clone();
+        self.query_draft = session.query;
+        self.filters = session.type_filter;
+        self.meta_filter = session.meta_filter;
+        self.filter_time_start = session.filter_time_start;
+        self.filter_time_end = session.filter_time_end;
+        self.filter_size_min_mb = session.filter_size_min_mb;
+        self.filter_size_max_mb = session.filter_size_max_mb;
+        self.sort_mode = session.sort_mode;
+        self.gallery = session.gallery;
+        self.issued_query.clear();
+        self.clear_results();
+        self.last_selection = session.selected_id;
+        self.search_dirty = true;
+        self.egui_ctx.request_repaint();
+    }
+
+    fn switch_search_session(&mut self, index: usize) {
+        if index == self.search_sessions.active_index() {
+            return;
+        }
+        self.capture_search_session();
+        self.search_sessions.select(index);
+        self.apply_search_session();
+    }
+
+    fn new_search_session(&mut self) {
+        self.capture_search_session();
+        if let Err(error) = self.search_sessions.create() {
+            self.error_line = Some(error.to_string());
+            return;
+        }
+        self.apply_search_session();
+        self.focus_search = true;
+    }
+
+    fn close_search_session(&mut self) {
+        if !self.search_sessions.close_active() {
+            self.status_text = "至少保留一个搜索会话".to_owned();
+            return;
+        }
+        self.apply_search_session();
+    }
+
+    fn search_session_bar(&mut self, ui: &mut egui::Ui) {
+        let labels = self.search_sessions.labels();
+        let active_index = self.search_sessions.active_index();
+        let mut selected: Option<usize> = None;
+        let mut new_session = false;
+        let mut close_session = false;
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("会话").strong().size(11.5));
+            for (index, label) in labels.iter().enumerate() {
+                let response = ui.selectable_label(index == active_index, label);
+                if response.clicked() {
+                    selected = Some(index);
+                }
+            }
+            if ui
+                .add_enabled(self.search_sessions.can_create(), egui::Button::new("+"))
+                .clicked()
+            {
+                new_session = true;
+            }
+            if ui
+                .add_enabled(labels.len() > 1, egui::Button::new("×"))
+                .clicked()
+            {
+                close_session = true;
+            }
+        });
+        if let Some(index) = selected {
+            self.switch_search_session(index);
+        }
+        if new_session {
+            self.new_search_session();
+        }
+        if close_session {
+            self.close_search_session();
+        }
     }
 
     /// Switches the Full Search result order (doc §16). Changing the mode is
@@ -6035,6 +6267,16 @@ impl App {
             self.toggle_action_panel();
             return;
         }
+        if self.workspace == Workspace::FullSearch && ctrl {
+            if ui.input(|i| i.key_pressed(egui::Key::T)) {
+                self.new_search_session();
+                return;
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::W)) {
+                self.close_search_session();
+                return;
+            }
+        }
         if ctrl && ui.input(|i| i.key_pressed(egui::Key::L)) {
             self.focus_search = true;
             self.pending_select_all = true;
@@ -7502,6 +7744,8 @@ impl App {
                         self.mark_search_dirty(false);
                     }
                 });
+                ui.add_space(4.0);
+                self.search_session_bar(ui);
                 ui.add_space(4.0);
                 self.saved_search_bar(ui);
                 ui.add_space(4.0);
@@ -9826,6 +10070,85 @@ mod tests {
         assert_eq!(
             super::FileBufferFull.to_string(),
             "文件缓冲已满（最多 64 项）"
+        );
+    }
+
+    #[test]
+    fn search_sessions_start_with_one_bounded_tab() {
+        let sessions = super::SearchSessions::default();
+        assert_eq!(sessions.active_index(), 0);
+        assert_eq!(sessions.tabs.len(), 1);
+        assert_eq!(sessions.labels(), ["Session 1"]);
+    }
+
+    #[test]
+    fn search_sessions_create_stores_lightweight_state() {
+        let mut sessions = super::SearchSessions::default();
+        sessions.tabs[0].query = "annual report".to_owned();
+        sessions.create().unwrap();
+        assert_eq!(sessions.active_index(), 1);
+        assert!(sessions.tabs[1].query.is_empty());
+        sessions.select(0);
+        assert_eq!(sessions.labels(), ["annual report", "Session 2"]);
+    }
+
+    #[test]
+    fn search_sessions_reject_above_hard_capacity() {
+        let mut sessions = super::SearchSessions::default();
+        while sessions.can_create() {
+            sessions.create().unwrap();
+        }
+        assert_eq!(sessions.tabs.len(), super::SEARCH_SESSION_MAX);
+        assert_eq!(sessions.create().err(), Some(super::SearchSessionsFull));
+        assert_eq!(sessions.tabs.len(), super::SEARCH_SESSION_MAX);
+    }
+
+    #[test]
+    fn search_sessions_select_ignores_invalid_index() {
+        let mut sessions = super::SearchSessions::default();
+        sessions.select(1);
+        assert_eq!(sessions.active_index(), 0);
+        sessions.select(usize::MAX);
+        assert_eq!(sessions.active_index(), 0);
+    }
+
+    #[test]
+    fn search_sessions_close_keeps_at_least_one_and_clamps_active() {
+        let mut sessions = super::SearchSessions::default();
+        assert!(!sessions.close_active());
+        assert_eq!(sessions.tabs.len(), 1);
+        sessions.create().unwrap();
+        sessions.create().unwrap();
+        sessions.select(2);
+        assert!(sessions.close_active());
+        assert_eq!(sessions.active_index(), 1);
+        assert!(sessions.close_active());
+        assert_eq!((sessions.active_index(), sessions.tabs.len()), (0, 1));
+        assert!(!sessions.close_active());
+    }
+
+    #[test]
+    fn search_session_labels_truncate_by_chars_and_mark_pins() {
+        let session = super::SearchSession {
+            query: "é".repeat(20),
+            ..Default::default()
+        };
+        let mut sessions = super::SearchSessions {
+            next_id: 2,
+            active_index: 0,
+            tabs: vec![session],
+        };
+        assert_eq!(sessions.labels()[0], "é".repeat(16));
+        sessions.tabs[0].query.clear();
+        sessions.tabs[0].pinned = true;
+        assert_eq!(sessions.labels(), ["★Session 1"]);
+    }
+
+    #[test]
+    fn search_sessions_full_error_names_the_limit() {
+        assert_eq!(
+            super::SearchSessionsFull.to_string(),
+            "搜索会话已满（最多 8 个）"
         );
     }
 
