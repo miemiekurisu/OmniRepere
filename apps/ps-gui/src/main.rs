@@ -2674,8 +2674,12 @@ impl App {
         self.clear_results();
         let top_k = self.runner.top_k();
         let (kind, request) = if self.effective_root_id().is_none()
-            && !Self::search_needs_filtered_path(self.filters, self.meta_filter.is_active())
-        {
+            && !Self::needs_filtered_path(
+                self.filters,
+                self.meta_filter.is_active(),
+                self.settings.hide_offline_roots,
+                self.index_status.is_some(),
+            ) {
             (
                 ipc::JobKind::Stream,
                 Request::StreamSearchOptions {
@@ -4144,8 +4148,12 @@ impl App {
         self.clear_results();
         let top_k = self.runner.top_k();
         let (kind, request) = if self.effective_root_id().is_none()
-            && !Self::search_needs_filtered_path(self.filters, self.meta_filter.is_active())
-        {
+            && !Self::needs_filtered_path(
+                self.filters,
+                self.meta_filter.is_active(),
+                self.settings.hide_offline_roots,
+                self.index_status.is_some(),
+            ) {
             (
                 ipc::JobKind::Stream,
                 Request::StreamSearchOptions {
@@ -4204,6 +4212,18 @@ impl App {
         !chip.is_unfiltered() || meta_active
     }
 
+    /// Offline-root hiding is a GUI-side display filter and therefore needs
+    /// the one-shot metadata-filter path whenever the daemon has told us the
+    /// current root liveness. Until then, preserve streaming behavior.
+    fn needs_filtered_path(
+        chip: filters::TypeFilter,
+        meta_active: bool,
+        hide_offline: bool,
+        has_status: bool,
+    ) -> bool {
+        Self::search_needs_filtered_path(chip, meta_active) || hide_offline && has_status
+    }
+
     /// Effective indexed-root scope: an explicit / filter wins over the
     /// Settings default, so changing the default never silently rewrites a
     /// user's current filtered view (§29).
@@ -4230,6 +4250,55 @@ impl App {
             .iter()
             .any(|root| u64::try_from(root.id).ok() == Some(default_root_id))
             .then_some(default_root_id)
+    }
+
+    /// Builds the bounded root allowlist for “hide offline source results”.
+    /// The engine ORs repeated `RootId` lanes; one unmatchable extension is
+    /// the existing sentinel for “online scope is empty”.
+    fn offline_root_filters_for(
+        hide_offline: bool,
+        default_root: Option<u64>,
+        statuses: Option<&[ps_ipc::RootStatus]>,
+        max_root_lanes: usize,
+    ) -> Vec<ps_ipc::SearchFilter> {
+        if !hide_offline || max_root_lanes == 0 {
+            return Vec::new();
+        }
+        let Some(statuses) = statuses else {
+            // The status snapshot is the source of truth for liveness; wait
+            // for a refresh instead of making every result disappear.
+            return Vec::new();
+        };
+        let online_roots: Vec<u64> = statuses
+            .iter()
+            .filter(|status| status.enabled && !status.offline)
+            .filter_map(|status| u64::try_from(status.id).ok())
+            .filter(|root_id| *root_id > 0)
+            .collect();
+        if let Some(default_root) = default_root
+            && statuses
+                .iter()
+                .any(|status| u64::try_from(status.id).ok() == Some(default_root))
+        {
+            return if online_roots.contains(&default_root) {
+                vec![ps_ipc::SearchFilter::RootId(default_root)]
+            } else {
+                vec![ps_ipc::SearchFilter::Extension("\u{1}offline".to_owned())]
+            };
+        }
+        if online_roots.is_empty() {
+            vec![ps_ipc::SearchFilter::Extension("\u{1}offline".to_owned())]
+        } else if online_roots.len() > max_root_lanes {
+            // Current IPC can express only bounded OR lanes. Showing every
+            // result is safer than a partial allowlist that silently drops
+            // reachable online results.
+            Vec::new()
+        } else {
+            online_roots
+                .into_iter()
+                .map(ps_ipc::SearchFilter::RootId)
+                .collect()
+        }
     }
 
     /// Maps known backend error strings to user-facing Chinese. doc §17.1:
@@ -4277,10 +4346,25 @@ impl App {
             .into_iter()
             .filter(|f| !matches!(f, ps_ipc::SearchFilter::Extension(_)))
             .collect();
-        if self.meta_filter.root_id.is_none()
-            && let Some(root_id) = self.configured_default_root_id()
-        {
-            meta_rest.push(ps_ipc::SearchFilter::RootId(root_id));
+        if self.meta_filter.root_id.is_none() {
+            let default_root_id = self.configured_default_root_id();
+            let mut offline_root_filters = Self::offline_root_filters_for(
+                self.settings.hide_offline_roots,
+                default_root_id,
+                self.index_status
+                    .as_ref()
+                    .map(|status| status.roots.as_slice()),
+                ps_ipc::MAX_SEARCH_FILTERS
+                    .saturating_sub(filters.len())
+                    .saturating_sub(meta_rest.len()),
+            );
+            if offline_root_filters.is_empty() {
+                if let Some(root_id) = default_root_id {
+                    meta_rest.push(ps_ipc::SearchFilter::RootId(root_id));
+                }
+            } else {
+                meta_rest.append(&mut offline_root_filters);
+            }
         }
         filters.append(&mut meta_rest);
         filters
@@ -4955,6 +5039,15 @@ impl App {
                         },
                         Request::IndexControl { action },
                     );
+                }
+                settings_panel::Cmd::SetHideOffline(value) => {
+                    self.settings.hide_offline_roots = value;
+                    if self.persist_settings() {
+                        self.refresh_visible_results();
+                    } else {
+                        self.set_settings_note("隐藏离线来源设置保存失败".to_owned());
+                    }
+                    self.sync_settings_panel();
                 }
                 settings_panel::Cmd::TestTerminal(terminal) => {
                     let note = match shell::open_terminal_here(&self.data_dir, &terminal) {
@@ -9396,6 +9489,87 @@ mod tests {
             TypeFilter::All,
             true
         ));
+    }
+
+    #[test]
+    fn offline_display_filter_forces_filtered_path_only_with_status() {
+        use crate::filters::TypeFilter;
+        assert!(!crate::App::needs_filtered_path(
+            TypeFilter::All,
+            false,
+            true,
+            false
+        ));
+        assert!(crate::App::needs_filtered_path(
+            TypeFilter::All,
+            false,
+            true,
+            true
+        ));
+        assert!(!crate::App::needs_filtered_path(
+            TypeFilter::All,
+            false,
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn offline_display_filter_bounds_scope_to_online_roots() {
+        fn status(id: i64, offline: bool, enabled: bool) -> ps_ipc::RootStatus {
+            ps_ipc::RootStatus {
+                enabled,
+                ..root_status(id, offline)
+            }
+        }
+        let statuses = vec![
+            status(1, false, true),
+            status(2, true, true),
+            status(3, false, false),
+            status(0, false, true),
+        ];
+        assert!(crate::App::offline_root_filters_for(false, None, Some(&statuses), 16).is_empty());
+        assert!(
+            crate::App::offline_root_filters_for(true, None, None, 16).is_empty(),
+            "unknown liveness must not hide every result"
+        );
+        assert!(
+            crate::App::offline_root_filters_for(true, None, Some(&statuses), 0).is_empty(),
+            "zero lanes must not manufacture an empty-result sentinel"
+        );
+        assert_eq!(
+            crate::App::offline_root_filters_for(true, None, Some(&statuses), 16),
+            vec![ps_ipc::SearchFilter::RootId(1)]
+        );
+        let many_online = vec![status(1, false, true), status(4, false, true)];
+        assert!(
+            crate::App::offline_root_filters_for(true, None, Some(&many_online), 1).is_empty(),
+            "over-budget lanes must not silently drop online roots"
+        );
+        assert_eq!(
+            crate::App::offline_root_filters_for(true, None, Some(&many_online), 2),
+            vec![
+                ps_ipc::SearchFilter::RootId(1),
+                ps_ipc::SearchFilter::RootId(4)
+            ]
+        );
+        assert_eq!(
+            crate::App::offline_root_filters_for(true, None, Some(&[]), 16),
+            vec![ps_ipc::SearchFilter::Extension("\u{1}offline".to_owned())]
+        );
+        assert_eq!(
+            crate::App::offline_root_filters_for(true, Some(1), Some(&statuses), 16),
+            vec![ps_ipc::SearchFilter::RootId(1)]
+        );
+        assert_eq!(
+            crate::App::offline_root_filters_for(true, Some(2), Some(&statuses), 16),
+            vec![ps_ipc::SearchFilter::Extension("\u{1}offline".to_owned())]
+        );
+        assert_eq!(
+            crate::App::offline_root_filters_for(true, Some(99), Some(&statuses), 16),
+            vec![ps_ipc::SearchFilter::RootId(1)],
+            "a stale default must fall back to the current online allowlist"
+        );
     }
 
     #[test]

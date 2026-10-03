@@ -217,6 +217,7 @@ struct SettingsFile {
     launch_at_login: bool,
     index_hidden_files: bool,
     index_mode: String,
+    hide_offline_roots: bool,
     exclude_dirs: Vec<String>,
     launcher_screen: String,
     /// Appearance -> theme tag: `system` (default) | `light` | `dark`
@@ -246,6 +247,7 @@ impl Default for SettingsFile {
             launch_at_login: false,
             index_hidden_files: false,
             index_mode: ps_ipc::IndexMode::Auto.tag().to_owned(),
+            hide_offline_roots: false,
             exclude_dirs: Vec::new(),
             launcher_screen: String::new(),
             theme: crate::theme::ThemeChoice::default().tag().to_owned(),
@@ -291,6 +293,8 @@ pub struct GuiSettings {
     pub index_hidden_files: bool,
     /// Real backend resource-policy mode (§29 Indexing & Performance).
     pub index_mode: ps_ipc::IndexMode,
+    /// Search display policy: omit results whose owning source is offline.
+    pub hide_offline_roots: bool,
     /// GUI-side exclude rules, display filter only (documented gap: the
     /// daemon has no exclude concept yet).
     pub exclude_dirs: Vec<String>,
@@ -324,6 +328,7 @@ impl Default for GuiSettings {
             launch_at_login: false,
             index_hidden_files: false,
             index_mode: ps_ipc::IndexMode::Auto,
+            hide_offline_roots: false,
             exclude_dirs: Vec::new(),
             launcher: LauncherPlacement::FollowPointer,
             theme: crate::theme::ThemeChoice::default(),
@@ -457,6 +462,7 @@ impl GuiSettings {
             launch_at_login: self.launch_at_login,
             index_hidden_files: self.index_hidden_files,
             index_mode: self.index_mode,
+            hide_offline_roots: self.hide_offline_roots,
             exclude_dirs: normalize_excludes(&self.exclude_dirs),
             launcher: normalize_launcher(&self.launcher),
             theme: self.theme,
@@ -486,6 +492,7 @@ impl GuiSettings {
             launch_at_login: file.launch_at_login,
             index_hidden_files: file.index_hidden_files,
             index_mode: ps_ipc::IndexMode::from_tag(&file.index_mode),
+            hide_offline_roots: file.hide_offline_roots,
             exclude_dirs: file.exclude_dirs,
             launcher: LauncherPlacement::from_storage(&file.launcher_screen),
 
@@ -515,6 +522,7 @@ impl GuiSettings {
             launch_at_login: self.launch_at_login,
             index_hidden_files: self.index_hidden_files,
             index_mode: self.index_mode.tag().to_owned(),
+            hide_offline_roots: self.hide_offline_roots,
             exclude_dirs: self.exclude_dirs.clone(),
             launcher_screen: self.launcher.to_storage(),
 
@@ -697,6 +705,7 @@ mod tests {
         assert!(fresh.exclude_dirs.is_empty());
         assert!(!fresh.index_hidden_files);
         assert_eq!(fresh.index_mode, ps_ipc::IndexMode::Auto);
+        assert!(!fresh.hide_offline_roots);
         assert_eq!(fresh.launcher, LauncherPlacement::FollowPointer);
         assert_eq!(fresh.normalized(), fresh);
     }
@@ -722,6 +731,7 @@ mod tests {
             launch_at_login: true,
             index_hidden_files: true,
             index_mode: ps_ipc::IndexMode::Fast,
+            hide_offline_roots: true,
             exclude_dirs: vec!["D:/Work/target".to_owned(), "D:/Cache".to_owned()],
             launcher: LauncherPlacement::Screen("0,0,2560,1440".to_owned()),
             theme: crate::theme::ThemeChoice::Light,
@@ -1223,6 +1233,7 @@ mod tests {
             ui_density: UiDensity::Compact,
             index_hidden_files: false,
             index_mode: ps_ipc::IndexMode::Quiet,
+            hide_offline_roots: true,
         };
         messy.save(&dir).expect("save");
         let (got, warning) = GuiSettings::load(&dir);

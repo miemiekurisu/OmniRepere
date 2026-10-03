@@ -77,6 +77,8 @@ pub enum Cmd {
     RescanAll,
     /// Pause or resume daemon indexing without closing Settings.
     IndexControl(IndexAction),
+    /// Apply the GUI-only search display policy for offline roots.
+    SetHideOffline(bool),
     /// Launch the draft terminal preference for a bounded smoke test.
     TestTerminal(crate::settings::TerminalPref),
     /// Ask the App to send an immediate IPC ping to the live daemon pair.
@@ -1167,6 +1169,18 @@ impl Panel {
         }
         ui.separator();
         if ui
+            .checkbox(&mut self.draft.hide_offline_roots, "隐藏离线来源结果")
+            .changed()
+        {
+            self.post_cmd(Cmd::SetHideOffline(self.draft.hide_offline_roots));
+        }
+        super::views::hint_label(
+            ui,
+            "搜索时隐藏来自离线来源的结果；不改变后台索引内容。",
+            true,
+        );
+        ui.separator();
+        if ui
             .add_enabled(
                 !self.backend_down,
                 egui::Checkbox::new(&mut self.draft.index_hidden_files, "索引隐藏文件"),
@@ -1382,6 +1396,7 @@ mod tests {
             ui_density: crate::settings::UiDensity::Compact,
             index_hidden_files: false,
             index_mode: ps_ipc::IndexMode::Auto,
+            hide_offline_roots: true,
         };
         let roots = vec![ps_ipc::RootInfo {
             id: 1,
