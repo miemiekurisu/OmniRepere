@@ -92,6 +92,8 @@ pub enum Cmd {
     ProbeBackend,
     /// Export a privacy-safe read-only diagnostics snapshot.
     ExportDiagnostics,
+    /// Open the bounded GUI log directory for local inspection.
+    OpenLogDir,
 }
 
 /// One displayed exclude rule plus whether a configured root covers it.
@@ -578,6 +580,7 @@ impl Panel {
         let mut test_terminal = false;
         let mut probe_backend = false;
         let mut export_diagnostics = false;
+        let mut open_log_dir = false;
         let mut reset_all = false;
         let mut cancel_reset_all = false;
         let mut pick_purpose: Option<super::picker::Purpose> = None;
@@ -969,6 +972,9 @@ impl Panel {
                 if ui.button("导出诊断").clicked() {
                     export_diagnostics = true;
                 }
+                if ui.button("打开日志目录").clicked() {
+                    open_log_dir = true;
+                }
             });
             ui.add_space(8.0);
         settings_card(
@@ -1266,6 +1272,9 @@ impl Panel {
         }
         if export_diagnostics {
             self.post_cmd(Cmd::ExportDiagnostics);
+        }
+        if open_log_dir {
+            self.post_cmd(Cmd::OpenLogDir);
         }
         if cancel {
             self.cancel();
@@ -1855,6 +1864,13 @@ mod tests {
         let (panel, rx) = panel_and_rx();
         panel.post_cmd(Cmd::ClearPreviewCache);
         assert_eq!(rx.try_recv(), Ok(Cmd::ClearPreviewCache));
+    }
+
+    #[test]
+    fn open_log_dir_command_is_forwarded_to_app() {
+        let (panel, rx) = panel_and_rx();
+        panel.post_cmd(Cmd::OpenLogDir);
+        assert_eq!(rx.try_recv(), Ok(Cmd::OpenLogDir));
     }
 
     #[test]

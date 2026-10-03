@@ -30,6 +30,7 @@ mod hotkey;
 mod i18n;
 mod ipc;
 mod launcher;
+mod logs;
 mod menu;
 /// Windows-only GDI presentation path (FRAMEWORK_NOTES.md #26).
 #[cfg(windows)]
@@ -258,6 +259,9 @@ fn main() -> anyhow::Result<()> {
     // damaged file degrades to defaults plus a warning; it must never stop
     // the GUI from starting (AGENTS.md §30).
     let data_dir = config.data.data_dir.clone();
+    if let Err(err) = logs::init(&data_dir) {
+        eprintln!("ps-gui: file logging unavailable: {err}");
+    }
     let (gui_settings, settings_warning) = settings::GuiSettings::load(&data_dir);
     views::set_density(gui_settings.ui_density);
     #[cfg(windows)]
@@ -5802,6 +5806,13 @@ impl App {
                             exported.bytes
                         ),
                         Err(err) => format!("诊断导出失败: {err}"),
+                    };
+                    self.set_settings_note(note);
+                }
+                settings_panel::Cmd::OpenLogDir => {
+                    let note = match logs::open_log_dir(&self.data_dir) {
+                        Ok(()) => format!("日志目录: {}", logs::log_dir(&self.data_dir).display()),
+                        Err(err) => format!("打开日志目录失败: {err}"),
                     };
                     self.set_settings_note(note);
                 }
