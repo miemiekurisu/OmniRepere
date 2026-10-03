@@ -998,6 +998,9 @@ struct FileFilterPlan {
     size_max: Option<u64>,
     /// Any time/size edge present (drives the state-scan allowlist).
     time_size_present: bool,
+    /// Any duplicate-relation edge present (drives the duplicate-plane
+    /// post-filter; file rows only).
+    has_duplicates: bool,
 }
 
 /// Routes drained jobs to their root's indexer (weak refs — unregister
@@ -3786,6 +3789,7 @@ impl Engine {
         let _fg = enter_foreground_query(&self.policy);
         self.check_cancel(cancel)?;
         let allowlist = self.file_filter_allowlist(&plan)?;
+        let duplicate_view = self.dup.view();
         let fetch_target = Self::fold_fetch_k(top_k);
         let mut depth = (fetch_target.saturating_mul(2).saturating_add(64)).min(ps_ipc::MAX_TOP_K);
         let mut generation = 0;
@@ -3805,7 +3809,7 @@ impl Engine {
             generation = generation.max(round_gen);
             let mut round_passing: Vec<MergedHit> = Vec::new();
             for hit in round_hits {
-                if Self::hit_passes_file_filters(&plan, allowlist.as_ref(), &hit) {
+                if Self::hit_passes_file_filters(&plan, allowlist.as_ref(), &duplicate_view, &hit) {
                     round_passing.push(hit);
                 }
             }
@@ -3983,6 +3987,9 @@ impl Engine {
                 SearchFilter::Extension(_)
                 | SearchFilter::Kind(_)
                 | SearchFilter::PathPrefix(_) => {}
+                SearchFilter::HasDuplicates => {
+                    plan.has_duplicates = true;
+                }
                 SearchFilter::RootId(root_id) => {
                     plan.root_ids.push(*root_id);
                 }
@@ -4011,7 +4018,11 @@ impl Engine {
                 _ => None,
             })
             .collect();
-        if plan.root_ids.is_empty() && plan.kinds.is_empty() && !plan.time_size_present {
+        if plan.root_ids.is_empty()
+            && plan.kinds.is_empty()
+            && !plan.time_size_present
+            && !plan.has_duplicates
+        {
             return Ok(None);
         }
         if !plan.root_ids.is_empty() {
@@ -4088,6 +4099,7 @@ impl Engine {
     fn hit_passes_file_filters(
         plan: &FileFilterPlan,
         allowlist: Option<&HashSet<u64>>,
+        duplicate_view: &dupplane::DupView<'_>,
         hit: &MergedHit,
     ) -> bool {
         let (object_id, (_, _, path, _, _)) = hit;
@@ -4119,6 +4131,18 @@ impl Engine {
             if let Some(allowlist) = allowlist
                 && !allowlist.contains(object_id)
             {
+                return false;
+            }
+        }
+        // Relations are group-plane facts. Stale pointers/groups simply do
+        // not match rather than pretending the relation filter was absent.
+        if plan.has_duplicates {
+            let is_duplicate = kind == "file"
+                && duplicate_view
+                    .pointer(*object_id)
+                    .and_then(|token| duplicate_view.group_row(&token))
+                    .is_some_and(|row| Self::group_duplicate_count(&row) > 0);
+            if !is_duplicate {
                 return false;
             }
         }
@@ -4154,7 +4178,8 @@ impl Engine {
                 | SearchFilter::MTimeStart(_)
                 | SearchFilter::MTimeEnd(_)
                 | SearchFilter::SizeMin(_)
-                | SearchFilter::SizeMax(_) => {}
+                | SearchFilter::SizeMax(_)
+                | SearchFilter::HasDuplicates => {}
             }
         }
         mapped
@@ -9294,6 +9319,58 @@ mod tests {
             ],
         }));
         assert_eq!(hits.len(), 2, "{hits:?}");
+    });
+
+    timed_test!(duplicate_relation_filter_hard_cut, 60, {
+        let engine = Arc::new(make_engine("duplicate-filter"));
+        let dir = tmp_dir("ps-engine", "duplicate-filter-corpus");
+        let duplicate_a = dir.join("手册dup.txt");
+        let duplicate_b = dir.join("手册dup2.txt");
+        let singleton = dir.join("手册solo.txt");
+        std::fs::write(&duplicate_a, b"duplicate content").expect("duplicate a");
+        std::fs::write(&duplicate_b, b"duplicate content").expect("duplicate b");
+        std::fs::write(&singleton, b"unique content").expect("singleton");
+
+        let scan = engine.handle(Request::ScanRoot {
+            root: dir.to_string_lossy().into_owned(),
+        });
+        assert!(matches!(scan, Response::ScanDone { .. }), "{scan:?}");
+
+        let _service = service::IndexService::start(Arc::clone(&engine));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let probe = expect_hits(engine.handle(Request::Search {
+                query: "手册".into(),
+                top_k: 20,
+            }));
+            if probe
+                .iter()
+                .any(|hit| hit.duplicates > 0 && hit.group_token.is_some())
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "duplicate plane did not converge: {probe:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        let unfiltered = expect_hits(engine.handle(Request::Search {
+            query: "手册".into(),
+            top_k: 20,
+        }));
+        assert_eq!(unfiltered.len(), 2, "{unfiltered:?}");
+
+        let filtered = expect_hits(engine.handle(Request::SearchFiltered {
+            query: "手册".into(),
+            top_k: 20,
+            filters: vec![SearchFilter::HasDuplicates],
+        }));
+        assert_eq!(filtered.len(), 1, "{filtered:?}");
+        assert_eq!(filtered[0].kind, "file", "{filtered:?}");
+        assert_eq!(filtered[0].duplicates, 1, "{filtered:?}");
+        assert_eq!(filtered[0].duplicate_sample.len(), 1, "{filtered:?}");
     });
 
     fn assert_all_kinds(hits: &[SearchHit]) {

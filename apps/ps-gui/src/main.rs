@@ -9115,9 +9115,9 @@ impl App {
                     });
                     ui.add_space(6.0);
                     // doc §15.2 内容来源 / 关系: the authority panel lists
-                    // these groups, but the backend SearchFilter vocabulary
-                    // has no match-plane or relation dimension yet. Rendered
-                    // as honest placeholders instead of dead controls.
+                    // this group, but the backend SearchFilter vocabulary
+                    // has no match-plane dimension yet. Rendered as an
+                    // honest placeholder instead of a dead control.
                     ui.label(
                         egui::RichText::new("内容来源")
                             .size(11.0)
@@ -9130,11 +9130,14 @@ impl App {
                             .size(11.0)
                             .color(ui.visuals().weak_text_color()),
                     );
-                    views::hint_label(
-                        ui,
-                        "有重复 / 有版本 / 收藏 / 有笔记 —— 后端暂无对应过滤",
-                        true,
-                    );
+                    ui.horizontal_wrapped(|ui| {
+                        let mut duplicates = self.meta_filter.has_duplicates;
+                        if ui.checkbox(&mut duplicates, "有重复").changed() {
+                            self.meta_filter.has_duplicates = duplicates;
+                            dirty = true;
+                        }
+                    });
+                    views::hint_label(ui, "有版本 / 收藏 / 有笔记 —— 后端暂无对应过滤", true);
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui.button("应用").clicked() {

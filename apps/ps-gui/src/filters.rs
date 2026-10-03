@@ -95,6 +95,8 @@ pub struct MetaFilter {
     pub extension: String,
     pub size_min: Option<u64>,
     pub size_max: Option<u64>,
+    /// doc §15.2 关系: only files with at least one additional copy.
+    pub has_duplicates: bool,
     pub include_files: bool,
     pub include_notes: bool,
     pub include_bookmarks: bool,
@@ -124,6 +126,7 @@ impl MetaFilter {
             || !self.extension.is_empty()
             || self.size_min.is_some()
             || self.size_max.is_some()
+            || self.has_duplicates
             || self.include_files
             || self.include_notes
             || self.include_bookmarks
@@ -173,6 +176,9 @@ impl MetaFilter {
         if let Some(max) = self.size_max {
             out.push(SearchFilter::SizeMax(max));
         }
+        if self.has_duplicates {
+            out.push(SearchFilter::HasDuplicates);
+        }
         if let Some(kinds) = self.selected_kinds() {
             out.extend(
                 kinds
@@ -206,6 +212,9 @@ impl MetaFilter {
         }
         if let Some(max) = self.size_max {
             parts.push(format!("小于 {}", format_bytes_for_filter(max)));
+        }
+        if self.has_duplicates {
+            parts.push("有重复".to_owned());
         }
         if let Some(prefix) = &self.path_prefix {
             // Compact chip label: the deepest directory name (full prefix
@@ -738,6 +747,20 @@ mod tests {
         m.set_kind("bookmark", false);
         assert!(!m.is_active());
         assert!(m.to_filters(0).is_empty());
+    }
+
+    #[test]
+    fn duplicate_relation_filter_is_active_and_emits_one_filter() {
+        let mut m = MetaFilter::default();
+        assert!(!m.is_active());
+        assert!(m.to_filters(0).is_empty());
+        m.has_duplicates = true;
+        assert!(m.is_active());
+        assert_eq!(m.to_filters(0), vec![SearchFilter::HasDuplicates]);
+        assert_eq!(m.summary(), "有重复");
+        m.clear();
+        assert!(!m.is_active());
+        assert_eq!(m.summary(), "");
     }
 
     #[test]

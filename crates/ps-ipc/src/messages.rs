@@ -236,6 +236,10 @@ pub enum SearchFilter {
     /// (a pre-`path_raw` index answers with a reindex error, never silent
     /// empty results).
     PathPrefix(String),
+    /// Relation restriction (doc §15.2 关系): retain only file rows in a
+    /// content group with at least one additional copy. Repeats are
+    /// idempotent and AND with all other lanes.
+    HasDuplicates,
 }
 
 /// Engine-known object kinds (display vocabulary of `SearchHit.kind`).
@@ -1369,6 +1373,7 @@ fn validate_search_filters(filters: &[SearchFilter]) -> Result<(), RequestValida
                     return Err(RequestValidationError::InvalidPathPrefixFilter);
                 }
             }
+            SearchFilter::HasDuplicates => {}
         }
     }
     if let (Some(start), Some(end)) = (mtime_start, mtime_end)
@@ -1916,6 +1921,27 @@ mod tests {
             filters: vec![SearchFilter::Extension("x".repeat(MAX_EXTENSION_LEN))],
         };
         assert_eq!(boundary.validate(), Ok(()));
+    }
+
+    #[test]
+    fn duplicate_relation_filter_round_trips_and_validates() {
+        for request in [
+            Request::SearchFiltered {
+                query: "x".into(),
+                top_k: 1,
+                filters: vec![SearchFilter::HasDuplicates],
+            },
+            Request::SearchFilteredOptions {
+                query: "x".into(),
+                top_k: 1,
+                filters: vec![SearchFilter::HasDuplicates],
+                options: SearchOptions::default(),
+            },
+        ] {
+            assert_eq!(request.validate(), Ok(()));
+            let bytes = postcard::to_allocvec(&request).unwrap();
+            assert_eq!(postcard::from_bytes::<Request>(&bytes).unwrap(), request);
+        }
     }
 
     #[test]
