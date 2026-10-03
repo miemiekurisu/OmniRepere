@@ -11,7 +11,7 @@ pub use messages::{
     CollectionRefView, CollectionView, FileNoteView, GroupSample, HierarchyDir, IndexAction,
     IndexMode, IndexStatus, MAX_EXTENSION_LEN, MAX_SEARCH_FILTERS, MAX_STREAM_FRAMES, MAX_TOP_K,
     MatchEvidence, Request, RequestValidationError, Response, RootInfo, RootStatus,
-    SCENES_PER_EVIDENCE_MAX, SEARCH_HIT_DUPLICATE_SAMPLE_MAX, SceneView, SearchFilter, SearchHit,
-    SearchOptions, StreamPhase, evidence_kind,
+    SCENES_PER_EVIDENCE_MAX, SEARCH_HIT_DUPLICATE_SAMPLE_MAX, SceneView, ScheduleEntryView,
+    SearchFilter, SearchHit, SearchOptions, StreamPhase, evidence_kind,
 };
 pub use server::{Handler, MAX_CONNECTIONS, ServerShutdown, serve_forever, serve_until};

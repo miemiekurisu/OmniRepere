@@ -176,6 +176,7 @@ fn handler_single(request: Request) -> ps_ipc::Response {
         | Request::PutCollection { .. }
         | Request::DeleteCollection { .. }
         | Request::PutSchedule { .. }
+        | Request::ListSchedule
         | Request::DeleteSchedule { .. }
         | Request::PutSetting { .. }
         | Request::DeleteSetting { .. }

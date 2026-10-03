@@ -347,6 +347,32 @@ pub fn format_date_ms(epoch_ms: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// Epoch-milliseconds → local `YYYY-MM-DD HH:MM`. Unknown local instants
+/// fall back to the epoch number rather than silently showing the wrong day.
+pub fn format_datetime_ms(epoch_ms: i64) -> String {
+    use chrono::{Local, TimeZone};
+    Local
+        .timestamp_millis_opt(epoch_ms)
+        .single()
+        .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_else(|| epoch_ms.to_string())
+}
+
+/// Parses local `YYYY-MM-DD HH:MM` into epoch milliseconds. Empty or
+/// ambiguous/invalid input yields `None`.
+pub fn parse_datetime_ms(input: &str) -> Option<i64> {
+    use chrono::{Local, TimeZone};
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let naive = chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M").ok()?;
+    Local
+        .from_local_datetime(&naive)
+        .single()
+        .map(|dt| dt.timestamp_millis())
+}
+
 fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
@@ -1377,6 +1403,21 @@ mod tests {
         assert_eq!(format_date_ms(1_752_364_800_000), "2025-07-13");
         // Negative (pre-1970) must not panic.
         assert_eq!(format_date_ms(-86_400_000), "1969-12-31");
+    }
+
+    #[test]
+    fn parse_datetime_ms_local_instant_round_trips() {
+        use chrono::{Local, TimeZone};
+        let instant = Local
+            .with_ymd_and_hms(2026, 1, 2, 3, 4, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(parse_datetime_ms("2026-01-02 03:04"), Some(instant));
+        assert_eq!(format_datetime_ms(instant), "2026-01-02 03:04");
+        assert_eq!(parse_datetime_ms(""), None);
+        assert_eq!(parse_datetime_ms("2026-01-02"), None);
+        assert_eq!(parse_datetime_ms("2026-02-30 03:04"), None);
     }
 
     #[test]

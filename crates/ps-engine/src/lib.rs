@@ -1275,6 +1275,10 @@ const PHOTO_DUPES_MAX_PAIRS: usize = 50_000;
 /// scan this is linear, but it still bounds hostile/corrupt planes.
 const PHOTO_METADATA_MAX_ROWS: usize = 200_000;
 
+/// Hard row cap for the GUI schedule list; management is bounded and older
+/// history is still reachable through search rather than unbounded listing.
+const SCHEDULE_LIST_MAX_ROWS: usize = 64;
+
 fn identity_path_bytes(path: &[u8]) -> &Path {
     // SAFETY: identity stores OsStr::as_encoded_bytes verbatim and exact
     // round-trip is platform ABI contract.
@@ -4690,6 +4694,23 @@ impl Engine {
         Ok(schedule_id)
     }
 
+    fn list_schedule(&self) -> Result<Vec<ps_ipc::ScheduleEntryView>, String> {
+        let store =
+            ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
+        let rows = store.list_schedule_entries().map_err(|e| e.to_string())?;
+        Ok(rows
+            .into_iter()
+            .take(SCHEDULE_LIST_MAX_ROWS)
+            .map(|entry| ps_ipc::ScheduleEntryView {
+                id: entry.id,
+                title: entry.title,
+                starts_at_ms: entry.starts_at_ms,
+                ends_at_ms: entry.ends_at_ms,
+                note: entry.note,
+            })
+            .collect())
+    }
+
     fn delete_schedule(&self, schedule_id: i64) -> Result<bool, String> {
         let _guard = self.business_guard();
         let store =
@@ -6482,6 +6503,10 @@ impl Engine {
                 },
                 Err(e) => Response::Error { message: e },
             },
+            Request::ListSchedule => match self.list_schedule() {
+                Ok(entries) => Response::ScheduleList { entries },
+                Err(e) => Response::Error { message: e },
+            },
             Request::DeleteSchedule { id } => match self.delete_schedule(id) {
                 Ok(true) => Response::Ack {
                     message: format!("schedule {id} deleted"),
@@ -8027,6 +8052,48 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].path, path);
         assert_eq!(hits[0].name, "周会");
+    }
+
+    #[test]
+    fn schedule_list_create_delete_flow() {
+        let engine = make_engine("schedule-list-flow");
+        let Response::ScheduleList { entries: empty } = engine.handle(Request::ListSchedule) else {
+            panic!("empty schedule list must answer ScheduleList");
+        };
+        assert!(empty.is_empty());
+
+        assert!(
+            message_of(engine.handle(Request::PutSchedule {
+                title: "later".into(),
+                starts_at_ms: 200,
+                ends_at_ms: Some(300),
+                note: String::new(),
+            }))
+            .contains("schedule 1 stored")
+        );
+        assert!(
+            message_of(engine.handle(Request::PutSchedule {
+                title: "earlier".into(),
+                starts_at_ms: 100,
+                ends_at_ms: None,
+                note: "review".into(),
+            }))
+            .contains("schedule 2 stored")
+        );
+        let Response::ScheduleList { entries } = engine.handle(Request::ListSchedule) else {
+            panic!("populated schedule list must answer ScheduleList");
+        };
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].id, 2);
+        assert_eq!(entries[0].title, "earlier");
+        assert_eq!(entries[1].id, 1);
+
+        assert!(message_of(engine.handle(Request::DeleteSchedule { id: 2 })).contains("deleted"));
+        let Response::ScheduleList { entries } = engine.handle(Request::ListSchedule) else {
+            panic!("remaining schedule list must answer ScheduleList");
+        };
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, 1);
     }
 
     #[test]

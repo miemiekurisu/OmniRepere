@@ -425,6 +425,7 @@ mod tests {
             },
             Request::CreateCollection { .. } => Response::CollectionStored { id: 1 },
             Request::ListCollectionFiles { .. } => Response::CollectionFilesList { files: vec![] },
+            Request::ListSchedule => Response::ScheduleList { entries: vec![] },
             Request::Shutdown => Response::Bye,
             Request::UpdateNote { .. }
             | Request::DeleteNote { .. }

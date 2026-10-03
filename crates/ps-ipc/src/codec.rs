@@ -25,7 +25,8 @@ pub const PROTOCOL_MAJOR: u16 = 0;
 /// v13: `IndexAction::SetIndexMode` and additive trailing
 /// `IndexStatus.index_mode` expose the backend governor mode. Older clients
 /// decode the prefix and ignore the trailing field (ADR-IPC-WIRE-003).
-pub const PROTOCOL_MINOR: u16 = 13;
+/// v14: adds the bounded schedule list request/response family.
+pub const PROTOCOL_MINOR: u16 = 14;
 
 const SIZE_PREFIX_LEN: usize = 4;
 const SIZE_MAJOR_MINOR: usize = 4;
@@ -272,9 +273,10 @@ mod tests {
     //
     // Minor byte tracks `PROTOCOL_MINOR` (reviewed by hand, §44): v10 added
     // cross-process generation publication, v11 the Batch 4C-v1 directory
-    // family, v12 the video timeline evidence sidecar, and v13 the user
-    // governor-mode action/status. Only byte 6 changed; every other byte and
-    // the whole header layout are frozen.
+    // family, v12 the video timeline evidence sidecar, v13 the user
+    // governor-mode action/status, and v14 the bounded schedule list.
+    // Only byte 6 changed; every other byte and the whole header layout are
+    // frozen.
     #[test]
     fn golden_wire_vector_header_bytes() {
         let mut buf = Vec::new();
@@ -284,7 +286,7 @@ mod tests {
             vec![
                 b'P', b'S', b'I', b'P', // magic
                 0x00, 0x00, // protocol_major = 0, little-endian
-                0x0D, 0x00, // protocol_minor = 13 (v13: governor mode), LE
+                0x0E, 0x00, // protocol_minor = 14 (v14: schedule list), LE
                 0x01, 0x00, // message_type = 1 (PING), little-endian
                 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // request_id, LE
                 0x02, 0x00, 0x00, 0x00, // payload_length = 2, LE

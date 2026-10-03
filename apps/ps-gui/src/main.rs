@@ -585,6 +585,14 @@ enum Pending {
     DeleteCollection {
         id: i64,
     },
+    /// doc §25.2: bounded schedule list for the management window.
+    ListSchedule,
+    /// doc §25.2: create one schedule row from the window drafts.
+    PutSchedule,
+    /// doc §25.2: delete one schedule row after the window requests it.
+    DeleteSchedule {
+        id: i64,
+    },
     /// doc §25.2: the member file paths inside one collection.
     ListCollectionFiles {
         collection_id: i64,
@@ -884,6 +892,15 @@ struct App {
     file_collections_loading: bool,
     /// Combo selection for "加入收藏": `None` = create a new collection.
     file_collection_pick: Option<i64>,
+    /// Bounded schedule rows for the management window, ordered by daemon.
+    schedules: Vec<ps_ipc::ScheduleEntryView>,
+    schedules_loading: bool,
+    schedules_open: bool,
+    schedule_title_draft: String,
+    schedule_start_draft: String,
+    schedule_end_draft: String,
+    schedule_note_draft: String,
+    schedule_creating: bool,
     /// Path awaiting a CreateCollection reply so it can be added to the
     /// freshly created collection (Inspector "新建并加入").
     pending_add_to_new: Option<String>,
@@ -2471,6 +2488,14 @@ impl App {
             file_collections_path: None,
             file_collections_loading: false,
             file_collection_pick: None,
+            schedules: Vec::new(),
+            schedules_loading: false,
+            schedules_open: false,
+            schedule_title_draft: String::new(),
+            schedule_start_draft: String::new(),
+            schedule_end_draft: String::new(),
+            schedule_note_draft: String::new(),
+            schedule_creating: false,
             pending_add_to_new: None,
             zq_selected: None,
             gallery: false,
@@ -2535,14 +2560,19 @@ impl App {
     }
 
     /// Sends an auxiliary one-shot job through the bounded pending table.
-    fn send_aux(&mut self, pending: Pending, request: Request) {
+    fn send_aux(&mut self, pending: Pending, request: Request) -> bool {
         if self.pending.len() >= MAX_IN_FLIGHT {
             self.error_line = Some("请求队列已满，稍后重试".into());
-            return;
+            return false;
         }
         let tag = self.next_tag();
         self.pending.insert(tag, pending);
-        let _ = self.ipc.send(tag, ipc::JobKind::One, request);
+        let queued = self.ipc.send(tag, ipc::JobKind::One, request);
+        if !queued {
+            self.pending.remove(&tag);
+            self.error_line = Some("请求队列已满，稍后重试".into());
+        }
+        queued
     }
 
     fn send_search(&mut self, generation: u64, kind: ipc::JobKind, request: Request) {
@@ -3220,6 +3250,32 @@ impl App {
                     self.collection_files = files;
                     self.collection_files_loading = false;
                 }
+            }
+            (Pending::ListSchedule, Response::ScheduleList { entries }) => {
+                self.schedules = entries;
+                self.schedules_loading = false;
+            }
+            (Pending::PutSchedule, Response::Ack { .. }) => {
+                self.schedule_creating = false;
+                self.status_text = "日程已创建".to_owned();
+                self.schedule_title_draft.clear();
+                self.schedule_start_draft.clear();
+                self.schedule_end_draft.clear();
+                self.schedule_note_draft.clear();
+                self.refresh_schedules();
+            }
+            (Pending::PutSchedule, Response::Error { message }) => {
+                self.schedule_creating = false;
+                self.error_line = Some(message);
+            }
+            (Pending::DeleteSchedule { id }, Response::Ack { .. }) => {
+                self.status_text = format!("已删除日程 #{id}");
+                self.refresh_schedules();
+            }
+            (Pending::ListSchedule, Response::Error { message })
+            | (Pending::DeleteSchedule { .. }, Response::Error { message }) => {
+                self.schedules_loading = false;
+                self.error_line = Some(message);
             }
             (Pending::AddRoot, Response::Error { message }) => {
                 self.set_scan_note(format!("添加位置失败: {message}"));
@@ -5342,6 +5398,16 @@ impl App {
         self.send_aux(Pending::ListCollections, Request::ListCollections);
     }
 
+    /// doc §25.2: reload the bounded schedule list. One request in flight at
+    /// a time; mutation replies refresh only after the prior list settled.
+    fn refresh_schedules(&mut self) {
+        if self.schedules_loading {
+            return;
+        }
+        self.schedules_loading = true;
+        self.send_aux(Pending::ListSchedule, Request::ListSchedule);
+    }
+
     /// doc §25.2: tracks the collections of the newly selected file.
     /// Invalidates first so an in-flight reply for an old path cannot land
     /// on a new selection; non-file rows show nothing.
@@ -5666,6 +5732,9 @@ impl App {
         }
         if self.collections_open && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.collections_open = false;
+        }
+        if self.schedules_open && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.schedules_open = false;
         }
         if self.action_panel {
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -6207,6 +6276,24 @@ impl App {
                     self.collections_open = !self.collections_open;
                     if self.collections_open {
                         self.refresh_collections();
+                    }
+                }
+                let schedules_opened = egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(8, 3))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new("日程")
+                                .selectable(false)
+                                .sense(egui::Sense::CLICK),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    })
+                    .inner;
+                if schedules_opened {
+                    self.schedules_open = !self.schedules_open;
+                    if self.schedules_open {
+                        self.refresh_schedules();
                     }
                 }
                 let (color, label) = self.connection_indicator();
@@ -8187,6 +8274,9 @@ impl App {
         if self.collections_open {
             self.render_collections(ctx);
         }
+        if self.schedules_open {
+            self.render_schedules(ctx);
+        }
         if self.action_panel {
             self.render_action_panel(ctx);
         }
@@ -8888,6 +8978,143 @@ impl App {
             self.send_aux(
                 Pending::ListCollectionFiles { collection_id: id },
                 Request::ListCollectionFiles { collection_id: id },
+            );
+        }
+    }
+
+    /// doc §25.2: the schedule management window. Start/end use local time;
+    /// rows come from the bounded backend list and are never authority state.
+    fn render_schedules(&mut self, ctx: &egui::Context) {
+        let mut create = false;
+        let mut delete: Option<i64> = None;
+        egui::Window::new("日程 / Schedules")
+            .id(egui::Id::new("schedules"))
+            .collapsible(false)
+            .resizable(true)
+            .default_size([520.0, 420.0])
+            .show(ctx, |ui| {
+                if self.schedules_loading {
+                    ui.label(
+                        egui::RichText::new("加载日程…")
+                            .size(11.5)
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                }
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .max_height(200.0)
+                    .show(ui, |ui| {
+                        if self.schedules.is_empty() && !self.schedules_loading {
+                            ui.label("还没有日程，在下方创建一个");
+                        }
+                        for entry in &self.schedules {
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    let title = entry.title.clone();
+                                    ui.label(egui::RichText::new(title).strong());
+                                    let mut time = views::format_datetime_ms(entry.starts_at_ms);
+                                    if let Some(end) = entry.ends_at_ms {
+                                        time.push_str(" → ");
+                                        time.push_str(&views::format_datetime_ms(end));
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(time)
+                                            .size(11.0)
+                                            .color(ui.visuals().weak_text_color()),
+                                    );
+                                    if !entry.note.is_empty() {
+                                        let note = entry.note.clone();
+                                        ui.label(
+                                            egui::RichText::new(note)
+                                                .size(11.0)
+                                                .color(ui.visuals().weak_text_color()),
+                                        );
+                                    }
+                                });
+                                if ui.small_button("删除").clicked() {
+                                    delete = Some(entry.id);
+                                }
+                            });
+                        }
+                    });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("新建：");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.schedule_title_draft)
+                            .hint_text("标题")
+                            .desired_width(110.0)
+                            .char_limit(ps_ipc::messages::MAX_LABEL_LEN),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.schedule_start_draft)
+                            .hint_text("开始 YYYY-MM-DD HH:MM")
+                            .desired_width(160.0)
+                            .char_limit(32),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.schedule_end_draft)
+                            .hint_text("结束（可选）")
+                            .desired_width(120.0)
+                            .char_limit(32),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.schedule_note_draft)
+                            .hint_text("备注（可选）")
+                            .desired_width(330.0)
+                            .char_limit(ps_ipc::messages::MAX_BUSINESS_TEXT_LEN),
+                    );
+                    if ui
+                        .add_enabled(!self.schedule_creating, egui::Button::new("创建"))
+                        .clicked()
+                    {
+                        create = true;
+                    }
+                });
+                views::hint_label(ui, "开始时间必填；结束时间需晚于或等于开始时间", true);
+            });
+        if create {
+            let title = self.schedule_title_draft.trim().to_owned();
+            let start = views::parse_datetime_ms(&self.schedule_start_draft);
+            let end = if self.schedule_end_draft.trim().is_empty() {
+                Some(None)
+            } else {
+                views::parse_datetime_ms(&self.schedule_end_draft).map(Some)
+            };
+            if title.is_empty() {
+                self.error_line = Some("日程标题不能为空".to_owned());
+            } else if start.is_none() {
+                self.error_line = Some("开始时间格式应为 YYYY-MM-DD HH:MM".to_owned());
+            } else if end == Some(None) {
+                self.error_line = Some("结束时间格式应为 YYYY-MM-DD HH:MM".to_owned());
+            } else if start
+                .zip(end.unwrap_or_default())
+                .is_some_and(|(start, end)| end < start)
+            {
+                self.error_line = Some("结束时间不能早于开始时间".to_owned());
+            } else {
+                self.schedule_creating = true;
+                let note = self.schedule_note_draft.trim().to_owned();
+                let queued = self.send_aux(
+                    Pending::PutSchedule,
+                    Request::PutSchedule {
+                        title,
+                        starts_at_ms: start.unwrap_or_default(),
+                        ends_at_ms: end.unwrap_or_default(),
+                        note,
+                    },
+                );
+                if !queued {
+                    self.schedule_creating = false;
+                }
+            }
+        }
+        if let Some(id) = delete {
+            self.send_aux(
+                Pending::DeleteSchedule { id },
+                Request::DeleteSchedule { id },
             );
         }
     }

@@ -106,6 +106,10 @@ pub const MSG_CLEAR_BOOKMARKS: u16 = 76;
 pub const MSG_STREAM_SEARCH_OPTIONS: u16 = 77;
 /// Search-settings-aware filtered search; replies use MSG_SEARCH_REPLY.
 pub const MSG_SEARCH_FILTERED_OPTIONS: u16 = 78;
+/// doc §25.2: list bounded schedule rows in start-time order.
+pub const MSG_LIST_SCHEDULE: u16 = 79;
+/// Reply rows for [`Request::ListSchedule`].
+pub const MSG_SCHEDULE_LIST: u16 = 80;
 
 /// Hard cursor ceiling for paged search (§7A.2 bounded queries): deeper
 /// offset pages must be narrowed by filters, not walked blindly.
@@ -607,6 +611,9 @@ pub enum Request {
         ends_at_ms: Option<i64>,
         note: String,
     },
+    /// List schedule entries, ordered by start time then id. The reply is
+    /// hard-capped by the daemon rather than paging an unbounded history.
+    ListSchedule,
     DeleteSchedule {
         id: i64,
     },
@@ -734,6 +741,18 @@ pub struct FileNoteView {
     pub updated_at_ms: i64,
 }
 
+/// One schedule row as returned over the wire. The list response is
+/// engine-bounded, so a stale/hostile daemon cannot make the GUI allocate
+/// an unbounded history.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScheduleEntryView {
+    pub id: i64,
+    pub title: String,
+    pub starts_at_ms: i64,
+    pub ends_at_ms: Option<i64>,
+    pub note: String,
+}
+
 /// One collection as returned over the wire (doc §25.2): the logical
 /// reference set plus its current member count.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -826,6 +845,10 @@ pub enum Response {
     /// doc §25.2: the member file paths inside one collection.
     CollectionFilesList {
         files: Vec<String>,
+    },
+    /// Bounded schedule rows ordered by start time then id.
+    ScheduleList {
+        entries: Vec<ScheduleEntryView>,
     },
     Error {
         message: String,
@@ -1090,6 +1113,7 @@ impl Request {
                 Ok(())
             }
             Request::DeleteSchedule { id } => validate_positive_id(*id),
+            Request::ListSchedule => Ok(()),
             Request::PutSetting { key, value } => {
                 validate_key(key)?;
                 validate_business_text(value)?;
@@ -1397,6 +1421,7 @@ pub fn message_type_of_request(request: &Request) -> u16 {
         Request::PutCollection { .. } => MSG_PUT_COLLECTION,
         Request::DeleteCollection { .. } => MSG_DELETE_COLLECTION,
         Request::PutSchedule { .. } => MSG_PUT_SCHEDULE,
+        Request::ListSchedule => MSG_LIST_SCHEDULE,
         Request::DeleteSchedule { .. } => MSG_DELETE_SCHEDULE,
         Request::PutSetting { .. } => MSG_PUT_SETTING,
         Request::DeleteSetting { .. } => MSG_DELETE_SETTING,
@@ -1432,6 +1457,7 @@ pub fn message_type_of_response(response: &Response) -> u16 {
         Response::FileCollections { .. } => MSG_FILE_COLLECTIONS_LIST,
         Response::CollectionStored { .. } => MSG_COLLECTION_STORED,
         Response::CollectionFilesList { .. } => MSG_COLLECTION_FILES_LIST,
+        Response::ScheduleList { .. } => MSG_SCHEDULE_LIST,
         Response::Error { .. } => MSG_ERROR,
         Response::Ack { .. } => MSG_ACK,
         Response::RootList { .. } => MSG_ROOT_LIST,
@@ -1494,6 +1520,7 @@ pub fn expected_response_type(request: &Request) -> u16 {
         Request::HierarchyDirs { .. } => MSG_HIERARCHY_DIR_LIST,
         Request::ClearPreviewCache => MSG_ACK,
         Request::ClearNotes | Request::ClearBookmarks => MSG_ACK,
+        Request::ListSchedule => MSG_SCHEDULE_LIST,
         Request::PutCollection { .. }
         | Request::DeleteCollection { .. }
         | Request::PutSchedule { .. }
@@ -3130,6 +3157,33 @@ mod tests {
             Request::DeleteSchedule { id: -1 }.validate(),
             Err(RequestValidationError::InvalidId(-1))
         ));
+    }
+
+    #[test]
+    fn schedule_list_wire_roundtrip() {
+        let entries = vec![ScheduleEntryView {
+            id: 1,
+            title: "review".into(),
+            starts_at_ms: 100,
+            ends_at_ms: Some(200),
+            note: "road movie".into(),
+        }];
+        let request = Request::ListSchedule;
+        let response = Response::ScheduleList { entries };
+        assert_eq!(message_type_of_request(&request), MSG_LIST_SCHEDULE);
+        assert_eq!(expected_response_type(&request), MSG_SCHEDULE_LIST);
+        assert_eq!(message_type_of_response(&response), MSG_SCHEDULE_LIST);
+        assert!(request.validate().is_ok());
+        let request_bytes = postcard::to_allocvec(&request).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<Request>(&request_bytes).unwrap(),
+            request
+        );
+        let response_bytes = postcard::to_allocvec(&response).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<Response>(&response_bytes).unwrap(),
+            response
+        );
     }
 
     #[test]

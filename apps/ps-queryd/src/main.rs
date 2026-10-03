@@ -342,6 +342,7 @@ mod tests {
                 ends_at_ms: None,
                 note: String::new(),
             },
+            Request::ListSchedule,
             Request::DeleteSchedule { id: 1 },
             Request::PutSetting {
                 key: "key".into(),
