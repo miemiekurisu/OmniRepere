@@ -146,6 +146,7 @@ fn main() {
         &ScanLimits {
             max_files: 200_000,
             max_depth: 12,
+            ..ScanLimits::default()
         },
         &mut collector,
     )
