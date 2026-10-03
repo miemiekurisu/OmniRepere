@@ -26,6 +26,7 @@ mod eframe;
 use ps_fs::Exclusions;
 mod filters;
 mod hotkey;
+mod i18n;
 mod ipc;
 mod launcher;
 mod menu;

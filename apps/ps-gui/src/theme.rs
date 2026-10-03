@@ -24,7 +24,8 @@ impl ThemeChoice {
     /// Every choice, in Settings display order.
     pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
 
-    /// Settings label (doc SS29 Appearance group).
+    /// Settings label, retained as a test contract for the on-disk choice.
+    #[cfg(test)]
     pub const fn label(self) -> &'static str {
         match self {
             Self::System => "跟随系统",
@@ -73,8 +74,8 @@ impl ThemeChoice {
         }
     }
 
-    /// Settings-facing name for a theme, so the panel can show what
-    /// "follow the system" actually resolved to.
+    /// Settings-facing name for a theme, retained as a test contract.
+    #[cfg(test)]
     pub fn theme_name(theme: Theme) -> &'static str {
         match theme {
             Theme::Light => "浅色",
@@ -82,7 +83,8 @@ impl ThemeChoice {
         }
     }
 
-    /// Settings-facing name for the theme egui is rendering with now.
+    /// Settings-facing name for the current egui theme, test-only.
+    #[cfg(test)]
     pub fn effective_label(ctx: &Context) -> &'static str {
         Self::theme_name(Self::effective(ctx))
     }

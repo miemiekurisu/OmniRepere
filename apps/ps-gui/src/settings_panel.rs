@@ -507,13 +507,15 @@ impl Panel {
         let mut pick_purpose: Option<super::picker::Purpose> = None;
         let mut add_exclude = false;
         let mut remove_exclude: Option<usize> = None;
+        let language = crate::settings::UiLanguage::resolve(self.draft.ui_language);
+        let tr = |key: crate::i18n::Text| crate::i18n::text(language, key);
         egui::Panel::bottom("settings-actions").show(ui, |ui| {
             ui.add_space(6.0);
             ui.separator();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .add(
-                        egui::Button::new("保存")
+                        egui::Button::new(tr(crate::i18n::Text::Save))
                             .fill(crate::theme::active_fill(ui.visuals()))
                             .corner_radius(egui::CornerRadius::same(8)),
                     )
@@ -522,7 +524,10 @@ impl Panel {
                     save = true;
                 }
                 if ui
-                    .add(egui::Button::new("取消").corner_radius(egui::CornerRadius::same(8)))
+                    .add(
+                        egui::Button::new(tr(crate::i18n::Text::Cancel))
+                            .corner_radius(egui::CornerRadius::same(8)),
+                    )
                     .clicked()
                 {
                     cancel = true;
@@ -871,130 +876,172 @@ impl Panel {
                 }
             });
             ui.add_space(8.0);
-        settings_card(ui, "隐私与外观", "控制本地痕迹和整体主题", |ui| {
-            ui.label("默认打开方式");
-            for action in crate::settings::OpenAction::ALL {
-                if ui
-                    .selectable_label(self.draft.default_open == action, action.label())
-                    .clicked()
-                {
-                    self.draft.default_open = action;
+        settings_card(
+            ui,
+            tr(crate::i18n::Text::PrivacyTitle),
+            tr(crate::i18n::Text::PrivacySubtitle),
+            |ui| {
+                ui.label(tr(crate::i18n::Text::Language));
+                for choice in crate::settings::UiLanguage::ALL {
+                    let label = tr(match choice {
+                        crate::settings::UiLanguage::System => crate::i18n::Text::LanguageSystem,
+                        crate::settings::UiLanguage::Zh => crate::i18n::Text::LanguageZh,
+                        crate::settings::UiLanguage::En => crate::i18n::Text::LanguageEn,
+                    });
+                    if ui
+                        .selectable_label(self.draft.ui_language == choice, label)
+                        .clicked()
+                    {
+                        self.draft.ui_language = choice;
+                    }
                 }
-            }
-            super::views::hint_label(ui, "Enter / 双击使用；显示位置在文件管理器中定位结果。", true);
-            ui.separator();
-            if self.autostart_supported {
-                ui.checkbox(
-                    &mut self.draft.launch_at_login,
-                    format!(
-                        "开机启动（当前系统状态: {}）",
-                        if self.autostart_active { "已启用" } else { "未启用" }
-                    ),
-                );
-            } else {
-                ui.label("开机启动: 当前平台暂不支持");
-            }
-            ui.checkbox(&mut self.draft.clear_on_summon, "每次唤起清空上次 query");
-            ui.checkbox(&mut self.draft.reduced_motion, "减少动画（直接展开）");
-            ui.checkbox(
-                &mut self.draft.use_local_history,
-                "使用本地访问历史（最近打开 / 最近搜索）",
-            );
-            if ui.add_enabled(self.draft.use_local_history, egui::Button::new("清理搜索历史")).clicked() {
-                clear_search_history = true;
-            }
-            if ui.add_enabled(self.draft.use_local_history, egui::Button::new("清理最近打开记录")).clicked() {
-                clear_recent_files = true;
-            }
-            if ui
-                .add_enabled(
-                    self.preview_cache_clear_supported(),
-                    egui::Button::new("清理预览缓存"),
-                )
-                .clicked()
-            {
-                clear_preview_cache = true;
-            }
-            ui.separator();
-            ui.label("业务数据");
-            for kind in [ClearKind::Notes, ClearKind::Bookmarks] {
-                let enabled = self.clear_supported(kind);
-                if self.confirm_clear == Some(kind) {
-                    if ui.add_enabled(enabled, egui::Button::new("确认全部删除")).clicked() {
-                        confirm_clear = Some(kind);
-                        self.confirm_clear = None;
+                super::views::hint_label(ui, tr(crate::i18n::Text::LanguageHint), true);
+                ui.separator();
+                ui.label(tr(crate::i18n::Text::DefaultOpen));
+                for action in crate::settings::OpenAction::ALL {
+                    let label = tr(match action {
+                        crate::settings::OpenAction::Open => crate::i18n::Text::Open,
+                        crate::settings::OpenAction::Reveal => crate::i18n::Text::Reveal,
+                    });
+                    if ui
+                        .selectable_label(self.draft.default_open == action, label)
+                        .clicked()
+                    {
+                        self.draft.default_open = action;
                     }
-                    if ui.button("取消").clicked() {
-                        cancel_clear = true;
-                    }
-                } else {
-                    let label = match kind {
-                        ClearKind::Notes => "清理 Notes",
-                        ClearKind::Bookmarks => "清理 Bookmarks",
+                }
+                super::views::hint_label(ui, tr(crate::i18n::Text::DefaultOpenHint), true);
+                ui.separator();
+                if self.autostart_supported {
+                    let label = if self.autostart_active {
+                        tr(crate::i18n::Text::AutostartEnabled)
+                    } else {
+                        tr(crate::i18n::Text::AutostartDisabled)
                     };
-                    if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
-                        self.confirm_clear = Some(kind);
+                    ui.checkbox(&mut self.draft.launch_at_login, label);
+                } else {
+                    ui.label(tr(crate::i18n::Text::AutostartUnsupported));
+                }
+                ui.checkbox(&mut self.draft.clear_on_summon, tr(crate::i18n::Text::ClearOnSummon));
+                ui.checkbox(&mut self.draft.reduced_motion, tr(crate::i18n::Text::ReducedMotion));
+                ui.checkbox(&mut self.draft.use_local_history, tr(crate::i18n::Text::UseLocalHistory));
+                if ui
+                    .add_enabled(
+                        self.draft.use_local_history,
+                        egui::Button::new(tr(crate::i18n::Text::ClearSearchHistory)),
+                    )
+                    .clicked()
+                {
+                    clear_search_history = true;
+                }
+                if ui
+                    .add_enabled(
+                        self.draft.use_local_history,
+                        egui::Button::new(tr(crate::i18n::Text::ClearRecentFiles)),
+                    )
+                    .clicked()
+                {
+                    clear_recent_files = true;
+                }
+                if ui
+                    .add_enabled(
+                        self.preview_cache_clear_supported(),
+                        egui::Button::new(tr(crate::i18n::Text::ClearPreviewCache)),
+                    )
+                    .clicked()
+                {
+                    clear_preview_cache = true;
+                }
+                ui.separator();
+                ui.label(tr(crate::i18n::Text::BusinessData));
+                for kind in [ClearKind::Notes, ClearKind::Bookmarks] {
+                    let enabled = self.clear_supported(kind);
+                    if self.confirm_clear == Some(kind) {
+                        if ui
+                            .add_enabled(
+                                enabled,
+                                egui::Button::new(tr(crate::i18n::Text::ConfirmDeleteAll)),
+                            )
+                            .clicked()
+                        {
+                            confirm_clear = Some(kind);
+                            self.confirm_clear = None;
+                        }
+                        if ui.button(tr(crate::i18n::Text::Cancel)).clicked() {
+                            cancel_clear = true;
+                        }
+                    } else {
+                        let label = tr(match kind {
+                            ClearKind::Notes => crate::i18n::Text::ClearNotes,
+                            ClearKind::Bookmarks => crate::i18n::Text::ClearBookmarks,
+                        });
+                        if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                            self.confirm_clear = Some(kind);
+                        }
                     }
                 }
-            }
-            super::views::hint_label(ui, "Notes 同时删除独立笔记和文件附注；操作不可恢复。", true);
-            super::views::hint_label(
-                ui,
-                "仅删除可再生成的图片预览，不删除原始文件；需要后台已连接。",
-                true,
-            );
-            ui.separator();
-            // SS29 Appearance / SS31.6: theme choice plus the resolved result,
-            // so "follow the system" is never a mystery (labels, not colour).
-            ui.label("外观");
-            for choice in crate::theme::ThemeChoice::ALL {
-                if ui
-                    .selectable_label(self.draft.theme == choice, choice.label())
-                    .clicked()
-                {
-                    self.draft.theme = choice;
+                super::views::hint_label(ui, tr(crate::i18n::Text::NotesWarning), true);
+                super::views::hint_label(ui, tr(crate::i18n::Text::PreviewWarning), true);
+                ui.separator();
+                ui.label(tr(crate::i18n::Text::Appearance));
+                for choice in crate::theme::ThemeChoice::ALL {
+                    let label = tr(match choice {
+                        crate::theme::ThemeChoice::System => crate::i18n::Text::ThemeSystem,
+                        crate::theme::ThemeChoice::Light => crate::i18n::Text::ThemeLight,
+                        crate::theme::ThemeChoice::Dark => crate::i18n::Text::ThemeDark,
+                    });
+                    if ui
+                        .selectable_label(self.draft.theme == choice, label)
+                        .clicked()
+                    {
+                        self.draft.theme = choice;
+                    }
                 }
-            }
-            super::views::hint_label(
-                ui,
-                &format!(
-                    "当前外观：{}",
-                    crate::theme::ThemeChoice::effective_label(ui.ctx())
-                ),
-                true,
-            );
-            ui.separator();
-            ui.label("结果行密度");
-            for density in crate::settings::UiDensity::ALL {
-                if ui
-                    .selectable_label(self.draft.ui_density == density, density.label())
-                    .clicked()
-                {
-                    self.draft.ui_density = density;
+                let theme_label = tr(match crate::theme::ThemeChoice::effective(ui.ctx()) {
+                    egui::Theme::Light => crate::i18n::Text::ThemeLight,
+                    egui::Theme::Dark => crate::i18n::Text::ThemeDark,
+                });
+                super::views::hint_label(
+                    ui,
+                    &format!(
+                        "{}: {}",
+                        tr(crate::i18n::Text::CurrentAppearance),
+                        theme_label
+                    ),
+                    true,
+                );
+                ui.separator();
+                ui.label(tr(crate::i18n::Text::ResultDensity));
+                for density in crate::settings::UiDensity::ALL {
+                    let label = tr(match density {
+                        crate::settings::UiDensity::Standard => crate::i18n::Text::Standard,
+                        crate::settings::UiDensity::Compact => crate::i18n::Text::Compact,
+                    });
+                    if ui
+                        .selectable_label(self.draft.ui_density == density, label)
+                        .clicked()
+                    {
+                        self.draft.ui_density = density;
+                    }
                 }
-            }
-            super::views::hint_label(ui, "紧凑模式显示更多结果行，保存后立即应用。", true);
-            ui.separator();
-            if self.confirm_reset_all {
-                if ui.button("\u{786e}\u{8ba4}\u{6062}\u{590d}\u{9ed8}\u{8ba4}").clicked() {
-                    reset_all = true;
-                    self.confirm_reset_all = false;
+                super::views::hint_label(ui, tr(crate::i18n::Text::DensityHint), true);
+                ui.separator();
+                if self.confirm_reset_all {
+                    if ui.button(tr(crate::i18n::Text::ConfirmResetSettings)).clicked() {
+                        reset_all = true;
+                        self.confirm_reset_all = false;
+                    }
+                    if ui.button(tr(crate::i18n::Text::Cancel)).clicked() {
+                        cancel_reset_all = true;
+                    }
+                } else if ui.button(tr(crate::i18n::Text::ResetSettings)).clicked() {
+                    self.confirm_reset_all = true;
                 }
-                if ui.button("\u{53d6}\u{6d88}").clicked() {
-                    cancel_reset_all = true;
-                }
-            } else if ui.button("\u{6062}\u{590d}\u{9ed8}\u{8ba4}\u{8bbe}\u{7f6e}").clicked() {
-                self.confirm_reset_all = true;
-            }
-            super::views::hint_label(
-                ui,
-                "\u{6062}\u{590d}\u{9ed8}\u{8ba4}\u{504f}\u{597d}\u{4e0e}\u{7d22}\u{5f15}\u{3001}\u{7b14}\u{8bb0}\u{3001}\u{6536}\u{85cf}\u{6570}\u{636e}\u{65e0}\u{5173}\u{3002}",
-                true,
-            );
+                super::views::hint_label(ui, tr(crate::i18n::Text::ResetSettingsHint), true);
                 },
             );
             ui.add_space(8.0);
-                });
+        });
         });
         if probe {
             self.post_cmd(Cmd::Probe);
@@ -1424,6 +1471,7 @@ mod tests {
             index_hidden_files: false,
             index_mode: ps_ipc::IndexMode::Auto,
             hide_offline_roots: true,
+            ui_language: crate::settings::UiLanguage::En,
         };
         let roots = vec![ps_ipc::RootInfo {
             id: 1,

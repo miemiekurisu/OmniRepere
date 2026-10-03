@@ -84,6 +84,44 @@ impl TerminalPref {
     }
 }
 
+/// User interface language. `System` follows the OS UI language and is
+/// resolved to one of the shipped display languages; explicit choices win.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UiLanguage {
+    #[default]
+    System,
+    Zh,
+    En,
+}
+
+impl UiLanguage {
+    /// Every language choice, in Settings display order.
+    pub const ALL: [Self; 3] = [Self::System, Self::Zh, Self::En];
+
+    /// Stable on-disk tag; unknown values read back as `System`.
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Zh => "zh",
+            Self::En => "en",
+        }
+    }
+
+    pub fn from_tag(raw: &str) -> Self {
+        match raw {
+            "zh" => Self::Zh,
+            "en" => Self::En,
+            _ => Self::System,
+        }
+    }
+
+    /// Resolves `System` against the current OS UI language. Detection is
+    /// deliberately non-blocking and falls back to the product default.
+    pub fn resolve(self) -> crate::i18n::Language {
+        crate::i18n::resolve(self)
+    }
+}
+
 /// Which action Enter / double-click performs on a selected file (S29).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum OpenAction {
@@ -107,14 +145,6 @@ impl OpenAction {
         match raw {
             "reveal" => Self::Reveal,
             _ => Self::Open,
-        }
-    }
-
-    /// Settings picker label.
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Open => "打开文件",
-            Self::Reveal => "显示位置",
         }
     }
 }
@@ -155,14 +185,6 @@ impl UiDensity {
         match raw {
             "compact" => Self::Compact,
             _ => Self::Standard,
-        }
-    }
-
-    /// Settings picker label.
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Standard => "标准",
-            Self::Compact => "紧凑",
         }
     }
 }
@@ -219,6 +241,7 @@ struct SettingsFile {
     index_hidden_files: bool,
     index_mode: String,
     hide_offline_roots: bool,
+    ui_language: String,
     exclude_dirs: Vec<String>,
     launcher_screen: String,
     /// Appearance -> theme tag: `system` (default) | `light` | `dark`
@@ -250,6 +273,7 @@ impl Default for SettingsFile {
             index_hidden_files: false,
             index_mode: ps_ipc::IndexMode::Auto.tag().to_owned(),
             hide_offline_roots: false,
+            ui_language: UiLanguage::default().tag().to_owned(),
             exclude_dirs: Vec::new(),
             launcher_screen: String::new(),
             theme: crate::theme::ThemeChoice::default().tag().to_owned(),
@@ -300,6 +324,8 @@ pub struct GuiSettings {
     pub index_mode: ps_ipc::IndexMode,
     /// Search display policy: omit results whose owning source is offline.
     pub hide_offline_roots: bool,
+    /// General -> interface language (doc v1.3 SS29/SS41).
+    pub ui_language: UiLanguage,
     /// GUI-side exclude rules, display filter only (documented gap: the
     /// daemon has no exclude concept yet).
     pub exclude_dirs: Vec<String>,
@@ -335,6 +361,7 @@ impl Default for GuiSettings {
             index_hidden_files: false,
             index_mode: ps_ipc::IndexMode::Auto,
             hide_offline_roots: false,
+            ui_language: UiLanguage::default(),
             exclude_dirs: Vec::new(),
             launcher: LauncherPlacement::FollowPointer,
             theme: crate::theme::ThemeChoice::default(),
@@ -470,6 +497,7 @@ impl GuiSettings {
             index_hidden_files: self.index_hidden_files,
             index_mode: self.index_mode,
             hide_offline_roots: self.hide_offline_roots,
+            ui_language: self.ui_language,
             exclude_dirs: normalize_excludes(&self.exclude_dirs),
             launcher: normalize_launcher(&self.launcher),
             theme: self.theme,
@@ -501,6 +529,7 @@ impl GuiSettings {
             index_hidden_files: file.index_hidden_files,
             index_mode: ps_ipc::IndexMode::from_tag(&file.index_mode),
             hide_offline_roots: file.hide_offline_roots,
+            ui_language: UiLanguage::from_tag(&file.ui_language),
             exclude_dirs: file.exclude_dirs,
             launcher: LauncherPlacement::from_storage(&file.launcher_screen),
 
@@ -532,6 +561,7 @@ impl GuiSettings {
             index_hidden_files: self.index_hidden_files,
             index_mode: self.index_mode.tag().to_owned(),
             hide_offline_roots: self.hide_offline_roots,
+            ui_language: self.ui_language.tag().to_owned(),
             exclude_dirs: self.exclude_dirs.clone(),
             launcher_screen: self.launcher.to_storage(),
 
@@ -715,6 +745,7 @@ mod tests {
         assert!(!fresh.index_hidden_files);
         assert_eq!(fresh.index_mode, ps_ipc::IndexMode::Auto);
         assert!(!fresh.hide_offline_roots);
+        assert_eq!(fresh.ui_language, UiLanguage::System);
         assert!(fresh.tray_enabled);
         assert_eq!(fresh.launcher, LauncherPlacement::FollowPointer);
         assert_eq!(fresh.normalized(), fresh);
@@ -743,6 +774,7 @@ mod tests {
             index_hidden_files: true,
             index_mode: ps_ipc::IndexMode::Fast,
             hide_offline_roots: true,
+            ui_language: UiLanguage::En,
             exclude_dirs: vec!["D:/Work/target".to_owned(), "D:/Cache".to_owned()],
             launcher: LauncherPlacement::Screen("0,0,2560,1440".to_owned()),
             theme: crate::theme::ThemeChoice::Light,
@@ -1246,6 +1278,7 @@ mod tests {
             index_hidden_files: false,
             index_mode: ps_ipc::IndexMode::Quiet,
             hide_offline_roots: true,
+            ui_language: UiLanguage::System,
         };
         messy.save(&dir).expect("save");
         let (got, warning) = GuiSettings::load(&dir);
@@ -1256,5 +1289,13 @@ mod tests {
         assert_eq!(got.exclude_dirs, vec!["D:/A".to_owned()]);
         assert_eq!(got, messy.normalized());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn ui_language_tags_round_trip_and_default_to_system() {
+        assert_eq!(UiLanguage::default(), UiLanguage::System);
+        for language in UiLanguage::ALL {
+            assert_eq!(UiLanguage::from_tag(language.tag()), language);
+        }
+        assert_eq!(UiLanguage::from_tag("unknown"), UiLanguage::System);
     }
 }
