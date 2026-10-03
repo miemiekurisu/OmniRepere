@@ -471,6 +471,8 @@ mod tests {
                     object_generation: 0,
                     content_generation: 0,
                     index_mode: crate::messages::IndexMode::Auto,
+                    on_battery: None,
+                    user_uninterruptible: None,
                 },
             },
             Request::Duplicates { .. } => Response::DuplicateList {

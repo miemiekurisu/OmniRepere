@@ -5983,6 +5983,7 @@ impl Engine {
             .backend()
             .published_generation()
             .map_err(|e| e.to_string())?;
+        let signals = self.policy.signals();
         Ok(IndexStatus {
             roots,
             object_docs,
@@ -6003,6 +6004,8 @@ impl Engine {
                 Some(ps_exec::governor::GovernorMode::Aggressive) => IndexMode::Fast,
                 _ => IndexMode::Auto,
             },
+            on_battery: signals.on_battery,
+            user_uninterruptible: signals.user_uninterruptible,
             heavy_pending: self.durable_heavy_pending()?,
             object_generation,
             content_generation,

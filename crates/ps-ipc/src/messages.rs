@@ -443,7 +443,7 @@ pub struct RootStatus {
     pub offline_since_ms: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct IndexStatus {
     pub roots: Vec<RootStatus>,
     pub object_docs: u64,
@@ -475,6 +475,14 @@ pub struct IndexStatus {
     /// (trailing v3 field). Older clients ignore it (ADR-IPC-WIRE-003).
     #[serde(default)]
     pub index_mode: IndexMode,
+    /// Latest battery signal used by the governor: `Some(true)` while
+    /// discharging, `Some(false)` on external power, `None` when unknown.
+    #[serde(default)]
+    pub on_battery: Option<bool>,
+    /// Latest Shell fullscreen/presentation signal used by the governor.
+    /// `None` means the platform did not answer.
+    #[serde(default)]
+    pub user_uninterruptible: Option<bool>,
 }
 
 /// One model lane's honest availability. `ready` means the daemon can use
@@ -2749,6 +2757,8 @@ mod tests {
                 content_generation: 77,
                 include_hidden: false,
                 index_mode: IndexMode::Auto,
+                on_battery: None,
+                user_uninterruptible: None,
             },
         };
         let resp_back: Response =
@@ -2782,6 +2792,8 @@ mod tests {
             object_generation: u64::MAX,
             content_generation: 88,
             index_mode: IndexMode::Fast,
+            on_battery: Some(true),
+            user_uninterruptible: Some(false),
         };
         let bytes = postcard::to_allocvec(&status).unwrap();
         assert_eq!(postcard::from_bytes::<IndexStatus>(&bytes).unwrap(), status);

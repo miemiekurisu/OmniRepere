@@ -1631,6 +1631,9 @@ mod tests {
             paused: false,
             object_generation: 12,
             content_generation: 13,
+            on_battery: None,
+            user_uninterruptible: None,
+            ..Default::default()
         };
         assert!(doctor_problems(&status).is_empty());
         status.paused = true;
@@ -1675,6 +1678,9 @@ mod tests {
             paused: true,
             object_generation: 301,
             content_generation: 302,
+            on_battery: None,
+            user_uninterruptible: None,
+            ..Default::default()
         };
         let text = format_index_status(&status);
         assert!(text.contains("paused=true"), "{text}");
@@ -1718,6 +1724,9 @@ mod tests {
             paused: false,
             object_generation: 1,
             content_generation: 1,
+            on_battery: None,
+            user_uninterruptible: None,
+            ..Default::default()
         };
         let text = format_index_status(&status);
         assert!(text.contains("denied=0"), "{text}");

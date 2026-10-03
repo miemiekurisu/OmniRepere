@@ -120,6 +120,11 @@ pub struct PanelDisplay {
     /// Latest daemon-reported governor mode (Auto when an older daemon does
     /// not publish this additive field).
     pub backend_index_mode: ps_ipc::IndexMode,
+    /// Latest governor battery signal; `None` when the backend is older or
+    /// the platform cannot answer.
+    pub on_battery: Option<bool>,
+    /// Latest governor fullscreen/presentation signal; `None` when unknown.
+    pub user_uninterruptible: Option<bool>,
     /// Whether the live daemon advertises the bounded governor-mode control.
     pub governor_mode_supported: bool,
     /// Display-only data directory for the diagnostics card.
@@ -188,6 +193,8 @@ pub struct Panel {
     backend_include_hidden: bool,
     backend_index_mode: ps_ipc::IndexMode,
     governor_mode_supported: bool,
+    on_battery: Option<bool>,
+    user_uninterruptible: Option<bool>,
     /// Display-only data directory for the diagnostics card.
     data_dir: String,
     /// Display-only IPC endpoint for the diagnostics card.
@@ -275,6 +282,8 @@ impl Panel {
             backend_include_hidden: false,
             backend_index_mode: ps_ipc::IndexMode::Auto,
             governor_mode_supported: false,
+            on_battery: None,
+            user_uninterruptible: None,
             data_dir: String::new(),
             ipc_endpoint: String::new(),
             daemon_capabilities: Vec::new(),
@@ -325,6 +334,8 @@ impl Panel {
             backend_include_hidden,
             backend_index_mode,
             governor_mode_supported,
+            on_battery,
+            user_uninterruptible,
             data_dir,
             ipc_endpoint,
             daemon_capabilities,
@@ -346,6 +357,8 @@ impl Panel {
         self.backend_include_hidden = backend_include_hidden;
         self.backend_index_mode = backend_index_mode;
         self.governor_mode_supported = governor_mode_supported;
+        self.on_battery = on_battery;
+        self.user_uninterruptible = user_uninterruptible;
         self.data_dir = data_dir;
         self.ipc_endpoint = ipc_endpoint;
         self.daemon_capabilities = daemon_capabilities;
@@ -1485,6 +1498,10 @@ impl Panel {
             },
             true,
         );
+        let (battery_line, fullscreen_line) =
+            resource_guard_lines(self.on_battery, self.user_uninterruptible);
+        super::views::hint_label(ui, battery_line, false);
+        super::views::hint_label(ui, fullscreen_line, false);
         ui.separator();
 
         if add_root {
@@ -1556,6 +1573,26 @@ fn daemon_capability_state_line(capabilities: &[String], backend_down: bool) -> 
     }
 }
 
+/// Describes the two automatic safeguards already enforced by the daemon.
+/// Unknown states are honest rather than pretending the platform answered.
+#[must_use]
+fn resource_guard_lines(
+    on_battery: Option<bool>,
+    user_uninterruptible: Option<bool>,
+) -> (&'static str, &'static str) {
+    let battery = match on_battery {
+        Some(true) => "电池防护：深索引和模型任务自动降低",
+        Some(false) => "外接电源：电池防护待命",
+        None => "电池状态：未知（仍使用自适应治理）",
+    };
+    let fullscreen = match user_uninterruptible {
+        Some(true) => "全屏/演示防护：后台活动自动降低",
+        Some(false) => "前台使用：全屏/演示防护待命",
+        None => "全屏/游戏状态：未知（仍使用自适应治理）",
+    };
+    (battery, fullscreen)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1599,6 +1636,28 @@ mod tests {
     }
 
     #[test]
+    fn resource_guard_lines_report_all_known_and_unknown_states() {
+        assert_eq!(
+            resource_guard_lines(Some(true), Some(true)),
+            (
+                "电池防护：深索引和模型任务自动降低",
+                "全屏/演示防护：后台活动自动降低"
+            )
+        );
+        assert_eq!(
+            resource_guard_lines(Some(false), Some(false)),
+            ("外接电源：电池防护待命", "前台使用：全屏/演示防护待命")
+        );
+        assert_eq!(
+            resource_guard_lines(None, None),
+            (
+                "电池状态：未知（仍使用自适应治理）",
+                "全屏/游戏状态：未知（仍使用自适应治理）"
+            )
+        );
+    }
+
+    #[test]
     fn starts_closed_with_default_draft() {
         let (panel, _rx) = panel_and_rx();
         assert!(!panel.is_open());
@@ -1622,6 +1681,8 @@ mod tests {
                 backend_include_hidden: false,
                 backend_index_mode: ps_ipc::IndexMode::Auto,
                 governor_mode_supported: false,
+                on_battery: None,
+                user_uninterruptible: None,
                 data_dir: String::new(),
                 ipc_endpoint: String::new(),
                 daemon_capabilities: Vec::new(),
@@ -1710,6 +1771,8 @@ mod tests {
                 backend_include_hidden: false,
                 backend_index_mode: ps_ipc::IndexMode::Auto,
                 governor_mode_supported: false,
+                on_battery: None,
+                user_uninterruptible: None,
                 data_dir: String::new(),
                 ipc_endpoint: String::new(),
                 daemon_capabilities: Vec::new(),
@@ -1761,6 +1824,8 @@ mod tests {
                 backend_include_hidden: false,
                 backend_index_mode: ps_ipc::IndexMode::Auto,
                 governor_mode_supported: false,
+                on_battery: None,
+                user_uninterruptible: None,
                 data_dir: String::new(),
                 ipc_endpoint: String::new(),
                 daemon_capabilities: Vec::new(),
@@ -1914,6 +1979,8 @@ mod tests {
                 backend_include_hidden: false,
                 backend_index_mode: ps_ipc::IndexMode::Auto,
                 governor_mode_supported: false,
+                on_battery: None,
+                user_uninterruptible: None,
                 data_dir: "D:/tmp".to_owned(),
                 ipc_endpoint: "test".to_owned(),
                 daemon_capabilities: Vec::new(),
@@ -1953,6 +2020,8 @@ mod tests {
                 backend_include_hidden: false,
                 backend_index_mode: ps_ipc::IndexMode::Auto,
                 governor_mode_supported: false,
+                on_battery: None,
+                user_uninterruptible: None,
                 data_dir: String::new(),
                 ipc_endpoint: String::new(),
                 daemon_capabilities: Vec::new(),

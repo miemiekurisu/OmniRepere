@@ -5463,6 +5463,14 @@ impl App {
                 .as_ref()
                 .map_or(self.settings.index_mode, |status| status.index_mode),
             governor_mode_supported: self.governor_mode_supported(),
+            on_battery: self
+                .index_status
+                .as_ref()
+                .and_then(|status| status.on_battery),
+            user_uninterruptible: self
+                .index_status
+                .as_ref()
+                .and_then(|status| status.user_uninterruptible),
             data_dir: self.data_dir.display().to_string(),
             ipc_endpoint: self.ipc_endpoint.clone(),
             daemon_capabilities: self.daemon_capabilities.clone(),
@@ -11022,6 +11030,8 @@ mod tests {
             index_mode: ps_ipc::IndexMode::Auto,
             object_generation: 1,
             content_generation: 1,
+            on_battery: None,
+            user_uninterruptible: None,
         }
     }
 
