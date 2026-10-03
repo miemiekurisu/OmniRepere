@@ -621,6 +621,29 @@ impl BusinessStore {
             .map_err(BusinessError::from)
     }
 
+    /// Paths that currently belong to at least one collection. The `limit`
+    /// is an allocation guard; exceeding it is a caller-visible validation
+    /// error rather than a silently truncated answer.
+    pub fn collected_paths_limited(&self, limit: usize) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT path FROM collection_files ORDER BY path LIMIT ?1")?;
+        let raw_limit = i64::try_from(limit)
+            .map_err(|_| BusinessError::Validation("collection path limit overflow".to_owned()))?;
+        let fetch_limit = raw_limit.checked_add(1).ok_or_else(|| {
+            BusinessError::Validation("collection path limit overflow".to_owned())
+        })?;
+        let rows = stmt.query_map([fetch_limit], |row| row.get(0))?;
+        let mut paths = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        if paths.len() > limit {
+            return Err(BusinessError::Validation(format!(
+                "collection relation filter exceeds {limit} paths"
+            )));
+        }
+        paths.sort();
+        Ok(paths)
+    }
+
     pub fn get_bookmark(&self, id: i64) -> Result<Option<Bookmark>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, title, url, note, created_at_ms, updated_at_ms FROM bookmarks WHERE id = ?1",
@@ -1937,5 +1960,26 @@ mod tests {
             vec![r"D:\a.txt".to_owned(), r"D:\b.txt".to_owned()]
         );
         assert!(store.noted_paths_limited(1).is_err());
+    }
+
+    #[test]
+    fn collected_paths_limited_lists_each_bound_file_once() {
+        let store = BusinessStore::in_memory().unwrap();
+        assert!(store.collected_paths_limited(2).unwrap().is_empty());
+        let collection_id = store.add_collection("Videos", "collection").unwrap();
+        store
+            .add_file_to_collection(collection_id, r"D:\b.txt")
+            .unwrap();
+        store
+            .add_file_to_collection(collection_id, r"D:\a.txt")
+            .unwrap();
+        store
+            .add_file_to_collection(collection_id, r"D:\a.txt")
+            .unwrap();
+        assert_eq!(
+            store.collected_paths_limited(2).unwrap(),
+            vec![r"D:\a.txt".to_owned(), r"D:\b.txt".to_owned()]
+        );
+        assert!(store.collected_paths_limited(1).is_err());
     }
 }

@@ -99,6 +99,8 @@ pub struct MetaFilter {
     pub has_duplicates: bool,
     /// doc §15.2 关系: only files with an attached business note.
     pub has_notes: bool,
+    /// doc §15.2 关系: only files belonging to any business collection.
+    pub in_any_collection: bool,
     pub include_files: bool,
     pub include_notes: bool,
     pub include_bookmarks: bool,
@@ -130,6 +132,7 @@ impl MetaFilter {
             || self.size_max.is_some()
             || self.has_duplicates
             || self.has_notes
+            || self.in_any_collection
             || self.include_files
             || self.include_notes
             || self.include_bookmarks
@@ -185,6 +188,9 @@ impl MetaFilter {
         if self.has_notes {
             out.push(SearchFilter::HasNotes);
         }
+        if self.in_any_collection {
+            out.push(SearchFilter::InAnyCollection);
+        }
         if let Some(kinds) = self.selected_kinds() {
             out.extend(
                 kinds
@@ -224,6 +230,9 @@ impl MetaFilter {
         }
         if self.has_notes {
             parts.push("有笔记".to_owned());
+        }
+        if self.in_any_collection {
+            parts.push("在收藏".to_owned());
         }
         if let Some(prefix) = &self.path_prefix {
             // Compact chip label: the deepest directory name (full prefix
@@ -781,6 +790,20 @@ mod tests {
         assert!(m.is_active());
         assert_eq!(m.to_filters(0), vec![SearchFilter::HasNotes]);
         assert_eq!(m.summary(), "有笔记");
+        m.clear();
+        assert!(!m.is_active());
+        assert_eq!(m.summary(), "");
+    }
+
+    #[test]
+    fn collection_relation_filter_is_active_and_emits_one_filter() {
+        let mut m = MetaFilter::default();
+        assert!(!m.is_active());
+        assert!(m.to_filters(0).is_empty());
+        m.in_any_collection = true;
+        assert!(m.is_active());
+        assert_eq!(m.to_filters(0), vec![SearchFilter::InAnyCollection]);
+        assert_eq!(m.summary(), "在收藏");
         m.clear();
         assert!(!m.is_active());
         assert_eq!(m.summary(), "");

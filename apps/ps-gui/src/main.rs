@@ -9141,8 +9141,13 @@ impl App {
                             self.meta_filter.has_notes = notes;
                             dirty = true;
                         }
+                        let mut collected = self.meta_filter.in_any_collection;
+                        if ui.checkbox(&mut collected, "在收藏").changed() {
+                            self.meta_filter.in_any_collection = collected;
+                            dirty = true;
+                        }
                     });
-                    views::hint_label(ui, "有版本 / 收藏 —— 后端暂无对应过滤", true);
+                    views::hint_label(ui, "有版本 —— 后端暂无对应过滤", true);
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui.button("应用").clicked() {
