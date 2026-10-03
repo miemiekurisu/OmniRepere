@@ -32,6 +32,13 @@ pub const MAX_PATH_CHARS: usize = 2_048;
 pub const MAX_QUERY_CHARS: usize = 4_096;
 /// How many rows one zero-query group shows (doc §7.3: 每组最多 3~4 项).
 pub const GROUP_ROWS: usize = 4;
+/// Usage Lens session width (doc §62): files opened within ±60 minutes of
+/// the selected file are treated as one lightweight working set.
+pub const USAGE_SESSION_WINDOW_MS: i64 = 60 * 60 * 1000;
+/// Unsigned mirror of [`USAGE_SESSION_WINDOW_MS`] for distance comparisons.
+const USAGE_SESSION_WINDOW_MS_U64: u64 = USAGE_SESSION_WINDOW_MS as u64;
+/// Hard row cap for Usage Lens, independent of the caller's requested cap.
+pub const MAX_USAGE_ROWS: usize = 10;
 
 /// One recently opened file row (doc §24 "Recent opened").
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -60,6 +67,16 @@ pub struct PinnedItem {
     /// Wall-clock ms when pinned (unused for ordering; pinned order is
     /// stable insertion order, newest first).
     pub pinned_ms: i64,
+}
+
+/// One bounded Usage Lens row (doc §62) derived from local open history.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageNeighbor {
+    pub path: String,
+    pub name: String,
+    /// Distance in milliseconds from the selected file's last open time.
+    pub distance_ms: u64,
+    pub opened_ms: i64,
 }
 
 /// On-disk shape; kept separate so `RecentStore` can enforce bounds while
@@ -203,6 +220,59 @@ impl RecentStore {
         );
         self.recent_files.truncate(MAX_RECENT_FILES);
         true
+    }
+
+    /// Returns files opened in the same bounded working-set window as the
+    /// selected file. This is derived only from explicit user opens; when no
+    /// history exists it honestly returns an empty list.
+    pub fn usage_neighbors(&self, selected_path: &str, max_rows: usize) -> Vec<UsageNeighbor> {
+        let selected_key = path_key(selected_path);
+        let Some(center) = self
+            .recent_files
+            .iter()
+            .find(|file| path_key(&file.path) == selected_key)
+            .map(|file| file.opened_ms)
+        else {
+            return Vec::new();
+        };
+        let max_rows = max_rows.min(MAX_USAGE_ROWS);
+        if max_rows == 0 {
+            return Vec::new();
+        }
+        let mut rows = self
+            .recent_files
+            .iter()
+            .filter_map(|file| {
+                let distance_ms = file.opened_ms.checked_sub(center)?.unsigned_abs();
+                (path_key(&file.path) != selected_key && distance_ms <= USAGE_SESSION_WINDOW_MS_U64)
+                    .then(|| UsageNeighbor {
+                        path: file.path.clone(),
+                        name: file.name.clone(),
+                        distance_ms,
+                        opened_ms: file.opened_ms,
+                    })
+            })
+            .collect::<Vec<_>>();
+        rows.sort_by_key(|row| (row.distance_ms, std::cmp::Reverse(row.opened_ms)));
+        rows.truncate(max_rows);
+        rows
+    }
+
+    /// Stable, bounded display text for one Usage Lens row.
+    pub fn format_open_age(opened_ms: i64, now_ms: i64) -> String {
+        let Some(delta_ms) = now_ms.checked_sub(opened_ms) else {
+            return "刚刚".to_owned();
+        };
+        let delta_ms = delta_ms.unsigned_abs();
+        if delta_ms < 60_000 {
+            "刚刚".to_owned()
+        } else if delta_ms < 3_600_000 {
+            format!("{} 分钟前", delta_ms / 60_000)
+        } else if delta_ms < 86_400_000 {
+            format!("{} 小时前", delta_ms / 3_600_000)
+        } else {
+            format!("{} 天前", delta_ms / 86_400_000)
+        }
     }
 
     /// Records one run query: dedupe, move to front, cap. Skips blank
@@ -444,6 +514,105 @@ mod tests {
         assert!(store.recent_files.is_empty());
         assert_eq!(store.recent_queries.len(), 1);
         assert_eq!(store.pinned.len(), 1);
+    }
+
+    #[test]
+    fn usage_neighbors_returns_empty_without_open_history() {
+        let store = RecentStore::default();
+        assert!(store.usage_neighbors("D:/missing.txt", 10).is_empty());
+    }
+
+    #[test]
+    fn usage_neighbors_keeps_same_window_and_sorts_by_distance() {
+        let mut store = RecentStore::default();
+        let center = 10_000;
+        let near = center - 60_000;
+        let nearer = center - 30_000;
+        let outside = center - USAGE_SESSION_WINDOW_MS - 1;
+        store.recent_files = vec![
+            RecentFile {
+                path: "D:/selected.txt".into(),
+                name: "selected".into(),
+                kind: "file".into(),
+                opened_ms: center,
+            },
+            RecentFile {
+                path: "D:/near.txt".into(),
+                name: "near".into(),
+                kind: "file".into(),
+                opened_ms: near,
+            },
+            RecentFile {
+                path: "D:/nearer.txt".into(),
+                name: "nearer".into(),
+                kind: "file".into(),
+                opened_ms: nearer,
+            },
+            RecentFile {
+                path: "D:/outside.txt".into(),
+                name: "outside".into(),
+                kind: "file".into(),
+                opened_ms: outside,
+            },
+        ];
+        let rows = store.usage_neighbors("D:/selected.txt", 10);
+        assert_eq!(
+            rows,
+            vec![
+                UsageNeighbor {
+                    path: "D:/nearer.txt".into(),
+                    name: "nearer".into(),
+                    distance_ms: 30_000,
+                    opened_ms: nearer
+                },
+                UsageNeighbor {
+                    path: "D:/near.txt".into(),
+                    name: "near".into(),
+                    distance_ms: 60_000,
+                    opened_ms: near
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn usage_neighbors_respects_zero_and_hard_caps() {
+        let mut store = RecentStore::default();
+        for i in 0..(MAX_USAGE_ROWS + 3) {
+            store.recent_files.push(RecentFile {
+                path: format!("D:/f/{i}.txt"),
+                name: format!("{i}"),
+                kind: "file".into(),
+                opened_ms: 10_000 + i64::try_from(i).unwrap_or(i64::MAX),
+            });
+        }
+        store.recent_files.push(RecentFile {
+            path: "D:/selected.txt".into(),
+            name: "selected".into(),
+            kind: "file".into(),
+            opened_ms: 10_000,
+        });
+        assert!(store.usage_neighbors("D:/selected.txt", 0).is_empty());
+        let rows = store.usage_neighbors("D:/selected.txt", usize::MAX);
+        assert_eq!(rows.len(), MAX_USAGE_ROWS);
+        assert_eq!(rows[0].path, "D:/f/0.txt");
+    }
+
+    #[test]
+    fn open_age_handles_now_future_and_boundaries() {
+        let now = 1_000_000;
+        assert_eq!(RecentStore::format_open_age(now, now), "刚刚");
+        assert_eq!(RecentStore::format_open_age(now + 1, now), "刚刚");
+        assert_eq!(RecentStore::format_open_age(now - 59_999, now), "刚刚");
+        assert_eq!(RecentStore::format_open_age(now - 60_000, now), "1 分钟前");
+        assert_eq!(
+            RecentStore::format_open_age(now - 3_600_000, now),
+            "1 小时前"
+        );
+        assert_eq!(
+            RecentStore::format_open_age(now - 86_400_000, now),
+            "1 天前"
+        );
     }
 
     #[test]

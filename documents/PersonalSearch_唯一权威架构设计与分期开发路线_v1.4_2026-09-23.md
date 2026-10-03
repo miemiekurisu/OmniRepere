@@ -8010,6 +8010,9 @@ segment fan-out 是否有界、query p95 是否随段数恢复。
 §5   进程模型 → personal-indexd + personal-queryd + ps-gui/ps-cli；legacy ps-daemon = compat/deprecation only
 §12.1 FSCTL_ENUM_USN_DATA = IMPLEMENTED（A.1 真实卷验证）
       FSCTL_READ_USN_JOURNAL = IMPLEMENTED / PRODUCTION WIRING 闭环完成（v1.4.1：cursor 持久化 + 重启 catch-up）
-§71  4A photo = heavy lane；4B video = 部分，video heavy lane 缺口（B6 P0/P1）；4C/4D 未开始
-§74  Windows：MFT fast path 完成；USN 增量 = v1.4.1 闭环完成；long path / generation publication = 当前 P0
+§71  4A photo = heavy lane；4B video = 部分，video heavy lane 缺口（B6 P0/P1）；
+     4C v1 = section 标签层（ADR-HIER-001）已实现，粗层召回/细层按需 = v2 后置；
+     4D v1 = bounded deterministic rerank 已实现
+§74  Windows：MFT fast path 完成；USN 增量 = v1.4.1 闭环完成；portable long-path
+     扫描与 IndexGenerationPublished 已实现；macOS 原生扫描/FSEvents 仍后置
 ```

@@ -8883,6 +8883,35 @@ impl App {
                 }),
         );
         ui.add_space(10.0);
+        // Usage Lens (doc §62): derive a lightweight working set from the
+        // local open history. It contains only files the user explicitly
+        // opened; GUI history stays bounded and holds no business authority.
+        ui.label(egui::RichText::new("最近一起打开").size(12.5).strong());
+        let usage_rows = self.recent.usage_neighbors(&item.path, RELATION_ROWS_MAX);
+        if usage_rows.is_empty() {
+            ui.label(
+                egui::RichText::new("该文件没有同一小时内的打开历史")
+                    .size(11.0)
+                    .color(ui.visuals().weak_text_color()),
+            );
+        } else {
+            let now = i64::try_from(self.now_ms()).unwrap_or(i64::MAX);
+            for row in &usage_rows {
+                let label = format!(
+                    "{} · {}",
+                    row.name,
+                    recent::RecentStore::format_open_age(row.opened_ms, now)
+                );
+                if ui
+                    .selectable_label(false, label)
+                    .on_hover_text(&row.path)
+                    .clicked()
+                {
+                    self.open_target(&row.path, &row.name);
+                }
+            }
+        }
+        ui.add_space(10.0);
         // 相似内容 (doc §17.4/§63): one honest dimension per object kind.
         // The daemon relation planes (SimHash / pHash / scene keyframes) are
         // wired; favorites live in the 收藏 section below (doc §25.2).
