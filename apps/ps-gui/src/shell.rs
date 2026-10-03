@@ -584,6 +584,9 @@ fn spawn_logged(command: &mut std::process::Command, label: &str) -> Result<(), 
 /// Opens a hit with the OS default handler (doc §20 Primary Action).
 /// Windows uses `ShellExecuteW`; macOS/Linux spawn `open`/`xdg-open`.
 pub fn open(path: &Path) -> Result<(), ShellError> {
+    if !path.exists() {
+        return Err(ShellError::NotFound(path.to_owned()));
+    }
     open_impl(path)
 }
 
@@ -596,7 +599,12 @@ pub fn open(path: &Path) -> Result<(), ShellError> {
 pub fn open_at(path: &Path, secs: Option<u32>) -> Result<(), ShellError> {
     match secs {
         None => open(path),
-        Some(secs) => open_at_impl(path, secs),
+        Some(secs) => {
+            if !path.exists() {
+                return Err(ShellError::NotFound(path.to_owned()));
+            }
+            open_at_impl(path, secs)
+        }
     }
 }
 
@@ -929,6 +937,17 @@ mod tests {
         assert!(matches!(
             resolve(Path::new("/")),
             Err(ShellError::NoParent(_))
+        ));
+    }
+
+    #[test]
+    fn open_rejects_missing_file_before_shell() {
+        let missing = tmp_path("open-missing.txt");
+        let _ = fs::remove_file(&missing);
+        assert!(matches!(open(&missing), Err(ShellError::NotFound(_))));
+        assert!(matches!(
+            open_at(&missing, Some(0)),
+            Err(ShellError::NotFound(_))
         ));
     }
 

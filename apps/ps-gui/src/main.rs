@@ -5086,15 +5086,20 @@ impl App {
     fn open_target(&mut self, path: &str, name: &str) {
         // Zero-query panel (doc §24 "Recent opened"): every successful open
         // updates the local history so the launcher can surface it next time.
-        self.recent.record_file(path, name, "file");
-        self.persist_recent();
+        let mut opened = false;
         if self.settings.default_open == settings::OpenAction::Reveal {
-            self.reveal_target(path, name);
-            return;
+            opened = self.reveal_target(path, name);
+        } else {
+            match shell::open_at(std::path::Path::new(path), None) {
+                Ok(()) => {
+                    opened = true;
+                    self.status_text = format!("已打开: {name}");
+                }
+                Err(err) => self.error_line = Some(format!("打开失败: {err}")),
+            }
         }
-        match shell::open_at(std::path::Path::new(path), None) {
-            Ok(()) => self.status_text = format!("已打开: {name}"),
-            Err(err) => self.error_line = Some(format!("打开失败: {err}")),
+        if Self::record_recent_open(&mut self.recent, opened, path, name) {
+            self.persist_recent();
         }
     }
 
@@ -5102,24 +5107,44 @@ impl App {
     /// seeks to `secs` when the platform player supports it (best-effort —
     /// an unknown player degrades to a plain open).
     fn open_target_at(&mut self, path: &str, name: &str, secs: u32) {
-        self.recent.record_file(path, name, "file");
-        self.persist_recent();
+        let mut opened = false;
         if self.settings.default_open == settings::OpenAction::Reveal {
-            self.reveal_target(path, name);
-            return;
+            opened = self.reveal_target(path, name);
+        } else {
+            match shell::open_at(std::path::Path::new(path), Some(secs)) {
+                Ok(()) => {
+                    opened = true;
+                    self.status_text = format!("已打开并跳转: {name}");
+                }
+                Err(err) => self.error_line = Some(format!("打开失败: {err}")),
+            }
         }
-        match shell::open_at(std::path::Path::new(path), Some(secs)) {
-            Ok(()) => self.status_text = format!("已打开并跳转: {name}"),
-            Err(err) => self.error_line = Some(format!("打开失败: {err}")),
+        if Self::record_recent_open(&mut self.recent, opened, path, name) {
+            self.persist_recent();
         }
     }
 
-    fn reveal_target(&mut self, path: &str, name: &str) {
+    fn record_recent_open(
+        recent: &mut recent::RecentStore,
+        opened: bool,
+        path: &str,
+        name: &str,
+    ) -> bool {
+        opened && recent.record_file(path, name, "file")
+    }
+
+    fn reveal_target(&mut self, path: &str, name: &str) -> bool {
         let resolved =
             shell::resolve(std::path::Path::new(path)).and_then(|spec| shell::reveal(&spec));
         match resolved {
-            Ok(()) => self.status_text = format!("已在文件管理器中显示: {name}"),
-            Err(err) => self.error_line = Some(format!("显示失败: {err}")),
+            Ok(()) => {
+                self.status_text = format!("已在文件管理器中显示: {name}");
+                true
+            }
+            Err(err) => {
+                self.error_line = Some(format!("显示失败: {err}"));
+                false
+            }
         }
     }
 
@@ -5199,7 +5224,9 @@ impl App {
         if let Some(path) = target {
             match slot {
                 menu::Slot::OpenFile => self.open_target(&path, &name),
-                menu::Slot::Reveal => self.reveal_target(&path, &name),
+                menu::Slot::Reveal => {
+                    self.reveal_target(&path, &name);
+                }
                 menu::Slot::Terminal => self.open_terminal_for(&path),
                 // §82: the Shell owns tracking from here on; our overlay
                 // closes first and the outcome is polled from `logic`.
@@ -10158,6 +10185,25 @@ mod tests {
             crate::file_buffer::FileBufferFull.to_string(),
             "文件缓冲已满（最多 64 项）"
         );
+    }
+
+    #[test]
+    fn stale_file_open_failure_is_not_recorded_as_recent() {
+        let mut recent = crate::recent::RecentStore::default();
+        assert!(!super::App::record_recent_open(
+            &mut recent,
+            false,
+            "D:/deleted/indexed.txt",
+            "indexed.txt"
+        ));
+        assert!(recent.recent_files.is_empty());
+        assert!(super::App::record_recent_open(
+            &mut recent,
+            true,
+            "D:/opened/indexed.txt",
+            "indexed.txt"
+        ));
+        assert_eq!(recent.recent_files.len(), 1);
     }
 
     /// A resolved known folder is not necessarily there (SS28: users relocate
