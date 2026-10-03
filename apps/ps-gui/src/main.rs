@@ -4359,6 +4359,8 @@ impl App {
         let mut add_tag = false;
         let mut remove_tag = false;
         let mut clear_buffer_tags = false;
+        #[cfg(windows)]
+        let mut drag_all = false;
         let mut selected_collection = self.file_collection_pick;
         let mut tag_draft = self.file_buffer_tag.clone();
         egui::Window::new("文件缓冲 / File Buffer")
@@ -4449,11 +4451,42 @@ impl App {
                         }
                     });
                     ui.add_space(6.0);
+                    #[cfg(windows)]
+                    {
+                        let drag_all_response = ui.add(
+                            egui::Label::new(
+                                egui::RichText::new("⠿ 拖出全部")
+                                    .size(12.0)
+                                    .color(ui.visuals().weak_text_color()),
+                            )
+                            .sense(egui::Sense::drag()),
+                        );
+                        let drag_all_started = drag_all_response.drag_started();
+                        drag_all_response.on_hover_text("按住拖到资源管理器或其他应用");
+                        if drag_all_started {
+                            drag_all = true;
+                        }
+                    }
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            for item in self.file_buffer.items() {
+                            let items: Vec<_> = self.file_buffer.items().iter().cloned().collect();
+                            for item in &items {
                                 ui.horizontal(|ui| {
+                                    let drag_response = ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new("⠿")
+                                                .size(11.0)
+                                                .color(ui.visuals().weak_text_color()),
+                                        )
+                                        .sense(egui::Sense::drag()),
+                                    );
+                                    let row_drag_started = drag_response.drag_started();
+                                    drag_response.on_hover_text("拖动可拖出该文件");
+                                    #[cfg(windows)]
+                                    if row_drag_started {
+                                        self.drag_out_paths(ui, &[PathBuf::from(&item.path)]);
+                                    }
                                     ui.label(egui::RichText::new(&item.name).strong().size(12.0));
                                     for tag in &item.tags {
                                         ui.label(
@@ -4473,6 +4506,16 @@ impl App {
                                 });
                             }
                         });
+                    #[cfg(windows)]
+                    if drag_all {
+                        let paths: Vec<PathBuf> = self
+                            .file_buffer
+                            .paths()
+                            .into_iter()
+                            .map(PathBuf::from)
+                            .collect();
+                        self.drag_out_paths(ui, &paths);
+                    }
                 }
             });
         self.file_buffer_tag = tag_draft;
@@ -7995,6 +8038,18 @@ impl App {
         Self::end_drag_out(ui.ctx());
         if let Err(err) = result {
             self.error_line = Some(format!("拖出失败: {err}"));
+        }
+    }
+
+    /// Starts one bounded OLE drag for one or more File Buffer references.
+    #[cfg(windows)]
+    fn drag_out_paths(&mut self, ui: &mut egui::Ui, paths: &[PathBuf]) {
+        let owner = winapi::own_hwnd_isize();
+        let result = winapi::start_file_drag_out_many(paths, owner);
+        Self::end_drag_out(ui.ctx());
+        match result {
+            Ok(()) => self.status_text = format!("已拖出 {} 个文件", paths.len()),
+            Err(err) => self.error_line = Some(format!("拖出失败: {err}")),
         }
     }
 

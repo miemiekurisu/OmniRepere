@@ -5498,6 +5498,37 @@ pub fn start_file_drag_out(path: &Path, owner_hwnd_isize: isize) -> Result<(), S
     .map_err(|e| e.to_string())
 }
 
+/// Maximum file references accepted by one OLE drag operation. This matches
+/// the File Buffer hard cap so a user cannot start an unbounded drag payload.
+pub const MAX_DRAG_FILES: usize = 64;
+
+/// Validates the bounded set used by [`start_file_drag_out_many`].
+pub fn validate_drag_files(paths: &[PathBuf]) -> Result<(), String> {
+    if paths.is_empty() {
+        return Err("没有可拖出的文件".to_owned());
+    }
+    if paths.len() > MAX_DRAG_FILES {
+        return Err(format!("一次最多拖出 {MAX_DRAG_FILES} 个文件"));
+    }
+    Ok(())
+}
+
+/// Starts an OLE drag of up to [`MAX_DRAG_FILES`] files to external targets.
+/// The first file supplies the drag image because the platform API requires
+/// one; the data payload still contains every path.
+pub fn start_file_drag_out_many(paths: &[PathBuf], owner_hwnd_isize: isize) -> Result<(), String> {
+    validate_drag_files(paths)?;
+    let item = drag::DragItem::Files(paths.to_vec());
+    drag::start_drag(
+        &OwnWindowHandle(owner_hwnd_isize),
+        item,
+        drag::Image::File(paths[0].clone()),
+        |_result, _cursor| {},
+        drag::Options::default(),
+    )
+    .map_err(|e| e.to_string())
+}
+
 /// Launches the "打开方式" dialog on a detached worker thread: the dialog is
 /// modal, so it must never run on the UI thread, and at most one such dialog
 /// can be in flight at a time (the modal dialog disables its owner, so a
@@ -5646,6 +5677,19 @@ pub const CLIPBOARD_OPEN_TRIES: u32 = 10;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drag_files_validation_rejects_empty_and_over_limit() {
+        assert_eq!(validate_drag_files(&[]).unwrap_err(), "没有可拖出的文件");
+        let paths = (0..=MAX_DRAG_FILES)
+            .map(|index| PathBuf::from(format!("D:/file-{index}")))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            validate_drag_files(&paths).unwrap_err(),
+            format!("一次最多拖出 {MAX_DRAG_FILES} 个文件")
+        );
+        assert!(validate_drag_files(&paths[..MAX_DRAG_FILES]).is_ok());
+    }
 
     #[test]
     fn drop_payload_has_dropped_header_layout_and_double_nul_termination() {
