@@ -8099,10 +8099,20 @@ impl App {
     fn commit_saved_search(&mut self) {
         let name = self.save_name_draft.trim().to_owned();
         let now_ms = i64::try_from(clock_micros() / 1_000).unwrap_or(i64::MAX);
-        match self
-            .saved_store
-            .upsert(&name, &self.query_draft, "list", now_ms)
-        {
+        let view = if self.gallery {
+            "gallery"
+        } else if self.details {
+            "details"
+        } else {
+            "list"
+        };
+        match self.saved_store.upsert(
+            &name,
+            &self.query_draft,
+            view,
+            Some(self.meta_filter.clone()),
+            now_ms,
+        ) {
             Ok(()) => {
                 self.saved_status = Some(format!(
                     "已保存搜索「{}」",
@@ -8123,6 +8133,8 @@ impl App {
         };
         self.saved_applied = Some(name);
         self.query_draft = search.query;
+        self.meta_filter = search.filter.clone().unwrap_or_default();
+        self.set_result_view(search.view == "gallery", search.view == "details");
         self.mark_search_dirty(false);
         self.focus_search = true;
         self.saved_status = Some(format!("已应用「{}」", search.name));

@@ -4,13 +4,15 @@
 //! Pure mapping from a user-facing chip to backend extension filters
 //! (`SearchFilter::Extension`, OR within a filter set). Fully unit-tested.
 
+use serde::{Deserialize, Serialize};
+
 use ps_ipc::SearchFilter;
 
 /// doc §15.2 time preset: a local-timezone calendar window (今天/本周/本月/
 /// 今年). `All` disables the dimension. The start instant is computed from
 /// the local date at `now_ms`, so a query at 23:59 still covers the whole
 /// current day and the week always begins Monday.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum TimePreset {
     #[default]
     All,
@@ -78,7 +80,7 @@ impl TimePreset {
 /// optional; `is_active` drives the "筛选" button state and the summary
 /// line, `to_filters` builds the IPC set (time/size/root AND together,
 /// repeated extensions OR — engine semantics, doc §7A.2).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct MetaFilter {
     pub time: TimePreset,
     /// Explicit window start (epoch ms, local date parsed to midnight);
@@ -113,6 +115,20 @@ pub struct MetaFilter {
     pub include_collections: bool,
     pub include_schedules: bool,
     pub include_settings: bool,
+}
+
+impl MetaFilter {
+    /// Bounds persisted filter strings after loading an untrusted file.
+    pub fn bounded(mut self) -> Self {
+        let path_prefix = bounded_string(&self.path_prefix.take().unwrap_or_default(), 2_048);
+        self.path_prefix = (!path_prefix.is_empty()).then_some(path_prefix);
+        self.extension = bounded_string(&self.extension, 256);
+        self
+    }
+}
+
+fn bounded_string(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
 }
 
 /// Backend kind vocabulary paired with stable GUI labels. Repeated IPC

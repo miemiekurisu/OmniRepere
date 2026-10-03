@@ -11,6 +11,7 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use crate::filters::MetaFilter;
 use serde::{Deserialize, Serialize};
 
 /// File name inside `data.data_dir` (never next to the executable).
@@ -32,6 +33,9 @@ pub struct SavedSearch {
     pub name: String,
     pub query: String,
     pub view: String,
+    /// Complete metadata-filter snapshot (doc §56); `None` keeps old files valid.
+    #[serde(default)]
+    pub filter: Option<MetaFilter>,
     /// Wall-clock ms of creation/last update, for stable ordering.
     pub created_ms: i64,
 }
@@ -121,6 +125,7 @@ impl SavedStore {
                 name,
                 query: trim_cap(&item.query, MAX_QUERY_CHARS),
                 view: trim_cap(&item.view, MAX_VIEW_CHARS),
+                filter: item.filter.map(MetaFilter::bounded),
                 created_ms: item.created_ms,
             });
         }
@@ -134,6 +139,7 @@ impl SavedStore {
         name: &str,
         query: &str,
         view: &str,
+        filter: Option<MetaFilter>,
         now_ms: i64,
     ) -> Result<(), String> {
         let name = name.trim();
@@ -159,6 +165,7 @@ impl SavedStore {
             name: name.clone(),
             query: query.to_owned(),
             view: trim_cap(view, MAX_VIEW_CHARS).to_owned(),
+            filter: filter.map(MetaFilter::bounded),
             created_ms: now_ms,
         };
         if let Some(slot) = self.searches.iter_mut().find(|s| s.name == name) {
@@ -239,16 +246,20 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut store = SavedStore::default();
         store
-            .upsert("宠物险报告", "宠物险 欺诈 报告", "list", 100)
+            .upsert("宠物险报告", "宠物险 欺诈 报告", "list", None, 100)
             .unwrap();
-        store.upsert("简历", "简历 陈诚", "list", 200).unwrap();
+        store
+            .upsert("简历", "简历 陈诚", "list", None, 200)
+            .unwrap();
         store.save(&dir).unwrap();
         let (loaded, warning) = SavedStore::load(&dir);
         assert!(warning.is_none(), "{warning:?}");
         assert_eq!(loaded, store);
         assert_eq!(loaded.by_name("简历").unwrap().query, "简历 陈诚");
         // Overwrite keeps a single entry and bumps the timestamp.
-        store.upsert("简历", "简历 最新", "list", 300).unwrap();
+        store
+            .upsert("简历", "简历 最新", "list", None, 300)
+            .unwrap();
         assert_eq!(store.searches.len(), 2);
         assert_eq!(store.by_name("简历").unwrap().created_ms, 300);
         // Remove works.
@@ -260,21 +271,21 @@ mod tests {
     #[test]
     fn upsert_rejects_empty_or_oversized_input() {
         let mut store = SavedStore::default();
-        assert!(store.upsert("", "q", "list", 1).is_err());
-        assert!(store.upsert("名字", "   ", "list", 1).is_err());
+        assert!(store.upsert("", "q", "list", None, 1).is_err());
+        assert!(store.upsert("名字", "   ", "list", None, 1).is_err());
         let long_name = "a".repeat(MAX_NAME_CHARS + 1);
-        assert!(store.upsert(&long_name, "q", "list", 1).is_err());
+        assert!(store.upsert(&long_name, "q", "list", None, 1).is_err());
         let long_query = "q".repeat(MAX_QUERY_CHARS + 1);
-        assert!(store.upsert("名字", &long_query, "list", 1).is_err());
+        assert!(store.upsert("名字", &long_query, "list", None, 1).is_err());
         assert!(store.searches.is_empty());
         // Full store rejects a NEW name but allows an update.
         for i in 0..MAX_SAVED {
             store
-                .upsert(&format!("s{i}"), "q", "list", i as i64)
+                .upsert(&format!("s{i}"), "q", "list", None, i as i64)
                 .unwrap();
         }
-        assert!(store.upsert("new", "q", "list", 1).is_err());
-        assert!(store.upsert("s0", "q2", "list", 1).is_ok());
+        assert!(store.upsert("new", "q", "list", None, 1).is_err());
+        assert!(store.upsert("s0", "q2", "list", None, 1).is_ok());
         assert_eq!(store.by_name("s0").unwrap().query, "q2");
     }
 
@@ -290,7 +301,13 @@ mod tests {
         let mut store = SavedStore::default();
         for i in 0..MAX_SAVED {
             store
-                .upsert(&format!("s{i}"), &format!("query {i}"), "list", i as i64)
+                .upsert(
+                    &format!("s{i}"),
+                    &format!("query {i}"),
+                    "list",
+                    None,
+                    i as i64,
+                )
                 .unwrap();
         }
         store.save(&dir).unwrap();
@@ -319,6 +336,7 @@ mod tests {
                 name: format!("dup{i}"),
                 query: "q".repeat(i),
                 view: "v".repeat(i % 3),
+                filter: None,
                 created_ms: i as i64,
             });
         }
@@ -337,12 +355,14 @@ mod tests {
             name: format!("n{}", "x".repeat(MAX_NAME_CHARS + 5)),
             query: format!("q{}", "y".repeat(MAX_QUERY_CHARS + 5)),
             view: format!("v{}", "z".repeat(MAX_VIEW_CHARS + 5)),
+            filter: None,
             created_ms: 1,
         }];
         items.push(SavedSearch {
             name: "   ".into(),
             query: "q".into(),
             view: "list".into(),
+            filter: None,
             created_ms: 2,
         });
         let store = SavedStore::from_file(SavedFile { searches: items });
@@ -350,5 +370,50 @@ mod tests {
         assert!(store.searches[0].name.chars().count() <= MAX_NAME_CHARS);
         assert!(store.searches[0].query.chars().count() <= MAX_QUERY_CHARS);
         assert!(store.searches[0].view.chars().count() <= MAX_VIEW_CHARS);
+    }
+
+    #[test]
+    fn saved_filter_roundtrips_and_is_bounded() {
+        let filter = crate::filters::MetaFilter {
+            path_prefix: Some("P".repeat(2_100)),
+            extension: "p,d,f".repeat(100),
+            ..Default::default()
+        };
+        let mut store = SavedStore::default();
+        store
+            .upsert("filtered", "query", "details", Some(filter), 100)
+            .unwrap();
+        let saved = store.by_name("filtered").unwrap();
+        assert_eq!(
+            saved
+                .filter
+                .as_ref()
+                .unwrap()
+                .path_prefix
+                .as_deref()
+                .unwrap()
+                .len(),
+            2_048
+        );
+        assert_eq!(saved.filter.as_ref().unwrap().extension.len(), 256);
+        let dir = tmp_dir("filter-roundtrip");
+        store.save(&dir).unwrap();
+        let (loaded, warning) = SavedStore::load(&dir);
+        assert!(warning.is_none(), "{warning:?}");
+        assert_eq!(loaded, store);
+    }
+
+    #[test]
+    fn old_saved_files_load_without_filters() {
+        let dir = tmp_dir("legacy");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            SavedStore::path(&dir),
+            "[[searches]]\nname = \"old\"\nquery = \"q\"\nview = \"list\"\ncreated_ms = 1\n",
+        )
+        .unwrap();
+        let (loaded, warning) = SavedStore::load(&dir);
+        assert!(warning.is_none(), "{warning:?}");
+        assert!(loaded.by_name("old").unwrap().filter.is_none());
     }
 }
