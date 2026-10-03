@@ -80,6 +80,9 @@ pub struct Signals {
     pub on_battery: Option<bool>,
     /// Available RAM bytes; `None` = unknown.
     pub mem_available: Option<u64>,
+    /// `Some(true)` when the Shell reports fullscreen/presentation/locked
+    /// use; `None` = platform cannot answer.
+    pub user_uninterruptible: Option<bool>,
     /// In-flight foreground queries right now (query top priority, §49).
     pub foreground_queries: usize,
 }
@@ -92,6 +95,7 @@ impl Signals {
             cpu_busy: None,
             on_battery: None,
             mem_available: None,
+            user_uninterruptible: None,
             foreground_queries: 0,
         }
     }
@@ -120,7 +124,8 @@ pub fn effective_mode(user_override: Option<GovernorMode>, signals: &Signals) ->
         return mode;
     }
     let mut mode = GovernorMode::Balanced;
-    if signals.on_battery == Some(true)
+    if signals.user_uninterruptible == Some(true)
+        || signals.on_battery == Some(true)
         || signals
             .cpu_busy
             .is_some_and(|cpu| cpu >= CPU_BUSY_ECO_FLOOR)
@@ -515,6 +520,116 @@ mod imp {
 
 pub use imp::{lower_thread_priority, read_mem_available, read_on_battery};
 
+#[cfg(target_os = "windows")]
+mod fullscreen_imp {
+    use windows_sys::Win32::UI::Shell::{
+        QUERY_USER_NOTIFICATION_STATE, QUNS_BUSY, QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE,
+        QUNS_RUNNING_D3D_FULL_SCREEN,
+    };
+
+    pub(super) const fn borderless_fullscreen(
+        window: windows_sys::Win32::Foundation::RECT,
+        monitor: windows_sys::Win32::Foundation::RECT,
+        style: isize,
+    ) -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{WS_CAPTION, WS_THICKFRAME};
+        let decorated = style & ((WS_CAPTION | WS_THICKFRAME) as isize) != 0;
+        !decorated
+            && window.left == monitor.left
+            && window.top == monitor.top
+            && window.right == monitor.right
+            && window.bottom == monitor.bottom
+    }
+
+    pub(super) const fn state_is_uninterruptible(state: QUERY_USER_NOTIFICATION_STATE) -> bool {
+        matches!(
+            state,
+            QUNS_NOT_PRESENT | QUNS_BUSY | QUNS_PRESENTATION_MODE | QUNS_RUNNING_D3D_FULL_SCREEN
+        )
+    }
+
+    /// Shell truth plus a geometry fallback for borderless fullscreen apps.
+    /// `None` deliberately leaves the signal unknown.
+    #[must_use]
+    pub fn read_user_uninterruptible() -> Option<bool> {
+        use windows_sys::Win32::Foundation::{HWND, RECT};
+        use windows_sys::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+        };
+        use windows_sys::Win32::UI::Shell::{
+            QUNS_ACCEPTS_NOTIFICATIONS, SHQueryUserNotificationState,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GWL_STYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
+        };
+
+        let mut state: QUERY_USER_NOTIFICATION_STATE = QUNS_ACCEPTS_NOTIFICATIONS;
+        // SAFETY: `state` is a valid stack allocation and remains valid for
+        // the synchronous Shell call; the API writes exactly one enum value.
+        let shell_uninterruptible = if unsafe { SHQueryUserNotificationState(&mut state) } == 0 {
+            Some(state_is_uninterruptible(state))
+        } else {
+            None
+        };
+
+        // SAFETY: all handles come from the calling desktop and every output
+        // pointer is a valid stack allocation for the synchronous User32/Gdi
+        // calls below. No handle ownership is transferred.
+        unsafe {
+            let hwnd: HWND = GetForegroundWindow();
+            if hwnd.is_null() {
+                return shell_uninterruptible;
+            }
+            let mut window_rect = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetWindowRect(hwnd, &mut window_rect) == 0 {
+                return shell_uninterruptible;
+            }
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut monitor_info = MONITORINFO {
+                cbSize: u32::try_from(std::mem::size_of::<MONITORINFO>()).unwrap_or(u32::MAX),
+                rcMonitor: RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                },
+                rcWork: RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                },
+                dwFlags: 0,
+            };
+            if GetMonitorInfoW(monitor, &mut monitor_info) == 0 {
+                return shell_uninterruptible;
+            }
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            Some(
+                borderless_fullscreen(window_rect, monitor_info.rcMonitor, style)
+                    || shell_uninterruptible.unwrap_or(false),
+            )
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod fullscreen_imp {
+    /// No Shell notification-state equivalent is wired yet; `None` keeps
+    /// the auto tier signal-driven and never guesses.
+    #[must_use]
+    pub const fn read_user_uninterruptible() -> Option<bool> {
+        None
+    }
+}
+
+pub use fullscreen_imp::read_user_uninterruptible;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Live worker count per pool (all modes share one counter per pool —
@@ -597,6 +712,64 @@ where
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn borderless_fullscreen_geometry_is_exact_and_undecorated() {
+        use super::fullscreen_imp::borderless_fullscreen;
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{WS_CAPTION, WS_POPUP};
+
+        let monitor = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let window = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        assert!(borderless_fullscreen(window, monitor, WS_POPUP as isize));
+        let off_by_one = RECT {
+            left: 0,
+            top: 0,
+            right: 1919,
+            bottom: 1080,
+        };
+        assert!(!borderless_fullscreen(
+            off_by_one,
+            monitor,
+            WS_POPUP as isize
+        ));
+        assert!(!borderless_fullscreen(window, monitor, WS_CAPTION as isize));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_shell_states_map_to_uninterruptible_truth() {
+        use super::fullscreen_imp::state_is_uninterruptible;
+        use windows_sys::Win32::UI::Shell::{
+            QUNS_ACCEPTS_NOTIFICATIONS, QUNS_APP, QUNS_BUSY, QUNS_NOT_PRESENT,
+            QUNS_PRESENTATION_MODE, QUNS_QUIET_TIME, QUNS_RUNNING_D3D_FULL_SCREEN,
+        };
+
+        assert!(state_is_uninterruptible(QUNS_NOT_PRESENT));
+        assert!(state_is_uninterruptible(QUNS_BUSY));
+        assert!(state_is_uninterruptible(QUNS_PRESENTATION_MODE));
+        assert!(state_is_uninterruptible(QUNS_RUNNING_D3D_FULL_SCREEN));
+        assert!(!state_is_uninterruptible(QUNS_ACCEPTS_NOTIFICATIONS));
+        assert!(!state_is_uninterruptible(QUNS_QUIET_TIME));
+        assert!(!state_is_uninterruptible(QUNS_APP));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn unsupported_shell_states_remain_unknown() {
+        assert_eq!(read_user_uninterruptible(), None);
+    }
+
     /// Serializes tests that claim the cap-1 Maintenance ledger: parallel
     /// claims would otherwise spuriously refuse each other's spawns.
     static MAINT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -606,6 +779,7 @@ mod tests {
             cpu_busy: cpu,
             on_battery: battery,
             mem_available: mem,
+            user_uninterruptible: None,
             foreground_queries: fg,
         }
     }

@@ -1207,6 +1207,7 @@ impl ResourcePolicy {
             cpu_busy: cpu,
             on_battery: ps_exec::governor::read_on_battery(),
             mem_available: ps_exec::governor::read_mem_available(),
+            user_uninterruptible: ps_exec::governor::read_user_uninterruptible(),
             foreground_queries: self.foreground_queries.load(Ordering::SeqCst),
         };
         *self.cached.lock().expect("signals") = next;
