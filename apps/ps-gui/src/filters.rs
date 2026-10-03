@@ -95,7 +95,24 @@ pub struct MetaFilter {
     pub extension: String,
     pub size_min: Option<u64>,
     pub size_max: Option<u64>,
+    pub include_files: bool,
+    pub include_notes: bool,
+    pub include_bookmarks: bool,
+    pub include_collections: bool,
+    pub include_schedules: bool,
+    pub include_settings: bool,
 }
+
+/// Backend kind vocabulary paired with stable GUI labels. Repeated IPC
+/// `Kind` filters OR; an empty selection means unrestricted.
+pub const KIND_FILTERS: [(&str, &str); 6] = [
+    ("file", "\u{6587}\u{4ef6}"),
+    ("note", "\u{7b14}\u{8bb0}"),
+    ("bookmark", "\u{6536}\u{85cf}"),
+    ("collection", "\u{5408}\u{96c6}"),
+    ("schedule", "\u{65e5}\u{7a0b}"),
+    ("setting", "\u{8bbe}\u{7f6e}"),
+];
 
 impl MetaFilter {
     pub fn is_active(&self) -> bool {
@@ -107,6 +124,12 @@ impl MetaFilter {
             || !self.extension.is_empty()
             || self.size_min.is_some()
             || self.size_max.is_some()
+            || self.include_files
+            || self.include_notes
+            || self.include_bookmarks
+            || self.include_collections
+            || self.include_schedules
+            || self.include_settings
     }
 
     pub fn clear(&mut self) {
@@ -124,7 +147,7 @@ impl MetaFilter {
     }
 
     pub fn to_filters(&self, now_ms: i64) -> Vec<SearchFilter> {
-        let mut out = Vec::with_capacity(6);
+        let mut out = Vec::with_capacity(12);
         if self.time == TimePreset::Custom {
             if let Some(start) = self.time_start_ms {
                 out.push(SearchFilter::MTimeStart(start));
@@ -149,6 +172,13 @@ impl MetaFilter {
         }
         if let Some(max) = self.size_max {
             out.push(SearchFilter::SizeMax(max));
+        }
+        if let Some(kinds) = self.selected_kinds() {
+            out.extend(
+                kinds
+                    .into_iter()
+                    .map(|kind| SearchFilter::Kind(kind.to_owned())),
+            );
         }
         out
     }
@@ -193,7 +223,53 @@ impl MetaFilter {
         if parts.is_empty() && self.root_id.is_some() {
             parts.push("指定来源".to_owned());
         }
+        if let Some(kinds) = self.selected_kind_labels() {
+            parts.push(format!("{} {}", "\u{7c7b}\u{578b}", kinds.join("/")));
+        }
         parts.join(" · ")
+    }
+
+    pub fn kind_enabled(&self, kind: &str) -> bool {
+        match kind {
+            "file" => self.include_files,
+            "note" => self.include_notes,
+            "bookmark" => self.include_bookmarks,
+            "collection" => self.include_collections,
+            "schedule" => self.include_schedules,
+            "setting" => self.include_settings,
+            _ => false,
+        }
+    }
+
+    pub fn set_kind(&mut self, kind: &str, enabled: bool) {
+        match kind {
+            "file" => self.include_files = enabled,
+            "note" => self.include_notes = enabled,
+            "bookmark" => self.include_bookmarks = enabled,
+            "collection" => self.include_collections = enabled,
+            "schedule" => self.include_schedules = enabled,
+            "setting" => self.include_settings = enabled,
+            _ => {}
+        }
+    }
+
+    pub fn selected_kinds(&self) -> Option<Vec<&'static str>> {
+        let kinds: Vec<&'static str> = KIND_FILTERS
+            .iter()
+            .filter(|(kind, _)| self.kind_enabled(kind))
+            .map(|(kind, _)| *kind)
+            .collect();
+        if kinds.is_empty() { None } else { Some(kinds) }
+    }
+
+    pub fn selected_kind_labels(&self) -> Option<Vec<&'static str>> {
+        self.selected_kinds().map(|kinds| {
+            KIND_FILTERS
+                .iter()
+                .filter(|(kind, _)| kinds.contains(kind))
+                .map(|(_, label)| *label)
+                .collect()
+        })
     }
 }
 
@@ -633,6 +709,35 @@ mod tests {
         m.clear();
         assert!(!m.is_active());
         assert_eq!(m.summary(), "");
+    }
+
+    #[test]
+    fn meta_filter_kind_selection_builds_or_filters() {
+        let mut m = MetaFilter::default();
+        assert!(!m.is_active());
+        assert!(m.to_filters(0).is_empty());
+
+        m.set_kind("note", true);
+        m.set_kind("bookmark", true);
+        assert!(m.is_active());
+        assert_eq!(m.selected_kinds(), Some(vec!["note", "bookmark"]));
+        let filters = m.to_filters(0);
+        assert_eq!(
+            filters,
+            vec![
+                SearchFilter::Kind("note".into()),
+                SearchFilter::Kind("bookmark".into())
+            ]
+        );
+        assert!(m.summary().contains("类型 "));
+
+        m.set_kind("unknown", true);
+        assert_eq!(m.selected_kinds(), Some(vec!["note", "bookmark"]));
+        assert!(!m.kind_enabled("unknown"));
+        m.set_kind("note", false);
+        m.set_kind("bookmark", false);
+        assert!(!m.is_active());
+        assert!(m.to_filters(0).is_empty());
     }
 
     #[test]

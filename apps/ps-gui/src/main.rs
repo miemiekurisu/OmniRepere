@@ -8199,6 +8199,21 @@ impl App {
                         );
                     });
                     ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new("\u{5bf9}\u{8c61}\u{7c7b}\u{578b}")
+                            .size(11.0)
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        for (kind, label) in filters::KIND_FILTERS {
+                            let mut enabled = self.meta_filter.kind_enabled(kind);
+                            if ui.checkbox(&mut enabled, label).changed() {
+                                self.meta_filter.set_kind(kind, enabled);
+                                dirty = true;
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
                     // doc §15.2 内容来源 / 关系: the authority panel lists
                     // these groups, but the backend SearchFilter vocabulary
                     // has no match-plane or relation dimension yet. Rendered
@@ -8208,11 +8223,7 @@ impl App {
                             .size(11.0)
                             .color(ui.visuals().weak_text_color()),
                     );
-                    views::hint_label(
-                        ui,
-                        "OCR / ASR / image semantic / note —— 后端暂无对应过滤",
-                        true,
-                    );
+                    views::hint_label(ui, "OCR / ASR / image semantic —— 后端暂无对应过滤", true);
                     ui.add_space(2.0);
                     ui.label(
                         egui::RichText::new("关系")
