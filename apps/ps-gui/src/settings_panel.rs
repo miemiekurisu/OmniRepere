@@ -77,6 +77,8 @@ pub enum Cmd {
     RescanAll,
     /// Pause or resume daemon indexing without closing Settings.
     IndexControl(IndexAction),
+    /// Apply General tray/menu-bar residency to the live tray icon.
+    SetTrayEnabled(bool),
     /// Apply the GUI-only search display policy for offline roots.
     SetHideOffline(bool),
     /// Launch the draft terminal preference for a bounded smoke test.
@@ -125,6 +127,8 @@ pub struct PanelDisplay {
     pub autostart_supported: bool,
     /// Display-only actual OS registration state.
     pub autostart_active: bool,
+    /// Whether this process successfully created a tray adapter.
+    pub tray_supported: bool,
 }
 
 /// Privacy cleanup action waiting for its destructive second click.
@@ -179,6 +183,8 @@ pub struct Panel {
     /// Display-only adapter availability and actual OS registration.
     autostart_supported: bool,
     autostart_active: bool,
+    /// Whether this process successfully created a tray adapter.
+    tray_supported: bool,
     /// Latest scan-root operation feedback, set only by App IPC replies.
     scan_note: String,
     /// Path being typed for a new scan root.
@@ -244,6 +250,7 @@ impl Panel {
             daemon_capabilities: Vec::new(),
             autostart_supported: false,
             autostart_active: false,
+            tray_supported: false,
             scan_note: String::new(),
             scan_root_input: String::new(),
             settings_note: String::new(),
@@ -289,6 +296,7 @@ impl Panel {
             daemon_capabilities,
             autostart_supported,
             autostart_active,
+            tray_supported,
         }: PanelDisplay,
     ) {
         self.draft = applied.clone();
@@ -308,6 +316,7 @@ impl Panel {
         self.daemon_capabilities = daemon_capabilities;
         self.autostart_supported = autostart_supported;
         self.autostart_active = autostart_active;
+        self.tray_supported = tray_supported;
         self.exclude_input.clear();
         self.exclude_note.clear();
         self.confirm_reset_all = false;
@@ -799,6 +808,22 @@ impl Panel {
             );
             ui.add_space(8.0);
             settings_card(ui, "系统集成", "右键动作探测与当前平台能力", |ui| {
+                if self.tray_supported {
+                    if ui
+                        .checkbox(&mut self.draft.tray_enabled, "托盘/菜单栏常驻")
+                        .changed()
+                    {
+                        self.post_cmd(Cmd::SetTrayEnabled(self.draft.tray_enabled));
+                    }
+                } else {
+                    ui.label("托盘/菜单栏: 当前平台暂不可用");
+                }
+                super::views::hint_label(
+                    ui,
+                    "关闭后仍可通过快捷键和完整搜索窗口使用。",
+                    true,
+                );
+                ui.separator();
                 if ui.button("探测系统右键菜单项 (S82)").clicked() {
                     probe = true;
                 }
@@ -1354,6 +1379,7 @@ mod tests {
                 daemon_capabilities: Vec::new(),
                 autostart_supported: true,
                 autostart_active: false,
+                tray_supported: false,
             },
         );
         panel.save();
@@ -1390,6 +1416,7 @@ mod tests {
             terminal: crate::settings::TerminalPref::SystemDefault,
             default_open: crate::settings::OpenAction::Open,
             launch_at_login: false,
+            tray_enabled: false,
             exclude_dirs: vec!["E:\\one".to_owned()],
             launcher: crate::settings::LauncherPlacement::FollowPointer,
             theme: crate::theme::ThemeChoice::default(),
@@ -1438,6 +1465,7 @@ mod tests {
                 daemon_capabilities: Vec::new(),
                 autostart_supported: true,
                 autostart_active: false,
+                tray_supported: false,
             },
         );
         assert!(panel.is_open());
@@ -1480,6 +1508,7 @@ mod tests {
                 daemon_capabilities: Vec::new(),
                 autostart_supported: true,
                 autostart_active: false,
+                tray_supported: false,
             },
         );
         assert_eq!(panel.draft_clone(), applied);
@@ -1589,6 +1618,7 @@ mod tests {
                 daemon_capabilities: Vec::new(),
                 autostart_supported: true,
                 autostart_active: false,
+                tray_supported: false,
             },
         );
         assert!(panel.backend_down);
@@ -1626,6 +1656,7 @@ mod tests {
                 daemon_capabilities: Vec::new(),
                 autostart_supported: true,
                 autostart_active: false,
+                tray_supported: false,
             },
         );
         assert_eq!(panel.draft_clone(), applied);

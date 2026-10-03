@@ -215,6 +215,7 @@ struct SettingsFile {
     default_open: String,
     default_root_id: Option<u64>,
     launch_at_login: bool,
+    tray_enabled: bool,
     index_hidden_files: bool,
     index_mode: String,
     hide_offline_roots: bool,
@@ -245,6 +246,7 @@ impl Default for SettingsFile {
             default_open: OpenAction::default().tag().to_owned(),
             default_root_id: None,
             launch_at_login: false,
+            tray_enabled: true,
             index_hidden_files: false,
             index_mode: ps_ipc::IndexMode::Auto.tag().to_owned(),
             hide_offline_roots: false,
@@ -289,6 +291,9 @@ pub struct GuiSettings {
     pub default_open: OpenAction,
     /// General -> launch the GUI when the current user logs in (S29).
     pub launch_at_login: bool,
+    /// General -> tray/menu-bar residency (S29). Applied live via
+    /// `TrayIcon::set_visible` so event wiring is never rebuilt.
+    pub tray_enabled: bool,
     /// Real backend indexing policy for dot-prefixed/Windows-hidden files.
     pub index_hidden_files: bool,
     /// Real backend resource-policy mode (§29 Indexing & Performance).
@@ -326,6 +331,7 @@ impl Default for GuiSettings {
             terminal: TerminalPref::SystemDefault,
             default_open: OpenAction::Open,
             launch_at_login: false,
+            tray_enabled: true,
             index_hidden_files: false,
             index_mode: ps_ipc::IndexMode::Auto,
             hide_offline_roots: false,
@@ -460,6 +466,7 @@ impl GuiSettings {
             terminal: normalize_terminal(&self.terminal),
             default_open: self.default_open,
             launch_at_login: self.launch_at_login,
+            tray_enabled: self.tray_enabled,
             index_hidden_files: self.index_hidden_files,
             index_mode: self.index_mode,
             hide_offline_roots: self.hide_offline_roots,
@@ -490,6 +497,7 @@ impl GuiSettings {
             terminal: TerminalPref::from_parts(&file.terminal_kind, &file.terminal_command),
             default_open: OpenAction::from_tag(&file.default_open),
             launch_at_login: file.launch_at_login,
+            tray_enabled: file.tray_enabled,
             index_hidden_files: file.index_hidden_files,
             index_mode: ps_ipc::IndexMode::from_tag(&file.index_mode),
             hide_offline_roots: file.hide_offline_roots,
@@ -520,6 +528,7 @@ impl GuiSettings {
             terminal_command: self.terminal.command().to_owned(),
             default_open: self.default_open.tag().to_owned(),
             launch_at_login: self.launch_at_login,
+            tray_enabled: self.tray_enabled,
             index_hidden_files: self.index_hidden_files,
             index_mode: self.index_mode.tag().to_owned(),
             hide_offline_roots: self.hide_offline_roots,
@@ -706,6 +715,7 @@ mod tests {
         assert!(!fresh.index_hidden_files);
         assert_eq!(fresh.index_mode, ps_ipc::IndexMode::Auto);
         assert!(!fresh.hide_offline_roots);
+        assert!(fresh.tray_enabled);
         assert_eq!(fresh.launcher, LauncherPlacement::FollowPointer);
         assert_eq!(fresh.normalized(), fresh);
     }
@@ -729,6 +739,7 @@ mod tests {
             terminal: TerminalPref::Custom("pwsh -NoLogo".to_owned()),
             default_open: OpenAction::Reveal,
             launch_at_login: true,
+            tray_enabled: false,
             index_hidden_files: true,
             index_mode: ps_ipc::IndexMode::Fast,
             hide_offline_roots: true,
@@ -1227,6 +1238,7 @@ mod tests {
             default_root_id: Some(9),
             default_open: OpenAction::Open,
             launch_at_login: false,
+            tray_enabled: false,
             exclude_dirs: vec!["  ".to_owned(), "D:/A".to_owned(), "d:/a".to_owned()],
             launcher: LauncherPlacement::Screen("0,0,1,1".to_owned()),
             theme: crate::theme::ThemeChoice::default(),

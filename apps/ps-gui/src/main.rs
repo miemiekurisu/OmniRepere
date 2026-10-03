@@ -289,7 +289,14 @@ fn main() -> anyhow::Result<()> {
     // Tray on the main thread (Windows Shell_NotificationIcon contract);
     // failure degrades to a plain window, never a crash-on-start.
     let tray_state = match build_tray() {
-        Ok((tray, menu_items)) => Some((tray, menu_items)),
+        Ok((tray, menu_items)) => {
+            if let Err(err) = tray.set_visible(gui_settings.tray_enabled) {
+                eprintln!("ps-gui: tray visibility unavailable ({err})");
+                None
+            } else {
+                Some((tray, menu_items))
+            }
+        }
         Err(e) => {
             eprintln!("ps-gui: tray unavailable ({e}); running as plain window");
             None
@@ -663,7 +670,7 @@ struct App {
     pending: HashMap<u64, Pending>,
     sys_rx: mpsc::Receiver<SystemEvent>,
     _hotkey: Option<hotkey::GlobalHotkey>,
-    _tray: Option<TrayIcon>,
+    tray: Option<TrayIcon>,
     quit_requested: bool,
     /// Whether the OS window is currently shown (hidden to tray / close).
     window_shown: bool,
@@ -2354,7 +2361,7 @@ impl App {
             daemon_capabilities: Vec::new(),
             sys_rx,
             _hotkey: hotkey,
-            _tray: tray,
+            tray,
             quit_requested: false,
             settings_panel,
             settings_cmd_rx,
@@ -4789,6 +4796,7 @@ impl App {
             daemon_capabilities: self.daemon_capabilities.clone(),
             autostart_supported: cfg!(windows),
             autostart_active: self.autostart_active,
+            tray_supported: self.tray.is_some(),
         }
     }
 
@@ -5039,6 +5047,25 @@ impl App {
                         },
                         Request::IndexControl { action },
                     );
+                }
+                settings_panel::Cmd::SetTrayEnabled(value) => {
+                    self.settings.tray_enabled = value;
+                    if self.persist_settings() {
+                        let visibility = match (&self.tray, value) {
+                            (Some(tray), _) => tray.set_visible(value),
+                            (None, true) => Err(tray_icon::Error::OsError(std::io::Error::new(
+                                std::io::ErrorKind::NotFound,
+                                "tray adapter unavailable",
+                            ))),
+                            (None, false) => Ok(()),
+                        };
+                        if let Err(err) = visibility {
+                            self.set_settings_note(format!("托盘状态切换失败: {err}"));
+                        }
+                    } else {
+                        self.set_settings_note("托盘设置保存失败".to_owned());
+                    }
+                    self.sync_settings_panel();
                 }
                 settings_panel::Cmd::SetHideOffline(value) => {
                     self.settings.hide_offline_roots = value;
