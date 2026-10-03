@@ -3912,9 +3912,9 @@ mod tests {
         assert_eq!(segs[1].text, "夜晚安静");
         assert_eq!(segs[1].origin, SegmentOrigin::Ocr);
         assert_eq!(segs[2].text, "person 人 0.87");
-        assert_eq!(segs[2].origin, SegmentOrigin::Text);
+        assert_eq!(segs[2].origin, SegmentOrigin::Semantic);
         assert_eq!(segs[3].text, "一张夜晚的照片");
-        assert_eq!(segs[3].origin, SegmentOrigin::Text);
+        assert_eq!(segs[3].origin, SegmentOrigin::Semantic);
         // empty lanes stay empty without panicking
         assert!(photo_lane_segments(&[], &[], &[]).is_empty());
     }
