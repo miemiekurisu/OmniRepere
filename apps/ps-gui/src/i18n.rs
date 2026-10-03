@@ -39,6 +39,12 @@ pub enum Text {
     ClearRecentFiles,
     ClearPreviewCache,
     BusinessData,
+    BusinessBackup,
+    BusinessBackupPath,
+    BusinessRestore,
+    BusinessRestorePath,
+    BusinessRestoreConfirm,
+    BusinessBackupHint,
     ConfirmDeleteAll,
     ClearNotes,
     ClearBookmarks,
@@ -165,6 +171,22 @@ pub const fn text(language: Language, key: Text) -> &'static str {
         (Language::En, Text::ClearPreviewCache) => "Clear preview cache",
         (Language::Zh, Text::BusinessData) => "业务数据",
         (Language::En, Text::BusinessData) => "Business data",
+        (Language::Zh, Text::BusinessBackup) => "备份",
+        (Language::En, Text::BusinessBackup) => "Backup",
+        (Language::Zh, Text::BusinessBackupPath) => "备份文件路径",
+        (Language::En, Text::BusinessBackupPath) => "Backup file path",
+        (Language::Zh, Text::BusinessRestore) => "恢复",
+        (Language::En, Text::BusinessRestore) => "Restore",
+        (Language::Zh, Text::BusinessRestorePath) => "备份源路径",
+        (Language::En, Text::BusinessRestorePath) => "Restore source path",
+        (Language::Zh, Text::BusinessRestoreConfirm) => "确认恢复",
+        (Language::En, Text::BusinessRestoreConfirm) => "Confirm restore",
+        (Language::Zh, Text::BusinessBackupHint) => {
+            "路径必须是绝对路径；备份目标不能已存在，恢复会替换当前业务数据。"
+        }
+        (Language::En, Text::BusinessBackupHint) => {
+            "Paths must be absolute; the backup target must not exist, and restore replaces current business data."
+        }
         (Language::Zh, Text::ConfirmDeleteAll) => "确认全部删除",
         (Language::En, Text::ConfirmDeleteAll) => "Confirm delete all",
         (Language::Zh, Text::ClearNotes) => "清理 Notes",
@@ -265,6 +287,12 @@ mod tests {
             Text::ClearRecentFiles,
             Text::ClearPreviewCache,
             Text::BusinessData,
+            Text::BusinessBackup,
+            Text::BusinessBackupPath,
+            Text::BusinessRestore,
+            Text::BusinessRestorePath,
+            Text::BusinessRestoreConfirm,
+            Text::BusinessBackupHint,
             Text::ConfirmDeleteAll,
             Text::ClearNotes,
             Text::ClearBookmarks,

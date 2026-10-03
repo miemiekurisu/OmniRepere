@@ -525,6 +525,8 @@ enum Pending {
     ClearPreviewCache,
     ClearNotes,
     ClearBookmarks,
+    BackupBusiness,
+    RestoreBusiness,
     RootList,
     IndexStatus,
     AddRoot,
@@ -3041,6 +3043,18 @@ impl App {
             (Pending::ClearBookmarks, Response::Error { message }) => {
                 self.set_settings_note(Self::friendly_backend_message(&message));
             }
+            (Pending::BackupBusiness, Response::Ack { message }) => {
+                self.set_settings_note(format!("业务数据备份完成: {message}"));
+            }
+            (Pending::BackupBusiness, Response::Error { message }) => {
+                self.set_settings_note(Self::friendly_backend_message(&message));
+            }
+            (Pending::RestoreBusiness, Response::Ack { message }) => {
+                self.set_settings_note(format!("业务数据恢复完成: {message}"));
+            }
+            (Pending::RestoreBusiness, Response::Error { message }) => {
+                self.set_settings_note(Self::friendly_backend_message(&message));
+            }
             (Pending::AddRoot, Response::Ack { message }) => {
                 self.status_text = format!("已添加来源: {message}");
                 self.set_scan_note(self.status_text.clone());
@@ -5016,6 +5030,28 @@ impl App {
                 }
                 settings_panel::Cmd::ClearBookmarks => {
                     self.send_aux(Pending::ClearBookmarks, Request::ClearBookmarks);
+                }
+                settings_panel::Cmd::BackupBusiness { path } => {
+                    let supported = self
+                        .daemon_capabilities
+                        .iter()
+                        .any(|capability| capability == "business-backup");
+                    if self.backend_down || !supported {
+                        self.set_settings_note("后台未连接或不支持业务数据备份".to_owned());
+                    } else {
+                        self.send_aux(Pending::BackupBusiness, Request::BackupBusiness { path });
+                    }
+                }
+                settings_panel::Cmd::RestoreBusiness { path } => {
+                    let supported = self
+                        .daemon_capabilities
+                        .iter()
+                        .any(|capability| capability == "business-backup");
+                    if self.backend_down || !supported {
+                        self.set_settings_note("后台未连接或不支持业务数据恢复".to_owned());
+                    } else {
+                        self.send_aux(Pending::RestoreBusiness, Request::RestoreBusiness { path });
+                    }
                 }
                 settings_panel::Cmd::Pick(purpose) => self.start_pick(purpose),
                 settings_panel::Cmd::AddScanRoot(path) => {

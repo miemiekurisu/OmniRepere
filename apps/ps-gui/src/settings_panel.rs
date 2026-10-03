@@ -65,6 +65,11 @@ pub enum Cmd {
     /// Privacy -> 清理 Bookmarks (doc §29): forwards the destructive clear
     /// to ingest after an explicit second click.
     ClearBookmarks,
+    /// Privacy -> backup the daemon-owned business database to a user path.
+    BackupBusiness { path: String },
+    /// Privacy -> restore business data from a user-selected backup file
+    /// after an explicit second click.
+    RestoreBusiness { path: String },
     /// Open the native folder picker for the given list.
     Pick(super::picker::Purpose),
     /// Add the trimmed path to the daemon's scan roots.
@@ -138,6 +143,13 @@ pub enum ClearKind {
     Bookmarks,
 }
 
+/// Which direction a user-provided business database path is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BusinessPathKind {
+    Backup,
+    Restore,
+}
+
 /// Settings dialog state shared between the Settings viewport and the App.
 ///
 /// `open` and the edit draft are owned here; the App mirrors applied state in
@@ -196,6 +208,12 @@ pub struct Panel {
     confirm_remove: Option<i64>,
     /// Privacy cleanup awaiting a second click; `None` otherwise.
     confirm_clear: Option<ClearKind>,
+    /// New business backup file path currently being typed.
+    backup_input: String,
+    /// Backup file path currently being typed for restore.
+    restore_input: String,
+    /// Destructive restore awaiting its second click.
+    confirm_restore: bool,
     /// Full settings reset awaiting its destructive second click.
     confirm_reset_all: bool,
     cmd_tx: mpsc::SyncSender<Cmd>,
@@ -220,6 +238,14 @@ impl Panel {
                 .daemon_capabilities
                 .iter()
                 .any(|candidate| candidate == capability)
+    }
+
+    fn business_backup_supported(&self) -> bool {
+        !self.backend_down
+            && self
+                .daemon_capabilities
+                .iter()
+                .any(|capability| capability == "business-backup")
     }
 
     pub fn new(cmd_tx: mpsc::SyncSender<Cmd>) -> Self {
@@ -256,6 +282,9 @@ impl Panel {
             settings_note: String::new(),
             confirm_remove: None,
             confirm_clear: None,
+            backup_input: String::new(),
+            restore_input: String::new(),
+            confirm_restore: false,
             confirm_reset_all: false,
             cmd_tx,
         }
@@ -323,6 +352,7 @@ impl Panel {
         if backend_down {
             self.confirm_remove = None;
             self.confirm_clear = None;
+            self.confirm_restore = false;
         }
     }
 
@@ -435,6 +465,29 @@ impl Panel {
         Some(rule.to_owned())
     }
 
+    fn validated_business_path(&self, raw: &str, kind: BusinessPathKind) -> Result<String, String> {
+        let path = raw.trim();
+        if path.is_empty() {
+            return Err(match kind {
+                BusinessPathKind::Backup => "备份路径不能为空".to_owned(),
+                BusinessPathKind::Restore => "恢复路径不能为空".to_owned(),
+            });
+        }
+        if path.contains('\0') {
+            return Err("业务数据路径不能包含 NUL 字符".to_owned());
+        }
+        if path.chars().count() > crate::settings::MAX_PATH_CHARS {
+            return Err(format!(
+                "业务数据路径最长 {} 个字符",
+                crate::settings::MAX_PATH_CHARS
+            ));
+        }
+        if !std::path::Path::new(path).is_absolute() {
+            return Err("业务数据路径必须是绝对路径".to_owned());
+        }
+        Ok(path.to_owned())
+    }
+
     /// Cancel: discard the draft and close the window.
     fn cancel(&mut self) {
         self.open = false;
@@ -499,6 +552,9 @@ impl Panel {
         let mut clear_preview_cache = false;
         let mut confirm_clear: Option<ClearKind> = None;
         let mut cancel_clear = false;
+        let mut backup_action = false;
+        let mut restore_action = false;
+        let mut cancel_restore = false;
         let mut test_terminal = false;
         let mut probe_backend = false;
         let mut export_diagnostics = false;
@@ -983,6 +1039,76 @@ impl Panel {
                 super::views::hint_label(ui, tr(crate::i18n::Text::NotesWarning), true);
                 super::views::hint_label(ui, tr(crate::i18n::Text::PreviewWarning), true);
                 ui.separator();
+                let business_backup = self.business_backup_supported();
+                if !business_backup {
+                    super::views::hint_label(
+                        ui,
+                        "备份/恢复需要后台已连接且支持 business-backup。",
+                        false,
+                    );
+                }
+                ui.label(tr(crate::i18n::Text::BusinessBackupPath));
+                let backup_response = ui.add(
+                    egui::TextEdit::singleline(&mut self.backup_input)
+                        .hint_text("D:\\backups\\business.db")
+                        .desired_width(430.0),
+                );
+                if backup_response.lost_focus()
+                    && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                    && business_backup
+                {
+                    backup_action = true;
+                }
+                if ui
+                    .add_enabled(
+                        business_backup,
+                        egui::Button::new(tr(crate::i18n::Text::BusinessBackup)),
+                    )
+                    .clicked()
+                {
+                    backup_action = true;
+                }
+                ui.label(tr(crate::i18n::Text::BusinessRestorePath));
+                let restore_response = ui.add(
+                    egui::TextEdit::singleline(&mut self.restore_input)
+                        .hint_text("D:\\backups\\business.db")
+                        .desired_width(430.0),
+                );
+                if restore_response.changed() {
+                    self.confirm_restore = false;
+                }
+                if restore_response.lost_focus()
+                    && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                    && business_backup
+                    && self.confirm_restore
+                {
+                    restore_action = true;
+                }
+                if self.confirm_restore {
+                    if ui
+                        .add_enabled(
+                            business_backup,
+                            egui::Button::new(tr(crate::i18n::Text::BusinessRestoreConfirm)),
+                        )
+                        .clicked()
+                    {
+                        restore_action = true;
+                    }
+                    if ui.button(tr(crate::i18n::Text::Cancel)).clicked() {
+                        cancel_restore = true;
+                    }
+                } else if ui
+                    .add_enabled(
+                        business_backup,
+                        egui::Button::new(tr(crate::i18n::Text::BusinessRestore)),
+                    )
+                    .clicked()
+                {
+                    restore_action = true;
+                    self.confirm_restore = true;
+                }
+                super::views::hint_label(ui, tr(crate::i18n::Text::BusinessBackupHint), true);
+                ui.separator();
                 ui.label(tr(crate::i18n::Text::Appearance));
                 for choice in crate::theme::ThemeChoice::ALL {
                     let label = tr(match choice {
@@ -1067,6 +1193,22 @@ impl Panel {
         }
         if clear_preview_cache {
             self.post_cmd(Cmd::ClearPreviewCache);
+        }
+        if backup_action {
+            match self.validated_business_path(&self.backup_input, BusinessPathKind::Backup) {
+                Ok(path) => self.post_cmd(Cmd::BackupBusiness { path }),
+                Err(message) => self.set_settings_note(message),
+            }
+        }
+        if restore_action {
+            match self.validated_business_path(&self.restore_input, BusinessPathKind::Restore) {
+                Ok(path) => self.post_cmd(Cmd::RestoreBusiness { path }),
+                Err(message) => self.set_settings_note(message),
+            }
+            self.confirm_restore = false;
+        }
+        if cancel_restore {
+            self.confirm_restore = false;
         }
         if let Some(kind) = confirm_clear {
             self.post_cmd(match kind {
@@ -1640,6 +1782,44 @@ mod tests {
             panel.exclude_note,
             format!("排除路径最长 {} 个字符", crate::settings::MAX_PATH_CHARS)
         );
+    }
+
+    #[test]
+    fn business_path_validation_rejects_empty_relative_and_oversized_paths() {
+        let (panel, _rx) = panel_and_rx();
+        let oversized = format!("d:/{}", "x".repeat(crate::settings::MAX_PATH_CHARS));
+        assert!(
+            panel
+                .validated_business_path(" ", BusinessPathKind::Backup)
+                .is_err()
+        );
+        assert!(
+            panel
+                .validated_business_path("backups/business.db", BusinessPathKind::Restore)
+                .is_err()
+        );
+        assert!(
+            panel
+                .validated_business_path(&oversized, BusinessPathKind::Backup)
+                .is_err()
+        );
+        assert_eq!(
+            panel
+                .validated_business_path(" d:/backups/business.db ", BusinessPathKind::Restore)
+                .unwrap(),
+            "d:/backups/business.db"
+        );
+    }
+
+    #[test]
+    fn business_backup_requires_connected_capability() {
+        let (mut panel, _rx) = panel_and_rx();
+        panel.backend_down = true;
+        assert!(!panel.business_backup_supported());
+        panel.daemon_capabilities = vec!["business-backup".to_owned()];
+        assert!(!panel.business_backup_supported());
+        panel.backend_down = false;
+        assert!(panel.business_backup_supported());
     }
 
     #[test]
