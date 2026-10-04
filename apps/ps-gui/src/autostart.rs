@@ -8,6 +8,8 @@ pub enum AutoStartError {
     Unsupported,
     Executable,
     Registry(u32),
+    #[cfg_attr(windows, expect(dead_code))]
+    Io(String),
 }
 
 impl fmt::Display for AutoStartError {
@@ -16,9 +18,17 @@ impl fmt::Display for AutoStartError {
             Self::Unsupported => write!(f, "当前平台暂不支持开机启动"),
             Self::Executable => write!(f, "无法确定 GUI 程序路径"),
             Self::Registry(status) => write!(f, "注册表操作失败 ({status})"),
+            Self::Io(message) => write!(f, "开机启动文件操作失败 ({message})"),
         }
     }
 }
+
+#[cfg(not(windows))]
+const MACOS_LAUNCH_AGENT: &str = "com.personalsearch.gui.plist";
+#[cfg(not(windows))]
+const LINUX_DESKTOP_ENTRY: &str = "personal-search-gui.desktop";
+#[cfg(not(windows))]
+const MAX_REGISTRATION_BYTES: u64 = 4096;
 
 impl std::error::Error for AutoStartError {}
 
@@ -27,7 +37,7 @@ pub fn status() -> Result<bool, AutoStartError> {
     #[cfg(windows)]
     return windows_status();
     #[cfg(not(windows))]
-    Err(AutoStartError::Unsupported)
+    return unix_status();
 }
 
 /// Installs or removes the login-launch registration.
@@ -35,10 +45,133 @@ pub fn set_enabled(enabled: bool) -> Result<(), AutoStartError> {
     #[cfg(windows)]
     return windows_set_enabled(enabled);
     #[cfg(not(windows))]
-    {
-        let _ = enabled;
-        Err(AutoStartError::Unsupported)
+    return unix_set_enabled(enabled);
+}
+
+/// The presenter only offers the control where the OS registration is real.
+pub fn supported() -> bool {
+    cfg!(any(windows, target_os = "macos", target_os = "linux"))
+}
+
+#[cfg(not(windows))]
+fn io_error(error: std::io::Error) -> AutoStartError {
+    AutoStartError::Io(error.to_string())
+}
+
+#[cfg(not(windows))]
+fn home_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+#[cfg(not(windows))]
+fn registration_path() -> Result<std::path::PathBuf, AutoStartError> {
+    let home = home_dir().ok_or(AutoStartError::Executable)?;
+    if cfg!(target_os = "macos") {
+        Ok(home
+            .join("Library")
+            .join("LaunchAgents")
+            .join(MACOS_LAUNCH_AGENT))
+    } else {
+        let config_home = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|value| !value.is_empty())
+            .map(std::path::PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .unwrap_or_else(|| home.join(".config"));
+        Ok(config_home.join("autostart").join(LINUX_DESKTOP_ENTRY))
     }
+}
+
+#[cfg(not(windows))]
+fn exe_path_string(exe: &std::path::Path) -> Result<String, AutoStartError> {
+    exe.to_str()
+        .map(str::to_owned)
+        .ok_or(AutoStartError::Executable)
+}
+
+#[cfg(not(windows))]
+fn registration_contents(path: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+  <dict>
+    <key>Label</key><string>com.personalsearch.gui</string>
+    <key>ProgramArguments</key><array><string>{}</string></array>
+    <key>RunAtLoad</key><true/>
+  </dict>
+</plist>
+"#,
+            xml_escape(path)
+        )
+    } else {
+        format!(
+            "[Desktop Entry]\nType=Application\nName=Personal Search\nExec=\"{}\"\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
+            desktop_exec_escape(path)
+        )
+    }
+}
+
+#[cfg(not(windows))]
+fn xml_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+#[cfg(not(windows))]
+fn desktop_exec_escape(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+#[cfg(not(windows))]
+fn unix_status() -> Result<bool, AutoStartError> {
+    let path = registration_path()?;
+    if !path.exists() {
+        return Ok(false);
+    }
+    let metadata = std::fs::metadata(&path).map_err(io_error)?;
+    if !metadata.is_file() {
+        return Ok(false);
+    }
+    if metadata.len() > MAX_REGISTRATION_BYTES {
+        return Err(AutoStartError::Io(
+            "开机启动注册文件超过大小限制".to_owned(),
+        ));
+    }
+    let contents = std::fs::read_to_string(&path).map_err(io_error)?;
+    let exe = std::env::current_exe().map_err(|_| AutoStartError::Executable)?;
+    let expected = registration_contents(&exe_path_string(&exe)?);
+    Ok(contents.contains(&expected))
+}
+
+#[cfg(not(windows))]
+fn unix_set_enabled(enabled: bool) -> Result<(), AutoStartError> {
+    let path = registration_path()?;
+    if !enabled {
+        if path.exists() {
+            std::fs::remove_file(&path).map_err(io_error)?;
+        }
+        return Ok(());
+    }
+
+    let exe = std::env::current_exe().map_err(|_| AutoStartError::Executable)?;
+    let contents = registration_contents(&exe_path_string(&exe)?);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(io_error)?;
+    }
+    let temporary = path
+        .file_name()
+        .map(|name| path.with_file_name(format!("{}.tmp", name.to_string_lossy())))
+        .ok_or(AutoStartError::Executable)?;
+    std::fs::write(&temporary, contents).map_err(io_error)?;
+    std::fs::rename(&temporary, &path).map_err(io_error)?;
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -242,6 +375,25 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(not(windows))]
+    fn unix_registration_uses_the_platform_entry_format() {
+        let path = "/tmp/Personal Search";
+        let contents = registration_contents(path);
+        if cfg!(target_os = "macos") {
+            assert!(contents.contains("<string>/tmp/Personal Search</string>"));
+        } else {
+            assert!(contents.contains(r#"Exec="/tmp/Personal Search""#));
+        }
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn unix_registration_escapes_executable_paths() {
+        assert_eq!(xml_escape(r#"a<>&"'b"#), "a&lt;&gt;&amp;&quot;&apos;b");
+        assert_eq!(desktop_exec_escape(r#"a\"b"#), r#"a\\"b"#);
+    }
+
+    #[test]
     fn platform_adapter_reports_a_bounded_status() {
         #[cfg(windows)]
         {
@@ -254,8 +406,8 @@ mod tests {
         }
         #[cfg(not(windows))]
         {
-            assert_eq!(status(), Err(AutoStartError::Unsupported));
-            assert_eq!(set_enabled(true), Err(AutoStartError::Unsupported));
+            assert!(status().is_ok());
+            assert!(supported());
         }
     }
 

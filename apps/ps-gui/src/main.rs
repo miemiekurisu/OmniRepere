@@ -5864,7 +5864,7 @@ impl App {
             ipc_endpoint: self.ipc_endpoint.clone(),
             daemon_capabilities: self.daemon_capabilities.clone(),
             model_status: self.model_status.clone(),
-            autostart_supported: cfg!(windows),
+            autostart_supported: autostart::supported(),
             autostart_active: self.autostart_active,
             tray_supported: self.tray.is_some(),
         }
@@ -6019,7 +6019,7 @@ impl App {
                 settings_panel::Cmd::ResetAll => {
                     let mut autostart_was_active = false;
                     match autostart::status() {
-                        Ok(active) if cfg!(windows) => autostart_was_active = active,
+                        Ok(active) if autostart::supported() => autostart_was_active = active,
                         Ok(_) => {}
                         Err(err) => {
                             self.set_settings_note(format!("读取开机启动状态失败: {err}"));
