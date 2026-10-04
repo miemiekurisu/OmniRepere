@@ -435,7 +435,7 @@ pub fn terminal_available(pref: &crate::settings::TerminalPref) -> bool {
 
     match pref {
         TerminalPref::SystemDefault => true,
-        TerminalPref::WindowsTerminal => executable_on_path("wt.exe"),
+        TerminalPref::WindowsTerminal => cfg!(windows) && executable_on_path("wt.exe"),
         TerminalPref::Custom(raw) => {
             let Some((program, _args)) = split_command_line(raw) else {
                 return false;
@@ -447,6 +447,29 @@ pub fn terminal_available(pref: &crate::settings::TerminalPref) -> bool {
                 executable_on_path(&program)
             }
         }
+    }
+}
+
+#[must_use]
+pub fn terminal_command_suggestions() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        vec![
+            "pwsh.exe".to_owned(),
+            "powershell.exe".to_owned(),
+            "cmd.exe".to_owned(),
+        ]
+    }
+    #[cfg(not(windows))]
+    {
+        known_terminals()
+            .into_iter()
+            .map(|candidate| {
+                let mut parts = vec![candidate.program.to_owned()];
+                parts.extend(candidate.before_dir.iter().map(|part| (*part).to_owned()));
+                parts.join(" ")
+            })
+            .collect()
     }
 }
 
@@ -1260,5 +1283,25 @@ mod tests {
         std::fs::write(&path, b"").unwrap();
         let custom = TerminalPref::Custom(path.to_string_lossy().into_owned());
         assert!(terminal_available(&custom));
+    }
+
+    #[test]
+    fn terminal_suggestions_are_bounded_platform_commands() {
+        let suggestions = terminal_command_suggestions();
+        assert!(!suggestions.is_empty());
+        assert!(suggestions.len() <= 5);
+        assert!(
+            suggestions
+                .iter()
+                .all(|command| { !command.trim().is_empty() && command.trim() == command })
+        );
+    }
+
+    #[test]
+    fn windows_terminal_is_windows_only() {
+        assert_eq!(
+            terminal_available(&TerminalPref::WindowsTerminal),
+            cfg!(windows) && executable_on_path("wt.exe")
+        );
     }
 }

@@ -926,11 +926,13 @@ impl Panel {
                 let available = crate::shell::terminal_available(&pref);
                 let label = if available {
                     label.to_owned()
+                } else if tag == "custom" {
+                    "自定义命令（当前命令不可用）".to_owned()
                 } else {
                     format!("{label}（未检测到）")
                 };
                 let choice = ui.add_enabled(
-                    available,
+                    tag == "custom" || available,
                     egui::Button::selectable(selected, label),
                 );
                 if choice.clicked() {
@@ -945,10 +947,22 @@ impl Panel {
                 {
                     self.draft.terminal = crate::settings::TerminalPref::Custom(cmd);
                 }
+                ui.horizontal(|ui| {
+                    ui.label("常用：");
+                    for suggestion in crate::shell::terminal_command_suggestions() {
+                        if crate::shell::terminal_available(&crate::settings::TerminalPref::Custom(
+                            suggestion.clone(),
+                        )) && ui.small_button(&suggestion).clicked()
+                        {
+                            self.draft.terminal = crate::settings::TerminalPref::Custom(suggestion);
+                        }
+                    }
+                });
             }
             self.draft.terminal =
                 crate::settings::TerminalPref::from_parts(&kind, self.draft.terminal.command());
-            if ui.button("测试终端").clicked() {
+            let terminal_testable = crate::shell::terminal_available(&self.draft.terminal);
+            if ui.add_enabled(terminal_testable, egui::Button::new("测试终端")).clicked() {
                 test_terminal = true;
             }
             let custom_blank = self.draft.terminal.kind_tag() == "custom"
