@@ -13,9 +13,8 @@
 //! - the path handed back by a third-party shell extension is length-bounded at
 //!   the FFI boundary before it becomes a `PathBuf`.
 //!
-//! SS26 wants the same picker on macOS/Linux; those platforms currently report
-//! `Unsupported` and Settings keeps the plain text entry. Recorded as the
-//! platform gap in FRAMEWORK_NOTES.md.
+//! SS26 wants the same picker on macOS/Linux; outside Windows this uses the
+//! maintained `rfd` adapter with the XDG Desktop Portal backend.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -71,7 +70,7 @@ impl Purpose {
 pub enum PickerError {
     /// A dialog is already up: single-flight bound, try again after it closes.
     Busy,
-    /// No native picker here; the caller keeps the text entry (SS26 gap).
+    /// No native picker on the current platform; the caller keeps text entry.
     Unsupported,
     /// The dialog or its worker refused to start.
     Unavailable(String),
@@ -119,9 +118,9 @@ impl Picker {
         Self::default()
     }
 
-    /// Capability bit for the UI (SS80): only Windows has the native picker.
+    /// Capability bit for the UI (SS80).
     pub const fn supported() -> bool {
-        cfg!(windows)
+        cfg!(any(windows, target_os = "macos", target_os = "linux"))
     }
 
     /// True while a dialog is up.
@@ -262,11 +261,25 @@ pub fn leaf_label(path: &Path) -> String {
 // The dialog itself: only the FFI boundary is platform-specific.
 // ---------------------------------------------------------------------------
 
-/// Runs the native picker on the caller's (worker) thread. Non-Windows has no
-/// equivalent public interface (SS26/SS80), so it reports the capability gap.
+/// Runs the native picker on the caller's (worker) thread. On macOS and Linux,
+/// `rfd` adapts the system picker to the same single-flight state machine.
 #[cfg(not(windows))]
-fn run_dialog(_purpose: Purpose) -> Result<Option<PathBuf>, String> {
-    Err("no native folder picker on this platform".to_owned())
+fn run_dialog(purpose: Purpose) -> Result<Option<PathBuf>, String> {
+    rfd::FileDialog::new()
+        .set_title(purpose.title())
+        .set_can_create_directories(true)
+        .pick_folder()
+        .map(|path| {
+            if path.is_absolute() {
+                Ok(Some(path))
+            } else {
+                Err(format!(
+                    "the dialog returned a relative path: {}",
+                    path.display()
+                ))
+            }
+        })
+        .unwrap_or(Ok(None))
 }
 
 #[cfg(windows)]

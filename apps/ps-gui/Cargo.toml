@@ -33,6 +33,9 @@ softbuffer.workspace = true
 # deliberately keeps its smaller Win32 pump; Wayland intentionally surfaces
 # registration failure instead of pretending X11 hooks are available.
 global-hotkey = "0.8.0"
+# Native macOS NSOpenPanel and Linux XDG Desktop Portal folder dialogs.
+# MIT, maintained, and used only outside Windows' existing IFileOpenDialog.
+rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }
 
 [target.'cfg(windows)'.dependencies]
 # OLE DoDragDrop drag-out of file results to Explorer/desktop (doc §22).
