@@ -97,29 +97,36 @@ impl PanelState {
 /// behavior and keeping the filtered list short.
 #[must_use]
 pub fn rows(kind: &str, has_evidence: bool, has_mtime: bool, windows: bool) -> Vec<ActionRow> {
-    if kind != "file" {
-        return Vec::new();
-    }
-    let ids = [
-        ActionId::Open,
-        ActionId::OpenWith,
-        ActionId::Reveal,
-        ActionId::QuickLook,
-        ActionId::CopyPath,
-        ActionId::CopyName,
-        ActionId::CopyMatch,
-        ActionId::CopyFile,
-        ActionId::Buffer,
-        ActionId::Favorite,
-        ActionId::Tag,
-        ActionId::Collection,
-        ActionId::Similar,
-        ActionId::SearchFolder,
-        ActionId::SearchSameDate,
-        ActionId::Related,
-        ActionId::Exclude,
-    ];
-    ids.into_iter()
+    let ids: &[ActionId] = match kind {
+        "file" => &[
+            ActionId::Open,
+            ActionId::OpenWith,
+            ActionId::Reveal,
+            ActionId::QuickLook,
+            ActionId::CopyPath,
+            ActionId::CopyName,
+            ActionId::CopyMatch,
+            ActionId::CopyFile,
+            ActionId::Buffer,
+            ActionId::Favorite,
+            ActionId::Tag,
+            ActionId::Collection,
+            ActionId::Similar,
+            ActionId::SearchFolder,
+            ActionId::SearchSameDate,
+            ActionId::Related,
+            ActionId::Exclude,
+        ],
+        "note" | "bookmark" | "collection" | "schedule" | "setting" => &[
+            ActionId::Open,
+            ActionId::CopyName,
+            ActionId::CopyMatch,
+            ActionId::Favorite,
+        ],
+        _ => &[],
+    };
+    ids.iter()
+        .copied()
         .filter(|id| match id {
             ActionId::OpenWith | ActionId::CopyFile => windows,
             ActionId::CopyMatch => has_evidence,
@@ -186,6 +193,31 @@ mod tests {
     #[test]
     fn empty_kind_has_no_actions() {
         assert!(rows("", true, true, cfg!(windows)).is_empty());
+    }
+
+    #[test]
+    fn business_objects_only_expose_safe_general_actions() {
+        let note = rows("note", true, false, true);
+        assert_eq!(
+            note,
+            vec![
+                row(ActionId::Open),
+                row(ActionId::CopyName),
+                row(ActionId::CopyMatch),
+                row(ActionId::Favorite),
+            ]
+        );
+        for kind in ["bookmark", "collection", "schedule", "setting"] {
+            let actions = rows(kind, false, true, false);
+            assert_eq!(
+                actions,
+                vec![
+                    row(ActionId::Open),
+                    row(ActionId::CopyName),
+                    row(ActionId::Favorite),
+                ]
+            );
+        }
     }
 
     #[test]

@@ -4448,6 +4448,26 @@ impl App {
             self.reveal_selected();
             return;
         }
+        if hit.kind == "bookmark" {
+            let path = PathBuf::from(&hit.path);
+            match shell::open_at(&path, None) {
+                Ok(()) => self.status_text = format!("已打开: {}", hit.name),
+                Err(e) => self.error_line = Some(format!("打开失败: {e}")),
+            }
+            return;
+        }
+        if hit.kind == "note" && hit.path.starts_with("notes://") {
+            self.inspector_tab = InspectorTab::Preview;
+            self.quick_look = true;
+            self.status_text = format!("已打开预览: {}", hit.name);
+            return;
+        }
+        if matches!(hit.kind.as_str(), "collection" | "schedule" | "setting") {
+            self.inspector_tab = InspectorTab::Preview;
+            self.quick_look = true;
+            self.status_text = format!("已打开预览: {}", hit.name);
+            return;
+        }
         let path = PathBuf::from(&hit.path);
         // doc §40.3: a timed video hit opens straight at its best-match
         // timestamp when the default player supports seeking.
@@ -5087,6 +5107,7 @@ impl App {
     /// the Inspector pin button so the Action Panel and the Inspector share
     /// the same favorite source of truth.
     fn toggle_favorite_selected(&mut self) {
+        self.recompute_preview();
         if let Some(item) = &self.preview_item {
             let pinned = self.recent.is_pinned(&item.path);
             if pinned {
