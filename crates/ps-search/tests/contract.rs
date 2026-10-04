@@ -49,6 +49,7 @@ fn request(query: &str, top_k: usize) -> LexicalRequest {
         filter_expr: None,
         filters: Vec::new(),
         and_terms: false,
+        ..Default::default()
     }
 }
 
@@ -232,6 +233,81 @@ fn and_terms_recall_and_phrase_ladder<B: SearchBackend>(
     assert!(rank2 < rank1, "phrase must outrank AND-only, got {names:?}");
 }
 
+/// A.5.3 is configurable rather than a frozen magic constant: zero removes the
+/// phrase ladder, while a larger value strengthens it. Recall is intentionally
+/// unchanged so only ranking policy moves.
+fn and_terms_phrase_boost_is_configurable<B: SearchBackend>(
+    open: fn(&Path) -> Result<B, LexicalError>,
+) {
+    let backend = open(&unique_test_dir("s-andterms-knob")).unwrap();
+    backend
+        .apply_batch(&[
+            IndexOp::Upsert(doc(
+                1,
+                &[(LexicalField::Name, "annual quarterly report.txt".into())],
+            )),
+            IndexOp::Upsert(doc(2, &[(LexicalField::Name, "annual report.txt".into())])),
+        ])
+        .unwrap();
+    let mut req = request("annual report", 10);
+    req.and_terms = true;
+    req.and_terms_phrase_boost = 0.0;
+    let hits = backend.search(&req).unwrap().hits;
+    assert_eq!(hits.len(), 2, "knobs must not change AND recall");
+    let score = |id: u64| {
+        hits.iter()
+            .find(|hit| hit.object_id.0 == id)
+            .map(|hit| hit.score)
+            .unwrap()
+    };
+    let low_ladder = score(2) - score(1);
+
+    req.and_terms_phrase_boost = 10.0;
+    let hits = backend.search(&req).unwrap().hits;
+    let names: Vec<u64> = hits.iter().map(|h| h.object_id.0).collect();
+    assert!(
+        names.iter().position(|id| *id == 2) < names.iter().position(|id| *id == 1),
+        "higher phrase boost must restore the ladder: {names:?}"
+    );
+    let score = |id: u64| {
+        hits.iter()
+            .find(|hit| hit.object_id.0 == id)
+            .map(|hit| hit.score)
+            .unwrap()
+    };
+    assert!(
+        score(2) - score(1) > low_ladder + f64::EPSILON,
+        "phrase boost must increase the contiguous/non-contiguous score gap"
+    );
+}
+
+/// A.5.4 is configurable rather than a frozen magic constant. The required
+/// unigram phrase still fixes recall; a matching query bigram can move the
+/// matching doc above one whose bigram evidence is smaller.
+fn cjk_bigram_bonus_is_configurable<B: SearchBackend>(open: fn(&Path) -> Result<B, LexicalError>) {
+    let backend = open(&unique_test_dir("s-cjkbigram-knob")).unwrap();
+    backend
+        .apply_batch(&[IndexOp::Upsert(doc(
+            40,
+            &[(LexicalField::Body, "北京大学图书馆".into())],
+        ))])
+        .unwrap();
+    let mut req = request("大学图书馆", 10);
+    req.cjk_bigram_bonus = 0.0;
+    let zero = backend.search(&req).unwrap();
+    assert_eq!(zero.hits.len(), 1, "required phrase must still recall");
+    req.cjk_bigram_bonus = 10.0;
+    let high = backend.search(&req).unwrap();
+    assert_eq!(high.hits.len(), 1);
+    assert_eq!(zero.hits[0].object_id, high.hits[0].object_id);
+    assert!(
+        high.hits[0].score > zero.hits[0].score + f64::EPSILON,
+        "higher bigram bonus must increase score: {} -> {}",
+        zero.hits[0].score,
+        high.hits[0].score
+    );
+}
+
 fn chinese_terms_hit<B: SearchBackend>(open: fn(&Path) -> Result<B, LexicalError>) {
     let backend = open(&unique_test_dir("s-chinese")).unwrap();
     backend
@@ -279,6 +355,7 @@ fn field_boost_orders_results<B: SearchBackend>(open: fn(&Path) -> Result<B, Lex
         filter_expr: None,
         filters: Vec::new(),
         and_terms: false,
+        ..Default::default()
     };
     let result = backend.search(&req).unwrap();
     assert_eq!(result.hits.len(), 2);
@@ -313,6 +390,7 @@ fn filters_cut_candidates<B: SearchBackend>(open: fn(&Path) -> Result<B, Lexical
         filter_expr: None,
         filters: vec![FieldFilter::exact(LexicalField::Extension, "png")],
         and_terms: false,
+        ..Default::default()
     };
     let result = backend.search(&req).unwrap();
     assert_eq!(result.hits.len(), 1);
@@ -361,6 +439,7 @@ fn directory_prefix_filter_contract<B: SearchBackend>(open: fn(&Path) -> Result<
         filter_expr: None,
         filters: vec![FieldFilter::path_prefix("D:/Pictures/上海野生动物园")],
         and_terms: false,
+        ..Default::default()
     };
     let result = backend.search(&base).unwrap();
     assert_eq!(
@@ -823,6 +902,11 @@ macro_rules! contract_suite {
             }
 
             #[test]
+            fn and_terms_phrase_boost_is_configurable() {
+                super::and_terms_phrase_boost_is_configurable::<$backend>(<$backend>::open);
+            }
+
+            #[test]
             fn chinese_terms_hit() {
                 super::chinese_terms_hit::<$backend>(<$backend>::open);
             }
@@ -830,6 +914,11 @@ macro_rules! contract_suite {
             #[test]
             fn cjk_bigram_precision() {
                 super::cjk_bigram_precision::<$backend>(<$backend>::open);
+            }
+
+            #[test]
+            fn cjk_bigram_bonus_is_configurable() {
+                super::cjk_bigram_bonus_is_configurable::<$backend>(<$backend>::open);
             }
 
             #[test]

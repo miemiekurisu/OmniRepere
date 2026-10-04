@@ -3280,6 +3280,8 @@ impl Engine {
             // request but routes through `execute_fuzzy`, which never
             // reads the flag, so its §37.3 fallback semantics are intact.
             and_terms: true,
+            and_terms_phrase_boost: self.ranking.and_terms_phrase_boost,
+            cjk_bigram_bonus: self.ranking.cjk_bigram_bonus,
         };
         let content_request = LexicalRequest {
             query: query.to_owned(),
@@ -3288,6 +3290,8 @@ impl Engine {
             filter_expr: filter_expr.cloned(),
             filters: filters.to_vec(),
             and_terms: true,
+            and_terms_phrase_boost: self.ranking.and_terms_phrase_boost,
+            cjk_bigram_bonus: self.ranking.cjk_bigram_bonus,
         };
         // §38.2: EVERY channel draws a SearchThreadBudget token on the pool
         // worker it will run on (a blocked acquire occupies one bounded pool

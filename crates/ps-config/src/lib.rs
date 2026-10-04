@@ -138,6 +138,10 @@ pub struct SearchConfig {
     /// the concept lever; a static Body boost would double-apply it.
     pub content_name_boost: f64,
     pub content_ocr_boost: f64,
+    /// AND-of-terms contiguous phrase boost multiplier (doc A.5.3).
+    pub and_terms_phrase_boost: f64,
+    /// CJK overlapping-bigram precision bonus (doc A.5.4).
+    pub cjk_bigram_bonus: f64,
     /// Fetch-window multiplier used before parent/content folding.
     pub fold_fetch_multiplier: usize,
 }
@@ -152,6 +156,8 @@ impl Default for SearchConfig {
             object_path_boost: 2.0,
             content_name_boost: 1.0,
             content_ocr_boost: 1.0,
+            and_terms_phrase_boost: 2.0,
+            cjk_bigram_bonus: 0.5,
             fold_fetch_multiplier: 4,
         }
     }
@@ -262,6 +268,8 @@ struct FileSearch {
     object_path_boost: Option<f64>,
     content_name_boost: Option<f64>,
     content_ocr_boost: Option<f64>,
+    and_terms_phrase_boost: Option<f64>,
+    cjk_bigram_bonus: Option<f64>,
     fold_fetch_multiplier: Option<u64>,
 }
 
@@ -341,6 +349,15 @@ impl Config {
         }
         if let Some(boost) = file.content_ocr_boost.filter(|value| value.is_finite()) {
             cfg.content_ocr_boost = boost.clamp(MIN_FIELD_BOOST, MAX_FIELD_BOOST);
+        }
+        if let Some(boost) = file
+            .and_terms_phrase_boost
+            .filter(|value| value.is_finite())
+        {
+            cfg.and_terms_phrase_boost = boost.clamp(MIN_FIELD_BOOST, MAX_FIELD_BOOST);
+        }
+        if let Some(boost) = file.cjk_bigram_bonus.filter(|value| value.is_finite()) {
+            cfg.cjk_bigram_bonus = boost.clamp(MIN_FIELD_BOOST, MAX_FIELD_BOOST);
         }
         let fold_fetch_multiplier = file
             .fold_fetch_multiplier
@@ -456,6 +473,7 @@ mod tests {
              clip_min_similarity = 0.2\n\
              object_name_boost = 8\nobject_path_boost = 3\n\
              content_name_boost = 2\ncontent_ocr_boost = 1\n\
+             and_terms_phrase_boost = 3\ncjk_bigram_bonus = 0.75\n\
              fold_fetch_multiplier = 6\n",
         )
         .unwrap();
@@ -469,6 +487,8 @@ mod tests {
                 object_path_boost: 3.0,
                 content_name_boost: 2.0,
                 content_ocr_boost: 1.0,
+                and_terms_phrase_boost: 3.0,
+                cjk_bigram_bonus: 0.75,
                 fold_fetch_multiplier: 6,
             }
         );
@@ -481,6 +501,7 @@ mod tests {
              clip_min_similarity = -1\n\
              object_name_boost = -1\nobject_path_boost = -1\n\
              content_name_boost = -1\ncontent_ocr_boost = -1\n\
+             and_terms_phrase_boost = -1\ncjk_bigram_bonus = -1\n\
              fold_fetch_multiplier = 0\n",
         )
         .unwrap();
@@ -494,6 +515,8 @@ mod tests {
         assert_eq!(below.search.object_path_boost, MIN_FIELD_BOOST);
         assert_eq!(below.search.content_name_boost, MIN_FIELD_BOOST);
         assert_eq!(below.search.content_ocr_boost, MIN_FIELD_BOOST);
+        assert_eq!(below.search.and_terms_phrase_boost, MIN_FIELD_BOOST);
+        assert_eq!(below.search.cjk_bigram_bonus, MIN_FIELD_BOOST);
         assert_eq!(
             below.search.fold_fetch_multiplier,
             MIN_FOLD_FETCH_MULTIPLIER
@@ -503,6 +526,7 @@ mod tests {
              clip_min_similarity = 2\n\
              object_name_boost = 101\nobject_path_boost = 101\n\
              content_name_boost = 101\ncontent_ocr_boost = 101\n\
+             and_terms_phrase_boost = 101\ncjk_bigram_bonus = 101\n\
              fold_fetch_multiplier = 9\n",
         )
         .unwrap();
@@ -516,6 +540,8 @@ mod tests {
         assert_eq!(above.search.object_path_boost, MAX_FIELD_BOOST);
         assert_eq!(above.search.content_name_boost, MAX_FIELD_BOOST);
         assert_eq!(above.search.content_ocr_boost, MAX_FIELD_BOOST);
+        assert_eq!(above.search.and_terms_phrase_boost, MAX_FIELD_BOOST);
+        assert_eq!(above.search.cjk_bigram_bonus, MAX_FIELD_BOOST);
         assert_eq!(
             above.search.fold_fetch_multiplier,
             MAX_FOLD_FETCH_MULTIPLIER
@@ -528,7 +554,8 @@ mod tests {
             "[search]\nrrf_k = nan\nvector_min_similarity = nan\n\
              clip_min_similarity = nan\n\
              object_name_boost = nan\nobject_path_boost = nan\n\
-             content_name_boost = nan\ncontent_ocr_boost = nan\n",
+             content_name_boost = nan\ncontent_ocr_boost = nan\n\
+             and_terms_phrase_boost = nan\ncjk_bigram_bonus = nan\n",
         )
         .unwrap();
         assert_eq!(cfg.search, SearchConfig::default());

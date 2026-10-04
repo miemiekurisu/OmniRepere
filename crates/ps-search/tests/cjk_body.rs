@@ -16,6 +16,7 @@ fn request(query: &str, top_k: usize) -> LexicalRequest {
         filter_expr: None,
         filters: Vec::new(),
         and_terms: false,
+        ..Default::default()
     }
 }
 

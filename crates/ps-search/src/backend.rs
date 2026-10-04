@@ -196,20 +196,27 @@ pub struct LexicalRequest {
     /// phrase/proximity boost on the contiguous window. Off by default;
     /// eval-gated before promotion.
     pub and_terms: bool,
+    /// A.5.3 request ranking multiplier for a contiguous phrase after a
+    /// term-AND match. Configured by the engine ranking profile.
+    pub and_terms_phrase_boost: f64,
+    /// A.5.4 request ranking bonus for each matching CJK query bigram.
+    pub cjk_bigram_bonus: f64,
 }
 
-/// A.5.3 phrase/proximity boost folded into the AND-of-terms clause: a
-/// contiguous-token match is boosted above the bare term-AND floor, giving
-/// the precision ladder the binary phrase previously lacked. Single
-/// tunable constant, shared by both backends (doc 附录 A.5.3).
-pub(crate) const AND_TERMS_PHRASE_BOOST: f64 = 2.0;
-
-/// A.5.4 combined-CJK-bigram precision bonus: a multi-character CJK query
-/// that misses the contiguous phrase still ranks above a CJK doc sharing no
-/// bigram, scaled by how many query bigrams the doc contains. Mirrored in both
-/// backends (tantivy: bigram `Should` clauses; memory: proportional bonus) so
-/// ranking direction agrees without changing match/no-match (doc 附录 A.5.4).
-pub(crate) const CJK_BIGRAM_BONUS: f64 = 0.5;
+impl Default for LexicalRequest {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            top_k: 0,
+            boosts: HashMap::new(),
+            filter_expr: None,
+            filters: Vec::new(),
+            and_terms: false,
+            and_terms_phrase_boost: 2.0,
+            cjk_bigram_bonus: 0.5,
+        }
+    }
+}
 
 /// §37.3 fuzzy fallback is keyboard-typo tolerance, so only ASCII word
 /// tokens are eligible. `tokenize` emits one token per CJK character, and
@@ -526,6 +533,7 @@ mod tests {
             filter_expr: None,
             filters: Vec::new(),
             and_terms: false,
+            ..Default::default()
         };
         assert!(request.validate().is_ok());
 
@@ -600,6 +608,7 @@ mod tests {
             filter_expr: None,
             filters: Vec::new(),
             and_terms: false,
+            ..Default::default()
         };
 
         let exact = DefaultFuzzyBackend.search(&request).unwrap();

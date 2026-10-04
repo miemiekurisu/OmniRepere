@@ -4715,6 +4715,7 @@ mod tests {
                 filter_expr: None,
                 filters: Vec::new(),
                 and_terms: false,
+                ..Default::default()
             })
             .expect("object search")
             .hits;
@@ -4728,6 +4729,7 @@ mod tests {
                 filter_expr: None,
                 filters: Vec::new(),
                 and_terms: false,
+                ..Default::default()
             })
             .expect("content search")
             .hits;
@@ -4868,6 +4870,7 @@ mod tests {
             filter_expr: None,
             filters: Vec::new(),
             and_terms: false,
+            ..Default::default()
         };
         indexer
             .object_backend
@@ -4884,6 +4887,7 @@ mod tests {
             filter_expr: None,
             filters: Vec::new(),
             and_terms: false,
+            ..Default::default()
         };
         indexer
             .content_backend
@@ -5422,6 +5426,7 @@ mod tests {
             filter_expr: None,
             filters: Vec::new(),
             and_terms: false,
+            ..Default::default()
         };
         let hit = &indexer.content_backend.search(&request).unwrap().hits[0];
         assert_eq!(hit.parent, Some(ObjectId(obj_id)));
@@ -7055,6 +7060,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
                 filter_expr: None,
                 filters: Vec::new(),
                 and_terms: false,
+                ..Default::default()
             })
             .expect("content search")
             .hits;
@@ -9094,6 +9100,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
                 filter_expr: None,
                 filters: Vec::new(),
                 and_terms: false,
+                ..Default::default()
             })
             .expect("object search");
         hits.hits
@@ -9355,6 +9362,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
                 filter_expr: None,
                 filters: Vec::new(),
                 and_terms: false,
+                ..Default::default()
             })
             .expect("content search");
         assert!(
@@ -9379,6 +9387,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
                     "1",
                 )],
                 and_terms: false,
+                ..Default::default()
             })
             .expect("object source search");
         assert!(
@@ -9472,6 +9481,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
                     "1",
                 )],
                 and_terms: false,
+                ..Default::default()
             })
             .expect("object source search");
         assert!(source_hits.hits.is_empty(), "{source_hits:?}");
@@ -9976,6 +9986,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
                     filter_expr: None,
                     filters: Vec::new(),
                     and_terms: false,
+                    ..Default::default()
                 };
                 indexer
                     .content_backend

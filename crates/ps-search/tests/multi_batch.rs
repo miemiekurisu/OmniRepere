@@ -56,6 +56,7 @@ fn tantivy_ram_sustained_batches_all_searchable() {
             filter_expr: None,
             filters: Vec::new(),
             and_terms: false,
+            ..Default::default()
         };
         let res = backend.search(&req).expect("search");
         assert!(

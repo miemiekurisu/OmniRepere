@@ -178,6 +178,7 @@ mod tests {
             filter_expr: None,
             filters: Vec::new(),
             and_terms: false,
+            ..Default::default()
         }
     }
 

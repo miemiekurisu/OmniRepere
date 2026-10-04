@@ -24,8 +24,8 @@ use tantivy::collector::TopDocs;
 use tantivy::index::{SegmentId as TantivySegmentId, SegmentMeta};
 use tantivy::indexer::{LogMergePolicy, MergeCandidate, MergePolicy, NoMergePolicy};
 use tantivy::query::{
-    AllQuery, BooleanQuery, BoostQuery, FuzzyTermQuery, Occur, PhraseQuery, Query, RangeQuery,
-    TermQuery,
+    AllQuery, BooleanQuery, BoostQuery, ConstScoreQuery, FuzzyTermQuery, Occur, PhraseQuery, Query,
+    RangeQuery, TermQuery,
 };
 use tantivy::schema::{
     IndexRecordOption, NumericOptions, Schema, SchemaBuilder, TextFieldIndexing, TextOptions,
@@ -37,10 +37,9 @@ use tantivy::tokenizer::{
 use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, Term};
 
 use crate::backend::{
-    AND_TERMS_PHRASE_BOOST, CJK_BIGRAM_BONUS, CommitToken, CompactBudget, FieldFilter, FilterExpr,
-    IndexOp, LexicalError, LexicalField, LexicalHit, LexicalRequest, LexicalResult, LexicalTopK,
-    MAX_BATCH_OPS, MAX_TOP_K, SearchBackend, SearchDoc, SearchStats, fuzzy_eligible,
-    normalize_raw_path,
+    CommitToken, CompactBudget, FieldFilter, FilterExpr, IndexOp, LexicalError, LexicalField,
+    LexicalHit, LexicalRequest, LexicalResult, LexicalTopK, MAX_BATCH_OPS, MAX_TOP_K,
+    SearchBackend, SearchDoc, SearchStats, fuzzy_eligible, normalize_raw_path,
 };
 use crate::memory_backend::{MIN_NGRAM, query_bigrams, tokenize};
 use crate::merge_meter::MergeRun;
@@ -817,7 +816,7 @@ fn field_clause(
                         Occur::Should,
                         Box::new(BoostQuery::new(
                             phrase_query(word_field, tokens),
-                            AND_TERMS_PHRASE_BOOST as f32,
+                            request.and_terms_phrase_boost as f32,
                         )),
                     ));
                     Box::new(BooleanQuery::new(clauses))
@@ -847,8 +846,8 @@ fn field_clause(
                             clauses.push((
                                 Occur::Should,
                                 Box::new(BoostQuery::new(
-                                    term_query(word_field, bg),
-                                    CJK_BIGRAM_BONUS as f32,
+                                    Box::new(ConstScoreQuery::new(term_query(word_field, bg), 1.0)),
+                                    request.cjk_bigram_bonus as f32,
                                 )),
                             ));
                         }
@@ -2122,6 +2121,7 @@ mod schema_guard_tests {
             filter_expr: None,
             filters: Vec::new(),
             and_terms: false,
+            ..Default::default()
         };
         let hits = backend.search(&req).expect("search").hits;
         assert_eq!(hits.len(), 1, "{hits:?}");
@@ -2142,6 +2142,7 @@ mod schema_guard_tests {
                 filter_expr: None,
                 filters: Vec::new(),
                 and_terms: false,
+                ..Default::default()
             })
             .expect("search")
             .hits;
@@ -2182,6 +2183,7 @@ mod schema_guard_tests {
                     filter_expr: None,
                     filters: vec![FieldFilter::exact(source, "1")],
                     and_terms: false,
+                    ..Default::default()
                 })
                 .expect("source-filtered search")
                 .hits;
@@ -3093,6 +3095,7 @@ mod prefix_filter_tests {
             filter_expr: None,
             filters: vec![FieldFilter::path_prefix("D:/Pictures/上海野生动物园")],
             and_terms: false,
+            ..Default::default()
         };
         let err = backend
             .search(&req)
@@ -3143,6 +3146,7 @@ mod prefix_filter_tests {
                 filter_expr: None,
                 filters: vec![FieldFilter::not_path_prefix("D:/root/in")],
                 and_terms: false,
+                ..Default::default()
             })
             .unwrap();
         let mut ids: Vec<u64> = hits.hits.iter().map(|hit| hit.object_id.0).collect();
@@ -3185,6 +3189,7 @@ mod prefix_filter_tests {
             ])),
             filters: Vec::new(),
             and_terms: false,
+            ..Default::default()
         };
         let hits = backend
             .search(&request)

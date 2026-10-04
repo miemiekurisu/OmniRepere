@@ -12,10 +12,7 @@ use super::{
     LexicalTopK, MAX_BATCH_OPS, SearchBackend, SearchDoc, SearchStats,
 };
 use crate::ObjectId;
-use crate::backend::{
-    AND_TERMS_PHRASE_BOOST, CJK_BIGRAM_BONUS, FieldFilter, FilterExpr, LexicalError,
-    fuzzy_eligible, normalize_raw_path,
-};
+use crate::backend::{FieldFilter, FilterExpr, LexicalError, fuzzy_eligible, normalize_raw_path};
 
 pub struct MemoryBackend {
     state: RwLock<State>,
@@ -222,7 +219,7 @@ impl MemoryBackend {
                     matched.push(field);
                     total += self_boost(request, field);
                     if terms.windows(query_tokens.len()).any(|w| w == query_tokens) {
-                        total += self_boost(request, field) * AND_TERMS_PHRASE_BOOST;
+                        total += self_boost(request, field) * request.and_terms_phrase_boost;
                     }
                     continue;
                 }
@@ -268,7 +265,7 @@ impl MemoryBackend {
                         .into_iter()
                         .filter(|g| doc_bigrams.contains(g))
                         .count();
-                    total += self_boost(request, field) * CJK_BIGRAM_BONUS * hits as f64;
+                    total += self_boost(request, field) * request.cjk_bigram_bonus * hits as f64;
                 }
             }
         }
@@ -587,6 +584,7 @@ mod tests {
             filter_expr: None,
             filters: Vec::new(),
             and_terms: false,
+            ..Default::default()
         }
     }
 
@@ -653,6 +651,7 @@ mod tests {
                     filter_expr: None,
                     filters: vec![FieldFilter::exact(source, "1")],
                     and_terms: false,
+                    ..Default::default()
                 })
                 .expect("search source filter");
             assert_eq!(hits.hits.len(), 1, "{source:?}: {hits:?}");
@@ -666,6 +665,7 @@ mod tests {
                 filter_expr: None,
                 filters: Vec::new(),
                 and_terms: false,
+                ..Default::default()
             })
             .expect("query source tag");
         assert!(text_hits.hits.is_empty(), "{text_hits:?}");
@@ -698,6 +698,7 @@ mod tests {
                 filter_expr: None,
                 filters: vec![FieldFilter::not_path_prefix("D:/root/in")],
                 and_terms: false,
+                ..Default::default()
             })
             .expect("not-path-prefix search");
         let mut ids: Vec<u64> = hits.hits.iter().map(|hit| hit.object_id.0).collect();
@@ -740,6 +741,7 @@ mod tests {
             ])),
             filters: Vec::new(),
             and_terms: false,
+            ..Default::default()
         };
         let hits = backend.search(&request).expect("boolean filter search");
         assert_eq!(
