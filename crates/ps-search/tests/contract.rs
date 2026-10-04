@@ -46,6 +46,7 @@ fn request(query: &str, top_k: usize) -> LexicalRequest {
         query: query.to_string(),
         top_k,
         boosts: HashMap::new(),
+        filter_expr: None,
         filters: Vec::new(),
         and_terms: false,
     }
@@ -275,6 +276,7 @@ fn field_boost_orders_results<B: SearchBackend>(open: fn(&Path) -> Result<B, Lex
         query: "report".into(),
         top_k: 10,
         boosts,
+        filter_expr: None,
         filters: Vec::new(),
         and_terms: false,
     };
@@ -308,6 +310,7 @@ fn filters_cut_candidates<B: SearchBackend>(open: fn(&Path) -> Result<B, Lexical
         query: "photo".into(),
         top_k: 10,
         boosts: HashMap::new(),
+        filter_expr: None,
         filters: vec![FieldFilter::exact(LexicalField::Extension, "png")],
         and_terms: false,
     };
@@ -355,6 +358,7 @@ fn directory_prefix_filter_contract<B: SearchBackend>(open: fn(&Path) -> Result<
         query: "1.jpg".into(),
         top_k: 10,
         boosts: HashMap::new(),
+        filter_expr: None,
         filters: vec![FieldFilter::path_prefix("D:/Pictures/上海野生动物园")],
         and_terms: false,
     };

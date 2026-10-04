@@ -53,6 +53,7 @@ fn tantivy_ram_sustained_batches_all_searchable() {
             query: name.clone(),
             top_k: 5,
             boosts: HashMap::new(),
+            filter_expr: None,
             filters: Vec::new(),
             and_terms: false,
         };

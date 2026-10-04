@@ -13,7 +13,8 @@ use super::{
 };
 use crate::ObjectId;
 use crate::backend::{
-    AND_TERMS_PHRASE_BOOST, CJK_BIGRAM_BONUS, LexicalError, fuzzy_eligible, normalize_raw_path,
+    AND_TERMS_PHRASE_BOOST, CJK_BIGRAM_BONUS, FieldFilter, FilterExpr, LexicalError,
+    fuzzy_eligible, normalize_raw_path,
 };
 
 pub struct MemoryBackend {
@@ -134,6 +135,30 @@ fn field_terms(doc: &SearchDoc, field: LexicalField) -> Option<&String> {
     doc.fields.get(&field).filter(|s| !s.is_empty())
 }
 
+fn field_filter_matches(doc: &SearchDoc, filter: &FieldFilter) -> bool {
+    if filter.prefix {
+        let Some(value) = doc.fields.get(&LexicalField::Path) else {
+            return false;
+        };
+        let mut prefix = normalize_raw_path(&filter.value);
+        prefix.push(std::path::MAIN_SEPARATOR);
+        let included = normalize_raw_path(value).starts_with(&prefix);
+        included != filter.negated
+    } else {
+        debug_assert!(!filter.negated, "negation is prefix-only");
+        doc.fields.get(&filter.field) == Some(&filter.value)
+    }
+}
+
+fn filter_expr_matches(doc: &SearchDoc, expression: &FilterExpr) -> bool {
+    match expression {
+        FilterExpr::All(children) => children.iter().all(|child| filter_expr_matches(doc, child)),
+        FilterExpr::Any(children) => children.iter().any(|child| filter_expr_matches(doc, child)),
+        FilterExpr::Not(child) => !filter_expr_matches(doc, child),
+        FilterExpr::Leaf(filter) => field_filter_matches(doc, filter),
+    }
+}
+
 impl MemoryBackend {
     /// Stable display projection for all hit paths.
     fn display(doc: &SearchDoc) -> (String, String) {
@@ -151,23 +176,14 @@ impl MemoryBackend {
     /// Doc matches when: (a) all filters hold, and (b) some indexed field
     /// contains the query as: exact token set, prefix, or CJK substring.
     fn matches(doc: &SearchDoc, request: &LexicalRequest) -> Option<(f64, Vec<LexicalField>)> {
+        if let Some(expression) = &request.filter_expr
+            && !filter_expr_matches(doc, expression)
+        {
+            return None;
+        }
         for filter in &request.filters {
-            if filter.prefix {
-                // doc §17.1 directory-prefix: normalized boundary match over
-                // the stored path (mirrors the tantivy `path_raw` range).
-                let value = doc.fields.get(&LexicalField::Path)?;
-                let mut prefix = normalize_raw_path(&filter.value);
-                prefix.push(std::path::MAIN_SEPARATOR);
-                let included = normalize_raw_path(value).starts_with(&prefix);
-                if included == filter.negated {
-                    return None;
-                }
-            } else {
-                debug_assert!(!filter.negated, "negation is prefix-only");
-                let value = doc.fields.get(&filter.field)?;
-                if value != &filter.value {
-                    return None;
-                }
+            if !field_filter_matches(doc, filter) {
+                return None;
             }
         }
         let query_lower = request.query.to_lowercase();
@@ -568,6 +584,7 @@ mod tests {
             query: query.into(),
             top_k: 10,
             boosts: HashMap::new(),
+            filter_expr: None,
             filters: Vec::new(),
             and_terms: false,
         }
@@ -604,8 +621,6 @@ mod tests {
 
     #[test]
     fn source_tags_are_exact_filters_and_never_match_query_text() {
-        use crate::backend::FieldFilter;
-
         let backend = MemoryBackend::open(Path::new("memory")).expect("memory backend");
         for object_id in 1..=3u64 {
             let mut fields = HashMap::new();
@@ -635,6 +650,7 @@ mod tests {
                     query: "media".to_owned(),
                     top_k: 10,
                     boosts: HashMap::new(),
+                    filter_expr: None,
                     filters: vec![FieldFilter::exact(source, "1")],
                     and_terms: false,
                 })
@@ -647,6 +663,7 @@ mod tests {
                 query: "1".to_owned(),
                 top_k: 10,
                 boosts: HashMap::new(),
+                filter_expr: None,
                 filters: Vec::new(),
                 and_terms: false,
             })
@@ -656,8 +673,6 @@ mod tests {
 
     #[test]
     fn not_path_prefix_excludes_directory_without_sibling_boundary_loss() {
-        use crate::backend::FieldFilter;
-
         let backend = MemoryBackend::open(Path::new("memory")).expect("memory backend");
         for (object_id, path) in [
             (1u64, "D:/root/in/shared.txt"),
@@ -680,6 +695,7 @@ mod tests {
                 query: "shared".to_owned(),
                 top_k: 10,
                 boosts: HashMap::new(),
+                filter_expr: None,
                 filters: vec![FieldFilter::not_path_prefix("D:/root/in")],
                 and_terms: false,
             })
@@ -687,5 +703,51 @@ mod tests {
         let mut ids: Vec<u64> = hits.hits.iter().map(|hit| hit.object_id.0).collect();
         ids.sort_unstable();
         assert_eq!(ids, [2, 3]);
+    }
+
+    #[test]
+    fn filter_expr_all_any_not_matches_reference_semantics() {
+        let backend = MemoryBackend::open(Path::new("memory")).expect("memory backend");
+        for (object_id, extension, path) in [
+            (1u64, "jpg", "D:/root/in/photo.jpg"),
+            (2, "png", "D:/root/in/photo.png"),
+            (3, "png", "D:/root/elsewhere/photo.png"),
+        ] {
+            let mut fields = HashMap::new();
+            fields.insert(LexicalField::Name, "photo".to_owned());
+            fields.insert(LexicalField::Extension, extension.to_owned());
+            fields.insert(LexicalField::Path, path.to_owned());
+            backend
+                .apply_batch(&[IndexOp::Upsert(SearchDoc {
+                    object_id: ObjectId(object_id),
+                    parent_object_id: None,
+                    fields,
+                })])
+                .expect("upsert filter fixture");
+        }
+        let request = LexicalRequest {
+            query: "photo".into(),
+            top_k: 10,
+            boosts: HashMap::new(),
+            filter_expr: Some(FilterExpr::All(vec![
+                FilterExpr::Any(vec![
+                    FilterExpr::leaf(FieldFilter::exact(LexicalField::Extension, "jpg")),
+                    FilterExpr::leaf(FieldFilter::exact(LexicalField::Extension, "png")),
+                ]),
+                FilterExpr::Not(Box::new(FilterExpr::leaf(FieldFilter::path_prefix(
+                    "D:/root/in",
+                )))),
+            ])),
+            filters: Vec::new(),
+            and_terms: false,
+        };
+        let hits = backend.search(&request).expect("boolean filter search");
+        assert_eq!(
+            hits.hits
+                .iter()
+                .map(|hit| hit.object_id.0)
+                .collect::<Vec<_>>(),
+            [3]
+        );
     }
 }

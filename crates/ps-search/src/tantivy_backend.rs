@@ -24,7 +24,8 @@ use tantivy::collector::TopDocs;
 use tantivy::index::{SegmentId as TantivySegmentId, SegmentMeta};
 use tantivy::indexer::{LogMergePolicy, MergeCandidate, MergePolicy, NoMergePolicy};
 use tantivy::query::{
-    BooleanQuery, BoostQuery, FuzzyTermQuery, Occur, PhraseQuery, Query, RangeQuery, TermQuery,
+    AllQuery, BooleanQuery, BoostQuery, FuzzyTermQuery, Occur, PhraseQuery, Query, RangeQuery,
+    TermQuery,
 };
 use tantivy::schema::{
     IndexRecordOption, NumericOptions, Schema, SchemaBuilder, TextFieldIndexing, TextOptions,
@@ -36,8 +37,8 @@ use tantivy::tokenizer::{
 use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, Term};
 
 use crate::backend::{
-    AND_TERMS_PHRASE_BOOST, CJK_BIGRAM_BONUS, CommitToken, CompactBudget, FieldFilter, IndexOp,
-    LexicalError, LexicalField, LexicalHit, LexicalRequest, LexicalResult, LexicalTopK,
+    AND_TERMS_PHRASE_BOOST, CJK_BIGRAM_BONUS, CommitToken, CompactBudget, FieldFilter, FilterExpr,
+    IndexOp, LexicalError, LexicalField, LexicalHit, LexicalRequest, LexicalResult, LexicalTopK,
     MAX_BATCH_OPS, MAX_TOP_K, SearchBackend, SearchDoc, SearchStats, fuzzy_eligible,
     normalize_raw_path,
 };
@@ -917,6 +918,9 @@ fn root_query(
     let main = BooleanQuery::new(clauses);
     let mut root: Vec<(Occur, Box<dyn Query>)> = vec![(Occur::Must, Box::new(main))];
     append_filter_clauses(schema, &mut root, &request.filters)?;
+    if let Some(expression) = &request.filter_expr {
+        root.push((Occur::Must, filter_expr_query(schema, expression)?));
+    }
     Ok(Some(Box::new(BooleanQuery::new(root))))
 }
 
@@ -965,6 +969,9 @@ fn root_query_fuzzy(
     let main = BooleanQuery::new(clauses);
     let mut root: Vec<(Occur, Box<dyn Query>)> = vec![(Occur::Must, Box::new(main))];
     append_filter_clauses(schema, &mut root, &request.filters)?;
+    if let Some(expression) = &request.filter_expr {
+        root.push((Occur::Must, filter_expr_query(schema, expression)?));
+    }
     Ok(Some(Box::new(BooleanQuery::new(root))))
 }
 
@@ -972,58 +979,110 @@ fn root_query_fuzzy(
 /// directory filtering) use a RangeQuery over the normalized `path_raw`
 /// terms; negated prefix filters exclude that range. Every other filter is
 /// an exact term AND.
+fn leaf_filter_clause(
+    schema: &SchemaHolder,
+    filter: &FieldFilter,
+) -> LexicalResult<(Occur, Box<dyn Query>)> {
+    if filter.prefix {
+        let raw = schema.path_raw.ok_or_else(|| {
+            LexicalError::VersionMismatch(
+                "directory-prefix filter needs the `path_raw` index field — reindex required"
+                    .into(),
+            )
+        })?;
+        let mut prefix = normalize_raw_path(&filter.value);
+        prefix.push(std::path::MAIN_SEPARATOR);
+        let range = RangeQuery::new(
+            Bound::Included(term_of(raw, &prefix)),
+            Bound::Included(term_of(raw, &format!("{prefix}\u{10FFFF}"))),
+        );
+        Ok((
+            if filter.negated {
+                Occur::MustNot
+            } else {
+                Occur::Must
+            },
+            Box::new(range),
+        ))
+    } else {
+        debug_assert!(!filter.negated, "negation is prefix-only");
+        let field = match filter.field {
+            LexicalField::SourceOcr => schema.source_ocr.ok_or_else(|| {
+                LexicalError::VersionMismatch(
+                    "OCR source filter needs the `source_ocr` index field — reindex required".into(),
+                )
+            })?,
+            LexicalField::SourceAsr => schema.source_asr.ok_or_else(|| {
+                LexicalError::VersionMismatch(
+                    "ASR source filter needs the `source_asr` index field — reindex required".into(),
+                )
+            })?,
+            LexicalField::SourceImageSemantic => schema.source_image_semantic.ok_or_else(|| {
+                LexicalError::VersionMismatch(
+                    "image semantic source filter needs the `source_image_semantic` index field — reindex required".into(),
+                )
+            })?,
+            field => schema.pair(field).0,
+        };
+        Ok((Occur::Must, term_query(field, &filter.value)))
+    }
+}
+
+/// Builds the bounded Boolean filter AST as a Tantivy query. The caller
+/// wraps the result in a lexical query's `Must` clause, so a root `Not`
+/// cannot broaden the result beyond the text query.
+fn filter_expr_query(
+    schema: &SchemaHolder,
+    expression: &FilterExpr,
+) -> LexicalResult<Box<dyn Query>> {
+    match expression {
+        FilterExpr::Leaf(filter) => {
+            let (occur, query) = leaf_filter_clause(schema, filter)?;
+            if occur == Occur::MustNot {
+                Ok(not_query(query))
+            } else {
+                Ok(query)
+            }
+        }
+        FilterExpr::All(children) => {
+            let clauses = children
+                .iter()
+                .map(|child| filter_expr_query(schema, child).map(|query| (Occur::Must, query)))
+                .collect::<LexicalResult<Vec<_>>>()?;
+            Ok(Box::new(BooleanQuery::new(clauses)))
+        }
+        FilterExpr::Any(children) => {
+            let clauses = children
+                .iter()
+                .map(|child| filter_expr_query(schema, child).map(|query| (Occur::Should, query)))
+                .collect::<LexicalResult<Vec<_>>>()?;
+            Ok(Box::new(BooleanQuery::new(clauses)))
+        }
+        FilterExpr::Not(child) => {
+            let inner = filter_expr_query(schema, child)?;
+            Ok(not_query(inner))
+        }
+    }
+}
+
+/// Tantivy does not treat a lone `MustNot` BooleanQuery as "all except";
+/// pair it with `AllQuery` so a negated leaf or subtree remains matchable
+/// inside positive Boolean contexts.
+fn not_query(excluded: Box<dyn Query>) -> Box<dyn Query> {
+    Box::new(BooleanQuery::new(vec![
+        (Occur::Must, Box::new(AllQuery) as Box<dyn Query>),
+        (Occur::MustNot, excluded),
+    ]))
+}
+
 fn append_filter_clauses(
     schema: &SchemaHolder,
     root: &mut Vec<(Occur, Box<dyn Query>)>,
     filters: &[FieldFilter],
 ) -> LexicalResult<()> {
     for filter in filters {
-        if filter.prefix {
-            let raw = schema.path_raw.ok_or_else(|| {
-                LexicalError::VersionMismatch(
-                    "directory-prefix filter needs the `path_raw` index field — reindex required"
-                        .into(),
-                )
-            })?;
-            let mut prefix = normalize_raw_path(&filter.value);
-            prefix.push(std::path::MAIN_SEPARATOR);
-            let range = RangeQuery::new(
-                Bound::Included(term_of(raw, &prefix)),
-                Bound::Included(term_of(raw, &format!("{prefix}\u{10FFFF}"))),
-            );
-            root.push((
-                if filter.negated {
-                    Occur::MustNot
-                } else {
-                    Occur::Must
-                },
-                Box::new(range),
-            ));
-        } else {
-            debug_assert!(!filter.negated, "negation is prefix-only");
-            let field = match filter.field {
-                LexicalField::SourceOcr => schema.source_ocr.ok_or_else(|| {
-                    LexicalError::VersionMismatch(
-                        "OCR source filter needs the `source_ocr` index field — reindex required"
-                            .into(),
-                    )
-                })?,
-                LexicalField::SourceAsr => schema.source_asr.ok_or_else(|| {
-                    LexicalError::VersionMismatch(
-                        "ASR source filter needs the `source_asr` index field — reindex required"
-                            .into(),
-                    )
-                })?,
-                LexicalField::SourceImageSemantic => schema.source_image_semantic.ok_or_else(|| {
-                    LexicalError::VersionMismatch(
-                        "image semantic source filter needs the `source_image_semantic` index field — reindex required"
-                            .into(),
-                    )
-                })?,
-                field => schema.pair(field).0,
-            };
-            root.push((Occur::Must, term_query(field, &filter.value)));
-        }
+        let (occur, query) = leaf_filter_clause(schema, filter)?;
+        root.push((occur, query));
     }
     Ok(())
 }
@@ -2060,6 +2119,7 @@ mod schema_guard_tests {
             query: "月亮".to_string(),
             top_k: 10,
             boosts: std::collections::HashMap::new(),
+            filter_expr: None,
             filters: Vec::new(),
             and_terms: false,
         };
@@ -2079,6 +2139,7 @@ mod schema_guard_tests {
                 query: "不存在词".to_string(),
                 top_k: 10,
                 boosts: std::collections::HashMap::new(),
+                filter_expr: None,
                 filters: Vec::new(),
                 and_terms: false,
             })
@@ -2118,6 +2179,7 @@ mod schema_guard_tests {
                     query: "media".to_string(),
                     top_k: 10,
                     boosts: std::collections::HashMap::new(),
+                    filter_expr: None,
                     filters: vec![FieldFilter::exact(source, "1")],
                     and_terms: false,
                 })
@@ -3028,6 +3090,7 @@ mod prefix_filter_tests {
             query: "1.jpg".into(),
             top_k: 10,
             boosts: std::collections::HashMap::new(),
+            filter_expr: None,
             filters: vec![FieldFilter::path_prefix("D:/Pictures/上海野生动物园")],
             and_terms: false,
         };
@@ -3077,6 +3140,7 @@ mod prefix_filter_tests {
                 query: "shared".into(),
                 top_k: 10,
                 boosts: std::collections::HashMap::new(),
+                filter_expr: None,
                 filters: vec![FieldFilter::not_path_prefix("D:/root/in")],
                 and_terms: false,
             })
@@ -3084,5 +3148,51 @@ mod prefix_filter_tests {
         let mut ids: Vec<u64> = hits.hits.iter().map(|hit| hit.object_id.0).collect();
         ids.sort_unstable();
         assert_eq!(ids, [81, 82], "{hits:?}");
+    }
+
+    #[test]
+    fn filter_expr_all_any_not_matches_production_semantics() {
+        let backend = TantivyBackend::open(&scratch("filter-expr")).unwrap();
+        for (object_id, extension, path) in [
+            (90u64, "jpg", "D:/root/in/photo.jpg"),
+            (91, "png", "D:/root/in/photo.png"),
+            (92, "png", "D:/root/elsewhere/photo.png"),
+        ] {
+            let mut fields = std::collections::HashMap::new();
+            fields.insert(LexicalField::Name, "photo".into());
+            fields.insert(LexicalField::Extension, extension.into());
+            fields.insert(LexicalField::Path, path.into());
+            backend
+                .apply_batch(&[IndexOp::Upsert(SearchDoc {
+                    object_id: ObjectId(object_id),
+                    parent_object_id: Some(ObjectId(object_id)),
+                    fields,
+                })])
+                .unwrap();
+        }
+        let request = LexicalRequest {
+            query: "photo".into(),
+            top_k: 10,
+            boosts: std::collections::HashMap::new(),
+            filter_expr: Some(FilterExpr::All(vec![
+                FilterExpr::Any(vec![
+                    FilterExpr::leaf(FieldFilter::exact(LexicalField::Extension, "jpg")),
+                    FilterExpr::leaf(FieldFilter::exact(LexicalField::Extension, "png")),
+                ]),
+                FilterExpr::Not(Box::new(FilterExpr::leaf(FieldFilter::path_prefix(
+                    "D:/root/in",
+                )))),
+            ])),
+            filters: Vec::new(),
+            and_terms: false,
+        };
+        let hits = backend
+            .search(&request)
+            .expect("boolean filter search")
+            .hits;
+        assert_eq!(
+            hits.iter().map(|hit| hit.object_id.0).collect::<Vec<_>>(),
+            [92]
+        );
     }
 }

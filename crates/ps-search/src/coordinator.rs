@@ -175,6 +175,7 @@ mod tests {
             query: q.into(),
             top_k: 10,
             boosts: HashMap::new(),
+            filter_expr: None,
             filters: Vec::new(),
             and_terms: false,
         }

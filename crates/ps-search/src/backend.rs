@@ -43,6 +43,12 @@ pub enum LexicalError {
     TopKTooLarge(usize),
     #[error("batch of {0} ops exceeds MAX_BATCH_OPS {MAX_BATCH_OPS}")]
     BatchTooLarge(usize),
+    #[error(
+        "filter expression has {0} nodes, exceeds MAX_FILTER_EXPR_NODES {MAX_FILTER_EXPR_NODES}"
+    )]
+    FilterExprTooLarge(usize),
+    #[error("filter expression contains an empty ALL/ANY group")]
+    EmptyFilterGroup,
     #[error("lexical backend path not found: {0}")]
     NotFound(String),
     #[error("lexical backend data corrupted: {0}")]
@@ -178,6 +184,9 @@ pub struct LexicalRequest {
     pub top_k: usize,
     /// Field boost map; unlisted fields default to boost 1.0.
     pub boosts: HashMap<LexicalField, f64>,
+    /// Boolean filter expression for Advanced Builder. `filters` remains flat
+    /// AND-compatible path; when both are present they are ANDed.
+    pub filter_expr: Option<FilterExpr>,
     pub filters: Vec<FieldFilter>,
     /// A.5.3 (doc 附录 A.5.3): for all-ASCII multi-token queries, turn each
     /// field clause into AND-of-terms (every token must match) plus a
@@ -247,6 +256,84 @@ impl LexicalRequest {
         }
         if self.query.len() > MAX_QUERY_LEN {
             return Err(LexicalError::QueryTooLong(self.query.len()));
+        }
+        if let Some(expression) = &self.filter_expr {
+            expression.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Hard node ceiling for a persisted/searchable expression. 64 nodes keep
+/// every backend walk, IPC payload, and GUI condition group strictly bounded.
+pub const MAX_FILTER_EXPR_NODES: usize = 64;
+
+/// Bounded Boolean AST over [`FieldFilter`]. `All` and `Any` require at
+/// least one child; `Not` is not meant as a match-all root by itself, and
+/// backends combine it with the lexical query before use.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FilterExpr {
+    All(Vec<Self>),
+    Any(Vec<Self>),
+    Not(Box<Self>),
+    Leaf(FieldFilter),
+}
+
+impl FilterExpr {
+    pub fn leaf(filter: FieldFilter) -> Self {
+        Self::Leaf(filter)
+    }
+
+    pub fn node_count(&self) -> usize {
+        let mut nodes = 0usize;
+        let mut pending = Vec::with_capacity(MAX_FILTER_EXPR_NODES);
+        pending.push(std::slice::from_ref(self));
+        while let Some(group) = pending.pop() {
+            for expression in group {
+                nodes = nodes.saturating_add(1);
+                match expression {
+                    Self::Leaf(_) => {}
+                    Self::Not(child) => pending.push(std::slice::from_ref(child)),
+                    Self::All(children) | Self::Any(children) => {
+                        if !children.is_empty() {
+                            pending.push(children);
+                        }
+                    }
+                }
+            }
+            if pending.len() >= MAX_FILTER_EXPR_NODES {
+                return usize::MAX;
+            }
+        }
+        nodes
+    }
+
+    pub fn validate(&self) -> LexicalResult<()> {
+        let mut nodes = 0usize;
+        let mut pending = Vec::with_capacity(MAX_FILTER_EXPR_NODES);
+        pending.push(std::slice::from_ref(self));
+        while let Some(group) = pending.pop() {
+            for expression in group {
+                nodes = nodes
+                    .checked_add(1)
+                    .ok_or(LexicalError::FilterExprTooLarge(usize::MAX))?;
+                if nodes > MAX_FILTER_EXPR_NODES {
+                    return Err(LexicalError::FilterExprTooLarge(nodes));
+                }
+                match expression {
+                    Self::Leaf(_) => {}
+                    Self::Not(child) => pending.push(std::slice::from_ref(child)),
+                    Self::All(children) | Self::Any(children) => {
+                        if children.is_empty() {
+                            return Err(LexicalError::EmptyFilterGroup);
+                        }
+                        pending.push(children);
+                    }
+                }
+            }
+            if pending.len() >= MAX_FILTER_EXPR_NODES {
+                return Err(LexicalError::FilterExprTooLarge(MAX_FILTER_EXPR_NODES));
+            }
         }
         Ok(())
     }
@@ -421,6 +508,7 @@ mod tests {
             query: "x".repeat(MAX_QUERY_LEN),
             top_k: MAX_TOP_K,
             boosts: HashMap::new(),
+            filter_expr: None,
             filters: Vec::new(),
             and_terms: false,
         };
@@ -494,6 +582,7 @@ mod tests {
             query: "note".into(),
             top_k: 10,
             boosts: HashMap::new(),
+            filter_expr: None,
             filters: Vec::new(),
             and_terms: false,
         };
@@ -503,5 +592,35 @@ mod tests {
         assert_eq!(exact.generation_id, fuzzy.generation_id);
         assert_eq!(exact.hits.len(), 1);
         assert_eq!(fuzzy.hits[0].name, "note");
+    }
+
+    #[test]
+    fn filter_expr_validation_rejects_empty_and_oversized_groups() {
+        let empty = FilterExpr::Any(Vec::new());
+        assert!(matches!(
+            empty.validate(),
+            Err(LexicalError::EmptyFilterGroup)
+        ));
+
+        let oversized = (0..MAX_FILTER_EXPR_NODES)
+            .fold(FilterExpr::All(Vec::new()), |expression, _| {
+                FilterExpr::All(vec![expression])
+            });
+        assert!(matches!(
+            oversized.validate(),
+            Err(LexicalError::FilterExprTooLarge(nodes)) if nodes > MAX_FILTER_EXPR_NODES
+        ));
+
+        let bounded = FilterExpr::All(vec![
+            FilterExpr::Any(vec![FilterExpr::leaf(FieldFilter::exact(
+                LexicalField::Extension,
+                "jpg",
+            ))]),
+            FilterExpr::Not(Box::new(FilterExpr::leaf(FieldFilter::path_prefix(
+                "D:/Archive",
+            )))),
+        ]);
+        assert_eq!(bounded.node_count(), 5);
+        assert!(bounded.validate().is_ok());
     }
 }

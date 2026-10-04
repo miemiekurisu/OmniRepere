@@ -56,6 +56,7 @@ fn writer_commit_visible_to_read_only_mirror() {
         query: "斑马".to_owned(),
         top_k: 10,
         boosts: HashMap::new(),
+        filter_expr: None,
         filters: Vec::new(),
         and_terms: false,
     };
@@ -85,6 +86,7 @@ fn writer_commit_visible_to_read_only_mirror() {
         query: "giraffe".to_owned(),
         top_k: 10,
         boosts: HashMap::new(),
+        filter_expr: None,
         filters: Vec::new(),
         and_terms: false,
     };
@@ -114,6 +116,7 @@ fn read_only_or_empty_missing_dir_opens_empty_ram_mirror() {
         query: "anything".to_owned(),
         top_k: 10,
         boosts: HashMap::new(),
+        filter_expr: None,
         filters: Vec::new(),
         and_terms: false,
     };
@@ -150,6 +153,7 @@ fn empty_ram_mirror_answers_cjk_query_like_disk_mirror() {
         query: "斑马".to_owned(),
         top_k: 10,
         boosts: HashMap::new(),
+        filter_expr: None,
         filters: Vec::new(),
         and_terms: false,
     };
@@ -173,6 +177,7 @@ fn fallback_then_ingest_then_reopen_sees_commit() {
         query: "斑马".to_owned(),
         top_k: 10,
         boosts: HashMap::new(),
+        filter_expr: None,
         filters: Vec::new(),
         and_terms: false,
     };
@@ -214,6 +219,7 @@ fn read_only_or_empty_existing_dir_sees_later_commit() {
         query: "zebra".to_owned(),
         top_k: 10,
         boosts: HashMap::new(),
+        filter_expr: None,
         filters: Vec::new(),
         and_terms: false,
     };
@@ -247,6 +253,7 @@ fn read_only_or_empty_existing_empty_dir_opens_empty_ram_mirror() {
         query: "anything".to_owned(),
         top_k: 10,
         boosts: HashMap::new(),
+        filter_expr: None,
         filters: Vec::new(),
         and_terms: false,
     };
