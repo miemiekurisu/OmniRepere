@@ -587,9 +587,9 @@ TUI
 ```text
 personal-indexd   生产常驻：扫描/变化感知/索引/后台维护/EngineState
 personal-queryd   生产常驻：搜索/读取/镜像 SearchBackend/QueryGovernor
-ps-gui / ps-cli   按需启动：Launcher/搜索/CLI/管理
-legacy ps-daemon  = compatibility/deprecation only（仍保留单进程执行路径，
-                   待 generation publication 落地后改为 launcher 并移除）
+ps-gui / ps-cli   按需启动：搜索/CLI/管理
+legacy ps-daemon  = compatibility/deprecation only（B5 launcher 收口已完成，
+                   仅监督 split 进程；无业务执行路径）
 ```
 
 分工（替代旧的“单一常驻后台进程”）：
@@ -598,8 +598,8 @@ legacy ps-daemon  = compatibility/deprecation only（仍保留单进程执行路
   后台模型推理、数据库、ContentIdentity、缓存、资源治理、merge/compact 维护；
 - `personal-queryd`：搜索服务（只读镜像 SearchBackend）、查询治理、stale-generation 防御、
   IPC 面向 GUI/CLI；
-- legacy `ps-daemon`：仅保留以兼容旧配置/旧脚本；不新增生产执行逻辑；
-  其 split 化之后即退化为 launcher，最终删除（见 B5 维护面收口）。
+- legacy `ps-daemon`：仅保留以兼容旧配置/旧脚本；不承载生产执行逻辑；
+  其 split 化后已退化为 launcher，按 B5 维护面收口保持直至删除。
 
 ### Windows
 
@@ -1263,7 +1263,7 @@ ps-fs-helper.exe
 **实现状态（v1.4.1）：IMPLEMENTED / PRODUCTION WIRING 闭环完成。**
 `ps-fs` 已实现 `FSCTL_READ_USN_JOURNAL` 解码库（`UsnCursor` / `JournalEvent` /
 `RenamePending` / USN 记录边界安全解码）；`WatchPolicy::Journal`（配置 `watch =
-"journal"|"usn"`）已接到 `personal-indexd` / legacy `ps-daemon` 的
+"journal"|"usn"`）已接到 `personal-indexd` 的
 `WatchMode::JournalWith`。引擎 attach 在 Journal 模式下从 EngineState 读取持久化
 cursor（key `b'c' + root_id`，32 字节）并传给 `ChangeSource::start_resumable`，
 索引 pump 每批把最新 published cursor 幂等写回 state（at-least-once + 幂等 upsert，

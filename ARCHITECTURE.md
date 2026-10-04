@@ -8,8 +8,8 @@
   section 标签层，ADR-HIER-001）与 4D v1（bounded deterministic rerank）已实现。
   4C v2 的粗层召回/细层按需扩展仍后置。
 - 进程形态：ADR-EXEC-002 拆分 `personal-indexd` + `personal-queryd`（IPC v0.8，
-  生产 authority）；legacy `ps-daemon` monolith 仍在 workspace，仅作
-  compatibility/deprecation 路径（B5 待移除）。
+  生产 authority）；legacy `personal-searchd` 已收口为兼容 launcher，仅监督
+  split 进程，不承载引擎逻辑。
 - Windows 文件系统：NTFS MFT fast path（`FSCTL_ENUM_USN_DATA`）已实现并经真实卷
   验证（v1.4 §12.1）；`FSCTL_READ_USN_JOURNAL` 增量已接入 indexd（v1.4.1：
   cursor 持久化 + 重启 catch-up 闭环完成）；portable long-path 扫描

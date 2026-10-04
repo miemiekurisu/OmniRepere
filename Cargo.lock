@@ -3959,10 +3959,8 @@ name = "ps-daemon"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "ps-business",
  "ps-config",
  "ps-engine",
- "ps-fs",
  "ps-ipc",
  "tracing",
  "tracing-subscriber",
