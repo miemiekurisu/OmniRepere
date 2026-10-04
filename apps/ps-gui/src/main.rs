@@ -761,6 +761,7 @@ struct App {
     query_builder: query_builder::Builder,
     query_builder_open: bool,
     builder_name_applied: Option<String>,
+    builder_expr_applied: Option<ps_ipc::SearchFilterExpr>,
     runner: QueryRunner,
     /// Display-only diagnostics copy of the configured IPC endpoint.
     ipc_endpoint: String,
@@ -2520,6 +2521,7 @@ impl App {
             query_builder: query_builder::Builder::default(),
             query_builder_open: false,
             builder_name_applied: None,
+            builder_expr_applied: None,
             runner: QueryRunner::new(50),
             ipc_endpoint,
             backend_down: false,
@@ -2907,10 +2909,11 @@ impl App {
         } else {
             (
                 ipc::JobKind::One,
-                Request::SearchFilteredOptions {
+                Request::SearchFilteredExpr {
                     query,
                     top_k,
                     filters: self.build_filters(),
+                    filter_expr: self.builder_expr_applied.clone(),
                     options: self.search_options(),
                 },
             )
@@ -2957,6 +2960,7 @@ impl App {
         session.filter_size_max_mb = self.filter_size_max_mb.clone();
         session.builder = self.query_builder.clone();
         session.builder_name_applied = self.builder_name_applied.clone();
+        session.builder_expr_applied = self.builder_expr_applied.clone();
         session.sort_mode = self.sort_mode;
         session.gallery = self.gallery;
         session.details = self.details;
@@ -2976,6 +2980,7 @@ impl App {
         self.filter_size_max_mb = session.filter_size_max_mb;
         self.query_builder = session.builder;
         self.builder_name_applied = session.builder_name_applied;
+        self.builder_expr_applied = session.builder_expr_applied.clone();
         self.sort_mode = session.sort_mode;
         self.gallery = session.gallery;
         self.details = session.details && !session.gallery;
@@ -5178,10 +5183,11 @@ impl App {
         } else {
             (
                 ipc::JobKind::One,
-                Request::SearchFilteredOptions {
+                Request::SearchFilteredExpr {
                     query,
                     top_k,
                     filters: self.build_filters(),
+                    filter_expr: self.builder_expr_applied.clone(),
                     options: self.search_options(),
                 },
             )
@@ -10186,49 +10192,60 @@ impl App {
                             }
                         });
                     }
-                    for field in query_builder::Field::ALL {
-                        let index = self
-                            .query_builder
-                            .conditions
-                            .iter()
-                            .position(|condition| condition.field == field);
-                        ui.horizontal(|ui| {
-                            let label = if index.is_some() {
-                                field.label().to_owned()
-                            } else {
-                                format!("+ {}", field.label())
-                            };
-                            if ui
-                                .small_button(label)
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                self.query_builder.ensure(field);
-                                dirty = true;
-                            }
-                            if let Some(index) = index {
-                                let mut enabled = self.query_builder.conditions[index].enabled;
-                                if ui.checkbox(&mut enabled, "").changed() {
-                                    self.query_builder.conditions[index].enabled = enabled;
+                    for group in query_builder::Group::ALL {
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(group.label())
+                                .strong()
+                                .small()
+                        );
+                        for field in query_builder::Field::ALL {
+                            let index = self
+                                .query_builder
+                                .conditions
+                                .iter()
+                                .position(|condition| {
+                                    condition.group == group && condition.field == field
+                                });
+                            ui.horizontal(|ui| {
+                                let label = if index.is_some() {
+                                    field.label().to_owned()
+                                } else {
+                                    format!("+ {}", field.label())
+                                };
+                                if ui
+                                    .small_button(label)
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    self.query_builder.ensure(group, field);
                                     dirty = true;
                                 }
-                                let edit = egui::TextEdit::singleline(
-                                    &mut self.query_builder.conditions[index].value,
-                                )
-                                .hint_text(field.hint())
-                                .desired_width(ui.available_width() - 30.0);
-                                let response = ui.add(edit);
-                                if response.changed() {
-                                    let value = self.query_builder.conditions[index].value.clone();
-                                    self.query_builder.conditions[index].set_value(value);
-                                    self.query_builder.errors.clear();
+                                if let Some(index) = index {
+                                    let mut enabled = self.query_builder.conditions[index].enabled;
+                                    if ui.checkbox(&mut enabled, "").changed() {
+                                        self.query_builder.conditions[index].enabled = enabled;
+                                        dirty = true;
+                                    }
+                                    let edit = egui::TextEdit::singleline(
+                                        &mut self.query_builder.conditions[index].value,
+                                    )
+                                    .hint_text(field.hint())
+                                    .desired_width(ui.available_width() - 30.0);
+                                    let response = ui.add(edit);
+                                    if response.changed() {
+                                        let value =
+                                            self.query_builder.conditions[index].value.clone();
+                                        self.query_builder.conditions[index].set_value(value);
+                                        self.query_builder.errors.clear();
+                                    }
+                                    if ui.button("×").clicked() {
+                                        self.query_builder.conditions.remove(index);
+                                        dirty = true;
+                                    }
                                 }
-                                if ui.button("×").clicked() {
-                                    self.query_builder.conditions.remove(index);
-                                    dirty = true;
-                                }
-                            }
-                        });
+                            });
+                        }
                     }
                     ui.add_space(8.0);
                     for error in &self.query_builder.errors {
@@ -10243,11 +10260,26 @@ impl App {
                                 .unwrap_or_else(|| self.query_draft.clone());
                             let now = i64::try_from(self.now_ms()).unwrap_or(i64::MAX);
                             let (query, meta_filter) = self.query_builder.commit(&base_query, now);
+                            self.builder_expr_applied = self.query_builder.filter_expr();
+                            let unsupported = self.query_builder.unsupported_group_leaves();
+                            if !unsupported.is_empty() {
+                                let labels = unsupported
+                                    .iter()
+                                    .map(|field| field.label())
+                                    .collect::<Vec<_>>()
+                                    .join("、");
+                                self.query_builder.errors.push(format!(
+                                    "{labels} 在 ANY/NOT 组暂不生效，已按全局 AND 应用"
+                                ));
+                            }
                             let name = self
                                 .query_builder
                                 .conditions
                                 .iter()
-                                .find(|condition| condition.field == query_builder::Field::Name)
+                            .find(|condition| {
+                                condition.group == query_builder::Group::All
+                                    && condition.field == query_builder::Field::Name
+                            })
                                 .map(|condition| condition.value.trim().to_owned())
                                 .filter(|value| !value.is_empty());
                             self.builder_name_applied = name;
@@ -10263,6 +10295,7 @@ impl App {
                                     self.query_draft.replacen(previous_name.as_str(), "", 1);
                             }
                             self.query_builder.conditions.clear();
+                            self.builder_expr_applied = None;
                             self.set_meta_filter(filters::MetaFilter::default());
                             self.filter_time_start.clear();
                             self.filter_time_end.clear();
@@ -10272,7 +10305,7 @@ impl App {
                         }
                     });
                     ui.add_space(2.0);
-                    views::hint_label(ui, "条件为 AND；类型内多扩展名为 OR", false);
+                    views::hint_label(ui, "顶层 AND；ANY 组内 OR；NOT 组逐条取反；类型内多扩展名为 OR；时间/大小仍全局 AND", false);
                 });
             });
         if dirty {

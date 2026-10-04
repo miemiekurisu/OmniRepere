@@ -111,6 +111,7 @@ fn should_serve_locally(request: &Request) -> bool {
             | Request::Search { .. }
             | Request::SearchFiltered { .. }
             | Request::SearchFilteredOptions { .. }
+            | Request::SearchFilteredExpr { .. }
             | Request::SearchPage { .. }
             | Request::CancelSearch { .. }
             | Request::StreamSearch { .. }
@@ -229,6 +230,13 @@ mod tests {
                 query: "query".into(),
                 top_k: 1,
                 filters: Vec::new(),
+                options: ps_ipc::SearchOptions::default(),
+            },
+            Request::SearchFilteredExpr {
+                query: "query".into(),
+                top_k: 1,
+                filters: Vec::new(),
+                filter_expr: None,
                 options: ps_ipc::SearchOptions::default(),
             },
             Request::SearchPage {

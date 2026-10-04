@@ -50,6 +50,10 @@ pub struct SearchSession {
     /// Assisted Builder draft (doc §55); errors are never persisted.
     pub builder: query_builder::Builder,
     pub builder_name_applied: Option<String>,
+    /// Applied Boolean expression for this live session. Persisted sessions
+    /// restore it only after protocol validation, so a stale expression is
+    /// dropped instead of silently changing search semantics.
+    pub builder_expr_applied: Option<ps_ipc::SearchFilterExpr>,
     pub sort_mode: SortMode,
     pub gallery: bool,
     pub details: bool,
@@ -72,6 +76,7 @@ impl Default for SearchSession {
             filter_size_max_mb: String::new(),
             builder: query_builder::Builder::default(),
             builder_name_applied: None,
+            builder_expr_applied: None,
             sort_mode: SortMode::Relevance,
             gallery: false,
             details: false,
@@ -222,6 +227,8 @@ struct PersistedSession {
     builder: Option<query_builder::Builder>,
     #[serde(default)]
     builder_name_applied: Option<String>,
+    #[serde(default)]
+    builder_expr_applied: Option<ps_ipc::SearchFilterExpr>,
     sort_mode: String,
     gallery: bool,
     #[serde(default)]
@@ -446,6 +453,9 @@ fn session_from_persisted(item: PersistedSession) -> Option<SearchSession> {
             .builder_name_applied
             .map(|name| trim_cap(&name, MAX_QUERY_CHARS))
             .filter(|name| !name.is_empty()),
+        builder_expr_applied: item
+            .builder_expr_applied
+            .filter(|expression| expression.validate().is_ok()),
         sort_mode,
         gallery: item.gallery,
         details: item.details,
@@ -503,6 +513,10 @@ fn persisted_from_session(session: &SearchSession) -> PersistedSession {
             .as_deref()
             .map(|name| trim_cap(name, MAX_QUERY_CHARS))
             .filter(|name| !name.is_empty()),
+        builder_expr_applied: session
+            .builder_expr_applied
+            .clone()
+            .filter(|expression| expression.validate().is_ok()),
         sort_mode: sort_mode_tag(session.sort_mode).to_owned(),
         gallery: session.gallery,
         details: session.details,
@@ -640,11 +654,13 @@ mod tests {
         session.builder = query_builder::Builder {
             conditions: vec![
                 query_builder::Condition {
+                    group: query_builder::Group::All,
                     field: query_builder::Field::Name,
                     value: "a".repeat(MAX_QUERY_CHARS + 1),
                     enabled: false,
                 },
                 query_builder::Condition {
+                    group: query_builder::Group::All,
                     field: query_builder::Field::ExcludePath,
                     value: "D:/private".to_owned(),
                     enabled: true,
@@ -653,6 +669,14 @@ mod tests {
             errors: vec!["stale".to_owned()],
         };
         session.builder_name_applied = Some(" applied ".to_owned());
+        let expected_expression = ps_ipc::SearchFilterExpr::All(vec![
+            ps_ipc::SearchFilterExpr::Leaf(ps_ipc::SearchFilter::PathPrefix("D:/reports".into())),
+            ps_ipc::SearchFilterExpr::Any(vec![
+                ps_ipc::SearchFilterExpr::Leaf(ps_ipc::SearchFilter::Extension("pdf".into())),
+                ps_ipc::SearchFilterExpr::Leaf(ps_ipc::SearchFilter::Extension("docx".into())),
+            ]),
+        ]);
+        session.builder_expr_applied = Some(expected_expression.clone());
         let sessions = SearchSessions {
             next_id: 2,
             active_index: 0,
@@ -671,6 +695,28 @@ mod tests {
             loaded.tabs[0].builder_name_applied.as_deref(),
             Some("applied")
         );
+        assert_eq!(
+            loaded.tabs[0].builder_expr_applied,
+            Some(expected_expression)
+        );
+    }
+
+    #[test]
+    fn invalid_persisted_builder_expression_is_dropped() {
+        let dir = tmp_dir("invalid-builder-expression");
+        let mut session = pinned_session(1, "annual");
+        session.builder_expr_applied = Some(ps_ipc::SearchFilterExpr::Leaf(
+            ps_ipc::SearchFilter::Extension("".into()),
+        ));
+        let sessions = SearchSessions {
+            next_id: 2,
+            active_index: 0,
+            tabs: vec![session],
+        };
+        SearchSessionStore.save(&dir, &sessions).unwrap();
+        let (loaded, warning) = SearchSessionStore::load(&dir);
+        assert_eq!(warning, None);
+        assert!(loaded.tabs[0].builder_expr_applied.is_none());
     }
 
     #[test]
