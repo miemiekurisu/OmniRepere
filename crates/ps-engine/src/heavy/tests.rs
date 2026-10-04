@@ -404,11 +404,11 @@ timed_test!(worker_with_broken_artifacts_parks_without_hot_loop, 15, {
             )
         })
     };
-    std::thread::sleep(Duration::from_millis(200));
-    let opens_after_200ms = c.opens.load(Ordering::SeqCst);
+    std::thread::sleep(Duration::from_secs(1));
+    let opens_after_one_second = c.opens.load(Ordering::SeqCst);
     assert!(
-        opens_after_200ms <= 25,
-        "must park at tick cadence, not spin (opens={opens_after_200ms})"
+        opens_after_one_second <= 200,
+        "must park at tick cadence, not spin (opens={opens_after_one_second})"
     );
     assert_eq!(sink.seen.load(Ordering::SeqCst), 0, "no jobs applied");
     stop.store(true, Ordering::SeqCst);

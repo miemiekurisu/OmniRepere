@@ -680,6 +680,9 @@ pub enum Request {
         query: String,
         filter: Option<String>,
         view: Option<String>,
+        type_filter: Option<String>,
+        builder: Option<String>,
+        builder_expr: Option<String>,
     },
     /// List persisted dynamic query definitions.
     ListSmartCollections,
@@ -959,6 +962,9 @@ pub struct SmartCollectionView {
     pub query: String,
     pub filter: Option<String>,
     pub view: Option<String>,
+    pub type_filter: Option<String>,
+    pub builder: Option<String>,
+    pub builder_expr: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
@@ -1245,6 +1251,9 @@ impl Request {
                 query,
                 filter,
                 view,
+                type_filter,
+                builder,
+                builder_expr,
             } => {
                 validate_short_title(title)?;
                 if query.is_empty() {
@@ -1267,6 +1276,14 @@ impl Request {
                     }
                     if view.len() > MAX_SMART_VIEW_LEN {
                         return Err(KeyTooLong(view.len()));
+                    }
+                }
+                for snapshot in [type_filter, builder, builder_expr].into_iter().flatten() {
+                    if snapshot.is_empty() {
+                        return Err(EmptyQuery);
+                    }
+                    if snapshot.len() > MAX_QUERY_LEN {
+                        return Err(QueryTooLong(snapshot.len()));
                     }
                 }
                 Ok(())
@@ -2759,6 +2776,9 @@ mod tests {
                 query: "q".into(),
                 filter: None,
                 view: None,
+                type_filter: None,
+                builder: None,
+                builder_expr: None,
             }
             .validate(),
             Err(RequestValidationError::EmptyTitle)
@@ -2769,6 +2789,9 @@ mod tests {
                 query: String::new(),
                 filter: None,
                 view: None,
+                type_filter: None,
+                builder: None,
+                builder_expr: None,
             }
             .validate(),
             Err(RequestValidationError::EmptyQuery)
@@ -2779,6 +2802,9 @@ mod tests {
                 query: "q".repeat(MAX_QUERY_LEN + 1),
                 filter: None,
                 view: None,
+                type_filter: None,
+                builder: None,
+                builder_expr: None,
             }
             .validate(),
             Err(RequestValidationError::QueryTooLong(_))
@@ -2789,6 +2815,9 @@ mod tests {
                 query: "q".into(),
                 filter: Some(String::new()),
                 view: None,
+                type_filter: None,
+                builder: None,
+                builder_expr: None,
             }
             .validate(),
             Err(RequestValidationError::EmptyQuery)
@@ -2799,6 +2828,9 @@ mod tests {
                 query: "q".into(),
                 filter: Some("f".repeat(MAX_QUERY_LEN + 1)),
                 view: None,
+                type_filter: None,
+                builder: None,
+                builder_expr: None,
             }
             .validate(),
             Err(RequestValidationError::QueryTooLong(_))
@@ -2809,6 +2841,9 @@ mod tests {
                 query: "q".into(),
                 filter: None,
                 view: Some(String::new()),
+                type_filter: None,
+                builder: None,
+                builder_expr: None,
             }
             .validate(),
             Err(RequestValidationError::EmptyQuery)
@@ -2819,9 +2854,51 @@ mod tests {
                 query: "q".into(),
                 filter: None,
                 view: Some("v".repeat(MAX_SMART_VIEW_LEN + 1)),
+                type_filter: None,
+                builder: None,
+                builder_expr: None,
             }
             .validate(),
             Err(RequestValidationError::KeyTooLong(_))
+        ));
+        assert!(matches!(
+            Request::PutSmartCollection {
+                title: "recent".into(),
+                query: "q".into(),
+                filter: None,
+                view: None,
+                type_filter: Some(String::new()),
+                builder: None,
+                builder_expr: None,
+            }
+            .validate(),
+            Err(RequestValidationError::EmptyQuery)
+        ));
+        assert!(matches!(
+            Request::PutSmartCollection {
+                title: "recent".into(),
+                query: "q".into(),
+                filter: None,
+                view: None,
+                type_filter: None,
+                builder: Some("b".repeat(MAX_QUERY_LEN + 1)),
+                builder_expr: None,
+            }
+            .validate(),
+            Err(RequestValidationError::QueryTooLong(_))
+        ));
+        assert!(matches!(
+            Request::PutSmartCollection {
+                title: "recent".into(),
+                query: "q".into(),
+                filter: None,
+                view: None,
+                type_filter: None,
+                builder: None,
+                builder_expr: Some("e".repeat(MAX_QUERY_LEN + 1)),
+            }
+            .validate(),
+            Err(RequestValidationError::QueryTooLong(_))
         ));
         assert!(matches!(
             Request::DeleteSmartCollection { id: 0 }.validate(),
@@ -2834,6 +2911,9 @@ mod tests {
                 query: "mtime:>today".into(),
                 filter: Some(r#"{"extension":"png"}"#.into()),
                 view: Some("details".into()),
+                type_filter: Some(r#"{"extension":"png"}"#.into()),
+                builder: Some(r#"{"conditions":[]}"#.into()),
+                builder_expr: Some(r#"{"all":[]}"#.into()),
             }
             .validate()
             .is_ok()
@@ -2844,6 +2924,9 @@ mod tests {
                 query: "mtime:>today".into(),
                 filter: Some(r#"{"extension":"png"}"#.into()),
                 view: Some("details".into()),
+                type_filter: Some(r#"{"extension":"png"}"#.into()),
+                builder: Some(r#"{"conditions":[]}"#.into()),
+                builder_expr: Some(r#"{"all":[]}"#.into()),
             },
             Request::ListSmartCollections,
             Request::DeleteSmartCollection { id: 2 },
@@ -2868,6 +2951,9 @@ mod tests {
                 query: "mtime:>today".into(),
                 filter: None,
                 view: None,
+                type_filter: None,
+                builder: None,
+                builder_expr: None,
             }),
             MSG_ACK
         );

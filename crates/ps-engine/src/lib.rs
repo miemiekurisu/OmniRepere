@@ -5001,24 +5001,39 @@ impl Engine {
                 query: row.query,
                 filter: row.filter_snapshot,
                 view: row.view,
+                type_filter: row.type_filter,
+                builder: row.builder,
+                builder_expr: row.builder_expr,
                 created_at_ms: row.created_at_ms,
                 updated_at_ms: row.updated_at_ms,
             })
             .collect())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn put_smart_collection(
         &self,
         title: &str,
         query: &str,
         filter: Option<&str>,
         view: Option<&str>,
+        type_filter: Option<&str>,
+        builder: Option<&str>,
+        builder_expr: Option<&str>,
     ) -> Result<i64, String> {
         let _guard = self.business_guard();
         let mut store =
             ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
         store
-            .put_smart_collection(title, query, filter, view)
+            .put_smart_collection(
+                title,
+                query,
+                filter,
+                view,
+                type_filter,
+                builder,
+                builder_expr,
+            )
             .map_err(|e| e.to_string())
     }
 
@@ -6751,9 +6766,19 @@ impl Engine {
                 query,
                 filter,
                 view,
+                type_filter,
+                builder,
+                builder_expr,
             } => {
-                match self.put_smart_collection(&title, &query, filter.as_deref(), view.as_deref())
-                {
+                match self.put_smart_collection(
+                    &title,
+                    &query,
+                    filter.as_deref(),
+                    view.as_deref(),
+                    type_filter.as_deref(),
+                    builder.as_deref(),
+                    builder_expr.as_deref(),
+                ) {
                     Ok(id) => Response::Ack {
                         message: format!("smart collection {id} stored"),
                     },
@@ -8762,6 +8787,9 @@ mod tests {
                 query: "mtime:>today".into(),
                 filter: None,
                 view: None,
+                type_filter: Some(r#"{"extension":"png"}"#.into()),
+                builder: Some(r#"{"conditions":[]}"#.into()),
+                builder_expr: Some(r#"{"all":[]}"#.into()),
             }))
             .contains("smart collection 1 stored")
         );
@@ -8770,6 +8798,9 @@ mod tests {
             query: "kind:image".into(),
             filter: Some(r#"{"root_id":2}"#.into()),
             view: Some("gallery".into()),
+            type_filter: Some(r#"{"extension":"png"}"#.into()),
+            builder: Some(r#"{"conditions":[]}"#.into()),
+            builder_expr: Some(r#"{"all":[]}"#.into()),
         }));
         assert_eq!(updated_message, "smart collection 1 stored");
         let Response::SmartCollectionList { collections } =
@@ -8781,6 +8812,18 @@ mod tests {
         assert_eq!(collections[0].query, "kind:image");
         assert_eq!(collections[0].filter.as_deref(), Some(r#"{"root_id":2}"#));
         assert_eq!(collections[0].view.as_deref(), Some("gallery"));
+        assert_eq!(
+            collections[0].type_filter.as_deref(),
+            Some(r#"{"extension":"png"}"#)
+        );
+        assert_eq!(
+            collections[0].builder.as_deref(),
+            Some(r#"{"conditions":[]}"#)
+        );
+        assert_eq!(
+            collections[0].builder_expr.as_deref(),
+            Some(r#"{"all":[]}"#)
+        );
         assert!(
             message_of(engine.handle(Request::DeleteSmartCollection { id: 1 })).contains("deleted")
         );

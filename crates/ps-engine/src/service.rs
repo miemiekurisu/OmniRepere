@@ -671,14 +671,13 @@ mod tests {
             Arc::clone(&engine),
             make_config(WatchMode::PollWith(Duration::from_millis(80))),
         );
-        let status = wait_status(
+        let _status = wait_status(
             "initial reconcile indexes 1 file",
             &engine,
             root_id,
             20,
-            |status| status.indexed_files == 1,
+            |status| status.indexed_files == 1 && status.watcher_alive,
         );
-        assert!(status.watcher_alive, "{status:?}");
         // needs_reconcile may legitimately re-arm at any moment from
         // watcher-side io-error events; settle within a bounded window
         // instead of racing the flag release exactly once

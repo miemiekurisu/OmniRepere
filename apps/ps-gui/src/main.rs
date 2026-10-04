@@ -9001,6 +9001,40 @@ impl App {
         } else {
             None
         };
+        let type_filter = if self.filters == filters::TypeFilter::default() {
+            None
+        } else {
+            match serde_json::to_string(&self.filters) {
+                Ok(filter) => Some(filter),
+                Err(_) => {
+                    self.smart_status = Some("类型过滤器无法序列化".to_owned());
+                    return;
+                }
+            }
+        };
+        let builder = if self.query_builder == query_builder::Builder::default() {
+            None
+        } else {
+            match serde_json::to_string(&self.query_builder.bounded()) {
+                Ok(builder) => Some(builder),
+                Err(_) => {
+                    self.smart_status = Some("查询构建器无法序列化".to_owned());
+                    return;
+                }
+            }
+        };
+        let builder_expr = match self
+            .builder_expr_applied
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+        {
+            Ok(expr) => expr,
+            Err(_) => {
+                self.smart_status = Some("过滤表达式无法序列化".to_owned());
+                return;
+            }
+        };
         let view = Self::smart_view_tag(self.gallery, self.details, self.timeline);
         self.send_aux(
             Pending::PutSmartCollection,
@@ -9009,6 +9043,9 @@ impl App {
                 query,
                 filter,
                 view: Some(view.to_owned()),
+                type_filter,
+                builder,
+                builder_expr,
             },
         );
     }
@@ -9039,7 +9076,39 @@ impl App {
             self.smart_status = Some("动态集合不存在".to_owned());
             return;
         };
-        self.query_draft = collection.query;
+        let type_filter = match &collection.type_filter {
+            Some(raw) => match serde_json::from_str(raw) {
+                Ok(filter) => filter,
+                Err(_) => {
+                    self.smart_status =
+                        Some(format!("动态集合「{}」类型过滤器无效", collection.title));
+                    return;
+                }
+            },
+            None => filters::TypeFilter::default(),
+        };
+        let builder = match &collection.builder {
+            Some(raw) => match serde_json::from_str(raw) {
+                Ok(builder) => builder,
+                Err(_) => {
+                    self.smart_status =
+                        Some(format!("动态集合「{}」查询构建器无效", collection.title));
+                    return;
+                }
+            },
+            None => query_builder::Builder::default(),
+        };
+        let builder_expr = match &collection.builder_expr {
+            Some(raw) => match serde_json::from_str(raw) {
+                Ok(expr) => Some(expr),
+                Err(_) => {
+                    self.smart_status =
+                        Some(format!("动态集合「{}」过滤表达式无效", collection.title));
+                    return;
+                }
+            },
+            None => None,
+        };
         let filter = match &collection.filter {
             Some(raw) => match serde_json::from_str(raw) {
                 Ok(filter) => filter,
@@ -9050,7 +9119,11 @@ impl App {
             },
             None => filters::MetaFilter::default(),
         };
+        self.query_draft = collection.query;
+        self.filters = type_filter;
         self.set_meta_filter(filter);
+        self.query_builder = builder;
+        self.builder_expr_applied = builder_expr;
         let view = collection.view.as_deref().unwrap_or("list");
         match view {
             "gallery" | "details" | "timeline" | "list" => {
