@@ -568,6 +568,11 @@ enum Pending {
     Similar {
         generation: u64,
     },
+    /// One backend same-time-neighbour answer for the Inspector. The
+    /// generation drops replies after the selected object or window changes.
+    TimeNeighbors {
+        generation: u64,
+    },
     /// §22 drop-in: a dropped file is resolved to its indexed hit via an
     /// exact-path search before the Find-Similar session starts; the path
     /// travels here so the reply can be matched and the state cleared.
@@ -661,6 +666,19 @@ struct SimilarState {
     selected: Option<usize>,
     /// Monotonic session id: a reply only applies when it matches the
     /// session the user is still looking at.
+    generation: u64,
+}
+
+/// Backend-backed same-time neighbours for one Inspector object. Unlike
+/// Find-Similar, this is an Inspector panel state rather than a results-page
+/// session; rows can point outside the current result stream.
+struct TimeNeighborsState {
+    object_id: u64,
+    window: TimeWindow,
+    center_ms: Option<i64>,
+    loading: bool,
+    rows: Vec<RelationRow>,
+    error: Option<String>,
     generation: u64,
 }
 
@@ -897,10 +915,10 @@ struct App {
     /// Related panel same-time window selection (doc §17.3); session state
     /// so the user does not re-pick it on every row.
     rel_window: TimeWindow,
-    /// Bounded per-session mtime cache for Related same-time rows:
-    /// object_id -> epoch ms. At most `rel_mtime_cap()` entries; evicted by
-    /// insertion order so Related never stats unboundedly.
-    rel_mtime: Vec<(u64, i64)>,
+    /// Backend same-time-neighbour panel state (doc §17.3/§59.4).
+    time_neighbors: Option<TimeNeighborsState>,
+    /// Monotonic counter guarding stale TimeNeighbors replies.
+    time_neighbors_generation: u64,
     /// Zero-query access history (doc §7.3/§24): recent opens, recent
     /// queries and the user's pinned set, persisted in the data dir.
     recent: recent::RecentStore,
@@ -1552,6 +1570,7 @@ impl TimeWindow {
 struct RelationRow {
     object_id: u64,
     name: String,
+    path: String,
     label: String,
     canonical: bool,
 }
@@ -1689,44 +1708,6 @@ fn normalise_version_separators(s: &str) -> String {
     s.trim_end_matches([' ', '-', '_', '.', '(', '[', ')'])
         .to_string()
 }
-fn time_neighbors(
-    hits: &[ps_ipc::SearchHit],
-    selected_id: u64,
-    selected_mtime_ms: Option<i64>,
-    mtimes: &HashMap<u64, i64>,
-    window: TimeWindow,
-    max_rows: usize,
-) -> Vec<RelationRow> {
-    let Some(center) = selected_mtime_ms else {
-        return Vec::new();
-    };
-    let half = window.half_ms();
-    let (lo, hi) = match center.checked_sub(half).zip(center.checked_add(half)) {
-        Some((lo, hi)) => (lo, hi),
-        None => return Vec::new(),
-    };
-    let mut rows: Vec<(i64, u64, &str)> = hits
-        .iter()
-        .filter(|hit| hit.object_id != selected_id)
-        .filter_map(|hit| {
-            mtimes
-                .get(&hit.object_id)
-                .map(|m| (*m, hit.object_id, hit.name.as_str()))
-        })
-        .filter(|(m, _, _)| *m >= lo && *m <= hi)
-        .collect();
-    rows.sort_by_key(|(m, _, _)| (*m - center).abs());
-    rows.truncate(max_rows);
-    rows.into_iter()
-        .map(|(m, id, name)| RelationRow {
-            object_id: id,
-            name: name.to_owned(),
-            label: format_time_distance(m, center),
-            canonical: false,
-        })
-        .collect()
-}
-
 /// Bounded "relative distance" label: how far a neighbour sits from the
 /// selected row's mtime. Minutes/hours for the ±1h window, days beyond.
 fn format_time_distance(other_ms: i64, center_ms: i64) -> String {
@@ -1803,6 +1784,7 @@ fn version_rows(
             Some(RelationRow {
                 object_id: hit.object_id,
                 name: hit.name.clone(),
+                path: hit.path.clone(),
                 label,
                 canonical,
             })
@@ -2295,66 +2277,9 @@ fn chord_from_key(ui: &egui::Ui, key: egui::Key) -> Option<String> {
     Some(parts.join("+"))
 }
 
-/// Hard cap on the Related same-time mtime cache (bounded memory, §37):
-/// at most this many stat results are kept per session; entries are evicted
-/// by insertion order when the cap is exceeded.
-const REL_MTIME_CAP: usize = 512;
-
 /// Max Related rows rendered per section (time / versions): bounded UI,
 /// with the total count shown so "more" is still discoverable.
 const RELATION_ROWS_MAX: usize = 6;
-
-/// Evicts the oldest entry once `entries` reaches `cap` (FIFO). Shared by
-/// the App cache and its tests so the eviction policy is tested directly.
-fn rel_mtime_push(entries: &mut Vec<(u64, i64)>, object_id: u64, mtime_ms: i64, cap: usize) {
-    if let Some(entry) = entries.iter_mut().find(|(id, _)| *id == object_id) {
-        entry.1 = mtime_ms;
-        return;
-    }
-    if cap == 0 {
-        return;
-    }
-    if entries.len() >= cap {
-        entries.remove(0);
-    }
-    entries.push((object_id, mtime_ms));
-}
-
-impl App {
-    fn rel_mtime_get(&self, object_id: u64) -> Option<i64> {
-        self.rel_mtime
-            .iter()
-            .find(|(id, _)| *id == object_id)
-            .map(|(_, m)| *m)
-    }
-
-    /// Upserts one mtime under a hard cap. A repeated id refreshes in place
-    /// (does not grow); new ids evict the oldest entry beyond the cap.
-    fn rel_mtime_set(&mut self, object_id: u64, mtime_ms: i64) {
-        rel_mtime_push(&mut self.rel_mtime, object_id, mtime_ms, REL_MTIME_CAP);
-    }
-
-    /// Best-effort epoch-ms modified time for a hit, served from the bounded
-    /// cache and stat'd at most once per object per session (§18.1 keeps
-    /// expensive reads out of the paint path; the cache bounds the reads).
-    fn rel_mtime_for(&mut self, hit: &ps_ipc::SearchHit) -> Option<i64> {
-        if let Some(m) = self.rel_mtime_get(hit.object_id) {
-            return Some(m);
-        }
-        let m = std::fs::metadata(&hit.path)
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| {
-                t.duration_since(std::time::UNIX_EPOCH)
-                    .ok()
-                    .map(|d| d.as_millis() as i64)
-            });
-        if let Some(m) = m {
-            self.rel_mtime_set(hit.object_id, m);
-        }
-        m
-    }
-}
 
 impl App {
     #[allow(clippy::too_many_arguments)]
@@ -2595,7 +2520,8 @@ impl App {
             similar: None,
             similar_generation: 0,
             rel_window: TimeWindow::default(),
-            rel_mtime: Vec::new(),
+            time_neighbors: None,
+            time_neighbors_generation: 0,
             recent: recent_store,
             window_state,
             window_state_dirty: false,
@@ -3287,6 +3213,19 @@ impl App {
                 self.runner.apply_batch(generation, RankState::Fused, hits);
                 self.after_results();
             }
+            (Pending::TimeNeighbors { generation }, Response::SimilarList { hits, .. }) => {
+                self.backend_down = false;
+                self.apply_time_neighbors(generation, hits);
+            }
+            (Pending::TimeNeighbors { generation }, Response::Error { message }) => {
+                if let Some(state) = self.time_neighbors.as_mut()
+                    && state.generation == generation
+                {
+                    state.loading = false;
+                    state.error = Some(Self::friendly_backend_message(&message));
+                }
+                self.error_line = Some(Self::friendly_backend_message(&message));
+            }
             (Pending::Similar { generation }, Response::SimilarList { hits, .. }) => {
                 self.apply_similar(generation, hits);
             }
@@ -3676,6 +3615,88 @@ impl App {
     }
 
     // ---------- Find Similar session (doc §62/§63) ----------
+
+    /// Starts (or restarts) the backend same-time-neighbour panel query.
+    /// A selected object without an enabled source still gets an explicit
+    /// panel error rather than silently showing the old object's rows.
+    fn start_time_neighbors(&mut self, item: &PreviewItem) {
+        self.time_neighbors_generation = self.time_neighbors_generation.wrapping_add(1);
+        let generation = self.time_neighbors_generation;
+        self.time_neighbors = Some(TimeNeighborsState {
+            object_id: item.object_id,
+            window: self.rel_window,
+            center_ms: item.mtime_ms,
+            loading: true,
+            rows: Vec::new(),
+            error: None,
+            generation,
+        });
+        let Some(root_id) =
+            root_id_for_path(&self.roots, &item.path).and_then(|id| u64::try_from(id).ok())
+        else {
+            if let Some(state) = self.time_neighbors.as_mut()
+                && state.generation == generation
+            {
+                state.loading = false;
+                state.error = Some("该结果不属于任何已启用来源，无法查找时间邻接项".to_owned());
+            }
+            return;
+        };
+        let request = Request::TimeNeighbors {
+            root_id,
+            object_id: item.object_id,
+            window_ms: self.rel_window.half_ms(),
+            top_k: RELATION_ROWS_MAX,
+        };
+        let queued = self.send_aux(Pending::TimeNeighbors { generation }, request);
+        if !queued
+            && let Some(state) = self.time_neighbors.as_mut()
+            && state.generation == generation
+        {
+            state.loading = false;
+            state.error = Some("请求队列已满，稍后重试".to_owned());
+        }
+    }
+
+    fn ensure_time_neighbors(&mut self, item: &PreviewItem) {
+        let current = self.time_neighbors.as_ref().is_some_and(|state| {
+            state.object_id == item.object_id && state.window == self.rel_window
+        });
+        if !current {
+            self.start_time_neighbors(item);
+        }
+    }
+
+    fn apply_time_neighbors(&mut self, generation: u64, hits: Vec<ps_ipc::SearchHit>) {
+        let Some(state) = self.time_neighbors.as_mut() else {
+            return;
+        };
+        if state.generation != generation {
+            return;
+        }
+        let center_ms = state.center_ms;
+        state.loading = false;
+        state.error = None;
+        state.rows = hits
+            .into_iter()
+            .take(RELATION_ROWS_MAX)
+            .map(|hit| RelationRow {
+                object_id: hit.object_id,
+                name: hit.name,
+                path: hit.path,
+                label: hit
+                    .indexed_mtime_ms
+                    .and_then(|mtime| i64::try_from(mtime).ok())
+                    .zip(center_ms)
+                    .map_or_else(
+                        || "时间邻近".to_owned(),
+                        |(mtime, center)| format_time_distance(mtime, center),
+                    ),
+                canonical: false,
+            })
+            .collect();
+        self.egui_ctx.request_repaint();
+    }
 
     /// Starts a Find-Similar session for the selected Inspector object. The
     /// comparison dimension is honest per object kind (doc §63: images by
@@ -9996,9 +10017,9 @@ impl App {
             }
         });
         ui.add_space(10.0);
-        // 同时间附近 (doc §17.3/§59.4): bounded local computation over the
-        // current result stream, served from a per-session stat cache. The
-        // window selector is session state; rows pivot the runner selection.
+        // 同时间附近 (doc §17.3/§59.4): backend query over the indexed state
+        // plane, so neighbours are not limited to the current result stream.
+        // Window changes and object changes issue a new bounded request.
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("同时间附近").size(12.5).strong());
             for (i, w) in TimeWindow::ALL.iter().enumerate() {
@@ -10013,25 +10034,34 @@ impl App {
                 }
             }
         });
-        let hits_snapshot: Vec<ps_ipc::SearchHit> = self.runner.hits().to_vec();
-        for hit in &hits_snapshot {
-            self.rel_mtime_for(hit);
-        }
-        let neighbors = time_neighbors(
-            &hits_snapshot,
-            item.object_id,
-            item.mtime_ms,
-            &self
-                .rel_mtime
-                .iter()
-                .cloned()
-                .collect::<HashMap<u64, i64>>(),
-            self.rel_window,
-            RELATION_ROWS_MAX,
-        );
-        if neighbors.is_empty() {
+        self.ensure_time_neighbors(&item);
+        let neighbors = self
+            .time_neighbors
+            .as_ref()
+            .filter(|state| state.object_id == item.object_id && state.window == self.rel_window)
+            .map(|state| state.rows.clone())
+            .unwrap_or_default();
+        let neighbor_status = self
+            .time_neighbors
+            .as_ref()
+            .filter(|state| state.object_id == item.object_id && state.window == self.rel_window)
+            .map(|state| {
+                if state.loading {
+                    Some("正在从后台索引查找…".to_owned())
+                } else {
+                    state.error.clone()
+                }
+            })
+            .unwrap_or_else(|| Some("正在准备时间邻接查询…".to_owned()));
+        if let Some(status) = neighbor_status {
             ui.label(
-                egui::RichText::new("该时间窗口内没有其他结果（仅在当前结果流内查找）")
+                egui::RichText::new(status)
+                    .size(11.0)
+                    .color(ui.visuals().weak_text_color()),
+            );
+        } else if neighbors.is_empty() {
+            ui.label(
+                egui::RichText::new("该时间窗口内没有其他索引对象")
                     .size(11.0)
                     .color(ui.visuals().weak_text_color()),
             );
@@ -10090,6 +10120,8 @@ impl App {
                 if changed {
                     self.egui_ctx.request_repaint();
                 }
+            } else {
+                self.open_target(&row.path, &row.name);
             }
         }
     }
@@ -11693,11 +11725,10 @@ mod tests {
     }
     use super::{
         EmptyStateContext, GALLERY_CELL_W, GALLERY_GAP, GALLERY_MAX_COLS, IndexStatus, PreviewItem,
-        TimeWindow, default_note_title, empty_state_context_for, empty_state_text,
-        format_time_distance, gallery_cols_for, info_rows, location_crumbs, normalize_path_key,
-        preview_item_from_hit, rel_mtime_push, root_id_for_path, same_folder_count,
-        similar_dimension_for, source_status_details, source_status_line, stale_file_notice,
-        time_neighbors, version_key, version_rows, zip_evidence,
+        default_note_title, empty_state_context_for, empty_state_text, format_time_distance,
+        gallery_cols_for, info_rows, location_crumbs, normalize_path_key, preview_item_from_hit,
+        root_id_for_path, same_folder_count, similar_dimension_for, source_status_details,
+        source_status_line, stale_file_notice, version_key, version_rows, zip_evidence,
     };
 
     use super::{
@@ -12823,51 +12854,6 @@ mod tests {
     }
 
     #[test]
-    fn time_neighbors_filters_window_sorts_by_distance_and_bounds() {
-        fn hit(id: u64, name: &str) -> ps_ipc::SearchHit {
-            ps_ipc::SearchHit {
-                object_id: id,
-                name: name.into(),
-                ..ps_ipc::SearchHit::default()
-            }
-        }
-        let hits = vec![
-            hit(1, "now"),
-            hit(2, "plus10min"),
-            hit(3, "plus2h"),
-            hit(4, "minus5min"),
-            hit(5, "missing"),
-        ];
-        let center = 1_600_000_000_000_i64;
-        let mtimes: std::collections::HashMap<u64, i64> = [
-            (1, center),
-            (2, center + 600_000),
-            (3, center + 7_200_000),
-            (4, center - 300_000),
-        ]
-        .into_iter()
-        .collect();
-        let rows = time_neighbors(&hits, 1, Some(center), &mtimes, TimeWindow::OneHour, 10);
-        // ids 2 (+10m) and 4 (-5m) are inside ±1h; id 3 is not; id 5 has no mtime.
-        let ids: Vec<u64> = rows.iter().map(|r| r.object_id).collect();
-        assert_eq!(ids, vec![4, 2]);
-        assert!(rows.iter().all(|r| !r.canonical));
-        assert!(
-            rows.iter()
-                .all(|r| r.label == "5 分钟" || r.label == "10 分钟")
-        );
-        // Window excludes far rows.
-        let day_rows = time_neighbors(&hits, 1, Some(center), &mtimes, TimeWindow::SameDay, 10);
-        assert_eq!(day_rows.len(), 3);
-        // Missing selected mtime => empty.
-        assert!(time_neighbors(&hits, 1, None, &mtimes, TimeWindow::OneHour, 10).is_empty());
-        // Bound respected.
-        let bounded = time_neighbors(&hits, 1, Some(center), &mtimes, TimeWindow::SameDay, 1);
-        assert_eq!(bounded.len(), 1);
-        assert_eq!(bounded[0].object_id, 4);
-    }
-
-    #[test]
     fn version_rows_finds_same_dir_same_source_and_format_variants() {
         fn hit(id: u64, path: &str) -> ps_ipc::SearchHit {
             ps_ipc::SearchHit {
@@ -12925,26 +12911,6 @@ mod tests {
         assert_eq!(format_time_distance(center + 3_600_000, center), "1 小时");
         assert_eq!(format_time_distance(center - 86_400_000, center), "1 天");
         assert_eq!(format_time_distance(center, center), "1 分钟"); // 0 delta maps to the smallest bucket.
-    }
-
-    #[test]
-    fn rel_mtime_push_upserts_and_evicts_fifo() {
-        let mut entries: Vec<(u64, i64)> = Vec::new();
-        rel_mtime_push(&mut entries, 1, 100, 4);
-        rel_mtime_push(&mut entries, 2, 200, 4);
-        assert_eq!(entries, vec![(1, 100), (2, 200)]);
-        // Upsert in place does not grow.
-        rel_mtime_push(&mut entries, 1, 150, 4);
-        assert_eq!(entries, vec![(1, 150), (2, 200)]);
-        // Cap evicts the oldest entry.
-        rel_mtime_push(&mut entries, 3, 300, 4);
-        rel_mtime_push(&mut entries, 4, 400, 4);
-        rel_mtime_push(&mut entries, 5, 500, 4);
-        assert_eq!(entries, vec![(2, 200), (3, 300), (4, 400), (5, 500)]);
-        // Zero-cap refuses to grow.
-        let mut tiny: Vec<(u64, i64)> = Vec::new();
-        rel_mtime_push(&mut tiny, 1, 10, 0);
-        assert!(tiny.is_empty());
     }
 
     #[test]

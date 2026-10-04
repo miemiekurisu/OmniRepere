@@ -981,6 +981,9 @@ pub(crate) const MAX_ACTIVE_SEARCHES: usize = 256;
 /// it is a typed query error (narrow the filter) — never a silent scale
 /// cliff (§6 bounded scans).
 pub(crate) const FILE_FILTER_SCAN_ROWS: usize = 100_000;
+/// Hard scan ceiling for same-time neighbours; mirrors the metadata-filter
+/// scan budget so a time query cannot make an unbounded state walk.
+pub(crate) const TIME_NEIGHBOR_SCAN_ROWS: usize = 100_000;
 
 /// Bounded point lookups used to expose indexed-file snapshots on one
 /// search. The normal GUI window is 200 rows; this leaves margin without
@@ -6151,6 +6154,106 @@ impl Engine {
         Ok((generation, hits))
     }
 
+    /// Same-time neighbours from the indexed state plane, not the current
+    /// result stream. Scan is bounded; rows are ranked by absolute mtime
+    /// distance and Top-K is retained in a bounded binary heap.
+    fn time_neighbors(
+        &self,
+        root_id: u64,
+        object_id: u64,
+        window_ms: i64,
+        top_k: usize,
+    ) -> Result<(u64, Vec<SearchHit>), String> {
+        let top_k = top_k.clamp(1, ps_ipc::MAX_TOP_K);
+        let mine = crate::state::state_get(self.state.as_ref(), root_id, object_id)
+            .map_err(|e| e.to_string())?;
+        let Some(center_record) = mine else {
+            return Ok((0, Vec::new()));
+        };
+        let center = i64::try_from(center_record.mtime_ms).unwrap_or(i64::MAX);
+        let window = window_ms.clamp(1, ps_ipc::MAX_TIME_NEIGHBOR_WINDOW_MS);
+        let Some(start) = center.checked_sub(window) else {
+            return Ok((0, Vec::new()));
+        };
+        let Some(end) = center.checked_add(window) else {
+            return Ok((0, Vec::new()));
+        };
+        let mut heap = std::collections::BinaryHeap::new();
+        let mut scanned = 0usize;
+        let mut identity_scan =
+            identity::IdentityScan::new(self.state.as_ref(), root_id, indexer::DIFF_CHUNK_ROWS);
+        let mut file_scan =
+            indexer::ChunkedScan::new(self.state.as_ref(), root_id, indexer::DIFF_CHUNK_ROWS)
+                .map_err(|e| e.to_string())?;
+        let mut file_row = file_scan.next_row().map_err(|e| e.to_string())?;
+        while let Some((candidate, identity_record)) =
+            identity_scan.next_row().map_err(|e| e.to_string())?
+        {
+            scanned = scanned.saturating_add(1);
+            if scanned > TIME_NEIGHBOR_SCAN_ROWS {
+                return Err(format!(
+                    "time neighbour scan exceeds {TIME_NEIGHBOR_SCAN_ROWS} rows; \
+                     narrow the query with a smaller root"
+                ));
+            }
+            if candidate == object_id {
+                continue;
+            }
+            while file_row
+                .as_ref()
+                .is_some_and(|(file_id, _record)| *file_id < candidate)
+            {
+                scanned = scanned.saturating_add(1);
+                if scanned > TIME_NEIGHBOR_SCAN_ROWS {
+                    return Err(format!(
+                        "time neighbour scan exceeds {TIME_NEIGHBOR_SCAN_ROWS} rows; \
+                         narrow the query with a smaller root"
+                    ));
+                }
+                file_row = file_scan.next_row().map_err(|e| e.to_string())?;
+            }
+            let Some((file_id, record)) = file_row.as_ref() else {
+                continue;
+            };
+            if *file_id != candidate {
+                continue;
+            }
+            let mtime = i64::try_from(record.mtime_ms).unwrap_or(i64::MAX);
+            if mtime < start || mtime > end {
+                continue;
+            }
+            let distance = (mtime - center).unsigned_abs();
+            if heap.len() < top_k {
+                heap.push((distance, mtime, candidate, identity_record.path.clone()));
+            } else if heap.peek().is_some_and(|worst| distance < worst.0) {
+                heap.pop();
+                heap.push((distance, mtime, candidate, identity_record.path.clone()));
+            }
+        }
+        let ranked = heap.into_sorted_vec();
+        let generation = self
+            .object
+            .backend()
+            .stats()
+            .map_or(0, |stats| stats.generation_id);
+        let hits = ranked
+            .into_iter()
+            .map(|ranked| {
+                let (_distance, mtime, candidate, path) = ranked;
+                SearchHit {
+                    object_id: candidate,
+                    score: 0.0,
+                    kind: "time".to_owned(),
+                    name: identity_file_name(&path),
+                    path: identity_path_string(&path),
+                    indexed_mtime_ms: u64::try_from(mtime).ok(),
+                    ..SearchHit::default()
+                }
+            })
+            .collect();
+        Ok((generation, hits))
+    }
+
     fn list_roots(&self) -> Result<Vec<RootInfo>, String> {
         let store =
             ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
@@ -6911,6 +7014,15 @@ impl Engine {
                 object_id,
                 top_k,
             } => match self.similar_to(root_id, object_id, top_k) {
+                Ok((generation, hits)) => Response::SimilarList { generation, hits },
+                Err(e) => Response::Error { message: e },
+            },
+            Request::TimeNeighbors {
+                root_id,
+                object_id,
+                window_ms,
+                top_k,
+            } => match self.time_neighbors(root_id, object_id, window_ms, top_k) {
                 Ok((generation, hits)) => Response::SimilarList { generation, hits },
                 Err(e) => Response::Error { message: e },
             },
@@ -7983,6 +8095,107 @@ mod tests {
     fn make_engine(name: &str) -> Engine {
         let dir = tmp_dir("ps-engine", name);
         Engine::open(&dir).expect("engine opens")
+    }
+
+    #[test]
+    fn time_neighbors_scan_state_orders_distance_and_excludes_window() {
+        let engine = make_engine("time-neighbors-state");
+        let corpus = tmp_dir("ps-engine", "time-neighbors-state-corpus");
+        std::fs::create_dir_all(&corpus).expect("corpus dir");
+        let center_path = corpus.join("center.txt");
+        let near_path = corpus.join("near.txt");
+        let far_in_root_path = corpus.join("far-in-root.txt");
+        let outside_path = corpus.join("outside.txt");
+        for (path, body) in [
+            (&center_path, "center probe"),
+            (&near_path, "near probe"),
+            (&far_in_root_path, "far root probe"),
+            (&outside_path, "outside probe"),
+        ] {
+            std::fs::write(path, body).expect("write probe file");
+        }
+        match engine.handle(Request::AddRoot {
+            root: corpus.to_string_lossy().into_owned(),
+            label: "time".into(),
+        }) {
+            Response::Ack { .. } => {}
+            other => panic!("add root failed: {other:?}"),
+        }
+        let root_id = {
+            let store = ps_business::BusinessStore::open(&engine.business_path)
+                .expect("business store opens");
+            u64::try_from(store.list_source_roots().expect("roots")[0].id)
+                .expect("root id fits u64")
+        };
+        let center = path_object_id(&center_path);
+        let near = path_object_id(&near_path);
+        let far_in_root = path_object_id(&far_in_root_path);
+        let outside = path_object_id(&outside_path);
+        let center_time = 1_745_000_000_000i64;
+        let records = [
+            (center, center_time),
+            (near, center_time + 60_000),
+            (far_in_root, center_time + 10 * 60_000),
+            (outside, center_time + 2 * 3_600_000),
+        ];
+        let identity_batch = [
+            (&center_path, center),
+            (&near_path, near),
+            (&far_in_root_path, far_in_root),
+            (&outside_path, outside),
+        ]
+        .into_iter()
+        .map(|(path, object_id)| {
+            let record = crate::identity::IdentityRecord {
+                dev: 1,
+                ino: object_id,
+                path: path
+                    .file_name()
+                    .expect("file name")
+                    .as_encoded_bytes()
+                    .to_vec(),
+                ..crate::identity::IdentityRecord::ZERO
+            };
+            (identity::identity_key(root_id, object_id), record.encode())
+        });
+        let file_batch = records
+            .iter()
+            .map(|(object_id, mtime_ms)| {
+                let record = crate::state::FileRecord {
+                    mtime_ms: u64::try_from(*mtime_ms).expect("mtime fits u64"),
+                    ..crate::state::FileRecord::ZERO
+                };
+                (
+                    crate::state::file_key(root_id, *object_id),
+                    record.encode().to_vec(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let batch = identity_batch.chain(file_batch).collect::<Vec<_>>();
+        engine.state.put_batch(&batch).expect("state times written");
+        eprintln!(
+            "debug center_record={:?}",
+            crate::state::state_get(engine.state.as_ref(), root_id, center)
+        );
+        let hits = match engine.handle(Request::TimeNeighbors {
+            root_id,
+            object_id: center,
+            window_ms: 3_600_000,
+            top_k: 2,
+        }) {
+            Response::SimilarList { hits, .. } => hits,
+            other => panic!("expected time neighbours, got {other:?}"),
+        };
+        eprintln!(
+            "debug center={center} near={near} far={far_in_root} outside={outside} hits={hits:?}"
+        );
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].object_id, near);
+        assert_eq!(hits[1].object_id, far_in_root);
+        assert_eq!(hits[0].kind, "time");
+        assert_eq!(hits[0].indexed_mtime_ms, Some(center_time as u64 + 60_000));
+        assert!(!hits.iter().any(|hit| hit.object_id == outside));
+        assert!(!hits.iter().any(|hit| hit.object_id == center));
     }
 
     #[test]

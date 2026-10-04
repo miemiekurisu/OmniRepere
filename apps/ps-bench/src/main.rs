@@ -190,6 +190,7 @@ fn handler_single(request: Request) -> ps_ipc::Response {
         | Request::IndexControl { .. }
         | Request::Duplicates { .. }
         | Request::SimilarTo { .. }
+        | Request::TimeNeighbors { .. }
         | Request::PhotoSimilar { .. }
         | Request::VideoSimilar { .. }
         | Request::StreamSearchOptions { .. }

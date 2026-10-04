@@ -3741,7 +3741,7 @@ pub fn seg_doc_id(object_id: u64, seg_no: u64) -> u64 {
 /// Chunked exclusive-end scan of one root's `b'o' + be64(root)` file keys,
 /// decoded to (object_id, FileRecord) in ascending order. One refill is in
 /// memory at a time; `done` latches once a short chunk proves the range end.
-struct ChunkedScan<'a> {
+pub(crate) struct ChunkedScan<'a> {
     store: &'a dyn EngineStateStore,
     root: u64,
     end: Vec<u8>,
@@ -3753,7 +3753,7 @@ struct ChunkedScan<'a> {
 }
 
 impl<'a> ChunkedScan<'a> {
-    fn new(
+    pub(crate) fn new(
         store: &'a dyn EngineStateStore,
         root: u64,
         chunk_rows: usize,
@@ -3773,7 +3773,7 @@ impl<'a> ChunkedScan<'a> {
     /// Next (object_id, record) in ascending key order, `None` at end.
     /// clippy: iterator-like but not `Iterator`; `next_row` keeps the scan
     /// API honest without dropping the trait-confusion warning.
-    fn next_row(&mut self) -> Result<Option<(u64, FileRecord)>, StateError> {
+    pub(crate) fn next_row(&mut self) -> Result<Option<(u64, FileRecord)>, StateError> {
         if self.idx >= self.buf.len() && !self.done {
             self.refill()?;
         }

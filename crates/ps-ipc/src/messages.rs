@@ -124,6 +124,9 @@ pub const MSG_PUT_SMART_COLLECTION: u16 = 85;
 pub const MSG_DELETE_SMART_COLLECTION: u16 = 86;
 /// Boolean-filter search; replies use MSG_SEARCH_REPLY.
 pub const MSG_SEARCH_FILTERED_EXPR: u16 = 87;
+/// Same-time file neighbours around one indexed object; replies use
+/// MSG_SIMILAR_LIST because the row shape and GUI consumption are identical.
+pub const MSG_TIME_NEIGHBORS: u16 = 88;
 
 /// Hard cursor ceiling for paged search (§7A.2 bounded queries): deeper
 /// offset pages must be narrowed by filters, not walked blindly.
@@ -137,6 +140,8 @@ pub const MAX_SEARCH_FILTER_EXPR_NODES: usize = 64;
 pub const MAX_EXTENSION_LEN: usize = 64;
 /// Maximum bytes in an optional Smart Collection view tag.
 pub const MAX_SMART_VIEW_LEN: usize = 32;
+/// Hard half-window for time neighbours: the widest GUI preset is one week.
+pub const MAX_TIME_NEIGHBOR_WINDOW_MS: i64 = 302_400_000;
 
 /// Streaming query contract (authority doc §7A.3/§38D.1): one request,
 /// a bounded frame burst carried by one handler call —
@@ -830,6 +835,16 @@ pub enum Request {
         filter_expr: Option<SearchFilterExpr>,
         options: SearchOptions,
     },
+    /// doc §17.3/§59.4: indexed files whose mtime is within `window_ms`
+    /// (half-window) of `object_id` in one source root. `window_ms` is
+    /// bounded so a hostile client cannot request an unbounded full-index
+    /// scan through a "neighbour" request.
+    TimeNeighbors {
+        root_id: u64,
+        object_id: u64,
+        window_ms: i64,
+        top_k: usize,
+    },
     /// Business-plane snapshot (Batch 0B gate). Target file must not exist;
     /// the daemon serializes this against business writes.
     BackupBusiness {
@@ -1147,6 +1162,7 @@ pub enum RequestValidationError {
     InvalidExtensionFilter,
     ExtensionTooLong(usize),
     SearchFilterExprTooLarge,
+    TimeWindowTooLarge(i64),
     EmptySearchFilterGroup,
     CursorTooDeep(u64),
     UnknownFilterKind(String),
@@ -1336,6 +1352,23 @@ impl Request {
             | Request::VideoSimilar { root_id, top_k, .. } => {
                 if *root_id == 0 {
                     return Err(EmptyPath);
+                }
+                if *top_k == 0 || *top_k > MAX_TOP_K {
+                    return Err(TopKTooLarge(*top_k));
+                }
+                Ok(())
+            }
+            Request::TimeNeighbors {
+                root_id,
+                object_id: _,
+                window_ms,
+                top_k,
+            } => {
+                if *root_id == 0 {
+                    return Err(EmptyPath);
+                }
+                if *window_ms <= 0 || *window_ms > MAX_TIME_NEIGHBOR_WINDOW_MS {
+                    return Err(TimeWindowTooLarge(*window_ms));
                 }
                 if *top_k == 0 || *top_k > MAX_TOP_K {
                     return Err(TopKTooLarge(*top_k));
@@ -1720,6 +1753,7 @@ pub fn message_type_of_request(request: &Request) -> u16 {
         Request::SearchFiltered { .. } => MSG_SEARCH_FILTERED,
         Request::SearchFilteredOptions { .. } => MSG_SEARCH_FILTERED_OPTIONS,
         Request::SearchFilteredExpr { .. } => MSG_SEARCH_FILTERED_EXPR,
+        Request::TimeNeighbors { .. } => MSG_TIME_NEIGHBORS,
         Request::BackupBusiness { .. } => MSG_BUSINESS_BACKUP,
         Request::RestoreBusiness { .. } => MSG_BUSINESS_RESTORE,
         Request::Capabilities => MSG_CAPABILITIES,
@@ -1811,6 +1845,7 @@ pub fn expected_response_type(request: &Request) -> u16 {
         Request::SearchFilteredOptions { .. } | Request::SearchFilteredExpr { .. } => {
             MSG_SEARCH_REPLY
         }
+        Request::TimeNeighbors { .. } => MSG_SIMILAR_LIST,
         Request::SearchPage { .. } => MSG_SEARCH_PAGE_FOUND,
         Request::Capabilities => MSG_CAPABILITIES_LIST,
         Request::CancelSearch { .. } => MSG_ACK,
