@@ -7339,6 +7339,7 @@ impl Engine {
         // indexing configuration.
         let mut root_config = root_config;
         root_config.include_hidden = self.include_hidden.load(Ordering::SeqCst);
+        root_config.scratch_dir = self.data_dir.join("tmp/media-fanout");
         let (l2, l2_clip, video_frames, video_asr_seconds, concepts) = self.analysis_lane_policy();
         root_config.l2 = l2;
         root_config.l2_clip = l2_clip;
@@ -12063,6 +12064,11 @@ mod tests {
                 .iter()
                 .any(|(id, indexer)| *id == 1 && indexer.config.video_heavy_async),
             "live heavy queue must arm the video keyframe lane"
+        );
+        assert!(
+            on_plane.iter().any(|(id, indexer)| *id == 1
+                && indexer.config.scratch_dir.ends_with("tmp/media-fanout")),
+            "production single-pass scratch must stay under data_dir"
         );
     }
 

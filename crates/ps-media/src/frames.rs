@@ -230,6 +230,13 @@ fn pop_jpeg(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
     Some(frame)
 }
 
+/// Stable helper for one-pass media pipelines: split a bounded JPEG stream
+/// into frames without exposing marker-parsing internals to callers.
+#[must_use]
+pub fn split_jpeg(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
+    pop_jpeg(buf)
+}
+
 /// Decode one bounded JPEG frame into the shared photo-pipeline shape.
 /// The bytes come from our own bounded extractor, but a corrupt stream
 /// still cannot reach an unbounded decode: the axis/area caps match the

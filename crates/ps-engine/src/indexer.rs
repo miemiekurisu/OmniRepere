@@ -393,6 +393,8 @@ pub struct IndexerConfig {
     /// keyframe-only updater never re-runs those lanes. `false` (tests,
     /// no heavy queue) keeps the legacy synchronous keyframe plane.
     pub video_heavy_async: bool,
+    /// B6 single-demux scratch area; production points it under data_dir.
+    pub scratch_dir: PathBuf,
     /// Shared bounded heavy queue (ADR-HEAVY-001). `None` (or a false
     /// `photo_heavy_async`) keeps the synchronous photo lane.
     pub heavy: Option<Arc<crate::heavy::HeavyQueue>>,
@@ -453,6 +455,7 @@ impl Default for IndexerConfig {
             // B6: legacy synchronous video keyframe lane stays the default;
             // the engine flips this when a shared heavy queue is live.
             video_heavy_async: false,
+            scratch_dir: PathBuf::from("_tmp/media-fanout"),
         }
     }
 }
@@ -498,6 +501,12 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     /// heavy worker both drive `apply_upserts`, and the per-file seg/text
     /// bookkeeping must not interleave.
     upsert_lock: Mutex<()>,
+    /// B6 one-pass pipeline output consumed by the next injected rescan.
+    pipeline_bundle: Mutex<Option<(u64, ps_media::pipeline::VideoBundle)>>,
+    /// B6 per-object marker for the window between one-pass extraction and
+    /// the worker's forced rescan; prevents a concurrent light upsert from
+    /// consuming the bundle and re-enqueueing the same video job.
+    video_heavy_running: Mutex<Option<u64>>,
     /// 3D OCR fault counter: session/decode failures degrade a photo to
     /// metadata-only, this counts them (bounded visibility for status).
     ocr_errors: AtomicU64,
@@ -636,6 +645,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 // B6: the internal copy mirrors the public knob 1:1; the
                 // daemon flips it together with `heavy` when a queue lives.
                 video_heavy_async: config.video_heavy_async,
+                scratch_dir: config.scratch_dir.clone(),
                 heavy: config.heavy.clone(),
             },
             pending: Mutex::new(Pending::default()),
@@ -662,6 +672,8 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             models,
             heavy_plane: Mutex::new(None),
             upsert_lock: Mutex::new(()),
+            pipeline_bundle: Mutex::new(None),
+            video_heavy_running: Mutex::new(None),
             speech,
             speech_errors: AtomicU64::new(0),
             concepts,
@@ -1473,6 +1485,205 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             }
         }
         Ok(())
+    }
+
+    fn set_pipeline_bundle(&self, object_id: u64, bundle: ps_media::pipeline::VideoBundle) {
+        *self
+            .pipeline_bundle
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some((object_id, bundle));
+    }
+
+    fn take_pipeline_bundle(&self, object_id: u64) -> Option<ps_media::pipeline::VideoBundle> {
+        let mut slot = self
+            .pipeline_bundle
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if slot
+            .as_ref()
+            .is_some_and(|(pending_id, _)| *pending_id == object_id)
+        {
+            slot.take().map(|(_, bundle)| bundle)
+        } else {
+            None
+        }
+    }
+
+    fn set_video_heavy_running(&self, object_id: Option<u64>) {
+        *self
+            .video_heavy_running
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = object_id;
+    }
+
+    /// One ffmpeg child generates keyframes, embedded subtitle cues, and
+    /// the bounded audio head. Absent tooling or a failed extraction keeps
+    /// the legacy per-lane path as a graceful fallback.
+    fn pipeline_bundle_for_job(&self, path: &Path) -> Option<ps_media::pipeline::VideoBundle> {
+        let ext = path_extension(path);
+        if !ps_media::video::is_video_ext(&ext) {
+            return None;
+        }
+        let want_frames = self.video_frames.load(Ordering::SeqCst) && self.frames_backend.is_some();
+        let want_subtitles = self.config.subtitle_index && self.subtitle_backend.is_some();
+        let want_audio =
+            self.config.speech_index && self.speech.is_some() && self.video_track_binary.is_some();
+        let max_frames = if want_frames {
+            ps_media::frames::VIDEO_FRAMES_MAX
+        } else {
+            0
+        };
+        let max_audio_seconds = if want_audio {
+            self.video_asr_seconds.load(Ordering::SeqCst)
+        } else {
+            0
+        };
+        if max_frames == 0 && max_audio_seconds == 0 && !want_subtitles {
+            return None;
+        }
+        let binary = self
+            .frames_backend
+            .as_ref()
+            .map(|backend| backend.binary().to_path_buf())
+            .or_else(|| self.video_track_binary.clone())
+            .or_else(|| {
+                self.subtitle_backend
+                    .as_ref()
+                    .map(|backend| backend.binary().to_path_buf())
+            })?;
+        match ps_media::pipeline::extract_video_bundle(
+            path,
+            &binary,
+            &self.config.scratch_dir,
+            max_frames,
+            max_audio_seconds,
+            want_subtitles,
+        ) {
+            Ok(bundle) => Some(bundle),
+            Err(error) => {
+                tracing::debug!(
+                    path = %path.display(),
+                    error = %error,
+                    "single-pass video fan-out degraded"
+                );
+                None
+            }
+        }
+    }
+
+    fn subtitle_scenes_with_bundle(
+        &self,
+        ext: &str,
+        path: &Path,
+        bundle: Option<&ps_media::pipeline::VideoBundle>,
+    ) -> Option<Vec<ps_media::subtitle::SceneSeg>> {
+        if !self.config.subtitle_index || !ps_media::video::is_video_ext(ext) {
+            return None;
+        }
+        use ps_media::subtitle::{SubtitleError, read_sidecar_cues};
+        let fail = |kind: &str, err: String| {
+            self.subtitle_errors.fetch_add(1, Ordering::Relaxed);
+            tracing::debug!(path = %path.display(), kind, error = %err, "subtitle lane degraded");
+        };
+        let cues = match read_sidecar_cues(path, ps_media::subtitle::SUBTITLE_TEXT_BUDGET_BYTES) {
+            Some(Ok(cues)) => cues,
+            Some(Err(
+                err
+                @ (SubtitleError::Oversize | SubtitleError::Unreadable | SubtitleError::Missing),
+            )) => {
+                fail("sidecar", err.to_string());
+                Vec::new()
+            }
+            None => {
+                if let Some(bundle) = bundle.filter(|bundle| bundle.subtitle_engaged) {
+                    bundle.cues.clone().unwrap_or_default()
+                } else {
+                    let backend = self.subtitle_backend.as_ref()?;
+                    match backend.embedded_cues(path) {
+                        Ok(cues) => cues,
+                        Err(e) => {
+                            fail("embedded", e.to_string());
+                            Vec::new()
+                        }
+                    }
+                }
+            }
+        };
+        if cues.is_empty() {
+            return Some(Vec::new());
+        }
+        Some(ps_media::subtitle::scene_group_cues(
+            &cues,
+            ps_media::subtitle::SCENE_MAX_TEXT_CHARS,
+            ps_media::subtitle::SCENE_GAP_S,
+            ps_media::subtitle::SCENE_MAX_SCENES,
+        ))
+    }
+
+    fn speech_segments_from_bundle(
+        &self,
+        ext: &str,
+        path: &Path,
+        bundle: &ps_media::pipeline::VideoBundle,
+    ) -> Option<Vec<(String, Option<u32>)>> {
+        if !bundle.audio_engaged {
+            return self.speech_segments(ext, path);
+        }
+        let plane = self.speech.as_ref()?;
+        if !self.config.speech_index {
+            return None;
+        }
+        let empty: Vec<f32> = Vec::new();
+        let samples: &[f32] = bundle
+            .track
+            .as_ref()
+            .map_or(empty.as_slice(), |track| track.samples.as_slice());
+        if samples.is_empty() {
+            return Some(Vec::new());
+        }
+        let fail = |at: &str, err: String| {
+            self.speech_errors.fetch_add(1, Ordering::Relaxed);
+            tracing::debug!(path = %path.display(), at, error = %err, "speech lane skipped");
+        };
+        let ranges: Vec<(usize, usize)> = {
+            let mut vad = match plane.vad.lock() {
+                Ok(guard) => guard,
+                Err(_) => {
+                    fail("vad-lock", "vad poisoned".into());
+                    return Some(Vec::new());
+                }
+            };
+            match vad.scan(samples) {
+                Ok(segs) if segs.is_empty() => vec![(0, samples.len())],
+                Ok(segs) => segs
+                    .iter()
+                    .map(|segment| (segment.start, segment.end))
+                    .collect(),
+                Err(e) => {
+                    fail("vad-scan", e);
+                    return Some(Vec::new());
+                }
+            }
+        };
+        let windows = Self::speech_windows_for(&ranges, SPEECH_WINDOW_SAMPLES_CAP);
+        let mut segments: Vec<(String, Option<u32>)> = Vec::with_capacity(windows.len());
+        for (start, end) in windows {
+            match plane
+                .asr
+                .transcribe(&samples[start..end], ps_model::vad::VAD_SAMPLE_RATE as i32)
+            {
+                Ok(text) if !text.text.trim().is_empty() => {
+                    let start_s = u32::try_from(start / ps_model::vad::VAD_SAMPLE_RATE as usize)
+                        .unwrap_or(u32::MAX);
+                    segments.push((text.text.trim().to_owned(), Some(start_s)));
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    fail("asr", e.to_string());
+                }
+            }
+        }
+        Some(segments)
     }
 
     /// Removes the durable heavy-pending row after the worker has completed
@@ -2368,17 +2579,23 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             // semantics; the binary arm runs only when every lane stayed
             // disengaged.
             if ps_media::video::is_video_ext(&ext) {
+                let mut bundle = self.take_pipeline_bundle(plan.object_id);
                 // B6 (ADR-HEAVY-001 extension): the keyframe visual lane is
                 // the expensive part of a video upsert (extract + RGB decode
                 // + L1/L2 model inference + per-frame pHash). When the heavy
                 // queue is live the light pass DEFERS it: subtitle + bounded
                 // ASR land immediately, the keyframe work enqueues as a
-                // `VideoAnalyze` job, and the worker's keyframe-only updater
-                // (never force_rescan) completes it later. `injected` means
-                // the worker plane is live (stray reconcile while a heavy
-                // pass runs) — that still must not re-enqueue (loop-free).
+                // `VideoAnalyze` job, and the worker's one-pass fan-out
+                // updater completes it later. `injected` means a worker
+                // plane/marker is live (stray reconcile while a heavy pass
+                // runs) — that still must not re-enqueue (loop-free).
                 let keyframe_plane = self.video_analysis_plane_snapshot();
-                let injected = keyframe_plane.is_some();
+                let heavy_running = self
+                    .video_heavy_running
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .is_some_and(|object_id| object_id == plan.object_id);
+                let injected = keyframe_plane.is_some() || heavy_running;
                 let deferred =
                     self.config.video_heavy_async && !injected && self.config.heavy.is_some();
                 if deferred {
@@ -2416,6 +2633,11 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 // passes sample nothing; the worker samples once for both.
                 let keyframes = if deferred {
                     None
+                } else if bundle
+                    .as_mut()
+                    .is_some_and(|bundle| bundle.keyframes.is_some())
+                {
+                    bundle.as_mut().and_then(|bundle| bundle.keyframes.take())
                 } else {
                     self.video_keyframe_sample(&ext, &plan.path)
                 };
@@ -2427,7 +2649,9 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 let mut segments: Vec<LaneSeg> = Vec::new();
                 let mut engaged = false;
                 let mut subtitle_won = false;
-                if let Some(scenes) = self.subtitle_scenes(&ext, &plan.path) {
+                if let Some(scenes) =
+                    self.subtitle_scenes_with_bundle(&ext, &plan.path, bundle.as_ref())
+                {
                     engaged = true;
                     if !scenes.is_empty() {
                         subtitle_won = true;
@@ -2452,7 +2676,12 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         origin: SegmentOrigin::Semantic,
                     }));
                 }
-                if !subtitle_won && let Some(speech) = self.speech_segments(&ext, &plan.path) {
+                if !subtitle_won
+                    && let Some(speech) = match bundle.as_ref() {
+                        Some(bundle) => self.speech_segments_from_bundle(&ext, &plan.path, bundle),
+                        None => self.speech_segments(&ext, &plan.path),
+                    }
+                {
                     engaged = true;
                     segments.extend(speech.iter().map(|(text, start_s)| LaneSeg {
                         section: String::new(),
@@ -3266,59 +3495,6 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         Some(segments)
     }
 
-    /// 4B-1 subtitle lane, 4C shape: `Some(scenes)` marks the video
-    /// handled by the subtitle route (sidecar found OR ffmpeg extractor
-    /// reachable AND the ext is video); `None` = no subtitle evidence
-    /// path exists (caller keeps binary-arm metadata-only rules). Timed
-    /// cues group into scenes (doc §71 Batch 4C "Movie → Scene"): a
-    /// dialogue gap ≥ `SCENE_GAP_S` opens the next scene; scene text is
-    /// capped per scene by the media constant with a forced, lossless
-    /// break. Errors degrade to an empty scene list — never a panic,
-    /// never a duplicate route (mutating family decision stays terminal
-    /// for this upsert).
-    fn subtitle_scenes(&self, ext: &str, path: &Path) -> Option<Vec<ps_media::subtitle::SceneSeg>> {
-        if !self.config.subtitle_index || !ps_media::video::is_video_ext(ext) {
-            return None;
-        }
-        use ps_media::subtitle::{SubtitleError, read_sidecar_cues};
-        let fail = |kind: &str, err: String| {
-            self.subtitle_errors.fetch_add(1, Ordering::Relaxed);
-            tracing::debug!(path = %path.display(), kind, error = %err, "subtitle lane degraded");
-        };
-        let cues = match read_sidecar_cues(path, ps_media::subtitle::SUBTITLE_TEXT_BUDGET_BYTES) {
-            Some(Ok(cues)) => cues,
-            Some(Err(
-                err
-                @ (SubtitleError::Oversize | SubtitleError::Unreadable | SubtitleError::Missing),
-            )) => {
-                fail("sidecar", err.to_string());
-                Vec::new()
-            }
-            None => {
-                // No sidecar: the embedded route needs BOTH the lane gate
-                // and a discovered ffmpeg binary. Absent binary is a
-                // silent capability, not an error condition.
-                let backend = self.subtitle_backend.as_ref()?;
-                match backend.embedded_cues(path) {
-                    Ok(cues) => cues,
-                    Err(e) => {
-                        fail("embedded", e.to_string());
-                        Vec::new()
-                    }
-                }
-            }
-        };
-        if cues.is_empty() {
-            return Some(Vec::new());
-        }
-        Some(ps_media::subtitle::scene_group_cues(
-            &cues,
-            ps_media::subtitle::SCENE_MAX_TEXT_CHARS,
-            ps_media::subtitle::SCENE_GAP_S,
-            ps_media::subtitle::SCENE_MAX_SCENES,
-        ))
-    }
-
     /// 4B-3 keyframe sample: `Some(frames)` when the extractor engaged
     /// (config on, video ext, ffmpeg present); `Some(vec![])` marks a
     /// structurally degraded run (extraction failure), `None` = lane
@@ -3742,13 +3918,21 @@ where
                 self.set_heavy_plane(None);
                 self.finish_heavy_job(job, result);
             }
-            // B6: the video updater is keyframe-only and runs even without a
-            // live plane — the pHash identity tail needs no models, the
-            // visual text lane just stays silent. An injected plane (e.g. a
-            // nearby photo pass) enables the L1/L2 visual segments.
+            // B6: the video worker runs without a live plane — pHash
+            // identity and one-pass lanes need no models; the visual text
+            // lane just stays silent. An injected plane (e.g. a nearby
+            // photo pass) enables the L1/L2 visual segments.
             crate::heavy::HeavyKind::VideoAnalyze => {
                 self.set_heavy_plane(plane.cloned());
-                let result = self.video_heavy_rescan(&job.path);
+                self.set_video_heavy_running(Some(job.object_id));
+                let result = if let Some(bundle) = self.pipeline_bundle_for_job(&job.path) {
+                    self.set_pipeline_bundle(job.object_id, bundle);
+                    self.force_rescan(&job.path)
+                } else {
+                    self.video_heavy_rescan(&job.path)
+                };
+                self.set_video_heavy_running(None);
+                let _ = self.take_pipeline_bundle(job.object_id);
                 self.set_heavy_plane(None);
                 self.finish_heavy_job(job, result);
             }
@@ -9026,6 +9210,10 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         router.register(indexer.root_id, &indexer);
         crate::heavy::HeavySink::apply(&router, &job, None);
         router.unregister(indexer.root_id);
+        assert!(
+            indexer.take_pipeline_bundle(object_id).is_none(),
+            "the worker must consume or clear its one-pass scratch bundle"
+        );
 
         let identity = identity_by_id(&indexer, object_id);
         let tail = identity
@@ -9035,6 +9223,15 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             !tail.phashes.is_empty() && tail.phashes.len() <= 8,
             "updater must complete the deferred pHash evidence: {:?}",
             tail.phashes
+        );
+        assert!(
+            indexer
+                .state_record(object_id)
+                .expect("record after bundle rescan")
+                .unwrap()
+                .seg_count
+                >= 1,
+            "bundle rescan preserves the light subtitle route"
         );
         assert!(
             !heavy_pending_exists(&indexer, object_id),
