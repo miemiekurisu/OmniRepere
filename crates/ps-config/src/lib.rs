@@ -10,6 +10,8 @@ pub const MIN_RRF_K: f64 = 1.0;
 pub const MAX_RRF_K: f64 = 1_000.0;
 pub const MIN_VECTOR_MIN_SIMILARITY: f32 = 0.0;
 pub const MAX_VECTOR_MIN_SIMILARITY: f32 = 1.0;
+pub const MIN_CLIP_MIN_SIMILARITY: f32 = 0.0;
+pub const MAX_CLIP_MIN_SIMILARITY: f32 = 1.0;
 pub const MIN_FIELD_BOOST: f64 = 0.0;
 pub const MAX_FIELD_BOOST: f64 = 100.0;
 pub const MIN_FOLD_FETCH_MULTIPLIER: usize = 1;
@@ -127,6 +129,8 @@ pub struct SearchConfig {
     pub rrf_k: f64,
     /// Semantic admission floor for normalized BGE similarities.
     pub vector_min_similarity: f32,
+    /// CLIP admission floor before calibrated image-query gating.
+    pub clip_min_similarity: f32,
     /// Object-plane name and path ranking boosts.
     pub object_name_boost: f64,
     pub object_path_boost: f64,
@@ -143,6 +147,7 @@ impl Default for SearchConfig {
         Self {
             rrf_k: 60.0,
             vector_min_similarity: 0.45,
+            clip_min_similarity: 0.12,
             object_name_boost: 5.0,
             object_path_boost: 2.0,
             content_name_boost: 1.0,
@@ -252,6 +257,7 @@ struct FileIndex {
 struct FileSearch {
     rrf_k: Option<f64>,
     vector_min_similarity: Option<f64>,
+    clip_min_similarity: Option<f64>,
     object_name_boost: Option<f64>,
     object_path_boost: Option<f64>,
     content_name_boost: Option<f64>,
@@ -319,6 +325,10 @@ impl Config {
         if let Some(similarity) = file.vector_min_similarity.filter(|value| value.is_finite()) {
             cfg.vector_min_similarity =
                 (similarity as f32).clamp(MIN_VECTOR_MIN_SIMILARITY, MAX_VECTOR_MIN_SIMILARITY);
+        }
+        if let Some(similarity) = file.clip_min_similarity.filter(|value| value.is_finite()) {
+            cfg.clip_min_similarity =
+                (similarity as f32).clamp(MIN_CLIP_MIN_SIMILARITY, MAX_CLIP_MIN_SIMILARITY);
         }
         if let Some(boost) = file.object_name_boost.filter(|value| value.is_finite()) {
             cfg.object_name_boost = boost.clamp(MIN_FIELD_BOOST, MAX_FIELD_BOOST);
@@ -443,6 +453,7 @@ mod tests {
         assert_eq!(defaults().search, SearchConfig::default());
         let cfg = Config::parse(
             "[search]\nrrf_k = 20\nvector_min_similarity = 0.6\n\
+             clip_min_similarity = 0.2\n\
              object_name_boost = 8\nobject_path_boost = 3\n\
              content_name_boost = 2\ncontent_ocr_boost = 1\n\
              fold_fetch_multiplier = 6\n",
@@ -453,6 +464,7 @@ mod tests {
             SearchConfig {
                 rrf_k: 20.0,
                 vector_min_similarity: 0.6,
+                clip_min_similarity: 0.2,
                 object_name_boost: 8.0,
                 object_path_boost: 3.0,
                 content_name_boost: 2.0,
@@ -466,6 +478,7 @@ mod tests {
     fn parse_search_clamps_invalid_extremes() {
         let below = Config::parse(
             "[search]\nrrf_k = 0\nvector_min_similarity = -1\n\
+             clip_min_similarity = -1\n\
              object_name_boost = -1\nobject_path_boost = -1\n\
              content_name_boost = -1\ncontent_ocr_boost = -1\n\
              fold_fetch_multiplier = 0\n",
@@ -476,6 +489,7 @@ mod tests {
             below.search.vector_min_similarity,
             MIN_VECTOR_MIN_SIMILARITY
         );
+        assert_eq!(below.search.clip_min_similarity, MIN_CLIP_MIN_SIMILARITY);
         assert_eq!(below.search.object_name_boost, MIN_FIELD_BOOST);
         assert_eq!(below.search.object_path_boost, MIN_FIELD_BOOST);
         assert_eq!(below.search.content_name_boost, MIN_FIELD_BOOST);
@@ -486,6 +500,7 @@ mod tests {
         );
         let above = Config::parse(
             "[search]\nrrf_k = 1001\nvector_min_similarity = 2\n\
+             clip_min_similarity = 2\n\
              object_name_boost = 101\nobject_path_boost = 101\n\
              content_name_boost = 101\ncontent_ocr_boost = 101\n\
              fold_fetch_multiplier = 9\n",
@@ -496,6 +511,7 @@ mod tests {
             above.search.vector_min_similarity,
             MAX_VECTOR_MIN_SIMILARITY
         );
+        assert_eq!(above.search.clip_min_similarity, MAX_CLIP_MIN_SIMILARITY);
         assert_eq!(above.search.object_name_boost, MAX_FIELD_BOOST);
         assert_eq!(above.search.object_path_boost, MAX_FIELD_BOOST);
         assert_eq!(above.search.content_name_boost, MAX_FIELD_BOOST);
@@ -510,6 +526,7 @@ mod tests {
     fn parse_search_replaces_non_finite_values_with_defaults() {
         let cfg = Config::parse(
             "[search]\nrrf_k = nan\nvector_min_similarity = nan\n\
+             clip_min_similarity = nan\n\
              object_name_boost = nan\nobject_path_boost = nan\n\
              content_name_boost = nan\ncontent_ocr_boost = nan\n",
         )

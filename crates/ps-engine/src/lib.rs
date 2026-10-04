@@ -284,11 +284,6 @@ const L2_CLIP_TOKENIZER_FILE: &str = "tokenizer.json";
 const L2_CLIP_THREADS_DEFAULT: usize = 1;
 /// Process-wide CLIP dir injection (test support; first writer wins).
 static L2_CLIP_DIR_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-/// CLIP similarity admission floor, NOT the calibrated gate (0.45 does not
-/// port across CLIP families, ADR §1a): merely keeps noise rows out of
-/// fusion; real thresholds land after the dedicated calibration slice.
-const CLIP_MIN_SIMILARITY: f32 = 0.12;
-
 /// L2-CLIP dual-tower plane: query-side text tower + ingest-side image
 /// tower over one aligned 512-dim store (`image-vectors.bin`), distinct
 /// from the BGE lexical-text space by construction and file. The image
@@ -2634,6 +2629,7 @@ impl Engine {
         let clip = Arc::clone(clip);
         let text = truncate_utf8(query, ps_model::MAX_EMBED_TEXT_BYTES / 2).to_owned();
         let top_k = top_k.min(ps_vectors::MAX_TOP_K);
+        let clip_min_similarity = self.ranking.clip_min_similarity;
         let task = move || -> Result<Vec<ps_vectors::VectorHit>, String> {
             let mut text_tower = clip
                 .text
@@ -2649,7 +2645,7 @@ impl Engine {
                 .map_err(|e| format!("image vector scan: {e}"))?;
             // admission floor is NOT the calibrated gate (ADR §1a): the
             // real thresholds land after the dedicated calibration slice.
-            hits.retain(|hit| hit.similarity >= CLIP_MIN_SIMILARITY);
+            hits.retain(|hit| hit.similarity >= clip_min_similarity);
             Ok(hits)
         };
         match ps_search::deadline::run_with_deadline_on(
