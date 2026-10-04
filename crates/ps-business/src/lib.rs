@@ -10,7 +10,7 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 /// Current schema version; every incompatible change requires a migration fn.
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 8;
 
 /// Dynamic collections are query definitions, not result snapshots. The
 /// bound keeps listing O(1) and prevents hostile files from growing tables.
@@ -88,6 +88,8 @@ pub struct SmartCollection {
     pub id: i64,
     pub title: String,
     pub query: String,
+    pub filter_snapshot: Option<String>,
+    pub view: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
@@ -264,6 +266,11 @@ CREATE TABLE note_files (
 );
 ";
 
+const MIGRATE_V7_TO_V8: &str = "
+ALTER TABLE smart_collections ADD COLUMN filter_snapshot TEXT;
+ALTER TABLE smart_collections ADD COLUMN view TEXT;
+";
+
 /// doc §25.2: lightweight collections hold logical file references only —
 /// no copies. A file may belong to many collections, so the key is the pair
 /// `(collection_id, path)`; the path index answers "which collections is
@@ -337,7 +344,7 @@ impl BusinessStore {
         let mut version = current;
         if version == 0 {
             self.conn.execute_batch(&format!(
-                "BEGIN; {SCHEMA_V2} {MIGRATE_V2_TO_V3} {MIGRATE_V3_TO_V4} {MIGRATE_V4_TO_V5} {MIGRATE_V5_TO_V6} {MIGRATE_V6_TO_V7} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+                "BEGIN; {SCHEMA_V2} {MIGRATE_V2_TO_V3} {MIGRATE_V3_TO_V4} {MIGRATE_V4_TO_V5} {MIGRATE_V5_TO_V6} {MIGRATE_V6_TO_V7} {MIGRATE_V7_TO_V8} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
             ))?;
             version = SCHEMA_VERSION;
         }
@@ -376,6 +383,12 @@ impl BusinessStore {
                 "BEGIN; {MIGRATE_V6_TO_V7} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
             ))?;
             version = 7;
+        }
+        if version == 7 {
+            self.conn.execute_batch(&format!(
+                "BEGIN; {MIGRATE_V7_TO_V8} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+            ))?;
+            version = 8;
         }
         if version != SCHEMA_VERSION {
             return Err(BusinessError::Validation(format!(
@@ -835,12 +848,34 @@ impl BusinessStore {
 
     /// Creates a dynamic collection, or atomically updates the definition
     /// when the title already exists. Title is the stable user-facing key.
-    pub fn put_smart_collection(&mut self, title: &str, query: &str) -> Result<i64> {
+    pub fn put_smart_collection(
+        &mut self,
+        title: &str,
+        query: &str,
+        filter_snapshot: Option<&str>,
+        view: Option<&str>,
+    ) -> Result<i64> {
         const MAX_QUERY_BYTES: usize = 4096;
+        const MAX_FILTER_BYTES: usize = 4096;
+        const MAX_VIEW_BYTES: usize = 32;
         if title.trim().is_empty() || title.len() > 256 {
             return Err(BusinessError::Validation(
                 "smart collection title must be 1..=256 bytes".into(),
             ));
+        }
+        if let Some(filter) = filter_snapshot
+            && (filter.is_empty() || filter.len() > MAX_FILTER_BYTES)
+        {
+            return Err(BusinessError::Validation(format!(
+                "smart collection filter must be 1..={MAX_FILTER_BYTES} bytes"
+            )));
+        }
+        if let Some(view) = view
+            && (view.is_empty() || view.len() > MAX_VIEW_BYTES)
+        {
+            return Err(BusinessError::Validation(format!(
+                "smart collection view must be 1..={MAX_VIEW_BYTES} bytes"
+            )));
         }
         if query.trim().is_empty() || query.len() > MAX_QUERY_BYTES {
             return Err(BusinessError::Validation(format!(
@@ -862,12 +897,14 @@ impl BusinessStore {
         }
         let now = Self::now_ms();
         transaction.execute(
-            "INSERT INTO smart_collections (title, query, created_at_ms, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?3)
+            "INSERT INTO smart_collections (title, query, filter_snapshot, view, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)
                  ON CONFLICT(title) DO UPDATE SET
                    query = excluded.query,
+                   filter_snapshot = excluded.filter_snapshot,
+                   view = excluded.view,
                    updated_at_ms = excluded.updated_at_ms",
-            rusqlite::params![title, query, now],
+            rusqlite::params![title, query, filter_snapshot, view, now],
         )?;
         let id = transaction.query_row(
             "SELECT id FROM smart_collections WHERE title = ?1",
@@ -881,7 +918,7 @@ impl BusinessStore {
     /// Bounded dynamic-collection list, newest update first.
     pub fn list_smart_collections(&self) -> Result<Vec<SmartCollection>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, title, query, created_at_ms, updated_at_ms
+            "SELECT id, title, query, filter_snapshot, view, created_at_ms, updated_at_ms
              FROM smart_collections
              ORDER BY updated_at_ms DESC, id DESC
              LIMIT ?1",
@@ -893,8 +930,10 @@ impl BusinessStore {
                     id: row.get(0)?,
                     title: row.get(1)?,
                     query: row.get(2)?,
-                    created_at_ms: row.get(3)?,
-                    updated_at_ms: row.get(4)?,
+                    filter_snapshot: row.get(3)?,
+                    view: row.get(4)?,
+                    created_at_ms: row.get(5)?,
+                    updated_at_ms: row.get(6)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1579,7 +1618,7 @@ mod tests {
         }
         let mut store = BusinessStore::open(&file).unwrap();
         let id = store
-            .put_smart_collection("recent", "mtime:>today")
+            .put_smart_collection("recent", "mtime:>today", None, None)
             .unwrap();
         assert_eq!(
             store.list_smart_collections().unwrap()[0].query,
@@ -1590,31 +1629,105 @@ mod tests {
     }
 
     #[test]
+    fn migration_v7_to_v8_preserves_smart_collections_and_enables_snapshots() {
+        let dir = tmp_run_dir("v7-to-v8");
+        let file = dir.join("business.db");
+        {
+            let raw = Connection::open(&file).unwrap();
+            raw.pragma_update(None, "journal_mode", "WAL").unwrap();
+            raw.execute_batch(&format!(
+                "BEGIN; {SCHEMA_V2} {MIGRATE_V2_TO_V3} {MIGRATE_V3_TO_V4} {MIGRATE_V4_TO_V5} {MIGRATE_V5_TO_V6} {MIGRATE_V6_TO_V7} PRAGMA user_version = 7; COMMIT;"
+            ))
+            .unwrap();
+            raw.execute(
+                "INSERT INTO smart_collections (title, query, created_at_ms, updated_at_ms) VALUES ('old', 'kind:image', 1, 1)",
+                [],
+            )
+            .unwrap();
+        }
+        let mut store = BusinessStore::open(&file).unwrap();
+        let old = &store.list_smart_collections().unwrap()[0];
+        assert_eq!(old.title, "old");
+        assert_eq!(old.filter_snapshot, None);
+        assert_eq!(old.view, None);
+        store
+            .put_smart_collection(
+                "old",
+                "kind:video",
+                Some(r#"{"extension":"mp4"}"#),
+                Some("gallery"),
+            )
+            .unwrap();
+        let migrated = &store.list_smart_collections().unwrap()[0];
+        assert_eq!(migrated.query, "kind:video");
+        assert_eq!(
+            migrated.filter_snapshot.as_deref(),
+            Some(r#"{"extension":"mp4"}"#)
+        );
+        assert_eq!(migrated.view.as_deref(), Some("gallery"));
+    }
+
+    #[test]
     fn smart_collection_crud_upserts_title_and_rejects_bounds() {
         let mut store = BusinessStore::in_memory().unwrap();
-        assert!(store.put_smart_collection("  ", "q").is_err());
-        assert!(store.put_smart_collection("t", "  ").is_err());
-        assert!(store.put_smart_collection(&"t".repeat(257), "q").is_err());
-        assert!(store.put_smart_collection("t", &"q".repeat(4097)).is_err());
-        for index in 0..MAX_SMART_COLLECTIONS {
-            store
-                .put_smart_collection(&format!("collection-{index:02}"), "kind:image")
-                .unwrap();
-        }
+        assert!(store.put_smart_collection("  ", "q", None, None).is_err());
+        assert!(store.put_smart_collection("t", "  ", None, None).is_err());
         assert!(
             store
-                .put_smart_collection("collection-over", "kind:image")
+                .put_smart_collection(&"t".repeat(257), "q", None, None)
                 .is_err()
         );
         assert!(
             store
-                .put_smart_collection("collection-00", "kind:video")
+                .put_smart_collection("t", &"q".repeat(4097), None, None)
+                .is_err()
+        );
+        assert!(
+            store
+                .put_smart_collection("t", "q", Some(""), None)
+                .is_err()
+        );
+        assert!(
+            store
+                .put_smart_collection("t", "q", Some(&"f".repeat(4097)), None)
+                .is_err()
+        );
+        assert!(
+            store
+                .put_smart_collection("t", "q", None, Some(""))
+                .is_err()
+        );
+        assert!(
+            store
+                .put_smart_collection("t", "q", None, Some(&"v".repeat(33)))
+                .is_err()
+        );
+        for index in 0..MAX_SMART_COLLECTIONS {
+            store
+                .put_smart_collection(&format!("collection-{index:02}"), "kind:image", None, None)
+                .unwrap();
+        }
+        assert!(
+            store
+                .put_smart_collection("collection-over", "kind:image", None, None)
+                .is_err()
+        );
+        assert!(
+            store
+                .put_smart_collection("collection-00", "kind:video", None, None)
                 .is_ok()
         );
         assert!(store.delete_smart_collection(1).unwrap());
-        let first = store.put_smart_collection("photos", "kind:image").unwrap();
+        let first = store
+            .put_smart_collection("photos", "kind:image", None, None)
+            .unwrap();
         let updated = store
-            .put_smart_collection("photos", "kind:image green")
+            .put_smart_collection(
+                "photos",
+                "kind:image green",
+                Some(r#"{"extension":"png"}"#),
+                Some("details"),
+            )
             .unwrap();
         let rows = store.list_smart_collections().unwrap();
         assert_eq!(first, updated);

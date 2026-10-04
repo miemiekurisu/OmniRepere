@@ -130,6 +130,8 @@ pub const MAX_PHOTO_RADIUS_M: u32 = 1_000_000;
 pub const MAX_GPS_E7: i32 = 1_800_000_000;
 pub const MAX_SEARCH_FILTERS: usize = 16;
 pub const MAX_EXTENSION_LEN: usize = 64;
+/// Maximum bytes in an optional Smart Collection view tag.
+pub const MAX_SMART_VIEW_LEN: usize = 32;
 
 /// Streaming query contract (authority doc §7A.3/§38D.1): one request,
 /// a bounded frame burst carried by one handler call —
@@ -596,6 +598,8 @@ pub enum Request {
     PutSmartCollection {
         title: String,
         query: String,
+        filter: Option<String>,
+        view: Option<String>,
     },
     /// List persisted dynamic query definitions.
     ListSmartCollections,
@@ -864,6 +868,8 @@ pub struct SmartCollectionView {
     pub id: i64,
     pub title: String,
     pub query: String,
+    pub filter: Option<String>,
+    pub view: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
@@ -1143,13 +1149,34 @@ impl Request {
                 validate_business_text(description)?;
                 Ok(())
             }
-            Request::PutSmartCollection { title, query } => {
+            Request::PutSmartCollection {
+                title,
+                query,
+                filter,
+                view,
+            } => {
                 validate_short_title(title)?;
                 if query.is_empty() {
                     return Err(RequestValidationError::EmptyQuery);
                 }
                 if query.len() > MAX_QUERY_LEN {
                     return Err(RequestValidationError::QueryTooLong(query.len()));
+                }
+                if let Some(filter) = filter {
+                    if filter.is_empty() {
+                        return Err(EmptyQuery);
+                    }
+                    if filter.len() > MAX_QUERY_LEN {
+                        return Err(QueryTooLong(filter.len()));
+                    }
+                }
+                if let Some(view) = view {
+                    if view.is_empty() {
+                        return Err(EmptyQuery);
+                    }
+                    if view.len() > MAX_SMART_VIEW_LEN {
+                        return Err(KeyTooLong(view.len()));
+                    }
                 }
                 Ok(())
             }
@@ -2528,6 +2555,8 @@ mod tests {
             Request::PutSmartCollection {
                 title: String::new(),
                 query: "q".into(),
+                filter: None,
+                view: None,
             }
             .validate(),
             Err(RequestValidationError::EmptyTitle)
@@ -2536,6 +2565,8 @@ mod tests {
             Request::PutSmartCollection {
                 title: "recent".into(),
                 query: String::new(),
+                filter: None,
+                view: None,
             }
             .validate(),
             Err(RequestValidationError::EmptyQuery)
@@ -2544,9 +2575,51 @@ mod tests {
             Request::PutSmartCollection {
                 title: "recent".into(),
                 query: "q".repeat(MAX_QUERY_LEN + 1),
+                filter: None,
+                view: None,
             }
             .validate(),
             Err(RequestValidationError::QueryTooLong(_))
+        ));
+        assert!(matches!(
+            Request::PutSmartCollection {
+                title: "recent".into(),
+                query: "q".into(),
+                filter: Some(String::new()),
+                view: None,
+            }
+            .validate(),
+            Err(RequestValidationError::EmptyQuery)
+        ));
+        assert!(matches!(
+            Request::PutSmartCollection {
+                title: "recent".into(),
+                query: "q".into(),
+                filter: Some("f".repeat(MAX_QUERY_LEN + 1)),
+                view: None,
+            }
+            .validate(),
+            Err(RequestValidationError::QueryTooLong(_))
+        ));
+        assert!(matches!(
+            Request::PutSmartCollection {
+                title: "recent".into(),
+                query: "q".into(),
+                filter: None,
+                view: Some(String::new()),
+            }
+            .validate(),
+            Err(RequestValidationError::EmptyQuery)
+        ));
+        assert!(matches!(
+            Request::PutSmartCollection {
+                title: "recent".into(),
+                query: "q".into(),
+                filter: None,
+                view: Some("v".repeat(MAX_SMART_VIEW_LEN + 1)),
+            }
+            .validate(),
+            Err(RequestValidationError::KeyTooLong(_))
         ));
         assert!(matches!(
             Request::DeleteSmartCollection { id: 0 }.validate(),
@@ -2557,6 +2630,8 @@ mod tests {
             Request::PutSmartCollection {
                 title: "recent".into(),
                 query: "mtime:>today".into(),
+                filter: Some(r#"{"extension":"png"}"#.into()),
+                view: Some("details".into()),
             }
             .validate()
             .is_ok()
@@ -2565,6 +2640,8 @@ mod tests {
             Request::PutSmartCollection {
                 title: "recent".into(),
                 query: "mtime:>today".into(),
+                filter: Some(r#"{"extension":"png"}"#.into()),
+                view: Some("details".into()),
             },
             Request::ListSmartCollections,
             Request::DeleteSmartCollection { id: 2 },
@@ -2587,6 +2664,8 @@ mod tests {
             expected_response_type(&Request::PutSmartCollection {
                 title: "recent".into(),
                 query: "mtime:>today".into(),
+                filter: None,
+                view: None,
             }),
             MSG_ACK
         );

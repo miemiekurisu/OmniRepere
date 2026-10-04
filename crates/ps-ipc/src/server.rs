@@ -425,7 +425,7 @@ mod tests {
             },
             Request::CreateCollection { .. } => Response::CollectionStored { id: 1 },
             Request::ListCollectionFiles { .. } => Response::CollectionFilesList { files: vec![] },
-            Request::PutSmartCollection { title, query } => Response::Ack {
+            Request::PutSmartCollection { title, query, .. } => Response::Ack {
                 message: format!("mock stored smart collection {title}: {query}"),
             },
             Request::ListSmartCollections => Response::SmartCollectionList {

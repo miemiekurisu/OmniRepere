@@ -8710,10 +8710,39 @@ impl App {
             self.smart_status = Some("名称和查询不能为空".to_owned());
             return;
         }
+        let filter = if self.meta_filter.is_active() {
+            match serde_json::to_string(&self.meta_filter) {
+                Ok(filter) => Some(filter),
+                Err(_) => {
+                    self.smart_status = Some("过滤器无法序列化".to_owned());
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let view = Self::smart_view_tag(self.gallery, self.details, self.timeline);
         self.send_aux(
             Pending::PutSmartCollection,
-            Request::PutSmartCollection { title, query },
+            Request::PutSmartCollection {
+                title,
+                query,
+                filter,
+                view: Some(view.to_owned()),
+            },
         );
+    }
+
+    fn smart_view_tag(gallery: bool, details: bool, timeline: bool) -> &'static str {
+        if gallery {
+            "gallery"
+        } else if details {
+            "details"
+        } else if timeline {
+            "timeline"
+        } else {
+            "list"
+        }
     }
 
     fn execute_smart_collection(&mut self) {
@@ -8731,7 +8760,31 @@ impl App {
             return;
         };
         self.query_draft = collection.query;
-        self.set_meta_filter(filters::MetaFilter::default());
+        let filter = match &collection.filter {
+            Some(raw) => match serde_json::from_str(raw) {
+                Ok(filter) => filter,
+                Err(_) => {
+                    self.smart_status = Some(format!("动态集合「{}」过滤器无效", collection.title));
+                    return;
+                }
+            },
+            None => filters::MetaFilter::default(),
+        };
+        self.set_meta_filter(filter);
+        let view = collection.view.as_deref().unwrap_or("list");
+        match view {
+            "gallery" | "details" | "timeline" | "list" => {
+                self.set_result_view_with_timeline(
+                    view == "gallery",
+                    view == "details",
+                    view == "timeline",
+                );
+            }
+            _ => {
+                self.smart_status = Some(format!("动态集合「{}」视图无效", collection.title));
+                return;
+            }
+        }
         self.mark_search_dirty(false);
         self.focus_search = true;
         self.smart_status = Some(format!("已执行「{}」", collection.title));
@@ -11429,6 +11482,25 @@ mod tests {
             false,
             true
         ));
+    }
+
+    #[test]
+    fn smart_collection_snapshots_round_trip_view_and_filter() {
+        let filter = crate::filters::MetaFilter {
+            root_id: Some(2),
+            extension: "png,JPG".to_owned(),
+            has_ocr: true,
+            ..Default::default()
+        };
+        let raw = serde_json::to_string(&filter).unwrap();
+        assert_eq!(
+            serde_json::from_str::<crate::filters::MetaFilter>(&raw).unwrap(),
+            filter
+        );
+        assert_eq!(crate::App::smart_view_tag(true, true, true), "gallery");
+        assert_eq!(crate::App::smart_view_tag(false, true, true), "details");
+        assert_eq!(crate::App::smart_view_tag(false, false, true), "timeline");
+        assert_eq!(crate::App::smart_view_tag(false, false, false), "list");
     }
 
     #[test]

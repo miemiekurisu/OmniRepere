@@ -4859,18 +4859,26 @@ impl Engine {
                 id: row.id,
                 title: row.title,
                 query: row.query,
+                filter: row.filter_snapshot,
+                view: row.view,
                 created_at_ms: row.created_at_ms,
                 updated_at_ms: row.updated_at_ms,
             })
             .collect())
     }
 
-    fn put_smart_collection(&self, title: &str, query: &str) -> Result<i64, String> {
+    fn put_smart_collection(
+        &self,
+        title: &str,
+        query: &str,
+        filter: Option<&str>,
+        view: Option<&str>,
+    ) -> Result<i64, String> {
         let _guard = self.business_guard();
         let mut store =
             ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
         store
-            .put_smart_collection(title, query)
+            .put_smart_collection(title, query, filter, view)
             .map_err(|e| e.to_string())
     }
 
@@ -6571,8 +6579,14 @@ impl Engine {
                     Err(e) => Response::Error { message: e },
                 }
             }
-            Request::PutSmartCollection { title, query } => {
-                match self.put_smart_collection(&title, &query) {
+            Request::PutSmartCollection {
+                title,
+                query,
+                filter,
+                view,
+            } => {
+                match self.put_smart_collection(&title, &query, filter.as_deref(), view.as_deref())
+                {
                     Ok(id) => Response::Ack {
                         message: format!("smart collection {id} stored"),
                     },
@@ -8579,12 +8593,16 @@ mod tests {
             message_of(engine.handle(Request::PutSmartCollection {
                 title: "recent".into(),
                 query: "mtime:>today".into(),
+                filter: None,
+                view: None,
             }))
             .contains("smart collection 1 stored")
         );
         let updated_message = message_of(engine.handle(Request::PutSmartCollection {
             title: "recent".into(),
             query: "kind:image".into(),
+            filter: Some(r#"{"root_id":2}"#.into()),
+            view: Some("gallery".into()),
         }));
         assert_eq!(updated_message, "smart collection 1 stored");
         let Response::SmartCollectionList { collections } =
@@ -8594,6 +8612,8 @@ mod tests {
         };
         assert_eq!(collections.len(), 1);
         assert_eq!(collections[0].query, "kind:image");
+        assert_eq!(collections[0].filter.as_deref(), Some(r#"{"root_id":2}"#));
+        assert_eq!(collections[0].view.as_deref(), Some("gallery"));
         assert!(
             message_of(engine.handle(Request::DeleteSmartCollection { id: 1 })).contains("deleted")
         );
