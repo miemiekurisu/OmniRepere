@@ -71,20 +71,35 @@ pub fn ndcg_at_k(ranked: &[&str], relevant: &HashSet<&str>, k: usize) -> f64 {
 /// matches returned hits against the file's basename).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FixtureFile {
-    pub rel_path: &'static str,
-    pub content: &'static str,
+    pub rel_path: String,
+    pub content: String,
 }
 
 /// One judgment: a query plus the set of fixture files (by `rel_path`)
 /// considered relevant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Judgment {
-    pub query: &'static str,
+    pub query: String,
     /// Ranking category this judgment belongs to (doc 附录 B.2 step 1
     /// taxonomy, as far as the v1 corpus can express it). Averages hide a
     /// class sitting at zero, so every metric is also reported per class.
     pub class: &'static str,
-    pub relevant: &'static [&'static str],
+    pub relevant: Vec<String>,
+}
+
+fn fixture(rel_path: impl Into<String>, content: impl Into<String>) -> FixtureFile {
+    FixtureFile {
+        rel_path: rel_path.into(),
+        content: content.into(),
+    }
+}
+
+fn judgment(query: impl Into<String>, class: &'static str, relevant: &[&str]) -> Judgment {
+    Judgment {
+        query: query.into(),
+        class,
+        relevant: relevant.iter().map(|path| (*path).to_string()).collect(),
+    }
 }
 
 /// Judgment classes of the v1 set. These are slugs from the doc 附录 B.2
@@ -128,214 +143,206 @@ pub struct EvalCase {
 /// multi-version, mixed CJK-EN, English exact / AND, long-CJK, AND-of-terms,
 /// prefix and a decoy that must not rank for any query.
 pub fn judgment_set_v1() -> EvalCase {
-    let corpus = vec![
-        FixtureFile {
-            rel_path: "reports/quarterly report.txt",
-            content: "quarterly report quarterly report quarterly report",
-        },
-        FixtureFile {
-            rel_path: "reports/quarterly brief.txt",
-            content: "brief status notes",
-        },
-        FixtureFile {
-            rel_path: "reports/deep body.txt",
-            content: "quarterly figures figures figures report details",
-        },
-        FixtureFile {
-            rel_path: "reports/meeting report.txt",
-            content: "meeting report for the week",
-        },
-        FixtureFile {
-            rel_path: "reports/report meeting.txt",
-            content: "notes from the meeting",
-        },
-        FixtureFile {
-            rel_path: "reports/meeting notes.txt",
-            content: "quarterly report discussion notes",
-        },
-        FixtureFile {
-            rel_path: "reports/annual budget.txt",
-            content: "annual budget annual budget annual",
-        },
-        FixtureFile {
-            rel_path: "notes/Q3 summary.txt",
-            content: "quarterly summary of results",
-        },
-        FixtureFile {
-            rel_path: "docs/北京大学招生简章.txt",
-            content: "北京大学 招生 简章 内容",
-        },
-        FixtureFile {
-            rel_path: "videos/北京欢迎你.mp4",
-            content: "",
-        },
-        FixtureFile {
-            rel_path: "project/quarterly/plan.md",
-            content: "plan for the project",
-        },
-        FixtureFile {
-            rel_path: "misc/random notes.txt",
-            content: "unrelated decoy text that matches no query",
-        },
-        FixtureFile {
-            rel_path: "docs/季度经营分析.txt",
-            content: "关于季度经营数据的分析报告 季度经营分析报告 数据 明细 汇总",
-        },
-        FixtureFile {
-            rel_path: "design/设计说明v1.txt",
-            content: "三层 架构 设计 说明 版本一",
-        },
-        FixtureFile {
-            rel_path: "design/设计说明v2.txt",
-            content: "三层 架构 设计 说明 版本二 修订",
-        },
-        FixtureFile {
-            rel_path: "en/apple.txt",
-            content: "a crisp apple recipe for baking",
-        },
-        FixtureFile {
-            rel_path: "en/banana bread.txt",
-            content: "banana bread with walnuts",
-        },
-        FixtureFile {
-            rel_path: "mixed/Microsoft 发布会纪要.txt",
-            content: "Microsoft 发布会 纪要 要点",
-        },
+    let mut corpus = vec![
+        fixture(
+            "reports/quarterly report.txt",
+            "quarterly report quarterly report quarterly report",
+        ),
+        fixture("reports/quarterly brief.txt", "brief status notes"),
+        fixture(
+            "reports/deep body.txt",
+            "quarterly figures figures figures report details",
+        ),
+        fixture("reports/meeting report.txt", "meeting report for the week"),
+        fixture("reports/report meeting.txt", "notes from the meeting"),
+        fixture(
+            "reports/meeting notes.txt",
+            "quarterly report discussion notes",
+        ),
+        fixture(
+            "reports/annual budget.txt",
+            "annual budget annual budget annual",
+        ),
+        fixture("notes/Q3 summary.txt", "quarterly summary of results"),
+        fixture("docs/北京大学招生简章.txt", "北京大学 招生 简章 内容"),
+        fixture("videos/北京欢迎你.mp4", ""),
+        fixture("project/quarterly/plan.md", "plan for the project"),
+        fixture(
+            "misc/random notes.txt",
+            "unrelated decoy text that matches no query",
+        ),
+        fixture(
+            "docs/季度经营分析.txt",
+            "关于季度经营数据的分析报告 季度经营分析报告 数据 明细 汇总",
+        ),
+        fixture("design/设计说明v1.txt", "三层 架构 设计 说明 版本一"),
+        fixture("design/设计说明v2.txt", "三层 架构 设计 说明 版本二 修订"),
+        fixture("en/apple.txt", "a crisp apple recipe for baking"),
+        fixture("en/banana bread.txt", "banana bread with walnuts"),
+        fixture(
+            "mixed/Microsoft 发布会纪要.txt",
+            "Microsoft 发布会 纪要 要点",
+        ),
     ];
-    let judgments = vec![
-        Judgment {
-            query: "quarterly report",
-            class: CLASS_AND_INTENT,
-            // A.5.3 AND-of-terms widens recall to every doc carrying both
-            // terms (contiguous phrase outranks the loose AND, so the
-            // contiguous fixture still leads). deep body.txt holds both
-            // words non-contiguously and is judged relevant at the lower
-            // rung of the proximity ladder.
-            relevant: &["quarterly report.txt", "meeting notes.txt", "deep body.txt"],
-        },
-        Judgment {
-            query: "quarterly",
-            class: CLASS_MULTI_PLANE,
-            // Every fixture carrying the term anywhere (name, body or
-            // path segment) is relevant. k=5 caps the window, so the
-            // weakest content-only row (deep body.txt) is judged
-            // separately by the `figures` query instead.
-            relevant: &[
+    let mut judgments = vec![
+        judgment(
+            "quarterly report",
+            CLASS_AND_INTENT,
+            &["quarterly report.txt", "meeting notes.txt", "deep body.txt"],
+        ),
+        judgment(
+            "quarterly",
+            CLASS_MULTI_PLANE,
+            &[
                 "quarterly report.txt",
                 "meeting notes.txt",
                 "Q3 summary.txt",
                 "plan.md",
                 "quarterly brief.txt",
             ],
-        },
-        Judgment {
-            query: "annual",
-            class: CLASS_FILENAME_EXACT,
-            relevant: &["annual budget.txt"],
-        },
-        Judgment {
-            query: "北京大学",
-            class: CLASS_CJK_NAME,
-            relevant: &["北京大学招生简章.txt"],
-        },
-        Judgment {
-            query: "北京",
-            class: CLASS_PARTIAL,
-            relevant: &["北京大学招生简章.txt", "北京欢迎你.mp4"],
-        },
-        Judgment {
-            query: "quar",
-            class: CLASS_PARTIAL,
-            // Prefix evidence: the name of the report, the path segment
-            // `quarterly/` under which plan.md lives, and the name of the
-            // brief (content-only deep body.txt is covered by `figures`).
-            relevant: &["quarterly report.txt", "plan.md", "quarterly brief.txt"],
-        },
-        Judgment {
-            query: "plan",
-            class: CLASS_PARTIAL,
-            relevant: &["plan.md"],
-        },
-        Judgment {
-            query: "meeting report",
-            class: CLASS_AND_INTENT,
-            // A.5.3 proximity ladder: both fixtures carry both terms, but
-            // the contiguous phrase (meeting report.txt) must rank above
-            // the inverted form (report meeting.txt).
-            relevant: &["meeting report.txt", "report meeting.txt"],
-        },
-        Judgment {
-            query: "figures",
-            class: CLASS_BODY_TEXT,
-            // Content-only evidence: the term lives solely in deep
-            // body.txt's body, never in any name or path (cross-plane
-            // coverage check for the RRF fusion).
-            relevant: &["deep body.txt"],
-        },
-        Judgment {
-            query: "brief",
-            class: CLASS_FILENAME_EXACT,
-            // Name-first evidence: the term is in quarterly brief.txt's
-            // name (and body), and in no other fixture.
-            relevant: &["quarterly brief.txt"],
-        },
-        Judgment {
-            query: "季度经营分析",
-            class: CLASS_CJK_NAME,
-            // CJK exact-name: every token in the Chinese filename, and only
-            // that fixture's body repeats it.
-            relevant: &["季度经营分析.txt"],
-        },
-        Judgment {
-            query: "经营分析报告",
-            class: CLASS_BODY_TEXT,
-            // CJK three-word query fully contained (contiguously indexed) in
-            // the body; the spurious cross-boundary bigram of a spaced
-            // two-word query (e.g. 季度报告 -> 度报) is a documented chain
-            // limitation and is deliberately NOT judged here.
-            relevant: &["季度经营分析.txt"],
-        },
-        Judgment {
-            query: "设计说明",
-            class: CLASS_CJK_NAME,
-            // CJK exact-name across two versions of the same document
-            // (distinct basenames keep the basename-matching unambiguable).
-            relevant: &["设计说明v1.txt", "设计说明v2.txt"],
-        },
-        Judgment {
-            query: "apple",
-            class: CLASS_FILENAME_EXACT,
-            // English exact + ambiguity: only the apple fixture matches;
-            // the banana decoy must not rank for it.
-            relevant: &["apple.txt"],
-        },
-        Judgment {
-            query: "apple recipe",
-            class: CLASS_AND_INTENT,
-            // English AND-of-terms, single-hit.
-            relevant: &["apple.txt"],
-        },
-        Judgment {
-            query: "Microsoft 发布会",
-            class: CLASS_MULTI_PLANE,
-            // Mixed CJK-EN: the query mixes a Latin token and two CJK
-            // tokens that all live in the same fixture name+body.
-            relevant: &["Microsoft 发布会纪要.txt"],
-        },
-        Judgment {
-            query: "发布会纪要",
-            class: CLASS_CJK_NAME,
-            // CJK exact-name covering the CJK tail of the mixed name.
-            relevant: &["Microsoft 发布会纪要.txt"],
-        },
-        Judgment {
-            query: "关于季度经营数据的分析报告",
-            class: CLASS_AND_INTENT,
-            // Long CJK query whose full token sequence is indexed verbatim by
-            // the fixture body; AND semantics must still surface it in k=5.
-            relevant: &["季度经营分析.txt"],
-        },
+        ),
+        judgment("annual", CLASS_FILENAME_EXACT, &["annual budget.txt"]),
+        judgment("北京大学", CLASS_CJK_NAME, &["北京大学招生简章.txt"]),
+        judgment(
+            "北京",
+            CLASS_PARTIAL,
+            &["北京大学招生简章.txt", "北京欢迎你.mp4"],
+        ),
+        judgment(
+            "quar",
+            CLASS_PARTIAL,
+            &["quarterly report.txt", "plan.md", "quarterly brief.txt"],
+        ),
+        judgment("plan", CLASS_PARTIAL, &["plan.md"]),
+        judgment(
+            "meeting report",
+            CLASS_AND_INTENT,
+            &["meeting report.txt", "report meeting.txt"],
+        ),
+        judgment("figures", CLASS_BODY_TEXT, &["deep body.txt"]),
+        judgment("brief", CLASS_FILENAME_EXACT, &["quarterly brief.txt"]),
+        judgment("季度经营分析", CLASS_CJK_NAME, &["季度经营分析.txt"]),
+        judgment("经营分析报告", CLASS_BODY_TEXT, &["季度经营分析.txt"]),
+        judgment(
+            "设计说明",
+            CLASS_CJK_NAME,
+            &["设计说明v1.txt", "设计说明v2.txt"],
+        ),
+        judgment("apple", CLASS_FILENAME_EXACT, &["apple.txt"]),
+        judgment("apple recipe", CLASS_AND_INTENT, &["apple.txt"]),
+        judgment(
+            "Microsoft 发布会",
+            CLASS_MULTI_PLANE,
+            &["Microsoft 发布会纪要.txt"],
+        ),
+        judgment("发布会纪要", CLASS_CJK_NAME, &["Microsoft 发布会纪要.txt"]),
+        judgment(
+            "关于季度经营数据的分析报告",
+            CLASS_AND_INTENT,
+            &["季度经营分析.txt"],
+        ),
     ];
+    // Fifty deterministic topic families give the six v1 lexical classes
+    // balanced coverage: 300 generated queries plus 18 curated seed cases.
+    // Each family gets three uniquely named files so query relevance remains
+    // stable while the generated corpus stays small and redistributable.
+    const TOPICS: [(&str, &str, &str); 50] = [
+        ("alpha", "阿尔法", "阿尔法证据"),
+        ("bravo", "布拉沃", "布拉沃证据"),
+        ("charlie", "查理", "查理证据"),
+        ("delta", "德尔塔", "德尔塔证据"),
+        ("echo", "回声", "回声证据"),
+        ("foxtrot", "狐步", "狐步证据"),
+        ("golf", "高尔夫", "高尔夫证据"),
+        ("hotel", "旅店", "旅店证据"),
+        ("india", "印度", "印度证据"),
+        ("juliet", "朱丽叶", "朱丽叶证据"),
+        ("kilo", "千克", "千克证据"),
+        ("lima", "利马", "利马证据"),
+        ("mike", "麦克风", "麦克风证据"),
+        ("november", "十一月", "十一月证据"),
+        ("oscar", "奥斯卡", "奥斯卡证据"),
+        ("papa", "爸爸", "爸爸证据"),
+        ("quebec", "魁北克", "魁北克证据"),
+        ("romeo", "罗密欧", "罗密欧证据"),
+        ("sierra", "山脉", "山脉证据"),
+        ("tango", "探戈", "探戈证据"),
+        ("uniform", "制服", "制服证据"),
+        ("victor", "胜利者", "胜利者证据"),
+        ("whiskey", "威士忌", "威士忌证据"),
+        ("xray", "爱克斯光", "爱克斯光证据"),
+        ("yankee", "北方佬", "北方佬证据"),
+        ("zulu", "祖鲁", "祖鲁证据"),
+        ("atlas", "地图集", "地图集证据"),
+        ("beacon", "信标", "信标证据"),
+        ("canyon", "峡谷", "峡谷证据"),
+        ("desert", "沙漠", "沙漠证据"),
+        ("engine", "引擎", "引擎证据"),
+        ("forest", "森林", "森林证据"),
+        ("garden", "花园", "花园证据"),
+        ("harbor", "港口", "港口证据"),
+        ("island", "岛屿", "岛屿证据"),
+        ("jungle", "丛林", "丛林证据"),
+        ("kitchen", "厨房", "厨房证据"),
+        ("lantern", "灯笼", "灯笼证据"),
+        ("meadow", "草地", "草地证据"),
+        ("needle", "针线", "针线证据"),
+        ("orchard", "果园", "果园证据"),
+        ("pencil", "铅笔", "铅笔证据"),
+        ("quarter", "四分之一", "四分之一证据"),
+        ("ribbon", "缎带", "缎带证据"),
+        ("saddle", "马鞍", "马鞍证据"),
+        ("theater", "剧院", "剧院证据"),
+        ("umbrella", "雨伞", "雨伞证据"),
+        ("vessel", "船只", "船只证据"),
+        ("window", "窗户", "窗户证据"),
+        ("zigzag", "曲折", "曲折证据"),
+    ];
+    for (slug, cjk, body) in TOPICS {
+        corpus.push(fixture(
+            format!("corpus/{slug}/english-{slug}.txt"),
+            format!("{cjk} document summary"),
+        ));
+        corpus.push(fixture(
+            format!("corpus/{slug}/body-{slug}.txt"),
+            format!("{cjk} {body}"),
+        ));
+        corpus.push(fixture(
+            format!("corpus/{slug}/decoy-{slug}.txt"),
+            "unrelated decoy text",
+        ));
+        let partial = slug;
+        judgments.push(judgment(
+            format!("english-{slug}"),
+            CLASS_FILENAME_EXACT,
+            &[&format!("english-{slug}.txt")],
+        ));
+        judgments.push(judgment(
+            partial,
+            CLASS_PARTIAL,
+            &[&format!("english-{slug}.txt")],
+        ));
+        judgments.push(judgment(
+            cjk,
+            CLASS_CJK_NAME,
+            &[&format!("english-{slug}.txt"), &format!("body-{slug}.txt")],
+        ));
+        judgments.push(judgment(
+            body,
+            CLASS_BODY_TEXT,
+            &[&format!("body-{slug}.txt")],
+        ));
+        judgments.push(judgment(
+            format!("{slug} {cjk}"),
+            CLASS_MULTI_PLANE,
+            &[&format!("english-{slug}.txt")],
+        ));
+        judgments.push(judgment(
+            format!("english-{slug} {body}"),
+            CLASS_AND_INTENT,
+            &[&format!("english-{slug}.txt"), &format!("body-{slug}.txt")],
+        ));
+    }
     EvalCase { corpus, judgments }
 }
 
@@ -383,7 +390,8 @@ impl EvalReport {
             .iter()
             .zip(ranked_by_query)
             .map(|(judgment, ranked)| {
-                let relevant: HashSet<&str> = judgment.relevant.iter().copied().collect();
+                let relevant: HashSet<&str> =
+                    judgment.relevant.iter().map(String::as_str).collect();
                 let window: Vec<String> = ranked.iter().take(k).cloned().collect();
                 let refs: Vec<&str> = window.iter().map(String::as_str).collect();
                 let precision = precision_at_k(&refs, &relevant, k);
@@ -723,6 +731,17 @@ mod tests {
         let first = judgment_set_v1();
         let second = judgment_set_v1();
         assert_eq!(first, second, "generation must be deterministic");
+        assert!(
+            (300..=500).contains(&first.judgments.len()),
+            "authority requires 300-500 judgments, got {}",
+            first.judgments.len()
+        );
+        let queries: HashSet<&str> = first.judgments.iter().map(|j| j.query.as_str()).collect();
+        assert_eq!(
+            queries.len(),
+            first.judgments.len(),
+            "every query must be unique"
+        );
         let names: HashSet<&str> = first
             .corpus
             .iter()
@@ -741,7 +760,7 @@ mod tests {
                 "undocumented judgment class {:?}: publish it as a constant",
                 judgment.class
             );
-            for path in judgment.relevant {
+            for path in &judgment.relevant {
                 let name = path.rsplit('/').next().expect("relevant has base");
                 assert!(
                     names.contains(name),
@@ -792,11 +811,7 @@ mod tests {
     fn report_skips_ids_missing_from_a_short_ranked_window() {
         let case = EvalCase {
             corpus: vec![],
-            judgments: vec![Judgment {
-                query: "q",
-                class: CLASS_PARTIAL,
-                relevant: &["a", "b", "c", "d"],
-            }],
+            judgments: vec![judgment("q", CLASS_PARTIAL, &["a", "b", "c", "d"])],
         };
         // Return fewer hits than k; missing relevant ids simply do not
         // count, no panic.
@@ -1098,11 +1113,7 @@ mod tests {
         let nasty_query = "a\"b\\c\n北京";
         let nasty = EvalCase {
             corpus: vec![],
-            judgments: vec![Judgment {
-                query: nasty_query,
-                class: CLASS_CJK_NAME,
-                relevant: &["x.txt"],
-            }],
+            judgments: vec![judgment(nasty_query, CLASS_CJK_NAME, &["x.txt"])],
         };
         let nasty_profiled = vec![ProfiledQuery {
             query: nasty_query.to_owned(),

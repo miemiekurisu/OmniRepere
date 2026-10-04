@@ -49,10 +49,10 @@ fn materialize_corpus(root: &Path) -> PathBuf {
     std::fs::create_dir(&corpus).expect("create corpus dir");
     let case = judgment_set_v1();
     for file in &case.corpus {
-        let full = corpus.join(file.rel_path);
+        let full = corpus.join(&file.rel_path);
         std::fs::create_dir_all(full.parent().expect("fixture has parent dir"))
             .expect("create fixture parent");
-        std::fs::write(&full, file.content).expect("write fixture");
+        std::fs::write(&full, &file.content).expect("write fixture");
     }
     corpus
 }
@@ -147,7 +147,7 @@ fn run_judgment_eval() -> Vec<QueryEval> {
         let mut baseline: Option<Vec<String>> = None;
         let mut divergent = 0usize;
         for _ in 0..LATENCY_SAMPLES {
-            let (ranked, elapsed) = search_topk(&daemons, judgment.query, QUERY_K);
+            let (ranked, elapsed) = search_topk(&daemons, &judgment.query, QUERY_K);
             latencies.push(elapsed);
             match baseline.as_ref() {
                 None => baseline = Some(ranked),
