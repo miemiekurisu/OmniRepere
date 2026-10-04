@@ -198,6 +198,15 @@ pub enum IndexAction {
     /// User-selected resource-policy mode. `Auto` removes the override so
     /// the governor follows live battery/CPU/memory signals again.
     SetIndexMode(IndexMode),
+    /// Runtime analysis-lane policy. Values are backend-bounded; changes
+    /// affect future files and do not start an implicit full rescan.
+    SetAnalysisLanes {
+        l2: bool,
+        l2_clip: bool,
+        video_frames: bool,
+        video_asr_seconds: u64,
+        concepts: bool,
+    },
 }
 
 /// Bounded user-facing background-work policy. Manual Pause/Resume remains a
@@ -585,6 +594,17 @@ pub struct IndexStatus {
     /// `None` means the platform did not answer.
     #[serde(default)]
     pub user_uninterruptible: Option<bool>,
+    /// Current runtime analysis-lane policy (trailing v17 fields).
+    #[serde(default)]
+    pub l2: bool,
+    #[serde(default)]
+    pub l2_clip: bool,
+    #[serde(default)]
+    pub video_frames: bool,
+    #[serde(default)]
+    pub video_asr_seconds: u64,
+    #[serde(default)]
+    pub concepts: bool,
 }
 
 /// One model lane's honest availability. `ready` means the daemon can use
@@ -3287,6 +3307,11 @@ mod tests {
                 index_mode: IndexMode::Auto,
                 on_battery: None,
                 user_uninterruptible: None,
+                l2: true,
+                l2_clip: false,
+                video_frames: true,
+                video_asr_seconds: 600,
+                concepts: true,
             },
         };
         let resp_back: Response =
@@ -3322,6 +3347,11 @@ mod tests {
             index_mode: IndexMode::Fast,
             on_battery: Some(true),
             user_uninterruptible: Some(false),
+            l2: false,
+            l2_clip: true,
+            video_frames: false,
+            video_asr_seconds: 10,
+            concepts: false,
         };
         let bytes = postcard::to_allocvec(&status).unwrap();
         assert_eq!(postcard::from_bytes::<IndexStatus>(&bytes).unwrap(), status);
@@ -3362,6 +3392,21 @@ mod tests {
             let bytes = postcard::to_allocvec(&request).unwrap();
             assert_eq!(postcard::from_bytes::<Request>(&bytes).unwrap(), request);
         }
+    }
+
+    #[test]
+    fn analysis_lane_action_roundtrips() {
+        let request = Request::IndexControl {
+            action: IndexAction::SetAnalysisLanes {
+                l2: true,
+                l2_clip: false,
+                video_frames: true,
+                video_asr_seconds: u64::MAX,
+                concepts: false,
+            },
+        };
+        let bytes = postcard::to_allocvec(&request).unwrap();
+        assert_eq!(postcard::from_bytes::<Request>(&bytes).unwrap(), request);
     }
 
     #[test]

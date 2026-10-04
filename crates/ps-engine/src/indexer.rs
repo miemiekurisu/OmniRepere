@@ -548,6 +548,12 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     /// Runtime hidden-file switch; scan and watcher filters read the same
     /// source so reconcile cannot resurrect entries enqueue would drop.
     include_hidden: AtomicBool,
+    /// Runtime analysis-lane policy shared by every file pipeline.
+    l2: AtomicBool,
+    l2_clip: AtomicBool,
+    video_frames: AtomicBool,
+    video_asr_seconds: AtomicU64,
+    concept_lane: AtomicBool,
     /// Live exclude policy shared with pump and every reconcile scan.
     exclusions: Arc<RwLock<Arc<Exclusions>>>,
 }
@@ -669,21 +675,27 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             clip_errors: AtomicU64::new(0),
             l2_errors: AtomicU64::new(0),
             subtitle_errors: AtomicU64::new(0),
-            // 4B-2: bounded keyframe extractor; absent keeps videos
-            // subtitle/facts-only (same silent-capability contract).
-            frames_backend: if config.video_frames {
-                ps_media::frames::FfmpegFrames::discover()
-            } else {
-                None
-            },
+            // Dynamic ffmpeg backends are discovered once; the atomic lane
+            // switches below stay the runtime authority so an off-to-on
+            // toggle does not require rebuilding every root indexer.
+            frames_backend: ps_media::frames::FfmpegFrames::discover(),
             frame_errors: AtomicU64::new(0),
             // 4B-4: binary for bounded video-track decodes; a shared
             // discovery with the other ffmpeg lanes keeps cold cost low.
-            video_track_binary: if config.speech_index && config.video_asr_seconds > 0 {
+            video_track_binary: if config.speech_index {
                 ps_media::track::discover_binary()
             } else {
                 None
             },
+            l2: AtomicBool::new(config.l2),
+            l2_clip: AtomicBool::new(config.l2_clip),
+            video_frames: AtomicBool::new(config.video_frames),
+            video_asr_seconds: AtomicU64::new(
+                config
+                    .video_asr_seconds
+                    .min(ps_media::track::TRACK_MAX_SECONDS_CEILING),
+            ),
+            concept_lane: AtomicBool::new(config.concepts),
             #[cfg(test)]
             sweep_forced: std::sync::atomic::AtomicBool::new(false),
         }
@@ -710,6 +722,36 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     #[must_use]
     pub fn includes_hidden(&self) -> bool {
         self.include_hidden.load(Ordering::SeqCst)
+    }
+
+    /// Sets runtime analysis-lane policy and reports whether any lane
+    /// changed. `video_asr_seconds` is clamped to the media-layer ceiling.
+    pub fn set_analysis_lanes(
+        &self,
+        l2: bool,
+        l2_clip: bool,
+        video_frames: bool,
+        video_asr_seconds: u64,
+        concepts: bool,
+    ) -> bool {
+        let changed_l2 = self.l2.swap(l2, Ordering::SeqCst) != l2;
+        let changed_clip = self.l2_clip.swap(l2_clip, Ordering::SeqCst) != l2_clip;
+        let changed_frames = self.video_frames.swap(video_frames, Ordering::SeqCst) != video_frames;
+        let seconds = video_asr_seconds.min(ps_media::track::TRACK_MAX_SECONDS_CEILING);
+        let changed_asr = self.video_asr_seconds.swap(seconds, Ordering::SeqCst) != seconds;
+        let changed_concepts = self.concept_lane.swap(concepts, Ordering::SeqCst) != concepts;
+        changed_l2 || changed_clip || changed_frames || changed_asr || changed_concepts
+    }
+
+    /// Current lane policy for honest Settings/status diagnostics.
+    pub fn analysis_lanes(&self) -> (bool, bool, bool, u64, bool) {
+        (
+            self.l2.load(Ordering::SeqCst),
+            self.l2_clip.load(Ordering::SeqCst),
+            self.video_frames.load(Ordering::SeqCst),
+            self.video_asr_seconds.load(Ordering::SeqCst),
+            self.concept_lane.load(Ordering::SeqCst),
+        )
     }
 
     /// Files whose extraction failed (unreadable etc.) since process start.
@@ -2190,7 +2232,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         None
                     }
                 };
-                if self.config.l2_clip
+                if self.l2_clip.load(Ordering::SeqCst)
                     && analysis_plane.as_ref().is_some_and(|m| m.clip.is_some())
                     && let Some(frame) = &rgb_frame
                 {
@@ -2854,7 +2896,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         };
         let ocr_live = with_ocr && self.config.ocr && models.ocr.is_some();
         let l1_live = self.config.l1 && models.det.is_some();
-        let l2_live = self.config.l2 && models.vlm.is_some();
+        let l2_live = self.l2.load(Ordering::SeqCst) && models.vlm.is_some();
         if !ocr_live && !l1_live && !l2_live {
             return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         }
@@ -3162,7 +3204,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 }
             }
         } else if ps_media::video::is_video_ext(ext) {
-            let secs = self.config.video_asr_seconds;
+            let secs = self.video_asr_seconds.load(Ordering::SeqCst);
             if secs == 0 {
                 return None;
             }
@@ -3287,7 +3329,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         ext: &str,
         path: &Path,
     ) -> Option<Vec<ps_media::frames::FrameJpeg>> {
-        if !self.config.video_frames || !ps_media::video::is_video_ext(ext) {
+        if !self.video_frames.load(Ordering::SeqCst) || !ps_media::video::is_video_ext(ext) {
             return None;
         }
         let backend = self.frames_backend.as_ref()?;
@@ -3317,7 +3359,8 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         // Frames engage only for the visual lanes — OCR lives in the
         // subtitle/ASR/text lanes.
         let models_live = plane_arg.is_some_and(|models| {
-            (self.config.l1 && models.det.is_some()) || (self.config.l2 && models.vlm.is_some())
+            (self.config.l1 && models.det.is_some())
+                || (self.l2.load(Ordering::SeqCst) && models.vlm.is_some())
         });
         if !models_live {
             return None;
@@ -3541,7 +3584,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         // costs that photo's ledger row only (degrade + count, never a
         // failed flush): the index itself is the contract, the ledger is
         // a query-side weight aid that any rescan refreshes.
-        if self.config.concepts
+        if self.concept_lane.load(Ordering::SeqCst)
             && let Some(store) = self.concepts.as_ref()
         {
             for (object_id, hits) in concept_rows.drain(..) {
@@ -3658,7 +3701,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             // 70A §5.1: the ledger rows share the object lifecycle. Same
             // degrade-and-count contract as the upsert path — misses are
             // no-ops, failures never fail the removal flush.
-            if self.config.concepts
+            if self.concept_lane.load(Ordering::SeqCst)
                 && let Some(store) = self.concepts.as_ref()
             {
                 for plan in block {
@@ -4819,9 +4862,18 @@ mod tests {
         assert_eq!(indexer.config.video_asr_seconds, 0);
         assert!(indexer.video_backend.is_none());
         assert!(indexer.subtitle_backend.is_none());
-        assert!(indexer.frames_backend.is_none());
         assert!(indexer.video_track_binary.is_none());
         assert_fresh_indexer_accessors(&indexer, &root);
+    });
+
+    timed_test!(analysis_lanes_hot_set_roundtrips_and_clamps_asr, 5, {
+        let root = tmp_dir("analysis-lane-hot", "root");
+        let indexer = make_indexer_with("analysis-lane-hot", &root, IndexerConfig::default());
+        assert_eq!(indexer.analysis_lanes(), (false, false, true, 600, true));
+
+        assert!(indexer.set_analysis_lanes(true, false, false, 3_601, false));
+        assert_eq!(indexer.analysis_lanes(), (true, false, false, 3_600, false));
+        assert!(!indexer.set_analysis_lanes(true, false, false, 3_600, false));
     });
 
     timed_test!(indexer_constructor_clamps_oversized_high_config, 5, {

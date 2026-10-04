@@ -916,6 +916,12 @@ pub struct Engine {
     paused: AtomicBool,
     /// Backend-owned hidden-file indexing policy shared by all roots.
     include_hidden: AtomicBool,
+    /// Backend-owned analysis-lane policy shared by all roots.
+    l2: AtomicBool,
+    l2_clip: AtomicBool,
+    video_frames: AtomicBool,
+    video_asr_seconds: AtomicU64,
+    concept_lane: AtomicBool,
     /// Backend-owned exclude policy shared by all roots. The inner `Arc` is
     /// swapped atomically so scans and pumps never clone the rule set.
     exclusions: Arc<RwLock<Arc<Exclusions>>>,
@@ -1872,6 +1878,11 @@ impl Engine {
             indexers: Mutex::new(HashMap::new()),
             paused: AtomicBool::new(false),
             include_hidden: AtomicBool::new(false),
+            l2: AtomicBool::new(false),
+            l2_clip: AtomicBool::new(false),
+            video_frames: AtomicBool::new(true),
+            video_asr_seconds: AtomicU64::new(ps_media::track::TRACK_MAX_SECONDS_DEFAULT),
+            concept_lane: AtomicBool::new(true),
             exclusions: Arc::new(RwLock::new(Arc::new(Exclusions::default()))),
             vectors,
             embedder,
@@ -1915,6 +1926,7 @@ impl Engine {
             "clear-notes",
             "clear-bookmarks",
             "governor-mode",
+            "analysis-lanes",
         ]
     }
 
@@ -2138,6 +2150,11 @@ impl Engine {
             indexers: Mutex::new(HashMap::new()),
             paused: AtomicBool::new(false),
             include_hidden: AtomicBool::new(false),
+            l2: AtomicBool::new(false),
+            l2_clip: AtomicBool::new(false),
+            video_frames: AtomicBool::new(true),
+            video_asr_seconds: AtomicU64::new(ps_media::track::TRACK_MAX_SECONDS_DEFAULT),
+            concept_lane: AtomicBool::new(true),
             exclusions: Arc::new(RwLock::new(Arc::new(Exclusions::default()))),
             vectors,
             embedder,
@@ -6374,6 +6391,11 @@ impl Engine {
             heavy_pending: self.durable_heavy_pending()?,
             object_generation,
             content_generation,
+            l2: self.l2.load(Ordering::SeqCst),
+            l2_clip: self.l2_clip.load(Ordering::SeqCst),
+            video_frames: self.video_frames.load(Ordering::SeqCst),
+            video_asr_seconds: self.video_asr_seconds.load(Ordering::SeqCst),
+            concepts: self.concept_lane.load(Ordering::SeqCst),
         })
     }
 
@@ -6996,6 +7018,18 @@ impl Engine {
                         message: format!("index mode set to {}", mode.tag()),
                     }
                 }
+                IndexAction::SetAnalysisLanes {
+                    l2,
+                    l2_clip,
+                    video_frames,
+                    video_asr_seconds,
+                    concepts,
+                } => {
+                    self.set_analysis_lanes(l2, l2_clip, video_frames, video_asr_seconds, concepts);
+                    Response::Ack {
+                        message: "analysis lanes applied".to_owned(),
+                    }
+                }
             },
             Request::IndexStatus => match self.index_status() {
                 Ok(status) => Response::IndexInfo { status },
@@ -7201,6 +7235,39 @@ impl Engine {
             .count()
     }
 
+    /// Applies runtime analysis-lane policy to every live root. Future files
+    /// immediately honor it; existing rows stay stable until a rescan.
+    fn set_analysis_lanes(
+        &self,
+        l2: bool,
+        l2_clip: bool,
+        video_frames: bool,
+        video_asr_seconds: u64,
+        concepts: bool,
+    ) {
+        self.l2.store(l2, Ordering::SeqCst);
+        self.l2_clip.store(l2_clip, Ordering::SeqCst);
+        self.video_frames.store(video_frames, Ordering::SeqCst);
+        self.video_asr_seconds.store(
+            video_asr_seconds.min(ps_media::track::TRACK_MAX_SECONDS_CEILING),
+            Ordering::SeqCst,
+        );
+        self.concept_lane.store(concepts, Ordering::SeqCst);
+        let registry = self
+            .indexers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for runtime in registry.values() {
+            runtime.indexer.set_analysis_lanes(
+                l2,
+                l2_clip,
+                video_frames,
+                video_asr_seconds,
+                concepts,
+            );
+        }
+    }
+
     /// Applies the backend-owned exclude policy to every live root. A real
     /// policy change arms reconcile; newly excluded rows are tombstoned by
     /// the next complete scan, and newly allowed rows are re-indexed there.
@@ -7272,6 +7339,12 @@ impl Engine {
         // indexing configuration.
         let mut root_config = root_config;
         root_config.include_hidden = self.include_hidden.load(Ordering::SeqCst);
+        let (l2, l2_clip, video_frames, video_asr_seconds, concepts) = self.analysis_lane_policy();
+        root_config.l2 = l2;
+        root_config.l2_clip = l2_clip;
+        root_config.video_frames = video_frames;
+        root_config.video_asr_seconds = video_asr_seconds;
+        root_config.concepts = concepts;
         root_config.exclusions = Arc::clone(&self.exclusions);
         let heavy_available = self.heavy_queue.is_some();
         root_config.photo_heavy_async = heavy_available;
@@ -7490,10 +7563,22 @@ impl Engine {
             }
             return Ok(());
         }
+        let (l2, l2_clip, video_frames, video_asr_seconds, concepts) = self.analysis_lane_policy();
+        indexer.set_analysis_lanes(l2, l2_clip, video_frames, video_asr_seconds, concepts);
         if indexer.set_include_hidden(self.include_hidden.load(Ordering::SeqCst)) {
             indexer.mark_needs_reconcile();
         }
         Ok(())
+    }
+
+    fn analysis_lane_policy(&self) -> (bool, bool, bool, u64, bool) {
+        (
+            self.l2.load(Ordering::SeqCst),
+            self.l2_clip.load(Ordering::SeqCst),
+            self.video_frames.load(Ordering::SeqCst),
+            self.video_asr_seconds.load(Ordering::SeqCst),
+            self.concept_lane.load(Ordering::SeqCst),
+        )
     }
 
     /// Reports one root's watcher attach state (`None` when unregistered).

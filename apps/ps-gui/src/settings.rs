@@ -31,6 +31,7 @@ pub const MAX_HOTKEY_CHARS: usize = 64;
 pub const MAX_TERMINAL_CHARS: usize = 512;
 pub const MAX_RESULTS: usize = 200;
 pub const MAX_COALESCE_MS: u64 = 200;
+const MAX_VIDEO_ASR_SECONDS: u64 = 3_600;
 
 /// Which terminal `Open Terminal Here` should launch (S29 Terminal / S83).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -240,6 +241,11 @@ struct SettingsFile {
     tray_enabled: bool,
     index_hidden_files: bool,
     index_mode: String,
+    index_l2: bool,
+    index_l2_clip: bool,
+    index_video_frames: bool,
+    index_video_asr_seconds: u64,
+    index_concepts: bool,
     hide_offline_roots: bool,
     ui_language: String,
     exclude_dirs: Vec<String>,
@@ -272,6 +278,11 @@ impl Default for SettingsFile {
             tray_enabled: true,
             index_hidden_files: false,
             index_mode: ps_ipc::IndexMode::Auto.tag().to_owned(),
+            index_l2: false,
+            index_l2_clip: false,
+            index_video_frames: true,
+            index_video_asr_seconds: 600,
+            index_concepts: true,
             hide_offline_roots: false,
             ui_language: UiLanguage::default().tag().to_owned(),
             exclude_dirs: Vec::new(),
@@ -322,6 +333,12 @@ pub struct GuiSettings {
     pub index_hidden_files: bool,
     /// Real backend resource-policy mode (§29 Indexing & Performance).
     pub index_mode: ps_ipc::IndexMode,
+    /// Real backend bounded analysis-lane policies.
+    pub index_l2: bool,
+    pub index_l2_clip: bool,
+    pub index_video_frames: bool,
+    pub index_video_asr_seconds: u64,
+    pub index_concepts: bool,
     /// Search display policy: omit results whose owning source is offline.
     pub hide_offline_roots: bool,
     /// General -> interface language (doc v1.3 SS29/SS41).
@@ -359,6 +376,11 @@ impl Default for GuiSettings {
             tray_enabled: true,
             index_hidden_files: false,
             index_mode: ps_ipc::IndexMode::Auto,
+            index_l2: false,
+            index_l2_clip: false,
+            index_video_frames: true,
+            index_video_asr_seconds: 600,
+            index_concepts: true,
             hide_offline_roots: false,
             ui_language: UiLanguage::default(),
             exclude_dirs: Vec::new(),
@@ -495,6 +517,11 @@ impl GuiSettings {
             tray_enabled: self.tray_enabled,
             index_hidden_files: self.index_hidden_files,
             index_mode: self.index_mode,
+            index_l2: self.index_l2,
+            index_l2_clip: self.index_l2_clip,
+            index_video_frames: self.index_video_frames,
+            index_video_asr_seconds: self.index_video_asr_seconds.min(MAX_VIDEO_ASR_SECONDS),
+            index_concepts: self.index_concepts,
             hide_offline_roots: self.hide_offline_roots,
             ui_language: self.ui_language,
             exclude_dirs: normalize_excludes(&self.exclude_dirs),
@@ -527,6 +554,11 @@ impl GuiSettings {
             tray_enabled: file.tray_enabled,
             index_hidden_files: file.index_hidden_files,
             index_mode: ps_ipc::IndexMode::from_tag(&file.index_mode),
+            index_l2: file.index_l2,
+            index_l2_clip: file.index_l2_clip,
+            index_video_frames: file.index_video_frames,
+            index_video_asr_seconds: file.index_video_asr_seconds,
+            index_concepts: file.index_concepts,
             hide_offline_roots: file.hide_offline_roots,
             ui_language: UiLanguage::from_tag(&file.ui_language),
             exclude_dirs: file.exclude_dirs,
@@ -559,6 +591,11 @@ impl GuiSettings {
             tray_enabled: self.tray_enabled,
             index_hidden_files: self.index_hidden_files,
             index_mode: self.index_mode.tag().to_owned(),
+            index_l2: self.index_l2,
+            index_l2_clip: self.index_l2_clip,
+            index_video_frames: self.index_video_frames,
+            index_video_asr_seconds: self.index_video_asr_seconds,
+            index_concepts: self.index_concepts,
             hide_offline_roots: self.hide_offline_roots,
             ui_language: self.ui_language.tag().to_owned(),
             exclude_dirs: self.exclude_dirs.clone(),
@@ -743,6 +780,11 @@ mod tests {
         assert!(fresh.exclude_dirs.is_empty());
         assert!(!fresh.index_hidden_files);
         assert_eq!(fresh.index_mode, ps_ipc::IndexMode::Auto);
+        assert!(!fresh.index_l2);
+        assert!(!fresh.index_l2_clip);
+        assert!(fresh.index_video_frames);
+        assert_eq!(fresh.index_video_asr_seconds, 600);
+        assert!(fresh.index_concepts);
         assert!(!fresh.hide_offline_roots);
         assert_eq!(fresh.ui_language, UiLanguage::System);
         assert!(fresh.tray_enabled);
@@ -772,6 +814,11 @@ mod tests {
             tray_enabled: false,
             index_hidden_files: true,
             index_mode: ps_ipc::IndexMode::Fast,
+            index_l2: true,
+            index_l2_clip: true,
+            index_video_frames: false,
+            index_video_asr_seconds: 180,
+            index_concepts: false,
             hide_offline_roots: true,
             ui_language: UiLanguage::En,
             exclude_dirs: vec!["D:/Work/target".to_owned(), "D:/Cache".to_owned()],
@@ -1276,6 +1323,11 @@ mod tests {
             ui_density: UiDensity::Compact,
             index_hidden_files: false,
             index_mode: ps_ipc::IndexMode::Quiet,
+            index_l2: true,
+            index_l2_clip: true,
+            index_video_frames: true,
+            index_video_asr_seconds: MAX_VIDEO_ASR_SECONDS + 1,
+            index_concepts: false,
             hide_offline_roots: true,
             ui_language: UiLanguage::System,
         };

@@ -3322,6 +3322,11 @@ impl App {
                 // changes too (§84).
                 let include_hidden = status.include_hidden;
                 self.index_paused = status.paused;
+                self.settings.index_l2 = status.l2;
+                self.settings.index_l2_clip = status.l2_clip;
+                self.settings.index_video_frames = status.video_frames;
+                self.settings.index_video_asr_seconds = status.video_asr_seconds;
+                self.settings.index_concepts = status.concepts;
                 self.settings.index_mode = status.index_mode;
                 self.index_status = Some(status);
                 self.settings.index_hidden_files = include_hidden;
@@ -3334,6 +3339,7 @@ impl App {
                     .take(MAX_DAEMON_CAPABILITIES)
                     .collect();
                 self.send_index_mode(self.settings.index_mode);
+                self.send_analysis_lanes();
                 self.sync_settings_panel();
             }
             (Pending::ModelStatus, Response::ModelStatus { mut status }) => {
@@ -3415,6 +3421,7 @@ impl App {
                         self.settings.index_mode = mode;
                         format!("索引模式已切换为 {}", mode.tag())
                     }
+                    IndexAction::SetAnalysisLanes { .. } => "内容分析通道已应用".to_owned(),
                 };
                 if matches!(action, IndexAction::Pause | IndexAction::Resume) {
                     self.index_paused = matches!(action, IndexAction::Pause);
@@ -5851,6 +5858,30 @@ impl App {
                 .index_status
                 .as_ref()
                 .map_or(self.settings.index_mode, |status| status.index_mode),
+            backend_analysis_l2: self
+                .index_status
+                .as_ref()
+                .map_or(self.settings.index_l2, |status| status.l2),
+            backend_analysis_l2_clip: self
+                .index_status
+                .as_ref()
+                .map_or(self.settings.index_l2_clip, |status| status.l2_clip),
+            backend_analysis_video_frames: self
+                .index_status
+                .as_ref()
+                .map_or(self.settings.index_video_frames, |status| {
+                    status.video_frames
+                }),
+            backend_analysis_video_asr_seconds: self
+                .index_status
+                .as_ref()
+                .map_or(self.settings.index_video_asr_seconds, |status| {
+                    status.video_asr_seconds
+                }),
+            backend_analysis_concepts: self
+                .index_status
+                .as_ref()
+                .map_or(self.settings.index_concepts, |status| status.concepts),
             governor_mode_supported: self.governor_mode_supported(),
             on_battery: self
                 .index_status
@@ -5905,6 +5936,32 @@ impl App {
                 action: IndexAction::SetIndexMode(mode),
             },
         );
+    }
+
+    fn send_analysis_lanes(&mut self) {
+        if !self.analysis_lanes_supported() {
+            return;
+        }
+        let action = IndexAction::SetAnalysisLanes {
+            l2: self.settings.index_l2,
+            l2_clip: self.settings.index_l2_clip,
+            video_frames: self.settings.index_video_frames,
+            video_asr_seconds: self.settings.index_video_asr_seconds,
+            concepts: self.settings.index_concepts,
+        };
+        self.send_aux(
+            Pending::IndexControl {
+                action: action.clone(),
+            },
+            Request::IndexControl { action },
+        );
+    }
+
+    #[must_use]
+    fn analysis_lanes_supported(&self) -> bool {
+        self.daemon_capabilities
+            .iter()
+            .any(|capability| capability == "analysis-lanes")
     }
 
     /// Live monitor list for the launcher-position picker: (physical key,
@@ -12533,6 +12590,11 @@ mod tests {
             index_mode: ps_ipc::IndexMode::Auto,
             object_generation: 1,
             content_generation: 1,
+            l2: true,
+            l2_clip: true,
+            video_frames: true,
+            video_asr_seconds: 600,
+            concepts: true,
             on_battery: None,
             user_uninterruptible: None,
         }

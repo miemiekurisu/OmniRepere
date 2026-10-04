@@ -26,9 +26,12 @@ pub const PROTOCOL_MAJOR: u16 = 0;
 /// `IndexStatus.index_mode` expose the backend governor mode. Older clients
 /// decode the prefix and ignore the trailing field (ADR-IPC-WIRE-003).
 /// v14: adds the bounded schedule list request/response family.
-/// v15: adds additive indexed file metadata to `SearchHit`; clients can
+/// v16: adds runtime analysis-lane control (`IndexAction::SetAnalysisLanes`)
+/// and additive trailing `IndexStatus` fields. Major stays 0: older clients
+/// decode the frame payload prefix and ignore trailing fields.
+/// v17: adds additive indexed file metadata to `SearchHit`; clients can
 /// distinguish "missing", "changed", and "unknown freshness" results.
-pub const PROTOCOL_MINOR: u16 = 16;
+pub const PROTOCOL_MINOR: u16 = 17;
 
 const SIZE_PREFIX_LEN: usize = 4;
 const SIZE_MAJOR_MINOR: usize = 4;
@@ -277,7 +280,8 @@ mod tests {
     // cross-process generation publication, v11 the Batch 4C-v1 directory
     // family, v12 the video timeline evidence sidecar, v13 the user
     // governor-mode action/status, v14 the bounded schedule list, v15 indexed
-    // SearchHit metadata, and v16 Smart Collection full-state snapshots.
+    // SearchHit metadata, v16 Smart Collection full-state snapshots, and
+    // v17 runtime analysis-lane control/status.
     // Only byte 6 changed; every other byte and the whole header layout are
     // frozen.
     #[test]
@@ -289,7 +293,7 @@ mod tests {
             vec![
                 b'P', b'S', b'I', b'P', // magic
                 0x00, 0x00, // protocol_major = 0, little-endian
-                0x10, 0x00, // protocol_minor = 16 (v16: Smart Collection full state), LE
+                0x11, 0x00, // protocol_minor = 17 (v17: analysis-lane control), LE
                 0x01, 0x00, // message_type = 1 (PING), little-endian
                 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // request_id, LE
                 0x02, 0x00, 0x00, 0x00, // payload_length = 2, LE

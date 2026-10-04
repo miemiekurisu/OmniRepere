@@ -482,6 +482,11 @@ mod tests {
                     index_mode: crate::messages::IndexMode::Auto,
                     on_battery: None,
                     user_uninterruptible: None,
+                    l2: false,
+                    l2_clip: false,
+                    video_frames: true,
+                    video_asr_seconds: 600,
+                    concepts: true,
                 },
             },
             Request::Duplicates { .. } => Response::DuplicateList {

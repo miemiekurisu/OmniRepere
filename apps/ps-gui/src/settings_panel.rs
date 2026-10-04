@@ -122,6 +122,12 @@ pub struct PanelDisplay {
     /// Latest daemon-reported governor mode (Auto when an older daemon does
     /// not publish this additive field).
     pub backend_index_mode: ps_ipc::IndexMode,
+    /// Latest daemon-reported bounded analysis-lane policies.
+    pub backend_analysis_l2: bool,
+    pub backend_analysis_l2_clip: bool,
+    pub backend_analysis_video_frames: bool,
+    pub backend_analysis_video_asr_seconds: u64,
+    pub backend_analysis_concepts: bool,
     /// Latest governor battery signal; `None` when the backend is older or
     /// the platform cannot answer.
     pub on_battery: Option<bool>,
@@ -241,6 +247,11 @@ pub struct Panel {
     index_paused: bool,
     backend_include_hidden: bool,
     backend_index_mode: ps_ipc::IndexMode,
+    backend_analysis_l2: bool,
+    backend_analysis_l2_clip: bool,
+    backend_analysis_video_frames: bool,
+    backend_analysis_video_asr_seconds: u64,
+    backend_analysis_concepts: bool,
     governor_mode_supported: bool,
     on_battery: Option<bool>,
     user_uninterruptible: Option<bool>,
@@ -333,6 +344,11 @@ impl Panel {
             index_paused: false,
             backend_include_hidden: false,
             backend_index_mode: ps_ipc::IndexMode::Auto,
+            backend_analysis_l2: false,
+            backend_analysis_l2_clip: false,
+            backend_analysis_video_frames: true,
+            backend_analysis_video_asr_seconds: 600,
+            backend_analysis_concepts: true,
             governor_mode_supported: false,
             on_battery: None,
             user_uninterruptible: None,
@@ -387,6 +403,11 @@ impl Panel {
             index_paused,
             backend_include_hidden,
             backend_index_mode,
+            backend_analysis_l2,
+            backend_analysis_l2_clip,
+            backend_analysis_video_frames,
+            backend_analysis_video_asr_seconds,
+            backend_analysis_concepts,
             governor_mode_supported,
             on_battery,
             user_uninterruptible,
@@ -410,6 +431,11 @@ impl Panel {
         self.index_paused = index_paused;
         self.backend_include_hidden = backend_include_hidden;
         self.backend_index_mode = backend_index_mode;
+        self.backend_analysis_l2 = backend_analysis_l2;
+        self.backend_analysis_l2_clip = backend_analysis_l2_clip;
+        self.backend_analysis_video_frames = backend_analysis_video_frames;
+        self.backend_analysis_video_asr_seconds = backend_analysis_video_asr_seconds;
+        self.backend_analysis_concepts = backend_analysis_concepts;
         self.governor_mode_supported = governor_mode_supported;
         self.on_battery = on_battery;
         self.user_uninterruptible = user_uninterruptible;
@@ -434,6 +460,16 @@ impl Panel {
     /// Clone of the current edit draft (what a Save should commit).
     pub fn draft_clone(&self) -> crate::settings::GuiSettings {
         self.draft.clone()
+    }
+
+    fn queue_analysis_lanes(&self) {
+        self.post_cmd(Cmd::IndexControl(IndexAction::SetAnalysisLanes {
+            l2: self.draft.index_l2,
+            l2_clip: self.draft.index_l2_clip,
+            video_frames: self.draft.index_video_frames,
+            video_asr_seconds: self.draft.index_video_asr_seconds,
+            concepts: self.draft.index_concepts,
+        }));
     }
 
     pub fn set_hotkey_note(&mut self, note: String) {
@@ -1633,6 +1669,76 @@ impl Panel {
                 true,
             );
             ui.separator();
+            ui.label("内容分析通道");
+            let mut lanes_changed = false;
+            if ui
+                .add_enabled(
+                    !self.backend_down,
+                    egui::Checkbox::new(&mut self.draft.index_l2, "语义描述索引"),
+                )
+                .changed()
+            {
+                lanes_changed = true;
+            }
+            if ui
+                .add_enabled(
+                    !self.backend_down,
+                    egui::Checkbox::new(&mut self.draft.index_l2_clip, "图像 CLIP 索引"),
+                )
+                .changed()
+            {
+                lanes_changed = true;
+            }
+            if ui
+                .add_enabled(
+                    !self.backend_down,
+                    egui::Checkbox::new(&mut self.draft.index_video_frames, "视频关键帧"),
+                )
+                .changed()
+            {
+                lanes_changed = true;
+            }
+            ui.horizontal(|ui| {
+                ui.label("视频语音识别");
+                if !self.backend_down {
+                    let asr = ui.add(
+                        egui::DragValue::new(&mut self.draft.index_video_asr_seconds)
+                            .range(0..=3_600)
+                            .speed(30)
+                            .suffix(" 秒"),
+                    );
+                    lanes_changed |= asr.changed();
+                }
+            });
+            if ui
+                .add_enabled(
+                    !self.backend_down,
+                    egui::Checkbox::new(&mut self.draft.index_concepts, "图像概念库"),
+                )
+                .changed()
+            {
+                lanes_changed = true;
+            }
+            if lanes_changed {
+                self.queue_analysis_lanes();
+            }
+            super::views::hint_label(
+                ui,
+                if self.backend_down {
+                    "后台未连接，通道尚未应用"
+                } else if self.draft.index_l2 == self.backend_analysis_l2
+                    && self.draft.index_l2_clip == self.backend_analysis_l2_clip
+                    && self.draft.index_video_frames == self.backend_analysis_video_frames
+                    && self.draft.index_video_asr_seconds == self.backend_analysis_video_asr_seconds
+                    && self.draft.index_concepts == self.backend_analysis_concepts
+                {
+                    "当前已生效"
+                } else {
+                    "正在应用；已有索引内容需重扫后更新"
+                },
+                true,
+            );
+            ui.separator();
             if ui
                 .add_enabled(
                     !self.backend_down,
@@ -1732,7 +1838,31 @@ impl Panel {
 
 #[cfg(test)]
 mod settings_tab_tests {
+    use super::tests::panel_and_rx;
     use super::*;
+
+    #[test]
+    fn analysis_lane_changes_send_every_runtime_field() {
+        let (mut panel, rx) = panel_and_rx();
+        panel.draft.index_l2 = true;
+        panel.draft.index_l2_clip = true;
+        panel.draft.index_video_frames = false;
+        panel.draft.index_video_asr_seconds = 180;
+        panel.draft.index_concepts = true;
+
+        panel.queue_analysis_lanes();
+
+        assert_eq!(
+            rx.try_recv(),
+            Ok(Cmd::IndexControl(IndexAction::SetAnalysisLanes {
+                l2: true,
+                l2_clip: true,
+                video_frames: false,
+                video_asr_seconds: 180,
+                concepts: true,
+            }))
+        );
+    }
 
     #[test]
     fn settings_tabs_have_the_fixed_group_order() {
@@ -1838,7 +1968,7 @@ fn resource_guard_lines(
 mod tests {
     use super::*;
 
-    fn panel_and_rx() -> (Panel, mpsc::Receiver<Cmd>) {
+    pub(super) fn panel_and_rx() -> (Panel, mpsc::Receiver<Cmd>) {
         let (tx, rx) = mpsc::sync_channel(32);
         (Panel::new(tx), rx)
     }
@@ -1921,6 +2051,11 @@ mod tests {
                 index_paused: false,
                 backend_include_hidden: false,
                 backend_index_mode: ps_ipc::IndexMode::Auto,
+                backend_analysis_l2: false,
+                backend_analysis_l2_clip: false,
+                backend_analysis_video_frames: true,
+                backend_analysis_video_asr_seconds: 600,
+                backend_analysis_concepts: true,
                 governor_mode_supported: false,
                 on_battery: None,
                 user_uninterruptible: None,
@@ -1974,6 +2109,11 @@ mod tests {
             ui_density: crate::settings::UiDensity::Compact,
             index_hidden_files: false,
             index_mode: ps_ipc::IndexMode::Auto,
+            index_l2: true,
+            index_l2_clip: true,
+            index_video_frames: true,
+            index_video_asr_seconds: 180,
+            index_concepts: false,
             hide_offline_roots: true,
             ui_language: crate::settings::UiLanguage::En,
         };
@@ -2011,6 +2151,11 @@ mod tests {
                 index_paused: false,
                 backend_include_hidden: false,
                 backend_index_mode: ps_ipc::IndexMode::Auto,
+                backend_analysis_l2: false,
+                backend_analysis_l2_clip: false,
+                backend_analysis_video_frames: true,
+                backend_analysis_video_asr_seconds: 600,
+                backend_analysis_concepts: true,
                 governor_mode_supported: false,
                 on_battery: None,
                 user_uninterruptible: None,
@@ -2064,6 +2209,11 @@ mod tests {
                 index_paused: false,
                 backend_include_hidden: false,
                 backend_index_mode: ps_ipc::IndexMode::Auto,
+                backend_analysis_l2: false,
+                backend_analysis_l2_clip: false,
+                backend_analysis_video_frames: true,
+                backend_analysis_video_asr_seconds: 600,
+                backend_analysis_concepts: true,
                 governor_mode_supported: false,
                 on_battery: None,
                 user_uninterruptible: None,
@@ -2226,6 +2376,11 @@ mod tests {
                 index_paused: true,
                 backend_include_hidden: false,
                 backend_index_mode: ps_ipc::IndexMode::Auto,
+                backend_analysis_l2: false,
+                backend_analysis_l2_clip: false,
+                backend_analysis_video_frames: true,
+                backend_analysis_video_asr_seconds: 600,
+                backend_analysis_concepts: true,
                 governor_mode_supported: false,
                 on_battery: None,
                 user_uninterruptible: None,
@@ -2267,6 +2422,11 @@ mod tests {
                 index_paused: false,
                 backend_include_hidden: false,
                 backend_index_mode: ps_ipc::IndexMode::Auto,
+                backend_analysis_l2: false,
+                backend_analysis_l2_clip: false,
+                backend_analysis_video_frames: true,
+                backend_analysis_video_asr_seconds: 600,
+                backend_analysis_concepts: true,
                 governor_mode_supported: false,
                 on_battery: None,
                 user_uninterruptible: None,
