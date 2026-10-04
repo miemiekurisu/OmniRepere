@@ -75,6 +75,16 @@ pub struct FixtureFile {
     pub content: String,
 }
 
+/// One relevant fixture for a judgment. `grade` is a non-negative relevance
+/// score in qrels style; the v1 binary metrics treat any positive grade as
+/// relevant. Storing the grade now avoids another persisted-format migration
+/// when graded metrics are added.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelevantObject {
+    pub id: String,
+    pub grade: u8,
+}
+
 /// One judgment: a query plus the set of fixture files (by `rel_path`)
 /// considered relevant.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,7 +94,7 @@ pub struct Judgment {
     /// taxonomy, as far as the v1 corpus can express it). Averages hide a
     /// class sitting at zero, so every metric is also reported per class.
     pub class: &'static str,
-    pub relevant: Vec<String>,
+    pub relevant: Vec<RelevantObject>,
 }
 
 fn fixture(rel_path: impl Into<String>, content: impl Into<String>) -> FixtureFile {
@@ -98,7 +108,31 @@ fn judgment(query: impl Into<String>, class: &'static str, relevant: &[&str]) ->
     Judgment {
         query: query.into(),
         class,
-        relevant: relevant.iter().map(|path| (*path).to_string()).collect(),
+        relevant: relevant
+            .iter()
+            .map(|path| RelevantObject {
+                id: (*path).to_string(),
+                grade: 1,
+            })
+            .collect(),
+    }
+}
+
+fn graded_judgment(
+    query: impl Into<String>,
+    class: &'static str,
+    relevant: &[(&str, u8)],
+) -> Judgment {
+    Judgment {
+        query: query.into(),
+        class,
+        relevant: relevant
+            .iter()
+            .map(|(id, grade)| RelevantObject {
+                id: (*id).to_string(),
+                grade: *grade,
+            })
+            .collect(),
     }
 }
 
@@ -185,10 +219,14 @@ pub fn judgment_set_v1() -> EvalCase {
         ),
     ];
     let mut judgments = vec![
-        judgment(
+        graded_judgment(
             "quarterly report",
             CLASS_AND_INTENT,
-            &["quarterly report.txt", "meeting notes.txt", "deep body.txt"],
+            &[
+                ("quarterly report.txt", 1),
+                ("meeting notes.txt", 1),
+                ("deep body.txt", 1),
+            ],
         ),
         judgment(
             "quarterly",
@@ -390,8 +428,12 @@ impl EvalReport {
             .iter()
             .zip(ranked_by_query)
             .map(|(judgment, ranked)| {
-                let relevant: HashSet<&str> =
-                    judgment.relevant.iter().map(String::as_str).collect();
+                let relevant: HashSet<&str> = judgment
+                    .relevant
+                    .iter()
+                    .filter(|object| object.grade > 0)
+                    .map(|object| object.id.as_str())
+                    .collect();
                 let window: Vec<String> = ranked.iter().take(k).cloned().collect();
                 let refs: Vec<&str> = window.iter().map(String::as_str).collect();
                 let precision = precision_at_k(&refs, &relevant, k);
@@ -761,7 +803,8 @@ mod tests {
                 judgment.class
             );
             for path in &judgment.relevant {
-                let name = path.rsplit('/').next().expect("relevant has base");
+                let name = path.id.rsplit('/').next().expect("relevant has base");
+                assert!(path.grade > 0, "v1 fixture judgments must be relevant");
                 assert!(
                     names.contains(name),
                     "judgment {judgment:?} references unknown fixture {name}"
@@ -792,7 +835,7 @@ mod tests {
         let ranked_by_query: Vec<Vec<String>> = case
             .judgments
             .iter()
-            .map(|j| j.relevant.iter().map(|p| p.to_string()).collect())
+            .map(|j| j.relevant.iter().map(|p| p.id.clone()).collect())
             .collect();
         let report = EvalReport::score(&case, &ranked_by_query, 5);
         assert_eq!(report.per_query.len(), case.judgments.len());
@@ -811,7 +854,11 @@ mod tests {
     fn report_skips_ids_missing_from_a_short_ranked_window() {
         let case = EvalCase {
             corpus: vec![],
-            judgments: vec![judgment("q", CLASS_PARTIAL, &["a", "b", "c", "d"])],
+            judgments: vec![graded_judgment(
+                "q",
+                CLASS_PARTIAL,
+                &[("a", 1), ("b", 2), ("c", 3), ("d", 4)],
+            )],
         };
         // Return fewer hits than k; missing relevant ids simply do not
         // count, no panic.
@@ -822,6 +869,20 @@ mod tests {
         assert_eq!(row.precision, 0.2, "one relevant of a k=5 window");
         assert_eq!(row.recall, 0.25, "one of four relevant");
         assert!((row.mrr - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn report_ignores_zero_grade_relevant_objects() {
+        let case = EvalCase {
+            corpus: vec![],
+            judgments: vec![graded_judgment("q", CLASS_PARTIAL, &[("a", 0), ("b", 1)])],
+        };
+        let ranked: Vec<String> = vec!["a".to_string(), "b".to_string()];
+        let report = EvalReport::score(&case, &[ranked], 2);
+        let row = &report.per_query[0];
+        assert_eq!(row.precision, 0.5);
+        assert_eq!(row.recall, 1.0);
+        assert_eq!(row.mrr, 0.5);
     }
 
     #[test]
@@ -915,7 +976,7 @@ mod tests {
         let ranked: Vec<Vec<String>> = case
             .judgments
             .iter()
-            .map(|j| j.relevant.iter().map(|p| (*p).to_owned()).collect())
+            .map(|j| j.relevant.iter().map(|p| p.id.clone()).collect())
             .collect();
         let report = EvalReport::score(&case, &ranked, 5);
         let classes = report.by_class();
@@ -983,7 +1044,7 @@ mod tests {
             .enumerate()
             .map(|(index, judgment)| ProfiledQuery {
                 query: judgment.query.to_owned(),
-                ranked: judgment.relevant.iter().map(|p| (*p).to_owned()).collect(),
+                ranked: judgment.relevant.iter().map(|p| p.id.clone()).collect(),
                 samples_us: vec![
                     u128::try_from(index).expect("small") * 100 + 100,
                     u128::try_from(index).expect("small") * 200 + 200,
@@ -1033,7 +1094,7 @@ mod tests {
             .iter()
             .map(|judgment| {
                 let mut ranked: Vec<String> = vec!["noise-a".into(), "noise-b".into()];
-                ranked.extend(judgment.relevant.iter().map(|p| (*p).to_owned()));
+                ranked.extend(judgment.relevant.iter().map(|p| p.id.clone()));
                 ProfiledQuery {
                     query: judgment.query.to_owned(),
                     ranked,
@@ -1078,7 +1139,7 @@ mod tests {
             .iter()
             .map(|judgment| ProfiledQuery {
                 query: judgment.query.to_owned(),
-                ranked: judgment.relevant.iter().map(|p| (*p).to_owned()).collect(),
+                ranked: judgment.relevant.iter().map(|p| p.id.clone()).collect(),
                 samples_us: vec![5, 6],
             })
             .collect();
