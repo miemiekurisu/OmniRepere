@@ -795,6 +795,10 @@ impl Panel {
                         ("2.0s", 2_000),
                         ("3.0s", 3_000),
                     ];
+                    let custom_is_active = self
+                        .draft
+                        .duplicate_hover_ms
+                        .is_some_and(|current| !labels.iter().any(|&(_, value)| current == value));
                     for (label, value) in labels {
                         if ui
                             .selectable_label(self.draft.duplicate_hover_ms == Some(value), label)
@@ -803,6 +807,22 @@ impl Panel {
                             ms = value;
                         }
                     }
+                    if ui
+                        .selectable_label(custom_is_active, "自定义")
+                        .clicked()
+                    {
+                        ms = if custom_is_active {
+                            self.draft.duplicate_hover_ms.unwrap_or_default()
+                        } else {
+                            crate::dupgate::DEFAULT_HOVER_MS
+                        };
+                    }
+                    ui.add_enabled(
+                        ms != 0,
+                        egui::DragValue::new(&mut ms)
+                            .range(500..=3_000)
+                            .suffix(" ms"),
+                    );
                     let enabled = ms != 0;
                     self.draft.duplicate_hover_ms = if enabled { Some(ms) } else { None };
                 });
