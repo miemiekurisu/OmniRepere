@@ -276,6 +276,8 @@ pub struct Panel {
     confirm_restore: bool,
     /// Full settings reset awaiting its destructive second click.
     confirm_reset_all: bool,
+    /// Index rebuild awaiting its destructive second click.
+    confirm_rebuild: bool,
     cmd_tx: mpsc::SyncSender<Cmd>,
 }
 
@@ -350,6 +352,7 @@ impl Panel {
             restore_input: String::new(),
             confirm_restore: false,
             confirm_reset_all: false,
+            confirm_rebuild: false,
             cmd_tx,
         }
     }
@@ -364,6 +367,7 @@ impl Panel {
         self.open = true;
         self.hotkey_capture = false;
         self.confirm_reset_all = false;
+        self.confirm_rebuild = false;
         self.sync_from_app(applied, display);
     }
 
@@ -423,6 +427,7 @@ impl Panel {
             self.confirm_remove = None;
             self.confirm_clear = None;
             self.confirm_restore = false;
+            self.confirm_rebuild = false;
         }
     }
 
@@ -627,6 +632,8 @@ impl Panel {
         let mut cancel_restore = false;
         let mut test_terminal = false;
         let mut probe_backend = false;
+        let mut rebuild = false;
+        let mut cancel_rebuild = false;
         let mut export_diagnostics = false;
         let mut open_log_dir = false;
         let mut reset_all = false;
@@ -1059,6 +1066,28 @@ impl Panel {
                 if ui.button("立即检测后台").clicked() {
                     probe_backend = true;
                 }
+                if self.confirm_rebuild {
+                    if ui
+                        .add_enabled(!self.backend_down, egui::Button::new("确认重建"))
+                        .clicked()
+                    {
+                        rebuild = true;
+                        self.confirm_rebuild = false;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancel_rebuild = true;
+                    }
+                } else if ui
+                    .add_enabled(!self.backend_down, egui::Button::new("重建索引"))
+                    .clicked()
+                {
+                    self.confirm_rebuild = true;
+                }
+                super::views::hint_label(
+                    ui,
+                    "重建会对所有扫描位置强制重新提取，后台负载较高。",
+                    true,
+                );
                 if ui.button("导出诊断").clicked() {
                     export_diagnostics = true;
                 }
@@ -1385,6 +1414,12 @@ impl Panel {
         }
         if probe_backend {
             self.post_cmd(Cmd::ProbeBackend);
+        }
+        if rebuild {
+            self.post_cmd(Cmd::RescanAll);
+        }
+        if cancel_rebuild {
+            self.confirm_rebuild = false;
         }
         if export_diagnostics {
             self.post_cmd(Cmd::ExportDiagnostics);
