@@ -3102,22 +3102,21 @@ impl App {
         self.egui_ctx.request_repaint();
     }
 
-    /// Requests metadata for the visible window and re-sorts it by the
-    /// current mode. No-op for Relevance or an empty runner.
+    /// Requests live metadata for indexed files and re-sorts the visible
+    /// window by the current mode. Empty runners are the only no-op.
     fn resort_results(&mut self) {
-        if self.sort_mode == query::SortMode::Relevance || self.runner.is_empty() {
+        if self.runner.is_empty() {
             return;
         }
-        if self.sort_mode.needs_metadata() || self.details {
-            let hits: Vec<(u64, String)> = self
-                .runner
-                .hits()
-                .iter()
-                .map(|hit| (hit.object_id, hit.path.clone()))
-                .collect();
-            for (id, path) in hits {
-                self.sortmeta.request(id, std::path::Path::new(&path));
-            }
+        let hits: Vec<(u64, String)> = self
+            .runner
+            .hits()
+            .iter()
+            .filter(|hit| hit.kind == "file")
+            .map(|hit| (hit.object_id, hit.path.clone()))
+            .collect();
+        for (id, path) in hits {
+            self.sortmeta.request(id, std::path::Path::new(&path));
         }
         let mode = self.sort_mode;
         let changed = self.runner.resort(mode, |id| self.sortmeta.get(id));
@@ -7172,6 +7171,10 @@ impl App {
                                     continue;
                                 };
                                 let group = groups.get(parent).copied().flatten();
+                                let stale = query::indexed_file_is_stale(
+                                    hit,
+                                    self.sortmeta.get(hit.object_id),
+                                );
                                 let outcome = views::result_row(
                                     ui,
                                     hit,
@@ -7179,6 +7182,7 @@ impl App {
                                     selected == Some(parent),
                                     group.as_ref(),
                                     self.settings.duplicate_badge,
+                                    stale,
                                 );
                                 if outcome.hovered {
                                     hovered_parent = Some(parent);
@@ -7468,6 +7472,7 @@ impl App {
                                 path: path.clone(),
                                 ..ps_ipc::SearchHit::default()
                             };
+                            let stale = query::indexed_file_is_stale(&hit, None);
                             let outcome = views::result_row(
                                 ui,
                                 &hit,
@@ -7475,6 +7480,7 @@ impl App {
                                 selected == Some(index),
                                 None,
                                 false,
+                                stale,
                             );
                             if let Some(action) = outcome.action {
                                 actions.push((index, action));
@@ -7611,6 +7617,10 @@ impl App {
                     let Some(hit) = hits.get(index) else {
                         break;
                     };
+                    let stale = self
+                        .sortmeta
+                        .get(hit.object_id)
+                        .is_some_and(|meta| query::indexed_file_is_stale(hit, Some(meta)));
                     visible += 1;
                     let rect = egui::Rect::from_min_size(
                         egui::pos2(
@@ -7676,9 +7686,13 @@ impl App {
                     clipped.text(
                         egui::pos2(text_rect.left(), text_rect.top() + 18.0),
                         egui::Align2::LEFT_TOP,
-                        views::kind_badge(&hit.kind, &hit.path),
+                        views::stale_badge(&hit.kind, &hit.path, stale),
                         egui::FontId::proportional(10.5),
-                        ui.visuals().weak_text_color(),
+                        if stale {
+                            crate::views::STALE_COLOR
+                        } else {
+                            ui.visuals().weak_text_color()
+                        },
                     );
                     let response = ui.interact(
                         rect,
@@ -7986,6 +8000,10 @@ impl App {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for (index, hit) in rows.iter().enumerate() {
+                    let stale = self
+                        .sortmeta
+                        .get(hit.object_id)
+                        .is_some_and(|meta| query::indexed_file_is_stale(hit, Some(meta)));
                     let outcome = views::result_row(
                         ui,
                         hit,
@@ -7993,6 +8011,7 @@ impl App {
                         selected == Some(index),
                         None,
                         self.settings.duplicate_badge,
+                        stale,
                     );
                     if let Some(action) = outcome.action {
                         actions.push((index, action));

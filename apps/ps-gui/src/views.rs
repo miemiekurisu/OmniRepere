@@ -7,6 +7,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::eframe::egui;
+use egui::Color32;
 use ps_ipc::SearchHit;
 
 /// Standard launcher result row height in logical dp (doc §6.1/§31.2: 58~62).
@@ -60,6 +61,9 @@ pub const SEARCH_ICON_SIZE: f32 = 28.0;
 pub const SEARCH_CLEAR_TARGET: f32 = 36.0;
 /// Visible X extent; deliberately smaller than the hit target.
 pub const SEARCH_CLEAR_MARK: f32 = 20.0;
+/// Amber marker used consistently for files that changed or disappeared
+/// after indexing. Dark text keeps the small "!" readable in both themes.
+pub const STALE_COLOR: Color32 = Color32::from_rgb(226, 163, 56);
 
 const _: () = {
     assert!(SEARCH_ICON_SIZE >= 24.0 && SEARCH_ICON_SIZE <= 28.0);
@@ -450,6 +454,7 @@ pub fn result_row(
     selected: bool,
     group: Option<&GroupView>,
     show_duplicate_badge: bool,
+    stale: bool,
 ) -> RowOutcome {
     let height = row_height();
     let width = ui.available_width();
@@ -538,11 +543,16 @@ pub fn result_row(
     // Line 3: doc §40.2 — a timed video hit shows the timeline aggregate
     // ("01:42:16 · 3 个相关场景") instead of the location line; everything
     // else keeps the path (doc §11.3), always at the same baseline.
-    let line3 = hit
+    let base_line3 = hit
         .evidence
         .as_ref()
         .and_then(timeline_aggregate)
         .unwrap_or_else(|| path_ellipsis_middle(&hit.path, 90));
+    let line3 = if stale {
+        format!("⚠ {base_line3}")
+    } else {
+        base_line3
+    };
     clipped.text(
         egui::pos2(text_left, rect.top() + LINE3_TOP),
         egui::Align2::LEFT_TOP,
@@ -550,6 +560,21 @@ pub fn result_row(
         egui::FontId::proportional(11.5),
         ui.visuals().weak_text_color(),
     );
+
+    if stale {
+        let badge_rect = egui::Rect::from_min_size(
+            icon_rect.right_top() - egui::vec2(11.0, 5.0),
+            egui::vec2(11.0, 11.0),
+        );
+        painter.circle_filled(badge_rect.center(), 5.0, STALE_COLOR);
+        painter.text(
+            badge_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "!",
+            egui::FontId::proportional(8.0),
+            Color32::from_rgb(20, 20, 20),
+        );
+    }
 
     // Aggregate affordance "xN >" on the right (doc §13.1). The chevron is
     // always available, even when hover-auto-expand is switched off.
@@ -635,6 +660,17 @@ pub fn result_row(
         return RowOutcome::acting(RowAction::Select);
     }
     RowOutcome::idle(response.hovered())
+}
+
+/// Shows the live-file staleness state in Gallery's compact badge slot.
+/// Non-file objects never become stale, so this deliberately ignores `stale`.
+#[must_use]
+pub fn stale_badge(kind: &str, path: &str, stale: bool) -> String {
+    if stale && kind == "file" {
+        format!("⚠ {}", kind_badge(kind, path))
+    } else {
+        kind_badge(kind, path)
+    }
 }
 
 /// Width of a Details/Table result row.
@@ -1599,6 +1635,14 @@ mod tests {
         assert_eq!(kind_badge("file", "path/a.mp4"), "MP4");
         assert_eq!(kind_badge("file", "path/noext"), "文件");
         assert!(!kind_badge("file", "x.txt").is_empty());
+    }
+
+    #[test]
+    fn stale_badge_marks_only_stale_files() {
+        assert_eq!(stale_badge("file", "a.txt", true), "⚠ TXT");
+        assert_eq!(stale_badge("file", "a.txt", false), "TXT");
+        assert_eq!(stale_badge("note", "", true), "笔记");
+        assert_eq!(stale_badge("note", "", false), "笔记");
     }
 
     #[test]
