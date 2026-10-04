@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::filters::{MetaFilter, TimePreset, TypeFilter};
 use crate::query::SortMode;
+use crate::query_builder;
 
 /// Hard session cap; inactive sessions hold lightweight query state only.
 pub const SEARCH_SESSION_MAX: usize = 8;
@@ -46,6 +47,9 @@ pub struct SearchSession {
     pub filter_time_end: String,
     pub filter_size_min_mb: String,
     pub filter_size_max_mb: String,
+    /// Assisted Builder draft (doc §55); errors are never persisted.
+    pub builder: query_builder::Builder,
+    pub builder_name_applied: Option<String>,
     pub sort_mode: SortMode,
     pub gallery: bool,
     pub details: bool,
@@ -66,6 +70,8 @@ impl Default for SearchSession {
             filter_time_end: String::new(),
             filter_size_min_mb: String::new(),
             filter_size_max_mb: String::new(),
+            builder: query_builder::Builder::default(),
+            builder_name_applied: None,
             sort_mode: SortMode::Relevance,
             gallery: false,
             details: false,
@@ -212,6 +218,10 @@ struct PersistedSession {
     filter_time_end: String,
     filter_size_min_mb: String,
     filter_size_max_mb: String,
+    #[serde(default)]
+    builder: Option<query_builder::Builder>,
+    #[serde(default)]
+    builder_name_applied: Option<String>,
     sort_mode: String,
     gallery: bool,
     #[serde(default)]
@@ -428,6 +438,14 @@ fn session_from_persisted(item: PersistedSession) -> Option<SearchSession> {
         filter_time_end: trim_cap(&item.filter_time_end, MAX_FILTER_DRAFT_CHARS),
         filter_size_min_mb: trim_cap(&item.filter_size_min_mb, MAX_FILTER_DRAFT_CHARS),
         filter_size_max_mb: trim_cap(&item.filter_size_max_mb, MAX_FILTER_DRAFT_CHARS),
+        builder: item
+            .builder
+            .map(|builder| builder.bounded())
+            .unwrap_or_default(),
+        builder_name_applied: item
+            .builder_name_applied
+            .map(|name| trim_cap(&name, MAX_QUERY_CHARS))
+            .filter(|name| !name.is_empty()),
         sort_mode,
         gallery: item.gallery,
         details: item.details,
@@ -479,6 +497,12 @@ fn persisted_from_session(session: &SearchSession) -> PersistedSession {
         filter_time_end: trim_cap(&session.filter_time_end, MAX_FILTER_DRAFT_CHARS),
         filter_size_min_mb: trim_cap(&session.filter_size_min_mb, MAX_FILTER_DRAFT_CHARS),
         filter_size_max_mb: trim_cap(&session.filter_size_max_mb, MAX_FILTER_DRAFT_CHARS),
+        builder: Some(session.builder.bounded()),
+        builder_name_applied: session
+            .builder_name_applied
+            .as_deref()
+            .map(|name| trim_cap(name, MAX_QUERY_CHARS))
+            .filter(|name| !name.is_empty()),
         sort_mode: sort_mode_tag(session.sort_mode).to_owned(),
         gallery: session.gallery,
         details: session.details,
@@ -607,6 +631,46 @@ mod tests {
             selected_id: Some(12),
             ..SearchSession::default()
         }
+    }
+
+    #[test]
+    fn save_and_load_restores_a_bounded_builder_draft() {
+        let dir = tmp_dir("builder-roundtrip");
+        let mut session = pinned_session(1, "annual");
+        session.builder = query_builder::Builder {
+            conditions: vec![
+                query_builder::Condition {
+                    field: query_builder::Field::Name,
+                    value: "a".repeat(MAX_QUERY_CHARS + 1),
+                    enabled: false,
+                },
+                query_builder::Condition {
+                    field: query_builder::Field::ExcludePath,
+                    value: "D:/private".to_owned(),
+                    enabled: true,
+                },
+            ],
+            errors: vec!["stale".to_owned()],
+        };
+        session.builder_name_applied = Some(" applied ".to_owned());
+        let sessions = SearchSessions {
+            next_id: 2,
+            active_index: 0,
+            tabs: vec![session],
+        };
+        SearchSessionStore.save(&dir, &sessions).unwrap();
+        let (loaded, warning) = SearchSessionStore::load(&dir);
+        assert_eq!(warning, None);
+        let builder = &loaded.tabs[0].builder;
+        assert_eq!(builder.conditions.len(), 2);
+        assert!(!builder.conditions[0].enabled);
+        assert_eq!(builder.conditions[0].value.chars().count(), MAX_QUERY_CHARS);
+        assert_eq!(builder.conditions[1].value, "D:/private");
+        assert!(builder.errors.is_empty());
+        assert_eq!(
+            loaded.tabs[0].builder_name_applied.as_deref(),
+            Some("applied")
+        );
     }
 
     #[test]

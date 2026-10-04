@@ -87,6 +87,33 @@ pub struct Builder {
 }
 
 impl Builder {
+    /// Returns a bounded copy safe to persist: at most one row per field,
+    /// each value capped exactly like live Builder input, and transient
+    /// validation errors dropped.
+    pub fn bounded(&self) -> Self {
+        let mut bounded = Self::default();
+        for condition in &self.conditions {
+            if bounded
+                .conditions
+                .iter()
+                .any(|existing| existing.field == condition.field)
+            {
+                continue;
+            }
+            let value = condition
+                .value
+                .chars()
+                .take(ps_ipc::messages::MAX_QUERY_LEN)
+                .collect::<String>();
+            bounded.conditions.push(Condition {
+                field: condition.field,
+                value,
+                enabled: condition.enabled,
+            });
+        }
+        bounded
+    }
+
     /// Adds a field row once; repeated Add activates/focuses the same lane.
     pub fn ensure(&mut self, field: Field) -> &mut Condition {
         if let Some(index) = self
@@ -176,6 +203,40 @@ impl Builder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_persistence_keeps_one_value_per_field_and_drops_errors() {
+        let long_value = "a".repeat(ps_ipc::messages::MAX_QUERY_LEN + 1);
+        let mut builder = Builder::default();
+        builder.errors.push("stale".to_owned());
+        builder.conditions = vec![
+            Condition {
+                field: Field::Name,
+                value: long_value,
+                enabled: false,
+            },
+            Condition {
+                field: Field::Name,
+                value: "duplicate".to_owned(),
+                enabled: true,
+            },
+            Condition {
+                field: Field::Path,
+                value: "D:/reports".to_owned(),
+                enabled: true,
+            },
+        ];
+        let bounded = builder.bounded();
+        assert_eq!(bounded.conditions.len(), 2);
+        assert_eq!(bounded.conditions[0].field, Field::Name);
+        assert!(!bounded.conditions[0].enabled);
+        assert_eq!(
+            bounded.conditions[0].value.chars().count(),
+            ps_ipc::messages::MAX_QUERY_LEN
+        );
+        assert_eq!(bounded.conditions[1].value, "D:/reports");
+        assert!(bounded.errors.is_empty());
+    }
 
     #[test]
     fn empty_builder_keeps_query_and_default_filter() {

@@ -2955,6 +2955,8 @@ impl App {
         session.filter_time_end = self.filter_time_end.clone();
         session.filter_size_min_mb = self.filter_size_min_mb.clone();
         session.filter_size_max_mb = self.filter_size_max_mb.clone();
+        session.builder = self.query_builder.clone();
+        session.builder_name_applied = self.builder_name_applied.clone();
         session.sort_mode = self.sort_mode;
         session.gallery = self.gallery;
         session.details = self.details;
@@ -2972,6 +2974,8 @@ impl App {
         self.filter_time_end = session.filter_time_end;
         self.filter_size_min_mb = session.filter_size_min_mb;
         self.filter_size_max_mb = session.filter_size_max_mb;
+        self.query_builder = session.builder;
+        self.builder_name_applied = session.builder_name_applied;
         self.sort_mode = session.sort_mode;
         self.gallery = session.gallery;
         self.details = session.details && !session.gallery;
