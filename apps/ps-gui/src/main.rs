@@ -18,6 +18,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod action_panel;
 mod active;
 mod autostart;
 mod diagnostics;
@@ -795,6 +796,7 @@ struct App {
     pending_select_all: bool,
     sources_open: bool,
     action_panel: bool,
+    action_panel_state: action_panel::PanelState,
     quick_look: bool,
     add_root_input: String,
     /// SS26 native folder picker (Settings -> scan roots / exclude dirs).
@@ -2540,6 +2542,7 @@ impl App {
             pending_select_all: false,
             sources_open: false,
             action_panel: false,
+            action_panel_state: action_panel::PanelState::default(),
             quick_look: false,
             add_root_input: String::new(),
             folder_picker: picker::Picker::new(),
@@ -4830,6 +4833,67 @@ impl App {
         }
     }
 
+    fn copy_selected_name(&mut self, ctx: &egui::Context) {
+        if let Some(hit) = self.selected_hit() {
+            ctx.copy_text(hit.name.clone());
+            self.status_text = "已复制名称".into();
+        }
+    }
+
+    fn copy_selected_match(&mut self, ctx: &egui::Context) {
+        let Some(hit) = self.selected_hit() else {
+            return;
+        };
+        let Some(evidence) = hit
+            .evidence
+            .as_ref()
+            .filter(|evidence| !evidence.snippet.is_empty())
+        else {
+            self.status_text = "没有可用命中依据".into();
+            return;
+        };
+        ctx.copy_text(evidence.snippet.clone());
+        self.status_text = "已复制命中依据".into();
+    }
+
+    fn search_selected_folder(&mut self) {
+        let Some(hit) = self.selected_hit() else {
+            return;
+        };
+        let Some(parent) = std::path::Path::new(&hit.path)
+            .parent()
+            .and_then(|path| path.to_str())
+            .map(|path| path.to_owned())
+            .filter(|path| !path.is_empty())
+        else {
+            self.error_line = Some("该结果没有可用的所在目录".to_owned());
+            return;
+        };
+        self.meta_filter.path_prefix = Some(parent);
+        self.filters_revealed = true;
+        self.mark_search_dirty(true);
+    }
+
+    fn search_selected_same_date(&mut self) {
+        let Some(indexed_mtime_ms) = self.selected_hit().and_then(|hit| hit.indexed_mtime_ms)
+        else {
+            return;
+        };
+        let Ok(mtime_ms) = i64::try_from(indexed_mtime_ms) else {
+            self.error_line = Some("无法解析结果时间".to_owned());
+            return;
+        };
+        let Some((start, end)) = action_panel::same_day_range_ms(mtime_ms) else {
+            self.error_line = Some("无法解析结果时间".to_owned());
+            return;
+        };
+        self.meta_filter.time = filters::TimePreset::Custom;
+        self.meta_filter.time_start_ms = Some(start);
+        self.meta_filter.time_end_ms = Some(end);
+        self.filters_revealed = true;
+        self.mark_search_dirty(true);
+    }
+
     /// Opens the system "打开方式" dialog for the selected file (doc §20
     /// "Open with"). The dialog is modal, so it runs on a detached thread;
     /// the UI thread never blocks and the result is best-effort.
@@ -4968,6 +5032,7 @@ impl App {
         self.action_panel = !self.action_panel;
         if self.action_panel {
             self.quick_look = false;
+            self.action_panel_state.open();
         }
     }
 
@@ -10666,64 +10731,144 @@ impl App {
     }
 
     fn render_action_panel(&mut self, ctx: &egui::Context) {
+        let Some(hit) = self.selected_hit().cloned() else {
+            egui::Window::new("操作")
+                .id(egui::Id::new("actions"))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.label("先选择一条结果");
+                });
+            return;
+        };
+        let rows = action_panel::rows(
+            &hit.kind,
+            hit.evidence
+                .as_ref()
+                .is_some_and(|evidence| !evidence.snippet.is_empty()),
+            hit.indexed_mtime_ms.is_some(),
+            cfg!(windows),
+        );
+        let mut filtered = action_panel::filtered(&rows, &self.action_panel_state.draft);
+        self.action_panel_state.normalize(filtered.len());
+        let mut moved: Option<i32> = None;
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
+            moved = Some(1);
+        }
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
+            moved = Some(-1);
+        }
+        let mut chosen: Option<action_panel::ActionId> = None;
         egui::Window::new("操作")
             .id(egui::Id::new("actions"))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                if self.selected_hit().is_none() {
-                    ui.label("先选择一条结果");
-                } else {
-                    if ui.button("打开").clicked() {
-                        self.open_selected();
-                        self.action_panel = false;
-                    }
-                    if ui.button("加入 / 移除缓冲").clicked() {
-                        self.toggle_selected_file_buffer();
-                    }
-                    if ui.button("显示位置 (Explorer)").clicked() {
-                        self.reveal_selected();
-                        self.action_panel = false;
-                    }
-                    if ui.button("复制路径").clicked() {
-                        self.copy_selected_path(ctx);
-                        self.action_panel = false;
-                    }
-                    #[cfg(windows)]
-                    if ui.button("打开方式…").clicked() {
-                        self.open_with_selected();
-                        self.action_panel = false;
-                    }
-                    #[cfg(windows)]
-                    if ui.button("复制文件").clicked() {
-                        self.copy_selected_file();
-                        self.action_panel = false;
-                    }
-                    if ui.button("固定 / 取消固定").clicked() {
-                        self.toggle_favorite_selected();
-                        self.action_panel = false;
-                    }
-                    if ui.button("查找相似").clicked() {
-                        if let Some(item) = self.preview_item.clone() {
-                            self.start_similar(&item);
+                let mut draft = self.action_panel_state.draft.clone();
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut draft)
+                        .hint_text("筛选动作…")
+                        .desired_width(300.0)
+                        .char_limit(action_panel::MAX_FILTER_CHARS),
+                );
+                if draft != self.action_panel_state.draft {
+                    self.action_panel_state.set_filter(draft);
+                    filtered = action_panel::filtered(&rows, &self.action_panel_state.draft);
+                    self.action_panel_state.normalize(filtered.len());
+                    ctx.request_repaint();
+                }
+                response.request_focus();
+                ui.add_space(4.0);
+                if filtered.is_empty() {
+                    ui.label(
+                        egui::RichText::new("没有匹配的动作")
+                            .size(12.0)
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                    return;
+                }
+                let cursor = self.action_panel_state.cursor.unwrap_or(0);
+                egui::ScrollArea::vertical()
+                    .max_height(360.0)
+                    .show(ui, |ui| {
+                        for (index, row) in filtered.iter().enumerate() {
+                            let selected = index == cursor;
+                            let action = ui.add(egui::Button::selectable(selected, row.label()));
+                            if selected {
+                                action.scroll_to_me(Some(egui::Align::Center));
+                            }
+                            if action.clicked() {
+                                chosen = Some(row.id);
+                            }
+                            if action.hovered() && !selected {
+                                self.action_panel_state.cursor = Some(index);
+                                ctx.request_repaint();
+                            }
+                            if selected {
+                                action.highlight();
+                            }
                         }
-                        self.action_panel = false;
-                    }
-                    if ui.button("相关版本 / 重复").clicked() {
-                        self.inspector_tab = InspectorTab::Related;
-                        self.action_panel = false;
-                    }
-                    ui.separator();
-                    if ui.button("排除此路径").clicked() {
-                        self.exclude_selected();
-                        self.action_panel = false;
-                    }
-                }
-                if ui.button("关闭").clicked() {
-                    self.action_panel = false;
-                }
+                    });
             });
+        if let Some(delta) = moved {
+            self.action_panel_state.cursor =
+                action_panel::moved_cursor(self.action_panel_state.cursor, filtered.len(), delta);
+            ctx.request_repaint();
+        }
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+            chosen = self
+                .action_panel_state
+                .cursor
+                .and_then(|index| filtered.get(index))
+                .map(|row| row.id);
+        }
+        let Some(action_id) = chosen else {
+            return;
+        };
+        self.action_panel = false;
+        match action_id {
+            action_panel::ActionId::Open => self.open_selected(),
+            action_panel::ActionId::OpenWith => {
+                #[cfg(windows)]
+                self.open_with_selected();
+                #[cfg(not(windows))]
+                {
+                    self.error_line = Some("当前平台不支持打开方式".to_owned());
+                }
+            }
+            action_panel::ActionId::Reveal => self.reveal_selected(),
+            action_panel::ActionId::QuickLook => self.quick_look = true,
+            action_panel::ActionId::CopyPath => self.copy_selected_path(ctx),
+            action_panel::ActionId::CopyName => self.copy_selected_name(ctx),
+            action_panel::ActionId::CopyMatch => self.copy_selected_match(ctx),
+            action_panel::ActionId::CopyFile => {
+                #[cfg(windows)]
+                self.copy_selected_file();
+                #[cfg(not(windows))]
+                {
+                    self.error_line = Some("当前平台不支持复制文件".to_owned());
+                }
+            }
+            action_panel::ActionId::Buffer => self.toggle_selected_file_buffer(),
+            action_panel::ActionId::Favorite => self.toggle_favorite_selected(),
+            action_panel::ActionId::Collection => {
+                self.inspector_tab = InspectorTab::Preview;
+                self.refresh_collections();
+                self.refresh_file_collections_for_selection();
+            }
+            action_panel::ActionId::Similar => {
+                self.recompute_preview();
+                if let Some(item) = self.preview_item.clone() {
+                    self.start_similar(&item);
+                }
+            }
+            action_panel::ActionId::SearchFolder => self.search_selected_folder(),
+            action_panel::ActionId::SearchSameDate => self.search_selected_same_date(),
+            action_panel::ActionId::Related => self.inspector_tab = InspectorTab::Related,
+            action_panel::ActionId::Exclude => self.exclude_selected(),
+        }
     }
 
     fn render_quick_look(&mut self, ctx: &egui::Context) {

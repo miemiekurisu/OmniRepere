@@ -326,8 +326,7 @@ pub struct GuiSettings {
     pub hide_offline_roots: bool,
     /// General -> interface language (doc v1.3 SS29/SS41).
     pub ui_language: UiLanguage,
-    /// GUI-side exclude rules, display filter only (documented gap: the
-    /// daemon has no exclude concept yet).
+    /// GUI-side exclude rules mirrored to the backend-owned index policy.
     pub exclude_dirs: Vec<String>,
     /// Where the launcher opens: follow the pointer (default) or a pinned
     /// monitor by physical-bounds key.
