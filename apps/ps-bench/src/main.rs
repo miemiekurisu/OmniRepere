@@ -198,6 +198,7 @@ fn handler_single(request: Request) -> ps_ipc::Response {
         | Request::PhotoMetadataSearch { .. }
         | Request::SearchFiltered { .. }
         | Request::SearchFilteredOptions { .. }
+        | Request::SearchFilteredExpr { .. }
         | Request::BackupBusiness { .. }
         | Request::RestoreBusiness { .. }
         | Request::ContentGroup { .. }

@@ -9,10 +9,10 @@ pub use client::Connection;
 pub use codec::{IpcError, MAX_PAYLOAD_LEN, PROTOCOL_MAJOR, PROTOCOL_MINOR};
 pub use messages::{
     CollectionRefView, CollectionView, FileNoteView, GroupSample, HierarchyDir, IndexAction,
-    IndexMode, IndexStatus, MAX_EXTENSION_LEN, MAX_SEARCH_FILTERS, MAX_STREAM_FRAMES, MAX_TOP_K,
-    MatchEvidence, ModelLaneStatus, ModelStatus, Request, RequestValidationError, Response,
-    RootInfo, RootStatus, SCENES_PER_EVIDENCE_MAX, SEARCH_HIT_DUPLICATE_SAMPLE_MAX, SceneView,
-    ScheduleEntryView, SearchFilter, SearchHit, SearchOptions, SmartCollectionView, StreamPhase,
-    evidence_kind,
+    IndexMode, IndexStatus, MAX_EXTENSION_LEN, MAX_SEARCH_FILTER_EXPR_NODES, MAX_SEARCH_FILTERS,
+    MAX_STREAM_FRAMES, MAX_TOP_K, MatchEvidence, ModelLaneStatus, ModelStatus, Request,
+    RequestValidationError, Response, RootInfo, RootStatus, SCENES_PER_EVIDENCE_MAX,
+    SEARCH_HIT_DUPLICATE_SAMPLE_MAX, SceneView, ScheduleEntryView, SearchFilter, SearchFilterExpr,
+    SearchHit, SearchOptions, SmartCollectionView, StreamPhase, evidence_kind,
 };
 pub use server::{Handler, MAX_CONNECTIONS, ServerShutdown, serve_forever, serve_until};

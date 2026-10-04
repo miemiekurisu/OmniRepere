@@ -4096,6 +4096,7 @@ name = "ps-search"
 version = "0.1.0"
 dependencies = [
  "ps-exec",
+ "ps-fs",
  "tantivy",
  "thiserror 2.0.20",
 ]

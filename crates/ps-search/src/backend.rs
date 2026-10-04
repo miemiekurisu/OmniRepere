@@ -1,6 +1,7 @@
 //! The frozen lexical SearchBackend surface (authority doc §20.1/§20.2).
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use thiserror::Error;
 
@@ -168,7 +169,9 @@ pub fn normalize_raw_path(path: &str) -> String {
             path
         }
     };
-    let trimmed = stripped.trim_end_matches(['/', '\\']);
+    let normalized = ps_fs::lexical_normalize(Path::new(stripped.trim_end_matches(['/', '\\'])));
+    let normalized_text = normalized.to_string_lossy();
+    let trimmed = normalized_text.trim_end_matches(['/', '\\']);
     let sep = std::path::MAIN_SEPARATOR.to_string();
     let mut out = trimmed.replace(['/', '\\'], &sep);
     #[cfg(windows)]
@@ -437,6 +440,18 @@ mod tests {
         // growth): the caller guards meaningful prefixes upstream.
         assert_eq!(normalize_raw_path(""), "");
         assert_eq!(normalize_raw_path("/"), "");
+    }
+
+    #[test]
+    fn normalize_raw_path_resolves_dot_segments_lexically() {
+        let sep = std::path::MAIN_SEPARATOR;
+        let expected = format!("d:{sep}pictures{sep}sub");
+        assert_eq!(normalize_raw_path("D:/Pictures/other/../sub"), expected);
+        assert_eq!(normalize_raw_path("D:/Pictures/./sub"), expected);
+        assert_eq!(
+            normalize_raw_path(&format!("D:/Pictures{sep}sub{sep}..")),
+            format!("d:{sep}pictures")
+        );
     }
 
     struct DefaultFuzzyBackend;

@@ -511,13 +511,13 @@ mod tests {
                 generation: 0,
                 hits: vec![],
             },
-            Request::SearchFiltered { .. } | Request::SearchFilteredOptions { .. } => {
-                Response::SearchFound {
-                    generation: 0,
-                    hits: vec![],
-                    evidence: vec![],
-                }
-            }
+            Request::SearchFiltered { .. }
+            | Request::SearchFilteredOptions { .. }
+            | Request::SearchFilteredExpr { .. } => Response::SearchFound {
+                generation: 0,
+                hits: vec![],
+                evidence: vec![],
+            },
             Request::BackupBusiness { .. } | Request::RestoreBusiness { .. } => Response::Ack {
                 message: "mock".into(),
             },

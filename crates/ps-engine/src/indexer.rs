@@ -4483,6 +4483,7 @@ mod tests {
                 query: "f0".to_owned(),
                 top_k: 10,
                 boosts: HashMap::new(),
+                filter_expr: None,
                 filters: Vec::new(),
                 and_terms: false,
             })
@@ -4495,6 +4496,7 @@ mod tests {
                 query: "body".to_owned(),
                 top_k: 10,
                 boosts: HashMap::new(),
+                filter_expr: None,
                 filters: Vec::new(),
                 and_terms: false,
             })
@@ -4634,6 +4636,7 @@ mod tests {
             query: q.to_owned(),
             top_k: k,
             boosts: HashMap::new(),
+            filter_expr: None,
             filters: Vec::new(),
             and_terms: false,
         };
@@ -4649,6 +4652,7 @@ mod tests {
             query: q.to_owned(),
             top_k: k,
             boosts: HashMap::new(),
+            filter_expr: None,
             filters: Vec::new(),
             and_terms: false,
         };
@@ -5177,6 +5181,7 @@ mod tests {
             query: "gamma".into(),
             top_k: 10,
             boosts: HashMap::new(),
+            filter_expr: None,
             filters: Vec::new(),
             and_terms: false,
         };
@@ -6809,6 +6814,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
                 query: token.clone(),
                 top_k: 10,
                 boosts: HashMap::new(),
+                filter_expr: None,
                 filters: Vec::new(),
                 and_terms: false,
             })
@@ -8847,6 +8853,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
                 query: name.to_owned(),
                 top_k: 32,
                 boosts: HashMap::new(),
+                filter_expr: None,
                 filters: Vec::new(),
                 and_terms: false,
             })
@@ -9094,6 +9101,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
                 query: probe.to_owned(),
                 top_k: 16,
                 boosts: HashMap::new(),
+                filter_expr: None,
                 filters: Vec::new(),
                 and_terms: false,
             })
@@ -9114,6 +9122,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
                 query: "scene".to_owned(),
                 top_k: 10,
                 boosts: HashMap::new(),
+                filter_expr: None,
                 filters: vec![ps_search::backend::FieldFilter::exact(
                     LexicalField::SourceImageSemantic,
                     "1",
@@ -9181,6 +9190,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
                 query: "lane-off".to_owned(),
                 top_k: 10,
                 boosts: HashMap::new(),
+                filter_expr: None,
                 filters: vec![ps_search::backend::FieldFilter::exact(
                     LexicalField::SourceImageSemantic,
                     "1",
@@ -9687,6 +9697,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
                     query: "recovered".to_owned(),
                     top_k: 10,
                     boosts: HashMap::new(),
+                    filter_expr: None,
                     filters: Vec::new(),
                     and_terms: false,
                 };

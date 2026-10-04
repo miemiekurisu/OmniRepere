@@ -17,10 +17,10 @@ use ps_fs::{ChangeSource, Exclusions, UsnCursor, WatchEventKind as FsWatchEventK
 use ps_ipc::{
     HierarchyDir, IndexAction, IndexMode, IndexStatus, ModelLaneStatus, ModelStatus,
     PROTOCOL_MAJOR, PROTOCOL_MINOR, Request, Response, RootInfo, RootStatus, SearchFilter,
-    SearchHit,
+    SearchFilterExpr, SearchHit,
 };
 use ps_model::TextEmbedder as _;
-use ps_search::backend::{FieldFilter, MAX_BATCH_OPS};
+use ps_search::backend::{FieldFilter, FilterExpr, MAX_BATCH_OPS};
 use ps_search::{
     ContentId, FileTextStore, IndexOp, LexicalField, LexicalRequest, LexicalTopK, ObjectId,
     QueryCoordinator, QueryGovernor, SearchBackend, SearchDoc, TantivyBackend, TextStore,
@@ -1588,6 +1588,16 @@ struct ContentFoldRow {
     /// Section label of the front-most matched segment (`page-17` for the
     /// PDF page lane); front-most wins, later sibling hits do not override.
     section: Option<String>,
+}
+
+/// Bounded request bundle for one filtered/lane fetch round.
+struct FetchLaneRequest<'a> {
+    query: &'a str,
+    top_k: usize,
+    fetch_depth: usize,
+    lanes: &'a [FieldFilter],
+    filter_expr: Option<&'a FilterExpr>,
+    options: ps_ipc::SearchOptions,
 }
 
 /// Parses a `page-<N>` section label into its 1-based page number. Any
@@ -3201,6 +3211,7 @@ impl Engine {
         query: &str,
         top_k: usize,
         filters: &[FieldFilter],
+        filter_expr: Option<&FilterExpr>,
         cancel: Option<&Arc<AtomicBool>>,
         fuzzy: bool,
     ) -> Result<(Vec<MergedHit>, u64), String> {
@@ -3220,6 +3231,7 @@ impl Engine {
             query: query.to_owned(),
             top_k,
             boosts: object_boosts,
+            filter_expr: filter_expr.cloned(),
             filters: filters.to_vec(),
             // A.5.3: AND-of-terms + phrase boost on the normal lexical
             // pass (doc 附录 A.5.3). The fuzzy fallback reuses the same
@@ -3231,6 +3243,7 @@ impl Engine {
             query: query.to_owned(),
             top_k,
             boosts: content_boosts,
+            filter_expr: filter_expr.cloned(),
             filters: filters.to_vec(),
             and_terms: true,
         };
@@ -3815,12 +3828,13 @@ impl Engine {
         let _fg = enter_foreground_query(&self.policy);
         self.check_cancel(cancel)?;
         let fetch = Self::fold_fetch_k(top_k);
-        let (merged, generation) = self.lexical_core_filtered(query, fetch, &[], cancel, false)?;
+        let (merged, generation) =
+            self.lexical_core_filtered(query, fetch, &[], None, cancel, false)?;
         // §37.3 fuzzy is a fallback, nothing else: one extra bounded pass
         // when the normal ranking came back EMPTY.
         if merged.is_empty() {
             self.check_cancel(cancel)?;
-            let fuzzy = self.lexical_core_filtered(query, fetch, &[], cancel, true)?;
+            let fuzzy = self.lexical_core_filtered(query, fetch, &[], None, cancel, true)?;
             if !fuzzy.0.is_empty() {
                 let hits = self
                     .fold_content_hits(self.hits_from_merged(fuzzy.0.into_iter(), query), top_k);
@@ -3902,12 +3916,20 @@ impl Engine {
         query: &str,
         top_k: usize,
         filters: &[SearchFilter],
+        filter_expr: Option<&SearchFilterExpr>,
         cancel: Option<&Arc<AtomicBool>>,
         options: ps_ipc::SearchOptions,
     ) -> Result<(u64, Vec<SearchHit>), String> {
-        let lanes = Self::extension_filters(filters);
+        let filter_expr = filter_expr
+            .map(Self::search_filter_expr_to_backend_expr)
+            .transpose()?;
+        let lanes = if filter_expr.is_some() {
+            Vec::new()
+        } else {
+            Self::extension_filters(filters)
+        };
         let Some(plan) = self.resolve_file_filters(filters)? else {
-            if lanes.is_empty() {
+            if lanes.is_empty() && filter_expr.is_none() {
                 if options.semantic {
                     return self.search_with_cancel(query, top_k, cancel);
                 }
@@ -3919,15 +3941,18 @@ impl Engine {
             // Extension-only path: no post-filter, no escalation needed.
             let fetch = Self::fold_fetch_k(top_k);
             let (generation, merged) = self.fetch_lanes(
-                query,
-                fetch,
-                fetch,
-                &lanes,
-                cancel,
-                ps_ipc::SearchOptions {
-                    fuzzy: options.fuzzy,
-                    semantic: false,
+                FetchLaneRequest {
+                    query,
+                    top_k: fetch,
+                    fetch_depth: fetch,
+                    lanes: &lanes,
+                    filter_expr: filter_expr.as_ref(),
+                    options: ps_ipc::SearchOptions {
+                        fuzzy: options.fuzzy,
+                        semantic: false,
+                    },
                 },
+                cancel,
             )?;
             let hits =
                 self.fold_content_hits(self.hits_from_merged(merged.into_iter(), query), top_k);
@@ -3945,15 +3970,18 @@ impl Engine {
         let mut passing: Vec<MergedHit> = Vec::new();
         for _round in 0..3 {
             let (round_gen, round_hits) = self.fetch_lanes(
-                query,
-                fetch_target,
-                depth,
-                &lanes,
-                cancel,
-                ps_ipc::SearchOptions {
-                    fuzzy: options.fuzzy,
-                    semantic: options.semantic,
+                FetchLaneRequest {
+                    query,
+                    top_k: fetch_target,
+                    fetch_depth: depth,
+                    lanes: &lanes,
+                    filter_expr: filter_expr.as_ref(),
+                    options: ps_ipc::SearchOptions {
+                        fuzzy: options.fuzzy,
+                        semantic: options.semantic,
+                    },
                 },
+                cancel,
             )?;
             generation = generation.max(round_gen);
             let mut round_passing: Vec<MergedHit> = Vec::new();
@@ -3991,13 +4019,12 @@ impl Engine {
     /// bounded candidate head (`fetch_depth`-capped).
     fn fetch_lanes(
         &self,
-        query: &str,
-        top_k: usize,
-        fetch_depth: usize,
-        lanes: &[FieldFilter],
+        request: FetchLaneRequest<'_>,
         cancel: Option<&Arc<AtomicBool>>,
-        options: ps_ipc::SearchOptions,
     ) -> Result<(u64, Vec<MergedHit>), String> {
+        let query = request.query;
+        let lanes = request.lanes;
+        let options = request.options;
         let mut merged: Vec<MergedHit> = Vec::new();
         let mut generation = 0;
         if lanes.is_empty() {
@@ -4006,18 +4033,35 @@ impl Engine {
             // contract as the unfiltered search, semantic fusion included),
             // so the prune rounds rank against exactly the truth-abiding
             // head. §37.3 fuzzy applies on the total emptiness path.
-            let (fused, bulk_generation) =
-                self.lexical_core_filtered(query, fetch_depth, &[], cancel, false)?;
+            let (fused, bulk_generation) = self.lexical_core_filtered(
+                query,
+                request.fetch_depth,
+                &[],
+                request.filter_expr,
+                cancel,
+                false,
+            )?;
             generation = generation.max(bulk_generation);
             let fused = if options.semantic {
-                self.semantic_fusion_with_cancel(fused, query, fetch_depth.max(top_k), cancel)?
+                self.semantic_fusion_with_cancel(
+                    fused,
+                    query,
+                    request.fetch_depth.max(request.top_k),
+                    cancel,
+                )?
             } else {
                 fused
             };
             if fused.is_empty() && options.fuzzy {
                 self.check_cancel(cancel)?;
-                let (fuzzy, fuzzy_generation) =
-                    self.lexical_core_filtered(query, fetch_depth, &[], cancel, true)?;
+                let (fuzzy, fuzzy_generation) = self.lexical_core_filtered(
+                    query,
+                    request.fetch_depth,
+                    &[],
+                    request.filter_expr,
+                    cancel,
+                    true,
+                )?;
                 generation = generation.max(fuzzy_generation);
                 if !fuzzy.is_empty() {
                     return Ok((generation, fuzzy));
@@ -4026,12 +4070,39 @@ impl Engine {
             }
             return Ok((generation, fused));
         }
+        if let Some(expression) = request.filter_expr {
+            self.check_cancel(cancel)?;
+            let (lane, lane_generation) = self.lexical_core_filtered(
+                query,
+                request.fetch_depth,
+                lanes,
+                Some(expression),
+                cancel,
+                false,
+            )?;
+            generation = generation.max(lane_generation);
+            if lane.is_empty() && options.fuzzy {
+                self.check_cancel(cancel)?;
+                let (lane, lane_generation) = self.lexical_core_filtered(
+                    query,
+                    request.fetch_depth,
+                    lanes,
+                    Some(expression),
+                    cancel,
+                    true,
+                )?;
+                generation = generation.max(lane_generation);
+                return Ok((generation, lane));
+            }
+            return Ok((generation, lane));
+        }
         for filter in lanes {
             self.check_cancel(cancel)?;
             let (lane, lane_generation) = self.lexical_core_filtered(
                 query,
-                fetch_depth,
+                request.fetch_depth,
                 std::slice::from_ref(filter),
+                None,
                 cancel,
                 false,
             )?;
@@ -4049,8 +4120,9 @@ impl Engine {
                 self.check_cancel(cancel)?;
                 let (lane, lane_generation) = self.lexical_core_filtered(
                     query,
-                    fetch_depth,
+                    request.fetch_depth,
                     std::slice::from_ref(filter),
+                    None,
                     cancel,
                     options.fuzzy,
                 )?;
@@ -4070,7 +4142,7 @@ impl Engine {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.0.cmp(&b.0))
         });
-        merged.truncate(fetch_depth.max(top_k));
+        merged.truncate(request.fetch_depth.max(request.top_k));
         Ok((generation, merged))
     }
 
@@ -4105,6 +4177,7 @@ impl Engine {
             query,
             depth,
             filters,
+            None,
             cancel,
             ps_ipc::SearchOptions::default(),
         )?;
@@ -4336,6 +4409,67 @@ impl Engine {
         true
     }
 
+    fn search_filter_expr_to_backend_expr(
+        expression: &SearchFilterExpr,
+    ) -> Result<FilterExpr, String> {
+        if expression.node_count() > ps_ipc::MAX_SEARCH_FILTER_EXPR_NODES {
+            return Err("filter expression too large".to_owned());
+        }
+        match expression {
+            SearchFilterExpr::Leaf(filter) => Ok(FilterExpr::Leaf(
+                Self::backend_field_filter(filter)
+                    .ok_or_else(|| format!("unsupported boolean filter leaf {filter:?}"))?,
+            )),
+            SearchFilterExpr::Not(child) => Ok(FilterExpr::Not(Box::new(
+                Self::search_filter_expr_to_backend_expr(child)?,
+            ))),
+            SearchFilterExpr::All(children) => {
+                Self::search_filter_expr_group(children, FilterExpr::All)
+            }
+            SearchFilterExpr::Any(children) => {
+                Self::search_filter_expr_group(children, FilterExpr::Any)
+            }
+        }
+    }
+
+    fn search_filter_expr_group(
+        children: &[SearchFilterExpr],
+        group: fn(Vec<FilterExpr>) -> FilterExpr,
+    ) -> Result<FilterExpr, String> {
+        let mut mapped = Vec::with_capacity(children.len());
+        for child in children {
+            mapped.push(Self::search_filter_expr_to_backend_expr(child)?);
+        }
+        Ok(group(mapped))
+    }
+
+    fn backend_field_filter(filter: &SearchFilter) -> Option<FieldFilter> {
+        match filter {
+            SearchFilter::Extension(extension) => Some(FieldFilter::exact(
+                LexicalField::Extension,
+                extension.to_ascii_lowercase(),
+            )),
+            SearchFilter::PathPrefix(prefix) => Some(FieldFilter::path_prefix(prefix.trim())),
+            SearchFilter::NotPathPrefix(prefix) => {
+                Some(FieldFilter::not_path_prefix(prefix.trim()))
+            }
+            SearchFilter::HasOcr => Some(FieldFilter::exact(LexicalField::SourceOcr, "1")),
+            SearchFilter::HasAsr => Some(FieldFilter::exact(LexicalField::SourceAsr, "1")),
+            SearchFilter::HasImageSemantic => {
+                Some(FieldFilter::exact(LexicalField::SourceImageSemantic, "1"))
+            }
+            SearchFilter::RootId(_)
+            | SearchFilter::Kind(_)
+            | SearchFilter::MTimeStart(_)
+            | SearchFilter::MTimeEnd(_)
+            | SearchFilter::SizeMin(_)
+            | SearchFilter::SizeMax(_)
+            | SearchFilter::HasDuplicates
+            | SearchFilter::HasNotes
+            | SearchFilter::InAnyCollection => None,
+        }
+    }
+
     fn extension_filters(filters: &[SearchFilter]) -> Vec<FieldFilter> {
         let mut seen = HashSet::new();
         let mut mapped = Vec::new();
@@ -4450,13 +4584,13 @@ impl Engine {
     ) -> Result<(Vec<MergedHit>, Vec<SearchHit>, u64), String> {
         self.check_cancel(cancel)?;
         let (mut merged, generation) =
-            self.lexical_core_filtered(query, fetch, &[], cancel, false)?;
+            self.lexical_core_filtered(query, fetch, &[], None, cancel, false)?;
         // §37.3: the stream keeps the same min-batch contract; a zero
         // lexical batch gets ONE bounded fuzzy retry before shipping.
         if allow_fuzzy && merged.is_empty() {
             self.check_cancel(cancel)?;
             merged = self
-                .lexical_core_filtered(query, fetch, &[], cancel, true)?
+                .lexical_core_filtered(query, fetch, &[], None, cancel, true)?
                 .0;
         }
         let lexical_hits =
@@ -6372,6 +6506,7 @@ impl Engine {
                 &query,
                 top_k,
                 &filters,
+                None,
                 cancel,
                 ps_ipc::SearchOptions::default(),
             ) {
@@ -6390,7 +6525,33 @@ impl Engine {
                 top_k,
                 filters,
                 options,
-            } => match self.search_filtered_with_cancel(&query, top_k, &filters, cancel, options) {
+            } => match self
+                .search_filtered_with_cancel(&query, top_k, &filters, None, cancel, options)
+            {
+                Ok((generation, mut hits)) => {
+                    let evidence = Self::take_evidence(&mut hits);
+                    Response::SearchFound {
+                        generation,
+                        hits,
+                        evidence,
+                    }
+                }
+                Err(e) => Response::Error { message: e },
+            },
+            Request::SearchFilteredExpr {
+                query,
+                top_k,
+                filters,
+                filter_expr,
+                options,
+            } => match self.search_filtered_with_cancel(
+                &query,
+                top_k,
+                &filters,
+                filter_expr.as_ref(),
+                cancel,
+                options,
+            ) {
                 Ok((generation, mut hits)) => {
                     let evidence = Self::take_evidence(&mut hits);
                     Response::SearchFound {
@@ -10163,7 +10324,7 @@ mod tests {
             );
 
             let (merged, _gen) = engine
-                .lexical_core_filtered("quarter", 10, &[], None, false)
+                .lexical_core_filtered("quarter", 10, &[], None, None, false)
                 .expect("lexical core");
             assert!(!merged.is_empty(), "object plane must recall the name hits");
             // A.5.1 regression: every lexical row must be rerank-eligible.
@@ -10411,6 +10572,92 @@ mod tests {
             0,
             "a dead consumer leaves no token behind"
         );
+    });
+
+    #[test]
+    fn boolean_filter_expr_mapping_rejects_unsupported_leaves() {
+        use ps_search::backend::{FieldFilter, FilterExpr, LexicalField};
+        let expression = SearchFilterExpr::All(vec![
+            SearchFilterExpr::Leaf(SearchFilter::PathPrefix("D:/Work".into())),
+            SearchFilterExpr::Any(vec![
+                SearchFilterExpr::Leaf(SearchFilter::Extension("PDF".into())),
+                SearchFilterExpr::Not(Box::new(SearchFilterExpr::Leaf(
+                    SearchFilter::NotPathPrefix("D:/Work/Archive".into()),
+                ))),
+            ]),
+            SearchFilterExpr::Leaf(SearchFilter::HasOcr),
+        ]);
+        let mapped = Engine::search_filter_expr_to_backend_expr(&expression).expect("mapping");
+        let expected = FilterExpr::All(vec![
+            FilterExpr::Leaf(FieldFilter::path_prefix("D:/Work")),
+            FilterExpr::Any(vec![
+                FilterExpr::Leaf(FieldFilter::exact(LexicalField::Extension, "pdf")),
+                FilterExpr::Not(Box::new(FilterExpr::Leaf(FieldFilter::not_path_prefix(
+                    "D:/Work/Archive",
+                )))),
+            ]),
+            FilterExpr::Leaf(FieldFilter::exact(LexicalField::SourceOcr, "1")),
+        ]);
+        assert_eq!(mapped, expected);
+        assert_eq!(
+            Engine::search_filter_expr_to_backend_expr(&SearchFilterExpr::Leaf(
+                SearchFilter::RootId(1)
+            ))
+            .expect_err("metadata leaf unsupported"),
+            "unsupported boolean filter leaf RootId(1)"
+        );
+    }
+
+    timed_test!(boolean_filter_expr_search_integration, 60, {
+        let engine = make_engine("boolean-filter-expr");
+        let corpus = tmp_dir("ps-engine", "boolean-filter-expr-corpus");
+        for (path, bytes) in [
+            ("work/report.pdf", "shared report token"),
+            ("work/report.md", "shared report token"),
+            ("archive/report.pdf", "shared report token"),
+        ] {
+            std::fs::create_dir_all(corpus.join(path).parent().expect("directory component"))
+                .expect("corpus dir");
+            std::fs::write(corpus.join(path), bytes).expect("corpus file");
+        }
+        let scan = engine.handle(Request::ScanRoot {
+            root: corpus.to_string_lossy().into_owned(),
+        });
+        assert!(
+            matches!(scan, Response::ScanDone { files: 3, .. }),
+            "{scan:?}"
+        );
+
+        let expression = SearchFilterExpr::All(vec![
+            SearchFilterExpr::Any(vec![
+                SearchFilterExpr::Leaf(SearchFilter::Extension("pdf".into())),
+                SearchFilterExpr::Leaf(SearchFilter::Extension("md".into())),
+            ]),
+            SearchFilterExpr::Not(Box::new(SearchFilterExpr::Leaf(SearchFilter::PathPrefix(
+                corpus.join("archive").to_string_lossy().into_owned(),
+            )))),
+        ]);
+        let hits = expect_hits(engine.handle(Request::SearchFilteredExpr {
+            query: "report".into(),
+            top_k: 10,
+            filters: vec![],
+            filter_expr: Some(expression),
+            options: ps_ipc::SearchOptions::default(),
+        }));
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert!(hits.iter().all(|hit| hit.path.contains("work")));
+        assert!(hits.iter().all(|hit| !hit.path.contains("archive")));
+
+        let empty = expect_hits(engine.handle(Request::SearchFilteredExpr {
+            query: "report".into(),
+            top_k: 10,
+            filters: vec![],
+            filter_expr: Some(SearchFilterExpr::All(vec![SearchFilterExpr::Leaf(
+                SearchFilter::HasOcr,
+            )])),
+            options: ps_ipc::SearchOptions::default(),
+        }));
+        assert!(empty.is_empty(), "{empty:?}");
     });
 
     // min/boundary top_k: K=1 returns exactly one hit per batch;

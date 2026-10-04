@@ -122,6 +122,8 @@ pub const MSG_SMART_COLLECTION_LIST: u16 = 84;
 pub const MSG_PUT_SMART_COLLECTION: u16 = 85;
 /// Delete a dynamic query definition; answers [`Response::Ack`].
 pub const MSG_DELETE_SMART_COLLECTION: u16 = 86;
+/// Boolean-filter search; replies use MSG_SEARCH_REPLY.
+pub const MSG_SEARCH_FILTERED_EXPR: u16 = 87;
 
 /// Hard cursor ceiling for paged search (§7A.2 bounded queries): deeper
 /// offset pages must be narrowed by filters, not walked blindly.
@@ -129,6 +131,9 @@ pub const MAX_SEARCH_PAGE_CURSOR: u64 = 100_000;
 pub const MAX_PHOTO_RADIUS_M: u32 = 1_000_000;
 pub const MAX_GPS_E7: i32 = 1_800_000_000;
 pub const MAX_SEARCH_FILTERS: usize = 16;
+/// Hard node ceiling for a wire filter expression. It matches the search
+/// backend node ceiling without making ps-ipc depend on ps-search.
+pub const MAX_SEARCH_FILTER_EXPR_NODES: usize = 64;
 pub const MAX_EXTENSION_LEN: usize = 64;
 /// Maximum bytes in an optional Smart Collection view tag.
 pub const MAX_SMART_VIEW_LEN: usize = 32;
@@ -278,6 +283,77 @@ pub enum SearchFilter {
     HasImageSemantic,
 }
 
+/// Bounded Boolean AST over SearchFilter. All and Any require at least one
+/// child; Not is combined with the lexical query by the engine. This is a
+/// separate wire type so the protocol never depends on backend enums.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SearchFilterExpr {
+    All(Vec<Self>),
+    Any(Vec<Self>),
+    Not(Box<Self>),
+    Leaf(SearchFilter),
+}
+
+impl SearchFilterExpr {
+    /// Explicit-stack traversal, matching the backend AST bound: malformed
+    /// or deeply nested payload can never recurse or allocate unbounded.
+    #[must_use]
+    pub fn node_count(&self) -> usize {
+        let mut nodes = 0usize;
+        let mut pending = Vec::with_capacity(MAX_SEARCH_FILTER_EXPR_NODES);
+        pending.push(self);
+        while let Some(expression) = pending.pop() {
+            nodes = nodes.saturating_add(1);
+            if nodes > MAX_SEARCH_FILTER_EXPR_NODES {
+                return usize::MAX;
+            }
+            match expression {
+                Self::Leaf(_) => {}
+                Self::Not(child) => pending.push(child),
+                Self::All(children) | Self::Any(children) => {
+                    if !children.is_empty() {
+                        pending.extend(children);
+                    }
+                }
+            }
+            if pending.len() >= MAX_SEARCH_FILTER_EXPR_NODES {
+                return usize::MAX;
+            }
+        }
+        nodes
+    }
+
+    pub fn validate(&self) -> Result<(), RequestValidationError> {
+        if self.node_count() > MAX_SEARCH_FILTER_EXPR_NODES {
+            return Err(RequestValidationError::SearchFilterExprTooLarge);
+        }
+        let mut nodes = 0usize;
+        let mut pending = Vec::with_capacity(MAX_SEARCH_FILTER_EXPR_NODES);
+        pending.push(self);
+        while let Some(expression) = pending.pop() {
+            nodes = nodes.saturating_add(1);
+            if nodes > MAX_SEARCH_FILTER_EXPR_NODES {
+                return Err(RequestValidationError::SearchFilterExprTooLarge);
+            }
+            match expression {
+                Self::Leaf(filter) => {
+                    validate_search_filters(std::slice::from_ref(filter))?;
+                }
+                Self::Not(child) => pending.push(child),
+                Self::All(children) | Self::Any(children) => {
+                    if children.is_empty() {
+                        return Err(RequestValidationError::EmptySearchFilterGroup);
+                    }
+                    pending.extend(children);
+                }
+            }
+            if pending.len() >= MAX_SEARCH_FILTER_EXPR_NODES {
+                return Err(RequestValidationError::SearchFilterExprTooLarge);
+            }
+        }
+        Ok(())
+    }
+}
 /// Engine-known object kinds (display vocabulary of `SearchHit.kind`).
 pub const SEARCH_FILTER_KINDS: [&str; 6] = [
     "file",
@@ -742,6 +818,15 @@ pub enum Request {
         filters: Vec<SearchFilter>,
         options: SearchOptions,
     },
+    /// Boolean-filter search. A separate wire variant preserves the old
+    /// SearchFiltered and SearchFilteredOptions frame shapes.
+    SearchFilteredExpr {
+        query: String,
+        top_k: usize,
+        filters: Vec<SearchFilter>,
+        filter_expr: Option<SearchFilterExpr>,
+        options: SearchOptions,
+    },
     /// Business-plane snapshot (Batch 0B gate). Target file must not exist;
     /// the daemon serializes this against business writes.
     BackupBusiness {
@@ -1055,6 +1140,8 @@ pub enum RequestValidationError {
     TooManySearchFilters(usize),
     InvalidExtensionFilter,
     ExtensionTooLong(usize),
+    SearchFilterExprTooLarge,
+    EmptySearchFilterGroup,
     CursorTooDeep(u64),
     UnknownFilterKind(String),
     FilterKindTooLong(usize),
@@ -1367,6 +1454,31 @@ impl Request {
                 }
                 validate_search_filters(filters)
             }
+            Request::SearchFilteredExpr {
+                query,
+                top_k,
+                filters,
+                filter_expr,
+                ..
+            } => {
+                if query.is_empty() {
+                    return Err(EmptyQuery);
+                }
+                if query.len() > MAX_QUERY_LEN {
+                    return Err(QueryTooLong(query.len()));
+                }
+                if *top_k == 0 || *top_k > MAX_TOP_K {
+                    return Err(TopKTooLarge(*top_k));
+                }
+                if filters.len() > MAX_SEARCH_FILTERS {
+                    return Err(TooManySearchFilters(filters.len()));
+                }
+                validate_search_filters(filters)?;
+                if let Some(expression) = filter_expr {
+                    expression.validate()?;
+                }
+                Ok(())
+            }
             Request::BackupBusiness { path } | Request::RestoreBusiness { path } => {
                 validate_path(path)
             }
@@ -1590,6 +1702,7 @@ pub fn message_type_of_request(request: &Request) -> u16 {
         Request::PhotoMetadataSearch { .. } => MSG_PHOTO_METADATA_SEARCH,
         Request::SearchFiltered { .. } => MSG_SEARCH_FILTERED,
         Request::SearchFilteredOptions { .. } => MSG_SEARCH_FILTERED_OPTIONS,
+        Request::SearchFilteredExpr { .. } => MSG_SEARCH_FILTERED_EXPR,
         Request::BackupBusiness { .. } => MSG_BUSINESS_BACKUP,
         Request::RestoreBusiness { .. } => MSG_BUSINESS_RESTORE,
         Request::Capabilities => MSG_CAPABILITIES,
@@ -1678,7 +1791,9 @@ pub fn expected_response_type(request: &Request) -> u16 {
         Request::PhotoPreview { .. } => MSG_PHOTO_PREVIEW_PATH,
         Request::PhotoMetadataSearch { .. } => MSG_PHOTO_METADATA_LIST,
         Request::SearchFiltered { .. } => MSG_SEARCH_REPLY,
-        Request::SearchFilteredOptions { .. } => MSG_SEARCH_REPLY,
+        Request::SearchFilteredOptions { .. } | Request::SearchFilteredExpr { .. } => {
+            MSG_SEARCH_REPLY
+        }
         Request::SearchPage { .. } => MSG_SEARCH_PAGE_FOUND,
         Request::Capabilities => MSG_CAPABILITIES_LIST,
         Request::CancelSearch { .. } => MSG_ACK,
@@ -1826,6 +1941,74 @@ mod tests {
             page_unknown.validate(),
             Err(RequestValidationError::UnknownFilterKind(_))
         ));
+    }
+
+    #[test]
+    fn boolean_filter_expr_validation_and_wire_roundtrip() {
+        use crate::SearchFilter as F;
+        let expression = SearchFilterExpr::All(vec![
+            SearchFilterExpr::Leaf(F::PathPrefix("D:/Work".into())),
+            SearchFilterExpr::Any(vec![
+                SearchFilterExpr::Leaf(F::Extension("pdf".into())),
+                SearchFilterExpr::Leaf(F::Extension("docx".into())),
+            ]),
+            SearchFilterExpr::Not(Box::new(SearchFilterExpr::Leaf(F::NotPathPrefix(
+                "D:/Archive".into(),
+            )))),
+        ]);
+        assert_eq!(expression.node_count(), 7);
+        let request = Request::SearchFilteredExpr {
+            query: "report".into(),
+            top_k: 5,
+            filters: vec![],
+            filter_expr: Some(expression.clone()),
+            options: SearchOptions::default(),
+        };
+        assert_eq!(request.validate(), Ok(()));
+        assert_eq!(message_type_of_request(&request), MSG_SEARCH_FILTERED_EXPR);
+        assert_eq!(MSG_SEARCH_FILTERED_EXPR, 87);
+        assert_eq!(expected_response_type(&request), MSG_SEARCH_REPLY);
+        let bytes = postcard::to_allocvec(&request).unwrap();
+        assert_eq!(postcard::from_bytes::<Request>(&bytes).unwrap(), request);
+
+        for empty in [SearchFilterExpr::All(vec![]), SearchFilterExpr::Any(vec![])] {
+            assert_eq!(
+                empty.validate(),
+                Err(RequestValidationError::EmptySearchFilterGroup)
+            );
+        }
+
+        let nested = |depth: usize| {
+            (0..depth).fold(
+                SearchFilterExpr::Leaf(F::Extension("pdf".into())),
+                |expression, _| SearchFilterExpr::Not(Box::new(expression)),
+            )
+        };
+        assert_eq!(nested(MAX_SEARCH_FILTER_EXPR_NODES - 1).node_count(), 64);
+        assert_eq!(nested(MAX_SEARCH_FILTER_EXPR_NODES - 1).validate(), Ok(()));
+        assert_eq!(
+            nested(MAX_SEARCH_FILTER_EXPR_NODES).node_count(),
+            usize::MAX
+        );
+        assert_eq!(
+            nested(MAX_SEARCH_FILTER_EXPR_NODES).validate(),
+            Err(RequestValidationError::SearchFilterExprTooLarge)
+        );
+        assert_eq!(
+            nested(MAX_SEARCH_FILTER_EXPR_NODES + 32).node_count(),
+            usize::MAX
+        );
+        assert_eq!(
+            Request::SearchFilteredExpr {
+                query: "q".into(),
+                top_k: 5,
+                filters: vec![],
+                filter_expr: Some(SearchFilterExpr::Leaf(F::Extension(".pdf".into()))),
+                options: SearchOptions::default(),
+            }
+            .validate(),
+            Err(RequestValidationError::InvalidExtensionFilter)
+        );
     }
 
     #[test]

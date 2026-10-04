@@ -6,5 +6,6 @@ license.workspace = true
 
 [dependencies]
 ps-exec.workspace = true
+ps-fs.workspace = true
 thiserror.workspace = true
 tantivy.workspace = true
