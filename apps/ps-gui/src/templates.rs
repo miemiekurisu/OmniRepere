@@ -12,6 +12,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::filters::MetaFilter;
+use crate::query_builder::Builder;
+use ps_ipc::SearchFilterExpr;
 use serde::{Deserialize, Serialize};
 
 /// File name inside `data.data_dir` (never next to the executable).
@@ -42,8 +44,25 @@ pub struct SearchTemplate {
     /// Complete metadata-filter snapshot; `None` keeps old files valid.
     #[serde(default)]
     pub filter: Option<MetaFilter>,
+    /// Type chip so a template restores the complete filter snapshot.
+    #[serde(default)]
+    pub type_filter: crate::filters::TypeFilter,
+    /// Builder draft, allowing a template to remain editable after load.
+    #[serde(default)]
+    pub builder: Option<Builder>,
+    /// Applied Boolean AST; validated and dropped when malformed/oversized.
+    #[serde(default)]
+    pub builder_expr: Option<SearchFilterExpr>,
     /// Wall-clock ms of creation/last update, for stable ordering.
     pub created_ms: i64,
+}
+
+/// One captured GUI search state for template persistence.
+pub struct TemplateState {
+    pub filter: Option<MetaFilter>,
+    pub type_filter: crate::filters::TypeFilter,
+    pub builder: Option<Builder>,
+    pub builder_expr: Option<SearchFilterExpr>,
 }
 
 /// On-disk shape; kept separate so `TemplateStore` can enforce bounds while
@@ -137,6 +156,9 @@ impl TemplateStore {
                 query,
                 view: trim_cap(&item.view, MAX_VIEW_CHARS),
                 filter: item.filter.map(MetaFilter::bounded),
+                type_filter: item.type_filter,
+                builder: item.builder.as_ref().map(Builder::bounded),
+                builder_expr: valid_builder_expr(item.builder_expr),
                 created_ms: item.created_ms,
             });
         }
@@ -145,12 +167,36 @@ impl TemplateStore {
 
     /// Adds or replaces a template. Returns an error message on invalid input
     /// (empty name/query, no/too many placeholders, store full with a NEW name).
+    #[cfg(test)]
     pub fn upsert(
         &mut self,
         name: &str,
         query: &str,
         view: &str,
         filter: Option<MetaFilter>,
+        now_ms: i64,
+    ) -> Result<(), String> {
+        self.upsert_full(
+            name,
+            query,
+            view,
+            TemplateState {
+                filter,
+                type_filter: crate::filters::TypeFilter::default(),
+                builder: None,
+                builder_expr: None,
+            },
+            now_ms,
+        )
+    }
+
+    /// Adds or replaces a template with the complete GUI search state.
+    pub fn upsert_full(
+        &mut self,
+        name: &str,
+        query: &str,
+        view: &str,
+        state: TemplateState,
         now_ms: i64,
     ) -> Result<(), String> {
         let name = name.trim();
@@ -183,7 +229,10 @@ impl TemplateStore {
             name: name.clone(),
             query: query.to_owned(),
             view: trim_cap(view, MAX_VIEW_CHARS).to_owned(),
-            filter: filter.map(MetaFilter::bounded),
+            filter: state.filter.map(MetaFilter::bounded),
+            type_filter: state.type_filter,
+            builder: state.builder.as_ref().map(Builder::bounded),
+            builder_expr: valid_builder_expr(state.builder_expr),
             created_ms: now_ms,
         };
         if let Some(slot) = self
@@ -230,6 +279,12 @@ impl TemplateStore {
         })?;
         Ok(())
     }
+}
+
+/// Keeps only a bounded, protocol-valid Boolean AST. Corrupt persisted data
+/// is a recoverable input error, not a fatal load failure.
+fn valid_builder_expr(expression: Option<SearchFilterExpr>) -> Option<SearchFilterExpr> {
+    expression.filter(|expression| expression.validate().is_ok())
 }
 
 /// Returns distinct placeholder names in first-seen order.
@@ -405,6 +460,67 @@ mod tests {
     }
 
     #[test]
+    fn full_state_roundtrips_type_filter_and_builder() {
+        let mut builder = crate::query_builder::Builder::default();
+        builder.ensure(
+            crate::query_builder::Group::All,
+            crate::query_builder::Field::Name,
+        );
+        builder.conditions[0].value = "报告".to_owned();
+        let expression =
+            ps_ipc::SearchFilterExpr::Leaf(ps_ipc::SearchFilter::PathPrefix("D:/Work".into()));
+        let mut store = TemplateStore::default();
+        store
+            .upsert_full(
+                "work",
+                &template_query(),
+                "gallery",
+                TemplateState {
+                    filter: None,
+                    type_filter: crate::filters::TypeFilter::Documents,
+                    builder: Some(builder.clone()),
+                    builder_expr: Some(expression.clone()),
+                },
+                100,
+            )
+            .unwrap();
+        let dir = tmp_dir("full-state-roundtrip");
+        store.save(&dir).unwrap();
+        let (loaded, warning) = TemplateStore::load(&dir);
+        assert!(warning.is_none(), "{warning:?}");
+        assert_eq!(
+            loaded.templates[0].type_filter,
+            crate::filters::TypeFilter::Documents
+        );
+        assert_eq!(loaded.templates[0].builder.as_ref(), Some(&builder));
+        assert_eq!(loaded.templates[0].builder_expr.as_ref(), Some(&expression));
+    }
+
+    #[test]
+    fn invalid_template_builder_expressions_are_dropped() {
+        let mut store = TemplateStore::default();
+        store
+            .upsert_full(
+                "invalid",
+                &template_query(),
+                "list",
+                TemplateState {
+                    filter: None,
+                    type_filter: crate::filters::TypeFilter::default(),
+                    builder: None,
+                    builder_expr: Some(ps_ipc::SearchFilterExpr::All(vec![])),
+                },
+                100,
+            )
+            .unwrap();
+        let dir = tmp_dir("invalid-builder-expression");
+        store.save(&dir).unwrap();
+        let (loaded, warning) = TemplateStore::load(&dir);
+        assert!(warning.is_none(), "{warning:?}");
+        assert!(loaded.templates[0].builder_expr.is_none());
+    }
+
+    #[test]
     fn upsert_validates_name_query_and_placeholders() {
         let mut store = TemplateStore::default();
         assert_eq!(
@@ -524,6 +640,9 @@ mod tests {
             query: template_query(),
             view: "list".to_owned(),
             filter: None,
+            type_filter: crate::filters::TypeFilter::default(),
+            builder: None,
+            builder_expr: None,
             created_ms: 1,
         });
         file.templates.push(SearchTemplate {
@@ -531,6 +650,9 @@ mod tests {
             query: "plain".to_owned(),
             view: "list".to_owned(),
             filter: None,
+            type_filter: crate::filters::TypeFilter::default(),
+            builder: None,
+            builder_expr: None,
             created_ms: 2,
         });
         file.templates.push(SearchTemplate {
@@ -538,6 +660,9 @@ mod tests {
             query: template_query(),
             view: "list".to_owned(),
             filter: None,
+            type_filter: crate::filters::TypeFilter::default(),
+            builder: None,
+            builder_expr: None,
             created_ms: 3,
         });
         file.templates.push(SearchTemplate {
@@ -545,6 +670,9 @@ mod tests {
             query: "path:{second}".to_owned(),
             view: "list".to_owned(),
             filter: None,
+            type_filter: crate::filters::TypeFilter::default(),
+            builder: None,
+            builder_expr: None,
             created_ms: 4,
         });
         let store = TemplateStore::from_file(file);

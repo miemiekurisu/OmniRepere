@@ -8825,11 +8825,16 @@ impl App {
         } else {
             "list"
         };
-        match self.template_store.upsert(
+        match self.template_store.upsert_full(
             &name,
             &self.query_draft,
             view,
-            Some(self.meta_filter.clone()),
+            templates::TemplateState {
+                filter: Some(self.meta_filter.clone()),
+                type_filter: self.filters,
+                builder: Some(self.query_builder.bounded()),
+                builder_expr: self.builder_expr_applied.clone(),
+            },
             now_ms,
         ) {
             Ok(()) => {
@@ -8852,7 +8857,10 @@ impl App {
             return;
         };
         self.query_draft = templates::fill_template(&template.query, &self.template_values);
+        self.filters = template.type_filter;
         self.set_meta_filter(template.filter.clone().unwrap_or_default());
+        self.query_builder = template.builder.clone().unwrap_or_default();
+        self.builder_expr_applied = template.builder_expr.clone();
         self.set_result_view_with_timeline(
             template.view == "gallery",
             template.view == "details",
