@@ -39,6 +39,7 @@ mod painter;
 mod picker;
 mod preview;
 mod query;
+mod query_builder;
 mod raster;
 mod recent;
 mod saved;
@@ -756,6 +757,10 @@ struct App {
     /// Custom time-range draft inputs (YYYY-MM-DD); parsed on apply.
     filter_time_start: String,
     filter_time_end: String,
+    /// Doc §55 assisted rows; the committed state remains the one query model.
+    query_builder: query_builder::Builder,
+    query_builder_open: bool,
+    builder_name_applied: Option<String>,
     runner: QueryRunner,
     /// Display-only diagnostics copy of the configured IPC endpoint.
     ipc_endpoint: String,
@@ -2512,6 +2517,9 @@ impl App {
             filter_size_max_mb: String::new(),
             filter_time_start: String::new(),
             filter_time_end: String::new(),
+            query_builder: query_builder::Builder::default(),
+            query_builder_open: false,
+            builder_name_applied: None,
             runner: QueryRunner::new(50),
             ipc_endpoint,
             backend_down: false,
@@ -7223,6 +7231,27 @@ impl App {
                     .inner;
                 if meta_opened {
                     self.meta_filter_open = !self.meta_filter_open;
+                    self.query_builder_open = false;
+                }
+                let builder_opened = egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(8, 3))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(if self.query_builder_open {
+                                "Builder".to_owned()
+                            } else {
+                                "+ Builder".to_owned()
+                            })
+                            .selectable(false)
+                            .sense(egui::Sense::CLICK),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    })
+                    .inner;
+                if builder_opened {
+                    self.query_builder_open = !self.query_builder_open;
+                    self.meta_filter_open = false;
                 }
                 let opened = egui::Frame::NONE
                     .inner_margin(egui::Margin::symmetric(8, 3))
@@ -10024,6 +10053,9 @@ impl App {
         if self.meta_filter_open {
             self.render_meta_filter_panel(ctx);
         }
+        if self.query_builder_open {
+            self.render_query_builder(ctx);
+        }
         if let Some(err) = self.error_line.clone() {
             let shown = egui::Window::new("注意")
                 .id(egui::Id::new("error-banner"))
@@ -10116,6 +10148,123 @@ impl App {
         }
         if let Some(slot) = chosen {
             self.activate_menu_slot(slot);
+        }
+    }
+
+    /// Doc §55 floating Builder. Edits are drafts; 应用 atomically maps every
+    /// enabled row into the same text/filter state used by normal search.
+    fn render_query_builder(&mut self, ctx: &egui::Context) {
+        let anchor = self
+            .launcher_pos
+            .unwrap_or_else(|| egui::pos2(160.0, 120.0));
+        let mut dirty = false;
+        egui::Area::new(egui::Id::new("query-builder-panel"))
+            .order(egui::Order::Foreground)
+            .constrain(true)
+            .fixed_pos(egui::pos2(anchor.x + 12.0, anchor.y + 78.0))
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_width(420.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("高级查询 Builder").strong().size(12.5));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("关闭").clicked() {
+                                self.query_builder_open = false;
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    for field in query_builder::Field::ALL {
+                        let index = self
+                            .query_builder
+                            .conditions
+                            .iter()
+                            .position(|condition| condition.field == field);
+                        ui.horizontal(|ui| {
+                            let label = if index.is_some() {
+                                field.label().to_owned()
+                            } else {
+                                format!("+ {}", field.label())
+                            };
+                            if ui
+                                .small_button(label)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.query_builder.ensure(field);
+                                dirty = true;
+                            }
+                            if let Some(index) = index {
+                                let mut enabled = self.query_builder.conditions[index].enabled;
+                                if ui.checkbox(&mut enabled, "").changed() {
+                                    self.query_builder.conditions[index].enabled = enabled;
+                                    dirty = true;
+                                }
+                                let edit = egui::TextEdit::singleline(
+                                    &mut self.query_builder.conditions[index].value,
+                                )
+                                .hint_text(field.hint())
+                                .desired_width(ui.available_width() - 30.0);
+                                let response = ui.add(edit);
+                                if response.changed() {
+                                    let value = self.query_builder.conditions[index].value.clone();
+                                    self.query_builder.conditions[index].set_value(value);
+                                    self.query_builder.errors.clear();
+                                }
+                                if ui.button("×").clicked() {
+                                    self.query_builder.conditions.remove(index);
+                                    dirty = true;
+                                }
+                            }
+                        });
+                    }
+                    ui.add_space(8.0);
+                    for error in &self.query_builder.errors {
+                        views::hint_label(ui, error, true);
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("应用").clicked() {
+                            let previous_name = self.builder_name_applied.take();
+                            let base_query = previous_name
+                                .filter(|previous| self.query_draft.contains(previous.as_str()))
+                                .map(|previous| self.query_draft.replacen(previous.as_str(), "", 1))
+                                .unwrap_or_else(|| self.query_draft.clone());
+                            let now = i64::try_from(self.now_ms()).unwrap_or(i64::MAX);
+                            let (query, meta_filter) = self.query_builder.commit(&base_query, now);
+                            let name = self
+                                .query_builder
+                                .conditions
+                                .iter()
+                                .find(|condition| condition.field == query_builder::Field::Name)
+                                .map(|condition| condition.value.trim().to_owned())
+                                .filter(|value| !value.is_empty());
+                            self.builder_name_applied = name;
+                            self.query_draft = query;
+                            self.set_meta_filter(meta_filter);
+                            dirty = true;
+                        }
+                        if ui.button("清除").clicked() {
+                            if let Some(previous_name) = self.builder_name_applied.take()
+                                && self.query_draft.contains(previous_name.as_str())
+                            {
+                                self.query_draft =
+                                    self.query_draft.replacen(previous_name.as_str(), "", 1);
+                            }
+                            self.query_builder.conditions.clear();
+                            self.set_meta_filter(filters::MetaFilter::default());
+                            self.filter_time_start.clear();
+                            self.filter_time_end.clear();
+                            self.filter_size_min_mb.clear();
+                            self.filter_size_max_mb.clear();
+                            dirty = true;
+                        }
+                    });
+                    ui.add_space(2.0);
+                    views::hint_label(ui, "条件为 AND；类型内多扩展名为 OR", false);
+                });
+            });
+        if dirty {
+            self.mark_search_dirty(true);
         }
     }
 
