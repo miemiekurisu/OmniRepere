@@ -6695,12 +6695,11 @@ poster features
 
 ## Batch 4B — Video scale
 
-**实现状态（v1.4）：部分落地；异步有界 heavy queue 已闭环，严格一次读取 fan-out 仍为
-B6 P0/P1 缺口。** subtitle sidecar、ffprobe 元数据、keyframe 采样与 video-track ASR 已工作；
-video keyframe 已通过 HeavyKind::VideoAnalyze 进入共享 bounded heavy queue，light pass 只
-提交 subtitle/ASR，pending 行可崩溃恢复。当前剩余目标是把 keyframe 与 subtitle/ASR 统一
-进 bounded heavy pipeline（single sequential demux/decode →
-scene/keyframe/subtitle/vision/ASR/fingerprint 一次 fan-out），消除多进程重复读取。
+**实现状态（v1.4.1）：single sequential demux/decode fan-out 已落地。** 一个 bounded
+ffmpeg 子进程生成 keyframe JPEG、内嵌字幕 SRT 和 16 kHz mono f32 音频头；输出总量、
+单车道容量、scratch 路径与 30 秒 wall cap 均有硬上界。VideoAnalyze heavy worker 消费该
+bundle，成功路径走完整 rescan（visual/fingerprint 消费同一份 keyframes），失败路径退回
+legacy per-lane extractor；并发 light upsert 由 object-scoped running gate 防止重复入队。
 
 ```text
 single sequential demux/decode
@@ -8011,8 +8010,7 @@ segment fan-out 是否有界、query p95 是否随段数恢复。
 §5   进程模型 → personal-indexd + personal-queryd + ps-gui/ps-cli；legacy ps-daemon = compat/deprecation only
 §12.1 FSCTL_ENUM_USN_DATA = IMPLEMENTED（A.1 真实卷验证）
       FSCTL_READ_USN_JOURNAL = IMPLEMENTED / PRODUCTION WIRING 闭环完成（v1.4.1：cursor 持久化 + 重启 catch-up）
-§71  4A photo = heavy lane；4B video = 异步 heavy queue 已闭环，single-read fan-out 仍是
-     缺口（B6 P0/P1）；
+§71  4A photo = heavy lane；4B video = 异步 heavy queue 已闭环，single-read fan-out 已实现；
      4C v1 = section 标签层（ADR-HIER-001）已实现，粗层召回/细层按需 = v2 后置；
      4D v1 = bounded deterministic rerank 已实现
 §74  Windows：MFT fast path 完成；USN 增量 = v1.4.1 闭环完成；portable long-path
