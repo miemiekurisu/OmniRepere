@@ -914,7 +914,26 @@ impl Panel {
             ];
             let mut kind = self.draft.terminal.kind_tag().to_owned();
             for (tag, label) in pref_labels {
-                if ui.selectable_label(kind == tag, label).clicked() {
+                let selected = kind == tag;
+                let pref = crate::settings::TerminalPref::from_parts(
+                    tag,
+                    if tag == "custom" {
+                        self.draft.terminal.command()
+                    } else {
+                        ""
+                    },
+                );
+                let available = crate::shell::terminal_available(&pref);
+                let label = if available {
+                    label.to_owned()
+                } else {
+                    format!("{label}（未检测到）")
+                };
+                let choice = ui.add_enabled(
+                    available,
+                    egui::Button::selectable(selected, label),
+                );
+                if choice.clicked() {
                     kind = tag.to_owned();
                 }
             }

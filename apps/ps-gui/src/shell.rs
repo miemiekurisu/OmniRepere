@@ -429,6 +429,42 @@ pub fn open_terminal_here(
     open_terminal_impl(&cwd, pref)
 }
 
+/// Whether a configured terminal can be launched without running it first.
+pub fn terminal_available(pref: &crate::settings::TerminalPref) -> bool {
+    use crate::settings::TerminalPref;
+
+    match pref {
+        TerminalPref::SystemDefault => true,
+        TerminalPref::WindowsTerminal => executable_on_path("wt.exe"),
+        TerminalPref::Custom(raw) => {
+            let Some((program, _args)) = split_command_line(raw) else {
+                return false;
+            };
+            let path = std::path::Path::new(&program);
+            if path.components().count() > 1 {
+                path.is_file()
+            } else {
+                executable_on_path(&program)
+            }
+        }
+    }
+}
+
+fn executable_on_path(program: &str) -> bool {
+    #[cfg(windows)]
+    {
+        if !program.ends_with(".exe") {
+            return false;
+        }
+    }
+    let Some(search_path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&search_path)
+        .map(|directory| directory.join(program))
+        .any(|candidate| candidate.is_file())
+}
+
 #[cfg(windows)]
 fn open_terminal_impl(cwd: &Path, pref: &crate::settings::TerminalPref) -> Result<(), ShellError> {
     use std::process::Command;
@@ -1212,5 +1248,17 @@ mod tests {
                 .map(|(_, ok, _)| *ok),
             Some(cfg!(windows))
         );
+    }
+
+    #[test]
+    fn terminal_available_detects_system_and_valid_custom_executables() {
+        assert!(terminal_available(&TerminalPref::SystemDefault));
+        assert!(!terminal_available(&TerminalPref::Custom("   ".to_owned())));
+        let path = tmp_path("terminal-available");
+        #[cfg(windows)]
+        let path = path.with_extension("exe");
+        std::fs::write(&path, b"").unwrap();
+        let custom = TerminalPref::Custom(path.to_string_lossy().into_owned());
+        assert!(terminal_available(&custom));
     }
 }
