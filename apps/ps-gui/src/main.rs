@@ -9074,11 +9074,16 @@ impl App {
         } else {
             "list"
         };
-        match self.saved_store.upsert(
+        match self.saved_store.upsert_full(
             &name,
             &self.query_draft,
             view,
-            Some(self.meta_filter.clone()),
+            saved::SavedState {
+                filter: Some(self.meta_filter.clone()),
+                type_filter: self.filters,
+                builder: Some(self.query_builder.bounded()),
+                builder_expr: self.builder_expr_applied.clone(),
+            },
             now_ms,
         ) {
             Ok(()) => {
@@ -9101,7 +9106,10 @@ impl App {
         };
         self.saved_applied = Some(name);
         self.query_draft = search.query;
+        self.filters = search.type_filter;
         self.set_meta_filter(search.filter.clone().unwrap_or_default());
+        self.query_builder = search.builder.clone().unwrap_or_default();
+        self.builder_expr_applied = search.builder_expr.clone();
         self.set_result_view_with_timeline(
             search.view == "gallery",
             search.view == "details",

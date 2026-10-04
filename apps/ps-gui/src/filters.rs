@@ -426,7 +426,7 @@ fn format_bytes_for_filter(bytes: u64) -> String {
 }
 
 /// User-facing type chip on the unified stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum TypeFilter {
     #[default]
     All,

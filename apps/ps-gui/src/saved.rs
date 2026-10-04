@@ -12,6 +12,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::filters::MetaFilter;
+use crate::query_builder::Builder;
+use ps_ipc::SearchFilterExpr;
 use serde::{Deserialize, Serialize};
 
 /// File name inside `data.data_dir` (never next to the executable).
@@ -36,8 +38,25 @@ pub struct SavedSearch {
     /// Complete metadata-filter snapshot (doc §56); `None` keeps old files valid.
     #[serde(default)]
     pub filter: Option<MetaFilter>,
+    /// Type chip so a saved search restores the complete filter snapshot.
+    #[serde(default)]
+    pub type_filter: crate::filters::TypeFilter,
+    /// Builder draft, allowing a saved search to remain editable after load.
+    #[serde(default)]
+    pub builder: Option<Builder>,
+    /// Applied Boolean AST; validated and dropped when malformed/oversized.
+    #[serde(default)]
+    pub builder_expr: Option<ps_ipc::SearchFilterExpr>,
     /// Wall-clock ms of creation/last update, for stable ordering.
     pub created_ms: i64,
+}
+
+/// One captured GUI search state, grouped to keep the persistence API small.
+pub struct SavedState {
+    pub filter: Option<MetaFilter>,
+    pub type_filter: crate::filters::TypeFilter,
+    pub builder: Option<Builder>,
+    pub builder_expr: Option<SearchFilterExpr>,
 }
 
 /// On-disk shape; kept separate so `SavedStore` can enforce bounds while
@@ -126,6 +145,9 @@ impl SavedStore {
                 query: trim_cap(&item.query, MAX_QUERY_CHARS),
                 view: trim_cap(&item.view, MAX_VIEW_CHARS),
                 filter: item.filter.map(MetaFilter::bounded),
+                type_filter: item.type_filter,
+                builder: item.builder.as_ref().map(Builder::bounded),
+                builder_expr: valid_builder_expr(item.builder_expr),
                 created_ms: item.created_ms,
             });
         }
@@ -134,12 +156,36 @@ impl SavedStore {
 
     /// Adds or replaces a search. Returns an error message on invalid input
     /// (empty name, empty query, store full with a NEW name).
+    #[cfg(test)]
     pub fn upsert(
         &mut self,
         name: &str,
         query: &str,
         view: &str,
         filter: Option<MetaFilter>,
+        now_ms: i64,
+    ) -> Result<(), String> {
+        self.upsert_full(
+            name,
+            query,
+            view,
+            SavedState {
+                filter,
+                type_filter: crate::filters::TypeFilter::default(),
+                builder: None,
+                builder_expr: None,
+            },
+            now_ms,
+        )
+    }
+
+    /// Full variant used by the GUI when it captures Builder and Boolean AST.
+    pub fn upsert_full(
+        &mut self,
+        name: &str,
+        query: &str,
+        view: &str,
+        state: SavedState,
         now_ms: i64,
     ) -> Result<(), String> {
         let name = name.trim();
@@ -165,7 +211,10 @@ impl SavedStore {
             name: name.clone(),
             query: query.to_owned(),
             view: trim_cap(view, MAX_VIEW_CHARS).to_owned(),
-            filter: filter.map(MetaFilter::bounded),
+            filter: state.filter.map(MetaFilter::bounded),
+            type_filter: state.type_filter,
+            builder: state.builder.as_ref().map(Builder::bounded),
+            builder_expr: valid_builder_expr(state.builder_expr),
             created_ms: now_ms,
         };
         if let Some(slot) = self.searches.iter_mut().find(|s| s.name == name) {
@@ -208,6 +257,12 @@ impl SavedStore {
         })?;
         Ok(())
     }
+}
+
+/// Keeps only a bounded, protocol-valid Boolean AST. Corrupt persisted data
+/// is a recoverable input error, not a fatal load failure.
+fn valid_builder_expr(expression: Option<SearchFilterExpr>) -> Option<SearchFilterExpr> {
+    expression.filter(|expression| expression.validate().is_ok())
 }
 
 /// Trims and caps a persisted string by char count.
@@ -337,6 +392,9 @@ mod tests {
                 query: "q".repeat(i),
                 view: "v".repeat(i % 3),
                 filter: None,
+                type_filter: crate::filters::TypeFilter::default(),
+                builder: None,
+                builder_expr: None,
                 created_ms: i as i64,
             });
         }
@@ -356,6 +414,9 @@ mod tests {
             query: format!("q{}", "y".repeat(MAX_QUERY_CHARS + 5)),
             view: format!("v{}", "z".repeat(MAX_VIEW_CHARS + 5)),
             filter: None,
+            type_filter: crate::filters::TypeFilter::default(),
+            builder: None,
+            builder_expr: None,
             created_ms: 1,
         }];
         items.push(SavedSearch {
@@ -363,6 +424,9 @@ mod tests {
             query: "q".into(),
             view: "list".into(),
             filter: None,
+            type_filter: crate::filters::TypeFilter::default(),
+            builder: None,
+            builder_expr: None,
             created_ms: 2,
         });
         let store = SavedStore::from_file(SavedFile { searches: items });
@@ -381,7 +445,18 @@ mod tests {
         };
         let mut store = SavedStore::default();
         store
-            .upsert("filtered", "query", "details", Some(filter), 100)
+            .upsert_full(
+                "filtered",
+                "query",
+                "details",
+                SavedState {
+                    filter: Some(filter),
+                    type_filter: crate::filters::TypeFilter::default(),
+                    builder: None,
+                    builder_expr: None,
+                },
+                100,
+            )
             .unwrap();
         let saved = store.by_name("filtered").unwrap();
         assert_eq!(
@@ -401,6 +476,68 @@ mod tests {
         let (loaded, warning) = SavedStore::load(&dir);
         assert!(warning.is_none(), "{warning:?}");
         assert_eq!(loaded, store);
+    }
+
+    #[test]
+    fn saved_builder_state_roundtrips_and_legacy_defaults() {
+        let builder = Builder {
+            conditions: vec![crate::query_builder::Condition::new(
+                crate::query_builder::Group::Any,
+                crate::query_builder::Field::Path,
+            )],
+            errors: Vec::new(),
+        };
+        let expression =
+            ps_ipc::SearchFilterExpr::Leaf(ps_ipc::SearchFilter::PathPrefix("D:/Work".into()));
+        let mut store = SavedStore::default();
+        store
+            .upsert_full(
+                "work",
+                "report",
+                "gallery",
+                SavedState {
+                    filter: None,
+                    type_filter: crate::filters::TypeFilter::Documents,
+                    builder: Some(builder.clone()),
+                    builder_expr: Some(expression.clone()),
+                },
+                100,
+            )
+            .unwrap();
+        let dir = tmp_dir("builder-roundtrip");
+        store.save(&dir).unwrap();
+        let (loaded, warning) = SavedStore::load(&dir);
+        assert!(warning.is_none(), "{warning:?}");
+        assert_eq!(
+            loaded.searches[0].type_filter,
+            crate::filters::TypeFilter::Documents
+        );
+        assert_eq!(loaded.searches[0].builder.as_ref(), Some(&builder));
+        assert_eq!(loaded.searches[0].builder_expr.as_ref(), Some(&expression));
+    }
+
+    #[test]
+    fn invalid_saved_builder_expressions_are_dropped() {
+        let mut store = SavedStore::default();
+        store
+            .upsert_full(
+                "invalid",
+                "q",
+                "list",
+                SavedState {
+                    filter: None,
+                    type_filter: crate::filters::TypeFilter::default(),
+                    builder: None,
+                    builder_expr: Some(ps_ipc::SearchFilterExpr::All(vec![])),
+                },
+                100,
+            )
+            .unwrap();
+        let dir = tmp_dir("invalid-builder-expression");
+        store.save(&dir).unwrap();
+        let (loaded, warning) = SavedStore::load(&dir);
+        assert!(warning.is_none(), "{warning:?}");
+        assert!(loaded.searches[0].builder_expr.is_none());
     }
 
     #[test]
