@@ -97,6 +97,9 @@ pub struct FieldFilter {
     pub value: String,
     /// True = directory-prefix match instead of exact term equality.
     pub prefix: bool,
+    /// True = retain docs that fail the predicate. Only prefix predicates
+    /// support negation in the first boolean slice.
+    pub negated: bool,
 }
 
 impl FieldFilter {
@@ -106,6 +109,7 @@ impl FieldFilter {
             field,
             value: value.into(),
             prefix: false,
+            negated: false,
         }
     }
 
@@ -115,6 +119,17 @@ impl FieldFilter {
             field: LexicalField::Path,
             value: value.into(),
             prefix: true,
+            negated: false,
+        }
+    }
+
+    /// Inverted directory-prefix semantics (doc §17.1).
+    pub fn not_path_prefix(value: impl Into<String>) -> Self {
+        Self {
+            field: LexicalField::Path,
+            value: value.into(),
+            prefix: true,
+            negated: true,
         }
     }
 }

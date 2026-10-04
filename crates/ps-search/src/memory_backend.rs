@@ -158,10 +158,12 @@ impl MemoryBackend {
                 let value = doc.fields.get(&LexicalField::Path)?;
                 let mut prefix = normalize_raw_path(&filter.value);
                 prefix.push(std::path::MAIN_SEPARATOR);
-                if !normalize_raw_path(value).starts_with(&prefix) {
+                let included = normalize_raw_path(value).starts_with(&prefix);
+                if included == filter.negated {
                     return None;
                 }
             } else {
+                debug_assert!(!filter.negated, "negation is prefix-only");
                 let value = doc.fields.get(&filter.field)?;
                 if value != &filter.value {
                     return None;
@@ -650,5 +652,40 @@ mod tests {
             })
             .expect("query source tag");
         assert!(text_hits.hits.is_empty(), "{text_hits:?}");
+    }
+
+    #[test]
+    fn not_path_prefix_excludes_directory_without_sibling_boundary_loss() {
+        use crate::backend::FieldFilter;
+
+        let backend = MemoryBackend::open(Path::new("memory")).expect("memory backend");
+        for (object_id, path) in [
+            (1u64, "D:/root/in/shared.txt"),
+            (2, "D:/root/in2/shared.txt"),
+            (3, "D:/root/elsewhere/shared.txt"),
+        ] {
+            let mut fields = HashMap::new();
+            fields.insert(LexicalField::Name, "shared.txt".to_owned());
+            fields.insert(LexicalField::Path, path.to_owned());
+            backend
+                .apply_batch(&[IndexOp::Upsert(SearchDoc {
+                    object_id: ObjectId(object_id),
+                    parent_object_id: None,
+                    fields,
+                })])
+                .expect("upsert excluded-path fixture");
+        }
+        let hits = backend
+            .search(&LexicalRequest {
+                query: "shared".to_owned(),
+                top_k: 10,
+                boosts: HashMap::new(),
+                filters: vec![FieldFilter::not_path_prefix("D:/root/in")],
+                and_terms: false,
+            })
+            .expect("not-path-prefix search");
+        let mut ids: Vec<u64> = hits.hits.iter().map(|hit| hit.object_id.0).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [2, 3]);
     }
 }

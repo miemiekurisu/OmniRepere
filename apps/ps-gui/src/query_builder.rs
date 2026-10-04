@@ -13,15 +13,17 @@ pub enum Field {
     Type,
     Modified,
     Path,
+    ExcludePath,
     Size,
 }
 
 impl Field {
-    pub const ALL: [Field; 5] = [
+    pub const ALL: [Field; 6] = [
         Field::Name,
         Field::Type,
         Field::Modified,
         Field::Path,
+        Field::ExcludePath,
         Field::Size,
     ];
 
@@ -31,6 +33,7 @@ impl Field {
             Self::Type => "类型",
             Self::Modified => "修改时间",
             Self::Path => "路径",
+            Self::ExcludePath => "排除路径",
             Self::Size => "大小",
         }
     }
@@ -41,6 +44,7 @@ impl Field {
             Self::Type => "pdf, docx",
             Self::Modified => "30（天）",
             Self::Path => "D:\\项目\\报告",
+            Self::ExcludePath => "D:\\项目\\临时",
             Self::Size => "10（MB）",
         }
     }
@@ -149,6 +153,7 @@ impl Builder {
                     _ => self.errors.push("修改时间天数无效".to_owned()),
                 },
                 Field::Path => filter.path_prefix = Some(value.to_owned()),
+                Field::ExcludePath => filter.path_exclude = Some(value.to_owned()),
                 Field::Size => match value.parse::<u64>() {
                     Ok(mb) if mb > 0 => match mb.checked_mul(1024 * 1024) {
                         Some(size_min) => filter.size_min = Some(size_min),
@@ -189,10 +194,12 @@ mod tests {
         builder.ensure(Field::Path).value = "D:/Work".to_owned();
         builder.ensure(Field::Size).value = "10".to_owned();
         builder.ensure(Field::Modified).value = "30".to_owned();
+        builder.ensure(Field::ExcludePath).value = "D:/Work/archive".to_owned();
         let (query, filter) = builder.commit("report", 1_700_000_000_000);
         assert_eq!(query, "report fraud");
         assert_eq!(filter.extension, "pdf");
         assert_eq!(filter.path_prefix.as_deref(), Some("D:/Work"));
+        assert_eq!(filter.path_exclude.as_deref(), Some("D:/Work/archive"));
         assert_eq!(filter.size_min, Some(10 * 1024 * 1024));
         assert_eq!(filter.time, crate::filters::TimePreset::Custom);
         assert_eq!(

@@ -970,7 +970,8 @@ fn root_query_fuzzy(
 
 /// ANDs the hard filters onto a root query. Prefix filters (doc §17.1
 /// directory filtering) use a RangeQuery over the normalized `path_raw`
-/// terms; every other filter is an exact term AND.
+/// terms; negated prefix filters exclude that range. Every other filter is
+/// an exact term AND.
 fn append_filter_clauses(
     schema: &SchemaHolder,
     root: &mut Vec<(Occur, Box<dyn Query>)>,
@@ -986,14 +987,20 @@ fn append_filter_clauses(
             })?;
             let mut prefix = normalize_raw_path(&filter.value);
             prefix.push(std::path::MAIN_SEPARATOR);
+            let range = RangeQuery::new(
+                Bound::Included(term_of(raw, &prefix)),
+                Bound::Included(term_of(raw, &format!("{prefix}\u{10FFFF}"))),
+            );
             root.push((
-                Occur::Must,
-                Box::new(RangeQuery::new(
-                    Bound::Included(term_of(raw, &prefix)),
-                    Bound::Included(term_of(raw, &format!("{prefix}\u{10FFFF}"))),
-                )),
+                if filter.negated {
+                    Occur::MustNot
+                } else {
+                    Occur::Must
+                },
+                Box::new(range),
             ));
         } else {
+            debug_assert!(!filter.negated, "negation is prefix-only");
             let field = match filter.field {
                 LexicalField::SourceOcr => schema.source_ocr.ok_or_else(|| {
                     LexicalError::VersionMismatch(
@@ -3044,5 +3051,38 @@ mod prefix_filter_tests {
     fn fresh_index_writes_and_serves_path_raw() {
         let backend = TantivyBackend::open(&scratch("fresh-raw")).unwrap();
         assert!(backend.schema.path_raw.is_some());
+    }
+
+    #[test]
+    fn not_path_prefix_excludes_directory_without_sibling_boundary_loss() {
+        let backend = TantivyBackend::open(&scratch("not-prefix-boundary")).unwrap();
+        for (object_id, path) in [
+            (80u64, "D:/root/in/shared.txt"),
+            (81, "D:/root/in2/shared.txt"),
+            (82, "D:/root/elsewhere/shared.txt"),
+        ] {
+            let mut fields = std::collections::HashMap::new();
+            fields.insert(LexicalField::Name, "shared.txt".into());
+            fields.insert(LexicalField::Path, path.into());
+            backend
+                .apply_batch(&[IndexOp::Upsert(SearchDoc {
+                    object_id: ObjectId(object_id),
+                    parent_object_id: None,
+                    fields,
+                })])
+                .unwrap();
+        }
+        let hits = backend
+            .search(&LexicalRequest {
+                query: "shared".into(),
+                top_k: 10,
+                boosts: std::collections::HashMap::new(),
+                filters: vec![FieldFilter::not_path_prefix("D:/root/in")],
+                and_terms: false,
+            })
+            .unwrap();
+        let mut ids: Vec<u64> = hits.hits.iter().map(|hit| hit.object_id.0).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [81, 82], "{hits:?}");
     }
 }

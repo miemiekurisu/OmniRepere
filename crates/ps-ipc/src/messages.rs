@@ -250,6 +250,10 @@ pub enum SearchFilter {
     /// (a pre-`path_raw` index answers with a reindex error, never silent
     /// empty results).
     PathPrefix(String),
+    /// Directory-prefix exclusion: remove every hit whose path lives under
+    /// this directory. Repeats AND (each exclusion must not hold); requires
+    /// the same `path_raw` lane as positive prefix filtering.
+    NotPathPrefix(String),
     /// Relation restriction (doc §15.2 关系): retain only file rows in a
     /// content group with at least one additional copy. Repeats are
     /// idempotent and AND with all other lanes.
@@ -1510,6 +1514,12 @@ fn validate_search_filters(filters: &[SearchFilter]) -> Result<(), RequestValida
                     return Err(RequestValidationError::InvalidPathPrefixFilter);
                 }
             }
+            SearchFilter::NotPathPrefix(prefix) => {
+                if prefix.trim().is_empty() || prefix.len() > MAX_PATH_LEN || prefix.contains('\0')
+                {
+                    return Err(RequestValidationError::InvalidPathPrefixFilter);
+                }
+            }
             SearchFilter::HasDuplicates
             | SearchFilter::HasNotes
             | SearchFilter::InAnyCollection
@@ -1770,10 +1780,19 @@ mod tests {
             filters: vec![F::PathPrefix("D:/Pictures/上海野生动物园".into())],
         };
         assert_eq!(ok_prefix.validate(), Ok(()));
+        let ok_not_prefix = Request::SearchFiltered {
+            query: "q".into(),
+            top_k: 5,
+            filters: vec![F::NotPathPrefix("D:/Pictures/上海野生动物园".into())],
+        };
+        assert_eq!(ok_not_prefix.validate(), Ok(()));
         for bad in [
             F::PathPrefix("   ".into()),
             F::PathPrefix("a\0b".into()),
             F::PathPrefix("x".repeat(super::MAX_PATH_LEN + 1)),
+            F::NotPathPrefix("   ".into()),
+            F::NotPathPrefix("a\0b".into()),
+            F::NotPathPrefix("x".repeat(super::MAX_PATH_LEN + 1)),
         ] {
             assert_eq!(
                 Request::SearchFiltered {

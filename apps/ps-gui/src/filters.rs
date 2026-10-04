@@ -93,6 +93,8 @@ pub struct MetaFilter {
     /// the other lanes). Set from the Related breadcrumb's subdirectory
     /// crumbs; cleared like every other meta lane via 清除 or a re-click.
     pub path_prefix: Option<String>,
+    /// Builder-only directory exclusion; one directory boundary prefix.
+    pub path_exclude: Option<String>,
     /// Comma-separated ASCII extensions; empty = all. Lowercased at parse.
     pub extension: String,
     pub size_min: Option<u64>,
@@ -122,6 +124,8 @@ impl MetaFilter {
     pub fn bounded(mut self) -> Self {
         let path_prefix = bounded_string(&self.path_prefix.take().unwrap_or_default(), 2_048);
         self.path_prefix = (!path_prefix.is_empty()).then_some(path_prefix);
+        let path_exclude = bounded_string(&self.path_exclude.take().unwrap_or_default(), 2_048);
+        self.path_exclude = (!path_exclude.is_empty()).then_some(path_exclude);
         self.extension = bounded_string(&self.extension, 256);
         self
     }
@@ -149,6 +153,7 @@ impl MetaFilter {
             || self.time_end_ms.is_some()
             || self.root_id.is_some()
             || self.path_prefix.is_some()
+            || self.path_exclude.is_some()
             || !self.extension.is_empty()
             || self.size_min.is_some()
             || self.size_max.is_some()
@@ -198,6 +203,9 @@ impl MetaFilter {
         }
         if let Some(prefix) = &self.path_prefix {
             out.push(SearchFilter::PathPrefix(prefix.clone()));
+        }
+        if let Some(prefix) = &self.path_exclude {
+            out.push(SearchFilter::NotPathPrefix(prefix.clone()));
         }
         for extension in self.extension_list() {
             out.push(SearchFilter::Extension(extension));
@@ -287,6 +295,14 @@ impl MetaFilter {
                 .filter(|name| !name.is_empty())
                 .unwrap_or_else(|| prefix.clone());
             parts.push(format!("目录 {label}"));
+        }
+        if let Some(prefix) = &self.path_exclude {
+            let label = std::path::Path::new(prefix)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| prefix.clone());
+            parts.push(format!("排除 {label}"));
         }
         if !self.extension.is_empty() {
             parts.push(self.extension.to_ascii_lowercase());
@@ -912,6 +928,20 @@ mod tests {
         };
         assert!(root.summary().contains("目录 D:"), "{}", root.summary());
         assert!(!MetaFilter::default().is_active());
+    }
+
+    #[test]
+    fn path_exclude_alone_is_active_and_emits_a_not_directory_filter() {
+        let m = MetaFilter {
+            path_exclude: Some("D:/Pictures/private".into()),
+            ..Default::default()
+        };
+        assert!(m.is_active());
+        assert_eq!(
+            m.to_filters(0),
+            vec![SearchFilter::NotPathPrefix("D:/Pictures/private".into())]
+        );
+        assert!(m.summary().contains("排除 private"), "{}", m.summary());
     }
 
     #[test]

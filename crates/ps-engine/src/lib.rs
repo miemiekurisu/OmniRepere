@@ -4136,6 +4136,7 @@ impl Engine {
                 SearchFilter::Extension(_)
                 | SearchFilter::Kind(_)
                 | SearchFilter::PathPrefix(_)
+                | SearchFilter::NotPathPrefix(_)
                 | SearchFilter::HasOcr
                 | SearchFilter::HasAsr
                 | SearchFilter::HasImageSemantic => {}
@@ -4356,6 +4357,11 @@ impl Engine {
                     // prefix must hold).
                     if !prefix.trim().is_empty() {
                         mapped.push(FieldFilter::path_prefix(prefix.trim()));
+                    }
+                }
+                SearchFilter::NotPathPrefix(prefix) => {
+                    if !prefix.trim().is_empty() {
+                        mapped.push(FieldFilter::not_path_prefix(prefix.trim()));
                     }
                 }
                 SearchFilter::HasOcr => {
@@ -9521,6 +9527,38 @@ mod tests {
             filters: vec![SearchFilter::PathPrefix("C:/No/Such/Dir".into())],
         }));
         assert!(hits.is_empty(), "{hits:?}");
+    });
+
+    timed_test!(search_filtered_not_path_prefix_excludes_by_directory, 60, {
+        let engine = make_engine("search-filtered-not-prefix");
+        let corpus_raw = tmp_dir("ps-engine", "search-filtered-not-prefix-corpus");
+        std::fs::create_dir_all(&corpus_raw).expect("corpus");
+        let corpus = std::fs::canonicalize(&corpus_raw).expect("canonical corpus");
+        let excluded = corpus.join("in");
+        let sibling = corpus.join("in2");
+        let elsewhere = corpus.join("elsewhere");
+        std::fs::create_dir_all(&excluded).expect("excluded");
+        std::fs::create_dir_all(&sibling).expect("sibling");
+        std::fs::create_dir_all(&elsewhere).expect("elsewhere");
+        std::fs::write(excluded.join("shared.txt"), b"query token").expect("excluded");
+        std::fs::write(sibling.join("shared.txt"), b"query token").expect("sibling");
+        std::fs::write(elsewhere.join("shared.txt"), b"query token").expect("elsewhere");
+        let scan = engine.handle(Request::ScanRoot {
+            root: corpus.to_string_lossy().into_owned(),
+        });
+        assert!(
+            matches!(scan, Response::ScanDone { files: 3, .. }),
+            "{scan:?}"
+        );
+        let hits = expect_hits(engine.handle(Request::SearchFiltered {
+            query: "shared".into(),
+            top_k: 10,
+            filters: vec![SearchFilter::NotPathPrefix(
+                excluded.to_string_lossy().into_owned(),
+            )],
+        }));
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert!(hits.iter().all(|hit| !hit.path.ends_with("in/shared.txt")));
     });
 
     /// Forges the state truth (identity row + FileRecord) behind one

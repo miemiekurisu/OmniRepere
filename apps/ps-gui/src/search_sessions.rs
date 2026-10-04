@@ -230,6 +230,8 @@ struct PersistedMetaFilter {
     time_end_ms: Option<i64>,
     root_id: Option<u64>,
     path_prefix: Option<String>,
+    #[serde(default)]
+    path_exclude: Option<String>,
     extension: String,
     size_min: Option<u64>,
     size_max: Option<u64>,
@@ -395,6 +397,11 @@ fn session_from_persisted(item: PersistedSession) -> Option<SearchSession> {
             .path_prefix
             .map(|value| trim_cap(&value, MAX_PATH_CHARS))
             .filter(|value| !value.is_empty()),
+        path_exclude: item
+            .meta
+            .path_exclude
+            .map(|value| trim_cap(&value, MAX_PATH_CHARS))
+            .filter(|value| !value.is_empty()),
         extension: trim_cap(&item.meta.extension, MAX_EXTENSION_CHARS).to_ascii_lowercase(),
         size_min: item.meta.size_min,
         size_max: item.meta.size_max,
@@ -444,6 +451,11 @@ fn persisted_from_session(session: &SearchSession) -> PersistedSession {
             path_prefix: session
                 .meta_filter
                 .path_prefix
+                .as_deref()
+                .map(|value| trim_cap(value, MAX_PATH_CHARS)),
+            path_exclude: session
+                .meta_filter
+                .path_exclude
                 .as_deref()
                 .map(|value| trim_cap(value, MAX_PATH_CHARS)),
             extension: trim_cap(&session.meta_filter.extension, MAX_EXTENSION_CHARS)
@@ -580,6 +592,7 @@ mod tests {
             meta_filter: MetaFilter {
                 time: TimePreset::Custom,
                 path_prefix: Some("D:/reports".to_owned()),
+                path_exclude: Some("D:/reports/private".to_owned()),
                 extension: "pdf, txt".to_owned(),
                 has_duplicates: true,
                 has_notes: true,
