@@ -159,12 +159,59 @@ enum BusinessPathKind {
     Restore,
 }
 
+/// Fixed settings groups aligned with doc SS29.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum SettingsTab {
+    #[default]
+    General,
+    Locations,
+    Search,
+    Performance,
+    Shortcuts,
+    Terminal,
+    Appearance,
+    Privacy,
+    Advanced,
+    Diagnostics,
+}
+
+impl SettingsTab {
+    const ALL: [Self; 10] = [
+        Self::General,
+        Self::Locations,
+        Self::Search,
+        Self::Performance,
+        Self::Shortcuts,
+        Self::Terminal,
+        Self::Appearance,
+        Self::Privacy,
+        Self::Advanced,
+        Self::Diagnostics,
+    ];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::General => "常规",
+            Self::Locations => "位置",
+            Self::Search => "搜索",
+            Self::Performance => "性能",
+            Self::Shortcuts => "快捷键",
+            Self::Terminal => "终端",
+            Self::Appearance => "外观",
+            Self::Privacy => "隐私",
+            Self::Advanced => "高级",
+            Self::Diagnostics => "诊断",
+        }
+    }
+}
+
 /// Settings dialog state shared between the Settings viewport and the App.
 ///
 /// `open` and the edit draft are owned here; the App mirrors applied state in
 /// via [`Panel::sync_from_app`] and acts on [`Cmd`]s.
 pub struct Panel {
     open: bool,
+    tab: SettingsTab,
     draft: crate::settings::GuiSettings,
     hotkey_capture: bool,
     hotkey_note: String,
@@ -264,6 +311,7 @@ impl Panel {
     pub fn new(cmd_tx: mpsc::SyncSender<Cmd>) -> Self {
         Self {
             open: false,
+            tab: SettingsTab::default(),
             draft: crate::settings::GuiSettings::default(),
             hotkey_capture: false,
             hotkey_note: String::new(),
@@ -588,6 +636,17 @@ impl Panel {
         let mut remove_exclude: Option<usize> = None;
         let language = crate::settings::UiLanguage::resolve(self.draft.ui_language);
         let tr = |key: crate::i18n::Text| crate::i18n::text(language, key);
+        egui::Panel::left("settings-navigation")
+            .resizable(false)
+            .exact_size(112.0)
+            .show(ui, |ui| {
+                ui.add_space(8.0);
+                ui.heading("设置");
+                ui.add_space(4.0);
+                for tab in SettingsTab::ALL {
+                    ui.selectable_value(&mut self.tab, tab, tab.label());
+                }
+            });
         egui::Panel::bottom("settings-actions").show(ui, |ui| {
             ui.add_space(6.0);
             ui.separator();
@@ -620,14 +679,21 @@ impl Panel {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    settings_card(
-                        ui,
-                        "扫描位置",
-                        "添加、启停、移除来源并控制索引",
-                        |ui| self.scan_root_section(ui),
-                    );
+                    if matches!(self.tab, SettingsTab::Locations | SettingsTab::Performance) {
+                        let (title, subtitle) = match self.tab {
+                            SettingsTab::Performance => ("索引性能", "控制索引策略、暂停和资源保护"),
+                            _ => ("扫描位置", "添加、启停、移除来源并控制索引"),
+                        };
+                        settings_card(
+                            ui,
+                            title,
+                            subtitle,
+                            |ui| self.scan_root_section(ui),
+                        );
+                    }
             ui.add_space(8.0);
-            settings_card(ui, "全局快捷键", "捕获新的组合键后立即注册并保存", |ui| {
+            if self.tab == SettingsTab::Shortcuts {
+                settings_card(ui, "全局快捷键", "捕获新的组合键后立即注册并保存", |ui| {
                 ui.horizontal(|ui| {
                     let text = &mut self.draft.hotkey;
                     let edit = egui::TextEdit::singleline(text)
@@ -654,13 +720,27 @@ impl Panel {
                 } else if !self.hotkey_note.is_empty() {
                     super::views::hint_label(ui, &self.hotkey_note, true);
                 }
-            });
+                });
+            }
             ui.add_space(8.0);
-            settings_card(
-                ui,
-                "搜索与过滤",
-                "控制结果数量、输入节流、终端和弹出位置",
-                |ui| {
+            if matches!(
+                self.tab,
+                SettingsTab::Search
+                    | SettingsTab::Locations
+                    | SettingsTab::Terminal
+                    | SettingsTab::Appearance
+            ) {
+                let (title, subtitle) = match self.tab {
+                    SettingsTab::Locations => ("排除位置", "按路径前缀排除文件"),
+                    SettingsTab::Terminal => ("终端", "选择打开目录时使用的终端"),
+                    SettingsTab::Appearance => ("弹出位置", "选择搜索框显示在哪块屏幕"),
+                    _ => ("搜索与过滤", "控制结果数量、范围和输入节流"),
+                };
+                settings_card(
+                    ui,
+                    title,
+                    subtitle,
+                    |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Duplicate 悬停展开延时");
                     let mut ms = self.draft.duplicate_hover_ms.unwrap_or(0);
@@ -699,8 +779,9 @@ impl Panel {
                 "模糊兜底只在词法结果为空时执行一次；语义精排在词法结果后补强。",
                 true,
             );
-            ui.separator();
-            ui.label("排除位置");
+            if self.tab == SettingsTab::Locations {
+                ui.separator();
+                ui.label("排除位置");
             egui::ScrollArea::vertical()
                 .max_height(90.0)
                 .show(ui, |ui| {
@@ -760,6 +841,7 @@ impl Panel {
             if !self.exclude_note.is_empty() {
                 super::views::hint_label(ui, &self.exclude_note, false);
             }
+            }
             ui.separator();
             ui.label("搜索行为");
             ui.horizontal(|ui| {
@@ -815,8 +897,9 @@ impl Panel {
                 "延迟越高越能合并连续输入、降低 IPC 压力；0 表示每个新输入立即查询。",
                 true,
             );
-            ui.separator();
-            ui.label("终端");
+            if self.tab == SettingsTab::Terminal {
+                ui.separator();
+                ui.label("终端");
             let pref_labels: [(&str, &str); 3] = [
                 ("system", "系统默认"),
                 ("windows-terminal", "Windows Terminal"),
@@ -850,6 +933,8 @@ impl Panel {
                 self.draft.terminal.label()
             };
             super::views::hint_label(ui, &terminal_hint, true);
+            }
+            if self.tab == SettingsTab::Appearance {
             ui.separator();
             ui.label("搜索框位置");
             let mut chosen = match &self.draft.launcher {
@@ -888,10 +973,13 @@ impl Panel {
                 "默认在鼠标所在屏幕正中间；固定到某块屏幕后记住该位置（多屏/横竖屏自动适配）",
                 true,
             );
+            }
                 },
-            );
+                );
+            }
             ui.add_space(8.0);
-            settings_card(ui, "系统集成", "右键动作探测与当前平台能力", |ui| {
+            if self.tab == SettingsTab::General {
+                settings_card(ui, "系统集成", "右键动作探测与当前平台能力", |ui| {
                 if self.tray_supported {
                     if ui
                         .checkbox(&mut self.draft.tray_enabled, "托盘/菜单栏常驻")
@@ -933,8 +1021,10 @@ impl Panel {
             });
                 },
             );
+            }
             ui.add_space(8.0);
-            settings_card(ui, "后台服务", "只读诊断和主动重连探测；GUI 不启动后台", |ui| {
+            if self.tab == SettingsTab::Diagnostics {
+                settings_card(ui, "后台服务", "只读诊断和主动重连探测；GUI 不启动后台", |ui| {
                 super::views::hint_label(
                     ui,
                     &format!("状态: {}", if self.backend_down { "未连接（自动探测中）" } else { "已连接" }),
@@ -976,12 +1066,26 @@ impl Panel {
                     open_log_dir = true;
                 }
             });
-            ui.add_space(8.0);
-        settings_card(
+            }
+            if matches!(
+                self.tab,
+                SettingsTab::General
+                    | SettingsTab::Appearance
+                    | SettingsTab::Privacy
+                    | SettingsTab::Advanced
+            ) {
+                let (title, subtitle) = match self.tab {
+                    SettingsTab::Appearance => ("外观", "主题、密度和动效"),
+                    SettingsTab::Privacy => ("隐私", "历史、业务数据和清理"),
+                    SettingsTab::Advanced => ("高级", "业务数据维护和全局重置"),
+                    _ => ("常规", "启动、语言和默认打开方式"),
+                };
+                settings_card(
             ui,
-            tr(crate::i18n::Text::PrivacyTitle),
-            tr(crate::i18n::Text::PrivacySubtitle),
+            title,
+            subtitle,
             |ui| {
+                if self.tab == SettingsTab::General {
                 ui.label(tr(crate::i18n::Text::Language));
                 for choice in crate::settings::UiLanguage::ALL {
                     let label = tr(match choice {
@@ -1024,7 +1128,11 @@ impl Panel {
                     ui.label(tr(crate::i18n::Text::AutostartUnsupported));
                 }
                 ui.checkbox(&mut self.draft.clear_on_summon, tr(crate::i18n::Text::ClearOnSummon));
+                }
+                if self.tab == SettingsTab::Appearance {
                 ui.checkbox(&mut self.draft.reduced_motion, tr(crate::i18n::Text::ReducedMotion));
+                }
+                if self.tab == SettingsTab::Privacy {
                 ui.checkbox(&mut self.draft.use_local_history, tr(crate::i18n::Text::UseLocalHistory));
                 if ui
                     .add_enabled(
@@ -1083,6 +1191,8 @@ impl Panel {
                 }
                 super::views::hint_label(ui, tr(crate::i18n::Text::NotesWarning), true);
                 super::views::hint_label(ui, tr(crate::i18n::Text::PreviewWarning), true);
+                }
+                if self.tab == SettingsTab::Advanced {
                 ui.separator();
                 let business_backup = self.business_backup_supported();
                 if !business_backup {
@@ -1154,6 +1264,8 @@ impl Panel {
                 }
                 super::views::hint_label(ui, tr(crate::i18n::Text::BusinessBackupHint), true);
                 ui.separator();
+                }
+                if self.tab == SettingsTab::Appearance {
                 ui.label(tr(crate::i18n::Text::Appearance));
                 for choice in crate::theme::ThemeChoice::ALL {
                     let label = tr(match choice {
@@ -1197,6 +1309,8 @@ impl Panel {
                 }
                 super::views::hint_label(ui, tr(crate::i18n::Text::DensityHint), true);
                 ui.separator();
+                }
+                if self.tab == SettingsTab::Advanced {
                 if self.confirm_reset_all {
                     if ui.button(tr(crate::i18n::Text::ConfirmResetSettings)).clicked() {
                         reset_all = true;
@@ -1209,8 +1323,10 @@ impl Panel {
                     self.confirm_reset_all = true;
                 }
                 super::views::hint_label(ui, tr(crate::i18n::Text::ResetSettingsHint), true);
+                }
                 },
             );
+            }
             ui.add_space(8.0);
         });
         });
@@ -1300,6 +1416,8 @@ impl Panel {
     }
 
     fn scan_root_section(&mut self, ui: &mut egui::Ui) {
+        let show_locations = self.tab == SettingsTab::Locations;
+        let show_performance = self.tab == SettingsTab::Performance;
         let mut add_root = false;
         let mut toggle_root: Option<(i64, bool)> = None;
         let mut remove_root: Option<i64> = None;
@@ -1318,200 +1436,206 @@ impl Panel {
         if !self.scan_note.is_empty() {
             super::views::hint_label(ui, &self.scan_note, true);
         }
-        egui::ScrollArea::vertical()
-            .max_height(104.0)
-            .show(ui, |ui| {
-                if self.roots.is_empty() {
-                    super::views::hint_label(
-                        ui,
-                        "还没有扫描位置；添加后即可搜索其中的文件。",
-                        true,
-                    );
-                }
-                for root in self.roots.clone() {
-                    let mut enabled = root.enabled;
-                    ui.horizontal(|ui| {
-                        let toggle = ui
-                            .add_enabled(!self.backend_down, egui::Checkbox::new(&mut enabled, ""));
-                        if toggle.changed() && enabled != root.enabled {
-                            toggle_root = Some((root.id, enabled));
-                        }
-                        ui.vertical(|ui| {
-                            let label = if root.label.is_empty() {
-                                &root.path
-                            } else {
-                                &root.label
-                            };
-                            ui.label(label);
-                            if !root.label.is_empty() {
-                                super::views::hint_label(ui, &root.path, true);
+        if show_locations {
+            egui::ScrollArea::vertical()
+                .max_height(104.0)
+                .show(ui, |ui| {
+                    if self.roots.is_empty() {
+                        super::views::hint_label(
+                            ui,
+                            "还没有扫描位置；添加后即可搜索其中的文件。",
+                            true,
+                        );
+                    }
+                    for root in self.roots.clone() {
+                        let mut enabled = root.enabled;
+                        ui.horizontal(|ui| {
+                            let toggle = ui.add_enabled(
+                                !self.backend_down,
+                                egui::Checkbox::new(&mut enabled, ""),
+                            );
+                            if toggle.changed() && enabled != root.enabled {
+                                toggle_root = Some((root.id, enabled));
                             }
-                            super::views::hint_label(ui, &self.root_status_line(&root), true);
-                            for status in self
-                                .root_statuses
-                                .iter()
-                                .filter(|status| status.id == root.id)
-                                .flat_map(crate::source_status_details)
+                            ui.vertical(|ui| {
+                                let label = if root.label.is_empty() {
+                                    &root.path
+                                } else {
+                                    &root.label
+                                };
+                                ui.label(label);
+                                if !root.label.is_empty() {
+                                    super::views::hint_label(ui, &root.path, true);
+                                }
+                                super::views::hint_label(ui, &self.root_status_line(&root), true);
+                                for status in self
+                                    .root_statuses
+                                    .iter()
+                                    .filter(|status| status.id == root.id)
+                                    .flat_map(crate::source_status_details)
+                                {
+                                    super::views::hint_label(ui, &status, true);
+                                }
+                            });
+                            if self.confirm_remove == Some(root.id) {
+                                if ui.small_button("确认移除").clicked() {
+                                    remove_root = Some(root.id);
+                                    self.confirm_remove = None;
+                                }
+                                if ui.small_button("取消").clicked() {
+                                    self.confirm_remove = None;
+                                }
+                            } else if ui
+                                .add_enabled(!self.backend_down, egui::Button::new("移除"))
+                                .clicked()
                             {
-                                super::views::hint_label(ui, &status, true);
+                                self.confirm_remove = Some(root.id);
                             }
                         });
-                        if self.confirm_remove == Some(root.id) {
-                            if ui.small_button("确认移除").clicked() {
-                                remove_root = Some(root.id);
-                                self.confirm_remove = None;
-                            }
-                            if ui.small_button("取消").clicked() {
-                                self.confirm_remove = None;
-                            }
-                        } else if ui
-                            .add_enabled(!self.backend_down, egui::Button::new("移除"))
-                            .clicked()
-                        {
-                            self.confirm_remove = Some(root.id);
-                        }
-                    });
+                    }
+                });
+            if !super::picker::Picker::supported() {
+                super::views::hint_label(ui, "此平台暂无系统目录选择器，可直接粘贴路径。", true);
+            }
+            if self.picker_note_for == Some(super::picker::Purpose::ScanRoot)
+                && !self.picker_note.is_empty()
+            {
+                super::views::hint_label(ui, &self.picker_note, true);
+            }
+            ui.horizontal(|ui| {
+                let edit = egui::TextEdit::singleline(&mut self.scan_root_input)
+                    .hint_text("E:\\path\\to\\folder")
+                    .desired_width(340.0);
+                let response = ui.add_enabled(!self.backend_down, edit);
+                let submit =
+                    response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                if ui
+                    .add_enabled(!self.backend_down, egui::Button::new("添加"))
+                    .clicked()
+                    || submit
+                {
+                    add_root = true;
+                }
+                if ui
+                    .add_enabled(
+                        !self.backend_down && !self.pick_busy,
+                        egui::Button::new(super::PICK_BUTTON),
+                    )
+                    .clicked()
+                {
+                    pick_root = true;
+                }
+                if ui
+                    .add_enabled(!self.backend_down, egui::Button::new("全面重扫"))
+                    .clicked()
+                {
+                    rescan = true;
                 }
             });
-        ui.horizontal(|ui| {
-            let edit = egui::TextEdit::singleline(&mut self.scan_root_input)
-                .hint_text("E:\\path\\to\\folder")
-                .desired_width(340.0);
-            let response = ui.add_enabled(!self.backend_down, edit);
-            let submit =
-                response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-            if ui
-                .add_enabled(!self.backend_down, egui::Button::new("添加"))
-                .clicked()
-                || submit
-            {
-                add_root = true;
-            }
-            if ui
-                .add_enabled(
-                    !self.backend_down && !self.pick_busy,
-                    egui::Button::new(super::PICK_BUTTON),
-                )
-                .clicked()
-            {
-                pick_root = true;
-            }
-            if ui
-                .add_enabled(!self.backend_down, egui::Button::new("全面重扫"))
-                .clicked()
-            {
-                rescan = true;
-            }
-        });
-        ui.horizontal(|ui| {
-            let action = if self.index_paused {
-                IndexAction::Resume
-            } else {
-                IndexAction::Pause
-            };
-            let label = if self.index_paused {
-                "恢复索引"
-            } else {
-                "暂停索引"
-            };
-            if ui
-                .add_enabled(!self.backend_down, egui::Button::new(label))
-                .clicked()
-            {
-                index_control = Some(action);
-            }
-        });
-        if !super::picker::Picker::supported() {
-            super::views::hint_label(ui, "此平台暂无系统目录选择器，可直接粘贴路径。", true);
         }
-        if self.picker_note_for == Some(super::picker::Purpose::ScanRoot)
-            && !self.picker_note.is_empty()
-        {
-            super::views::hint_label(ui, &self.picker_note, true);
-        }
-        ui.separator();
-        if ui
-            .checkbox(&mut self.draft.hide_offline_roots, "隐藏离线来源结果")
-            .changed()
-        {
-            self.post_cmd(Cmd::SetHideOffline(self.draft.hide_offline_roots));
-        }
-        super::views::hint_label(
-            ui,
-            "搜索时隐藏来自离线来源的结果；不改变后台索引内容。",
-            true,
-        );
-        ui.separator();
-        if ui
-            .add_enabled(
-                !self.backend_down,
-                egui::Checkbox::new(&mut self.draft.index_hidden_files, "索引隐藏文件"),
-            )
-            .changed()
-        {
-            self.post_cmd(Cmd::IndexControl(IndexAction::SetIncludeHidden(
-                self.draft.index_hidden_files,
-            )));
-        }
-        super::views::hint_label(
-            ui,
-            if self.backend_down {
-                "后台未连接，开关尚未应用"
-            } else if self.draft.index_hidden_files == self.backend_include_hidden {
-                "当前已生效"
-            } else {
-                "正在应用并重新校准…"
-            },
-            true,
-        );
-        ui.separator();
-        ui.label("索引性能模式");
-        let mode_options = [
-            (ps_ipc::IndexMode::Auto, "自适应"),
-            (ps_ipc::IndexMode::Quiet, "安静"),
-            (ps_ipc::IndexMode::Fast, "快速索引"),
-        ];
-        let mut mode_change: Option<ps_ipc::IndexMode> = None;
-        for (mode, label) in mode_options {
-            let selected = self.draft.index_mode == mode;
-            let text = if selected {
-                egui::RichText::new(label).strong()
-            } else {
-                egui::RichText::new(label).weak()
-            };
+        if show_performance {
+            ui.separator();
+            ui.horizontal(|ui| {
+                let action = if self.index_paused {
+                    IndexAction::Resume
+                } else {
+                    IndexAction::Pause
+                };
+                let label = if self.index_paused {
+                    "恢复索引"
+                } else {
+                    "暂停索引"
+                };
+                if ui
+                    .add_enabled(!self.backend_down, egui::Button::new(label))
+                    .clicked()
+                {
+                    index_control = Some(action);
+                }
+            });
+            if ui
+                .checkbox(&mut self.draft.hide_offline_roots, "隐藏离线来源结果")
+                .changed()
+            {
+                self.post_cmd(Cmd::SetHideOffline(self.draft.hide_offline_roots));
+            }
+            super::views::hint_label(
+                ui,
+                "搜索时隐藏来自离线来源的结果；不改变后台索引内容。",
+                true,
+            );
+            ui.separator();
             if ui
                 .add_enabled(
-                    !self.backend_down && self.governor_mode_supported,
-                    egui::Button::new(text).corner_radius(egui::CornerRadius::same(8)),
+                    !self.backend_down,
+                    egui::Checkbox::new(&mut self.draft.index_hidden_files, "索引隐藏文件"),
                 )
-                .clicked()
-                && !selected
+                .changed()
             {
-                self.draft.index_mode = mode;
-                mode_change = Some(mode);
+                self.post_cmd(Cmd::IndexControl(IndexAction::SetIncludeHidden(
+                    self.draft.index_hidden_files,
+                )));
             }
+            super::views::hint_label(
+                ui,
+                if self.backend_down {
+                    "后台未连接，开关尚未应用"
+                } else if self.draft.index_hidden_files == self.backend_include_hidden {
+                    "当前已生效"
+                } else {
+                    "正在应用并重新校准…"
+                },
+                true,
+            );
+            ui.separator();
+            ui.label("索引性能模式");
+            let mode_options = [
+                (ps_ipc::IndexMode::Auto, "自适应"),
+                (ps_ipc::IndexMode::Quiet, "安静"),
+                (ps_ipc::IndexMode::Fast, "快速索引"),
+            ];
+            let mut mode_change: Option<ps_ipc::IndexMode> = None;
+            for (mode, label) in mode_options {
+                let selected = self.draft.index_mode == mode;
+                let text = if selected {
+                    egui::RichText::new(label).strong()
+                } else {
+                    egui::RichText::new(label).weak()
+                };
+                if ui
+                    .add_enabled(
+                        !self.backend_down && self.governor_mode_supported,
+                        egui::Button::new(text).corner_radius(egui::CornerRadius::same(8)),
+                    )
+                    .clicked()
+                    && !selected
+                {
+                    self.draft.index_mode = mode;
+                    mode_change = Some(mode);
+                }
+            }
+            if let Some(mode) = mode_change {
+                self.post_cmd(Cmd::IndexControl(IndexAction::SetIndexMode(mode)));
+            }
+            super::views::hint_label(
+                ui,
+                if self.backend_down {
+                    "后台未连接，模式尚未应用"
+                } else if !self.governor_mode_supported {
+                    "当前后台不支持模式切换"
+                } else if self.draft.index_mode == self.backend_index_mode {
+                    "当前已生效"
+                } else {
+                    "正在应用…"
+                },
+                true,
+            );
+            let (battery_line, fullscreen_line) =
+                resource_guard_lines(self.on_battery, self.user_uninterruptible);
+            super::views::hint_label(ui, battery_line, false);
+            super::views::hint_label(ui, fullscreen_line, false);
+            ui.separator();
         }
-        if let Some(mode) = mode_change {
-            self.post_cmd(Cmd::IndexControl(IndexAction::SetIndexMode(mode)));
-        }
-        super::views::hint_label(
-            ui,
-            if self.backend_down {
-                "后台未连接，模式尚未应用"
-            } else if !self.governor_mode_supported {
-                "当前后台不支持模式切换"
-            } else if self.draft.index_mode == self.backend_index_mode {
-                "当前已生效"
-            } else {
-                "正在应用…"
-            },
-            true,
-        );
-        let (battery_line, fullscreen_line) =
-            resource_guard_lines(self.on_battery, self.user_uninterruptible);
-        super::views::hint_label(ui, battery_line, false);
-        super::views::hint_label(ui, fullscreen_line, false);
-        ui.separator();
 
         if add_root {
             let root = self.scan_root_input.trim().to_owned();
@@ -1534,6 +1658,46 @@ impl Panel {
         }
         if let Some(action) = index_control {
             self.post_cmd(Cmd::IndexControl(action));
+        }
+    }
+}
+
+#[cfg(test)]
+mod settings_tab_tests {
+    use super::*;
+
+    #[test]
+    fn settings_tabs_have_the_fixed_group_order() {
+        assert_eq!(
+            SettingsTab::ALL,
+            [
+                SettingsTab::General,
+                SettingsTab::Locations,
+                SettingsTab::Search,
+                SettingsTab::Performance,
+                SettingsTab::Shortcuts,
+                SettingsTab::Terminal,
+                SettingsTab::Appearance,
+                SettingsTab::Privacy,
+                SettingsTab::Advanced,
+                SettingsTab::Diagnostics,
+            ]
+        );
+        assert_eq!(SettingsTab::default(), SettingsTab::General);
+        let labels = [
+            "常规",
+            "位置",
+            "搜索",
+            "性能",
+            "快捷键",
+            "终端",
+            "外观",
+            "隐私",
+            "高级",
+            "诊断",
+        ];
+        for (tab, label) in SettingsTab::ALL.iter().zip(labels) {
+            assert_eq!(tab.label(), label);
         }
     }
 }

@@ -18,8 +18,6 @@ pub enum Language {
 pub enum Text {
     Save,
     Cancel,
-    PrivacyTitle,
-    PrivacySubtitle,
     Language,
     LanguageHint,
     LanguageSystem,
@@ -115,10 +113,6 @@ pub const fn text(language: Language, key: Text) -> &'static str {
         (Language::En, Text::Save) => "Save",
         (Language::Zh, Text::Cancel) => "取消",
         (Language::En, Text::Cancel) => "Cancel",
-        (Language::Zh, Text::PrivacyTitle) => "隐私与外观",
-        (Language::En, Text::PrivacyTitle) => "Privacy & Appearance",
-        (Language::Zh, Text::PrivacySubtitle) => "控制本地痕迹和整体主题",
-        (Language::En, Text::PrivacySubtitle) => "Control local traces and the overall theme",
         (Language::Zh, Text::Language) => "界面语言",
         (Language::En, Text::Language) => "Interface language",
         (Language::Zh, Text::LanguageHint) => {
@@ -266,8 +260,6 @@ mod tests {
         let keys = [
             Text::Save,
             Text::Cancel,
-            Text::PrivacyTitle,
-            Text::PrivacySubtitle,
             Text::Language,
             Text::LanguageHint,
             Text::LanguageSystem,
