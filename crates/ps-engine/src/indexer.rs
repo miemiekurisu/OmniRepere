@@ -1298,7 +1298,8 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let Some(FileStat::File { size, mtime_ms }) = stat_file(path) else {
-            return Ok(()); // vanished between enqueue and drain: nothing to do
+            self.mark_needs_reconcile();
+            return Ok(()); // vanished between enqueue and drain: defer to truth
         };
         let object_id = path_object_id(path);
         let old = self
@@ -1330,7 +1331,8 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let Some(FileStat::File { .. }) = stat_file(path) else {
-            return Ok(()); // vanished between enqueue and drain: nothing to do
+            self.mark_needs_reconcile();
+            return Ok(()); // vanished between enqueue and drain: defer to truth
         };
         let object_id = path_object_id(path);
         let ext = path_extension(path);
@@ -9145,6 +9147,31 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
 
     // ---- B6 boundary / fault injections for the keyframe lane and the
     // shared completion tail (AGENTS §11 rare-OS-error boundary). ----
+
+    #[test]
+    fn heavy_missing_path_requests_reconcile() {
+        let root = tmp_dir("heavy-missing", "root");
+        let indexer = make_indexer("heavy-missing", &root);
+        let ghost = root.join("ghost.jpg");
+
+        assert!(!indexer.needs_reconcile());
+        indexer.force_rescan(&ghost).expect("missing file stays Ok");
+        assert!(
+            indexer.needs_reconcile(),
+            "a vanished photo job must request truth recovery"
+        );
+
+        let video_root = tmp_dir("heavy-missing-video", "root");
+        let indexer = make_indexer("heavy-missing-video", &video_root);
+        let ghost_video = video_root.join("ghost.mp4");
+        indexer
+            .video_heavy_rescan(&ghost_video)
+            .expect("missing video stays Ok");
+        assert!(
+            indexer.needs_reconcile(),
+            "a vanished video job must request truth recovery"
+        );
+    }
 
     #[test]
     fn video_heavy_rescan_boundary_returns_ok_without_artifacts() {
