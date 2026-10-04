@@ -15,6 +15,7 @@ pub enum ActionId {
     CopyFile,
     Buffer,
     Favorite,
+    Tag,
     Collection,
     Similar,
     SearchFolder,
@@ -37,6 +38,7 @@ impl ActionId {
             Self::CopyFile => "复制文件",
             Self::Buffer => "加入 / 移除缓冲",
             Self::Favorite => "固定 / 取消固定",
+            Self::Tag => "添加 / 移除标签",
             Self::Collection => "加入收藏",
             Self::Similar => "查找相似",
             Self::SearchFolder => "搜索所在目录",
@@ -109,6 +111,7 @@ pub fn rows(kind: &str, has_evidence: bool, has_mtime: bool, windows: bool) -> V
         ActionId::CopyFile,
         ActionId::Buffer,
         ActionId::Favorite,
+        ActionId::Tag,
         ActionId::Collection,
         ActionId::Similar,
         ActionId::SearchFolder,
@@ -193,7 +196,7 @@ mod tests {
             all.last().copied().map(ActionRow::label),
             Some("排除此路径")
         );
-        assert_eq!(all.len(), 16);
+        assert_eq!(all.len(), 17);
     }
 
     #[test]

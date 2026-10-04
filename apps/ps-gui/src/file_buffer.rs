@@ -101,6 +101,59 @@ impl FileBuffer {
         Ok(changed)
     }
 
+    pub fn tag_object(
+        &mut self,
+        object_id: u64,
+        raw_tag: &str,
+    ) -> Result<bool, FileBufferTagError> {
+        let tag = normalize_tag(raw_tag)?;
+        let Some(item) = self
+            .items
+            .iter_mut()
+            .find(|item| item.object_id == object_id)
+        else {
+            return Ok(false);
+        };
+        if !item.tags.iter().any(|existing| existing == &tag)
+            && item.tags.len() >= MAX_TAGS_PER_ITEM
+        {
+            return Err(FileBufferTagError::TooManyTags);
+        }
+        if item.tags.iter().any(|existing| existing == &tag) {
+            return Ok(false);
+        }
+        item.tags.push(tag);
+        Ok(true)
+    }
+
+    pub fn remove_tag_object(
+        &mut self,
+        object_id: u64,
+        raw_tag: &str,
+    ) -> Result<bool, FileBufferTagError> {
+        let tag = normalize_tag(raw_tag)?;
+        let Some(item) = self
+            .items
+            .iter_mut()
+            .find(|item| item.object_id == object_id)
+        else {
+            return Ok(false);
+        };
+        let before = item.tags.len();
+        item.tags.retain(|existing| existing != &tag);
+        Ok(before != item.tags.len())
+    }
+
+    pub fn tags_for_object(&self, object_id: u64) -> Option<&[String]> {
+        Some(
+            self.items
+                .iter()
+                .find(|item| item.object_id == object_id)?
+                .tags
+                .as_slice(),
+        )
+    }
+
     pub fn clear_tags(&mut self) -> usize {
         let mut changed = 0usize;
         for item in &mut self.items {
@@ -633,6 +686,26 @@ mod tests {
         assert_eq!(
             buffer.tag_all(&over).unwrap_err(),
             FileBufferTagError::TooLong
+        );
+    }
+
+    #[test]
+    fn single_object_tagging_is_bounded_and_reports_unchanged() {
+        let mut buffer = FileBuffer::default();
+        buffer.toggle(1, "a".into(), "D:/a".into()).unwrap();
+        assert!(!buffer.tag_object(2, "work").unwrap());
+        assert!(buffer.tag_object(1, "  work  ").unwrap());
+        assert!(!buffer.tag_object(1, "work").unwrap());
+        assert_eq!(buffer.tags_for_object(1), Some(&["work".to_owned()][..]));
+        assert!(buffer.remove_tag_object(1, " work ").unwrap());
+        assert!(!buffer.remove_tag_object(1, "work").unwrap());
+
+        for index in 0..MAX_TAGS_PER_ITEM {
+            buffer.tag_object(1, &index.to_string()).unwrap();
+        }
+        assert_eq!(
+            buffer.tag_object(1, "one-too-many"),
+            Err(FileBufferTagError::TooManyTags)
         );
     }
 

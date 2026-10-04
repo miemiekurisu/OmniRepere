@@ -798,6 +798,8 @@ struct App {
     action_panel: bool,
     action_panel_state: action_panel::PanelState,
     quick_look: bool,
+    tag_prompt: bool,
+    tag_prompt_draft: String,
     add_root_input: String,
     /// SS26 native folder picker (Settings -> scan roots / exclude dirs).
     folder_picker: picker::Picker,
@@ -2544,6 +2546,8 @@ impl App {
             action_panel: false,
             action_panel_state: action_panel::PanelState::default(),
             quick_look: false,
+            tag_prompt: false,
+            tag_prompt_draft: String::new(),
             add_root_input: String::new(),
             folder_picker: picker::Picker::new(),
             picker_note: String::new(),
@@ -4500,6 +4504,130 @@ impl App {
             Err(error) => {
                 self.error_line = Some(error.to_string());
             }
+        }
+    }
+
+    fn open_tag_prompt(&mut self) {
+        let Some(hit) = self.selected_hit().cloned() else {
+            self.error_line = Some("没有选中的结果，先用 ↑↓ 或点击选择一行".to_owned());
+            return;
+        };
+        if !self
+            .file_buffer
+            .items()
+            .iter()
+            .any(|item| item.object_id == hit.object_id)
+        {
+            if let Err(error) =
+                self.file_buffer
+                    .toggle(hit.object_id, hit.name.clone(), hit.path.clone())
+            {
+                self.error_line = Some(error.to_string());
+                return;
+            }
+            self.persist_file_buffer();
+        }
+        self.action_panel = false;
+        self.quick_look = false;
+        self.tag_prompt = true;
+        self.tag_prompt_draft.clear();
+    }
+
+    fn apply_selected_tag(&mut self, add: bool) {
+        let Some(hit) = self.selected_hit().cloned() else {
+            self.tag_prompt = false;
+            return;
+        };
+        let tag = self.tag_prompt_draft.clone();
+        let changed = if add {
+            self.file_buffer.tag_object(hit.object_id, &tag)
+        } else {
+            self.file_buffer.remove_tag_object(hit.object_id, &tag)
+        };
+        match changed {
+            Ok(false) => {
+                self.status_text = if add {
+                    "该项已带有此标签".to_owned()
+                } else {
+                    "该项没有此标签".to_owned()
+                };
+            }
+            Ok(true) => {
+                self.persist_file_buffer();
+                self.status_text = if add {
+                    format!("已添加标签: {tag}")
+                } else {
+                    format!("已移除标签: {tag}")
+                };
+            }
+            Err(error) => {
+                self.error_line = Some(error.to_string());
+                return;
+            }
+        }
+        self.tag_prompt = false;
+        self.tag_prompt_draft.clear();
+    }
+
+    fn render_tag_prompt(&mut self, ctx: &egui::Context) {
+        let Some(hit) = self.selected_hit().cloned() else {
+            self.tag_prompt = false;
+            return;
+        };
+        let mut add_tag = false;
+        let mut remove_tag = false;
+        let mut close = false;
+        egui::Window::new("标签")
+            .id(egui::Id::new("file-tag"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new(&hit.name).strong());
+                let tags = self
+                    .file_buffer
+                    .tags_for_object(hit.object_id)
+                    .unwrap_or(&[])
+                    .join("  ");
+                if tags.is_empty() {
+                    ui.label(
+                        egui::RichText::new("暂无标签")
+                            .size(11.0)
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                } else {
+                    ui.label(tags);
+                }
+                let mut draft = self.tag_prompt_draft.clone();
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut draft)
+                        .hint_text("输入标签…")
+                        .desired_width(260.0)
+                        .char_limit(file_buffer::MAX_TAG_CHARS),
+                );
+                if draft != self.tag_prompt_draft {
+                    self.tag_prompt_draft = draft;
+                }
+                response.request_focus();
+                if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+                {
+                    add_tag = true;
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    add_tag |= ui.button("添加").clicked();
+                    remove_tag |= ui.button("移除").clicked();
+                    close |= ui.button("关闭").clicked();
+                });
+            });
+        if close {
+            self.tag_prompt = false;
+            self.tag_prompt_draft.clear();
+        }
+        if remove_tag && !add_tag {
+            self.apply_selected_tag(false);
+        } else if add_tag {
+            self.apply_selected_tag(true);
         }
     }
 
@@ -9866,6 +9994,9 @@ impl App {
         if self.action_panel {
             self.render_action_panel(ctx);
         }
+        if self.tag_prompt {
+            self.render_tag_prompt(ctx);
+        }
         if self.quick_look {
             self.render_quick_look(ctx);
         }
@@ -10853,6 +10984,7 @@ impl App {
             }
             action_panel::ActionId::Buffer => self.toggle_selected_file_buffer(),
             action_panel::ActionId::Favorite => self.toggle_favorite_selected(),
+            action_panel::ActionId::Tag => self.open_tag_prompt(),
             action_panel::ActionId::Collection => {
                 self.inspector_tab = InspectorTab::Preview;
                 self.refresh_collections();
