@@ -10174,6 +10174,14 @@ impl App {
                         });
                     });
                     ui.add_space(4.0);
+                    let builder_chips = self.query_builder.chips();
+                    if !builder_chips.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            for chip in &builder_chips {
+                                views::chip(ui, chip, true, 24.0);
+                            }
+                        });
+                    }
                     for field in query_builder::Field::ALL {
                         let index = self
                             .query_builder

@@ -100,6 +100,16 @@ impl Builder {
         }
     }
 
+    /// Live chip labels for enabled non-empty drafts. Applying remains
+    /// explicit so typing never starts a query before the user asks.
+    pub fn chips(&self) -> Vec<String> {
+        self.conditions
+            .iter()
+            .filter(|condition| condition.enabled && !condition.value.trim().is_empty())
+            .map(|condition| format!("{}: {}", condition.field.label(), condition.value.trim()))
+            .collect()
+    }
+
     /// Writes supported conditions into the single query model. The returned
     /// text is the name lane only; callers combine it with the user's own
     /// query draft so Builder never replaces unrelated words.
@@ -200,6 +210,16 @@ mod tests {
         assert!(condition.value.len() <= ps_ipc::messages::MAX_QUERY_LEN);
         assert!(condition.value.ends_with('界'));
         assert!(condition.value.ends_with('界'));
+    }
+
+    #[test]
+    fn chips_show_enabled_non_empty_rows_live() {
+        let mut builder = Builder::default();
+        builder.ensure(Field::Name).value = " report ".to_owned();
+        builder.ensure(Field::Size).value = "0".to_owned();
+        builder.ensure(Field::Path).value = "D:/Work".to_owned();
+        builder.conditions[2].enabled = false;
+        assert_eq!(builder.chips(), ["名称: report", "大小: 0"]);
     }
 
     #[test]
