@@ -3,9 +3,9 @@
 //! Windows uses the Win32 `RegisterHotKey` fast path: a dedicated thread
 //! owns a message-only window and a `GetMessageW` pump; `WM_HOTKEY`
 //! forwards to a caller-provided **bounded** channel (§36 — full queue ⇒
-//! drop the redundant summon, never block the pump). Other platforms are an
-//! explicit `UnsupportedPlatform` stub so `ps-gui` keeps building
-//! everywhere; macOS/X11/portal adapters are roadmap (doc §7.4).
+//! drop the redundant summon, never block the pump). Other platforms use
+//! `global-hotkey`, with the parsed portable key domain mapped to physical
+//! key codes (doc §7.4).
 //!
 //! A global hotkey deliberately requires at least one modifier
 //! (`alt+2` default, overridable via `PS_GUI_HOTKEY`): a bare key
@@ -76,7 +76,9 @@ impl ModMask {
     }
 }
 
-/// Parsed hotkey spec: a Win32 virtual-key code plus a modifier set.
+/// Parsed hotkey spec: a Win32 virtual-key code plus a modifier set. The
+/// Windows representation is retained because it is also the parser's
+/// portable key domain; non-Windows adapters map it to physical key codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HotkeySpec {
     pub(crate) vk: u16,
@@ -142,16 +144,11 @@ impl fmt::Display for HotkeySpec {
 pub enum HotkeyError {
     /// Malformed spec; the message is self-describing.
     Parse(String),
-    /// No global-hotkey adapter exists for this platform yet.
-    #[cfg(not(windows))]
-    UnsupportedPlatform,
-    #[cfg(windows)]
     /// A Win32 call failed; `code` is the raw Windows error when available.
     Register {
         api: &'static str,
         code: Option<i32>,
     },
-    #[cfg(windows)]
     /// The pump thread could not be spawned or died before reporting.
     Thread(String),
 }
@@ -160,16 +157,10 @@ impl fmt::Display for HotkeyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             HotkeyError::Parse(msg) => write!(f, "invalid hotkey spec: {msg}"),
-            #[cfg(not(windows))]
-            HotkeyError::UnsupportedPlatform => {
-                write!(f, "global hotkey unsupported on this platform")
-            }
-            #[cfg(windows)]
             HotkeyError::Register { api, code } => match code {
-                Some(code) => write!(f, "{api} failed: windows error {code}"),
+                Some(code) => write!(f, "{api} failed: error {code}"),
                 None => write!(f, "{api} failed"),
             },
-            #[cfg(windows)]
             HotkeyError::Thread(msg) => write!(f, "hotkey worker: {msg}"),
         }
     }
@@ -316,15 +307,20 @@ fn default_spec_unchecked() -> HotkeySpec {
     HotkeySpec::parse(DEFAULT_HOTKEY).expect("default hotkey must parse")
 }
 
+/// Compares a saved canonical (or user-edited) chord with the incoming spec.
+pub(crate) fn same_spec(saved: &str, next: &HotkeySpec) -> bool {
+    HotkeySpec::parse(saved).is_ok_and(|saved| saved == *next)
+}
+
 /// Live global hotkey. Registration degrades gracefully on any failure (the
 /// caller keeps the tray as the summon surface, never crashes).
 pub struct GlobalHotkey {
     #[cfg(windows)]
     inner: windows_impl::HotkeyHandle,
+    #[cfg(not(windows))]
+    inner: global_impl::HotkeyHandle,
     #[cfg(windows)]
     join: Option<std::thread::JoinHandle<()>>,
-    #[cfg(not(windows))]
-    _private: (),
 }
 
 impl GlobalHotkey {
@@ -353,10 +349,11 @@ fn register_impl(
 
 #[cfg(not(windows))]
 fn register_impl(
-    _spec: HotkeySpec,
-    _on_press: std::sync::mpsc::SyncSender<()>,
+    spec: HotkeySpec,
+    on_press: std::sync::mpsc::SyncSender<()>,
 ) -> Result<GlobalHotkey, HotkeyError> {
-    Err(HotkeyError::UnsupportedPlatform)
+    let inner = global_impl::register(spec, on_press)?;
+    Ok(GlobalHotkey { inner })
 }
 
 impl Drop for GlobalHotkey {
@@ -368,6 +365,196 @@ impl Drop for GlobalHotkey {
             windows_impl::shutdown(&self.inner);
             if let Some(join) = self.join.take() {
                 let _ = join.join();
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod global_impl {
+    use std::sync::{Mutex, OnceLock};
+
+    use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+    use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+
+    use super::{HotkeyError, HotkeySpec};
+
+    /// One mutable event sink. The crate has one process-wide event handler;
+    /// keeping registration state here prevents an old hotkey's Drop from
+    /// stealing events destined for a just-registered replacement.
+    struct ActiveState {
+        generation: u64,
+        active: Option<ActiveRegistration>,
+    }
+
+    struct ActiveRegistration {
+        id: u32,
+        sender: std::sync::mpsc::SyncSender<()>,
+    }
+
+    fn active_state() -> &'static Mutex<ActiveState> {
+        static ACTIVE: OnceLock<Mutex<ActiveState>> = OnceLock::new();
+        ACTIVE.get_or_init(|| {
+            Mutex::new(ActiveState {
+                generation: 0,
+                active: None,
+            })
+        })
+    }
+
+    pub struct HotkeyHandle {
+        manager: GlobalHotKeyManager,
+        hotkey: HotKey,
+        generation: u64,
+    }
+
+    pub fn register(
+        spec: HotkeySpec,
+        on_press: std::sync::mpsc::SyncSender<()>,
+    ) -> Result<HotkeyHandle, HotkeyError> {
+        let hotkey = external_hotkey(spec)?;
+        install_event_handler();
+        let state = active_state();
+        let mut guard = state
+            .lock()
+            .map_err(|_| HotkeyError::Thread("global hotkey state poisoned".to_owned()))?;
+        guard.generation = guard
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| HotkeyError::Thread("global hotkey generation overflow".to_owned()))?;
+        let generation = guard.generation;
+        guard.active = Some(ActiveRegistration {
+            id: hotkey.id(),
+            sender: on_press,
+        });
+
+        let manager = GlobalHotKeyManager::new().map_err(|err| {
+            if let Ok(mut guard) = state.lock()
+                && guard.generation == generation
+            {
+                guard.active = None;
+            }
+            global_error("GlobalHotKeyManager::new")(err)
+        })?;
+        let registered = manager.register(hotkey);
+        if let Err(err) = registered {
+            if let Ok(mut guard) = state.lock()
+                && guard.generation == generation
+            {
+                guard.active = None;
+            }
+            return Err(global_error("GlobalHotKeyManager::register")(err));
+        }
+
+        Ok(HotkeyHandle {
+            manager,
+            hotkey,
+            generation,
+        })
+    }
+
+    fn install_event_handler() {
+        static INSTALLED: OnceLock<()> = OnceLock::new();
+        INSTALLED.get_or_init(|| {
+            let state = active_state();
+            GlobalHotKeyEvent::set_event_handler(Some(move |event| {
+                if event.state() != HotKeyState::Pressed {
+                    return;
+                }
+                let Ok(guard) = state.lock() else {
+                    return;
+                };
+                if let Some(active) = &guard.active
+                    && active.id == event.id()
+                {
+                    let _ = active.sender.try_send(());
+                }
+            }));
+        });
+    }
+
+    fn external_hotkey(spec: HotkeySpec) -> Result<HotKey, HotkeyError> {
+        let mut modifiers = Modifiers::empty();
+        if spec.mods.contains(ModKey::Alt) {
+            modifiers |= Modifiers::ALT;
+        }
+        if spec.mods.contains(ModKey::Control) {
+            modifiers |= Modifiers::CONTROL;
+        }
+        if spec.mods.contains(ModKey::Shift) {
+            modifiers |= Modifiers::SHIFT;
+        }
+        if spec.mods.contains(ModKey::Win) {
+            modifiers |= Modifiers::SUPER;
+        }
+        Ok(HotKey::new(Some(modifiers), key_code(spec.vk)?))
+    }
+
+    fn key_code(vk: u16) -> Result<Code, HotkeyError> {
+        let name = match vk {
+            0x20 => "Space",
+            0x0D => "Enter",
+            0x09 => "Tab",
+            0x1B => "Escape",
+            0x08 => "Backspace",
+            0x2E => "Delete",
+            0x2D => "Insert",
+            0x24 => "Home",
+            0x23 => "End",
+            0x21 => "PageUp",
+            0x22 => "PageDown",
+            0x25 => "ArrowLeft",
+            0x26 => "ArrowUp",
+            0x27 => "ArrowRight",
+            0x28 => "ArrowDown",
+            0xBD => "Minus",
+            0xBB => "Equal",
+            0xDB => "BracketLeft",
+            0xDD => "BracketRight",
+            0xBA => "Semicolon",
+            0xDE => "Quote",
+            0xC0 => "Backquote",
+            0xBC => "Comma",
+            0xBE => "Period",
+            0xBF => "Slash",
+            0xDC => "Backslash",
+            0x30..=0x39 => return code_from_name(&format!("Digit{}", vk - 0x30)),
+            0x41..=0x5A => {
+                return code_from_name(&format!("Key{}", (vk as u8 - b'A' + b'A') as char));
+            }
+            0x70..=0x87 => return code_from_name(&format!("F{}", vk - 0x70 + 1)),
+            _ => return Err(HotkeyError::Thread("unmapped virtual key".into())),
+        };
+        code_from_name(name)
+    }
+
+    fn code_from_name(name: &str) -> Result<Code, HotkeyError> {
+        name.parse::<Code>()
+            .map_err(|_| HotkeyError::Thread(format!("unmapped key code: {name}")))
+    }
+
+    fn global_error(api: &'static str) -> impl Fn(global_hotkey::Error) -> HotkeyError {
+        move |err| {
+            let code = match &err {
+                global_hotkey::Error::OsError(io) => io.raw_os_error(),
+                _ => None,
+            };
+            HotkeyError::Register { api, code }
+        }
+    }
+
+    impl Drop for HotkeyHandle {
+        fn drop(&mut self) {
+            if let Err(err) = self.manager.unregister(self.hotkey) {
+                eprintln!(
+                    "ps-gui: failed to unregister global hotkey {}: {err}",
+                    self.hotkey
+                );
+            }
+            if let Ok(mut guard) = active_state().lock()
+                && guard.generation == self.generation
+            {
+                guard.active = None;
             }
         }
     }
@@ -773,44 +960,47 @@ mod tests {
     }
 
     #[test]
+    fn same_spec_ignores_case_whitespace_and_rejects_invalid_saved_specs() {
+        let next = HotkeySpec::parse("ctrl+alt+f2").unwrap();
+        assert!(same_spec(" CTRL+alt+F2 ", &next));
+        assert!(!same_spec("ctrl+alt+f3", &next));
+        assert!(!same_spec("not a chord", &next));
+    }
+
+    #[test]
     fn error_display_is_explicit() {
         assert!(
             HotkeyError::Parse("boom".into())
                 .to_string()
                 .contains("boom")
         );
-        #[cfg(windows)]
-        {
-            let register = HotkeyError::Register {
-                api: "TestApi",
-                code: Some(5),
-            };
-            assert!(register.to_string().contains("TestApi"));
-            assert!(register.to_string().contains("5"));
-            assert!(
-                HotkeyError::Thread("boom".into())
-                    .to_string()
-                    .contains("boom")
-            );
-        }
-        #[cfg(not(windows))]
-        {
-            assert!(
-                HotkeyError::UnsupportedPlatform
-                    .to_string()
-                    .contains("unsupported")
-            );
-        }
+        let register = HotkeyError::Register {
+            api: "TestApi",
+            code: Some(5),
+        };
+        assert!(register.to_string().contains("TestApi"));
+        assert!(register.to_string().contains("5"));
+        assert!(
+            HotkeyError::Thread("boom".into())
+                .to_string()
+                .contains("boom")
+        );
     }
 
     #[cfg(not(windows))]
     #[test]
-    fn non_windows_register_degrades_to_unsupported() {
-        let (tx, _rx) = std::sync::mpsc::sync_channel(8);
-        let spec = HotkeySpec::parse("ctrl+alt+f24").unwrap();
+    fn non_windows_spec_maps_to_physical_codes() {
+        let spec = HotkeySpec::parse("ctrl+alt+2").unwrap();
+        let hotkey = global_impl::external_hotkey(spec).unwrap();
+        assert_eq!(
+            hotkey.id(),
+            global_impl::external_hotkey(spec).unwrap().id()
+        );
+
+        assert!(global_impl::key_code(b'2').is_ok());
         assert!(matches!(
-            GlobalHotkey::register(spec, tx),
-            Err(HotkeyError::UnsupportedPlatform)
+            global_impl::key_code(0xFFFF),
+            Err(HotkeyError::Thread(message)) if message.contains("unmapped virtual key")
         ));
     }
 }

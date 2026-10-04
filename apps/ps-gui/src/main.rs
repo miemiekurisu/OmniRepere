@@ -6318,6 +6318,14 @@ impl App {
                 return;
             }
         };
+        if hotkey::same_spec(&self.settings.hotkey, &spec) {
+            self.settings_panel
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .set_hotkey_note(format!("已启用 {}", self.settings.hotkey));
+            self.wake_settings_viewport();
+            return;
+        }
         match hotkey::GlobalHotkey::register(spec, self.hotkey_tx.clone()) {
             Ok(next) => {
                 // Dropping the old handle unregisters it; it happens after the

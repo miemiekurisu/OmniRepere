@@ -29,6 +29,10 @@ chrono.workspace = true
 # compiled at all, which is the structural guarantee that the Windows path
 # cannot depend on a surface or swapchain (FRAMEWORK_NOTES.md #26).
 softbuffer.workspace = true
+# macOS and X11 global hotkeys use the maintained Tauri adapter. Windows
+# deliberately keeps its smaller Win32 pump; Wayland intentionally surfaces
+# registration failure instead of pretending X11 hooks are available.
+global-hotkey = "0.8.0"
 
 [target.'cfg(windows)'.dependencies]
 # OLE DoDragDrop drag-out of file results to Explorer/desktop (doc §22).
