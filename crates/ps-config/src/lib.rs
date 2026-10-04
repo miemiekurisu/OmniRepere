@@ -4,6 +4,16 @@ use serde::Deserialize;
 
 pub const DEFAULT_ENDPOINT_NAME: &str = "personal-searchd.sock";
 pub const MAX_ENDPOINT_NAME_LEN: usize = 200;
+/// Ranking bounds keep pathological configs from disabling fusion or
+/// admitting every semantic row. `k=60` remains the v1 default.
+pub const MIN_RRF_K: f64 = 1.0;
+pub const MAX_RRF_K: f64 = 1_000.0;
+pub const MIN_VECTOR_MIN_SIMILARITY: f32 = 0.0;
+pub const MAX_VECTOR_MIN_SIMILARITY: f32 = 1.0;
+pub const MIN_FIELD_BOOST: f64 = 0.0;
+pub const MAX_FIELD_BOOST: f64 = 100.0;
+pub const MIN_FOLD_FETCH_MULTIPLIER: usize = 1;
+pub const MAX_FOLD_FETCH_MULTIPLIER: usize = 8;
 
 /// Index-plane bounds (single source of truth; daemon/CLI map onto these).
 pub const MIN_QUEUE_CAP: usize = 64;
@@ -51,11 +61,12 @@ impl std::fmt::Display for WatchPolicy {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub ipc: IpcConfig,
     pub data: DataConfig,
     pub index: IndexConfig,
+    pub search: SearchConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +119,39 @@ pub struct IndexConfig {
     pub concepts: bool,
 }
 
+/// Query ranking policy (authority doc appendix B.2). The defaults are the
+/// calibrated v1 constants; queryd passes this profile to the engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SearchConfig {
+    /// Reciprocal Rank Fusion rank divisor (doc A.5.2).
+    pub rrf_k: f64,
+    /// Semantic admission floor for normalized BGE similarities.
+    pub vector_min_similarity: f32,
+    /// Object-plane name and path ranking boosts.
+    pub object_name_boost: f64,
+    pub object_path_boost: f64,
+    /// Content-plane name and OCR ranking boosts. Body stays governed by
+    /// the concept lever; a static Body boost would double-apply it.
+    pub content_name_boost: f64,
+    pub content_ocr_boost: f64,
+    /// Fetch-window multiplier used before parent/content folding.
+    pub fold_fetch_multiplier: usize,
+}
+
+impl Default for SearchConfig {
+    fn default() -> Self {
+        Self {
+            rrf_k: 60.0,
+            vector_min_similarity: 0.45,
+            object_name_boost: 5.0,
+            object_path_boost: 2.0,
+            content_name_boost: 1.0,
+            content_ocr_boost: 1.0,
+            fold_fetch_multiplier: 4,
+        }
+    }
+}
+
 impl Default for IndexConfig {
     fn default() -> Self {
         Self {
@@ -137,6 +181,7 @@ impl Default for Config {
                 data_dir: PathBuf::from("data"),
             },
             index: IndexConfig::default(),
+            search: SearchConfig::default(),
         }
     }
 }
@@ -160,6 +205,8 @@ struct FileConfig {
     data: FileData,
     #[serde(default)]
     index: FileIndex,
+    #[serde(default)]
+    search: FileSearch,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -198,6 +245,18 @@ struct FileIndex {
     video_asr_seconds: Option<u64>,
     /// 70A §5.1 concept store ledger writes on/off.
     concepts: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileSearch {
+    rrf_k: Option<f64>,
+    vector_min_similarity: Option<f64>,
+    object_name_boost: Option<f64>,
+    object_path_boost: Option<f64>,
+    content_name_boost: Option<f64>,
+    content_ocr_boost: Option<f64>,
+    fold_fetch_multiplier: Option<u64>,
 }
 
 impl Config {
@@ -240,11 +299,49 @@ impl Config {
             Some(dir) => PathBuf::from(dir),
         };
         let index = Self::parse_index(file.index)?;
+        let search = Self::parse_search(file.search);
         Ok(Self {
             ipc: IpcConfig { endpoint_name },
             data: DataConfig { data_dir },
             index,
+            search,
         })
+    }
+
+    /// Parse + clamp the [search] section. Like index knobs, invalid values
+    /// degrade to bounded defaults instead of preventing daemon startup.
+    #[must_use]
+    fn parse_search(file: FileSearch) -> SearchConfig {
+        let mut cfg = SearchConfig::default();
+        if let Some(rrf_k) = file.rrf_k.filter(|value| value.is_finite()) {
+            cfg.rrf_k = rrf_k.clamp(MIN_RRF_K, MAX_RRF_K);
+        }
+        if let Some(similarity) = file.vector_min_similarity.filter(|value| value.is_finite()) {
+            cfg.vector_min_similarity =
+                (similarity as f32).clamp(MIN_VECTOR_MIN_SIMILARITY, MAX_VECTOR_MIN_SIMILARITY);
+        }
+        if let Some(boost) = file.object_name_boost.filter(|value| value.is_finite()) {
+            cfg.object_name_boost = boost.clamp(MIN_FIELD_BOOST, MAX_FIELD_BOOST);
+        }
+        if let Some(boost) = file.object_path_boost.filter(|value| value.is_finite()) {
+            cfg.object_path_boost = boost.clamp(MIN_FIELD_BOOST, MAX_FIELD_BOOST);
+        }
+        if let Some(boost) = file.content_name_boost.filter(|value| value.is_finite()) {
+            cfg.content_name_boost = boost.clamp(MIN_FIELD_BOOST, MAX_FIELD_BOOST);
+        }
+        if let Some(boost) = file.content_ocr_boost.filter(|value| value.is_finite()) {
+            cfg.content_ocr_boost = boost.clamp(MIN_FIELD_BOOST, MAX_FIELD_BOOST);
+        }
+        let fold_fetch_multiplier = file
+            .fold_fetch_multiplier
+            .unwrap_or(cfg.fold_fetch_multiplier as u64)
+            .clamp(
+                MIN_FOLD_FETCH_MULTIPLIER as u64,
+                MAX_FOLD_FETCH_MULTIPLIER as u64,
+            );
+        cfg.fold_fetch_multiplier =
+            usize::try_from(fold_fetch_multiplier).unwrap_or(cfg.fold_fetch_multiplier);
+        cfg
     }
 
     /// Parse + clamp the [index] section. Values outside bounds are clamped
@@ -339,6 +436,85 @@ mod tests {
             .unwrap();
         assert_eq!(cfg.ipc.endpoint_name, "foo");
         assert_eq!(cfg.data.data_dir, PathBuf::from("D:/idx"));
+    }
+
+    #[test]
+    fn parse_search_defaults_and_overrides() {
+        assert_eq!(defaults().search, SearchConfig::default());
+        let cfg = Config::parse(
+            "[search]\nrrf_k = 20\nvector_min_similarity = 0.6\n\
+             object_name_boost = 8\nobject_path_boost = 3\n\
+             content_name_boost = 2\ncontent_ocr_boost = 1\n\
+             fold_fetch_multiplier = 6\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.search,
+            SearchConfig {
+                rrf_k: 20.0,
+                vector_min_similarity: 0.6,
+                object_name_boost: 8.0,
+                object_path_boost: 3.0,
+                content_name_boost: 2.0,
+                content_ocr_boost: 1.0,
+                fold_fetch_multiplier: 6,
+            }
+        );
+    }
+
+    #[test]
+    fn parse_search_clamps_invalid_extremes() {
+        let below = Config::parse(
+            "[search]\nrrf_k = 0\nvector_min_similarity = -1\n\
+             object_name_boost = -1\nobject_path_boost = -1\n\
+             content_name_boost = -1\ncontent_ocr_boost = -1\n\
+             fold_fetch_multiplier = 0\n",
+        )
+        .unwrap();
+        assert_eq!(below.search.rrf_k, MIN_RRF_K);
+        assert_eq!(
+            below.search.vector_min_similarity,
+            MIN_VECTOR_MIN_SIMILARITY
+        );
+        assert_eq!(below.search.object_name_boost, MIN_FIELD_BOOST);
+        assert_eq!(below.search.object_path_boost, MIN_FIELD_BOOST);
+        assert_eq!(below.search.content_name_boost, MIN_FIELD_BOOST);
+        assert_eq!(below.search.content_ocr_boost, MIN_FIELD_BOOST);
+        assert_eq!(
+            below.search.fold_fetch_multiplier,
+            MIN_FOLD_FETCH_MULTIPLIER
+        );
+        let above = Config::parse(
+            "[search]\nrrf_k = 1001\nvector_min_similarity = 2\n\
+             object_name_boost = 101\nobject_path_boost = 101\n\
+             content_name_boost = 101\ncontent_ocr_boost = 101\n\
+             fold_fetch_multiplier = 9\n",
+        )
+        .unwrap();
+        assert_eq!(above.search.rrf_k, MAX_RRF_K);
+        assert_eq!(
+            above.search.vector_min_similarity,
+            MAX_VECTOR_MIN_SIMILARITY
+        );
+        assert_eq!(above.search.object_name_boost, MAX_FIELD_BOOST);
+        assert_eq!(above.search.object_path_boost, MAX_FIELD_BOOST);
+        assert_eq!(above.search.content_name_boost, MAX_FIELD_BOOST);
+        assert_eq!(above.search.content_ocr_boost, MAX_FIELD_BOOST);
+        assert_eq!(
+            above.search.fold_fetch_multiplier,
+            MAX_FOLD_FETCH_MULTIPLIER
+        );
+    }
+
+    #[test]
+    fn parse_search_replaces_non_finite_values_with_defaults() {
+        let cfg = Config::parse(
+            "[search]\nrrf_k = nan\nvector_min_similarity = nan\n\
+             object_name_boost = nan\nobject_path_boost = nan\n\
+             content_name_boost = nan\ncontent_ocr_boost = nan\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.search, SearchConfig::default());
     }
 
     #[test]

@@ -3983,6 +3983,7 @@ dependencies = [
  "ps-asr",
  "ps-business",
  "ps-concepts",
+ "ps-config",
  "ps-engine-state",
  "ps-exec",
  "ps-fs",

@@ -45,9 +45,13 @@ fn main() -> anyhow::Result<()> {
     // session. Ingest process absent? Dirty-read semantics (ADR-EXEC-002
     // §2): whatever the last commit produced is queryable.
     let engine = Arc::new(
-        Engine::open_query_plane(&config.data.data_dir)
-            .map_err(|e| anyhow::anyhow!("open query plane: {e}"))
-            .context("open query plane")?,
+        Engine::open_query_plane_with_profile(
+            &config.data.data_dir,
+            config.search,
+            std::time::Duration::from_secs(30),
+        )
+        .map_err(|e| anyhow::anyhow!("open query plane: {e}"))
+        .context("open query plane")?,
     );
     info!(
         version = Engine::version(),

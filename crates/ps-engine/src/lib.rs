@@ -811,21 +811,10 @@ pub fn set_ocr_dir_override(dir: PathBuf) -> bool {
 /// Vector-plane wall-clock budget: embed (~5-20ms) + FlatExact scan
 /// (streaming); generous so slow cold caches fail later, not louder.
 const VECTOR_DEADLINE_MS: u64 = 2_000;
-/// Reciprocal Rank Fusion constant (doc 附录 A.5.2): every plane
-/// contributes `1 / (RRF_K + rank)` (rank 1-based). Rank-based and
-/// scale-free, so per-plane BM25/similarity calibration is unnecessary.
-/// `k ≈ 60` per the literature; the value is a single tunable constant.
-const RRF_K: f64 = 60.0;
-
 /// One plane's RRF contribution for a 1-based rank.
-fn rrf_contribution(rank: usize) -> f64 {
-    1.0 / (RRF_K + rank as f64)
+fn rrf_contribution(rrf_k: f64, rank: usize) -> f64 {
+    1.0 / (rrf_k + rank as f64)
 }
-/// Semantic-similarity admission floor. Calibration window from the PoC
-/// corpus: irrelevant-pair baseline ~0.33-0.40, relevant ~0.50+; 0.45
-/// splits them. Batch 3B/3C recall GT corpus must re-calibrate this
-/// constant (user-level: below it, vector rows are noise, not recall).
-const VECTOR_MIN_SIMILARITY: f32 = 0.45;
 /// Floor for the vector-vacuum watermark: at least 64 stale rows before a
 /// small store compacts (~130KB at dim=512).
 const VACUUM_TOMBSTONE_THRESHOLD: usize = 64;
@@ -902,6 +891,7 @@ const fn kind_of(object_id: u64) -> &'static str {
 pub struct Engine {
     started: Instant,
     data_dir: PathBuf,
+    ranking: ps_config::SearchConfig,
     object: Arc<QueryCoordinator<TantivyBackend>>,
     content: Arc<QueryCoordinator<TantivyBackend>>,
     business_path: PathBuf,
@@ -1727,6 +1717,16 @@ type MergedHit = (u64, (f64, String, String, bool, HitEvidence));
 impl Engine {
     /// Opens (creating as needed) the engine planes under `data_dir`.
     pub fn open(data_dir: &Path) -> Result<Self, String> {
+        Self::open_with_profile(data_dir, ps_config::SearchConfig::default())
+    }
+
+    /// Ingest-plane open with an explicit ranking profile. The ingest process
+    /// does not fuse queries today, but both engine planes share one field
+    /// shape so profile semantics stay identical after process splitting.
+    pub fn open_with_profile(
+        data_dir: &Path,
+        ranking: ps_config::SearchConfig,
+    ) -> Result<Self, String> {
         let object_dir = data_dir.join("object-index");
         let content_dir = data_dir.join("content-index");
         let business_dir = data_dir.join("business");
@@ -1865,6 +1865,7 @@ impl Engine {
         let engine = Self {
             started: Instant::now(),
             data_dir: data_dir.to_path_buf(),
+            ranking,
             object,
             content,
             business_path: business_dir.join("business.db"),
@@ -2033,13 +2034,30 @@ impl Engine {
     }
 
     pub fn open_query_plane(data_dir: &Path) -> Result<Self, String> {
-        Self::open_query_plane_with_wait(data_dir, std::time::Duration::from_secs(30))
+        Self::open_query_plane_with_profile(
+            data_dir,
+            ps_config::SearchConfig::default(),
+            std::time::Duration::from_secs(30),
+        )
     }
 
     /// Startup-budget variant (`open_query_plane` is the 30 s daemon
     /// default); tests pass zero to exercise the fallback path directly.
     pub fn open_query_plane_with_wait(
         data_dir: &Path,
+        mirror_budget: std::time::Duration,
+    ) -> Result<Self, String> {
+        Self::open_query_plane_with_profile(
+            data_dir,
+            ps_config::SearchConfig::default(),
+            mirror_budget,
+        )
+    }
+
+    /// Query-mirror open with the daemon's configured ranking profile.
+    pub fn open_query_plane_with_profile(
+        data_dir: &Path,
+        ranking: ps_config::SearchConfig,
         mirror_budget: std::time::Duration,
     ) -> Result<Self, String> {
         let object_dir = data_dir.join("object-index");
@@ -2116,6 +2134,7 @@ impl Engine {
         let engine = Self {
             started: Instant::now(),
             data_dir: data_dir.to_path_buf(),
+            ranking,
             object,
             content,
             business_path: business_dir.join("business.db"),
@@ -2184,6 +2203,12 @@ impl Engine {
             query_cache: query_cache::QueryCache::disabled(),
         };
         Ok(engine)
+    }
+
+    /// B.2 policy profile currently bound to this engine.
+    #[must_use]
+    pub const fn ranking_profile(&self) -> &ps_config::SearchConfig {
+        &self.ranking
     }
 
     /// Resolves BGE model artifacts (env override first, then data_dir/model).
@@ -2658,6 +2683,7 @@ impl Engine {
             truncate_utf8(query, ps_model::MAX_EMBED_TEXT_BYTES / 2)
         );
         let top_k = top_k.min(ps_vectors::MAX_TOP_K);
+        let vector_min_similarity = self.ranking.vector_min_similarity;
         let task = move || -> Result<Vec<ps_vectors::VectorHit>, String> {
             // §38.2: the vector channel draws the same SearchThreadBudget
             // token as the lexical channels; it runs after the lexical
@@ -2674,7 +2700,7 @@ impl Engine {
                 .search(&embedded[0], top_k)
                 .map_err(|e| format!("vector scan: {e}"))?;
             // admission floor: low-similarity rows are model noise
-            hits.retain(|hit| hit.similarity >= VECTOR_MIN_SIMILARITY);
+            hits.retain(|hit| hit.similarity >= vector_min_similarity);
             Ok(hits)
         };
         match ps_search::deadline::run_with_deadline_on(
@@ -3236,16 +3262,16 @@ impl Engine {
         fuzzy: bool,
     ) -> Result<(Vec<MergedHit>, u64), String> {
         let mut object_boosts = HashMap::with_capacity(2);
-        object_boosts.insert(LexicalField::Name, 5.0f64);
-        object_boosts.insert(LexicalField::Path, 2.0f64);
+        object_boosts.insert(LexicalField::Name, self.ranking.object_name_boost);
+        object_boosts.insert(LexicalField::Path, self.ranking.object_path_boost);
         let mut content_boosts = HashMap::with_capacity(2);
-        content_boosts.insert(LexicalField::Name, 1.0f64);
+        content_boosts.insert(LexicalField::Name, self.ranking.content_name_boost);
         // 70A §5.1 (w1): matched ObjectInformation weight folds into the
         // Body field boost; lever/store/no-match all degrade to 1.0.
         content_boosts.insert(LexicalField::Body, self.concept_body_multiplier(query));
         // OCR text is calibrated search text (ADR-MODEL-002): neutral 1.0
         // boost — the concept lever applies to concept aliases only.
-        content_boosts.insert(LexicalField::Ocr, 1.0);
+        content_boosts.insert(LexicalField::Ocr, self.ranking.content_ocr_boost);
         let cancel_for_plane = cancel.map(Arc::clone);
         let object_request = LexicalRequest {
             query: query.to_owned(),
@@ -3341,7 +3367,7 @@ impl Engine {
                 .saturating_add(content_result.hits.len()),
         );
         for (rank, hit) in object_result.hits.iter().enumerate() {
-            let contrib = rrf_contribution(rank + 1);
+            let contrib = rrf_contribution(self.ranking.rrf_k, rank + 1);
             rrf.entry(hit.object_id.0)
                 .and_modify(|row| row.0 += contrib)
                 .or_insert_with(|| (contrib, hit.name.clone(), hit.path.clone()));
@@ -3386,7 +3412,7 @@ impl Engine {
             }
         }
         for (object_id, row) in content_fold {
-            let contrib = rrf_contribution(row.rank);
+            let contrib = rrf_contribution(self.ranking.rrf_k, row.rank);
             rrf.entry(object_id)
                 .and_modify(|row| row.0 += contrib)
                 .or_insert((contrib, row.name, row.path));
@@ -3455,7 +3481,7 @@ impl Engine {
         self.check_cancel(cancel)?;
         if let Some(vector_hits) = self.vector_search(query, top_k) {
             for (rank, hit) in vector_hits.iter().enumerate() {
-                let contrib = rrf_contribution(rank + 1);
+                let contrib = rrf_contribution(self.ranking.rrf_k, rank + 1);
                 match merged.iter_mut().find(|(id, _)| *id == hit.object_id) {
                     Some(existing) => existing.1.0 += contrib,
                     None => {
@@ -3490,7 +3516,7 @@ impl Engine {
         self.check_cancel(cancel)?;
         if let Some(image_hits) = self.clip_image_search(query, top_k) {
             for (rank, hit) in image_hits.iter().enumerate() {
-                let contrib = rrf_contribution(rank + 1);
+                let contrib = rrf_contribution(self.ranking.rrf_k, rank + 1);
                 match merged.iter_mut().find(|(id, _)| *id == hit.object_id) {
                     Some(existing) => existing.1.0 += contrib,
                     None => {
@@ -3847,7 +3873,7 @@ impl Engine {
         // defer for the whole query lifetime (guard is RAII).
         let _fg = enter_foreground_query(&self.policy);
         self.check_cancel(cancel)?;
-        let fetch = Self::fold_fetch_k(top_k);
+        let fetch = self.fold_fetch_k(top_k);
         let (merged, generation) =
             self.lexical_core_filtered(query, fetch, &[], None, cancel, false)?;
         // §37.3 fuzzy is a fallback, nothing else: one extra bounded pass
@@ -3953,13 +3979,13 @@ impl Engine {
                 if options.semantic {
                     return self.search_with_cancel(query, top_k, cancel);
                 }
-                let fetch = Self::fold_fetch_k(top_k);
+                let fetch = self.fold_fetch_k(top_k);
                 let (_merged, hits, generation) =
                     self.lexical_stage(query, fetch, top_k, cancel, options.fuzzy)?;
                 return Ok((generation, hits));
             }
             // Extension-only path: no post-filter, no escalation needed.
-            let fetch = Self::fold_fetch_k(top_k);
+            let fetch = self.fold_fetch_k(top_k);
             let (generation, merged) = self.fetch_lanes(
                 FetchLaneRequest {
                     query,
@@ -3984,7 +4010,7 @@ impl Engine {
         self.check_cancel(cancel)?;
         let allowlist = self.file_filter_allowlist(&plan)?;
         let duplicate_view = self.dup.view();
-        let fetch_target = Self::fold_fetch_k(top_k);
+        let fetch_target = self.fold_fetch_k(top_k);
         let mut depth = (fetch_target.saturating_mul(2).saturating_add(64)).min(ps_ipc::MAX_TOP_K);
         let mut generation = 0;
         let mut passing: Vec<MergedHit> = Vec::new();
@@ -4582,7 +4608,7 @@ impl Engine {
         // §49: same foreground priority as `search` -- the whole stream
         // (lexical first batch + semantic fusion) runs foreground.
         let _fg = enter_foreground_query(&self.policy);
-        let fetch = Self::fold_fetch_k(top_k);
+        let fetch = self.fold_fetch_k(top_k);
         let (merged, lexical_hits, generation) =
             self.lexical_stage(query, fetch, top_k, cancel, true)?;
         let fused_hits = self.semantic_stage(merged, query, fetch, top_k, cancel, true)?;
@@ -4656,7 +4682,7 @@ impl Engine {
         // §49: the whole stream runs foreground, including the part after the
         // first batch, so a background merge can never out-prioritise a query.
         let _fg = enter_foreground_query(&self.policy);
-        let fetch = Self::fold_fetch_k(top_k);
+        let fetch = self.fold_fetch_k(top_k);
         let (merged, lexical_hits, generation) =
             match self.lexical_stage(query, fetch, top_k, cancel, options.fuzzy) {
                 Ok(phase) => phase,
@@ -5403,9 +5429,9 @@ impl Engine {
     }
 
     #[must_use]
-    fn fold_fetch_k(requested: usize) -> usize {
+    fn fold_fetch_k(&self, requested: usize) -> usize {
         requested
-            .saturating_mul(4)
+            .saturating_mul(self.ranking.fold_fetch_multiplier)
             .min(ps_ipc::MAX_TOP_K)
             .max(requested)
     }
@@ -7994,6 +8020,17 @@ mod tests {
         let (generation, hits) = engine.search("斑马", 10).expect("search on cold plane");
         assert!(hits.is_empty(), "cold plane must serve zero hits");
         assert!(generation > 0, "generation must be live");
+        let profile = ps_config::SearchConfig {
+            rrf_k: 12.0,
+            vector_min_similarity: 0.75,
+            fold_fetch_multiplier: 6,
+            ..ps_config::SearchConfig::default()
+        };
+        let engine =
+            Engine::open_query_plane_with_profile(&dir, profile, std::time::Duration::ZERO)
+                .expect("cold open with profile");
+        assert_eq!(engine.ranking_profile(), &profile);
+        assert_eq!(engine.fold_fetch_k(1), 6);
     }
 
     #[test]
@@ -8510,20 +8547,24 @@ mod tests {
                 .fold_content_hits(vec![fold_hit(10, 1.0, "/r/solo.txt")], 0)
                 .is_empty()
         );
-        assert_eq!(Engine::fold_fetch_k(0), 0);
-        assert_eq!(Engine::fold_fetch_k(1), 4);
-        assert_eq!(Engine::fold_fetch_k(ps_ipc::MAX_TOP_K), ps_ipc::MAX_TOP_K);
+        assert_eq!(engine.fold_fetch_k(0), 0);
+        assert_eq!(engine.fold_fetch_k(1), 4);
+        assert_eq!(engine.fold_fetch_k(ps_ipc::MAX_TOP_K), ps_ipc::MAX_TOP_K);
 
         // A.5.2 RRF contribution: strictly decreasing in rank, anchored at
-        // 1/(RRF_K+1) for the top hit, finite for extreme ranks (the
+        // 1/(rrf_k+1) for the top hit, finite for extreme ranks (the
         // fusion loop only ever sees ranks inside the bounded fetch
         // window, but the function must not overflow on any usize).
-        let top = rrf_contribution(1);
-        assert!((top - 1.0 / (RRF_K + 1.0)).abs() < 1e-12, "{top}");
-        assert!(rrf_contribution(2) < top, "decreasing in rank");
-        assert!(rrf_contribution(usize::MAX) > 0.0, "finite at usize::MAX");
+        let rrf_k = ps_config::SearchConfig::default().rrf_k;
+        let top = rrf_contribution(rrf_k, 1);
+        assert!((top - 1.0 / (rrf_k + 1.0)).abs() < 1e-12, "{top}");
+        assert!(rrf_contribution(rrf_k, 2) < top, "decreasing in rank");
         assert!(
-            rrf_contribution(usize::MAX) < 1e-18,
+            rrf_contribution(rrf_k, usize::MAX) > 0.0,
+            "finite at usize::MAX"
+        );
+        assert!(
+            rrf_contribution(rrf_k, usize::MAX) < 1e-18,
             "vanishes far out (usize::MAX ~ 1.8e19)"
         );
         assert_eq!(
