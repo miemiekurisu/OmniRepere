@@ -441,14 +441,13 @@ finding was lost, only relocated.
   - Upstream wish: a per-overlay viewport API that can be positioned and animated without
     each overlay becoming a second OS window with its own focus story.
 
-25. **No per-pixel alpha means two §31.2 numbers are approximated, not implemented.**
-    `softbuffer` presents an opaque XRGB8888 surface through GDI, so the doc's 16 dp outer
-    radius and 18~24 blur shadow cannot be honest: inside an opaque window a shadow is just
-    a dark halo and a corner radius is a lie outside the client area. Current compromise -
-    square window corners, radius applied to the content, 1 px border, no painted shadow.
-    `DWMWA_WINDOW_CORNER_PREFERENCE` would give real rounded corners on Win11 for free, but
-    it is a compositor-policy choice rather than a rendering one, so it waits for an
-    explicit decision.
+25. **Opaque GDI presentation uses the compositor, not painted alpha, for launcher shape.**
+    `softbuffer` presents an opaque XRGB8888 surface through GDI, so an 18~24 painted blur
+    shadow and a corner radius outside the client area cannot be honest. The launcher now
+    asks DWM for a rounded preference and suppresses its border with
+    `DWMWA_WINDOW_CORNER_PREFERENCE` / `DWMWA_BORDER_COLOR`; Windows 11 draws the real
+    rounded surface and Windows 10 rejects the preference, so it keeps the documented square
+    fallback. No fake painted shadow is added.
 
 26. **softbuffer 0.4.8 leaves freshly exposed client pixels unpainted (black band), and winit 0.30
     cannot repair them - replaced on Windows by the in-house GDI painter (`src/painter.rs`).**
@@ -496,7 +495,7 @@ is a black blob" verdict. A full-screen grab is never evidence about ps-gui's ap
 - Windows, macOS, and Linux autostart adapters are implemented; macOS and
   Linux still need target-OS manual verification. Settings reports the adapter
   as unsupported only when the platform adapter itself cannot offer it.
-- Outer radius 16 / shadow blur 18~24: see #25.
+- Windows 10 square launcher corners remain the deliberate fallback; see #25.
 - AGENTS.md §5 100 percent line/region coverage is not yet proven. A 2026-10-02 cargo llvm-cov
   run measured 53.64 percent lines and 61.12 percent functions for all 28 ps-gui source files.
 
