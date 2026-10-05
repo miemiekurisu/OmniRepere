@@ -525,6 +525,16 @@ impl Panel {
         parts.join(" · ")
     }
 
+    fn index_consistency_hint(&self) -> Option<&'static str> {
+        (self
+            .root_statuses
+            .iter()
+            .any(|root| root.enabled && !root.offline && root.needs_reconcile))
+        .then_some(
+            "检测到文件已变动或删除；后台正在校准索引。若长时间未完成，请在“位置”中全面重扫。",
+        )
+    }
+
     fn post_cmd(&self, cmd: Cmd) {
         // Bounded + non-blocking by design: a full queue means the main
         // viewport is already carrying the latest intent (settings UI is
@@ -1556,6 +1566,8 @@ impl Panel {
                 "后台服务未连接；来源操作已暂停，请等待重新连接。",
                 false,
             );
+        } else if let Some(hint) = self.index_consistency_hint() {
+            super::views::hint_label(ui, hint, false);
         }
         if !self.scan_note.is_empty() {
             super::views::hint_label(ui, &self.scan_note, true);
@@ -2046,6 +2058,36 @@ mod tests {
                 "全屏/游戏状态：未知（仍使用自适应治理）"
             )
         );
+    }
+
+    #[test]
+    fn index_consistency_hint_reports_reconcile_only_when_backend_is_up() {
+        let (mut panel, _rx) = panel_and_rx();
+        assert!(panel.index_consistency_hint().is_none());
+
+        panel.root_statuses.push(ps_ipc::RootStatus {
+            id: 1,
+            path: "E:\\one".to_owned(),
+            enabled: true,
+            needs_reconcile: true,
+            indexed_files: 7,
+            watcher_alive: true,
+            permission_denied_skipped: 0,
+            hash_reuses: 0,
+            hash_computes: 0,
+            offline: false,
+            offline_since_ms: 0,
+        });
+        assert!(panel.index_consistency_hint().is_some());
+
+        panel.root_statuses[0].enabled = false;
+        assert!(panel.index_consistency_hint().is_none());
+        panel.root_statuses[0].enabled = true;
+        panel.root_statuses[0].offline = true;
+        assert!(panel.index_consistency_hint().is_none());
+
+        panel.backend_down = true;
+        assert!(panel.index_consistency_hint().is_none());
     }
 
     #[test]
