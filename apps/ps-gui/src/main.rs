@@ -2844,9 +2844,9 @@ impl App {
         // §43.1: remember the last issued query for the next Full Search run.
         let changed = self.window_state.set_last_query(&query);
         self.window_state_dirty |= changed;
-        // Recent history: remember real user queries; harness
-        // runs (smoke_mode) must never pollute the personal history.
-        if !self.smoke_mode && self.recent.record_query(&query) {
+        // Recent history: remember real user queries only when local history
+        // is enabled; harness runs (smoke_mode) must never pollute it.
+        if !self.smoke_mode && self.settings.use_local_history && self.recent.record_query(&query) {
             self.persist_recent();
         }
         note_latency(&LAT_DISPATCH, self.smoke_mode);
@@ -5569,7 +5569,13 @@ impl App {
                 Err(err) => self.error_line = Some(format!("打开失败: {err}")),
             }
         }
-        if Self::record_recent_open(&mut self.recent, opened, path, name) {
+        if Self::record_recent_open(
+            &mut self.recent,
+            opened,
+            self.settings.use_local_history,
+            path,
+            name,
+        ) {
             self.persist_recent();
         }
     }
@@ -5590,7 +5596,13 @@ impl App {
                 Err(err) => self.error_line = Some(format!("打开失败: {err}")),
             }
         }
-        if Self::record_recent_open(&mut self.recent, opened, path, name) {
+        if Self::record_recent_open(
+            &mut self.recent,
+            opened,
+            self.settings.use_local_history,
+            path,
+            name,
+        ) {
             self.persist_recent();
         }
     }
@@ -5598,10 +5610,11 @@ impl App {
     fn record_recent_open(
         recent: &mut recent::RecentStore,
         opened: bool,
+        use_local_history: bool,
         path: &str,
         name: &str,
     ) -> bool {
-        opened && recent.record_file(path, name, "file")
+        opened && use_local_history && recent.record_file(path, name, "file")
     }
 
     fn reveal_target(&mut self, path: &str, name: &str) -> bool {
@@ -11674,6 +11687,7 @@ mod tests {
         assert!(!super::App::record_recent_open(
             &mut recent,
             false,
+            true,
             "D:/deleted/indexed.txt",
             "indexed.txt"
         ));
@@ -11681,10 +11695,24 @@ mod tests {
         assert!(super::App::record_recent_open(
             &mut recent,
             true,
+            true,
             "D:/opened/indexed.txt",
             "indexed.txt"
         ));
         assert_eq!(recent.recent_files.len(), 1);
+    }
+
+    #[test]
+    fn disabled_local_history_is_not_recorded_as_recent() {
+        let mut recent = crate::recent::RecentStore::default();
+        assert!(!super::App::record_recent_open(
+            &mut recent,
+            true,
+            false,
+            "D:/opened/indexed.txt",
+            "indexed.txt"
+        ));
+        assert!(recent.recent_files.is_empty());
     }
 
     /// A resolved known folder is not necessarily there (SS28: users relocate
