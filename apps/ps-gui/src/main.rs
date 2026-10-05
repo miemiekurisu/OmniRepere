@@ -7208,6 +7208,7 @@ impl App {
             egui::vec2(ui.available_width(), launcher::SEARCH_BOX_H),
             egui::Sense::click(),
         );
+        self.record_zone("search", rect);
         let inner = rect;
         // The TextEdit body owns the whole search row so no window/panel fill
         // can show through beside it, even in the dark theme. The magnifier and

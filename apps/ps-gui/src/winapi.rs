@@ -761,6 +761,10 @@ fn wait_results(hwnd: HWND, query: &str) -> bool {
 /// the final character behind (band then read `qeta` for the next scenario).
 /// Bounded by `MAX_CLEAR_POSTS`; returns whether the empty box was confirmed.
 fn clear_search(hwnd: HWND) -> bool {
+    if !focus_search_zone() && band_query(&read_title(hwnd)) != Some("") {
+        println!("PS_GUI_WINAPI_SMOKE CLEAR FAIL: search zone did not focus");
+        return false;
+    }
     // Parity with `type_into`: re-assert window focus before the first key,
     // so a focus state an earlier scenario left behind cannot starve the
     // backspace burst (posted keys only reach egui while this window owns
@@ -779,7 +783,38 @@ fn clear_search(hwnd: HWND) -> bool {
         let _ = unsafe { PostMessageW(hwnd, WM_KEYDOWN, VK_BACK as usize, 1) };
         std::thread::sleep(Duration::from_millis(60));
     }
-    band_query(&read_title(hwnd)) == Some("")
+    let title = read_title(hwnd);
+    if band_query(&title) == Some("") {
+        true
+    } else {
+        println!("PS_GUI_WINAPI_SMOKE CLEAR FAIL: title={title}");
+        false
+    }
+}
+
+/// Clicks the GUI-recorded search zone through egui hit-testing, so a previous
+/// scenario that moved keyboard focus back to the result list cannot leave
+/// backspaces without an editor to delete from.
+fn focus_search_zone() -> bool {
+    let before = click_drained();
+    let was_disarmed = pointer_mode().is_none();
+    if was_disarmed {
+        set_pointer_mode(PointerMode::Synthetic);
+    }
+    let focused = request_named_click("search") && {
+        let deadline = Instant::now() + QUERY_ISSUE_TIMEOUT;
+        while Instant::now() < deadline {
+            if click_drained() != before {
+                break;
+            }
+            std::thread::sleep(MOVE_SETTLE);
+        }
+        click_drained() != before
+    };
+    if was_disarmed {
+        disarm_pointer_stream();
+    }
+    focused
 }
 
 /// Scenario T (doc §86 场景 T): a hidden Launcher must cost nothing and must
