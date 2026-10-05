@@ -714,9 +714,9 @@ struct PreviewItem {
     path: String,
     size: Option<u64>,
     mtime_ms: Option<i64>,
-    /// True when the live file no longer matches the indexed snapshot. This
-    /// includes the missing-file case so the Inspector can show one warning.
-    live_changed: bool,
+    /// Why the indexed file no longer matches the live file, or `None` when
+    /// the snapshot is still consistent.
+    stale_reason: Option<StaleReason>,
     /// Match evidence of the selected row (doc §59.2 Matches): the single
     /// best kind + snippet + further-match count carried from the engine.
     evidence: Option<ps_ipc::MatchEvidence>,
@@ -724,6 +724,14 @@ struct PreviewItem {
     duplicates: u16,
     /// Fused relevance score, kept for the Info tab display only.
     score: f64,
+}
+
+/// Distinguishes a file that cannot be read from one that still exists but
+/// no longer matches the indexed snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StaleReason {
+    Unavailable,
+    Changed,
 }
 
 struct App {
@@ -1487,8 +1495,17 @@ fn preview_item_from_hit(hit: &ps_ipc::SearchHit) -> PreviewItem {
         created_ms: None,
         size: Some(meta.len()),
     });
-    let live_changed = (hit.kind == "file" && meta.is_none())
-        || crate::query::indexed_file_is_stale(hit, live_meta);
+    let stale_reason = if hit.kind == "file" {
+        if meta.is_none() {
+            Some(StaleReason::Unavailable)
+        } else if crate::query::indexed_file_is_stale(hit, live_meta) {
+            Some(StaleReason::Changed)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     PreviewItem {
         object_id: hit.object_id,
         name: hit.name.clone(),
@@ -1500,7 +1517,7 @@ fn preview_item_from_hit(hit: &ps_ipc::SearchHit) -> PreviewItem {
                 .ok()
                 .map(|d| d.as_millis() as i64)
         }),
-        live_changed,
+        stale_reason,
         evidence: hit.evidence.clone(),
         duplicates: hit.duplicates,
         score: hit.score,
@@ -1529,10 +1546,14 @@ fn default_note_title(path: &str) -> String {
 /// longer available. Non-file business rows and virtual objects are excluded.
 #[must_use]
 fn stale_file_notice(item: &PreviewItem) -> Option<&'static str> {
-    if item.kind == "file" && item.live_changed {
-        Some("索引记录已过期；文件可能已删除、移动、修改或离线。")
-    } else {
-        None
+    match (item.kind.as_str(), item.stale_reason) {
+        ("file", Some(StaleReason::Unavailable)) => {
+            Some("索引记录可能已过期；文件无法读取，可能已删除、移动或所在存储离线。")
+        }
+        ("file", Some(StaleReason::Changed)) => {
+            Some("索引记录可能已过期；文件内容或元数据在索引后发生变化。")
+        }
+        _ => None,
     }
 }
 
@@ -11964,10 +11985,10 @@ mod tests {
             ..ps_ipc::SearchHit::default()
         };
         let missing = preview_item_from_hit(&missing_hit);
-        assert!(missing.live_changed);
+        assert_eq!(missing.stale_reason, Some(crate::StaleReason::Unavailable));
         assert_eq!(
             stale_file_notice(&missing),
-            Some("索引记录已过期；文件可能已删除、移动、修改或离线。")
+            Some("索引记录可能已过期；文件无法读取，可能已删除、移动或所在存储离线。")
         );
 
         let live_hit = ps_ipc::SearchHit {
@@ -11978,7 +11999,7 @@ mod tests {
             ..ps_ipc::SearchHit::default()
         };
         let live_item = preview_item_from_hit(&live_hit);
-        assert!(!live_item.live_changed);
+        assert_eq!(live_item.stale_reason, None);
         assert_eq!(stale_file_notice(&live_item), None);
 
         let changed_hit = ps_ipc::SearchHit {
@@ -11990,10 +12011,10 @@ mod tests {
             ..ps_ipc::SearchHit::default()
         };
         let changed = preview_item_from_hit(&changed_hit);
-        assert!(changed.live_changed);
+        assert_eq!(changed.stale_reason, Some(crate::StaleReason::Changed));
         assert_eq!(
             stale_file_notice(&changed),
-            Some("索引记录已过期；文件可能已删除、移动、修改或离线。")
+            Some("索引记录可能已过期；文件内容或元数据在索引后发生变化。")
         );
 
         let note = PreviewItem {
@@ -12003,7 +12024,7 @@ mod tests {
             path: dir.join("missing-note").to_string_lossy().into_owned(),
             size: None,
             mtime_ms: None,
-            live_changed: true,
+            stale_reason: Some(crate::StaleReason::Unavailable),
             evidence: None,
             duplicates: 0,
             score: 0.0,
@@ -12022,7 +12043,7 @@ mod tests {
             path: "D:/docs/报告.docx".into(),
             size: Some(2048),
             mtime_ms: Some(1_600_000_000_000),
-            live_changed: false,
+            stale_reason: None,
             evidence: None,
             duplicates: 3,
             score: 0.1234,
