@@ -8291,14 +8291,10 @@ impl App {
         let mut frame = egui::Frame::central_panel(&settings).inner_margin(egui::Margin::ZERO);
         // v1.2 §7.1/§50.3: 零输入（及 FIRST BATCH 前）Launcher 只显示搜索框。
         let box_only = !self.launcher_has_tabs();
-        if box_only {
-            // The launcher window is the search surface in box-only mode. Keep
-            // the panel on the same fill so DPI-rounded client edges can never
-            // expose a black (or otherwise distinct) band around the field.
-            frame.fill = crate::theme::search_field_fill(ui.visuals());
-        } else {
-            frame.fill = ui.visuals().extreme_bg_color;
-        }
+        // The launcher is one outer surface in both box-only and expanded
+        // states. Even with results visible, no black panel fill may show
+        // beside the full-width search field.
+        frame.fill = launcher_panel_fill(ui.visuals());
         egui::CentralPanel::default()
             .frame(frame)
             .show(ui, |ui| {
@@ -11591,6 +11587,15 @@ fn launcher_clear_color(workspace: Workspace, visuals: &egui::Visuals) -> egui::
     }
 }
 
+/// The opaque launcher panel surface behind the full-width search field.
+///
+/// Both the compact and expanded launcher share this surface: results live in
+/// their own controls, while the window itself remains one coherent field.
+#[must_use]
+fn launcher_panel_fill(visuals: &egui::Visuals) -> egui::Color32 {
+    theme::search_field_fill(visuals)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::file_buffer::FILE_BUFFER_MAX_ITEMS;
@@ -11604,6 +11609,20 @@ mod tests {
             assert_eq!(
                 super::launcher_clear_color(super::Workspace::FullSearch, &visuals),
                 visuals.panel_fill
+            );
+        }
+    }
+
+    #[test]
+    fn launcher_panel_never_exposes_the_dark_result_background() {
+        for visuals in [egui::Visuals::dark(), egui::Visuals::light()] {
+            assert_eq!(
+                super::launcher_panel_fill(&visuals),
+                crate::theme::search_field_fill(&visuals)
+            );
+            assert_ne!(
+                super::launcher_panel_fill(&visuals),
+                visuals.extreme_bg_color
             );
         }
     }
