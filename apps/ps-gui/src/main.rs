@@ -7268,11 +7268,10 @@ impl App {
             egui::Sense::click(),
         );
         let inner = rect;
-        // The edit owns the full width to the right of the magnifier. The
-        // clear control is then layered over its right-hand hit target; the
-        // edit frame's right margin keeps text from sliding underneath it.
-        let edit_width =
-            (inner.width() - views::SEARCH_ICON_SIZE - ui.spacing().item_spacing.x).max(120.0);
+        // The TextEdit body owns the whole search row so no window/panel fill
+        // can show through beside it, even in the dark theme. The magnifier and
+        // clear control are overlays; the edit margins reserve their hit space.
+        let edit_width = inner.width();
         let launcher_surface = self.workspace == Workspace::Launcher;
         let field_radius = if launcher_surface {
             egui::CornerRadius::same(0)
@@ -7299,7 +7298,6 @@ impl App {
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
             |ui| {
                 {
-                    views::search_icon(ui);
                     let edit = egui::TextEdit::singleline(&mut self.query_draft)
                         .hint_text("搜索电脑上的任何内容…")
                         .font(egui::FontId::proportional(SEARCH_QUERY_FONT_SIZE))
@@ -7319,7 +7317,8 @@ impl App {
                                     SEARCH_BOX_RADIUS
                                 }))
                                 .inner_margin(egui::Margin {
-                                    left: 6,
+                                    left: (views::SEARCH_ICON_SIZE + ui.spacing().item_spacing.x)
+                                        .round() as i8,
                                     right: views::SEARCH_CLEAR_TARGET as i8,
                                     top: 0,
                                     bottom: 0,
@@ -7327,6 +7326,15 @@ impl App {
                                 .stroke(egui::Stroke::NONE),
                         );
                     let resp = ui.add_sized(egui::vec2(edit_width, inner.height()), edit);
+                    let icon_rect = egui::Rect::from_min_size(
+                        inner.min,
+                        egui::vec2(views::SEARCH_ICON_SIZE, inner.height()),
+                    );
+                    let mut icon_ui =
+                        ui.new_child(egui::UiBuilder::new().max_rect(icon_rect).layout(
+                            egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                        ));
+                    views::search_icon(&mut icon_ui);
                     if search_row.clicked() {
                         resp.request_focus();
                     }
