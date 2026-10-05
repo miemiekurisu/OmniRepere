@@ -48,7 +48,9 @@ fn init_tracing() {
 /// already applied by ps-config; this is the single ingest-policy place.
 fn index_service_config(index: &IndexConfig) -> IndexServiceConfig {
     let watch = match index.watch {
-        WatchPolicy::Auto => WatchMode::Native,
+        WatchPolicy::Auto => {
+            WatchMode::JournalWith(std::time::Duration::from_secs(index.poll_interval_secs))
+        }
         WatchPolicy::Poll => {
             WatchMode::PollWith(std::time::Duration::from_secs(index.poll_interval_secs))
         }
@@ -204,9 +206,13 @@ mod tests {
     fn watch_policy_mapping_covers_auto_and_slow_modes() {
         let auto = IndexConfig {
             watch: WatchPolicy::Auto,
+            poll_interval_secs: 5,
             ..IndexConfig::default()
         };
-        assert_eq!(index_service_config(&auto).watch, WatchMode::Native);
+        assert_eq!(
+            index_service_config(&auto).watch,
+            WatchMode::JournalWith(std::time::Duration::from_secs(5))
+        );
 
         let journal = IndexConfig {
             watch: WatchPolicy::Journal,
