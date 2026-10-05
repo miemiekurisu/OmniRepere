@@ -1923,6 +1923,7 @@ impl Engine {
             "clear-bookmarks",
             "governor-mode",
             "analysis-lanes",
+            "reconcile-root",
         ]
     }
 
@@ -3224,6 +3225,41 @@ impl Engine {
         {
             indexer.mark_needs_reconcile();
         }
+    }
+
+    /// Merge-join one configured root against the filesystem. This is the
+    /// bounded correction path for watcher misses and file changes/removals;
+    /// unlike RescanAll it preserves per-file state so unchanged files do not
+    /// re-run the full extraction pipeline.
+    fn reconcile_root(&self, id: i64) -> Result<(), String> {
+        let root_id = u64::try_from(id).map_err(|_| format!("invalid root id {id}"))?;
+        if !self.list_roots()?.iter().any(|root| root.id == id) {
+            return Err(format!("root {id} not found"));
+        }
+        state::state_set_root(
+            self.state.as_ref(),
+            root_id,
+            state::RootState {
+                needs_reconcile: true,
+            },
+        )
+        .map_err(|error| format!("reconcile arm flag: {error}"))?;
+        match self.runtime_snapshot() {
+            Ok(snapshot) => {
+                if let Some((_, indexer)) = snapshot.iter().find(|(live_id, _)| *live_id == root_id)
+                {
+                    indexer.mark_needs_reconcile();
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    root = id,
+                    error = %error,
+                    "reconcile live arm failed; persisted flag remains"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// 70A §5.1 (w1): lever + store gate around the pure matcher.
@@ -7019,6 +7055,12 @@ impl Engine {
                     },
                     Err(e) => Response::Error { message: e },
                 },
+                IndexAction::ReconcileRoot(id) => match self.reconcile_root(id) {
+                    Ok(()) => Response::Ack {
+                        message: format!("reconcile armed for root {id}"),
+                    },
+                    Err(e) => Response::Error { message: e },
+                },
                 IndexAction::SetIncludeHidden(include_hidden) => {
                     let changed = self.set_include_hidden(include_hidden);
                     Response::Ack {
@@ -8378,6 +8420,74 @@ mod tests {
         let stale_hit = search(&engine).expect("old indexed row still resolves");
         assert_eq!(stale_hit.indexed_size, Some("snapshot probe".len() as u64));
         assert_eq!(stale_hit.indexed_mtime_ms, Some(1_745_000_000_000));
+    }
+
+    #[test]
+    fn reconcile_root_arms_persisted_state_and_rejects_invalid_ids() {
+        let engine = make_engine("reconcile-root");
+        let corpus = tmp_dir("ps-engine", "reconcile-root-corpus");
+        std::fs::create_dir_all(&corpus).expect("corpus dir");
+        std::fs::write(corpus.join("probe.txt"), b"reconcile probe").expect("write");
+
+        assert!(matches!(
+            engine.handle(Request::AddRoot {
+                root: corpus.to_string_lossy().into_owned(),
+                label: "reconcile".into(),
+            }),
+            Response::Ack { .. }
+        ));
+        assert!(matches!(
+            engine.handle(Request::ScanRoot {
+                root: corpus.to_string_lossy().into_owned(),
+            }),
+            Response::ScanDone { files: 1, .. }
+        ));
+
+        let root = engine
+            .list_roots()
+            .expect("root list")
+            .into_iter()
+            .find(|root| root.path == corpus.to_string_lossy())
+            .expect("registered root");
+        let root_id = u64::try_from(root.id).expect("positive root id");
+        state::state_set_root(
+            engine.state.as_ref(),
+            root_id,
+            state::RootState {
+                needs_reconcile: false,
+            },
+        )
+        .expect("clear reconcile state");
+        let status_for = |engine: &Engine| {
+            engine
+                .index_status()
+                .expect("index status")
+                .roots
+                .into_iter()
+                .find(|status| status.id == root.id)
+                .expect("root status")
+        };
+        assert!(!status_for(&engine).needs_reconcile, "scan starts clean");
+        assert!(matches!(
+            engine.handle(Request::IndexControl {
+                action: IndexAction::ReconcileRoot(root.id),
+            }),
+            Response::Ack { .. }
+        ));
+        assert!(status_for(&engine).needs_reconcile);
+
+        assert!(matches!(
+            engine.handle(Request::IndexControl {
+                action: IndexAction::ReconcileRoot(0),
+            }),
+            Response::Error { .. }
+        ));
+        assert!(matches!(
+            engine.handle(Request::IndexControl {
+                action: IndexAction::ReconcileRoot(i64::MAX),
+            }),
+            Response::Error { .. }
+        ));
     }
 
     fn put_content_group_for_fold(

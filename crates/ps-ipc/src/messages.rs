@@ -187,6 +187,9 @@ pub enum IndexAction {
     /// maintenance ticks. Heavy by design; bounded work happens in the
     /// background, never inside the IPC handler.
     RescanAll,
+    /// Merge-join one root against the filesystem without dropping state.
+    /// Changed files re-extract normally; missing files are removed.
+    ReconcileRoot(i64),
     /// Backend-owned hidden-file indexing switch. Applying a change arms
     /// every live root's reconcile so newly included or newly excluded
     /// files converge through the normal bounded maintenance path.
@@ -1364,6 +1367,9 @@ impl Request {
                 }
                 Ok(())
             }
+            Request::IndexControl {
+                action: IndexAction::ReconcileRoot(id),
+            } => validate_positive_id(*id),
             Request::IndexControl { .. } => Ok(()),
             Request::Duplicates { root_id, top_k, .. }
             | Request::SimilarTo { root_id, top_k, .. }
@@ -3407,6 +3413,23 @@ mod tests {
         };
         let bytes = postcard::to_allocvec(&request).unwrap();
         assert_eq!(postcard::from_bytes::<Request>(&bytes).unwrap(), request);
+    }
+
+    #[test]
+    fn reconcile_root_action_roundtrips_and_validates_id() {
+        let request = Request::IndexControl {
+            action: IndexAction::ReconcileRoot(7),
+        };
+        let bytes = postcard::to_allocvec(&request).unwrap();
+        assert_eq!(postcard::from_bytes::<Request>(&bytes).unwrap(), request);
+        assert!(request.validate().is_ok());
+        assert!(matches!(
+            Request::IndexControl {
+                action: IndexAction::ReconcileRoot(0)
+            }
+            .validate(),
+            Err(RequestValidationError::InvalidId(0))
+        ));
     }
 
     #[test]

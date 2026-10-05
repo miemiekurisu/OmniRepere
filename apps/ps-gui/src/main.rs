@@ -3433,6 +3433,9 @@ impl App {
                     IndexAction::Pause => "索引已暂停".to_owned(),
                     IndexAction::Resume => "索引已恢复".to_owned(),
                     IndexAction::RescanAll => "全面重扫已开始".to_owned(),
+                    IndexAction::ReconcileRoot(id) => {
+                        format!("根 {id} 校准已开始")
+                    }
                     IndexAction::SetIncludeHidden(include_hidden) => {
                         self.settings.index_hidden_files = include_hidden;
                         "隐藏文件索引策略已应用".to_owned()

@@ -321,6 +321,14 @@ impl Panel {
                 .any(|capability| capability == "business-backup")
     }
 
+    fn reconcile_root_supported(&self) -> bool {
+        !self.backend_down
+            && self
+                .daemon_capabilities
+                .iter()
+                .any(|capability| capability == "reconcile-root")
+    }
+
     pub fn new(cmd_tx: mpsc::SyncSender<Cmd>) -> Self {
         Self {
             open: false,
@@ -1558,6 +1566,7 @@ impl Panel {
         let mut rescan = false;
         let mut pick_root = false;
         let mut index_control = None;
+        let mut reconcile_root: Option<i64> = None;
 
         super::views::hint_label(ui, &self.index_summary, true);
         if self.backend_down {
@@ -1585,6 +1594,7 @@ impl Panel {
                     }
                     for root in self.roots.clone() {
                         let mut enabled = root.enabled;
+                        let can_reconcile = self.reconcile_root_supported();
                         ui.horizontal(|ui| {
                             let toggle = ui.add_enabled(
                                 !self.backend_down,
@@ -1621,11 +1631,20 @@ impl Panel {
                                 if ui.small_button("取消").clicked() {
                                     self.confirm_remove = None;
                                 }
-                            } else if ui
-                                .add_enabled(!self.backend_down, egui::Button::new("移除"))
-                                .clicked()
-                            {
-                                self.confirm_remove = Some(root.id);
+                            } else {
+                                if can_reconcile
+                                    && ui
+                                        .add_enabled(!self.backend_down, egui::Button::new("校准"))
+                                        .clicked()
+                                {
+                                    reconcile_root = Some(root.id);
+                                }
+                                if ui
+                                    .add_enabled(!self.backend_down, egui::Button::new("移除"))
+                                    .clicked()
+                                {
+                                    self.confirm_remove = Some(root.id);
+                                }
                             }
                         });
                     }
@@ -1855,6 +1874,9 @@ impl Panel {
         }
         if let Some(id) = remove_root {
             self.post_cmd(Cmd::RemoveScanRoot(id));
+        }
+        if let Some(id) = reconcile_root {
+            index_control = Some(IndexAction::ReconcileRoot(id));
         }
         if rescan {
             self.post_cmd(Cmd::RescanAll);
@@ -2328,6 +2350,19 @@ mod tests {
         assert!(panel.preview_cache_clear_supported());
         panel.backend_down = true;
         assert!(!panel.preview_cache_clear_supported());
+    }
+
+    #[test]
+    fn reconcile_root_is_gated_by_connected_daemon_capability() {
+        let (mut panel, _rx) = panel_and_rx();
+        assert!(!panel.reconcile_root_supported());
+        panel.backend_down = false;
+        panel.daemon_capabilities = vec!["stream".to_owned()];
+        assert!(!panel.reconcile_root_supported());
+        panel.daemon_capabilities = vec!["reconcile-root".to_owned()];
+        assert!(panel.reconcile_root_supported());
+        panel.backend_down = true;
+        assert!(!panel.reconcile_root_supported());
     }
 
     #[test]
