@@ -7284,11 +7284,12 @@ impl App {
             |ui| {
                 {
                     views::search_icon(ui);
-                    let query_row_height = ui.fonts_mut(|fonts| {
+                    let query_line_height = ui.fonts_mut(|fonts| {
                         fonts.row_height(&egui::FontId::proportional(SEARCH_QUERY_FONT_SIZE))
-                    });
-                    let edit_margin_y =
-                        ((inner.height() - query_row_height) / 2.0).floor().max(0.0);
+                    }) + ui.spacing().extra_text_line_spacing;
+                    let edit_margin_y = ((inner.height() - query_line_height) / 2.0)
+                        .floor()
+                        .max(0.0);
                     let edit = egui::TextEdit::singleline(&mut self.query_draft)
                         .hint_text("搜索电脑上的任何内容…")
                         .font(egui::FontId::proportional(SEARCH_QUERY_FONT_SIZE))
@@ -7316,7 +7317,7 @@ impl App {
                                 })
                                 .stroke(egui::Stroke::NONE),
                         );
-                    let resp = ui.add(edit);
+                    let resp = ui.add_sized(egui::vec2(edit_width, inner.height()), edit);
                     if search_row.clicked() {
                         resp.request_focus();
                     }
