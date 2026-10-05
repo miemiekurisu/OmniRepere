@@ -254,6 +254,23 @@ pub fn search_field_stroke(visuals: &egui::Visuals) -> egui::Color32 {
         .lerp_to_gamma(visuals.text_color(), SEARCH_FIELD_STROKE_MIX)
 }
 
+/// Static visible-focus stroke for the search field (Accessibility §37).
+///
+/// The custom TextEdit frame suppresses egui's animated focus ring, so callers
+/// paint this token only while the widget owns focus. High contrast gets an
+/// extra pixel because its surfaces intentionally rely on opaque black/white.
+#[must_use]
+pub fn search_field_focus_stroke(visuals: &egui::Visuals) -> egui::Stroke {
+    egui::Stroke::new(
+        if visuals.override_text_color.is_some() {
+            3.0
+        } else {
+            2.0
+        },
+        visuals.selection.stroke.color,
+    )
+}
+
 /// Quiet card surface for grouped Settings controls.
 #[must_use]
 pub fn settings_card_fill(visuals: &egui::Visuals) -> egui::Color32 {
@@ -285,6 +302,23 @@ mod search_field_tests {
             assert_ne!(stroke, visuals.text_color());
             assert_ne!(search_field_fill(&visuals), visuals.panel_fill);
         }
+    }
+
+    #[test]
+    fn search_field_focus_is_static_visible_and_high_contrast_aware() {
+        for visuals in [egui::Visuals::dark(), egui::Visuals::light()] {
+            let focus = search_field_focus_stroke(&visuals);
+            assert_eq!(focus.width, 2.0);
+            assert_eq!(focus.color.a(), 255);
+            assert_ne!(focus.color, visuals.panel_fill);
+        }
+
+        let dark = search_field_focus_stroke(&high_contrast_visuals(&egui::Visuals::dark()));
+        let light = search_field_focus_stroke(&high_contrast_visuals(&egui::Visuals::light()));
+        assert_eq!(dark.width, 3.0);
+        assert_eq!(light.width, 3.0);
+        assert_eq!(dark.color, egui::Color32::WHITE);
+        assert_eq!(light.color, egui::Color32::BLACK);
     }
 }
 

@@ -7258,14 +7258,13 @@ impl App {
         } else {
             egui::CornerRadius::same(SEARCH_BOX_RADIUS)
         };
-        let painter = ui.painter();
-        painter.rect_filled(
+        ui.painter().rect_filled(
             inner,
             field_radius,
             crate::theme::search_field_fill(ui.visuals()),
         );
         if !launcher_surface {
-            painter.rect_stroke(
+            ui.painter().rect_stroke(
                 inner,
                 field_radius,
                 egui::Stroke::new(1.0, crate::theme::search_field_stroke(ui.visuals())),
@@ -7306,6 +7305,14 @@ impl App {
                                 .stroke(egui::Stroke::NONE),
                         );
                     let resp = ui.add_sized(egui::vec2(edit_width, inner.height()), edit);
+                    if resp.has_focus() {
+                        ui.painter().rect_stroke(
+                            inner,
+                            field_radius,
+                            crate::theme::search_field_focus_stroke(ui.visuals()),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
                     let icon_rect = egui::Rect::from_min_size(
                         inner.min,
                         egui::vec2(views::SEARCH_ICON_SIZE, inner.height()),
