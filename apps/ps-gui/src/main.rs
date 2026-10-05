@@ -6099,6 +6099,8 @@ impl App {
                                 action: IndexAction::SetIncludeHidden(false),
                             },
                         );
+                        self.send_index_mode(self.settings.index_mode);
+                        self.send_analysis_lanes();
                         if autostart_was_active {
                             if let Err(err) = autostart::set_enabled(false) {
                                 self.set_settings_note(format!(
