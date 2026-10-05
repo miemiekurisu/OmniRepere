@@ -109,6 +109,65 @@ impl ThemeChoice {
     }
 }
 
+/// Opaque maximum-contrast foreground for the current dark/light surface.
+///
+/// The function is deliberately pure: callers can test the palette without
+/// scheduling a repaint, and [`apply_high_contrast`] only writes visuals when
+/// the exact desired style differs from the current one.
+#[must_use]
+pub fn high_contrast_visuals(visuals: &egui::Visuals) -> egui::Visuals {
+    let mut visuals = visuals.clone();
+    let text = if visuals.dark_mode {
+        egui::Color32::WHITE
+    } else {
+        egui::Color32::BLACK
+    };
+    let weak = egui::Color32::from_gray(if visuals.dark_mode { 184 } else { 71 });
+
+    visuals.override_text_color = Some(text);
+    visuals.weak_text_color = Some(weak);
+    visuals.panel_fill = if visuals.dark_mode {
+        egui::Color32::BLACK
+    } else {
+        egui::Color32::WHITE
+    };
+    visuals.window_fill = visuals.panel_fill;
+    visuals.extreme_bg_color = if visuals.dark_mode {
+        egui::Color32::from_gray(16)
+    } else {
+        egui::Color32::from_gray(240)
+    };
+    visuals.selection.stroke = egui::Stroke::new(2.0, text);
+
+    for state in [
+        &mut visuals.widgets.noninteractive,
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+        &mut visuals.widgets.open,
+    ] {
+        state.bg_stroke = egui::Stroke::new(1.5, text);
+        state.fg_stroke = egui::Stroke::new(state.fg_stroke.width.max(1.5), text);
+    }
+    visuals
+}
+
+/// Applies high contrast only when the current visuals differ, so an idle
+/// launcher does not schedule repaints merely because it re-checks a setting.
+pub fn apply_high_contrast(ctx: &Context, enabled: bool) {
+    let wanted = if enabled {
+        high_contrast_visuals(&ctx.global_style().visuals)
+    } else {
+        match ctx.theme() {
+            egui::Theme::Light => egui::Visuals::light(),
+            egui::Theme::Dark => egui::Visuals::dark(),
+        }
+    };
+    if wanted != ctx.global_style().visuals {
+        ctx.set_visuals(wanted);
+    }
+}
+
 // ---------- appearance tokens (doc §31.1/§31.2/§31.3) ----------
 
 /// How far the Active Result surface stays from the raw accent (0 = the accent
@@ -412,5 +471,48 @@ mod tests {
         // The light style must actually be the light palette, not just a flag.
         assert!(light_panel.r() > dark_panel.r());
         assert!(light_panel.g() > dark_panel.g());
+    }
+
+    #[test]
+    fn high_contrast_uses_opaque_foregrounds_for_both_themes() {
+        let dark = high_contrast_visuals(&egui::Visuals::dark());
+        let light = high_contrast_visuals(&egui::Visuals::light());
+        assert_eq!(
+            dark.widgets.noninteractive.text_color(),
+            egui::Color32::WHITE
+        );
+        assert_eq!(
+            light.widgets.noninteractive.text_color(),
+            egui::Color32::BLACK
+        );
+        assert_eq!(dark.override_text_color, Some(egui::Color32::WHITE));
+        assert_eq!(light.override_text_color, Some(egui::Color32::BLACK));
+        assert_ne!(dark.widgets.inactive.bg_stroke, egui::Stroke::NONE);
+        assert_ne!(light.widgets.inactive.bg_stroke, egui::Stroke::NONE);
+    }
+
+    #[test]
+    fn high_contrast_visuals_are_stable_for_repeated_calls() {
+        let first = high_contrast_visuals(&egui::Visuals::dark());
+        let second = high_contrast_visuals(&first);
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn disabling_high_contrast_restores_the_theme_visuals() {
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let ctx = Context::default();
+            ctx.set_theme(match theme {
+                egui::Theme::Light => ThemePreference::Light,
+                egui::Theme::Dark => ThemePreference::Dark,
+            });
+            ctx.set_visuals(high_contrast_visuals(&ctx.global_style().visuals));
+            apply_high_contrast(&ctx, false);
+            let expected = match theme {
+                egui::Theme::Light => egui::Visuals::light(),
+                egui::Theme::Dark => egui::Visuals::dark(),
+            };
+            assert_eq!(ctx.global_style().visuals, expected);
+        }
     }
 }

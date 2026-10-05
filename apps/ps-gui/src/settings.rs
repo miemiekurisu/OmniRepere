@@ -225,6 +225,8 @@ struct SettingsFile {
     semantic_search: bool,
     clear_on_summon: bool,
     reduced_motion: bool,
+    /// doc §37: explicit high-contrast appearance for low-vision users.
+    high_contrast: bool,
     /// doc §24: "使用本地访问历史优化结果" — off hides history-derived
     /// zero-query groups; pins always stay.
     use_local_history: bool,
@@ -266,6 +268,7 @@ impl Default for SettingsFile {
             semantic_search: true,
             clear_on_summon: false,
             reduced_motion: false,
+            high_contrast: false,
             use_local_history: true,
             onboarding_done: false,
             max_results: 50,
@@ -311,6 +314,8 @@ pub struct GuiSettings {
     pub clear_on_summon: bool,
     /// Appearance -> Reduced motion: skip the reveal animation (S31.5).
     pub reduced_motion: bool,
+    /// Appearance -> high-contrast mode (doc §37 accessibility).
+    pub high_contrast: bool,
     /// doc §24: show history-derived zero-query groups (recent opens /
     /// recent queries). Pinned items show regardless.
     pub use_local_history: bool,
@@ -365,6 +370,7 @@ impl Default for GuiSettings {
             semantic_search: true,
             clear_on_summon: false,
             reduced_motion: false,
+            high_contrast: false,
             use_local_history: true,
             onboarding_done: false,
             max_results: 50,
@@ -506,6 +512,7 @@ impl GuiSettings {
             semantic_search: self.semantic_search,
             clear_on_summon: self.clear_on_summon,
             reduced_motion: self.reduced_motion,
+            high_contrast: self.high_contrast,
             use_local_history: self.use_local_history,
             onboarding_done: self.onboarding_done,
             max_results: self.max_results.clamp(1, MAX_RESULTS),
@@ -543,6 +550,7 @@ impl GuiSettings {
             semantic_search: file.semantic_search,
             clear_on_summon: file.clear_on_summon,
             reduced_motion: file.reduced_motion,
+            high_contrast: file.high_contrast,
             use_local_history: file.use_local_history,
             onboarding_done: file.onboarding_done,
             max_results: file.max_results,
@@ -579,6 +587,7 @@ impl GuiSettings {
             semantic_search: self.semantic_search,
             clear_on_summon: self.clear_on_summon,
             reduced_motion: self.reduced_motion,
+            high_contrast: self.high_contrast,
             use_local_history: self.use_local_history,
             onboarding_done: self.onboarding_done,
             max_results: self.max_results,
@@ -772,6 +781,7 @@ mod tests {
         );
         assert!(!fresh.clear_on_summon);
         assert!(!fresh.reduced_motion);
+        assert!(!fresh.high_contrast);
         assert_eq!(fresh.max_results, 50);
         assert_eq!(fresh.search_coalesce_ms, 5);
         assert_eq!(fresh.default_root_id, None);
@@ -803,6 +813,7 @@ mod tests {
             semantic_search: false,
             clear_on_summon: true,
             reduced_motion: true,
+            high_contrast: true,
             use_local_history: true,
             onboarding_done: true,
             max_results: 123,
@@ -918,6 +929,24 @@ mod tests {
             assert_eq!(got.theme, choice);
             std::fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    #[test]
+    fn high_contrast_defaults_off_and_round_trips() {
+        assert!(!GuiSettings::default().high_contrast);
+
+        let dir = fresh_dir("settings-high-contrast");
+        let wanted = GuiSettings {
+            high_contrast: true,
+            ..GuiSettings::default()
+        };
+        wanted.save(&dir).expect("save high contrast");
+        let raw = std::fs::read_to_string(GuiSettings::path(&dir)).expect("read");
+        assert!(raw.contains("high_contrast = true"), "{raw}");
+        let (got, warning) = GuiSettings::load(&dir);
+        assert_eq!(warning, None);
+        assert!(got.high_contrast);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1308,6 +1337,7 @@ mod tests {
             semantic_search: false,
             clear_on_summon: false,
             reduced_motion: false,
+            high_contrast: false,
             use_local_history: true,
             onboarding_done: true,
             terminal: TerminalPref::Custom("   ".to_owned()),

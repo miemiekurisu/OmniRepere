@@ -32,6 +32,7 @@ pub enum Text {
     AutostartUnsupported,
     ClearOnSummon,
     ReducedMotion,
+    HighContrast,
     UseLocalHistory,
     ClearSearchHistory,
     ClearRecentFiles,
@@ -153,6 +154,8 @@ pub const fn text(language: Language, key: Text) -> &'static str {
         (Language::En, Text::ClearOnSummon) => "Clear last query on every summon",
         (Language::Zh, Text::ReducedMotion) => "减少动画（直接展开）",
         (Language::En, Text::ReducedMotion) => "Reduce motion (expand immediately)",
+        (Language::Zh, Text::HighContrast) => "高对比模式",
+        (Language::En, Text::HighContrast) => "High contrast",
         (Language::Zh, Text::UseLocalHistory) => "使用本地访问历史（最近打开 / 最近搜索）",
         (Language::En, Text::UseLocalHistory) => {
             "Use local access history (recent opens / searches)"
@@ -274,6 +277,7 @@ mod tests {
             Text::AutostartUnsupported,
             Text::ClearOnSummon,
             Text::ReducedMotion,
+            Text::HighContrast,
             Text::UseLocalHistory,
             Text::ClearSearchHistory,
             Text::ClearRecentFiles,

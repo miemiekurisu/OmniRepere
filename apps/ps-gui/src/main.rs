@@ -4268,6 +4268,7 @@ impl App {
         // saved choice and the live OS theme. `apply` is a no-op while nothing
         // changes, so an idle launcher still schedules zero repaints (SS30.1).
         theme::ThemeChoice::apply(ctx, self.settings.theme);
+        theme::apply_high_contrast(ctx, self.settings.high_contrast);
         self.pump(ctx);
         // §43.1: remember the Full Search window size while it is live; the
         // save itself is throttled below so a resize storm writes at most

@@ -1291,6 +1291,7 @@ impl Panel {
                 }
                 if self.tab == SettingsTab::Appearance {
                 ui.checkbox(&mut self.draft.reduced_motion, tr(crate::i18n::Text::ReducedMotion));
+                ui.checkbox(&mut self.draft.high_contrast, tr(crate::i18n::Text::HighContrast));
                 }
                 if self.tab == SettingsTab::Privacy {
                 ui.checkbox(&mut self.draft.use_local_history, tr(crate::i18n::Text::UseLocalHistory));
@@ -2230,6 +2231,7 @@ mod tests {
             semantic_search: true,
             clear_on_summon: true,
             reduced_motion: false,
+            high_contrast: false,
             use_local_history: true,
             onboarding_done: true,
             max_results: 123,
