@@ -117,8 +117,6 @@ const MAX_IN_FLIGHT: usize = 64;
 /// Find-Similar answer budget (doc §63): a bounded list the daemon can scan
 /// for cheaply; the engine clamps its own side to 10_000 anyway.
 const SIMILAR_TOP_K: usize = 200;
-/// Height of one zero-query group header label (doc §7.3).
-const ZQ_HEADER_H: f32 = 24.0;
 /// Gallery cell width in logical dp (doc §23.2: fixed rules grid).
 const GALLERY_CELL_W: f32 = 176.0;
 /// Gallery cell image-area height.
@@ -690,25 +688,6 @@ struct TimeNeighborsState {
     generation: u64,
 }
 
-/// One zero-query panel row (doc §7.3/§24): a pinned/recent file or a
-/// recent query string.
-#[derive(Debug, Clone, PartialEq)]
-enum ZeroQueryRow {
-    File {
-        path: String,
-        name: String,
-        kind: String,
-    },
-    Query(String),
-}
-
-/// A zero-query row plus the group label rendered above its group.
-#[derive(Debug, Clone, PartialEq)]
-struct ZeroQueryLine {
-    group: &'static str,
-    row: ZeroQueryRow,
-}
-
 /// Light Tier-0/1 preview binding for the selected row (§18.1).
 #[derive(Clone)]
 struct PreviewItem {
@@ -1024,8 +1003,6 @@ struct App {
     /// Path awaiting a CreateCollection reply so it can be added to the
     /// freshly created collection (Inspector "新建并加入").
     pending_add_to_new: Option<String>,
-    /// Flat selected index into the rendered zero-query lines.
-    zq_selected: Option<usize>,
     /// Full Search results view: `true` = rules grid (doc §23.2), `false` =
     /// the default list. Launcher always stays in list view.
     gallery: bool,
@@ -2627,7 +2604,6 @@ impl App {
             file_buffer_open: false,
             search_sessions: restored_sessions,
             pending_add_to_new: None,
-            zq_selected: None,
             gallery: false,
             details: false,
             timeline: false,
@@ -2868,7 +2844,7 @@ impl App {
         // §43.1: remember the last issued query for the next Full Search run.
         let changed = self.window_state.set_last_query(&query);
         self.window_state_dirty |= changed;
-        // Zero-query panel (doc §7.3): remember real user queries; harness
+        // Recent history: remember real user queries; harness
         // runs (smoke_mode) must never pollute the personal history.
         if !self.smoke_mode && self.recent.record_query(&query) {
             self.persist_recent();
@@ -2916,8 +2892,6 @@ impl App {
         // A fresh query invalidates the Find-Similar breadcrumb session: the
         // underlying result stream it was browsing no longer exists (§62).
         self.similar = None;
-        // The zero-query panel rebuilds from scratch on the next empty draft.
-        self.zq_selected = None;
         self.preview_item = None;
         self.preview_texture = None;
         self.preview_loading = false;
@@ -4098,12 +4072,10 @@ impl App {
 
     /// v1.2 §7.2: FIRST BATCH 到达前 launcher 只显示搜索框（§3.4/§50.3）。
     fn launcher_has_tabs(&self) -> bool {
-        // A zero-query panel (doc §7.3) and a Find-Similar session both
-        // deserve the results column even when the stream is momentarily
-        // empty. `/` (doc §21.1) reveals the filter chips row even with an
-        // empty box, which also needs the expanded geometry.
+        // A Find-Similar session deserves the results column even when the
+        // stream is momentarily empty. `/` (doc §21.1) reveals the filter
+        // chips row even with an empty box, which also needs expanded geometry.
         self.filters_revealed
-            || self.zero_query_active()
             || self.similar.is_some()
             || (!self.runner.query().is_empty()
                 && (!self.runner.is_empty() || !self.query_in_flight()))
@@ -5653,11 +5625,6 @@ impl App {
     /// uses (§7.2 content-driven grow; SS13.3 an opened group grows the
     /// window instead of pushing rows out of sight).
     fn plan_content_height(&mut self, now_ms: u64) -> f32 {
-        // The zero-query panel has its own fixed layout (group headers +
-        // bounded rows); the runner plan is empty at that point.
-        if self.zero_query_active() {
-            return self.zero_query_content_height();
-        }
         let groups = self.group_plan(now_ms);
         let plan = views::plan_lines(&groups);
         views::total_height(&plan)
@@ -6242,13 +6209,11 @@ impl App {
                 settings_panel::Cmd::ClearSearchHistory => {
                     self.recent.clear_search_history();
                     self.persist_recent();
-                    self.zq_selected = None;
                     self.set_settings_note("已清理搜索历史".to_owned());
                 }
                 settings_panel::Cmd::ClearRecentFiles => {
                     self.recent.clear_recent_files();
                     self.persist_recent();
-                    self.zq_selected = None;
                     self.set_settings_note("已清理最近打开记录".to_owned());
                 }
                 settings_panel::Cmd::ClearPreviewCache => {
@@ -7028,30 +6993,6 @@ impl App {
             return;
         }
 
-        // Zero-query panel keyboard (doc §7.3): while the box is empty and
-        // rows exist, arrows move the highlight and Enter runs the row.
-        if self.runner.query().is_empty() && self.zero_query_active() {
-            if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
-                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown));
-                self.active.note_key_select();
-                self.zq_move(1);
-                return;
-            }
-            if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
-                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp));
-                self.active.note_key_select();
-                self.zq_move(-1);
-                return;
-            }
-            if ui.input(|i| i.key_pressed(egui::Key::Enter))
-                && let Some(index) = self.zq_selected
-            {
-                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-                self.zq_activate(index);
-                return;
-            }
-        }
-
         // Find-Similar session keyboard (§62): the breadcrumb list replaces
         // the results column, so arrows/Enter act on it while it is active;
         // Esc returns to the untouched original results (Backspace stays a
@@ -7811,250 +7752,6 @@ impl App {
         }
     }
 
-    // ---------- zero-query panel (doc §7.3/§24) ----------
-
-    /// Whether the zero-query panel owns the results column right now: the
-    /// draft is empty AND at least one row can be shown. When history is
-    /// disabled only the pinned group counts (§7.3).
-    fn zero_query_active(&self) -> bool {
-        if !self.runner.query().is_empty() {
-            return false;
-        }
-        if !self.recent.pinned.is_empty() {
-            return true;
-        }
-        self.settings.use_local_history
-            && (!self.recent.recent_files.is_empty() || !self.recent.recent_queries.is_empty())
-    }
-
-    /// Rows per zero-query group, capped at [`recent::GROUP_ROWS`] (doc §7.3:
-    /// 每组最多 3~4 项). Order: 固定 / 最近打开 / 最近搜索.
-    fn zero_query_group_rows(&self) -> [usize; 3] {
-        let pinned = self.recent.pinned.len().min(recent::GROUP_ROWS);
-        if self.settings.use_local_history {
-            [
-                pinned,
-                self.recent.recent_files.len().min(recent::GROUP_ROWS),
-                self.recent.recent_queries.len().min(recent::GROUP_ROWS),
-            ]
-        } else {
-            [pinned, 0, 0]
-        }
-    }
-
-    /// Laid-out height of the zero-query panel: one header per non-empty
-    /// group plus `ROW_HEIGHT` per row. Bounded by construction (≤ 12 rows).
-    fn zero_query_content_height(&self) -> f32 {
-        let [pinned, recent_rows, query_rows] = self.zero_query_group_rows();
-        let groups = [pinned, recent_rows, query_rows]
-            .iter()
-            .filter(|&&n| n > 0)
-            .count();
-        (groups as f32) * ZQ_HEADER_H
-            + (pinned + recent_rows + query_rows) as f32 * views::row_height()
-    }
-
-    /// Owned row list for rendering, in display order. Bounded (≤ 12 rows).
-    fn zero_query_lines(&self) -> Vec<ZeroQueryLine> {
-        let mut lines = Vec::with_capacity(12);
-        for item in self.recent.pinned.iter().take(recent::GROUP_ROWS) {
-            lines.push(ZeroQueryLine {
-                group: "固定",
-                row: ZeroQueryRow::File {
-                    path: item.path.clone(),
-                    name: item.name.clone(),
-                    kind: item.kind.clone(),
-                },
-            });
-        }
-        if self.settings.use_local_history {
-            for file in self.recent.recent_files.iter().take(recent::GROUP_ROWS) {
-                lines.push(ZeroQueryLine {
-                    group: "最近打开",
-                    row: ZeroQueryRow::File {
-                        path: file.path.clone(),
-                        name: file.name.clone(),
-                        kind: file.kind.clone(),
-                    },
-                });
-            }
-            for query in self.recent.recent_queries.iter().take(recent::GROUP_ROWS) {
-                lines.push(ZeroQueryLine {
-                    group: "最近搜索",
-                    row: ZeroQueryRow::Query(query.query.clone()),
-                });
-            }
-        }
-        lines
-    }
-
-    fn zq_move(&mut self, delta: i64) {
-        let count = self.zero_query_lines().len();
-        if count == 0 {
-            return;
-        }
-        let next = match self.zq_selected {
-            Some(index) => ((index as i64) + delta).clamp(0, (count - 1) as i64) as usize,
-            None if delta > 0 => 0,
-            None => count - 1,
-        };
-        self.zq_selected = Some(next);
-        self.egui_ctx.request_repaint();
-    }
-
-    /// Runs the zero-query row at `index`: a file opens, a query string
-    /// becomes the draft and dispatches through the normal coalescing path.
-    fn zq_activate(&mut self, index: usize) {
-        let lines = self.zero_query_lines();
-        let Some(line) = lines.get(index) else {
-            return;
-        };
-        self.zq_selected = None;
-        match &line.row {
-            ZeroQueryRow::File { path, name, kind } => {
-                self.recent.record_file(path, name, kind);
-                self.persist_recent();
-                self.open_target(path, name);
-            }
-            ZeroQueryRow::Query(query) => {
-                self.query_draft = query.clone();
-                self.mark_search_dirty(true);
-            }
-        }
-    }
-
-    /// Renders the zero-query panel (doc §7.3/§24): up to three groups of
-    /// standard result rows (pinned always, history groups behind the
-    /// "use local history" setting). An empty store shows a minimal hint.
-    fn zero_query_area(&mut self, ui: &mut egui::Ui) {
-        let lines = self.zero_query_lines();
-        if lines.is_empty() {
-            ui.add_space(16.0);
-            ui.label(
-                egui::RichText::new("输入关键词开始搜索")
-                    .size(13.0)
-                    .color(ui.visuals().weak_text_color()),
-            );
-            ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new("在结果上点「固定」可随时从空查询打开")
-                    .size(11.5)
-                    .color(ui.visuals().weak_text_color()),
-            );
-            return;
-        }
-        let mut actions: Vec<(usize, views::RowAction)> = Vec::new();
-        let selected = self.zq_selected;
-        let mut last_group: Option<&'static str> = None;
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                for (index, line) in lines.iter().enumerate() {
-                    if last_group != Some(line.group) {
-                        last_group = Some(line.group);
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(line.group)
-                                .size(11.0)
-                                .color(ui.visuals().weak_text_color()),
-                        );
-                        ui.add_space(2.0);
-                    }
-                    match &line.row {
-                        ZeroQueryRow::File { path, name, kind } => {
-                            let hit = ps_ipc::SearchHit {
-                                object_id: recent::stable_id(path),
-                                score: 0.0,
-                                kind: kind.clone(),
-                                name: name.clone(),
-                                path: path.clone(),
-                                ..ps_ipc::SearchHit::default()
-                            };
-                            let stale = query::indexed_file_is_stale(&hit, None);
-                            let outcome = views::result_row(
-                                ui,
-                                &hit,
-                                None,
-                                selected == Some(index),
-                                None,
-                                false,
-                                stale,
-                            );
-                            if let Some(action) = outcome.action {
-                                actions.push((index, action));
-                            }
-                        }
-                        ZeroQueryRow::Query(query) => {
-                            let height = views::row_height();
-                            let width = ui.available_width();
-                            let (rect, response) = ui.allocate_exact_size(
-                                egui::vec2(width, height),
-                                egui::Sense::click(),
-                            );
-                            // §31.3: surface only on Hover/Active.
-                            if selected == Some(index) {
-                                ui.painter().rect_filled(
-                                    rect,
-                                    egui::CornerRadius::same(6),
-                                    crate::theme::active_fill(ui.visuals()),
-                                );
-                            } else if ui.rect_contains_pointer(rect) {
-                                ui.painter().rect_filled(
-                                    rect,
-                                    egui::CornerRadius::same(6),
-                                    crate::theme::hover_fill(ui.visuals()),
-                                );
-                            }
-                            ui.painter().text(
-                                egui::pos2(rect.left() + 12.0, rect.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                "🔍",
-                                egui::FontId::proportional(16.0),
-                                egui::Color32::from_rgb(150, 160, 175),
-                            );
-                            ui.painter().text(
-                                egui::pos2(rect.left() + 44.0, rect.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                query,
-                                egui::FontId::proportional(14.0),
-                                ui.visuals().strong_text_color(),
-                            );
-                            if response.double_clicked() {
-                                actions.push((index, views::RowAction::Open));
-                            } else if response.clicked() {
-                                actions.push((index, views::RowAction::Select));
-                            }
-                        }
-                    }
-                }
-            });
-        for (index, action) in actions {
-            match action {
-                views::RowAction::Select => {
-                    self.zq_selected = Some(index);
-                    self.egui_ctx.request_repaint();
-                }
-                views::RowAction::Open => self.zq_activate(index),
-                views::RowAction::Context => {
-                    if let ZeroQueryRow::File { path, name, .. } = &lines[index].row {
-                        let origin = ui.ctx().pointer_hover_pos().unwrap_or(self.menu_pos);
-                        self.open_menu_at(origin, Some(path.clone()), Some(name.clone()));
-                    }
-                }
-                views::RowAction::DragOut => {
-                    if let ZeroQueryRow::File { path, .. } = &lines[index].row {
-                        #[cfg(windows)]
-                        self.drag_out_row(ui, path);
-                        #[cfg(not(windows))]
-                        Self::end_drag_out(ui.ctx());
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
     // ---------- gallery view (doc §23.2) ----------
 
     /// Moves the runner selection by `delta` grid cells (clamped, no wrap),
@@ -8239,13 +7936,6 @@ impl App {
         // the original query and selection untouched.
         if self.similar.is_some() {
             self.similar_area(ui);
-            return;
-        }
-        if self.runner.query().is_empty() {
-            // doc §7.3/§24: an empty query shows recent / pinned / recent
-            // searches instead of a blank page (or a minimal hint when the
-            // store is still empty).
-            self.zero_query_area(ui);
             return;
         }
         if self.runner.is_empty() {
@@ -9472,7 +9162,7 @@ impl App {
         }
     }
 
-    /// Persists the zero-query history after a mutation; a write failure is
+    /// Persists recent history after a mutation; a write failure is
     /// surfaced as a status line but never panics (AGENTS.md §30).
     fn persist_recent(&mut self) {
         if let Err(message) = self.recent.save(&self.data_dir) {
@@ -10369,7 +10059,7 @@ impl App {
             if ui.button("复制路径").clicked() {
                 self.copy_selected_path(ui.ctx());
             }
-            // doc §25.1 Favorite: one-click pin for the zero-query panel.
+            // doc §25.1 Favorite: one-click pin for recent history.
             if let Some(item) = &self.preview_item {
                 let pinned = self.recent.is_pinned(&item.path);
                 let label = if pinned { "取消固定" } else { "固定" };

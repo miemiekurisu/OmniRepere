@@ -1,5 +1,4 @@
-//! recent - GUI-local persisted access history for the zero-query panel
-//! (doc §7.3/§24: 最近使用 / 高频固定 / 最近搜索).
+//! recent - GUI-local persisted access history (最近使用 / 高频固定 / 最近搜索).
 //!
 //! Scope discipline matches `saved`/`settings`: the GUI owns no business
 //! authority; this file only persists what the user actually opened, pinned
@@ -30,8 +29,6 @@ pub const MAX_NAME_CHARS: usize = 256;
 pub const MAX_PATH_CHARS: usize = 2_048;
 /// Maximum characters in a persisted query (mirrors the query clamp).
 pub const MAX_QUERY_CHARS: usize = 4_096;
-/// How many rows one zero-query group shows (doc §7.3: 每组最多 3~4 项).
-pub const GROUP_ROWS: usize = 4;
 /// Usage Lens session width (doc §62): files opened within ±60 minutes of
 /// the selected file are treated as one lightweight working set.
 pub const USAGE_SESSION_WINDOW_MS: i64 = 60 * 60 * 1000;
@@ -361,20 +358,6 @@ impl RecentStore {
     }
 }
 
-/// Stable 64-bit identity for one persisted path, used only as an egui row
-/// id in the zero-query panel (this GUI has no engine-side ObjectId for
-/// history rows; a stable hash is enough — the thumbs pipeline is not fed
-/// from here). FNV-1a over the raw path bytes.
-#[must_use]
-pub fn stable_id(path: &str) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in path.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
-}
-
 /// Normalized path key for dedupe: Windows is case-insensitive so ASCII is
 /// lowercased (non-ASCII bytes compare exactly, matching `main::path_key`).
 fn path_key(path: &str) -> String {
@@ -657,13 +640,6 @@ mod tests {
         let capped = trim_cap(s, 4);
         assert_eq!(capped.chars().count(), 4);
         assert_eq!(capped, "上海野生");
-    }
-
-    #[test]
-    fn stable_id_is_deterministic_and_distinct_for_different_paths() {
-        assert_eq!(stable_id("D:/a/b.txt"), stable_id("D:/a/b.txt"));
-        assert_ne!(stable_id("D:/a/b.txt"), stable_id("D:/a/c.txt"));
-        assert_ne!(stable_id("D:/a/b.txt"), stable_id("d:/a/b.txt"));
     }
 
     /// Repo-internal tmp for tests (AGENTS.md §15.2):
