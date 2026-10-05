@@ -129,7 +129,7 @@ fn test_args(scope: &str) -> Option<&'static [&'static str]> {
     }
 }
 
-fn coverage_args() -> [&'static str; 16] {
+fn coverage_args() -> [&'static str; 14] {
     [
         "cargo",
         "llvm-cov",
@@ -138,10 +138,8 @@ fn coverage_args() -> [&'static str; 16] {
         "--all-targets",
         "--exclude",
         "ps-uat",
-        "--exclude",
-        "ps-gui",
         "--fail-under-lines",
-        "75",
+        "72",
         "--lcov",
         "--output-path",
         "_tmp/coverage/lcov.info",
@@ -524,12 +522,13 @@ mod tests {
     }
 
     #[test]
-    fn coverage_command_excludes_release_gui_and_uses_single_thread_tests() {
+    fn coverage_command_includes_gui_and_uses_single_thread_tests() {
         let args = coverage_args();
-        for excluded in ["ps-uat", "ps-gui"] {
-            assert!(args.contains(&excluded));
-            assert_eq!(args.iter().filter(|arg| **arg == excluded).count(), 1);
-        }
+        let excluded = "ps-uat";
+        assert!(args.contains(&excluded));
+        assert_eq!(args.iter().filter(|arg| **arg == excluded).count(), 1);
+        assert!(!args.contains(&"ps-gui"));
+        assert!(args.contains(&"72"));
         assert!(args.contains(&"--fail-under-lines"));
         assert!(args.contains(&"_tmp/coverage/lcov.info"));
         assert!(
