@@ -11372,6 +11372,10 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        launcher_clear_color(self.workspace, visuals).to_normalized_gamma_f32()
+    }
+
     /// Feeds the WinAPI harness's synthetic pointer moves into the frame.
     ///
     /// The only hook that runs before egui consumes the input. Injecting an
@@ -11540,9 +11544,36 @@ impl eframe::App for App {
     }
 }
 
+/// Chooses the opaque clear colour from the workspace's outer surface.
+///
+/// A window can briefly expose pixels before/between egui's painted rect and
+/// the launcher's rounded OS client edges. Those pixels must be the same
+/// surface as the full-width search field, not egui's dark panel background.
+#[must_use]
+fn launcher_clear_color(workspace: Workspace, visuals: &egui::Visuals) -> egui::Color32 {
+    if workspace == Workspace::Launcher {
+        theme::search_field_fill(visuals)
+    } else {
+        visuals.panel_fill
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::file_buffer::FILE_BUFFER_MAX_ITEMS;
+
+    #[test]
+    fn launcher_clear_matches_the_full_width_search_field_in_both_themes() {
+        for visuals in [egui::Visuals::dark(), egui::Visuals::light()] {
+            let clear = super::launcher_clear_color(super::Workspace::Launcher, &visuals);
+            assert_eq!(clear, crate::theme::search_field_fill(&visuals));
+            assert_ne!(clear, visuals.extreme_bg_color);
+            assert_eq!(
+                super::launcher_clear_color(super::Workspace::FullSearch, &visuals),
+                visuals.panel_fill
+            );
+        }
+    }
 
     #[test]
     fn file_buffer_empty_has_no_references() {
