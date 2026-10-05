@@ -8557,9 +8557,16 @@ impl App {
     fn render_launcher(&mut self, ui: &mut egui::Ui) {
         let settings = ui.style().clone();
         let mut frame = egui::Frame::central_panel(&settings).inner_margin(egui::Margin::ZERO);
-        frame.fill = ui.visuals().extreme_bg_color;
         // v1.2 §7.1/§50.3: 零输入（及 FIRST BATCH 前）Launcher 只显示搜索框。
         let box_only = !self.launcher_has_tabs();
+        if box_only {
+            // The launcher window is the search surface in box-only mode. Keep
+            // the panel on the same fill so DPI-rounded client edges can never
+            // expose a black (or otherwise distinct) band around the field.
+            frame.fill = crate::theme::search_field_fill(ui.visuals());
+        } else {
+            frame.fill = ui.visuals().extreme_bg_color;
+        }
         egui::CentralPanel::default()
             .frame(frame)
             .show(ui, |ui| {
