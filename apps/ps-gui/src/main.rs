@@ -385,8 +385,10 @@ fn main() -> anyhow::Result<()> {
 /// BLOCKING receiver thread that only wakes eframe when something happens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SystemEvent {
-    /// Summon Quick Search (hotkey, tray 搜索, tray-icon left click).
+    /// Summon Quick Search (tray 搜索).
     Show,
+    /// Toggle Quick Search visibility (global hotkey).
+    HotkeyToggle,
     /// Open the Full Search workspace (§84 打开完整搜索).
     OpenFull,
     /// Open the Settings window (§29 设置).
@@ -506,10 +508,11 @@ fn install_system_cjk_fonts(ctx: &egui::Context) {
 }
 
 /// Corner radius used by Full Search's embedded input. The floating launcher
-/// itself is rounded by DWM and owns one uniform surface, so its search row no
-/// longer draws a second rounded box or outline.
+/// field itself is a full-bleed row in Launcher mode, so neither the dark nor
+/// light theme exposes the CentralPanel background. Full Search keeps a small
+/// inset field.
 const SEARCH_BOX_RADIUS: u8 = 8;
-const SEARCH_QUERY_FONT_SIZE: f32 = 21.0;
+const SEARCH_QUERY_FONT_SIZE: f32 = 23.0;
 
 /// Selects the whole search-box text (used on re-show — doc §7.4).
 fn select_all_text(ctx: &egui::Context, id: egui::Id, char_len: usize) {
@@ -2387,7 +2390,7 @@ impl App {
                     WAKE_BRIDGE_PINGS.fetch_add(1, Ordering::Relaxed);
                     note_repaint_arm();
                     wake.request_repaint();
-                    let _ = sys_tx_hotkey.try_send(SystemEvent::Show);
+                    let _ = sys_tx_hotkey.try_send(SystemEvent::HotkeyToggle);
                 }
             })
             .expect("spawn hotkey bridge");
@@ -6823,7 +6826,14 @@ impl App {
     fn pump_sys(&mut self) {
         while let Ok(ev) = self.sys_rx.try_recv() {
             match ev {
-                SystemEvent::Show | SystemEvent::TrayToggle => self.show_window(),
+                SystemEvent::Show => self.show_window(),
+                SystemEvent::HotkeyToggle | SystemEvent::TrayToggle => {
+                    if self.window_shown {
+                        self.hide_window();
+                    } else {
+                        self.show_window();
+                    }
+                }
                 // §84 打开完整搜索: the same query, the deep workspace.
                 SystemEvent::OpenFull => {
                     if self.workspace != Workspace::FullSearch {
@@ -7263,16 +7273,22 @@ impl App {
         // edit frame's right margin keeps text from sliding underneath it.
         let edit_width =
             (inner.width() - views::SEARCH_ICON_SIZE - ui.spacing().item_spacing.x).max(120.0);
-        if self.workspace == Workspace::FullSearch {
-            let painter = ui.painter();
-            painter.rect_filled(
-                inner,
-                SEARCH_BOX_RADIUS,
-                crate::theme::search_field_fill(ui.visuals()),
-            );
+        let launcher_surface = self.workspace == Workspace::Launcher;
+        let field_radius = if launcher_surface {
+            egui::CornerRadius::same(0)
+        } else {
+            egui::CornerRadius::same(SEARCH_BOX_RADIUS)
+        };
+        let painter = ui.painter();
+        painter.rect_filled(
+            inner,
+            field_radius,
+            crate::theme::search_field_fill(ui.visuals()),
+        );
+        if !launcher_surface {
             painter.rect_stroke(
                 inner,
-                SEARCH_BOX_RADIUS,
+                field_radius,
                 egui::Stroke::new(1.0, crate::theme::search_field_stroke(ui.visuals())),
                 egui::StrokeKind::Inside,
             );
@@ -7284,15 +7300,10 @@ impl App {
             |ui| {
                 {
                     views::search_icon(ui);
-                    let query_line_height = ui.fonts_mut(|fonts| {
-                        fonts.row_height(&egui::FontId::proportional(SEARCH_QUERY_FONT_SIZE))
-                    }) + ui.spacing().extra_text_line_spacing;
-                    let edit_margin_y = ((inner.height() - query_line_height) / 2.0)
-                        .floor()
-                        .max(0.0);
                     let edit = egui::TextEdit::singleline(&mut self.query_draft)
                         .hint_text("搜索电脑上的任何内容…")
                         .font(egui::FontId::proportional(SEARCH_QUERY_FONT_SIZE))
+                        .vertical_align(egui::Align::Center)
                         .desired_width(edit_width)
                         // A custom frame is the only way in egui 0.36 to stop
                         // TextEdit painting its bright selection-coloured focus
@@ -7302,18 +7313,16 @@ impl App {
                         .frame(
                             egui::Frame::NONE
                                 .fill(egui::Color32::TRANSPARENT)
-                                .corner_radius(egui::CornerRadius::same(
-                                    if self.workspace == Workspace::Launcher {
-                                        0
-                                    } else {
-                                        SEARCH_BOX_RADIUS
-                                    },
-                                ))
+                                .corner_radius(egui::CornerRadius::same(if launcher_surface {
+                                    0
+                                } else {
+                                    SEARCH_BOX_RADIUS
+                                }))
                                 .inner_margin(egui::Margin {
                                     left: 6,
                                     right: views::SEARCH_CLEAR_TARGET as i8,
-                                    top: edit_margin_y as i8,
-                                    bottom: edit_margin_y as i8,
+                                    top: 0,
+                                    bottom: 0,
                                 })
                                 .stroke(egui::Stroke::NONE),
                         );

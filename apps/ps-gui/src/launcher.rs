@@ -9,10 +9,11 @@ use crate::views::row_height;
 /// launcher's only outer surface in box-only mode; a separate inset frame is
 /// deliberately not painted around it.
 pub const PAD_TOP: f32 = 0.0;
-/// Height of the search box itself (dp; §31.2 Search height 56, §6.1 band
-/// 54~58). The box is the whole row: the renderer paints it edge to edge, so
-/// there is no second frame padding that could disagree with the number.
-pub const SEARCH_BOX_H: f32 = 56.0;
+/// Height of the search box itself (dp; §6.1 allows 54~58 and the launcher
+/// uses the upper bound so the row does not read as vertically cramped). The
+/// box is the whole row: the renderer paints it edge to edge, so there is no
+/// second frame padding that could disagree with the number.
+pub const SEARCH_BOX_H: f32 = 58.0;
 /// Type-tab strip height (dp; §31.2 Type tab height 30). The strip is exactly
 /// one pill tall and the pill is drawn at exactly [`TAB_ITEM_H`], so the height
 /// math and the painted tab can never disagree.
