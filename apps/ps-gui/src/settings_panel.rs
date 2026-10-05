@@ -762,6 +762,7 @@ impl Panel {
         });
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical()
+                .id_salt("settings-main")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     if matches!(self.tab, SettingsTab::Locations | SettingsTab::Performance) {
@@ -888,6 +889,7 @@ impl Panel {
                 ui.separator();
                 ui.label("排除位置");
             egui::ScrollArea::vertical()
+                .id_salt("settings-exclude-dirs")
                 .max_height(90.0)
                 .show(ui, |ui| {
                     if self.draft.exclude_dirs.is_empty() {
@@ -1141,6 +1143,7 @@ impl Panel {
                     clear_verbs = true;
                 }
             egui::ScrollArea::vertical()
+                .id_salt("settings-verb-report")
                 .max_height(110.0)
                 .show(ui, |ui| {
                     for line in self.verb_report.clone() {
@@ -1609,6 +1612,7 @@ impl Panel {
         }
         if show_locations {
             egui::ScrollArea::vertical()
+                .id_salt("settings-scan-roots")
                 .max_height(104.0)
                 .show(ui, |ui| {
                     if self.roots.is_empty() {
