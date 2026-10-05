@@ -7233,13 +7233,17 @@ impl App {
 
     fn search_bar(&mut self, ui: &mut egui::Ui) {
         // The launcher has one outer surface: the DWM-rounded window owns the
-        // corners and CentralPanel owns the fill. Full Search keeps a rounded
-        // input; egui's focus ring remains off in both cases. The edit and the
-        // click target share the full 56 dp row: shrinking the row by 8 dp on
-        // both sides made the input feel like a narrow 40 dp strip even though
-        // the outer search box was the documented 56 dp.
+        // corners and the TextEdit body owns the compact launcher. Full Search
+        // keeps a rounded 56 dp input; egui's focus ring remains off in both
+        // cases. Shrinking the row by 8 dp on both sides made the input feel
+        // like a narrow 40 dp strip even though the outer search box was the
+        // documented 56 dp.
+        let compact_launcher = self.workspace == Workspace::Launcher && !self.launcher_has_tabs();
         let (rect, search_row) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width(), launcher::SEARCH_BOX_H),
+            egui::vec2(
+                ui.available_width(),
+                launcher_search_height(ui.available_height(), compact_launcher),
+            ),
             egui::Sense::click(),
         );
         self.record_zone("search", rect);
@@ -11574,6 +11578,22 @@ impl eframe::App for App {
     }
 }
 
+/// Compact launcher's input fills every visible pixel of the client surface.
+///
+/// DPI rounding and native client-edge rounding can leave the window a pixel
+/// taller than the nominal 58 dp row. Using the nominal value there would
+/// expose background below the input; the compact launcher therefore treats the
+/// whole available surface as the input while expanded mode keeps its fixed
+/// header row.
+#[must_use]
+fn launcher_search_height(available_height: f32, compact_launcher: bool) -> f32 {
+    if compact_launcher {
+        available_height.max(launcher::SEARCH_BOX_H)
+    } else {
+        launcher::SEARCH_BOX_H
+    }
+}
+
 /// Chooses the opaque clear colour from the workspace's outer surface.
 ///
 /// A window can briefly expose pixels before/between egui's painted rect and
@@ -11600,6 +11620,18 @@ fn launcher_panel_fill(visuals: &egui::Visuals) -> egui::Color32 {
 #[cfg(test)]
 mod tests {
     use crate::file_buffer::FILE_BUFFER_MAX_ITEMS;
+
+    #[test]
+    fn compact_launcher_input_uses_the_whole_client_surface() {
+        let nominal = crate::launcher::SEARCH_BOX_H;
+        assert_eq!(super::launcher_search_height(nominal, true), nominal);
+        assert_eq!(
+            super::launcher_search_height(nominal + 0.5, true),
+            nominal + 0.5
+        );
+        assert_eq!(super::launcher_search_height(0.0, true), nominal);
+        assert_eq!(super::launcher_search_height(nominal + 0.5, false), nominal);
+    }
 
     #[test]
     fn launcher_clear_matches_the_full_width_search_field_in_both_themes() {
