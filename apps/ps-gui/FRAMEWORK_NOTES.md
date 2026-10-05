@@ -493,9 +493,9 @@ is a black blob" verdict. A full-screen grab is never evidence about ps-gui's ap
 
 ## Remaining documented gaps (v1.3 §31.2 / §29)
 
-- Windows autostart is implemented through HKCU Run; macOS and Linux adapters
-  remain open. Settings reports those platforms as unsupported instead of
-  pretending the toggle works.
+- Windows, macOS, and Linux autostart adapters are implemented; macOS and
+  Linux still need target-OS manual verification. Settings reports the adapter
+  as unsupported only when the platform adapter itself cannot offer it.
 - Outer radius 16 / shadow blur 18~24: see #25.
 - AGENTS.md §5 100 percent line/region coverage is not yet proven. A 2026-10-02 cargo llvm-cov
   run measured 53.64 percent lines and 61.12 percent functions for all 28 ps-gui source files.
