@@ -898,6 +898,9 @@ pub struct Engine {
     /// Per-root runtime registry; mutated by register/unregister, read by
     /// status handlers and the index-service tick.
     indexers: Mutex<HashMap<u64, RootRuntime>>,
+    /// Serializes lifecycle changes that unregister/purge/re-register a root
+    /// with the maintenance loop's registry reconciliation.
+    root_maintenance: Mutex<()>,
     paused: AtomicBool,
     /// Backend-owned hidden-file indexing policy shared by all roots.
     include_hidden: AtomicBool,
@@ -1872,6 +1875,7 @@ impl Engine {
             textstore,
             timeline,
             indexers: Mutex::new(HashMap::new()),
+            root_maintenance: Mutex::new(()),
             paused: AtomicBool::new(false),
             include_hidden: AtomicBool::new(false),
             l2: AtomicBool::new(false),
@@ -1924,6 +1928,7 @@ impl Engine {
             "governor-mode",
             "analysis-lanes",
             "reconcile-root",
+            "rescan-root",
         ]
     }
 
@@ -2163,6 +2168,7 @@ impl Engine {
                 }
             },
             indexers: Mutex::new(HashMap::new()),
+            root_maintenance: Mutex::new(()),
             paused: AtomicBool::new(false),
             include_hidden: AtomicBool::new(false),
             l2: AtomicBool::new(false),
@@ -3047,8 +3053,19 @@ impl Engine {
     }
 
     fn scan_root(&self, root: &str) -> Result<u64, String> {
-        let root_path = PathBuf::from(root);
-        let mut ingest = service::IndexIngestVisitor::new(self.object.backend());
+        let normalized = root.trim();
+        let root_path = PathBuf::from(normalized);
+        let root_id = match self
+            .list_roots()?
+            .into_iter()
+            .find(|known| known.path.eq_ignore_ascii_case(normalized))
+        {
+            Some(known) => u64::try_from(known.id).map_err(|_| "invalid root id".to_string())?,
+            None => u64::try_from(self.add_root(normalized, normalized)?)
+                .map_err(|_| "invalid new root id".to_string())?,
+        };
+        let mut ingest =
+            service::IndexIngestVisitor::new(self.object.backend(), root_id, self.state.as_ref());
         let exclusions = self
             .exclusions
             .read()
@@ -3061,10 +3078,10 @@ impl Engine {
         };
         let summary =
             ps_fs::scan_tree(&root_path, &scan_limits, &mut ingest).map_err(|e| e.to_string())?;
-        // Warn-and-continue policy (ADR-SEARCH-002): failed batches were
-        // skipped in the visitor; the tail flush failure stays a warn, gaps
-        // are healed by the next rescan (watcher reconcile or user re-run).
-        ingest.flush().ok();
+        // Partial backend batches may still warn-and-continue; a failed tail
+        // now returns because its per-root state is the purge authority and
+        // must not silently diverge from the quick index.
+        ingest.flush()?;
         if let Some(err) = ingest.error() {
             tracing::warn!(error = %err, "tail batch also skipped during scan");
         }
@@ -3165,6 +3182,45 @@ impl Engine {
             tracing::info!(root = info.id, "rescan armed; state rows cleared");
         }
         Ok(roots.len())
+    }
+
+    /// Lock handed to root lifecycle mutations and the maintenance loop's
+    /// registry reconciliation. This keeps a single-root rebuild from racing
+    /// a watcher re-attach between unregister and purge.
+    pub(crate) fn root_maintenance_guard(&self) -> Result<std::sync::MutexGuard<'_, ()>, String> {
+        self.root_maintenance
+            .lock()
+            .map_err(|_| "root maintenance lock poisoned".to_string())
+    }
+
+    /// Forced rebuild of one root (`IndexAction::RescanRoot`): stops its
+    /// live watcher/pump, drops every indexed artifact, arms persisted
+    /// reconcile, and lets the maintenance loop re-register it. Bounded:
+    /// only existing state rows are removed here; re-extraction remains in
+    /// background ticks.
+    fn rescan_root(&self, id: i64) -> Result<(), String> {
+        let root_id = u64::try_from(id).map_err(|_| format!("invalid root id {id}"))?;
+        let _maintenance = self.root_maintenance_guard()?;
+        let roots = self.list_roots()?;
+        let info = roots
+            .iter()
+            .find(|root| root.id == id)
+            .ok_or_else(|| format!("root {id} not found"))?;
+        self.unregister_root(root_id)?;
+        let purged = self.purge_root_docs(root_id)?;
+        state::state_set_root(
+            self.state.as_ref(),
+            root_id,
+            state::RootState {
+                needs_reconcile: true,
+            },
+        )
+        .map_err(|error| format!("rescan arm flag: {error}"))?;
+        tracing::info!(root = id, purged, "single-root rescan armed");
+        if !info.enabled {
+            tracing::info!(root = id, "disabled root stays disabled after rescan arm");
+        }
+        Ok(())
     }
 
     /// Arms the full multi-lane pipeline for `root` after a manual scan:
@@ -7055,6 +7111,12 @@ impl Engine {
                     },
                     Err(e) => Response::Error { message: e },
                 },
+                IndexAction::RescanRoot(id) => match self.rescan_root(id) {
+                    Ok(()) => Response::Ack {
+                        message: format!("rescan armed for root {id}"),
+                    },
+                    Err(e) => Response::Error { message: e },
+                },
                 IndexAction::ReconcileRoot(id) => match self.reconcile_root(id) {
                     Ok(()) => Response::Ack {
                         message: format!("reconcile armed for root {id}"),
@@ -8231,6 +8293,7 @@ mod tests {
         assert!(caps.contains(&"preview-cache-clear"));
         assert!(caps.contains(&"clear-notes"));
         assert!(caps.contains(&"clear-bookmarks"));
+        assert!(caps.contains(&"rescan-root"));
         let mut sorted = caps.to_vec();
         let before = sorted.len();
         sorted.sort_unstable();
@@ -8485,6 +8548,71 @@ mod tests {
         assert!(matches!(
             engine.handle(Request::IndexControl {
                 action: IndexAction::ReconcileRoot(i64::MAX),
+            }),
+            Response::Error { .. }
+        ));
+    }
+
+    #[test]
+    fn rescan_root_purges_one_root_and_arms_rebuild() {
+        let engine = make_engine("rescan-root");
+        let corpus = tmp_dir("ps-engine", "rescan-root-corpus");
+        std::fs::create_dir_all(&corpus).expect("corpus dir");
+        std::fs::write(corpus.join("probe.txt"), b"rescan root probe").expect("write");
+
+        assert!(matches!(
+            engine.handle(Request::AddRoot {
+                root: corpus.to_string_lossy().into_owned(),
+                label: "rescan".into(),
+            }),
+            Response::Ack { .. }
+        ));
+        assert!(matches!(
+            engine.handle(Request::ScanRoot {
+                root: corpus.to_string_lossy().into_owned(),
+            }),
+            Response::ScanDone { files: 1, .. }
+        ));
+        let root = engine
+            .list_roots()
+            .expect("root list")
+            .into_iter()
+            .find(|root| root.path == corpus.to_string_lossy())
+            .expect("registered root");
+        let search = |engine: &Engine| match engine.handle(Request::Search {
+            query: "rescan".into(),
+            top_k: 10,
+        }) {
+            Response::SearchFound { hits, .. } => hits,
+            other => panic!("search failed: {other:?}"),
+        };
+        assert_eq!(search(&engine).len(), 1);
+        let root_id = u64::try_from(root.id).expect("positive root id");
+
+        assert!(matches!(
+            engine.handle(Request::IndexControl {
+                action: IndexAction::RescanRoot(root.id),
+            }),
+            Response::Ack { .. }
+        ));
+        assert!(
+            search(&engine).is_empty(),
+            "single-root rescan must not leave old docs searchable"
+        );
+        let root_state = state::state_get_root(engine.state.as_ref(), root_id)
+            .expect("root state read")
+            .expect("root state row");
+        assert!(root_state.needs_reconcile);
+
+        assert!(matches!(
+            engine.handle(Request::IndexControl {
+                action: IndexAction::RescanRoot(0),
+            }),
+            Response::Error { .. }
+        ));
+        assert!(matches!(
+            engine.handle(Request::IndexControl {
+                action: IndexAction::RescanRoot(i64::MAX),
             }),
             Response::Error { .. }
         ));

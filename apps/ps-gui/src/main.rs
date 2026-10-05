@@ -3436,6 +3436,9 @@ impl App {
                     IndexAction::ReconcileRoot(id) => {
                         format!("根 {id} 校准已开始")
                     }
+                    IndexAction::RescanRoot(id) => {
+                        format!("根 {id} 重扫已开始")
+                    }
                     IndexAction::SetIncludeHidden(include_hidden) => {
                         self.settings.index_hidden_files = include_hidden;
                         "隐藏文件索引策略已应用".to_owned()

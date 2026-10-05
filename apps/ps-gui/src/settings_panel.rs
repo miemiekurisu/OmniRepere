@@ -277,6 +277,8 @@ pub struct Panel {
     settings_note: String,
     /// Root id awaiting a second "确认移除" click; `None` otherwise.
     confirm_remove: Option<i64>,
+    /// Root id awaiting a second "确认重扫" click; `None` otherwise.
+    confirm_rescan: Option<i64>,
     /// Privacy cleanup awaiting a second click; `None` otherwise.
     confirm_clear: Option<ClearKind>,
     /// New business backup file path currently being typed.
@@ -329,6 +331,14 @@ impl Panel {
                 .any(|capability| capability == "reconcile-root")
     }
 
+    fn rescan_root_supported(&self) -> bool {
+        !self.backend_down
+            && self
+                .daemon_capabilities
+                .iter()
+                .any(|capability| capability == "rescan-root")
+    }
+
     pub fn new(cmd_tx: mpsc::SyncSender<Cmd>) -> Self {
         Self {
             open: false,
@@ -371,6 +381,7 @@ impl Panel {
             scan_root_input: String::new(),
             settings_note: String::new(),
             confirm_remove: None,
+            confirm_rescan: None,
             confirm_clear: None,
             backup_input: String::new(),
             restore_input: String::new(),
@@ -459,6 +470,7 @@ impl Panel {
         self.confirm_reset_all = false;
         if backend_down {
             self.confirm_remove = None;
+            self.confirm_rescan = None;
             self.confirm_clear = None;
             self.confirm_restore = false;
             self.confirm_rebuild = false;
@@ -1567,6 +1579,7 @@ impl Panel {
         let mut pick_root = false;
         let mut index_control = None;
         let mut reconcile_root: Option<i64> = None;
+        let mut rescan_root: Option<i64> = None;
 
         super::views::hint_label(ui, &self.index_summary, true);
         if self.backend_down {
@@ -1595,6 +1608,7 @@ impl Panel {
                     for root in self.roots.clone() {
                         let mut enabled = root.enabled;
                         let can_reconcile = self.reconcile_root_supported();
+                        let can_rescan = self.rescan_root_supported();
                         ui.horizontal(|ui| {
                             let toggle = ui.add_enabled(
                                 !self.backend_down,
@@ -1632,6 +1646,22 @@ impl Panel {
                                     self.confirm_remove = None;
                                 }
                             } else {
+                                if self.confirm_rescan == Some(root.id) {
+                                    if can_rescan
+                                        && ui
+                                            .add_enabled(
+                                                !self.backend_down,
+                                                egui::Button::new("确认重扫"),
+                                            )
+                                            .clicked()
+                                    {
+                                        rescan_root = Some(root.id);
+                                        self.confirm_rescan = None;
+                                    }
+                                    if ui.small_button("取消").clicked() {
+                                        self.confirm_rescan = None;
+                                    }
+                                }
                                 if can_reconcile
                                     && ui
                                         .add_enabled(!self.backend_down, egui::Button::new("校准"))
@@ -1644,6 +1674,13 @@ impl Panel {
                                     .clicked()
                                 {
                                     self.confirm_remove = Some(root.id);
+                                }
+                                if can_rescan
+                                    && ui
+                                        .add_enabled(!self.backend_down, egui::Button::new("重扫"))
+                                        .clicked()
+                                {
+                                    self.confirm_rescan = Some(root.id);
                                 }
                             }
                         });
@@ -1877,6 +1914,9 @@ impl Panel {
         }
         if let Some(id) = reconcile_root {
             index_control = Some(IndexAction::ReconcileRoot(id));
+        }
+        if let Some(id) = rescan_root {
+            index_control = Some(IndexAction::RescanRoot(id));
         }
         if rescan {
             self.post_cmd(Cmd::RescanAll);
@@ -2363,6 +2403,19 @@ mod tests {
         assert!(panel.reconcile_root_supported());
         panel.backend_down = true;
         assert!(!panel.reconcile_root_supported());
+    }
+
+    #[test]
+    fn rescan_root_is_gated_by_connected_daemon_capability() {
+        let (mut panel, _rx) = panel_and_rx();
+        assert!(!panel.rescan_root_supported());
+        panel.backend_down = false;
+        panel.daemon_capabilities = vec!["stream".to_owned()];
+        assert!(!panel.rescan_root_supported());
+        panel.daemon_capabilities = vec!["rescan-root".to_owned()];
+        assert!(panel.rescan_root_supported());
+        panel.backend_down = true;
+        assert!(!panel.rescan_root_supported());
     }
 
     #[test]

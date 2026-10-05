@@ -187,6 +187,9 @@ pub enum IndexAction {
     /// maintenance ticks. Heavy by design; bounded work happens in the
     /// background, never inside the IPC handler.
     RescanAll,
+    /// Forced full rescan of one root: drops that root's indexed artifacts
+    /// only, then lets the maintenance service re-attach and rebuild it.
+    RescanRoot(i64),
     /// Merge-join one root against the filesystem without dropping state.
     /// Changed files re-extract normally; missing files are removed.
     ReconcileRoot(i64),
@@ -1369,6 +1372,9 @@ impl Request {
             }
             Request::IndexControl {
                 action: IndexAction::ReconcileRoot(id),
+            } => validate_positive_id(*id),
+            Request::IndexControl {
+                action: IndexAction::RescanRoot(id),
             } => validate_positive_id(*id),
             Request::IndexControl { .. } => Ok(()),
             Request::Duplicates { root_id, top_k, .. }
@@ -3426,6 +3432,23 @@ mod tests {
         assert!(matches!(
             Request::IndexControl {
                 action: IndexAction::ReconcileRoot(0)
+            }
+            .validate(),
+            Err(RequestValidationError::InvalidId(0))
+        ));
+    }
+
+    #[test]
+    fn rescan_root_action_roundtrips_and_validates_id() {
+        let request = Request::IndexControl {
+            action: IndexAction::RescanRoot(7),
+        };
+        let bytes = postcard::to_allocvec(&request).unwrap();
+        assert_eq!(postcard::from_bytes::<Request>(&bytes).unwrap(), request);
+        assert!(request.validate().is_ok());
+        assert!(matches!(
+            Request::IndexControl {
+                action: IndexAction::RescanRoot(0)
             }
             .validate(),
             Err(RequestValidationError::InvalidId(0))

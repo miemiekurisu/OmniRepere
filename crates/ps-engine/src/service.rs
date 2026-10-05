@@ -14,6 +14,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::Engine;
+use ps_engine_state::EngineStateStore;
 use ps_fs::{ScanVisitor, ScannedFile, WatchMode};
 use ps_search::backend::{IndexOp, LexicalField, SearchBackend, SearchDoc};
 
@@ -27,21 +28,30 @@ const RETRY_BACKOFF_BASE_MS: u64 = 250;
 
 pub struct IndexIngestVisitor<'a, B: SearchBackend> {
     backend: &'a B,
+    root_id: u64,
+    state: &'a dyn EngineStateStore,
     pending: Vec<IndexOp>,
+    pending_records: Vec<(u64, crate::state::FileRecord)>,
     files_seen: u64,
     /// Root cause of the last failed flush, if any (ADR-SEARCH-002).
     error: Option<String>,
+    /// Sticky quick-scan state fault; unlike backend batches it must stop.
+    state_error: Option<String>,
     /// Files whose batch was skipped after commit failures.
     skipped_files: u64,
 }
 
 impl<'a, B: SearchBackend> IndexIngestVisitor<'a, B> {
-    pub fn new(backend: &'a B) -> Self {
+    pub fn new(backend: &'a B, root_id: u64, state: &'a dyn EngineStateStore) -> Self {
         Self {
             backend,
+            root_id,
+            state,
             pending: Vec::with_capacity(INGEST_CHUNK),
+            pending_records: Vec::with_capacity(INGEST_CHUNK),
             files_seen: 0,
             error: None,
+            state_error: None,
             skipped_files: 0,
         }
     }
@@ -50,6 +60,9 @@ impl<'a, B: SearchBackend> IndexIngestVisitor<'a, B> {
     /// upstream Windows commit race fails ~1/20 commits; failing batches are
     /// skipped (warn + continue) and healed by the next rescan.
     pub fn flush(&mut self) -> Result<(), String> {
+        if let Some(err) = self.state_error.clone() {
+            return Err(err);
+        }
         if let Some(err) = self.error.clone() {
             return Err(err);
         }
@@ -60,6 +73,41 @@ impl<'a, B: SearchBackend> IndexIngestVisitor<'a, B> {
         for attempt in 0..=RETRY_ATTEMPTS {
             match self.backend.apply_batch(&self.pending) {
                 Ok(_token) => {
+                    let records = std::mem::take(&mut self.pending_records)
+                        .into_iter()
+                        .map(|(object_id, record)| {
+                            (
+                                crate::state::file_key(self.root_id, object_id),
+                                record.encode().to_vec(),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    if let Err(e) = self.state.put_batch(&records) {
+                        let deletes = self
+                            .pending
+                            .iter()
+                            .filter_map(|op| match op {
+                                IndexOp::Upsert(doc) => Some(IndexOp::Delete(doc.object_id)),
+                                IndexOp::Delete(_) => None,
+                            })
+                            .collect::<Vec<_>>();
+                        if let Err(delete_err) = self.backend.apply_batch(&deletes) {
+                            self.state_error =
+                                Some(format!("quick scan state rollback failed: {delete_err}"));
+                            self.error = self.state_error.clone();
+                            return Err(self
+                                .state_error
+                                .clone()
+                                .unwrap_or_else(|| "state error".into()));
+                        }
+                        self.pending.clear();
+                        self.state_error = Some(format!("quick scan state write failed: {e}"));
+                        self.error = self.state_error.clone();
+                        return Err(self
+                            .state_error
+                            .clone()
+                            .unwrap_or_else(|| "state error".into()));
+                    }
                     self.pending.clear();
                     return Ok(());
                 }
@@ -90,6 +138,7 @@ impl<'a, B: SearchBackend> IndexIngestVisitor<'a, B> {
     /// not stall the whole scan; a later rescan heals the gap.
     fn skip_pending(&mut self) {
         let bad = std::mem::take(&mut self.pending);
+        self.pending_records.clear();
         self.skipped_files += bad.len() as u64;
         self.error = None;
         tracing::warn!(
@@ -116,8 +165,28 @@ impl<B: SearchBackend> ScanVisitor for IndexIngestVisitor<'_, B> {
             fields,
         };
         self.pending.push(IndexOp::Upsert(doc));
+        let modified_ms = file
+            .modified
+            .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |duration| {
+                u64::try_from(duration.as_millis()).unwrap_or(0)
+            });
+        let object_id = crate::path_object_id(&file.path);
+        self.pending_records.push((
+            object_id,
+            crate::state::FileRecord {
+                size: file.size,
+                mtime_ms: modified_ms,
+                content_ver: 0,
+                parser_ver: 0,
+                seg_count: 0,
+            },
+        ));
         self.files_seen += 1;
         if self.pending.len() >= INGEST_CHUNK && self.flush().is_err() {
+            if self.state_error.is_some() {
+                return false;
+            }
             self.skip_pending();
         }
         true
@@ -208,7 +277,9 @@ fn maintenance_loop(engine: Arc<crate::Engine>, config: IndexServiceConfig, stop
         }
         if !engine.is_paused() {
             let now_ms = u64::try_from(loop_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            registry_step(&engine, &config, &mut attach_clock, now_ms);
+            if let Err(e) = registry_step(&engine, &config, &mut attach_clock, now_ms) {
+                tracing::warn!(error = %e, "registry reconciliation failed; retrying next tick");
+            }
             tick_step(&engine);
             dup_plane_step(&engine, &mut dup_clock);
         }
@@ -305,13 +376,16 @@ fn registry_step(
     config: &IndexServiceConfig,
     attach_clock: &mut HashMap<u64, u64>,
     now_ms: u64,
-) {
+) -> Result<(), String> {
+    // Single-root rebuilds hold the same gate while they stop, purge, and
+    // arm a root, so this step can never re-register it mid-purge.
+    let _maintenance = engine.root_maintenance_guard()?;
     let roots = match engine.list_roots() {
         Ok(roots) => roots,
         Err(e) => {
             // transient (store lock/IO): skip this tick, retry with backoff
             tracing::warn!(error = %e, "business roots unavailable; skipping registry step");
-            return;
+            return Ok(());
         }
     };
     let mut wanted: std::collections::HashMap<u64, String> = HashMap::with_capacity(roots.len());
@@ -350,6 +424,7 @@ fn registry_step(
             tracing::warn!(root = root_id, path = %path, error = %e, "root registration deferred");
         }
     }
+    Ok(())
 }
 
 /// One bounded pass over every live indexer. `process_pending` routes into
@@ -497,22 +572,22 @@ mod tests {
 
             let cfg = make_config(WatchMode::PollWith(Duration::from_millis(80)));
             let mut clock: HashMap<u64, u64> = HashMap::new();
-            registry_step(&engine, &cfg, &mut clock, 0);
+            let _ = registry_step(&engine, &cfg, &mut clock, 0);
             let settled = wait_attach(&engine, rid, crate::AttachPhase::Degraded);
             assert_eq!(settled.attempts, 1, "{settled:?}");
 
             // Twenty ticks inside the first window: still exactly one dispatch.
             for step in 1..20 {
-                registry_step(&engine, &cfg, &mut clock, step * 100);
+                let _ = registry_step(&engine, &cfg, &mut clock, step * 100);
             }
             assert_eq!(engine.root_attach(rid).map(|a| a.attempts), Some(1));
 
             // Past the window it dispatches once more, then backs off again.
-            registry_step(&engine, &cfg, &mut clock, 6_000);
+            let _ = registry_step(&engine, &cfg, &mut clock, 6_000);
             let second = wait_attach(&engine, rid, crate::AttachPhase::Degraded);
             assert_eq!(engine.root_attach(rid).map(|a| a.attempts), Some(2));
             assert_eq!(second.phase, crate::AttachPhase::Degraded, "{second:?}");
-            registry_step(&engine, &cfg, &mut clock, 6_100);
+            let _ = registry_step(&engine, &cfg, &mut clock, 6_100);
             assert_eq!(engine.root_attach(rid).map(|a| a.attempts), Some(2));
 
             // Disabled roots leave the retry clock alone.
@@ -523,7 +598,7 @@ mod tests {
                 Response::Ack { .. } => {}
                 other => panic!("disable failed: {other:?}"),
             }
-            registry_step(&engine, &cfg, &mut clock, 7_000);
+            let _ = registry_step(&engine, &cfg, &mut clock, 7_000);
             assert!(clock.is_empty(), "clock pruned: {clock:?}");
         }
     );
@@ -630,7 +705,12 @@ mod tests {
         {
             let backend = AlwaysFailBackend;
             let root = tmp_dir("ps-engine", "visitor-fail");
-            let mut visitor = IndexIngestVisitor::new(&backend);
+            let state = ps_engine_state::open_state_store(
+                ps_engine_state::StateBackend::Journal,
+                &root.join("state"),
+            )
+            .expect("visitor state");
+            let mut visitor = IndexIngestVisitor::new(&backend, 1, state.as_ref());
 
             for i in 0..INGEST_CHUNK {
                 let path = root.join(format!("file-{i}.txt"));
