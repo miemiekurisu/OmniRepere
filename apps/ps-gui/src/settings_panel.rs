@@ -521,6 +521,18 @@ impl Panel {
         self.settings_note = note;
     }
 
+    /// Applies an immediate hotkey commit without resetting other draft edits.
+    pub fn set_hotkey_applied(&mut self, hotkey: String) {
+        self.draft.hotkey = hotkey;
+    }
+
+    /// Applies an immediate exclude-rule change without resetting other draft
+    /// edits. `rules` is the App's covered-rule projection for display.
+    pub fn set_exclude_dirs_applied(&mut self, exclude_dirs: Vec<String>, rules: Vec<RuleLine>) {
+        self.draft.exclude_dirs = exclude_dirs;
+        self.rules = rules;
+    }
+
     fn root_status_line(&self, root: &ps_ipc::RootInfo) -> String {
         let Some(status) = self
             .root_statuses
@@ -2356,6 +2368,36 @@ mod tests {
             panel.model_status.map(|status| status.bge.detail),
             Some("已加载".to_owned())
         );
+    }
+
+    #[test]
+    fn immediate_hotkey_update_keeps_other_draft_edits() {
+        let (mut panel, _rx) = panel_and_rx();
+        panel.draft.max_results = 25;
+
+        panel.set_hotkey_applied("ctrl+alt+space".to_owned());
+
+        assert_eq!(panel.draft.hotkey, "ctrl+alt+space");
+        assert_eq!(panel.draft.max_results, 25);
+    }
+
+    #[test]
+    fn immediate_exclude_update_keeps_other_draft_edits() {
+        let (mut panel, _rx) = panel_and_rx();
+        panel.draft.max_results = 25;
+
+        panel.set_exclude_dirs_applied(
+            vec!["D:\\private".to_owned()],
+            vec![RuleLine {
+                text: "D:\\private".to_owned(),
+                covered: true,
+            }],
+        );
+
+        assert_eq!(panel.draft.exclude_dirs, vec!["D:\\private".to_owned()]);
+        assert_eq!(panel.draft.max_results, 25);
+        assert_eq!(panel.rules.len(), 1);
+        assert!(panel.rules[0].covered);
     }
 
     #[test]

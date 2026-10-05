@@ -5195,7 +5195,14 @@ impl App {
         }
         self.settings.exclude_dirs.push(rule_text);
         self.apply_exclude_rules();
-        self.persist_settings();
+        self.persist_settings_keep_draft();
+        self.settings_panel
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .set_exclude_dirs_applied(
+                self.settings.exclude_dirs.clone(),
+                self.exclusion_rule_lines(),
+            );
         // Re-project the current stream so the row disappears at once.
         self.refresh_visible_results();
         self.status_text = "已排除此路径".into();
@@ -5798,7 +5805,7 @@ impl App {
     /// Normalises, persists and re-projects the settings (exclude rules and
     /// the duplicate dwell take effect immediately, no restart). The boolean
     /// tells the Save action whether the settings viewport may close.
-    fn persist_settings(&mut self) -> bool {
+    fn persist_settings_keep_draft(&mut self) -> bool {
         let normalized = self.settings.normalized();
         let root_scope_changed = normalized.default_root_id != self.settings.default_root_id;
         self.settings = normalized.clone();
@@ -5826,7 +5833,6 @@ impl App {
         if let Err(err) = settings::GuiSettings::save(&normalized, &self.data_dir) {
             self.error_line = Some(format!("设置保存失败: {err}"));
             self.set_settings_note(format!("设置保存失败: {err}"));
-            self.sync_settings_panel();
             return false;
         } else {
             self.set_settings_note("设置已保存".to_owned());
@@ -5834,9 +5840,19 @@ impl App {
         if root_scope_changed {
             self.mark_search_dirty(true);
         }
-        // Keep the dialog's draft in lockstep with what was actually applied.
-        self.sync_settings_panel();
         true
+    }
+
+    /// Persists settings and refreshes the Settings draft from the applied
+    /// state. Only whole-draft commits (Save/Reset All) should use this;
+    /// immediate actions must keep unrelated draft edits intact.
+    fn persist_settings(&mut self) -> bool {
+        let saved = self.persist_settings_keep_draft();
+        if saved {
+            // Keep the dialog's draft in lockstep with what was actually applied.
+            self.sync_settings_panel();
+        }
+        saved
     }
 
     /// Opens the Settings dialog (its own OS window) and refreshes the draft
@@ -6281,7 +6297,7 @@ impl App {
                 }
                 settings_panel::Cmd::SetTrayEnabled(value) => {
                     self.settings.tray_enabled = value;
-                    if self.persist_settings() {
+                    if self.persist_settings_keep_draft() {
                         let visibility = match (&self.tray, value) {
                             (Some(tray), _) => tray.set_visible(value),
                             (None, true) => Err(tray_icon::Error::OsError(std::io::Error::new(
@@ -6296,16 +6312,16 @@ impl App {
                     } else {
                         self.set_settings_note("托盘设置保存失败".to_owned());
                     }
-                    self.sync_settings_panel();
+                    self.wake_settings_viewport();
                 }
                 settings_panel::Cmd::SetHideOffline(value) => {
                     self.settings.hide_offline_roots = value;
-                    if self.persist_settings() {
+                    if self.persist_settings_keep_draft() {
                         self.refresh_visible_results();
                     } else {
                         self.set_settings_note("隐藏离线来源设置保存失败".to_owned());
                     }
-                    self.sync_settings_panel();
+                    self.wake_settings_viewport();
                 }
                 settings_panel::Cmd::TestTerminal(terminal) => {
                     let note = match shell::open_terminal_here(&self.data_dir, &terminal) {
@@ -6419,7 +6435,7 @@ impl App {
                             true
                         };
                         if added {
-                            self.persist_settings();
+                            self.persist_settings_keep_draft();
                         }
                     }
                 }
@@ -6472,7 +6488,11 @@ impl App {
                 let previous = self._hotkey.replace(next);
                 drop(previous);
                 self.settings.hotkey = spec.display();
-                self.persist_settings();
+                self.persist_settings_keep_draft();
+                self.settings_panel
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .set_hotkey_applied(self.settings.hotkey.clone());
                 self.settings_panel
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
