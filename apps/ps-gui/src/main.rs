@@ -7254,6 +7254,11 @@ impl App {
             egui::Sense::hover(),
         );
         let inner = rect.shrink(8.0);
+        // Measure before the icon is allocated. egui's `desired_width` is the
+        // edit's own width, so subtracting the icon/clear target here avoids
+        // accidentally shrinking the field by both row chrome and the icon.
+        let edit_width =
+            (inner.width() - views::SEARCH_ICON_SIZE - views::SEARCH_CLEAR_TARGET - 8.0).max(120.0);
         if self.workspace == Workspace::FullSearch {
             let painter = ui.painter();
             painter.rect_filled(
@@ -7277,13 +7282,8 @@ impl App {
                     views::search_icon(ui);
                     let edit = egui::TextEdit::singleline(&mut self.query_draft)
                         .hint_text("搜索电脑上的任何内容…")
-                        .font(egui::FontId::proportional(15.0))
-                        .desired_width(
-                            ui.available_width()
-                                - views::SEARCH_ICON_SIZE
-                                - views::SEARCH_CLEAR_TARGET
-                                - 8.0,
-                        )
+                        .font(egui::FontId::proportional(17.0))
+                        .desired_width(edit_width)
                         // A custom frame is the only way in egui 0.36 to stop
                         // TextEdit painting its bright selection-coloured focus
                         // ring: with `frame.is_some()` egui leaves the frame we

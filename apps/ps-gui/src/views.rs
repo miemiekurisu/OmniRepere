@@ -117,12 +117,14 @@ pub fn search_icon(ui: &mut egui::Ui) {
     );
     let stroke = egui::Stroke::new(2.0, ui.visuals().weak_text_color());
     let painter = ui.painter();
-    let lens = rect.center() - egui::vec2(2.0, 2.0);
+    // The diagonal handle pulls the optical center down-right; lift the drawn
+    // geometry slightly so its full outline shares the text's visual axis.
+    let lens = rect.center() - egui::vec2(3.0, 3.0);
     painter.circle_stroke(lens, 7.25, stroke);
     painter.line_segment(
         [
             lens + egui::vec2(5.2, 5.2),
-            rect.right_bottom() - egui::vec2(2.0, 2.0),
+            rect.right_bottom() - egui::vec2(3.5, 3.5),
         ],
         stroke,
     );
