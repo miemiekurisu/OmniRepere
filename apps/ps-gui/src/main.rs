@@ -47,6 +47,7 @@ mod search_sessions;
 mod settings;
 mod settings_panel;
 mod shell;
+mod shell_ops;
 mod shellmenu;
 mod snippets;
 mod sortmeta;
@@ -531,6 +532,102 @@ enum Workspace {
     FullSearch,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OverlayPanel {
+    MetaFilter,
+    QueryBuilder,
+    Sources,
+    Collections,
+    Schedules,
+}
+
+impl OverlayPanel {
+    fn title(self) -> &'static str {
+        match self {
+            Self::MetaFilter => "更多筛选",
+            Self::QueryBuilder => "高级查询 Builder",
+            Self::Sources => "来源",
+            Self::Collections => "收藏",
+            Self::Schedules => "日程",
+        }
+    }
+
+    fn drawer_id(self) -> &'static str {
+        match self {
+            Self::MetaFilter => "meta-filter-drawer",
+            Self::QueryBuilder => "query-builder-drawer",
+            Self::Sources => "sources-drawer",
+            Self::Collections => "collections-drawer",
+            Self::Schedules => "schedules-drawer",
+        }
+    }
+}
+
+impl App {
+    fn set_overlay(&mut self, panel: OverlayPanel) {
+        let opening = self.overlay_panel != Some(panel);
+        self.overlay_panel = if opening { Some(panel) } else { None };
+        if opening {
+            match panel {
+                OverlayPanel::Sources => self.refresh_network(),
+                OverlayPanel::Collections => self.refresh_collections(),
+                OverlayPanel::Schedules => self.refresh_schedules(),
+                OverlayPanel::MetaFilter | OverlayPanel::QueryBuilder => {}
+            }
+        }
+        self.egui_ctx.request_repaint();
+    }
+
+    fn close_overlay(&mut self) {
+        if self.overlay_panel.take().is_some() {
+            self.egui_ctx.request_repaint();
+        }
+    }
+
+    fn overlay_is_open(&self, panel: OverlayPanel) -> bool {
+        self.overlay_panel == Some(panel)
+    }
+
+    fn drawer_header(&mut self, ui: &mut egui::Ui, panel: OverlayPanel) {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(panel.title()).strong().size(13.0));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let close = ui
+                    .add(egui::Button::new("×").min_size(egui::vec2(32.0, 28.0)))
+                    .on_hover_text("收起面板");
+                if close.clicked() {
+                    self.close_overlay();
+                }
+            });
+        });
+        ui.separator();
+    }
+
+    fn drawer_window<'ui>(
+        &self,
+        ui: &'ui egui::Ui,
+        panel: OverlayPanel,
+        width: f32,
+        height: f32,
+    ) -> egui::Window<'ui> {
+        egui::Window::new(panel.title())
+            .id(egui::Id::new(panel.drawer_id()))
+            .anchor(egui::Align2::RIGHT_TOP, [-8.0, 8.0])
+            .fixed_size(egui::vec2(width, height))
+            .resizable(false)
+            .collapsible(false)
+            .title_bar(false)
+            .scroll([false, true])
+            .frame(
+                egui::Frame::NONE
+                    .fill(ui.visuals().panel_fill)
+                    .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                    .corner_radius(10)
+                    .inner_margin(egui::Margin::same(12)),
+            )
+    }
+}
+
 /// GUI-side hard bound for daemon capability discovery. The current daemon
 /// sends a small static list, but a hostile/stale backend must not grow this
 /// state without limit.
@@ -761,8 +858,8 @@ struct App {
     /// doc §15.2 additional filters (time window / root / extension / size
     /// range) composed with the type chip into the IPC filter set.
     meta_filter: filters::MetaFilter,
-    /// Floating "更多筛选" panel visibility (session state, §43.1).
-    meta_filter_open: bool,
+    /// The one right-hand utility drawer that may be open at a time.
+    overlay_panel: Option<OverlayPanel>,
     /// Size-range draft inputs in MB; parsed only on apply so typing never
     /// churns the active filter.
     filter_size_min_mb: String,
@@ -772,7 +869,6 @@ struct App {
     filter_time_end: String,
     /// Doc §55 assisted rows; the committed state remains the one query model.
     query_builder: query_builder::Builder,
-    query_builder_open: bool,
     builder_name_applied: Option<String>,
     builder_expr_applied: Option<ps_ipc::SearchFilterExpr>,
     runner: QueryRunner,
@@ -813,7 +909,6 @@ struct App {
     workspace: Workspace,
     focus_search: bool,
     pending_select_all: bool,
-    sources_open: bool,
     action_panel: bool,
     action_panel_state: action_panel::PanelState,
     quick_look: bool,
@@ -963,8 +1058,6 @@ struct App {
     collections: Vec<ps_ipc::CollectionView>,
     /// True between firing ListCollections and its reply.
     collections_loading: bool,
-    /// Whether the Collections window is open.
-    collections_open: bool,
     /// Create-collection form drafts.
     collection_draft_title: String,
     collection_draft_description: String,
@@ -986,7 +1079,6 @@ struct App {
     /// Bounded schedule rows for the management window, ordered by daemon.
     schedules: Vec<ps_ipc::ScheduleEntryView>,
     schedules_loading: bool,
-    schedules_open: bool,
     schedule_title_draft: String,
     schedule_start_draft: String,
     schedule_end_draft: String,
@@ -1057,6 +1149,8 @@ struct App {
     menu_name: Option<String>,
     /// Native IContextMenu adapter (§82), created on first use.
     shell_menu: Option<shellmenu::ShellMenu>,
+    /// Dedicated bounded worker for open/reveal/terminal Shell calls.
+    shell_ops: Option<shell_ops::ShellOps>,
 
     index_paused: bool,
 
@@ -2477,13 +2571,12 @@ impl App {
             query_generation: 0,
             filters: filters::TypeFilter::All,
             meta_filter: filters::MetaFilter::default(),
-            meta_filter_open: false,
+            overlay_panel: None,
             filter_size_min_mb: String::new(),
             filter_size_max_mb: String::new(),
             filter_time_start: String::new(),
             filter_time_end: String::new(),
             query_builder: query_builder::Builder::default(),
-            query_builder_open: false,
             builder_name_applied: None,
             builder_expr_applied: None,
             runner: QueryRunner::new(50),
@@ -2516,7 +2609,6 @@ impl App {
             inspector_tab: InspectorTab::Preview,
             focus_search: true,
             pending_select_all: false,
-            sources_open: false,
             action_panel: false,
             action_panel_state: action_panel::PanelState::default(),
             quick_look: false,
@@ -2580,7 +2672,6 @@ impl App {
             file_note_saving: false,
             collections: Vec::new(),
             collections_loading: false,
-            collections_open: false,
             collection_draft_title: String::new(),
             collection_draft_description: String::new(),
             collection_creating: false,
@@ -2593,7 +2684,6 @@ impl App {
             file_collection_pick: None,
             schedules: Vec::new(),
             schedules_loading: false,
-            schedules_open: false,
             schedule_title_draft: String::new(),
             schedule_start_draft: String::new(),
             schedule_end_draft: String::new(),
@@ -2627,6 +2717,7 @@ impl App {
             menu_path: None,
             menu_name: None,
             shell_menu: None,
+            shell_ops: None,
 
             index_paused: false,
             verbs_probe: None,
@@ -4321,6 +4412,7 @@ impl App {
         // Native Shell menu: while busy one poll per frame keeps draining;
         // the moment it settles we consume the outcome once and hand the
         // foreground/keyboard back to the Launcher (SS21.2/SS82).
+        self.drain_shell_results();
         if let Some(shell_menu) = &self.shell_menu {
             if shell_menu.is_busy() {
                 drivers |= drv::SHELL_BUSY;
@@ -5558,56 +5650,134 @@ impl App {
     fn open_target(&mut self, path: &str, name: &str) {
         // Zero-query panel (doc §24 "Recent opened"): every successful open
         // updates the local history so the launcher can surface it next time.
-        let mut opened = false;
-        if self.settings.default_open == settings::OpenAction::Reveal {
-            opened = self.reveal_target(path, name);
+        let job = if self.settings.default_open == settings::OpenAction::Reveal {
+            shell_ops::ShellJob::Reveal {
+                path: PathBuf::from(path),
+                name: name.to_owned(),
+            }
         } else {
-            match shell::open_at(std::path::Path::new(path), None) {
-                Ok(()) => {
-                    opened = true;
-                    self.status_text = format!("已打开: {name}");
+            shell_ops::ShellJob::Open {
+                path: PathBuf::from(path),
+                name: name.to_owned(),
+                secs: None,
+            }
+        };
+        if !self.submit_shell_job(job) {
+            self.error_line = Some("Shell 操作队列不可用".to_owned());
+            return;
+        }
+        self.status_text = format!("正在打开: {name}");
+    }
+
+    fn ensure_shell_ops(&mut self) -> bool {
+        if self.shell_ops.is_none() {
+            self.shell_ops = match shell_ops::ShellOps::new() {
+                Ok(ops) => Some(ops),
+                Err(err) => {
+                    self.error_line = Some(format!("Shell 操作不可用: {err}"));
+                    return false;
                 }
-                Err(err) => self.error_line = Some(format!("打开失败: {err}")),
+            };
+        }
+        self.shell_ops.is_some()
+    }
+
+    fn submit_shell_job(&mut self, job: shell_ops::ShellJob) -> bool {
+        if !self.ensure_shell_ops() {
+            return false;
+        }
+        let Some(ops) = &self.shell_ops else {
+            return false;
+        };
+        if !ops.submit(job) {
+            self.error_line = Some("Shell 操作队列已满".to_owned());
+            return false;
+        }
+        true
+    }
+
+    fn drain_shell_results(&mut self) {
+        let Some(ops) = &mut self.shell_ops else {
+            return;
+        };
+        let outcomes = ops.drain();
+        for outcome in outcomes {
+            match outcome.job {
+                shell_ops::ShellJob::Open { path, name, .. } => match outcome.result {
+                    Ok(()) => {
+                        self.status_text = format!("已打开: {name}");
+                        if Self::record_recent_open(
+                            &mut self.recent,
+                            true,
+                            self.settings.use_local_history,
+                            &path.display().to_string(),
+                            &name,
+                        ) {
+                            self.persist_recent();
+                        }
+                    }
+                    Err(err) => self.error_line = Some(format!("打开失败: {err}")),
+                },
+                shell_ops::ShellJob::Reveal { path, name } => match outcome.result {
+                    Ok(()) => {
+                        self.status_text = format!("已在文件管理器中显示: {name}");
+                        if Self::record_recent_open(
+                            &mut self.recent,
+                            true,
+                            self.settings.use_local_history,
+                            &path.display().to_string(),
+                            &name,
+                        ) {
+                            self.persist_recent();
+                        }
+                    }
+                    Err(err) => self.error_line = Some(format!("显示失败: {err}")),
+                },
+                shell_ops::ShellJob::Terminal { .. } => match outcome.result {
+                    Ok(()) => self.status_text = "已在此处打开终端".to_owned(),
+                    Err(err) => self.error_line = Some(format!("终端启动失败: {err}")),
+                },
             }
         }
-        if Self::record_recent_open(
-            &mut self.recent,
-            opened,
-            self.settings.use_local_history,
-            path,
-            name,
-        ) {
-            self.persist_recent();
+        if !self
+            .shell_ops
+            .as_ref()
+            .map(|ops| ops.is_idle())
+            .unwrap_or(true)
+        {
+            self.egui_ctx
+                .request_repaint_after(std::time::Duration::from_millis(16));
+        }
+    }
+
+    fn open_target_at(&mut self, path: &str, name: &str, secs: u32) {
+        if self.settings.default_open == settings::OpenAction::Reveal {
+            let job = shell_ops::ShellJob::Reveal {
+                path: PathBuf::from(path),
+                name: name.to_owned(),
+            };
+            if !self.submit_shell_job(job) {
+                self.error_line = Some("Shell 操作队列不可用".to_owned());
+            } else {
+                self.status_text = format!("正在显示: {name}");
+            }
+        } else {
+            let job = shell_ops::ShellJob::Open {
+                path: PathBuf::from(path),
+                name: name.to_owned(),
+                secs: Some(secs),
+            };
+            if !self.submit_shell_job(job) {
+                self.error_line = Some("Shell 操作队列不可用".to_owned());
+            } else {
+                self.status_text = format!("正在打开并跳转: {name}");
+            }
         }
     }
 
     /// doc §40.3 Segment Jump: opens the file with the default player and
     /// seeks to `secs` when the platform player supports it (best-effort —
     /// an unknown player degrades to a plain open).
-    fn open_target_at(&mut self, path: &str, name: &str, secs: u32) {
-        let mut opened = false;
-        if self.settings.default_open == settings::OpenAction::Reveal {
-            opened = self.reveal_target(path, name);
-        } else {
-            match shell::open_at(std::path::Path::new(path), Some(secs)) {
-                Ok(()) => {
-                    opened = true;
-                    self.status_text = format!("已打开并跳转: {name}");
-                }
-                Err(err) => self.error_line = Some(format!("打开失败: {err}")),
-            }
-        }
-        if Self::record_recent_open(
-            &mut self.recent,
-            opened,
-            self.settings.use_local_history,
-            path,
-            name,
-        ) {
-            self.persist_recent();
-        }
-    }
-
     fn record_recent_open(
         recent: &mut recent::RecentStore,
         opened: bool,
@@ -5619,25 +5789,25 @@ impl App {
     }
 
     fn reveal_target(&mut self, path: &str, name: &str) -> bool {
-        let resolved =
-            shell::resolve(std::path::Path::new(path)).and_then(|spec| shell::reveal(&spec));
-        match resolved {
-            Ok(()) => {
-                self.status_text = format!("已在文件管理器中显示: {name}");
-                true
-            }
-            Err(err) => {
-                self.error_line = Some(format!("显示失败: {err}"));
-                false
-            }
+        let queued = self.submit_shell_job(shell_ops::ShellJob::Reveal {
+            path: PathBuf::from(path),
+            name: name.to_owned(),
+        });
+        if queued {
+            self.status_text = format!("正在显示: {name}");
         }
+        queued
     }
 
     fn open_terminal_for(&mut self, path: &str) {
         let pref = self.settings.terminal.clone();
-        match shell::open_terminal_here(std::path::Path::new(path), &pref) {
-            Ok(()) => self.status_text = "已在此处打开终端".to_owned(),
-            Err(err) => self.error_line = Some(format!("终端启动失败: {err}")),
+        if !self.submit_shell_job(shell_ops::ShellJob::Terminal {
+            path: PathBuf::from(path),
+            pref,
+        }) {
+            self.error_line = Some("终端操作队列不可用".to_owned());
+        } else {
+            self.status_text = "正在打开终端…".to_owned();
         }
     }
 
@@ -6885,7 +7055,7 @@ impl App {
     // ---------- keyboard ----------
 
     fn handle_keys(&mut self, ui: &egui::Ui) {
-        let ctx = ui.ctx();
+        let ctx = ui.ctx().clone();
         let _ = ctx;
 
         // Four-slot menu owns the keyboard while open (SS20): arrows move the
@@ -6921,14 +7091,8 @@ impl App {
             }
             return;
         }
-        if self.sources_open && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.sources_open = false;
-        }
-        if self.collections_open && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.collections_open = false;
-        }
-        if self.schedules_open && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.schedules_open = false;
+        if self.overlay_panel.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.close_overlay();
         }
         if self.action_panel {
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -7473,14 +7637,13 @@ impl App {
                     })
                     .inner;
                 if meta_opened {
-                    self.meta_filter_open = !self.meta_filter_open;
-                    self.query_builder_open = false;
+                    self.set_overlay(OverlayPanel::MetaFilter);
                 }
                 let builder_opened = egui::Frame::NONE
                     .inner_margin(egui::Margin::symmetric(8, 3))
                     .show(ui, |ui| {
                         ui.add(
-                            egui::Label::new(if self.query_builder_open {
+                            egui::Label::new(if self.overlay_is_open(OverlayPanel::QueryBuilder) {
                                 "Builder".to_owned()
                             } else {
                                 "+ Builder".to_owned()
@@ -7493,8 +7656,7 @@ impl App {
                     })
                     .inner;
                 if builder_opened {
-                    self.query_builder_open = !self.query_builder_open;
-                    self.meta_filter_open = false;
+                    self.set_overlay(OverlayPanel::QueryBuilder);
                 }
                 let opened = egui::Frame::NONE
                     .inner_margin(egui::Margin::symmetric(8, 3))
@@ -7509,10 +7671,7 @@ impl App {
                     })
                     .inner;
                 if opened {
-                    self.sources_open = !self.sources_open;
-                    if self.sources_open {
-                        self.refresh_network();
-                    }
+                    self.set_overlay(OverlayPanel::Sources);
                 }
                 let collections_opened = egui::Frame::NONE
                     .inner_margin(egui::Margin::symmetric(8, 3))
@@ -7527,10 +7686,7 @@ impl App {
                     })
                     .inner;
                 if collections_opened {
-                    self.collections_open = !self.collections_open;
-                    if self.collections_open {
-                        self.refresh_collections();
-                    }
+                    self.set_overlay(OverlayPanel::Collections);
                 }
                 let schedules_opened = egui::Frame::NONE
                     .inner_margin(egui::Margin::symmetric(8, 3))
@@ -7545,10 +7701,7 @@ impl App {
                     })
                     .inner;
                 if schedules_opened {
-                    self.schedules_open = !self.schedules_open;
-                    if self.schedules_open {
-                        self.refresh_schedules();
-                    }
+                    self.set_overlay(OverlayPanel::Schedules);
                 }
                 let (color, label) = self.connection_indicator();
                 let (r, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
@@ -8358,7 +8511,7 @@ impl App {
                     );
                         });
                 }
-                self.overlays(ui.ctx());
+                self.overlays(ui);
             });
     }
 
@@ -8492,7 +8645,7 @@ impl App {
                     let ui = &mut cols[1];
                     self.inspector_panel(ui);
                 });
-                self.overlays(ui.ctx());
+                self.overlays(ui);
             });
     }
 
@@ -10116,40 +10269,41 @@ impl App {
 
     // ---------- overlays ----------
 
-    fn overlays(&mut self, ctx: &egui::Context) {
+    fn overlays(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         // Overlays re-measure themselves every frame; the geometry driver
         // consumes the previous frame's demand (one frame of lag, absorbed by
         // the reveal easing).
         self.overlay_demand_h = 0.0;
         if self.menu_open {
-            self.render_menu(ctx);
+            self.render_menu(&ctx);
         }
-        if self.sources_open {
-            self.render_sources(ctx);
+        if self.overlay_is_open(OverlayPanel::Sources) {
+            self.render_sources(ui);
         }
-        if self.collections_open {
-            self.render_collections(ctx);
+        if self.overlay_is_open(OverlayPanel::Collections) {
+            self.render_collections(ui);
         }
-        if self.schedules_open {
-            self.render_schedules(ctx);
+        if self.overlay_is_open(OverlayPanel::Schedules) {
+            self.render_schedules(ui);
         }
         if self.file_buffer_open {
-            self.render_file_buffer(ctx);
+            self.render_file_buffer(&ctx);
         }
         if self.action_panel {
-            self.render_action_panel(ctx);
+            self.render_action_panel(&ctx);
         }
         if self.tag_prompt {
-            self.render_tag_prompt(ctx);
+            self.render_tag_prompt(&ctx);
         }
         if self.quick_look {
-            self.render_quick_look(ctx);
+            self.render_quick_look(&ctx);
         }
-        if self.meta_filter_open {
-            self.render_meta_filter_panel(ctx);
+        if self.overlay_is_open(OverlayPanel::MetaFilter) {
+            self.render_meta_filter_panel(ui);
         }
-        if self.query_builder_open {
-            self.render_query_builder(ctx);
+        if self.overlay_is_open(OverlayPanel::QueryBuilder) {
+            self.render_query_builder(ui);
         }
         if let Some(err) = self.error_line.clone() {
             let shown = egui::Window::new("注意")
@@ -10157,7 +10311,7 @@ impl App {
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -8.0))
-                .show(ctx, |ui| {
+                .show(&ctx, |ui| {
                     ui.label(&err);
                     if ui.button("知道了").clicked() {
                         self.error_line = None;
@@ -10248,27 +10402,13 @@ impl App {
 
     /// Doc §55 floating Builder. Edits are drafts; 应用 atomically maps every
     /// enabled row into the same text/filter state used by normal search.
-    fn render_query_builder(&mut self, ctx: &egui::Context) {
-        let anchor = self
-            .launcher_pos
-            .unwrap_or_else(|| egui::pos2(160.0, 120.0));
+    fn render_query_builder(&mut self, ui: &mut egui::Ui) {
         let mut dirty = false;
-        egui::Area::new(egui::Id::new("query-builder-panel"))
-            .order(egui::Order::Foreground)
-            .constrain(true)
-            .fixed_pos(egui::pos2(anchor.x + 12.0, anchor.y + 78.0))
-            .show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.set_width(420.0);
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("高级查询 Builder").strong().size(12.5));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("关闭").clicked() {
-                                self.query_builder_open = false;
-                            }
-                        });
-                    });
-                    ui.add_space(4.0);
+        let ctx = ui.ctx().clone();
+        self
+            .drawer_window(ui, OverlayPanel::QueryBuilder, 420.0, 520.0)
+            .show(&ctx, |ui| {
+                self.drawer_header(ui, OverlayPanel::QueryBuilder);
                     let builder_chips = self.query_builder.chips();
                     if !builder_chips.is_empty() {
                         ui.horizontal_wrapped(|ui| {
@@ -10391,7 +10531,6 @@ impl App {
                     });
                     ui.add_space(2.0);
                     views::hint_label(ui, "顶层 AND；ANY 组内 OR；NOT 组逐条取反；类型内多扩展名为 OR；时间/大小仍全局 AND", false);
-                });
             });
         if dirty {
             self.mark_search_dirty(true);
@@ -10402,223 +10541,211 @@ impl App {
     /// extension list and size range. Time/root apply instantly (each click
     /// re-runs the query through `mark_search_dirty`); the extension and
     /// size drafts commit on 应用 so typing never churns the stream.
-    fn render_meta_filter_panel(&mut self, ctx: &egui::Context) {
-        let anchor = self
-            .launcher_pos
-            .unwrap_or_else(|| egui::pos2(160.0, 120.0));
+    fn render_meta_filter_panel(&mut self, ui: &mut egui::Ui) {
         let mut dirty = false;
-        egui::Area::new(egui::Id::new("meta-filter-panel"))
-            .order(egui::Order::Foreground)
-            .constrain(true)
-            .fixed_pos(egui::pos2(anchor.x + 12.0, anchor.y + 78.0))
-            .show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.set_width(340.0);
-                    ui.label(egui::RichText::new("更多筛选").strong().size(12.5));
-                    ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new("时间")
-                            .size(11.0)
-                            .color(ui.visuals().weak_text_color()),
-                    );
-                    ui.horizontal(|ui| {
-                        for preset in filters::TIME_PRESETS {
-                            let selected = self.meta_filter.time == preset;
-                            let label = if selected {
-                                format!("[{}]", preset.label())
-                            } else {
-                                preset.label().to_owned()
-                            };
-                            if ui.selectable_label(selected, label).clicked() {
-                                self.meta_filter.time = preset;
-                                dirty = true;
-                            }
+        let ctx = ui.ctx().clone();
+        self.drawer_window(ui, OverlayPanel::MetaFilter, 340.0, 480.0)
+            .show(&ctx, |ui| {
+                self.drawer_header(ui, OverlayPanel::MetaFilter);
+                ui.label(
+                    egui::RichText::new("时间")
+                        .size(11.0)
+                        .color(ui.visuals().weak_text_color()),
+                );
+                ui.horizontal(|ui| {
+                    for preset in filters::TIME_PRESETS {
+                        let selected = self.meta_filter.time == preset;
+                        let label = if selected {
+                            format!("[{}]", preset.label())
+                        } else {
+                            preset.label().to_owned()
+                        };
+                        if ui.selectable_label(selected, label).clicked() {
+                            self.meta_filter.time = preset;
+                            dirty = true;
                         }
-                    });
-                    // doc §15.2 时间·自定义: an explicit YYYY-MM-DD window
-                    // (engine MTimeStart/MTimeEnd). Typing either date and
-                    // pressing 应用 switches the time dimension to 自定义.
-                    if self.meta_filter.time == filters::TimePreset::Custom {
-                        ui.horizontal(|ui| {
-                            ui.label("从");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.filter_time_start)
-                                    .hint_text("2026-09-01")
-                                    .desired_width(112.0),
-                            );
-                            ui.label("到");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.filter_time_end)
-                                    .hint_text("2026-09-30")
-                                    .desired_width(112.0),
-                            );
-                        });
-                        ui.horizontal(|ui| {
-                            for (label, days) in [("最近7天", 7u32), ("最近30天", 30)] {
-                                if ui.small_button(label).clicked() {
-                                    let now = i64::try_from(self.now_ms()).unwrap_or(i64::MAX);
-                                    let start = now.saturating_sub(i64::from(days) * 86_400_000);
-                                    self.meta_filter.time_start_ms = Some(start);
-                                    self.meta_filter.time_end_ms = Some(now);
-                                    self.filter_time_start.clear();
-                                    self.filter_time_end.clear();
-                                    dirty = true;
-                                }
-                            }
-                        });
                     }
-                    ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new("来源")
-                            .size(11.0)
-                            .color(ui.visuals().weak_text_color()),
-                    );
-                    let mut pick = self.meta_filter.root_id;
-                    let selected_text = match pick {
-                        Some(id) => self
-                            .roots
-                            .iter()
-                            .find(|root| u64::try_from(root.id).ok() == Some(id))
-                            .map(|root| root.label.clone())
-                            .unwrap_or_else(|| "指定来源".to_owned()),
-                        None => "全部来源".to_owned(),
-                    };
-                    let root_pick_changed = egui::ComboBox::from_id_salt("meta-filter-root")
-                        .width(320.0)
-                        .selected_text(selected_text)
-                        .show_ui(ui, |ui| {
-                            let mut changed = false;
-                            if ui.selectable_label(pick.is_none(), "全部来源").clicked() {
-                                pick = None;
-                                changed = true;
-                            }
-                            for root in &self.roots {
-                                let id = u64::try_from(root.id).ok();
-                                let label = format!("{} · {}", root.label, root.path);
-                                if ui.selectable_label(pick == id, label).clicked() {
-                                    pick = id;
-                                    changed = true;
-                                }
-                            }
-                            changed
-                        })
-                        .inner;
-                    if root_pick_changed == Some(true) {
-                        self.meta_filter.root_id = pick;
-                        dirty = true;
-                    }
-                    ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new("扩展名（逗号分隔）")
-                            .size(11.0)
-                            .color(ui.visuals().weak_text_color()),
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.meta_filter.extension)
-                            .hint_text("pdf, docx")
-                            .desired_width(f32::INFINITY),
-                    );
-                    ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new("大小范围（MB）")
-                            .size(11.0)
-                            .color(ui.visuals().weak_text_color()),
-                    );
+                });
+                // doc §15.2 时间·自定义: an explicit YYYY-MM-DD window
+                // (engine MTimeStart/MTimeEnd). Typing either date and
+                // pressing 应用 switches the time dimension to 自定义.
+                if self.meta_filter.time == filters::TimePreset::Custom {
                     ui.horizontal(|ui| {
                         ui.label("从");
                         ui.add(
-                            egui::TextEdit::singleline(&mut self.filter_size_min_mb)
-                                .desired_width(110.0),
+                            egui::TextEdit::singleline(&mut self.filter_time_start)
+                                .hint_text("2026-09-01")
+                                .desired_width(112.0),
                         );
                         ui.label("到");
                         ui.add(
-                            egui::TextEdit::singleline(&mut self.filter_size_max_mb)
-                                .desired_width(110.0),
+                            egui::TextEdit::singleline(&mut self.filter_time_end)
+                                .hint_text("2026-09-30")
+                                .desired_width(112.0),
                         );
                     });
-                    ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new("\u{5bf9}\u{8c61}\u{7c7b}\u{578b}")
-                            .size(11.0)
-                            .color(ui.visuals().weak_text_color()),
-                    );
-                    ui.horizontal_wrapped(|ui| {
-                        for (kind, label) in filters::KIND_FILTERS {
-                            let mut enabled = self.meta_filter.kind_enabled(kind);
-                            if ui.checkbox(&mut enabled, label).changed() {
-                                self.meta_filter.set_kind(kind, enabled);
+                    ui.horizontal(|ui| {
+                        for (label, days) in [("最近7天", 7u32), ("最近30天", 30)] {
+                            if ui.small_button(label).clicked() {
+                                let now = i64::try_from(self.now_ms()).unwrap_or(i64::MAX);
+                                let start = now.saturating_sub(i64::from(days) * 86_400_000);
+                                self.meta_filter.time_start_ms = Some(start);
+                                self.meta_filter.time_end_ms = Some(now);
+                                self.filter_time_start.clear();
+                                self.filter_time_end.clear();
                                 dirty = true;
                             }
                         }
                     });
-                    ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new("内容来源")
-                            .size(11.0)
-                            .color(ui.visuals().weak_text_color()),
+                }
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new("来源")
+                        .size(11.0)
+                        .color(ui.visuals().weak_text_color()),
+                );
+                let mut pick = self.meta_filter.root_id;
+                let selected_text = match pick {
+                    Some(id) => self
+                        .roots
+                        .iter()
+                        .find(|root| u64::try_from(root.id).ok() == Some(id))
+                        .map(|root| root.label.clone())
+                        .unwrap_or_else(|| "指定来源".to_owned()),
+                    None => "全部来源".to_owned(),
+                };
+                let root_pick_changed = egui::ComboBox::from_id_salt("meta-filter-root")
+                    .width(320.0)
+                    .selected_text(selected_text)
+                    .show_ui(ui, |ui| {
+                        let mut changed = false;
+                        if ui.selectable_label(pick.is_none(), "全部来源").clicked() {
+                            pick = None;
+                            changed = true;
+                        }
+                        for root in &self.roots {
+                            let id = u64::try_from(root.id).ok();
+                            let label = format!("{} · {}", root.label, root.path);
+                            if ui.selectable_label(pick == id, label).clicked() {
+                                pick = id;
+                                changed = true;
+                            }
+                        }
+                        changed
+                    })
+                    .inner;
+                if root_pick_changed == Some(true) {
+                    self.meta_filter.root_id = pick;
+                    dirty = true;
+                }
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new("扩展名（逗号分隔）")
+                        .size(11.0)
+                        .color(ui.visuals().weak_text_color()),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.meta_filter.extension)
+                        .hint_text("pdf, docx")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new("大小范围（MB）")
+                        .size(11.0)
+                        .color(ui.visuals().weak_text_color()),
+                );
+                ui.horizontal(|ui| {
+                    ui.label("从");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.filter_size_min_mb)
+                            .desired_width(110.0),
                     );
-                    ui.horizontal_wrapped(|ui| {
-                        let mut has_ocr = self.meta_filter.has_ocr;
-                        if ui.checkbox(&mut has_ocr, "OCR").changed() {
-                            self.meta_filter.has_ocr = has_ocr;
-                            dirty = true;
-                        }
-                        let mut has_asr = self.meta_filter.has_asr;
-                        if ui.checkbox(&mut has_asr, "ASR").changed() {
-                            self.meta_filter.has_asr = has_asr;
-                            dirty = true;
-                        }
-                        let mut has_image_semantic = self.meta_filter.has_image_semantic;
-                        if ui.checkbox(&mut has_image_semantic, "图像语义").changed() {
-                            self.meta_filter.has_image_semantic = has_image_semantic;
-                            dirty = true;
-                        }
-                    });
-                    ui.add_space(2.0);
-                    ui.label(
-                        egui::RichText::new("关系")
-                            .size(11.0)
-                            .color(ui.visuals().weak_text_color()),
+                    ui.label("到");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.filter_size_max_mb)
+                            .desired_width(110.0),
                     );
-                    ui.horizontal_wrapped(|ui| {
-                        let mut duplicates = self.meta_filter.has_duplicates;
-                        if ui.checkbox(&mut duplicates, "有重复").changed() {
-                            self.meta_filter.has_duplicates = duplicates;
-                            dirty = true;
-                        }
-                        let mut notes = self.meta_filter.has_notes;
-                        if ui.checkbox(&mut notes, "有笔记").changed() {
-                            self.meta_filter.has_notes = notes;
-                            dirty = true;
-                        }
-                        let mut collected = self.meta_filter.in_any_collection;
-                        if ui.checkbox(&mut collected, "在收藏").changed() {
-                            self.meta_filter.in_any_collection = collected;
-                            dirty = true;
-                        }
-                    });
-                    views::hint_label(ui, "有版本 —— 后端暂无对应过滤", true);
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("应用").clicked() {
-                            self.apply_meta_filter_drafts();
-                            dirty = true;
-                        }
-                        if ui.button("清除").clicked() {
-                            self.set_meta_filter(filters::MetaFilter::default());
-                            self.filter_size_min_mb.clear();
-                            self.filter_size_max_mb.clear();
-                            self.filter_time_start.clear();
-                            self.filter_time_end.clear();
-                            dirty = true;
-                        }
-                        if ui.button("关闭").clicked() {
-                            self.meta_filter_open = false;
-                        }
-                    });
-                    ui.add_space(2.0);
-                    views::hint_label(ui, "筛选与类型 chips 叠加（AND）", false);
                 });
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new("\u{5bf9}\u{8c61}\u{7c7b}\u{578b}")
+                        .size(11.0)
+                        .color(ui.visuals().weak_text_color()),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    for (kind, label) in filters::KIND_FILTERS {
+                        let mut enabled = self.meta_filter.kind_enabled(kind);
+                        if ui.checkbox(&mut enabled, label).changed() {
+                            self.meta_filter.set_kind(kind, enabled);
+                            dirty = true;
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new("内容来源")
+                        .size(11.0)
+                        .color(ui.visuals().weak_text_color()),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    let mut has_ocr = self.meta_filter.has_ocr;
+                    if ui.checkbox(&mut has_ocr, "OCR").changed() {
+                        self.meta_filter.has_ocr = has_ocr;
+                        dirty = true;
+                    }
+                    let mut has_asr = self.meta_filter.has_asr;
+                    if ui.checkbox(&mut has_asr, "ASR").changed() {
+                        self.meta_filter.has_asr = has_asr;
+                        dirty = true;
+                    }
+                    let mut has_image_semantic = self.meta_filter.has_image_semantic;
+                    if ui.checkbox(&mut has_image_semantic, "图像语义").changed() {
+                        self.meta_filter.has_image_semantic = has_image_semantic;
+                        dirty = true;
+                    }
+                });
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new("关系")
+                        .size(11.0)
+                        .color(ui.visuals().weak_text_color()),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    let mut duplicates = self.meta_filter.has_duplicates;
+                    if ui.checkbox(&mut duplicates, "有重复").changed() {
+                        self.meta_filter.has_duplicates = duplicates;
+                        dirty = true;
+                    }
+                    let mut notes = self.meta_filter.has_notes;
+                    if ui.checkbox(&mut notes, "有笔记").changed() {
+                        self.meta_filter.has_notes = notes;
+                        dirty = true;
+                    }
+                    let mut collected = self.meta_filter.in_any_collection;
+                    if ui.checkbox(&mut collected, "在收藏").changed() {
+                        self.meta_filter.in_any_collection = collected;
+                        dirty = true;
+                    }
+                });
+                views::hint_label(ui, "有版本 —— 后端暂无对应过滤", true);
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("应用").clicked() {
+                        self.apply_meta_filter_drafts();
+                        dirty = true;
+                    }
+                    if ui.button("清除").clicked() {
+                        self.set_meta_filter(filters::MetaFilter::default());
+                        self.filter_size_min_mb.clear();
+                        self.filter_size_max_mb.clear();
+                        self.filter_time_start.clear();
+                        self.filter_time_end.clear();
+                        dirty = true;
+                    }
+                });
+                ui.add_space(2.0);
+                views::hint_label(ui, "筛选与类型 chips 叠加（AND）", false);
             });
         if dirty {
             self.mark_search_dirty(true);
@@ -10722,17 +10849,15 @@ impl App {
         }
     }
 
-    fn render_sources(&mut self, ctx: &egui::Context) {
+    fn render_sources(&mut self, ui: &mut egui::Ui) {
         let mut remove: Option<i64> = None;
         let mut toggle: Option<(i64, bool)> = None;
         let mut control: Option<IndexAction> = None;
         let mut pick_purpose: Option<picker::Purpose> = None;
-        egui::Window::new("来源 / Sources")
-            .id(egui::Id::new("sources"))
-            .collapsible(false)
-            .resizable(true)
-            .default_size([560.0, 420.0])
-            .show(ctx, |ui| {
+        let ctx = ui.ctx().clone();
+        self.drawer_window(ui, OverlayPanel::Sources, 420.0, 520.0)
+            .show(&ctx, |ui| {
+                self.drawer_header(ui, OverlayPanel::Sources);
                 if let Some(st) = &self.index_status {
                     ui.label(format!(
                         "对象 {} · 内容 {} · 待处理 {} · 重型任务 {}",
@@ -10875,17 +11000,15 @@ impl App {
     /// doc §25.2: the Collections window — create, delete, and inspect the
     /// member file list of one collection. Lightweight references only; the
     /// list always reflects the daemon's business DB.
-    fn render_collections(&mut self, ctx: &egui::Context) {
+    fn render_collections(&mut self, ui: &mut egui::Ui) {
         let mut create = false;
         let mut delete: Option<i64> = None;
         let mut view: Option<i64> = None;
         let mut close_members = false;
-        egui::Window::new("收藏 / Collections")
-            .id(egui::Id::new("collections"))
-            .collapsible(false)
-            .resizable(true)
-            .default_size([520.0, 430.0])
-            .show(ctx, |ui| {
+        let ctx = ui.ctx().clone();
+        self.drawer_window(ui, OverlayPanel::Collections, 420.0, 520.0)
+            .show(&ctx, |ui| {
+                self.drawer_header(ui, OverlayPanel::Collections);
                 if self.collections_loading {
                     ui.label(
                         egui::RichText::new("加载收藏…")
@@ -11026,15 +11149,13 @@ impl App {
 
     /// doc §25.2: the schedule management window. Start/end use local time;
     /// rows come from the bounded backend list and are never authority state.
-    fn render_schedules(&mut self, ctx: &egui::Context) {
+    fn render_schedules(&mut self, ui: &mut egui::Ui) {
         let mut create = false;
         let mut delete: Option<i64> = None;
-        egui::Window::new("日程 / Schedules")
-            .id(egui::Id::new("schedules"))
-            .collapsible(false)
-            .resizable(true)
-            .default_size([520.0, 420.0])
-            .show(ctx, |ui| {
+        let ctx = ui.ctx().clone();
+        self.drawer_window(ui, OverlayPanel::Schedules, 420.0, 520.0)
+            .show(&ctx, |ui| {
+                self.drawer_header(ui, OverlayPanel::Schedules);
                 if self.schedules_loading {
                     ui.label(
                         egui::RichText::new("加载日程…")
