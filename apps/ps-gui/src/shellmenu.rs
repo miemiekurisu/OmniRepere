@@ -217,19 +217,21 @@ mod platform {
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Threading::AttachThreadInput;
+    use windows::Win32::UI::Input::KeyboardAndMouse::SetActiveWindow;
     use windows::Win32::UI::Shell::{
         CMF_EXPLORE, CMF_NORMAL, CMINVOKECOMMANDINFO, Common, GCS_VERBW, IContextMenu,
         IContextMenu2, IContextMenu3, ILCreateFromPathW, ILFree, IShellFolder, SHBindToParent,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-        DispatchMessageW, GetForegroundWindow, GetMenuItemID, GetMenuStringW, GetMessageW, HICON,
-        HMENU, MF_BYPOSITION, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SW_SHOW,
-        SW_SHOWNOACTIVATE, SetForegroundWindow, ShowWindow, TPM_LEFTALIGN, TPM_NONOTIFY,
-        TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenuEx, TranslateMessage, WM_CLOSE,
-        WM_COMPAREITEM, WM_DELETEITEM, WM_DESTROY, WM_DRAWITEM, WM_ENTERMENULOOP, WM_EXITMENULOOP,
-        WM_INITMENUPOPUP, WM_MEASUREITEM, WM_NEXTMENU, WNDCLASS_STYLES, WNDCLASSEXW,
-        WS_EX_TOOLWINDOW, WS_POPUP,
+        DispatchMessageW, GetForegroundWindow, GetMenuItemID, GetMenuStringW, GetMessageW,
+        GetWindowThreadProcessId, HICON, HMENU, MF_BYPOSITION, MSG, PostMessageW, PostQuitMessage,
+        RegisterClassExW, SW_SHOW, SW_SHOWNOACTIVATE, SetForegroundWindow, ShowWindow,
+        TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN,
+        TrackPopupMenuEx, TranslateMessage, WM_CLOSE, WM_COMPAREITEM, WM_DELETEITEM, WM_DESTROY,
+        WM_DRAWITEM, WM_ENTERMENULOOP, WM_EXITMENULOOP, WM_INITMENUPOPUP, WM_MEASUREITEM,
+        WM_NEXTMENU, WM_NULL, WNDCLASS_STYLES, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
     };
     use windows::core::{PCSTR, PCWSTR, PSTR};
 
@@ -691,12 +693,14 @@ mod platform {
                 Ctx::V1(inner) => Ctx::V1(inner.clone()),
             })
         });
-        // The menu only dismisses correctly when its owner is foreground; the
-        // Launcher was foreground when the user right-clicked, so remember it.
         let previous = unsafe { GetForegroundWindow() };
-        let _ = unsafe { SetForegroundWindow(host) };
+        unsafe { activate_menu_host(host) };
         let tracked =
             unsafe { TrackPopupMenuEx(menu, track_flags(), request.x, request.y, host, None) };
+        // TrackPopupMenu owners created for tray/notification-style menus need
+        // this nudge: without WM_NULL, Windows can leave the foreground state
+        // attached to the hidden host after dismissal.
+        let _ = unsafe { PostMessageW(Some(host), WM_NULL, WPARAM(0), LPARAM(0)) };
         let restore = if request.restore_foreground != 0 {
             HWND(request.restore_foreground as *mut c_void)
         } else {
@@ -720,6 +724,32 @@ mod platform {
         let result = unsafe { read_verbs(&ctx, &temp, count) };
         unsafe { temp.release() }
         result
+    }
+
+    /// Promotes the menu owner to foreground even when the request came from
+    /// a different GUI thread or after a background hotkey. TrackPopupMenu is
+    /// documented to require a foreground owner; the thread-input bridge is
+    /// the standard workaround for cross-thread windows in one process.
+    unsafe fn activate_menu_host(host: HWND) {
+        let foreground = unsafe { GetForegroundWindow() };
+        let foreground_thread = if foreground.0.is_null() {
+            0
+        } else {
+            unsafe { GetWindowThreadProcessId(foreground, None) }
+        };
+        let host_thread = unsafe { GetWindowThreadProcessId(host, None) };
+        let mut attached = false;
+        if foreground_thread != 0 && foreground_thread != host_thread {
+            attached = unsafe { AttachThreadInput(host_thread, foreground_thread, true) }.as_bool();
+        }
+        if !unsafe { SetForegroundWindow(host) }.as_bool() {
+            let _ = unsafe { ShowWindow(host, SW_SHOW) };
+            let _ = unsafe { SetActiveWindow(host) };
+            let _ = unsafe { SetForegroundWindow(host) };
+        }
+        if attached {
+            let _ = unsafe { AttachThreadInput(host_thread, foreground_thread, false) };
+        }
     }
 
     /// Enumerates titles + canonical verbs. `MAX_VERBS` bounds the vector.

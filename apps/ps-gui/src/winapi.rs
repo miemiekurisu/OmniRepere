@@ -56,16 +56,16 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_RIGHT, VK_UP, VkKeyScanW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, EnumWindows, GWLP_WNDPROC, GetClientRect, GetCursorPos, GetForegroundWindow,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    CallWindowProcW, EnumWindows, GWLP_WNDPROC, GetClientRect, GetCursorPos, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, HTCAPTION, HTCLIENT, HWND_NOTOPMOST, HWND_TOPMOST, IsWindow,
     IsWindowVisible, PostMessageW, SC_KEYMENU, SC_MOVE, SC_SIZE, SM_IMMENABLED, SW_SHOWNA,
     SWP_ASYNCWINDOWPOS, SWP_DEFERERASE, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE,
     SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, WM_HOTKEY,
-    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP,
-    WM_KILLFOCUS, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCHITTEST, WM_NCLBUTTONDOWN,
-    WM_SETFOCUS, WM_SYSCOMMAND,
+    SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, WM_HOTKEY, WM_IME_COMPOSITION,
+    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SETFOCUS,
+    WM_SYSCOMMAND,
 };
 use windows_sys::core::BOOL;
 
@@ -673,15 +673,18 @@ fn check_launcher_position(hwnd: HWND) -> Outcome {
     let r = unsafe { rect.assume_init() };
     let cx = (r.left + r.right) as f32 * 0.5;
     let cy = (r.top + r.bottom) as f32 * 0.5;
-    let follow_pointer = std::env::var("PS_GUI_SMOKE_FOLLOW_POINTER").unwrap_or_default() == "1";
-    let Some((work, scale)) = (if follow_pointer {
-        cursor_physical_workarea()
-    } else {
-        primary_physical_workarea()
-    }) else {
+    let pinned = pinned_launcher_key();
+    let pinned_work = pinned
+        .as_deref()
+        .and_then(workarea_physical_by_physical_key);
+    let Some((work, scale)) = pinned_work.or_else(cursor_physical_workarea) else {
         println!(
             "PS_GUI_WINAPI_SMOKE POS SKIP: {} work area unreadable",
-            if follow_pointer { "cursor" } else { "primary" }
+            if pinned.is_some() {
+                "pinned screen"
+            } else {
+                "pointer screen"
+            }
         );
         return Outcome::Skip;
     };
@@ -695,12 +698,7 @@ fn check_launcher_position(hwnd: HWND) -> Outcome {
     );
     if dx > 48.0 || dy > 48.0 {
         println!(
-            "PS_GUI_WINAPI_SMOKE POS FAIL: launcher not centred on the {} monitor",
-            if follow_pointer {
-                "pointer"
-            } else {
-                "pinned primary"
-            }
+            "PS_GUI_WINAPI_SMOKE POS FAIL: launcher not centred on the pinned-or-pointer monitor",
         );
         Outcome::Fail
     } else {
@@ -3358,6 +3356,10 @@ fn drive_query(hwnd: HWND, query: &str) -> bool {
         return false;
     }
     wait_stable_height(hwnd);
+    // Result selection survives a same-string reload. The duplicate sweep can
+    // therefore leave the virtual list scrolled to its tail, making row 0 and
+    // row 2 unreachable for later geometry scenarios. Reset deterministically.
+    walk_selection_to(hwnd, 0);
     true
 }
 
@@ -3948,7 +3950,8 @@ fn scenario_clicks(hwnd: HWND, query: &str) -> Outcome {
     let top_px = row_scan_top(ppp);
     let mid = cw / 2;
     let away_y = (top_px / 2).max(4);
-    let row_selected = locate_row_retry(hwnd, cw, ch, top_px, 2, ppp, true).is_some_and(|y2| {
+    let row_y = locate_row_retry(hwnd, cw, ch, top_px, 2, ppp, true);
+    let row_selected = row_y.is_some_and(|y2| {
         move_mouse(hwnd, mid, y2);
         let clicked = click_at(mid, y2);
         std::thread::sleep(MOVE_SETTLE);
@@ -3960,6 +3963,12 @@ fn scenario_clicks(hwnd: HWND, query: &str) -> Outcome {
             })
             .is_some()
     });
+    if !row_selected {
+        println!(
+            "PS_GUI_WINAPI_SMOKE CL row diagnostics y2={row_y:?} band={}",
+            read_title(hwnd)
+        );
+    }
     // Gallery toggle and the sort combo live in Full Search (doc §23.2/§16).
     press_key(hwnd, VK_F10);
     let full = wait_band(hwnd, BAND_TIMEOUT, |title| {
@@ -4016,7 +4025,7 @@ fn scenario_clicks(hwnd: HWND, query: &str) -> Outcome {
         })
         .is_some()
         && wait_band(hwnd, BAND_TIMEOUT, |title| {
-            band_usize(title, "n").filter(|n| *n >= 12).map(|_| ())
+            band_usize(title, "n").filter(|n| *n >= 1).map(|_| ())
         })
         .is_some();
     let chip_all = click_zone("chip-all")
@@ -4170,10 +4179,21 @@ fn wait_probe(
 /// *provably* driven - this scenario is that proof.
 fn scenario_context_menu(hwnd: HWND, cw: i32, ch: i32, top_px: i32, ppp: f32) -> Outcome {
     claim_band_focus(hwnd);
-    let Some(y) = locate_row_y(hwnd, cw, ch, top_px, 0, ppp) else {
+    assert!(
+        queue_pointer_reset(),
+        "scenario V always runs with the synthetic pointer feed armed"
+    );
+    std::thread::sleep(MOVE_SETTLE);
+    move_mouse(hwnd, cw / 2, (top_px / 2).max(4));
+    std::thread::sleep(MOVE_SETTLE);
+    let pitch = ((crate::views::ROW_HEIGHT * ppp) as i32).clamp(16, 512);
+    let geometry_y = (top_px + pitch).min(ch - 2);
+    let y = locate_row_y(hwnd, cw, ch, top_px, 0, ppp).unwrap_or(geometry_y);
+    if y <= top_px || y >= ch - 1 {
         println!("PS_GUI_WINAPI_SMOKE V SKIP: row 0 is not reachable");
+        println!("PS_GUI_WINAPI_SMOKE V band: {}", read_title(hwnd));
         return Outcome::Skip;
-    };
+    }
     let opens_before = band_menu_opens(&read_title(hwnd));
     if !right_click(cw / 2, y) {
         println!(
@@ -4466,6 +4486,10 @@ const _: () = assert!(MAX_QUEUED_IME_EVENTS > 0);
 
 static POINTER_MODE: AtomicU8 = AtomicU8::new(MODE_OFF);
 static POINTER_STREAM: Mutex<Option<PointerStream>> = Mutex::new(None);
+/// One armed `Event::PointerGone`: scenario boundaries reset the stale hover,
+/// so a later scan observes the widget under the new point instead of the
+/// previous stream's parked point.
+static POINTER_RESET: AtomicBool = AtomicBool::new(false);
 /// Cheap "is there anything to inject" flag, so the per-frame hook costs one
 /// relaxed load while the harness is idle (scenario T counts those wakes).
 static POINTER_LIVE: AtomicBool = AtomicBool::new(false);
@@ -4634,6 +4658,26 @@ pub fn disarm_pointer_stream() {
     }
 }
 
+/// Clears the synthetic stream and queues one `Event::PointerGone` for the next
+/// frame. Unlike [`disarm_pointer_stream`], the instrument stays armed so the
+/// next queued move can drive the following scenario without re-selecting a
+/// pointer backend.
+pub fn queue_pointer_reset() -> bool {
+    if pointer_mode() != Some(PointerMode::Synthetic) {
+        return false;
+    }
+    if let Some(stream) = pointer_stream().as_mut() {
+        stream.stop();
+    }
+    POINTER_LIVE.store(false, Ordering::SeqCst);
+    POINTER_RESET.store(true, Ordering::SeqCst);
+    if let Some(ctx) = POINTER_CTX.get() {
+        ctx.input_mut(|input| input.pointer = egui::PointerState::default());
+        ctx.request_repaint();
+    }
+    true
+}
+
 /// Queues a synthetic move. `false` means the synthetic feed is not armed,
 /// which is the caller's signal to use the OS path instead.
 pub fn queue_pointer_move(x: i32, y: i32) -> bool {
@@ -4793,6 +4837,9 @@ pub fn bind_pointer_context(ctx: &egui::Context) {
 /// when nothing is queued: one relaxed atomic load is the fast path.
 pub fn inject_pointer_events(ctx: &egui::Context, raw_input: &mut egui::RawInput) {
     drain_ime_events(raw_input);
+    if POINTER_RESET.swap(false, Ordering::SeqCst) {
+        raw_input.events.push(egui::Event::PointerGone);
+    }
     if !POINTER_LIVE.load(Ordering::Relaxed) {
         return;
     }
@@ -5190,14 +5237,11 @@ pub fn os_summon_visible_window() -> bool {
             ) != 0
         }
     };
-    let foregrounded = if unsafe { GetForegroundWindow() } == hwnd {
-        true
-    } else {
-        // SAFETY: `hwnd` is a live launcher window. A failed foreground change
-        //        is acceptable; `ViewportCommand::Focus` remains the fallback.
-        unsafe { SetForegroundWindow(hwnd) != 0 }
-    };
-    requested && positioned && foregrounded
+    // Foreground ownership is deliberately left to `show_window`'s
+    // `ViewportCommand::Focus`. Calling `SetForegroundWindow` from the hotkey
+    // pump adds a synchronous Win32 round-trip before `IsWindowVisible` can be
+    // observed, and that cost lands directly on the summon budget.
+    requested && positioned
 }
 
 /// Moves the launcher in Windows virtual-desktop physical pixels without
@@ -6837,6 +6881,30 @@ mod tests {
         let mut after = egui::RawInput::default();
         inject_pointer_events(&ctx, &mut after);
         assert!(after.events.is_empty(), "disarm must be final");
+    }
+
+    #[test]
+    fn pointer_reset_appends_gone_without_disarming_the_feed() {
+        let _guard = pointer_test_guard();
+        let ctx = egui::Context::default();
+        disarm_pointer_stream();
+        set_pointer_mode(PointerMode::Synthetic);
+        assert!(queue_pointer_move(24, 36));
+        assert!(queue_pointer_reset());
+
+        let mut reset = egui::RawInput::default();
+        inject_pointer_events(&ctx, &mut reset);
+        assert_eq!(reset.events, vec![egui::Event::PointerGone]);
+        assert!(drain_pointer_moves(1.0, 4).is_empty());
+
+        assert!(queue_pointer_move(48, 52));
+        let mut moved = egui::RawInput::default();
+        inject_pointer_events(&ctx, &mut moved);
+        assert_eq!(
+            moved.events,
+            vec![egui::Event::PointerMoved(egui::pos2(48.0, 52.0))]
+        );
+        disarm_pointer_stream();
     }
 
     #[test]

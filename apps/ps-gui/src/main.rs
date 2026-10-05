@@ -561,6 +561,73 @@ impl OverlayPanel {
             Self::Schedules => "schedules-drawer",
         }
     }
+
+    fn viewport_id(self) -> egui::ViewportId {
+        egui::ViewportId::from_hash_of(egui::Id::new(self.drawer_id()))
+    }
+
+    fn size(self) -> egui::Vec2 {
+        match self {
+            Self::MetaFilter => egui::vec2(360.0, 520.0),
+            Self::QueryBuilder => egui::vec2(430.0, 580.0),
+            Self::Sources | Self::Collections | Self::Schedules => egui::vec2(430.0, 580.0),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ViewportRuntime {
+    position: Option<egui::Vec2>,
+}
+
+#[derive(Clone)]
+struct DrawerWindow {
+    panel: OverlayPanel,
+    runtime: Arc<ViewportRuntimeSlot>,
+}
+
+#[derive(Default)]
+struct ViewportRuntimeSlot {
+    close_requested: AtomicBool,
+    runtime: Mutex<ViewportRuntime>,
+}
+
+impl DrawerWindow {
+    fn show<F>(self, ctx: &egui::Context, mut contents: F) -> bool
+    where
+        F: FnMut(&mut egui::Ui),
+    {
+        let id = self.panel.viewport_id();
+        let position = self
+            .runtime
+            .runtime
+            .lock()
+            .map(|runtime| runtime.position)
+            .unwrap_or_default();
+        let mut builder = egui::ViewportBuilder::default()
+            .with_title(self.panel.title())
+            .with_inner_size([self.panel.size().x, self.panel.size().y])
+            .with_resizable(true)
+            .with_decorations(true);
+        if let Some(position) = position {
+            builder = builder.with_position([position.x, position.y]);
+        }
+        let runtime = self.runtime.clone();
+        ctx.show_viewport_immediate(id, builder, |ui, _class| {
+            let outer_rect = ui.input(|input| input.viewport().outer_rect);
+            if let Some(rect) = outer_rect
+                && let Ok(mut runtime) = runtime.runtime.lock()
+            {
+                runtime.position = Some(rect.min.to_vec2());
+            }
+            if ui.input(|input| input.viewport().close_requested()) {
+                runtime.close_requested.store(true, Ordering::Relaxed);
+                return;
+            }
+            contents(ui);
+        });
+        self.runtime.close_requested.swap(false, Ordering::Relaxed)
+    }
 }
 
 impl App {
@@ -568,6 +635,9 @@ impl App {
         let opening = self.overlay_panel != Some(panel);
         self.overlay_panel = if opening { Some(panel) } else { None };
         if opening {
+            if self.overlay_position.is_none() {
+                self.overlay_position = self.default_overlay_position();
+            }
             match panel {
                 OverlayPanel::Sources => self.refresh_network(),
                 OverlayPanel::Collections => self.refresh_collections(),
@@ -584,8 +654,50 @@ impl App {
         }
     }
 
+    fn close_overlay_if_os_requested(&mut self) {
+        if let Some(runtime) = &self.overlay_runtime
+            && runtime.close_requested.swap(false, Ordering::Relaxed)
+        {
+            self.overlay_panel = None;
+            self.overlay_runtime = None;
+            self.egui_ctx.request_repaint();
+        }
+    }
+
     fn overlay_is_open(&self, panel: OverlayPanel) -> bool {
         self.overlay_panel == Some(panel)
+    }
+
+    fn default_overlay_position(&self) -> Option<egui::Pos2> {
+        self.egui_ctx.input(|input| {
+            input
+                .viewport()
+                .outer_rect
+                .map(|rect| egui::pos2(rect.right() + 8.0, rect.top()))
+                .or(self.launcher_pos)
+        })
+    }
+
+    fn drawer_window(
+        &mut self,
+        _ui: &mut egui::Ui,
+        panel: OverlayPanel,
+        _width: f32,
+        _height: f32,
+    ) -> DrawerWindow {
+        if self.overlay_runtime.is_none() {
+            let runtime = Arc::new(ViewportRuntimeSlot::default());
+            self.overlay_position = self.default_overlay_position();
+            if let Ok(mut slot) = runtime.runtime.lock() {
+                slot.position = self.overlay_position.map(egui::Pos2::to_vec2);
+            }
+            self.overlay_runtime = Some(runtime);
+        }
+        let runtime = self
+            .overlay_runtime
+            .clone()
+            .unwrap_or_else(|| Arc::new(ViewportRuntimeSlot::default()));
+        DrawerWindow { panel, runtime }
     }
 
     fn drawer_header(&mut self, ui: &mut egui::Ui, panel: OverlayPanel) {
@@ -601,30 +713,6 @@ impl App {
             });
         });
         ui.separator();
-    }
-
-    fn drawer_window<'ui>(
-        &self,
-        ui: &'ui egui::Ui,
-        panel: OverlayPanel,
-        width: f32,
-        height: f32,
-    ) -> egui::Window<'ui> {
-        egui::Window::new(panel.title())
-            .id(egui::Id::new(panel.drawer_id()))
-            .anchor(egui::Align2::RIGHT_TOP, [-8.0, 8.0])
-            .fixed_size(egui::vec2(width, height))
-            .resizable(false)
-            .collapsible(false)
-            .title_bar(false)
-            .scroll([false, true])
-            .frame(
-                egui::Frame::NONE
-                    .fill(ui.visuals().panel_fill)
-                    .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-                    .corner_radius(10)
-                    .inner_margin(egui::Margin::same(12)),
-            )
     }
 }
 
@@ -860,6 +948,12 @@ struct App {
     meta_filter: filters::MetaFilter,
     /// The one right-hand utility drawer that may be open at a time.
     overlay_panel: Option<OverlayPanel>,
+    /// OS-viewport bridge for the active drawer: position persistence and the
+    /// OS close request arrive inside the child viewport, never in the root.
+    overlay_runtime: Option<Arc<ViewportRuntimeSlot>>,
+    /// Last requested drawer position; the viewport updates this while the
+    /// user drags its native title bar.
+    overlay_position: Option<egui::Pos2>,
     /// Size-range draft inputs in MB; parsed only on apply so typing never
     /// churns the active filter.
     filter_size_min_mb: String,
@@ -2572,6 +2666,8 @@ impl App {
             filters: filters::TypeFilter::All,
             meta_filter: filters::MetaFilter::default(),
             overlay_panel: None,
+            overlay_runtime: None,
+            overlay_position: None,
             filter_size_min_mb: String::new(),
             filter_size_max_mb: String::new(),
             filter_time_start: String::new(),
@@ -2993,6 +3089,8 @@ impl App {
         self.selected_child = None;
         self.hover_row = None;
         self.hover_child = None;
+        self.scroll_target_row = Some(0);
+        self.scroll_offset_px = 0.0;
         self.last_selection = self.runner.selected_id();
         self.preview_gate.reset();
         self.preview_texture = None;
@@ -4028,6 +4126,10 @@ impl App {
         self.window_shown = true;
         self.egui_ctx
             .send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        if let Some(panel) = self.overlay_panel {
+            self.egui_ctx
+                .send_viewport_cmd_to(panel.viewport_id(), egui::ViewportCommand::Visible(true));
+        }
         if self.workspace == Workspace::Launcher {
             #[cfg(windows)]
             winapi::set_launcher_drag_locked(true);
@@ -4099,6 +4201,10 @@ impl App {
         self.egui_ctx.memory_mut(|m| m.stop_text_input());
         self.egui_ctx
             .send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        if let Some(panel) = self.overlay_panel {
+            self.egui_ctx
+                .send_viewport_cmd_to(panel.viewport_id(), egui::ViewportCommand::Visible(false));
+        }
     }
 
     /// True while the app must not schedule UI work: hidden to tray or
@@ -7102,6 +7208,7 @@ impl App {
         }
 
         let ctrl = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
+        let alt = ui.input(|i| i.modifiers.alt);
 
         if ctrl && ui.input(|i| i.key_pressed(egui::Key::K)) {
             self.toggle_action_panel();
@@ -7143,6 +7250,19 @@ impl App {
         }
         if ctrl && ui.input(|i| i.key_pressed(egui::Key::C)) && self.selected_hit().is_some() {
             self.copy_selected_path(ui.ctx());
+            return;
+        }
+        if alt && ui.input(|i| i.key_pressed(egui::Key::Enter)) && self.selected_hit().is_some() {
+            ui.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::Enter));
+            let hit = self.selected_hit().cloned();
+            if let Some(hit) = hit {
+                let origin = ui
+                    .input(|i| i.viewport().inner_rect.map(|rect| rect.center()))
+                    .unwrap_or(egui::Pos2::ZERO);
+                self.menu_pos = origin;
+                self.show_native_menu(&hit.path);
+                self.restore_after_menu();
+            }
             return;
         }
         if ctrl && ui.input(|i| i.key_pressed(egui::Key::Enter)) && self.selected_hit().is_some() {
@@ -7751,17 +7871,24 @@ impl App {
         // locked): an arrow key may only move the list when the newly selected
         // row has actually left the viewport, never jump it to the top edge.
         let scroll_area = egui::ScrollArea::vertical().auto_shrink([false, false]);
-        let scroll_area = match scroll_target.and_then(|row| {
-            views::parent_line_offset(&offsets, &plan, row)
-                .map(|top| (top, views::parent_block_height(&plan, row)))
-        }) {
-            Some((row_top, row_h)) => scroll_area.vertical_scroll_offset(views::reveal_offset(
-                self.scroll_offset_px,
-                row_top,
-                row_h,
-                viewport_h,
-                max_offset,
-            )),
+        let scroll_area = match scroll_target {
+            Some(0) => scroll_area.vertical_scroll_offset(0.0),
+            Some(row) => {
+                let target = views::parent_line_offset(&offsets, &plan, row)
+                    .zip(Some(views::parent_block_height(&plan, row)));
+                match target {
+                    Some((row_top, row_h)) => {
+                        scroll_area.vertical_scroll_offset(views::reveal_offset(
+                            self.scroll_offset_px,
+                            row_top,
+                            row_h,
+                            viewport_h,
+                            max_offset,
+                        ))
+                    }
+                    None => scroll_area,
+                }
+            }
             None => scroll_area,
         };
         let selected = self.runner.selected_index();
@@ -10271,6 +10398,7 @@ impl App {
 
     fn overlays(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        self.close_overlay_if_os_requested();
         // Overlays re-measure themselves every frame; the geometry driver
         // consumes the previous frame's demand (one frame of lag, absorbed by
         // the reveal easing).
@@ -11859,6 +11987,25 @@ mod tests {
             crate::file_buffer::FileBufferFull.to_string(),
             "文件缓冲已满（最多 64 项）"
         );
+    }
+
+    #[test]
+    fn drawer_viewports_have_unique_ids_and_positive_sizes() {
+        let panels = [
+            super::OverlayPanel::MetaFilter,
+            super::OverlayPanel::QueryBuilder,
+            super::OverlayPanel::Sources,
+            super::OverlayPanel::Collections,
+            super::OverlayPanel::Schedules,
+        ];
+        for (index, panel) in panels.iter().enumerate() {
+            for later in &panels[index + 1..] {
+                assert_ne!(panel.viewport_id(), later.viewport_id());
+            }
+            let size = panel.size();
+            assert!(size.x.is_finite() && size.x > 0.0);
+            assert!(size.y.is_finite() && size.y > 0.0);
+        }
     }
 
     #[test]
