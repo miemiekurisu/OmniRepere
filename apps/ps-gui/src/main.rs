@@ -104,6 +104,10 @@ const IPC_SAFETY_POLL: Duration = Duration::from_millis(150);
 const RECONNECT_POLL: Duration = Duration::from_millis(1500);
 /// Polling cadence while a native folder picker owns the interaction (SS26).
 const PICK_POLL: Duration = Duration::from_millis(200);
+/// Low-frequency refresh cadence while Settings is open; reactive repaints
+/// stay event-driven and only this monitoring path wakes the UI on a timer.
+const SETTINGS_STATUS_REFRESH: Duration = Duration::from_millis(5000);
+const SETTINGS_STATUS_REFRESH_MS: u64 = SETTINGS_STATUS_REFRESH.as_millis() as u64;
 /// Caption shared by the two SS26 folder-picker buttons.
 const PICK_BUTTON: &str = "\u{9009}\u{62e9}\u{76ee}\u{5f55}\u{2026}";
 /// Shown where the picker lives on a platform without a native dialog (SS80).
@@ -859,6 +863,8 @@ struct App {
     /// Actual OS login-launch registration; Settings displays this, not just
     /// the preference file (v1.3 S29).
     autostart_active: bool,
+    /// Next bounded Settings status refresh deadline in UI milliseconds.
+    autostart_refresh_at_ms: u64,
     data_dir: PathBuf,
     /// Persisted saved searches (doc §56): bounded, load-tolerant, saved on
     /// change; the Full Search top bar re-runs a selected entry.
@@ -2135,6 +2141,8 @@ mod drv {
     pub const BACKEND_DOWN: u32 = 1 << 7;
     /// Launcher reveal animation still in flight (SS7.2 growth frames).
     pub const REVEAL: u32 = 1 << 8;
+    /// Settings is open and owns a bounded status-refresh timer.
+    pub const SETTINGS_STATUS: u32 = 1 << 9;
     /// Every defined bit; anything outside it is an instrumentation bug.
     pub const ALL: u32 = DUP_DUE
         | DUP_TIMER
@@ -2144,7 +2152,8 @@ mod drv {
         | QUERY_IN_FLIGHT
         | THUMBS_BUSY
         | BACKEND_DOWN
-        | REVEAL;
+        | REVEAL
+        | SETTINGS_STATUS;
 }
 
 /// Decodes the repaint-driver bit set into short stable names, in bit order.
@@ -2152,7 +2161,7 @@ mod drv {
 /// Unknown bits collapse into one `?` so a mask that was never filled in cannot
 /// silently read as "no driver".
 fn driver_labels(bits: u32) -> Vec<&'static str> {
-    let table: [(u32, &'static str); 9] = [
+    let table: [(u32, &'static str); 10] = [
         (drv::DUP_DUE, "dup-due"),
         (drv::DUP_TIMER, "dup"),
         (drv::SHELL_BUSY, "shell"),
@@ -2162,6 +2171,7 @@ fn driver_labels(bits: u32) -> Vec<&'static str> {
         (drv::THUMBS_BUSY, "thumbs"),
         (drv::BACKEND_DOWN, "reconnect"),
         (drv::REVEAL, "reveal"),
+        (drv::SETTINGS_STATUS, "settings-status"),
     ];
     let mut labels: Vec<&'static str> = table
         .iter()
@@ -2172,6 +2182,22 @@ fn driver_labels(bits: u32) -> Vec<&'static str> {
         labels.push("?");
     }
     labels
+}
+
+/// The next bounded Settings status refresh deadline, saturating at `u64::MAX`.
+const fn next_settings_status_refresh_ms(now_ms: u64) -> u64 {
+    now_ms.saturating_add(SETTINGS_STATUS_REFRESH_MS)
+}
+
+/// Remaining delay until a refresh, never longer than the refresh period.
+/// This prevents late frames from repeatedly resetting an already-due timer.
+const fn settings_status_delay_ms(now_ms: u64, due_ms: u64) -> u64 {
+    let remaining_ms = due_ms.saturating_sub(now_ms);
+    if remaining_ms > SETTINGS_STATUS_REFRESH_MS {
+        SETTINGS_STATUS_REFRESH_MS
+    } else {
+        remaining_ms
+    }
 }
 
 /// Encodes pressed modifiers + a non-modifier egui `Key` into the canonical
@@ -2494,6 +2520,7 @@ impl App {
             overlay_demand_h: 0.0,
             settings,
             autostart_active,
+            autostart_refresh_at_ms: 0,
             data_dir,
             saved_store,
             save_open: false,
@@ -4363,6 +4390,18 @@ impl App {
             ctx.request_repaint_after(RECONNECT_POLL);
             self.reconnect_probe();
         }
+        if autostart::supported() && self.settings_is_open() {
+            drivers |= drv::SETTINGS_STATUS;
+            let now_ms = self.now_ms();
+            if now_ms >= self.autostart_refresh_at_ms {
+                self.refresh_settings_status();
+                ctx.request_repaint_after(SETTINGS_STATUS_REFRESH);
+            } else {
+                let delay_ms = settings_status_delay_ms(now_ms, self.autostart_refresh_at_ms);
+                let delay = Duration::from_millis(delay_ms.max(1));
+                ctx.request_repaint_after(delay);
+            }
+        }
         self.repaint_drivers = drivers;
     }
 
@@ -5898,6 +5937,27 @@ impl App {
             autostart_supported: autostart::supported(),
             autostart_active: self.autostart_active,
             tray_supported: self.tray.is_some(),
+        }
+    }
+
+    fn settings_is_open(&self) -> bool {
+        self.settings_panel
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_open()
+    }
+
+    /// Refreshes adapter-owned status while Settings is open. The backend
+    /// state remains IPC-reply-driven; this only re-checks OS registration and
+    /// requests one bounded IndexStatus snapshot every five seconds.
+    fn refresh_settings_status(&mut self) {
+        if !autostart::supported() || !self.settings_is_open() {
+            return;
+        }
+        self.autostart_refresh_at_ms = next_settings_status_refresh_ms(self.now_ms());
+        self.autostart_active = autostart::status().unwrap_or(self.autostart_active);
+        if !self.backend_down {
+            self.send_aux(Pending::IndexStatus, Request::IndexStatus);
         }
     }
 
@@ -11804,7 +11864,9 @@ mod tests {
     };
     #[cfg(windows)]
     use super::{clear_pending_arms, note_repaint_arm, take_pending_arm};
-    use super::{coalesce_deadline, settings};
+    use super::{
+        coalesce_deadline, next_settings_status_refresh_ms, settings, settings_status_delay_ms,
+    };
     #[cfg(windows)]
     use super::{micros_to_ms, paint_gap_last_ms, ui_build_last_ms};
 
@@ -12540,6 +12602,16 @@ mod tests {
         let armed = now + std::time::Duration::from_millis(5);
         let later = now + std::time::Duration::from_millis(1);
         assert_eq!(coalesce_deadline(later, Some(armed), 200), armed);
+    }
+
+    #[test]
+    fn settings_status_refresh_bounds_are_saturating_and_non_starving() {
+        assert_eq!(next_settings_status_refresh_ms(1234), 6234);
+        assert_eq!(next_settings_status_refresh_ms(u64::MAX), u64::MAX);
+        assert_eq!(settings_status_delay_ms(1234, 6234), 5000);
+        assert_eq!(settings_status_delay_ms(6000, 6234), 234);
+        assert_eq!(settings_status_delay_ms(7000, 6234), 0);
+        assert_eq!(settings_status_delay_ms(u64::MAX, u64::MAX), 0);
     }
 
     #[test]
