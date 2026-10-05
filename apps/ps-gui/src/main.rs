@@ -7248,17 +7248,16 @@ impl App {
 
     fn search_bar(&mut self, ui: &mut egui::Ui) {
         // The launcher has one outer surface: the DWM-rounded window owns the
-        // corners and CentralPanel owns the fill. Full Search keeps an inset,
-        // rounded input; egui's focus ring remains off in both cases.
-        // The visible edit owns the inner surface, but the full search row is
-        // the click target: Spotlight-style search bars must accept the 8 dp
-        // space above/below the text as part of the input, not let it become a
-        // dead hover-only strip.
+        // corners and CentralPanel owns the fill. Full Search keeps a rounded
+        // input; egui's focus ring remains off in both cases. The edit and the
+        // click target share the full 56 dp row: shrinking the row by 8 dp on
+        // both sides made the input feel like a narrow 40 dp strip even though
+        // the outer search box was the documented 56 dp.
         let (rect, search_row) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), launcher::SEARCH_BOX_H),
             egui::Sense::click(),
         );
-        let inner = rect.shrink(8.0);
+        let inner = rect;
         // The edit owns the full width to the right of the magnifier. The
         // clear control is then layered over its right-hand hit target; the
         // edit frame's right margin keeps text from sliding underneath it.
