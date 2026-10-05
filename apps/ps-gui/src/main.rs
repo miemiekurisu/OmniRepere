@@ -509,6 +509,7 @@ fn install_system_cjk_fonts(ctx: &egui::Context) {
 /// itself is rounded by DWM and owns one uniform surface, so its search row no
 /// longer draws a second rounded box or outline.
 const SEARCH_BOX_RADIUS: u8 = 8;
+const SEARCH_QUERY_FONT_SIZE: f32 = 21.0;
 
 /// Selects the whole search-box text (used on re-show — doc §7.4).
 fn select_all_text(ctx: &egui::Context, id: egui::Id, char_len: usize) {
@@ -7254,11 +7255,11 @@ impl App {
             egui::Sense::hover(),
         );
         let inner = rect.shrink(8.0);
-        // Measure before the icon is allocated. egui's `desired_width` is the
-        // edit's own width, so subtracting the icon/clear target here avoids
-        // accidentally shrinking the field by both row chrome and the icon.
+        // The edit owns the full width to the right of the magnifier. The
+        // clear control is then layered over its right-hand hit target; the
+        // edit frame's right margin keeps text from sliding underneath it.
         let edit_width =
-            (inner.width() - views::SEARCH_ICON_SIZE - views::SEARCH_CLEAR_TARGET - 8.0).max(120.0);
+            (inner.width() - views::SEARCH_ICON_SIZE - ui.spacing().item_spacing.x).max(120.0);
         if self.workspace == Workspace::FullSearch {
             let painter = ui.painter();
             painter.rect_filled(
@@ -7278,11 +7279,16 @@ impl App {
                 .max_rect(inner)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
             |ui| {
-                ui.horizontal(|ui| {
+                {
                     views::search_icon(ui);
+                    let query_row_height = ui.fonts_mut(|fonts| {
+                        fonts.row_height(&egui::FontId::proportional(SEARCH_QUERY_FONT_SIZE))
+                    });
+                    let edit_margin_y =
+                        ((inner.height() - query_row_height) / 2.0).floor().max(0.0);
                     let edit = egui::TextEdit::singleline(&mut self.query_draft)
                         .hint_text("搜索电脑上的任何内容…")
-                        .font(egui::FontId::proportional(17.0))
+                        .font(egui::FontId::proportional(SEARCH_QUERY_FONT_SIZE))
                         .desired_width(edit_width)
                         // A custom frame is the only way in egui 0.36 to stop
                         // TextEdit painting its bright selection-coloured focus
@@ -7299,7 +7305,12 @@ impl App {
                                         SEARCH_BOX_RADIUS
                                     },
                                 ))
-                                .inner_margin(egui::Margin::symmetric(6, 0))
+                                .inner_margin(egui::Margin {
+                                    left: 6,
+                                    right: views::SEARCH_CLEAR_TARGET as i8,
+                                    top: edit_margin_y as i8,
+                                    bottom: edit_margin_y as i8,
+                                })
                                 .stroke(egui::Stroke::NONE),
                         );
                     let resp = ui.add(edit);
@@ -7341,13 +7352,25 @@ impl App {
                     }
                     // v1.2 §7.1: 零输入只显示搜索框 —— 清除按钮只在有文本时出现。
                     if !self.query_draft.is_empty() {
-                        let clear = views::clear_button(ui);
+                        let clear_rect = egui::Rect::from_min_size(
+                            egui::pos2(
+                                inner.right() - views::SEARCH_CLEAR_TARGET,
+                                inner.center().y - views::SEARCH_CLEAR_TARGET / 2.0,
+                            ),
+                            egui::vec2(views::SEARCH_CLEAR_TARGET, views::SEARCH_CLEAR_TARGET),
+                        );
+                        let mut clear_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(clear_rect)
+                                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                        );
+                        let clear = views::clear_button(&mut clear_ui);
                         if clear.clicked {
                             self.query_draft.clear();
                             self.mark_search_dirty(true);
                         }
                     }
-                })
+                }
             },
         );
     }
