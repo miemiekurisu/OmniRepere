@@ -5459,6 +5459,8 @@ impl Engine {
             let root_id_u = u64::try_from(root_id).unwrap_or(u64::MAX);
             self.unregister_root(root_id_u)?;
             let purged = self.purge_root_docs(root_id_u)?;
+            crate::state::journal_cursor_remove(self.state.as_ref(), root_id_u)
+                .map_err(|e| format!("remove journal cursor failed: {e}"))?;
             tracing::info!(
                 root = root_id,
                 purged,

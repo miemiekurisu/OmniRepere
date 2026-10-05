@@ -54,6 +54,13 @@ pub fn journal_cursor_put(
     store.put_batch(&[(journal_cursor_key(root_id).to_vec(), cursor.to_vec())])
 }
 
+/// Removes the durable journal cursor when a root is deleted. This keeps
+/// EngineState bounded by live roots; a later root with a reused numeric ID
+/// must never inherit an earlier volume's watch position.
+pub fn journal_cursor_remove(store: &dyn EngineStateStore, root_id: u64) -> StateResult<()> {
+    store.remove_batch(&[journal_cursor_key(root_id).to_vec()])
+}
+
 /// Bump when FileRecord layout meaning changes; old records then re-process
 /// (idempotent upserts) on the next reconcile.
 pub const STATE_VERSION: u32 = 1;
@@ -665,6 +672,29 @@ mod tests {
         let key = journal_cursor_key(root_id);
         assert_eq!(key.len(), JOURNAL_CURSOR_KEY_LEN);
         assert_eq!(key[0], JOURNAL_CURSOR_PREFIX);
+    });
+
+    timed_test!(journal_cursor_remove_clears_only_the_target_root, 30, {
+        let dir = tmp_dir("journal-cursor-remove");
+        let store = open_state_store(StateBackend::Redb, &dir).unwrap();
+        let removed_root = 7u64;
+        let live_root = 8u64;
+        let cursor = [11u8; JOURNAL_CURSOR_LEN];
+
+        journal_cursor_put(store.as_ref(), removed_root, &cursor).unwrap();
+        journal_cursor_put(store.as_ref(), live_root, &cursor).unwrap();
+        journal_cursor_remove(store.as_ref(), removed_root).unwrap();
+
+        assert_eq!(
+            journal_cursor_get(store.as_ref(), removed_root).unwrap(),
+            None
+        );
+        assert_eq!(
+            journal_cursor_get(store.as_ref(), live_root).unwrap(),
+            Some(cursor.to_vec())
+        );
+        // Removal is idempotent: a repeated remove-root must still succeed.
+        journal_cursor_remove(store.as_ref(), removed_root).unwrap();
     });
 
     timed_test!(heavy_pending_key_and_path_codec_roundtrip, 30, {
