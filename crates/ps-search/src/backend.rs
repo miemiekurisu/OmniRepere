@@ -60,9 +60,15 @@ pub enum LexicalError {
     Cancelled,
     #[error("backend error: {0}")]
     Backend(String),
+    #[error("ranking value {1} for {0} is outside 0..=100 or not finite")]
+    RankingValueOutOfRange(String, f64),
 }
 
 pub type LexicalResult<T> = std::result::Result<T, LexicalError>;
+
+/// Configuration clamps ranking boosts to this ceiling; direct callers get the
+/// same bounded contract instead of being able to inject unbounded scores.
+pub const MAX_RANKING_BOOST: f64 = 100.0;
 
 /// One searchable document snapshot: upsert replaces the whole doc.
 ///
@@ -267,10 +273,40 @@ impl LexicalRequest {
         if self.query.len() > MAX_QUERY_LEN {
             return Err(LexicalError::QueryTooLong(self.query.len()));
         }
+        for (field, value) in self.boosts.iter() {
+            validate_ranking_value(ranking_field_name(*field), *value)?;
+        }
+        validate_ranking_value("and_terms_phrase_boost", self.and_terms_phrase_boost)?;
+        validate_ranking_value("cjk_bigram_bonus", self.cjk_bigram_bonus)?;
         if let Some(expression) = &self.filter_expr {
             expression.validate()?;
         }
         Ok(())
+    }
+}
+
+fn ranking_field_name(field: LexicalField) -> &'static str {
+    match field {
+        LexicalField::Name => "name",
+        LexicalField::Path => "path",
+        LexicalField::Extension => "extension",
+        LexicalField::Body => "body",
+        LexicalField::Section => "section",
+        LexicalField::Ocr => "ocr",
+        LexicalField::SourceOcr => "source_ocr",
+        LexicalField::SourceAsr => "source_asr",
+        LexicalField::SourceImageSemantic => "source_image_semantic",
+    }
+}
+
+fn validate_ranking_value(field: &'static str, value: f64) -> LexicalResult<()> {
+    if value.is_finite() && (0.0..=MAX_RANKING_BOOST).contains(&value) {
+        Ok(())
+    } else {
+        Err(LexicalError::RankingValueOutOfRange(
+            field.to_owned(),
+            value,
+        ))
     }
 }
 
@@ -431,6 +467,70 @@ pub trait SearchBackend: Send + Sync {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    fn request_with_boosts(boosts: Vec<(LexicalField, f64)>) -> LexicalRequest {
+        LexicalRequest {
+            boosts: boosts.into_iter().collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn lexical_request_accepts_ranking_boundaries() {
+        let all_fields = [
+            LexicalField::Name,
+            LexicalField::Path,
+            LexicalField::Extension,
+            LexicalField::Body,
+            LexicalField::Section,
+            LexicalField::Ocr,
+            LexicalField::SourceOcr,
+            LexicalField::SourceAsr,
+            LexicalField::SourceImageSemantic,
+        ];
+        let boosts = all_fields
+            .iter()
+            .map(|field| (*field, MAX_RANKING_BOOST))
+            .collect();
+        let request = request_with_boosts(boosts);
+        assert!(request.validate().is_ok());
+    }
+
+    #[test]
+    fn lexical_request_rejects_out_of_range_ranking_values() {
+        for value in [
+            -0.1,
+            MAX_RANKING_BOOST + 0.1,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NAN,
+        ] {
+            for (field, message) in [
+                ("and_terms_phrase_boost", "phrase"),
+                ("cjk_bigram_bonus", "bigram"),
+            ] {
+                let mut request = LexicalRequest::default();
+                if message == "phrase" {
+                    request.and_terms_phrase_boost = value;
+                } else {
+                    request.cjk_bigram_bonus = value;
+                }
+                let error = request.validate().unwrap_err();
+                assert!(
+                    error.to_string().contains(field),
+                    "unexpected error for {message}: {error}"
+                );
+            }
+
+            let request = request_with_boosts(vec![(LexicalField::Name, value)]);
+            let error = request.validate().unwrap_err();
+            assert!(matches!(
+                error,
+                LexicalError::RankingValueOutOfRange(field, got)
+                    if field == "name" && ((got == value) || (got.is_nan() && value.is_nan()))
+            ));
+        }
+    }
 
     #[test]
     fn normalize_raw_path_folds_separators_and_lowercases_on_windows() {
