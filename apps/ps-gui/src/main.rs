@@ -6101,8 +6101,13 @@ impl App {
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .draft_clone()
                         .launch_at_login;
-                    let actual = autostart::status().unwrap_or(self.settings.launch_at_login);
-                    if desired != actual {
+                    let Ok(actual) = autostart::status() else {
+                        self.set_settings_note("读取开机启动状态失败".to_owned());
+                        self.sync_settings_panel();
+                        continue;
+                    };
+                    let autostart_changed = desired != actual;
+                    if autostart_changed {
                         if let Err(err) = autostart::set_enabled(desired) {
                             self.set_settings_note(format!("开机启动保存失败: {err}"));
                             self.sync_settings_panel();
@@ -6124,9 +6129,17 @@ impl App {
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
                             .close_from_app();
                     }
-                    if saved && desired != actual && self.settings.launch_at_login != desired {
-                        let _ = autostart::set_enabled(!desired);
-                        self.autostart_active = !desired;
+                    if !saved && autostart_changed {
+                        match autostart::set_enabled(!desired) {
+                            Ok(()) => self.autostart_active = !desired,
+                            Err(err) => {
+                                self.set_settings_note(format!(
+                                    "设置保存失败，且开机启动状态恢复失败: {err}"
+                                ));
+                                self.wake_settings_viewport();
+                                continue;
+                            }
+                        }
                         self.set_settings_note("设置保存失败，已恢复开机启动状态".to_owned());
                     }
                     self.wake_settings_viewport();
