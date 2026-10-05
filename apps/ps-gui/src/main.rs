@@ -7250,9 +7250,13 @@ impl App {
         // The launcher has one outer surface: the DWM-rounded window owns the
         // corners and CentralPanel owns the fill. Full Search keeps an inset,
         // rounded input; egui's focus ring remains off in both cases.
-        let (rect, _) = ui.allocate_exact_size(
+        // The visible edit owns the inner surface, but the full search row is
+        // the click target: Spotlight-style search bars must accept the 8 dp
+        // space above/below the text as part of the input, not let it become a
+        // dead hover-only strip.
+        let (rect, search_row) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), launcher::SEARCH_BOX_H),
-            egui::Sense::hover(),
+            egui::Sense::click(),
         );
         let inner = rect.shrink(8.0);
         // The edit owns the full width to the right of the magnifier. The
@@ -7314,6 +7318,9 @@ impl App {
                                 .stroke(egui::Stroke::NONE),
                         );
                     let resp = ui.add(edit);
+                    if search_row.clicked() {
+                        resp.request_focus();
+                    }
                     if self.workspace == Workspace::Launcher {
                         // The launcher reserves Tab for type switching, so egui
                         // focus traversal must never move focus out of the box
