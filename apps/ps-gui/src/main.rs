@@ -582,7 +582,9 @@ struct ViewportRuntime {
 
 #[derive(Clone)]
 struct DrawerWindow {
-    panel: OverlayPanel,
+    viewport_id: egui::ViewportId,
+    title: &'static str,
+    size: egui::Vec2,
     runtime: Arc<ViewportRuntimeSlot>,
 }
 
@@ -593,11 +595,34 @@ struct ViewportRuntimeSlot {
 }
 
 impl DrawerWindow {
+    fn overlay(panel: OverlayPanel, runtime: Arc<ViewportRuntimeSlot>) -> Self {
+        Self {
+            viewport_id: panel.viewport_id(),
+            title: panel.title(),
+            size: panel.size(),
+            runtime,
+        }
+    }
+
+    fn new(
+        id: &'static str,
+        title: &'static str,
+        size: egui::Vec2,
+        runtime: Arc<ViewportRuntimeSlot>,
+    ) -> Self {
+        Self {
+            viewport_id: egui::ViewportId::from_hash_of(egui::Id::new(id)),
+            title,
+            size,
+            runtime,
+        }
+    }
+
     fn show<F>(self, ctx: &egui::Context, mut contents: F) -> bool
     where
         F: FnMut(&mut egui::Ui),
     {
-        let id = self.panel.viewport_id();
+        let id = self.viewport_id;
         let position = self
             .runtime
             .runtime
@@ -605,8 +630,8 @@ impl DrawerWindow {
             .map(|runtime| runtime.position)
             .unwrap_or_default();
         let mut builder = egui::ViewportBuilder::default()
-            .with_title(self.panel.title())
-            .with_inner_size([self.panel.size().x, self.panel.size().y])
+            .with_title(self.title)
+            .with_inner_size([self.size.x, self.size.y])
             .with_resizable(true)
             .with_decorations(true);
         if let Some(position) = position {
@@ -685,13 +710,7 @@ impl App {
         })
     }
 
-    fn drawer_window(
-        &mut self,
-        _ui: &mut egui::Ui,
-        panel: OverlayPanel,
-        _width: f32,
-        _height: f32,
-    ) -> DrawerWindow {
+    fn drawer_window(&mut self, panel: OverlayPanel) -> DrawerWindow {
         if self.overlay_runtime.is_none() {
             let runtime = Arc::new(ViewportRuntimeSlot::default());
             self.overlay_position = self.default_overlay_position();
@@ -704,7 +723,7 @@ impl App {
             .overlay_runtime
             .clone()
             .unwrap_or_else(|| Arc::new(ViewportRuntimeSlot::default()));
-        DrawerWindow { panel, runtime }
+        DrawerWindow::overlay(panel, runtime)
     }
 
     fn drawer_header(&mut self, ui: &mut egui::Ui, panel: OverlayPanel) {
@@ -958,6 +977,8 @@ struct App {
     /// OS-viewport bridge for the active drawer: position persistence and the
     /// OS close request arrive inside the child viewport, never in the root.
     overlay_runtime: Option<Arc<ViewportRuntimeSlot>>,
+    error_runtime: Arc<ViewportRuntimeSlot>,
+    onboarding_runtime: Arc<ViewportRuntimeSlot>,
     /// Last requested drawer position; the viewport updates this while the
     /// user drags its native title bar.
     overlay_position: Option<egui::Pos2>,
@@ -1037,11 +1058,6 @@ struct App {
     /// so an untouched window must send nothing (SS30.1).
     launcher_inner_h: Option<f32>,
     launcher_inner_retries: u8,
-    /// Height the overlays measured last frame need so the borderless launcher
-    /// does not clip them: the launcher viewport is the only surface an overlay
-    /// gets (v1.3 SS6.1). Reset at the top of every overlay pass, so a closed
-    /// banner stops holding the window open one frame later.
-    overlay_demand_h: f32,
     /// Active Inspector tab in the Full Search window (doc §59).
     inspector_tab: InspectorTab,
 
@@ -2674,6 +2690,8 @@ impl App {
             meta_filter: filters::MetaFilter::default(),
             overlay_panel: None,
             overlay_runtime: None,
+            error_runtime: Arc::new(ViewportRuntimeSlot::default()),
+            onboarding_runtime: Arc::new(ViewportRuntimeSlot::default()),
             overlay_position: None,
             filter_size_min_mb: String::new(),
             filter_size_max_mb: String::new(),
@@ -2725,7 +2743,6 @@ impl App {
             launcher_pos: None,
             launcher_inner_h: None,
             launcher_inner_retries: 0,
-            overlay_demand_h: 0.0,
             settings,
             autostart_active,
             autostart_refresh_at_ms: 0,
@@ -4305,12 +4322,6 @@ impl App {
     /// finite, positive measurements count and the largest of the frame wins:
     /// overlays share the launcher viewport, so the tallest one decides whether
     /// anything is clipped.
-    fn note_overlay_demand(&mut self, h: f32) {
-        if h.is_finite() && h > self.overlay_demand_h {
-            self.overlay_demand_h = h;
-        }
-    }
-
     fn drive_launcher_geometry(&mut self, ctx: &egui::Context) -> bool {
         let now_ms = (ctx.input(|i| i.time) * 1000.0) as u64;
         if self.launcher_pos.is_none() {
@@ -4337,13 +4348,7 @@ impl App {
         } else {
             0.0
         };
-        // An overlay floats inside this same borderless viewport, so the window
-        // has to be tall enough for it too, or the banner/onboarding card gets
-        // cut off at the top. Both measure their own height, which never
-        // depends on the window height, so this cannot oscillate.
-        let overlay_h = launcher::height_for_overlay(self.overlay_demand_h);
-        let target =
-            launcher::clamp_height(launcher::target_height_for(has_tabs, content_h).max(overlay_h));
+        let target = launcher::clamp_height(launcher::target_height_for(has_tabs, content_h));
         let cur = self.reveal.current_h(now_ms);
         // §31.5 "reduce motion": same geometry, zero-duration reveal, so the
         // window still lands on target without animating through frames.
@@ -10419,21 +10424,19 @@ impl App {
     fn overlays(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.close_overlay_if_os_requested();
-        // Overlays re-measure themselves every frame; the geometry driver
-        // consumes the previous frame's demand (one frame of lag, absorbed by
-        // the reveal easing).
-        self.overlay_demand_h = 0.0;
+        // Auxiliary windows own their viewports; none of them are allowed to
+        // change the floating search box's geometry.
         if self.menu_open {
             self.render_menu(&ctx);
         }
         if self.overlay_is_open(OverlayPanel::Sources) {
-            self.render_sources(ui);
+            self.render_sources(&ctx);
         }
         if self.overlay_is_open(OverlayPanel::Collections) {
-            self.render_collections(ui);
+            self.render_collections(&ctx);
         }
         if self.overlay_is_open(OverlayPanel::Schedules) {
-            self.render_schedules(ui);
+            self.render_schedules(&ctx);
         }
         if self.file_buffer_open {
             self.render_file_buffer(&ctx);
@@ -10448,26 +10451,32 @@ impl App {
             self.render_quick_look(&ctx);
         }
         if self.overlay_is_open(OverlayPanel::MetaFilter) {
-            self.render_meta_filter_panel(ui);
+            self.render_meta_filter_panel(&ctx);
         }
         if self.overlay_is_open(OverlayPanel::QueryBuilder) {
-            self.render_query_builder(ui);
+            self.render_query_builder(&ctx);
         }
         if let Some(err) = self.error_line.clone() {
-            let shown = egui::Window::new("注意")
-                .id(egui::Id::new("error-banner"))
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -8.0))
-                .show(&ctx, |ui| {
-                    ui.label(&err);
-                    if ui.button("知道了").clicked() {
-                        self.error_line = None;
-                    }
-                });
-            if let Some(shown) = shown {
-                self.note_overlay_demand(shown.response.rect.height());
+            self.render_error(&ctx, &err);
+        }
+    }
+
+    fn render_error(&mut self, ctx: &egui::Context, error: &str) {
+        let window = DrawerWindow::new(
+            "error-banner-viewport",
+            "注意",
+            egui::vec2(360.0, 150.0),
+            self.error_runtime.clone(),
+        );
+        let closed = window.show(ctx, |ui| {
+            ui.label(error);
+            ui.add_space(12.0);
+            if ui.button("知道了").clicked() {
+                self.error_line = None;
             }
+        });
+        if closed {
+            self.error_line = None;
         }
     }
 
@@ -10550,12 +10559,11 @@ impl App {
 
     /// Doc §55 floating Builder. Edits are drafts; 应用 atomically maps every
     /// enabled row into the same text/filter state used by normal search.
-    fn render_query_builder(&mut self, ui: &mut egui::Ui) {
+    fn render_query_builder(&mut self, ctx: &egui::Context) {
         let mut dirty = false;
-        let ctx = ui.ctx().clone();
         self
-            .drawer_window(ui, OverlayPanel::QueryBuilder, 420.0, 520.0)
-            .show(&ctx, |ui| {
+            .drawer_window(OverlayPanel::QueryBuilder)
+            .show(ctx, |ui| {
                 self.drawer_header(ui, OverlayPanel::QueryBuilder);
                     let builder_chips = self.query_builder.chips();
                     if !builder_chips.is_empty() {
@@ -10689,11 +10697,10 @@ impl App {
     /// extension list and size range. Time/root apply instantly (each click
     /// re-runs the query through `mark_search_dirty`); the extension and
     /// size drafts commit on 应用 so typing never churns the stream.
-    fn render_meta_filter_panel(&mut self, ui: &mut egui::Ui) {
+    fn render_meta_filter_panel(&mut self, ctx: &egui::Context) {
         let mut dirty = false;
-        let ctx = ui.ctx().clone();
-        self.drawer_window(ui, OverlayPanel::MetaFilter, 340.0, 480.0)
-            .show(&ctx, |ui| {
+        self.drawer_window(OverlayPanel::MetaFilter)
+            .show(ctx, |ui| {
                 self.drawer_header(ui, OverlayPanel::MetaFilter);
                 ui.label(
                     egui::RichText::new("时间")
@@ -10923,48 +10930,45 @@ impl App {
     fn render_onboarding(&mut self, ctx: &egui::Context) {
         let mut start = false;
         let mut skip = false;
-        let shown = egui::Window::new("欢迎使用 OmniRepere")
-            .id(egui::Id::new("onboarding"))
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .default_width(460.0)
-            .show(ctx, |ui| {
-                ui.label(
-                    egui::RichText::new("所有数据仅在本地处理，不上传任何内容。")
-                        .size(13.0)
-                        .color(ui.visuals().weak_text_color()),
+        let window = DrawerWindow::new(
+            "onboarding-viewport",
+            "欢迎使用 OmniRepere",
+            egui::vec2(460.0, 420.0),
+            self.onboarding_runtime.clone(),
+        );
+        let closed = window.show(ctx, |ui| {
+            ui.label(
+                egui::RichText::new("所有数据仅在本地处理，不上传任何内容。")
+                    .size(13.0)
+                    .color(ui.visuals().weak_text_color()),
+            );
+            ui.separator();
+            ui.label(egui::RichText::new("选择搜索位置").strong());
+            let labels = onboarding_preset_labels();
+            for (i, path) in self.onboarding_paths.iter().enumerate() {
+                let display = match path {
+                    Some(resolved) => resolved.to_string_lossy().into_owned(),
+                    None => "无法解析".to_owned(),
+                };
+                ui.checkbox(
+                    &mut self.onboarding_presets[i],
+                    format!("{}  ·  {display}", labels[i]),
                 );
-                ui.separator();
-                ui.label(egui::RichText::new("选择搜索位置").strong());
-                let labels = onboarding_preset_labels();
-                for (i, path) in self.onboarding_paths.iter().enumerate() {
-                    let display = match path {
-                        Some(resolved) => resolved.to_string_lossy().into_owned(),
-                        None => "无法解析".to_owned(),
-                    };
-                    ui.checkbox(
-                        &mut self.onboarding_presets[i],
-                        format!("{}  ·  {display}", labels[i]),
-                    );
+            }
+            ui.separator();
+            ui.label("文件名搜索已可用，正在后台加入文档内容…");
+            ui.label("图片和视频理解稍后逐步完善。");
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button("开始搜索").clicked() {
+                    start = true;
                 }
-                ui.separator();
-                ui.label("文件名搜索已可用，正在后台加入文档内容…");
-                ui.label("图片和视频理解稍后逐步完善。");
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui.button("开始搜索").clicked() {
-                        start = true;
-                    }
-                    if ui.button("跳过").clicked() {
-                        skip = true;
-                    }
-                });
+                if ui.button("跳过").clicked() {
+                    skip = true;
+                }
             });
-        if let Some(shown) = shown {
-            self.note_overlay_demand(shown.response.rect.height());
-        }
-        if skip {
+        });
+        if skip || closed {
             self.settings.onboarding_done = true;
             self.persist_settings();
             self.onboarding = false;
@@ -10997,130 +11001,124 @@ impl App {
         }
     }
 
-    fn render_sources(&mut self, ui: &mut egui::Ui) {
+    fn render_sources(&mut self, ctx: &egui::Context) {
         let mut remove: Option<i64> = None;
         let mut toggle: Option<(i64, bool)> = None;
         let mut control: Option<IndexAction> = None;
         let mut pick_purpose: Option<picker::Purpose> = None;
-        let ctx = ui.ctx().clone();
-        self.drawer_window(ui, OverlayPanel::Sources, 420.0, 520.0)
-            .show(&ctx, |ui| {
-                self.drawer_header(ui, OverlayPanel::Sources);
-                if let Some(st) = &self.index_status {
-                    ui.label(format!(
-                        "对象 {} · 内容 {} · 待处理 {} · 重型任务 {}",
-                        st.object_docs, st.content_docs, st.pending_changes, st.heavy_pending
-                    ));
-                }
-                ui.separator();
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .max_height(260.0)
-                    .show(ui, |ui| {
-                        if self.roots.is_empty() {
-                            ui.label("还没有配置任何搜索位置");
-                        }
-                        for root in &self.roots {
-                            ui.horizontal(|ui| {
-                                let mut enabled = root.enabled;
-                                if ui.checkbox(&mut enabled, "").changed()
-                                    && enabled != root.enabled
-                                {
-                                    toggle = Some((root.id, enabled));
-                                }
-                                ui.vertical(|ui| {
-                                    let title = if root.label.is_empty() {
-                                        &root.path
+        self.drawer_window(OverlayPanel::Sources).show(ctx, |ui| {
+            self.drawer_header(ui, OverlayPanel::Sources);
+            if let Some(st) = &self.index_status {
+                ui.label(format!(
+                    "对象 {} · 内容 {} · 待处理 {} · 重型任务 {}",
+                    st.object_docs, st.content_docs, st.pending_changes, st.heavy_pending
+                ));
+            }
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .max_height(260.0)
+                .show(ui, |ui| {
+                    if self.roots.is_empty() {
+                        ui.label("还没有配置任何搜索位置");
+                    }
+                    for root in &self.roots {
+                        ui.horizontal(|ui| {
+                            let mut enabled = root.enabled;
+                            if ui.checkbox(&mut enabled, "").changed() && enabled != root.enabled {
+                                toggle = Some((root.id, enabled));
+                            }
+                            ui.vertical(|ui| {
+                                let title = if root.label.is_empty() {
+                                    &root.path
+                                } else {
+                                    &root.label
+                                };
+                                ui.label(egui::RichText::new(title).strong());
+                                ui.label(
+                                    egui::RichText::new(&root.path)
+                                        .size(11.0)
+                                        .color(ui.visuals().weak_text_color()),
+                                );
+                                if let Some(st) = self.index_status.as_ref().and_then(|status| {
+                                    status.roots.iter().find(|r| r.id == root.id)
+                                }) {
+                                    let color = if st.offline {
+                                        ui.visuals().warn_fg_color
                                     } else {
-                                        &root.label
+                                        ui.visuals().weak_text_color()
                                     };
-                                    ui.label(egui::RichText::new(title).strong());
                                     ui.label(
-                                        egui::RichText::new(&root.path)
+                                        egui::RichText::new(source_status_line(st))
                                             .size(11.0)
-                                            .color(ui.visuals().weak_text_color()),
+                                            .color(color),
                                     );
-                                    if let Some(st) =
-                                        self.index_status.as_ref().and_then(|status| {
-                                            status.roots.iter().find(|r| r.id == root.id)
-                                        })
-                                    {
-                                        let color = if st.offline {
-                                            ui.visuals().warn_fg_color
-                                        } else {
-                                            ui.visuals().weak_text_color()
-                                        };
+                                    for detail in source_status_details(st) {
                                         ui.label(
-                                            egui::RichText::new(source_status_line(st))
-                                                .size(11.0)
-                                                .color(color),
+                                            egui::RichText::new(detail)
+                                                .size(10.5)
+                                                .color(ui.visuals().weak_text_color()),
                                         );
-                                        for detail in source_status_details(st) {
-                                            ui.label(
-                                                egui::RichText::new(detail)
-                                                    .size(10.5)
-                                                    .color(ui.visuals().weak_text_color()),
-                                            );
-                                        }
                                     }
-                                });
-                                if ui.small_button("移除").clicked() {
-                                    remove = Some(root.id);
                                 }
                             });
-                        }
-                    });
-                ui.horizontal(|ui| {
-                    ui.label("\u{6dfb}\u{52a0}\u{6765}\u{6e90}:");
-                    let edit = egui::TextEdit::singleline(&mut self.add_root_input)
-                        .hint_text("E:\\path\\to\\folder")
-                        .desired_width(200.0);
-                    let resp = ui.add(edit);
-                    let submit = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if ui.button("\u{6dfb}\u{52a0}").clicked() || submit {
-                        let root = self.add_root_input.trim().to_owned();
-                        if !root.is_empty() {
-                            let label = picker::leaf_label(std::path::Path::new(&root));
-                            self.send_aux(Pending::AddRoot, Request::AddRoot { root, label });
-                            self.add_root_input.clear();
-                        }
-                    }
-                    let pick = ui.add_enabled(
-                        !self.folder_picker.is_busy(),
-                        egui::Button::new(PICK_BUTTON),
-                    );
-                    if pick.clicked() {
-                        pick_purpose = Some(picker::Purpose::ScanRoot);
+                            if ui.small_button("移除").clicked() {
+                                remove = Some(root.id);
+                            }
+                        });
                     }
                 });
-                if !picker::Picker::supported() {
-                    views::hint_label(ui, PICK_UNSUPPORTED_HINT, false);
+            ui.horizontal(|ui| {
+                ui.label("\u{6dfb}\u{52a0}\u{6765}\u{6e90}:");
+                let edit = egui::TextEdit::singleline(&mut self.add_root_input)
+                    .hint_text("E:\\path\\to\\folder")
+                    .desired_width(200.0);
+                let resp = ui.add(edit);
+                let submit = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if ui.button("\u{6dfb}\u{52a0}").clicked() || submit {
+                    let root = self.add_root_input.trim().to_owned();
+                    if !root.is_empty() {
+                        let label = picker::leaf_label(std::path::Path::new(&root));
+                        self.send_aux(Pending::AddRoot, Request::AddRoot { root, label });
+                        self.add_root_input.clear();
+                    }
                 }
-                if self.picker_note_for == Some(picker::Purpose::ScanRoot)
-                    && !self.picker_note.is_empty()
-                {
-                    views::hint_label(ui, &self.picker_note, true);
+                let pick = ui.add_enabled(
+                    !self.folder_picker.is_busy(),
+                    egui::Button::new(PICK_BUTTON),
+                );
+                if pick.clicked() {
+                    pick_purpose = Some(picker::Purpose::ScanRoot);
                 }
-
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("暂停索引").clicked() {
-                        control = Some(IndexAction::Pause);
-                    }
-                    if ui.button("恢复索引").clicked() {
-                        control = Some(IndexAction::Resume);
-                    }
-                    if ui
-                        .button("全面重扫")
-                        .on_hover_text("丢弃每文件状态并重跑完整提取管线（重量级）")
-                        .clicked()
-                    {
-                        control = Some(IndexAction::RescanAll);
-                    }
-                });
-                ui.add_space(4.0);
-                views::hint_label(ui, "删除来源只移除索引，不删除原始文件", true);
             });
+            if !picker::Picker::supported() {
+                views::hint_label(ui, PICK_UNSUPPORTED_HINT, false);
+            }
+            if self.picker_note_for == Some(picker::Purpose::ScanRoot)
+                && !self.picker_note.is_empty()
+            {
+                views::hint_label(ui, &self.picker_note, true);
+            }
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("暂停索引").clicked() {
+                    control = Some(IndexAction::Pause);
+                }
+                if ui.button("恢复索引").clicked() {
+                    control = Some(IndexAction::Resume);
+                }
+                if ui
+                    .button("全面重扫")
+                    .on_hover_text("丢弃每文件状态并重跑完整提取管线（重量级）")
+                    .clicked()
+                {
+                    control = Some(IndexAction::RescanAll);
+                }
+            });
+            ui.add_space(4.0);
+            views::hint_label(ui, "删除来源只移除索引，不删除原始文件", true);
+        });
         // SS26: the native picker is modal, so it starts only after the
         // sources closure released its borrow of `self`.
         if let Some(purpose) = pick_purpose {
@@ -11148,14 +11146,13 @@ impl App {
     /// doc §25.2: the Collections window — create, delete, and inspect the
     /// member file list of one collection. Lightweight references only; the
     /// list always reflects the daemon's business DB.
-    fn render_collections(&mut self, ui: &mut egui::Ui) {
+    fn render_collections(&mut self, ctx: &egui::Context) {
         let mut create = false;
         let mut delete: Option<i64> = None;
         let mut view: Option<i64> = None;
         let mut close_members = false;
-        let ctx = ui.ctx().clone();
-        self.drawer_window(ui, OverlayPanel::Collections, 420.0, 520.0)
-            .show(&ctx, |ui| {
+        self.drawer_window(OverlayPanel::Collections)
+            .show(ctx, |ui| {
                 self.drawer_header(ui, OverlayPanel::Collections);
                 if self.collections_loading {
                     ui.label(
@@ -11297,95 +11294,93 @@ impl App {
 
     /// doc §25.2: the schedule management window. Start/end use local time;
     /// rows come from the bounded backend list and are never authority state.
-    fn render_schedules(&mut self, ui: &mut egui::Ui) {
+    fn render_schedules(&mut self, ctx: &egui::Context) {
         let mut create = false;
         let mut delete: Option<i64> = None;
-        let ctx = ui.ctx().clone();
-        self.drawer_window(ui, OverlayPanel::Schedules, 420.0, 520.0)
-            .show(&ctx, |ui| {
-                self.drawer_header(ui, OverlayPanel::Schedules);
-                if self.schedules_loading {
-                    ui.label(
-                        egui::RichText::new("加载日程…")
-                            .size(11.5)
-                            .color(ui.visuals().weak_text_color()),
-                    );
-                }
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .max_height(200.0)
-                    .show(ui, |ui| {
-                        if self.schedules.is_empty() && !self.schedules_loading {
-                            ui.label("还没有日程，在下方创建一个");
-                        }
-                        for entry in &self.schedules {
-                            ui.horizontal(|ui| {
-                                ui.vertical(|ui| {
-                                    let title = entry.title.clone();
-                                    ui.label(egui::RichText::new(title).strong());
-                                    let mut time = views::format_datetime_ms(entry.starts_at_ms);
-                                    if let Some(end) = entry.ends_at_ms {
-                                        time.push_str(" → ");
-                                        time.push_str(&views::format_datetime_ms(end));
-                                    }
+        self.drawer_window(OverlayPanel::Schedules).show(ctx, |ui| {
+            self.drawer_header(ui, OverlayPanel::Schedules);
+            if self.schedules_loading {
+                ui.label(
+                    egui::RichText::new("加载日程…")
+                        .size(11.5)
+                        .color(ui.visuals().weak_text_color()),
+                );
+            }
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .max_height(200.0)
+                .show(ui, |ui| {
+                    if self.schedules.is_empty() && !self.schedules_loading {
+                        ui.label("还没有日程，在下方创建一个");
+                    }
+                    for entry in &self.schedules {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                let title = entry.title.clone();
+                                ui.label(egui::RichText::new(title).strong());
+                                let mut time = views::format_datetime_ms(entry.starts_at_ms);
+                                if let Some(end) = entry.ends_at_ms {
+                                    time.push_str(" → ");
+                                    time.push_str(&views::format_datetime_ms(end));
+                                }
+                                ui.label(
+                                    egui::RichText::new(time)
+                                        .size(11.0)
+                                        .color(ui.visuals().weak_text_color()),
+                                );
+                                if !entry.note.is_empty() {
+                                    let note = entry.note.clone();
                                     ui.label(
-                                        egui::RichText::new(time)
+                                        egui::RichText::new(note)
                                             .size(11.0)
                                             .color(ui.visuals().weak_text_color()),
                                     );
-                                    if !entry.note.is_empty() {
-                                        let note = entry.note.clone();
-                                        ui.label(
-                                            egui::RichText::new(note)
-                                                .size(11.0)
-                                                .color(ui.visuals().weak_text_color()),
-                                        );
-                                    }
-                                });
-                                if ui.small_button("删除").clicked() {
-                                    delete = Some(entry.id);
                                 }
                             });
-                        }
-                    });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label("新建：");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.schedule_title_draft)
-                            .hint_text("标题")
-                            .desired_width(110.0)
-                            .char_limit(ps_ipc::messages::MAX_LABEL_LEN),
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.schedule_start_draft)
-                            .hint_text("开始 YYYY-MM-DD HH:MM")
-                            .desired_width(160.0)
-                            .char_limit(32),
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.schedule_end_draft)
-                            .hint_text("结束（可选）")
-                            .desired_width(120.0)
-                            .char_limit(32),
-                    );
-                });
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.schedule_note_draft)
-                            .hint_text("备注（可选）")
-                            .desired_width(330.0)
-                            .char_limit(ps_ipc::messages::MAX_BUSINESS_TEXT_LEN),
-                    );
-                    if ui
-                        .add_enabled(!self.schedule_creating, egui::Button::new("创建"))
-                        .clicked()
-                    {
-                        create = true;
+                            if ui.small_button("删除").clicked() {
+                                delete = Some(entry.id);
+                            }
+                        });
                     }
                 });
-                views::hint_label(ui, "开始时间必填；结束时间需晚于或等于开始时间", true);
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label("新建：");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.schedule_title_draft)
+                        .hint_text("标题")
+                        .desired_width(110.0)
+                        .char_limit(ps_ipc::messages::MAX_LABEL_LEN),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.schedule_start_draft)
+                        .hint_text("开始 YYYY-MM-DD HH:MM")
+                        .desired_width(160.0)
+                        .char_limit(32),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.schedule_end_draft)
+                        .hint_text("结束（可选）")
+                        .desired_width(120.0)
+                        .char_limit(32),
+                );
             });
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.schedule_note_draft)
+                        .hint_text("备注（可选）")
+                        .desired_width(330.0)
+                        .char_limit(ps_ipc::messages::MAX_BUSINESS_TEXT_LEN),
+                );
+                if ui
+                    .add_enabled(!self.schedule_creating, egui::Button::new("创建"))
+                    .clicked()
+                {
+                    create = true;
+                }
+            });
+            views::hint_label(ui, "开始时间必填；结束时间需晚于或等于开始时间", true);
+        });
         if create {
             let title = self.schedule_title_draft.trim().to_owned();
             let start = views::parse_datetime_ms(&self.schedule_start_draft);
@@ -11896,6 +11891,38 @@ fn launcher_panel_fill(visuals: &egui::Visuals) -> egui::Color32 {
 #[cfg(test)]
 mod tests {
     use crate::file_buffer::FILE_BUFFER_MAX_ITEMS;
+
+    #[test]
+    fn auxiliary_viewports_have_unique_metadata_and_reuse_runtime_bridges() {
+        let panels = [
+            super::OverlayPanel::MetaFilter,
+            super::OverlayPanel::QueryBuilder,
+            super::OverlayPanel::Sources,
+            super::OverlayPanel::Collections,
+            super::OverlayPanel::Schedules,
+        ];
+        let ids: std::collections::HashSet<_> = panels
+            .iter()
+            .map(|panel| {
+                let window = super::DrawerWindow::overlay(*panel, std::sync::Arc::default());
+                assert_eq!(window.title, panel.title());
+                assert_eq!(window.size, panel.size());
+                window.viewport_id
+            })
+            .collect();
+        assert_eq!(ids.len(), panels.len());
+
+        let runtime = std::sync::Arc::<super::ViewportRuntimeSlot>::default();
+        let aux = super::DrawerWindow::new(
+            "attention-viewport",
+            "注意",
+            egui::vec2(360.0, 150.0),
+            runtime.clone(),
+        );
+        assert_eq!(aux.title, "注意");
+        assert_eq!(aux.size, egui::vec2(360.0, 150.0));
+        assert!(std::sync::Arc::ptr_eq(&aux.runtime, &runtime));
+    }
 
     #[test]
     fn compact_launcher_input_uses_the_whole_client_surface() {

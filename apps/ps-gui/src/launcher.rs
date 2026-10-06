@@ -214,26 +214,6 @@ pub fn clamp_height(h: f32) -> f32 {
     h.clamp(floor, LAUNCHER_MAX_H)
 }
 
-/// Extra room an anchored overlay needs on top of its own measured height.
-/// The launcher window is borderless and shares its viewport with every
-/// overlay, so a banner is clipped by the very window it floats in; the error
-/// banner also sits 8 dp off the bottom edge (§31.2 inner padding 10~12).
-pub const OVERLAY_MARGIN: f32 = 8.0;
-
-/// Outer launcher height needed to show an overlay of `demand_h` without
-/// clipping it. The content-driven height alone is not enough: there is no
-/// title bar and no separate overlay surface, so a bottom- or centre-anchored
-/// banner/window gets cut off by the viewport. Non-positive or non-finite
-/// demand means "no overlay this frame" and asks for nothing. Capped by
-/// [`LAUNCHER_MAX_H`] like every other launcher height.
-#[must_use]
-pub fn height_for_overlay(demand_h: f32) -> f32 {
-    if !demand_h.is_finite() || demand_h <= 0.0 {
-        return 0.0;
-    }
-    (demand_h + OVERLAY_MARGIN * 2.0).min(LAUNCHER_MAX_H)
-}
-
 /// Tolerance, in logical points, below which a reported window height already
 /// counts as the requested one: DPI rounding means an applied resize is
 /// rarely bit-exact, and re-asking for it would be a repaint.
@@ -508,22 +488,6 @@ mod tests {
         // 8th row -- which is exactly the §6.1 "7~8 rows" band.
         let slack = MAX_ROWS_H - MAX_VISIBLE_ROWS as f32 * crate::views::ROW_HEIGHT;
         assert!((0.0..crate::views::ROW_HEIGHT).contains(&slack));
-    }
-
-    #[test]
-    fn height_for_overlay_ignores_missing_demand() {
-        assert_eq!(height_for_overlay(0.0), 0.0);
-        assert_eq!(height_for_overlay(-1.0), 0.0);
-        assert_eq!(height_for_overlay(f32::NAN), 0.0);
-        assert_eq!(height_for_overlay(f32::INFINITY), 0.0);
-    }
-
-    #[test]
-    fn height_for_overlay_adds_margin_and_respects_cap() {
-        assert_eq!(height_for_overlay(100.0), 100.0 + OVERLAY_MARGIN * 2.0);
-        assert!(height_for_overlay(0.5) > 0.0);
-        assert_eq!(height_for_overlay(1.0e9), LAUNCHER_MAX_H);
-        assert_eq!(height_for_overlay(LAUNCHER_MAX_H), LAUNCHER_MAX_H);
     }
 
     #[test]

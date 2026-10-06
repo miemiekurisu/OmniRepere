@@ -1382,10 +1382,13 @@ impl<'app> Running<'app> {
                 let viewport = self.viewports.get_mut(&viewport_id)?;
                 let window = viewport.window.as_ref()?;
                 let egui_winit = viewport.egui_winit.as_mut()?;
-                let response = self.integration.on_window_event(window, egui_winit, event);
+                // The refreshed cursor must enter egui before the click that
+                // depends on it. Feeding it afterward only corrects hover and
+                // leaves the original stale-coordinate click decision intact.
                 if let Some(refreshed_cursor) = refreshed_cursor.as_ref() {
                     let _ = egui_winit.on_window_event(window, refreshed_cursor);
                 }
+                let response = self.integration.on_window_event(window, egui_winit, event);
                 Some(response)
             })
             .unwrap_or_default();
