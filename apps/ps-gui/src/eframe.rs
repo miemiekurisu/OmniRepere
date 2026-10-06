@@ -20,6 +20,7 @@ pub use egui;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::collections::HashSet;
 #[cfg(not(windows))]
 use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
@@ -832,6 +833,7 @@ struct Running<'app> {
 struct ImmediateHost {
     viewports: HashMap<ViewportId, Viewport>,
     viewport_from_window: HashMap<WindowId, ViewportId>,
+    positioned_viewports: HashSet<ViewportId>,
     display: DisplayContext,
     textures: TextureStore,
     beginning: Instant,
@@ -842,6 +844,7 @@ impl ImmediateHost {
         Ok(Self {
             viewports: HashMap::new(),
             viewport_from_window: HashMap::new(),
+            positioned_viewports: HashSet::new(),
             display: DisplayContext::new(event_loop)?,
             textures: TextureStore::new(),
             beginning,
@@ -888,20 +891,13 @@ impl ImmediateHost {
         if let Some(viewport) = self.viewports.get(&viewport_id)
             && let (Some(position), Some(window)) =
                 (viewport.builder.position, viewport.window.as_ref())
-            && let root_scale = egui_ctx.input(|input| {
-                input
-                    .raw
-                    .viewports
-                    .get(&ViewportId::ROOT)
-                    .and_then(|info| info.native_pixels_per_point)
-                    .unwrap_or(1.0)
-            })
             && position.x.is_finite()
             && position.y.is_finite()
+            && self.positioned_viewports.insert(viewport_id)
         {
             window.set_outer_position(PhysicalPosition::new(
-                (position.x * root_scale).round() as i32,
-                (position.y * root_scale).round() as i32,
+                position.x.round() as i32,
+                position.y.round() as i32,
             ));
         }
 
@@ -1066,6 +1062,7 @@ impl ImmediateHost {
     fn clear(&mut self) {
         self.viewports.clear();
         self.viewport_from_window.clear();
+        self.positioned_viewports.clear();
         self.textures = TextureStore::new();
     }
 }
@@ -1270,6 +1267,7 @@ impl<'app> Running<'app> {
             host.viewports.retain(|id, _| active.contains(id));
             host.viewport_from_window
                 .retain(|_, id| active.contains(id));
+            host.positioned_viewports.retain(|id| active.contains(id));
         }
 
         // Everything that needs the viewport's mutable state happens inside

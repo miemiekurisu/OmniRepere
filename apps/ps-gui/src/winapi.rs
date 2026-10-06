@@ -1310,6 +1310,21 @@ pub fn client_origin_screen_physical(hwnd: isize) -> Option<(i32, i32)> {
     Some((point.x, point.y))
 }
 
+/// Returns the screen-space physical outer rect of an HWND.
+#[cfg(windows)]
+#[must_use]
+pub fn window_rect_screen_physical(hwnd: isize) -> Option<(i32, i32, i32, i32)> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    let hwnd = hwnd as HWND;
+    // SAFETY: `hwnd` is checked and `GetWindowRect` writes a valid RECT.
+    let mut rect = std::mem::MaybeUninit::zeroed();
+    if unsafe { IsWindow(hwnd) } == 0 || unsafe { GetWindowRect(hwnd, rect.as_mut_ptr()) } == 0 {
+        return None;
+    }
+    let rect = unsafe { rect.assume_init() };
+    Some((rect.left, rect.top, rect.right, rect.bottom))
+}
+
 /// Returns the effective DPI scale of one HWND, or `None` when the window or
 /// DPI value cannot be trusted for OS-space conversion.
 #[cfg(windows)]

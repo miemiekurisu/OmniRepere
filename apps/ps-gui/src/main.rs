@@ -574,6 +574,13 @@ impl App {
     }
 
     fn default_drawer_position(&self) -> Option<egui::Pos2> {
+        #[cfg(windows)]
+        if let Some(hwnd) = window_context::frame_hwnd()
+            && let Some((left, top, right, _bottom)) = winapi::window_rect_screen_physical(hwnd)
+            && right > left.saturating_add(8)
+        {
+            return Some(egui::pos2(right as f32 + 8.0, top as f32));
+        }
         self.egui_ctx.input(|input| {
             input
                 .viewport()

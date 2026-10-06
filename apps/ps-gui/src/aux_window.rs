@@ -95,6 +95,11 @@ impl AuxWindowId {
 }
 
 /// Per-window native-viewport bridge retained between frames.
+///
+/// `position` is a Windows virtual-desktop physical coordinate. Winit's
+/// builder coordinates are logical and are interpreted against the monitor
+/// where the window happens to be created, so the immediate host applies this
+/// value directly after window creation and does not scale it again.
 #[derive(Debug, Default)]
 pub struct WindowRuntimeSlot {
     close_requested: AtomicBool,
@@ -151,6 +156,7 @@ impl WindowFrame {
 pub struct AuxWindowManager {
     open: HashSet<AuxWindowId>,
     runtime: HashMap<AuxWindowId, Arc<WindowRuntimeSlot>>,
+    positioned_viewports: HashSet<egui::ViewportId>,
 }
 
 impl AuxWindowManager {
@@ -162,6 +168,7 @@ impl AuxWindowManager {
         Self {
             open: HashSet::new(),
             runtime,
+            positioned_viewports: HashSet::new(),
         }
     }
 
@@ -192,13 +199,19 @@ impl AuxWindowManager {
                 position: anchor.map(egui::Pos2::to_vec2),
             });
             self.runtime.insert(id, slot);
+            self.positioned_viewports.remove(&id.viewport_id());
             return true;
         }
         false
     }
 
     pub fn close(&mut self, id: AuxWindowId) -> bool {
-        self.open.remove(&id)
+        if self.open.remove(&id) {
+            self.positioned_viewports.remove(&id.viewport_id());
+            true
+        } else {
+            false
+        }
     }
 
     pub fn take_close_requested(&self, id: AuxWindowId) -> bool {
