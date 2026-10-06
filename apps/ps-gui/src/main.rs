@@ -807,6 +807,7 @@ struct App {
     query_draft: String,
     issued_query: String,
     search_dirty: bool,
+    filter_rerun: bool,
     /// The one search the App still expects frames from, as `(tag, wire id)`;
     /// id 0 means the worker has not reported the id yet. Held so a superseded
     /// query can actually be stopped instead of merely ignored (§8.5).
@@ -2534,6 +2535,7 @@ impl App {
             query_draft: String::new(),
             issued_query: String::new(),
             search_dirty: false,
+            filter_rerun: false,
             search_inflight: None,
             coalesce_until: None,
             coalesce_armed_at: None,
@@ -2921,6 +2923,7 @@ impl App {
         self.supersede_search();
         let query = self.query_draft.trim().to_owned();
         if query.is_empty() {
+            self.filter_rerun = false;
             self.query_generation = self.query_generation.wrapping_add(1);
             self.runner.begin(self.query_generation, String::new());
             self.issued_query.clear();
@@ -2930,7 +2933,12 @@ impl App {
         }
         self.query_generation = self.query_generation.wrapping_add(1);
         let generation = self.query_generation;
-        self.runner.begin(generation, query.clone());
+        if self.filter_rerun {
+            self.runner.begin_filtering(generation, query.clone());
+        } else {
+            self.runner.begin(generation, query.clone());
+        }
+        self.filter_rerun = false;
         self.issued_query = query.clone();
         // §43.1: remember the last issued query for the next Full Search run.
         let changed = self.window_state.set_last_query(&query);
@@ -5402,6 +5410,8 @@ impl App {
     fn set_filter(&mut self, chip: filters::TypeFilter) {
         if self.filters != chip {
             self.filters = chip;
+            let query = self.query_draft.trim();
+            self.filter_rerun = !query.is_empty() && query == self.runner.query().trim();
             self.mark_search_dirty(true);
         }
     }

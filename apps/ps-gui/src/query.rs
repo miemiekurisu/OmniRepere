@@ -101,6 +101,18 @@ impl QueryRunner {
         self.selected = None;
     }
 
+    /// Starts a new generation while the query text stays unchanged, as when
+    /// a type tab changes. Keeping the previous generation's rows prevents a
+    /// result-column collapse; the new generation immediately invalidates
+    /// stale batches, and its first lexical batch replaces the old list.
+    pub fn begin_filtering(&mut self, generation: u64, query: String) {
+        self.generation = generation;
+        self.query = query;
+        self.phase = RankState::Lexical;
+        self.frozen = false;
+        self.selected = None;
+    }
+
     /// Applies one streamed batch. Returns `true` when it changed the
     /// visible list; `false` when the batch is stale (wrong generation) or
     /// a frozen fused reorder was suppressed.
@@ -405,6 +417,39 @@ mod tests {
         assert!(!r.frozen());
         assert_eq!(r.generation(), 2);
         assert_eq!(r.query(), "b");
+    }
+
+    #[test]
+    fn begin_filtering_retains_rows_until_the_new_generation_replaces_them() {
+        let mut runner = QueryRunner::new(10);
+        runner.begin(1, "video".into());
+        runner.apply_batch(1, RankState::Lexical, vec![hit(1, 0.2), hit(2, 0.1)]);
+        runner.select_index(1);
+
+        runner.begin_filtering(2, "video".into());
+        assert_eq!(runner.generation(), 2);
+        assert_eq!(runner.query(), "video");
+        assert_eq!(
+            runner
+                .hits()
+                .iter()
+                .map(|h| h.object_id)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert_eq!(runner.selected(), None);
+        assert!(!runner.frozen());
+        assert!(!runner.apply_batch(1, RankState::Lexical, vec![hit(9, 0.9)]));
+
+        assert!(runner.apply_batch(2, RankState::Lexical, vec![hit(3, 0.3)]));
+        assert_eq!(
+            runner
+                .hits()
+                .iter()
+                .map(|h| h.object_id)
+                .collect::<Vec<_>>(),
+            [3]
+        );
     }
 
     #[test]
