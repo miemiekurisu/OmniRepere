@@ -18,10 +18,12 @@
 
 pub use egui;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 #[cfg(not(windows))]
 use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -34,7 +36,10 @@ use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowId};
 
-use egui::{Context, ViewportBuilder, ViewportClass, ViewportCommand, ViewportId, ViewportIdPair};
+use egui::{
+    Context, ImmediateViewport, ViewportBuilder, ViewportClass, ViewportCommand, ViewportId,
+    ViewportIdPair,
+};
 use egui_winit::ActionRequested;
 use egui_winit::State as EguiWinitState;
 
@@ -201,6 +206,46 @@ pub fn run_native<'app>(
     event_loop.run_app_on_demand(&mut wrapper)?;
 
     wrapper.into_result()
+}
+
+/// Provides the thread-local winit loop to synchronous egui callbacks.
+///
+/// This mirrors eframe's `event_loop_context`: the loop cannot be captured in a
+/// `'static` renderer callback, but every immediate-viewport UI call happens on
+/// this same thread while the loop borrow is alive.
+mod event_loop_context {
+    use std::cell::Cell;
+    use winit::event_loop::ActiveEventLoop;
+
+    thread_local! {
+        static CURRENT: Cell<Option<*const ActiveEventLoop>> = const { Cell::new(None) };
+    }
+
+    pub fn with_event_loop_context<R>(event_loop: &ActiveEventLoop, run: impl FnOnce() -> R) -> R {
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                CURRENT.with(Cell::take);
+            }
+        }
+
+        CURRENT.with(|current| {
+            assert!(current.get().is_none(), "event loop context re-entered");
+            current.set(Some(std::ptr::from_ref(event_loop)));
+        });
+        let _guard = Guard;
+        run()
+    }
+
+    #[expect(unsafe_code)]
+    pub fn with_current_event_loop<R>(run: impl FnOnce(&ActiveEventLoop) -> R) -> Option<R> {
+        CURRENT.with(|current| {
+            let pointer = current.get()?;
+            // SAFETY: the pointer is valid for the whole guarded application
+            // callback; the guard clears it before the loop borrow can end.
+            Some(run(unsafe { &*pointer }))
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -727,14 +772,298 @@ fn is_viewport_or_descendant_visible(
     })
 }
 
+/// Build the exact `CursorMoved` event needed before a mouse click on Windows.
+#[cfg(windows)]
+fn refreshed_cursor_event(
+    event: &WindowEvent,
+    viewport_id: Option<ViewportId>,
+    viewports: &HashMap<ViewportId, Viewport>,
+) -> Option<WindowEvent> {
+    let (device_id, refresh_on_scale_change) = match event {
+        WindowEvent::CursorMoved { device_id, .. } | WindowEvent::MouseInput { device_id, .. } => {
+            (*device_id, false)
+        }
+        WindowEvent::ScaleFactorChanged { .. }
+        | WindowEvent::Resized(_)
+        | WindowEvent::Focused(true) => (winit::event::DeviceId::dummy(), true),
+        _ => return None,
+    };
+    let viewport = viewport_id.and_then(|viewport_id| viewports.get(&viewport_id))?;
+    let window = viewport.window.as_ref()?;
+    if !refresh_on_scale_change {
+        cursor_position_in_window(window).map(|position| WindowEvent::CursorMoved {
+            device_id,
+            position,
+        })
+    } else {
+        cursor_position_in_window(window).map(|position| WindowEvent::CursorMoved {
+            device_id: winit::event::DeviceId::dummy(),
+            position,
+        })
+    }
+}
+
+#[cfg(not(windows))]
+fn refreshed_cursor_event(
+    _event: &WindowEvent,
+    _viewport_id: Option<ViewportId>,
+    _viewports: &HashMap<ViewportId, Viewport>,
+) -> Option<WindowEvent> {
+    None
+}
+
 /// The live application: egui context + app + all viewports + CPU painter.
 struct Running<'app> {
     integration: Integration,
     app: Option<Box<dyn 'app + App>>,
     viewports: HashMap<ViewportId, Viewport>,
     viewport_from_window: HashMap<WindowId, ViewportId>,
+    immediate_host: Rc<RefCell<ImmediateHost>>,
     textures: TextureStore,
     display: DisplayContext,
+}
+
+/// Synchronous viewports rendered as their own native windows.
+///
+/// egui calls this host from the middle of a root UI pass. It cannot borrow
+/// `Running`, so it owns the window/input/paint state for immediate viewports
+/// independently, while `Running` still keeps viewport metadata for egui's
+/// pass bookkeeping.
+struct ImmediateHost {
+    viewports: HashMap<ViewportId, Viewport>,
+    viewport_from_window: HashMap<WindowId, ViewportId>,
+    display: DisplayContext,
+    textures: TextureStore,
+    beginning: Instant,
+}
+
+impl ImmediateHost {
+    fn new(event_loop: &ActiveEventLoop, beginning: Instant) -> Result<Self> {
+        Ok(Self {
+            viewports: HashMap::new(),
+            viewport_from_window: HashMap::new(),
+            display: DisplayContext::new(event_loop)?,
+            textures: TextureStore::new(),
+            beginning,
+        })
+    }
+
+    fn owns_window(&self, window_id: WindowId) -> bool {
+        self.viewport_from_window.contains_key(&window_id)
+    }
+
+    fn parent_viewport_id(&self, viewport_id: ViewportId) -> Option<ViewportId> {
+        self.viewports.get(&viewport_id).map(|vp| vp.ids.parent)
+    }
+
+    fn render(&mut self, egui_ctx: &Context, immediate_viewport: ImmediateViewport<'_>) {
+        let ImmediateViewport {
+            ids,
+            builder,
+            mut viewport_ui_cb,
+        } = immediate_viewport;
+        let viewport_id = ids.this;
+
+        initialize_or_update_viewport(
+            &mut self.viewports,
+            ids,
+            ViewportClass::Immediate,
+            builder,
+            None,
+        );
+
+        let initialized = event_loop_context::with_current_event_loop(|event_loop| {
+            let display = &self.display;
+            let viewport = self.viewports.get_mut(&viewport_id)?;
+            let mut windows = HashMap::new();
+            viewport.initialize_window(event_loop, egui_ctx, &mut windows, display);
+            windows.into_iter().next().map(|(window_id, _)| window_id)
+        });
+        if initialized.is_none() {
+            return;
+        }
+        if let Some(window_id) = initialized.flatten() {
+            self.viewport_from_window.insert(window_id, viewport_id);
+        }
+        if let Some(viewport) = self.viewports.get(&viewport_id)
+            && let (Some(position), Some(window)) =
+                (viewport.builder.position, viewport.window.as_ref())
+            && let root_scale = egui_ctx.input(|input| {
+                input
+                    .raw
+                    .viewports
+                    .get(&ViewportId::ROOT)
+                    .and_then(|info| info.native_pixels_per_point)
+                    .unwrap_or(1.0)
+            })
+            && position.x.is_finite()
+            && position.y.is_finite()
+        {
+            window.set_outer_position(PhysicalPosition::new(
+                (position.x * root_scale).round() as i32,
+                (position.y * root_scale).round() as i32,
+            ));
+        }
+
+        let Some(input) = self.take_input(egui_ctx, viewport_id) else {
+            return;
+        };
+        let mut full_output = egui_ctx.run_ui(input, |ui| {
+            viewport_ui_cb(ui);
+        });
+
+        // The immediate pass owns this viewport's commands. Root and deferred
+        // viewports remain owned by `Running`; processing them here would move
+        // state while the root pass is still in progress.
+        if let Some(output) = full_output.viewport_output.remove(&viewport_id)
+            && let Some(viewport) = self.viewports.get_mut(&viewport_id)
+        {
+            viewport.process_commands(egui_ctx, output.commands);
+        }
+
+        self.textures.apply(full_output.textures_delta);
+        let clipped_primitives =
+            egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
+        self.paint(egui_ctx, viewport_id, &clipped_primitives);
+
+        let platform_output = full_output.platform_output;
+        event_loop_context::with_current_event_loop(|event_loop| {
+            let Some(viewport) = self.viewports.get_mut(&viewport_id) else {
+                return;
+            };
+            viewport.info.events.clear();
+            if let (Some(egui_winit), Some(window)) =
+                (&mut viewport.egui_winit, viewport.window.as_ref())
+            {
+                egui_winit.handle_platform_output_with_event_loop(
+                    window,
+                    event_loop,
+                    platform_output,
+                );
+            }
+        });
+    }
+
+    fn take_input(
+        &mut self,
+        egui_ctx: &Context,
+        viewport_id: ViewportId,
+    ) -> Option<egui::RawInput> {
+        let viewport = self.viewports.get_mut(&viewport_id)?;
+        let window = viewport.window.as_ref()?;
+        egui_winit::update_viewport_info(&mut viewport.info, egui_ctx, window, false);
+        let egui_winit = viewport.egui_winit.as_mut()?;
+        let mut raw_input = egui_winit.take_egui_input(window);
+        raw_input.time = Some(self.beginning.elapsed().as_secs_f64());
+        raw_input.viewports = self
+            .viewports
+            .iter()
+            .map(|(id, viewport)| (*id, viewport.info.clone()))
+            .collect();
+        if viewport_id != ViewportId::ROOT
+            && let Some(root) =
+                egui_ctx.input(|input| input.raw.viewports.get(&ViewportId::ROOT).cloned())
+        {
+            raw_input.viewports.insert(ViewportId::ROOT, root);
+        }
+        Some(raw_input)
+    }
+
+    fn paint(
+        &mut self,
+        egui_ctx: &Context,
+        viewport_id: ViewportId,
+        primitives: &[egui::epaint::ClippedPrimitive],
+    ) {
+        let clear = egui_ctx.global_style().visuals.panel_fill;
+        let Some(viewport) = self.viewports.get_mut(&viewport_id) else {
+            return;
+        };
+        let Some(window) = viewport.window.as_ref() else {
+            return;
+        };
+        let inner = window.inner_size();
+        let (cw, ch) = client_pixels(window).unwrap_or((inner.width, inner.height));
+        let (width, height) = (cw.max(inner.width), ch.max(inner.height));
+        if width == 0 || height == 0 {
+            return;
+        }
+        #[cfg(windows)]
+        let Some(presenter) = viewport.presenter.as_ref() else {
+            return;
+        };
+        #[cfg(not(windows))]
+        let Some(presenter) = viewport.presenter.as_mut() else {
+            return;
+        };
+        #[cfg(windows)]
+        let hwnd = presenter.hwnd;
+        #[cfg(not(windows))]
+        {
+            let (Some(w), Some(h)) = (NonZeroU32::new(width), NonZeroU32::new(height)) else {
+                return;
+            };
+            presenter.surface.resize(w, h);
+        }
+        let Some(mut frame) = FrameBuffer::new(width as usize, height as usize) else {
+            return;
+        };
+        frame.clear_rect(egui::Rect::EVERYTHING, clear);
+        frame.draw_primitives_intersecting(primitives, &self.textures, egui::Rect::EVERYTHING);
+        #[cfg(windows)]
+        {
+            let pad = crate::raster::xrgb_pixel(clear.r(), clear.g(), clear.b());
+            let _ = crate::painter::present(
+                hwnd,
+                &frame,
+                (cw, ch),
+                pad,
+                &[RECT {
+                    left: 0,
+                    top: 0,
+                    right: i32::try_from(width).unwrap_or(i32::MAX),
+                    bottom: i32::try_from(height).unwrap_or(i32::MAX),
+                }],
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            if let Ok(mut buffer) = presenter.surface.buffer_mut() {
+                frame.write_xrgb(&mut buffer);
+                let _ = buffer.present();
+            }
+        }
+    }
+
+    fn on_window_event(&mut self, window_id: WindowId, event: &WindowEvent) -> bool {
+        let Some(viewport_id) = self.viewport_from_window.get(&window_id).copied() else {
+            return false;
+        };
+        let refreshed_cursor = refreshed_cursor_event(event, Some(viewport_id), &self.viewports);
+        let Some(viewport) = self.viewports.get_mut(&viewport_id) else {
+            return false;
+        };
+        let Some(window) = viewport.window.clone() else {
+            return false;
+        };
+        let Some(egui_winit) = viewport.egui_winit.as_mut() else {
+            return false;
+        };
+        if matches!(event, WindowEvent::CloseRequested) {
+            viewport.info.events.push(egui::ViewportEvent::Close);
+        }
+        if let Some(refreshed_cursor) = refreshed_cursor.as_ref() {
+            let _ = egui_winit.on_window_event(&window, refreshed_cursor);
+        }
+        let response = egui_winit.on_window_event(&window, event);
+        response.repaint
+    }
+
+    fn clear(&mut self) {
+        self.viewports.clear();
+        self.viewport_from_window.clear();
+        self.textures = TextureStore::new();
+    }
 }
 
 impl<'app> Running<'app> {
@@ -745,6 +1074,7 @@ impl<'app> Running<'app> {
         window: Window,
         display: DisplayContext,
         app_creator: AppCreator<'app>,
+        immediate_host: Rc<RefCell<ImmediateHost>>,
     ) -> Result<Self> {
         let window = Arc::new(window);
         let mut viewport_from_window = HashMap::new();
@@ -790,6 +1120,7 @@ impl<'app> Running<'app> {
             app: Some(app),
             viewports,
             viewport_from_window,
+            immediate_host,
             textures: TextureStore::new(),
             display,
         })
@@ -810,6 +1141,11 @@ impl<'app> Running<'app> {
         let egui_ctx = &self.integration.egui_ctx;
         let display = &self.display;
         for viewport in self.viewports.values_mut() {
+            // Immediate viewports have a dedicated `ImmediateHost`; creating a
+            // second window here would put two OS surfaces behind one viewport.
+            if viewport.class == ViewportClass::Immediate {
+                continue;
+            }
             viewport.initialize_window(
                 event_loop,
                 egui_ctx,
@@ -924,6 +1260,13 @@ impl<'app> Running<'app> {
         self.viewports.retain(|id, _| active.contains(id));
         self.viewport_from_window
             .retain(|_, id| active.contains(id));
+        if viewport_id == ViewportId::ROOT
+            && let Ok(mut host) = self.immediate_host.try_borrow_mut()
+        {
+            host.viewports.retain(|id, _| active.contains(id));
+            host.viewport_from_window
+                .retain(|_, id| active.contains(id));
+        }
 
         // Everything that needs the viewport's mutable state happens inside
         // this scope so the borrow ends before `self.paint` (which touches the
@@ -1360,35 +1703,7 @@ impl<'app> Running<'app> {
         // the stale pointer position. Refreshing the pointer from the current
         // Win32 cursor exactly before mouse input fixes that without touching
         // the synthetic pointer path used by the UAT harness.
-        #[cfg(windows)]
-        let refreshed_cursor = match event {
-            WindowEvent::CursorMoved { device_id, .. }
-            | WindowEvent::MouseInput { device_id, .. } => viewport_id.and_then(|viewport_id| {
-                self.viewports
-                    .get(&viewport_id)
-                    .and_then(|viewport| viewport.window.as_ref())
-                    .and_then(|window| cursor_position_in_window(window))
-                    .map(|position| WindowEvent::CursorMoved {
-                        device_id: *device_id,
-                        position,
-                    })
-            }),
-            WindowEvent::ScaleFactorChanged { .. }
-            | WindowEvent::Resized(_)
-            | WindowEvent::Focused(true) => viewport_id.and_then(|viewport_id| {
-                self.viewports
-                    .get(&viewport_id)
-                    .and_then(|viewport| viewport.window.as_ref())
-                    .and_then(|window| cursor_position_in_window(window))
-                    .map(|position| WindowEvent::CursorMoved {
-                        device_id: winit::event::DeviceId::dummy(),
-                        position,
-                    })
-            }),
-            _ => None,
-        };
-        #[cfg(not(windows))]
-        let refreshed_cursor: Option<WindowEvent> = None;
+        let refreshed_cursor = refreshed_cursor_event(event, viewport_id, &self.viewports);
 
         let event_response = viewport_id
             .and_then(|viewport_id| {
@@ -1470,6 +1785,7 @@ struct HostApp<'app> {
     app_creator: Option<AppCreator<'app>>,
     repaint_proxy: EventLoopProxy<UserEvent>,
     running: Option<Running<'app>>,
+    immediate_host: Option<Rc<RefCell<ImmediateHost>>>,
     next_repaint_times: HashMap<WindowId, Instant>,
     invisible_credit: HashMap<WindowId, (f64, Instant)>,
     return_result: Result<()>,
@@ -1486,6 +1802,7 @@ impl<'app> HostApp<'app> {
             app_creator: Some(app_creator),
             repaint_proxy,
             running: None,
+            immediate_host: None,
             next_repaint_times: HashMap::new(),
             invisible_credit: HashMap::new(),
             return_result: Ok(()),
@@ -1506,6 +1823,17 @@ impl<'app> HostApp<'app> {
     }
 
     fn window_id_from_viewport_id(&self, viewport_id: ViewportId) -> Option<WindowId> {
+        if viewport_id != ViewportId::ROOT
+            && let Some(host) = self.immediate_host.as_ref()
+            && host.borrow().parent_viewport_id(viewport_id).is_some()
+            && let Some(root) = self
+                .running
+                .as_ref()
+                .and_then(|running| running.viewports.get(&ViewportId::ROOT))
+                .and_then(|viewport| viewport.window.as_ref())
+        {
+            return Some(root.id());
+        }
         self.running
             .as_ref()
             .and_then(|r| r.viewports.get(&viewport_id))
@@ -1676,68 +2004,86 @@ impl<'app> HostApp<'app> {
 
 impl ApplicationHandler<UserEvent> for HostApp<'_> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        let result = (|| -> Result<EventResult> {
-            if self.running.is_none() {
-                let egui_ctx = create_egui_context();
+        {
+            let result = (|| -> Result<EventResult> {
+                if self.running.is_none() {
+                    let egui_ctx = create_egui_context();
+                    let beginning = Instant::now();
+                    let immediate_host =
+                        Rc::new(RefCell::new(ImmediateHost::new(event_loop, beginning)?));
+                    self.immediate_host = Some(Rc::clone(&immediate_host));
 
-                // Wake bridge: every `request_repaint` from any thread lands
-                // here and schedules a repaint of the right viewport.
-                let proxy = self.repaint_proxy.clone();
-                egui_ctx.set_request_repaint_callback(move |info| {
-                    let when = Instant::now()
-                        .checked_add(info.delay)
-                        .unwrap_or_else(Instant::now);
-                    let _ = proxy.send_event(UserEvent::RequestRepaint {
-                        viewport_id: info.viewport_id,
-                        when,
-                        cumulative_pass_nr: info.current_cumulative_pass_nr,
+                    // Wake bridge: every `request_repaint` from any thread lands
+                    // here and schedules a repaint of the right viewport.
+                    let proxy = self.repaint_proxy.clone();
+                    egui_ctx.set_request_repaint_callback(move |info| {
+                        let when = Instant::now()
+                            .checked_add(info.delay)
+                            .unwrap_or_else(Instant::now);
+                        let _ = proxy.send_event(UserEvent::RequestRepaint {
+                            viewport_id: info.viewport_id,
+                            when,
+                            cumulative_pass_nr: info.current_cumulative_pass_nr,
+                        });
                     });
-                });
 
-                let display = DisplayContext::new(event_loop)?;
-                trace!("ps-gui trace: resumed: display context created");
+                    let display = DisplayContext::new(event_loop)?;
+                    trace!("ps-gui trace: resumed: display context created");
 
-                // Start hidden to avoid a white flash; `post_rendering` shows
-                // the window after the first paint.
-                let builder = self.native_options.viewport.clone().with_visible(false);
-                let window = egui_winit::create_window(&egui_ctx, event_loop, &builder)?;
-                trace!(
-                    "ps-gui trace: resumed: root window created id={:?} visible={:?}",
-                    window.id(),
-                    window.is_visible(),
-                );
+                    // Start hidden to avoid a white flash; `post_rendering` shows
+                    // the window after the first paint.
+                    let builder = self.native_options.viewport.clone().with_visible(false);
+                    let window = egui_winit::create_window(&egui_ctx, event_loop, &builder)?;
+                    trace!(
+                        "ps-gui trace: resumed: root window created id={:?} visible={:?}",
+                        window.id(),
+                        window.is_visible(),
+                    );
 
-                let running = Running::new(
-                    egui_ctx,
-                    event_loop,
-                    builder,
-                    window,
-                    display,
-                    std::mem::take(&mut self.app_creator)
-                        .expect("single-use AppCreator taken exactly once"),
-                )?;
-                trace!("ps-gui trace: resumed: running state created");
-                self.running = Some(running);
-            }
+                    let running = Running::new(
+                        egui_ctx.clone(),
+                        event_loop,
+                        builder,
+                        window,
+                        display,
+                        std::mem::take(&mut self.app_creator)
+                            .expect("single-use AppCreator taken exactly once"),
+                        Rc::clone(&immediate_host),
+                    )?;
+                    trace!("ps-gui trace: resumed: running state created");
+                    self.running = Some(running);
 
-            let window_id = self
-                .running
-                .as_ref()
-                .and_then(|r| r.viewports.get(&ViewportId::ROOT))
-                .and_then(|viewport| viewport.window.as_ref())
-                .map(|window| window.id());
-            Ok(window_id.map_or(EventResult::Wait, EventResult::RepaintNow))
-        })();
-        self.handle_event_result(event_loop, result);
+                    egui::Context::set_immediate_viewport_renderer(move |egui_ctx, viewport| {
+                        if let Ok(mut host) = immediate_host.try_borrow_mut() {
+                            host.render(egui_ctx, viewport);
+                        }
+                    });
+                }
+
+                let window_id = self
+                    .running
+                    .as_ref()
+                    .and_then(|r| r.viewports.get(&ViewportId::ROOT))
+                    .and_then(|viewport| viewport.window.as_ref())
+                    .map(|window| window.id());
+                Ok(window_id.map_or(EventResult::Wait, EventResult::RepaintNow))
+            })();
+            self.handle_event_result(event_loop, result);
+        }
     }
 
     fn suspended(&mut self, event_loop: &ActiveEventLoop) {
-        self.handle_event_result(event_loop, Ok(EventResult::Wait));
+        {
+            self.handle_event_result(event_loop, Ok(EventResult::Wait));
+        }
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         if let Some(running) = self.running.as_mut() {
             running.save_and_destroy();
+        }
+        if let Some(host) = self.immediate_host.as_ref() {
+            host.borrow_mut().clear();
         }
         self.running = None;
     }
@@ -1748,6 +2094,34 @@ impl ApplicationHandler<UserEvent> for HostApp<'_> {
         window_id: WindowId,
         event: WindowEvent,
     ) {
+        let immediate_window = self
+            .immediate_host
+            .as_ref()
+            .is_some_and(|host| host.borrow().owns_window(window_id));
+        if immediate_window {
+            let result = if matches!(event, WindowEvent::RedrawRequested) {
+                self.window_id_from_viewport_id(ViewportId::ROOT)
+                    .map_or(Ok(EventResult::Wait), |root_window_id| {
+                        Ok(EventResult::RepaintNext(root_window_id))
+                    })
+            } else {
+                let repaint_parent = self
+                    .immediate_host
+                    .as_ref()
+                    .is_some_and(|host| host.borrow_mut().on_window_event(window_id, &event));
+                if repaint_parent {
+                    self.window_id_from_viewport_id(ViewportId::ROOT)
+                        .map_or(Ok(EventResult::Wait), |root_window_id| {
+                            Ok(EventResult::RepaintNext(root_window_id))
+                        })
+                } else {
+                    Ok(EventResult::Wait)
+                }
+            };
+            self.handle_event_result(event_loop, result);
+            return;
+        }
+
         // Create windows for viewports that appeared in the last pass.
         if let Some(running) = self.running.as_mut() {
             running.initialized_all_windows(event_loop);
@@ -1817,6 +2191,21 @@ impl ApplicationHandler<UserEvent> for HostApp<'_> {
             return;
         };
         let mut repaint_next = false;
+        if let Some(host) = self.immediate_host.as_ref()
+            && let Ok(mut host) = host.try_borrow_mut()
+        {
+            for viewport in host.viewports.values_mut() {
+                let Some(window) = viewport.window.as_ref() else {
+                    continue;
+                };
+                if window.has_focus()
+                    && let Some(egui_winit) = viewport.egui_winit.as_mut()
+                    && egui_winit.on_mouse_motion(delta)
+                {
+                    repaint_next = true;
+                }
+            }
+        }
         if let Some(running) = self.running.as_mut() {
             for viewport in running.viewports.values_mut() {
                 let Some(window) = viewport.window.as_ref() else {
@@ -1887,10 +2276,14 @@ impl<'app> Wrapper<'app> {
 
 impl ApplicationHandler<UserEvent> for Wrapper<'_> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        self.host.resumed(event_loop);
+        event_loop_context::with_event_loop_context(event_loop, || {
+            self.host.resumed(event_loop);
+        });
     }
     fn suspended(&mut self, event_loop: &ActiveEventLoop) {
-        self.host.suspended(event_loop);
+        event_loop_context::with_event_loop_context(event_loop, || {
+            self.host.suspended(event_loop);
+        });
     }
     fn exiting(&mut self, event_loop: &ActiveEventLoop) {
         self.host.exiting(event_loop);
@@ -1901,10 +2294,14 @@ impl ApplicationHandler<UserEvent> for Wrapper<'_> {
         window_id: WindowId,
         event: WindowEvent,
     ) {
-        self.host.window_event(event_loop, window_id, event);
+        event_loop_context::with_event_loop_context(event_loop, || {
+            self.host.window_event(event_loop, window_id, event);
+        });
     }
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
-        self.host.user_event(event_loop, event);
+        event_loop_context::with_event_loop_context(event_loop, || {
+            self.host.user_event(event_loop, event);
+        });
     }
     fn device_event(
         &mut self,
@@ -1912,10 +2309,14 @@ impl ApplicationHandler<UserEvent> for Wrapper<'_> {
         device_id: winit::event::DeviceId,
         event: winit::event::DeviceEvent,
     ) {
-        self.host.device_event(event_loop, device_id, event);
+        event_loop_context::with_event_loop_context(event_loop, || {
+            self.host.device_event(event_loop, device_id, event);
+        });
     }
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
-        self.host.new_events(event_loop, cause);
+        event_loop_context::with_event_loop_context(event_loop, || {
+            self.host.new_events(event_loop, cause);
+        });
     }
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.host.about_to_wait(event_loop);

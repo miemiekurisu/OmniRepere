@@ -52,8 +52,8 @@ use windows_sys::Win32::UI::Input::Ime::{
     GCS_RESULTSTR, ImmGetContext, ImmReleaseContext, ImmSetCompositionStringW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    SetFocus, VK_BACK, VK_DOWN, VK_ESCAPE, VK_F7, VK_F9, VK_F10, VK_F11, VK_F12, VK_LEFT, VK_MENU,
-    VK_RIGHT, VK_UP, VkKeyScanW,
+    SetFocus, VK_BACK, VK_DOWN, VK_ESCAPE, VK_F7, VK_F8, VK_F9, VK_F10, VK_F11, VK_F12, VK_LEFT,
+    VK_MENU, VK_RETURN, VK_RIGHT, VK_UP, VkKeyScanW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, EnumWindows, GWLP_WNDPROC, GetClientRect, GetCursorPos, GetSystemMetrics,
@@ -158,7 +158,7 @@ const MAX_ROW_WALK: usize = 12;
 const MAX_REWIND_NOTCHES: usize = 24;
 /// Hard cap on scoreboard rows (six scenarios today; slack stays bounded rather
 /// than growing with the number of prints - AGENTS.md §36).
-const MAX_SCENARIOS: usize = 24;
+const MAX_SCENARIOS: usize = 29;
 /// Ledger row names for the query scenarios (the query list itself is
 /// clamped, so two rows cover every run).
 const QUERY_ROWS: [&str; 2] = ["q0", "q1"];
@@ -386,6 +386,34 @@ pub fn record_pre_init_private() {
     if let Some((_working, private)) = process_memory() {
         PRE_INIT_PRIVATE.store(private, Ordering::Relaxed);
     }
+}
+
+static SMOKE_ACTION_TARGET: OnceLock<PathBuf> = OnceLock::new();
+static SMOKE_TERMINAL_COMMAND: OnceLock<String> = OnceLock::new();
+
+/// Publishes the file used by the GUI quick-menu effect scenario. A lock cell is
+/// safer than mutating process environment after winit/workers have started.
+pub fn set_smoke_action_target(path: PathBuf) {
+    let _ = SMOKE_ACTION_TARGET.set(path);
+}
+
+/// Reads the target explicitly prepared by the harness; configuration env still
+/// wins only when the running scenario has not supplied one.
+pub fn smoke_action_target() -> Option<PathBuf> {
+    SMOKE_ACTION_TARGET
+        .get()
+        .cloned()
+        .or_else(|| std::env::var_os("PS_GUI_WINAPI_SMOKE_ACTION_TARGET").map(PathBuf::from))
+}
+
+/// Publishes the smoke-only terminal probe used by Quick Menu → Terminal.
+pub fn set_smoke_terminal_command(command: String) {
+    let _ = SMOKE_TERMINAL_COMMAND.set(command);
+}
+
+/// Reads the smoke-only terminal command; absent for production runs.
+pub fn smoke_terminal_command() -> Option<&'static str> {
+    SMOKE_TERMINAL_COMMAND.get().map(String::as_str)
 }
 
 /// Prints the ledger plus the overall verdict. Any `Fail` fails the run; a
@@ -3299,9 +3327,12 @@ fn run_pointer_scenarios(
     board.record("U", scenario_shell_chain());
     if std::env::var(ENV_REVEAL).unwrap_or_default() == "1" {
         board.record("S", scenario_reveal(hwnd));
+        board.record("SA", scenario_shell_effects());
+        board.record("QA", scenario_menu_actions_effect(hwnd));
     } else {
         println!("PS_GUI_WINAPI_SMOKE S SKIP: set {ENV_REVEAL}=1 to open a real file manager");
         board.record("S", Outcome::Skip);
+        board.record("QA", Outcome::Skip);
     }
     // The pointer scenarios are over: give back the simulated focus, then stop
     // the synthetic feed - scenario T counts idle wakes next, and neither a
@@ -4175,6 +4206,288 @@ fn wait_probe(
     }
 }
 
+/// Opt-in real-effect probe for the Shell actions. Scenario S proves the GUI
+/// queued Reveal; this probe proves the OS-side contract:
+/// * Open writes a marker through the registered `.bat` handler;
+/// * Reveal makes an Explorer `CabinetWClass` window with the folder title;
+/// * Terminal receives the target directory as CWD and writes it to a marker;
+/// * Native-menu verb enumeration reaches the real IContextMenu chain (the
+///   popup itself is separately proven by scenario V).
+fn scenario_shell_effects() -> Outcome {
+    let root = smoke_scratch_dir().join("real-effects");
+    if let Err(err) = fs::remove_dir_all(&root).or_else(|err| {
+        if err.kind() == io::ErrorKind::NotFound {
+            Ok(())
+        } else {
+            Err(err)
+        }
+    }) {
+        println!("PS_GUI_WINAPI_SMOKE SA SKIP: stale probe dir could not be cleared: {err}");
+        return Outcome::Skip;
+    }
+    if let Err(err) = fs::create_dir_all(&root) {
+        println!("PS_GUI_WINAPI_SMOKE SA SKIP: probe dir could not be created: {err}");
+        return Outcome::Skip;
+    }
+
+    let open_script = root.join("open-probe.bat");
+    let open_marker = root.join("open-marker.txt");
+    if fs::write(&open_script, b"@echo %CD%> \"%~dp0open-marker.txt\"\r\n").is_err()
+        || crate::shell::open_at(&open_script, None).is_err()
+    {
+        println!("PS_GUI_WINAPI_SMOKE SA FAIL: open fixture could not run");
+        return Outcome::Fail;
+    }
+    set_smoke_action_target(open_script.clone());
+    let open_seen = wait_until(Duration::from_secs(10), || open_marker.is_file());
+
+    let reveal_folder = root.join("reveal-folder");
+    let reveal_created = fs::create_dir_all(&reveal_folder).is_ok();
+    let revealed = reveal_created
+        && crate::shell::reveal(&crate::shell::RevealSpec {
+            folder: root.clone(),
+            select: reveal_folder.clone(),
+        })
+        .is_ok();
+    let reveal_seen = revealed && explorer_window_with_title(&root, Duration::from_secs(10));
+
+    let terminal_target = root.join("terminal-target.txt");
+    let terminal_script = root.join("terminal-probe.cmd");
+    let terminal_marker = root.join("terminal-marker.txt");
+    let terminal_written = fs::write(&terminal_target, b"terminal probe\n").is_ok()
+        && fs::write(
+            &terminal_script,
+            b"@echo %CD%> \"%~dp0terminal-marker.txt\"\r\n",
+        )
+        .is_ok();
+    let terminal_command = format!("cmd.exe /C \"{}\"", terminal_script.display());
+    let terminal_launched = terminal_written
+        && crate::shell::open_terminal_here(
+            &terminal_target,
+            &crate::settings::TerminalPref::Custom(terminal_command),
+        )
+        .is_ok();
+    let terminal_seen =
+        terminal_launched && wait_until(Duration::from_secs(10), || terminal_marker.is_file());
+    let terminal_cwd_ok = fs::read_to_string(&terminal_marker)
+        .ok()
+        .is_some_and(|text| {
+            text.trim()
+                .eq_ignore_ascii_case(&root.display().to_string())
+        });
+
+    let native_probe = root.join("native-probe.txt");
+    let native_written = fs::write(&native_probe, b"native menu probe\n").is_ok();
+    let native_seen = native_written
+        && crate::shellmenu::ShellMenu::new()
+            .ok()
+            .and_then(|menu| {
+                menu.probe(&native_probe).ok().map(|receiver| {
+                    wait_probe(&receiver, Duration::from_secs(10)).is_ok_and(|count| count > 0)
+                })
+            })
+            .unwrap_or(false);
+
+    println!(
+        "PS_GUI_WINAPI_SMOKE SA open={open_seen} reveal={reveal_seen} \
+         terminal={terminal_seen} terminal_cwd={terminal_cwd_ok} native_chain={native_seen}"
+    );
+    let passed = open_seen && reveal_seen && terminal_seen && terminal_cwd_ok && native_seen;
+    if passed { Outcome::Pass } else { Outcome::Fail }
+}
+
+/// Opt-in end-to-end proof that every Quick Menu slot reaches the OS.
+/// Open, Reveal and Terminal must increment their GUI completion counters and
+/// leave physical evidence (marker or Explorer window). Native Shell must
+/// expose a real `#32768` popup, then its default Open command must run the
+/// probe. This uses posted messages only; it never moves the cursor.
+fn scenario_menu_actions_effect(hwnd: HWND) -> Outcome {
+    let Some(target) = smoke_action_target() else {
+        println!("PS_GUI_WINAPI_SMOKE QA SKIP: smoke action target was not prepared");
+        return Outcome::Skip;
+    };
+    let Some(root) = target.parent().map(Path::to_path_buf) else {
+        println!("PS_GUI_WINAPI_SMOKE QA SKIP: smoke action target had no parent");
+        return Outcome::Skip;
+    };
+    let open_marker = root.join("open-marker.txt");
+    let terminal_marker = root.join("terminal-marker.txt");
+    let terminal_script = root.join("terminal-probe.cmd");
+    let terminal_command = format!("cmd.exe /C \"{}\"", terminal_script.display());
+    let markers = [open_marker.clone(), terminal_marker];
+    if markers
+        .iter()
+        .filter(|marker| marker.try_exists().unwrap_or(false))
+        .any(|marker| fs::remove_file(marker).is_err())
+    {
+        println!("PS_GUI_WINAPI_SMOKE QA SKIP: stale action marker could not be cleared");
+        return Outcome::Skip;
+    }
+    if fs::write(
+        &terminal_script,
+        b"@echo %CD%> \"%~dp0terminal-marker.txt\"\r\n",
+    )
+    .is_err()
+    {
+        println!("PS_GUI_WINAPI_SMOKE QA SKIP: terminal probe could not be created");
+        return Outcome::Skip;
+    }
+    set_smoke_terminal_command(terminal_command);
+
+    let open_before = band_counter(&read_title(hwnd), "sho");
+    let opened = quick_menu_slot(hwnd, 0);
+    let open_after = wait_counter_increment(hwnd, "sho", open_before);
+    let open_marker_seen = wait_until(Duration::from_secs(10), || {
+        root.join("open-marker.txt").is_file()
+    });
+
+    let reveal_before = band_counter(&read_title(hwnd), "shr");
+    let revealed = quick_menu_slot(hwnd, 1);
+    let reveal_after = wait_counter_increment(hwnd, "shr", reveal_before);
+    let explorer_seen =
+        reveal_after.is_some() && explorer_window_with_title(&root, Duration::from_secs(10));
+
+    let terminal_before = band_counter(&read_title(hwnd), "sht");
+    let terminal_started = quick_menu_slot(hwnd, 3);
+    let terminal_after = wait_counter_increment(hwnd, "sht", terminal_before);
+    let terminal_marker_seen = wait_until(Duration::from_secs(10), || {
+        root.join("terminal-marker.txt").is_file()
+    });
+
+    let native_before = band_counter(&read_title(hwnd), "shm");
+    let native_started = quick_menu_slot(hwnd, 2);
+    let native_menu = native_menu_window(Duration::from_secs(10));
+    let native_return = native_menu.map(post_menu_return).unwrap_or(false);
+    let native_after = wait_counter_increment(hwnd, "shm", native_before);
+    let native_marker_seen = wait_until(Duration::from_secs(10), || {
+        open_marker.try_exists().unwrap_or(false)
+    });
+
+    release_band_focus(hwnd);
+    let open_ok = opened && open_after.is_some_and(|(calls, ok)| calls == ok) && open_marker_seen;
+    let reveal_ok =
+        revealed && reveal_after.is_some_and(|(calls, ok)| calls == ok) && explorer_seen;
+    let terminal_ok = terminal_started
+        && terminal_after.is_some_and(|(calls, ok)| calls == ok)
+        && terminal_marker_seen;
+    let native_ok = native_started
+        && native_menu.is_some()
+        && native_return
+        && native_after.is_some_and(|(calls, ok)| calls == ok)
+        && native_marker_seen;
+    println!(
+        "PS_GUI_WINAPI_SMOKE QA open={open_ok} reveal={reveal_ok} \
+         terminal={terminal_ok} native_menu={native_ok}"
+    );
+    if open_ok && reveal_ok && terminal_ok && native_ok {
+        Outcome::Pass
+    } else {
+        Outcome::Fail
+    }
+}
+
+/// Opens the Quick Menu and activates `slot` by keyboard navigation.
+/// Keyboard is safer than synthetic clicks here: every platform path uses the
+/// same logical slot order, and focus restoration remains under app control.
+fn quick_menu_slot(hwnd: HWND, slot: usize) -> bool {
+    claim_band_focus(hwnd);
+    press_key(hwnd, VK_F8);
+    let opened = wait_band(hwnd, MENU_TIMEOUT, |title| {
+        band_menu_open(title).filter(|open| *open).map(|_| ())
+    })
+    .is_some();
+    for _ in 0..slot {
+        press_key(hwnd, VK_DOWN);
+    }
+    press_key(hwnd, VK_RETURN);
+    let closed = wait_band(hwnd, MENU_TIMEOUT, |title| {
+        band_menu_open(title).filter(|open| !*open).map(|_| ())
+    })
+    .is_some();
+    opened && closed
+}
+
+/// Waits for a Shell counter to make exactly one successful call.
+fn wait_counter_increment(
+    hwnd: HWND,
+    key: &'static str,
+    before: Option<(u32, u32)>,
+) -> Option<(u32, u32)> {
+    let before_calls = before.map_or(0, |(calls, _)| calls);
+    let before_ok = before.map_or(0, |(_, ok)| ok);
+    wait_band(hwnd, Duration::from_secs(10), |title| {
+        band_counter(title, key)
+            .filter(|after| after.0 == before_calls.saturating_add(1) && after.1 > before_ok)
+    })
+}
+
+/// Finds a real Shell popup menu (`#32768`) owned by the current process.
+/// Native menus live on the STA thread, so the harness waits here instead of
+/// inventing a success from the GUI's quick-menu state.
+fn native_menu_window(timeout: Duration) -> Option<HWND> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
+
+    const MENU_CLASS: [u16; 7] = [35, 51, 50, 55, 54, 56, 0];
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        // SAFETY: the class literal is NUL-terminated and only read by the API.
+        let hwnd = unsafe {
+            FindWindowW(
+                windows_sys::core::PCWSTR::from(MENU_CLASS.as_ptr()),
+                std::ptr::null(),
+            )
+        };
+        if !hwnd.is_null() {
+            return Some(hwnd);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    None
+}
+
+/// Sends Return to a real native Shell menu. The default item for the `.bat`
+/// probe is Open, so the Shell's own command dispatch writes the marker.
+fn post_menu_return(menu_hwnd: HWND) -> bool {
+    // SAFETY: this is our own process's real Shell menu window; key messages
+    // are posted, not synthesized through global input.
+    let down = unsafe { PostMessageW(menu_hwnd, WM_KEYDOWN, usize::from(VK_RETURN), 1) };
+    std::thread::sleep(Duration::from_millis(100));
+    // SAFETY: see above.
+    let up = unsafe { PostMessageW(menu_hwnd, WM_KEYUP, usize::from(VK_RETURN), 0) };
+    down != 0 && up != 0
+}
+
+/// Finds a visible Explorer window by its user-facing title and closes it, so
+/// the opt-in probe cleans up after itself. `FindWindowW` is bounded by the
+/// caller's deadline loop and only addresses the fixture-named window.
+fn explorer_window_with_title(title: &Path, timeout: Duration) -> bool {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_CLOSE};
+    use windows::core::{HSTRING, PCWSTR};
+
+    let Some(title) = title.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let class = HSTRING::from("CabinetWClass");
+    let wide_title = HSTRING::from(title);
+    let class_ptr = PCWSTR(class.as_ptr());
+    let title_ptr = PCWSTR(wide_title.as_ptr());
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        // SAFETY: both strings are NUL-terminated HSTRINGs; the handle is only
+        // used for one WM_CLOSE addressed to the Explorer window we located.
+        let hwnd = unsafe { FindWindowW(class_ptr, title_ptr) };
+        if let Ok(found) = hwnd
+            && !found.0.is_null()
+        {
+            let _ = unsafe { PostMessageW(Some(found), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
 /// Scenario V (doc §20 / 场景 V): a secondary click on a result row opens the
 /// four-slot menu, the highlight walks past the separator, and Escape closes it
 /// again. The menu has been rendered since the first v1.2 landing but never
@@ -4262,6 +4575,14 @@ fn band_value(title: &str, key: &str) -> Option<String> {
             })
             .map(str::to_owned)
     })
+}
+
+/// Reads a `key{calls}/{ok}` counter. The two parts are checked separately so
+/// an action that “called” the Shell but failed cannot be mistaken for success.
+fn band_counter(title: &str, key: &str) -> Option<(u32, u32)> {
+    let body = band_value(title, key)?;
+    let (calls, ok) = body.split_once('/')?;
+    Some((calls.parse().ok()?, ok.parse().ok()?))
 }
 
 /// Reads the free-text `q{issued_query}` slot. A query may contain spaces, so
@@ -6657,6 +6978,30 @@ mod tests {
             band_reveal("Personal Search \u{b7} rev1/0 rev!ShellExecuteW open failed: code 5"),
             Some((1, 0))
         );
+    }
+
+    #[test]
+    fn band_shell_outcome_slots_are_machine_readable() {
+        let title = "Personal Search \u{b7} sho2/2 shr1/0 sht1/1 shm0/1 rev!menu failed";
+        let pair = |key: &str| {
+            band_value(title, key).and_then(|body| {
+                let (calls, ok) = body.split_once('/')?;
+                Some((calls.parse::<u32>().ok()?, ok.parse::<u32>().ok()?))
+            })
+        };
+        assert_eq!(pair("sho"), Some((2, 2)));
+        assert_eq!(pair("shr"), Some((1, 0)));
+        assert_eq!(pair("sht"), Some((1, 1)));
+        assert_eq!(pair("shm"), Some((0, 1)));
+    }
+
+    #[test]
+    fn live_shell_effects_probe_writes_real_os_evidence() {
+        if std::env::var(ENV_REVEAL).unwrap_or_default() != "1" {
+            eprintln!("skip: set {ENV_REVEAL}=1 to exercise Open/Reveal/Terminal/NativeShell");
+            return;
+        }
+        assert_eq!(scenario_shell_effects(), Outcome::Pass);
     }
 
     #[test]

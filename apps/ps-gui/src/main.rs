@@ -21,6 +21,7 @@
 mod action_panel;
 mod active;
 mod autostart;
+mod aux_window;
 mod diagnostics;
 mod dupgate;
 mod eframe;
@@ -71,6 +72,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use aux_window::{AuxWindowId, AuxWindowManager, WindowFrame};
 use eframe::egui;
 use ps_ipc::{IndexAction, IndexStatus, Request, Response, RootInfo};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
@@ -532,181 +534,44 @@ enum Workspace {
     FullSearch,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum OverlayPanel {
-    MetaFilter,
-    QueryBuilder,
-    Sources,
-    Collections,
-    Schedules,
-}
-
-impl OverlayPanel {
-    fn title(self) -> &'static str {
-        match self {
-            Self::MetaFilter => "更多筛选",
-            Self::QueryBuilder => "高级查询 Builder",
-            Self::Sources => "来源",
-            Self::Collections => "收藏",
-            Self::Schedules => "日程",
-        }
-    }
-
-    fn drawer_id(self) -> &'static str {
-        match self {
-            Self::MetaFilter => "meta-filter-drawer",
-            Self::QueryBuilder => "query-builder-drawer",
-            Self::Sources => "sources-drawer",
-            Self::Collections => "collections-drawer",
-            Self::Schedules => "schedules-drawer",
-        }
-    }
-
-    fn viewport_id(self) -> egui::ViewportId {
-        egui::ViewportId::from_hash_of(egui::Id::new(self.drawer_id()))
-    }
-
-    fn size(self) -> egui::Vec2 {
-        match self {
-            Self::MetaFilter => egui::vec2(360.0, 520.0),
-            Self::QueryBuilder => egui::vec2(430.0, 580.0),
-            Self::Sources | Self::Collections | Self::Schedules => egui::vec2(430.0, 580.0),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-struct ViewportRuntime {
-    position: Option<egui::Vec2>,
-}
-
-#[derive(Clone)]
-struct DrawerWindow {
-    viewport_id: egui::ViewportId,
-    title: &'static str,
-    size: egui::Vec2,
-    runtime: Arc<ViewportRuntimeSlot>,
-}
-
-#[derive(Default)]
-struct ViewportRuntimeSlot {
-    close_requested: AtomicBool,
-    runtime: Mutex<ViewportRuntime>,
-}
-
-impl DrawerWindow {
-    fn overlay(panel: OverlayPanel, runtime: Arc<ViewportRuntimeSlot>) -> Self {
-        Self {
-            viewport_id: panel.viewport_id(),
-            title: panel.title(),
-            size: panel.size(),
-            runtime,
-        }
-    }
-
-    fn new(
-        id: &'static str,
-        title: &'static str,
-        size: egui::Vec2,
-        runtime: Arc<ViewportRuntimeSlot>,
-    ) -> Self {
-        Self {
-            viewport_id: egui::ViewportId::from_hash_of(egui::Id::new(id)),
-            title,
-            size,
-            runtime,
-        }
-    }
-
-    fn show<F>(self, ctx: &egui::Context, mut contents: F) -> bool
-    where
-        F: FnMut(&mut egui::Ui),
-    {
-        let id = self.viewport_id;
-        let position = self
-            .runtime
-            .runtime
-            .lock()
-            .map(|runtime| runtime.position)
-            .unwrap_or_default();
-        let mut builder = egui::ViewportBuilder::default()
-            .with_title(self.title)
-            .with_inner_size([self.size.x, self.size.y])
-            .with_resizable(true)
-            .with_decorations(true);
-        if let Some(position) = position {
-            builder = builder.with_position([position.x, position.y]);
-        }
-        let runtime = self.runtime.clone();
-        ctx.show_viewport_immediate(id, builder, |ui, _class| {
-            let outer_rect = ui.input(|input| input.viewport().outer_rect);
-            if let Some(rect) = outer_rect
-                && let Ok(mut runtime) = runtime.runtime.lock()
-            {
-                runtime.position = Some(rect.min.to_vec2());
-            }
-            if ui.input(|input| input.viewport().close_requested()) {
-                runtime.close_requested.store(true, Ordering::Relaxed);
-                return;
-            }
-            let visuals = ui.visuals().clone();
-            let frame = egui::Frame::central_panel(&ui.style().clone())
-                .inner_margin(egui::Margin::ZERO)
-                .fill(visuals.panel_fill);
-            egui::CentralPanel::default()
-                .frame(frame)
-                .show(ui, |ui| contents(ui));
-        });
-        self.runtime.close_requested.swap(false, Ordering::Relaxed)
-    }
-}
-
 impl App {
-    fn set_overlay(&mut self, panel: OverlayPanel) {
-        let opening = self.overlay_panel != Some(panel);
-        if opening {
-            self.overlay_panel = Some(panel);
-            self.overlay_position = self.default_overlay_position();
-            let runtime = Arc::new(ViewportRuntimeSlot::default());
-            if let Ok(mut slot) = runtime.runtime.lock() {
-                slot.position = self.overlay_position.map(egui::Pos2::to_vec2);
-            }
-            self.overlay_runtime = Some(runtime);
+    fn set_drawer(&mut self, panel: AuxWindowId) {
+        if AuxWindowId::DRAWERS.contains(&panel)
+            && self
+                .aux_windows
+                .set_drawer(panel, self.default_drawer_position())
+        {
             match panel {
-                OverlayPanel::Sources => self.refresh_network(),
-                OverlayPanel::Collections => self.refresh_collections(),
-                OverlayPanel::Schedules => self.refresh_schedules(),
-                OverlayPanel::MetaFilter | OverlayPanel::QueryBuilder => {}
+                AuxWindowId::Sources => self.refresh_network(),
+                AuxWindowId::Collections => self.refresh_collections(),
+                AuxWindowId::Schedules => self.refresh_schedules(),
+                AuxWindowId::MetaFilter | AuxWindowId::QueryBuilder => {}
+                _ => {}
             }
-        } else {
-            self.overlay_panel = None;
-            self.overlay_runtime = None;
         }
         self.egui_ctx.request_repaint();
     }
 
-    fn close_overlay(&mut self) {
-        if self.overlay_panel.take().is_some() {
-            self.overlay_runtime = None;
+    fn close_drawers(&mut self) {
+        if self.aux_windows.close_all_drawers() {
             self.egui_ctx.request_repaint();
         }
     }
 
-    fn close_overlay_if_os_requested(&mut self) {
-        if let Some(runtime) = &self.overlay_runtime
-            && runtime.close_requested.swap(false, Ordering::Relaxed)
+    fn close_drawer_if_os_requested(&mut self) {
+        if let Some(panel) = self.aux_windows.active_drawer()
+            && self.aux_windows.take_close_requested(panel)
         {
-            self.overlay_panel = None;
-            self.overlay_runtime = None;
+            self.aux_windows.close(panel);
             self.egui_ctx.request_repaint();
         }
     }
 
-    fn overlay_is_open(&self, panel: OverlayPanel) -> bool {
-        self.overlay_panel == Some(panel)
+    fn drawer_is_open(&self, panel: AuxWindowId) -> bool {
+        self.aux_windows.is_open(panel)
     }
 
-    fn default_overlay_position(&self) -> Option<egui::Pos2> {
+    fn default_drawer_position(&self) -> Option<egui::Pos2> {
         self.egui_ctx.input(|input| {
             input
                 .viewport()
@@ -716,23 +581,14 @@ impl App {
         })
     }
 
-    fn drawer_window(&mut self, panel: OverlayPanel) -> DrawerWindow {
-        if self.overlay_runtime.is_none() {
-            let runtime = Arc::new(ViewportRuntimeSlot::default());
-            self.overlay_position = self.default_overlay_position();
-            if let Ok(mut slot) = runtime.runtime.lock() {
-                slot.position = self.overlay_position.map(egui::Pos2::to_vec2);
-            }
-            self.overlay_runtime = Some(runtime);
+    fn drawer_window(&mut self, panel: AuxWindowId) -> WindowFrame {
+        if !self.aux_windows.is_open(panel) {
+            self.aux_windows.open(panel, self.default_drawer_position());
         }
-        let runtime = self
-            .overlay_runtime
-            .clone()
-            .unwrap_or_else(|| Arc::new(ViewportRuntimeSlot::default()));
-        DrawerWindow::overlay(panel, runtime)
+        self.aux_windows.frame(panel)
     }
 
-    fn drawer_header(&mut self, ui: &mut egui::Ui, panel: OverlayPanel) {
+    fn drawer_header(&mut self, ui: &mut egui::Ui, panel: AuxWindowId) {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(panel.title()).strong().size(13.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -740,7 +596,8 @@ impl App {
                     .add(egui::Button::new("×").min_size(egui::vec2(32.0, 28.0)))
                     .on_hover_text("收起面板");
                 if close.clicked() {
-                    self.close_overlay();
+                    self.aux_windows.close(panel);
+                    self.egui_ctx.request_repaint();
                 }
             });
         });
@@ -979,19 +836,7 @@ struct App {
     /// range) composed with the type chip into the IPC filter set.
     meta_filter: filters::MetaFilter,
     /// The one right-hand utility drawer that may be open at a time.
-    overlay_panel: Option<OverlayPanel>,
-    /// OS-viewport bridge for the active drawer: position persistence and the
-    /// OS close request arrive inside the child viewport, never in the root.
-    overlay_runtime: Option<Arc<ViewportRuntimeSlot>>,
-    error_runtime: Arc<ViewportRuntimeSlot>,
-    onboarding_runtime: Arc<ViewportRuntimeSlot>,
-    file_buffer_runtime: Arc<ViewportRuntimeSlot>,
-    action_runtime: Arc<ViewportRuntimeSlot>,
-    tag_runtime: Arc<ViewportRuntimeSlot>,
-    quick_look_runtime: Arc<ViewportRuntimeSlot>,
-    /// Last requested drawer position; the viewport updates this while the
-    /// user drags its native title bar.
-    overlay_position: Option<egui::Pos2>,
+    aux_windows: AuxWindowManager,
     /// Size-range draft inputs in MB; parsed only on apply so typing never
     /// churns the active filter.
     filter_size_min_mb: String,
@@ -1041,10 +886,7 @@ struct App {
     workspace: Workspace,
     focus_search: bool,
     pending_select_all: bool,
-    action_panel: bool,
     action_panel_state: action_panel::PanelState,
-    quick_look: bool,
-    tag_prompt: bool,
     tag_prompt_draft: String,
     add_root_input: String,
     /// SS26 native folder picker (Settings -> scan roots / exclude dirs).
@@ -1152,9 +994,6 @@ struct App {
     /// Path of a dropped file awaiting index lookup for find-similar (§22);
     /// `None` when idle. One resolution in flight at a time.
     drop_similar: Option<String>,
-    /// First-run onboarding active (doc §28): shown while no sources have
-    /// been configured and the user has not completed or skipped it.
-    onboarding: bool,
     /// Checked state of the five onboarding preset folders
     /// (doc/desktop/downloads/pictures/videos; videos optional).
     onboarding_presets: [bool; 5],
@@ -1216,7 +1055,6 @@ struct App {
     file_buffer: FileBuffer,
     /// Draft for the File Buffer batch tag input.
     file_buffer_tag: String,
-    file_buffer_open: bool,
     /// doc §54: bounded Full Search inquiry tabs; no inactive result stores.
     search_sessions: SearchSessions,
     /// Path awaiting a CreateCollection reply so it can be added to the
@@ -1278,6 +1116,16 @@ struct App {
     shell_menu: Option<shellmenu::ShellMenu>,
     /// Dedicated bounded worker for open/reveal/terminal Shell calls.
     shell_ops: Option<shell_ops::ShellOps>,
+    /// OS outcome counters for quick-menu slots; smoke runs assert these, so a
+    /// clicked popup must be followed by an actual Shell completion/error.
+    open_calls: u32,
+    open_ok: u32,
+    term_calls: u32,
+    term_ok: u32,
+    shell_menu_results: u32,
+    shell_menu_ok: u32,
+    /// Opt-in smoke target opened through the real quick-menu activation path.
+    smoke_menu_target: Option<(String, String)>,
 
     index_paused: bool,
 
@@ -2669,7 +2517,6 @@ impl App {
         // Smoke runs stay deterministic — they measure the launcher geometry
         // and never touch the user's real settings, so the onboarding window
         // is skipped there without persisting anything.
-        let onboarding = !smoke_mode && !settings.onboarding_done;
         let mut app = Self {
             egui_ctx,
             ipc,
@@ -2698,15 +2545,7 @@ impl App {
             query_generation: 0,
             filters: filters::TypeFilter::All,
             meta_filter: filters::MetaFilter::default(),
-            overlay_panel: None,
-            overlay_runtime: None,
-            error_runtime: Arc::new(ViewportRuntimeSlot::default()),
-            onboarding_runtime: Arc::new(ViewportRuntimeSlot::default()),
-            file_buffer_runtime: Arc::new(ViewportRuntimeSlot::default()),
-            action_runtime: Arc::new(ViewportRuntimeSlot::default()),
-            tag_runtime: Arc::new(ViewportRuntimeSlot::default()),
-            quick_look_runtime: Arc::new(ViewportRuntimeSlot::default()),
-            overlay_position: None,
+            aux_windows: AuxWindowManager::new(),
             filter_size_min_mb: String::new(),
             filter_size_max_mb: String::new(),
             filter_time_start: String::new(),
@@ -2744,10 +2583,7 @@ impl App {
             inspector_tab: InspectorTab::Preview,
             focus_search: true,
             pending_select_all: false,
-            action_panel: false,
             action_panel_state: action_panel::PanelState::default(),
-            quick_look: false,
-            tag_prompt: false,
             tag_prompt_draft: String::new(),
             add_root_input: String::new(),
             folder_picker: picker::Picker::new(),
@@ -2793,7 +2629,6 @@ impl App {
             window_state_dirty: false,
             window_state_saved_at: None,
             drop_similar: None,
-            onboarding,
             onboarding_presets: [true, true, true, true, false],
             onboarding_paths: onboarding_preset_paths(),
             filters_revealed: false,
@@ -2825,7 +2660,6 @@ impl App {
             schedule_creating: false,
             file_buffer: file_buffer_store,
             file_buffer_tag: String::new(),
-            file_buffer_open: false,
             search_sessions: restored_sessions,
             pending_add_to_new: None,
             gallery: false,
@@ -2861,6 +2695,26 @@ impl App {
             // Pre-warm ShellOps: the thread spawn + COM init is ~50-200 ms on
             // first use; doing it at startup keeps the first right-click snappy.
             shell_ops: shell_ops::ShellOps::new().ok(),
+            open_calls: 0,
+            open_ok: 0,
+            term_calls: 0,
+            term_ok: 0,
+            shell_menu_results: 0,
+            shell_menu_ok: 0,
+            smoke_menu_target: if smoke_mode {
+                std::env::var_os("PS_GUI_WINAPI_SMOKE_ACTION_TARGET")
+                    .map(PathBuf::from)
+                    .filter(|path| path.exists())
+                    .map(|path| {
+                        let name = path.file_name().map_or_else(
+                            || path.display().to_string(),
+                            |name| name.to_string_lossy().into_owned(),
+                        );
+                        (path.display().to_string(), name)
+                    })
+            } else {
+                None
+            },
 
             index_paused: false,
             verbs_probe: None,
@@ -2908,6 +2762,9 @@ impl App {
             app.details = session.details && !session.gallery;
             app.timeline = false;
             app.last_selection = session.selected_id;
+        }
+        if !smoke_mode && !app.settings.onboarding_done {
+            app.aux_windows.open(AuxWindowId::Onboarding, None);
         }
         app.refresh_network();
         app
@@ -3129,8 +2986,8 @@ impl App {
         self.preview_item = None;
         self.preview_texture = None;
         self.preview_loading = false;
-        self.quick_look = false;
-        self.action_panel = false;
+        self.aux_windows.close(AuxWindowId::QuickLook);
+        self.aux_windows.close(AuxWindowId::ActionPanel);
         // A menu opened against a previous query targets stale state (§20).
         self.close_menu();
         self.selected_child = None;
@@ -4173,7 +4030,7 @@ impl App {
         self.window_shown = true;
         self.egui_ctx
             .send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        if let Some(panel) = self.overlay_panel {
+        for panel in self.aux_windows.open_ids() {
             self.egui_ctx
                 .send_viewport_cmd_to(panel.viewport_id(), egui::ViewportCommand::Visible(true));
         }
@@ -4226,8 +4083,8 @@ impl App {
 
     fn hide_window(&mut self) {
         self.window_shown = false;
-        self.quick_look = false;
-        self.action_panel = false;
+        self.aux_windows.close(AuxWindowId::QuickLook);
+        self.aux_windows.close(AuxWindowId::ActionPanel);
         // The `/`-revealed chips row is a per-summon state: the next summon
         // returns to the minimal empty box (§7.1) unless the user reveals it
         // again.
@@ -4248,7 +4105,7 @@ impl App {
         self.egui_ctx.memory_mut(|m| m.stop_text_input());
         self.egui_ctx
             .send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        if let Some(panel) = self.overlay_panel {
+        for panel in self.aux_windows.open_ids() {
             self.egui_ctx
                 .send_viewport_cmd_to(panel.viewport_id(), egui::ViewportCommand::Visible(false));
         }
@@ -4560,24 +4417,29 @@ impl App {
         // the moment it settles we consume the outcome once and hand the
         // foreground/keyboard back to the Launcher (SS21.2/SS82).
         self.drain_shell_results();
-        if let Some(shell_menu) = &self.shell_menu {
-            if shell_menu.is_busy() {
-                drivers |= drv::SHELL_BUSY;
-                ctx.request_repaint_after(Duration::from_millis(16));
-            } else if let Some(outcome) = shell_menu.poll() {
-                let error = match outcome {
-                    shellmenu::MenuOutcome::Invoked { .. } | shellmenu::MenuOutcome::Dismissed => {
-                        None
-                    }
-                    shellmenu::MenuOutcome::Failed(message) => Some(message),
-                };
-                if let Some(message) = error {
-                    self.error_line = Some(format!("系统右键菜单: {message}"));
+        let shell_menu_busy = self.shell_menu.as_ref().is_some_and(|m| m.is_busy());
+        let shell_menu_outcome = if shell_menu_busy {
+            drivers |= drv::SHELL_BUSY;
+            ctx.request_repaint_after(Duration::from_millis(16));
+            None
+        } else {
+            self.shell_menu.as_ref().and_then(|m| m.poll())
+        };
+        if let Some(outcome) = shell_menu_outcome {
+            self.shell_menu_results = self.shell_menu_results.saturating_add(1);
+            let error = match outcome {
+                shellmenu::MenuOutcome::Invoked { .. } | shellmenu::MenuOutcome::Dismissed => {
+                    self.shell_menu_ok = self.shell_menu_ok.saturating_add(1);
+                    None
                 }
-                // The Shell owns the foreground while tracking; give it back.
-                self.egui_ctx
-                    .send_viewport_cmd(egui::ViewportCommand::Focus);
+                shellmenu::MenuOutcome::Failed(message) => Some(message),
+            };
+            if let Some(message) = error {
+                self.error_line = Some(format!("系统右键菜单: {message}"));
             }
+            // The Shell owns the foreground while tracking; give it back.
+            self.egui_ctx
+                .send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         // Verb-probe replies (§82 diagnostics) arrive on their own channel:
         // poll, never block, and stop scheduling as soon as one lands.
@@ -4682,7 +4544,8 @@ impl App {
             );
             format!(
                 "Personal Search · ws{} · g{} n{} q{} · reveal {}/{}ms · exp{} · active {} \
-                 · sel{} hov{} dup{} dwell{} fcs{} rev{}/{} thumb{} drv{} wake{} mnu{} ctx{} cur{} slots{}{} ff{} pw{} gal{} cols{} sim{} simsel{} simn{} clk{} tf{} sort{} pop{}",
+                 · sel{} hov{} dup{} dwell{} fcs{} rev{}/{} thumb{} drv{} wake{} mnu{} ctx{} cur{} \
+                 slots{} sho{}/{} shr{}/{} sht{}/{} shm{}/{}{} ff{} pw{} gal{} cols{} sim{} simsel{} simn{} clk{} tf{} sort{} pop{}",
                 if self.workspace == Workspace::FullSearch {
                     'F'
                 } else {
@@ -4714,6 +4577,14 @@ impl App {
                 self.menu_opens,
                 Self::diag_slot(self.menu_nav.cursor()),
                 self.menu_nav.actionable_count(),
+                self.open_calls,
+                self.open_ok,
+                self.reveal_calls,
+                self.reveal_ok,
+                self.term_calls,
+                self.term_ok,
+                self.shell_menu_results,
+                self.shell_menu_ok,
                 self.reveal_err
                     .as_ref()
                     .map_or_else(String::new, |err| format!(" rev!{err}")),
@@ -4796,13 +4667,13 @@ impl App {
         }
         if hit.kind == "note" && hit.path.starts_with("notes://") {
             self.inspector_tab = InspectorTab::Preview;
-            self.quick_look = true;
+            self.aux_windows.open(AuxWindowId::QuickLook, None);
             self.status_text = format!("已打开预览: {}", hit.name);
             return;
         }
         if matches!(hit.kind.as_str(), "collection" | "schedule" | "setting") {
             self.inspector_tab = InspectorTab::Preview;
-            self.quick_look = true;
+            self.aux_windows.open(AuxWindowId::QuickLook, None);
             self.status_text = format!("已打开预览: {}", hit.name);
             return;
         }
@@ -4885,15 +4756,15 @@ impl App {
             }
             self.persist_file_buffer();
         }
-        self.action_panel = false;
-        self.quick_look = false;
-        self.tag_prompt = true;
+        self.aux_windows.close(AuxWindowId::ActionPanel);
+        self.aux_windows.close(AuxWindowId::QuickLook);
+        self.aux_windows.open(AuxWindowId::TagPrompt, None);
         self.tag_prompt_draft.clear();
     }
 
     fn apply_selected_tag(&mut self, add: bool) {
         let Some(hit) = self.selected_hit().cloned() else {
-            self.tag_prompt = false;
+            self.aux_windows.close(AuxWindowId::TagPrompt);
             return;
         };
         let tag = self.tag_prompt_draft.clone();
@@ -4923,24 +4794,19 @@ impl App {
                 return;
             }
         }
-        self.tag_prompt = false;
+        self.aux_windows.close(AuxWindowId::TagPrompt);
         self.tag_prompt_draft.clear();
     }
 
     fn render_tag_prompt(&mut self, ctx: &egui::Context) {
         let Some(hit) = self.selected_hit().cloned() else {
-            self.tag_prompt = false;
+            self.aux_windows.close(AuxWindowId::TagPrompt);
             return;
         };
         let mut add_tag = false;
         let mut remove_tag = false;
         let mut close = false;
-        let window = DrawerWindow::new(
-            "file-tag-viewport",
-            "标签",
-            egui::vec2(340.0, 220.0),
-            self.tag_runtime.clone(),
-        );
+        let window = self.aux_windows.frame(AuxWindowId::TagPrompt);
         let closed = window.show(ctx, |ui| {
             ui.label(egui::RichText::new(&hit.name).strong());
             let tags = self
@@ -4979,11 +4845,11 @@ impl App {
             });
         });
         if closed {
-            self.tag_prompt = false;
+            self.aux_windows.close(AuxWindowId::TagPrompt);
             self.tag_prompt_draft.clear();
         }
         if close {
-            self.tag_prompt = false;
+            self.aux_windows.close(AuxWindowId::TagPrompt);
             self.tag_prompt_draft.clear();
         }
         if remove_tag && !add_tag {
@@ -5001,7 +4867,7 @@ impl App {
                     .size(11.5),
             );
             if ui.button("查看").clicked() {
-                self.file_buffer_open = true;
+                self.aux_windows.open(AuxWindowId::FileBuffer, None);
             }
             if self.file_buffer.is_empty() {
                 ui.label(
@@ -5034,12 +4900,7 @@ impl App {
         let mut drag_all = false;
         let mut selected_collection = self.file_collection_pick;
         let mut tag_draft = self.file_buffer_tag.clone();
-        let window = DrawerWindow::new(
-            "file-buffer-viewport",
-            "文件缓冲",
-            egui::vec2(520.0, 420.0),
-            self.file_buffer_runtime.clone(),
-        );
+        let window = self.aux_windows.frame(AuxWindowId::FileBuffer);
         let closed = window.show(ctx, |ui| {
             if self.file_buffer.is_empty() {
                 ui.label("缓冲为空；在结果上选择“加入 / 移除缓冲”");
@@ -5189,7 +5050,7 @@ impl App {
             }
         });
         if closed {
-            self.file_buffer_open = false;
+            self.aux_windows.close(AuxWindowId::FileBuffer);
         }
         self.file_buffer_tag = tag_draft;
         if let Some(object_id) = remove_id {
@@ -5529,9 +5390,8 @@ impl App {
     }
 
     fn toggle_action_panel(&mut self) {
-        self.action_panel = !self.action_panel;
-        if self.action_panel {
-            self.quick_look = false;
+        if self.aux_windows.toggle(AuxWindowId::ActionPanel, None) {
+            self.aux_windows.close(AuxWindowId::QuickLook);
             self.action_panel_state.open();
         }
     }
@@ -5857,6 +5717,8 @@ impl App {
             match outcome.job {
                 shell_ops::ShellJob::Open { path, name, .. } => match outcome.result {
                     Ok(()) => {
+                        self.open_calls = self.open_calls.saturating_add(1);
+                        self.open_ok = self.open_ok.saturating_add(1);
                         self.status_text = format!("已打开: {name}");
                         if Self::record_recent_open(
                             &mut self.recent,
@@ -5868,10 +5730,15 @@ impl App {
                             self.persist_recent();
                         }
                     }
-                    Err(err) => self.error_line = Some(format!("打开失败: {err}")),
+                    Err(err) => {
+                        self.open_calls = self.open_calls.saturating_add(1);
+                        self.error_line = Some(format!("打开失败: {err}"));
+                    }
                 },
                 shell_ops::ShellJob::Reveal { path, name } => match outcome.result {
                     Ok(()) => {
+                        self.reveal_calls = self.reveal_calls.saturating_add(1);
+                        self.reveal_ok = self.reveal_ok.saturating_add(1);
                         self.status_text = format!("已在文件管理器中显示: {name}");
                         if Self::record_recent_open(
                             &mut self.recent,
@@ -5883,11 +5750,21 @@ impl App {
                             self.persist_recent();
                         }
                     }
-                    Err(err) => self.error_line = Some(format!("显示失败: {err}")),
+                    Err(err) => {
+                        self.reveal_calls = self.reveal_calls.saturating_add(1);
+                        self.error_line = Some(format!("显示失败: {err}"));
+                    }
                 },
                 shell_ops::ShellJob::Terminal { .. } => match outcome.result {
-                    Ok(()) => self.status_text = "已在此处打开终端".to_owned(),
-                    Err(err) => self.error_line = Some(format!("终端启动失败: {err}")),
+                    Ok(()) => {
+                        self.term_calls = self.term_calls.saturating_add(1);
+                        self.term_ok = self.term_ok.saturating_add(1);
+                        self.status_text = "已在此处打开终端".to_owned();
+                    }
+                    Err(err) => {
+                        self.term_calls = self.term_calls.saturating_add(1);
+                        self.error_line = Some(format!("终端启动失败: {err}"));
+                    }
                 },
             }
         }
@@ -5952,7 +5829,13 @@ impl App {
     }
 
     fn open_terminal_for(&mut self, path: &str) {
-        let pref = self.settings.terminal.clone();
+        let pref = if self.smoke_mode {
+            crate::winapi::smoke_terminal_command()
+                .map(|command| crate::settings::TerminalPref::Custom(command.to_owned()))
+                .unwrap_or_else(|| self.settings.terminal.clone())
+        } else {
+            self.settings.terminal.clone()
+        };
         if !self.submit_shell_job(shell_ops::ShellJob::Terminal {
             path: PathBuf::from(path),
             pref,
@@ -7236,19 +7119,19 @@ impl App {
         }
         // Hotkey capture lives in the Settings window now (SS two windows):
         // handle_keys only owns the launcher/full-search keyboard.
-        if self.quick_look {
+        if self.aux_windows.is_open(AuxWindowId::QuickLook) {
             if ui.input(|i| i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Escape)) {
-                self.quick_look = false;
+                self.aux_windows.close(AuxWindowId::QuickLook);
                 self.egui_ctx.request_repaint();
             }
             return;
         }
-        if self.overlay_panel.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.close_overlay();
+        if self.aux_windows.any_drawer_open() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.close_drawers();
         }
-        if self.action_panel {
+        if self.aux_windows.is_open(AuxWindowId::ActionPanel) {
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.action_panel = false;
+                self.aux_windows.close(AuxWindowId::ActionPanel);
             }
             return;
         }
@@ -7510,6 +7393,28 @@ impl App {
                 self.reveal_selected();
                 return;
             }
+            // Quick-menu activation harness: opens the real four-slot UI over
+            // a safe fixture. The harness still walks/highlights/activates the
+            // slot, so the Shell outcome counter proves the clicked path.
+            let smoke_menu_target = self.smoke_menu_target.clone().or_else(|| {
+                crate::winapi::smoke_action_target().map(|path| {
+                    let name = path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    (path.display().to_string(), name)
+                })
+            });
+            let smoke_menu_name = smoke_menu_target.as_ref().map(|(_, name)| name.clone());
+            if self.smoke_mode
+                && ui.input(|i| i.key_pressed(egui::Key::F8))
+                && let Some((path, _)) = smoke_menu_target
+                && let Some(name) = smoke_menu_name
+            {
+                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F8));
+                self.open_menu_at(egui::pos2(80.0, 80.0), Some(path), Some(name));
+                return;
+            }
             // Right Arrow: manually pin-expand the selected group if it has
             // duplicates (SS13.3/SS21.1); Left Arrow collapses it again.
             if ui.input(|i| i.key_pressed(egui::Key::ArrowRight))
@@ -7539,16 +7444,16 @@ impl App {
                 && self.search_inflight.is_none()
             {
                 ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space));
-                self.quick_look = true;
+                self.aux_windows.open(AuxWindowId::QuickLook, None);
                 return;
             }
         }
 
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            if self.action_panel {
-                self.action_panel = false;
-            } else if self.quick_look {
-                self.quick_look = false;
+            if self.aux_windows.is_open(AuxWindowId::ActionPanel) {
+                self.aux_windows.close(AuxWindowId::ActionPanel);
+            } else if self.aux_windows.is_open(AuxWindowId::QuickLook) {
+                self.aux_windows.close(AuxWindowId::QuickLook);
             } else if self.similar.is_some() {
                 self.exit_similar();
             } else {
@@ -7801,13 +7706,13 @@ impl App {
                     })
                     .inner;
                 if meta_opened {
-                    self.set_overlay(OverlayPanel::MetaFilter);
+                    self.set_drawer(AuxWindowId::MetaFilter);
                 }
                 let builder_opened = egui::Frame::NONE
                     .inner_margin(egui::Margin::symmetric(8, 3))
                     .show(ui, |ui| {
                         ui.add(
-                            egui::Label::new(if self.overlay_is_open(OverlayPanel::QueryBuilder) {
+                            egui::Label::new(if self.drawer_is_open(AuxWindowId::QueryBuilder) {
                                 "Builder".to_owned()
                             } else {
                                 "+ Builder".to_owned()
@@ -7820,7 +7725,7 @@ impl App {
                     })
                     .inner;
                 if builder_opened {
-                    self.set_overlay(OverlayPanel::QueryBuilder);
+                    self.set_drawer(AuxWindowId::QueryBuilder);
                 }
                 let opened = egui::Frame::NONE
                     .inner_margin(egui::Margin::symmetric(8, 3))
@@ -7835,7 +7740,7 @@ impl App {
                     })
                     .inner;
                 if opened {
-                    self.set_overlay(OverlayPanel::Sources);
+                    self.set_drawer(AuxWindowId::Sources);
                 }
                 let collections_opened = egui::Frame::NONE
                     .inner_margin(egui::Margin::symmetric(8, 3))
@@ -7850,7 +7755,7 @@ impl App {
                     })
                     .inner;
                 if collections_opened {
-                    self.set_overlay(OverlayPanel::Collections);
+                    self.set_drawer(AuxWindowId::Collections);
                 }
                 let schedules_opened = egui::Frame::NONE
                     .inner_margin(egui::Margin::symmetric(8, 3))
@@ -7865,7 +7770,7 @@ impl App {
                     })
                     .inner;
                 if schedules_opened {
-                    self.set_overlay(OverlayPanel::Schedules);
+                    self.set_drawer(AuxWindowId::Schedules);
                 }
                 let (color, label) = self.connection_indicator();
                 let (r, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
@@ -10442,37 +10347,42 @@ impl App {
 
     fn overlays(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        self.close_overlay_if_os_requested();
+        self.close_drawer_if_os_requested();
+        if self.error_line.is_some() {
+            self.aux_windows.open(AuxWindowId::Error, None);
+        } else {
+            self.aux_windows.close(AuxWindowId::Error);
+        }
         // Auxiliary windows own their viewports; none of them are allowed to
         // change the floating search box's geometry.
         if self.menu_open {
             self.render_menu(&ctx);
         }
-        if self.overlay_is_open(OverlayPanel::Sources) {
+        if self.drawer_is_open(AuxWindowId::Sources) {
             self.render_sources(&ctx);
         }
-        if self.overlay_is_open(OverlayPanel::Collections) {
+        if self.drawer_is_open(AuxWindowId::Collections) {
             self.render_collections(&ctx);
         }
-        if self.overlay_is_open(OverlayPanel::Schedules) {
+        if self.drawer_is_open(AuxWindowId::Schedules) {
             self.render_schedules(&ctx);
         }
-        if self.file_buffer_open {
+        if self.aux_windows.is_open(AuxWindowId::FileBuffer) {
             self.render_file_buffer(&ctx);
         }
-        if self.action_panel {
+        if self.aux_windows.is_open(AuxWindowId::ActionPanel) {
             self.render_action_panel(&ctx);
         }
-        if self.tag_prompt {
+        if self.aux_windows.is_open(AuxWindowId::TagPrompt) {
             self.render_tag_prompt(&ctx);
         }
-        if self.quick_look {
+        if self.aux_windows.is_open(AuxWindowId::QuickLook) {
             self.render_quick_look(&ctx);
         }
-        if self.overlay_is_open(OverlayPanel::MetaFilter) {
+        if self.drawer_is_open(AuxWindowId::MetaFilter) {
             self.render_meta_filter_panel(&ctx);
         }
-        if self.overlay_is_open(OverlayPanel::QueryBuilder) {
+        if self.drawer_is_open(AuxWindowId::QueryBuilder) {
             self.render_query_builder(&ctx);
         }
         if let Some(err) = self.error_line.clone() {
@@ -10481,12 +10391,7 @@ impl App {
     }
 
     fn render_error(&mut self, ctx: &egui::Context, error: &str) {
-        let window = DrawerWindow::new(
-            "error-banner-viewport",
-            "注意",
-            egui::vec2(360.0, 150.0),
-            self.error_runtime.clone(),
-        );
+        let window = self.aux_windows.frame(AuxWindowId::Error);
         let closed = window.show(ctx, |ui| {
             ui.label(error);
             ui.add_space(12.0);
@@ -10496,6 +10401,7 @@ impl App {
         });
         if closed {
             self.error_line = None;
+            self.aux_windows.close(AuxWindowId::Error);
         }
     }
 
@@ -10580,10 +10486,10 @@ impl App {
     /// enabled row into the same text/filter state used by normal search.
     fn render_query_builder(&mut self, ctx: &egui::Context) {
         let mut dirty = false;
-        self
-            .drawer_window(OverlayPanel::QueryBuilder)
+        let closed = self
+            .drawer_window(AuxWindowId::QueryBuilder)
             .show(ctx, |ui| {
-                self.drawer_header(ui, OverlayPanel::QueryBuilder);
+                self.drawer_header(ui, AuxWindowId::QueryBuilder);
                     let builder_chips = self.query_builder.chips();
                     if !builder_chips.is_empty() {
                         ui.horizontal_wrapped(|ui| {
@@ -10707,6 +10613,10 @@ impl App {
                     ui.add_space(2.0);
                     views::hint_label(ui, "顶层 AND；ANY 组内 OR；NOT 组逐条取反；类型内多扩展名为 OR；时间/大小仍全局 AND", false);
             });
+        if closed {
+            self.aux_windows.close(AuxWindowId::QueryBuilder);
+            self.egui_ctx.request_repaint();
+        }
         if dirty {
             self.mark_search_dirty(true);
         }
@@ -10718,209 +10628,210 @@ impl App {
     /// size drafts commit on 应用 so typing never churns the stream.
     fn render_meta_filter_panel(&mut self, ctx: &egui::Context) {
         let mut dirty = false;
-        self.drawer_window(OverlayPanel::MetaFilter)
-            .show(ctx, |ui| {
-                self.drawer_header(ui, OverlayPanel::MetaFilter);
-                ui.label(
-                    egui::RichText::new("时间")
-                        .size(11.0)
-                        .color(ui.visuals().weak_text_color()),
-                );
-                ui.horizontal(|ui| {
-                    for preset in filters::TIME_PRESETS {
-                        let selected = self.meta_filter.time == preset;
-                        let label = if selected {
-                            format!("[{}]", preset.label())
-                        } else {
-                            preset.label().to_owned()
-                        };
-                        if ui.selectable_label(selected, label).clicked() {
-                            self.meta_filter.time = preset;
-                            dirty = true;
-                        }
+        let closed = self.drawer_window(AuxWindowId::MetaFilter).show(ctx, |ui| {
+            self.drawer_header(ui, AuxWindowId::MetaFilter);
+            ui.label(
+                egui::RichText::new("时间")
+                    .size(11.0)
+                    .color(ui.visuals().weak_text_color()),
+            );
+            ui.horizontal(|ui| {
+                for preset in filters::TIME_PRESETS {
+                    let selected = self.meta_filter.time == preset;
+                    let label = if selected {
+                        format!("[{}]", preset.label())
+                    } else {
+                        preset.label().to_owned()
+                    };
+                    if ui.selectable_label(selected, label).clicked() {
+                        self.meta_filter.time = preset;
+                        dirty = true;
                     }
-                });
-                // doc §15.2 时间·自定义: an explicit YYYY-MM-DD window
-                // (engine MTimeStart/MTimeEnd). Typing either date and
-                // pressing 应用 switches the time dimension to 自定义.
-                if self.meta_filter.time == filters::TimePreset::Custom {
-                    ui.horizontal(|ui| {
-                        ui.label("从");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.filter_time_start)
-                                .hint_text("2026-09-01")
-                                .desired_width(112.0),
-                        );
-                        ui.label("到");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.filter_time_end)
-                                .hint_text("2026-09-30")
-                                .desired_width(112.0),
-                        );
-                    });
-                    ui.horizontal(|ui| {
-                        for (label, days) in [("最近7天", 7u32), ("最近30天", 30)] {
-                            if ui.small_button(label).clicked() {
-                                let now = i64::try_from(self.now_ms()).unwrap_or(i64::MAX);
-                                let start = now.saturating_sub(i64::from(days) * 86_400_000);
-                                self.meta_filter.time_start_ms = Some(start);
-                                self.meta_filter.time_end_ms = Some(now);
-                                self.filter_time_start.clear();
-                                self.filter_time_end.clear();
-                                dirty = true;
-                            }
-                        }
-                    });
                 }
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new("来源")
-                        .size(11.0)
-                        .color(ui.visuals().weak_text_color()),
-                );
-                let mut pick = self.meta_filter.root_id;
-                let selected_text = match pick {
-                    Some(id) => self
-                        .roots
-                        .iter()
-                        .find(|root| u64::try_from(root.id).ok() == Some(id))
-                        .map(|root| root.label.clone())
-                        .unwrap_or_else(|| "指定来源".to_owned()),
-                    None => "全部来源".to_owned(),
-                };
-                let root_pick_changed = egui::ComboBox::from_id_salt("meta-filter-root")
-                    .width(320.0)
-                    .selected_text(selected_text)
-                    .show_ui(ui, |ui| {
-                        let mut changed = false;
-                        if ui.selectable_label(pick.is_none(), "全部来源").clicked() {
-                            pick = None;
-                            changed = true;
-                        }
-                        for root in &self.roots {
-                            let id = u64::try_from(root.id).ok();
-                            let label = format!("{} · {}", root.label, root.path);
-                            if ui.selectable_label(pick == id, label).clicked() {
-                                pick = id;
-                                changed = true;
-                            }
-                        }
-                        changed
-                    })
-                    .inner;
-                if root_pick_changed == Some(true) {
-                    self.meta_filter.root_id = pick;
-                    dirty = true;
-                }
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new("扩展名（逗号分隔）")
-                        .size(11.0)
-                        .color(ui.visuals().weak_text_color()),
-                );
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.meta_filter.extension)
-                        .hint_text("pdf, docx")
-                        .desired_width(f32::INFINITY),
-                );
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new("大小范围（MB）")
-                        .size(11.0)
-                        .color(ui.visuals().weak_text_color()),
-                );
+            });
+            // doc §15.2 时间·自定义: an explicit YYYY-MM-DD window
+            // (engine MTimeStart/MTimeEnd). Typing either date and
+            // pressing 应用 switches the time dimension to 自定义.
+            if self.meta_filter.time == filters::TimePreset::Custom {
                 ui.horizontal(|ui| {
                     ui.label("从");
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.filter_size_min_mb)
-                            .desired_width(110.0),
+                        egui::TextEdit::singleline(&mut self.filter_time_start)
+                            .hint_text("2026-09-01")
+                            .desired_width(112.0),
                     );
                     ui.label("到");
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.filter_size_max_mb)
-                            .desired_width(110.0),
+                        egui::TextEdit::singleline(&mut self.filter_time_end)
+                            .hint_text("2026-09-30")
+                            .desired_width(112.0),
                     );
                 });
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new("\u{5bf9}\u{8c61}\u{7c7b}\u{578b}")
-                        .size(11.0)
-                        .color(ui.visuals().weak_text_color()),
-                );
-                ui.horizontal_wrapped(|ui| {
-                    for (kind, label) in filters::KIND_FILTERS {
-                        let mut enabled = self.meta_filter.kind_enabled(kind);
-                        if ui.checkbox(&mut enabled, label).changed() {
-                            self.meta_filter.set_kind(kind, enabled);
+                ui.horizontal(|ui| {
+                    for (label, days) in [("最近7天", 7u32), ("最近30天", 30)] {
+                        if ui.small_button(label).clicked() {
+                            let now = i64::try_from(self.now_ms()).unwrap_or(i64::MAX);
+                            let start = now.saturating_sub(i64::from(days) * 86_400_000);
+                            self.meta_filter.time_start_ms = Some(start);
+                            self.meta_filter.time_end_ms = Some(now);
+                            self.filter_time_start.clear();
+                            self.filter_time_end.clear();
                             dirty = true;
                         }
                     }
                 });
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new("内容来源")
-                        .size(11.0)
-                        .color(ui.visuals().weak_text_color()),
+            }
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new("来源")
+                    .size(11.0)
+                    .color(ui.visuals().weak_text_color()),
+            );
+            let mut pick = self.meta_filter.root_id;
+            let selected_text = match pick {
+                Some(id) => self
+                    .roots
+                    .iter()
+                    .find(|root| u64::try_from(root.id).ok() == Some(id))
+                    .map(|root| root.label.clone())
+                    .unwrap_or_else(|| "指定来源".to_owned()),
+                None => "全部来源".to_owned(),
+            };
+            let root_pick_changed = egui::ComboBox::from_id_salt("meta-filter-root")
+                .width(320.0)
+                .selected_text(selected_text)
+                .show_ui(ui, |ui| {
+                    let mut changed = false;
+                    if ui.selectable_label(pick.is_none(), "全部来源").clicked() {
+                        pick = None;
+                        changed = true;
+                    }
+                    for root in &self.roots {
+                        let id = u64::try_from(root.id).ok();
+                        let label = format!("{} · {}", root.label, root.path);
+                        if ui.selectable_label(pick == id, label).clicked() {
+                            pick = id;
+                            changed = true;
+                        }
+                    }
+                    changed
+                })
+                .inner;
+            if root_pick_changed == Some(true) {
+                self.meta_filter.root_id = pick;
+                dirty = true;
+            }
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new("扩展名（逗号分隔）")
+                    .size(11.0)
+                    .color(ui.visuals().weak_text_color()),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.meta_filter.extension)
+                    .hint_text("pdf, docx")
+                    .desired_width(f32::INFINITY),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new("大小范围（MB）")
+                    .size(11.0)
+                    .color(ui.visuals().weak_text_color()),
+            );
+            ui.horizontal(|ui| {
+                ui.label("从");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.filter_size_min_mb).desired_width(110.0),
                 );
-                ui.horizontal_wrapped(|ui| {
-                    let mut has_ocr = self.meta_filter.has_ocr;
-                    if ui.checkbox(&mut has_ocr, "OCR").changed() {
-                        self.meta_filter.has_ocr = has_ocr;
-                        dirty = true;
-                    }
-                    let mut has_asr = self.meta_filter.has_asr;
-                    if ui.checkbox(&mut has_asr, "ASR").changed() {
-                        self.meta_filter.has_asr = has_asr;
-                        dirty = true;
-                    }
-                    let mut has_image_semantic = self.meta_filter.has_image_semantic;
-                    if ui.checkbox(&mut has_image_semantic, "图像语义").changed() {
-                        self.meta_filter.has_image_semantic = has_image_semantic;
-                        dirty = true;
-                    }
-                });
-                ui.add_space(2.0);
-                ui.label(
-                    egui::RichText::new("关系")
-                        .size(11.0)
-                        .color(ui.visuals().weak_text_color()),
+                ui.label("到");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.filter_size_max_mb).desired_width(110.0),
                 );
-                ui.horizontal_wrapped(|ui| {
-                    let mut duplicates = self.meta_filter.has_duplicates;
-                    if ui.checkbox(&mut duplicates, "有重复").changed() {
-                        self.meta_filter.has_duplicates = duplicates;
-                        dirty = true;
-                    }
-                    let mut notes = self.meta_filter.has_notes;
-                    if ui.checkbox(&mut notes, "有笔记").changed() {
-                        self.meta_filter.has_notes = notes;
-                        dirty = true;
-                    }
-                    let mut collected = self.meta_filter.in_any_collection;
-                    if ui.checkbox(&mut collected, "在收藏").changed() {
-                        self.meta_filter.in_any_collection = collected;
-                        dirty = true;
-                    }
-                });
-                views::hint_label(ui, "有版本 —— 后端暂无对应过滤", true);
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button("应用").clicked() {
-                        self.apply_meta_filter_drafts();
-                        dirty = true;
-                    }
-                    if ui.button("清除").clicked() {
-                        self.set_meta_filter(filters::MetaFilter::default());
-                        self.filter_size_min_mb.clear();
-                        self.filter_size_max_mb.clear();
-                        self.filter_time_start.clear();
-                        self.filter_time_end.clear();
-                        dirty = true;
-                    }
-                });
-                ui.add_space(2.0);
-                views::hint_label(ui, "筛选与类型 chips 叠加（AND）", false);
             });
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new("\u{5bf9}\u{8c61}\u{7c7b}\u{578b}")
+                    .size(11.0)
+                    .color(ui.visuals().weak_text_color()),
+            );
+            ui.horizontal_wrapped(|ui| {
+                for (kind, label) in filters::KIND_FILTERS {
+                    let mut enabled = self.meta_filter.kind_enabled(kind);
+                    if ui.checkbox(&mut enabled, label).changed() {
+                        self.meta_filter.set_kind(kind, enabled);
+                        dirty = true;
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new("内容来源")
+                    .size(11.0)
+                    .color(ui.visuals().weak_text_color()),
+            );
+            ui.horizontal_wrapped(|ui| {
+                let mut has_ocr = self.meta_filter.has_ocr;
+                if ui.checkbox(&mut has_ocr, "OCR").changed() {
+                    self.meta_filter.has_ocr = has_ocr;
+                    dirty = true;
+                }
+                let mut has_asr = self.meta_filter.has_asr;
+                if ui.checkbox(&mut has_asr, "ASR").changed() {
+                    self.meta_filter.has_asr = has_asr;
+                    dirty = true;
+                }
+                let mut has_image_semantic = self.meta_filter.has_image_semantic;
+                if ui.checkbox(&mut has_image_semantic, "图像语义").changed() {
+                    self.meta_filter.has_image_semantic = has_image_semantic;
+                    dirty = true;
+                }
+            });
+            ui.add_space(2.0);
+            ui.label(
+                egui::RichText::new("关系")
+                    .size(11.0)
+                    .color(ui.visuals().weak_text_color()),
+            );
+            ui.horizontal_wrapped(|ui| {
+                let mut duplicates = self.meta_filter.has_duplicates;
+                if ui.checkbox(&mut duplicates, "有重复").changed() {
+                    self.meta_filter.has_duplicates = duplicates;
+                    dirty = true;
+                }
+                let mut notes = self.meta_filter.has_notes;
+                if ui.checkbox(&mut notes, "有笔记").changed() {
+                    self.meta_filter.has_notes = notes;
+                    dirty = true;
+                }
+                let mut collected = self.meta_filter.in_any_collection;
+                if ui.checkbox(&mut collected, "在收藏").changed() {
+                    self.meta_filter.in_any_collection = collected;
+                    dirty = true;
+                }
+            });
+            views::hint_label(ui, "有版本 —— 后端暂无对应过滤", true);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("应用").clicked() {
+                    self.apply_meta_filter_drafts();
+                    dirty = true;
+                }
+                if ui.button("清除").clicked() {
+                    self.set_meta_filter(filters::MetaFilter::default());
+                    self.filter_size_min_mb.clear();
+                    self.filter_size_max_mb.clear();
+                    self.filter_time_start.clear();
+                    self.filter_time_end.clear();
+                    dirty = true;
+                }
+            });
+            ui.add_space(2.0);
+            views::hint_label(ui, "筛选与类型 chips 叠加（AND）", false);
+        });
+        if closed {
+            self.aux_windows.close(AuxWindowId::MetaFilter);
+            self.egui_ctx.request_repaint();
+        }
         if dirty {
             self.mark_search_dirty(true);
         }
@@ -10949,12 +10860,7 @@ impl App {
     fn render_onboarding(&mut self, ctx: &egui::Context) {
         let mut start = false;
         let mut skip = false;
-        let window = DrawerWindow::new(
-            "onboarding-viewport",
-            "欢迎使用 OmniRepere",
-            egui::vec2(460.0, 420.0),
-            self.onboarding_runtime.clone(),
-        );
+        let window = self.aux_windows.frame(AuxWindowId::Onboarding);
         let closed = window.show(ctx, |ui| {
             ui.label(
                 egui::RichText::new("所有数据仅在本地处理，不上传任何内容。")
@@ -10990,7 +10896,7 @@ impl App {
         if skip || closed {
             self.settings.onboarding_done = true;
             self.persist_settings();
-            self.onboarding = false;
+            self.aux_windows.close(AuxWindowId::Onboarding);
             return;
         }
         if start {
@@ -11010,7 +10916,7 @@ impl App {
             }
             self.settings.onboarding_done = true;
             self.persist_settings();
-            self.onboarding = false;
+            self.aux_windows.close(AuxWindowId::Onboarding);
             if added > 0 {
                 // doc §28: filename search is usable immediately; content and
                 // vision features finish in the background. The per-root Ack
@@ -11025,8 +10931,8 @@ impl App {
         let mut toggle: Option<(i64, bool)> = None;
         let mut control: Option<IndexAction> = None;
         let mut pick_purpose: Option<picker::Purpose> = None;
-        self.drawer_window(OverlayPanel::Sources).show(ctx, |ui| {
-            self.drawer_header(ui, OverlayPanel::Sources);
+        let closed = self.drawer_window(AuxWindowId::Sources).show(ctx, |ui| {
+            self.drawer_header(ui, AuxWindowId::Sources);
             if let Some(st) = &self.index_status {
                 ui.label(format!(
                     "对象 {} · 内容 {} · 待处理 {} · 重型任务 {}",
@@ -11138,6 +11044,10 @@ impl App {
             ui.add_space(4.0);
             views::hint_label(ui, "删除来源只移除索引，不删除原始文件", true);
         });
+        if closed {
+            self.aux_windows.close(AuxWindowId::Sources);
+            self.egui_ctx.request_repaint();
+        }
         // SS26: the native picker is modal, so it starts only after the
         // sources closure released its borrow of `self`.
         if let Some(purpose) = pick_purpose {
@@ -11170,9 +11080,10 @@ impl App {
         let mut delete: Option<i64> = None;
         let mut view: Option<i64> = None;
         let mut close_members = false;
-        self.drawer_window(OverlayPanel::Collections)
+        let closed = self
+            .drawer_window(AuxWindowId::Collections)
             .show(ctx, |ui| {
-                self.drawer_header(ui, OverlayPanel::Collections);
+                self.drawer_header(ui, AuxWindowId::Collections);
                 if self.collections_loading {
                     ui.label(
                         egui::RichText::new("加载收藏…")
@@ -11275,6 +11186,10 @@ impl App {
                 });
                 views::hint_label(ui, "收藏只保存文件引用，不复制文件", true);
             });
+        if closed {
+            self.aux_windows.close(AuxWindowId::Collections);
+            self.egui_ctx.request_repaint();
+        }
         if close_members {
             self.collection_viewing = None;
             self.collection_files.clear();
@@ -11316,8 +11231,8 @@ impl App {
     fn render_schedules(&mut self, ctx: &egui::Context) {
         let mut create = false;
         let mut delete: Option<i64> = None;
-        self.drawer_window(OverlayPanel::Schedules).show(ctx, |ui| {
-            self.drawer_header(ui, OverlayPanel::Schedules);
+        let closed = self.drawer_window(AuxWindowId::Schedules).show(ctx, |ui| {
+            self.drawer_header(ui, AuxWindowId::Schedules);
             if self.schedules_loading {
                 ui.label(
                     egui::RichText::new("加载日程…")
@@ -11400,6 +11315,10 @@ impl App {
             });
             views::hint_label(ui, "开始时间必填；结束时间需晚于或等于开始时间", true);
         });
+        if closed {
+            self.aux_windows.close(AuxWindowId::Schedules);
+            self.egui_ctx.request_repaint();
+        }
         if create {
             let title = self.schedule_title_draft.trim().to_owned();
             let start = views::parse_datetime_ms(&self.schedule_start_draft);
@@ -11446,7 +11365,7 @@ impl App {
 
     fn render_action_panel(&mut self, ctx: &egui::Context) {
         let Some(hit) = self.selected_hit().cloned() else {
-            self.action_panel = false;
+            self.aux_windows.close(AuxWindowId::ActionPanel);
             return;
         };
         let rows = action_panel::rows(
@@ -11467,12 +11386,7 @@ impl App {
             moved = Some(-1);
         }
         let mut chosen: Option<action_panel::ActionId> = None;
-        let window = DrawerWindow::new(
-            "action-panel-viewport",
-            "操作",
-            egui::vec2(380.0, 470.0),
-            self.action_runtime.clone(),
-        );
+        let window = self.aux_windows.frame(AuxWindowId::ActionPanel);
         let closed = window.show(ctx, |ui| {
             let mut draft = self.action_panel_state.draft.clone();
             let response = ui.add(
@@ -11521,7 +11435,7 @@ impl App {
                 });
         });
         if closed {
-            self.action_panel = false;
+            self.aux_windows.close(AuxWindowId::ActionPanel);
         }
         if let Some(delta) = moved {
             self.action_panel_state.cursor =
@@ -11538,7 +11452,7 @@ impl App {
         let Some(action_id) = chosen else {
             return;
         };
-        self.action_panel = false;
+        self.aux_windows.close(AuxWindowId::ActionPanel);
         match action_id {
             action_panel::ActionId::Open => self.open_selected(),
             action_panel::ActionId::OpenWith => {
@@ -11550,7 +11464,9 @@ impl App {
                 }
             }
             action_panel::ActionId::Reveal => self.reveal_selected(),
-            action_panel::ActionId::QuickLook => self.quick_look = true,
+            action_panel::ActionId::QuickLook => {
+                self.aux_windows.open(AuxWindowId::QuickLook, None);
+            }
             action_panel::ActionId::CopyPath => self.copy_selected_path(ctx),
             action_panel::ActionId::CopyName => self.copy_selected_name(ctx),
             action_panel::ActionId::CopyMatch => self.copy_selected_match(ctx),
@@ -11594,12 +11510,7 @@ impl App {
     }
 
     fn render_quick_look_item(&mut self, ctx: &egui::Context, item: PreviewItem) {
-        let window = DrawerWindow::new(
-            "quick-look-viewport",
-            "Quick Look",
-            egui::vec2(620.0, 460.0),
-            self.quick_look_runtime.clone(),
-        );
+        let window = self.aux_windows.frame(AuxWindowId::QuickLook);
         let closed = window.show(ctx, |ui| {
             ui.label(egui::RichText::new(&item.name).strong().size(15.0));
             ui.label(
@@ -11689,7 +11600,7 @@ impl App {
             views::hint_label(ui, "Space / Esc 关闭", true);
         });
         if closed {
-            self.quick_look = false;
+            self.aux_windows.close(AuxWindowId::QuickLook);
         }
     }
 }
@@ -11859,13 +11770,13 @@ impl eframe::App for App {
         // first launch has no sources. If sources already exist (configured
         // earlier / another instance) the flow is moot: mark it done so it
         // never reappears, without showing anything.
-        if self.onboarding {
+        if self.aux_windows.is_open(AuxWindowId::Onboarding) {
             if self.roots.is_empty() {
                 self.render_onboarding(ui.ctx());
             } else {
                 self.settings.onboarding_done = true;
                 self.persist_settings();
-                self.onboarding = false;
+                self.aux_windows.close(AuxWindowId::Onboarding);
             }
         }
         self.maybe_dispatch_search();
@@ -11922,35 +11833,9 @@ mod tests {
     use crate::file_buffer::FILE_BUFFER_MAX_ITEMS;
 
     #[test]
-    fn auxiliary_viewports_have_unique_metadata_and_reuse_runtime_bridges() {
-        let panels = [
-            super::OverlayPanel::MetaFilter,
-            super::OverlayPanel::QueryBuilder,
-            super::OverlayPanel::Sources,
-            super::OverlayPanel::Collections,
-            super::OverlayPanel::Schedules,
-        ];
-        let ids: std::collections::HashSet<_> = panels
-            .iter()
-            .map(|panel| {
-                let window = super::DrawerWindow::overlay(*panel, std::sync::Arc::default());
-                assert_eq!(window.title, panel.title());
-                assert_eq!(window.size, panel.size());
-                window.viewport_id
-            })
-            .collect();
-        assert_eq!(ids.len(), panels.len());
-
-        let runtime = std::sync::Arc::<super::ViewportRuntimeSlot>::default();
-        let aux = super::DrawerWindow::new(
-            "attention-viewport",
-            "注意",
-            egui::vec2(360.0, 150.0),
-            runtime.clone(),
-        );
-        assert_eq!(aux.title, "注意");
-        assert_eq!(aux.size, egui::vec2(360.0, 150.0));
-        assert!(std::sync::Arc::ptr_eq(&aux.runtime, &runtime));
+    fn auxiliary_windows_are_owned_by_the_central_registry() {
+        assert_eq!(crate::aux_window::AuxWindowId::ALL.len(), 11);
+        assert_eq!(crate::aux_window::AuxWindowId::DRAWERS.len(), 5);
     }
 
     #[test]
@@ -12068,11 +11953,11 @@ mod tests {
     #[test]
     fn drawer_viewports_have_unique_ids_and_positive_sizes() {
         let panels = [
-            super::OverlayPanel::MetaFilter,
-            super::OverlayPanel::QueryBuilder,
-            super::OverlayPanel::Sources,
-            super::OverlayPanel::Collections,
-            super::OverlayPanel::Schedules,
+            super::AuxWindowId::MetaFilter,
+            super::AuxWindowId::QueryBuilder,
+            super::AuxWindowId::Sources,
+            super::AuxWindowId::Collections,
+            super::AuxWindowId::Schedules,
         ];
         for (index, panel) in panels.iter().enumerate() {
             for later in &panels[index + 1..] {
