@@ -481,8 +481,8 @@ fn tray_icon_rgba(side: usize) -> Vec<u8> {
     rgba
 }
 
-/// egui's bundled fonts have no CJK glyphs; load a system font that does.
-fn install_system_cjk_fonts(ctx: &egui::Context) {
+/// Build egui font definitions containing a system CJK fallback.
+pub(crate) fn system_cjk_font_definitions() -> egui::FontDefinitions {
     let candidates: &[&str] = &[
         r"C:\Windows\Fonts\msyh.ttc",
         r"C:\Windows\Fonts\simsun.ttc",
@@ -491,23 +491,28 @@ fn install_system_cjk_fonts(ctx: &egui::Context) {
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
     ];
-    let Some(bytes) = candidates.iter().find_map(|p| std::fs::read(p).ok()) else {
-        eprintln!("ps-gui: no system CJK font found; CJK query text will render blank");
-        return;
-    };
     let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert(
-        "system-cjk".to_owned(),
-        egui::FontData::from_owned(bytes).into(),
-    );
-    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-        fonts
-            .families
-            .entry(family)
-            .or_default()
-            .push("system-cjk".to_owned());
+    if let Some(bytes) = candidates.iter().find_map(|p| std::fs::read(p).ok()) {
+        fonts.font_data.insert(
+            "system-cjk".to_owned(),
+            egui::FontData::from_owned(bytes).into(),
+        );
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            fonts
+                .families
+                .entry(family)
+                .or_default()
+                .push("system-cjk".to_owned());
+        }
+    } else {
+        eprintln!("ps-gui: no system CJK font found; CJK query text will render blank");
     }
-    ctx.set_fonts(fonts);
+    fonts
+}
+
+/// egui's bundled fonts have no CJK glyphs; load a system font that does.
+fn install_system_cjk_fonts(ctx: &egui::Context) {
+    ctx.set_fonts(system_cjk_font_definitions());
 }
 
 /// Corner radius used by Full Search's embedded input. The floating launcher

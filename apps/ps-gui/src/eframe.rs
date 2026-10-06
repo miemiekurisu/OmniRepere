@@ -389,6 +389,7 @@ struct Viewport {
     viewport_ui_cb: Option<Arc<egui::DeferredViewportUiCallback>>,
     window: Option<Arc<Window>>,
     egui_winit: Option<EguiWinitState>,
+    ui_context: Option<Context>,
     presenter: Option<Presenter>,
     /// Cached CPU framebuffer; reallocated only when the window size changes.
     frame: Option<FrameBuffer>,
@@ -431,6 +432,7 @@ impl Viewport {
             viewport_ui_cb,
             window: None,
             egui_winit: None,
+            ui_context: None,
             presenter: None,
             frame: None,
             paint_state: None,
@@ -494,6 +496,10 @@ impl Viewport {
         // its first paint/input pass sees the intended monitor.
         let mut builder = self.builder.clone();
         let initial_position = builder.position.take();
+        if self.class == ViewportClass::Immediate && self.ui_context.is_none() {
+            self.ui_context = Some(create_immediate_context(egui_ctx, self.ids.this));
+        }
+        let viewport_egui_ctx = self.ui_context.as_ref().unwrap_or(egui_ctx);
         let window = match egui_winit::create_window(egui_ctx, event_loop, &builder) {
             Ok(window) => window,
             Err(err) => {
@@ -519,14 +525,14 @@ impl Viewport {
         let presenter = Presenter::new(&window, display);
 
         self.egui_winit = Some(EguiWinitState::new(
-            egui_ctx.clone(),
+            viewport_egui_ctx.clone(),
             self.ids.this,
             event_loop,
             Some(window.scale_factor() as f32),
             event_loop.system_theme(),
             Some(MAX_TEXTURE_SIDE),
         ));
-        egui_winit::update_viewport_info(&mut self.info, egui_ctx, &window, true);
+        egui_winit::update_viewport_info(&mut self.info, viewport_egui_ctx, &window, true);
         self.window = Some(window);
         self.presenter = presenter;
     }
@@ -955,10 +961,18 @@ impl ImmediateHost {
         // The immediate pass owns this viewport's commands. Root and deferred
         // viewports remain owned by `Running`; processing them here would move
         // state while the root pass is still in progress.
+        let viewport_egui_ctx = self
+            .viewports
+            .get(&viewport_id)
+            .and_then(|viewport| viewport.ui_context.as_ref())
+            .cloned();
         if let Some(output) = full_output.viewport_output.remove(&viewport_id)
             && let Some(viewport) = self.viewports.get_mut(&viewport_id)
         {
-            viewport.process_commands(egui_ctx, output.commands);
+            viewport.process_commands(
+                viewport_egui_ctx.as_ref().unwrap_or(egui_ctx),
+                output.commands,
+            );
         }
 
         self.textures.apply(full_output.textures_delta);
@@ -991,7 +1005,8 @@ impl ImmediateHost {
     ) -> Option<egui::RawInput> {
         let viewport = self.viewports.get_mut(&viewport_id)?;
         let window = viewport.window.as_ref()?;
-        egui_winit::update_viewport_info(&mut viewport.info, egui_ctx, window, false);
+        let viewport_egui_ctx = viewport.ui_context.as_ref().unwrap_or(egui_ctx);
+        egui_winit::update_viewport_info(&mut viewport.info, viewport_egui_ctx, window, false);
         let egui_winit = viewport.egui_winit.as_mut()?;
         let mut raw_input = egui_winit.take_egui_input(window);
         raw_input.time = Some(self.beginning.elapsed().as_secs_f64());
@@ -1015,10 +1030,11 @@ impl ImmediateHost {
         viewport_id: ViewportId,
         primitives: &[egui::epaint::ClippedPrimitive],
     ) {
-        let clear = egui_ctx.global_style().visuals.panel_fill;
         let Some(viewport) = self.viewports.get_mut(&viewport_id) else {
             return;
         };
+        let viewport_egui_ctx = viewport.ui_context.as_ref().unwrap_or(egui_ctx);
+        let clear = viewport_egui_ctx.global_style().visuals.panel_fill;
         let Some(window) = viewport.window.as_ref() else {
             return;
         };
@@ -2321,6 +2337,27 @@ fn create_egui_context() -> Context {
         options.max_passes = NonZeroUsize::new(2).expect("two is non-zero");
     });
     egui_ctx
+}
+
+fn create_immediate_context(parent: &Context, viewport_id: ViewportId) -> Context {
+    let context = Context::default();
+    context.set_embed_viewports(false);
+    context.options_mut(|options| {
+        options.max_passes = NonZeroUsize::new(2).expect("two is non-zero");
+    });
+    context.set_fonts(crate::system_cjk_font_definitions());
+    context.set_global_style(parent.global_style());
+    context.set_zoom_factor(parent.zoom_factor());
+
+    let repaint_context = parent.clone();
+    context.set_request_repaint_callback(move |info| {
+        if info.delay.is_zero() {
+            repaint_context.request_repaint_of(viewport_id);
+        } else {
+            repaint_context.request_repaint_after(info.delay);
+        }
+    });
+    context
 }
 
 /// The wrapper around [`HostApp`] that `run_native` drives.
