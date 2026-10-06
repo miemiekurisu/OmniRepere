@@ -22,10 +22,12 @@ mod action_panel;
 mod active;
 mod autostart;
 mod aux_window;
+mod coordinates;
 mod diagnostics;
 mod dupgate;
 mod eframe;
 mod file_buffer;
+mod window_context;
 use ps_fs::Exclusions;
 mod filters;
 mod hotkey;
@@ -445,7 +447,7 @@ fn build_tray() -> anyhow::Result<(TrayIcon, Vec<(MenuId, SystemEvent)>)> {
 /// means "no restore target" and is always safe.
 #[cfg(windows)]
 fn own_foreground_hwnd() -> isize {
-    winapi::own_hwnd_isize()
+    window_context::frame_hwnd().unwrap_or(winapi::own_hwnd_isize())
 }
 
 /// Non-Windows has no `IContextMenu` adapter (§82), so nothing asks for this.
@@ -5264,7 +5266,7 @@ impl App {
             return;
         };
         let path = PathBuf::from(&hit.path);
-        let owner = winapi::own_hwnd_isize();
+        let owner = window_context::frame_hwnd().unwrap_or(winapi::own_hwnd_isize());
         if winapi::open_with_async(path, owner) {
             self.status_text = "打开方式…".into();
         } else {
@@ -5613,16 +5615,21 @@ impl App {
 
     /// Physical screen point for a logical window-space point, used by the
     /// native Shell menu (`TrackPopupMenuEx` works in device pixels, §82).
-    fn physical_screen_point(&self, point: egui::Pos2) -> (i32, i32) {
-        let ppp = f64::from(self.egui_ctx.pixels_per_point().max(0.25));
-        let origin = self
-            .egui_ctx
-            .input(|i| i.viewport().inner_rect.map(|rect| rect.min))
-            .unwrap_or(egui::Pos2::ZERO);
-        let x = (f64::from(origin.x) + f64::from(point.x)) * ppp;
-        let y = (f64::from(origin.y) + f64::from(point.y)) * ppp;
-        let bound = f64::from(i32::MAX) - 1.0;
-        (x.clamp(-bound, bound) as i32, y.clamp(-bound, bound) as i32)
+    ///
+    /// The HWND owns the client origin and scale. Do not reconstruct a global
+    /// position from viewport logical origins: mixed-DPI monitors do not share
+    /// one origin and winit/egui may report them in different coordinate domains.
+    #[cfg(windows)]
+    fn physical_screen_point(&self, point: egui::Pos2) -> Option<(i32, i32)> {
+        let hwnd = window_context::frame_hwnd()?;
+        let (origin_x, origin_y) = winapi::client_origin_screen_physical(hwnd)?;
+        let scale = winapi::window_scale(hwnd)?;
+        let physical =
+            coordinates::logical_point_to_physical(point, egui::Pos2::ZERO, scale).ok()?;
+        Some((
+            origin_x.saturating_add(physical.0),
+            origin_y.saturating_add(physical.1),
+        ))
     }
 
     /// Duplicate-group display state for one row, or `None` when the row has
@@ -5715,6 +5722,8 @@ impl App {
             self.error_line = Some("Shell 操作队列已满".to_owned());
             return false;
         }
+        self.egui_ctx
+            .request_repaint_after(std::time::Duration::from_millis(16));
         true
     }
 
@@ -5950,7 +5959,10 @@ impl App {
         let Some(shell_menu) = &self.shell_menu else {
             return;
         };
-        let (x, y) = self.physical_screen_point(self.menu_pos);
+        let Some((x, y)) = self.physical_screen_point(self.menu_pos) else {
+            self.error_line = Some("无法读取窗口坐标，系统右键菜单未打开".to_owned());
+            return;
+        };
         let request = shellmenu::MenuRequest {
             path: PathBuf::from(path),
             x,
@@ -9523,7 +9535,7 @@ impl App {
     /// avoid a stuck drag on the next frame.
     #[cfg(windows)]
     fn drag_out_row(&mut self, ui: &egui::Ui, path: &str) {
-        let owner = winapi::own_hwnd_isize();
+        let owner = window_context::frame_hwnd().unwrap_or(winapi::own_hwnd_isize());
         let result = winapi::start_file_drag_out(std::path::Path::new(path), owner);
         Self::end_drag_out(ui.ctx());
         if let Err(err) = result {
@@ -9534,7 +9546,7 @@ impl App {
     /// Starts one bounded OLE drag for one or more File Buffer references.
     #[cfg(windows)]
     fn drag_out_paths(&mut self, ui: &mut egui::Ui, paths: &[PathBuf]) {
-        let owner = winapi::own_hwnd_isize();
+        let owner = window_context::frame_hwnd().unwrap_or(winapi::own_hwnd_isize());
         let result = winapi::start_file_drag_out_many(paths, owner);
         Self::end_drag_out(ui.ctx());
         match result {

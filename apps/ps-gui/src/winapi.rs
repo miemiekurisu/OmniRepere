@@ -1294,6 +1294,42 @@ fn post_wheel(hwnd: HWND, x: i32, y: i32, down: bool) {
     let _ = unsafe { PostMessageW(hwnd, WM_MOUSEWHEEL, delta, make_lparam(point.x, point.y)) };
 }
 
+/// Returns the screen-space physical origin of an HWND's client area.
+#[cfg(windows)]
+pub fn client_origin_screen_physical(hwnd: isize) -> Option<(i32, i32)> {
+    let hwnd = hwnd as HWND;
+    if unsafe { IsWindow(hwnd) } == 0 {
+        return None;
+    }
+    let mut point = POINT { x: 0, y: 0 };
+    // SAFETY: `hwnd` is a live window owned by this process and `point` is a
+    //        writable POINT. ClientToScreen is the authoritative OS transform.
+    if unsafe { ClientToScreen(hwnd, &mut point) } == 0 {
+        return None;
+    }
+    Some((point.x, point.y))
+}
+
+/// Returns the effective DPI scale of one HWND, or `None` when the window or
+/// DPI value cannot be trusted for OS-space conversion.
+#[cfg(windows)]
+#[must_use]
+pub fn window_scale(hwnd: isize) -> Option<f32> {
+    let hwnd = hwnd as HWND;
+    if unsafe { IsWindow(hwnd) } == 0 {
+        return None;
+    }
+    // SAFETY: `hwnd` is a live window and `GetDpiForWindow` only reads its OS
+    //        state. The range check matches the project's supported DPI scale.
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    if (96..=768).contains(&dpi) {
+        #[allow(clippy::cast_possible_truncation)]
+        Some(f64::from(dpi) as f32 / 96.0)
+    } else {
+        None
+    }
+}
+
 /// Sleeps `span` while sampling the in-process line probe and reports the
 /// largest number of lines any sampled frame built. Sampling (rather than
 /// reading one value at the end) is what keeps "one frame built the whole list"

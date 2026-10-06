@@ -982,6 +982,10 @@ impl ImmediateHost {
         let Some(window) = viewport.window.as_ref() else {
             return;
         };
+        #[cfg(windows)]
+        if let Some(hwnd) = hwnd_of(window) {
+            crate::window_context::set_frame_hwnd(hwnd);
+        }
         let inner = window.inner_size();
         let (cw, ch) = client_pixels(window).unwrap_or((inner.width, inner.height));
         let (width, height) = (cw.max(inner.width), ch.max(inner.height));
@@ -1409,6 +1413,10 @@ impl<'app> Running<'app> {
         textures_changed: bool,
     ) -> Result<()> {
         let inner = window.inner_size();
+        #[cfg(windows)]
+        if let Some(hwnd) = hwnd_of(window) {
+            crate::window_context::set_frame_hwnd(hwnd);
+        }
         // winit's cached size can lag *or* lead the OS client rectangle: an
         // OS-driven resize leaves the cache behind until the next `WM_SIZE`,
         // while a size the app asked for itself (the content-driven launcher
