@@ -1360,6 +1360,18 @@ impl<'app> Running<'app> {
                         position,
                     })
             }),
+            WindowEvent::ScaleFactorChanged { .. }
+            | WindowEvent::Resized(_)
+            | WindowEvent::Focused(true) => viewport_id.and_then(|viewport_id| {
+                self.viewports
+                    .get(&viewport_id)
+                    .and_then(|viewport| viewport.window.as_ref())
+                    .and_then(|window| cursor_position_in_window(window))
+                    .map(|position| WindowEvent::CursorMoved {
+                        device_id: winit::event::DeviceId::dummy(),
+                        position,
+                    })
+            }),
             _ => None,
         };
         #[cfg(not(windows))]
@@ -1370,10 +1382,11 @@ impl<'app> Running<'app> {
                 let viewport = self.viewports.get_mut(&viewport_id)?;
                 let window = viewport.window.as_ref()?;
                 let egui_winit = viewport.egui_winit.as_mut()?;
+                let response = self.integration.on_window_event(window, egui_winit, event);
                 if let Some(refreshed_cursor) = refreshed_cursor.as_ref() {
                     let _ = egui_winit.on_window_event(window, refreshed_cursor);
                 }
-                Some(self.integration.on_window_event(window, egui_winit, event))
+                Some(response)
             })
             .unwrap_or_default();
 
