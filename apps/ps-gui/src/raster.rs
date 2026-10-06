@@ -13,7 +13,9 @@
 //! - premultiplied SrcOver compositing into an RGBA8 framebuffer, matching
 //!   what eframe's GL backend produces for an opaque window.
 //!
-//! No GPU, no `unsafe`, hard caps on texture bytes and framebuffer pixels.
+//! No GPU, hard caps on texture bytes and framebuffer pixels. SIMD is only
+//! reached through runtime feature detection; non-x86_64 keeps a safe scalar
+//! fallback with identical SrcOver rounding.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -21,6 +23,80 @@ use std::hash::{Hash, Hasher};
 use egui::epaint::textures::{TextureFilter, TextureOptions, TexturesDelta};
 use egui::epaint::{ClippedPrimitive, ImageDelta, Mesh, Primitive, TextureId, Vertex};
 use egui::{Color32, Pos2, Rect, pos2};
+
+/// Premultiplied SrcOver for a span of RGBA8 pixels.
+///
+/// The scalar expression matches the SSE4.1 fast path exactly: each channel is
+/// rounded with `(x + 127) / 255`, and the source term is added with u8
+/// saturation. This is the same formulation used by mature egui CPU backends.
+fn blend_pixel_span_scalar(dst: &mut [[u8; 4]], src: [u8; 4]) {
+    for pixel in dst {
+        *pixel = blend_pixel_scalar_one(*pixel, src);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn blend_pixel_span_sse41(dst: &mut [[u8; 4]], src: [u8; 4]) {
+    use std::arch::x86_64::*;
+
+    if dst.is_empty() {
+        return;
+    }
+
+    let src32 = u32::from_le_bytes(src);
+    let src64 = u64::from(src32) | (u64::from(src32) << 32);
+    let src8 = _mm_set1_epi64x(src64 as i64);
+    let inverse_alpha = (0xFF_i16).wrapping_sub(i16::from(src[3]));
+    let inverse_alpha16 = _mm_set1_epi16(inverse_alpha);
+    let round_bit = _mm_set1_epi16(0x0080);
+    let round_div = _mm_set1_epi16(0x0101);
+
+    let (pairs, tail) = dst.as_chunks_mut::<2>();
+    for pair in pairs {
+        let bytes: &mut [u8; 8] = pair
+            .as_flattened_mut()
+            .try_into()
+            .expect("two RGBA pixels are eight bytes");
+        let loaded = i64::from_le_bytes(*bytes);
+        let dst8 = _mm_cvtsi64_si128(loaded);
+        let dst16 = _mm_cvtepu8_epi16(dst8);
+        let scaled = _mm_mullo_epi16(dst16, inverse_alpha16);
+        let rounded = _mm_add_epi16(scaled, round_bit);
+        let divided = _mm_mulhi_epu16(rounded, round_div);
+        let packed = _mm_packus_epi16(divided, divided);
+        let blended = _mm_adds_epu8(packed, src8);
+        *bytes = (_mm_cvtsi128_si64(blended) as u64).to_le_bytes();
+    }
+
+    for pixel in tail {
+        *pixel = blend_pixel_scalar_one(*pixel, src);
+    }
+}
+
+#[inline]
+fn blend_pixel_scalar_one(dst: [u8; 4], src: [u8; 4]) -> [u8; 4] {
+    let mut blended = [0; 4];
+    let inverse_alpha = 255 - usize::from(src[3]);
+    for (index, output) in blended.iter_mut().enumerate() {
+        *output = src[index].saturating_add(
+            u8::try_from((usize::from(dst[index]) * inverse_alpha + 127) / 255).unwrap_or(u8::MAX),
+        );
+    }
+    blended
+}
+
+#[inline]
+fn blend_pixel_span(dst: &mut [[u8; 4]], src: [u8; 4]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("sse4.1") {
+        // SAFETY: the SSE4.1 feature was just detected on the current CPU.
+        unsafe { blend_pixel_span_sse41(dst, src) };
+        return;
+    }
+
+    blend_pixel_span_scalar(dst, src);
+}
 
 /// Hard cap on the total texture bytes (AGENTS.md: every cache has a hard bound).
 pub const MAX_TEXTURE_BYTES: usize = 128 * 1024 * 1024;
@@ -488,17 +564,16 @@ impl FrameBuffer {
         let sb = src_b * color.b() as f32 / 255.0;
         let sa = src_a * color.a() as f32 / 255.0;
         let round = |value: f32| value.round().clamp(0.0, 255.0) as u8;
+        let solid = [round(sr), round(sg), round(sb), round(sa)];
         for y in min_y..max_y {
             let row = (y * self.width + min_x) * 4;
             let end = (y * self.width + max_x) * 4;
             if sa == 255.0 {
                 for pixel in self.data[row..end].as_chunks_mut::<4>().0 {
-                    pixel.copy_from_slice(&[round(sr), round(sg), round(sb), round(sa)]);
+                    pixel.copy_from_slice(&solid);
                 }
             } else {
-                for o in (row..end).step_by(4) {
-                    self.blend_pixel(min_x + (o - row) / 4, y, sr, sg, sb, sa);
-                }
+                blend_pixel_span(self.data[row..end].as_chunks_mut::<4>().0, solid);
             }
         }
     }
@@ -722,49 +797,31 @@ impl FrameBuffer {
                     pixel.copy_from_slice(&solid);
                 }
             } else {
-                for offset in (row_start..row_end).step_by(4) {
-                    let dst_r = self.data[offset] as f32;
-                    let dst_g = self.data[offset + 1] as f32;
-                    let dst_b = self.data[offset + 2] as f32;
-                    let dst_a = self.data[offset + 3] as f32;
-                    let one_minus = 1.0 - sa / 255.0;
-                    self.data[offset] = (sr + dst_r * one_minus).round().clamp(0.0, 255.0) as u8;
-                    self.data[offset + 1] =
-                        (sg + dst_g * one_minus).round().clamp(0.0, 255.0) as u8;
-                    self.data[offset + 2] =
-                        (sb + dst_b * one_minus).round().clamp(0.0, 255.0) as u8;
-                    self.data[offset + 3] =
-                        (sa + dst_a * one_minus).round().clamp(0.0, 255.0) as u8;
-                }
+                blend_pixel_span(self.data[row_start..row_end].as_chunks_mut::<4>().0, solid);
             }
         }
         debug_assert!(area2 > 0.0);
     }
 
     #[inline]
-    fn blend_pixel(&mut self, x: usize, y: usize, sr: f32, sg: f32, sb: f32, sa: f32) {
-        let o = (y * self.width + x) * 4;
-        let dst_r = self.data[o] as f32;
-        let dst_g = self.data[o + 1] as f32;
-        let dst_b = self.data[o + 2] as f32;
-        let dst_a = self.data[o + 3] as f32;
-        // Premultiplied SrcOver (egui 0.36 / ecolor 0.36 store Color32
-        // premultiplied; matches eframe/GL on an opaque window).
-        let one_minus = 1.0 - sa / 255.0;
-        self.data[o] = (sr + dst_r * one_minus).round().clamp(0.0, 255.0) as u8;
-        self.data[o + 1] = (sg + dst_g * one_minus).round().clamp(0.0, 255.0) as u8;
-        self.data[o + 2] = (sb + dst_b * one_minus).round().clamp(0.0, 255.0) as u8;
-        self.data[o + 3] = (sa + dst_a * one_minus).round().clamp(0.0, 255.0) as u8;
-    }
-
-    #[inline]
     fn blend_pixel_u8(&mut self, x: usize, y: usize, src: [u8; 4]) {
         let o = (y * self.width + x) * 4;
         let inverse_alpha = 255 - usize::from(src[3]);
-        self.data[o] = src[0] + ((self.data[o] as usize * inverse_alpha + 127) / 255) as u8;
-        self.data[o + 1] = src[1] + ((self.data[o + 1] as usize * inverse_alpha + 127) / 255) as u8;
-        self.data[o + 2] = src[2] + ((self.data[o + 2] as usize * inverse_alpha + 127) / 255) as u8;
-        self.data[o + 3] = src[3] + ((self.data[o + 3] as usize * inverse_alpha + 127) / 255) as u8;
+        self.data[o] = src[0].saturating_add(
+            u8::try_from((self.data[o] as usize * inverse_alpha + 127) / 255).unwrap_or(u8::MAX),
+        );
+        self.data[o + 1] = src[1].saturating_add(
+            u8::try_from((self.data[o + 1] as usize * inverse_alpha + 127) / 255)
+                .unwrap_or(u8::MAX),
+        );
+        self.data[o + 2] = src[2].saturating_add(
+            u8::try_from((self.data[o + 2] as usize * inverse_alpha + 127) / 255)
+                .unwrap_or(u8::MAX),
+        );
+        self.data[o + 3] = src[3].saturating_add(
+            u8::try_from((self.data[o + 3] as usize * inverse_alpha + 127) / 255)
+                .unwrap_or(u8::MAX),
+        );
     }
 
     /// Converts to the `u32` layout softbuffer's Win32 backend expects:
@@ -1187,6 +1244,58 @@ mod tests {
             buf.data[o + 2],
             buf.data[o + 3],
         ]
+    }
+
+    fn deterministic_pixels(count: usize) -> Vec<[u8; 4]> {
+        let mut state = 0x1234_5678_9abc_def0_u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 32) as u8
+        };
+        (0..count)
+            .map(|_| [next(), next(), next(), next()])
+            .collect()
+    }
+
+    #[test]
+    fn scalar_blend_matches_premultiplied_srcover() {
+        let src: [u8; 4] = [80, 120, 200, 96];
+        let expected: Vec<[u8; 4]> = deterministic_pixels(12)
+            .into_iter()
+            .map(|dst| {
+                let mut result = [0; 4];
+                let inverse_alpha = 255 - usize::from(src[3]);
+                for (index, output) in result.iter_mut().enumerate() {
+                    *output = src[index].saturating_add(
+                        u8::try_from((usize::from(dst[index]) * inverse_alpha + 127) / 255)
+                            .unwrap_or(u8::MAX),
+                    );
+                }
+                result
+            })
+            .collect();
+
+        let mut actual = deterministic_pixels(12);
+        blend_pixel_span_scalar(&mut actual, src);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn simd_blend_matches_scalar_for_span_and_tail() {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("sse4.1") {
+            let src = [255, 16, 128, 1];
+            for count in [0, 1, 2, 3, 8, 9, 64, 65] {
+                let mut expected = deterministic_pixels(count);
+                blend_pixel_span_scalar(&mut expected, src);
+                let mut actual = deterministic_pixels(count);
+                // SAFETY: SSE4.1 was detected on the current CPU above.
+                unsafe { blend_pixel_span_sse41(&mut actual, src) };
+                assert_eq!(actual, expected, "pixel count {count}");
+            }
+        }
     }
 
     #[test]
