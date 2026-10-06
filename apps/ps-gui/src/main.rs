@@ -10349,7 +10349,8 @@ impl App {
         let ctx = ui.ctx().clone();
         self.close_drawer_if_os_requested();
         if self.error_line.is_some() {
-            self.aux_windows.open(AuxWindowId::Error, None);
+            self.aux_windows
+                .open(AuxWindowId::Error, self.default_drawer_position());
         } else {
             self.aux_windows.close(AuxWindowId::Error);
         }

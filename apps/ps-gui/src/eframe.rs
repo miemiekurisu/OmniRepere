@@ -1353,10 +1353,15 @@ impl<'app> Running<'app> {
             self.integration.post_rendering(&window);
         }
 
-        // Create/update deferred viewports (the Settings window) and apply
-        // their commands.
+        // Create/update root and deferred viewports (the Settings window)
+        // and apply their commands. Immediate viewports are owned and painted
+        // by ImmediateHost during the root pass; registering them here too
+        // would create a second native window behind the same viewport id.
         let viewport_output = full_output.viewport_output;
         for (id, output) in viewport_output.iter() {
+            if output.class == ViewportClass::Immediate {
+                continue;
+            }
             let ids = ViewportIdPair::from_self_and_parent(*id, output.parent);
             let viewport = initialize_or_update_viewport(
                 &mut self.viewports,
@@ -1367,7 +1372,10 @@ impl<'app> Running<'app> {
             );
             viewport.process_commands(&self.integration.egui_ctx, output.commands.clone());
         }
-        let active: Vec<ViewportId> = viewport_output.keys().copied().collect();
+        let active: Vec<ViewportId> = viewport_output
+            .iter()
+            .filter_map(|(id, output)| (output.class != ViewportClass::Immediate).then_some(*id))
+            .collect();
         self.viewports.retain(|id, _| active.contains(id));
         self.viewport_from_window
             .retain(|_, id| active.contains(id));
