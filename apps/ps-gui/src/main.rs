@@ -2777,6 +2777,10 @@ impl App {
         if !smoke_mode && !app.settings.onboarding_done {
             app.aux_windows.open(AuxWindowId::Onboarding, None);
         }
+        if std::env::var_os("PS_GUI_DIAGNOSTIC_ERROR").as_deref() == Some(std::ffi::OsStr::new("1"))
+        {
+            app.error_line = Some("后台窗口诊断".to_owned());
+        }
         app.refresh_network();
         app
     }

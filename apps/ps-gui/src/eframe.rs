@@ -20,7 +20,6 @@ pub use egui;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::collections::HashSet;
 #[cfg(not(windows))]
 use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
@@ -339,6 +338,14 @@ impl Presenter {
     fn new(window: &Arc<Window>, _display: &DisplayContext) -> Option<Self> {
         let hwnd = hwnd_of(window)?;
         crate::painter::install(hwnd);
+        if trace_enabled() {
+            eprintln!(
+                "ps-gui trace: presenter new hwnd={hwnd:#x} id={:?} \
+                 backtrace={:?}",
+                window.id(),
+                std::backtrace::Backtrace::force_capture()
+            );
+        }
         Some(Self { hwnd })
     }
 
@@ -480,7 +487,14 @@ impl Viewport {
         if self.window.is_some() {
             return;
         }
-        let window = match egui_winit::create_window(egui_ctx, event_loop, &self.builder) {
+        // egui-winit treats `ViewportBuilder::position` as logical points and
+        // multiplies it by the initial monitor's scale factor. Our positions are
+        // global virtual-desktop pixels, so the builder must not carry them into
+        // `create_window`; otherwise mixed-DPI monitors place the window before
+        // its first paint/input pass sees the intended monitor.
+        let mut builder = self.builder.clone();
+        let initial_position = builder.position.take();
+        let window = match egui_winit::create_window(egui_ctx, event_loop, &builder) {
             Ok(window) => window,
             Err(err) => {
                 eprintln!(
@@ -492,6 +506,15 @@ impl Viewport {
         };
         windows_id.insert(window.id(), self.ids.this);
         let window = Arc::new(window);
+        if let Some(position) = initial_position
+            && position.x.is_finite()
+            && position.y.is_finite()
+        {
+            window.set_outer_position(PhysicalPosition::new(
+                position.x.round() as i32,
+                position.y.round() as i32,
+            ));
+        }
 
         let presenter = Presenter::new(&window, display);
 
@@ -630,7 +653,9 @@ impl Integration {
 
     /// Show the window after the first frame has been painted (white-flash fix).
     fn post_rendering(&mut self, window: &Window) {
-        if std::mem::take(&mut self.is_first_frame) {
+        let diagnostic_hidden = std::env::var_os("PS_GUI_DIAGNOSTIC_HIDDEN").as_deref()
+            == Some(std::ffi::OsStr::new("1"));
+        if std::mem::take(&mut self.is_first_frame) && !diagnostic_hidden {
             window.set_visible(true);
         }
     }
@@ -833,7 +858,6 @@ struct Running<'app> {
 struct ImmediateHost {
     viewports: HashMap<ViewportId, Viewport>,
     viewport_from_window: HashMap<WindowId, ViewportId>,
-    positioned_viewports: HashSet<ViewportId>,
     display: DisplayContext,
     textures: TextureStore,
     beginning: Instant,
@@ -844,7 +868,6 @@ impl ImmediateHost {
         Ok(Self {
             viewports: HashMap::new(),
             viewport_from_window: HashMap::new(),
-            positioned_viewports: HashSet::new(),
             display: DisplayContext::new(event_loop)?,
             textures: TextureStore::new(),
             beginning,
@@ -853,6 +876,10 @@ impl ImmediateHost {
 
     fn owns_window(&self, window_id: WindowId) -> bool {
         self.viewport_from_window.contains_key(&window_id)
+    }
+
+    fn viewport_ids(&self) -> Vec<ViewportId> {
+        self.viewports.keys().copied().collect()
     }
 
     fn parent_viewport_id(&self, viewport_id: ViewportId) -> Option<ViewportId> {
@@ -882,25 +909,33 @@ impl ImmediateHost {
             viewport.initialize_window(event_loop, egui_ctx, &mut windows, display);
             windows.into_iter().next().map(|(window_id, _)| window_id)
         });
-        if initialized.is_none() {
+        let Some(initialized) = initialized else {
             return;
-        }
-        if let Some(window_id) = initialized.flatten() {
+        };
+        let created_window_id = initialized;
+        let window = self
+            .viewports
+            .get(&viewport_id)
+            .and_then(|vp| vp.window.clone());
+        let window_id = created_window_id.or_else(|| window.as_ref().map(|w| w.id()));
+        let presenter_ready = self
+            .viewports
+            .get(&viewport_id)
+            .is_some_and(|vp| vp.window.is_some() && vp.presenter.is_some());
+        trace!(
+            "ps-gui trace: immediate render id={viewport_id:?} window={window_id:?} \
+             created={created_window_id:?} presenter={presenter_ready} \
+             host_windows={} parent={:?}",
+            self.viewports.len(),
+            ids.parent
+        );
+        trace!(
+            "ps-gui trace: immediate initialized id={viewport_id:?} window={window_id:?} \
+             created={}",
+            created_window_id.is_some()
+        );
+        if let Some(window_id) = created_window_id {
             self.viewport_from_window.insert(window_id, viewport_id);
-        }
-        // Auxiliary UI can anchor dialogs to the search frame during this UI
-        // pass, so the active HWND must be current before egui runs.
-        if let Some(viewport) = self.viewports.get(&viewport_id)
-            && let (Some(position), Some(window)) =
-                (viewport.builder.position, viewport.window.as_ref())
-            && position.x.is_finite()
-            && position.y.is_finite()
-            && self.positioned_viewports.insert(viewport_id)
-        {
-            window.set_outer_position(PhysicalPosition::new(
-                position.x.round() as i32,
-                position.y.round() as i32,
-            ));
         }
         #[cfg(windows)]
         if let Some(viewport) = self.viewports.get(&viewport_id)
@@ -1071,7 +1106,6 @@ impl ImmediateHost {
     fn clear(&mut self) {
         self.viewports.clear();
         self.viewport_from_window.clear();
-        self.positioned_viewports.clear();
         self.textures = TextureStore::new();
     }
 }
@@ -1150,10 +1184,13 @@ impl<'app> Running<'app> {
     fn initialized_all_windows(&mut self, event_loop: &ActiveEventLoop) {
         let egui_ctx = &self.integration.egui_ctx;
         let display = &self.display;
+        let immediate_viewports = self.immediate_host.borrow().viewport_ids();
         for viewport in self.viewports.values_mut() {
             // Immediate viewports have a dedicated `ImmediateHost`; creating a
             // second window here would put two OS surfaces behind one viewport.
-            if viewport.class == ViewportClass::Immediate {
+            if viewport.class == ViewportClass::Immediate
+                || immediate_viewports.contains(&viewport.ids.this)
+            {
                 continue;
             }
             viewport.initialize_window(
@@ -1281,7 +1318,6 @@ impl<'app> Running<'app> {
             host.viewports.retain(|id, _| active.contains(id));
             host.viewport_from_window
                 .retain(|_, id| active.contains(id));
-            host.positioned_viewports.retain(|id| active.contains(id));
         }
 
         // Everything that needs the viewport's mutable state happens inside

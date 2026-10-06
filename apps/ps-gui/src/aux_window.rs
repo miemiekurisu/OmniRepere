@@ -129,7 +129,11 @@ impl WindowFrame {
             .with_title(self.id.title())
             .with_inner_size([self.id.size().x, self.id.size().y])
             .with_resizable(true)
-            .with_decorations(true);
+            .with_decorations(true)
+            .with_visible(
+                std::env::var_os("PS_GUI_DIAGNOSTIC_HIDDEN").as_deref()
+                    != Some(std::ffi::OsStr::new("1")),
+            );
         if let Some(position) = position {
             builder = builder.with_position([position.x, position.y]);
         }
