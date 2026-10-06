@@ -104,6 +104,12 @@ impl ThemeChoice {
             return None;
         }
         ctx.set_theme(choice.preference());
+        // Suppress egui's default dark focus ring (a dark outline around the
+        // search box when focused); our custom `search_field_focus_stroke`
+        // draws the intended highlight instead.
+        ctx.style_mut_of(wanted, |style| {
+            style.visuals.widgets.active.bg_stroke = egui::Stroke::NONE;
+        });
         ctx.request_repaint();
         Some(wanted)
     }

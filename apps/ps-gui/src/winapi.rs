@@ -3004,6 +3004,7 @@ fn launcher_floor_size_physical(scale: f32) -> (i32, i32) {
 /// every non-locked message through it (classic `CallWindowProcW` pattern).
 type WndProc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
 static OLD_PROC: OnceLock<WndProc> = OnceLock::new();
+static LAUNCHER_HWND: AtomicUsize = AtomicUsize::new(0);
 
 /// Installs a window-proc subclass on the root viewport that, while
 /// [`set_launcher_drag_locked`] is on, forces every non-client hit-test to
@@ -3015,6 +3016,7 @@ pub fn install_launcher_no_drag(hwnd: isize) {
     if hwnd == 0 {
         return;
     }
+    LAUNCHER_HWND.store(hwnd as usize, Ordering::Release);
     // SAFETY: GWLP_WNDPROC holds a pointer-sized window-proc address; isize
     // and fn-pointer are the same size, and the window keeps existing for the
     // whole app lifetime (the subclass is never removed).
@@ -5250,9 +5252,10 @@ pub fn os_summon_visible_window() -> bool {
 /// current window scale and therefore misplace mixed-DPI multi-monitor moves.
 #[cfg(windows)]
 pub fn place_launcher_at_physical(x: i32, y: i32) -> bool {
-    let Some(addr) = crate::hotkey::live_hwnd_addr() else {
+    let addr = LAUNCHER_HWND.load(Ordering::Acquire);
+    if addr == 0 {
         return false;
-    };
+    }
     let hwnd = addr as HWND;
     if unsafe { IsWindow(hwnd) } == 0 {
         return false;

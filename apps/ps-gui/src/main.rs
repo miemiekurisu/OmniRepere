@@ -633,23 +633,30 @@ impl DrawerWindow {
 impl App {
     fn set_overlay(&mut self, panel: OverlayPanel) {
         let opening = self.overlay_panel != Some(panel);
-        self.overlay_panel = if opening { Some(panel) } else { None };
         if opening {
-            if self.overlay_position.is_none() {
-                self.overlay_position = self.default_overlay_position();
+            self.overlay_panel = Some(panel);
+            self.overlay_position = self.default_overlay_position();
+            let runtime = Arc::new(ViewportRuntimeSlot::default());
+            if let Ok(mut slot) = runtime.runtime.lock() {
+                slot.position = self.overlay_position.map(egui::Pos2::to_vec2);
             }
+            self.overlay_runtime = Some(runtime);
             match panel {
                 OverlayPanel::Sources => self.refresh_network(),
                 OverlayPanel::Collections => self.refresh_collections(),
                 OverlayPanel::Schedules => self.refresh_schedules(),
                 OverlayPanel::MetaFilter | OverlayPanel::QueryBuilder => {}
             }
+        } else {
+            self.overlay_panel = None;
+            self.overlay_runtime = None;
         }
         self.egui_ctx.request_repaint();
     }
 
     fn close_overlay(&mut self) {
         if self.overlay_panel.take().is_some() {
+            self.overlay_runtime = None;
             self.egui_ctx.request_repaint();
         }
     }
@@ -2812,8 +2819,17 @@ impl App {
             menu_nav: menu::MenuNav::new(native_menu),
             menu_path: None,
             menu_name: None,
-            shell_menu: None,
-            shell_ops: None,
+            // Pre-warm ShellMenu: the STA thread + hidden host window setup
+            // is ~100-300 ms on first use; doing it at startup keeps the
+            // first system context menu fast.
+            shell_menu: if shellmenu::native_menu_supported() {
+                shellmenu::ShellMenu::new().ok()
+            } else {
+                None
+            },
+            // Pre-warm ShellOps: the thread spawn + COM init is ~50-200 ms on
+            // first use; doing it at startup keeps the first right-click snappy.
+            shell_ops: shell_ops::ShellOps::new().ok(),
 
             index_paused: false,
             verbs_probe: None,
@@ -7259,9 +7275,7 @@ impl App {
                 let origin = ui
                     .input(|i| i.viewport().inner_rect.map(|rect| rect.center()))
                     .unwrap_or(egui::Pos2::ZERO);
-                self.menu_pos = origin;
-                self.show_native_menu(&hit.path);
-                self.restore_after_menu();
+                self.open_menu_at(origin, Some(hit.path.clone()), Some(hit.name.clone()));
             }
             return;
         }
