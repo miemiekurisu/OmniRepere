@@ -149,11 +149,25 @@ pub struct CpuTexture {
     /// Premultiplied RGBA8.
     pub data: Vec<u8>,
     pub options: TextureOptions,
+    /// True only when every texel is premultiplied white/alpha (`R=G=B=A`).
+    /// egui's font atlas has this shape, so it can be sampled as a scalar
+    /// alpha mask instead of four independent colour channels.
+    pub is_alpha_mask: bool,
 }
 
 impl CpuTexture {
     fn bytes(&self) -> usize {
         self.width * self.height * 4
+    }
+
+    /// Recomputes the alpha-mask property after a whole or partial update.
+    fn update_alpha_mask(&mut self) {
+        self.is_alpha_mask = self
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|pixel| pixel[0] == pixel[1] && pixel[1] == pixel[2] && pixel[2] == pixel[3]);
     }
 
     /// Grows the buffer (zero-filled, transparent) to cover `(min_w, min_h)`.
@@ -211,6 +225,7 @@ impl Default for CpuTexture {
             height: 0,
             data: Vec::new(),
             options: TextureOptions::LINEAR,
+            is_alpha_mask: false,
         }
     }
 }
@@ -270,8 +285,10 @@ impl TextureStore {
                     height: h,
                     data: vec![0u8; bytes],
                     options: delta.options,
+                    is_alpha_mask: false,
                 };
                 tex.blit(0, 0, w, h, pixels);
+                tex.update_alpha_mask();
                 if let Some(old) = self.textures.insert(id, tex) {
                     self.live_bytes = self.live_bytes.saturating_sub(old.bytes());
                 }
@@ -287,6 +304,7 @@ impl TextureStore {
                         return;
                     }
                     tex.blit(x, y, w, h, pixels);
+                    tex.update_alpha_mask();
                     tex.bytes().saturating_sub(before)
                 };
                 // `ensure` grows the buffer, so the accounting has to follow it:
@@ -544,39 +562,70 @@ impl FrameBuffer {
         // Texture lookup mode.
         let bilinear = texture.options.magnification == TextureFilter::Linear;
 
+        // Edge functions are affine, so evaluate each row once and advance the
+        // normalized barycentrics with an added step per pixel. This is the
+        // same scanline ownership model used by the mature software backends;
+        // it removes the old per-pixel three-edge rejection scan, which
+        // dominates textured text/fill meshes.
+        let step_w0_x = (v1.pos.y - v2.pos.y) * inv_area;
+        let step_w1_x = (v2.pos.y - v0.pos.y) * inv_area;
+        let step_w2_x = (v0.pos.y - v1.pos.y) * inv_area;
+        let step_u_x = step_w0_x * v0.uv.x + step_w1_x * v1.uv.x + step_w2_x * v2.uv.x;
+        let step_v_x = step_w0_x * v0.uv.y + step_w1_x * v1.uv.y + step_w2_x * v2.uv.y;
+        let step_cr_x = step_w0_x * v0.color.r() as f32
+            + step_w1_x * v1.color.r() as f32
+            + step_w2_x * v2.color.r() as f32;
+        let step_cg_x = step_w0_x * v0.color.g() as f32
+            + step_w1_x * v1.color.g() as f32
+            + step_w2_x * v2.color.g() as f32;
+        let step_cb_x = step_w0_x * v0.color.b() as f32
+            + step_w1_x * v1.color.b() as f32
+            + step_w2_x * v2.color.b() as f32;
+        let step_ca_x = step_w0_x * v0.color.a() as f32
+            + step_w1_x * v1.color.a() as f32
+            + step_w2_x * v2.color.a() as f32;
+
         for y in y0..y1 {
             let py = y as f32 + 0.5;
-            for x in x0..x1 {
-                let px = x as f32 + 0.5;
-                let p = Pos2::new(px, py);
-                // Barycentric weights (CCW): all >= 0 inside.
-                let w0 = cross(v1.pos, v2.pos, p);
-                if w0 < 0.0 {
-                    continue;
-                }
-                let w1 = cross(v2.pos, v0.pos, p);
-                if w1 < 0.0 {
-                    continue;
-                }
-                let w2 = cross(v0.pos, v1.pos, p);
-                if w2 < 0.0 {
-                    continue;
-                }
-                let (w0, w1, w2) = (w0 * inv_area, w1 * inv_area, w2 * inv_area);
-                // Interpolate uv and color.
-                let u = w0 * v0.uv.x + w1 * v1.uv.x + w2 * v2.uv.x;
-                let v = w0 * v0.uv.y + w1 * v1.uv.y + w2 * v2.uv.y;
-                let cr =
-                    w0 * v0.color.r() as f32 + w1 * v1.color.r() as f32 + w2 * v2.color.r() as f32;
-                let cg =
-                    w0 * v0.color.g() as f32 + w1 * v1.color.g() as f32 + w2 * v2.color.g() as f32;
-                let cb =
-                    w0 * v0.color.b() as f32 + w1 * v1.color.b() as f32 + w2 * v2.color.b() as f32;
-                let ca =
-                    w0 * v0.color.a() as f32 + w1 * v1.color.a() as f32 + w2 * v2.color.a() as f32;
+            let base_x = x0 as f32 + 0.5;
+            let p = Pos2::new(base_x, py);
+            let w0 = cross(v1.pos, v2.pos, p);
+            let w1 = cross(v2.pos, v0.pos, p);
+            let w2 = cross(v0.pos, v1.pos, p);
+            let Some((start, end)) = triangle_row_span(
+                w0,
+                w1,
+                w2,
+                step_w0_x / inv_area,
+                step_w1_x / inv_area,
+                step_w2_x / inv_area,
+                x1 - x0,
+            ) else {
+                continue;
+            };
+            let left = x0 + start;
+            let right = x0 + end;
+            let first_x = left as f32 + 0.5;
+            let w0 = w0 * inv_area + step_w0_x * (first_x - base_x);
+            let w1 = w1 * inv_area + step_w1_x * (first_x - base_x);
+            let w2 = w2 * inv_area + step_w2_x * (first_x - base_x);
+            let mut u = w0 * v0.uv.x + w1 * v1.uv.x + w2 * v2.uv.x;
+            let mut v = w0 * v0.uv.y + w1 * v1.uv.y + w2 * v2.uv.y;
+            let mut cr =
+                w0 * v0.color.r() as f32 + w1 * v1.color.r() as f32 + w2 * v2.color.r() as f32;
+            let mut cg =
+                w0 * v0.color.g() as f32 + w1 * v1.color.g() as f32 + w2 * v2.color.g() as f32;
+            let mut cb =
+                w0 * v0.color.b() as f32 + w1 * v1.color.b() as f32 + w2 * v2.color.b() as f32;
+            let mut ca =
+                w0 * v0.color.a() as f32 + w1 * v1.color.a() as f32 + w2 * v2.color.a() as f32;
 
+            for x in left..right {
                 // Sample the texture (premultiplied RGBA, like egui's atlas).
-                let (tr, tg, tb, ta) = if bilinear {
+                let (tr, tg, tb, ta) = if texture.is_alpha_mask {
+                    let alpha = sample_bilinear_alpha(texture, u, v, tex_w, tex_h);
+                    (alpha, alpha, alpha, alpha)
+                } else if bilinear {
                     sample_bilinear(texture, u, v, tex_w, tex_h)
                 } else {
                     sample_nearest(texture, u, v, tex_w, tex_h)
@@ -588,7 +637,19 @@ impl FrameBuffer {
                 let sb = (tb * cb) / 255.0;
                 let sa = (ta * ca) / 255.0;
 
-                self.blend_pixel(x, y, sr, sg, sb, sa);
+                let src = [
+                    sr.round().clamp(0.0, 255.0) as u8,
+                    sg.round().clamp(0.0, 255.0) as u8,
+                    sb.round().clamp(0.0, 255.0) as u8,
+                    sa.round().clamp(0.0, 255.0) as u8,
+                ];
+                self.blend_pixel_u8(x, y, src);
+                u += step_u_x;
+                v += step_v_x;
+                cr += step_cr_x;
+                cg += step_cg_x;
+                cb += step_cb_x;
+                ca += step_ca_x;
             }
         }
     }
@@ -694,6 +755,16 @@ impl FrameBuffer {
         self.data[o + 1] = (sg + dst_g * one_minus).round().clamp(0.0, 255.0) as u8;
         self.data[o + 2] = (sb + dst_b * one_minus).round().clamp(0.0, 255.0) as u8;
         self.data[o + 3] = (sa + dst_a * one_minus).round().clamp(0.0, 255.0) as u8;
+    }
+
+    #[inline]
+    fn blend_pixel_u8(&mut self, x: usize, y: usize, src: [u8; 4]) {
+        let o = (y * self.width + x) * 4;
+        let inverse_alpha = 255 - usize::from(src[3]);
+        self.data[o] = src[0] + ((self.data[o] as usize * inverse_alpha + 127) / 255) as u8;
+        self.data[o + 1] = src[1] + ((self.data[o + 1] as usize * inverse_alpha + 127) / 255) as u8;
+        self.data[o + 2] = src[2] + ((self.data[o + 2] as usize * inverse_alpha + 127) / 255) as u8;
+        self.data[o + 3] = src[3] + ((self.data[o + 3] as usize * inverse_alpha + 127) / 255) as u8;
     }
 
     /// Converts to the `u32` layout softbuffer's Win32 backend expects:
@@ -1064,6 +1135,30 @@ fn sample_bilinear(
     (out[0], out[1], out[2], out[3])
 }
 
+/// Bilinear alpha sample for premultiplied white/alpha textures.
+///
+/// Sampling the scalar alpha and returning `alpha` for all four channels is
+/// mathematically identical to sampling the full RGBA texture when the stored
+/// texture satisfies `R=G=B=A`. The font atlas can therefore skip 12 of the 16
+/// channel interpolations without changing the output.
+fn sample_bilinear_alpha(texture: &CpuTexture, u: f32, v: f32, tex_w: usize, tex_h: usize) -> f32 {
+    let fx = (u * tex_w as f32 - 0.5).max(0.0);
+    let fy = (v * tex_h as f32 - 0.5).max(0.0);
+    let x0 = (fx.floor() as usize).min(tex_w - 1);
+    let y0 = (fy.floor() as usize).min(tex_h - 1);
+    let x1 = (x0 + 1).min(tex_w - 1);
+    let y1 = (y0 + 1).min(tex_h - 1);
+    let wx = (fx - x0 as f32).clamp(0.0, 1.0);
+    let wy = (fy - y0 as f32).clamp(0.0, 1.0);
+    let a00 = texture.data[(y0 * tex_w + x0) * 4 + 3] as f32;
+    let a10 = texture.data[(y0 * tex_w + x1) * 4 + 3] as f32;
+    let a01 = texture.data[(y1 * tex_w + x0) * 4 + 3] as f32;
+    let a11 = texture.data[(y1 * tex_w + x1) * 4 + 3] as f32;
+    let top = a00 * (1.0 - wx) + a10 * wx;
+    let bottom = a01 * (1.0 - wx) + a11 * wx;
+    top * (1.0 - wy) + bottom * wy
+}
+
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -1307,6 +1402,97 @@ mod tests {
             },
             rects: vec![Rect::EVERYTHING],
         }
+    }
+
+    #[test]
+    fn raster_benchmark_reports_smoke_baseline() {
+        const WIDTH: usize = 1280;
+        const HEIGHT: usize = 800;
+        const RUNS: usize = 21;
+
+        let image = ColorImage {
+            size: [64, 64],
+            source_size: egui::Vec2::new(64.0, 64.0),
+            pixels: vec![Color32::from_rgba_unmultiplied(64, 64, 64, 64); 64 * 64],
+        };
+        let mut store = TextureStore::default();
+        store.apply(delta_whole(
+            TextureId::Managed(0),
+            image,
+            TextureOptions::LINEAR,
+        ));
+
+        let mut mesh = Mesh {
+            texture_id: TextureId::Managed(0),
+            vertices: Vec::new(),
+            indices: Vec::new(),
+        };
+        const CELL: usize = 20;
+        for y in 0..(HEIGHT / CELL) {
+            for x in 0..(WIDTH / CELL) {
+                let left = (x * CELL) as f32;
+                let top = (y * CELL) as f32;
+                let right = left + CELL as f32;
+                let bottom = top + CELL as f32;
+                let uv_scale = 1.0 / 64.0;
+                let base = mesh.vertices.len() as u32;
+                mesh.vertices.extend([
+                    Vertex {
+                        pos: pos2(left, top),
+                        uv: pos2(0.0, 0.0),
+                        color: Color32::from_rgba_unmultiplied(255, 255, 255, 255),
+                    },
+                    Vertex {
+                        pos: pos2(right, top),
+                        uv: pos2(CELL as f32 * uv_scale, 0.0),
+                        color: Color32::from_rgba_unmultiplied(240, 240, 240, 255),
+                    },
+                    Vertex {
+                        pos: pos2(right, bottom),
+                        uv: pos2(CELL as f32 * uv_scale, CELL as f32 * uv_scale),
+                        color: Color32::from_rgba_unmultiplied(224, 224, 224, 255),
+                    },
+                    Vertex {
+                        pos: pos2(left, bottom),
+                        uv: pos2(0.0, CELL as f32 * uv_scale),
+                        color: Color32::from_rgba_unmultiplied(208, 208, 208, 255),
+                    },
+                ]);
+                mesh.indices.extend_from_slice(&[
+                    base,
+                    base + 1,
+                    base + 2,
+                    base,
+                    base + 2,
+                    base + 3,
+                ]);
+            }
+        }
+        let primitive = ClippedPrimitive {
+            clip_rect: Rect::from_min_size(Pos2::ZERO, egui::vec2(WIDTH as f32, HEIGHT as f32)),
+            primitive: Primitive::Mesh(mesh),
+        };
+        let primitives = [primitive];
+        let mut timings_ms = Vec::with_capacity(RUNS);
+
+        for _ in 0..RUNS {
+            let mut frame = FrameBuffer::new(WIDTH, HEIGHT).unwrap();
+            frame.clear(Color32::from_rgba_premultiplied(27, 27, 27, 255));
+            let started = std::time::Instant::now();
+            frame.draw_primitives(&primitives, &store);
+            std::hint::black_box(&frame.data);
+            timings_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        timings_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let percentile = |index: usize| timings_ms[index.min(RUNS - 1)];
+        const TRIANGLES: usize = (WIDTH / CELL) * (HEIGHT / CELL) * 2;
+        eprintln!(
+            "raster benchmark: full-frame p50={:.3}ms p95={:.3}ms max={:.3}ms triangles={}",
+            percentile(RUNS / 2),
+            percentile((RUNS * 95).div_ceil(100) - 1),
+            timings_ms[RUNS - 1],
+            TRIANGLES,
+        );
     }
 
     #[test]
@@ -1749,6 +1935,7 @@ mod tests {
             // the atlas is empty, so any extrapolation shows up immediately.
             data: vec![255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             options: TextureOptions::LINEAR,
+            is_alpha_mask: false,
         };
         assert_eq!(
             sample_bilinear(&tex, 0.0, 0.0, 2, 2),
@@ -1836,6 +2023,7 @@ mod tests {
                 height: 2,
                 data: vec![255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
                 options: TextureOptions::LINEAR,
+                is_alpha_mask: false,
             },
         );
         let blue = Color32::from_rgb(0, 92, 128);
