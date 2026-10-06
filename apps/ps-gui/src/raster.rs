@@ -74,6 +74,57 @@ unsafe fn blend_pixel_span_sse41(dst: &mut [[u8; 4]], src: [u8; 4]) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn blend_pixel_span_avx2(dst: &mut [[u8; 4]], src: [u8; 4]) {
+    use std::arch::x86_64::*;
+
+    if dst.is_empty() {
+        return;
+    }
+
+    let src32 = u32::from_le_bytes(src);
+    let src8 = _mm_set1_epi32(src32 as i32);
+    let inverse_alpha = (0xFF_i16).wrapping_sub(i16::from(src[3]));
+    let inverse_alpha16 = _mm256_set1_epi16(inverse_alpha);
+    let round_bit = _mm256_set1_epi16(0x0080);
+    let round_div = _mm256_set1_epi16(0x0101);
+
+    let (quads, tail) = dst.as_chunks_mut::<4>();
+    for quad in quads {
+        let bytes: &mut [u8; 16] = quad
+            .as_flattened_mut()
+            .try_into()
+            .expect("four RGBA pixels are sixteen bytes");
+        let loaded: [u32; 4] = std::array::from_fn(|index| {
+            u32::from_le_bytes(bytes[index * 4..index * 4 + 4].try_into().unwrap())
+        });
+        let dst8 = _mm_setr_epi32(
+            loaded[0] as i32,
+            loaded[1] as i32,
+            loaded[2] as i32,
+            loaded[3] as i32,
+        );
+        let dst16 = _mm256_cvtepu8_epi16(dst8);
+        let scaled = _mm256_mullo_epi16(dst16, inverse_alpha16);
+        let rounded = _mm256_add_epi16(scaled, round_bit);
+        let divided = _mm256_mulhi_epu16(rounded, round_div);
+        let low16 = _mm256_castsi256_si128(divided);
+        let high16 = _mm256_extracti128_si256(divided, 1);
+        let packed = _mm_packus_epi16(low16, high16);
+        let blended = _mm_adds_epu8(packed, src8);
+        let low64 = _mm_cvtsi128_si64(blended) as u64;
+        let high128 = _mm_unpackhi_epi64(blended, _mm_setzero_si128());
+        let high64 = _mm_cvtsi128_si64(high128) as u64;
+        bytes[..8].copy_from_slice(&low64.to_le_bytes());
+        bytes[8..].copy_from_slice(&high64.to_le_bytes());
+    }
+
+    for pixel in tail {
+        *pixel = blend_pixel_scalar_one(*pixel, src);
+    }
+}
+
 #[inline]
 fn blend_pixel_scalar_one(dst: [u8; 4], src: [u8; 4]) -> [u8; 4] {
     let mut blended = [0; 4];
@@ -88,6 +139,13 @@ fn blend_pixel_scalar_one(dst: [u8; 4], src: [u8; 4]) -> [u8; 4] {
 
 #[inline]
 fn blend_pixel_span(dst: &mut [[u8; 4]], src: [u8; 4]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the AVX2 feature was just detected on the current CPU.
+        unsafe { blend_pixel_span_avx2(dst, src) };
+        return;
+    }
+
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("sse4.1") {
         // SAFETY: the SSE4.1 feature was just detected on the current CPU.
@@ -1284,6 +1342,19 @@ mod tests {
 
     #[test]
     fn simd_blend_matches_scalar_for_span_and_tail() {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            let src: [u8; 4] = [255, 16, 128, 1];
+            for count in [0, 1, 3, 4, 5, 8, 12, 64, 65] {
+                let mut expected = deterministic_pixels(count);
+                blend_pixel_span_scalar(&mut expected, src);
+                let mut actual = deterministic_pixels(count);
+                // SAFETY: AVX2 was detected on the current CPU above.
+                unsafe { blend_pixel_span_avx2(&mut actual, src) };
+                assert_eq!(actual, expected, "AVX2 pixel count {count}");
+            }
+        }
+
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("sse4.1") {
             let src = [255, 16, 128, 1];
