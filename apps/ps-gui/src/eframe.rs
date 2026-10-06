@@ -741,6 +741,30 @@ fn client_pixels(_window: &Window) -> Option<(u32, u32)> {
     None
 }
 
+/// Replace egui-winit's cached window size with the live Win32 client size.
+///
+/// Mixed-DPI monitors can leave `Window::inner_size()` stale while the launcher
+/// is shown on another monitor. egui then lays out the old width while GDI
+/// presents the real width, producing an unpainted right-hand band.
+#[cfg(windows)]
+fn normalize_screen_rect(window: &Window, egui_ctx: &Context, raw_input: &mut egui::RawInput) {
+    let Some((width, height)) = client_pixels(window) else {
+        return;
+    };
+    let inner = window.inner_size();
+    if (width, height) == (inner.width, inner.height) {
+        return;
+    }
+    let pixels_per_point = egui_winit::pixels_per_point(egui_ctx, window).max(0.1);
+    raw_input.screen_rect = Some(egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::vec2(
+            width as f32 / pixels_per_point,
+            height as f32 / pixels_per_point,
+        ),
+    ));
+}
+
 /// The live Win32 cursor translated into this window's client pixels.
 ///
 /// Winit's `CursorMoved` can be stale after mixed-DPI repositioning because
@@ -865,7 +889,7 @@ struct ImmediateHost {
     viewports: HashMap<ViewportId, Viewport>,
     viewport_from_window: HashMap<WindowId, ViewportId>,
     display: DisplayContext,
-    textures: TextureStore,
+    immediate_textures: HashMap<ViewportId, TextureStore>,
     beginning: Instant,
 }
 
@@ -875,7 +899,7 @@ impl ImmediateHost {
             viewports: HashMap::new(),
             viewport_from_window: HashMap::new(),
             display: DisplayContext::new(event_loop)?,
-            textures: TextureStore::new(),
+            immediate_textures: HashMap::new(),
             beginning,
         })
     }
@@ -954,31 +978,31 @@ impl ImmediateHost {
         let Some(input) = self.take_input(egui_ctx, viewport_id) else {
             return;
         };
-        let mut full_output = egui_ctx.run_ui(input, |ui| {
+        let viewport_egui_ctx = self
+            .viewports
+            .get(&viewport_id)
+            .and_then(|viewport| viewport.ui_context.clone())
+            .unwrap_or_else(|| egui_ctx.clone());
+        let mut full_output = viewport_egui_ctx.run_ui(input, |ui| {
             viewport_ui_cb(ui);
         });
 
         // The immediate pass owns this viewport's commands. Root and deferred
         // viewports remain owned by `Running`; processing them here would move
         // state while the root pass is still in progress.
-        let viewport_egui_ctx = self
-            .viewports
-            .get(&viewport_id)
-            .and_then(|viewport| viewport.ui_context.as_ref())
-            .cloned();
         if let Some(output) = full_output.viewport_output.remove(&viewport_id)
             && let Some(viewport) = self.viewports.get_mut(&viewport_id)
         {
-            viewport.process_commands(
-                viewport_egui_ctx.as_ref().unwrap_or(egui_ctx),
-                output.commands,
-            );
+            viewport.process_commands(&viewport_egui_ctx, output.commands);
         }
 
-        self.textures.apply(full_output.textures_delta);
+        self.immediate_textures
+            .entry(viewport_id)
+            .or_default()
+            .apply(full_output.textures_delta);
         let clipped_primitives =
-            egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
-        self.paint(egui_ctx, viewport_id, &clipped_primitives);
+            viewport_egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
+        self.paint(&viewport_egui_ctx, viewport_id, &clipped_primitives);
 
         let platform_output = full_output.platform_output;
         event_loop_context::with_current_event_loop(|event_loop| {
@@ -1009,6 +1033,7 @@ impl ImmediateHost {
         egui_winit::update_viewport_info(&mut viewport.info, viewport_egui_ctx, window, false);
         let egui_winit = viewport.egui_winit.as_mut()?;
         let mut raw_input = egui_winit.take_egui_input(window);
+        normalize_screen_rect(window, viewport_egui_ctx, &mut raw_input);
         raw_input.time = Some(self.beginning.elapsed().as_secs_f64());
         raw_input.viewports = self
             .viewports
@@ -1044,7 +1069,10 @@ impl ImmediateHost {
         }
         let inner = window.inner_size();
         let (cw, ch) = client_pixels(window).unwrap_or((inner.width, inner.height));
-        let (width, height) = (cw.max(inner.width), ch.max(inner.height));
+        #[cfg(windows)]
+        let (width, height) = (cw, ch);
+        #[cfg(not(windows))]
+        let (width, height) = (inner.width, inner.height);
         if width == 0 || height == 0 {
             return;
         }
@@ -1069,7 +1097,10 @@ impl ImmediateHost {
             return;
         };
         frame.clear_rect(egui::Rect::EVERYTHING, clear);
-        frame.draw_primitives_intersecting(primitives, &self.textures, egui::Rect::EVERYTHING);
+        let Some(textures) = self.immediate_textures.get(&viewport_id) else {
+            return;
+        };
+        frame.draw_primitives_intersecting(primitives, textures, egui::Rect::EVERYTHING);
         #[cfg(windows)]
         {
             let pad = crate::raster::xrgb_pixel(clear.r(), clear.g(), clear.b());
@@ -1122,7 +1153,7 @@ impl ImmediateHost {
     fn clear(&mut self) {
         self.viewports.clear();
         self.viewport_from_window.clear();
-        self.textures = TextureStore::new();
+        self.immediate_textures = HashMap::new();
     }
 }
 
@@ -1271,6 +1302,7 @@ impl<'app> Running<'app> {
                 return Ok(EventResult::Wait);
             };
             let mut raw_input = egui_winit.take_egui_input(&window);
+            normalize_screen_rect(&window, &self.integration.egui_ctx, &mut raw_input);
 
             #[cfg(windows)]
             if let Some(hwnd) = hwnd_of(&window) {
@@ -1485,14 +1517,14 @@ impl<'app> Running<'app> {
         // OS-driven resize leaves the cache behind until the next `WM_SIZE`,
         // while a size the app asked for itself (the content-driven launcher
         // height) is reported optimistically before the client area grows.
-        // softbuffer BitBlts exactly its own surface and then validates the
-        // whole client area, so any client pixel outside that rectangle keeps
-        // whatever the window DC held -- the black of a freshly allocated DIB,
-        // visible as a black band until an unrelated repaint covers it.
-        // Painting the union of the two sizes means that whichever one is the
-        // real client area is always fully covered.
+        // On Windows the client rectangle is the presentation surface. Using a
+        // mixed-DPI union can be wider than the real client and then presents a
+        // black pad on the right; `cover_client_growth` handles genuine growth.
         let (cw, ch) = client_pixels(window).unwrap_or((inner.width, inner.height));
-        let (width, height) = (cw.max(inner.width), ch.max(inner.height));
+        #[cfg(windows)]
+        let (width, height) = (cw, ch);
+        #[cfg(not(windows))]
+        let (width, height) = (inner.width, inner.height);
         if width == 0 || height == 0 {
             trace!("ps-gui trace: paint skipped, window client size {width}x{height}");
             return Ok(());
