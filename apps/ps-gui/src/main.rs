@@ -649,7 +649,13 @@ impl DrawerWindow {
                 runtime.close_requested.store(true, Ordering::Relaxed);
                 return;
             }
-            contents(ui);
+            let visuals = ui.visuals().clone();
+            let frame = egui::Frame::central_panel(&ui.style().clone())
+                .inner_margin(egui::Margin::ZERO)
+                .fill(visuals.panel_fill);
+            egui::CentralPanel::default()
+                .frame(frame)
+                .show(ui, |ui| contents(ui));
         });
         self.runtime.close_requested.swap(false, Ordering::Relaxed)
     }
@@ -11691,6 +11697,17 @@ impl App {
 impl eframe::App for App {
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
         launcher_clear_color(self.workspace, visuals).to_normalized_gamma_f32()
+    }
+
+    fn clear_color_for_viewport(
+        &self,
+        viewport_id: egui::ViewportId,
+        visuals: &egui::Visuals,
+    ) -> [f32; 4] {
+        if viewport_id == egui::ViewportId::ROOT {
+            return self.clear_color(visuals);
+        }
+        visuals.panel_fill.to_normalized_gamma_f32()
     }
 
     /// Feeds the WinAPI harness's synthetic pointer moves into the frame.

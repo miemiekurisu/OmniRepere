@@ -170,6 +170,17 @@ pub trait App {
         // translucent placeholder (that made the whole launcher read as black).
         visuals.panel_fill.to_normalized_gamma_f32()
     }
+
+    /// Per-viewport clear color. Auxiliary windows may have a different
+    /// opaque surface from the launcher's full-width search field.
+    fn clear_color_for_viewport(
+        &self,
+        viewport_id: ViewportId,
+        visuals: &egui::Visuals,
+    ) -> [f32; 4] {
+        _ = viewport_id;
+        self.clear_color(visuals)
+    }
 }
 
 /// Runs the app to completion on the calling thread.
@@ -981,8 +992,10 @@ impl<'app> Running<'app> {
                 tessellate_started.map_or(0.0, |started| started.elapsed().as_secs_f64() * 1000.0);
 
             let clear = {
-                let [r, g, b, _] =
-                    app.clear_color(&self.integration.egui_ctx.global_style().visuals);
+                let [r, g, b, _] = app.clear_color_for_viewport(
+                    viewport_id,
+                    &self.integration.egui_ctx.global_style().visuals,
+                );
                 let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
                 egui::Color32::from_rgba_unmultiplied(to_u8(r), to_u8(g), to_u8(b), 255)
             };
