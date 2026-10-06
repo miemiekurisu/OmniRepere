@@ -979,6 +979,10 @@ struct App {
     overlay_runtime: Option<Arc<ViewportRuntimeSlot>>,
     error_runtime: Arc<ViewportRuntimeSlot>,
     onboarding_runtime: Arc<ViewportRuntimeSlot>,
+    file_buffer_runtime: Arc<ViewportRuntimeSlot>,
+    action_runtime: Arc<ViewportRuntimeSlot>,
+    tag_runtime: Arc<ViewportRuntimeSlot>,
+    quick_look_runtime: Arc<ViewportRuntimeSlot>,
     /// Last requested drawer position; the viewport updates this while the
     /// user drags its native title bar.
     overlay_position: Option<egui::Pos2>,
@@ -2692,6 +2696,10 @@ impl App {
             overlay_runtime: None,
             error_runtime: Arc::new(ViewportRuntimeSlot::default()),
             onboarding_runtime: Arc::new(ViewportRuntimeSlot::default()),
+            file_buffer_runtime: Arc::new(ViewportRuntimeSlot::default()),
+            action_runtime: Arc::new(ViewportRuntimeSlot::default()),
+            tag_runtime: Arc::new(ViewportRuntimeSlot::default()),
+            quick_look_runtime: Arc::new(ViewportRuntimeSlot::default()),
             overlay_position: None,
             filter_size_min_mb: String::new(),
             filter_size_max_mb: String::new(),
@@ -4921,49 +4929,53 @@ impl App {
         let mut add_tag = false;
         let mut remove_tag = false;
         let mut close = false;
-        egui::Window::new("标签")
-            .id(egui::Id::new("file-tag"))
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .show(ctx, |ui| {
-                ui.label(egui::RichText::new(&hit.name).strong());
-                let tags = self
-                    .file_buffer
-                    .tags_for_object(hit.object_id)
-                    .unwrap_or(&[])
-                    .join("  ");
-                if tags.is_empty() {
-                    ui.label(
-                        egui::RichText::new("暂无标签")
-                            .size(11.0)
-                            .color(ui.visuals().weak_text_color()),
-                    );
-                } else {
-                    ui.label(tags);
-                }
-                let mut draft = self.tag_prompt_draft.clone();
-                let response = ui.add(
-                    egui::TextEdit::singleline(&mut draft)
-                        .hint_text("输入标签…")
-                        .desired_width(260.0)
-                        .char_limit(file_buffer::MAX_TAG_CHARS),
+        let window = DrawerWindow::new(
+            "file-tag-viewport",
+            "标签",
+            egui::vec2(340.0, 220.0),
+            self.tag_runtime.clone(),
+        );
+        let closed = window.show(ctx, |ui| {
+            ui.label(egui::RichText::new(&hit.name).strong());
+            let tags = self
+                .file_buffer
+                .tags_for_object(hit.object_id)
+                .unwrap_or(&[])
+                .join("  ");
+            if tags.is_empty() {
+                ui.label(
+                    egui::RichText::new("暂无标签")
+                        .size(11.0)
+                        .color(ui.visuals().weak_text_color()),
                 );
-                if draft != self.tag_prompt_draft {
-                    self.tag_prompt_draft = draft;
-                }
-                response.request_focus();
-                if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
-                {
-                    add_tag = true;
-                }
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    add_tag |= ui.button("添加").clicked();
-                    remove_tag |= ui.button("移除").clicked();
-                    close |= ui.button("关闭").clicked();
-                });
+            } else {
+                ui.label(tags);
+            }
+            let mut draft = self.tag_prompt_draft.clone();
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut draft)
+                    .hint_text("输入标签…")
+                    .desired_width(260.0)
+                    .char_limit(file_buffer::MAX_TAG_CHARS),
+            );
+            if draft != self.tag_prompt_draft {
+                self.tag_prompt_draft = draft;
+            }
+            response.request_focus();
+            if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+                add_tag = true;
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                add_tag |= ui.button("添加").clicked();
+                remove_tag |= ui.button("移除").clicked();
+                close |= ui.button("关闭").clicked();
             });
+        });
+        if closed {
+            self.tag_prompt = false;
+            self.tag_prompt_draft.clear();
+        }
         if close {
             self.tag_prompt = false;
             self.tag_prompt_draft.clear();
@@ -5016,162 +5028,163 @@ impl App {
         let mut drag_all = false;
         let mut selected_collection = self.file_collection_pick;
         let mut tag_draft = self.file_buffer_tag.clone();
-        egui::Window::new("文件缓冲 / File Buffer")
-            .id(egui::Id::new("file-buffer"))
-            .collapsible(false)
-            .resizable(true)
-            .default_size([520.0, 420.0])
-            .show(ctx, |ui| {
-                if self.file_buffer.is_empty() {
-                    ui.label("缓冲为空；在结果上选择“加入 / 移除缓冲”");
-                } else {
-                    ui.horizontal(|ui| {
-                        if ui.button("打开全部").clicked() {
-                            open_all = true;
-                        }
-                        if ui.button("显示位置").clicked() {
-                            reveal_all = true;
-                        }
-                        if ui.button("复制路径").clicked() {
-                            copy_paths = true;
-                        }
-                        if ui.button("复制名称").clicked() {
-                            copy_names = true;
-                        }
-                        #[cfg(windows)]
-                        if ui.button("复制文件").clicked() {
-                            copy_files = true;
-                        }
-                        if ui.button("导出列表").clicked() {
-                            export_items = true;
-                        }
-                        if ui.button("清空").clicked() {
-                            self.file_buffer.clear();
-                            self.persist_file_buffer();
-                            self.status_text = "文件缓冲已清空".to_owned();
-                        }
-                    });
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.label("批量标签");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut tag_draft)
-                                .desired_width(180.0)
-                                .hint_text("最多 24 个字符"),
-                        );
-                        if ui
-                            .add_enabled(!tag_draft.trim().is_empty(), egui::Button::new("添加"))
-                            .clicked()
-                        {
-                            add_tag = true;
-                        }
-                        if ui
-                            .add_enabled(!tag_draft.trim().is_empty(), egui::Button::new("移除"))
-                            .clicked()
-                        {
-                            remove_tag = true;
-                        }
-                        if ui.button("清除全部标签").clicked() {
-                            clear_buffer_tags = true;
-                        }
-                    });
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        egui::ComboBox::from_id_salt("file-buffer-collection")
-                            .selected_text(
-                                self.collections
-                                    .iter()
-                                    .find(|collection| Some(collection.id) == selected_collection)
-                                    .map(|collection| collection.title.clone())
-                                    .unwrap_or_else(|| "选择收藏".to_owned()),
-                            )
-                            .show_ui(ui, |ui| {
-                                for collection in &self.collections {
-                                    ui.selectable_value(
-                                        &mut selected_collection,
-                                        Some(collection.id),
-                                        &collection.title,
-                                    );
-                                }
-                            });
-                        if ui
-                            .add_enabled(
-                                selected_collection.is_some(),
-                                egui::Button::new("加入收藏"),
-                            )
-                            .clicked()
-                        {
-                            add_to_collection = true;
-                        }
-                    });
-                    ui.add_space(6.0);
-                    #[cfg(windows)]
-                    {
-                        let drag_all_response = ui.add(
-                            egui::Label::new(
-                                egui::RichText::new("⠿ 拖出全部")
-                                    .size(12.0)
-                                    .color(ui.visuals().weak_text_color()),
-                            )
-                            .sense(egui::Sense::drag()),
-                        );
-                        let drag_all_started = drag_all_response.drag_started();
-                        drag_all_response.on_hover_text("按住拖到资源管理器或其他应用");
-                        if drag_all_started {
-                            drag_all = true;
-                        }
+        let window = DrawerWindow::new(
+            "file-buffer-viewport",
+            "文件缓冲",
+            egui::vec2(520.0, 420.0),
+            self.file_buffer_runtime.clone(),
+        );
+        let closed = window.show(ctx, |ui| {
+            if self.file_buffer.is_empty() {
+                ui.label("缓冲为空；在结果上选择“加入 / 移除缓冲”");
+            } else {
+                ui.horizontal(|ui| {
+                    if ui.button("打开全部").clicked() {
+                        open_all = true;
                     }
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            let items: Vec<_> = self.file_buffer.items().iter().cloned().collect();
-                            for item in &items {
-                                ui.horizontal(|ui| {
-                                    let drag_response = ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new("⠿")
-                                                .size(11.0)
-                                                .color(ui.visuals().weak_text_color()),
-                                        )
-                                        .sense(egui::Sense::drag()),
-                                    );
-                                    let row_drag_started = drag_response.drag_started();
-                                    drag_response.on_hover_text("拖动可拖出该文件");
-                                    #[cfg(windows)]
-                                    if row_drag_started {
-                                        self.drag_out_paths(ui, &[PathBuf::from(&item.path)]);
-                                    }
-                                    ui.label(egui::RichText::new(&item.name).strong().size(12.0));
-                                    for tag in &item.tags {
-                                        ui.label(
-                                            egui::RichText::new(format!("#{tag}"))
-                                                .size(10.0)
-                                                .color(ui.visuals().weak_text_color()),
-                                        );
-                                    }
-                                    ui.label(
-                                        egui::RichText::new(&item.path)
-                                            .size(11.0)
-                                            .color(ui.visuals().weak_text_color()),
-                                    );
-                                    if ui.small_button("移除").clicked() {
-                                        remove_id = Some(item.object_id);
-                                    }
-                                });
+                    if ui.button("显示位置").clicked() {
+                        reveal_all = true;
+                    }
+                    if ui.button("复制路径").clicked() {
+                        copy_paths = true;
+                    }
+                    if ui.button("复制名称").clicked() {
+                        copy_names = true;
+                    }
+                    #[cfg(windows)]
+                    if ui.button("复制文件").clicked() {
+                        copy_files = true;
+                    }
+                    if ui.button("导出列表").clicked() {
+                        export_items = true;
+                    }
+                    if ui.button("清空").clicked() {
+                        self.file_buffer.clear();
+                        self.persist_file_buffer();
+                        self.status_text = "文件缓冲已清空".to_owned();
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("批量标签");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut tag_draft)
+                            .desired_width(180.0)
+                            .hint_text("最多 24 个字符"),
+                    );
+                    if ui
+                        .add_enabled(!tag_draft.trim().is_empty(), egui::Button::new("添加"))
+                        .clicked()
+                    {
+                        add_tag = true;
+                    }
+                    if ui
+                        .add_enabled(!tag_draft.trim().is_empty(), egui::Button::new("移除"))
+                        .clicked()
+                    {
+                        remove_tag = true;
+                    }
+                    if ui.button("清除全部标签").clicked() {
+                        clear_buffer_tags = true;
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("file-buffer-collection")
+                        .selected_text(
+                            self.collections
+                                .iter()
+                                .find(|collection| Some(collection.id) == selected_collection)
+                                .map(|collection| collection.title.clone())
+                                .unwrap_or_else(|| "选择收藏".to_owned()),
+                        )
+                        .show_ui(ui, |ui| {
+                            for collection in &self.collections {
+                                ui.selectable_value(
+                                    &mut selected_collection,
+                                    Some(collection.id),
+                                    &collection.title,
+                                );
                             }
                         });
-                    #[cfg(windows)]
-                    if drag_all {
-                        let paths: Vec<PathBuf> = self
-                            .file_buffer
-                            .paths()
-                            .into_iter()
-                            .map(PathBuf::from)
-                            .collect();
-                        self.drag_out_paths(ui, &paths);
+                    if ui
+                        .add_enabled(selected_collection.is_some(), egui::Button::new("加入收藏"))
+                        .clicked()
+                    {
+                        add_to_collection = true;
+                    }
+                });
+                ui.add_space(6.0);
+                #[cfg(windows)]
+                {
+                    let drag_all_response = ui.add(
+                        egui::Label::new(
+                            egui::RichText::new("⠿ 拖出全部")
+                                .size(12.0)
+                                .color(ui.visuals().weak_text_color()),
+                        )
+                        .sense(egui::Sense::drag()),
+                    );
+                    let drag_all_started = drag_all_response.drag_started();
+                    drag_all_response.on_hover_text("按住拖到资源管理器或其他应用");
+                    if drag_all_started {
+                        drag_all = true;
                     }
                 }
-            });
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let items: Vec<_> = self.file_buffer.items().iter().cloned().collect();
+                        for item in &items {
+                            ui.horizontal(|ui| {
+                                let drag_response = ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new("⠿")
+                                            .size(11.0)
+                                            .color(ui.visuals().weak_text_color()),
+                                    )
+                                    .sense(egui::Sense::drag()),
+                                );
+                                let row_drag_started = drag_response.drag_started();
+                                drag_response.on_hover_text("拖动可拖出该文件");
+                                #[cfg(windows)]
+                                if row_drag_started {
+                                    self.drag_out_paths(ui, &[PathBuf::from(&item.path)]);
+                                }
+                                ui.label(egui::RichText::new(&item.name).strong().size(12.0));
+                                for tag in &item.tags {
+                                    ui.label(
+                                        egui::RichText::new(format!("#{tag}"))
+                                            .size(10.0)
+                                            .color(ui.visuals().weak_text_color()),
+                                    );
+                                }
+                                ui.label(
+                                    egui::RichText::new(&item.path)
+                                        .size(11.0)
+                                        .color(ui.visuals().weak_text_color()),
+                                );
+                                if ui.small_button("移除").clicked() {
+                                    remove_id = Some(item.object_id);
+                                }
+                            });
+                        }
+                    });
+                #[cfg(windows)]
+                if drag_all {
+                    let paths: Vec<PathBuf> = self
+                        .file_buffer
+                        .paths()
+                        .into_iter()
+                        .map(PathBuf::from)
+                        .collect();
+                    self.drag_out_paths(ui, &paths);
+                }
+            }
+        });
+        if closed {
+            self.file_buffer_open = false;
+        }
         self.file_buffer_tag = tag_draft;
         if let Some(object_id) = remove_id {
             self.file_buffer.remove(object_id);
@@ -11427,14 +11440,7 @@ impl App {
 
     fn render_action_panel(&mut self, ctx: &egui::Context) {
         let Some(hit) = self.selected_hit().cloned() else {
-            egui::Window::new("操作")
-                .id(egui::Id::new("actions"))
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .show(ctx, |ui| {
-                    ui.label("先选择一条结果");
-                });
+            self.action_panel = false;
             return;
         };
         let rows = action_panel::rows(
@@ -11455,58 +11461,62 @@ impl App {
             moved = Some(-1);
         }
         let mut chosen: Option<action_panel::ActionId> = None;
-        egui::Window::new("操作")
-            .id(egui::Id::new("actions"))
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .show(ctx, |ui| {
-                let mut draft = self.action_panel_state.draft.clone();
-                let response = ui.add(
-                    egui::TextEdit::singleline(&mut draft)
-                        .hint_text("筛选动作…")
-                        .desired_width(300.0)
-                        .char_limit(action_panel::MAX_FILTER_CHARS),
+        let window = DrawerWindow::new(
+            "action-panel-viewport",
+            "操作",
+            egui::vec2(380.0, 470.0),
+            self.action_runtime.clone(),
+        );
+        let closed = window.show(ctx, |ui| {
+            let mut draft = self.action_panel_state.draft.clone();
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut draft)
+                    .hint_text("筛选动作…")
+                    .desired_width(300.0)
+                    .char_limit(action_panel::MAX_FILTER_CHARS),
+            );
+            if draft != self.action_panel_state.draft {
+                self.action_panel_state.set_filter(draft);
+                filtered = action_panel::filtered(&rows, &self.action_panel_state.draft);
+                self.action_panel_state.normalize(filtered.len());
+                ctx.request_repaint();
+            }
+            response.request_focus();
+            ui.add_space(4.0);
+            if filtered.is_empty() {
+                ui.label(
+                    egui::RichText::new("没有匹配的动作")
+                        .size(12.0)
+                        .color(ui.visuals().weak_text_color()),
                 );
-                if draft != self.action_panel_state.draft {
-                    self.action_panel_state.set_filter(draft);
-                    filtered = action_panel::filtered(&rows, &self.action_panel_state.draft);
-                    self.action_panel_state.normalize(filtered.len());
-                    ctx.request_repaint();
-                }
-                response.request_focus();
-                ui.add_space(4.0);
-                if filtered.is_empty() {
-                    ui.label(
-                        egui::RichText::new("没有匹配的动作")
-                            .size(12.0)
-                            .color(ui.visuals().weak_text_color()),
-                    );
-                    return;
-                }
-                let cursor = self.action_panel_state.cursor.unwrap_or(0);
-                egui::ScrollArea::vertical()
-                    .max_height(360.0)
-                    .show(ui, |ui| {
-                        for (index, row) in filtered.iter().enumerate() {
-                            let selected = index == cursor;
-                            let action = ui.add(egui::Button::selectable(selected, row.label()));
-                            if selected {
-                                action.scroll_to_me(Some(egui::Align::Center));
-                            }
-                            if action.clicked() {
-                                chosen = Some(row.id);
-                            }
-                            if action.hovered() && !selected {
-                                self.action_panel_state.cursor = Some(index);
-                                ctx.request_repaint();
-                            }
-                            if selected {
-                                action.highlight();
-                            }
+                return;
+            }
+            let cursor = self.action_panel_state.cursor.unwrap_or(0);
+            egui::ScrollArea::vertical()
+                .max_height(360.0)
+                .show(ui, |ui| {
+                    for (index, row) in filtered.iter().enumerate() {
+                        let selected = index == cursor;
+                        let action = ui.add(egui::Button::selectable(selected, row.label()));
+                        if selected {
+                            action.scroll_to_me(Some(egui::Align::Center));
                         }
-                    });
-            });
+                        if action.clicked() {
+                            chosen = Some(row.id);
+                        }
+                        if action.hovered() && !selected {
+                            self.action_panel_state.cursor = Some(index);
+                            ctx.request_repaint();
+                        }
+                        if selected {
+                            action.highlight();
+                        }
+                    }
+                });
+        });
+        if closed {
+            self.action_panel = false;
+        }
         if let Some(delta) = moved {
             self.action_panel_state.cursor =
                 action_panel::moved_cursor(self.action_panel_state.cursor, filtered.len(), delta);
@@ -11578,90 +11588,81 @@ impl App {
     }
 
     fn render_quick_look_item(&mut self, ctx: &egui::Context, item: PreviewItem) {
-        egui::Window::new("Quick Look")
-            .id(egui::Id::new("quicklook"))
-            .collapsible(false)
-            .resizable(false)
-            .default_size([620.0, 460.0])
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .show(ctx, |ui| {
-                ui.label(egui::RichText::new(&item.name).strong().size(15.0));
-                ui.label(
-                    egui::RichText::new(&item.path)
-                        .size(11.0)
-                        .color(ui.visuals().weak_text_color()),
+        let window = DrawerWindow::new(
+            "quick-look-viewport",
+            "Quick Look",
+            egui::vec2(620.0, 460.0),
+            self.quick_look_runtime.clone(),
+        );
+        let closed = window.show(ctx, |ui| {
+            ui.label(egui::RichText::new(&item.name).strong().size(15.0));
+            ui.label(
+                egui::RichText::new(&item.path)
+                    .size(11.0)
+                    .color(ui.visuals().weak_text_color()),
+            );
+            ui.add_space(6.0);
+            if let Some(texture) = &self.preview_texture {
+                let avail = ui.available_width().min(560.0);
+                ui.add(
+                    egui::Image::from_texture(texture).fit_to_exact_size(egui::vec2(avail, 320.0)),
                 );
-                ui.add_space(6.0);
-                if let Some(texture) = &self.preview_texture {
-                    let avail = ui.available_width().min(560.0);
-                    ui.add(
-                        egui::Image::from_texture(texture)
-                            .fit_to_exact_size(egui::vec2(avail, 320.0)),
-                    );
-                } else if self.preview_loading {
-                    ui.label("加载预览…");
-                } else if filters::is_image_path(&item.path) {
-                    ui.label("图片预览未就绪，请再次选择该结果");
-                } else {
-                    // doc §19: non-image Quick Look renders the bounded
-                    // match evidence — PDF hit page/snippet, video best
-                    // timestamp + scenes, audio transcript snippet — instead
-                    // of a bare "no rich preview" line. Absent evidence
-                    // honestly degrades to the metadata-only note.
-                    match &item.evidence {
-                        Some(evidence) => {
-                            let line = views::evidence_line(evidence, 240);
-                            if !line.is_empty() {
-                                ui.label(egui::RichText::new(&line).size(12.5));
-                            }
-                            if let Some(best) = evidence.best_ts_secs {
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "最佳命中 {}",
-                                            views::format_ts(best)
-                                        ))
-                                        .strong()
-                                        .size(12.5),
-                                    );
-                                    if ui
-                                        .button(format!("▶ 跳转到 {}", views::format_ts(best)))
-                                        .clicked()
-                                    {
-                                        self.open_target_at(&item.path, &item.name, best);
-                                    }
-                                });
-                            }
-                            for scene in &evidence.scenes {
-                                let mut scene_line = views::format_ts(scene.start_s);
-                                if !scene.label.is_empty() {
-                                    scene_line.push_str(&format!(" · {}", scene.label));
-                                }
-                                if !scene.text.is_empty() {
-                                    scene_line.push_str(&format!(
-                                        " — {}",
-                                        views::truncate_ellipsis(&scene.text, 80)
-                                    ));
-                                }
-                                ui.label(
-                                    egui::RichText::new(scene_line)
-                                        .size(11.5)
-                                        .color(ui.visuals().weak_text_color()),
-                                );
-                            }
-                            if line.is_empty()
-                                && evidence.scenes.is_empty()
-                                && evidence.best_ts_secs.is_none()
-                            {
-                                ui.label(
-                                    egui::RichText::new("该类型暂无富预览（基础元数据预览）")
-                                        .size(11.0)
-                                        .color(ui.visuals().weak_text_color()),
-                                );
-                            }
+            } else if self.preview_loading {
+                ui.label("加载预览…");
+            } else if filters::is_image_path(&item.path) {
+                ui.label("图片预览未就绪，请再次选择该结果");
+            } else {
+                // doc §19: non-image Quick Look renders the bounded
+                // match evidence — PDF hit page/snippet, video best
+                // timestamp + scenes, audio transcript snippet — instead
+                // of a bare "no rich preview" line. Absent evidence
+                // honestly degrades to the metadata-only note.
+                match &item.evidence {
+                    Some(evidence) => {
+                        let line = views::evidence_line(evidence, 240);
+                        if !line.is_empty() {
+                            ui.label(egui::RichText::new(&line).size(12.5));
                         }
-                        None => {
+                        if let Some(best) = evidence.best_ts_secs {
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "最佳命中 {}",
+                                        views::format_ts(best)
+                                    ))
+                                    .strong()
+                                    .size(12.5),
+                                );
+                                if ui
+                                    .button(format!("▶ 跳转到 {}", views::format_ts(best)))
+                                    .clicked()
+                                {
+                                    self.open_target_at(&item.path, &item.name, best);
+                                }
+                            });
+                        }
+                        for scene in &evidence.scenes {
+                            let mut scene_line = views::format_ts(scene.start_s);
+                            if !scene.label.is_empty() {
+                                scene_line.push_str(&format!(" · {}", scene.label));
+                            }
+                            if !scene.text.is_empty() {
+                                scene_line.push_str(&format!(
+                                    " — {}",
+                                    views::truncate_ellipsis(&scene.text, 80)
+                                ));
+                            }
+                            ui.label(
+                                egui::RichText::new(scene_line)
+                                    .size(11.5)
+                                    .color(ui.visuals().weak_text_color()),
+                            );
+                        }
+                        if line.is_empty()
+                            && evidence.scenes.is_empty()
+                            && evidence.best_ts_secs.is_none()
+                        {
                             ui.label(
                                 egui::RichText::new("该类型暂无富预览（基础元数据预览）")
                                     .size(11.0)
@@ -11669,10 +11670,21 @@ impl App {
                             );
                         }
                     }
+                    None => {
+                        ui.label(
+                            egui::RichText::new("该类型暂无富预览（基础元数据预览）")
+                                .size(11.0)
+                                .color(ui.visuals().weak_text_color()),
+                        );
+                    }
                 }
-                ui.add_space(6.0);
-                views::hint_label(ui, "Space / Esc 关闭", true);
-            });
+            }
+            ui.add_space(6.0);
+            views::hint_label(ui, "Space / Esc 关闭", true);
+        });
+        if closed {
+            self.quick_look = false;
+        }
     }
 }
 
