@@ -4380,6 +4380,12 @@ impl App {
         }
         if !self.reveal.settled(now_ms) {
             // Anchor the top edge so the launcher only grows downward.
+            // Windows has already pinned the outer edge in virtual-desktop
+            // physical pixels; re-sending that physical point as a logical
+            // OuterPosition rescales it and lands the box on the wrong
+            // monitor/DPI boundary. Winit preserves the top edge while height
+            // changes, so only logical-coordinate platforms need this command.
+            #[cfg(not(windows))]
             if let Some(pos) = self.launcher_pos {
                 self.egui_ctx
                     .send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
