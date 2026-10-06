@@ -888,6 +888,8 @@ impl ImmediateHost {
         if let Some(window_id) = initialized.flatten() {
             self.viewport_from_window.insert(window_id, viewport_id);
         }
+        // Auxiliary UI can anchor dialogs to the search frame during this UI
+        // pass, so the active HWND must be current before egui runs.
         if let Some(viewport) = self.viewports.get(&viewport_id)
             && let (Some(position), Some(window)) =
                 (viewport.builder.position, viewport.window.as_ref())
@@ -899,6 +901,13 @@ impl ImmediateHost {
                 position.x.round() as i32,
                 position.y.round() as i32,
             ));
+        }
+        #[cfg(windows)]
+        if let Some(viewport) = self.viewports.get(&viewport_id)
+            && let Some(window) = viewport.window.as_ref()
+            && let Some(hwnd) = hwnd_of(window)
+        {
+            crate::window_context::set_frame_hwnd(hwnd);
         }
 
         let Some(input) = self.take_input(egui_ctx, viewport_id) else {
@@ -1209,6 +1218,11 @@ impl<'app> Running<'app> {
                 return Ok(EventResult::Wait);
             };
             let mut raw_input = egui_winit.take_egui_input(&window);
+
+            #[cfg(windows)]
+            if let Some(hwnd) = hwnd_of(&window) {
+                crate::window_context::set_frame_hwnd(hwnd);
+            }
 
             let show_ui =
                 is_visible || is_viewport_or_descendant_visible(&self.viewports, viewport_id);
