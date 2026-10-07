@@ -25,13 +25,14 @@ use windows_sys::Win32::Graphics::Gdi::{
     SRCCOPY, ScreenToClient, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Controls::{EM_SETSEL, WM_MOUSELEAVE};
+use windows_sys::Win32::UI::Controls::{EM_GETSEL, EM_SETSEL, WM_MOUSELEAVE};
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, MOD_ALT, RegisterHotKey, ReleaseCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
-    TrackMouseEvent, UnregisterHotKey, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_MENU, VK_RETURN, VK_UP,
+    TrackMouseEvent, UnregisterHotKey, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_MENU, VK_RETURN,
+    VK_RIGHT, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, SHOpenFolderAndSelectItems};
@@ -60,10 +61,12 @@ const APP_AUX_DATA: u32 = Win::WM_APP + 2;
 const APP_AUX_TOGGLE: u32 = Win::WM_APP + 3;
 const APP_AUX_CLOSED: u32 = Win::WM_APP + 9;
 const APP_FILTER_TAB: u32 = Win::WM_APP + 4;
+const APP_DUPLICATE_CAN_TOGGLE: u32 = Win::WM_APP + 10;
 const EDIT_ID: isize = 100;
 const LIST_ID: isize = 101;
 const TOP_K: usize = 200;
 const MAX_VISIBLE_ROWS: usize = 7;
+const EXPANDED_DUPLICATE_ROWS: usize = 2;
 const BASE_DPI: i32 = 96;
 const DEBOUNCE: Duration = Duration::from_millis(70);
 const HEIGHT_ANIMATION: Duration = Duration::from_millis(120);
@@ -183,13 +186,46 @@ fn footer_rect(metrics: Metrics, client_bottom: i32) -> RECT {
 
 fn row_rect(state: &AppState, client: RECT, visible_index: usize) -> RECT {
     let metrics = state.metrics;
-    let top = tabs_rect(metrics, state.dpi).bottom + visible_index as i32 * metrics.row_height;
+    let top = visible_row_top(state, visible_index);
     RECT {
         left: metrics.edge,
         top,
         right: client.right - metrics.edge,
         bottom: top + metrics.row_height,
     }
+}
+
+fn expanded_duplicate_rows(hit: &SearchHit, expanded: bool) -> usize {
+    if expanded && hit.duplicates > 0 {
+        hit.duplicate_sample.len().min(EXPANDED_DUPLICATE_ROWS)
+    } else {
+        0
+    }
+}
+
+fn visible_row_extent(state: &AppState, visible_index: usize) -> i32 {
+    let absolute = state.state.scroll + visible_index;
+    let expanded = state
+        .state
+        .hits
+        .get(absolute)
+        .is_some_and(|hit| state.state.expanded_duplicate == Some(hit.object_id));
+    let duplicate_height = state
+        .state
+        .hits
+        .get(absolute)
+        .map(|hit| expanded_duplicate_rows(hit, expanded) as i32)
+        .unwrap_or(0)
+        * scaled(28, state.dpi);
+    state.metrics.row_height + duplicate_height
+}
+
+fn visible_row_top(state: &AppState, visible_index: usize) -> i32 {
+    let tabs_bottom = tabs_rect(state.metrics, state.dpi).bottom;
+    (0..visible_index)
+        .map(|index| visible_row_extent(state, index))
+        .sum::<i32>()
+        .saturating_add(tabs_bottom)
 }
 
 fn aux_button_rects(state: &AppState, client: RECT) -> [RECT; 5] {
@@ -222,7 +258,7 @@ fn tab_at(state: &AppState, _client: RECT, point: POINT) -> Option<usize> {
     })
 }
 
-fn row_at(state: &AppState, client: RECT, point: POINT) -> Option<usize> {
+fn visible_item_at(state: &AppState, client: RECT, point: POINT) -> Option<VisibleItem> {
     let metrics = state.metrics;
     let tabs = tabs_rect(metrics, state.dpi);
     let footer_top = client.bottom - metrics.footer_height;
@@ -233,10 +269,29 @@ fn row_at(state: &AppState, client: RECT, point: POINT) -> Option<usize> {
     {
         return None;
     }
-    let row = (point.y - tabs.bottom) / metrics.row_height + state.state.scroll as i32;
-    usize::try_from(row).ok().filter(|&index| {
-        index < state.state.hits.len() && index < state.state.scroll + MAX_VISIBLE_ROWS
-    })
+    let mut top = tabs.bottom;
+    for visible_index in 0..MAX_VISIBLE_ROWS {
+        let absolute = state.state.scroll + visible_index;
+        let hit = state.state.hits.get(absolute)?;
+        let main_bottom = (top + metrics.row_height).min(footer_top);
+        if point.y >= top && point.y < main_bottom {
+            return Some(VisibleItem::Row(absolute));
+        }
+        let expanded = state.state.expanded_duplicate == Some(hit.object_id);
+        let rows = expanded_duplicate_rows(hit, expanded);
+        top += metrics.row_height;
+        for sample_index in 0..rows {
+            let bottom = (top + scaled(28, state.dpi)).min(footer_top);
+            if point.y >= top && point.y < bottom {
+                return Some(VisibleItem::Duplicate(absolute, sample_index));
+            }
+            top += scaled(28, state.dpi);
+        }
+        if top >= footer_top {
+            break;
+        }
+    }
+    None
 }
 
 fn footer_button_at(state: &AppState, client: RECT, point: POINT) -> Option<usize> {
@@ -386,10 +441,10 @@ struct Fonts {
 impl Fonts {
     fn new(dpi: i32) -> Self {
         Self {
-            title: create_font(dpi, 18, true),
+            title: create_font(dpi, 20, true),
             input: create_font(dpi, 20, false),
-            body: create_font(dpi, 16, false),
-            small: create_font(dpi, 14, false),
+            body: create_font(dpi, 17, false),
+            small: create_font(dpi, 15, false),
         }
     }
 
@@ -412,10 +467,17 @@ struct SearchState {
     evidence: Vec<Option<MatchEvidence>>,
     selected: usize,
     scroll: usize,
-    hover_row: Option<usize>,
+    hover_item: Option<VisibleItem>,
     hover_button: Option<usize>,
     status: String,
     visible_order_locked: bool,
+    expanded_duplicate: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VisibleItem {
+    Row(usize),
+    Duplicate(usize, usize),
 }
 struct AppState {
     hwnd: HWND,
@@ -640,7 +702,7 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
     if hwnd.is_null() {
         return std::ptr::null_mut();
     }
-    let font = create_font(dpi, 12, false);
+    let font = create_font(dpi, 15, false);
     let list_class = wide_utf16("LISTBOX");
     let list = CreateWindowExW(
         0,
@@ -718,6 +780,45 @@ unsafe extern "system" fn edit_window_proc(
                     delta as LPARAM,
                 );
                 return 0;
+            }
+            VK_RIGHT | VK_LEFT => {
+                let expand = wparam as u16 == VK_RIGHT;
+                let mut selection_start: u32 = 0;
+                let mut selection_end: u32 = 0;
+                unsafe {
+                    Win::SendMessageW(
+                        hwnd,
+                        EM_GETSEL,
+                        std::ptr::from_mut(&mut selection_start) as WPARAM,
+                        std::ptr::from_mut(&mut selection_end) as LPARAM,
+                    );
+                }
+                let text_length = unsafe { GetWindowTextLengthW(hwnd) };
+                let caret_at_end = selection_start == selection_end
+                    && u32::try_from(text_length).is_ok_and(|length| selection_start >= length);
+                let caret_at_start = selection_start == selection_end && selection_start == 0;
+                if (expand && caret_at_end) || (!expand && caret_at_start) {
+                    let parent = Win::GetParent(hwnd);
+                    let allowed = unsafe {
+                        Win::SendMessageW(
+                            parent,
+                            APP_DUPLICATE_CAN_TOGGLE,
+                            if expand { 1 } else { 0 },
+                            0,
+                        )
+                    };
+                    if allowed != 0 {
+                        unsafe {
+                            PostMessageW(
+                                parent,
+                                Win::WM_COMMAND,
+                                make_wparam(0, if expand { 5 } else { 6 }),
+                                0,
+                            );
+                        }
+                    }
+                    return 0;
+                }
             }
             0x31..=0x35 if (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 => {
                 PostMessageW(Win::GetParent(hwnd), APP_FILTER_TAB, wparam - 0x31, 0);
@@ -809,8 +910,10 @@ unsafe extern "system" fn main_window_proc(
                 unsafe { Win::GetCursorPos(&mut point) };
                 unsafe { ScreenToClient(hwnd, &mut point) };
                 update_hover(state, point);
-                if let Some(row) = state.state.hover_row {
-                    state.state.selected = row;
+                if let Some(item) = state.state.hover_item {
+                    state.state.selected = match item {
+                        VisibleItem::Row(row) | VisibleItem::Duplicate(row, _) => row,
+                    };
                 }
             }
             show_action_menu(hwnd, state);
@@ -827,7 +930,7 @@ unsafe extern "system" fn main_window_proc(
             0
         }
         WM_MOUSELEAVE => {
-            state.state.hover_row = None;
+            state.state.hover_item = None;
             state.state.hover_button = None;
             unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
             0
@@ -883,6 +986,20 @@ unsafe extern "system" fn main_window_proc(
             state.state.filter = FilterKind::from_index(wparam);
             submit_search(state);
             0
+        }
+        APP_DUPLICATE_CAN_TOGGLE => {
+            let Some(hit) = state.state.hits.get(state.state.selected) else {
+                return 0;
+            };
+            if hit.duplicates == 0 {
+                return 0;
+            }
+            let expanded = state.state.expanded_duplicate == Some(hit.object_id);
+            if wparam != 0 {
+                usize::from(!expanded) as LRESULT
+            } else {
+                usize::from(expanded) as LRESULT
+            }
         }
         Win::WM_DESTROY => {
             let _ = state.tx.try_send(WorkerJob::Exit);
@@ -1021,6 +1138,8 @@ fn handle_command(state: &mut AppState, wparam: WPARAM, lparam: LPARAM) -> LRESU
         2 => (unsafe { ShowWindow(state.hwnd, SW_HIDE) as i32 }) as LRESULT,
         3 => move_selection(state, lparam as i32),
         4 => reveal_selection(state),
+        5 => toggle_duplicate_expansion(state, 1),
+        6 => toggle_duplicate_expansion(state, -1),
         _ => 0,
     }
 }
@@ -1047,6 +1166,14 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
                         state.state.evidence = evidence;
                         state.state.selected = selected;
                         state.state.scroll = scroll;
+                    }
+                    let expanded_valid = state
+                        .state
+                        .hits
+                        .iter()
+                        .any(|hit| state.state.expanded_duplicate == Some(hit.object_id));
+                    if !expanded_valid {
+                        state.state.expanded_duplicate = None;
                     }
                     state.state.status = if terminal {
                         String::new()
@@ -1111,6 +1238,7 @@ fn submit_search(state: &mut AppState) {
     state.state.selected = 0;
     state.state.scroll = 0;
     state.state.visible_order_locked = false;
+    state.state.expanded_duplicate = None;
     let mut filters = state.state.filter.filters();
     if let Some(root) = state.selected_root {
         filters.push(SearchFilter::RootId(root as u64));
@@ -1143,6 +1271,54 @@ fn activate_selection(state: &mut AppState) -> LRESULT {
             state.state.status = format!("打开失败：{error}");
             unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
         }
+    }
+    0
+}
+
+fn activate_duplicate_selection(state: &mut AppState, sample_index: usize) -> LRESULT {
+    let Some(hit) = state.state.hits.get(state.state.selected) else {
+        return 0;
+    };
+    let Some(sample) = hit.duplicate_sample.get(sample_index) else {
+        return 0;
+    };
+    let path = PathBuf::from(&sample.path);
+    match shell_open(&path) {
+        Ok(()) => {
+            unsafe { ShowWindow(state.hwnd, SW_HIDE) as i32 };
+        }
+        Err(error) => {
+            state.state.status = format!("打开失败：{error}");
+            unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
+        }
+    }
+    0
+}
+
+fn toggle_duplicate_expansion(state: &mut AppState, direction: i32) -> LRESULT {
+    let Some(hit) = state.state.hits.get(state.state.selected) else {
+        return 0;
+    };
+    if hit.duplicates == 0 {
+        return 0;
+    }
+    let selected_id = hit.object_id;
+    let expanded = state.state.expanded_duplicate == Some(selected_id);
+    state.state.expanded_duplicate = if direction > 0 && !expanded {
+        Some(selected_id)
+    } else if direction < 0 && expanded {
+        None
+    } else {
+        state.state.expanded_duplicate
+    };
+    unsafe {
+        apply_window_metrics(
+            state.hwnd,
+            std::ptr::from_mut(state).cast(),
+            state.dpi,
+            false,
+        );
+        InvalidateRect(state.hwnd, std::ptr::null(), 0);
     }
     0
 }
@@ -1201,13 +1377,13 @@ fn update_hover(state: &mut AppState, point: POINT) {
         bottom: 0,
     };
     unsafe { GetClientRect(state.hwnd, &mut client) };
-    let row = row_at(state, client, point);
+    let item = visible_item_at(state, client, point);
     let button = footer_button_at(state, client, point);
-    if row.is_some() {
+    if item.is_some() {
         state.state.visible_order_locked = true;
     }
-    if row != state.state.hover_row || button != state.state.hover_button {
-        state.state.hover_row = row;
+    if item != state.state.hover_item || button != state.state.hover_button {
+        state.state.hover_item = item;
         state.state.hover_button = button;
         unsafe {
             InvalidateRect(state.hwnd, std::ptr::null(), 0);
@@ -1239,10 +1415,18 @@ fn handle_click(state: &mut AppState, point: POINT) {
         submit_search(state);
         return;
     }
-    if let Some(row) = row_at(state, client, point) {
-        state.state.selected = row;
+    if let Some(item) = visible_item_at(state, client, point) {
         state.state.visible_order_locked = true;
-        activate_selection(state);
+        match item {
+            VisibleItem::Row(row) => {
+                state.state.selected = row;
+                activate_selection(state);
+            }
+            VisibleItem::Duplicate(row, sample_index) => {
+                state.state.selected = row;
+                activate_duplicate_selection(state, sample_index);
+            }
+        }
         return;
     }
     unsafe {
@@ -1486,11 +1670,17 @@ fn desired_height(state: &AppState) -> i32 {
         }
         return metrics.box_height + metrics.edge * 2 + metrics.status_height;
     }
-    let rows = state.state.hits.len().min(MAX_VISIBLE_ROWS) as i32;
-    tabs_rect(metrics, state.dpi).bottom
-        + rows * metrics.row_height
-        + metrics.footer_height
-        + metrics.edge
+    let tabs_bottom = tabs_rect(metrics, state.dpi).bottom;
+    let rows = state
+        .state
+        .hits
+        .len()
+        .min(MAX_VISIBLE_ROWS)
+        .saturating_sub(state.state.scroll);
+    let result_height = (0..rows)
+        .map(|index| visible_row_extent(state, index))
+        .sum::<i32>();
+    tabs_bottom + result_height + metrics.footer_height + metrics.edge
 }
 
 fn animated_height(animation: &HeightAnimation, now: Instant) -> i32 {
@@ -1718,7 +1908,7 @@ unsafe fn draw_quick_search(hdc: HDC, state: &mut AppState, client: RECT) {
 
 unsafe fn draw_result_row(hdc: HDC, state: &mut AppState, index: usize, rect: RECT) {
     let selected = state.state.selected == index;
-    let hovered = state.state.hover_row == Some(index);
+    let hovered = state.state.hover_item == Some(VisibleItem::Row(index));
     if selected || hovered {
         let inset = scaled(6, state.dpi);
         let hover = RECT {
@@ -1806,6 +1996,57 @@ unsafe fn draw_result_row(hdc: HDC, state: &mut AppState, index: usize, rect: RE
             )
         };
     }
+    let expanded = state.state.expanded_duplicate == Some(state.state.hits[index].object_id);
+    if expanded {
+        let sample_count = expanded_duplicate_rows(&state.state.hits[index], true);
+        let mut top = rect.bottom;
+        for sample_index in 0..sample_count {
+            if let Some(sample) = state.state.hits[index].duplicate_sample.get(sample_index) {
+                unsafe { draw_duplicate_subrow(hdc, state, index, sample, sample_index, top) };
+            }
+            top += scaled(28, state.dpi);
+        }
+    }
+}
+
+unsafe fn draw_duplicate_subrow(
+    hdc: HDC,
+    state: &AppState,
+    row_index: usize,
+    sample: &ps_ipc::GroupSample,
+    sample_index: usize,
+    top: i32,
+) {
+    let inset = scaled(10, state.dpi);
+    let rect = RECT {
+        left: state.metrics.edge + inset,
+        top,
+        right: state.metrics.window_width - state.metrics.edge - inset,
+        bottom: top + scaled(28, state.dpi),
+    };
+    let hovered = state.state.hover_item == Some(VisibleItem::Duplicate(row_index, sample_index));
+    if hovered {
+        unsafe { fill_round_rect(hdc, rect, COLOR_ROW_HOVER, scaled(7, state.dpi)) };
+    }
+    let badge_size = scaled(24, state.dpi);
+    let badge_top = top + (scaled(28, state.dpi) - badge_size) / 2;
+    let badge = RECT {
+        left: rect.left + scaled(6, state.dpi),
+        top: badge_top,
+        right: rect.left + scaled(6, state.dpi) + badge_size,
+        bottom: badge_top + badge_size,
+    };
+    unsafe { fill_round_rect(hdc, badge, COLOR_SOFT_FILL, scaled(6, state.dpi)) };
+    unsafe {
+        draw_text_centered(hdc, "DUP", badge, COLOR_MUTED, state.fonts.small);
+    }
+    let text_rect = RECT {
+        left: badge.right + scaled(10, state.dpi),
+        top: top + scaled(3, state.dpi),
+        right: rect.right - scaled(12, state.dpi),
+        bottom: top + scaled(25, state.dpi),
+    };
+    unsafe { draw_text(hdc, &sample.name, text_rect, COLOR_MUTED, state.fonts.body) };
 }
 
 fn evidence_kind_label(kind: &str) -> &str {
@@ -2486,6 +2727,34 @@ mod tests {
         assert_eq!(interpolate_height(100, 300, 1.0), 300);
         assert_eq!(ease_out_cubic(0.25), 0.578125);
         assert_eq!(interpolate_height(300, 100, ease_out_cubic(0.25)), 184);
+    }
+
+    #[test]
+    fn duplicate_expansion_is_bounded_and_safe() {
+        let mut hit = search_test_hit(1, "video.mkv");
+        assert_eq!(expanded_duplicate_rows(&hit, true), 0);
+        assert_eq!(expanded_duplicate_rows(&hit, false), 0);
+
+        hit.duplicates = 9;
+        hit.duplicate_sample = vec![
+            ps_ipc::GroupSample {
+                object_id: 2,
+                name: "one.mkv".to_owned(),
+                path: r"C:\one.mkv".to_owned(),
+            },
+            ps_ipc::GroupSample {
+                object_id: 3,
+                name: "two.mkv".to_owned(),
+                path: r"C:\two.mkv".to_owned(),
+            },
+            ps_ipc::GroupSample {
+                object_id: 4,
+                name: "three.mkv".to_owned(),
+                path: r"C:\three.mkv".to_owned(),
+            },
+        ];
+        assert_eq!(expanded_duplicate_rows(&hit, false), 0);
+        assert_eq!(expanded_duplicate_rows(&hit, true), EXPANDED_DUPLICATE_ROWS);
     }
 
     #[test]
