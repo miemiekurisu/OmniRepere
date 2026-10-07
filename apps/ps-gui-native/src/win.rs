@@ -1,8 +1,10 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use std::cell::Cell;
+use std::ffi::OsString;
 use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
@@ -30,26 +32,30 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::SystemServices::SS_LEFT;
 use windows_sys::Win32::UI::Controls::{EM_GETSEL, EM_SETSEL, WM_MOUSELEAVE};
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, RegisterHotKey, ReleaseCapture,
-    SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey, VK_CONTROL, VK_DOWN,
-    VK_ESCAPE, VK_LEFT, VK_LWIN, VK_MENU, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_UP,
+    EnableWindow, GetKeyState, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, RegisterHotKey,
+    ReleaseCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey,
+    VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_LWIN, VK_MENU, VK_RETURN, VK_RIGHT, VK_RWIN,
+    VK_SHIFT, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{
-    BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, ILCreateFromPathW, NIF_MESSAGE, NIF_TIP,
-    NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, SHBrowseForFolderW, SHGetPathFromIDListW,
-    SHOpenFolderAndSelectItems, Shell_NotifyIconW, ShellExecuteW,
+    BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, FOLDERID_Desktop, FOLDERID_Documents,
+    FOLDERID_Downloads, FOLDERID_Pictures, FOLDERID_Videos, ILCreateFromPathW, NIF_MESSAGE,
+    NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, SHBrowseForFolderW, SHGetKnownFolderPath,
+    SHGetPathFromIDListW, SHOpenFolderAndSelectItems, Shell_NotifyIconW, ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging as Win;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EN_CHANGE,
     GWLP_USERDATA, GWLP_WNDPROC, GetClientRect, GetMessageW, GetWindowLongPtrW,
     GetWindowTextLengthW, GetWindowTextW, IsWindowVisible, KillTimer, LB_ADDSTRING, LB_GETCURSEL,
-    LB_RESETCONTENT, LBN_SELCHANGE, LoadCursorW, PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOW,
+    LB_GETSELCOUNT, LB_GETSELITEMS, LB_RESETCONTENT, LB_SETSEL, LBN_SELCHANGE, LBS_MULTIPLESEL,
+    LBS_NOINTEGRALHEIGHT, LoadCursorW, PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOW,
     SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenuEx, TranslateMessage, WM_DPICHANGED,
     WNDCLASSEXW, WNDPROC,
@@ -63,6 +69,9 @@ const AUX_CLASS: &[u16] = &[
 ];
 const SETTINGS_CLASS: &[u16] = &[
     79, 109, 110, 105, 82, 101, 112, 101, 114, 101, 83, 101, 116, 116, 105, 110, 103, 115, 0,
+];
+const WELCOME_CLASS: &[u16] = &[
+    79, 109, 110, 105, 82, 101, 112, 101, 114, 101, 87, 101, 108, 99, 111, 109, 101, 0,
 ];
 const HOTKEY_ID: i32 = 1;
 const SEARCH_TIMER: usize = 2;
@@ -112,9 +121,25 @@ const SETTINGS_DUPLICATE_COMBO: i32 = 215;
 const HOTKEY_SPEC_MAX_CHARS: usize = 64;
 const APP_HOTKEY_APPLIED: u32 = Win::WM_APP + 14;
 const APP_DUPLICATE_HOVER_APPLIED: u32 = Win::WM_APP + 15;
+const APP_WELCOME_FINISHED: u32 = Win::WM_APP + 16;
+const APP_WELCOME_DATA: u32 = Win::WM_APP + 17;
 const DEFAULT_DUPLICATE_HOVER_MS: u32 = 1000;
 const DUPLICATE_HOVER_OPTIONS_MS: [u32; 5] = [0, 500, 1000, 1500, 2000];
 const DUPLICATE_HOVER_LABELS: [&str; 5] = ["关闭", "0.5 秒", "1.0 秒", "1.5 秒", "2.0 秒"];
+const WELCOME_ROOTS_LIST: i32 = 300;
+const WELCOME_START: i32 = 301;
+const WELCOME_SKIP: i32 = 302;
+const WELCOME_ROOT_LABELS: [&str; 5] = ["文档", "桌面", "下载", "图片", "视频"];
+const WELCOME_ROOTS_MAX: usize = 5;
+const FONT_TITLE_DP: i32 = 40;
+const FONT_INPUT_DP: i32 = 34;
+const FONT_BODY_DP: i32 = 32;
+const FONT_SMALL_DP: i32 = 28;
+const _: () = {
+    assert!(FONT_TITLE_DP > FONT_INPUT_DP);
+    assert!(FONT_INPUT_DP > FONT_BODY_DP);
+    assert!(FONT_BODY_DP > FONT_SMALL_DP);
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct HotkeySpec {
@@ -563,10 +588,10 @@ struct Fonts {
 impl Fonts {
     fn new(dpi: i32) -> Self {
         Self {
-            title: create_font(dpi, 38, true),
-            input: create_font(dpi, 30, false),
-            body: create_font(dpi, 29, false),
-            small: create_font(dpi, 26, false),
+            title: create_font(dpi, FONT_TITLE_DP, true),
+            input: create_font(dpi, FONT_INPUT_DP, false),
+            body: create_font(dpi, FONT_BODY_DP, false),
+            small: create_font(dpi, FONT_SMALL_DP, false),
         }
     }
 
@@ -606,6 +631,8 @@ struct AppState {
     edit: HWND,
     aux: [HWND; 5],
     settings: HWND,
+    welcome: HWND,
+    welcome_shown: bool,
     active_aux: Option<AuxKind>,
     metrics: Metrics,
     dpi: i32,
@@ -660,6 +687,25 @@ struct SettingsState {
     hotkey: HotkeySpec,
     duplicate_hover_ms: u32,
     settings_path: PathBuf,
+    font: HFONT,
+    title_font: HFONT,
+    background: HBRUSH,
+}
+
+struct WelcomeState {
+    hwnd: HWND,
+    main: HWND,
+    tx: SyncSender<WorkerJob>,
+    title: HWND,
+    info: HWND,
+    roots_label: HWND,
+    roots_list: HWND,
+    status: HWND,
+    start: HWND,
+    skip: HWND,
+    paths: Vec<(usize, PathBuf)>,
+    pending_adds: usize,
+    last_error: Option<String>,
     font: HFONT,
     title_font: HFONT,
     background: HBRUSH,
@@ -1013,6 +1059,8 @@ unsafe fn create_main_window(
         edit: std::ptr::null_mut(),
         aux: [std::ptr::null_mut(); 5],
         settings: std::ptr::null_mut(),
+        welcome: std::ptr::null_mut(),
+        welcome_shown: false,
         active_aux: None,
         metrics: Metrics::for_dpi(dpi),
         dpi,
@@ -1111,6 +1159,473 @@ unsafe fn show_settings(state: &mut AppState) {
     }
     let _ = state.tx.try_send(WorkerJob::SettingsLoad);
 }
+
+fn known_folder(folder_id: &windows_sys::core::GUID) -> Option<PathBuf> {
+    let mut pointer: windows_sys::core::PWSTR = std::ptr::null_mut();
+    let result = unsafe { SHGetKnownFolderPath(folder_id, 0, std::ptr::null_mut(), &mut pointer) };
+    if result != 0 || pointer.is_null() {
+        return None;
+    }
+    let mut length = 0usize;
+    unsafe {
+        while length < 32768 && *pointer.add(length) != 0 {
+            length += 1;
+        }
+    }
+    if length >= 32768 {
+        unsafe { CoTaskMemFree(pointer.cast()) };
+        return None;
+    }
+    let value = OsString::from_wide(unsafe { std::slice::from_raw_parts(pointer, length) });
+    unsafe { CoTaskMemFree(pointer.cast()) };
+    Some(PathBuf::from(value))
+}
+
+fn default_welcome_roots() -> Vec<(usize, PathBuf)> {
+    let folders = [
+        (&FOLDERID_Documents, 0),
+        (&FOLDERID_Desktop, 1),
+        (&FOLDERID_Downloads, 2),
+        (&FOLDERID_Pictures, 3),
+        (&FOLDERID_Videos, 4),
+    ];
+    let mut roots: Vec<(usize, PathBuf)> = folders
+        .into_iter()
+        .filter_map(|(folder_id, index)| {
+            known_folder(folder_id)
+                .filter(|path| path.is_dir())
+                .map(|path| (index, path))
+        })
+        .collect();
+    roots.sort_by_key(|(index, _)| *index);
+    roots
+}
+
+fn show_welcome(state: &mut AppState) {
+    if state.welcome_shown {
+        return;
+    }
+    if state.welcome.is_null() {
+        let module = unsafe { GetModuleHandleW(std::ptr::null()) };
+        state.welcome = unsafe { create_welcome_window(module, state.hwnd, state.tx.clone()) };
+    }
+    if state.welcome.is_null() {
+        state.welcome_shown = true;
+        state.state.status = "欢迎窗口创建失败".to_owned();
+        toggle_main_window(state);
+        return;
+    }
+    state.welcome_shown = true;
+    unsafe {
+        ShowWindow(state.welcome, SW_SHOWNORMAL);
+        SetForegroundWindow(state.welcome);
+    }
+}
+
+unsafe fn create_welcome_window(module: HMODULE, main: HWND, tx: SyncSender<WorkerJob>) -> HWND {
+    let class_name = wide(WELCOME_CLASS);
+    let class = WNDCLASSEXW {
+        cbSize: u32::try_from(std::mem::size_of::<WNDCLASSEXW>()).unwrap_or(u32::MAX),
+        style: Win::CS_HREDRAW | Win::CS_VREDRAW,
+        lpfnWndProc: Some(welcome_window_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: module,
+        hIcon: std::ptr::null_mut(),
+        hCursor: LoadCursorW(std::ptr::null_mut(), Win::IDC_ARROW),
+        hbrBackground: std::ptr::null_mut(),
+        lpszMenuName: std::ptr::null(),
+        lpszClassName: class_name.as_ptr(),
+        hIconSm: std::ptr::null_mut(),
+    };
+    if RegisterClassExW(&class) == 0 {
+        return std::ptr::null_mut();
+    }
+    let dpi = BASE_DPI;
+    let font = create_font(dpi, FONT_BODY_DP, false);
+    let title_font = create_font(dpi, FONT_TITLE_DP, true);
+    let background = CreateSolidBrush(COLOR_BACKGROUND);
+    if font.is_null() || title_font.is_null() || background.is_null() {
+        unsafe {
+            DeleteObject(font);
+            DeleteObject(title_font);
+            DeleteObject(background);
+        }
+        return std::ptr::null_mut();
+    }
+    let paths = default_welcome_roots();
+    let state = Box::new(WelcomeState {
+        hwnd: std::ptr::null_mut(),
+        main,
+        tx,
+        title: std::ptr::null_mut(),
+        info: std::ptr::null_mut(),
+        roots_label: std::ptr::null_mut(),
+        roots_list: std::ptr::null_mut(),
+        status: std::ptr::null_mut(),
+        start: std::ptr::null_mut(),
+        skip: std::ptr::null_mut(),
+        paths,
+        pending_adds: 0,
+        last_error: None,
+        font,
+        title_font,
+        background,
+    });
+    let state_ptr = Box::into_raw(state);
+    let title = wide_utf16("欢迎使用 OmniRepere");
+    let width = scaled(660, dpi);
+    let height = scaled(580, dpi);
+    let hwnd = CreateWindowExW(
+        Win::WS_EX_APPWINDOW,
+        class_name.as_ptr(),
+        title.as_ptr(),
+        Win::WS_OVERLAPPEDWINDOW,
+        Win::CW_USEDEFAULT,
+        Win::CW_USEDEFAULT,
+        width,
+        height,
+        main,
+        std::ptr::null_mut(),
+        module,
+        std::ptr::null(),
+    );
+    if hwnd.is_null() {
+        unsafe {
+            DeleteObject((*state_ptr).font);
+            DeleteObject((*state_ptr).title_font);
+            DeleteObject((*state_ptr).background);
+        }
+        drop(Box::from_raw(state_ptr));
+        return std::ptr::null_mut();
+    }
+    let static_style = Win::WS_CHILD | Win::WS_VISIBLE | SS_LEFT;
+    let list_style = Win::WS_CHILD
+        | Win::WS_VISIBLE
+        | Win::WS_TABSTOP
+        | Win::WS_VSCROLL
+        | LBS_MULTIPLESEL as u32
+        | LBS_NOINTEGRALHEIGHT as u32;
+    let start_style =
+        Win::WS_CHILD | Win::WS_VISIBLE | Win::WS_TABSTOP | Win::BS_DEFPUSHBUTTON as u32;
+    let skip_style = Win::WS_CHILD | Win::WS_VISIBLE | Win::WS_TABSTOP | Win::BS_PUSHBUTTON as u32;
+    unsafe {
+        (*state_ptr).hwnd = hwnd;
+        (*state_ptr).title = create_settings_control(
+            module,
+            hwnd,
+            "STATIC",
+            "欢迎",
+            static_style,
+            0,
+            (*state_ptr).title_font,
+        );
+        (*state_ptr).info = create_settings_control(
+            module,
+            hwnd,
+            "STATIC",
+            "所有处理都在本机完成。文件名搜索立即可用；文档内容、图片和视频理解会后台逐步完善。",
+            static_style,
+            0,
+            (*state_ptr).font,
+        );
+        (*state_ptr).roots_label = create_settings_control(
+            module,
+            hwnd,
+            "STATIC",
+            "选择搜索位置",
+            static_style,
+            0,
+            (*state_ptr).font,
+        );
+        (*state_ptr).roots_list = create_settings_control(
+            module,
+            hwnd,
+            "LISTBOX",
+            "",
+            list_style,
+            WELCOME_ROOTS_LIST,
+            (*state_ptr).font,
+        );
+        (*state_ptr).status = create_settings_control(
+            module,
+            hwnd,
+            "STATIC",
+            "默认位置已预选，你也可以稍后在设置中修改。",
+            static_style,
+            0,
+            (*state_ptr).font,
+        );
+        (*state_ptr).start = create_settings_control(
+            module,
+            hwnd,
+            "BUTTON",
+            "开始搜索",
+            start_style,
+            WELCOME_START,
+            (*state_ptr).font,
+        );
+        (*state_ptr).skip = create_settings_control(
+            module,
+            hwnd,
+            "BUTTON",
+            "跳过",
+            skip_style,
+            WELCOME_SKIP,
+            (*state_ptr).font,
+        );
+        let roots = &(*state_ptr).paths;
+        for (root_index, path) in roots.iter() {
+            let label = format!(
+                "{}\t{}",
+                WELCOME_ROOT_LABELS
+                    .get(*root_index)
+                    .copied()
+                    .unwrap_or("位置"),
+                path.display()
+            );
+            Win::SendMessageW(
+                (*state_ptr).roots_list,
+                LB_ADDSTRING,
+                0,
+                wide_utf16(&label).as_ptr() as LPARAM,
+            );
+        }
+        for index in 0..roots.len().min(WELCOME_ROOTS_MAX) {
+            Win::SendMessageW((*state_ptr).roots_list, LB_SETSEL, 1, index as LPARAM);
+        }
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+        apply_rounded_corners(hwnd, width, height, dpi);
+        layout_welcome(state_ptr);
+    }
+    hwnd
+}
+
+unsafe fn layout_welcome(state_ptr: *mut WelcomeState) {
+    let state = unsafe { &mut *state_ptr };
+    let dpi = unsafe { GetDpiForWindow(state.hwnd) as i32 }.max(BASE_DPI);
+    let mut client = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    unsafe { GetClientRect(state.hwnd, &mut client) };
+    let margin = scaled(28, dpi);
+    let width = client.right - client.left;
+    let content_width = width - margin * 2;
+    let title_height = scaled(52, dpi);
+    let info_height = scaled(84, dpi);
+    let label_height = scaled(30, dpi);
+    let list_height = scaled(210, dpi);
+    let status_height = scaled(56, dpi);
+    let button_height = scaled(46, dpi);
+    let button_width = scaled(140, dpi);
+    let mut top = margin;
+    unsafe {
+        move_settings_control(state.title, margin, top, content_width, title_height);
+        top += title_height + scaled(12, dpi);
+        move_settings_control(state.info, margin, top, content_width, info_height);
+        top += info_height + scaled(16, dpi);
+        move_settings_control(state.roots_label, margin, top, content_width, label_height);
+        top += label_height + scaled(8, dpi);
+        move_settings_control(state.roots_list, margin, top, content_width, list_height);
+        top += list_height + scaled(12, dpi);
+        move_settings_control(state.status, margin, top, content_width, status_height);
+        let button_top = client.bottom - client.top - margin - button_height;
+        move_settings_control(
+            state.start,
+            width - margin - button_width * 2 - scaled(12, dpi),
+            button_top,
+            button_width,
+            button_height,
+        );
+        move_settings_control(
+            state.skip,
+            width - margin - button_width,
+            button_top,
+            button_width,
+            button_height,
+        );
+    }
+}
+
+unsafe fn finish_welcome(state: &mut WelcomeState) {
+    unsafe {
+        ShowWindow(state.hwnd, SW_HIDE);
+        PostMessageW(state.main, APP_WELCOME_FINISHED, 0, 0);
+    }
+}
+
+unsafe fn start_welcome_roots(state: &mut WelcomeState) {
+    if state.pending_adds != 0 {
+        return;
+    }
+    let count = unsafe { Win::SendMessageW(state.roots_list, LB_GETSELCOUNT, 0, 0) };
+    if count <= 0 {
+        let text = wide_utf16("请至少选择一个搜索位置");
+        unsafe { Win::SetWindowTextW(state.status, text.as_ptr()) };
+        return;
+    }
+    let count = usize::try_from(count).unwrap_or(0).min(WELCOME_ROOTS_MAX);
+    let mut indexes = [0_i32; WELCOME_ROOTS_MAX];
+    let copied = unsafe {
+        Win::SendMessageW(
+            state.roots_list,
+            LB_GETSELITEMS,
+            count as WPARAM,
+            indexes.as_mut_ptr() as LPARAM,
+        )
+    };
+    let copied = usize::try_from(copied).unwrap_or(0).min(count);
+    if copied == 0 {
+        let text = wide_utf16("无法读取选中的搜索位置");
+        unsafe { Win::SetWindowTextW(state.status, text.as_ptr()) };
+        return;
+    }
+    let mut queued = 0usize;
+    for &index in &indexes[..copied] {
+        let index = usize::try_from(index).unwrap_or(usize::MAX);
+        let Some(path) = state.paths.get(index) else {
+            continue;
+        };
+        let path = path.1.to_string_lossy().to_string();
+        if state.tx.try_send(WorkerJob::SettingsAddRoot(path)).is_ok() {
+            queued += 1;
+        }
+    }
+    state.pending_adds = queued;
+    if queued == 0 {
+        let text = wide_utf16("请求队列已满，请稍后重试");
+        unsafe { Win::SetWindowTextW(state.status, text.as_ptr()) };
+        return;
+    }
+    unsafe {
+        EnableWindow(state.start, 0);
+        EnableWindow(state.skip, 0);
+    }
+    let text = wide_utf16("正在添加扫描位置…");
+    unsafe { Win::SetWindowTextW(state.status, text.as_ptr()) };
+}
+
+unsafe extern "system" fn welcome_window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message == Win::WM_CREATE {
+        return 0;
+    }
+    let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WelcomeState;
+    if state_ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+    }
+    let state = unsafe { &mut *state_ptr };
+    match message {
+        Win::WM_SIZE => {
+            unsafe { layout_welcome(state_ptr) };
+            0
+        }
+        Win::WM_DPICHANGED => {
+            if lparam != 0 {
+                let suggested = lparam as *const RECT;
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        (*suggested).left,
+                        (*suggested).top,
+                        (*suggested).right - (*suggested).left,
+                        (*suggested).bottom - (*suggested).top,
+                        SWP_NOZORDER,
+                    );
+                }
+            }
+            let dpi = unsafe { GetDpiForWindow(hwnd) as i32 }.max(BASE_DPI);
+            unsafe { DeleteObject(state.font) };
+            unsafe { DeleteObject(state.title_font) };
+            state.font = create_font(dpi, FONT_BODY_DP, false);
+            state.title_font = create_font(dpi, FONT_TITLE_DP, true);
+            for control in [
+                state.title,
+                state.info,
+                state.roots_label,
+                state.roots_list,
+                state.status,
+                state.start,
+                state.skip,
+            ] {
+                unsafe { Win::SendMessageW(control, Win::WM_SETFONT, state.font as WPARAM, 1) };
+            }
+            unsafe {
+                Win::SendMessageW(state.title, Win::WM_SETFONT, state.title_font as WPARAM, 1)
+            };
+            unsafe { layout_welcome(state_ptr) };
+            0
+        }
+        Win::WM_CTLCOLORSTATIC => {
+            let hdc = wparam as HDC;
+            unsafe {
+                SetBkMode(hdc, TRANSPARENT as i32);
+                SetTextColor(hdc, COLOR_TEXT);
+            }
+            state.background as LRESULT
+        }
+        Win::WM_COMMAND => {
+            let id = (wparam & 0xFFFF) as i32;
+            if id == WELCOME_START {
+                unsafe { start_welcome_roots(state) };
+            } else if id == WELCOME_SKIP {
+                unsafe { finish_welcome(state) };
+            }
+            0
+        }
+        APP_WELCOME_DATA => {
+            let payload = lparam as *mut SettingsOutcome;
+            if !payload.is_null() {
+                let outcome = unsafe { Box::from_raw(payload) };
+                if state.pending_adds > 0 {
+                    state.pending_adds -= 1;
+                }
+                if let Some(error) = outcome.error
+                    && state.last_error.is_none()
+                {
+                    let text = wide_utf16(&error);
+                    unsafe { Win::SetWindowTextW(state.status, text.as_ptr()) };
+                    state.last_error = Some(error);
+                }
+                if state.pending_adds == 0 {
+                    if let Some(error) = state.last_error.take() {
+                        let text = wide_utf16(&error);
+                        unsafe { Win::SetWindowTextW(state.status, text.as_ptr()) };
+                        unsafe {
+                            EnableWindow(state.start, 1);
+                            EnableWindow(state.skip, 1);
+                        }
+                    } else {
+                        unsafe { finish_welcome(state) };
+                    }
+                }
+            }
+            0
+        }
+        Win::WM_CLOSE => {
+            unsafe { finish_welcome(state) };
+            0
+        }
+        Win::WM_DESTROY => {
+            unsafe {
+                DeleteObject(state.font);
+                DeleteObject(state.title_font);
+                DeleteObject(state.background);
+            }
+            let _ = unsafe { Box::from_raw(state_ptr) };
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+}
 unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND {
     let title = wide_utf16(kind.label());
     let probe = CreateWindowExW(
@@ -1154,7 +1669,7 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
     if hwnd.is_null() {
         return std::ptr::null_mut();
     }
-    let font = create_font(dpi, 26, false);
+    let font = create_font(dpi, FONT_BODY_DP, false);
     let list_class = wide_utf16("LISTBOX");
     let list = CreateWindowExW(
         0,
@@ -1214,8 +1729,8 @@ unsafe fn create_settings_window(
         return std::ptr::null_mut();
     }
     let dpi = BASE_DPI;
-    let font = create_font(dpi, 26, false);
-    let title_font = create_font(dpi, 32, true);
+    let font = create_font(dpi, FONT_BODY_DP, false);
+    let title_font = create_font(dpi, FONT_TITLE_DP, true);
     let background = CreateSolidBrush(COLOR_BACKGROUND);
     if font.is_null() || title_font.is_null() || background.is_null() {
         DeleteObject(font);
@@ -1730,8 +2245,8 @@ unsafe extern "system" fn settings_window_proc(
             let dpi = unsafe { GetDpiForWindow(hwnd) as i32 }.max(BASE_DPI);
             unsafe { DeleteObject(state.font) };
             unsafe { DeleteObject(state.title_font) };
-            state.font = create_font(dpi, 26, false);
-            state.title_font = create_font(dpi, 32, true);
+            state.font = create_font(dpi, FONT_BODY_DP, false);
+            state.title_font = create_font(dpi, FONT_TITLE_DP, true);
             unsafe { set_settings_font(state_ptr) };
             unsafe { layout_settings(state_ptr) };
             0
@@ -2422,6 +2937,11 @@ unsafe extern "system" fn main_window_proc(
             unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
             0
         }
+        APP_WELCOME_FINISHED => {
+            state.welcome_shown = true;
+            toggle_main_window(state);
+            0
+        }
         APP_EVENT => {
             let event = lparam as *mut UiEvent;
             if !event.is_null() {
@@ -2473,6 +2993,9 @@ unsafe extern "system" fn main_window_proc(
                 }
                 if !state.settings.is_null() {
                     PostMessageW(state.settings, Win::WM_CLOSE, 0, 0);
+                }
+                if !state.welcome.is_null() {
+                    PostMessageW(state.welcome, Win::WM_CLOSE, 0, 0);
                 }
             }
             let _ = unsafe { Box::from_raw(state_ptr) };
@@ -2689,7 +3212,14 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
             }
         }
         UiEvent::Settings(outcome) => {
-            if !state.settings.is_null() {
+            let welcome_active =
+                !state.welcome.is_null() && unsafe { IsWindowVisible(state.welcome) } != 0;
+            if welcome_active {
+                let payload = Box::into_raw(Box::new(outcome));
+                unsafe { PostMessageW(state.welcome, APP_WELCOME_DATA, 0, payload as LPARAM) };
+            } else if outcome.roots.is_empty() && !state.welcome_shown {
+                show_welcome(state);
+            } else if !state.settings.is_null() {
                 let payload = Box::into_raw(Box::new(outcome));
                 unsafe { PostMessageW(state.settings, APP_SETTINGS_DATA, 0, payload as LPARAM) };
             }
