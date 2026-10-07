@@ -415,6 +415,7 @@ struct SearchState {
     hover_row: Option<usize>,
     hover_button: Option<usize>,
     status: String,
+    visible_order_locked: bool,
 }
 struct AppState {
     hwnd: HWND,
@@ -1035,9 +1036,18 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
             } => {
                 if generation == state.state.generation {
                     state.state.active_generation = generation;
-                    state.state.hits = hits;
-                    state.state.evidence = evidence;
-                    state.state.selected = state.state.selected.min(state.state.hits.len());
+                    if !state.state.visible_order_locked {
+                        let (selected, scroll) = preserve_selection(
+                            &state.state.hits,
+                            state.state.selected,
+                            state.state.scroll,
+                            &hits,
+                        );
+                        state.state.hits = hits;
+                        state.state.evidence = evidence;
+                        state.state.selected = selected;
+                        state.state.scroll = scroll;
+                    }
                     state.state.status = if terminal {
                         String::new()
                     } else {
@@ -1085,6 +1095,7 @@ fn submit_search(state: &mut AppState) {
         state.state.evidence.clear();
         state.state.submitted_query.clear();
         state.state.generation = state.state.generation.wrapping_add(1);
+        state.state.visible_order_locked = false;
         unsafe {
             apply_window_metrics(
                 state.hwnd,
@@ -1099,6 +1110,7 @@ fn submit_search(state: &mut AppState) {
     state.state.submitted_query = state.state.query.clone();
     state.state.selected = 0;
     state.state.scroll = 0;
+    state.state.visible_order_locked = false;
     let mut filters = state.state.filter.filters();
     if let Some(root) = state.selected_root {
         filters.push(SearchFilter::RootId(root as u64));
@@ -1154,6 +1166,7 @@ fn move_selection(state: &mut AppState, delta: i32) -> LRESULT {
     if state.state.hits.is_empty() {
         return 0;
     }
+    state.state.visible_order_locked = true;
     let next = state.state.selected as i64 + i64::from(delta);
     state.state.selected =
         usize::try_from(next.clamp(0, state.state.hits.len() as i64 - 1)).unwrap_or(0);
@@ -1174,6 +1187,7 @@ fn scroll_by(state: &mut AppState, delta: i32) {
     if delta == 0 || state.state.hits.len() <= MAX_VISIBLE_ROWS {
         return;
     }
+    state.state.visible_order_locked = true;
     let next = state.state.scroll as i64 + i64::from(delta);
     let max = state.state.hits.len() - MAX_VISIBLE_ROWS;
     state.state.scroll = usize::try_from(next.clamp(0, max as i64)).unwrap_or(0);
@@ -1189,6 +1203,9 @@ fn update_hover(state: &mut AppState, point: POINT) {
     unsafe { GetClientRect(state.hwnd, &mut client) };
     let row = row_at(state, client, point);
     let button = footer_button_at(state, client, point);
+    if row.is_some() {
+        state.state.visible_order_locked = true;
+    }
     if row != state.state.hover_row || button != state.state.hover_button {
         state.state.hover_row = row;
         state.state.hover_button = button;
@@ -1224,6 +1241,7 @@ fn handle_click(state: &mut AppState, point: POINT) {
     }
     if let Some(row) = row_at(state, client, point) {
         state.state.selected = row;
+        state.state.visible_order_locked = true;
         activate_selection(state);
         return;
     }
@@ -1830,6 +1848,25 @@ fn type_badge_label(hit: &SearchHit) -> &'static str {
             _ => "FILE",
         },
     }
+}
+
+fn preserve_selection(
+    old_hits: &[SearchHit],
+    old_selected: usize,
+    old_scroll: usize,
+    new_hits: &[SearchHit],
+) -> (usize, usize) {
+    let selected = old_hits
+        .get(old_selected)
+        .and_then(|hit| {
+            new_hits
+                .iter()
+                .position(|next| next.object_id == hit.object_id)
+        })
+        .unwrap_or(0);
+    let scroll = old_scroll.min(new_hits.len().saturating_sub(1));
+    let minimum_scroll = selected.saturating_sub(MAX_VISIBLE_ROWS.saturating_sub(1));
+    (selected, scroll.max(minimum_scroll))
 }
 
 fn middle_ellipsis(path: &str, max_chars: usize) -> String {
@@ -2449,5 +2486,48 @@ mod tests {
         assert_eq!(interpolate_height(100, 300, 1.0), 300);
         assert_eq!(ease_out_cubic(0.25), 0.578125);
         assert_eq!(interpolate_height(300, 100, ease_out_cubic(0.25)), 184);
+    }
+
+    #[test]
+    fn streaming_batches_preserve_selected_result_identity() {
+        let old_hits = vec![
+            search_test_hit(1, "alpha"),
+            search_test_hit(2, "beta"),
+            search_test_hit(3, "gamma"),
+        ];
+        let new_hits = vec![
+            search_test_hit(9, "zeta"),
+            search_test_hit(2, "beta"),
+            search_test_hit(1, "alpha"),
+        ];
+        assert_eq!(preserve_selection(&old_hits, 2, 0, &new_hits), (0, 0));
+        assert_eq!(preserve_selection(&old_hits, 1, 0, &new_hits), (1, 0));
+    }
+
+    #[test]
+    fn selection_scroll_stays_bounded_when_results_shrink() {
+        let old_hits = vec![
+            search_test_hit(1, "alpha"),
+            search_test_hit(2, "beta"),
+            search_test_hit(3, "gamma"),
+        ];
+        let new_hits = vec![search_test_hit(3, "gamma")];
+        assert_eq!(preserve_selection(&old_hits, 2, 2, &new_hits), (0, 0));
+    }
+
+    fn search_test_hit(object_id: u64, name: &str) -> SearchHit {
+        SearchHit {
+            object_id,
+            score: 0.0,
+            kind: "file".to_owned(),
+            name: name.to_owned(),
+            path: format!(r"C:\{name}"),
+            duplicates: 0,
+            group_token: None,
+            duplicate_sample: Vec::new(),
+            evidence: None,
+            indexed_size: None,
+            indexed_mtime_ms: None,
+        }
     }
 }
