@@ -37,7 +37,7 @@ use windows_sys::Win32::UI::HiDpi::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, RegisterHotKey, ReleaseCapture,
     SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey, VK_CONTROL, VK_DOWN,
-    VK_ESCAPE, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_UP,
+    VK_ESCAPE, VK_LEFT, VK_LWIN, VK_MENU, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{
     BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, ILCreateFromPathW, NIF_MESSAGE, NIF_TIP,
@@ -106,8 +106,8 @@ const SETTINGS_ROOT_ADD: i32 = 209;
 const SETTINGS_EXCLUDE_ADD: i32 = 210;
 const SETTINGS_EXCLUDE_REMOVE: i32 = 211;
 const VK_2: u16 = 0x32;
-const SETTINGS_HOTKEY_EDIT: i32 = 213;
-const SETTINGS_HOTKEY_APPLY: i32 = 214;
+const SETTINGS_HOTKEY_CAPTURE: i32 = 213;
+const SETTINGS_HOTKEY_RESET: i32 = 214;
 const SETTINGS_DUPLICATE_COMBO: i32 = 215;
 const HOTKEY_SPEC_MAX_CHARS: usize = 64;
 const APP_HOTKEY_APPLIED: u32 = Win::WM_APP + 14;
@@ -146,6 +146,42 @@ impl HotkeySpec {
         text.push_str(&hotkey_display_name(self.vk));
         text
     }
+}
+
+fn hotkey_capture_label(capturing: bool, hotkey: Option<&HotkeySpec>) -> String {
+    if capturing {
+        return "请按下完整组合（Esc 取消）".to_owned();
+    }
+    hotkey.map(|hotkey| hotkey.display()).unwrap_or_default()
+}
+
+fn hotkey_from_captured_key(vk: u16, modifiers: u32) -> Result<HotkeySpec, &'static str> {
+    if modifiers == 0 {
+        return Err("快捷键必须包含 Ctrl、Alt、Shift 或 Win");
+    }
+    let is_modifier = matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C);
+    let is_supported = matches!(vk, 0x08..=0x09 | 0x0D | 0x20..=0x28 | 0x2E | 0x30..=0x39 | 0x41..=0x5A | 0x70..=0x87);
+    if is_modifier || !is_supported {
+        return Err("快捷键主键无效");
+    }
+    Ok(HotkeySpec { vk, modifiers })
+}
+
+fn current_hotkey_modifiers() -> u32 {
+    let mut modifiers = 0_u32;
+    if unsafe { GetKeyState(VK_CONTROL as i32) } < 0 {
+        modifiers |= MOD_CONTROL;
+    }
+    if unsafe { GetKeyState(VK_MENU as i32) } < 0 {
+        modifiers |= MOD_ALT;
+    }
+    if unsafe { GetKeyState(VK_SHIFT as i32) } < 0 {
+        modifiers |= MOD_SHIFT;
+    }
+    if unsafe { GetKeyState(VK_LWIN as i32) } < 0 || unsafe { GetKeyState(VK_RWIN as i32) } < 0 {
+        modifiers |= MOD_WIN;
+    }
+    modifiers
 }
 
 const COLOR_BACKGROUND: COLORREF = 0x00F7F7F7;
@@ -614,7 +650,8 @@ struct SettingsState {
     root_edit: HWND,
     exclude_edit: HWND,
     hotkey_label: HWND,
-    hotkey_edit: HWND,
+    hotkey_value: HWND,
+    capturing_hotkey: bool,
     duplicate_label: HWND,
     duplicate_combo: HWND,
     status: HWND,
@@ -1198,7 +1235,8 @@ unsafe fn create_settings_window(
         root_edit: std::ptr::null_mut(),
         exclude_edit: std::ptr::null_mut(),
         hotkey_label: std::ptr::null_mut(),
-        hotkey_edit: std::ptr::null_mut(),
+        hotkey_value: std::ptr::null_mut(),
+        capturing_hotkey: false,
         duplicate_label: std::ptr::null_mut(),
         duplicate_combo: std::ptr::null_mut(),
         status: std::ptr::null_mut(),
@@ -1307,20 +1345,20 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             module,
             state.hwnd,
             "STATIC",
-            "?????",
+            "全局快捷键",
             static_style,
             0,
             state.font,
         )
     };
-    state.hotkey_edit = unsafe {
+    state.hotkey_value = unsafe {
         create_settings_control(
             module,
             state.hwnd,
-            "EDIT",
+            "STATIC",
             &state.hotkey.display(),
-            edit_style,
-            SETTINGS_HOTKEY_EDIT,
+            static_style,
+            0,
             state.font,
         )
     };
@@ -1421,7 +1459,8 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
         (SETTINGS_ROOT_ADD, "添加"),
         (SETTINGS_EXCLUDE_ADD, "添加"),
         (SETTINGS_EXCLUDE_REMOVE, "移除选中"),
-        (SETTINGS_HOTKEY_APPLY, "应用"),
+        (SETTINGS_HOTKEY_CAPTURE, "重新设置"),
+        (SETTINGS_HOTKEY_RESET, "恢复默认"),
     ];
     for (id, text) in buttons {
         unsafe {
@@ -1607,22 +1646,29 @@ unsafe fn layout_settings(state_ptr: *mut SettingsState) {
             content_width,
             scaled(24, dpi),
         );
-        let hotkey_edit_top = hotkey_label_top + scaled(28, dpi);
+        let hotkey_value_top = hotkey_label_top + scaled(28, dpi);
         move_settings_control(
-            state.hotkey_edit,
+            state.hotkey_value,
             margin,
-            hotkey_edit_top,
-            content_width - scaled(112, dpi),
+            hotkey_value_top,
+            content_width - scaled(228, dpi),
             control_height,
         );
         move_settings_control(
-            Win::GetDlgItem(state.hwnd, SETTINGS_HOTKEY_APPLY),
-            width - margin - scaled(104, dpi),
-            hotkey_edit_top,
+            Win::GetDlgItem(state.hwnd, SETTINGS_HOTKEY_CAPTURE),
+            margin + content_width - scaled(228, dpi) + scaled(8, dpi),
+            hotkey_value_top,
             scaled(104, dpi),
             control_height,
         );
-        let duplicate_top = hotkey_edit_top + control_height + scaled(16, dpi);
+        move_settings_control(
+            Win::GetDlgItem(state.hwnd, SETTINGS_HOTKEY_RESET),
+            width - margin - scaled(104, dpi),
+            hotkey_value_top,
+            scaled(104, dpi),
+            control_height,
+        );
+        let duplicate_top = hotkey_value_top + control_height + scaled(16, dpi);
         move_settings_control(
             state.duplicate_label,
             margin,
@@ -1699,6 +1745,16 @@ unsafe extern "system" fn settings_window_proc(
             state.background as LRESULT
         }
         Win::WM_COMMAND => unsafe { handle_settings_command(state, wparam, lparam) },
+        Win::WM_KEYDOWN if state.capturing_hotkey => {
+            unsafe { handle_hotkey_capture(state, wparam as u16) };
+            0
+        }
+        Win::WM_KILLFOCUS if state.capturing_hotkey => {
+            state.capturing_hotkey = false;
+            set_hotkey_display(state, hotkey_capture_label(false, Some(&state.hotkey)));
+            set_settings_status(state, "快捷键捕获已取消");
+            0
+        }
         APP_SETTINGS_REFRESH => {
             let _ = state.tx.try_send(WorkerJob::SettingsLoad);
             0
@@ -1735,7 +1791,7 @@ unsafe fn set_settings_font(state_ptr: *mut SettingsState) {
         state.excludes_list,
         state.root_edit,
         state.exclude_edit,
-        state.hotkey_edit,
+        state.hotkey_value,
         state.duplicate_combo,
         state.status,
         state.title,
@@ -1756,7 +1812,8 @@ unsafe fn set_settings_font(state_ptr: *mut SettingsState) {
         SETTINGS_ROOT_ADD,
         SETTINGS_EXCLUDE_ADD,
         SETTINGS_EXCLUDE_REMOVE,
-        SETTINGS_HOTKEY_APPLY,
+        SETTINGS_HOTKEY_CAPTURE,
+        SETTINGS_HOTKEY_RESET,
     ] {
         let hwnd = unsafe { Win::GetDlgItem(state.hwnd, id) };
         unsafe { Win::SendMessageW(hwnd, Win::WM_SETFONT, state.font as WPARAM, 1) };
@@ -2032,53 +2089,81 @@ unsafe fn handle_settings_command(
                     set_settings_status(state, "正在移除排除规则…");
                 }
             }
-            SETTINGS_HOTKEY_APPLY => {
-                let value = unsafe { read_edit_text(state.hotkey_edit) };
-                match parse_hotkey(&value) {
-                    Ok(next) => {
-                        let current = state.hotkey;
-                        if apply_hotkey(state.main, next, current) {
-                            match save_gui_settings(
-                                &state.settings_path,
-                                GuiSettings {
-                                    hotkey: next,
-                                    duplicate_hover_ms: state.duplicate_hover_ms,
-                                },
-                            ) {
-                                Ok(()) => {
-                                    state.hotkey = next;
-                                    let text = wide_utf16(&next.display());
-                                    unsafe {
-                                        Win::SetWindowTextW(state.hotkey_edit, text.as_ptr())
-                                    };
-                                    set_settings_status(state, "快捷键已更新");
-                                    unsafe {
-                                        PostMessageW(
-                                            state.main,
-                                            APP_HOTKEY_APPLIED,
-                                            usize::from(next.vk),
-                                            next.modifiers as LPARAM,
-                                        )
-                                    };
-                                }
-                                Err(error) => {
-                                    apply_hotkey(state.main, current, next);
-                                    state.hotkey = current;
-                                    set_settings_status(state, error);
-                                }
-                            }
-                        } else {
-                            state.hotkey = current;
-                            set_settings_status(state, "快捷键注册失败，可能已被其他程序占用");
-                        }
-                    }
-                    Err(error) => set_settings_status(state, error),
-                }
+            SETTINGS_HOTKEY_CAPTURE => {
+                state.capturing_hotkey = true;
+                set_hotkey_display(state, hotkey_capture_label(true, None));
+                set_settings_status(state, "正在捕获新的快捷键…");
+                unsafe { SetFocus(state.hwnd) };
+            }
+            SETTINGS_HOTKEY_RESET => {
+                let default = default_gui_settings().hotkey;
+                let _ = apply_captured_hotkey(state, default);
             }
             _ => {}
         }
     }
     0
+}
+
+unsafe fn handle_hotkey_capture(state: &mut SettingsState, vk: u16) {
+    if vk == VK_ESCAPE {
+        state.capturing_hotkey = false;
+        set_hotkey_display(state, hotkey_capture_label(false, Some(&state.hotkey)));
+        set_settings_status(state, "快捷键捕获已取消");
+        return;
+    }
+    let modifiers = current_hotkey_modifiers();
+    match hotkey_from_captured_key(vk, modifiers) {
+        Ok(next) => {
+            state.capturing_hotkey = false;
+            let _ = apply_captured_hotkey(state, next);
+        }
+        Err(error) => set_settings_status(state, error),
+    }
+}
+
+unsafe fn apply_captured_hotkey(state: &mut SettingsState, next: HotkeySpec) -> Result<(), ()> {
+    let current = state.hotkey;
+    if !apply_hotkey(state.main, next, current) {
+        state.hotkey = current;
+        set_hotkey_display(state, hotkey_capture_label(false, Some(&current)));
+        set_settings_status(state, "快捷键注册失败，可能已被其他程序占用");
+        return Err(());
+    }
+    match save_gui_settings(
+        &state.settings_path,
+        GuiSettings {
+            hotkey: next,
+            duplicate_hover_ms: state.duplicate_hover_ms,
+        },
+    ) {
+        Ok(()) => {
+            state.hotkey = next;
+            set_hotkey_display(state, hotkey_capture_label(false, Some(&next)));
+            set_settings_status(state, "快捷键已更新");
+            unsafe {
+                PostMessageW(
+                    state.main,
+                    APP_HOTKEY_APPLIED,
+                    usize::from(next.vk),
+                    next.modifiers as LPARAM,
+                )
+            };
+            Ok(())
+        }
+        Err(error) => {
+            apply_hotkey(state.main, current, next);
+            state.hotkey = current;
+            set_hotkey_display(state, hotkey_capture_label(false, Some(&current)));
+            set_settings_status(state, error);
+            Err(())
+        }
+    }
+}
+
+unsafe fn set_hotkey_display(state: &SettingsState, value: String) {
+    let text = wide_utf16(&value);
+    unsafe { Win::SetWindowTextW(state.hotkey_value, text.as_ptr()) };
 }
 
 unsafe fn subclass_edit(edit: HWND) {
@@ -4271,6 +4356,34 @@ mod tests {
             let spec = parse_hotkey(raw).unwrap();
             assert_eq!(parse_hotkey(&spec.display()).unwrap(), spec);
         }
+    }
+
+    #[test]
+    fn hotkey_capture_label_shows_capture_and_current_values() {
+        let hotkey = parse_hotkey("ctrl+alt+f2").unwrap();
+        assert_eq!(
+            hotkey_capture_label(true, Some(&hotkey)),
+            "请按下完整组合（Esc 取消）"
+        );
+        assert_eq!(hotkey_capture_label(false, Some(&hotkey)), hotkey.display());
+        assert_eq!(hotkey_capture_label(false, None), "");
+    }
+
+    #[test]
+    fn hotkey_capture_accepts_only_modified_supported_keys() {
+        let modifiers = MOD_CONTROL | MOD_ALT;
+        assert_eq!(
+            hotkey_from_captured_key(0x70, modifiers).unwrap(),
+            parse_hotkey("ctrl+alt+f1").unwrap()
+        );
+        assert_eq!(
+            hotkey_from_captured_key(0x20, MOD_WIN).unwrap(),
+            parse_hotkey("win+space").unwrap()
+        );
+        assert!(hotkey_from_captured_key(0x20, 0).is_err());
+        assert!(hotkey_from_captured_key(VK_CONTROL, modifiers).is_err());
+        assert!(hotkey_from_captured_key(0x5B, MOD_WIN).is_err());
+        assert!(hotkey_from_captured_key(0x88, modifiers).is_err());
     }
 
     #[test]
