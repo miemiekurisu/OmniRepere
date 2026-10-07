@@ -118,11 +118,14 @@ const VK_2: u16 = 0x32;
 const SETTINGS_HOTKEY_CAPTURE: i32 = 213;
 const SETTINGS_HOTKEY_RESET: i32 = 214;
 const SETTINGS_DUPLICATE_COMBO: i32 = 215;
+const SETTINGS_FUZZY_CHECK: i32 = 216;
+const SETTINGS_SEMANTIC_CHECK: i32 = 217;
 const HOTKEY_SPEC_MAX_CHARS: usize = 64;
 const APP_HOTKEY_APPLIED: u32 = Win::WM_APP + 14;
 const APP_DUPLICATE_HOVER_APPLIED: u32 = Win::WM_APP + 15;
 const APP_WELCOME_FINISHED: u32 = Win::WM_APP + 16;
 const APP_WELCOME_DATA: u32 = Win::WM_APP + 17;
+const APP_SEARCH_OPTIONS_APPLIED: u32 = Win::WM_APP + 18;
 const DEFAULT_DUPLICATE_HOVER_MS: u32 = 1000;
 const DUPLICATE_HOVER_OPTIONS_MS: [u32; 5] = [0, 500, 1000, 1500, 2000];
 const DUPLICATE_HOVER_LABELS: [&str; 5] = ["关闭", "0.5 秒", "1.0 秒", "1.5 秒", "2.0 秒"];
@@ -131,10 +134,10 @@ const WELCOME_START: i32 = 301;
 const WELCOME_SKIP: i32 = 302;
 const WELCOME_ROOT_LABELS: [&str; 5] = ["文档", "桌面", "下载", "图片", "视频"];
 const WELCOME_ROOTS_MAX: usize = 5;
-const FONT_TITLE_DP: i32 = 40;
-const FONT_INPUT_DP: i32 = 34;
-const FONT_BODY_DP: i32 = 32;
-const FONT_SMALL_DP: i32 = 28;
+const FONT_TITLE_DP: i32 = 46;
+const FONT_INPUT_DP: i32 = 38;
+const FONT_BODY_DP: i32 = 36;
+const FONT_SMALL_DP: i32 = 31;
 const _: () = {
     assert!(FONT_TITLE_DP > FONT_INPUT_DP);
     assert!(FONT_INPUT_DP > FONT_BODY_DP);
@@ -151,6 +154,8 @@ struct HotkeySpec {
 struct GuiSettings {
     hotkey: HotkeySpec,
     duplicate_hover_ms: u32,
+    fuzzy: bool,
+    semantic: bool,
 }
 
 impl HotkeySpec {
@@ -530,6 +535,7 @@ enum WorkerJob {
         query: String,
         generation: u64,
         filters: Vec<SearchFilter>,
+        options: SearchOptions,
     },
     Aux(AuxKind),
     SettingsLoad,
@@ -643,6 +649,7 @@ struct AppState {
     extra_filters: Vec<SearchFilter>,
     selected_root: Option<i64>,
     source_root_ids: Vec<i64>,
+    search_options: SearchOptions,
     hotkey: HotkeySpec,
     duplicate_hover_ms: u32,
     hover_started: Option<Instant>,
@@ -681,11 +688,16 @@ struct SettingsState {
     capturing_hotkey: bool,
     duplicate_label: HWND,
     duplicate_combo: HWND,
+    search_label: HWND,
+    fuzzy_check: HWND,
+    semantic_check: HWND,
     status: HWND,
     roots: Vec<RootInfo>,
     excludes: Vec<String>,
     hotkey: HotkeySpec,
     duplicate_hover_ms: u32,
+    fuzzy: bool,
+    semantic: bool,
     settings_path: PathBuf,
     font: HFONT,
     title_font: HFONT,
@@ -953,6 +965,8 @@ fn default_gui_settings() -> GuiSettings {
             modifiers: MOD_ALT,
         }),
         duplicate_hover_ms: DEFAULT_DUPLICATE_HOVER_MS,
+        fuzzy: true,
+        semantic: true,
     }
 }
 
@@ -973,9 +987,19 @@ fn load_gui_settings(path: &Path) -> GuiSettings {
         .and_then(|value| u32::try_from(value).ok())
         .filter(|value| DUPLICATE_HOVER_OPTIONS_MS.contains(value))
         .unwrap_or(default.duplicate_hover_ms);
+    let fuzzy = table
+        .get("fuzzy")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(default.fuzzy);
+    let semantic = table
+        .get("semantic")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(default.semantic);
     GuiSettings {
         hotkey,
         duplicate_hover_ms,
+        fuzzy,
+        semantic,
     }
 }
 
@@ -991,6 +1015,11 @@ fn save_gui_settings(path: &Path, settings: GuiSettings) -> Result<(), &'static 
     table.insert(
         "duplicate_hover_ms".to_owned(),
         toml::Value::Integer(i64::from(settings.duplicate_hover_ms)),
+    );
+    table.insert("fuzzy".to_owned(), toml::Value::Boolean(settings.fuzzy));
+    table.insert(
+        "semantic".to_owned(),
+        toml::Value::Boolean(settings.semantic),
     );
     let raw = toml::to_string(&table).map_err(|_| "无法序列化设置")?;
     let temporary = path.with_extension("toml.tmp");
@@ -1071,6 +1100,10 @@ unsafe fn create_main_window(
         extra_filters: Vec::new(),
         selected_root: None,
         source_root_ids: Vec::new(),
+        search_options: SearchOptions {
+            fuzzy: settings.fuzzy,
+            semantic: settings.semantic,
+        },
         hotkey: settings.hotkey,
         duplicate_hover_ms: settings.duplicate_hover_ms,
         hover_started: None,
@@ -1142,6 +1175,8 @@ unsafe fn show_settings(state: &mut AppState) {
                 GuiSettings {
                     hotkey: state.hotkey,
                     duplicate_hover_ms: state.duplicate_hover_ms,
+                    fuzzy: state.search_options.fuzzy,
+                    semantic: state.search_options.semantic,
                 },
                 state.gui_settings_path.clone(),
             )
@@ -1772,11 +1807,16 @@ unsafe fn create_settings_window(
         capturing_hotkey: false,
         duplicate_label: std::ptr::null_mut(),
         duplicate_combo: std::ptr::null_mut(),
+        search_label: std::ptr::null_mut(),
+        fuzzy_check: std::ptr::null_mut(),
+        semantic_check: std::ptr::null_mut(),
         status: std::ptr::null_mut(),
         roots: Vec::new(),
         excludes: Vec::new(),
         hotkey: settings.hotkey,
         duplicate_hover_ms: settings.duplicate_hover_ms,
+        fuzzy: settings.fuzzy,
+        semantic: settings.semantic,
         settings_path,
         font,
         title_font,
@@ -1785,7 +1825,7 @@ unsafe fn create_settings_window(
     let state_ptr = Box::into_raw(state);
     let title = wide_utf16("设置");
     let width = scaled(680, dpi);
-    let height = scaled(760, dpi);
+    let height = scaled(880, dpi);
     let hwnd = CreateWindowExW(
         Win::WS_EX_APPWINDOW,
         class_name.as_ptr(),
@@ -1811,7 +1851,7 @@ unsafe fn create_settings_window(
     }
     let dpi = unsafe { (GetDpiForWindow(hwnd) as i32).max(BASE_DPI) };
     let width = scaled(680, dpi);
-    let height = scaled(760, dpi);
+    let height = scaled(880, dpi);
     unsafe {
         SetWindowPos(
             hwnd,
@@ -1956,6 +1996,55 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
                 0,
             )
         };
+    }
+    let check_style =
+        Win::WS_CHILD | Win::WS_VISIBLE | Win::WS_TABSTOP | Win::BS_AUTOCHECKBOX as u32;
+    state.search_label = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "STATIC",
+            "搜索",
+            static_style,
+            0,
+            state.title_font,
+        )
+    };
+    state.fuzzy_check = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "BUTTON",
+            "模糊匹配",
+            check_style,
+            SETTINGS_FUZZY_CHECK,
+            state.font,
+        )
+    };
+    state.semantic_check = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "BUTTON",
+            "语义搜索",
+            check_style,
+            SETTINGS_SEMANTIC_CHECK,
+            state.font,
+        )
+    };
+    unsafe {
+        Win::SendMessageW(
+            state.fuzzy_check,
+            Win::BM_SETCHECK,
+            usize::from(state.fuzzy),
+            0,
+        );
+        Win::SendMessageW(
+            state.semantic_check,
+            Win::BM_SETCHECK,
+            usize::from(state.semantic),
+            0,
+        );
     }
     state.status = unsafe {
         create_settings_control(
@@ -2234,6 +2323,28 @@ unsafe fn layout_settings(state_ptr: *mut SettingsState) {
             scaled(232, dpi),
             control_height,
         );
+        let search_label_top = duplicate_top + control_height + scaled(16, dpi);
+        move_settings_control(
+            state.search_label,
+            margin,
+            search_label_top,
+            content_width,
+            scaled(28, dpi),
+        );
+        move_settings_control(
+            state.fuzzy_check,
+            margin,
+            search_label_top + scaled(34, dpi),
+            content_width,
+            control_height,
+        );
+        move_settings_control(
+            state.semantic_check,
+            margin,
+            search_label_top + scaled(34, dpi) + control_height,
+            content_width,
+            control_height,
+        );
         move_settings_control(
             state.status,
             margin,
@@ -2344,6 +2455,8 @@ unsafe fn set_settings_font(state_ptr: *mut SettingsState) {
         state.exclude_edit,
         state.hotkey_value,
         state.duplicate_combo,
+        state.fuzzy_check,
+        state.semantic_check,
         state.status,
         state.title,
         state.roots_label,
@@ -2354,6 +2467,14 @@ unsafe fn set_settings_font(state_ptr: *mut SettingsState) {
         unsafe { Win::SendMessageW(hwnd, Win::WM_SETFONT, state.font as WPARAM, 1) };
     }
     unsafe { Win::SendMessageW(state.title, Win::WM_SETFONT, state.title_font as WPARAM, 1) };
+    unsafe {
+        Win::SendMessageW(
+            state.search_label,
+            Win::WM_SETFONT,
+            state.title_font as WPARAM,
+            1,
+        )
+    };
     for id in [
         SETTINGS_ROOT_TOGGLE,
         SETTINGS_ROOT_RECONCILE,
@@ -2508,6 +2629,47 @@ unsafe fn handle_settings_command(
     let id = low_i32(wparam as LPARAM);
     let notification = ((wparam >> 16) & 0xFFFF) as i32;
     let sender = lparam as HWND;
+    if id == SETTINGS_FUZZY_CHECK || id == SETTINGS_SEMANTIC_CHECK {
+        let fuzzy = unsafe { Win::SendMessageW(state.fuzzy_check, Win::BM_GETCHECK, 0, 0) != 0 };
+        let semantic =
+            unsafe { Win::SendMessageW(state.semantic_check, Win::BM_GETCHECK, 0, 0) != 0 };
+        let next = GuiSettings {
+            hotkey: state.hotkey,
+            duplicate_hover_ms: state.duplicate_hover_ms,
+            fuzzy,
+            semantic,
+        };
+        if save_gui_settings(&state.settings_path, next).is_ok() {
+            state.fuzzy = fuzzy;
+            state.semantic = semantic;
+            set_settings_status(state, "搜索设置已更新");
+            unsafe {
+                PostMessageW(
+                    state.main,
+                    APP_SEARCH_OPTIONS_APPLIED,
+                    usize::from(fuzzy) | (usize::from(semantic) << 1),
+                    0,
+                )
+            };
+        } else {
+            unsafe {
+                Win::SendMessageW(
+                    state.fuzzy_check,
+                    Win::BM_SETCHECK,
+                    usize::from(state.fuzzy),
+                    0,
+                );
+                Win::SendMessageW(
+                    state.semantic_check,
+                    Win::BM_SETCHECK,
+                    usize::from(state.semantic),
+                    0,
+                );
+            }
+            set_settings_status(state, "设置保存失败");
+        }
+        return 0;
+    }
     if id == SETTINGS_DUPLICATE_COMBO
         && notification == Win::CBN_SELCHANGE as i32
         && std::ptr::eq(sender, state.duplicate_combo)
@@ -2519,6 +2681,8 @@ unsafe fn handle_settings_command(
             let next = GuiSettings {
                 hotkey: state.hotkey,
                 duplicate_hover_ms: *value,
+                fuzzy: state.fuzzy,
+                semantic: state.semantic,
             };
             if save_gui_settings(&state.settings_path, next).is_ok() {
                 state.duplicate_hover_ms = *value;
@@ -2686,6 +2850,8 @@ unsafe fn apply_captured_hotkey(state: &mut SettingsState, next: HotkeySpec) -> 
         GuiSettings {
             hotkey: next,
             duplicate_hover_ms: state.duplicate_hover_ms,
+            fuzzy: state.fuzzy,
+            semantic: state.semantic,
         },
     ) {
         Ok(()) => {
@@ -2971,6 +3137,14 @@ unsafe extern "system" fn main_window_proc(
             state.duplicate_hover_ms = wparam as u32;
             cancel_duplicate_hover(state);
             unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+            0
+        }
+        APP_SEARCH_OPTIONS_APPLIED => {
+            state.search_options = SearchOptions {
+                fuzzy: wparam & 1 != 0,
+                semantic: wparam & 2 != 0,
+            };
+            submit_search(state);
             0
         }
         APP_WELCOME_FINISHED => {
@@ -3299,6 +3473,7 @@ fn submit_search(state: &mut AppState) {
             query: state.state.query.clone(),
             generation: state.state.generation,
             filters,
+            options: state.search_options,
         })
         .is_err()
     {
@@ -4433,6 +4608,7 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
                 query,
                 generation,
                 filters,
+                options,
             } => {
                 if connection.is_none() {
                     connection = ps_ipc::Connection::connect(&endpoint).ok();
@@ -4445,7 +4621,7 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
                     query,
                     top_k: TOP_K,
                     filters,
-                    options: SearchOptions::default(),
+                    options,
                 };
                 match conn.request(request) {
                     Ok(Response::SearchPageFound {
@@ -4964,6 +5140,8 @@ mod tests {
         let settings = GuiSettings {
             hotkey: parse_hotkey("ctrl+alt+f2").unwrap(),
             duplicate_hover_ms: 1500,
+            fuzzy: false,
+            semantic: true,
         };
         save_gui_settings(&path, settings).unwrap();
         assert_eq!(load_gui_settings(&path), settings);
@@ -4981,7 +5159,11 @@ mod tests {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).unwrap();
         }
-        std::fs::write(&path, "hotkey = \"bad\"\nduplicate_hover_ms = 1200\n").unwrap();
+        std::fs::write(
+            &path,
+            "hotkey = \"bad\"\nduplicate_hover_ms = 1200\nfuzzy = 1\nsemantic = \"bad\"\n",
+        )
+        .unwrap();
         assert_eq!(load_gui_settings(&path), default_gui_settings());
     }
 
