@@ -697,6 +697,29 @@ fn hwnd_of(window: &Window) -> Option<isize> {
     Some(hwnd as isize)
 }
 
+/// Applies the app-owned launcher size to winit's synchronous DPI handoff.
+///
+/// Winit 0.30 recomputes the destination client size from the source logical
+/// size when Windows sends `WM_DPICHANGED`, while the launcher's own Win32
+/// resize authority can settle at a slightly different physical height. This
+/// race leaves stale paint padding on mixed-DPI monitors. Feeding the exact
+/// requested physical size back through `InnerSizeWriter` makes the OS
+/// suggested window rect and winit's eventual `Resized` event agree.
+#[cfg(windows)]
+fn settle_launcher_scale_event(event: &WindowEvent) {
+    let WindowEvent::ScaleFactorChanged {
+        scale_factor,
+        inner_size_writer,
+    } = event
+    else {
+        return;
+    };
+    if let Some((width, height)) = crate::winapi::launcher_physical_size_for_scale(*scale_factor) {
+        let mut inner_size_writer = inner_size_writer.clone();
+        let _ = inner_size_writer.request_inner_size(winit::dpi::PhysicalSize::new(width, height));
+    }
+}
+
 /// The window client area in physical pixels, or `None` when it cannot be
 /// determined (non-Windows, destroyed window, zero-size).
 ///
@@ -1827,6 +1850,16 @@ impl<'app> Running<'app> {
         event: &WindowEvent,
     ) -> Result<EventResult> {
         let viewport_id = self.viewport_from_window.get(&window_id).copied();
+
+        #[cfg(windows)]
+        if let Some(hwnd) = viewport_id
+            .and_then(|viewport_id| self.viewports.get(&viewport_id))
+            .and_then(|viewport| viewport.window.as_ref())
+            .and_then(|window| hwnd_of(window))
+            && crate::winapi::is_launcher_hwnd(hwnd)
+        {
+            settle_launcher_scale_event(event);
+        }
 
         if let WindowEvent::KeyboardInput {
             event,

@@ -3106,6 +3106,8 @@ fn launcher_floor_size_physical(scale: f32) -> (i32, i32) {
 type WndProc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
 static OLD_PROC: OnceLock<WndProc> = OnceLock::new();
 static LAUNCHER_HWND: AtomicUsize = AtomicUsize::new(0);
+#[cfg(windows)]
+static LAUNCHER_LOGICAL_SIZE: Mutex<Option<(f32, f32)>> = Mutex::new(None);
 
 /// Installs a window-proc subclass on the root viewport that, while
 /// [`set_launcher_drag_locked`] is on, forces every non-client hit-test to
@@ -5750,6 +5752,9 @@ pub fn set_launcher_size_from_logical(width: f32, height: f32) -> bool {
     }
     let width = width.clamp(1.0, MAX_LOGICAL_SIZE);
     let height = height.clamp(1.0, MAX_LOGICAL_SIZE);
+    if let Ok(mut logical_size) = LAUNCHER_LOGICAL_SIZE.lock() {
+        *logical_size = Some((width, height));
+    }
     let hwnd = addr as HWND;
     if unsafe { IsWindow(hwnd) } == 0 {
         return false;
@@ -5796,6 +5801,49 @@ pub fn set_launcher_size_from_logical(width: f32, height: f32) -> bool {
             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
         ) != 0
     }
+}
+
+/// Reports whether `hwnd` is the launcher's authoritative Win32 window.
+#[cfg(windows)]
+#[must_use]
+pub fn is_launcher_hwnd(candidate: isize) -> bool {
+    let addr = LAUNCHER_HWND.load(Ordering::Acquire);
+    addr != 0 && addr == candidate as usize && unsafe { IsWindow(addr as HWND) } != 0
+}
+
+/// Returns the launcher's requested client size at a target DPI scale.
+///
+/// The logical size is owned by the GUI layout and persisted whenever the
+/// Win32 size authority applies it. Unlike winit's cross-DPI guess, this uses
+/// the exact size the app wants on the destination monitor.
+#[cfg(windows)]
+#[must_use]
+pub fn launcher_physical_size_for_scale(scale_factor: f64) -> Option<(u32, u32)> {
+    let logical_size = LAUNCHER_LOGICAL_SIZE.lock().ok()?;
+    let (width, height) = (*logical_size)?;
+    launcher_physical_size(width, height, scale_factor)
+}
+
+/// Converts a validated launcher logical size to a DPI target's client size.
+#[cfg(windows)]
+#[must_use]
+fn launcher_physical_size(width: f32, height: f32, scale_factor: f64) -> Option<(u32, u32)> {
+    if !width.is_finite() || !height.is_finite() || !scale_factor.is_finite() || scale_factor <= 0.0
+    {
+        return None;
+    }
+    let scale = scale_factor as f32;
+    let width_px = (width * scale).round();
+    let height_px = (height * scale).round();
+    if width_px < 1.0
+        || height_px < 1.0
+        || width_px > u32::MAX as f32
+        || height_px > u32::MAX as f32
+    {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    Some((width_px as u32, height_px as u32))
 }
 
 /// Converts a physical window size from one monitor DPI scale to another.
@@ -7306,6 +7354,16 @@ mod tests {
     fn dpi_scaled_size_preserves_logical_size_between_monitors() {
         assert_eq!(dpi_scaled_size(760, 56, 1.0, 1.5), (1140, 84));
         assert_eq!(dpi_scaled_size(1140, 84, 1.5, 1.0), (760, 56));
+    }
+
+    #[test]
+    fn launcher_physical_size_rounds_at_each_dpi_target() {
+        assert_eq!(launcher_physical_size(760.0, 58.0, 1.0), Some((760, 58)));
+        assert_eq!(launcher_physical_size(760.0, 58.0, 1.5), Some((1140, 87)));
+        assert_eq!(launcher_physical_size(1.0, 1.0, 0.0), None);
+        assert_eq!(launcher_physical_size(1.0, 1.0, f64::NAN), None);
+        assert_eq!(launcher_physical_size(f32::MAX, 1.0, 8.0), None);
+        assert_eq!(launcher_physical_size(1.0, f32::NAN, 1.0), None);
     }
 
     #[test]
