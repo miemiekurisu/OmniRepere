@@ -34,6 +34,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent, UnregisterHotKey, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_MENU, VK_RETURN, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, SHOpenFolderAndSelectItems};
 use windows_sys::Win32::UI::WindowsAndMessaging as Win;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EN_CHANGE,
@@ -2175,7 +2176,7 @@ fn show_action_menu(hwnd: HWND, state: &mut AppState) {
     let result = match command as usize {
         MENU_OPEN => shell_open(&path),
         MENU_REVEAL => reveal_in_explorer(&path),
-        MENU_NATIVE => native_context_menu(&path),
+        MENU_NATIVE => native_context_menu(&path, state.hwnd),
         MENU_TERMINAL => open_terminal_here(&path),
         _ => return,
     };
@@ -2218,6 +2219,18 @@ fn reveal_in_explorer(path: &Path) -> Result<(), String> {
     if !path.exists() {
         return Err(format!("路径不存在：{}", path.display()));
     }
+    let _com = win_context_menu::init_com().map_err(|error| error.to_string())?;
+    let absolute = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let wide = wide_path(&absolute);
+    let pidl = unsafe { ILCreateFromPathW(wide.as_ptr()) };
+    if pidl.is_null() {
+        return Err(format!("无法解析路径：{}", absolute.display()));
+    }
+    let result = unsafe { SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0) };
+    unsafe { windows_sys::Win32::System::Com::CoTaskMemFree(pidl.cast()) };
+    if result == 0 {
+        return Ok(());
+    }
     let params = wide_utf16(&format!("/select,\"{}\"", path.display()));
     let explorer = wide_utf16("explorer.exe");
     let result = unsafe {
@@ -2246,6 +2259,14 @@ fn open_terminal_here(path: &Path) -> Result<(), String> {
     if !cwd.is_dir() {
         return Err(format!("目录不存在：{}", cwd.display()));
     }
+    if let Some(terminal) = find_windows_terminal() {
+        return std::process::Command::new(terminal)
+            .arg("-d")
+            .arg(cwd)
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| format!("Windows Terminal 启动失败：{error}"));
+    }
     let shell = std::env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into());
     std::process::Command::new(shell)
         .arg("/K")
@@ -2255,18 +2276,32 @@ fn open_terminal_here(path: &Path) -> Result<(), String> {
         .map_err(|error| format!("终端启动失败：{error}"))
 }
 
-fn native_context_menu(path: &Path) -> Result<(), String> {
+fn native_context_menu(path: &Path, owner: HWND) -> Result<(), String> {
     if !path.exists() {
         return Err(format!("文件不存在：{}", path.display()));
     }
     let guard = win_context_menu::init_com().map_err(|error| error.to_string())?;
     let items = win_context_menu::ShellItems::from_path(path).map_err(|error| error.to_string())?;
-    let menu = win_context_menu::ContextMenu::new(items).map_err(|error| error.to_string())?;
-    if let Some(selected) = menu.show().map_err(|error| error.to_string())? {
+    let menu = win_context_menu::ContextMenu::new(items)
+        .map_err(|error| error.to_string())?
+        .owner(owner as isize);
+    let mut cursor = POINT { x: 0, y: 0 };
+    unsafe { Win::GetCursorPos(&mut cursor) };
+    if let Some(selected) = menu
+        .show_at(cursor.x, cursor.y)
+        .map_err(|error| error.to_string())?
+    {
         selected.execute().map_err(|error| error.to_string())?;
     }
     drop(guard);
     Ok(())
+}
+
+fn find_windows_terminal() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|directory| directory.join("wt.exe"))
+        .find(|candidate| candidate.is_file())
 }
 
 #[cfg(test)]
