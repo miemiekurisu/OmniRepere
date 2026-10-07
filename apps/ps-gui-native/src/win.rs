@@ -90,6 +90,7 @@ const TRAY_ID: u32 = 1;
 const TRAY_SHOW_HIDE: usize = 9001;
 const TRAY_SETTINGS: usize = 9003;
 const TRAY_QUIT: usize = 9002;
+const TRAY_INDEX_CONTROL: usize = 9004;
 const EDIT_ID: isize = 100;
 const LIST_ID: isize = 101;
 const TOP_K: usize = 200;
@@ -121,6 +122,7 @@ const SETTINGS_DUPLICATE_COMBO: i32 = 215;
 const SETTINGS_FUZZY_CHECK: i32 = 216;
 const SETTINGS_SEMANTIC_CHECK: i32 = 217;
 const SETTINGS_TERMINAL_COMBO: i32 = 218;
+const SETTINGS_INDEX_CONTROL: i32 = 219;
 const HOTKEY_SPEC_MAX_CHARS: usize = 64;
 const APP_HOTKEY_APPLIED: u32 = Win::WM_APP + 14;
 const APP_DUPLICATE_HOVER_APPLIED: u32 = Win::WM_APP + 15;
@@ -702,6 +704,7 @@ struct AppState {
     extra_filters: Vec<SearchFilter>,
     selected_root: Option<i64>,
     source_root_ids: Vec<i64>,
+    index_paused: bool,
     search_options: SearchOptions,
     hotkey: HotkeySpec,
     duplicate_hover_ms: u32,
@@ -747,6 +750,7 @@ struct SettingsState {
     search_label: HWND,
     fuzzy_check: HWND,
     semantic_check: HWND,
+    index_control: HWND,
     status: HWND,
     roots: Vec<RootInfo>,
     excludes: Vec<String>,
@@ -754,6 +758,7 @@ struct SettingsState {
     duplicate_hover_ms: u32,
     fuzzy: bool,
     semantic: bool,
+    index_paused: bool,
     terminal: TerminalPreference,
     settings_path: PathBuf,
     font: HFONT,
@@ -861,7 +866,7 @@ fn remove_tray_icon(hwnd: HWND) {
     unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };
 }
 
-unsafe fn show_tray_menu(hwnd: HWND) {
+unsafe fn show_tray_menu(state: &mut AppState) {
     let menu = Win::CreatePopupMenu();
     if menu.is_null() {
         return;
@@ -879,12 +884,18 @@ unsafe fn show_tray_menu(hwnd: HWND) {
             TRAY_SETTINGS,
             wide_utf16("设置…").as_ptr(),
         );
+        Win::AppendMenuW(
+            menu,
+            Win::MF_STRING,
+            TRAY_INDEX_CONTROL,
+            wide_utf16(index_control_label(state.index_paused)).as_ptr(),
+        );
         Win::AppendMenuW(menu, Win::MF_SEPARATOR, 0, std::ptr::null());
         Win::AppendMenuW(menu, Win::MF_STRING, TRAY_QUIT, wide_utf16("退出").as_ptr());
     }
     let mut point = POINT { x: 0, y: 0 };
     unsafe { Win::GetCursorPos(&mut point) };
-    unsafe { Win::SetForegroundWindow(hwnd) };
+    unsafe { Win::SetForegroundWindow(state.hwnd) };
     unsafe {
         Win::TrackPopupMenu(
             menu,
@@ -892,7 +903,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
             point.x,
             point.y,
             0,
-            hwnd,
+            state.hwnd,
             std::ptr::null(),
         );
     }
@@ -1168,6 +1179,7 @@ unsafe fn create_main_window(
         extra_filters: Vec::new(),
         selected_root: None,
         source_root_ids: Vec::new(),
+        index_paused: false,
         search_options: SearchOptions {
             fuzzy: settings.fuzzy,
             semantic: settings.semantic,
@@ -1882,6 +1894,7 @@ unsafe fn create_settings_window(
         search_label: std::ptr::null_mut(),
         fuzzy_check: std::ptr::null_mut(),
         semantic_check: std::ptr::null_mut(),
+        index_control: std::ptr::null_mut(),
         status: std::ptr::null_mut(),
         roots: Vec::new(),
         excludes: Vec::new(),
@@ -1890,6 +1903,7 @@ unsafe fn create_settings_window(
         terminal: settings.terminal,
         fuzzy: settings.fuzzy,
         semantic: settings.semantic,
+        index_paused: false,
         settings_path,
         font,
         title_font,
@@ -2216,6 +2230,10 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
         (SETTINGS_EXCLUDE_REMOVE, "移除选中"),
         (SETTINGS_HOTKEY_CAPTURE, "重新设置"),
         (SETTINGS_HOTKEY_RESET, "恢复默认"),
+        (
+            SETTINGS_INDEX_CONTROL,
+            index_control_label(state.index_paused),
+        ),
     ];
     for (id, text) in buttons {
         unsafe {
@@ -2475,6 +2493,15 @@ unsafe fn layout_settings(state_ptr: *mut SettingsState) {
             content_width,
             control_height,
         );
+        let index_control_top =
+            search_label_top + scaled(34, dpi) + control_height * 2 + scaled(16, dpi);
+        move_settings_control(
+            Win::GetDlgItem(state.hwnd, SETTINGS_INDEX_CONTROL),
+            margin,
+            index_control_top,
+            content_width,
+            control_height,
+        );
         move_settings_control(
             state.status,
             margin,
@@ -2588,6 +2615,7 @@ unsafe fn set_settings_font(state_ptr: *mut SettingsState) {
         state.terminal_combo,
         state.fuzzy_check,
         state.semantic_check,
+        state.index_control,
         state.status,
         state.title,
         state.roots_label,
@@ -2618,6 +2646,7 @@ unsafe fn set_settings_font(state_ptr: *mut SettingsState) {
         SETTINGS_EXCLUDE_REMOVE,
         SETTINGS_HOTKEY_CAPTURE,
         SETTINGS_HOTKEY_RESET,
+        SETTINGS_INDEX_CONTROL,
     ] {
         let hwnd = unsafe { Win::GetDlgItem(state.hwnd, id) };
         unsafe { Win::SendMessageW(hwnd, Win::WM_SETFONT, state.font as WPARAM, 1) };
@@ -2677,6 +2706,7 @@ fn validate_exclude_rule(value: &str) -> Result<&str, &'static str> {
 }
 
 unsafe fn set_settings_items(state: &mut SettingsState, outcome: &SettingsOutcome) {
+    state.index_paused = outcome.status.paused;
     state.roots = outcome
         .roots
         .iter()
@@ -2716,6 +2746,13 @@ unsafe fn set_settings_items(state: &mut SettingsState, outcome: &SettingsOutcom
         "索引设置已更新".to_owned()
     };
     set_settings_status(state, &message);
+    let text = wide_utf16(index_control_label(state.index_paused));
+    unsafe {
+        Win::SetWindowTextW(
+            Win::GetDlgItem(state.hwnd, SETTINGS_INDEX_CONTROL),
+            text.as_ptr(),
+        )
+    };
 }
 
 fn set_settings_status(state: &mut SettingsState, message: &str) {
@@ -2960,10 +2997,53 @@ unsafe fn handle_settings_command(
                 let default = default_gui_settings().hotkey;
                 let _ = apply_captured_hotkey(state, default);
             }
+            SETTINGS_INDEX_CONTROL => {
+                let next_paused = !state.index_paused;
+                let action = desired_index_action(next_paused);
+                state.index_paused = next_paused;
+                if state
+                    .tx
+                    .try_send(WorkerJob::SettingsControl(action))
+                    .is_err()
+                {
+                    state.index_paused = !next_paused;
+                    set_settings_status(state, "操作队列已满");
+                }
+            }
             _ => {}
         }
     }
     0
+}
+
+fn index_control_label(paused: bool) -> &'static str {
+    if paused {
+        "恢复索引"
+    } else {
+        "暂停索引"
+    }
+}
+
+fn desired_index_action(paused: bool) -> IndexAction {
+    if paused {
+        IndexAction::Resume
+    } else {
+        IndexAction::Pause
+    }
+}
+
+fn request_index_control(state: &mut AppState, paused: bool) {
+    let action = desired_index_action(paused);
+    state.index_paused = paused;
+    if state
+        .tx
+        .try_send(WorkerJob::SettingsControl(action))
+        .is_err()
+    {
+        state.index_paused = !paused;
+        state.state.status = "操作队列已满".to_owned();
+        unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
+    }
 }
 
 unsafe fn handle_hotkey_capture(state: &mut SettingsState, vk: u16) {
@@ -3240,7 +3320,7 @@ unsafe extern "system" fn main_window_proc(
             0
         }
         APP_TRAY_ICON if lparam as u32 == Win::WM_RBUTTONUP => {
-            unsafe { show_tray_menu(hwnd) };
+            unsafe { show_tray_menu(state) };
             0
         }
         Win::WM_CONTEXTMENU => {
@@ -3527,6 +3607,10 @@ fn handle_command(state: &mut AppState, wparam: WPARAM, lparam: LPARAM) -> LRESU
             unsafe { show_settings(state) };
             0
         }
+        TRAY_INDEX_CONTROL => {
+            request_index_control(state, !state.index_paused);
+            0
+        }
         1 => activate_selection(state),
         2 => (unsafe { ShowWindow(state.hwnd, SW_HIDE) as i32 }) as LRESULT,
         3 => move_selection(state, lparam as i32),
@@ -3608,6 +3692,7 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
             }
         }
         UiEvent::Settings(outcome) => {
+            state.index_paused = outcome.status.paused;
             let welcome_active =
                 !state.welcome.is_null() && unsafe { IsWindowVisible(state.welcome) } != 0;
             if welcome_active {
@@ -5394,6 +5479,14 @@ mod tests {
         assert_eq!(duplicate_hover_index(1500), 3);
         assert_eq!(duplicate_hover_index(2000), 4);
         assert_eq!(duplicate_hover_index(1200), 4);
+    }
+
+    #[test]
+    fn index_control_actions_follow_pause_state() {
+        assert_eq!(desired_index_action(false), IndexAction::Pause);
+        assert_eq!(desired_index_action(true), IndexAction::Resume);
+        assert_eq!(index_control_label(false), "暂停索引");
+        assert_eq!(index_control_label(true), "恢复索引");
     }
 
     #[test]
