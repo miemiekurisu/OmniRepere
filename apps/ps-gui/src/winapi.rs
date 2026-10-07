@@ -60,12 +60,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, HTCAPTION, HTCLIENT, HWND_NOTOPMOST, HWND_TOPMOST, IsWindow,
     IsWindowVisible, PostMessageW, SC_KEYMENU, SC_MOVE, SC_SIZE, SM_IMMENABLED, SW_SHOWNA,
-    SWP_ASYNCWINDOWPOS, SWP_DEFERERASE, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, WM_HOTKEY, WM_IME_COMPOSITION,
-    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SETFOCUS,
-    WM_SYSCOMMAND,
+    SWP_DEFERERASE, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos,
+    ShowWindowAsync, WM_HOTKEY, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
+    WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCHITTEST,
+    WM_NCLBUTTONDOWN, WM_SETFOCUS, WM_SYSCOMMAND,
 };
 use windows_sys::core::BOOL;
 
@@ -4094,7 +4093,13 @@ fn scenario_clicks(hwnd: HWND, query: &str) -> Outcome {
         && wait_band(hwnd, BAND_TIMEOUT, |title| {
             band_usize(title, "sort").filter(|v| *v == 3).map(|_| ())
         })
+        .is_some()
+        && wait_band(hwnd, BAND_TIMEOUT, |title| {
+            band_usize(title, "pop").filter(|v| *v == 0).map(|_| ())
+        })
         .is_some();
+    move_mouse(hwnd, mid, away_y);
+    std::thread::sleep(MOVE_SETTLE);
     // Filter chips: 图片 empties the txt corpus, 文档 restores it, 全部
     // returns to the unfiltered set (doc §10/§23).
     let chip_images = click_zone("chip-img")
@@ -5583,42 +5588,41 @@ pub fn os_summon_visible_window() -> bool {
             }
         }
     }
-    // The async show request posts to the launcher's own queue and wakes the
-    // UI thread without making the hotkey pump wait for it. `SW_SHOWNA`
-    // avoids stealing activation; `ViewportCommand::Focus` owns foreground.
-    // SAFETY: `hwnd` is the launcher window validated above.
-    let requested = unsafe { ShowWindowAsync(hwnd, SW_SHOWNA) != 0 };
-    // SAFETY: `hwnd` is the launcher window validated above. The hotkey pump
-    //        owns a different thread from the launcher, so `ASYNCWINDOWPOS`
-    //        keeps this summon from synchronously blocking behind a sleeping
-    //        UI thread; position is deferred to the same posted queue.
-    let positioned = if target == (rect.left, rect.top) {
-        true
-    } else {
-        unsafe {
-            SetWindowPos(
-                hwnd,
-                std::ptr::null_mut(),
-                target.0,
-                target.1,
-                0,
-                0,
-                SWP_NOSIZE
-                    | SWP_NOZORDER
-                    | SWP_NOACTIVATE
-                    | SWP_ASYNCWINDOWPOS
-                    | SWP_SHOWWINDOW
-                    | SWP_NOCOPYBITS
-                    | SWP_DEFERERASE
-                    | SWP_NOSENDCHANGING,
-            ) != 0
-        }
+    // Position before showing: a mixed-DPI summon must let Windows and winit
+    // settle the new monitor's DPI before the first visible frame, otherwise
+    // egui lays out with the previous screen's cached client size and the
+    // software presenter exposes an unpainted band. `SW_SHOWNA` avoids stealing
+    // activation; `ViewportCommand::Focus` owns foreground.
+    if target == (rect.left, rect.top) {
+        // SAFETY: `hwnd` is the launcher window validated above.
+        return unsafe { ShowWindowAsync(hwnd, SW_SHOWNA) != 0 };
+    }
+    // SAFETY: `hwnd` is the launcher window validated above. This call runs on
+    //        the hotkey pump, but Windows serializes the required messages on
+    //        the window's UI thread; the launcher is normally hidden here, so
+    //        the bounded round trip buys the correct first-frame DPI.
+    let positioned = unsafe {
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            target.0,
+            target.1,
+            0,
+            0,
+            SWP_NOSIZE
+                | SWP_NOZORDER
+                | SWP_NOACTIVATE
+                | SWP_SHOWWINDOW
+                | SWP_NOCOPYBITS
+                | SWP_DEFERERASE
+                | SWP_NOSENDCHANGING,
+        ) != 0
     };
-    // Foreground ownership is deliberately left to `show_window`'s
-    // `ViewportCommand::Focus`. Calling `SetForegroundWindow` from the hotkey
-    // pump adds a synchronous Win32 round-trip before `IsWindowVisible` can be
-    // observed, and that cost lands directly on the summon budget.
-    requested && positioned
+    if positioned {
+        return true;
+    }
+    // SAFETY: `hwnd` is the launcher window validated above.
+    unsafe { ShowWindowAsync(hwnd, SW_SHOWNA) != 0 }
 }
 
 /// Moves the launcher in Windows virtual-desktop physical pixels without
