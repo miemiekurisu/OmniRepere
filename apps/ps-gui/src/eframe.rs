@@ -715,6 +715,11 @@ fn settle_launcher_scale_event(event: &WindowEvent) {
         return;
     };
     if let Some((width, height)) = crate::winapi::launcher_physical_size_for_scale(*scale_factor) {
+        if trace_enabled() {
+            eprintln!(
+                "geometry trace: dpi event scale={scale_factor:.4} requested={width}x{height}"
+            );
+        }
         let mut inner_size_writer = inner_size_writer.clone();
         let _ = inner_size_writer.request_inner_size(winit::dpi::PhysicalSize::new(width, height));
     }

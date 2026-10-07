@@ -62,9 +62,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, PostMessageW, SC_KEYMENU, SC_MOVE, SC_SIZE, SM_IMMENABLED, SW_SHOWNA,
     SWP_DEFERERASE, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER,
     SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos,
-    ShowWindowAsync, WM_HOTKEY, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
-    WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCHITTEST,
-    WM_NCLBUTTONDOWN, WM_SETFOCUS, WM_SYSCOMMAND,
+    ShowWindowAsync, WM_DPICHANGED, WM_HOTKEY, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCACTIVATE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SETFOCUS, WM_SYSCOMMAND,
 };
 use windows_sys::core::BOOL;
 
@@ -1345,6 +1345,13 @@ pub fn window_scale(hwnd: isize) -> Option<f32> {
     } else {
         None
     }
+}
+
+/// Opt-in trace switch for the launcher's Win32/DPI resize authority.
+#[cfg(windows)]
+fn geometry_trace_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PS_GUI_TRACE").is_ok_and(|value| value == "1"))
 }
 
 /// Sleeps `span` while sampling the in-process line probe and reports the
@@ -3208,12 +3215,54 @@ unsafe extern "system" fn no_drag_subclass(
             _ => {}
         }
     }
-    let old = OLD_PROC.get().copied();
-    // SAFETY: OLD_PROC holds the proc winit installed at window creation; it is
-    // still valid because we never remove this subclass.
-    unsafe { CallWindowProcW(old, hwnd, msg, wparam, lparam) }
+    let handled_by_winit =
+        unsafe { CallWindowProcW(OLD_PROC.get().copied(), hwnd, msg, wparam, lparam) };
+    if msg == WM_DPICHANGED
+        && is_launcher_hwnd(hwnd as isize)
+        && LAUNCHER_DRAG_LOCKED.load(Ordering::Relaxed)
+    {
+        let Some((left, top, width, height)) = launcher_dpi_changed_target(wparam, lparam) else {
+            return handled_by_winit;
+        };
+        if geometry_trace_enabled() {
+            eprintln!("geometry trace: wm_dpichanged corrected={left},{top} {width}x{height}");
+        }
+        // SAFETY: `hwnd` is the live launcher checked above; the suggested rect
+        //        supplies the OS destination position, while the app-owned
+        //        logical size supplies the exact physical target.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                left,
+                top,
+                width,
+                height,
+                SWP_NOACTIVATE
+                    | SWP_NOZORDER
+                    | SWP_NOSENDCHANGING
+                    | SWP_NOCOPYBITS
+                    | SWP_DEFERERASE,
+            );
+        }
+    }
+    handled_by_winit
 }
 
+/// Turns a `WM_DPICHANGED` suggestion into the launcher's exact app-owned rect.
+#[cfg(windows)]
+fn launcher_dpi_changed_target(wparam: WPARAM, lparam: LPARAM) -> Option<(i32, i32, i32, i32)> {
+    let dpi_x = (wparam & 0xffff) as u32;
+    let scale = f64::from(dpi_x) / 96.0;
+    let (width, height) = launcher_physical_size_for_scale(scale)?;
+    let suggested = unsafe { *(lparam as *const RECT) };
+    Some((
+        suggested.left,
+        suggested.top,
+        i32::try_from(width).ok()?,
+        i32::try_from(height).ok()?,
+    ))
+}
 /// Work-area (physical pixels) and effective scale of the monitor under the
 /// cursor. This is the anchor data for global launcher placement: mixed-DPI
 /// virtual-desktop coordinates must stay physical, while the logical launcher
@@ -5719,6 +5768,13 @@ pub fn place_launcher_at_physical(x: i32, y: i32) -> bool {
     let (width, height, flags) = size.map_or((0, 0, SWP_NOSIZE), |(width, height)| {
         (width.max(1), height.max(1), 0)
     });
+    if geometry_trace_enabled() && (width != 0 || height != 0) {
+        eprintln!(
+            "geometry trace: place target={x},{y} size={width}x{height} old_scale={:?} target_scale={:?}",
+            window_scale(addr as isize),
+            target_scale,
+        );
+    }
     // SAFETY: `hwnd` was validated above; `SWP_NOSIZE/SWP_NOZORDER` leave the
     //        size and Z order unchanged when requested; a null insert-after
     //        handle is ignored for those flags. A cross-DPI move passes a new
@@ -5785,6 +5841,11 @@ pub fn set_launcher_size_from_logical(width: f32, height: f32) -> bool {
     }
     let current_width = rect.right.saturating_sub(rect.left);
     let current_height = rect.bottom.saturating_sub(rect.top);
+    if geometry_trace_enabled() {
+        eprintln!(
+            "geometry trace: win32 size logical={width}x{height} scale={scale:.4} target={width_px}x{height_px} current={current_width}x{current_height}"
+        );
+    }
     if current_width == width_px && current_height == height_px {
         return true;
     }
@@ -5798,7 +5859,12 @@ pub fn set_launcher_size_from_logical(width: f32, height: f32) -> bool {
             0,
             width_px,
             height_px,
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
+            SWP_NOMOVE
+                | SWP_NOZORDER
+                | SWP_NOACTIVATE
+                | SWP_NOSENDCHANGING
+                | SWP_NOCOPYBITS
+                | SWP_DEFERERASE,
         ) != 0
     }
 }

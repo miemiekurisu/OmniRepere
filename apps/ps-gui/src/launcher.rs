@@ -48,6 +48,26 @@ pub const MAX_VISIBLE_ROWS: usize = 7;
 /// Reveal animation duration in ms (§7.2 100~140 → 120).
 pub const REVEAL_MS: u64 = 120;
 
+/// Diagnostic-only reveal duration, opt-in through `PS_GUI_REVEAL_MS`.
+///
+/// The production animation remains 120 ms. A bounded override lets a mixed-DPI
+/// transition be observed frame by frame without introducing a settings surface
+/// for an otherwise non-user-facing knob.
+#[must_use]
+pub fn reveal_duration_ms() -> u64 {
+    static VALUE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *VALUE
+        .get_or_init(|| clamped_reveal_duration(std::env::var("PS_GUI_REVEAL_MS").ok().as_deref()))
+}
+
+#[must_use]
+fn clamped_reveal_duration(value: Option<&str>) -> u64 {
+    value
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(REVEAL_MS)
+        .clamp(0, 10 * REVEAL_MS)
+}
+
 // Compile-time spec guards: the documented bands are part of the contract, so a
 // tweak that leaves them must fail the build rather than the eye test.
 const _: () = {
@@ -89,7 +109,7 @@ impl RevealAnim {
     /// `now_ms`. A no-op when already settled on `to_h` (keeps idle-window
     /// repaints at zero, §30.1).
     pub fn start(&mut self, cur_h: f32, to_h: f32, now_ms: u64) {
-        self.start_with(cur_h, to_h, now_ms, REVEAL_MS);
+        self.start_with(cur_h, to_h, now_ms, reveal_duration_ms());
     }
 
     /// [`RevealAnim::start`] with an explicit duration. `duration_ms == 0`
@@ -411,6 +431,17 @@ mod tests {
         assert_eq!(fast.duration_ms(), 1);
         assert!(fast.settled(6));
         assert!(fast.current_h(6).is_finite());
+    }
+
+    #[test]
+    fn reveal_env_duration_is_validated_and_bounded() {
+        assert_eq!(clamped_reveal_duration(None), REVEAL_MS);
+        assert_eq!(clamped_reveal_duration(Some("0")), 0);
+        assert_eq!(clamped_reveal_duration(Some("1")), 1);
+        assert_eq!(clamped_reveal_duration(Some("1_000")), REVEAL_MS);
+        assert_eq!(clamped_reveal_duration(Some("1200")), 10 * REVEAL_MS);
+        assert_eq!(clamped_reveal_duration(Some("1201")), 10 * REVEAL_MS);
+        assert_eq!(clamped_reveal_duration(Some("-1")), REVEAL_MS);
     }
 
     #[test]

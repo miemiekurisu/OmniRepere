@@ -30,8 +30,8 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
-    CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, FillRect, GetDC, HBITMAP, HBRUSH,
-    HDC, MONITOR_DEFAULTTONULL, MonitorFromRect, ReleaseDC, SRCCOPY, SelectObject,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HBITMAP, HDC, MONITOR_DEFAULTTONULL,
+    MonitorFromRect, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -76,48 +76,12 @@ fn size_allowed(width: u32, height: u32) -> bool {
         .is_some_and(|pixels| pixels <= MAX_PAINT_PIXELS)
 }
 
-/// Map a DIB pixel `0x00RRGGBB` onto a GDI `COLORREF` (`0x00BBGGRR`).
-#[must_use]
-const fn colorref_from_xrgb(pixel: u32) -> u32 {
-    let red = (pixel >> 16) & 0x00FF;
-    let green = (pixel >> 8) & 0x00FF;
-    let blue = pixel & 0x00FF;
-    (blue << 16) | (green << 8) | red
-}
-
-/// The two pad bands a `dst_width` x `dst_height` client shows when the painted
-/// surface is only `painted_width` x `painted_height`: the right band and the
-/// bottom band. `None` means "no band on that axis".
-#[must_use]
-fn pad_bands(painted: (u32, u32), dst: (u32, u32)) -> (Option<RECT>, Option<RECT>) {
-    let (pw, ph) = (painted.0.min(dst.0), painted.1.min(dst.1));
-    let right = if pw < dst.0 {
-        Some(RECT {
-            left: pw as i32,
-            top: 0,
-            right: dst.0 as i32,
-            bottom: dst.1 as i32,
-        })
-    } else {
-        None
-    };
-    let bottom = if ph < dst.1 {
-        Some(RECT {
-            left: 0,
-            top: ph as i32,
-            right: dst.0 as i32,
-            bottom: dst.1 as i32,
-        })
-    } else {
-        None
-    };
-    (right, bottom)
-}
-
 /// A DIB section big enough for the last known client rectangle.
 struct Painter {
     bitmap: HBITMAP,
     pixels: *mut u32,
+    frame_width: u32,
+    frame_height: u32,
     width: u32,
     height: u32,
     /// Panel colour the surface is padded with, as a DIB pixel `0x00RRGGBB`.
@@ -192,6 +156,8 @@ impl Painter {
         Some(Self {
             bitmap,
             pixels: ptr,
+            frame_width: width,
+            frame_height: height,
             width,
             height,
             clear,
@@ -271,18 +237,20 @@ unsafe fn client_rect(hwnd: HWND) -> Option<(u32, u32)> {
     Some((width, height))
 }
 
-/// Blit the whole painted surface into `hdc` and fill every band `dst` shows
-/// beyond that surface with the pad colour.
+/// Blit only the already-painted frame into `hdc`.
 ///
 /// `hdc` must address a client area (a `GetDC` DC, or a memory DC a test
 /// selected its own DIB into), which is why the blit starts at (0, 0) and why
 /// no `dst` offset exists. The memory DC holding the DIB lives only for this
 /// call: caching one would pin a device handle across the window procedure for
 /// no measurable gain.
-unsafe fn blit_client(hdc: HDC, painter: &Painter, dst: (u32, u32)) -> bool {
+unsafe fn blit_client(hdc: HDC, painter: &Painter, source: (u32, u32), dst: (u32, u32)) -> bool {
     // `copied` is a component-wise minimum, so the blit never reads past the
     // DIB and GDI clips whatever exceeds the destination.
-    let copied = (painter.width.min(dst.0), painter.height.min(dst.1));
+    let copied = (
+        painter.width.min(source.0).min(dst.0),
+        painter.height.min(source.1).min(dst.1),
+    );
     let (Ok(bw), Ok(bh)) = (i32::try_from(copied.0), i32::try_from(copied.1)) else {
         return false;
     };
@@ -304,38 +272,23 @@ unsafe fn blit_client(hdc: HDC, painter: &Painter, dst: (u32, u32)) -> bool {
         SelectObject(mem, previous);
         DeleteDC(mem);
     }
-    if blitted == 0 {
-        return false;
-    }
-    let (right, bottom) = pad_bands(copied, dst);
-    let mut ok = true;
-    for band in right.into_iter().chain(bottom) {
-        // SAFETY: `hdc` is live; the brush is created and deleted inside this
-        // iteration and `band` is only read by `FillRect`.
-        unsafe {
-            let brush: HBRUSH = CreateSolidBrush(colorref_from_xrgb(painter.clear));
-            if brush.is_null() {
-                ok = false;
-            } else {
-                let filled = FillRect(hdc, &band, brush);
-                DeleteObject(brush);
-                if filled == 0 {
-                    ok = false;
-                }
-            }
-        }
-    }
-    ok
+    blitted != 0
 }
 
 /// Blit one or more already-painted rectangles from the DIB to a client DC.
 /// An empty list means the caller did not have damage metadata and repaints
 /// everything. No padding is done: damage rectangles always intersect the
 /// rasterized frame, and `present` only stores pixels it actually wrote.
-unsafe fn blit_damage(hdc: HDC, painter: &Painter, dst: (u32, u32), damage: &[RECT]) -> bool {
+unsafe fn blit_damage(
+    hdc: HDC,
+    painter: &Painter,
+    source: (u32, u32),
+    dst: (u32, u32),
+    damage: &[RECT],
+) -> bool {
     if damage.is_empty() {
         // SAFETY: only argument forwarding; see `blit_client`.
-        return unsafe { blit_client(hdc, painter, dst) };
+        return unsafe { blit_client(hdc, painter, source, dst) };
     }
     // SAFETY: `hdc` is live for the duration of this call (caller contract);
     // the memory DC and bitmap selection are restored before this returns.
@@ -347,35 +300,9 @@ unsafe fn blit_damage(hdc: HDC, painter: &Painter, dst: (u32, u32), damage: &[RE
     let previous = unsafe { SelectObject(mem, painter.bitmap) };
     let mut ok = true;
     for rect in damage {
-        let left = rect.left.max(0);
-        let top = rect.top.max(0);
-        let width = rect.right.saturating_sub(left);
-        let height = rect.bottom.saturating_sub(top);
-        if width == 0 || height == 0 {
+        let Some((left, top, width, height)) = clip_blit_rect(*rect, source, dst) else {
             continue;
-        }
-        let right = left
-            .saturating_add(width)
-            .min(painter.width as i32)
-            .min(dst.0 as i32);
-        let bottom = left
-            .saturating_add(height)
-            .min(painter.height as i32)
-            .min(dst.1 as i32);
-        let width = right - left;
-        let height = bottom - top;
-        if width == 0 || height == 0 {
-            continue;
-        }
-        // GDI clips the destination, but this check also keeps the source
-        // rectangle inside the DIB before handing coordinates to BitBlt.
-        if left >= painter.width as i32
-            || top >= painter.height as i32
-            || left >= dst.0 as i32
-            || top >= dst.1 as i32
-        {
-            continue;
-        }
+        };
         // SAFETY: both DCs are live and the source rectangle is bounded by the
         // DIB dimensions checked above.
         if unsafe { BitBlt(hdc, left, top, width, height, mem, left, top, SRCCOPY) } == 0 {
@@ -388,6 +315,50 @@ unsafe fn blit_damage(hdc: HDC, painter: &Painter, dst: (u32, u32), damage: &[RE
         DeleteDC(mem);
     }
     ok
+}
+
+/// Clips a damage rect to both the source bitmap and destination surface.
+///
+/// Returns the `(left, top, width, height)` to use for both source and
+/// destination, or `None` when the intersection is empty. Keeping this pure
+/// makes the source/destination coordinate contract testable outside unsafe
+/// GDI code.
+#[must_use]
+fn clip_blit_rect(
+    rect: RECT,
+    source: (u32, u32),
+    destination: (u32, u32),
+) -> Option<(i32, i32, i32, i32)> {
+    let left = rect.left.max(0);
+    let top = rect.top.max(0);
+    let right = rect.right.max(left);
+    let bottom = rect.bottom.max(top);
+    let width = right.saturating_sub(left);
+    let height = bottom.saturating_sub(top);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let clipped_right = left
+        .checked_add(width)?
+        .min(i32::try_from(source.0).ok()?)
+        .min(i32::try_from(destination.0).ok()?);
+    let clipped_bottom = top
+        .checked_add(height)?
+        .min(i32::try_from(source.1).ok()?)
+        .min(i32::try_from(destination.1).ok()?);
+    let clipped_width = clipped_right.checked_sub(left)?;
+    let clipped_height = clipped_bottom.checked_sub(top)?;
+    if clipped_width == 0 || clipped_height == 0 {
+        return None;
+    }
+    if left >= i32::try_from(source.0).ok()?
+        || top >= i32::try_from(source.1).ok()?
+        || left >= i32::try_from(destination.0).ok()?
+        || top >= i32::try_from(destination.1).ok()?
+    {
+        return None;
+    }
+    Some((left, top, clipped_width, clipped_height))
 }
 
 /// Paint one frame into `hwnd`'s client area.
@@ -457,6 +428,8 @@ pub fn present(
             }
         }
         painter.clear = clear;
+        painter.frame_width = frame_w;
+        painter.frame_height = frame_h;
         size
     };
     let Some(painter) = reg.painters.get(&hwnd) else {
@@ -467,15 +440,20 @@ pub fn present(
     unsafe {
         let dc = GetDC(hwnd as HWND);
         if !dc.is_null() {
-            blit_damage(dc, painter, painted, damage);
+            blit_damage(
+                dc,
+                painter,
+                (painter.frame_width, painter.frame_height),
+                painted,
+                damage,
+            );
             ReleaseDC(hwnd as HWND, dc);
         }
     }
     Some(painted)
 }
 
-/// Repaint `hwnd`'s whole client area from the surface already in the registry,
-/// padding whatever the surface does not reach.
+/// Repaint only the already-painted frame in `hwnd`'s client area.
 ///
 /// Deliberately allocation-free and egui-free: one `GetClientRect`, one `GetDC`,
 /// one `BitBlt` and at most two `FillRect`s. It runs from the window procedure,
@@ -509,7 +487,12 @@ unsafe fn repaint_client(hwnd: HWND) -> bool {
         if dc.is_null() {
             return false;
         }
-        let ok = blit_client(dc, painter, dst);
+        let ok = blit_client(
+            dc,
+            painter,
+            (painter.frame_width, painter.frame_height),
+            dst,
+        );
         ReleaseDC(hwnd, dc);
         ok
     }
@@ -534,9 +517,9 @@ pub fn cover_growth(hwnd: isize) -> bool {
     };
     let grew = {
         let reg = locked();
-        reg.painters
-            .get(&hwnd)
-            .is_some_and(|painter| painter.width < client.0 || painter.height < client.1)
+        reg.painters.get(&hwnd).is_some_and(|painter| {
+            painter.frame_width < client.0 || painter.frame_height < client.1
+        })
     };
     if !grew {
         return false;
@@ -720,14 +703,6 @@ mod tests {
     }
 
     #[test]
-    fn colorref_from_xrgb_swaps_bytes_and_drops_high() {
-        assert_eq!(colorref_from_xrgb(0x0012_3456), 0x0056_3412);
-        assert_eq!(colorref_from_xrgb(0xAABB_CCDD), 0x00DD_CCBB);
-        assert_eq!(colorref_from_xrgb(0x00FF_0000), 0x0000_00FF);
-        assert_eq!(colorref_from_xrgb(0), 0);
-    }
-
-    #[test]
     fn size_allowed_rejects_zero_sides() {
         assert!(!size_allowed(0, 0));
         assert!(!size_allowed(0, 64));
@@ -771,38 +746,62 @@ mod tests {
         }
     }
 
-    /// windows-sys `RECT` implements neither `Debug` nor `PartialEq`, so bands
-    /// are compared as plain tuples.
-    fn band(rect: Option<RECT>) -> Option<(i32, i32, i32, i32)> {
-        rect.map(|r| (r.left, r.top, r.right, r.bottom))
-    }
-
     #[test]
-    fn pad_bands_reports_no_band_for_exact_fit() {
-        assert_eq!(band(pad_bands((64, 32), (64, 32)).0), None);
-        assert_eq!(band(pad_bands((64, 32), (64, 32)).1), None);
-        assert_eq!(band(pad_bands((64, 32), (32, 16)).0), None);
-        assert_eq!(band(pad_bands((64, 32), (32, 16)).1), None);
-    }
-
-    #[test]
-    fn pad_bands_reports_right_and_bottom_separately() {
-        let (right, bottom) = pad_bands((10, 4), (16, 4));
-        assert_eq!(band(right), Some((10, 0, 16, 4)));
-        assert_eq!(band(bottom), None);
-
-        let (right, bottom) = pad_bands((10, 4), (10, 9));
-        assert_eq!(band(right), None);
-        assert_eq!(band(bottom), Some((0, 4, 10, 9)));
-    }
-
-    #[test]
-    fn pad_bands_clips_painted_to_dst() {
-        // A surface bigger than the destination must not invent a band with
-        // negative or inverted coordinates.
-        let (right, bottom) = pad_bands((100, 100), (10, 20));
-        assert_eq!(band(right), None);
-        assert_eq!(band(bottom), None);
+    fn clip_blit_rect_intersects_source_and_destination() {
+        let source = (64, 32);
+        let destination = (48, 24);
+        assert_eq!(
+            clip_blit_rect(
+                RECT {
+                    left: 40,
+                    top: 20,
+                    right: 100,
+                    bottom: 100,
+                },
+                source,
+                destination,
+            ),
+            Some((40, 20, 8, 4)),
+        );
+        assert_eq!(
+            clip_blit_rect(
+                RECT {
+                    left: 64,
+                    top: 0,
+                    right: 80,
+                    bottom: 1,
+                },
+                source,
+                destination,
+            ),
+            None,
+        );
+        assert_eq!(
+            clip_blit_rect(
+                RECT {
+                    left: 0,
+                    top: 32,
+                    right: 1,
+                    bottom: 33,
+                },
+                source,
+                destination,
+            ),
+            None,
+        );
+        assert_eq!(
+            clip_blit_rect(
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: 40,
+                    bottom: 100,
+                },
+                source,
+                destination,
+            ),
+            Some((0, 0, 40, 24)),
+        );
     }
 
     #[test]
@@ -890,7 +889,7 @@ mod tests {
     }
 
     #[test]
-    fn blit_client_copies_frame_and_fills_both_bands() {
+    fn blit_client_clips_to_painted_frame() {
         // A destination DIB we own stands in for the window: same 32 bpp GDI
         // path, no window, no event loop, no risk to the user's desktop.
         let clear = 0x0020_4060;
@@ -920,16 +919,23 @@ mod tests {
         let stock = unsafe { SelectObject(mem, dest) };
         assert!(!stock.is_null());
 
+        // Give every untouched destination pixel an unmistakable marker; the
+        // point of this test is that stale DIB pixels outside the frame cannot
+        // leak through the blit.
+        // SAFETY: GDI backs a 6x4 32 bpp section with 24 u32 values.
+        unsafe {
+            slice::from_raw_parts_mut(bits.cast::<u32>(), 24).fill(0x0055_6655);
+        }
+
         let mut painter = Painter::new(4, 2, clear).expect("4x2");
         let frame = frame_2x2();
         {
             let surface = painter.surface().expect("4x2 surface");
             write_xrgb_padded(&frame, surface, 4, 2, surface_pad);
         }
-        // SAFETY: `mem` is live, `painter` owns a valid bitmap, and the
-        // destination is 6x4 so the 4x2 surface leaves one right band and one
-        // bottom band to fill.
-        let ok = unsafe { blit_client(mem, &painter, (6, 4)) };
+        // SAFETY: `mem` is live and `painter` owns a valid bitmap. The frame is
+        // 2x2, so even with a 6x4 destination only that frame may be copied.
+        let ok = unsafe { blit_client(mem, &painter, (2, 2), (6, 4)) };
         assert!(ok);
 
         // SAFETY: GDI backs a 6x4 32 bpp section with 24 u32 values.
@@ -942,25 +948,12 @@ mod tests {
         // Row 1 of the frame lands on destination row 1, i.e. index 6 + x.
         assert_eq!(px[6], 0x0000_00FF);
         assert_eq!(px[7], 0x0012_3456);
-        // The frame is only 2x2, so columns 2..4 of the surface carry the
-        // rasterizer's own pad - not frame content, and not the GDI fill either.
-        assert_eq!(px[2], surface_pad);
-        assert_eq!(px[3], surface_pad);
-        assert_eq!(px[8], surface_pad);
-        assert_eq!(px[9], surface_pad);
-        // Right band: destination columns 4..6 of every row, filled by
-        // `FillRect` from `painter.clear`.
-        assert_eq!(px[4], clear);
-        assert_eq!(px[5], clear);
-        assert_eq!(px[10], clear);
-        // The one COLORREF round trip in the module: without the swap in
-        // `colorref_from_xrgb` the band would read 0x0060_4020.
-        assert_ne!(px[4], 0x0060_4020);
-        // Bottom band: rows 2..4 are all `clear`, including the columns the
-        // surface was wide enough to reach.
-        assert!(px[12..].iter().all(|&v| v == clear));
-        // And nothing in the destination may be the black of fresh memory.
-        assert!(!px.contains(&0));
+        // Nothing beyond the painted frame is touched, so the caller's existing
+        // pixels remain untouched until the next real frame can cover them.
+        assert!(px.iter().enumerate().all(|(index, &value)| {
+            let copied = matches!(index, 0 | 1 | 6 | 7);
+            copied != (value == 0x0055_6655)
+        }));
 
         // SAFETY: `stock` is the object originally selected into `mem`; both
         // handles were created by this test.
@@ -972,7 +965,7 @@ mod tests {
     }
 
     #[test]
-    fn blit_client_exact_fit_fills_nothing_extra() {
+    fn blit_client_does_not_use_dib_pixels_beyond_frame() {
         let info = dib_info(2, -2);
         let mut bits: *mut c_void = core::ptr::null_mut();
         // SAFETY: as above - initialized `info`, writable `bits`.
@@ -996,8 +989,8 @@ mod tests {
             let surface = painter.surface().expect("2x2 surface");
             write_xrgb_padded(&frame_2x2(), surface, 2, 2, 0x00AA_BBCC);
         }
-        // SAFETY: exact 2x2 fit, so `pad_bands` must produce no band at all.
-        let ok = unsafe { blit_client(mem, &painter, (2, 2)) };
+        // SAFETY: exact 2x2 fit; the whole painted frame is the whole blit.
+        let ok = unsafe { blit_client(mem, &painter, (2, 2), (2, 2)) };
         assert!(ok);
         // SAFETY: 2x2 32 bpp = 4 pixels.
         let px = unsafe { slice::from_raw_parts(bits.cast::<u32>(), 4) };
