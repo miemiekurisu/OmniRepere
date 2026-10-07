@@ -16,7 +16,7 @@ use ps_ipc::{
 };
 
 use windows_sys::Win32::Foundation::{
-    COLORREF, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    COLORREF, ERROR_FILE_NOT_FOUND, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
@@ -32,6 +32,10 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+    RegCreateKeyExW, RegDeleteValueW, RegSetValueExW,
+};
 use windows_sys::Win32::System::SystemServices::SS_LEFT;
 use windows_sys::Win32::UI::Controls::{EM_GETSEL, EM_SETSEL, WM_MOUSELEAVE};
 use windows_sys::Win32::UI::HiDpi::{
@@ -123,6 +127,10 @@ const SETTINGS_FUZZY_CHECK: i32 = 216;
 const SETTINGS_SEMANTIC_CHECK: i32 = 217;
 const SETTINGS_TERMINAL_COMBO: i32 = 218;
 const SETTINGS_INDEX_CONTROL: i32 = 219;
+const SETTINGS_GENERAL_LABEL: i32 = 220;
+const SETTINGS_STARTUP_CHECK: i32 = 221;
+const SETTINGS_QUERY_COMBO: i32 = 222;
+const SETTINGS_OPEN_COMBO: i32 = 223;
 const HOTKEY_SPEC_MAX_CHARS: usize = 64;
 const APP_HOTKEY_APPLIED: u32 = Win::WM_APP + 14;
 const APP_DUPLICATE_HOVER_APPLIED: u32 = Win::WM_APP + 15;
@@ -130,6 +138,8 @@ const APP_TERMINAL_PREFERENCE_APPLIED: u32 = Win::WM_APP + 19;
 const APP_WELCOME_FINISHED: u32 = Win::WM_APP + 16;
 const APP_WELCOME_DATA: u32 = Win::WM_APP + 17;
 const APP_SEARCH_OPTIONS_APPLIED: u32 = Win::WM_APP + 18;
+const APP_QUERY_BEHAVIOR_APPLIED: u32 = Win::WM_APP + 20;
+const APP_DEFAULT_OPEN_APPLIED: u32 = Win::WM_APP + 21;
 const DEFAULT_DUPLICATE_HOVER_MS: u32 = 1000;
 const DUPLICATE_HOVER_OPTIONS_MS: [u32; 5] = [0, 500, 1000, 1500, 2000];
 const DUPLICATE_HOVER_LABELS: [&str; 5] = ["关闭", "0.5 秒", "1.0 秒", "1.5 秒", "2.0 秒"];
@@ -194,6 +204,75 @@ impl TerminalPreference {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum LauncherQueryBehavior {
+    #[default]
+    SelectAll,
+    Clear,
+}
+
+impl LauncherQueryBehavior {
+    const ALL: [LauncherQueryBehavior; 2] = [
+        LauncherQueryBehavior::SelectAll,
+        LauncherQueryBehavior::Clear,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::SelectAll => "全选上次查询",
+            Self::Clear => "自动清空",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::SelectAll => "select_all",
+            Self::Clear => "clear",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|item| item.key() == value)
+    }
+
+    fn index(self) -> usize {
+        Self::ALL.iter().position(|item| *item == self).unwrap_or(0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum DefaultOpenAction {
+    #[default]
+    Open,
+    Reveal,
+}
+
+impl DefaultOpenAction {
+    const ALL: [DefaultOpenAction; 2] = [DefaultOpenAction::Open, DefaultOpenAction::Reveal];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Open => "打开文件",
+            Self::Reveal => "在文件管理器中显示",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Reveal => "reveal",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|item| item.key() == value)
+    }
+
+    fn index(self) -> usize {
+        Self::ALL.iter().position(|item| *item == self).unwrap_or(0)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct GuiSettings {
     hotkey: HotkeySpec,
@@ -201,6 +280,9 @@ struct GuiSettings {
     fuzzy: bool,
     semantic: bool,
     terminal: TerminalPreference,
+    startup: bool,
+    query_behavior: LauncherQueryBehavior,
+    default_open: DefaultOpenAction,
 }
 
 impl HotkeySpec {
@@ -709,6 +791,9 @@ struct AppState {
     hotkey: HotkeySpec,
     duplicate_hover_ms: u32,
     terminal: TerminalPreference,
+    startup: bool,
+    query_behavior: LauncherQueryBehavior,
+    default_open: DefaultOpenAction,
     hover_started: Option<Instant>,
     gui_settings_path: PathBuf,
     height_animation: Option<HeightAnimation>,
@@ -745,6 +830,12 @@ struct SettingsState {
     capturing_hotkey: bool,
     duplicate_label: HWND,
     duplicate_combo: HWND,
+    general_label: HWND,
+    startup_check: HWND,
+    query_label: HWND,
+    query_combo: HWND,
+    open_label: HWND,
+    open_combo: HWND,
     terminal_label: HWND,
     terminal_combo: HWND,
     search_label: HWND,
@@ -760,6 +851,9 @@ struct SettingsState {
     semantic: bool,
     index_paused: bool,
     terminal: TerminalPreference,
+    startup: bool,
+    query_behavior: LauncherQueryBehavior,
+    default_open: DefaultOpenAction,
     settings_path: PathBuf,
     font: HFONT,
     title_font: HFONT,
@@ -1036,6 +1130,9 @@ fn default_gui_settings() -> GuiSettings {
         fuzzy: true,
         semantic: true,
         terminal: TerminalPreference::SystemDefault,
+        startup: false,
+        query_behavior: LauncherQueryBehavior::default(),
+        default_open: DefaultOpenAction::default(),
     }
 }
 
@@ -1069,12 +1166,29 @@ fn load_gui_settings(path: &Path) -> GuiSettings {
         .and_then(toml::Value::as_str)
         .and_then(TerminalPreference::parse)
         .unwrap_or(default.terminal);
+    let startup = table
+        .get("startup")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(default.startup);
+    let query_behavior = table
+        .get("query_behavior")
+        .and_then(toml::Value::as_str)
+        .and_then(LauncherQueryBehavior::parse)
+        .unwrap_or(default.query_behavior);
+    let default_open = table
+        .get("default_open")
+        .and_then(toml::Value::as_str)
+        .and_then(DefaultOpenAction::parse)
+        .unwrap_or(default.default_open);
     GuiSettings {
         hotkey,
         duplicate_hover_ms,
         fuzzy,
         semantic,
         terminal,
+        startup,
+        query_behavior,
+        default_open,
     }
 }
 
@@ -1099,6 +1213,15 @@ fn save_gui_settings(path: &Path, settings: GuiSettings) -> Result<(), &'static 
     table.insert(
         "terminal".to_owned(),
         toml::Value::String(settings.terminal.key().to_owned()),
+    );
+    table.insert("startup".to_owned(), toml::Value::Boolean(settings.startup));
+    table.insert(
+        "query_behavior".to_owned(),
+        toml::Value::String(settings.query_behavior.key().to_owned()),
+    );
+    table.insert(
+        "default_open".to_owned(),
+        toml::Value::String(settings.default_open.key().to_owned()),
     );
     let raw = toml::to_string(&table).map_err(|_| "无法序列化设置")?;
     let temporary = path.with_extension("toml.tmp");
@@ -1184,6 +1307,9 @@ unsafe fn create_main_window(
             fuzzy: settings.fuzzy,
             semantic: settings.semantic,
         },
+        startup: settings.startup,
+        query_behavior: settings.query_behavior,
+        default_open: settings.default_open,
         hotkey: settings.hotkey,
         duplicate_hover_ms: settings.duplicate_hover_ms,
         terminal: settings.terminal,
@@ -1259,6 +1385,9 @@ unsafe fn show_settings(state: &mut AppState) {
                     terminal: state.terminal,
                     fuzzy: state.search_options.fuzzy,
                     semantic: state.search_options.semantic,
+                    startup: state.startup,
+                    query_behavior: state.query_behavior,
+                    default_open: state.default_open,
                 },
                 state.gui_settings_path.clone(),
             )
@@ -1889,6 +2018,12 @@ unsafe fn create_settings_window(
         capturing_hotkey: false,
         duplicate_label: std::ptr::null_mut(),
         duplicate_combo: std::ptr::null_mut(),
+        general_label: std::ptr::null_mut(),
+        startup_check: std::ptr::null_mut(),
+        query_label: std::ptr::null_mut(),
+        query_combo: std::ptr::null_mut(),
+        open_label: std::ptr::null_mut(),
+        open_combo: std::ptr::null_mut(),
         terminal_label: std::ptr::null_mut(),
         terminal_combo: std::ptr::null_mut(),
         search_label: std::ptr::null_mut(),
@@ -1904,6 +2039,9 @@ unsafe fn create_settings_window(
         fuzzy: settings.fuzzy,
         semantic: settings.semantic,
         index_paused: false,
+        startup: settings.startup,
+        query_behavior: settings.query_behavior,
+        default_open: settings.default_open,
         settings_path,
         font,
         title_font,
@@ -1912,7 +2050,7 @@ unsafe fn create_settings_window(
     let state_ptr = Box::into_raw(state);
     let title = wide_utf16("设置");
     let width = scaled(680, dpi);
-    let height = scaled(920, dpi);
+    let height = scaled(1240, dpi);
     let hwnd = CreateWindowExW(
         Win::WS_EX_APPWINDOW,
         class_name.as_ptr(),
@@ -1938,7 +2076,7 @@ unsafe fn create_settings_window(
     }
     let dpi = unsafe { (GetDpiForWindow(hwnd) as i32).max(BASE_DPI) };
     let width = scaled(680, dpi);
-    let height = scaled(920, dpi);
+    let height = scaled(1240, dpi);
     unsafe {
         SetWindowPos(
             hwnd,
@@ -1974,6 +2112,10 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
     let button_style =
         Win::WS_CHILD | Win::WS_VISIBLE | Win::WS_TABSTOP | Win::BS_PUSHBUTTON as u32;
     let static_style = Win::WS_CHILD | Win::WS_VISIBLE;
+    let combo_style =
+        Win::WS_CHILD | Win::WS_VISIBLE | Win::WS_TABSTOP | Win::CBS_DROPDOWNLIST as u32;
+    let check_style =
+        Win::WS_CHILD | Win::WS_VISIBLE | Win::WS_TABSTOP | Win::BS_AUTOCHECKBOX as u32;
     state.roots_list = unsafe {
         create_settings_control(
             module,
@@ -2018,6 +2160,120 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             state.font,
         )
     };
+    state.general_label = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "STATIC",
+            "通用",
+            static_style,
+            SETTINGS_GENERAL_LABEL,
+            state.title_font,
+        )
+    };
+    state.startup_check = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "BUTTON",
+            "开机自动启动",
+            check_style,
+            SETTINGS_STARTUP_CHECK,
+            state.font,
+        )
+    };
+    state.query_label = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "STATIC",
+            "唤起时查询内容",
+            static_style,
+            0,
+            state.font,
+        )
+    };
+    state.query_combo = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "COMBOBOX",
+            "",
+            combo_style,
+            SETTINGS_QUERY_COMBO,
+            state.font,
+        )
+    };
+    if !state.query_combo.is_null() {
+        for behavior in LauncherQueryBehavior::ALL {
+            unsafe {
+                Win::SendMessageW(
+                    state.query_combo,
+                    Win::CB_ADDSTRING,
+                    0,
+                    wide_utf16(behavior.label()).as_ptr() as LPARAM,
+                )
+            };
+        }
+        unsafe {
+            Win::SendMessageW(
+                state.query_combo,
+                Win::CB_SETCURSEL,
+                state.query_behavior.index(),
+                0,
+            )
+        };
+    }
+    state.open_label = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "STATIC",
+            "默认打开方式",
+            static_style,
+            0,
+            state.font,
+        )
+    };
+    state.open_combo = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "COMBOBOX",
+            "",
+            combo_style,
+            SETTINGS_OPEN_COMBO,
+            state.font,
+        )
+    };
+    if !state.open_combo.is_null() {
+        for action in DefaultOpenAction::ALL {
+            unsafe {
+                Win::SendMessageW(
+                    state.open_combo,
+                    Win::CB_ADDSTRING,
+                    0,
+                    wide_utf16(action.label()).as_ptr() as LPARAM,
+                )
+            };
+        }
+        unsafe {
+            Win::SendMessageW(
+                state.open_combo,
+                Win::CB_SETCURSEL,
+                state.default_open.index(),
+                0,
+            )
+        };
+    }
+    unsafe {
+        Win::SendMessageW(
+            state.startup_check,
+            Win::BM_SETCHECK,
+            usize::from(state.startup),
+            0,
+        );
+    }
     state.hotkey_label = unsafe {
         create_settings_control(
             module,
@@ -2326,21 +2582,63 @@ unsafe fn layout_settings(state_ptr: *mut SettingsState) {
     unsafe {
         move_settings_control(state.title, margin, margin, content_width, control_height);
         move_settings_control(
+            state.general_label,
+            margin,
+            margin + control_height + scaled(10, dpi),
+            content_width,
+            scaled(28, dpi),
+        );
+        move_settings_control(
+            state.startup_check,
+            margin,
+            margin + control_height + scaled(42, dpi),
+            content_width,
+            control_height,
+        );
+        move_settings_control(
+            state.query_label,
+            margin,
+            margin + control_height + scaled(84, dpi),
+            content_width - scaled(250, dpi),
+            control_height,
+        );
+        move_settings_control(
+            state.query_combo,
+            width - margin - scaled(232, dpi),
+            margin + control_height + scaled(84, dpi),
+            scaled(232, dpi),
+            control_height,
+        );
+        move_settings_control(
+            state.open_label,
+            margin,
+            margin + control_height + scaled(126, dpi),
+            content_width - scaled(250, dpi),
+            control_height,
+        );
+        move_settings_control(
+            state.open_combo,
+            width - margin - scaled(232, dpi),
+            margin + control_height + scaled(126, dpi),
+            scaled(232, dpi),
+            control_height,
+        );
+        move_settings_control(
             state.roots_label,
             margin,
-            margin + control_height + scaled(8, dpi),
+            margin + control_height + scaled(180, dpi),
             content_width,
             scaled(24, dpi),
         );
         move_settings_control(
             state.roots_list,
             margin,
-            margin + control_height + scaled(36, dpi),
+            margin + control_height + scaled(208, dpi),
             content_width,
             roots_height,
         );
         let root_button_top =
-            margin + control_height + scaled(36, dpi) + roots_height + scaled(8, dpi);
+            margin + control_height + scaled(208, dpi) + roots_height + scaled(8, dpi);
         for (width, id) in root_button_widths.into_iter().zip([
             SETTINGS_ROOT_TOGGLE,
             SETTINGS_ROOT_RECONCILE,
@@ -2613,6 +2911,12 @@ unsafe fn set_settings_font(state_ptr: *mut SettingsState) {
         state.hotkey_value,
         state.duplicate_combo,
         state.terminal_combo,
+        state.general_label,
+        state.startup_check,
+        state.query_label,
+        state.query_combo,
+        state.open_label,
+        state.open_combo,
         state.fuzzy_check,
         state.semantic_check,
         state.index_control,
@@ -2808,6 +3112,9 @@ unsafe fn handle_settings_command(
             terminal: state.terminal,
             fuzzy,
             semantic,
+            startup: state.startup,
+            query_behavior: state.query_behavior,
+            default_open: state.default_open,
         };
         if save_gui_settings(&state.settings_path, next).is_ok() {
             state.fuzzy = fuzzy;
@@ -2840,6 +3147,122 @@ unsafe fn handle_settings_command(
         }
         return 0;
     }
+    if id == SETTINGS_STARTUP_CHECK {
+        let enabled =
+            unsafe { Win::SendMessageW(state.startup_check, Win::BM_GETCHECK, 0, 0) != 0 };
+        if set_login_startup(enabled).is_ok() {
+            let next = GuiSettings {
+                hotkey: state.hotkey,
+                duplicate_hover_ms: state.duplicate_hover_ms,
+                terminal: state.terminal,
+                fuzzy: state.fuzzy,
+                semantic: state.semantic,
+                startup: enabled,
+                query_behavior: state.query_behavior,
+                default_open: state.default_open,
+            };
+            if save_gui_settings(&state.settings_path, next).is_ok() {
+                state.startup = enabled;
+                set_settings_status(state, "开机启动设置已更新");
+            } else {
+                let _ = set_login_startup(!enabled);
+                unsafe {
+                    Win::SendMessageW(
+                        state.startup_check,
+                        Win::BM_SETCHECK,
+                        usize::from(state.startup),
+                        0,
+                    )
+                };
+                set_settings_status(state, "设置保存失败");
+            }
+        } else {
+            unsafe {
+                Win::SendMessageW(
+                    state.startup_check,
+                    Win::BM_SETCHECK,
+                    usize::from(state.startup),
+                    0,
+                )
+            };
+            set_settings_status(state, "开机启动设置失败");
+        }
+        return 0;
+    }
+    if id == SETTINGS_QUERY_COMBO
+        && notification == Win::CBN_SELCHANGE as i32
+        && std::ptr::eq(sender, state.query_combo)
+    {
+        let selected = unsafe { Win::SendMessageW(state.query_combo, Win::CB_GETCURSEL, 0, 0) };
+        if let Some(index) = usize::try_from(selected).ok()
+            && let Some(behavior) = LauncherQueryBehavior::ALL.get(index)
+        {
+            let next = GuiSettings {
+                hotkey: state.hotkey,
+                duplicate_hover_ms: state.duplicate_hover_ms,
+                terminal: state.terminal,
+                fuzzy: state.fuzzy,
+                semantic: state.semantic,
+                startup: state.startup,
+                query_behavior: *behavior,
+                default_open: state.default_open,
+            };
+            if save_gui_settings(&state.settings_path, next).is_ok() {
+                state.query_behavior = *behavior;
+                set_settings_status(state, "唤起行为已更新");
+                unsafe {
+                    PostMessageW(state.main, APP_QUERY_BEHAVIOR_APPLIED, behavior.index(), 0)
+                };
+            } else {
+                unsafe {
+                    Win::SendMessageW(
+                        state.query_combo,
+                        Win::CB_SETCURSEL,
+                        state.query_behavior.index(),
+                        0,
+                    )
+                };
+                set_settings_status(state, "设置保存失败");
+            }
+        }
+        return 0;
+    }
+    if id == SETTINGS_OPEN_COMBO
+        && notification == Win::CBN_SELCHANGE as i32
+        && std::ptr::eq(sender, state.open_combo)
+    {
+        let selected = unsafe { Win::SendMessageW(state.open_combo, Win::CB_GETCURSEL, 0, 0) };
+        if let Some(index) = usize::try_from(selected).ok()
+            && let Some(action) = DefaultOpenAction::ALL.get(index)
+        {
+            let next = GuiSettings {
+                hotkey: state.hotkey,
+                duplicate_hover_ms: state.duplicate_hover_ms,
+                terminal: state.terminal,
+                fuzzy: state.fuzzy,
+                semantic: state.semantic,
+                startup: state.startup,
+                query_behavior: state.query_behavior,
+                default_open: *action,
+            };
+            if save_gui_settings(&state.settings_path, next).is_ok() {
+                state.default_open = *action;
+                set_settings_status(state, "默认打开方式已更新");
+                unsafe { PostMessageW(state.main, APP_DEFAULT_OPEN_APPLIED, action.index(), 0) };
+            } else {
+                unsafe {
+                    Win::SendMessageW(
+                        state.open_combo,
+                        Win::CB_SETCURSEL,
+                        state.default_open.index(),
+                        0,
+                    )
+                };
+                set_settings_status(state, "设置保存失败");
+            }
+        }
+        return 0;
+    }
     if id == SETTINGS_DUPLICATE_COMBO
         && notification == Win::CBN_SELCHANGE as i32
         && std::ptr::eq(sender, state.duplicate_combo)
@@ -2854,6 +3277,9 @@ unsafe fn handle_settings_command(
                 terminal: state.terminal,
                 fuzzy: state.fuzzy,
                 semantic: state.semantic,
+                startup: state.startup,
+                query_behavior: state.query_behavior,
+                default_open: state.default_open,
             };
             if save_gui_settings(&state.settings_path, next).is_ok() {
                 state.duplicate_hover_ms = *value;
@@ -3079,6 +3505,9 @@ unsafe fn apply_captured_hotkey(state: &mut SettingsState, next: HotkeySpec) -> 
             terminal: state.terminal,
             fuzzy: state.fuzzy,
             semantic: state.semantic,
+            startup: state.startup,
+            query_behavior: state.query_behavior,
+            default_open: state.default_open,
         },
     ) {
         Ok(()) => {
@@ -3112,6 +3541,9 @@ unsafe fn apply_terminal_preference(state: &mut SettingsState, preference: Termi
         terminal: preference,
         fuzzy: state.fuzzy,
         semantic: state.semantic,
+        startup: state.startup,
+        query_behavior: state.query_behavior,
+        default_open: state.default_open,
     };
     if save_gui_settings(&state.settings_path, next).is_ok() {
         state.terminal = preference;
@@ -3134,6 +3566,63 @@ unsafe fn apply_terminal_preference(state: &mut SettingsState, preference: Termi
             )
         };
         set_settings_status(state, "设置保存失败");
+    }
+}
+
+fn startup_command(program: &Path) -> Result<String, &'static str> {
+    if !program.is_absolute() {
+        return Err("启动程序路径必须是绝对路径");
+    }
+    let text = program.as_os_str().to_string_lossy();
+    if text.contains('\0') || text.chars().count() > ps_ipc::messages::MAX_PATH_LEN {
+        return Err("启动程序路径无效或过长");
+    }
+    Ok(format!("\"{text}\""))
+}
+
+fn set_login_startup(enabled: bool) -> Result<(), &'static str> {
+    let program = std::env::current_exe().map_err(|_| "无法获取启动程序路径")?;
+    let subkey = wide_utf16("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+    let value_name = wide_utf16("OmniReperePersonalSearch");
+    let mut key: HKEY = std::ptr::null_mut();
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            std::ptr::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            std::ptr::null(),
+            &mut key,
+            std::ptr::null_mut(),
+        )
+    };
+    if status != 0 || key.is_null() {
+        return Err("无法更新开机启动");
+    }
+    let result = if enabled {
+        let command = startup_command(&program)?;
+        let mut data: Vec<u8> = command
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let size = u32::try_from(data.len()).map_err(|_| "启动命令过长")?;
+        unsafe { RegSetValueExW(key, value_name.as_ptr(), 0, REG_SZ, data.as_mut_ptr(), size) }
+    } else {
+        let status = unsafe { RegDeleteValueW(key, value_name.as_ptr()) };
+        if status == ERROR_FILE_NOT_FOUND {
+            0
+        } else {
+            status
+        }
+    };
+    unsafe { RegCloseKey(key) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err("无法更新开机启动")
     }
 }
 
@@ -3411,6 +3900,20 @@ unsafe extern "system" fn main_window_proc(
                 semantic: wparam & 2 != 0,
             };
             submit_search(state);
+            0
+        }
+        APP_QUERY_BEHAVIOR_APPLIED => {
+            state.query_behavior = LauncherQueryBehavior::ALL
+                .get(wparam)
+                .copied()
+                .unwrap_or(LauncherQueryBehavior::default());
+            0
+        }
+        APP_DEFAULT_OPEN_APPLIED => {
+            state.default_open = DefaultOpenAction::ALL
+                .get(wparam)
+                .copied()
+                .unwrap_or(DefaultOpenAction::default());
             0
         }
         APP_WELCOME_FINISHED => {
@@ -3768,7 +4271,11 @@ fn activate_selection(state: &mut AppState) -> LRESULT {
         return 0;
     };
     let path = PathBuf::from(&hit.path);
-    start_shell_action(state, ShellAction::Open, path);
+    let action = match state.default_open {
+        DefaultOpenAction::Open => ShellAction::Open,
+        DefaultOpenAction::Reveal => ShellAction::Reveal,
+    };
+    start_shell_action(state, action, path);
     0
 }
 
@@ -3780,7 +4287,11 @@ fn activate_duplicate_selection(state: &mut AppState, sample_index: usize) -> LR
         return 0;
     };
     let path = PathBuf::from(&sample.path);
-    start_shell_action(state, ShellAction::Open, path);
+    let action = match state.default_open {
+        DefaultOpenAction::Open => ShellAction::Open,
+        DefaultOpenAction::Reveal => ShellAction::Reveal,
+    };
+    start_shell_action(state, action, path);
     0
 }
 
@@ -4086,7 +4597,11 @@ fn toggle_main_window(state: &mut AppState) {
             ShowWindow(state.hwnd, SW_SHOW);
             SetForegroundWindow(state.hwnd);
             SetFocus(state.edit);
-            Win::SendMessageW(state.edit, EM_SETSEL, 0, -1)
+            if state.query_behavior == LauncherQueryBehavior::Clear {
+                Win::SetWindowTextW(state.edit, wide_utf16("").as_ptr());
+            } else {
+                Win::SendMessageW(state.edit, EM_SETSEL, 0, -1);
+            }
         };
         if let Some(kind) = state.active_aux {
             let index = aux_index(kind);
@@ -5431,6 +5946,9 @@ mod tests {
             terminal: TerminalPreference::WindowsTerminal,
             fuzzy: false,
             semantic: true,
+            startup: true,
+            query_behavior: LauncherQueryBehavior::Clear,
+            default_open: DefaultOpenAction::Reveal,
         };
         save_gui_settings(&path, settings).unwrap();
         assert_eq!(load_gui_settings(&path), settings);
@@ -5450,7 +5968,7 @@ mod tests {
         }
         std::fs::write(
             &path,
-            "hotkey = \"bad\"\nduplicate_hover_ms = 1200\nterminal = \"bad\"\nfuzzy = 1\nsemantic = \"bad\"\n",
+            "hotkey = \"bad\"\nduplicate_hover_ms = 1200\nterminal = \"bad\"\nfuzzy = 1\nsemantic = \"bad\"\nstartup = 1\nquery_behavior = \"bad\"\ndefault_open = 2\n",
         )
         .unwrap();
         assert_eq!(load_gui_settings(&path), default_gui_settings());
@@ -5469,6 +5987,31 @@ mod tests {
         assert_eq!(TerminalPreference::parse("invalid"), None);
         assert_eq!(TerminalPreference::SystemDefault.index(), 0);
         assert_eq!(TerminalPreference::WindowsTerminal.index(), 1);
+    }
+
+    #[test]
+    fn general_preferences_round_trip_and_apply() {
+        for preference in LauncherQueryBehavior::ALL {
+            assert_eq!(
+                LauncherQueryBehavior::parse(preference.key()),
+                Some(preference)
+            );
+        }
+        for preference in DefaultOpenAction::ALL {
+            assert_eq!(DefaultOpenAction::parse(preference.key()), Some(preference));
+        }
+        assert_eq!(LauncherQueryBehavior::parse("invalid"), None);
+        assert_eq!(DefaultOpenAction::parse("invalid"), None);
+        assert_eq!(LauncherQueryBehavior::SelectAll.index(), 0);
+        assert_eq!(LauncherQueryBehavior::Clear.index(), 1);
+        assert_eq!(DefaultOpenAction::Open.index(), 0);
+        assert_eq!(DefaultOpenAction::Reveal.index(), 1);
+        assert_eq!(
+            startup_command(Path::new("C:\\Program Files\\ps.exe")).unwrap(),
+            "\"C:\\Program Files\\ps.exe\""
+        );
+        assert!(startup_command(Path::new("relative/ps.exe")).is_err());
+        assert!(startup_command(Path::new("ps\0.exe")).is_err());
     }
 
     #[test]
