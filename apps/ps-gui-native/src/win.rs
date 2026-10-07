@@ -213,16 +213,16 @@ struct Metrics {
 impl Metrics {
     fn for_dpi(dpi: i32) -> Self {
         let edge = scaled(8, dpi);
-        let box_height = scaled(56, dpi);
+        let box_height = scaled(64, dpi);
         Self {
-            window_width: scaled(740, dpi),
+            window_width: scaled(800, dpi),
             box_height,
-            tab_height: scaled(36, dpi),
-            row_height: scaled(100, dpi),
-            footer_height: scaled(40, dpi),
-            status_height: scaled(30, dpi),
+            tab_height: scaled(42, dpi),
+            row_height: scaled(122, dpi),
+            footer_height: scaled(48, dpi),
+            status_height: scaled(36, dpi),
             edge,
-            edit_left: edge + scaled(46, dpi),
+            edit_left: edge + scaled(52, dpi),
             edit_right: edge + scaled(12, dpi),
             edit_top: edge,
             edit_height: box_height - edge * 2,
@@ -231,7 +231,7 @@ impl Metrics {
 }
 
 const AUX_LABELS: [&str; 5] = ["日程", "收藏", "来源", "Builder", "筛选"];
-const AUX_WIDTHS_DP: [i32; 5] = [52, 52, 52, 76, 52];
+const AUX_WIDTHS_DP: [i32; 5] = [64, 64, 64, 92, 64];
 const COLOR_ROW_HOVER: COLORREF = 0x00F2F2F2;
 const COLOR_SOFT_FILL: COLORREF = 0x00ECECEC;
 const COLOR_SEPARATOR: COLORREF = 0x00E4E4E4;
@@ -324,7 +324,7 @@ fn visible_row_extent(state: &AppState, visible_index: usize) -> i32 {
         .get(absolute)
         .map(|hit| expanded_duplicate_rows(hit, expanded) as i32)
         .unwrap_or(0)
-        * scaled(38, state.dpi);
+        * scaled(48, state.dpi);
     state.metrics.row_height + duplicate_height
 }
 
@@ -381,7 +381,7 @@ fn visible_item_at(state: &AppState, client: RECT, point: POINT) -> Option<Visib
     for visible_index in 0..MAX_VISIBLE_ROWS {
         let absolute = state.state.scroll + visible_index;
         let hit = state.state.hits.get(absolute)?;
-        let duplicate_row_height = scaled(38, state.dpi);
+        let duplicate_row_height = scaled(48, state.dpi);
         let main_bottom = (top + metrics.row_height).min(footer_top);
         if point.y >= top && point.y < main_bottom {
             return Some(VisibleItem::Row(absolute));
@@ -563,10 +563,10 @@ struct Fonts {
 impl Fonts {
     fn new(dpi: i32) -> Self {
         Self {
-            title: create_font(dpi, 32, true),
-            input: create_font(dpi, 28, false),
-            body: create_font(dpi, 25, false),
-            small: create_font(dpi, 23, false),
+            title: create_font(dpi, 38, true),
+            input: create_font(dpi, 30, false),
+            body: create_font(dpi, 29, false),
+            small: create_font(dpi, 26, false),
         }
     }
 
@@ -1154,7 +1154,7 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
     if hwnd.is_null() {
         return std::ptr::null_mut();
     }
-    let font = create_font(dpi, 20, false);
+    let font = create_font(dpi, 26, false);
     let list_class = wide_utf16("LISTBOX");
     let list = CreateWindowExW(
         0,
@@ -1214,8 +1214,8 @@ unsafe fn create_settings_window(
         return std::ptr::null_mut();
     }
     let dpi = BASE_DPI;
-    let font = create_font(dpi, 20, false);
-    let title_font = create_font(dpi, 26, true);
+    let font = create_font(dpi, 26, false);
+    let title_font = create_font(dpi, 32, true);
     let background = CreateSolidBrush(COLOR_BACKGROUND);
     if font.is_null() || title_font.is_null() || background.is_null() {
         DeleteObject(font);
@@ -1538,7 +1538,7 @@ unsafe fn layout_settings(state_ptr: *mut SettingsState) {
     let width = client.right - client.left;
     let height = client.bottom - client.top;
     let content_width = width - margin * 2;
-    let control_height = scaled(32, dpi);
+    let control_height = scaled(38, dpi);
     let roots_height = scaled(168, dpi);
     let excludes_height = scaled(132, dpi);
     let root_edit_width = content_width - scaled(210, dpi);
@@ -1730,8 +1730,8 @@ unsafe extern "system" fn settings_window_proc(
             let dpi = unsafe { GetDpiForWindow(hwnd) as i32 }.max(BASE_DPI);
             unsafe { DeleteObject(state.font) };
             unsafe { DeleteObject(state.title_font) };
-            state.font = create_font(dpi, 20, false);
-            state.title_font = create_font(dpi, 26, true);
+            state.font = create_font(dpi, 26, false);
+            state.title_font = create_font(dpi, 32, true);
             unsafe { set_settings_font(state_ptr) };
             unsafe { layout_settings(state_ptr) };
             0
@@ -3453,7 +3453,7 @@ unsafe fn draw_result_row(hdc: HDC, state: &mut AppState, index: usize, rect: RE
         unsafe { fill_round_rect(hdc, hover, fill, scaled(9, state.dpi)) };
     }
     let hit = &state.state.hits[index];
-    let badge_size = scaled(44, state.dpi);
+    let badge_size = scaled(54, state.dpi);
     let badge_left = rect.left + scaled(10, state.dpi);
     let badge_top = rect.top + (rect.bottom - rect.top - badge_size) / 2;
     let badge = RECT {
@@ -3478,7 +3478,7 @@ unsafe fn draw_result_row(hdc: HDC, state: &mut AppState, index: usize, rect: RE
         left: text_left,
         top: rect.top + scaled(4, state.dpi),
         right: rect.right - scaled(52, state.dpi),
-        bottom: rect.top + scaled(41, state.dpi),
+        bottom: rect.top + scaled(50, state.dpi),
     };
     unsafe { draw_text(hdc, &hit.name, title_rect, COLOR_TEXT, state.fonts.title) };
     if let Some(evidence) = evidence {
@@ -3493,18 +3493,18 @@ unsafe fn draw_result_row(hdc: HDC, state: &mut AppState, index: usize, rect: RE
         };
         let evidence_rect = RECT {
             left: text_left,
-            top: rect.top + scaled(43, state.dpi),
+            top: rect.top + scaled(54, state.dpi),
             right: rect.right - scaled(16, state.dpi),
-            bottom: rect.top + scaled(70, state.dpi),
+            bottom: rect.top + scaled(84, state.dpi),
         };
         unsafe { draw_text(hdc, &text, evidence_rect, COLOR_MUTED, state.fonts.body) };
     }
     let path = middle_ellipsis(&hit.path, 78);
     let meta_rect = RECT {
         left: text_left,
-        top: rect.top + scaled(72, state.dpi),
+        top: rect.top + scaled(88, state.dpi),
         right: rect.right - scaled(16, state.dpi),
-        bottom: rect.top + scaled(97, state.dpi),
+        bottom: rect.top + scaled(117, state.dpi),
     };
     unsafe { draw_text(hdc, &path, meta_rect, COLOR_MUTED, state.fonts.small) };
     if hit.duplicates > 0 {
@@ -3527,7 +3527,7 @@ unsafe fn draw_result_row(hdc: HDC, state: &mut AppState, index: usize, rect: RE
     let expanded = state.state.expanded_duplicate == Some(state.state.hits[index].object_id);
     if expanded {
         let sample_count = expanded_duplicate_rows(&state.state.hits[index], true);
-        let duplicate_row_height = scaled(38, state.dpi);
+        let duplicate_row_height = scaled(48, state.dpi);
         let mut top = rect.bottom;
         for sample_index in 0..sample_count {
             if let Some(sample) = state.state.hits[index].duplicate_sample.get(sample_index) {
@@ -3551,14 +3551,14 @@ unsafe fn draw_duplicate_subrow(
         left: state.metrics.edge + inset,
         top,
         right: state.metrics.window_width - state.metrics.edge - inset,
-        bottom: top + scaled(38, state.dpi),
+        bottom: top + scaled(48, state.dpi),
     };
     let hovered = state.state.hover_item == Some(VisibleItem::Duplicate(row_index, sample_index));
     if hovered {
         unsafe { fill_round_rect(hdc, rect, COLOR_ROW_HOVER, scaled(7, state.dpi)) };
     }
-    let badge_size = scaled(26, state.dpi);
-    let badge_top = top + (scaled(38, state.dpi) - badge_size) / 2;
+    let badge_size = scaled(32, state.dpi);
+    let badge_top = top + (scaled(48, state.dpi) - badge_size) / 2;
     let badge = RECT {
         left: rect.left + scaled(6, state.dpi),
         top: badge_top,
@@ -3573,7 +3573,7 @@ unsafe fn draw_duplicate_subrow(
         left: badge.right + scaled(10, state.dpi),
         top: top + scaled(4, state.dpi),
         right: rect.right - scaled(12, state.dpi),
-        bottom: top + scaled(35, state.dpi),
+        bottom: top + scaled(44, state.dpi),
     };
     unsafe { draw_text(hdc, &sample.name, text_rect, COLOR_MUTED, state.fonts.body) };
 }
@@ -4443,9 +4443,9 @@ mod tests {
     #[test]
     fn quick_search_metrics_match_authority_document() {
         let metrics = Metrics::for_dpi(96);
-        assert!((720..=760).contains(&metrics.window_width));
-        assert!((54..=58).contains(&metrics.box_height));
-        assert!((98..=102).contains(&metrics.row_height));
+        assert!((780..=820).contains(&metrics.window_width));
+        assert!((62..=66).contains(&metrics.box_height));
+        assert!((120..=124).contains(&metrics.row_height));
     }
 
     #[test]
