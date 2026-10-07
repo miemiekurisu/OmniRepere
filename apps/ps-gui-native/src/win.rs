@@ -67,6 +67,7 @@ const SETTINGS_CLASS: &[u16] = &[
 const HOTKEY_ID: i32 = 1;
 const SEARCH_TIMER: usize = 2;
 const ANIMATION_TIMER: usize = 3;
+const DUPLICATE_TIMER: usize = 4;
 const APP_EVENT: u32 = Win::WM_APP + 1;
 const APP_AUX_DATA: u32 = Win::WM_APP + 2;
 const APP_AUX_TOGGLE: u32 = Win::WM_APP + 3;
@@ -107,13 +108,24 @@ const SETTINGS_EXCLUDE_REMOVE: i32 = 211;
 const VK_2: u16 = 0x32;
 const SETTINGS_HOTKEY_EDIT: i32 = 213;
 const SETTINGS_HOTKEY_APPLY: i32 = 214;
+const SETTINGS_DUPLICATE_COMBO: i32 = 215;
 const HOTKEY_SPEC_MAX_CHARS: usize = 64;
 const APP_HOTKEY_APPLIED: u32 = Win::WM_APP + 14;
+const APP_DUPLICATE_HOVER_APPLIED: u32 = Win::WM_APP + 15;
+const DEFAULT_DUPLICATE_HOVER_MS: u32 = 1000;
+const DUPLICATE_HOVER_OPTIONS_MS: [u32; 5] = [0, 500, 1000, 1500, 2000];
+const DUPLICATE_HOVER_LABELS: [&str; 5] = ["关闭", "0.5 秒", "1.0 秒", "1.5 秒", "2.0 秒"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct HotkeySpec {
     vk: u16,
     modifiers: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GuiSettings {
+    hotkey: HotkeySpec,
+    duplicate_hover_ms: u32,
 }
 
 impl HotkeySpec {
@@ -170,8 +182,8 @@ impl Metrics {
             window_width: scaled(740, dpi),
             box_height,
             tab_height: scaled(36, dpi),
-            row_height: scaled(86, dpi),
-            footer_height: scaled(36, dpi),
+            row_height: scaled(100, dpi),
+            footer_height: scaled(40, dpi),
             status_height: scaled(30, dpi),
             edge,
             edit_left: edge + scaled(46, dpi),
@@ -276,7 +288,7 @@ fn visible_row_extent(state: &AppState, visible_index: usize) -> i32 {
         .get(absolute)
         .map(|hit| expanded_duplicate_rows(hit, expanded) as i32)
         .unwrap_or(0)
-        * scaled(34, state.dpi);
+        * scaled(38, state.dpi);
     state.metrics.row_height + duplicate_height
 }
 
@@ -333,7 +345,7 @@ fn visible_item_at(state: &AppState, client: RECT, point: POINT) -> Option<Visib
     for visible_index in 0..MAX_VISIBLE_ROWS {
         let absolute = state.state.scroll + visible_index;
         let hit = state.state.hits.get(absolute)?;
-        let duplicate_row_height = scaled(34, state.dpi);
+        let duplicate_row_height = scaled(38, state.dpi);
         let main_bottom = (top + metrics.row_height).min(footer_top);
         if point.y >= top && point.y < main_bottom {
             return Some(VisibleItem::Row(absolute));
@@ -515,10 +527,10 @@ struct Fonts {
 impl Fonts {
     fn new(dpi: i32) -> Self {
         Self {
-            title: create_font(dpi, 28, true),
+            title: create_font(dpi, 32, true),
             input: create_font(dpi, 28, false),
-            body: create_font(dpi, 23, false),
-            small: create_font(dpi, 21, false),
+            body: create_font(dpi, 25, false),
+            small: create_font(dpi, 23, false),
         }
     }
 
@@ -569,6 +581,8 @@ struct AppState {
     selected_root: Option<i64>,
     source_root_ids: Vec<i64>,
     hotkey: HotkeySpec,
+    duplicate_hover_ms: u32,
+    hover_started: Option<Instant>,
     gui_settings_path: PathBuf,
     height_animation: Option<HeightAnimation>,
 }
@@ -601,10 +615,13 @@ struct SettingsState {
     exclude_edit: HWND,
     hotkey_label: HWND,
     hotkey_edit: HWND,
+    duplicate_label: HWND,
+    duplicate_combo: HWND,
     status: HWND,
     roots: Vec<RootInfo>,
     excludes: Vec<String>,
     hotkey: HotkeySpec,
+    duplicate_hover_ms: u32,
     settings_path: PathBuf,
     font: HFONT,
     title_font: HFONT,
@@ -618,15 +635,15 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
     }
     let config = Config::load(config_path.as_deref()).unwrap_or_default();
     let endpoint = config.ipc.endpoint_name.clone();
-    let hotkey = load_hotkey(&gui_settings_path(&config.data.data_dir));
+    let gui_settings_path_value = gui_settings_path(&config.data.data_dir);
+    let settings = load_gui_settings(&gui_settings_path_value);
     let (job_tx, job_rx) = sync_channel::<WorkerJob>(8);
     let module: HMODULE = unsafe { GetModuleHandleW(std::ptr::null()) };
-    let gui_settings_path_value = gui_settings_path(&config.data.data_dir);
     let hwnd = unsafe {
         create_main_window(
             module,
             job_tx.clone(),
-            hotkey,
+            settings,
             gui_settings_path_value.clone(),
         )
     };
@@ -637,7 +654,7 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
     install_tray_icon(hwnd);
     let target = UiTarget(hwnd);
     std::thread::spawn(move || ipc_worker(job_rx, target, endpoint));
-    register_hotkey(hwnd, hotkey);
+    register_hotkey(hwnd, settings.hotkey);
     let mut message = Win::MSG {
         hwnd: std::ptr::null_mut(),
         message: 0,
@@ -846,43 +863,75 @@ fn gui_settings_path(data_dir: &Path) -> PathBuf {
     data_dir.join("gui.toml")
 }
 
-fn load_hotkey(path: &Path) -> HotkeySpec {
-    parse_hotkey(
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|raw| toml::from_str::<toml::Table>(&raw).ok())
-            .and_then(|table| table.get("hotkey")?.as_str().map(str::to_owned))
-            .as_deref()
-            .unwrap_or("alt+2"),
-    )
-    .unwrap_or(HotkeySpec {
-        vk: VK_2,
-        modifiers: MOD_ALT,
-    })
+fn default_gui_settings() -> GuiSettings {
+    GuiSettings {
+        hotkey: parse_hotkey("alt+2").unwrap_or(HotkeySpec {
+            vk: VK_2,
+            modifiers: MOD_ALT,
+        }),
+        duplicate_hover_ms: DEFAULT_DUPLICATE_HOVER_MS,
+    }
 }
 
-fn save_hotkey(path: &Path, hotkey: HotkeySpec) -> Result<(), &'static str> {
+fn load_gui_settings(path: &Path) -> GuiSettings {
+    let default = default_gui_settings();
+    let table = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| toml::from_str::<toml::Table>(&raw).ok())
+        .unwrap_or_default();
+    let hotkey = table
+        .get("hotkey")
+        .and_then(toml::Value::as_str)
+        .and_then(|value| parse_hotkey(value).ok())
+        .unwrap_or(default.hotkey);
+    let duplicate_hover_ms = table
+        .get("duplicate_hover_ms")
+        .and_then(toml::Value::as_integer)
+        .and_then(|value| u32::try_from(value).ok())
+        .filter(|value| DUPLICATE_HOVER_OPTIONS_MS.contains(value))
+        .unwrap_or(default.duplicate_hover_ms);
+    GuiSettings {
+        hotkey,
+        duplicate_hover_ms,
+    }
+}
+
+fn save_gui_settings(path: &Path, settings: GuiSettings) -> Result<(), &'static str> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|_| "无法创建设置目录")?;
     }
     let mut table = toml::Table::new();
-    table.insert("hotkey".to_owned(), toml::Value::String(hotkey.display()));
-    let raw = toml::to_string(&table).map_err(|_| "无法序列化快捷键设置")?;
+    table.insert(
+        "hotkey".to_owned(),
+        toml::Value::String(settings.hotkey.display()),
+    );
+    table.insert(
+        "duplicate_hover_ms".to_owned(),
+        toml::Value::Integer(i64::from(settings.duplicate_hover_ms)),
+    );
+    let raw = toml::to_string(&table).map_err(|_| "无法序列化设置")?;
     let temporary = path.with_extension("toml.tmp");
     {
-        let mut file = std::fs::File::create(&temporary).map_err(|_| "无法写入快捷键设置")?;
+        let mut file = std::fs::File::create(&temporary).map_err(|_| "无法写入设置")?;
         file.write_all(raw.as_bytes())
             .and_then(|()| file.sync_all())
-            .map_err(|_| "无法写入快捷键设置")?;
+            .map_err(|_| "无法写入设置")?;
     }
-    std::fs::rename(&temporary, path).map_err(|_| "无法提交快捷键设置")?;
+    std::fs::rename(&temporary, path).map_err(|_| "无法提交设置")?;
     Ok(())
+}
+
+fn duplicate_hover_index(value: u32) -> usize {
+    DUPLICATE_HOVER_OPTIONS_MS
+        .iter()
+        .position(|option| *option == value)
+        .unwrap_or(DUPLICATE_HOVER_LABELS.len() - 1)
 }
 
 unsafe fn create_main_window(
     module: HMODULE,
     tx: SyncSender<WorkerJob>,
-    hotkey: HotkeySpec,
+    settings: GuiSettings,
     gui_settings_path: PathBuf,
 ) -> HWND {
     let class_name = wide(WINDOW_CLASS);
@@ -937,7 +986,9 @@ unsafe fn create_main_window(
         extra_filters: Vec::new(),
         selected_root: None,
         source_root_ids: Vec::new(),
-        hotkey,
+        hotkey: settings.hotkey,
+        duplicate_hover_ms: settings.duplicate_hover_ms,
+        hover_started: None,
         gui_settings_path,
         height_animation: None,
     });
@@ -1003,7 +1054,10 @@ unsafe fn show_settings(state: &mut AppState) {
                 module,
                 state.hwnd,
                 state.tx.clone(),
-                state.hotkey,
+                GuiSettings {
+                    hotkey: state.hotkey,
+                    duplicate_hover_ms: state.duplicate_hover_ms,
+                },
                 state.gui_settings_path.clone(),
             )
         };
@@ -1101,7 +1155,7 @@ unsafe fn create_settings_window(
     module: HMODULE,
     main: HWND,
     tx: SyncSender<WorkerJob>,
-    hotkey: HotkeySpec,
+    settings: GuiSettings,
     settings_path: PathBuf,
 ) -> HWND {
     let class_name = wide(SETTINGS_CLASS);
@@ -1145,10 +1199,13 @@ unsafe fn create_settings_window(
         exclude_edit: std::ptr::null_mut(),
         hotkey_label: std::ptr::null_mut(),
         hotkey_edit: std::ptr::null_mut(),
+        duplicate_label: std::ptr::null_mut(),
+        duplicate_combo: std::ptr::null_mut(),
         status: std::ptr::null_mut(),
         roots: Vec::new(),
         excludes: Vec::new(),
-        hotkey,
+        hotkey: settings.hotkey,
+        duplicate_hover_ms: settings.duplicate_hover_ms,
         settings_path,
         font,
         title_font,
@@ -1157,7 +1214,7 @@ unsafe fn create_settings_window(
     let state_ptr = Box::into_raw(state);
     let title = wide_utf16("设置");
     let width = scaled(680, dpi);
-    let height = scaled(700, dpi);
+    let height = scaled(760, dpi);
     let hwnd = CreateWindowExW(
         Win::WS_EX_APPWINDOW,
         class_name.as_ptr(),
@@ -1267,6 +1324,50 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             state.font,
         )
     };
+    state.duplicate_label = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "STATIC",
+            "重复文件悬停展开",
+            static_style,
+            0,
+            state.font,
+        )
+    };
+    let duplicate_combo_style =
+        Win::WS_CHILD | Win::WS_VISIBLE | Win::WS_TABSTOP | Win::CBS_DROPDOWNLIST as u32;
+    state.duplicate_combo = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "COMBOBOX",
+            "",
+            duplicate_combo_style,
+            SETTINGS_DUPLICATE_COMBO,
+            state.font,
+        )
+    };
+    if !state.duplicate_combo.is_null() {
+        for label in DUPLICATE_HOVER_LABELS {
+            unsafe {
+                Win::SendMessageW(
+                    state.duplicate_combo,
+                    Win::CB_ADDSTRING,
+                    0,
+                    wide_utf16(label).as_ptr() as LPARAM,
+                )
+            };
+        }
+        unsafe {
+            Win::SendMessageW(
+                state.duplicate_combo,
+                Win::CB_SETCURSEL,
+                duplicate_hover_index(state.duplicate_hover_ms),
+                0,
+            )
+        };
+    }
     state.status = unsafe {
         create_settings_control(
             module,
@@ -1521,6 +1622,21 @@ unsafe fn layout_settings(state_ptr: *mut SettingsState) {
             scaled(104, dpi),
             control_height,
         );
+        let duplicate_top = hotkey_edit_top + control_height + scaled(16, dpi);
+        move_settings_control(
+            state.duplicate_label,
+            margin,
+            duplicate_top,
+            content_width - scaled(250, dpi),
+            control_height,
+        );
+        move_settings_control(
+            state.duplicate_combo,
+            width - margin - scaled(232, dpi),
+            duplicate_top,
+            scaled(232, dpi),
+            control_height,
+        );
         move_settings_control(
             state.status,
             margin,
@@ -1620,11 +1736,13 @@ unsafe fn set_settings_font(state_ptr: *mut SettingsState) {
         state.root_edit,
         state.exclude_edit,
         state.hotkey_edit,
+        state.duplicate_combo,
         state.status,
         state.title,
         state.roots_label,
         state.excludes_label,
         state.hotkey_label,
+        state.duplicate_label,
     ] {
         unsafe { Win::SendMessageW(hwnd, Win::WM_SETFONT, state.font as WPARAM, 1) };
     }
@@ -1779,9 +1897,41 @@ unsafe fn handle_settings_command(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let _ = lparam;
     let id = low_i32(wparam as LPARAM);
     let notification = ((wparam >> 16) & 0xFFFF) as i32;
+    let sender = lparam as HWND;
+    if id == SETTINGS_DUPLICATE_COMBO
+        && notification == Win::CBN_SELCHANGE as i32
+        && std::ptr::eq(sender, state.duplicate_combo)
+    {
+        let selected = unsafe { Win::SendMessageW(state.duplicate_combo, Win::CB_GETCURSEL, 0, 0) };
+        if let Some(index) = usize::try_from(selected).ok()
+            && let Some(value) = DUPLICATE_HOVER_OPTIONS_MS.get(index)
+        {
+            let next = GuiSettings {
+                hotkey: state.hotkey,
+                duplicate_hover_ms: *value,
+            };
+            if save_gui_settings(&state.settings_path, next).is_ok() {
+                state.duplicate_hover_ms = *value;
+                set_settings_status(state, "重复文件悬停展开已更新");
+                unsafe {
+                    PostMessageW(state.main, APP_DUPLICATE_HOVER_APPLIED, *value as usize, 0)
+                };
+            } else {
+                unsafe {
+                    Win::SendMessageW(
+                        state.duplicate_combo,
+                        Win::CB_SETCURSEL,
+                        duplicate_hover_index(state.duplicate_hover_ms),
+                        0,
+                    )
+                };
+                set_settings_status(state, "设置保存失败");
+            }
+        }
+        return 0;
+    }
     if notification == Win::BN_CLICKED as i32 {
         match id {
             SETTINGS_ROOT_TOGGLE => {
@@ -1888,7 +2038,13 @@ unsafe fn handle_settings_command(
                     Ok(next) => {
                         let current = state.hotkey;
                         if apply_hotkey(state.main, next, current) {
-                            match save_hotkey(&state.settings_path, next) {
+                            match save_gui_settings(
+                                &state.settings_path,
+                                GuiSettings {
+                                    hotkey: next,
+                                    duplicate_hover_ms: state.duplicate_hover_ms,
+                                },
+                            ) {
                                 Ok(()) => {
                                     state.hotkey = next;
                                     let text = wide_utf16(&next.display());
@@ -2092,6 +2248,11 @@ unsafe extern "system" fn main_window_proc(
             update_height_animation(state);
             0
         }
+        Win::WM_TIMER if wparam == DUPLICATE_TIMER => {
+            unsafe { KillTimer(hwnd, DUPLICATE_TIMER) };
+            apply_duplicate_hover_timeout(state);
+            0
+        }
         Win::WM_COMMAND => handle_command(state, wparam, lparam),
         APP_TRAY_ICON if lparam as u32 == Win::WM_LBUTTONUP => {
             toggle_main_window(state);
@@ -2114,6 +2275,7 @@ unsafe extern "system" fn main_window_proc(
                 }
             }
             show_action_menu(hwnd, state);
+            cancel_duplicate_hover(state);
             0
         }
         Win::WM_MOUSEMOVE => {
@@ -2127,6 +2289,7 @@ unsafe extern "system" fn main_window_proc(
             0
         }
         WM_MOUSELEAVE => {
+            cancel_duplicate_hover(state);
             state.state.hover_item = None;
             state.state.hover_button = None;
             unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
@@ -2166,6 +2329,12 @@ unsafe extern "system" fn main_window_proc(
                 vk: wparam as u16,
                 modifiers: lparam as u32,
             };
+            0
+        }
+        APP_DUPLICATE_HOVER_APPLIED => {
+            state.duplicate_hover_ms = wparam as u32;
+            cancel_duplicate_hover(state);
+            unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
             0
         }
         APP_EVENT => {
@@ -2387,6 +2556,7 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
                         state.state.selected = selected;
                         state.state.scroll = scroll;
                     }
+                    cancel_duplicate_hover(state);
                     let expanded_valid = state
                         .state
                         .hits
@@ -2444,6 +2614,7 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
 
 fn submit_search(state: &mut AppState) {
     if state.state.query.is_empty() {
+        cancel_duplicate_hover(state);
         state.state.hits.clear();
         state.state.evidence.clear();
         state.state.submitted_query.clear();
@@ -2465,6 +2636,7 @@ fn submit_search(state: &mut AppState) {
     state.state.scroll = 0;
     state.state.visible_order_locked = false;
     state.state.expanded_duplicate = None;
+    cancel_duplicate_hover(state);
     let mut filters = state.state.filter.filters();
     if let Some(root) = state.selected_root {
         filters.push(SearchFilter::RootId(root as u64));
@@ -2611,6 +2783,7 @@ fn update_hover(state: &mut AppState, point: POINT) {
     if item != state.state.hover_item || button != state.state.hover_button {
         state.state.hover_item = item;
         state.state.hover_button = button;
+        start_duplicate_hover_timer(state);
         unsafe {
             InvalidateRect(state.hwnd, std::ptr::null(), 0);
             let mut event = TRACKMOUSEEVENT {
@@ -2659,6 +2832,49 @@ fn handle_click(state: &mut AppState, point: POINT) {
         SetFocus(state.edit);
         Win::SendMessageW(state.edit, EM_SETSEL, 0, -1)
     };
+}
+
+fn start_duplicate_hover_timer(state: &mut AppState) {
+    cancel_duplicate_hover(state);
+    let Some(VisibleItem::Row(row)) = state.state.hover_item else {
+        return;
+    };
+    let Some(hit) = state.state.hits.get(row) else {
+        return;
+    };
+    if state.duplicate_hover_ms == 0 || hit.duplicates == 0 {
+        return;
+    }
+    state.hover_started = Some(Instant::now());
+    unsafe { SetTimer(state.hwnd, DUPLICATE_TIMER, state.duplicate_hover_ms, None) };
+}
+
+fn cancel_duplicate_hover(state: &mut AppState) {
+    state.hover_started = None;
+    unsafe { KillTimer(state.hwnd, DUPLICATE_TIMER) };
+}
+
+fn apply_duplicate_hover_timeout(state: &mut AppState) {
+    state.hover_started = None;
+    let Some(VisibleItem::Row(row)) = state.state.hover_item else {
+        return;
+    };
+    let Some(hit) = state.state.hits.get(row) else {
+        return;
+    };
+    if hit.duplicates == 0 {
+        return;
+    }
+    state.state.expanded_duplicate = Some(hit.object_id);
+    unsafe {
+        apply_window_metrics(
+            state.hwnd,
+            std::ptr::from_mut(state).cast(),
+            state.dpi,
+            false,
+        );
+        InvalidateRect(state.hwnd, std::ptr::null(), 0);
+    }
 }
 
 fn open_aux(state: &mut AppState, kind: AuxKind) {
@@ -2770,6 +2986,7 @@ fn position_aux(state: &mut AppState, index: usize) {
 
 fn toggle_main_window(state: &mut AppState) {
     if unsafe { IsWindowVisible(state.hwnd) } != 0 {
+        cancel_duplicate_hover(state);
         hide_active_aux(state);
         unsafe { ShowWindow(state.hwnd, SW_HIDE) };
     } else {
@@ -3151,7 +3368,7 @@ unsafe fn draw_result_row(hdc: HDC, state: &mut AppState, index: usize, rect: RE
         unsafe { fill_round_rect(hdc, hover, fill, scaled(9, state.dpi)) };
     }
     let hit = &state.state.hits[index];
-    let badge_size = scaled(38, state.dpi);
+    let badge_size = scaled(44, state.dpi);
     let badge_left = rect.left + scaled(10, state.dpi);
     let badge_top = rect.top + (rect.bottom - rect.top - badge_size) / 2;
     let badge = RECT {
@@ -3174,9 +3391,9 @@ unsafe fn draw_result_row(hdc: HDC, state: &mut AppState, index: usize, rect: RE
     let evidence = state.state.evidence.get(index).cloned().flatten();
     let title_rect = RECT {
         left: text_left,
-        top: rect.top + scaled(3, state.dpi),
+        top: rect.top + scaled(4, state.dpi),
         right: rect.right - scaled(52, state.dpi),
-        bottom: rect.top + scaled(36, state.dpi),
+        bottom: rect.top + scaled(41, state.dpi),
     };
     unsafe { draw_text(hdc, &hit.name, title_rect, COLOR_TEXT, state.fonts.title) };
     if let Some(evidence) = evidence {
@@ -3191,26 +3408,26 @@ unsafe fn draw_result_row(hdc: HDC, state: &mut AppState, index: usize, rect: RE
         };
         let evidence_rect = RECT {
             left: text_left,
-            top: rect.top + scaled(38, state.dpi),
+            top: rect.top + scaled(43, state.dpi),
             right: rect.right - scaled(16, state.dpi),
-            bottom: rect.top + scaled(62, state.dpi),
+            bottom: rect.top + scaled(70, state.dpi),
         };
         unsafe { draw_text(hdc, &text, evidence_rect, COLOR_MUTED, state.fonts.body) };
     }
     let path = middle_ellipsis(&hit.path, 78);
     let meta_rect = RECT {
         left: text_left,
-        top: rect.top + scaled(63, state.dpi),
+        top: rect.top + scaled(72, state.dpi),
         right: rect.right - scaled(16, state.dpi),
-        bottom: rect.top + scaled(84, state.dpi),
+        bottom: rect.top + scaled(97, state.dpi),
     };
     unsafe { draw_text(hdc, &path, meta_rect, COLOR_MUTED, state.fonts.small) };
     if hit.duplicates > 0 {
         let badge = RECT {
             left: rect.right - scaled(48, state.dpi),
-            top: rect.top + scaled(8, state.dpi),
+            top: rect.top + scaled(10, state.dpi),
             right: rect.right - scaled(8, state.dpi),
-            bottom: rect.top + scaled(34, state.dpi),
+            bottom: rect.top + scaled(40, state.dpi),
         };
         unsafe {
             draw_text(
@@ -3225,7 +3442,7 @@ unsafe fn draw_result_row(hdc: HDC, state: &mut AppState, index: usize, rect: RE
     let expanded = state.state.expanded_duplicate == Some(state.state.hits[index].object_id);
     if expanded {
         let sample_count = expanded_duplicate_rows(&state.state.hits[index], true);
-        let duplicate_row_height = scaled(34, state.dpi);
+        let duplicate_row_height = scaled(38, state.dpi);
         let mut top = rect.bottom;
         for sample_index in 0..sample_count {
             if let Some(sample) = state.state.hits[index].duplicate_sample.get(sample_index) {
@@ -3249,14 +3466,14 @@ unsafe fn draw_duplicate_subrow(
         left: state.metrics.edge + inset,
         top,
         right: state.metrics.window_width - state.metrics.edge - inset,
-        bottom: top + scaled(34, state.dpi),
+        bottom: top + scaled(38, state.dpi),
     };
     let hovered = state.state.hover_item == Some(VisibleItem::Duplicate(row_index, sample_index));
     if hovered {
         unsafe { fill_round_rect(hdc, rect, COLOR_ROW_HOVER, scaled(7, state.dpi)) };
     }
     let badge_size = scaled(26, state.dpi);
-    let badge_top = top + (scaled(34, state.dpi) - badge_size) / 2;
+    let badge_top = top + (scaled(38, state.dpi) - badge_size) / 2;
     let badge = RECT {
         left: rect.left + scaled(6, state.dpi),
         top: badge_top,
@@ -3271,7 +3488,7 @@ unsafe fn draw_duplicate_subrow(
         left: badge.right + scaled(10, state.dpi),
         top: top + scaled(4, state.dpi),
         right: rect.right - scaled(12, state.dpi),
-        bottom: top + scaled(31, state.dpi),
+        bottom: top + scaled(35, state.dpi),
     };
     unsafe { draw_text(hdc, &sample.name, text_rect, COLOR_MUTED, state.fonts.body) };
 }
@@ -4057,16 +4274,46 @@ mod tests {
     }
 
     #[test]
-    fn hotkey_settings_round_trip_to_repo_tmp() {
+    fn gui_settings_round_trip_to_repo_tmp() {
         let run_id = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let directory = PathBuf::from("_tmp/tests/ps-gui-native").join(format!("hotkey-{run_id}"));
+        let directory =
+            PathBuf::from("_tmp/tests/ps-gui-native").join(format!("gui-settings-{run_id}"));
         let path = directory.join("gui.toml");
-        let spec = parse_hotkey("ctrl+alt+f2").unwrap();
-        save_hotkey(&path, spec).unwrap();
-        assert_eq!(load_hotkey(&path), spec);
+        let settings = GuiSettings {
+            hotkey: parse_hotkey("ctrl+alt+f2").unwrap(),
+            duplicate_hover_ms: 1500,
+        };
+        save_gui_settings(&path, settings).unwrap();
+        assert_eq!(load_gui_settings(&path), settings);
+    }
+
+    #[test]
+    fn gui_settings_reject_invalid_values() {
+        let run_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = PathBuf::from("_tmp/tests/ps-gui-native")
+            .join(format!("gui-settings-invalid-{run_id}"))
+            .join("gui.toml");
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&path, "hotkey = \"bad\"\nduplicate_hover_ms = 1200\n").unwrap();
+        assert_eq!(load_gui_settings(&path), default_gui_settings());
+    }
+
+    #[test]
+    fn duplicate_hover_options_are_indexed_and_bounded() {
+        assert_eq!(duplicate_hover_index(0), 0);
+        assert_eq!(duplicate_hover_index(500), 1);
+        assert_eq!(duplicate_hover_index(1000), 2);
+        assert_eq!(duplicate_hover_index(1500), 3);
+        assert_eq!(duplicate_hover_index(2000), 4);
+        assert_eq!(duplicate_hover_index(1200), 4);
     }
 
     #[test]
@@ -4085,7 +4332,7 @@ mod tests {
         let metrics = Metrics::for_dpi(96);
         assert!((720..=760).contains(&metrics.window_width));
         assert!((54..=58).contains(&metrics.box_height));
-        assert!((84..=88).contains(&metrics.row_height));
+        assert!((98..=102).contains(&metrics.row_height));
     }
 
     #[test]
