@@ -5597,6 +5597,36 @@ pub fn os_summon_visible_window() -> bool {
         // SAFETY: `hwnd` is the launcher window validated above.
         return unsafe { ShowWindowAsync(hwnd, SW_SHOWNA) != 0 };
     }
+    let pinned_size = pinned.as_ref().map(|&(_work, scale)| {
+        launcher_floor_size_physical(if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        })
+    });
+    let cursor_size = (|| {
+        let mut cursor = POINT { x: 0, y: 0 };
+        if unsafe { GetCursorPos(&mut cursor) } == 0 {
+            return None;
+        }
+        let monitor = unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) };
+        monitor_metrics(monitor as isize).map(|(_logical, _work, scale)| {
+            launcher_floor_size_physical(if scale.is_finite() && scale > 0.0 {
+                scale
+            } else {
+                1.0
+            })
+        })
+    })();
+    let (width, height) = pinned_size.or(cursor_size).unwrap_or((
+        rect.right.saturating_sub(rect.left).max(1),
+        rect.bottom.saturating_sub(rect.top).max(1),
+    ));
+    // MSDN requires `WM_DPICHANGED` handling to reposition *and* resize for a
+    // different monitor DPI. Keeping `SWP_NOSIZE` leaves the old physical
+    // width through winit's first frame; the software presenter then paints
+    // the live client rectangle against a stale egui layout and exposes a
+    // black band. Send the destination monitor's own physical floor size.
     // SAFETY: `hwnd` is the launcher window validated above. This call runs on
     //        the hotkey pump, but Windows serializes the required messages on
     //        the window's UI thread; the launcher is normally hidden here, so
@@ -5607,10 +5637,9 @@ pub fn os_summon_visible_window() -> bool {
             std::ptr::null_mut(),
             target.0,
             target.1,
-            0,
-            0,
-            SWP_NOSIZE
-                | SWP_NOZORDER
+            width,
+            height,
+            SWP_NOZORDER
                 | SWP_NOACTIVATE
                 | SWP_SHOWWINDOW
                 | SWP_NOCOPYBITS
@@ -5639,21 +5668,70 @@ pub fn place_launcher_at_physical(x: i32, y: i32) -> bool {
     if unsafe { IsWindow(hwnd) } == 0 {
         return false;
     }
+    let target_scale = {
+        let point = POINT { x, y };
+        // SAFETY: `POINT` is a plain input value and the monitor handle is
+        //        read-only for `monitor_metrics`.
+        let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
+        monitor_metrics(monitor as isize).map(|(_logical, _work, scale)| scale)
+    };
+    let size = target_scale.and_then(|target_scale| {
+        let old_scale = window_scale(addr as isize)?;
+        if (target_scale - old_scale).abs() <= f32::EPSILON {
+            return None;
+        }
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        // SAFETY: `hwnd` is valid and `rect` is writable for this call.
+        if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+            return None;
+        }
+        let width = rect.right.saturating_sub(rect.left);
+        let height = rect.bottom.saturating_sub(rect.top);
+        Some(dpi_scaled_size(width, height, old_scale, target_scale))
+    });
+    let (width, height, flags) = size.map_or((0, 0, SWP_NOSIZE), |(width, height)| {
+        (width.max(1), height.max(1), 0)
+    });
     // SAFETY: `hwnd` was validated above; `SWP_NOSIZE/SWP_NOZORDER` leave the
-    //        size and Z order unchanged, and a null insert-after handle is
-    //        ignored for those flags.
+    //        size and Z order unchanged when requested; a null insert-after
+    //        handle is ignored for those flags. A cross-DPI move passes a new
+    //        physical size because MSDN's `WM_DPICHANGED` contract requires it.
     let placed = unsafe {
         SetWindowPos(
             hwnd,
             std::ptr::null_mut(),
             x,
             y,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            width,
+            height,
+            flags | SWP_NOZORDER | SWP_NOACTIVATE,
         )
     };
     placed != 0
+}
+
+/// Converts a physical window size from one monitor DPI scale to another.
+///
+/// Both scales are validated by the callers; this remains a pure helper so the
+/// mixed-DPI invariant can be tested without creating real windows.
+#[cfg(windows)]
+#[must_use]
+fn dpi_scaled_size(width: i32, height: i32, old_scale: f32, target_scale: f32) -> (i32, i32) {
+    if width <= 0 || height <= 0 || !old_scale.is_finite() || !target_scale.is_finite() {
+        return (width.max(1), height.max(1));
+    }
+    let old_scale = old_scale.clamp(0.25, 8.0);
+    let target_scale = target_scale.clamp(0.25, 8.0);
+    #[allow(clippy::cast_possible_truncation)]
+    (
+        (f64::from(width) / f64::from(old_scale) * f64::from(target_scale)).round() as i32,
+        (f64::from(height) / f64::from(old_scale) * f64::from(target_scale)).round() as i32,
+    )
 }
 
 /// Packs a client coordinate pair the way MAKELPARAM does. Client sizes are
@@ -7139,6 +7217,20 @@ mod tests {
             height: 600,
         };
         assert_eq!(center_rect_on_work(work, 200, 100), (2220, 150));
+    }
+
+    #[test]
+    fn dpi_scaled_size_preserves_logical_size_between_monitors() {
+        assert_eq!(dpi_scaled_size(760, 56, 1.0, 1.5), (1140, 84));
+        assert_eq!(dpi_scaled_size(1140, 84, 1.5, 1.0), (760, 56));
+    }
+
+    #[test]
+    fn dpi_scaled_size_rejects_invalid_scales_and_empty_rectangles() {
+        assert_eq!(dpi_scaled_size(760, 56, 1.0, f32::NAN), (760, 56));
+        assert_eq!(dpi_scaled_size(760, 56, f32::NAN, 1.5), (760, 56));
+        assert_eq!(dpi_scaled_size(0, 0, 1.0, 1.5), (1, 1));
+        assert_eq!(dpi_scaled_size(-10, -1, 1.0, 1.5), (1, 1));
     }
 
     #[test]
