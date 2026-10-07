@@ -546,7 +546,7 @@ impl App {
         if AuxWindowId::DRAWERS.contains(&panel)
             && self
                 .aux_windows
-                .set_drawer(panel, self.default_drawer_position())
+                .set_drawer(panel, self.default_drawer_position(panel))
         {
             match panel {
                 AuxWindowId::Sources => self.refresh_network(),
@@ -578,13 +578,29 @@ impl App {
         self.aux_windows.is_open(panel)
     }
 
-    fn default_drawer_position(&self) -> Option<egui::Pos2> {
+    fn default_drawer_position(&self, panel: AuxWindowId) -> Option<egui::Pos2> {
         #[cfg(windows)]
         if let Some(hwnd) = window_context::frame_hwnd()
             && let Some((left, top, right, _bottom)) = winapi::window_rect_screen_physical(hwnd)
+            && let Some((work, scale)) = winapi::window_monitor_physical_workarea(hwnd)
             && right > left.saturating_add(8)
         {
-            return Some(egui::pos2(right as f32 + 8.0, top as f32));
+            let panel_size = panel.size();
+            let panel_width = (panel_size.x * scale).round().max(1.0) as i32;
+            let panel_height = (panel_size.y * scale).round().max(1.0) as i32;
+            let work_right = work.left.saturating_add(work.width);
+            let work_bottom = work.top.saturating_add(work.height);
+            let preferred_x = (right + 8).max(0);
+            let x = if preferred_x.saturating_add(panel_width) > work_right {
+                work_right.saturating_sub(panel_width).max(work.left)
+            } else {
+                preferred_x
+            };
+            let y = top.clamp(
+                work.top,
+                work_bottom.saturating_sub(panel_height).max(work.top),
+            );
+            return Some(egui::pos2(x as f32, y as f32));
         }
         self.egui_ctx.input(|input| {
             input
@@ -597,7 +613,8 @@ impl App {
 
     fn drawer_window(&mut self, panel: AuxWindowId) -> WindowFrame {
         if !self.aux_windows.is_open(panel) {
-            self.aux_windows.open(panel, self.default_drawer_position());
+            self.aux_windows
+                .open(panel, self.default_drawer_position(panel));
         }
         self.aux_windows.frame(panel)
     }
@@ -4255,6 +4272,8 @@ impl App {
             self.reveal.start(cur, target, now_ms);
         }
         let h = launcher::clamp_height(self.reveal.current_h(now_ms));
+        #[cfg(windows)]
+        let _size_authority = winapi::set_launcher_size_from_logical(launcher::LAUNCHER_W, h);
         // Only send a resize when the target changed or the window really is the
         // wrong size. Re-issuing the same `InnerSize` every frame makes winit
         // report a resize, egui treats a resize as new input, and new input
@@ -10387,8 +10406,10 @@ impl App {
         let ctx = ui.ctx().clone();
         self.close_drawer_if_os_requested();
         if self.error_line.is_some() {
-            self.aux_windows
-                .open(AuxWindowId::Error, self.default_drawer_position());
+            self.aux_windows.open(
+                AuxWindowId::Error,
+                self.default_drawer_position(AuxWindowId::Error),
+            );
         } else {
             self.aux_windows.close(AuxWindowId::Error);
         }

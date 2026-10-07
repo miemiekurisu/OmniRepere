@@ -2979,6 +2979,26 @@ pub fn foreground_physical_workarea() -> Option<(crate::launcher::WorkRect, f32)
     monitor_metrics(mon as isize).map(|(_logical, physical, scale)| (physical, scale))
 }
 
+/// Physical work area and scale of the monitor that owns `hwnd`. Aux windows
+/// must stay on the same monitor as the launcher instead of spilling across a
+/// mixed-DPI virtual-desktop boundary.
+#[cfg(windows)]
+pub fn window_monitor_physical_workarea(hwnd: isize) -> Option<(crate::launcher::WorkRect, f32)> {
+    use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+    let hwnd = hwnd as HWND;
+    // SAFETY: `hwnd` has already passed `IsWindow`, and `MonitorFromWindow`
+    //        only reads the handle.
+    let monitor = if unsafe { IsWindow(hwnd) } != 0 {
+        unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }
+    } else {
+        return None;
+    };
+    if monitor.is_null() {
+        return None;
+    }
+    monitor_metrics(monitor as isize).map(|(_logical, physical, scale)| (physical, scale))
+}
+
 /// Canonical identity of a monitor's physical bounds ("L,T,R,B"); this is
 /// the persisted key of a pinned launcher screen.
 #[must_use]
@@ -5713,6 +5733,69 @@ pub fn place_launcher_at_physical(x: i32, y: i32) -> bool {
         )
     };
     placed != 0
+}
+
+/// Sets the borderless launcher's physical size from logical egui points.
+///
+/// This is the Win32 authority for the final paint rectangle. Winit can retain
+/// a stale mixed-DPI scale across a monitor transition; using it for
+/// `InnerSize` then leaves the GDI framebuffer larger than the egui surface,
+/// which appears as the persistent bottom/right black band.
+#[cfg(windows)]
+pub fn set_launcher_size_from_logical(width: f32, height: f32) -> bool {
+    const MAX_LOGICAL_SIZE: f32 = 16_384.0;
+    let addr = LAUNCHER_HWND.load(Ordering::Acquire);
+    if addr == 0 || !width.is_finite() || !height.is_finite() {
+        return false;
+    }
+    let width = width.clamp(1.0, MAX_LOGICAL_SIZE);
+    let height = height.clamp(1.0, MAX_LOGICAL_SIZE);
+    let hwnd = addr as HWND;
+    if unsafe { IsWindow(hwnd) } == 0 {
+        return false;
+    }
+    let Some(scale) = window_scale(addr as isize) else {
+        return false;
+    };
+    let width_px = (width * scale).round();
+    let height_px = (height * scale).round();
+    if width_px <= 0.0
+        || height_px <= 0.0
+        || width_px > i32::MAX as f32
+        || height_px > i32::MAX as f32
+    {
+        return false;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let (width_px, height_px) = (width_px as i32, height_px as i32);
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: `hwnd` is live and `rect` is writable for this call.
+    if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+        return false;
+    }
+    let current_width = rect.right.saturating_sub(rect.left);
+    let current_height = rect.bottom.saturating_sub(rect.top);
+    if current_width == width_px && current_height == height_px {
+        return true;
+    }
+    // SAFETY: `hwnd` is live; `SWP_NOMOVE/SWP_NOZORDER` preserve position and
+    //        Z order while only the size changes.
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            width_px,
+            height_px,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
+        ) != 0
+    }
 }
 
 /// Converts a physical window size from one monitor DPI scale to another.

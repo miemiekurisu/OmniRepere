@@ -819,6 +819,46 @@ fn cursor_position_in_window(window: &Window) -> Option<PhysicalPosition<f64>> {
     ))
 }
 
+/// Rewrites a `CursorMoved` event into the coordinate space egui-winit expects.
+///
+/// egui-winit divides client pixels by `window.scale_factor()`. That winit
+/// cache can lag `GetDpiForWindow` on a mixed-DPI monitor transition, so the
+/// same physical mouse point is interpreted at the wrong scale. Scaling the
+/// physical input by the ratio of the two scales makes the final logical point
+/// agree with the authoritative Win32 scale used for layout.
+#[cfg(windows)]
+fn cursor_event_for_egui_winit(window: &Window, event: &WindowEvent) -> Option<WindowEvent> {
+    let WindowEvent::CursorMoved {
+        device_id,
+        position,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    let hwnd = hwnd_of(window)?;
+    let live_scale = crate::winapi::window_scale(hwnd)?;
+    let winit_scale = window.scale_factor();
+    if !live_scale.is_finite()
+        || live_scale <= 0.0
+        || !winit_scale.is_finite()
+        || winit_scale <= 0.0
+        || (live_scale - winit_scale as f32).abs() <= f32::EPSILON
+    {
+        return None;
+    }
+    let ratio = winit_scale / f64::from(live_scale);
+    Some(WindowEvent::CursorMoved {
+        device_id: *device_id,
+        position: PhysicalPosition::new(position.x * ratio, position.y * ratio),
+    })
+}
+
+#[cfg(not(windows))]
+fn cursor_event_for_egui_winit(_window: &Window, _event: &WindowEvent) -> Option<WindowEvent> {
+    None
+}
+
 /// Is this viewport, or any of its (transitive) descendants, visible?
 fn is_viewport_or_descendant_visible(
     viewports: &HashMap<ViewportId, Viewport>,
@@ -1139,7 +1179,11 @@ impl ImmediateHost {
         let Some(viewport_id) = self.viewport_from_window.get(&window_id).copied() else {
             return false;
         };
-        let refreshed_cursor = refreshed_cursor_event(event, Some(viewport_id), &self.viewports);
+        let refreshed_cursor = refreshed_cursor_event(event, Some(viewport_id), &self.viewports)
+            .and_then(|refreshed_cursor| {
+                let window = self.viewports.get(&viewport_id)?.window.as_ref()?;
+                cursor_event_for_egui_winit(window, &refreshed_cursor).or(Some(refreshed_cursor))
+            });
         let Some(viewport) = self.viewports.get_mut(&viewport_id) else {
             return false;
         };
@@ -1155,7 +1199,8 @@ impl ImmediateHost {
         if let Some(refreshed_cursor) = refreshed_cursor.as_ref() {
             let _ = egui_winit.on_window_event(&window, refreshed_cursor);
         }
-        let response = egui_winit.on_window_event(&window, event);
+        let egui_event = cursor_event_for_egui_winit(&window, event);
+        let response = egui_winit.on_window_event(&window, egui_event.as_ref().unwrap_or(event));
         response.repaint
     }
 
@@ -1824,7 +1869,11 @@ impl<'app> Running<'app> {
         // the stale pointer position. Refreshing the pointer from the current
         // Win32 cursor exactly before mouse input fixes that without touching
         // the synthetic pointer path used by the UAT harness.
-        let refreshed_cursor = refreshed_cursor_event(event, viewport_id, &self.viewports);
+        let refreshed_cursor = refreshed_cursor_event(event, viewport_id, &self.viewports)
+            .and_then(|refreshed_cursor| {
+                let window = self.viewports.get(&viewport_id?)?.window.as_ref()?;
+                cursor_event_for_egui_winit(window, &refreshed_cursor).or(Some(refreshed_cursor))
+            });
 
         let event_response = viewport_id
             .and_then(|viewport_id| {
@@ -1837,7 +1886,12 @@ impl<'app> Running<'app> {
                 if let Some(refreshed_cursor) = refreshed_cursor.as_ref() {
                     let _ = egui_winit.on_window_event(window, refreshed_cursor);
                 }
-                let response = self.integration.on_window_event(window, egui_winit, event);
+                let egui_event = cursor_event_for_egui_winit(window, event);
+                let response = self.integration.on_window_event(
+                    window,
+                    egui_winit,
+                    egui_event.as_ref().unwrap_or(event),
+                );
                 Some(response)
             })
             .unwrap_or_default();
