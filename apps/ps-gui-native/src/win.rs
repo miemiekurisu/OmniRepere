@@ -7,7 +7,10 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
 use ps_config::Config;
-use ps_ipc::{MatchEvidence, Request, Response, SearchFilter, SearchHit, SearchOptions};
+use ps_ipc::{
+    IndexAction, IndexStatus, MatchEvidence, Request, Response, RootInfo, SearchFilter, SearchHit,
+    SearchOptions,
+};
 
 use windows_sys::Win32::Foundation::{
     COLORREF, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
@@ -24,6 +27,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     MonitorFromWindow, MoveToEx, NULL_BRUSH, OUT_DEFAULT_PRECIS, PS_NULL, PS_SOLID, RoundRect,
     SRCCOPY, ScreenToClient, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
 };
+use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{EM_GETSEL, EM_SETSEL, WM_MOUSELEAVE};
 use windows_sys::Win32::UI::HiDpi::{
@@ -35,7 +39,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_RIGHT, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{
-    ILCreateFromPathW, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, ILCreateFromPathW, NIF_MESSAGE, NIF_TIP,
+    NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, SHBrowseForFolderW, SHGetPathFromIDListW,
     SHOpenFolderAndSelectItems, Shell_NotifyIconW, ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging as Win;
@@ -55,6 +60,9 @@ const WINDOW_CLASS: &[u16] = &[
 const AUX_CLASS: &[u16] = &[
     79, 109, 110, 105, 82, 101, 112, 101, 114, 101, 65, 117, 120, 0,
 ];
+const SETTINGS_CLASS: &[u16] = &[
+    79, 109, 110, 105, 82, 101, 112, 101, 114, 101, 83, 101, 116, 116, 105, 110, 103, 115, 0,
+];
 const HOTKEY_ID: i32 = 1;
 const SEARCH_TIMER: usize = 2;
 const ANIMATION_TIMER: usize = 3;
@@ -65,8 +73,11 @@ const APP_AUX_CLOSED: u32 = Win::WM_APP + 9;
 const APP_FILTER_TAB: u32 = Win::WM_APP + 4;
 const APP_DUPLICATE_CAN_TOGGLE: u32 = Win::WM_APP + 10;
 const APP_TRAY_ICON: u32 = Win::WM_APP + 11;
+const APP_SETTINGS_DATA: u32 = Win::WM_APP + 12;
+const APP_SETTINGS_REFRESH: u32 = Win::WM_APP + 13;
 const TRAY_ID: u32 = 1;
 const TRAY_SHOW_HIDE: usize = 9001;
+const TRAY_SETTINGS: usize = 9003;
 const TRAY_QUIT: usize = 9002;
 const EDIT_ID: isize = 100;
 const LIST_ID: isize = 101;
@@ -80,6 +91,18 @@ const MENU_OPEN: usize = 1001;
 const MENU_REVEAL: usize = 1002;
 const MENU_NATIVE: usize = 1003;
 const MENU_TERMINAL: usize = 1004;
+const SETTINGS_ROOTS_LIST: i32 = 200;
+const SETTINGS_EXCLUDES_LIST: i32 = 201;
+const SETTINGS_ROOT_EDIT: i32 = 202;
+const SETTINGS_EXCLUDE_EDIT: i32 = 203;
+const SETTINGS_ROOT_TOGGLE: i32 = 204;
+const SETTINGS_ROOT_RECONCILE: i32 = 205;
+const SETTINGS_ROOT_RESCAN: i32 = 206;
+const SETTINGS_ROOT_REMOVE: i32 = 207;
+const SETTINGS_ROOT_BROWSE: i32 = 208;
+const SETTINGS_ROOT_ADD: i32 = 209;
+const SETTINGS_EXCLUDE_ADD: i32 = 210;
+const SETTINGS_EXCLUDE_REMOVE: i32 = 211;
 const VK_2: u16 = 0x32;
 
 const COLOR_BACKGROUND: COLORREF = 0x00F7F7F7;
@@ -404,6 +427,11 @@ enum WorkerJob {
         filters: Vec<SearchFilter>,
     },
     Aux(AuxKind),
+    SettingsLoad,
+    SettingsAddRoot(String),
+    SettingsRoot(i64, bool),
+    SettingsRemoveRoot(i64),
+    SettingsControl(IndexAction),
     Exit,
 }
 
@@ -430,10 +458,18 @@ enum AuxOutcome {
     Error(String),
 }
 
+#[derive(Debug, Default)]
+struct SettingsOutcome {
+    roots: Vec<RootInfo>,
+    status: IndexStatus,
+    error: Option<String>,
+}
+
 #[derive(Debug)]
 enum UiEvent {
     Search(SearchOutcome),
     Aux(AuxOutcome),
+    Settings(SettingsOutcome),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -449,8 +485,8 @@ impl Fonts {
         Self {
             title: create_font(dpi, 22, true),
             input: create_font(dpi, 20, false),
-            body: create_font(dpi, 18, false),
-            small: create_font(dpi, 16, false),
+            body: create_font(dpi, 20, false),
+            small: create_font(dpi, 18, false),
         }
     }
 
@@ -489,6 +525,7 @@ struct AppState {
     hwnd: HWND,
     edit: HWND,
     aux: [HWND; 5],
+    settings: HWND,
     active_aux: Option<AuxKind>,
     metrics: Metrics,
     dpi: i32,
@@ -515,6 +552,24 @@ struct AuxState {
     list: HWND,
     font: HFONT,
     white_brush: HBRUSH,
+}
+
+struct SettingsState {
+    hwnd: HWND,
+    tx: SyncSender<WorkerJob>,
+    title: HWND,
+    roots_label: HWND,
+    excludes_label: HWND,
+    roots_list: HWND,
+    excludes_list: HWND,
+    root_edit: HWND,
+    exclude_edit: HWND,
+    status: HWND,
+    roots: Vec<RootInfo>,
+    excludes: Vec<String>,
+    font: HFONT,
+    title_font: HFONT,
+    background: HBRUSH,
 }
 thread_local! { static EDIT_PROC: Cell<isize> = const { Cell::new(0) }; }
 
@@ -602,6 +657,12 @@ unsafe fn show_tray_menu(hwnd: HWND) {
             TRAY_SHOW_HIDE,
             wide_utf16("显示/隐藏搜索框").as_ptr(),
         );
+        Win::AppendMenuW(
+            menu,
+            Win::MF_STRING,
+            TRAY_SETTINGS,
+            wide_utf16("设置…").as_ptr(),
+        );
         Win::AppendMenuW(menu, Win::MF_SEPARATOR, 0, std::ptr::null());
         Win::AppendMenuW(menu, Win::MF_STRING, TRAY_QUIT, wide_utf16("退出").as_ptr());
     }
@@ -670,6 +731,7 @@ unsafe fn create_main_window(module: HMODULE, tx: SyncSender<WorkerJob>) -> HWND
         hwnd: std::ptr::null_mut(),
         edit: std::ptr::null_mut(),
         aux: [std::ptr::null_mut(); 5],
+        settings: std::ptr::null_mut(),
         active_aux: None,
         metrics: Metrics::for_dpi(dpi),
         dpi,
@@ -735,6 +797,24 @@ unsafe fn create_main_window(module: HMODULE, tx: SyncSender<WorkerJob>) -> HWND
     apply_window_metrics(hwnd, state_ptr, dpi, false);
     hwnd
 }
+
+unsafe fn show_settings(state: &mut AppState) {
+    if state.settings.is_null() {
+        let module = unsafe { GetModuleHandleW(std::ptr::null()) };
+        state.settings = unsafe { create_settings_window(module, state.hwnd, state.tx.clone()) };
+    }
+    if state.settings.is_null() {
+        state.state.status = "设置窗口创建失败".to_owned();
+        unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
+        return;
+    }
+    unsafe {
+        ShowWindow(state.settings, SW_SHOWNORMAL);
+        SetForegroundWindow(state.settings);
+        PostMessageW(state.settings, APP_SETTINGS_REFRESH, 0, 0);
+    }
+    let _ = state.tx.try_send(WorkerJob::SettingsLoad);
+}
 unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND {
     let title = wide_utf16(kind.label());
     let probe = CreateWindowExW(
@@ -778,7 +858,7 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
     if hwnd.is_null() {
         return std::ptr::null_mut();
     }
-    let font = create_font(dpi, 16, false);
+    let font = create_font(dpi, 18, false);
     let list_class = wide_utf16("LISTBOX");
     let list = CreateWindowExW(
         0,
@@ -810,6 +890,737 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
     apply_rounded_corners(hwnd, width, height, dpi);
     hwnd
+}
+
+unsafe fn create_settings_window(module: HMODULE, _main: HWND, tx: SyncSender<WorkerJob>) -> HWND {
+    let class_name = wide(SETTINGS_CLASS);
+    let class = WNDCLASSEXW {
+        cbSize: u32::try_from(std::mem::size_of::<WNDCLASSEXW>()).unwrap_or(u32::MAX),
+        style: Win::CS_HREDRAW | Win::CS_VREDRAW,
+        lpfnWndProc: Some(settings_window_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: module,
+        hIcon: std::ptr::null_mut(),
+        hCursor: LoadCursorW(std::ptr::null_mut(), Win::IDC_ARROW),
+        hbrBackground: CreateSolidBrush(COLOR_BACKGROUND),
+        lpszMenuName: std::ptr::null(),
+        lpszClassName: class_name.as_ptr(),
+        hIconSm: std::ptr::null_mut(),
+    };
+    if RegisterClassExW(&class) == 0 {
+        return std::ptr::null_mut();
+    }
+    let dpi = BASE_DPI;
+    let font = create_font(dpi, 18, false);
+    let title_font = create_font(dpi, 22, true);
+    let background = CreateSolidBrush(COLOR_BACKGROUND);
+    if font.is_null() || title_font.is_null() || background.is_null() {
+        DeleteObject(font);
+        DeleteObject(title_font);
+        DeleteObject(background);
+        return std::ptr::null_mut();
+    }
+    let state = Box::new(SettingsState {
+        hwnd: std::ptr::null_mut(),
+        tx,
+        title: std::ptr::null_mut(),
+        roots_label: std::ptr::null_mut(),
+        excludes_label: std::ptr::null_mut(),
+        roots_list: std::ptr::null_mut(),
+        excludes_list: std::ptr::null_mut(),
+        root_edit: std::ptr::null_mut(),
+        exclude_edit: std::ptr::null_mut(),
+        status: std::ptr::null_mut(),
+        roots: Vec::new(),
+        excludes: Vec::new(),
+        font,
+        title_font,
+        background,
+    });
+    let state_ptr = Box::into_raw(state);
+    let title = wide_utf16("设置");
+    let width = scaled(680, dpi);
+    let height = scaled(620, dpi);
+    let hwnd = CreateWindowExW(
+        Win::WS_EX_APPWINDOW,
+        class_name.as_ptr(),
+        title.as_ptr(),
+        Win::WS_OVERLAPPEDWINDOW,
+        Win::CW_USEDEFAULT,
+        Win::CW_USEDEFAULT,
+        width,
+        height,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        module,
+        std::ptr::null(),
+    );
+    if hwnd.is_null() {
+        unsafe {
+            DeleteObject((*state_ptr).font);
+            DeleteObject((*state_ptr).title_font);
+            DeleteObject((*state_ptr).background);
+        }
+        drop(Box::from_raw(state_ptr));
+        return std::ptr::null_mut();
+    }
+    (*state_ptr).hwnd = hwnd;
+    unsafe { build_settings_controls(module, state_ptr) };
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+    apply_rounded_corners(hwnd, width, height, dpi);
+    unsafe { layout_settings(state_ptr) };
+    hwnd
+}
+
+unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState) {
+    let state = unsafe { &mut *state_ptr };
+    let list_style = Win::WS_CHILD
+        | Win::WS_VISIBLE
+        | Win::WS_VSCROLL
+        | Win::WS_TABSTOP
+        | Win::LBS_NOTIFY as u32
+        | Win::LBS_NOINTEGRALHEIGHT as u32;
+    let edit_style = Win::WS_CHILD | Win::WS_VISIBLE | Win::WS_TABSTOP | Win::ES_AUTOHSCROLL as u32;
+    let button_style =
+        Win::WS_CHILD | Win::WS_VISIBLE | Win::WS_TABSTOP | Win::BS_PUSHBUTTON as u32;
+    let static_style = Win::WS_CHILD | Win::WS_VISIBLE;
+    state.roots_list = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "LISTBOX",
+            "",
+            list_style,
+            SETTINGS_ROOTS_LIST,
+            state.font,
+        )
+    };
+    state.excludes_list = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "LISTBOX",
+            "",
+            list_style,
+            SETTINGS_EXCLUDES_LIST,
+            state.font,
+        )
+    };
+    state.root_edit = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "EDIT",
+            "",
+            edit_style,
+            SETTINGS_ROOT_EDIT,
+            state.font,
+        )
+    };
+    state.exclude_edit = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "EDIT",
+            "",
+            edit_style,
+            SETTINGS_EXCLUDE_EDIT,
+            state.font,
+        )
+    };
+    state.status = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "STATIC",
+            "正在载入索引设置…",
+            static_style,
+            0,
+            state.font,
+        )
+    };
+    state.title = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "STATIC",
+            "索引设置",
+            static_style,
+            0,
+            state.title_font,
+        )
+    };
+    state.roots_label = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "STATIC",
+            "扫描位置",
+            static_style,
+            0,
+            state.title_font,
+        )
+    };
+    state.excludes_label = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "STATIC",
+            "排除位置",
+            static_style,
+            0,
+            state.title_font,
+        )
+    };
+    let buttons = [
+        (SETTINGS_ROOT_TOGGLE, "启用 / 暂停"),
+        (SETTINGS_ROOT_RECONCILE, "重新同步"),
+        (SETTINGS_ROOT_RESCAN, "重新扫描"),
+        (SETTINGS_ROOT_REMOVE, "移除"),
+        (SETTINGS_ROOT_BROWSE, "浏览…"),
+        (SETTINGS_ROOT_ADD, "添加"),
+        (SETTINGS_EXCLUDE_ADD, "添加"),
+        (SETTINGS_EXCLUDE_REMOVE, "移除选中"),
+    ];
+    for (id, text) in buttons {
+        unsafe {
+            create_settings_control(
+                module,
+                state.hwnd,
+                "BUTTON",
+                text,
+                button_style,
+                id,
+                state.font,
+            )
+        };
+    }
+}
+
+unsafe fn create_settings_control(
+    module: HMODULE,
+    parent: HWND,
+    class: &str,
+    text: &str,
+    style: u32,
+    id: i32,
+    font: HFONT,
+) -> HWND {
+    let hwnd = CreateWindowExW(
+        0,
+        wide_utf16(class).as_ptr(),
+        wide_utf16(text).as_ptr(),
+        style,
+        0,
+        0,
+        10,
+        10,
+        parent,
+        if id == 0 {
+            std::ptr::null_mut()
+        } else {
+            id as isize as *mut _
+        },
+        module,
+        std::ptr::null(),
+    );
+    if !hwnd.is_null() {
+        Win::SendMessageW(hwnd, Win::WM_SETFONT, font as WPARAM, 1);
+    }
+    hwnd
+}
+
+unsafe fn move_settings_control(hwnd: HWND, x: i32, y: i32, width: i32, height: i32) {
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            x,
+            y,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+unsafe fn layout_settings(state_ptr: *mut SettingsState) {
+    let state = unsafe { &mut *state_ptr };
+    let dpi = unsafe { GetDpiForWindow(state.hwnd) as i32 }.max(BASE_DPI);
+    let mut client = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    unsafe { GetClientRect(state.hwnd, &mut client) };
+    let margin = scaled(18, dpi);
+    let width = client.right - client.left;
+    let height = client.bottom - client.top;
+    let content_width = width - margin * 2;
+    let control_height = scaled(32, dpi);
+    let roots_height = scaled(168, dpi);
+    let excludes_height = scaled(132, dpi);
+    let root_edit_width = content_width - scaled(210, dpi);
+    let exclude_edit_width = content_width - scaled(220, dpi);
+    let root_button_widths = [
+        scaled(118, dpi),
+        scaled(108, dpi),
+        scaled(100, dpi),
+        scaled(86, dpi),
+    ];
+    let mut button_x = margin;
+    unsafe {
+        move_settings_control(state.title, margin, margin, content_width, control_height);
+        move_settings_control(
+            state.roots_label,
+            margin,
+            margin + control_height + scaled(8, dpi),
+            content_width,
+            scaled(24, dpi),
+        );
+        move_settings_control(
+            state.roots_list,
+            margin,
+            margin + control_height + scaled(36, dpi),
+            content_width,
+            roots_height,
+        );
+        let root_button_top =
+            margin + control_height + scaled(36, dpi) + roots_height + scaled(8, dpi);
+        for (width, id) in root_button_widths.into_iter().zip([
+            SETTINGS_ROOT_TOGGLE,
+            SETTINGS_ROOT_RECONCILE,
+            SETTINGS_ROOT_RESCAN,
+            SETTINGS_ROOT_REMOVE,
+        ]) {
+            let hwnd = Win::GetDlgItem(state.hwnd, id);
+            move_settings_control(hwnd, button_x, root_button_top, width, control_height);
+            button_x += width + scaled(8, dpi);
+        }
+        let root_edit_top = root_button_top + control_height + scaled(8, dpi);
+        move_settings_control(
+            state.root_edit,
+            margin,
+            root_edit_top,
+            root_edit_width,
+            control_height,
+        );
+        move_settings_control(
+            Win::GetDlgItem(state.hwnd, SETTINGS_ROOT_BROWSE),
+            margin + root_edit_width + scaled(8, dpi),
+            root_edit_top,
+            scaled(92, dpi),
+            control_height,
+        );
+        move_settings_control(
+            Win::GetDlgItem(state.hwnd, SETTINGS_ROOT_ADD),
+            width - margin - scaled(100, dpi),
+            root_edit_top,
+            scaled(100, dpi),
+            control_height,
+        );
+        let excludes_label_top = root_edit_top + control_height + scaled(16, dpi);
+        move_settings_control(
+            state.excludes_label,
+            margin,
+            excludes_label_top,
+            content_width,
+            scaled(24, dpi),
+        );
+        let excludes_top = excludes_label_top + scaled(28, dpi);
+        move_settings_control(
+            state.excludes_list,
+            margin,
+            excludes_top,
+            content_width,
+            excludes_height,
+        );
+        let exclude_edit_top = excludes_top + excludes_height + scaled(8, dpi);
+        move_settings_control(
+            state.exclude_edit,
+            margin,
+            exclude_edit_top,
+            exclude_edit_width,
+            control_height,
+        );
+        move_settings_control(
+            Win::GetDlgItem(state.hwnd, SETTINGS_EXCLUDE_ADD),
+            margin + exclude_edit_width + scaled(8, dpi),
+            exclude_edit_top,
+            scaled(102, dpi),
+            control_height,
+        );
+        move_settings_control(
+            Win::GetDlgItem(state.hwnd, SETTINGS_EXCLUDE_REMOVE),
+            width - margin - scaled(102, dpi),
+            exclude_edit_top,
+            scaled(102, dpi),
+            control_height,
+        );
+        move_settings_control(
+            state.status,
+            margin,
+            height - margin - scaled(24, dpi),
+            content_width,
+            scaled(24, dpi),
+        );
+    }
+}
+
+unsafe extern "system" fn settings_window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message == Win::WM_CREATE {
+        return 0;
+    }
+    let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsState;
+    if state_ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+    }
+    let state = unsafe { &mut *state_ptr };
+    match message {
+        Win::WM_SIZE => {
+            unsafe { layout_settings(state_ptr) };
+            0
+        }
+        Win::WM_DPICHANGED => {
+            if lparam != 0 {
+                let suggested = lparam as *const RECT;
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        (*suggested).left,
+                        (*suggested).top,
+                        (*suggested).right - (*suggested).left,
+                        (*suggested).bottom - (*suggested).top,
+                        SWP_NOZORDER,
+                    );
+                }
+            }
+            let dpi = unsafe { GetDpiForWindow(hwnd) as i32 }.max(BASE_DPI);
+            unsafe { DeleteObject(state.font) };
+            unsafe { DeleteObject(state.title_font) };
+            state.font = create_font(dpi, 18, false);
+            state.title_font = create_font(dpi, 22, true);
+            unsafe { set_settings_font(state_ptr) };
+            unsafe { layout_settings(state_ptr) };
+            0
+        }
+        Win::WM_CTLCOLORSTATIC => {
+            let hdc = wparam as HDC;
+            unsafe {
+                SetBkMode(hdc, TRANSPARENT as i32);
+                SetTextColor(hdc, COLOR_TEXT);
+            }
+            state.background as LRESULT
+        }
+        Win::WM_COMMAND => unsafe { handle_settings_command(state, wparam, lparam) },
+        APP_SETTINGS_REFRESH => {
+            let _ = state.tx.try_send(WorkerJob::SettingsLoad);
+            0
+        }
+        APP_SETTINGS_DATA => {
+            let payload = lparam as *mut SettingsOutcome;
+            if !payload.is_null() {
+                let outcome = unsafe { Box::from_raw(payload) };
+                unsafe { set_settings_items(state, &outcome) };
+            }
+            0
+        }
+        Win::WM_SYSCOMMAND if (wparam & 0xFFF0) == Win::SC_CLOSE as usize => {
+            unsafe { ShowWindow(hwnd, SW_HIDE) };
+            0
+        }
+        Win::WM_DESTROY => {
+            unsafe {
+                DeleteObject(state.font);
+                DeleteObject(state.title_font);
+                DeleteObject(state.background);
+            }
+            let _ = unsafe { Box::from_raw(state_ptr) };
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+}
+
+unsafe fn set_settings_font(state_ptr: *mut SettingsState) {
+    let state = unsafe { &mut *state_ptr };
+    for hwnd in [
+        state.roots_list,
+        state.excludes_list,
+        state.root_edit,
+        state.exclude_edit,
+        state.status,
+        state.title,
+        state.roots_label,
+        state.excludes_label,
+    ] {
+        unsafe { Win::SendMessageW(hwnd, Win::WM_SETFONT, state.font as WPARAM, 1) };
+    }
+    unsafe { Win::SendMessageW(state.title, Win::WM_SETFONT, state.title_font as WPARAM, 1) };
+    for id in [
+        SETTINGS_ROOT_TOGGLE,
+        SETTINGS_ROOT_RECONCILE,
+        SETTINGS_ROOT_RESCAN,
+        SETTINGS_ROOT_REMOVE,
+        SETTINGS_ROOT_BROWSE,
+        SETTINGS_ROOT_ADD,
+        SETTINGS_EXCLUDE_ADD,
+        SETTINGS_EXCLUDE_REMOVE,
+    ] {
+        let hwnd = unsafe { Win::GetDlgItem(state.hwnd, id) };
+        unsafe { Win::SendMessageW(hwnd, Win::WM_SETFONT, state.font as WPARAM, 1) };
+    }
+}
+
+fn selected_list_index(list: HWND) -> Option<usize> {
+    let selected = unsafe { Win::SendMessageW(list, LB_GETCURSEL, 0, 0) };
+    usize::try_from(selected).ok()
+}
+
+fn settings_root_label(root: &RootInfo, status: &IndexStatus) -> String {
+    let root_status = status.roots.iter().find(|item| item.id == root.id);
+    let enabled = if root.enabled { "✓" } else { "⏸" };
+    let mut label = match root_status {
+        Some(item) => format!(
+            "{enabled} {} · {} 个文件 · {}",
+            root.path,
+            item.indexed_files,
+            if item.watcher_alive {
+                "监视中"
+            } else {
+                "监视中断"
+            }
+        ),
+        None => format!("{enabled} {} · 状态未知", root.path),
+    };
+    if root_status.is_some_and(|item| item.offline) {
+        label.push_str(" · 离线");
+    }
+    label
+}
+
+fn validate_scan_path(value: &str) -> Result<&str, &'static str> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err("路径不能为空");
+    }
+    if value.chars().count() > ps_ipc::messages::MAX_PATH_LEN || value.contains('\0') {
+        return Err("路径过长");
+    }
+    if !Path::new(value).is_absolute() {
+        return Err("扫描路径必须是绝对路径");
+    }
+    Ok(value)
+}
+
+fn validate_exclude_rule(value: &str) -> Result<&str, &'static str> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err("排除规则不能为空");
+    }
+    if value.chars().count() > ps_ipc::messages::MAX_PATH_LEN || value.contains('\0') {
+        return Err("排除规则过长");
+    }
+    Ok(value)
+}
+
+unsafe fn set_settings_items(state: &mut SettingsState, outcome: &SettingsOutcome) {
+    state.roots = outcome
+        .roots
+        .iter()
+        .take(ps_ipc::messages::MAX_ROOTS)
+        .cloned()
+        .collect();
+    state.excludes = outcome
+        .status
+        .exclude_dirs
+        .iter()
+        .take(ps_ipc::messages::MAX_EXCLUDE_RULES)
+        .cloned()
+        .collect();
+    unsafe { Win::SendMessageW(state.roots_list, LB_RESETCONTENT, 0, 0) };
+    unsafe { Win::SendMessageW(state.excludes_list, LB_RESETCONTENT, 0, 0) };
+    for root in &state.roots {
+        let row = settings_root_label(root, &outcome.status);
+        let wide = wide_utf16(&row);
+        unsafe { Win::SendMessageW(state.roots_list, LB_ADDSTRING, 0, wide.as_ptr() as LPARAM) };
+    }
+    for rule in &state.excludes {
+        let wide = wide_utf16(rule);
+        unsafe {
+            Win::SendMessageW(
+                state.excludes_list,
+                LB_ADDSTRING,
+                0,
+                wide.as_ptr() as LPARAM,
+            )
+        };
+    }
+    let message = if let Some(error) = &outcome.error {
+        format!("设置载入失败：{error}")
+    } else if state.roots.is_empty() {
+        "尚未添加扫描位置".to_owned()
+    } else {
+        "索引设置已更新".to_owned()
+    };
+    set_settings_status(state, &message);
+}
+
+fn set_settings_status(state: &mut SettingsState, message: &str) {
+    let wide = wide_utf16(message);
+    unsafe { Win::SetWindowTextW(state.status, wide.as_ptr()) };
+}
+
+unsafe fn browse_for_folder(owner: HWND) -> Option<PathBuf> {
+    let title = wide_utf16("选择扫描位置");
+    let mut display_name = [0u16; 260];
+    let info = BROWSEINFOW {
+        hwndOwner: owner,
+        pidlRoot: std::ptr::null_mut(),
+        pszDisplayName: display_name.as_mut_ptr(),
+        lpszTitle: title.as_ptr(),
+        ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+        lpfn: None,
+        lParam: 0,
+        iImage: 0,
+    };
+    let pidl = unsafe { SHBrowseForFolderW(&info) };
+    if pidl.is_null() {
+        return None;
+    }
+    let mut path = [0u16; ps_ipc::messages::MAX_PATH_LEN + 1];
+    let copied = unsafe { SHGetPathFromIDListW(pidl, path.as_mut_ptr()) };
+    unsafe { CoTaskMemFree(pidl.cast()) };
+    if copied == 0 {
+        return None;
+    }
+    let length = path
+        .iter()
+        .position(|value| *value == 0)
+        .unwrap_or(path.len());
+    Some(PathBuf::from(String::from_utf16_lossy(&path[..length])))
+}
+
+unsafe fn handle_settings_command(
+    state: &mut SettingsState,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let _ = lparam;
+    let id = low_i32(wparam as LPARAM);
+    let notification = ((wparam >> 16) & 0xFFFF) as i32;
+    if notification == Win::BN_CLICKED as i32 {
+        match id {
+            SETTINGS_ROOT_TOGGLE => {
+                if let Some(index) = selected_list_index(state.roots_list)
+                    && let Some(root) = state.roots.get(index)
+                {
+                    let _ = state
+                        .tx
+                        .try_send(WorkerJob::SettingsRoot(root.id, !root.enabled));
+                    set_settings_status(state, "正在更新扫描位置…");
+                }
+            }
+            SETTINGS_ROOT_RECONCILE => {
+                if let Some(index) = selected_list_index(state.roots_list)
+                    && let Some(root) = state.roots.get(index)
+                {
+                    let _ =
+                        state
+                            .tx
+                            .try_send(WorkerJob::SettingsControl(IndexAction::ReconcileRoot(
+                                root.id,
+                            )));
+                    set_settings_status(state, "正在重新同步扫描位置…");
+                }
+            }
+            SETTINGS_ROOT_RESCAN => {
+                if let Some(index) = selected_list_index(state.roots_list)
+                    && let Some(root) = state.roots.get(index)
+                {
+                    let _ = state
+                        .tx
+                        .try_send(WorkerJob::SettingsControl(IndexAction::RescanRoot(root.id)));
+                    set_settings_status(state, "已请求完整重扫…");
+                }
+            }
+            SETTINGS_ROOT_REMOVE => {
+                if let Some(index) = selected_list_index(state.roots_list)
+                    && let Some(root) = state.roots.get(index)
+                {
+                    let _ = state.tx.try_send(WorkerJob::SettingsRemoveRoot(root.id));
+                    set_settings_status(state, "正在移除扫描位置（不删除文件）…");
+                }
+            }
+            SETTINGS_ROOT_BROWSE => {
+                if let Some(path) = unsafe { browse_for_folder(state.hwnd) } {
+                    let text = wide_utf16(&path.to_string_lossy());
+                    unsafe { Win::SetWindowTextW(state.root_edit, text.as_ptr()) };
+                }
+            }
+            SETTINGS_ROOT_ADD => {
+                let value = unsafe { read_edit_text(state.root_edit) };
+                match validate_scan_path(&value) {
+                    Ok(path) => {
+                        let _ = state
+                            .tx
+                            .try_send(WorkerJob::SettingsAddRoot(path.to_owned()));
+                        unsafe { Win::SetWindowTextW(state.root_edit, wide_utf16("").as_ptr()) };
+                        set_settings_status(state, "正在添加扫描位置…");
+                    }
+                    Err(error) => set_settings_status(state, error),
+                }
+            }
+            SETTINGS_EXCLUDE_ADD => {
+                let value = unsafe { read_edit_text(state.exclude_edit) };
+                match validate_exclude_rule(&value) {
+                    Ok(rule) => {
+                        if state.excludes.len() >= ps_ipc::messages::MAX_EXCLUDE_RULES {
+                            set_settings_status(state, "排除规则数量已达上限");
+                        } else if state.excludes.iter().any(|existing| existing == rule) {
+                            set_settings_status(state, "排除规则已存在");
+                        } else {
+                            let mut next = state.excludes.clone();
+                            next.push(rule.to_owned());
+                            let _ = state.tx.try_send(WorkerJob::SettingsControl(
+                                IndexAction::SetExcludeDirs(next),
+                            ));
+                            unsafe {
+                                Win::SetWindowTextW(state.exclude_edit, wide_utf16("").as_ptr())
+                            };
+                            set_settings_status(state, "正在更新排除规则…");
+                        }
+                    }
+                    Err(error) => set_settings_status(state, error),
+                }
+            }
+            SETTINGS_EXCLUDE_REMOVE => {
+                if let Some(index) = selected_list_index(state.excludes_list)
+                    && state.excludes.get(index).is_some()
+                {
+                    let mut next = state.excludes.clone();
+                    next.remove(index);
+                    let _ =
+                        state
+                            .tx
+                            .try_send(WorkerJob::SettingsControl(IndexAction::SetExcludeDirs(
+                                next,
+                            )));
+                    set_settings_status(state, "正在移除排除规则…");
+                }
+            }
+            _ => {}
+        }
+    }
+    0
 }
 
 unsafe fn subclass_edit(edit: HWND) {
@@ -1097,6 +1908,9 @@ unsafe extern "system" fn main_window_proc(
                         PostMessageW(aux_window, Win::WM_CLOSE, 0, 0);
                     }
                 }
+                if !state.settings.is_null() {
+                    PostMessageW(state.settings, Win::WM_CLOSE, 0, 0);
+                }
             }
             let _ = unsafe { Box::from_raw(state_ptr) };
             0
@@ -1227,6 +2041,10 @@ fn handle_command(state: &mut AppState, wparam: WPARAM, lparam: LPARAM) -> LRESU
             unsafe { DestroyWindow(state.hwnd) };
             0
         }
+        TRAY_SETTINGS => {
+            unsafe { show_settings(state) };
+            0
+        }
         1 => activate_selection(state),
         2 => (unsafe { ShowWindow(state.hwnd, SW_HIDE) as i32 }) as LRESULT,
         3 => move_selection(state, lparam as i32),
@@ -1304,6 +2122,12 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
                     let payload = Box::into_raw(Box::new(outcome));
                     unsafe { PostMessageW(state.aux[index], APP_AUX_DATA, 0, payload as LPARAM) };
                 }
+            }
+        }
+        UiEvent::Settings(outcome) => {
+            if !state.settings.is_null() {
+                let payload = Box::into_raw(Box::new(outcome));
+                unsafe { PostMessageW(state.settings, APP_SETTINGS_DATA, 0, payload as LPARAM) };
             }
         }
     }
@@ -2546,8 +3370,124 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
                 };
                 post_aux(target, outcome);
             }
+            WorkerJob::SettingsLoad => {
+                if connection.is_none() {
+                    connection = ps_ipc::Connection::connect(&endpoint).ok();
+                }
+                let outcome = match connection.as_mut() {
+                    Some(conn) => load_settings(conn),
+                    None => SettingsOutcome {
+                        error: Some("后台连接不可用".to_owned()),
+                        ..SettingsOutcome::default()
+                    },
+                };
+                post_settings(target, outcome);
+            }
+            WorkerJob::SettingsAddRoot(path) => {
+                let outcome = run_settings_mutation(
+                    &mut connection,
+                    endpoint.clone(),
+                    Request::AddRoot {
+                        root: path,
+                        label: String::new(),
+                    },
+                );
+                post_settings(target, outcome);
+            }
+            WorkerJob::SettingsRoot(id, enabled) => {
+                let outcome = run_settings_mutation(
+                    &mut connection,
+                    endpoint.clone(),
+                    Request::SetRoot { id, enabled },
+                );
+                post_settings(target, outcome);
+            }
+            WorkerJob::SettingsRemoveRoot(id) => {
+                let outcome = run_settings_mutation(
+                    &mut connection,
+                    endpoint.clone(),
+                    Request::RemoveRoot { id },
+                );
+                post_settings(target, outcome);
+            }
+            WorkerJob::SettingsControl(action) => {
+                let outcome = run_settings_mutation(
+                    &mut connection,
+                    endpoint.clone(),
+                    Request::IndexControl { action },
+                );
+                post_settings(target, outcome);
+            }
         }
     }
+}
+
+fn load_settings(connection: &mut ps_ipc::Connection) -> SettingsOutcome {
+    let mut outcome = SettingsOutcome::default();
+    match connection.request(Request::ListRoots) {
+        Ok(Response::RootList { roots }) => outcome.roots = roots,
+        Ok(Response::Error { message }) => {
+            outcome.error = Some(format!("扫描位置：{message}"));
+            return outcome;
+        }
+        Ok(_) => {
+            outcome.error = Some("后台返回了不支持的扫描位置响应".to_owned());
+            return outcome;
+        }
+        Err(error) => {
+            outcome.error = Some(error.to_string());
+            return outcome;
+        }
+    }
+    match connection.request(Request::IndexStatus) {
+        Ok(Response::IndexInfo { status }) => outcome.status = status,
+        Ok(Response::Error { message }) => {
+            outcome.error = Some(format!("索引状态：{message}"));
+        }
+        Ok(_) => outcome.error = Some("后台返回了不支持的索引状态响应".to_owned()),
+        Err(error) => outcome.error = Some(error.to_string()),
+    }
+    outcome
+}
+
+fn run_settings_mutation(
+    connection: &mut Option<ps_ipc::Connection>,
+    endpoint: String,
+    request: Request,
+) -> SettingsOutcome {
+    if connection.is_none() {
+        *connection = ps_ipc::Connection::connect(&endpoint).ok();
+    }
+    let Some(conn) = connection.as_mut() else {
+        return SettingsOutcome {
+            error: Some("后台连接不可用".to_owned()),
+            ..SettingsOutcome::default()
+        };
+    };
+    let mutation = match conn.request(request) {
+        Ok(Response::Ack { .. }) => Ok(()),
+        Ok(Response::Error { message }) => Err(format!("后台错误：{message}")),
+        Ok(_) => Err("后台返回了不支持的设置响应".to_owned()),
+        Err(error) => Err(error.to_string()),
+    };
+    if let Err(error) = mutation {
+        if error.starts_with("后台错误：") {
+            return SettingsOutcome {
+                error: Some(error),
+                ..SettingsOutcome::default()
+            };
+        }
+        *connection = None;
+        return SettingsOutcome {
+            error: Some(format!("设置更新失败（{error}）")),
+            ..SettingsOutcome::default()
+        };
+    }
+    load_settings(conn)
+}
+
+fn post_settings(target: UiTarget, outcome: SettingsOutcome) {
+    post_event(target, UiEvent::Settings(outcome));
 }
 fn post_search_batch(
     target: UiTarget,
@@ -2898,6 +3838,52 @@ mod tests {
         ];
         let new_hits = vec![search_test_hit(3, "gamma")];
         assert_eq!(preserve_selection(&old_hits, 2, 2, &new_hits), (0, 0));
+    }
+
+    #[test]
+    fn scan_paths_are_validated_with_bounded_absolute_values() {
+        assert!(validate_scan_path(" C:\\library\\media ").is_ok());
+        assert!(validate_scan_path("").is_err());
+        assert!(validate_scan_path("library/media").is_err());
+        assert!(validate_scan_path("C:\\bad\0path").is_err());
+        assert!(validate_scan_path(&format!("C:\\{}", "a".repeat(40_000))).is_err());
+    }
+
+    #[test]
+    fn exclude_rules_are_validated_and_deduplicated() {
+        assert!(validate_exclude_rule(" .git ").is_ok());
+        assert!(validate_exclude_rule("").is_err());
+        assert!(validate_exclude_rule("bad\0rule").is_err());
+        assert!(validate_exclude_rule(&"a".repeat(40_000)).is_err());
+    }
+
+    #[test]
+    fn settings_root_labels_include_status_and_offline_state() {
+        let root = RootInfo {
+            id: 7,
+            path: r"W:\media".to_owned(),
+            label: "media".to_owned(),
+            enabled: true,
+        };
+        let mut status = IndexStatus::default();
+        status.roots.push(ps_ipc::RootStatus {
+            id: 7,
+            path: root.path.clone(),
+            enabled: true,
+            needs_reconcile: false,
+            indexed_files: 12,
+            watcher_alive: false,
+            permission_denied_skipped: 0,
+            hash_reuses: 0,
+            hash_computes: 0,
+            offline: true,
+            offline_since_ms: 42,
+        });
+        let label = settings_root_label(&root, &status);
+        assert!(label.contains(r"W:\media"));
+        assert!(label.contains("12 个文件"));
+        assert!(label.contains("监视中断"));
+        assert!(label.contains("离线"));
     }
 
     fn search_test_hit(object_id: u64, name: &str) -> SearchHit {
