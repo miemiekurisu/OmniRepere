@@ -34,8 +34,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent, UnregisterHotKey, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_MENU, VK_RETURN,
     VK_RIGHT, VK_UP,
 };
-use windows_sys::Win32::UI::Shell::ShellExecuteW;
-use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, SHOpenFolderAndSelectItems};
+use windows_sys::Win32::UI::Shell::{
+    ILCreateFromPathW, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    SHOpenFolderAndSelectItems, Shell_NotifyIconW, ShellExecuteW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging as Win;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EN_CHANGE,
@@ -62,6 +64,10 @@ const APP_AUX_TOGGLE: u32 = Win::WM_APP + 3;
 const APP_AUX_CLOSED: u32 = Win::WM_APP + 9;
 const APP_FILTER_TAB: u32 = Win::WM_APP + 4;
 const APP_DUPLICATE_CAN_TOGGLE: u32 = Win::WM_APP + 10;
+const APP_TRAY_ICON: u32 = Win::WM_APP + 11;
+const TRAY_ID: u32 = 1;
+const TRAY_SHOW_HIDE: usize = 9001;
+const TRAY_QUIT: usize = 9002;
 const EDIT_ID: isize = 100;
 const LIST_ID: isize = 101;
 const TOP_K: usize = 200;
@@ -526,6 +532,7 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
         eprintln!("unable to create Quick Search window");
         return;
     }
+    install_tray_icon(hwnd);
     let target = UiTarget(hwnd);
     std::thread::spawn(move || ipc_worker(job_rx, target, endpoint));
     register_hotkey(hwnd);
@@ -544,6 +551,75 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
         }
     }
     let _ = job_tx.send(WorkerJob::Exit);
+}
+
+fn install_tray_icon(hwnd: HWND) {
+    let mut data = NOTIFYICONDATAW {
+        cbSize: u32::try_from(std::mem::size_of::<NOTIFYICONDATAW>()).unwrap_or(u32::MAX),
+        hWnd: hwnd,
+        uID: TRAY_ID,
+        uFlags: NIF_MESSAGE | NIF_TIP,
+        uCallbackMessage: APP_TRAY_ICON,
+        hIcon: unsafe { Win::LoadIconW(std::ptr::null_mut(), Win::IDI_APPLICATION) },
+        ..NOTIFYICONDATAW::default()
+    };
+    set_tray_tip(&mut data, "OmniRepere Personal Search");
+    if unsafe { Shell_NotifyIconW(NIM_ADD, &data) } == 0 {
+        eprintln!("unable to create tray icon");
+    }
+}
+
+fn set_tray_tip(data: &mut NOTIFYICONDATAW, tip: &str) {
+    let values = wide_utf16(tip);
+    let capacity = data.szTip.len();
+    for (slot, value) in data.szTip.iter_mut().zip(values).take(capacity) {
+        *slot = value;
+    }
+    if let Some(last) = data.szTip.last_mut() {
+        *last = 0;
+    }
+}
+
+fn remove_tray_icon(hwnd: HWND) {
+    let data = NOTIFYICONDATAW {
+        cbSize: u32::try_from(std::mem::size_of::<NOTIFYICONDATAW>()).unwrap_or(u32::MAX),
+        hWnd: hwnd,
+        uID: TRAY_ID,
+        ..NOTIFYICONDATAW::default()
+    };
+    unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };
+}
+
+unsafe fn show_tray_menu(hwnd: HWND) {
+    let menu = Win::CreatePopupMenu();
+    if menu.is_null() {
+        return;
+    }
+    unsafe {
+        Win::AppendMenuW(
+            menu,
+            Win::MF_STRING,
+            TRAY_SHOW_HIDE,
+            wide_utf16("显示/隐藏搜索框").as_ptr(),
+        );
+        Win::AppendMenuW(menu, Win::MF_SEPARATOR, 0, std::ptr::null());
+        Win::AppendMenuW(menu, Win::MF_STRING, TRAY_QUIT, wide_utf16("退出").as_ptr());
+    }
+    let mut point = POINT { x: 0, y: 0 };
+    unsafe { Win::GetCursorPos(&mut point) };
+    unsafe { Win::SetForegroundWindow(hwnd) };
+    unsafe {
+        Win::TrackPopupMenu(
+            menu,
+            Win::TPM_RIGHTBUTTON | Win::TPM_BOTTOMALIGN,
+            point.x,
+            point.y,
+            0,
+            hwnd,
+            std::ptr::null(),
+        );
+    }
+    unsafe { Win::DestroyMenu(menu) };
 }
 
 fn register_hotkey(hwnd: HWND) {
@@ -904,6 +980,14 @@ unsafe extern "system" fn main_window_proc(
             0
         }
         Win::WM_COMMAND => handle_command(state, wparam, lparam),
+        APP_TRAY_ICON if lparam as u32 == Win::WM_LBUTTONUP => {
+            toggle_main_window(state);
+            0
+        }
+        APP_TRAY_ICON if lparam as u32 == Win::WM_RBUTTONUP => {
+            unsafe { show_tray_menu(hwnd) };
+            0
+        }
         Win::WM_CONTEXTMENU => {
             let mut point = POINT { x: 0, y: 0 };
             if lparam != -1_isize {
@@ -1004,6 +1088,7 @@ unsafe extern "system" fn main_window_proc(
         Win::WM_DESTROY => {
             let _ = state.tx.try_send(WorkerJob::Exit);
             unsafe {
+                remove_tray_icon(hwnd);
                 UnregisterHotKey(hwnd, HOTKEY_ID);
                 state.fonts.delete();
                 DeleteObject(state.field_brush);
@@ -1134,6 +1219,14 @@ fn handle_command(state: &mut AppState, wparam: WPARAM, lparam: LPARAM) -> LRESU
         return 0;
     }
     match notification {
+        TRAY_SHOW_HIDE => {
+            toggle_main_window(state);
+            0
+        }
+        TRAY_QUIT => {
+            unsafe { DestroyWindow(state.hwnd) };
+            0
+        }
         1 => activate_selection(state),
         2 => (unsafe { ShowWindow(state.hwnd, SW_HIDE) as i32 }) as LRESULT,
         3 => move_selection(state, lparam as i32),
@@ -2755,6 +2848,29 @@ mod tests {
         ];
         assert_eq!(expanded_duplicate_rows(&hit, false), 0);
         assert_eq!(expanded_duplicate_rows(&hit, true), EXPANDED_DUPLICATE_ROWS);
+    }
+
+    #[test]
+    fn tray_tip_is_nul_terminated_and_bounded() {
+        let mut data = NOTIFYICONDATAW::default();
+        let long_tip = "长".repeat(200);
+        set_tray_tip(&mut data, &long_tip);
+        assert_eq!(data.szTip[127], 0);
+        let decoded_len = data
+            .szTip
+            .iter()
+            .position(|&value| value == 0)
+            .unwrap_or(data.szTip.len());
+        assert!(decoded_len <= data.szTip.len());
+
+        set_tray_tip(&mut data, "OmniRepere");
+        assert_eq!(
+            data.szTip
+                .iter()
+                .position(|&value| value == 0)
+                .unwrap_or_default(),
+            "OmniRepere".encode_utf16().count()
+        );
     }
 
     #[test]
