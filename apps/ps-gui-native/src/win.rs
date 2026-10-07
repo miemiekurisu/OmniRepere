@@ -12,13 +12,17 @@ use ps_ipc::{MatchEvidence, Request, Response, SearchFilter, SearchHit, SearchOp
 use windows_sys::Win32::Foundation::{
     COLORREF, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
+use windows_sys::Win32::Graphics::Dwm::{
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleBitmap,
-    CreateCompatibleDC, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush,
-    DT_END_ELLIPSIS, DT_NOPREFIX, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
-    GetMonitorInfoW, HBRUSH, HDC, HFONT, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromPoint, MonitorFromWindow, OUT_DEFAULT_PRECIS, PS_NULL, RoundRect, SRCCOPY,
-    ScreenToClient, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
+    CreateCompatibleDC, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DT_CENTER,
+    DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW,
+    Ellipse, EndPaint, FillRect, GetMonitorInfoW, GetStockObject, HBRUSH, HDC, HFONT,
+    InvalidateRect, LineTo, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    MonitorFromWindow, MoveToEx, NULL_BRUSH, OUT_DEFAULT_PRECIS, PS_NULL, PS_SOLID, RoundRect,
+    SRCCOPY, ScreenToClient, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{EM_SETSEL, WM_MOUSELEAVE};
@@ -32,12 +36,13 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging as Win;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, CreateWindowExW, DefWindowProcW, DispatchMessageW, EN_CHANGE, GWLP_USERDATA,
-    GWLP_WNDPROC, GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW,
-    GetWindowTextW, IsWindowVisible, KillTimer, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT,
-    LBN_SELCHANGE, LoadCursorW, PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNORMAL,
-    SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TrackPopupMenuEx, TranslateMessage, WM_DPICHANGED, WNDCLASSEXW, WNDPROC,
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EN_CHANGE,
+    GWLP_USERDATA, GWLP_WNDPROC, GetClientRect, GetMessageW, GetWindowLongPtrW,
+    GetWindowTextLengthW, GetWindowTextW, IsWindowVisible, KillTimer, LB_ADDSTRING, LB_GETCURSEL,
+    LB_RESETCONTENT, LBN_SELCHANGE, LoadCursorW, PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOW,
+    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TrackPopupMenuEx, TranslateMessage, WM_DPICHANGED, WNDCLASSEXW,
+    WNDPROC,
 };
 
 const WINDOW_CLASS: &[u16] = &[
@@ -83,13 +88,12 @@ struct Metrics {
     tab_height: i32,
     row_height: i32,
     footer_height: i32,
+    status_height: i32,
     edge: i32,
-    icon_left: i32,
     edit_left: i32,
     edit_right: i32,
     edit_top: i32,
     edit_height: i32,
-    aux_button_width: i32,
 }
 
 impl Metrics {
@@ -102,20 +106,159 @@ impl Metrics {
             tab_height: scaled(34, dpi),
             row_height: scaled(60, dpi),
             footer_height: scaled(34, dpi),
+            status_height: scaled(28, dpi),
             edge,
-            icon_left: edge + scaled(16, dpi),
             edit_left: edge + scaled(46, dpi),
-            edit_right: edge,
+            edit_right: edge + scaled(12, dpi),
             edit_top: edge,
             edit_height: box_height - edge * 2,
-            aux_button_width: scaled(30, dpi),
         }
     }
 }
 
+const AUX_LABELS: [&str; 5] = ["日程", "收藏", "来源", "Builder", "筛选"];
+const AUX_WIDTHS_DP: [i32; 5] = [52, 52, 52, 76, 52];
+const COLOR_ROW_HOVER: COLORREF = 0x00F2F2F2;
+const COLOR_SOFT_FILL: COLORREF = 0x00ECECEC;
+const COLOR_SEPARATOR: COLORREF = 0x00E4E4E4;
+const COLOR_FIELD_BORDER: COLORREF = 0x00D8D8D8;
+
 fn scaled(value: i32, dpi: i32) -> i32 {
     let product = i64::from(value) * i64::from(dpi.max(BASE_DPI));
     ((product + i64::from(BASE_DPI) / 2) / i64::from(BASE_DPI)) as i32
+}
+
+fn field_rect(metrics: Metrics) -> RECT {
+    RECT {
+        left: metrics.edge,
+        top: metrics.edge,
+        right: metrics.window_width - metrics.edge,
+        bottom: metrics.edge + metrics.box_height,
+    }
+}
+
+fn tabs_rect(metrics: Metrics, dpi: i32) -> RECT {
+    let top = metrics.edge + metrics.box_height + scaled(4, dpi);
+    RECT {
+        left: 0,
+        top,
+        right: metrics.window_width,
+        bottom: top + metrics.tab_height,
+    }
+}
+
+fn tab_rects(metrics: Metrics, dpi: i32) -> [RECT; 5] {
+    let band = tabs_rect(metrics, dpi);
+    let gap = scaled(6, dpi);
+    let width = (band.right - band.left - metrics.edge * 2 - gap * 4) / 5;
+    let mut rects = [RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    }; 5];
+    for (index, rect) in rects.iter_mut().enumerate() {
+        let left = band.left + metrics.edge + index as i32 * (width + gap);
+        *rect = RECT {
+            left,
+            top: band.top + scaled(3, dpi),
+            right: left + width,
+            bottom: band.bottom - scaled(3, dpi),
+        };
+    }
+    rects
+}
+
+fn footer_rect(metrics: Metrics, client_bottom: i32) -> RECT {
+    RECT {
+        left: 0,
+        top: client_bottom - metrics.footer_height,
+        right: metrics.window_width,
+        bottom: client_bottom,
+    }
+}
+
+fn row_rect(state: &AppState, client: RECT, visible_index: usize) -> RECT {
+    let metrics = state.metrics;
+    let top = tabs_rect(metrics, state.dpi).bottom + visible_index as i32 * metrics.row_height;
+    RECT {
+        left: metrics.edge,
+        top,
+        right: client.right - metrics.edge,
+        bottom: top + metrics.row_height,
+    }
+}
+
+fn aux_button_rects(state: &AppState, client: RECT) -> [RECT; 5] {
+    let footer = footer_rect(state.metrics, client.bottom);
+    let gap = scaled(4, state.dpi);
+    let inset = scaled(4, state.dpi);
+    let mut right = client.right - state.metrics.edge;
+    let mut rects = [RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    }; 5];
+    for index in (0..5).rev() {
+        let width = scaled(AUX_WIDTHS_DP[index], state.dpi);
+        rects[index] = RECT {
+            left: right - width,
+            top: footer.top + inset,
+            right,
+            bottom: footer.bottom - inset,
+        };
+        right = rects[index].left - gap;
+    }
+    rects
+}
+
+fn tab_at(state: &AppState, _client: RECT, point: POINT) -> Option<usize> {
+    tab_rects(state.metrics, state.dpi).iter().position(|rect| {
+        point.x >= rect.left && point.x < rect.right && point.y >= rect.top && point.y < rect.bottom
+    })
+}
+
+fn row_at(state: &AppState, client: RECT, point: POINT) -> Option<usize> {
+    let metrics = state.metrics;
+    let tabs = tabs_rect(metrics, state.dpi);
+    let footer_top = client.bottom - metrics.footer_height;
+    if point.y < tabs.bottom
+        || point.y >= footer_top
+        || point.x < metrics.edge
+        || point.x >= client.right - metrics.edge
+    {
+        return None;
+    }
+    let row = (point.y - tabs.bottom) / metrics.row_height + state.state.scroll as i32;
+    usize::try_from(row).ok().filter(|&index| {
+        index < state.state.hits.len() && index < state.state.scroll + MAX_VISIBLE_ROWS
+    })
+}
+
+fn footer_button_at(state: &AppState, client: RECT, point: POINT) -> Option<usize> {
+    aux_button_rects(state, client).iter().position(|rect| {
+        point.x >= rect.left && point.x < rect.right && point.y >= rect.top && point.y < rect.bottom
+    })
+}
+
+unsafe fn apply_rounded_corners(hwnd: HWND, width: i32, height: i32, dpi: i32) {
+    let preference = DWMWCP_ROUND as u32;
+    let applied = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            std::ptr::from_ref(&preference).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    } == 0;
+    if applied {
+        unsafe { SetWindowRgn(hwnd, std::ptr::null_mut(), 1) };
+        return;
+    }
+    let radius = scaled(16, dpi).max(1);
+    let region = unsafe { CreateRoundRectRgn(0, 0, width + 1, height + 1, radius, radius) };
+    unsafe { SetWindowRgn(hwnd, region, 1) };
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -232,6 +375,7 @@ enum UiEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Fonts {
     title: HFONT,
+    input: HFONT,
     body: HFONT,
     small: HFONT,
 }
@@ -240,13 +384,15 @@ impl Fonts {
     fn new(dpi: i32) -> Self {
         Self {
             title: create_font(dpi, 15, true),
-            body: create_font(dpi, 13, false),
-            small: create_font(dpi, 11, false),
+            input: create_font(dpi, 16, false),
+            body: create_font(dpi, 14, false),
+            small: create_font(dpi, 12, false),
         }
     }
 
     unsafe fn delete(self) {
         DeleteObject(self.title);
+        DeleteObject(self.input);
         DeleteObject(self.body);
         DeleteObject(self.small);
     }
@@ -264,6 +410,7 @@ struct SearchState {
     selected: usize,
     scroll: usize,
     hover_row: Option<usize>,
+    hover_button: Option<usize>,
     status: String,
 }
 struct AppState {
@@ -279,6 +426,7 @@ struct AppState {
     state: SearchState,
     extra_filters: Vec<SearchFilter>,
     selected_root: Option<i64>,
+    source_root_ids: Vec<i64>,
 }
 
 struct AuxState {
@@ -290,11 +438,11 @@ struct AuxState {
 }
 thread_local! { static EDIT_PROC: Cell<isize> = const { Cell::new(0) }; }
 
-pub fn run() {
+pub fn run(config_path: Option<std::path::PathBuf>) {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-    let endpoint = Config::load(None)
+    let endpoint = Config::load(config_path.as_deref())
         .map(|config| config.ipc.endpoint_name)
         .unwrap_or_else(|_| ps_config::DEFAULT_ENDPOINT_NAME.to_owned());
     let (job_tx, job_rx) = sync_channel::<WorkerJob>(8);
@@ -381,6 +529,7 @@ unsafe fn create_main_window(module: HMODULE, tx: SyncSender<WorkerJob>) -> HWND
         state: SearchState::default(),
         extra_filters: Vec::new(),
         selected_root: None,
+        source_root_ids: Vec::new(),
     });
     let state_ptr = Box::into_raw(state);
     let title = wide_utf16("OmniRepere Quick Search");
@@ -424,7 +573,7 @@ unsafe fn create_main_window(module: HMODULE, tx: SyncSender<WorkerJob>) -> HWND
     }
     (*state_ptr).edit = edit;
     subclass_edit(edit);
-    Win::SendMessageW(edit, Win::WM_SETFONT, (*state_ptr).fonts.body as WPARAM, 1);
+    Win::SendMessageW(edit, Win::WM_SETFONT, (*state_ptr).fonts.input as WPARAM, 1);
     (*state_ptr).aux = [
         create_aux_window(module, hwnd, AuxKind::Schedule),
         create_aux_window(module, hwnd, AuxKind::Collections),
@@ -437,11 +586,11 @@ unsafe fn create_main_window(module: HMODULE, tx: SyncSender<WorkerJob>) -> HWND
 }
 unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND {
     let title = wide_utf16(kind.label());
-    let hwnd = CreateWindowExW(
+    let probe = CreateWindowExW(
         0,
         wide(AUX_CLASS).as_ptr(),
         title.as_ptr(),
-        Win::WS_POPUP | Win::WS_CAPTION | Win::WS_SYSMENU | Win::WS_THICKFRAME,
+        Win::WS_POPUP,
         0,
         0,
         340,
@@ -451,10 +600,33 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
         module,
         std::ptr::null_mut(),
     );
+    let dpi = if probe.is_null() {
+        BASE_DPI
+    } else {
+        let value = unsafe { GetDpiForWindow(probe) as i32 }.max(BASE_DPI);
+        unsafe { DestroyWindow(probe) };
+        value
+    };
+    let margin = scaled(12, dpi);
+    let width = scaled(360, dpi);
+    let height = scaled(520, dpi);
+    let hwnd = CreateWindowExW(
+        0,
+        wide(AUX_CLASS).as_ptr(),
+        title.as_ptr(),
+        Win::WS_POPUP | Win::WS_CAPTION | Win::WS_SYSMENU | Win::WS_THICKFRAME,
+        0,
+        0,
+        width,
+        height,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        module,
+        std::ptr::null_mut(),
+    );
     if hwnd.is_null() {
         return std::ptr::null_mut();
     }
-    let dpi = unsafe { GetDpiForWindow(hwnd) as i32 };
     let font = create_font(dpi, 12, false);
     let list_class = wide_utf16("LISTBOX");
     let list = CreateWindowExW(
@@ -462,10 +634,10 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
         list_class.as_ptr(),
         wide_utf16("").as_ptr(),
         Win::WS_CHILD | Win::WS_VSCROLL | Win::LBS_NOTIFY as u32 | Win::LBS_NOINTEGRALHEIGHT as u32,
-        10,
-        10,
-        300,
-        470,
+        margin,
+        margin,
+        width - margin * 2,
+        height - margin * 2,
         hwnd,
         LIST_ID as *mut _,
         module,
@@ -485,6 +657,7 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
     });
     let state_ptr = Box::into_raw(state);
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+    apply_rounded_corners(hwnd, width, height, dpi);
     hwnd
 }
 
@@ -638,6 +811,7 @@ unsafe extern "system" fn main_window_proc(
         }
         WM_MOUSELEAVE => {
             state.state.hover_row = None;
+            state.state.hover_button = None;
             unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
             0
         }
@@ -741,6 +915,8 @@ unsafe extern "system" fn aux_window_proc(
             1
         }
         Win::WM_SIZE => {
+            let dpi = unsafe { GetDpiForWindow(hwnd) as i32 }.max(BASE_DPI);
+            let margin = scaled(12, dpi);
             let mut client = RECT {
                 left: 0,
                 top: 0,
@@ -752,10 +928,10 @@ unsafe extern "system" fn aux_window_proc(
                 SetWindowPos(
                     state.list,
                     std::ptr::null_mut(),
-                    10,
-                    10,
-                    client.right - client.left - 20,
-                    client.bottom - client.top - 20,
+                    margin,
+                    margin,
+                    client.right - client.left - margin * 2,
+                    client.bottom - client.top - margin * 2,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
@@ -873,6 +1049,9 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
             }
         },
         UiEvent::Aux(outcome) => {
+            if let AuxOutcome::Sources(items) = &outcome {
+                state.source_root_ids = items.iter().map(|(id, _, _)| *id).collect();
+            }
             if let Some(kind) = state.active_aux {
                 let index = aux_index(kind);
                 if !state.aux[index].is_null() {
@@ -985,21 +1164,18 @@ fn scroll_by(state: &mut AppState, delta: i32) {
     unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
 }
 fn update_hover(state: &mut AppState, point: POINT) {
-    let metrics = current_metrics(state);
-    let rows_top = metrics.box_height + metrics.tab_height;
-    let row = if point.x >= metrics.edge
-        && point.y >= rows_top
-        && point.y < rows_top + metrics.row_height * MAX_VISIBLE_ROWS as i32
-    {
-        let index = (point.y - rows_top) / metrics.row_height + state.state.scroll as i32;
-        usize::try_from(index)
-            .ok()
-            .filter(|index| *index < state.state.hits.len())
-    } else {
-        None
+    let mut client = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
     };
-    if row != state.state.hover_row {
+    unsafe { GetClientRect(state.hwnd, &mut client) };
+    let row = row_at(state, client, point);
+    let button = footer_button_at(state, client, point);
+    if row != state.state.hover_row || button != state.state.hover_button {
         state.state.hover_row = row;
+        state.state.hover_button = button;
         unsafe {
             InvalidateRect(state.hwnd, std::ptr::null(), 0);
             let mut event = TRACKMOUSEEVENT {
@@ -1014,46 +1190,31 @@ fn update_hover(state: &mut AppState, point: POINT) {
 }
 
 fn handle_click(state: &mut AppState, point: POINT) {
-    let metrics = current_metrics(state);
-    if point.y < metrics.box_height {
-        unsafe {
-            SetFocus(state.edit);
-            Win::SendMessageW(state.edit, EM_SETSEL, 0, -1)
-        };
+    let mut client = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    unsafe { GetClientRect(state.hwnd, &mut client) };
+    if let Some(index) = footer_button_at(state, client, point) {
+        open_aux(state, aux_kind(index));
         return;
     }
-    let tabs_bottom = metrics.box_height + metrics.tab_height;
-    if point.y < tabs_bottom {
-        let width = metrics.window_width - 2 * metrics.edge;
-        let index = (((point.x - metrics.edge) * 5) / width).clamp(0, 4) as usize;
+    if let Some(index) = tab_at(state, client, point) {
         state.state.filter = FilterKind::from_index(index);
         submit_search(state);
         return;
     }
-    let visible_rows = state.state.hits.len().min(MAX_VISIBLE_ROWS) as i32;
-    let footer_top = tabs_bottom + visible_rows * metrics.row_height;
-    if point.y >= footer_top
-        && point.x >= metrics.window_width - metrics.edge - metrics.aux_button_width * 5
-    {
-        let offset = metrics.window_width - metrics.edge - metrics.aux_button_width * 5;
-        let index = (((point.x - offset) / metrics.aux_button_width) as usize).clamp(0, 4);
-        open_aux(state, aux_kind(index));
-        return;
-    }
-    let row = if point.y >= tabs_bottom
-        && point.y < tabs_bottom + metrics.row_height * MAX_VISIBLE_ROWS as i32
-    {
-        let index = (point.y - tabs_bottom) / metrics.row_height + state.state.scroll as i32;
-        usize::try_from(index)
-            .ok()
-            .filter(|index| *index < state.state.hits.len())
-    } else {
-        None
-    };
-    if let Some(row) = row {
+    if let Some(row) = row_at(state, client, point) {
         state.state.selected = row;
         activate_selection(state);
+        return;
     }
+    unsafe {
+        SetFocus(state.edit);
+        Win::SendMessageW(state.edit, EM_SETSEL, 0, -1)
+    };
 }
 
 fn open_aux(state: &mut AppState, kind: AuxKind) {
@@ -1099,7 +1260,11 @@ fn toggle_aux_filter(state: &mut AppState, kind: usize, item: usize) {
             }
         }
         AuxKind::Sources => {
-            state.selected_root = if item == 0 { None } else { Some(item as i64) };
+            state.selected_root = if item == 0 {
+                None
+            } else {
+                state.source_root_ids.get(item - 1).copied()
+            };
             submit_search(state);
         }
         _ => {}
@@ -1237,7 +1402,7 @@ unsafe fn apply_window_metrics(hwnd: HWND, state_ptr: *mut AppState, dpi: i32, _
         unsafe { state.fonts.delete() };
         state.dpi = new_dpi;
         state.fonts = Fonts::new(new_dpi);
-        unsafe { Win::SendMessageW(state.edit, Win::WM_SETFONT, state.fonts.body as WPARAM, 1) };
+        unsafe { Win::SendMessageW(state.edit, Win::WM_SETFONT, state.fonts.input as WPARAM, 1) };
     }
     state.metrics = Metrics::for_dpi(new_dpi);
     let height = desired_height(state);
@@ -1258,30 +1423,24 @@ unsafe fn apply_window_metrics(hwnd: HWND, state_ptr: *mut AppState, dpi: i32, _
             height,
             SWP_NOZORDER | SWP_NOACTIVATE,
         );
-        let radius = scaled(16, new_dpi);
-        let region = CreateRoundRectRgn(
-            0,
-            0,
-            state.metrics.window_width + 1,
-            height + 1,
-            radius,
-            radius,
-        );
-        SetWindowRgn(hwnd, region, 1);
+        apply_rounded_corners(hwnd, state.metrics.window_width, height, new_dpi);
         resize_child_controls(state);
     }
 }
 
 fn desired_height(state: &AppState) -> i32 {
-    if state.state.query.is_empty() || state.state.hits.is_empty() {
-        return state.metrics.box_height + state.metrics.edge * 2;
+    let metrics = state.metrics;
+    if state.state.hits.is_empty() {
+        if state.state.query.is_empty() && state.state.status.is_empty() {
+            return metrics.box_height + metrics.edge * 2;
+        }
+        return metrics.box_height + metrics.edge * 2 + metrics.status_height;
     }
     let rows = state.state.hits.len().min(MAX_VISIBLE_ROWS) as i32;
-    state.metrics.box_height
-        + state.metrics.tab_height
-        + rows * state.metrics.row_height
-        + state.metrics.footer_height
-        + state.metrics.edge
+    tabs_rect(metrics, state.dpi).bottom
+        + rows * metrics.row_height
+        + metrics.footer_height
+        + metrics.edge
 }
 
 fn current_metrics(state: &AppState) -> Metrics {
@@ -1336,19 +1495,23 @@ unsafe fn paint_main(hwnd: HWND, state: &mut AppState) {
 
 unsafe fn draw_quick_search(hdc: HDC, state: &mut AppState, client: RECT) {
     let metrics = current_metrics(state);
-    let field = RECT {
-        left: metrics.edge,
-        top: metrics.edge,
-        right: client.right - metrics.edge,
-        bottom: client.bottom.min(metrics.edge + metrics.box_height),
+    let field = field_rect(metrics);
+    unsafe {
+        draw_round_rect(
+            hdc,
+            field,
+            COLOR_FIELD,
+            COLOR_FIELD_BORDER,
+            scaled(16, state.dpi),
+        )
     };
-    unsafe { draw_round_rect(hdc, field, COLOR_FIELD, 0x00D8D8D8) };
+    unsafe { draw_magnifier(hdc, state.dpi, field) };
     if state.state.query.is_empty() {
         let mut text_rect = field;
         text_rect.left = metrics.edit_left;
         text_rect.right -= metrics.edit_right;
         unsafe {
-            draw_text(
+            draw_text_centered(
                 hdc,
                 "搜索电脑上的任何内容…",
                 text_rect,
@@ -1357,13 +1520,13 @@ unsafe fn draw_quick_search(hdc: HDC, state: &mut AppState, client: RECT) {
             )
         };
     }
-    if state.state.query.is_empty() || state.state.hits.is_empty() {
+    if state.state.hits.is_empty() {
         if !state.state.status.is_empty() {
             let status_rect = RECT {
                 left: metrics.edit_left,
-                top: field.bottom + 2,
+                top: field.bottom + scaled(4, state.dpi),
                 right: field.right,
-                bottom: field.bottom + metrics.footer_height,
+                bottom: field.bottom + metrics.status_height,
             };
             unsafe {
                 draw_text(
@@ -1377,99 +1540,74 @@ unsafe fn draw_quick_search(hdc: HDC, state: &mut AppState, client: RECT) {
         }
         return;
     }
-    let tabs = RECT {
-        left: 0,
-        top: metrics.box_height,
-        right: client.right,
-        bottom: metrics.box_height + metrics.tab_height,
-    };
-    unsafe { draw_tabs(hdc, state, tabs) };
-    let rows_top = tabs.bottom;
-    for index in 0..MAX_VISIBLE_ROWS {
-        let absolute = state.state.scroll + index;
-        if absolute >= state.state.hits.len() {
-            break;
-        }
-        let row = RECT {
-            left: metrics.edge,
-            top: rows_top + index as i32 * metrics.row_height,
-            right: client.right - metrics.edge,
-            bottom: rows_top + (index as i32 + 1) * metrics.row_height,
-        };
-        unsafe { draw_result_row(hdc, state, absolute, row) };
-    }
-    let footer = RECT {
-        left: 0,
-        top: client.bottom - metrics.footer_height,
-        right: client.right,
-        bottom: client.bottom,
-    };
-    let status = if state.state.status.is_empty() {
-        format!("{} / {}", state.state.selected + 1, state.state.hits.len())
-    } else {
-        state.state.status.clone()
-    };
-    let buttons_right = state.metrics.aux_button_width * 5 + metrics.edge;
-    let mut status_rect = footer;
-    status_rect.left = metrics.edge;
-    status_rect.right = client.right - buttons_right;
-    unsafe { draw_text(hdc, &status, status_rect, COLOR_MUTED, state.fonts.small) };
-    for index in 0..5 {
-        let button = RECT {
-            left: client.right - buttons_right + index as i32 * metrics.aux_button_width,
-            top: footer.top + 1,
-            right: client.right - metrics.edge - ((4 - index as i32) * metrics.aux_button_width),
-            bottom: footer.bottom - 1,
-        };
-        unsafe {
-            draw_text(
-                hdc,
-                aux_short_label(aux_kind(index)),
-                button,
-                COLOR_MUTED,
-                state.fonts.small,
-            )
-        };
-    }
-}
-
-unsafe fn draw_tabs(hdc: HDC, state: &mut AppState, rect: RECT) {
-    let width = rect.right - rect.left;
-    let tab_width = width * 3 / 4 / 5;
+    let tabs = tab_rects(metrics, state.dpi);
     for (index, kind) in FilterKind::ALL.iter().enumerate() {
-        let tab = RECT {
-            left: rect.left + index as i32 * tab_width + scaled(6, state.dpi),
-            top: rect.top + scaled(4, state.dpi),
-            right: rect.left + (index as i32 + 1) * tab_width,
-            bottom: rect.bottom - scaled(4, state.dpi),
-        };
         let selected = state.state.filter == *kind;
         if selected {
-            let brush = unsafe { CreateSolidBrush(COLOR_TAB_ACTIVE) };
-            unsafe {
-                FillRect(hdc, &tab, brush);
-                DeleteObject(brush)
-            };
+            unsafe { fill_round_rect(hdc, tabs[index], COLOR_TAB_ACTIVE, scaled(8, state.dpi)) };
         }
         unsafe {
-            draw_text(
+            draw_text_centered(
                 hdc,
                 kind.label(),
-                tab,
+                tabs[index],
                 if selected { COLOR_TEXT } else { COLOR_MUTED },
                 state.fonts.body,
             )
         };
     }
-}
-
-fn aux_short_label(kind: AuxKind) -> &'static str {
-    match kind {
-        AuxKind::Schedule => "日",
-        AuxKind::Collections => "藏",
-        AuxKind::Sources => "源",
-        AuxKind::Builder => "B",
-        AuxKind::Filters => "筛",
+    for index in 0..MAX_VISIBLE_ROWS {
+        let absolute = state.state.scroll + index;
+        if absolute >= state.state.hits.len() {
+            break;
+        }
+        unsafe { draw_result_row(hdc, state, absolute, row_rect(state, client, index)) };
+    }
+    let footer = footer_rect(metrics, client.bottom);
+    let separator = RECT {
+        left: 0,
+        top: footer.top,
+        right: client.right,
+        bottom: footer.top + 1,
+    };
+    let separator_brush = unsafe { CreateSolidBrush(COLOR_SEPARATOR) };
+    unsafe {
+        FillRect(hdc, &separator, separator_brush);
+        DeleteObject(separator_brush)
+    };
+    let buttons = aux_button_rects(state, client);
+    if !state.state.status.is_empty() {
+        let status_rect = RECT {
+            left: metrics.edge,
+            top: footer.top,
+            right: buttons[0].left - scaled(4, state.dpi),
+            bottom: footer.bottom,
+        };
+        unsafe {
+            draw_text(
+                hdc,
+                &state.state.status,
+                status_rect,
+                COLOR_MUTED,
+                state.fonts.small,
+            )
+        };
+    }
+    for (index, rect) in buttons.iter().enumerate() {
+        let active = state.active_aux == Some(aux_kind(index));
+        let hovered = state.state.hover_button == Some(index);
+        if active || hovered {
+            unsafe { fill_round_rect(hdc, *rect, COLOR_SOFT_FILL, scaled(8, state.dpi)) };
+        }
+        unsafe {
+            draw_text_centered(
+                hdc,
+                AUX_LABELS[index],
+                *rect,
+                if active { COLOR_ACCENT } else { COLOR_MUTED },
+                state.fonts.small,
+            )
+        };
     }
 }
 
@@ -1477,22 +1615,44 @@ unsafe fn draw_result_row(hdc: HDC, state: &mut AppState, index: usize, rect: RE
     let selected = state.state.selected == index;
     let hovered = state.state.hover_row == Some(index);
     if selected || hovered {
-        let brush = unsafe {
-            CreateSolidBrush(if selected {
-                COLOR_TAB_ACTIVE
-            } else {
-                0x00F2F2F2
-            })
+        let inset = scaled(6, state.dpi);
+        let hover = RECT {
+            left: rect.left + inset,
+            top: rect.top + 1,
+            right: rect.right - inset,
+            bottom: rect.bottom - 1,
         };
-        unsafe {
-            FillRect(hdc, &rect, brush);
-            DeleteObject(brush)
+        let fill = if selected {
+            COLOR_TAB_ACTIVE
+        } else {
+            COLOR_ROW_HOVER
         };
+        unsafe { fill_round_rect(hdc, hover, fill, scaled(9, state.dpi)) };
     }
     let hit = &state.state.hits[index];
+    let badge_size = scaled(34, state.dpi);
+    let badge_left = rect.left + scaled(10, state.dpi);
+    let badge_top = rect.top + (rect.bottom - rect.top - badge_size) / 2;
+    let badge = RECT {
+        left: badge_left,
+        top: badge_top,
+        right: badge_left + badge_size,
+        bottom: badge_top + badge_size,
+    };
+    unsafe { fill_round_rect(hdc, badge, COLOR_SOFT_FILL, scaled(8, state.dpi)) };
+    unsafe {
+        draw_text_centered(
+            hdc,
+            type_badge_label(hit),
+            badge,
+            COLOR_MUTED,
+            state.fonts.small,
+        )
+    };
+    let text_left = badge.right + scaled(12, state.dpi);
     let evidence = state.state.evidence.get(index).cloned().flatten();
     let title_rect = RECT {
-        left: rect.left + scaled(12, state.dpi),
+        left: text_left,
         top: rect.top + scaled(7, state.dpi),
         right: rect.right - scaled(52, state.dpi),
         bottom: rect.top + scaled(25, state.dpi),
@@ -1509,7 +1669,7 @@ unsafe fn draw_result_row(hdc: HDC, state: &mut AppState, index: usize, rect: RE
             )
         };
         let evidence_rect = RECT {
-            left: title_rect.left,
+            left: text_left,
             top: rect.top + scaled(27, state.dpi),
             right: rect.right - scaled(16, state.dpi),
             bottom: rect.top + scaled(43, state.dpi),
@@ -1518,7 +1678,7 @@ unsafe fn draw_result_row(hdc: HDC, state: &mut AppState, index: usize, rect: RE
     }
     let path = middle_ellipsis(&hit.path, 78);
     let meta_rect = RECT {
-        left: title_rect.left,
+        left: text_left,
         top: rect.top + scaled(45, state.dpi),
         right: rect.right - scaled(16, state.dpi),
         bottom: rect.top + scaled(59, state.dpi),
@@ -1556,6 +1716,35 @@ fn evidence_kind_label(kind: &str) -> &str {
     }
 }
 
+fn type_badge_label(hit: &SearchHit) -> &'static str {
+    let extension = Path::new(&hit.name)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| extension.to_ascii_lowercase());
+    match extension.as_deref() {
+        Some("pdf") => "PDF",
+        Some("doc" | "docx" | "odt" | "rtf") => "DOC",
+        Some("xls" | "xlsx" | "ods" | "csv") => "XLS",
+        Some("ppt" | "pptx" | "odp") => "PPT",
+        Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "heic") => "IMG",
+        Some("mp4" | "mkv" | "avi" | "mov" | "wmv" | "flv" | "webm") => "VID",
+        Some("mp3" | "wav" | "flac" | "m4a" | "ogg" | "aac") => "AUD",
+        Some("txt" | "md" | "log") => "TXT",
+        Some("zip" | "rar" | "7z" | "tar" | "gz") => "ZIP",
+        _ => match hit.kind.as_str() {
+            "image" => "IMG",
+            "video" => "VID",
+            "audio" => "AUD",
+            "note" => "NOTE",
+            "bookmark" => "URL",
+            "collection" => "COL",
+            "schedule" => "CAL",
+            "folder" | "directory" => "DIR",
+            _ => "FILE",
+        },
+    }
+}
+
 fn middle_ellipsis(path: &str, max_chars: usize) -> String {
     if path.chars().count() <= max_chars {
         return path.to_owned();
@@ -1573,18 +1762,90 @@ fn middle_ellipsis(path: &str, max_chars: usize) -> String {
     let head_text: String = path.chars().take(head).collect();
     format!("{head_text}…{tail_text}")
 }
-unsafe fn draw_round_rect(hdc: HDC, rect: RECT, fill: COLORREF, border: COLORREF) {
+unsafe fn fill_round_rect(hdc: HDC, rect: RECT, fill: COLORREF, radius: i32) {
     let brush = unsafe { CreateSolidBrush(fill) };
-    let pen = unsafe { CreatePen(PS_NULL, 0, border) };
+    let pen = unsafe { CreatePen(PS_NULL, 0, 0) };
     let old_brush = unsafe { SelectObject(hdc, brush) };
     let old_pen = unsafe { SelectObject(hdc, pen) };
-    unsafe { RoundRect(hdc, rect.left, rect.top, rect.right, rect.bottom, 20, 20) };
+    let radius = radius.max(1);
+    unsafe {
+        RoundRect(
+            hdc,
+            rect.left,
+            rect.top,
+            rect.right,
+            rect.bottom,
+            radius,
+            radius,
+        )
+    };
     unsafe {
         SelectObject(hdc, old_brush);
         SelectObject(hdc, old_pen)
     };
     unsafe {
         DeleteObject(brush);
+        DeleteObject(pen)
+    };
+}
+
+unsafe fn draw_round_rect(hdc: HDC, rect: RECT, fill: COLORREF, border: COLORREF, radius: i32) {
+    let brush = unsafe { CreateSolidBrush(fill) };
+    let pen = unsafe { CreatePen(PS_SOLID, 1, border) };
+    let old_brush = unsafe { SelectObject(hdc, brush) };
+    let old_pen = unsafe { SelectObject(hdc, pen) };
+    let radius = radius.max(1);
+    unsafe {
+        RoundRect(
+            hdc,
+            rect.left,
+            rect.top,
+            rect.right,
+            rect.bottom,
+            radius,
+            radius,
+        )
+    };
+    unsafe {
+        SelectObject(hdc, old_brush);
+        SelectObject(hdc, old_pen)
+    };
+    unsafe {
+        DeleteObject(brush);
+        DeleteObject(pen)
+    };
+}
+
+unsafe fn draw_magnifier(hdc: HDC, dpi: i32, field: RECT) {
+    let radius = scaled(8, dpi);
+    let center_x = field.left + scaled(23, dpi);
+    let center_y = field.top + (field.bottom - field.top) / 2;
+    let pen = unsafe { CreatePen(PS_SOLID, scaled(2, dpi).max(1), COLOR_MUTED) };
+    let old_pen = unsafe { SelectObject(hdc, pen) };
+    let old_brush = unsafe { SelectObject(hdc, GetStockObject(NULL_BRUSH)) };
+    unsafe {
+        Ellipse(
+            hdc,
+            center_x - radius,
+            center_y - radius,
+            center_x + radius,
+            center_y + radius,
+        );
+        MoveToEx(
+            hdc,
+            center_x + radius * 7 / 10,
+            center_y + radius * 7 / 10,
+            std::ptr::null_mut(),
+        );
+        LineTo(
+            hdc,
+            center_x + radius + scaled(5, dpi),
+            center_y + radius + scaled(5, dpi),
+        );
+    };
+    unsafe {
+        SelectObject(hdc, old_brush);
+        SelectObject(hdc, old_pen);
         DeleteObject(pen)
     };
 }
@@ -1603,7 +1864,27 @@ unsafe fn draw_text(hdc: HDC, text: &str, rect: RECT, color: COLORREF, font: HFO
             wide.as_ptr(),
             wide.len() as i32,
             &mut rect,
-            DT_NOPREFIX | DT_END_ELLIPSIS,
+            DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+        )
+    };
+    unsafe { SelectObject(hdc, old_font) };
+}
+
+unsafe fn draw_text_centered(hdc: HDC, text: &str, rect: RECT, color: COLORREF, font: HFONT) {
+    let mut rect = rect;
+    unsafe {
+        SetTextColor(hdc, color);
+        SetBkMode(hdc, TRANSPARENT as i32)
+    };
+    let old_font = unsafe { SelectObject(hdc, font) };
+    let wide = wide_utf16(text);
+    unsafe {
+        DrawTextW(
+            hdc,
+            wide.as_ptr(),
+            wide.len() as i32,
+            &mut rect,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
         )
     };
     unsafe { SelectObject(hdc, old_font) };
