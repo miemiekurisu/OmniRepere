@@ -131,6 +131,10 @@ const SETTINGS_GENERAL_LABEL: i32 = 220;
 const SETTINGS_STARTUP_CHECK: i32 = 221;
 const SETTINGS_QUERY_COMBO: i32 = 222;
 const SETTINGS_OPEN_COMBO: i32 = 223;
+const SETTINGS_PRIVACY_LABEL: i32 = 224;
+const SETTINGS_CLEAR_NOTES: i32 = 225;
+const SETTINGS_CLEAR_BOOKMARKS: i32 = 226;
+const SETTINGS_CLEAR_PREVIEW_CACHE: i32 = 227;
 const HOTKEY_SPEC_MAX_CHARS: usize = 64;
 const APP_HOTKEY_APPLIED: u32 = Win::WM_APP + 14;
 const APP_DUPLICATE_HOVER_APPLIED: u32 = Win::WM_APP + 15;
@@ -656,6 +660,31 @@ impl AuxKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrivacyAction {
+    Notes,
+    Bookmarks,
+    PreviewCache,
+}
+
+impl PrivacyAction {
+    fn request(self) -> Request {
+        match self {
+            Self::Notes => Request::ClearNotes,
+            Self::Bookmarks => Request::ClearBookmarks,
+            Self::PreviewCache => Request::ClearPreviewCache,
+        }
+    }
+
+    fn success_message(self) -> &'static str {
+        match self {
+            Self::Notes => "笔记已清理",
+            Self::Bookmarks => "收藏已清理",
+            Self::PreviewCache => "Preview 缓存已清理",
+        }
+    }
+}
+
 #[derive(Debug)]
 enum WorkerJob {
     Search {
@@ -670,6 +699,7 @@ enum WorkerJob {
     SettingsRoot(i64, bool),
     SettingsRemoveRoot(i64),
     SettingsControl(IndexAction),
+    SettingsPrivacy(PrivacyAction),
     Shell(ShellAction, PathBuf),
     Exit,
 }
@@ -710,6 +740,7 @@ struct SettingsOutcome {
     roots: Vec<RootInfo>,
     status: IndexStatus,
     error: Option<String>,
+    notice: Option<String>,
 }
 
 #[derive(Debug)]
@@ -834,6 +865,7 @@ struct SettingsState {
     startup_check: HWND,
     query_label: HWND,
     query_combo: HWND,
+    privacy_label: HWND,
     open_label: HWND,
     open_combo: HWND,
     terminal_label: HWND,
@@ -2024,6 +2056,7 @@ unsafe fn create_settings_window(
         query_combo: std::ptr::null_mut(),
         open_label: std::ptr::null_mut(),
         open_combo: std::ptr::null_mut(),
+        privacy_label: std::ptr::null_mut(),
         terminal_label: std::ptr::null_mut(),
         terminal_combo: std::ptr::null_mut(),
         search_label: std::ptr::null_mut(),
@@ -2266,6 +2299,17 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             )
         };
     }
+    state.privacy_label = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "STATIC",
+            "隐私",
+            static_style,
+            SETTINGS_PRIVACY_LABEL,
+            state.title_font,
+        )
+    };
     unsafe {
         Win::SendMessageW(
             state.startup_check,
@@ -2623,22 +2667,49 @@ unsafe fn layout_settings(state_ptr: *mut SettingsState) {
             scaled(232, dpi),
             control_height,
         );
+        let privacy_label_top = margin + control_height + scaled(168, dpi);
+        move_settings_control(
+            state.privacy_label,
+            margin,
+            privacy_label_top,
+            content_width,
+            scaled(28, dpi),
+        );
+        let privacy_button_top = privacy_label_top + scaled(32, dpi);
+        let privacy_button_width = (content_width - scaled(16, dpi)) / 3;
+        for (index, id) in [
+            SETTINGS_CLEAR_NOTES,
+            SETTINGS_CLEAR_BOOKMARKS,
+            SETTINGS_CLEAR_PREVIEW_CACHE,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let x = margin + index as i32 * (privacy_button_width + scaled(8, dpi));
+            move_settings_control(
+                Win::GetDlgItem(state.hwnd, id),
+                x,
+                privacy_button_top,
+                privacy_button_width,
+                control_height,
+            );
+        }
+        let roots_label_top = privacy_button_top + control_height + scaled(16, dpi);
         move_settings_control(
             state.roots_label,
             margin,
-            margin + control_height + scaled(180, dpi),
+            roots_label_top,
             content_width,
             scaled(24, dpi),
         );
         move_settings_control(
             state.roots_list,
             margin,
-            margin + control_height + scaled(208, dpi),
+            roots_label_top + scaled(28, dpi),
             content_width,
             roots_height,
         );
-        let root_button_top =
-            margin + control_height + scaled(208, dpi) + roots_height + scaled(8, dpi);
+        let root_button_top = roots_label_top + scaled(28, dpi) + roots_height + scaled(8, dpi);
         for (width, id) in root_button_widths.into_iter().zip([
             SETTINGS_ROOT_TOGGLE,
             SETTINGS_ROOT_RECONCILE,
@@ -2933,6 +3004,22 @@ unsafe fn set_settings_font(state_ptr: *mut SettingsState) {
     unsafe { Win::SendMessageW(state.title, Win::WM_SETFONT, state.title_font as WPARAM, 1) };
     unsafe {
         Win::SendMessageW(
+            state.general_label,
+            Win::WM_SETFONT,
+            state.title_font as WPARAM,
+            1,
+        )
+    };
+    unsafe {
+        Win::SendMessageW(
+            state.privacy_label,
+            Win::WM_SETFONT,
+            state.title_font as WPARAM,
+            1,
+        )
+    };
+    unsafe {
+        Win::SendMessageW(
             state.search_label,
             Win::WM_SETFONT,
             state.title_font as WPARAM,
@@ -2951,6 +3038,9 @@ unsafe fn set_settings_font(state_ptr: *mut SettingsState) {
         SETTINGS_HOTKEY_CAPTURE,
         SETTINGS_HOTKEY_RESET,
         SETTINGS_INDEX_CONTROL,
+        SETTINGS_CLEAR_NOTES,
+        SETTINGS_CLEAR_BOOKMARKS,
+        SETTINGS_CLEAR_PREVIEW_CACHE,
     ] {
         let hwnd = unsafe { Win::GetDlgItem(state.hwnd, id) };
         unsafe { Win::SendMessageW(hwnd, Win::WM_SETFONT, state.font as WPARAM, 1) };
@@ -3044,6 +3134,8 @@ unsafe fn set_settings_items(state: &mut SettingsState, outcome: &SettingsOutcom
     }
     let message = if let Some(error) = &outcome.error {
         format!("设置载入失败：{error}")
+    } else if let Some(notice) = &outcome.notice {
+        notice.clone()
     } else if state.roots.is_empty() {
         "尚未添加扫描位置".to_owned()
     } else {
@@ -3434,6 +3526,22 @@ unsafe fn handle_settings_command(
                 {
                     state.index_paused = !next_paused;
                     set_settings_status(state, "操作队列已满");
+                }
+            }
+            SETTINGS_CLEAR_NOTES | SETTINGS_CLEAR_BOOKMARKS | SETTINGS_CLEAR_PREVIEW_CACHE => {
+                let action = match id {
+                    SETTINGS_CLEAR_NOTES => PrivacyAction::Notes,
+                    SETTINGS_CLEAR_BOOKMARKS => PrivacyAction::Bookmarks,
+                    _ => PrivacyAction::PreviewCache,
+                };
+                if state
+                    .tx
+                    .try_send(WorkerJob::SettingsPrivacy(action))
+                    .is_err()
+                {
+                    set_settings_status(state, "操作队列已满");
+                } else {
+                    set_settings_status(state, "正在清理隐私数据…");
                 }
             }
             _ => {}
@@ -5552,6 +5660,14 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
                 );
                 post_settings(target, outcome);
             }
+            WorkerJob::SettingsPrivacy(action) => {
+                let mut outcome =
+                    run_settings_mutation(&mut connection, endpoint.clone(), action.request());
+                if outcome.error.is_none() {
+                    outcome.notice = Some(action.success_message().to_owned());
+                }
+                post_settings(target, outcome);
+            }
             WorkerJob::Shell(action, path) => {
                 post_event(
                     target,
@@ -6030,6 +6146,19 @@ mod tests {
         assert_eq!(desired_index_action(true), IndexAction::Resume);
         assert_eq!(index_control_label(false), "暂停索引");
         assert_eq!(index_control_label(true), "恢复索引");
+    }
+
+    #[test]
+    fn privacy_actions_map_to_requests_and_messages() {
+        let actions = [
+            (PrivacyAction::Notes, Request::ClearNotes),
+            (PrivacyAction::Bookmarks, Request::ClearBookmarks),
+            (PrivacyAction::PreviewCache, Request::ClearPreviewCache),
+        ];
+        for (action, request) in actions {
+            assert_eq!(action.request(), request);
+            assert!(!action.success_message().is_empty());
+        }
     }
 
     #[test]
