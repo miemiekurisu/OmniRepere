@@ -1676,6 +1676,106 @@ mod tests {
     }
 
     #[test]
+    fn realistic_ui_benchmark_reports_typing_hover_and_scroll_damage() {
+        const RUNS: usize = 15;
+        let ctx = egui::Context::default();
+        let mut query = String::new();
+        let (_primitives, textures_delta) =
+            run_realistic_ui_frame(&ctx, &mut query, None, pos2(640.0, 21.0));
+        let mut textures = TextureStore::default();
+        textures.apply(textures_delta);
+        let clear = ctx.global_style().visuals.panel_fill;
+
+        // The click selects the text field before synthetic IME text arrives.
+        let focus = egui::Event::PointerButton {
+            pos: pos2(640.0, 21.0),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        };
+        let (_primitives, textures_delta) =
+            run_realistic_ui_frame(&ctx, &mut query, Some(focus), pos2(640.0, 21.0));
+        textures.apply(textures_delta);
+        let focus_release = egui::Event::PointerButton {
+            pos: pos2(640.0, 21.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::default(),
+        };
+        let (_primitives, textures_delta) =
+            run_realistic_ui_frame(&ctx, &mut query, Some(focus_release), pos2(640.0, 21.0));
+        textures.apply(textures_delta);
+
+        let mut full_ms = Vec::with_capacity(RUNS);
+        for index in 0..RUNS {
+            let letter = (b'a' + (index % 26) as u8) as char;
+            let event = egui::Event::Text(letter.to_string());
+            let (primitives, textures_delta) =
+                run_realistic_ui_frame(&ctx, &mut query, Some(event), pos2(640.0, 21.0));
+            textures.apply(textures_delta);
+            let mut frame = FrameBuffer::new(1_280, 800).expect("typing frame");
+            frame.clear(clear);
+            let started = std::time::Instant::now();
+            frame.draw_primitives(&primitives, &textures);
+            std::hint::black_box(&frame.data);
+            full_ms.push(started.elapsed().as_secs_f64() * 1_000.0);
+        }
+        assert_eq!(query.len(), RUNS);
+
+        let mut hover_ms = Vec::with_capacity(RUNS);
+        let mut hover_damage_rects = 0;
+        let mut previous = None;
+        for index in 0..RUNS {
+            let pointer = pos2(720.0, 120.0 + index as f32);
+            let (primitives, textures_delta) =
+                run_realistic_ui_frame(&ctx, &mut query, None, pointer);
+            textures.apply(textures_delta);
+            let measured =
+                measure_realistic_ui_damage(previous.as_ref(), &primitives, &textures, clear);
+            hover_ms.push(measured.elapsed_ms);
+            hover_damage_rects = hover_damage_rects.max(measured.damage_rect_count);
+            previous = Some(measured.snapshot);
+        }
+
+        let mut scroll_ms = Vec::with_capacity(RUNS);
+        let mut scroll_damage_rects = 0;
+        for _ in 0..RUNS {
+            let event = egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, 2.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::default(),
+            };
+            let (primitives, textures_delta) =
+                run_realistic_ui_frame(&ctx, &mut query, Some(event), pos2(720.0, 400.0));
+            textures.apply(textures_delta);
+            let measured =
+                measure_realistic_ui_damage(previous.as_ref(), &primitives, &textures, clear);
+            scroll_ms.push(measured.elapsed_ms);
+            scroll_damage_rects = scroll_damage_rects.max(measured.damage_rect_count);
+            previous = Some(measured.snapshot);
+        }
+
+        let percentile = |mut values: Vec<f64>| {
+            values.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let index = |rank: f64| {
+                ((rank * (values.len() - 1) as f64).round() as usize).min(values.len() - 1)
+            };
+            (
+                values[index(0.50)],
+                values[index(0.95)],
+                values[index(0.99)],
+            )
+        };
+        let (typing_p50, typing_p95, typing_p99) = percentile(full_ms);
+        let (hover_p50, hover_p95, hover_p99) = percentile(hover_ms);
+        let (scroll_p50, scroll_p95, scroll_p99) = percentile(scroll_ms);
+        eprintln!(
+            "real UI benchmark: typing full p50={typing_p50:.3}ms p95={typing_p95:.3}ms p99={typing_p99:.3}ms; hover damage p50={hover_p50:.3}ms p95={hover_p95:.3}ms p99={hover_p99:.3}ms max_rects={hover_damage_rects}; scroll damage p50={scroll_p50:.3}ms p95={scroll_p95:.3}ms p99={scroll_p99:.3}ms max_rects={scroll_damage_rects}"
+        );
+    }
+
+    #[test]
     fn partial_clear_and_copy_are_bounded_to_their_rect() {
         let mut buf = FrameBuffer::new(4, 2).unwrap();
         buf.clear(color(0, 0, 0, 255));
@@ -2065,6 +2165,95 @@ mod tests {
         // A heading plus a CJK label is worth far more than this; the low bound
         // only catches a missing or blank font atlas.
         assert!(differing > 60, "glyph layer is missing: {differing}");
+    }
+
+    struct RealUiFrame {
+        snapshot: DamageSnapshot,
+        damage_rect_count: usize,
+        elapsed_ms: f64,
+    }
+
+    /// Runs one pass through a real egui context with a search field, filter
+    /// buttons and a virtualized result list. This is deliberately a stable
+    /// "representative launcher" UI, not a hand-built triangle workload.
+    fn run_realistic_ui_frame(
+        ctx: &egui::Context,
+        query: &mut String,
+        event: Option<egui::Event>,
+        pointer: Pos2,
+    ) -> (Vec<ClippedPrimitive>, egui::TexturesDelta) {
+        let mut events = Vec::with_capacity(2);
+        if let Some(event) = event {
+            events.push(event);
+        }
+        events.push(egui::Event::PointerMoved(pointer));
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1_280.0, 800.0))),
+            events,
+            ..Default::default()
+        };
+        let output = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                egui::Panel::top("benchmark_search").show(ui, |ui| {
+                    ui.add_sized(
+                        [ui.available_width(), 42.0],
+                        egui::TextEdit::singleline(query)
+                            .hint_text("搜索电脑上的任何内容")
+                            .id_salt("benchmark_query"),
+                    );
+                    ui.horizontal(|ui| {
+                        for label in ["全部", "文档", "图片", "视频", "音频"] {
+                            let _ = ui.selectable_label(label == "视频", label);
+                        }
+                        let _ = ui.button("更多筛选");
+                    });
+                });
+                egui::ScrollArea::vertical()
+                    .id_salt("benchmark_results")
+                    .show_rows(ui, 62.0, 1_000, |ui, range| {
+                        for row in range {
+                            egui::Frame::default().show(ui, |ui| {
+                                ui.set_min_size(egui::vec2(ui.available_width(), 58.0));
+                                ui.horizontal(|ui| {
+                                    ui.strong(format!("Result {row}"));
+                                    ui.label(format!(
+                                        "C:\\library\\media\\video\\result-{row}.mp4"
+                                    ));
+                                    if row % 8 == pointer.y as usize % 8 {
+                                        let _ = ui.button("Open");
+                                    }
+                                });
+                            });
+                        }
+                    });
+            });
+        });
+        let primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
+        (primitives, output.textures_delta)
+    }
+
+    /// Measures one changed real-UI frame. `textures` persists font-atlas
+    /// changes; the framebuffer is a clean cache equivalent to the live window.
+    fn measure_realistic_ui_damage(
+        previous: Option<&DamageSnapshot>,
+        primitives: &[ClippedPrimitive],
+        textures: &TextureStore,
+        clear: Color32,
+    ) -> RealUiFrame {
+        let plan = damage_plan(previous, primitives);
+        let mut frame = FrameBuffer::new(1_280, 800).expect("benchmark frame");
+        frame.clear(clear);
+        let started = std::time::Instant::now();
+        for damage in &plan.rects {
+            frame.clear_rect(*damage, clear);
+            frame.draw_primitives_intersecting(primitives, textures, *damage);
+        }
+        std::hint::black_box(&frame.data);
+        RealUiFrame {
+            snapshot: plan.snapshot,
+            damage_rect_count: plan.rects.len(),
+            elapsed_ms: started.elapsed().as_secs_f64() * 1_000.0,
+        }
     }
 
     /// Renders a representative UI with a real `egui::Context` through the CPU
