@@ -22,6 +22,7 @@ members = [
     "apps/ps-indexd",
     "apps/ps-cli",
     "apps/ps-gui",
+    "apps/ps-gui-native",
     "apps/ps-bench",
     "crates/ps-uat",
     "xtask",

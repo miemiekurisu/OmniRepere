@@ -1,0 +1,1991 @@
+#![allow(unsafe_op_in_unsafe_fn)]
+
+use std::cell::Cell;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::time::Duration;
+
+use ps_config::Config;
+use ps_ipc::{MatchEvidence, Request, Response, SearchFilter, SearchHit, SearchOptions};
+
+use windows_sys::Win32::Foundation::{
+    COLORREF, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleBitmap,
+    CreateCompatibleDC, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush,
+    DT_END_ELLIPSIS, DT_NOPREFIX, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
+    GetMonitorInfoW, HBRUSH, HDC, HFONT, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromPoint, MonitorFromWindow, OUT_DEFAULT_PRECIS, PS_NULL, RoundRect, SRCCOPY,
+    SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Controls::{EM_SETSEL, WM_MOUSELEAVE};
+use windows_sys::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, MOD_ALT, RegisterHotKey, ReleaseCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
+    TrackMouseEvent, UnregisterHotKey, VK_DOWN, VK_ESCAPE, VK_MENU, VK_RETURN, VK_UP,
+};
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::WindowsAndMessaging as Win;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, DispatchMessageW, EN_CHANGE, GWLP_USERDATA,
+    GWLP_WNDPROC, GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW,
+    GetWindowTextW, IsWindowVisible, KillTimer, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT,
+    LBN_SELCHANGE, LoadCursorW, PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNORMAL,
+    SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TrackPopupMenuEx, TranslateMessage, WM_DPICHANGED, WNDCLASSEXW, WNDPROC,
+};
+
+const WINDOW_CLASS: &[u16] = &[
+    79, 109, 110, 105, 82, 101, 112, 101, 114, 101, 81, 117, 105, 99, 107, 0,
+];
+const AUX_CLASS: &[u16] = &[
+    79, 109, 110, 105, 82, 101, 112, 101, 114, 101, 65, 117, 120, 0,
+];
+const HOTKEY_ID: i32 = 1;
+const SEARCH_TIMER: usize = 2;
+const APP_EVENT: u32 = Win::WM_APP + 1;
+const APP_AUX_DATA: u32 = Win::WM_APP + 2;
+const APP_AUX_TOGGLE: u32 = Win::WM_APP + 3;
+const APP_AUX_CLOSED: u32 = Win::WM_APP + 9;
+const EDIT_ID: isize = 100;
+const LIST_ID: isize = 101;
+const TOP_K: usize = 200;
+const MAX_VISIBLE_ROWS: usize = 7;
+const BASE_DPI: i32 = 96;
+const DEBOUNCE: Duration = Duration::from_millis(70);
+const MENU_OPEN: usize = 1001;
+const MENU_REVEAL: usize = 1002;
+const MENU_NATIVE: usize = 1003;
+const MENU_TERMINAL: usize = 1004;
+const VK_2: u16 = 0x32;
+
+const COLOR_BACKGROUND: COLORREF = 0x00F7F7F7;
+const COLOR_FIELD: COLORREF = 0x00FFFFFF;
+const COLOR_TEXT: COLORREF = 0x001F1F1F;
+const COLOR_MUTED: COLORREF = 0x00666666;
+const COLOR_ACCENT: COLORREF = 0x00D15C1E;
+const COLOR_TAB_ACTIVE: COLORREF = 0x00E7E7E7;
+
+#[derive(Clone, Copy)]
+struct UiTarget(HWND);
+unsafe impl Send for UiTarget {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Metrics {
+    window_width: i32,
+    box_height: i32,
+    tab_height: i32,
+    row_height: i32,
+    footer_height: i32,
+    edge: i32,
+    icon_left: i32,
+    edit_left: i32,
+    edit_right: i32,
+    edit_top: i32,
+    edit_height: i32,
+    aux_button_width: i32,
+}
+
+impl Metrics {
+    fn for_dpi(dpi: i32) -> Self {
+        let edge = scaled(8, dpi);
+        let box_height = scaled(56, dpi);
+        Self {
+            window_width: scaled(740, dpi),
+            box_height,
+            tab_height: scaled(34, dpi),
+            row_height: scaled(60, dpi),
+            footer_height: scaled(34, dpi),
+            edge,
+            icon_left: edge + scaled(16, dpi),
+            edit_left: edge + scaled(46, dpi),
+            edit_right: edge,
+            edit_top: edge,
+            edit_height: box_height - edge * 2,
+            aux_button_width: scaled(30, dpi),
+        }
+    }
+}
+
+fn scaled(value: i32, dpi: i32) -> i32 {
+    let product = i64::from(value) * i64::from(dpi.max(BASE_DPI));
+    ((product + i64::from(BASE_DPI) / 2) / i64::from(BASE_DPI)) as i32
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FilterKind {
+    #[default]
+    All,
+    Documents,
+    Images,
+    Videos,
+    Audio,
+}
+
+impl FilterKind {
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::Documents,
+        Self::Images,
+        Self::Videos,
+        Self::Audio,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Documents => "文档",
+            Self::Images => "图片",
+            Self::Videos => "视频",
+            Self::Audio => "音频",
+        }
+    }
+
+    fn from_index(index: usize) -> Self {
+        Self::ALL.get(index).copied().unwrap_or(Self::All)
+    }
+
+    fn filters(self) -> Vec<SearchFilter> {
+        let extensions: &[&str] = match self {
+            Self::All => &[],
+            Self::Documents => &["pdf", "doc", "docx", "md", "txt", "rtf", "xlsx", "pptx"],
+            Self::Images => &[
+                "jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "tif", "tiff",
+            ],
+            Self::Videos => &["mp4", "mkv", "mov", "avi", "webm", "m4v", "flv"],
+            Self::Audio => &["mp3", "flac", "m4a", "wav", "aac", "ogg", "opus"],
+        };
+        extensions
+            .iter()
+            .map(|e| SearchFilter::Extension((*e).to_owned()))
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuxKind {
+    Schedule,
+    Collections,
+    Sources,
+    Builder,
+    Filters,
+}
+
+impl AuxKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Schedule => "日程",
+            Self::Collections => "收藏",
+            Self::Sources => "来源",
+            Self::Builder => "+Builder",
+            Self::Filters => "更多筛选",
+        }
+    }
+}
+
+#[derive(Debug)]
+enum WorkerJob {
+    Search {
+        query: String,
+        generation: u64,
+        filters: Vec<SearchFilter>,
+    },
+    Aux(AuxKind),
+    Exit,
+}
+
+#[derive(Debug)]
+enum SearchOutcome {
+    Batch {
+        generation: u64,
+        hits: Vec<SearchHit>,
+        evidence: Vec<Option<MatchEvidence>>,
+        terminal: bool,
+    },
+    Error {
+        generation: u64,
+        message: String,
+    },
+}
+
+#[derive(Debug)]
+enum AuxOutcome {
+    Schedule(Vec<String>),
+    Collections(Vec<String>),
+    Sources(Vec<(i64, String, bool)>),
+    Builder(Vec<String>),
+    Error(String),
+}
+
+#[derive(Debug)]
+enum UiEvent {
+    Search(SearchOutcome),
+    Aux(AuxOutcome),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Fonts {
+    title: HFONT,
+    body: HFONT,
+    small: HFONT,
+}
+
+impl Fonts {
+    fn new(dpi: i32) -> Self {
+        Self {
+            title: create_font(dpi, 15, true),
+            body: create_font(dpi, 13, false),
+            small: create_font(dpi, 11, false),
+        }
+    }
+
+    unsafe fn delete(self) {
+        DeleteObject(self.title);
+        DeleteObject(self.body);
+        DeleteObject(self.small);
+    }
+}
+
+#[derive(Debug, Default)]
+struct SearchState {
+    query: String,
+    submitted_query: String,
+    filter: FilterKind,
+    generation: u64,
+    active_generation: u64,
+    hits: Vec<SearchHit>,
+    evidence: Vec<Option<MatchEvidence>>,
+    selected: usize,
+    scroll: usize,
+    hover_row: Option<usize>,
+    status: String,
+}
+struct AppState {
+    hwnd: HWND,
+    edit: HWND,
+    aux: [HWND; 5],
+    active_aux: Option<AuxKind>,
+    metrics: Metrics,
+    dpi: i32,
+    fonts: Fonts,
+    field_brush: HBRUSH,
+    tx: SyncSender<WorkerJob>,
+    state: SearchState,
+    extra_filters: Vec<SearchFilter>,
+    selected_root: Option<i64>,
+}
+
+struct AuxState {
+    kind: AuxKind,
+    main: HWND,
+    list: HWND,
+    font: HFONT,
+    white_brush: HBRUSH,
+}
+thread_local! { static EDIT_PROC: Cell<isize> = const { Cell::new(0) }; }
+
+pub fn run() {
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    let endpoint = Config::load(None)
+        .map(|config| config.ipc.endpoint_name)
+        .unwrap_or_else(|_| ps_config::DEFAULT_ENDPOINT_NAME.to_owned());
+    let (job_tx, job_rx) = sync_channel::<WorkerJob>(8);
+    let module: HMODULE = unsafe { GetModuleHandleW(std::ptr::null()) };
+    let hwnd = unsafe { create_main_window(module, job_tx.clone()) };
+    if hwnd.is_null() {
+        eprintln!("unable to create Quick Search window");
+        return;
+    }
+    let target = UiTarget(hwnd);
+    std::thread::spawn(move || ipc_worker(job_rx, target, endpoint));
+    register_hotkey(hwnd);
+    let mut message = Win::MSG {
+        hwnd: std::ptr::null_mut(),
+        message: 0,
+        wParam: 0,
+        lParam: 0,
+        time: 0,
+        pt: POINT { x: 0, y: 0 },
+    };
+    while unsafe { GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) } > 0 {
+        unsafe {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+    let _ = job_tx.send(WorkerJob::Exit);
+}
+
+fn register_hotkey(hwnd: HWND) {
+    unsafe {
+        RegisterHotKey(hwnd, HOTKEY_ID, MOD_ALT, u32::from(VK_2));
+    }
+}
+
+unsafe fn create_main_window(module: HMODULE, tx: SyncSender<WorkerJob>) -> HWND {
+    let class_name = wide(WINDOW_CLASS);
+    let class = WNDCLASSEXW {
+        cbSize: u32::try_from(std::mem::size_of::<WNDCLASSEXW>()).unwrap_or(u32::MAX),
+        style: Win::CS_HREDRAW | Win::CS_VREDRAW,
+        lpfnWndProc: Some(main_window_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: module,
+        hIcon: std::ptr::null_mut(),
+        hCursor: LoadCursorW(std::ptr::null_mut(), Win::IDC_ARROW),
+        hbrBackground: std::ptr::null_mut(),
+        lpszMenuName: std::ptr::null(),
+        lpszClassName: class_name.as_ptr(),
+        hIconSm: std::ptr::null_mut(),
+    };
+    if RegisterClassExW(&class) == 0 {
+        return std::ptr::null_mut();
+    }
+    let aux_class_name = wide(AUX_CLASS);
+    let aux_class = WNDCLASSEXW {
+        cbSize: u32::try_from(std::mem::size_of::<WNDCLASSEXW>()).unwrap_or(u32::MAX),
+        style: Win::CS_HREDRAW | Win::CS_VREDRAW,
+        lpfnWndProc: Some(aux_window_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: module,
+        hIcon: std::ptr::null_mut(),
+        hCursor: LoadCursorW(std::ptr::null_mut(), Win::IDC_ARROW),
+        hbrBackground: std::ptr::null_mut(),
+        lpszMenuName: std::ptr::null(),
+        lpszClassName: aux_class_name.as_ptr(),
+        hIconSm: std::ptr::null_mut(),
+    };
+    if RegisterClassExW(&aux_class) == 0 {
+        return std::ptr::null_mut();
+    }
+    let dpi = BASE_DPI;
+    let state = Box::new(AppState {
+        hwnd: std::ptr::null_mut(),
+        edit: std::ptr::null_mut(),
+        aux: [std::ptr::null_mut(); 5],
+        active_aux: None,
+        metrics: Metrics::for_dpi(dpi),
+        dpi,
+        fonts: Fonts::new(dpi),
+        field_brush: CreateSolidBrush(COLOR_FIELD),
+        tx,
+        state: SearchState::default(),
+        extra_filters: Vec::new(),
+        selected_root: None,
+    });
+    let state_ptr = Box::into_raw(state);
+    let title = wide_utf16("OmniRepere Quick Search");
+    let hwnd = CreateWindowExW(
+        Win::WS_EX_TOOLWINDOW | Win::WS_EX_TOPMOST,
+        class_name.as_ptr(),
+        title.as_ptr(),
+        Win::WS_POPUP,
+        0,
+        0,
+        100,
+        56,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        module,
+        state_ptr.cast(),
+    );
+    if hwnd.is_null() {
+        drop(Box::from_raw(state_ptr));
+        return std::ptr::null_mut();
+    }
+    (*state_ptr).hwnd = hwnd;
+    let edit_class = wide_utf16("EDIT");
+    let edit = CreateWindowExW(
+        Win::WS_EX_NOPARENTNOTIFY,
+        edit_class.as_ptr(),
+        wide_utf16("").as_ptr(),
+        Win::WS_CHILD | Win::WS_VISIBLE | Win::ES_AUTOHSCROLL as u32 | Win::ES_LEFT as u32,
+        (*state_ptr).metrics.edit_left,
+        (*state_ptr).metrics.edit_top,
+        100,
+        (*state_ptr).metrics.edit_height,
+        hwnd,
+        EDIT_ID as *mut _,
+        module,
+        std::ptr::null(),
+    );
+    if edit.is_null() {
+        drop(Box::from_raw(state_ptr));
+        return std::ptr::null_mut();
+    }
+    (*state_ptr).edit = edit;
+    subclass_edit(edit);
+    Win::SendMessageW(edit, Win::WM_SETFONT, (*state_ptr).fonts.body as WPARAM, 1);
+    (*state_ptr).aux = [
+        create_aux_window(module, hwnd, AuxKind::Schedule),
+        create_aux_window(module, hwnd, AuxKind::Collections),
+        create_aux_window(module, hwnd, AuxKind::Sources),
+        create_aux_window(module, hwnd, AuxKind::Builder),
+        create_aux_window(module, hwnd, AuxKind::Filters),
+    ];
+    apply_window_metrics(hwnd, state_ptr, dpi, false);
+    hwnd
+}
+unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND {
+    let title = wide_utf16(kind.label());
+    let hwnd = CreateWindowExW(
+        0,
+        wide(AUX_CLASS).as_ptr(),
+        title.as_ptr(),
+        Win::WS_POPUP | Win::WS_CAPTION | Win::WS_SYSMENU | Win::WS_THICKFRAME,
+        0,
+        0,
+        340,
+        520,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        module,
+        std::ptr::null_mut(),
+    );
+    if hwnd.is_null() {
+        return std::ptr::null_mut();
+    }
+    let dpi = unsafe { GetDpiForWindow(hwnd) as i32 };
+    let font = create_font(dpi, 12, false);
+    let list_class = wide_utf16("LISTBOX");
+    let list = CreateWindowExW(
+        0,
+        list_class.as_ptr(),
+        wide_utf16("").as_ptr(),
+        Win::WS_CHILD | Win::WS_VSCROLL | Win::LBS_NOTIFY as u32 | Win::LBS_NOINTEGRALHEIGHT as u32,
+        10,
+        10,
+        300,
+        470,
+        hwnd,
+        LIST_ID as *mut _,
+        module,
+        std::ptr::null(),
+    );
+    if list.is_null() {
+        DeleteObject(font);
+        return std::ptr::null_mut();
+    }
+    Win::SendMessageW(list, Win::WM_SETFONT, font as WPARAM, 1);
+    let state = Box::new(AuxState {
+        kind,
+        main,
+        list,
+        font,
+        white_brush: CreateSolidBrush(0x00FFFFFF),
+    });
+    let state_ptr = Box::into_raw(state);
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+    hwnd
+}
+
+unsafe fn subclass_edit(edit: HWND) {
+    let original = GetWindowLongPtrW(edit, GWLP_WNDPROC);
+    EDIT_PROC.set(original);
+    let subclass: WNDPROC = Some(edit_window_proc);
+    SetWindowLongPtrW(
+        edit,
+        GWLP_WNDPROC,
+        std::mem::transmute::<WNDPROC, isize>(subclass),
+    );
+}
+
+unsafe extern "system" fn edit_window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let original = EDIT_PROC.get();
+    if original != 0 && message == Win::WM_KEYDOWN {
+        match wparam as u16 {
+            VK_RETURN => {
+                let parent = Win::GetParent(hwnd);
+                if (GetKeyState(VK_MENU as i32) as u16 & 0x8000) != 0 {
+                    PostMessageW(parent, Win::WM_CONTEXTMENU, 0, 0);
+                } else {
+                    PostMessageW(parent, Win::WM_COMMAND, make_wparam(0, 1), 0);
+                }
+                return 0;
+            }
+            VK_ESCAPE => {
+                PostMessageW(Win::GetParent(hwnd), Win::WM_COMMAND, make_wparam(0, 2), 0);
+                return 0;
+            }
+            VK_DOWN | VK_UP => {
+                let delta = if wparam as u16 == VK_DOWN { 1 } else { -1 };
+                PostMessageW(
+                    Win::GetParent(hwnd),
+                    Win::WM_COMMAND,
+                    make_wparam(0, 3),
+                    delta as LPARAM,
+                );
+                return 0;
+            }
+            _ => {}
+        }
+    }
+    CallWindowProcW(
+        std::mem::transmute::<isize, WNDPROC>(original),
+        hwnd,
+        message,
+        wparam,
+        lparam,
+    )
+}
+
+const fn make_wparam(low: usize, high: usize) -> WPARAM {
+    ((low & 0xFFFF) | ((high & 0xFFFF) << 16)) as WPARAM
+}
+
+unsafe extern "system" fn main_window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message == Win::WM_CREATE {
+        let create = lparam as *mut Win::CREATESTRUCTW;
+        let state = (*create).lpCreateParams as *mut AppState;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
+        return 0;
+    }
+    let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState;
+    if state_ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+    }
+    let state = unsafe { &mut *state_ptr };
+    match message {
+        Win::WM_ERASEBKGND => 1,
+        Win::WM_PAINT => {
+            unsafe { paint_main(hwnd, state) };
+            0
+        }
+        Win::WM_SIZE => {
+            unsafe { resize_child_controls(state) };
+            unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+            0
+        }
+        WM_DPICHANGED => {
+            let dpi = (wparam & 0xFFFF) as i32;
+            if lparam != 0 {
+                let suggested = lparam as *const RECT;
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        (*suggested).left,
+                        (*suggested).top,
+                        (*suggested).right - (*suggested).left,
+                        (*suggested).bottom - (*suggested).top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+            unsafe { apply_window_metrics(hwnd, state_ptr, dpi, false) };
+            0
+        }
+        Win::WM_TIMER if wparam == SEARCH_TIMER => {
+            unsafe { KillTimer(hwnd, SEARCH_TIMER) };
+            submit_search(state);
+            0
+        }
+        Win::WM_COMMAND => handle_command(state, wparam, lparam),
+        Win::WM_CONTEXTMENU => {
+            show_action_menu(hwnd, state);
+            0
+        }
+        Win::WM_MOUSEMOVE => {
+            update_hover(
+                state,
+                POINT {
+                    x: low_i32(lparam),
+                    y: high_i32(lparam),
+                },
+            );
+            0
+        }
+        WM_MOUSELEAVE => {
+            state.state.hover_row = None;
+            unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+            0
+        }
+        Win::WM_MOUSEWHEEL => {
+            scroll_by(
+                state,
+                if high_i32(wparam as LPARAM) > 0 {
+                    -1
+                } else {
+                    1
+                },
+            );
+            0
+        }
+        Win::WM_LBUTTONDOWN => {
+            handle_click(
+                state,
+                POINT {
+                    x: low_i32(lparam),
+                    y: high_i32(lparam),
+                },
+            );
+            0
+        }
+        Win::WM_LBUTTONUP => {
+            unsafe { ReleaseCapture() };
+            0
+        }
+        Win::WM_HOTKEY if wparam == HOTKEY_ID as usize => {
+            toggle_main_window(state);
+            0
+        }
+        APP_EVENT => {
+            let event = lparam as *mut UiEvent;
+            if !event.is_null() {
+                let event = unsafe { Box::from_raw(event) };
+                handle_ui_event(state, *event);
+            }
+            0
+        }
+        APP_AUX_TOGGLE => {
+            toggle_aux_filter(state, wparam, lparam as usize);
+            0
+        }
+        APP_AUX_CLOSED => {
+            if state.active_aux == Some(aux_kind(wparam)) {
+                state.active_aux = None;
+            }
+            0
+        }
+        Win::WM_DESTROY => {
+            let _ = state.tx.try_send(WorkerJob::Exit);
+            unsafe {
+                UnregisterHotKey(hwnd, HOTKEY_ID);
+                state.fonts.delete();
+                DeleteObject(state.field_brush);
+                for aux_window in state.aux {
+                    if !aux_window.is_null() {
+                        PostMessageW(aux_window, Win::WM_CLOSE, 0, 0);
+                    }
+                }
+            }
+            let _ = unsafe { Box::from_raw(state_ptr) };
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+}
+unsafe extern "system" fn aux_window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message == Win::WM_CREATE {
+        return 0;
+    }
+    let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AuxState;
+    if state_ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+    }
+    let state = unsafe { &mut *state_ptr };
+    match message {
+        Win::WM_ERASEBKGND => {
+            let hdc = wparam as HDC;
+            if !hdc.is_null() {
+                let mut rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                unsafe { GetClientRect(hwnd, &mut rect) };
+                unsafe { FillRect(hdc, &rect, state.white_brush) };
+            }
+            1
+        }
+        Win::WM_SIZE => {
+            let mut client = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            unsafe { GetClientRect(hwnd, &mut client) };
+            unsafe {
+                SetWindowPos(
+                    state.list,
+                    std::ptr::null_mut(),
+                    10,
+                    10,
+                    client.right - client.left - 20,
+                    client.bottom - client.top - 20,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            0
+        }
+        Win::WM_COMMAND if (wparam >> 16) & 0xFFFF == LBN_SELCHANGE as WPARAM => {
+            let selected = unsafe { Win::SendMessageW(state.list, LB_GETCURSEL, 0, 0) };
+            if selected >= 0 {
+                unsafe {
+                    PostMessageW(
+                        state.main,
+                        APP_AUX_TOGGLE,
+                        state.kind as usize,
+                        selected as LPARAM,
+                    )
+                };
+            }
+            0
+        }
+        APP_AUX_DATA => {
+            let outcome = lparam as *mut AuxOutcome;
+            if !outcome.is_null() {
+                let outcome = unsafe { Box::from_raw(outcome) };
+                set_aux_items(state, &outcome);
+            }
+            0
+        }
+        Win::WM_SYSCOMMAND if (wparam & 0xFFF0) == Win::SC_CLOSE as usize => {
+            unsafe {
+                PostMessageW(state.main, APP_AUX_CLOSED, state.kind as usize, 0);
+                ShowWindow(hwnd, SW_HIDE)
+            };
+            0
+        }
+        Win::WM_DESTROY => {
+            unsafe {
+                DeleteObject(state.font);
+                DeleteObject(state.white_brush);
+            }
+            let _ = unsafe { Box::from_raw(state_ptr) };
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+}
+
+fn handle_command(state: &mut AppState, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let notification = (wparam >> 16) & 0xFFFF;
+    if lparam == state.edit as isize && notification == EN_CHANGE as usize {
+        state.state.query = unsafe { read_edit_text(state.edit) };
+        state.state.selected = 0;
+        state.state.scroll = 0;
+        unsafe {
+            KillTimer(state.hwnd, SEARCH_TIMER);
+            SetTimer(
+                state.hwnd,
+                SEARCH_TIMER,
+                u32::try_from(DEBOUNCE.as_millis()).unwrap_or(70),
+                None,
+            );
+            InvalidateRect(state.hwnd, std::ptr::null(), 0);
+        }
+        return 0;
+    }
+    if lparam == state.edit as isize {
+        return 0;
+    }
+    match notification {
+        1 => activate_selection(state),
+        2 => (unsafe { ShowWindow(state.hwnd, SW_HIDE) as i32 }) as LRESULT,
+        3 => move_selection(state, lparam as i32),
+        _ => 0,
+    }
+}
+
+fn handle_ui_event(state: &mut AppState, event: UiEvent) {
+    match event {
+        UiEvent::Search(outcome) => match outcome {
+            SearchOutcome::Batch {
+                generation,
+                hits,
+                evidence,
+                terminal,
+            } => {
+                if generation == state.state.generation {
+                    state.state.active_generation = generation;
+                    state.state.hits = hits;
+                    state.state.evidence = evidence;
+                    state.state.selected = state.state.selected.min(state.state.hits.len());
+                    state.state.status = if terminal {
+                        String::new()
+                    } else {
+                        "正在精排…".to_owned()
+                    };
+                    unsafe {
+                        apply_window_metrics(
+                            state.hwnd,
+                            std::ptr::from_mut(state).cast(),
+                            state.dpi,
+                            false,
+                        );
+                        InvalidateRect(state.hwnd, std::ptr::null(), 0);
+                    }
+                }
+            }
+            SearchOutcome::Error {
+                generation,
+                message,
+            } => {
+                if generation == state.state.generation {
+                    state.state.status = message;
+                    unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
+                }
+            }
+        },
+        UiEvent::Aux(outcome) => {
+            if let Some(kind) = state.active_aux {
+                let index = aux_index(kind);
+                if !state.aux[index].is_null() {
+                    let payload = Box::into_raw(Box::new(outcome));
+                    unsafe { PostMessageW(state.aux[index], APP_AUX_DATA, 0, payload as LPARAM) };
+                }
+            }
+        }
+    }
+}
+
+fn submit_search(state: &mut AppState) {
+    if state.state.query.is_empty() {
+        state.state.hits.clear();
+        state.state.evidence.clear();
+        state.state.submitted_query.clear();
+        state.state.generation = state.state.generation.wrapping_add(1);
+        unsafe {
+            apply_window_metrics(
+                state.hwnd,
+                std::ptr::from_mut(state).cast(),
+                state.dpi,
+                false,
+            )
+        };
+        return;
+    }
+    state.state.generation = state.state.generation.wrapping_add(1);
+    state.state.submitted_query = state.state.query.clone();
+    state.state.selected = 0;
+    state.state.scroll = 0;
+    let mut filters = state.state.filter.filters();
+    if let Some(root) = state.selected_root {
+        filters.push(SearchFilter::RootId(root as u64));
+    }
+    filters.extend(state.extra_filters.iter().cloned());
+    if state
+        .tx
+        .try_send(WorkerJob::Search {
+            query: state.state.query.clone(),
+            generation: state.state.generation,
+            filters,
+        })
+        .is_err()
+    {
+        state.state.status = "搜索请求队列已满".to_owned();
+    }
+    unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
+}
+
+fn activate_selection(state: &mut AppState) -> LRESULT {
+    let Some(hit) = state.state.hits.get(state.state.selected).cloned() else {
+        return 0;
+    };
+    let path = PathBuf::from(&hit.path);
+    match shell_open(&path) {
+        Ok(()) => {
+            unsafe { ShowWindow(state.hwnd, SW_HIDE) as i32 };
+        }
+        Err(error) => {
+            state.state.status = format!("打开失败：{error}");
+            unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
+        }
+    }
+    0
+}
+
+fn move_selection(state: &mut AppState, delta: i32) -> LRESULT {
+    if state.state.hits.is_empty() {
+        return 0;
+    }
+    let next = state.state.selected as i64 + i64::from(delta);
+    state.state.selected =
+        usize::try_from(next.clamp(0, state.state.hits.len() as i64 - 1)).unwrap_or(0);
+    ensure_selected_visible(state);
+    unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
+    0
+}
+
+fn ensure_selected_visible(state: &mut AppState) {
+    if state.state.selected < state.state.scroll {
+        state.state.scroll = state.state.selected;
+    } else if state.state.selected >= state.state.scroll + MAX_VISIBLE_ROWS {
+        state.state.scroll = state.state.selected + 1 - MAX_VISIBLE_ROWS;
+    }
+}
+
+fn scroll_by(state: &mut AppState, delta: i32) {
+    if delta == 0 || state.state.hits.len() <= MAX_VISIBLE_ROWS {
+        return;
+    }
+    let next = state.state.scroll as i64 + i64::from(delta);
+    let max = state.state.hits.len() - MAX_VISIBLE_ROWS;
+    state.state.scroll = usize::try_from(next.clamp(0, max as i64)).unwrap_or(0);
+    unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
+}
+fn update_hover(state: &mut AppState, point: POINT) {
+    let metrics = current_metrics(state);
+    let rows_top = metrics.box_height + metrics.tab_height;
+    let row = if point.x >= metrics.edge
+        && point.y >= rows_top
+        && point.y < rows_top + metrics.row_height * MAX_VISIBLE_ROWS as i32
+    {
+        let index = (point.y - rows_top) / metrics.row_height + state.state.scroll as i32;
+        usize::try_from(index)
+            .ok()
+            .filter(|index| *index < state.state.hits.len())
+    } else {
+        None
+    };
+    if row != state.state.hover_row {
+        state.state.hover_row = row;
+        unsafe {
+            InvalidateRect(state.hwnd, std::ptr::null(), 0);
+            let mut event = TRACKMOUSEEVENT {
+                cbSize: u32::try_from(std::mem::size_of::<TRACKMOUSEEVENT>()).unwrap_or(u32::MAX),
+                dwFlags: TME_LEAVE,
+                hwndTrack: state.hwnd,
+                dwHoverTime: 0,
+            };
+            TrackMouseEvent(&mut event);
+        }
+    }
+}
+
+fn handle_click(state: &mut AppState, point: POINT) {
+    let metrics = current_metrics(state);
+    if point.y < metrics.box_height {
+        unsafe {
+            SetFocus(state.edit);
+            Win::SendMessageW(state.edit, EM_SETSEL, 0, -1)
+        };
+        return;
+    }
+    let tabs_bottom = metrics.box_height + metrics.tab_height;
+    if point.y < tabs_bottom {
+        let width = metrics.window_width - 2 * metrics.edge;
+        let index = (((point.x - metrics.edge) * 5) / width).clamp(0, 4) as usize;
+        state.state.filter = FilterKind::from_index(index);
+        submit_search(state);
+        return;
+    }
+    let visible_rows = state.state.hits.len().min(MAX_VISIBLE_ROWS) as i32;
+    let footer_top = tabs_bottom + visible_rows * metrics.row_height;
+    if point.y >= footer_top
+        && point.x >= metrics.window_width - metrics.edge - metrics.aux_button_width * 5
+    {
+        let offset = metrics.window_width - metrics.edge - metrics.aux_button_width * 5;
+        let index = (((point.x - offset) / metrics.aux_button_width) as usize).clamp(0, 4);
+        open_aux(state, aux_kind(index));
+        return;
+    }
+    let row = if point.y >= tabs_bottom
+        && point.y < tabs_bottom + metrics.row_height * MAX_VISIBLE_ROWS as i32
+    {
+        let index = (point.y - tabs_bottom) / metrics.row_height + state.state.scroll as i32;
+        usize::try_from(index)
+            .ok()
+            .filter(|index| *index < state.state.hits.len())
+    } else {
+        None
+    };
+    if let Some(row) = row {
+        state.state.selected = row;
+        activate_selection(state);
+    }
+}
+
+fn open_aux(state: &mut AppState, kind: AuxKind) {
+    let next = if state.active_aux == Some(kind) {
+        None
+    } else {
+        Some(kind)
+    };
+    if let Some(previous) = state.active_aux {
+        unsafe { ShowWindow(state.aux[aux_index(previous)], SW_HIDE) };
+    }
+    state.active_aux = next;
+    if let Some(kind) = next {
+        let index = aux_index(kind);
+        position_aux(state, index);
+        unsafe {
+            ShowWindow(state.aux[index], SW_SHOW);
+            SetForegroundWindow(state.aux[index])
+        };
+        let _ = state.tx.try_send(WorkerJob::Aux(kind));
+    }
+}
+
+fn toggle_aux_filter(state: &mut AppState, kind: usize, item: usize) {
+    match aux_kind(kind) {
+        AuxKind::Filters => {
+            let filters = [
+                SearchFilter::HasDuplicates,
+                SearchFilter::HasNotes,
+                SearchFilter::InAnyCollection,
+                SearchFilter::HasOcr,
+                SearchFilter::HasAsr,
+                SearchFilter::HasImageSemantic,
+            ];
+            if let Some(filter) = filters.get(item) {
+                let filter = filter.clone();
+                if state.extra_filters.contains(&filter) {
+                    state.extra_filters.retain(|existing| existing != &filter);
+                } else if state.extra_filters.len() < 8 {
+                    state.extra_filters.push(filter);
+                }
+                submit_search(state);
+            }
+        }
+        AuxKind::Sources => {
+            state.selected_root = if item == 0 { None } else { Some(item as i64) };
+            submit_search(state);
+        }
+        _ => {}
+    }
+}
+
+fn position_aux(state: &mut AppState, index: usize) {
+    let hwnd = state.aux[index];
+    if hwnd.is_null() {
+        return;
+    }
+    let mut main_rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    unsafe { Win::GetWindowRect(state.hwnd, &mut main_rect) };
+    let width = scaled(360, state.dpi);
+    let height = scaled(520, state.dpi);
+    let monitor = unsafe { MonitorFromWindow(state.hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: u32::try_from(std::mem::size_of::<MONITORINFO>()).unwrap_or(u32::MAX),
+        rcMonitor: RECT::default(),
+        rcWork: RECT::default(),
+        dwFlags: 0,
+    };
+    if unsafe { GetMonitorInfoW(monitor, &mut info) } != 0 {
+        let left = main_rect
+            .right
+            .saturating_add(scaled(8, state.dpi))
+            .min(info.rcWork.right.saturating_sub(width));
+        let top = main_rect.top.min(info.rcWork.bottom.saturating_sub(height));
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                left,
+                top,
+                width,
+                height,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        return;
+    }
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            main_rect.right + scaled(8, state.dpi),
+            main_rect.top,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+fn toggle_main_window(state: &mut AppState) {
+    if unsafe { IsWindowVisible(state.hwnd) } != 0 {
+        hide_active_aux(state);
+        unsafe { ShowWindow(state.hwnd, SW_HIDE) };
+    } else {
+        position_main(state);
+        unsafe {
+            ShowWindow(state.hwnd, SW_SHOW);
+            SetForegroundWindow(state.hwnd);
+            SetFocus(state.edit);
+            Win::SendMessageW(state.edit, EM_SETSEL, 0, -1)
+        };
+        if let Some(kind) = state.active_aux {
+            let index = aux_index(kind);
+            position_aux(state, index);
+            unsafe { ShowWindow(state.aux[index], SW_SHOW) };
+        }
+    }
+}
+
+fn hide_active_aux(state: &mut AppState) {
+    if let Some(kind) = state.active_aux {
+        unsafe { ShowWindow(state.aux[aux_index(kind)], SW_HIDE) };
+    }
+}
+
+fn position_main(state: &mut AppState) {
+    let mut cursor = POINT { x: 0, y: 0 };
+    unsafe { Win::GetCursorPos(&mut cursor) };
+    let monitor = unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: u32::try_from(std::mem::size_of::<MONITORINFO>()).unwrap_or(u32::MAX),
+        rcMonitor: RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
+        rcWork: RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
+        dwFlags: 0,
+    };
+    if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+        return;
+    }
+    let width = state.metrics.window_width;
+    let height = state.metrics.box_height;
+    let left = info.rcWork.left + (info.rcWork.right - info.rcWork.left - width) / 2;
+    let top = info.rcWork.top + (info.rcWork.bottom - info.rcWork.top) / 4;
+    unsafe {
+        SetWindowPos(
+            state.hwnd,
+            std::ptr::null_mut(),
+            left,
+            top,
+            width,
+            height,
+            SWP_NOZORDER,
+        );
+        let dpi = GetDpiForWindow(state.hwnd) as i32;
+        apply_window_metrics(state.hwnd, std::ptr::from_mut(state).cast(), dpi, false);
+    }
+}
+
+unsafe fn apply_window_metrics(hwnd: HWND, state_ptr: *mut AppState, dpi: i32, _reposition: bool) {
+    if state_ptr.is_null() {
+        return;
+    }
+    let state = unsafe { &mut *state_ptr };
+    let new_dpi = dpi.max(BASE_DPI);
+    if new_dpi != state.dpi {
+        unsafe { state.fonts.delete() };
+        state.dpi = new_dpi;
+        state.fonts = Fonts::new(new_dpi);
+        unsafe { Win::SendMessageW(state.edit, Win::WM_SETFONT, state.fonts.body as WPARAM, 1) };
+    }
+    state.metrics = Metrics::for_dpi(new_dpi);
+    let height = desired_height(state);
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    unsafe { Win::GetWindowRect(hwnd, &mut rect) };
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            rect.left,
+            rect.top,
+            state.metrics.window_width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        let radius = scaled(16, new_dpi);
+        let region = CreateRoundRectRgn(
+            0,
+            0,
+            state.metrics.window_width + 1,
+            height + 1,
+            radius,
+            radius,
+        );
+        SetWindowRgn(hwnd, region, 1);
+        resize_child_controls(state);
+    }
+}
+
+fn desired_height(state: &AppState) -> i32 {
+    if state.state.query.is_empty() || state.state.hits.is_empty() {
+        return state.metrics.box_height + state.metrics.edge * 2;
+    }
+    let rows = state.state.hits.len().min(MAX_VISIBLE_ROWS) as i32;
+    state.metrics.box_height
+        + state.metrics.tab_height
+        + rows * state.metrics.row_height
+        + state.metrics.footer_height
+        + state.metrics.edge
+}
+
+fn current_metrics(state: &AppState) -> Metrics {
+    state.metrics
+}
+
+unsafe fn resize_child_controls(state: &mut AppState) {
+    if !state.edit.is_null() {
+        SetWindowPos(
+            state.edit,
+            std::ptr::null_mut(),
+            state.metrics.edit_left,
+            state.metrics.edit_top,
+            state.metrics.window_width - state.metrics.edit_left - state.metrics.edit_right,
+            state.metrics.edit_height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+unsafe fn paint_main(hwnd: HWND, state: &mut AppState) {
+    let mut paint = std::mem::zeroed::<windows_sys::Win32::Graphics::Gdi::PAINTSTRUCT>();
+    let hdc = unsafe { BeginPaint(hwnd, &mut paint) };
+    if hdc.is_null() {
+        return;
+    }
+    let mut client = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    unsafe { GetClientRect(hwnd, &mut client) };
+    let width = (client.right - client.left).max(1);
+    let height = (client.bottom - client.top).max(1);
+    let memory = unsafe { CreateCompatibleDC(hdc) };
+    let bitmap = unsafe { CreateCompatibleBitmap(hdc, width, height) };
+    let old_bitmap = unsafe { SelectObject(memory, bitmap) };
+    let background = unsafe { CreateSolidBrush(COLOR_BACKGROUND) };
+    unsafe {
+        FillRect(memory, &client, background);
+        DeleteObject(background)
+    };
+    unsafe { draw_quick_search(memory, state, client) };
+    unsafe { BitBlt(hdc, 0, 0, width, height, memory, 0, 0, SRCCOPY) };
+    unsafe {
+        SelectObject(memory, old_bitmap);
+        DeleteObject(bitmap);
+        DeleteDC(memory)
+    };
+    unsafe { EndPaint(hwnd, &paint) };
+}
+
+unsafe fn draw_quick_search(hdc: HDC, state: &mut AppState, client: RECT) {
+    let metrics = current_metrics(state);
+    let field = RECT {
+        left: metrics.edge,
+        top: metrics.edge,
+        right: client.right - metrics.edge,
+        bottom: client.bottom.min(metrics.edge + metrics.box_height),
+    };
+    unsafe { draw_round_rect(hdc, field, COLOR_FIELD, 0x00D8D8D8) };
+    if state.state.query.is_empty() {
+        let mut text_rect = field;
+        text_rect.left = metrics.edit_left;
+        text_rect.right -= metrics.edit_right;
+        unsafe {
+            draw_text(
+                hdc,
+                "搜索电脑上的任何内容…",
+                text_rect,
+                COLOR_MUTED,
+                state.fonts.body,
+            )
+        };
+    }
+    if state.state.query.is_empty() || state.state.hits.is_empty() {
+        if !state.state.status.is_empty() {
+            let status_rect = RECT {
+                left: metrics.edit_left,
+                top: field.bottom + 2,
+                right: field.right,
+                bottom: field.bottom + metrics.footer_height,
+            };
+            unsafe {
+                draw_text(
+                    hdc,
+                    &state.state.status,
+                    status_rect,
+                    COLOR_ACCENT,
+                    state.fonts.small,
+                )
+            };
+        }
+        return;
+    }
+    let tabs = RECT {
+        left: 0,
+        top: metrics.box_height,
+        right: client.right,
+        bottom: metrics.box_height + metrics.tab_height,
+    };
+    unsafe { draw_tabs(hdc, state, tabs) };
+    let rows_top = tabs.bottom;
+    for index in 0..MAX_VISIBLE_ROWS {
+        let absolute = state.state.scroll + index;
+        if absolute >= state.state.hits.len() {
+            break;
+        }
+        let row = RECT {
+            left: metrics.edge,
+            top: rows_top + index as i32 * metrics.row_height,
+            right: client.right - metrics.edge,
+            bottom: rows_top + (index as i32 + 1) * metrics.row_height,
+        };
+        unsafe { draw_result_row(hdc, state, absolute, row) };
+    }
+    let footer = RECT {
+        left: 0,
+        top: client.bottom - metrics.footer_height,
+        right: client.right,
+        bottom: client.bottom,
+    };
+    let status = if state.state.status.is_empty() {
+        format!("{} / {}", state.state.selected + 1, state.state.hits.len())
+    } else {
+        state.state.status.clone()
+    };
+    let buttons_right = state.metrics.aux_button_width * 5 + metrics.edge;
+    let mut status_rect = footer;
+    status_rect.left = metrics.edge;
+    status_rect.right = client.right - buttons_right;
+    unsafe { draw_text(hdc, &status, status_rect, COLOR_MUTED, state.fonts.small) };
+    for index in 0..5 {
+        let button = RECT {
+            left: client.right - buttons_right + index as i32 * metrics.aux_button_width,
+            top: footer.top + 1,
+            right: client.right - metrics.edge - ((4 - index as i32) * metrics.aux_button_width),
+            bottom: footer.bottom - 1,
+        };
+        unsafe {
+            draw_text(
+                hdc,
+                aux_short_label(aux_kind(index)),
+                button,
+                COLOR_MUTED,
+                state.fonts.small,
+            )
+        };
+    }
+}
+
+unsafe fn draw_tabs(hdc: HDC, state: &mut AppState, rect: RECT) {
+    let width = rect.right - rect.left;
+    let tab_width = width * 3 / 4 / 5;
+    for (index, kind) in FilterKind::ALL.iter().enumerate() {
+        let tab = RECT {
+            left: rect.left + index as i32 * tab_width + scaled(6, state.dpi),
+            top: rect.top + scaled(4, state.dpi),
+            right: rect.left + (index as i32 + 1) * tab_width,
+            bottom: rect.bottom - scaled(4, state.dpi),
+        };
+        let selected = state.state.filter == *kind;
+        if selected {
+            let brush = unsafe { CreateSolidBrush(COLOR_TAB_ACTIVE) };
+            unsafe {
+                FillRect(hdc, &tab, brush);
+                DeleteObject(brush)
+            };
+        }
+        unsafe {
+            draw_text(
+                hdc,
+                kind.label(),
+                tab,
+                if selected { COLOR_TEXT } else { COLOR_MUTED },
+                state.fonts.body,
+            )
+        };
+    }
+}
+
+fn aux_short_label(kind: AuxKind) -> &'static str {
+    match kind {
+        AuxKind::Schedule => "日",
+        AuxKind::Collections => "藏",
+        AuxKind::Sources => "源",
+        AuxKind::Builder => "B",
+        AuxKind::Filters => "筛",
+    }
+}
+
+unsafe fn draw_result_row(hdc: HDC, state: &mut AppState, index: usize, rect: RECT) {
+    let selected = state.state.selected == index;
+    let hovered = state.state.hover_row == Some(index);
+    if selected || hovered {
+        let brush = unsafe {
+            CreateSolidBrush(if selected {
+                COLOR_TAB_ACTIVE
+            } else {
+                0x00F2F2F2
+            })
+        };
+        unsafe {
+            FillRect(hdc, &rect, brush);
+            DeleteObject(brush)
+        };
+    }
+    let hit = &state.state.hits[index];
+    let evidence = state.state.evidence.get(index).cloned().flatten();
+    let title_rect = RECT {
+        left: rect.left + scaled(12, state.dpi),
+        top: rect.top + scaled(7, state.dpi),
+        right: rect.right - scaled(52, state.dpi),
+        bottom: rect.top + scaled(25, state.dpi),
+    };
+    unsafe { draw_text(hdc, &hit.name, title_rect, COLOR_TEXT, state.fonts.title) };
+    if let Some(evidence) = evidence {
+        let text = if evidence.snippet.is_empty() {
+            evidence_kind_label(&evidence.kind).to_owned()
+        } else {
+            format!(
+                "{} · {}",
+                evidence_kind_label(&evidence.kind),
+                evidence.snippet
+            )
+        };
+        let evidence_rect = RECT {
+            left: title_rect.left,
+            top: rect.top + scaled(27, state.dpi),
+            right: rect.right - scaled(16, state.dpi),
+            bottom: rect.top + scaled(43, state.dpi),
+        };
+        unsafe { draw_text(hdc, &text, evidence_rect, COLOR_MUTED, state.fonts.body) };
+    }
+    let path = middle_ellipsis(&hit.path, 78);
+    let meta_rect = RECT {
+        left: title_rect.left,
+        top: rect.top + scaled(45, state.dpi),
+        right: rect.right - scaled(16, state.dpi),
+        bottom: rect.top + scaled(59, state.dpi),
+    };
+    unsafe { draw_text(hdc, &path, meta_rect, COLOR_MUTED, state.fonts.small) };
+    if hit.duplicates > 0 {
+        let badge = RECT {
+            left: rect.right - scaled(48, state.dpi),
+            top: rect.top + scaled(7, state.dpi),
+            right: rect.right - scaled(8, state.dpi),
+            bottom: rect.top + scaled(25, state.dpi),
+        };
+        unsafe {
+            draw_text(
+                hdc,
+                &format!("×{}", hit.duplicates + 1),
+                badge,
+                COLOR_ACCENT,
+                state.fonts.body,
+            )
+        };
+    }
+}
+
+fn evidence_kind_label(kind: &str) -> &str {
+    match kind {
+        "name" => "文件名",
+        "path" => "路径",
+        "extension" => "扩展名",
+        "body" => "正文",
+        "section" => "章节",
+        "ocr" => "图片文字",
+        "semantic" => "语义",
+        _ => "匹配",
+    }
+}
+
+fn middle_ellipsis(path: &str, max_chars: usize) -> String {
+    if path.chars().count() <= max_chars {
+        return path.to_owned();
+    }
+    let head = 12;
+    let tail = max_chars.saturating_sub(head + 1);
+    let tail_text: String = path
+        .chars()
+        .rev()
+        .take(tail)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let head_text: String = path.chars().take(head).collect();
+    format!("{head_text}…{tail_text}")
+}
+unsafe fn draw_round_rect(hdc: HDC, rect: RECT, fill: COLORREF, border: COLORREF) {
+    let brush = unsafe { CreateSolidBrush(fill) };
+    let pen = unsafe { CreatePen(PS_NULL, 0, border) };
+    let old_brush = unsafe { SelectObject(hdc, brush) };
+    let old_pen = unsafe { SelectObject(hdc, pen) };
+    unsafe { RoundRect(hdc, rect.left, rect.top, rect.right, rect.bottom, 20, 20) };
+    unsafe {
+        SelectObject(hdc, old_brush);
+        SelectObject(hdc, old_pen)
+    };
+    unsafe {
+        DeleteObject(brush);
+        DeleteObject(pen)
+    };
+}
+
+unsafe fn draw_text(hdc: HDC, text: &str, rect: RECT, color: COLORREF, font: HFONT) {
+    let mut rect = rect;
+    unsafe {
+        SetTextColor(hdc, color);
+        SetBkMode(hdc, TRANSPARENT as i32)
+    };
+    let old_font = unsafe { SelectObject(hdc, font) };
+    let wide = wide_utf16(text);
+    unsafe {
+        DrawTextW(
+            hdc,
+            wide.as_ptr(),
+            wide.len() as i32,
+            &mut rect,
+            DT_NOPREFIX | DT_END_ELLIPSIS,
+        )
+    };
+    unsafe { SelectObject(hdc, old_font) };
+}
+
+fn create_font(dpi: i32, size: i32, bold: bool) -> HFONT {
+    let face = wide_utf16("Segoe UI");
+    unsafe {
+        CreateFontW(
+            -scaled(size, dpi),
+            0,
+            0,
+            0,
+            if bold { 600 } else { 400 },
+            0,
+            0,
+            0,
+            windows_sys::Win32::Graphics::Gdi::DEFAULT_CHARSET as u32,
+            OUT_DEFAULT_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32,
+            CLEARTYPE_QUALITY as u32,
+            windows_sys::Win32::Graphics::Gdi::FF_DONTCARE as u32,
+            face.as_ptr(),
+        )
+    }
+}
+
+fn wide(bytes: &[u16]) -> Vec<u16> {
+    bytes.to_vec()
+}
+fn wide_utf16(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+fn low_i32(value: LPARAM) -> i32 {
+    (value as u16) as i16 as i32
+}
+fn high_i32(value: LPARAM) -> i32 {
+    ((value >> 16) as u16) as i16 as i32
+}
+fn aux_index(kind: AuxKind) -> usize {
+    match kind {
+        AuxKind::Schedule => 0,
+        AuxKind::Collections => 1,
+        AuxKind::Sources => 2,
+        AuxKind::Builder => 3,
+        AuxKind::Filters => 4,
+    }
+}
+fn aux_kind(index: usize) -> AuxKind {
+    match index {
+        0 => AuxKind::Schedule,
+        1 => AuxKind::Collections,
+        2 => AuxKind::Sources,
+        3 => AuxKind::Builder,
+        _ => AuxKind::Filters,
+    }
+}
+
+fn set_aux_items(state: &mut AuxState, outcome: &AuxOutcome) {
+    unsafe { Win::SendMessageW(state.list, LB_RESETCONTENT, 0, 0) };
+    let items = match outcome {
+        AuxOutcome::Schedule(items) => items.clone(),
+        AuxOutcome::Collections(items) => items.clone(),
+        AuxOutcome::Sources(items) => {
+            let mut rows = vec!["全部来源".to_owned()];
+            rows.extend(items.iter().map(|(id, path, enabled)| {
+                format!("#{id} {} · {path}", if *enabled { "启用" } else { "停用" })
+            }));
+            rows
+        }
+        AuxOutcome::Builder(items) => items.clone(),
+        AuxOutcome::Error(message) => vec![message.clone()],
+    };
+    for item in items.iter().take(1000) {
+        let wide = wide_utf16(item);
+        unsafe { Win::SendMessageW(state.list, LB_ADDSTRING, 0, wide.as_ptr() as LPARAM) };
+    }
+}
+
+fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String) {
+    let mut connection = None;
+    while let Ok(job) = receiver.recv() {
+        match job {
+            WorkerJob::Exit => break,
+            WorkerJob::Search {
+                query,
+                generation,
+                filters,
+            } => {
+                if connection.is_none() {
+                    connection = ps_ipc::Connection::connect(&endpoint).ok();
+                }
+                let Some(conn) = connection.as_mut() else {
+                    post_search_error(target, generation, "后台搜索连接不可用");
+                    continue;
+                };
+                let request = Request::SearchFilteredOptions {
+                    query,
+                    top_k: TOP_K,
+                    filters,
+                    options: SearchOptions::default(),
+                };
+                match conn.request(request) {
+                    Ok(Response::SearchPageFound {
+                        hits,
+                        evidence,
+                        next_cursor,
+                        ..
+                    }) => {
+                        post_search_batch(
+                            target,
+                            generation,
+                            hits,
+                            evidence,
+                            next_cursor.is_none(),
+                        );
+                    }
+                    Ok(Response::Error { message }) => {
+                        post_search_error(target, generation, format!("后台错误：{message}"));
+                    }
+                    Ok(_) => {
+                        post_search_error(target, generation, "后台返回了不支持的搜索响应");
+                    }
+                    Err(error) => {
+                        connection = None;
+                        post_search_error(
+                            target,
+                            generation,
+                            format!("后台搜索连接不可用（{error}）"),
+                        );
+                    }
+                }
+            }
+            WorkerJob::Aux(kind) => {
+                let outcome = if kind == AuxKind::Filters {
+                    AuxOutcome::Builder(vec![
+                        "重复文件".to_owned(),
+                        "有笔记".to_owned(),
+                        "在任意收藏中".to_owned(),
+                        "有 OCR".to_owned(),
+                        "有 ASR".to_owned(),
+                        "有图像语义".to_owned(),
+                    ])
+                } else {
+                    if connection.is_none() {
+                        connection = ps_ipc::Connection::connect(&endpoint).ok();
+                    }
+                    match connection.as_mut() {
+                        None => AuxOutcome::Error("后台连接不可用".to_owned()),
+                        Some(connection) => {
+                            let request = match kind {
+                                AuxKind::Schedule => Request::ListSchedule,
+                                AuxKind::Collections => Request::ListCollections,
+                                AuxKind::Sources => Request::ListRoots,
+                                AuxKind::Builder => Request::ListSmartCollections,
+                                _ => unreachable!("non-filter aux kinds are handled above"),
+                            };
+                            match connection.request(request) {
+                                Ok(Response::ScheduleList { entries }) => AuxOutcome::Schedule(
+                                    entries
+                                        .into_iter()
+                                        .map(|entry| format!("{} · {}", entry.title, entry.note))
+                                        .collect(),
+                                ),
+                                Ok(Response::CollectionList { collections }) => {
+                                    AuxOutcome::Collections(
+                                        collections
+                                            .into_iter()
+                                            .map(|collection| {
+                                                format!(
+                                                    "{}（{}）",
+                                                    collection.title, collection.member_count
+                                                )
+                                            })
+                                            .collect(),
+                                    )
+                                }
+                                Ok(Response::RootList { roots }) => AuxOutcome::Sources(
+                                    roots
+                                        .into_iter()
+                                        .map(|root| (root.id, root.path, root.enabled))
+                                        .collect(),
+                                ),
+                                Ok(Response::SmartCollectionList { collections }) => {
+                                    AuxOutcome::Builder(
+                                        collections
+                                            .into_iter()
+                                            .map(|collection| {
+                                                format!(
+                                                    "{} · {}",
+                                                    collection.title, collection.query
+                                                )
+                                            })
+                                            .collect(),
+                                    )
+                                }
+                                Ok(_) | Err(_) => AuxOutcome::Error("暂无数据".to_owned()),
+                            }
+                        }
+                    }
+                };
+                post_aux(target, outcome);
+            }
+        }
+    }
+}
+fn post_search_batch(
+    target: UiTarget,
+    generation: u64,
+    hits: Vec<SearchHit>,
+    evidence: Vec<Option<MatchEvidence>>,
+    terminal: bool,
+) {
+    post_event(
+        target,
+        UiEvent::Search(SearchOutcome::Batch {
+            generation,
+            hits,
+            evidence,
+            terminal,
+        }),
+    );
+}
+fn post_search_error<S: Into<String>>(target: UiTarget, generation: u64, message: S) {
+    post_event(
+        target,
+        UiEvent::Search(SearchOutcome::Error {
+            generation,
+            message: message.into(),
+        }),
+    );
+}
+fn post_aux(target: UiTarget, outcome: AuxOutcome) {
+    post_event(target, UiEvent::Aux(outcome));
+}
+fn post_event(target: UiTarget, event: UiEvent) {
+    let payload = Box::into_raw(Box::new(event));
+    unsafe {
+        if PostMessageW(target.0, APP_EVENT, 0, payload as LPARAM) == 0 {
+            drop(Box::from_raw(payload));
+        }
+    };
+}
+
+unsafe fn read_edit_text(edit: HWND) -> String {
+    let length = GetWindowTextLengthW(edit);
+    if length <= 0 {
+        return String::new();
+    }
+    let mut buffer = vec![0u16; usize::try_from(length + 1).unwrap_or(4096)];
+    let copied = GetWindowTextW(edit, buffer.as_mut_ptr(), buffer.len() as i32);
+    buffer.truncate(usize::try_from(copied.max(0)).unwrap_or(0));
+    String::from_utf16_lossy(&buffer)
+}
+
+fn show_action_menu(hwnd: HWND, state: &mut AppState) {
+    let Some(hit) = state.state.hits.get(state.state.selected).cloned() else {
+        return;
+    };
+    let menu = unsafe { Win::CreatePopupMenu() };
+    if menu.is_null() {
+        return;
+    }
+    let items = [
+        (MENU_OPEN, "打开文件"),
+        (MENU_REVEAL, "在文件管理器中显示"),
+        (MENU_NATIVE, "系统右键菜单"),
+        (MENU_TERMINAL, "在此处打开终端"),
+    ];
+    for (id, text) in items {
+        let wide = wide_utf16(text);
+        unsafe { Win::AppendMenuW(menu, Win::MF_STRING, id, wide.as_ptr()) };
+    }
+    let mut cursor = POINT { x: 0, y: 0 };
+    unsafe { Win::GetCursorPos(&mut cursor) };
+    let command = unsafe {
+        TrackPopupMenuEx(
+            menu,
+            Win::TPM_RETURNCMD | Win::TPM_RIGHTBUTTON,
+            cursor.x,
+            cursor.y,
+            hwnd,
+            std::ptr::null(),
+        )
+    };
+    unsafe { Win::DestroyMenu(menu) };
+    let path = PathBuf::from(&hit.path);
+    let result = match command as usize {
+        MENU_OPEN => shell_open(&path),
+        MENU_REVEAL => reveal_in_explorer(&path),
+        MENU_NATIVE => native_context_menu(&path),
+        MENU_TERMINAL => open_terminal_here(&path),
+        _ => return,
+    };
+    if let Err(error) = result {
+        state.state.status = format!("操作失败：{error}");
+        unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+    }
+}
+
+fn wide_path(path: &Path) -> Vec<u16> {
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+fn shell_open(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err(format!("文件不存在：{}", path.display()));
+    }
+    let wide = wide_path(path);
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            wide.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result as isize <= 32 {
+        Err(format!("ShellExecute 失败（{}）", result as isize))
+    } else {
+        Ok(())
+    }
+}
+
+fn reveal_in_explorer(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err(format!("路径不存在：{}", path.display()));
+    }
+    let params = wide_utf16(&format!("/select,\"{}\"", path.display()));
+    let explorer = wide_utf16("explorer.exe");
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            explorer.as_ptr(),
+            params.as_ptr(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result as isize <= 32 {
+        Err(format!("Explorer 定位失败（{}）", result as isize))
+    } else {
+        Ok(())
+    }
+}
+
+fn open_terminal_here(path: &Path) -> Result<(), String> {
+    let cwd = if path.is_dir() {
+        path
+    } else {
+        path.parent().ok_or("路径没有父目录")?
+    };
+    if !cwd.is_dir() {
+        return Err(format!("目录不存在：{}", cwd.display()));
+    }
+    let shell = std::env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into());
+    std::process::Command::new(shell)
+        .arg("/K")
+        .current_dir(cwd)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("终端启动失败：{error}"))
+}
+
+fn native_context_menu(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err(format!("文件不存在：{}", path.display()));
+    }
+    let guard = win_context_menu::init_com().map_err(|error| error.to_string())?;
+    let items = win_context_menu::ShellItems::from_path(path).map_err(|error| error.to_string())?;
+    let menu = win_context_menu::ContextMenu::new(items).map_err(|error| error.to_string())?;
+    if let Some(selected) = menu.show().map_err(|error| error.to_string())? {
+        selected.execute().map_err(|error| error.to_string())?;
+    }
+    drop(guard);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dpi_scaling_is_rounded_and_bounded() {
+        assert_eq!(scaled(100, 96), 100);
+        assert_eq!(scaled(100, 144), 150);
+        assert_eq!(
+            Metrics::for_dpi(0).window_width,
+            Metrics::for_dpi(96).window_width
+        );
+        assert!(Metrics::for_dpi(192).window_width > Metrics::for_dpi(96).window_width);
+    }
+
+    #[test]
+    fn quick_search_metrics_match_authority_document() {
+        let metrics = Metrics::for_dpi(96);
+        assert!((720..=760).contains(&metrics.window_width));
+        assert!((54..=58).contains(&metrics.box_height));
+        assert!((58..=62).contains(&metrics.row_height));
+    }
+
+    #[test]
+    fn filters_are_bounded_and_labeled() {
+        for filter in FilterKind::ALL {
+            assert!(filter.filters().len() <= 16);
+        }
+        assert_eq!(FilterKind::from_index(5), FilterKind::All);
+        assert_eq!(FilterKind::ALL[3], FilterKind::Videos);
+    }
+
+    #[test]
+    fn long_paths_are_safely_truncated() {
+        assert_eq!(middle_ellipsis("abc", 5), "abc");
+        let long = "a".repeat(64);
+        assert_eq!(middle_ellipsis(&long, 16).chars().count(), 16);
+    }
+
+    #[test]
+    fn wide_strings_are_nul_terminated() {
+        assert!(wide_utf16("ab").ends_with(&[0]));
+        assert!(wide(WINDOW_CLASS).ends_with(&[0]));
+    }
+}
