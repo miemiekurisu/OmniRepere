@@ -1299,6 +1299,24 @@ unsafe fn create_welcome_window(module: HMODULE, main: HWND, tx: SyncSender<Work
         drop(Box::from_raw(state_ptr));
         return std::ptr::null_mut();
     }
+    let dpi = unsafe { (GetDpiForWindow(hwnd) as i32).max(BASE_DPI) };
+    let width = scaled(660, dpi);
+    let height = scaled(580, dpi);
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            width,
+            height,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        DeleteObject((*state_ptr).font);
+        DeleteObject((*state_ptr).title_font);
+        (*state_ptr).font = create_font(dpi, FONT_BODY_DP, false);
+        (*state_ptr).title_font = create_font(dpi, FONT_TITLE_DP, true);
+    }
     let static_style = Win::WS_CHILD | Win::WS_VISIBLE | SS_LEFT;
     let list_style = Win::WS_CHILD
         | Win::WS_VISIBLE
@@ -1790,6 +1808,24 @@ unsafe fn create_settings_window(
         }
         drop(Box::from_raw(state_ptr));
         return std::ptr::null_mut();
+    }
+    let dpi = unsafe { (GetDpiForWindow(hwnd) as i32).max(BASE_DPI) };
+    let width = scaled(680, dpi);
+    let height = scaled(760, dpi);
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            width,
+            height,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        DeleteObject((*state_ptr).font);
+        DeleteObject((*state_ptr).title_font);
+        (*state_ptr).font = create_font(dpi, FONT_BODY_DP, false);
+        (*state_ptr).title_font = create_font(dpi, FONT_TITLE_DP, true);
     }
     (*state_ptr).hwnd = hwnd;
     unsafe { build_settings_controls(module, state_ptr) };
