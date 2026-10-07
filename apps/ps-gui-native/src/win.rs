@@ -1,6 +1,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use std::cell::Cell;
+use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -34,9 +35,9 @@ use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, MOD_ALT, RegisterHotKey, ReleaseCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
-    TrackMouseEvent, UnregisterHotKey, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_MENU, VK_RETURN,
-    VK_RIGHT, VK_UP,
+    GetKeyState, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, RegisterHotKey, ReleaseCapture,
+    SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey, VK_CONTROL, VK_DOWN,
+    VK_ESCAPE, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{
     BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, ILCreateFromPathW, NIF_MESSAGE, NIF_TIP,
@@ -104,6 +105,36 @@ const SETTINGS_ROOT_ADD: i32 = 209;
 const SETTINGS_EXCLUDE_ADD: i32 = 210;
 const SETTINGS_EXCLUDE_REMOVE: i32 = 211;
 const VK_2: u16 = 0x32;
+const SETTINGS_HOTKEY_EDIT: i32 = 213;
+const SETTINGS_HOTKEY_APPLY: i32 = 214;
+const HOTKEY_SPEC_MAX_CHARS: usize = 64;
+const APP_HOTKEY_APPLIED: u32 = Win::WM_APP + 14;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HotkeySpec {
+    vk: u16,
+    modifiers: u32,
+}
+
+impl HotkeySpec {
+    fn display(self) -> String {
+        let mut text = String::new();
+        if self.modifiers & MOD_CONTROL != 0 {
+            text.push_str("ctrl+");
+        }
+        if self.modifiers & MOD_ALT != 0 {
+            text.push_str("alt+");
+        }
+        if self.modifiers & MOD_SHIFT != 0 {
+            text.push_str("shift+");
+        }
+        if self.modifiers & MOD_WIN != 0 {
+            text.push_str("win+");
+        }
+        text.push_str(&hotkey_display_name(self.vk));
+        text
+    }
+}
 
 const COLOR_BACKGROUND: COLORREF = 0x00F7F7F7;
 const COLOR_FIELD: COLORREF = 0x00FFFFFF;
@@ -139,7 +170,7 @@ impl Metrics {
             window_width: scaled(740, dpi),
             box_height,
             tab_height: scaled(36, dpi),
-            row_height: scaled(68, dpi),
+            row_height: scaled(74, dpi),
             footer_height: scaled(36, dpi),
             status_height: scaled(30, dpi),
             edge,
@@ -483,10 +514,10 @@ struct Fonts {
 impl Fonts {
     fn new(dpi: i32) -> Self {
         Self {
-            title: create_font(dpi, 22, true),
-            input: create_font(dpi, 20, false),
-            body: create_font(dpi, 20, false),
-            small: create_font(dpi, 18, false),
+            title: create_font(dpi, 25, true),
+            input: create_font(dpi, 24, false),
+            body: create_font(dpi, 21, false),
+            small: create_font(dpi, 20, false),
         }
     }
 
@@ -536,6 +567,8 @@ struct AppState {
     extra_filters: Vec<SearchFilter>,
     selected_root: Option<i64>,
     source_root_ids: Vec<i64>,
+    hotkey: HotkeySpec,
+    gui_settings_path: PathBuf,
     height_animation: Option<HeightAnimation>,
 }
 
@@ -556,6 +589,7 @@ struct AuxState {
 
 struct SettingsState {
     hwnd: HWND,
+    main: HWND,
     tx: SyncSender<WorkerJob>,
     title: HWND,
     roots_label: HWND,
@@ -564,9 +598,13 @@ struct SettingsState {
     excludes_list: HWND,
     root_edit: HWND,
     exclude_edit: HWND,
+    hotkey_label: HWND,
+    hotkey_edit: HWND,
     status: HWND,
     roots: Vec<RootInfo>,
     excludes: Vec<String>,
+    hotkey: HotkeySpec,
+    settings_path: PathBuf,
     font: HFONT,
     title_font: HFONT,
     background: HBRUSH,
@@ -577,12 +615,20 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-    let endpoint = Config::load(config_path.as_deref())
-        .map(|config| config.ipc.endpoint_name)
-        .unwrap_or_else(|_| ps_config::DEFAULT_ENDPOINT_NAME.to_owned());
+    let config = Config::load(config_path.as_deref()).unwrap_or_default();
+    let endpoint = config.ipc.endpoint_name.clone();
+    let hotkey = load_hotkey(&gui_settings_path(&config.data.data_dir));
     let (job_tx, job_rx) = sync_channel::<WorkerJob>(8);
     let module: HMODULE = unsafe { GetModuleHandleW(std::ptr::null()) };
-    let hwnd = unsafe { create_main_window(module, job_tx.clone()) };
+    let gui_settings_path_value = gui_settings_path(&config.data.data_dir);
+    let hwnd = unsafe {
+        create_main_window(
+            module,
+            job_tx.clone(),
+            hotkey,
+            gui_settings_path_value.clone(),
+        )
+    };
     if hwnd.is_null() {
         eprintln!("unable to create Quick Search window");
         return;
@@ -590,7 +636,7 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
     install_tray_icon(hwnd);
     let target = UiTarget(hwnd);
     std::thread::spawn(move || ipc_worker(job_rx, target, endpoint));
-    register_hotkey(hwnd);
+    register_hotkey(hwnd, hotkey);
     let mut message = Win::MSG {
         hwnd: std::ptr::null_mut(),
         message: 0,
@@ -683,13 +729,161 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     unsafe { Win::DestroyMenu(menu) };
 }
 
-fn register_hotkey(hwnd: HWND) {
-    unsafe {
-        RegisterHotKey(hwnd, HOTKEY_ID, MOD_ALT, u32::from(VK_2));
+fn register_hotkey(hwnd: HWND, hotkey: HotkeySpec) -> bool {
+    unsafe { RegisterHotKey(hwnd, HOTKEY_ID, hotkey.modifiers, u32::from(hotkey.vk)) != 0 }
+}
+
+fn apply_hotkey(hwnd: HWND, next: HotkeySpec, current: HotkeySpec) -> bool {
+    unsafe { UnregisterHotKey(hwnd, HOTKEY_ID) };
+    if register_hotkey(hwnd, next) {
+        return true;
+    }
+    register_hotkey(hwnd, current);
+    false
+}
+
+fn parse_hotkey(raw: &str) -> Result<HotkeySpec, &'static str> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("快捷键不能为空");
+    }
+    if raw.chars().count() > HOTKEY_SPEC_MAX_CHARS {
+        return Err("快捷键过长");
+    }
+    let parts: Vec<&str> = raw.split('+').map(str::trim).collect();
+    if parts.iter().any(|part| part.is_empty()) {
+        return Err("快捷键格式无效");
+    }
+    let (modifier_parts, key_part) = parts.split_at(parts.len() - 1);
+    let mut modifiers = 0_u32;
+    for part in modifier_parts {
+        let bit = match part.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => MOD_CONTROL,
+            "alt" => MOD_ALT,
+            "shift" => MOD_SHIFT,
+            "win" => MOD_WIN,
+            _ => return Err("快捷键修饰键无效"),
+        };
+        if modifiers & bit != 0 {
+            return Err("快捷键修饰键重复");
+        }
+        modifiers |= bit;
+    }
+    if modifiers == 0 {
+        return Err("快捷键必须包含 Ctrl、Alt、Shift 或 Win");
+    }
+    let vk = hotkey_virtual_key(&key_part[0].to_ascii_lowercase()).ok_or("快捷键主键无效")?;
+    Ok(HotkeySpec { vk, modifiers })
+}
+
+fn hotkey_virtual_key(name: &str) -> Option<u16> {
+    let mapped = match name {
+        "space" => 0x20,
+        "backspace" => 0x08,
+        "tab" => 0x09,
+        "enter" => 0x0D,
+        "pageup" => 0x21,
+        "pagedown" => 0x22,
+        "end" => 0x23,
+        "home" => 0x24,
+        "left" => 0x25,
+        "up" => 0x26,
+        "right" => 0x27,
+        "down" => 0x28,
+        "delete" => 0x2E,
+        _ => {
+            let bytes = name.as_bytes();
+            if bytes.len() == 1 {
+                let byte = bytes[0].to_ascii_uppercase();
+                if byte.is_ascii_alphanumeric() {
+                    u16::from(byte)
+                } else {
+                    return None;
+                }
+            } else if name.len() >= 2
+                && name.starts_with('f')
+                && name[1..]
+                    .parse::<u8>()
+                    .is_ok_and(|number| (1..=24).contains(&number))
+            {
+                0x70 + u16::from(name[1..].parse::<u8>().unwrap_or(0) - 1)
+            } else {
+                return None;
+            }
+        }
+    };
+    Some(mapped)
+}
+
+fn hotkey_display_name(vk: u16) -> String {
+    match vk {
+        0x08 => "backspace".to_owned(),
+        0x09 => "tab".to_owned(),
+        0x0D => "enter".to_owned(),
+        0x20 => "space".to_owned(),
+        0x21 => "pageup".to_owned(),
+        0x22 => "pagedown".to_owned(),
+        0x23 => "end".to_owned(),
+        0x24 => "home".to_owned(),
+        0x25..=0x28 => [
+            "left", "up", "right", "down", "left", "up", "right", "down", "left", "up", "right",
+            "down", "left", "up", "right", "down",
+        ][(vk - 0x25) as usize]
+            .to_owned(),
+        0x2E => "delete".to_owned(),
+        0x30..=0x39 => char::from_u32(u32::from(vk)).unwrap_or('?').to_string(),
+        0x41..=0x5A => char::from_u32(u32::from(vk))
+            .unwrap_or('?')
+            .to_string()
+            .to_lowercase(),
+        0x70..=0x87 => format!("f{}", vk - 0x70 + 1),
+        _ => format!("0x{vk:02X}"),
     }
 }
 
-unsafe fn create_main_window(module: HMODULE, tx: SyncSender<WorkerJob>) -> HWND {
+fn gui_settings_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("gui.toml")
+}
+
+fn load_hotkey(path: &Path) -> HotkeySpec {
+    parse_hotkey(
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| toml::from_str::<toml::Table>(&raw).ok())
+            .and_then(|table| table.get("hotkey")?.as_str().map(str::to_owned))
+            .as_deref()
+            .unwrap_or("alt+2"),
+    )
+    .unwrap_or(HotkeySpec {
+        vk: VK_2,
+        modifiers: MOD_ALT,
+    })
+}
+
+fn save_hotkey(path: &Path, hotkey: HotkeySpec) -> Result<(), &'static str> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|_| "无法创建设置目录")?;
+    }
+    let mut table = toml::Table::new();
+    table.insert("hotkey".to_owned(), toml::Value::String(hotkey.display()));
+    let raw = toml::to_string(&table).map_err(|_| "无法序列化快捷键设置")?;
+    let temporary = path.with_extension("toml.tmp");
+    {
+        let mut file = std::fs::File::create(&temporary).map_err(|_| "无法写入快捷键设置")?;
+        file.write_all(raw.as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|_| "无法写入快捷键设置")?;
+    }
+    std::fs::rename(&temporary, path).map_err(|_| "无法提交快捷键设置")?;
+    Ok(())
+}
+
+unsafe fn create_main_window(
+    module: HMODULE,
+    tx: SyncSender<WorkerJob>,
+    hotkey: HotkeySpec,
+    gui_settings_path: PathBuf,
+) -> HWND {
     let class_name = wide(WINDOW_CLASS);
     let class = WNDCLASSEXW {
         cbSize: u32::try_from(std::mem::size_of::<WNDCLASSEXW>()).unwrap_or(u32::MAX),
@@ -742,6 +936,8 @@ unsafe fn create_main_window(module: HMODULE, tx: SyncSender<WorkerJob>) -> HWND
         extra_filters: Vec::new(),
         selected_root: None,
         source_root_ids: Vec::new(),
+        hotkey,
+        gui_settings_path,
         height_animation: None,
     });
     let state_ptr = Box::into_raw(state);
@@ -801,7 +997,15 @@ unsafe fn create_main_window(module: HMODULE, tx: SyncSender<WorkerJob>) -> HWND
 unsafe fn show_settings(state: &mut AppState) {
     if state.settings.is_null() {
         let module = unsafe { GetModuleHandleW(std::ptr::null()) };
-        state.settings = unsafe { create_settings_window(module, state.hwnd, state.tx.clone()) };
+        state.settings = unsafe {
+            create_settings_window(
+                module,
+                state.hwnd,
+                state.tx.clone(),
+                state.hotkey,
+                state.gui_settings_path.clone(),
+            )
+        };
     }
     if state.settings.is_null() {
         state.state.status = "设置窗口创建失败".to_owned();
@@ -858,7 +1062,7 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
     if hwnd.is_null() {
         return std::ptr::null_mut();
     }
-    let font = create_font(dpi, 18, false);
+    let font = create_font(dpi, 20, false);
     let list_class = wide_utf16("LISTBOX");
     let list = CreateWindowExW(
         0,
@@ -892,7 +1096,13 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
     hwnd
 }
 
-unsafe fn create_settings_window(module: HMODULE, _main: HWND, tx: SyncSender<WorkerJob>) -> HWND {
+unsafe fn create_settings_window(
+    module: HMODULE,
+    main: HWND,
+    tx: SyncSender<WorkerJob>,
+    hotkey: HotkeySpec,
+    settings_path: PathBuf,
+) -> HWND {
     let class_name = wide(SETTINGS_CLASS);
     let class = WNDCLASSEXW {
         cbSize: u32::try_from(std::mem::size_of::<WNDCLASSEXW>()).unwrap_or(u32::MAX),
@@ -912,8 +1122,8 @@ unsafe fn create_settings_window(module: HMODULE, _main: HWND, tx: SyncSender<Wo
         return std::ptr::null_mut();
     }
     let dpi = BASE_DPI;
-    let font = create_font(dpi, 18, false);
-    let title_font = create_font(dpi, 22, true);
+    let font = create_font(dpi, 20, false);
+    let title_font = create_font(dpi, 26, true);
     let background = CreateSolidBrush(COLOR_BACKGROUND);
     if font.is_null() || title_font.is_null() || background.is_null() {
         DeleteObject(font);
@@ -923,6 +1133,7 @@ unsafe fn create_settings_window(module: HMODULE, _main: HWND, tx: SyncSender<Wo
     }
     let state = Box::new(SettingsState {
         hwnd: std::ptr::null_mut(),
+        main,
         tx,
         title: std::ptr::null_mut(),
         roots_label: std::ptr::null_mut(),
@@ -931,9 +1142,13 @@ unsafe fn create_settings_window(module: HMODULE, _main: HWND, tx: SyncSender<Wo
         excludes_list: std::ptr::null_mut(),
         root_edit: std::ptr::null_mut(),
         exclude_edit: std::ptr::null_mut(),
+        hotkey_label: std::ptr::null_mut(),
+        hotkey_edit: std::ptr::null_mut(),
         status: std::ptr::null_mut(),
         roots: Vec::new(),
         excludes: Vec::new(),
+        hotkey,
+        settings_path,
         font,
         title_font,
         background,
@@ -941,7 +1156,7 @@ unsafe fn create_settings_window(module: HMODULE, _main: HWND, tx: SyncSender<Wo
     let state_ptr = Box::into_raw(state);
     let title = wide_utf16("设置");
     let width = scaled(680, dpi);
-    let height = scaled(620, dpi);
+    let height = scaled(700, dpi);
     let hwnd = CreateWindowExW(
         Win::WS_EX_APPWINDOW,
         class_name.as_ptr(),
@@ -1029,6 +1244,28 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             state.font,
         )
     };
+    state.hotkey_label = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "STATIC",
+            "?????",
+            static_style,
+            0,
+            state.font,
+        )
+    };
+    state.hotkey_edit = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "EDIT",
+            &state.hotkey.display(),
+            edit_style,
+            SETTINGS_HOTKEY_EDIT,
+            state.font,
+        )
+    };
     state.status = unsafe {
         create_settings_control(
             module,
@@ -1082,6 +1319,7 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
         (SETTINGS_ROOT_ADD, "添加"),
         (SETTINGS_EXCLUDE_ADD, "添加"),
         (SETTINGS_EXCLUDE_REMOVE, "移除选中"),
+        (SETTINGS_HOTKEY_APPLY, "应用"),
     ];
     for (id, text) in buttons {
         unsafe {
@@ -1259,6 +1497,29 @@ unsafe fn layout_settings(state_ptr: *mut SettingsState) {
             scaled(102, dpi),
             control_height,
         );
+        let hotkey_label_top = exclude_edit_top + control_height + scaled(16, dpi);
+        move_settings_control(
+            state.hotkey_label,
+            margin,
+            hotkey_label_top,
+            content_width,
+            scaled(24, dpi),
+        );
+        let hotkey_edit_top = hotkey_label_top + scaled(28, dpi);
+        move_settings_control(
+            state.hotkey_edit,
+            margin,
+            hotkey_edit_top,
+            content_width - scaled(112, dpi),
+            control_height,
+        );
+        move_settings_control(
+            Win::GetDlgItem(state.hwnd, SETTINGS_HOTKEY_APPLY),
+            width - margin - scaled(104, dpi),
+            hotkey_edit_top,
+            scaled(104, dpi),
+            control_height,
+        );
         move_settings_control(
             state.status,
             margin,
@@ -1306,8 +1567,8 @@ unsafe extern "system" fn settings_window_proc(
             let dpi = unsafe { GetDpiForWindow(hwnd) as i32 }.max(BASE_DPI);
             unsafe { DeleteObject(state.font) };
             unsafe { DeleteObject(state.title_font) };
-            state.font = create_font(dpi, 18, false);
-            state.title_font = create_font(dpi, 22, true);
+            state.font = create_font(dpi, 20, false);
+            state.title_font = create_font(dpi, 26, true);
             unsafe { set_settings_font(state_ptr) };
             unsafe { layout_settings(state_ptr) };
             0
@@ -1357,10 +1618,12 @@ unsafe fn set_settings_font(state_ptr: *mut SettingsState) {
         state.excludes_list,
         state.root_edit,
         state.exclude_edit,
+        state.hotkey_edit,
         state.status,
         state.title,
         state.roots_label,
         state.excludes_label,
+        state.hotkey_label,
     ] {
         unsafe { Win::SendMessageW(hwnd, Win::WM_SETFONT, state.font as WPARAM, 1) };
     }
@@ -1374,6 +1637,7 @@ unsafe fn set_settings_font(state_ptr: *mut SettingsState) {
         SETTINGS_ROOT_ADD,
         SETTINGS_EXCLUDE_ADD,
         SETTINGS_EXCLUDE_REMOVE,
+        SETTINGS_HOTKEY_APPLY,
     ] {
         let hwnd = unsafe { Win::GetDlgItem(state.hwnd, id) };
         unsafe { Win::SendMessageW(hwnd, Win::WM_SETFONT, state.font as WPARAM, 1) };
@@ -1617,6 +1881,43 @@ unsafe fn handle_settings_command(
                     set_settings_status(state, "正在移除排除规则…");
                 }
             }
+            SETTINGS_HOTKEY_APPLY => {
+                let value = unsafe { read_edit_text(state.hotkey_edit) };
+                match parse_hotkey(&value) {
+                    Ok(next) => {
+                        let current = state.hotkey;
+                        if apply_hotkey(state.main, next, current) {
+                            match save_hotkey(&state.settings_path, next) {
+                                Ok(()) => {
+                                    state.hotkey = next;
+                                    let text = wide_utf16(&next.display());
+                                    unsafe {
+                                        Win::SetWindowTextW(state.hotkey_edit, text.as_ptr())
+                                    };
+                                    set_settings_status(state, "快捷键已更新");
+                                    unsafe {
+                                        PostMessageW(
+                                            state.main,
+                                            APP_HOTKEY_APPLIED,
+                                            usize::from(next.vk),
+                                            next.modifiers as LPARAM,
+                                        )
+                                    };
+                                }
+                                Err(error) => {
+                                    apply_hotkey(state.main, current, next);
+                                    state.hotkey = current;
+                                    set_settings_status(state, error);
+                                }
+                            }
+                        } else {
+                            state.hotkey = current;
+                            set_settings_status(state, "快捷键注册失败，可能已被其他程序占用");
+                        }
+                    }
+                    Err(error) => set_settings_status(state, error),
+                }
+            }
             _ => {}
         }
     }
@@ -1857,6 +2158,13 @@ unsafe extern "system" fn main_window_proc(
         }
         Win::WM_HOTKEY if wparam == HOTKEY_ID as usize => {
             toggle_main_window(state);
+            0
+        }
+        APP_HOTKEY_APPLIED => {
+            state.hotkey = HotkeySpec {
+                vk: wparam as u16,
+                modifiers: lparam as u32,
+            };
             0
         }
         APP_EVENT => {
@@ -2865,9 +3173,9 @@ unsafe fn draw_result_row(hdc: HDC, state: &mut AppState, index: usize, rect: RE
     let evidence = state.state.evidence.get(index).cloned().flatten();
     let title_rect = RECT {
         left: text_left,
-        top: rect.top + scaled(8, state.dpi),
+        top: rect.top + scaled(4, state.dpi),
         right: rect.right - scaled(52, state.dpi),
-        bottom: rect.top + scaled(30, state.dpi),
+        bottom: rect.top + scaled(31, state.dpi),
     };
     unsafe { draw_text(hdc, &hit.name, title_rect, COLOR_TEXT, state.fonts.title) };
     if let Some(evidence) = evidence {
@@ -2882,18 +3190,18 @@ unsafe fn draw_result_row(hdc: HDC, state: &mut AppState, index: usize, rect: RE
         };
         let evidence_rect = RECT {
             left: text_left,
-            top: rect.top + scaled(32, state.dpi),
+            top: rect.top + scaled(33, state.dpi),
             right: rect.right - scaled(16, state.dpi),
-            bottom: rect.top + scaled(50, state.dpi),
+            bottom: rect.top + scaled(53, state.dpi),
         };
         unsafe { draw_text(hdc, &text, evidence_rect, COLOR_MUTED, state.fonts.body) };
     }
     let path = middle_ellipsis(&hit.path, 78);
     let meta_rect = RECT {
         left: text_left,
-        top: rect.top + scaled(52, state.dpi),
+        top: rect.top + scaled(54, state.dpi),
         right: rect.right - scaled(16, state.dpi),
-        bottom: rect.top + scaled(68, state.dpi),
+        bottom: rect.top + scaled(71, state.dpi),
     };
     unsafe { draw_text(hdc, &path, meta_rect, COLOR_MUTED, state.fonts.small) };
     if hit.duplicates > 0 {
@@ -3146,7 +3454,7 @@ unsafe fn draw_text(hdc: HDC, text: &str, rect: RECT, color: COLORREF, font: HFO
             wide.as_ptr(),
             wide.len() as i32,
             &mut rect,
-            DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+            DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
         )
     };
     unsafe { SelectObject(hdc, old_font) };
@@ -3706,6 +4014,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hotkey_parser_rejects_invalid_specs() {
+        for raw in ["", "   ", "2", "alt+", "alt++2", "alt+menu+2", "alt+nokey"] {
+            assert!(parse_hotkey(raw).is_err(), "{raw} should be invalid");
+        }
+        assert!(parse_hotkey(&format!("alt+{}", "a".repeat(65))).is_err());
+    }
+
+    #[test]
+    fn hotkey_parser_accepts_supported_specs() {
+        assert_eq!(
+            parse_hotkey(" alt + 2 ").unwrap(),
+            HotkeySpec {
+                vk: 0x32,
+                modifiers: MOD_ALT
+            }
+        );
+        assert_eq!(
+            parse_hotkey("ctrl+alt+f24").unwrap(),
+            HotkeySpec {
+                vk: 0x87,
+                modifiers: MOD_CONTROL | MOD_ALT
+            }
+        );
+        assert_eq!(
+            parse_hotkey("win+left").unwrap(),
+            HotkeySpec {
+                vk: 0x25,
+                modifiers: MOD_WIN
+            }
+        );
+    }
+
+    #[test]
+    fn hotkey_display_round_trips() {
+        for raw in ["alt+2", "ctrl+alt+f24", "win+left", "shift+enter"] {
+            let spec = parse_hotkey(raw).unwrap();
+            assert_eq!(parse_hotkey(&spec.display()).unwrap(), spec);
+        }
+    }
+
+    #[test]
+    fn hotkey_settings_round_trip_to_repo_tmp() {
+        let run_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let directory = PathBuf::from("_tmp/tests/ps-gui-native").join(format!("hotkey-{run_id}"));
+        let path = directory.join("gui.toml");
+        let spec = parse_hotkey("ctrl+alt+f2").unwrap();
+        save_hotkey(&path, spec).unwrap();
+        assert_eq!(load_hotkey(&path), spec);
+    }
+
+    #[test]
     fn dpi_scaling_is_rounded_and_bounded() {
         assert_eq!(scaled(100, 96), 100);
         assert_eq!(scaled(100, 144), 150);
@@ -3721,7 +4083,7 @@ mod tests {
         let metrics = Metrics::for_dpi(96);
         assert!((720..=760).contains(&metrics.window_width));
         assert!((54..=58).contains(&metrics.box_height));
-        assert!((66..=70).contains(&metrics.row_height));
+        assert!((72..=76).contains(&metrics.row_height));
     }
 
     #[test]
