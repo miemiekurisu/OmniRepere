@@ -18,7 +18,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     DT_END_ELLIPSIS, DT_NOPREFIX, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
     GetMonitorInfoW, HBRUSH, HDC, HFONT, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
     MonitorFromPoint, MonitorFromWindow, OUT_DEFAULT_PRECIS, PS_NULL, RoundRect, SRCCOPY,
-    SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
+    ScreenToClient, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{EM_SETSEL, WM_MOUSELEAVE};
@@ -27,7 +27,7 @@ use windows_sys::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, MOD_ALT, RegisterHotKey, ReleaseCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
-    TrackMouseEvent, UnregisterHotKey, VK_DOWN, VK_ESCAPE, VK_MENU, VK_RETURN, VK_UP,
+    TrackMouseEvent, UnregisterHotKey, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_MENU, VK_RETURN, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging as Win;
@@ -52,6 +52,7 @@ const APP_EVENT: u32 = Win::WM_APP + 1;
 const APP_AUX_DATA: u32 = Win::WM_APP + 2;
 const APP_AUX_TOGGLE: u32 = Win::WM_APP + 3;
 const APP_AUX_CLOSED: u32 = Win::WM_APP + 9;
+const APP_FILTER_TAB: u32 = Win::WM_APP + 4;
 const EDIT_ID: isize = 100;
 const LIST_ID: isize = 101;
 const TOP_K: usize = 200;
@@ -509,7 +510,9 @@ unsafe extern "system" fn edit_window_proc(
         match wparam as u16 {
             VK_RETURN => {
                 let parent = Win::GetParent(hwnd);
-                if (GetKeyState(VK_MENU as i32) as u16 & 0x8000) != 0 {
+                if (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 {
+                    PostMessageW(parent, Win::WM_COMMAND, make_wparam(0, 4), 0);
+                } else if (GetKeyState(VK_MENU as i32) as u16 & 0x8000) != 0 {
                     PostMessageW(parent, Win::WM_CONTEXTMENU, 0, 0);
                 } else {
                     PostMessageW(parent, Win::WM_COMMAND, make_wparam(0, 1), 0);
@@ -528,6 +531,17 @@ unsafe extern "system" fn edit_window_proc(
                     make_wparam(0, 3),
                     delta as LPARAM,
                 );
+                return 0;
+            }
+            0x31..=0x35 if (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 => {
+                PostMessageW(Win::GetParent(hwnd), APP_FILTER_TAB, wparam - 0x31, 0);
+                return 0;
+            }
+            0x4C if (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 => {
+                let parent = Win::GetParent(hwnd);
+                SetFocus(hwnd);
+                Win::SendMessageW(hwnd, EM_SETSEL, 0, -1);
+                let _ = parent;
                 return 0;
             }
             _ => {}
@@ -600,6 +614,15 @@ unsafe extern "system" fn main_window_proc(
         }
         Win::WM_COMMAND => handle_command(state, wparam, lparam),
         Win::WM_CONTEXTMENU => {
+            let mut point = POINT { x: 0, y: 0 };
+            if lparam != -1_isize {
+                unsafe { Win::GetCursorPos(&mut point) };
+                unsafe { ScreenToClient(hwnd, &mut point) };
+                update_hover(state, point);
+                if let Some(row) = state.state.hover_row {
+                    state.state.selected = row;
+                }
+            }
             show_action_menu(hwnd, state);
             0
         }
@@ -663,6 +686,11 @@ unsafe extern "system" fn main_window_proc(
             if state.active_aux == Some(aux_kind(wparam)) {
                 state.active_aux = None;
             }
+            0
+        }
+        APP_FILTER_TAB => {
+            state.state.filter = FilterKind::from_index(wparam);
+            submit_search(state);
             0
         }
         Win::WM_DESTROY => {
@@ -799,6 +827,7 @@ fn handle_command(state: &mut AppState, wparam: WPARAM, lparam: LPARAM) -> LRESU
         1 => activate_selection(state),
         2 => (unsafe { ShowWindow(state.hwnd, SW_HIDE) as i32 }) as LRESULT,
         3 => move_selection(state, lparam as i32),
+        4 => reveal_selection(state),
         _ => 0,
     }
 }
@@ -909,6 +938,21 @@ fn activate_selection(state: &mut AppState) -> LRESULT {
         }
     }
     0
+}
+
+fn reveal_selection(state: &mut AppState) -> LRESULT {
+    let Some(hit) = state.state.hits.get(state.state.selected).cloned() else {
+        return 0;
+    };
+    let path = PathBuf::from(&hit.path);
+    match reveal_in_explorer(&path) {
+        Ok(()) => (unsafe { ShowWindow(state.hwnd, SW_HIDE) as i32 }) as LRESULT,
+        Err(error) => {
+            state.state.status = format!("定位失败：{error}");
+            unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
+            0
+        }
+    }
 }
 
 fn move_selection(state: &mut AppState, delta: i32) -> LRESULT {
