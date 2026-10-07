@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ps_config::Config;
 use ps_ipc::{MatchEvidence, Request, Response, SearchFilter, SearchHit, SearchOptions};
@@ -41,9 +41,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GWLP_USERDATA, GWLP_WNDPROC, GetClientRect, GetMessageW, GetWindowLongPtrW,
     GetWindowTextLengthW, GetWindowTextW, IsWindowVisible, KillTimer, LB_ADDSTRING, LB_GETCURSEL,
     LB_RESETCONTENT, LBN_SELCHANGE, LoadCursorW, PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOW,
-    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TrackPopupMenuEx, TranslateMessage, WM_DPICHANGED, WNDCLASSEXW,
-    WNDPROC,
+    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenuEx, TranslateMessage, WM_DPICHANGED,
+    WNDCLASSEXW, WNDPROC,
 };
 
 const WINDOW_CLASS: &[u16] = &[
@@ -54,6 +54,7 @@ const AUX_CLASS: &[u16] = &[
 ];
 const HOTKEY_ID: i32 = 1;
 const SEARCH_TIMER: usize = 2;
+const ANIMATION_TIMER: usize = 3;
 const APP_EVENT: u32 = Win::WM_APP + 1;
 const APP_AUX_DATA: u32 = Win::WM_APP + 2;
 const APP_AUX_TOGGLE: u32 = Win::WM_APP + 3;
@@ -65,6 +66,7 @@ const TOP_K: usize = 200;
 const MAX_VISIBLE_ROWS: usize = 7;
 const BASE_DPI: i32 = 96;
 const DEBOUNCE: Duration = Duration::from_millis(70);
+const HEIGHT_ANIMATION: Duration = Duration::from_millis(120);
 const MENU_OPEN: usize = 1001;
 const MENU_REVEAL: usize = 1002;
 const MENU_NATIVE: usize = 1003;
@@ -384,10 +386,10 @@ struct Fonts {
 impl Fonts {
     fn new(dpi: i32) -> Self {
         Self {
-            title: create_font(dpi, 15, true),
-            input: create_font(dpi, 16, false),
-            body: create_font(dpi, 14, false),
-            small: create_font(dpi, 12, false),
+            title: create_font(dpi, 18, true),
+            input: create_font(dpi, 20, false),
+            body: create_font(dpi, 16, false),
+            small: create_font(dpi, 14, false),
         }
     }
 
@@ -428,6 +430,14 @@ struct AppState {
     extra_filters: Vec<SearchFilter>,
     selected_root: Option<i64>,
     source_root_ids: Vec<i64>,
+    height_animation: Option<HeightAnimation>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HeightAnimation {
+    from: i32,
+    to: i32,
+    started: Instant,
 }
 
 struct AuxState {
@@ -531,6 +541,7 @@ unsafe fn create_main_window(module: HMODULE, tx: SyncSender<WorkerJob>) -> HWND
         extra_filters: Vec::new(),
         selected_root: None,
         source_root_ids: Vec::new(),
+        height_animation: None,
     });
     let state_ptr = Box::into_raw(state);
     let title = wide_utf16("OmniRepere Quick Search");
@@ -784,6 +795,10 @@ unsafe extern "system" fn main_window_proc(
         Win::WM_TIMER if wparam == SEARCH_TIMER => {
             unsafe { KillTimer(hwnd, SEARCH_TIMER) };
             submit_search(state);
+            0
+        }
+        Win::WM_TIMER if wparam == ANIMATION_TIMER => {
+            update_height_animation(state);
             0
         }
         Win::WM_COMMAND => handle_command(state, wparam, lparam),
@@ -1406,7 +1421,7 @@ unsafe fn apply_window_metrics(hwnd: HWND, state_ptr: *mut AppState, dpi: i32, _
         unsafe { Win::SendMessageW(state.edit, Win::WM_SETFONT, state.fonts.input as WPARAM, 1) };
     }
     state.metrics = Metrics::for_dpi(new_dpi);
-    let height = desired_height(state);
+    let target = desired_height(state);
     let mut rect = RECT {
         left: 0,
         top: 0,
@@ -1414,6 +1429,22 @@ unsafe fn apply_window_metrics(hwnd: HWND, state_ptr: *mut AppState, dpi: i32, _
         bottom: 0,
     };
     unsafe { Win::GetWindowRect(hwnd, &mut rect) };
+    let current = rect.bottom - rect.top;
+    if current == target {
+        state.height_animation = None;
+        unsafe { KillTimer(hwnd, ANIMATION_TIMER) };
+    } else {
+        state.height_animation = Some(HeightAnimation {
+            from: current,
+            to: target,
+            started: Instant::now(),
+        });
+        unsafe { SetTimer(hwnd, ANIMATION_TIMER, 16, None) };
+    }
+    let height = state
+        .height_animation
+        .map(|animation| animated_height(&animation, Instant::now()))
+        .unwrap_or(target);
     unsafe {
         SetWindowPos(
             hwnd,
@@ -1442,6 +1473,61 @@ fn desired_height(state: &AppState) -> i32 {
         + rows * metrics.row_height
         + metrics.footer_height
         + metrics.edge
+}
+
+fn animated_height(animation: &HeightAnimation, now: Instant) -> i32 {
+    let progress = if HEIGHT_ANIMATION.is_zero() {
+        1.0
+    } else {
+        (now.saturating_duration_since(animation.started)
+            .as_secs_f64()
+            / HEIGHT_ANIMATION.as_secs_f64())
+        .clamp(0.0, 1.0)
+    };
+    interpolate_height(animation.from, animation.to, ease_out_cubic(progress))
+}
+
+fn ease_out_cubic(progress: f64) -> f64 {
+    let progress = progress.clamp(0.0, 1.0);
+    1.0 - (1.0 - progress).powi(3)
+}
+
+fn interpolate_height(from: i32, to: i32, progress: f64) -> i32 {
+    let offset = ((i64::from(to) - i64::from(from)) as f64 * progress).round() as i64;
+    let next = i64::from(from) + offset;
+    if to >= from {
+        next.clamp(i64::from(from), i64::from(to))
+    } else {
+        next.clamp(i64::from(to), i64::from(from))
+    }
+    .try_into()
+    .unwrap_or(to)
+}
+
+fn update_height_animation(state: &mut AppState) {
+    let Some(animation) = state.height_animation else {
+        return;
+    };
+    let now = Instant::now();
+    let height = animated_height(&animation, now);
+    let finished = now.saturating_duration_since(animation.started) >= HEIGHT_ANIMATION;
+    if finished {
+        state.height_animation = None;
+        unsafe { KillTimer(state.hwnd, ANIMATION_TIMER) };
+    }
+    unsafe {
+        SetWindowPos(
+            state.hwnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            state.metrics.window_width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE,
+        );
+        apply_rounded_corners(state.hwnd, state.metrics.window_width, height, state.dpi);
+        InvalidateRect(state.hwnd, std::ptr::null(), 0);
+    };
 }
 
 fn current_metrics(state: &AppState) -> Metrics {
@@ -1517,7 +1603,7 @@ unsafe fn draw_quick_search(hdc: HDC, state: &mut AppState, client: RECT) {
                 "搜索电脑上的任何内容…",
                 text_rect,
                 COLOR_MUTED,
-                state.fonts.body,
+                state.fonts.input,
             )
         };
     }
@@ -2347,5 +2433,21 @@ mod tests {
     fn wide_strings_are_nul_terminated() {
         assert!(wide_utf16("ab").ends_with(&[0]));
         assert!(wide(WINDOW_CLASS).ends_with(&[0]));
+    }
+
+    #[test]
+    fn height_animation_is_bounded_and_eased() {
+        let now = Instant::now();
+        let animation = HeightAnimation {
+            from: 100,
+            to: 300,
+            started: now - Duration::from_millis(60),
+        };
+        let animated = animated_height(&animation, now);
+        assert!(animated > 100 && animated < 300);
+        assert_eq!(interpolate_height(100, 300, 0.0), 100);
+        assert_eq!(interpolate_height(100, 300, 1.0), 300);
+        assert_eq!(ease_out_cubic(0.25), 0.578125);
+        assert_eq!(interpolate_height(300, 100, ease_out_cubic(0.25)), 184);
     }
 }
