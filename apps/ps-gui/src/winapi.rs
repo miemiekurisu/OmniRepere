@@ -587,7 +587,10 @@ fn run(queries: &[&str], dup_query: &str) {
         return;
     }
     // §6.1/§31.2: the zero-input launcher is the search box itself at 54~58 dp.
-    if !(54..=58).contains(&h) {
+    let scale = dpi as f32 / 96.0;
+    let box_h_min = (54.0 * scale).floor() as i32;
+    let box_h_max = (58.0 * scale).ceil() as i32;
+    if !(box_h_min..=box_h_max).contains(&h) {
         println!("PS_GUI_WINAPI_SMOKE FAIL: zero-input window height {h} not box-only");
         board.record("geom", Outcome::Fail);
         finish(&board);
