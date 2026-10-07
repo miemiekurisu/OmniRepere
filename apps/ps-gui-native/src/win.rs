@@ -120,9 +120,11 @@ const SETTINGS_HOTKEY_RESET: i32 = 214;
 const SETTINGS_DUPLICATE_COMBO: i32 = 215;
 const SETTINGS_FUZZY_CHECK: i32 = 216;
 const SETTINGS_SEMANTIC_CHECK: i32 = 217;
+const SETTINGS_TERMINAL_COMBO: i32 = 218;
 const HOTKEY_SPEC_MAX_CHARS: usize = 64;
 const APP_HOTKEY_APPLIED: u32 = Win::WM_APP + 14;
 const APP_DUPLICATE_HOVER_APPLIED: u32 = Win::WM_APP + 15;
+const APP_TERMINAL_PREFERENCE_APPLIED: u32 = Win::WM_APP + 19;
 const APP_WELCOME_FINISHED: u32 = Win::WM_APP + 16;
 const APP_WELCOME_DATA: u32 = Win::WM_APP + 17;
 const APP_SEARCH_OPTIONS_APPLIED: u32 = Win::WM_APP + 18;
@@ -151,11 +153,52 @@ struct HotkeySpec {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TerminalPreference {
+    SystemDefault,
+    WindowsTerminal,
+}
+
+impl TerminalPreference {
+    const ALL: [TerminalPreference; 2] = [
+        TerminalPreference::SystemDefault,
+        TerminalPreference::WindowsTerminal,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::SystemDefault => "系统默认",
+            Self::WindowsTerminal => "Windows Terminal",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::SystemDefault => "system_default",
+            Self::WindowsTerminal => "windows_terminal",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|preference| preference.key() == value)
+    }
+
+    fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|preference| *preference == self)
+            .unwrap_or(0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct GuiSettings {
     hotkey: HotkeySpec,
     duplicate_hover_ms: u32,
     fuzzy: bool,
     semantic: bool,
+    terminal: TerminalPreference,
 }
 
 impl HotkeySpec {
@@ -552,7 +595,7 @@ enum ShellAction {
     Open,
     Reveal,
     NativeMenu,
-    Terminal,
+    Terminal(TerminalPreference),
 }
 
 #[derive(Debug)]
@@ -662,6 +705,7 @@ struct AppState {
     search_options: SearchOptions,
     hotkey: HotkeySpec,
     duplicate_hover_ms: u32,
+    terminal: TerminalPreference,
     hover_started: Option<Instant>,
     gui_settings_path: PathBuf,
     height_animation: Option<HeightAnimation>,
@@ -698,6 +742,8 @@ struct SettingsState {
     capturing_hotkey: bool,
     duplicate_label: HWND,
     duplicate_combo: HWND,
+    terminal_label: HWND,
+    terminal_combo: HWND,
     search_label: HWND,
     fuzzy_check: HWND,
     semantic_check: HWND,
@@ -708,6 +754,7 @@ struct SettingsState {
     duplicate_hover_ms: u32,
     fuzzy: bool,
     semantic: bool,
+    terminal: TerminalPreference,
     settings_path: PathBuf,
     font: HFONT,
     title_font: HFONT,
@@ -977,6 +1024,7 @@ fn default_gui_settings() -> GuiSettings {
         duplicate_hover_ms: DEFAULT_DUPLICATE_HOVER_MS,
         fuzzy: true,
         semantic: true,
+        terminal: TerminalPreference::SystemDefault,
     }
 }
 
@@ -1005,11 +1053,17 @@ fn load_gui_settings(path: &Path) -> GuiSettings {
         .get("semantic")
         .and_then(toml::Value::as_bool)
         .unwrap_or(default.semantic);
+    let terminal = table
+        .get("terminal")
+        .and_then(toml::Value::as_str)
+        .and_then(TerminalPreference::parse)
+        .unwrap_or(default.terminal);
     GuiSettings {
         hotkey,
         duplicate_hover_ms,
         fuzzy,
         semantic,
+        terminal,
     }
 }
 
@@ -1030,6 +1084,10 @@ fn save_gui_settings(path: &Path, settings: GuiSettings) -> Result<(), &'static 
     table.insert(
         "semantic".to_owned(),
         toml::Value::Boolean(settings.semantic),
+    );
+    table.insert(
+        "terminal".to_owned(),
+        toml::Value::String(settings.terminal.key().to_owned()),
     );
     let raw = toml::to_string(&table).map_err(|_| "无法序列化设置")?;
     let temporary = path.with_extension("toml.tmp");
@@ -1116,6 +1174,7 @@ unsafe fn create_main_window(
         },
         hotkey: settings.hotkey,
         duplicate_hover_ms: settings.duplicate_hover_ms,
+        terminal: settings.terminal,
         hover_started: None,
         gui_settings_path,
         height_animation: None,
@@ -1185,6 +1244,7 @@ unsafe fn show_settings(state: &mut AppState) {
                 GuiSettings {
                     hotkey: state.hotkey,
                     duplicate_hover_ms: state.duplicate_hover_ms,
+                    terminal: state.terminal,
                     fuzzy: state.search_options.fuzzy,
                     semantic: state.search_options.semantic,
                 },
@@ -1817,6 +1877,8 @@ unsafe fn create_settings_window(
         capturing_hotkey: false,
         duplicate_label: std::ptr::null_mut(),
         duplicate_combo: std::ptr::null_mut(),
+        terminal_label: std::ptr::null_mut(),
+        terminal_combo: std::ptr::null_mut(),
         search_label: std::ptr::null_mut(),
         fuzzy_check: std::ptr::null_mut(),
         semantic_check: std::ptr::null_mut(),
@@ -1825,6 +1887,7 @@ unsafe fn create_settings_window(
         excludes: Vec::new(),
         hotkey: settings.hotkey,
         duplicate_hover_ms: settings.duplicate_hover_ms,
+        terminal: settings.terminal,
         fuzzy: settings.fuzzy,
         semantic: settings.semantic,
         settings_path,
@@ -1835,7 +1898,7 @@ unsafe fn create_settings_window(
     let state_ptr = Box::into_raw(state);
     let title = wide_utf16("设置");
     let width = scaled(680, dpi);
-    let height = scaled(880, dpi);
+    let height = scaled(920, dpi);
     let hwnd = CreateWindowExW(
         Win::WS_EX_APPWINDOW,
         class_name.as_ptr(),
@@ -1861,7 +1924,7 @@ unsafe fn create_settings_window(
     }
     let dpi = unsafe { (GetDpiForWindow(hwnd) as i32).max(BASE_DPI) };
     let width = scaled(680, dpi);
-    let height = scaled(880, dpi);
+    let height = scaled(920, dpi);
     unsafe {
         SetWindowPos(
             hwnd,
@@ -2003,6 +2066,48 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
                 state.duplicate_combo,
                 Win::CB_SETCURSEL,
                 duplicate_hover_index(state.duplicate_hover_ms),
+                0,
+            )
+        };
+    }
+    state.terminal_label = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "STATIC",
+            "终端",
+            static_style,
+            0,
+            state.font,
+        )
+    };
+    state.terminal_combo = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "COMBOBOX",
+            "",
+            duplicate_combo_style,
+            SETTINGS_TERMINAL_COMBO,
+            state.font,
+        )
+    };
+    if !state.terminal_combo.is_null() {
+        for preference in TerminalPreference::ALL {
+            unsafe {
+                Win::SendMessageW(
+                    state.terminal_combo,
+                    Win::CB_ADDSTRING,
+                    0,
+                    wide_utf16(preference.label()).as_ptr() as LPARAM,
+                )
+            };
+        }
+        unsafe {
+            Win::SendMessageW(
+                state.terminal_combo,
+                Win::CB_SETCURSEL,
+                state.terminal.index(),
                 0,
             )
         };
@@ -2333,7 +2438,22 @@ unsafe fn layout_settings(state_ptr: *mut SettingsState) {
             scaled(232, dpi),
             control_height,
         );
-        let search_label_top = duplicate_top + control_height + scaled(16, dpi);
+        let terminal_top = duplicate_top + control_height + scaled(16, dpi);
+        move_settings_control(
+            state.terminal_label,
+            margin,
+            terminal_top,
+            content_width - scaled(250, dpi),
+            control_height,
+        );
+        move_settings_control(
+            state.terminal_combo,
+            width - margin - scaled(232, dpi),
+            terminal_top,
+            scaled(232, dpi),
+            control_height,
+        );
+        let search_label_top = terminal_top + control_height + scaled(16, dpi);
         move_settings_control(
             state.search_label,
             margin,
@@ -2465,6 +2585,7 @@ unsafe fn set_settings_font(state_ptr: *mut SettingsState) {
         state.exclude_edit,
         state.hotkey_value,
         state.duplicate_combo,
+        state.terminal_combo,
         state.fuzzy_check,
         state.semantic_check,
         state.status,
@@ -2473,6 +2594,7 @@ unsafe fn set_settings_font(state_ptr: *mut SettingsState) {
         state.excludes_label,
         state.hotkey_label,
         state.duplicate_label,
+        state.terminal_label,
     ] {
         unsafe { Win::SendMessageW(hwnd, Win::WM_SETFONT, state.font as WPARAM, 1) };
     }
@@ -2646,6 +2768,7 @@ unsafe fn handle_settings_command(
         let next = GuiSettings {
             hotkey: state.hotkey,
             duplicate_hover_ms: state.duplicate_hover_ms,
+            terminal: state.terminal,
             fuzzy,
             semantic,
         };
@@ -2691,6 +2814,7 @@ unsafe fn handle_settings_command(
             let next = GuiSettings {
                 hotkey: state.hotkey,
                 duplicate_hover_ms: *value,
+                terminal: state.terminal,
                 fuzzy: state.fuzzy,
                 semantic: state.semantic,
             };
@@ -2711,6 +2835,18 @@ unsafe fn handle_settings_command(
                 };
                 set_settings_status(state, "设置保存失败");
             }
+        }
+        return 0;
+    }
+    if id == SETTINGS_TERMINAL_COMBO
+        && notification == Win::CBN_SELCHANGE as i32
+        && std::ptr::eq(sender, state.terminal_combo)
+    {
+        let selected = unsafe { Win::SendMessageW(state.terminal_combo, Win::CB_GETCURSEL, 0, 0) };
+        if let Some(index) = usize::try_from(selected).ok()
+            && let Some(preference) = TerminalPreference::ALL.get(index)
+        {
+            unsafe { apply_terminal_preference(state, *preference) };
         }
         return 0;
     }
@@ -2860,6 +2996,7 @@ unsafe fn apply_captured_hotkey(state: &mut SettingsState, next: HotkeySpec) -> 
         GuiSettings {
             hotkey: next,
             duplicate_hover_ms: state.duplicate_hover_ms,
+            terminal: state.terminal,
             fuzzy: state.fuzzy,
             semantic: state.semantic,
         },
@@ -2885,6 +3022,38 @@ unsafe fn apply_captured_hotkey(state: &mut SettingsState, next: HotkeySpec) -> 
             set_settings_status(state, error);
             Err(())
         }
+    }
+}
+
+unsafe fn apply_terminal_preference(state: &mut SettingsState, preference: TerminalPreference) {
+    let next = GuiSettings {
+        hotkey: state.hotkey,
+        duplicate_hover_ms: state.duplicate_hover_ms,
+        terminal: preference,
+        fuzzy: state.fuzzy,
+        semantic: state.semantic,
+    };
+    if save_gui_settings(&state.settings_path, next).is_ok() {
+        state.terminal = preference;
+        set_settings_status(state, "终端偏好已更新");
+        unsafe {
+            PostMessageW(
+                state.main,
+                APP_TERMINAL_PREFERENCE_APPLIED,
+                preference.index(),
+                0,
+            )
+        };
+    } else {
+        unsafe {
+            Win::SendMessageW(
+                state.terminal_combo,
+                Win::CB_SETCURSEL,
+                state.terminal.index(),
+                0,
+            )
+        };
+        set_settings_status(state, "设置保存失败");
     }
 }
 
@@ -3147,6 +3316,13 @@ unsafe extern "system" fn main_window_proc(
             state.duplicate_hover_ms = wparam as u32;
             cancel_duplicate_hover(state);
             unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+            0
+        }
+        APP_TERMINAL_PREFERENCE_APPLIED => {
+            state.terminal = TerminalPreference::ALL
+                .get(wparam)
+                .copied()
+                .unwrap_or(TerminalPreference::SystemDefault);
             0
         }
         APP_SEARCH_OPTIONS_APPLIED => {
@@ -4938,7 +5114,7 @@ fn show_action_menu(hwnd: HWND, state: &mut AppState) {
         MENU_OPEN => ShellAction::Open,
         MENU_REVEAL => ShellAction::Reveal,
         MENU_NATIVE => ShellAction::NativeMenu,
-        MENU_TERMINAL => ShellAction::Terminal,
+        MENU_TERMINAL => ShellAction::Terminal(state.terminal),
         _ => return,
     };
     start_shell_action(state, action, path);
@@ -4957,7 +5133,7 @@ fn run_shell_action(action: ShellAction, path: &Path) -> Result<(), String> {
         ShellAction::Open => shell_open(path),
         ShellAction::Reveal => reveal_in_explorer(path),
         ShellAction::NativeMenu => native_context_menu(path),
-        ShellAction::Terminal => open_terminal_here(path),
+        ShellAction::Terminal(preference) => open_terminal_here(path, preference),
     }
 }
 
@@ -5025,7 +5201,7 @@ fn reveal_in_explorer(path: &Path) -> Result<(), String> {
     }
 }
 
-fn open_terminal_here(path: &Path) -> Result<(), String> {
+fn open_terminal_here(path: &Path, preference: TerminalPreference) -> Result<(), String> {
     let cwd = if path.is_dir() {
         path
     } else {
@@ -5034,13 +5210,16 @@ fn open_terminal_here(path: &Path) -> Result<(), String> {
     if !cwd.is_dir() {
         return Err(format!("目录不存在：{}", cwd.display()));
     }
-    if let Some(terminal) = find_windows_terminal() {
-        return std::process::Command::new(terminal)
-            .arg("-d")
-            .arg(cwd)
-            .spawn()
-            .map(|_| ())
-            .map_err(|error| format!("Windows Terminal 启动失败：{error}"));
+    if preference == TerminalPreference::WindowsTerminal {
+        if let Some(terminal) = find_windows_terminal() {
+            return std::process::Command::new(terminal)
+                .arg("-d")
+                .arg(cwd)
+                .spawn()
+                .map(|_| ())
+                .map_err(|error| format!("Windows Terminal 启动失败：{error}"));
+        }
+        return Err("找不到 Windows Terminal".to_owned());
     }
     let shell = std::env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into());
     std::process::Command::new(shell)
@@ -5164,6 +5343,7 @@ mod tests {
         let settings = GuiSettings {
             hotkey: parse_hotkey("ctrl+alt+f2").unwrap(),
             duplicate_hover_ms: 1500,
+            terminal: TerminalPreference::WindowsTerminal,
             fuzzy: false,
             semantic: true,
         };
@@ -5185,10 +5365,25 @@ mod tests {
         }
         std::fs::write(
             &path,
-            "hotkey = \"bad\"\nduplicate_hover_ms = 1200\nfuzzy = 1\nsemantic = \"bad\"\n",
+            "hotkey = \"bad\"\nduplicate_hover_ms = 1200\nterminal = \"bad\"\nfuzzy = 1\nsemantic = \"bad\"\n",
         )
         .unwrap();
         assert_eq!(load_gui_settings(&path), default_gui_settings());
+    }
+
+    #[test]
+    fn terminal_preference_round_trip_and_fallback() {
+        assert_eq!(
+            TerminalPreference::parse("system_default"),
+            Some(TerminalPreference::SystemDefault)
+        );
+        assert_eq!(
+            TerminalPreference::parse("windows_terminal"),
+            Some(TerminalPreference::WindowsTerminal)
+        );
+        assert_eq!(TerminalPreference::parse("invalid"), None);
+        assert_eq!(TerminalPreference::SystemDefault.index(), 0);
+        assert_eq!(TerminalPreference::WindowsTerminal.index(), 1);
     }
 
     #[test]
@@ -5209,7 +5404,7 @@ mod tests {
             ShellAction::Open,
             ShellAction::Reveal,
             ShellAction::NativeMenu,
-            ShellAction::Terminal,
+            ShellAction::Terminal(TerminalPreference::SystemDefault),
         ] {
             assert!(run_shell_action(action, &missing).is_err());
         }
