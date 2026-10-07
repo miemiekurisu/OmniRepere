@@ -115,10 +115,10 @@ impl Metrics {
         Self {
             window_width: scaled(740, dpi),
             box_height,
-            tab_height: scaled(34, dpi),
-            row_height: scaled(60, dpi),
-            footer_height: scaled(34, dpi),
-            status_height: scaled(28, dpi),
+            tab_height: scaled(36, dpi),
+            row_height: scaled(68, dpi),
+            footer_height: scaled(36, dpi),
+            status_height: scaled(30, dpi),
             edge,
             edit_left: edge + scaled(46, dpi),
             edit_right: edge + scaled(12, dpi),
@@ -222,7 +222,7 @@ fn visible_row_extent(state: &AppState, visible_index: usize) -> i32 {
         .get(absolute)
         .map(|hit| expanded_duplicate_rows(hit, expanded) as i32)
         .unwrap_or(0)
-        * scaled(28, state.dpi);
+        * scaled(30, state.dpi);
     state.metrics.row_height + duplicate_height
 }
 
@@ -287,11 +287,11 @@ fn visible_item_at(state: &AppState, client: RECT, point: POINT) -> Option<Visib
         let rows = expanded_duplicate_rows(hit, expanded);
         top += metrics.row_height;
         for sample_index in 0..rows {
-            let bottom = (top + scaled(28, state.dpi)).min(footer_top);
+            let bottom = (top + scaled(30, state.dpi)).min(footer_top);
             if point.y >= top && point.y < bottom {
                 return Some(VisibleItem::Duplicate(absolute, sample_index));
             }
-            top += scaled(28, state.dpi);
+            top += scaled(30, state.dpi);
         }
         if top >= footer_top {
             break;
@@ -447,10 +447,10 @@ struct Fonts {
 impl Fonts {
     fn new(dpi: i32) -> Self {
         Self {
-            title: create_font(dpi, 20, true),
+            title: create_font(dpi, 22, true),
             input: create_font(dpi, 20, false),
-            body: create_font(dpi, 17, false),
-            small: create_font(dpi, 15, false),
+            body: create_font(dpi, 18, false),
+            small: create_font(dpi, 16, false),
         }
     }
 
@@ -778,7 +778,7 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
     if hwnd.is_null() {
         return std::ptr::null_mut();
     }
-    let font = create_font(dpi, 15, false);
+    let font = create_font(dpi, 16, false);
     let list_class = wide_utf16("LISTBOX");
     let list = CreateWindowExW(
         0,
@@ -2041,9 +2041,9 @@ unsafe fn draw_result_row(hdc: HDC, state: &mut AppState, index: usize, rect: RE
     let evidence = state.state.evidence.get(index).cloned().flatten();
     let title_rect = RECT {
         left: text_left,
-        top: rect.top + scaled(7, state.dpi),
+        top: rect.top + scaled(8, state.dpi),
         right: rect.right - scaled(52, state.dpi),
-        bottom: rect.top + scaled(25, state.dpi),
+        bottom: rect.top + scaled(30, state.dpi),
     };
     unsafe { draw_text(hdc, &hit.name, title_rect, COLOR_TEXT, state.fonts.title) };
     if let Some(evidence) = evidence {
@@ -2058,18 +2058,18 @@ unsafe fn draw_result_row(hdc: HDC, state: &mut AppState, index: usize, rect: RE
         };
         let evidence_rect = RECT {
             left: text_left,
-            top: rect.top + scaled(27, state.dpi),
+            top: rect.top + scaled(32, state.dpi),
             right: rect.right - scaled(16, state.dpi),
-            bottom: rect.top + scaled(43, state.dpi),
+            bottom: rect.top + scaled(50, state.dpi),
         };
         unsafe { draw_text(hdc, &text, evidence_rect, COLOR_MUTED, state.fonts.body) };
     }
     let path = middle_ellipsis(&hit.path, 78);
     let meta_rect = RECT {
         left: text_left,
-        top: rect.top + scaled(45, state.dpi),
+        top: rect.top + scaled(52, state.dpi),
         right: rect.right - scaled(16, state.dpi),
-        bottom: rect.top + scaled(59, state.dpi),
+        bottom: rect.top + scaled(68, state.dpi),
     };
     unsafe { draw_text(hdc, &path, meta_rect, COLOR_MUTED, state.fonts.small) };
     if hit.duplicates > 0 {
@@ -2077,7 +2077,7 @@ unsafe fn draw_result_row(hdc: HDC, state: &mut AppState, index: usize, rect: RE
             left: rect.right - scaled(48, state.dpi),
             top: rect.top + scaled(7, state.dpi),
             right: rect.right - scaled(8, state.dpi),
-            bottom: rect.top + scaled(25, state.dpi),
+            bottom: rect.top + scaled(30, state.dpi),
         };
         unsafe {
             draw_text(
@@ -2097,7 +2097,7 @@ unsafe fn draw_result_row(hdc: HDC, state: &mut AppState, index: usize, rect: RE
             if let Some(sample) = state.state.hits[index].duplicate_sample.get(sample_index) {
                 unsafe { draw_duplicate_subrow(hdc, state, index, sample, sample_index, top) };
             }
-            top += scaled(28, state.dpi);
+            top += scaled(30, state.dpi);
         }
     }
 }
@@ -2115,14 +2115,14 @@ unsafe fn draw_duplicate_subrow(
         left: state.metrics.edge + inset,
         top,
         right: state.metrics.window_width - state.metrics.edge - inset,
-        bottom: top + scaled(28, state.dpi),
+        bottom: top + scaled(30, state.dpi),
     };
     let hovered = state.state.hover_item == Some(VisibleItem::Duplicate(row_index, sample_index));
     if hovered {
         unsafe { fill_round_rect(hdc, rect, COLOR_ROW_HOVER, scaled(7, state.dpi)) };
     }
-    let badge_size = scaled(24, state.dpi);
-    let badge_top = top + (scaled(28, state.dpi) - badge_size) / 2;
+    let badge_size = scaled(26, state.dpi);
+    let badge_top = top + (scaled(30, state.dpi) - badge_size) / 2;
     let badge = RECT {
         left: rect.left + scaled(6, state.dpi),
         top: badge_top,
@@ -2135,9 +2135,9 @@ unsafe fn draw_duplicate_subrow(
     }
     let text_rect = RECT {
         left: badge.right + scaled(10, state.dpi),
-        top: top + scaled(3, state.dpi),
+        top: top + scaled(4, state.dpi),
         right: rect.right - scaled(12, state.dpi),
-        bottom: top + scaled(25, state.dpi),
+        bottom: top + scaled(26, state.dpi),
     };
     unsafe { draw_text(hdc, &sample.name, text_rect, COLOR_MUTED, state.fonts.body) };
 }
@@ -2781,7 +2781,7 @@ mod tests {
         let metrics = Metrics::for_dpi(96);
         assert!((720..=760).contains(&metrics.window_width));
         assert!((54..=58).contains(&metrics.box_height));
-        assert!((58..=62).contains(&metrics.row_height));
+        assert!((66..=70).contains(&metrics.row_height));
     }
 
     #[test]
