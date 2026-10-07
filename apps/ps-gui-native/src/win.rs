@@ -543,7 +543,16 @@ enum WorkerJob {
     SettingsRoot(i64, bool),
     SettingsRemoveRoot(i64),
     SettingsControl(IndexAction),
+    Shell(ShellAction, PathBuf),
     Exit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShellAction {
+    Open,
+    Reveal,
+    NativeMenu,
+    Terminal,
 }
 
 #[derive(Debug)]
@@ -581,6 +590,7 @@ enum UiEvent {
     Search(SearchOutcome),
     Aux(AuxOutcome),
     Settings(SettingsOutcome),
+    Shell(ShellAction, Result<(), String>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3434,6 +3444,16 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
                 unsafe { PostMessageW(state.settings, APP_SETTINGS_DATA, 0, payload as LPARAM) };
             }
         }
+        UiEvent::Shell(action, result) => {
+            state.state.status = match &result {
+                Ok(()) => String::new(),
+                Err(error) => format!("操作失败：{error}"),
+            };
+            if result.is_ok() && action == ShellAction::Open {
+                unsafe { ShowWindow(state.hwnd, SW_HIDE) as i32 };
+            }
+            unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
+        }
     }
 }
 
@@ -3487,15 +3507,7 @@ fn activate_selection(state: &mut AppState) -> LRESULT {
         return 0;
     };
     let path = PathBuf::from(&hit.path);
-    match shell_open(&path) {
-        Ok(()) => {
-            unsafe { ShowWindow(state.hwnd, SW_HIDE) as i32 };
-        }
-        Err(error) => {
-            state.state.status = format!("打开失败：{error}");
-            unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
-        }
-    }
+    start_shell_action(state, ShellAction::Open, path);
     0
 }
 
@@ -3507,15 +3519,7 @@ fn activate_duplicate_selection(state: &mut AppState, sample_index: usize) -> LR
         return 0;
     };
     let path = PathBuf::from(&sample.path);
-    match shell_open(&path) {
-        Ok(()) => {
-            unsafe { ShowWindow(state.hwnd, SW_HIDE) as i32 };
-        }
-        Err(error) => {
-            state.state.status = format!("打开失败：{error}");
-            unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
-        }
-    }
+    start_shell_action(state, ShellAction::Open, path);
     0
 }
 
@@ -4772,6 +4776,12 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
                 );
                 post_settings(target, outcome);
             }
+            WorkerJob::Shell(action, path) => {
+                post_event(
+                    target,
+                    UiEvent::Shell(action, run_shell_action(action, &path)),
+                );
+            }
         }
     }
 }
@@ -4924,16 +4934,30 @@ fn show_action_menu(hwnd: HWND, state: &mut AppState) {
     };
     unsafe { Win::DestroyMenu(menu) };
     let path = PathBuf::from(&hit.path);
-    let result = match command as usize {
-        MENU_OPEN => shell_open(&path),
-        MENU_REVEAL => reveal_in_explorer(&path),
-        MENU_NATIVE => native_context_menu(&path, state.hwnd),
-        MENU_TERMINAL => open_terminal_here(&path),
+    let action = match command as usize {
+        MENU_OPEN => ShellAction::Open,
+        MENU_REVEAL => ShellAction::Reveal,
+        MENU_NATIVE => ShellAction::NativeMenu,
+        MENU_TERMINAL => ShellAction::Terminal,
         _ => return,
     };
-    if let Err(error) = result {
-        state.state.status = format!("操作失败：{error}");
-        unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+    start_shell_action(state, action, path);
+}
+
+fn start_shell_action(state: &mut AppState, action: ShellAction, path: PathBuf) {
+    state.state.status = "正在执行文件操作…".to_owned();
+    if state.tx.try_send(WorkerJob::Shell(action, path)).is_err() {
+        state.state.status = "操作队列已满".to_owned();
+    }
+    unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
+}
+
+fn run_shell_action(action: ShellAction, path: &Path) -> Result<(), String> {
+    match action {
+        ShellAction::Open => shell_open(path),
+        ShellAction::Reveal => reveal_in_explorer(path),
+        ShellAction::NativeMenu => native_context_menu(path),
+        ShellAction::Terminal => open_terminal_here(path),
     }
 }
 
@@ -5027,7 +5051,7 @@ fn open_terminal_here(path: &Path) -> Result<(), String> {
         .map_err(|error| format!("终端启动失败：{error}"))
 }
 
-fn native_context_menu(path: &Path, owner: HWND) -> Result<(), String> {
+fn native_context_menu(path: &Path) -> Result<(), String> {
     if !path.exists() {
         return Err(format!("文件不存在：{}", path.display()));
     }
@@ -5035,7 +5059,7 @@ fn native_context_menu(path: &Path, owner: HWND) -> Result<(), String> {
     let items = win_context_menu::ShellItems::from_path(path).map_err(|error| error.to_string())?;
     let menu = win_context_menu::ContextMenu::new(items)
         .map_err(|error| error.to_string())?
-        .owner(owner as isize);
+        .extended(unsafe { (GetKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0 });
     let mut cursor = POINT { x: 0, y: 0 };
     unsafe { Win::GetCursorPos(&mut cursor) };
     if let Some(selected) = menu
@@ -5175,6 +5199,20 @@ mod tests {
         assert_eq!(duplicate_hover_index(1500), 3);
         assert_eq!(duplicate_hover_index(2000), 4);
         assert_eq!(duplicate_hover_index(1200), 4);
+    }
+
+    #[test]
+    fn shell_actions_map_all_logical_slots_and_reject_missing_paths() {
+        let missing =
+            PathBuf::from("_tmp/tests/ps-gui-native/missing-shell-actions/no-such-target");
+        for action in [
+            ShellAction::Open,
+            ShellAction::Reveal,
+            ShellAction::NativeMenu,
+            ShellAction::Terminal,
+        ] {
+            assert!(run_shell_action(action, &missing).is_err());
+        }
     }
 
     #[test]
