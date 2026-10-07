@@ -31,11 +31,13 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
     CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, FillRect, GetDC, HBITMAP, HBRUSH,
-    HDC, ReleaseDC, SRCCOPY, SelectObject,
+    HDC, MONITOR_DEFAULTTONULL, MonitorFromRect, ReleaseDC, SRCCOPY, SelectObject,
 };
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, GWLP_WNDPROC, GetClientRect, GetWindowLongPtrW,
-    SetWindowLongPtrW, WM_NCDESTROY, WM_PAINT, WM_SIZE,
+    SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WM_DPICHANGED, WM_NCDESTROY,
+    WM_PAINT, WM_SIZE,
 };
 
 use crate::raster::{FrameBuffer, write_xrgb_padded};
@@ -617,6 +619,13 @@ unsafe extern "system" fn subclass(
     // that path paints (and therefore locks the registry). The guard must be
     // gone before we forward.
     let old = locked().old_procs.get(&(hwnd as isize)).copied();
+    let suggested_rect = if msg == WM_DPICHANGED && lparam != 0 {
+        // SAFETY: Windows passes `WM_DPICHANGED` a pointer to a caller-owned
+        //        `RECT` that remains valid for this synchronous message.
+        Some(unsafe { *(lparam as *const RECT) })
+    } else {
+        None
+    };
     let result = match old {
         // SAFETY: `old` is the proc that was installed when `install` ran for
         // this window; we are inside one of that window's messages, so both the
@@ -627,6 +636,39 @@ unsafe extern "system" fn subclass(
         // made-up result, because swallowing `WM_PAINT` would wedge the window.
         None => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     };
+    if let Some(suggested_rect) = suggested_rect {
+        // winit 0.30 recomputes the destination and can nudge the window back
+        // toward the source monitor before its own `SetWindowPos`. MSDN makes
+        // the `lParam` rect authoritative, so apply it once the winit handler
+        // has consumed the scale change. Reapplying the same rect is harmless
+        // when the move has already landed.
+        let new_dpi = (wparam & 0xffff) as u32;
+        // SAFETY: `hwnd` is a live window and `GetDpiForWindow` only reads it.
+        if new_dpi > 0 && unsafe { GetDpiForWindow(hwnd) } == new_dpi {
+            let monitor = unsafe { MonitorFromRect(&suggested_rect, MONITOR_DEFAULTTONULL) };
+            if !monitor.is_null() {
+                // SAFETY: `hwnd` is live and `suggested_rect` is the OS-provided
+                //        authoritative rect for this DPI transition.
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        suggested_rect.left,
+                        suggested_rect.top,
+                        suggested_rect
+                            .right
+                            .saturating_sub(suggested_rect.left)
+                            .max(1),
+                        suggested_rect
+                            .bottom
+                            .saturating_sub(suggested_rect.top)
+                            .max(1),
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+    }
     match msg {
         // After the forward the update region is already validated, which is
         // exactly why the repaint uses `GetDC`: a `BeginPaint` here would hand

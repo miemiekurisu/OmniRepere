@@ -751,11 +751,20 @@ fn normalize_screen_rect(window: &Window, egui_ctx: &Context, raw_input: &mut eg
     let Some((width, height)) = client_pixels(window) else {
         return;
     };
-    let inner = window.inner_size();
-    if (width, height) == (inner.width, inner.height) {
-        return;
-    }
-    let pixels_per_point = egui_winit::pixels_per_point(egui_ctx, window).max(0.1);
+    let live_scale = hwnd_of(window).and_then(crate::winapi::window_scale);
+    let pixels_per_point = match live_scale {
+        Some(live_scale) if live_scale.is_finite() && live_scale > 0.0 => {
+            let native = if let Some(viewport) = raw_input.viewports.get_mut(&raw_input.viewport_id)
+            {
+                viewport.native_pixels_per_point = Some(live_scale);
+                live_scale
+            } else {
+                egui_winit::pixels_per_point(egui_ctx, window).max(0.1)
+            };
+            egui_ctx.zoom_factor() * native
+        }
+        _ => egui_winit::pixels_per_point(egui_ctx, window).max(0.1),
+    };
     raw_input.screen_rect = Some(egui::Rect::from_min_size(
         egui::Pos2::ZERO,
         egui::vec2(
