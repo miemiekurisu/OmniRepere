@@ -85,13 +85,14 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging as Win;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CBN_SELCHANGE, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, EN_CHANGE, GWLP_USERDATA, GWLP_WNDPROC, GetClientRect, GetMessageW,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible, KillTimer,
-    LB_ADDSTRING, LB_GETCURSEL, LB_GETSELCOUNT, LB_GETSELITEMS, LB_ITEMFROMPOINT, LB_RESETCONTENT,
-    LB_SETCURSEL, LB_SETSEL, LB_SETTOPINDEX, LBN_DBLCLK, LBN_SELCHANGE, LBS_NOINTEGRALHEIGHT,
-    LoadCursorW, PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TrackPopupMenuEx, TranslateMessage, WM_DPICHANGED, WNDCLASSEXW, WNDPROC,
+    DispatchMessageW, EN_CHANGE, EN_KILLFOCUS, GWLP_USERDATA, GWLP_WNDPROC, GetClientRect,
+    GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible,
+    KillTimer, LB_ADDSTRING, LB_GETCURSEL, LB_GETSELCOUNT, LB_GETSELITEMS, LB_ITEMFROMPOINT,
+    LB_RESETCONTENT, LB_SETCURSEL, LB_SETSEL, LB_SETTOPINDEX, LBN_DBLCLK, LBN_SELCHANGE,
+    LBS_NOINTEGRALHEIGHT, LoadCursorW, PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOW,
+    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenuEx, TranslateMessage, WM_DPICHANGED,
+    WNDCLASSEXW, WNDPROC,
 };
 
 const WINDOW_CLASS: &[u16] = &[
@@ -235,6 +236,8 @@ const SETTINGS_DIAGNOSTICS_LABEL: i32 = 234;
 const SETTINGS_DIAGNOSTICS_LIST: i32 = 235;
 const SETTINGS_DIAGNOSTICS_REBUILD: i32 = 236;
 const SETTINGS_DIAGNOSTICS_EXPORT: i32 = 237;
+const SETTINGS_TERMINAL_EDIT: i32 = 238;
+const SETTINGS_TERMINAL_TEST: i32 = 239;
 const INDEX_MODES: [IndexMode; 3] = [IndexMode::Auto, IndexMode::Quiet, IndexMode::Fast];
 const HOTKEY_SPEC_MAX_CHARS: usize = 64;
 const APP_HOTKEY_APPLIED: u32 = Win::WM_APP + 14;
@@ -246,6 +249,10 @@ const APP_SEARCH_OPTIONS_APPLIED: u32 = Win::WM_APP + 18;
 const APP_QUERY_BEHAVIOR_APPLIED: u32 = Win::WM_APP + 20;
 const APP_DEFAULT_OPEN_APPLIED: u32 = Win::WM_APP + 21;
 const APP_APPEARANCE_APPLIED: u32 = Win::WM_APP + 22;
+const APP_TERMINAL_COMMAND_APPLIED: u32 = Win::WM_APP + 29;
+const TERMINAL_COMMAND_MAX_CHARS: usize = 512;
+const TERMINAL_COMMAND_MAX_TOKENS: usize = 64;
+const TERMINAL_COMMANDLINE_MAX_UTF16: usize = 32_767;
 const DEFAULT_DUPLICATE_HOVER_MS: u32 = 1000;
 const DUPLICATE_HOVER_OPTIONS_MS: [u32; 5] = [0, 500, 1000, 1500, 2000];
 const DUPLICATE_HOVER_LABELS: [&str; 5] = ["关闭", "0.5 秒", "1.0 秒", "1.5 秒", "2.0 秒"];
@@ -319,18 +326,21 @@ struct HotkeySpec {
 enum TerminalPreference {
     SystemDefault,
     WindowsTerminal,
+    Custom,
 }
 
 impl TerminalPreference {
-    const ALL: [TerminalPreference; 2] = [
+    const ALL: [TerminalPreference; 3] = [
         TerminalPreference::SystemDefault,
         TerminalPreference::WindowsTerminal,
+        TerminalPreference::Custom,
     ];
 
     fn label(self) -> &'static str {
         match self {
             Self::SystemDefault => "系统默认",
             Self::WindowsTerminal => "Windows Terminal",
+            Self::Custom => "自定义命令",
         }
     }
 
@@ -338,6 +348,7 @@ impl TerminalPreference {
         match self {
             Self::SystemDefault => "system_default",
             Self::WindowsTerminal => "windows_terminal",
+            Self::Custom => "custom",
         }
     }
 
@@ -424,7 +435,7 @@ impl DefaultOpenAction {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct GuiSettings {
     hotkey: HotkeySpec,
     duplicate_hover_ms: u32,
@@ -434,6 +445,7 @@ struct GuiSettings {
     fuzzy: bool,
     semantic: bool,
     terminal: TerminalPreference,
+    terminal_command: String,
     startup: bool,
     query_behavior: LauncherQueryBehavior,
     default_open: DefaultOpenAction,
@@ -1034,12 +1046,13 @@ enum WorkerJob {
     Exit,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum ShellAction {
     Open,
     Reveal,
     NativeMenu,
     Terminal(TerminalPreference),
+    CustomTerminal(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1404,6 +1417,7 @@ struct AppState {
     hotkey: HotkeySpec,
     duplicate_hover_ms: u32,
     terminal: TerminalPreference,
+    terminal_command: String,
     startup: bool,
     query_behavior: LauncherQueryBehavior,
     default_open: DefaultOpenAction,
@@ -1851,6 +1865,8 @@ struct SettingsState {
     reduced_motion_check: HWND,
     terminal_label: HWND,
     terminal_combo: HWND,
+    terminal_edit: HWND,
+    terminal_test: HWND,
     search_label: HWND,
     fuzzy_check: HWND,
     semantic_check: HWND,
@@ -1872,6 +1888,7 @@ struct SettingsState {
     models: ModelStatus,
     capabilities: Vec<String>,
     terminal: TerminalPreference,
+    terminal_command: String,
     startup: bool,
     query_behavior: LauncherQueryBehavior,
     default_open: DefaultOpenAction,
@@ -1930,7 +1947,7 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
             module,
             job_tx.clone(),
             metadata_tx.clone(),
-            settings,
+            settings.clone(),
             gui_settings_path_value.clone(),
             full_search_saves_path_value.clone(),
             full_search_sessions_path_value.clone(),
@@ -2168,6 +2185,100 @@ fn gui_settings_path(data_dir: &Path) -> PathBuf {
     data_dir.join("gui.toml")
 }
 
+fn normalize_terminal_command(raw: &str) -> Result<String, &'static str> {
+    let command = raw.trim();
+    if command.is_empty() {
+        return Err("终端命令不能为空");
+    }
+    if command.chars().count() > TERMINAL_COMMAND_MAX_CHARS {
+        return Err("终端命令过长");
+    }
+    if command.contains(['\0', '\r', '\n']) {
+        return Err("终端命令包含非法换行或空字符");
+    }
+    Ok(command.to_owned())
+}
+
+fn bounded_terminal_command(raw: &str) -> String {
+    normalize_terminal_command(raw).unwrap_or_else(|_| String::new())
+}
+
+fn quoted_terminal_directory(directory: &Path) -> Result<String, &'static str> {
+    let text = directory.as_os_str().to_string_lossy();
+    if text.contains('"') {
+        return Err("目录名包含非法引号");
+    }
+    Ok(format!("\"{text}\""))
+}
+
+fn custom_terminal_commandline(command: &str, directory: &Path) -> Result<String, &'static str> {
+    let command = normalize_terminal_command(command)?;
+    if !command.contains("{dir}") {
+        return Ok(command);
+    }
+    let expanded = command.replace("{dir}", &quoted_terminal_directory(directory)?);
+    if expanded.encode_utf16().count() > TERMINAL_COMMANDLINE_MAX_UTF16 {
+        return Err("展开后的终端命令过长");
+    }
+    Ok(expanded)
+}
+
+fn parse_terminal_commandline(commandline: &str) -> Result<Vec<String>, &'static str> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut has_token = false;
+    for character in commandline.chars() {
+        match character {
+            '"' => {
+                quoted = !quoted;
+                has_token = true;
+            }
+            ' ' | '\t' if !quoted => {
+                if has_token {
+                    if tokens.len() >= TERMINAL_COMMAND_MAX_TOKENS {
+                        return Err("终端命令参数过多");
+                    }
+                    tokens.push(std::mem::take(&mut current));
+                    has_token = false;
+                }
+            }
+            _ => {
+                current.push(character);
+                has_token = true;
+            }
+        }
+    }
+    if quoted {
+        return Err("终端命令引号未闭合");
+    }
+    if has_token {
+        if tokens.len() >= TERMINAL_COMMAND_MAX_TOKENS {
+            return Err("终端命令参数过多");
+        }
+        tokens.push(current);
+    }
+    if tokens.is_empty() {
+        return Err("终端命令不能为空");
+    }
+    Ok(tokens)
+}
+
+fn custom_terminal_launch(command: &str, directory: &Path) -> Result<(), String> {
+    let commandline =
+        custom_terminal_commandline(command, directory).map_err(|error| error.to_string())?;
+    let tokens = parse_terminal_commandline(&commandline).map_err(|error| error.to_string())?;
+    let Some((program, arguments)) = tokens.split_first() else {
+        return Err("终端命令为空".to_owned());
+    };
+    std::process::Command::new(program)
+        .args(arguments)
+        .current_dir(directory)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("自定义终端启动失败：{error}"))
+}
+
 fn default_gui_settings() -> GuiSettings {
     GuiSettings {
         hotkey: parse_hotkey("alt+2").unwrap_or(HotkeySpec {
@@ -2181,6 +2292,7 @@ fn default_gui_settings() -> GuiSettings {
         fuzzy: true,
         semantic: true,
         terminal: TerminalPreference::SystemDefault,
+        terminal_command: String::new(),
         startup: false,
         query_behavior: LauncherQueryBehavior::default(),
         default_open: DefaultOpenAction::default(),
@@ -2231,6 +2343,11 @@ fn load_gui_settings(path: &Path) -> GuiSettings {
         .and_then(toml::Value::as_str)
         .and_then(TerminalPreference::parse)
         .unwrap_or(default.terminal);
+    let terminal_command = table
+        .get("terminal_command")
+        .and_then(toml::Value::as_str)
+        .map(bounded_terminal_command)
+        .unwrap_or(default.terminal_command.clone());
     let startup = table
         .get("startup")
         .and_then(toml::Value::as_bool)
@@ -2254,13 +2371,14 @@ fn load_gui_settings(path: &Path) -> GuiSettings {
         fuzzy,
         semantic,
         terminal,
+        terminal_command,
         startup,
         query_behavior,
         default_open,
     }
 }
 
-fn save_gui_settings(path: &Path, settings: GuiSettings) -> Result<(), &'static str> {
+fn save_gui_settings(path: &Path, settings: &GuiSettings) -> Result<(), &'static str> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|_| "无法创建设置目录")?;
     }
@@ -2293,6 +2411,10 @@ fn save_gui_settings(path: &Path, settings: GuiSettings) -> Result<(), &'static 
     table.insert(
         "terminal".to_owned(),
         toml::Value::String(settings.terminal.key().to_owned()),
+    );
+    table.insert(
+        "terminal_command".to_owned(),
+        toml::Value::String(settings.terminal_command.clone()),
     );
     table.insert("startup".to_owned(), toml::Value::Boolean(settings.startup));
     table.insert(
@@ -3077,6 +3199,7 @@ unsafe fn create_main_window(
         hotkey: settings.hotkey,
         duplicate_hover_ms: settings.duplicate_hover_ms,
         terminal: settings.terminal,
+        terminal_command: settings.terminal_command.clone(),
         hover_started: None,
         gui_settings_path,
         full_search_saves_path,
@@ -7360,6 +7483,7 @@ unsafe fn show_settings(state: &mut AppState) {
                     hotkey: state.hotkey,
                     duplicate_hover_ms: state.duplicate_hover_ms,
                     terminal: state.terminal,
+                    terminal_command: state.terminal_command.clone(),
                     fuzzy: state.search_options.fuzzy,
                     semantic: state.search_options.semantic,
                     startup: state.startup,
@@ -8260,6 +8384,8 @@ unsafe fn create_settings_window(
         privacy_label: std::ptr::null_mut(),
         terminal_label: std::ptr::null_mut(),
         terminal_combo: std::ptr::null_mut(),
+        terminal_edit: std::ptr::null_mut(),
+        terminal_test: std::ptr::null_mut(),
         search_label: std::ptr::null_mut(),
         fuzzy_check: std::ptr::null_mut(),
         semantic_check: std::ptr::null_mut(),
@@ -8275,6 +8401,7 @@ unsafe fn create_settings_window(
         hotkey: settings.hotkey,
         duplicate_hover_ms: settings.duplicate_hover_ms,
         terminal: settings.terminal,
+        terminal_command: settings.terminal_command.clone(),
         fuzzy: settings.fuzzy,
         semantic: settings.semantic,
         index_paused: false,
@@ -8733,6 +8860,34 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             )
         };
     }
+    state.terminal_edit = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "EDIT",
+            "",
+            edit_style,
+            SETTINGS_TERMINAL_EDIT,
+            state.font,
+        )
+    };
+    state.terminal_test = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "BUTTON",
+            "测试在此处打开终端",
+            button_style,
+            SETTINGS_TERMINAL_TEST,
+            state.font,
+        )
+    };
+    unsafe {
+        Win::SetWindowTextW(
+            state.terminal_edit,
+            wide_utf16(&state.terminal_command).as_ptr(),
+        )
+    };
     let check_style =
         Win::WS_CHILD | Win::WS_VISIBLE | Win::WS_TABSTOP | Win::BS_AUTOCHECKBOX as u32;
     state.search_label = unsafe {
@@ -9254,7 +9409,22 @@ unsafe fn layout_settings(state_ptr: *mut SettingsState) {
             scaled(232, dpi),
             control_height,
         );
-        let search_label_top = terminal_top + control_height + scaled(16, dpi);
+        let terminal_edit_top = terminal_top + control_height + scaled(8, dpi);
+        move_settings_control(
+            state.terminal_edit,
+            margin,
+            terminal_edit_top,
+            content_width - scaled(190, dpi),
+            control_height,
+        );
+        move_settings_control(
+            state.terminal_test,
+            width - margin - scaled(182, dpi),
+            terminal_edit_top,
+            scaled(182, dpi),
+            control_height,
+        );
+        let search_label_top = terminal_edit_top + control_height + scaled(16, dpi);
         move_settings_control(
             state.search_label,
             margin,
@@ -9487,6 +9657,8 @@ unsafe fn set_settings_font(state_ptr: *mut SettingsState) {
         state.hotkey_value,
         state.duplicate_combo,
         state.terminal_combo,
+        state.terminal_edit,
+        state.terminal_test,
         state.general_label,
         state.startup_check,
         state.query_label,
@@ -9785,6 +9957,7 @@ unsafe fn handle_settings_command(
             fuzzy: state.fuzzy,
             semantic: state.semantic,
             terminal: state.terminal,
+            terminal_command: state.terminal_command.clone(),
             startup: state.startup,
             query_behavior: state.query_behavior,
             default_open: state.default_open,
@@ -9798,6 +9971,7 @@ unsafe fn handle_settings_command(
             hotkey: state.hotkey,
             duplicate_hover_ms: state.duplicate_hover_ms,
             terminal: state.terminal,
+            terminal_command: state.terminal_command.clone(),
             fuzzy,
             semantic,
             startup: state.startup,
@@ -9807,7 +9981,7 @@ unsafe fn handle_settings_command(
             density: state.ui_density,
             reduced_motion: state.reduced_motion,
         };
-        if save_gui_settings(&state.settings_path, next).is_ok() {
+        if save_gui_settings(&state.settings_path, &next).is_ok() {
             state.fuzzy = fuzzy;
             state.semantic = semantic;
             set_settings_status(state, "搜索设置已更新");
@@ -9846,6 +10020,7 @@ unsafe fn handle_settings_command(
                 hotkey: state.hotkey,
                 duplicate_hover_ms: state.duplicate_hover_ms,
                 terminal: state.terminal,
+                terminal_command: state.terminal_command.clone(),
                 fuzzy: state.fuzzy,
                 semantic: state.semantic,
                 startup: enabled,
@@ -9855,7 +10030,7 @@ unsafe fn handle_settings_command(
                 density: state.ui_density,
                 reduced_motion: state.reduced_motion,
             };
-            if save_gui_settings(&state.settings_path, next).is_ok() {
+            if save_gui_settings(&state.settings_path, &next).is_ok() {
                 state.startup = enabled;
                 set_settings_status(state, "开机启动设置已更新");
             } else {
@@ -9893,7 +10068,7 @@ unsafe fn handle_settings_command(
             && let Some(mode) = AppearanceMode::ALL.get(index)
         {
             let next = appearance_snapshot(state, *mode, state.ui_density, state.reduced_motion);
-            if save_gui_settings(&state.settings_path, next).is_ok() {
+            if save_gui_settings(&state.settings_path, &next).is_ok() {
                 state.appearance_mode = *mode;
                 set_settings_status(state, "外观已更新");
                 unsafe {
@@ -9930,7 +10105,7 @@ unsafe fn handle_settings_command(
         {
             let next =
                 appearance_snapshot(state, state.appearance_mode, *density, state.reduced_motion);
-            if save_gui_settings(&state.settings_path, next).is_ok() {
+            if save_gui_settings(&state.settings_path, &next).is_ok() {
                 state.ui_density = *density;
                 set_settings_status(state, "界面密度已更新");
                 unsafe {
@@ -9961,7 +10136,7 @@ unsafe fn handle_settings_command(
         let enabled =
             unsafe { Win::SendMessageW(state.reduced_motion_check, Win::BM_GETCHECK, 0, 0) != 0 };
         let next = appearance_snapshot(state, state.appearance_mode, state.ui_density, enabled);
-        if save_gui_settings(&state.settings_path, next).is_ok() {
+        if save_gui_settings(&state.settings_path, &next).is_ok() {
             state.reduced_motion = enabled;
             set_settings_status(state, "动画设置已更新");
             unsafe {
@@ -9999,6 +10174,7 @@ unsafe fn handle_settings_command(
                 hotkey: state.hotkey,
                 duplicate_hover_ms: state.duplicate_hover_ms,
                 terminal: state.terminal,
+                terminal_command: state.terminal_command.clone(),
                 fuzzy: state.fuzzy,
                 semantic: state.semantic,
                 startup: state.startup,
@@ -10008,7 +10184,7 @@ unsafe fn handle_settings_command(
                 density: state.ui_density,
                 reduced_motion: state.reduced_motion,
             };
-            if save_gui_settings(&state.settings_path, next).is_ok() {
+            if save_gui_settings(&state.settings_path, &next).is_ok() {
                 state.query_behavior = *behavior;
                 set_settings_status(state, "唤起行为已更新");
                 unsafe {
@@ -10040,6 +10216,7 @@ unsafe fn handle_settings_command(
                 hotkey: state.hotkey,
                 duplicate_hover_ms: state.duplicate_hover_ms,
                 terminal: state.terminal,
+                terminal_command: state.terminal_command.clone(),
                 fuzzy: state.fuzzy,
                 semantic: state.semantic,
                 startup: state.startup,
@@ -10049,7 +10226,7 @@ unsafe fn handle_settings_command(
                 density: state.ui_density,
                 reduced_motion: state.reduced_motion,
             };
-            if save_gui_settings(&state.settings_path, next).is_ok() {
+            if save_gui_settings(&state.settings_path, &next).is_ok() {
                 state.default_open = *action;
                 set_settings_status(state, "默认打开方式已更新");
                 unsafe { PostMessageW(state.main, APP_DEFAULT_OPEN_APPLIED, action.index(), 0) };
@@ -10111,6 +10288,7 @@ unsafe fn handle_settings_command(
                 hotkey: state.hotkey,
                 duplicate_hover_ms: *value,
                 terminal: state.terminal,
+                terminal_command: state.terminal_command.clone(),
                 fuzzy: state.fuzzy,
                 semantic: state.semantic,
                 startup: state.startup,
@@ -10120,7 +10298,7 @@ unsafe fn handle_settings_command(
                 density: state.ui_density,
                 reduced_motion: state.reduced_motion,
             };
-            if save_gui_settings(&state.settings_path, next).is_ok() {
+            if save_gui_settings(&state.settings_path, &next).is_ok() {
                 state.duplicate_hover_ms = *value;
                 set_settings_status(state, "重复文件悬停展开已更新");
                 unsafe {
@@ -10150,6 +10328,13 @@ unsafe fn handle_settings_command(
         {
             unsafe { apply_terminal_preference(state, *preference) };
         }
+        return 0;
+    }
+    if id == SETTINGS_TERMINAL_EDIT
+        && notification == EN_KILLFOCUS as i32
+        && std::ptr::eq(sender, state.terminal_edit)
+    {
+        unsafe { apply_terminal_command(state, false) };
         return 0;
     }
     if notification == Win::BN_CLICKED as i32 {
@@ -10305,6 +10490,9 @@ unsafe fn handle_settings_command(
                 } else {
                     set_settings_status(state, "正在清理隐私数据…");
                 }
+            }
+            SETTINGS_TERMINAL_TEST => {
+                unsafe { apply_terminal_command(state, true) };
             }
             _ => {}
         }
@@ -10463,10 +10651,11 @@ unsafe fn apply_captured_hotkey(state: &mut SettingsState, next: HotkeySpec) -> 
     }
     match save_gui_settings(
         &state.settings_path,
-        GuiSettings {
+        &GuiSettings {
             hotkey: next,
             duplicate_hover_ms: state.duplicate_hover_ms,
             terminal: state.terminal,
+            terminal_command: state.terminal_command.clone(),
             fuzzy: state.fuzzy,
             semantic: state.semantic,
             startup: state.startup,
@@ -10506,6 +10695,7 @@ unsafe fn apply_terminal_preference(state: &mut SettingsState, preference: Termi
         hotkey: state.hotkey,
         duplicate_hover_ms: state.duplicate_hover_ms,
         terminal: preference,
+        terminal_command: state.terminal_command.clone(),
         fuzzy: state.fuzzy,
         semantic: state.semantic,
         startup: state.startup,
@@ -10515,7 +10705,7 @@ unsafe fn apply_terminal_preference(state: &mut SettingsState, preference: Termi
         density: state.ui_density,
         reduced_motion: state.reduced_motion,
     };
-    if save_gui_settings(&state.settings_path, next).is_ok() {
+    if save_gui_settings(&state.settings_path, &next).is_ok() {
         state.terminal = preference;
         set_settings_status(state, "终端偏好已更新");
         unsafe {
@@ -10536,6 +10726,58 @@ unsafe fn apply_terminal_preference(state: &mut SettingsState, preference: Termi
             )
         };
         set_settings_status(state, "设置保存失败");
+    }
+}
+
+unsafe fn apply_terminal_command(state: &mut SettingsState, launch_test: bool) {
+    let raw = unsafe { read_edit_text(state.terminal_edit) };
+    let command = match normalize_terminal_command(&raw) {
+        Ok(command) => command,
+        Err(error) => {
+            set_settings_status(state, error);
+            return;
+        }
+    };
+    let next = GuiSettings {
+        hotkey: state.hotkey,
+        duplicate_hover_ms: state.duplicate_hover_ms,
+        terminal: state.terminal,
+        terminal_command: command.clone(),
+        fuzzy: state.fuzzy,
+        semantic: state.semantic,
+        startup: state.startup,
+        query_behavior: state.query_behavior,
+        default_open: state.default_open,
+        appearance: state.appearance_mode,
+        density: state.ui_density,
+        reduced_motion: state.reduced_motion,
+    };
+    if save_gui_settings(&state.settings_path, &next).is_err() {
+        set_settings_status(state, "设置保存失败");
+        return;
+    }
+    state.terminal_command = command.clone();
+    unsafe {
+        PostMessageW(
+            state.main,
+            APP_TERMINAL_COMMAND_APPLIED,
+            0,
+            Box::into_raw(Box::new(command.clone())) as LPARAM,
+        )
+    };
+    if launch_test {
+        let directory = state
+            .settings_path
+            .parent()
+            .unwrap_or(Path::new("."))
+            .to_path_buf();
+        let _ = state.tx.try_send(WorkerJob::Shell(
+            ShellAction::CustomTerminal(command),
+            directory,
+        ));
+        set_settings_status(state, "正在测试自定义终端…");
+    } else {
+        set_settings_status(state, "终端命令已保存");
     }
 }
 
@@ -10883,6 +11125,13 @@ unsafe extern "system" fn main_window_proc(
                 .get(wparam)
                 .copied()
                 .unwrap_or(TerminalPreference::SystemDefault);
+            0
+        }
+        APP_TERMINAL_COMMAND_APPLIED => {
+            let payload = lparam as *mut String;
+            if !payload.is_null() {
+                state.terminal_command = unsafe { *Box::from_raw(payload) };
+            }
             0
         }
         APP_SEARCH_OPTIONS_APPLIED => {
@@ -13298,10 +13547,8 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
                 post_settings(target, outcome);
             }
             WorkerJob::Shell(action, path) => {
-                post_event(
-                    target,
-                    UiEvent::Shell(action, run_shell_action(action, &path)),
-                );
+                let result = run_shell_action(&action, &path);
+                post_event(target, UiEvent::Shell(action, result));
             }
             WorkerJob::FullSearchSearch {
                 query,
@@ -13354,7 +13601,8 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
                 }
             }
             WorkerJob::FullSearchShell(action, path) => {
-                post_full_search_shell(target, action, run_shell_action(action, &path));
+                let result = run_shell_action(&action, &path);
+                post_full_search_shell(target, action, result);
             }
             WorkerJob::FullSearchSimilar {
                 generation,
@@ -13395,7 +13643,7 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
             WorkerJob::FullSearchShellBatch(action, paths) => {
                 let mut last_error = None;
                 for path in paths {
-                    if let Err(error) = run_shell_action(action, &path) {
+                    if let Err(error) = run_shell_action(&action, &path) {
                         last_error = Some(error);
                     }
                 }
@@ -14196,12 +14444,13 @@ fn start_shell_action(state: &mut AppState, action: ShellAction, path: PathBuf) 
     unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
 }
 
-fn run_shell_action(action: ShellAction, path: &Path) -> Result<(), String> {
+fn run_shell_action(action: &ShellAction, path: &Path) -> Result<(), String> {
     match action {
         ShellAction::Open => shell_open(path),
         ShellAction::Reveal => reveal_in_explorer(path),
         ShellAction::NativeMenu => native_context_menu(path),
-        ShellAction::Terminal(preference) => open_terminal_here(path, preference),
+        ShellAction::Terminal(preference) => open_terminal_here(path, *preference),
+        ShellAction::CustomTerminal(command) => custom_terminal_launch(command, path),
     }
 }
 
@@ -14412,6 +14661,7 @@ mod tests {
             hotkey: parse_hotkey("ctrl+alt+f2").unwrap(),
             duplicate_hover_ms: 1500,
             terminal: TerminalPreference::WindowsTerminal,
+            terminal_command: String::new(),
             fuzzy: false,
             semantic: true,
             startup: true,
@@ -14421,7 +14671,7 @@ mod tests {
             density: UiDensity::Standard,
             reduced_motion: false,
         };
-        save_gui_settings(&path, settings).unwrap();
+        save_gui_settings(&path, &settings).unwrap();
         assert_eq!(load_gui_settings(&path), settings);
     }
 
@@ -14483,6 +14733,55 @@ mod tests {
         assert_eq!(TerminalPreference::parse("invalid"), None);
         assert_eq!(TerminalPreference::SystemDefault.index(), 0);
         assert_eq!(TerminalPreference::WindowsTerminal.index(), 1);
+    }
+
+    #[test]
+    fn terminal_custom_command_is_normalized_and_bounded() {
+        assert_eq!(
+            normalize_terminal_command("  wt.exe -d {dir}  ").unwrap(),
+            "wt.exe -d {dir}"
+        );
+        assert!(normalize_terminal_command("   ").is_err());
+        assert!(normalize_terminal_command("cmd\0.exe").is_err());
+        assert!(normalize_terminal_command("cmd\r\n.exe").is_err());
+        assert!(normalize_terminal_command(&"a".repeat(TERMINAL_COMMAND_MAX_CHARS)).is_ok());
+        assert!(normalize_terminal_command(&"a".repeat(TERMINAL_COMMAND_MAX_CHARS + 1)).is_err());
+        assert_eq!(bounded_terminal_command("bad\ncommand"), String::new());
+        assert_eq!(TerminalPreference::Custom.index(), 2);
+        assert_eq!(
+            TerminalPreference::parse("custom"),
+            Some(TerminalPreference::Custom)
+        );
+    }
+
+    #[test]
+    fn terminal_custom_commandline_expands_and_parses_bounded_tokens() {
+        let directory = PathBuf::from("D:/Projects/Test Dir");
+        let commandline = custom_terminal_commandline("cmd /k cd /d {dir}", &directory).unwrap();
+        assert_eq!(commandline, r#"cmd /k cd /d "D:/Projects/Test Dir""#);
+        assert_eq!(
+            parse_terminal_commandline(commandline.as_str()).unwrap(),
+            ["cmd", "/k", "cd", "/d", "D:/Projects/Test Dir"]
+        );
+        assert!(custom_terminal_commandline("cmd {dir}", &PathBuf::from("bad\"quote")).is_err());
+        let long_directory = PathBuf::from("x".repeat(TERMINAL_COMMANDLINE_MAX_UTF16 + 1));
+        assert!(custom_terminal_commandline("cmd {dir}", &long_directory).is_err());
+        assert!(parse_terminal_commandline("cmd \"unclosed").is_err());
+        assert!(parse_terminal_commandline("").is_err());
+        let oversized_tokens = ["cmd".to_owned()]
+            .into_iter()
+            .chain((0..TERMINAL_COMMAND_MAX_TOKENS - 1).map(|index| format!("arg{index}")))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(
+            parse_terminal_commandline(oversized_tokens.as_str())
+                .unwrap()
+                .len(),
+            TERMINAL_COMMAND_MAX_TOKENS
+        );
+        assert!(
+            parse_terminal_commandline(format!("{oversized_tokens} overflow").as_str()).is_err()
+        );
     }
 
     #[test]
@@ -14627,7 +14926,7 @@ mod tests {
             ShellAction::NativeMenu,
             ShellAction::Terminal(TerminalPreference::SystemDefault),
         ] {
-            assert!(run_shell_action(action, &missing).is_err());
+            assert!(run_shell_action(&action, &missing).is_err());
         }
     }
 
