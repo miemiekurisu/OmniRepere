@@ -16,7 +16,8 @@ use ps_ipc::{
 };
 
 use windows_sys::Win32::Foundation::{
-    COLORREF, ERROR_FILE_NOT_FOUND, GlobalFree, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    COLORREF, ERROR_FILE_NOT_FOUND, GlobalFree, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT,
+    SYSTEMTIME, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
@@ -41,6 +42,7 @@ use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
+use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::System::SystemServices::SS_LEFT;
 use windows_sys::Win32::UI::Controls::{
     EM_GETSEL, EM_SETLIMITTEXT, EM_SETSEL, TCIF_TEXT, TCITEMW, TCM_DELETEALLITEMS, TCM_GETCURSEL,
@@ -120,6 +122,7 @@ const FULL_SEARCH_STATUS_ID: isize = 402;
 const FULL_SEARCH_KIND_ID: isize = 403;
 const FULL_SEARCH_SORT_ID: isize = 404;
 const FULL_SEARCH_TAB_ID: isize = 405;
+const FULL_SEARCH_TIME_ID: isize = 406;
 const ACTION_PANEL_TITLE_ID: isize = 500;
 const ACTION_PANEL_EDIT_ID: isize = 501;
 const ACTION_PANEL_LIST_ID: isize = 502;
@@ -214,6 +217,7 @@ const FULL_SEARCH_SAVED_MAX: usize = 16;
 const FULL_SEARCH_SAVED_NAME_MAX_CHARS: usize = 64;
 const FULL_SEARCH_SAVED_FILE_MAX_BYTES: u64 = 128 * 1024;
 const FULL_SEARCH_KIND_LABELS: [&str; 6] = ["全部类型", "文件", "笔记", "书签", "集合", "日程"];
+const FULL_SEARCH_TIME_LABELS: [&str; 5] = ["全部时间", "今天", "本周", "本月", "今年"];
 const FULL_SEARCH_KIND_VALUES: [Option<&str>; 6] = [
     None,
     Some("file"),
@@ -1105,6 +1109,7 @@ struct FullSearchState {
     list: HWND,
     status: HWND,
     kind_combo: HWND,
+    time_combo: HWND,
     sort_combo: HWND,
     tab: HWND,
     query: String,
@@ -1118,6 +1123,7 @@ struct FullSearchState {
     font: HFONT,
     field_brush: HBRUSH,
     kind_filter: Option<&'static str>,
+    time_filter: FullSearchTimeRange,
     sort: FullSearchSort,
     relevance_order: Vec<usize>,
     sessions: Vec<FullSearchSession>,
@@ -1138,6 +1144,7 @@ struct FullSearchSession {
     selected: usize,
     status_text: String,
     kind_filter: Option<&'static str>,
+    time_filter: FullSearchTimeRange,
     sort: FullSearchSort,
     relevance_order: Vec<usize>,
 }
@@ -1165,7 +1172,41 @@ struct SavedSearch {
     name: String,
     query: String,
     kind_filter: String,
+    time_filter: String,
     sort: FullSearchSort,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FullSearchTimeRange {
+    All,
+    Today,
+    ThisWeek,
+    ThisMonth,
+    ThisYear,
+}
+
+impl FullSearchTimeRange {
+    fn key(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Today => "today",
+            Self::ThisWeek => "week",
+            Self::ThisMonth => "month",
+            Self::ThisYear => "year",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|item| item.key() == value)
+    }
+
+    const ALL: [Self; 5] = [
+        Self::All,
+        Self::Today,
+        Self::ThisWeek,
+        Self::ThisMonth,
+        Self::ThisYear,
+    ];
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1750,6 +1791,11 @@ fn parse_saved_searches(raw: &str) -> Vec<SavedSearch> {
                         .and_then(toml::Value::as_str)
                         .map(full_search_kind_key_from_string)
                         .unwrap_or_else(|| "all".to_owned());
+                    let time_filter = item
+                        .get("time_filter")
+                        .and_then(toml::Value::as_str)
+                        .and_then(FullSearchTimeRange::parse)
+                        .unwrap_or(FullSearchTimeRange::All);
                     let sort = item
                         .get("sort")
                         .and_then(toml::Value::as_str)
@@ -1765,6 +1811,7 @@ fn parse_saved_searches(raw: &str) -> Vec<SavedSearch> {
                             FULL_SEARCH_QUERY_MAX_CHARS,
                         ),
                         kind_filter: kind_filter.to_owned(),
+                        time_filter: time_filter.key().to_owned(),
                         sort,
                     })
                 })
@@ -1799,6 +1846,10 @@ fn save_saved_searches(path: &Path, saved: &[SavedSearch]) -> Result<(), &'stati
             table.insert(
                 "kind_filter".to_owned(),
                 toml::Value::String(full_search_kind_key_from_string(&item.kind_filter)),
+            );
+            table.insert(
+                "time_filter".to_owned(),
+                toml::Value::String(item.time_filter.clone()),
             );
             table.insert(
                 "sort".to_owned(),
@@ -2120,6 +2171,14 @@ unsafe fn create_full_search_window(
     }
     Win::SendMessageW(status, Win::WM_SETFONT, font as WPARAM, 1);
     let kind_combo = create_full_search_combo(module, hwnd, font, FULL_SEARCH_KIND_ID, 16, dpi);
+    let time_combo = create_full_search_combo(
+        module,
+        hwnd,
+        font,
+        FULL_SEARCH_TIME_ID,
+        FULL_SEARCH_WIDTH_DP - 336,
+        dpi,
+    );
     let sort_combo = create_full_search_combo(
         module,
         hwnd,
@@ -2142,12 +2201,13 @@ unsafe fn create_full_search_window(
         module,
         std::ptr::null(),
     );
-    if kind_combo.is_null() || sort_combo.is_null() || tab.is_null() {
+    if kind_combo.is_null() || time_combo.is_null() || sort_combo.is_null() || tab.is_null() {
         DeleteObject(font);
         DestroyWindow(hwnd);
         return std::ptr::null_mut();
     }
     populate_full_search_combo(kind_combo, &FULL_SEARCH_KIND_LABELS);
+    populate_full_search_combo(time_combo, &FULL_SEARCH_TIME_LABELS);
     populate_full_search_combo(sort_combo, &FULL_SEARCH_SORT_LABELS);
     Win::SendMessageW(tab, Win::WM_SETFONT, font as WPARAM, 1);
     let mut state = Box::new(FullSearchState {
@@ -2157,6 +2217,7 @@ unsafe fn create_full_search_window(
         list,
         status,
         kind_combo,
+        time_combo,
         sort_combo,
         tab,
         query: String::new(),
@@ -2177,6 +2238,7 @@ unsafe fn create_full_search_window(
             .field,
         ),
         kind_filter: None,
+        time_filter: FullSearchTimeRange::All,
         sort: FullSearchSort::Relevance,
         relevance_order: Vec::new(),
         sessions: Vec::new(),
@@ -2974,6 +3036,7 @@ fn full_search_session_from_state(state: &FullSearchState) -> FullSearchSession 
         selected: state.selected,
         status_text: state.status_text.clone(),
         kind_filter: state.kind_filter,
+        time_filter: state.time_filter,
         sort: state.sort,
         relevance_order: state.relevance_order.clone(),
     }
@@ -2990,6 +3053,7 @@ fn empty_full_search_session() -> FullSearchSession {
         selected: 0,
         status_text: String::new(),
         kind_filter: None,
+        time_filter: FullSearchTimeRange::All,
         sort: FullSearchSort::Relevance,
         relevance_order: Vec::new(),
     }
@@ -3005,6 +3069,7 @@ unsafe fn load_full_search_session(state: &mut FullSearchState, session: &FullSe
     state.selected = session.selected;
     state.status_text = session.status_text.clone();
     state.kind_filter = session.kind_filter;
+    state.time_filter = session.time_filter;
     state.sort = session.sort;
     state.relevance_order = session.relevance_order.clone();
     let text = wide_utf16(&state.query);
@@ -3021,6 +3086,12 @@ unsafe fn load_full_search_session(state: &mut FullSearchState, session: &FullSe
         state.sort_combo,
         Win::CB_SETCURSEL,
         full_search_sort_index(state.sort),
+        0,
+    );
+    Win::SendMessageW(
+        state.time_combo,
+        Win::CB_SETCURSEL,
+        full_search_time_index(state.time_filter),
         0,
     );
     refresh_full_search_results(state);
@@ -3107,6 +3178,159 @@ fn full_search_sort_index(sort: FullSearchSort) -> usize {
         FullSearchSort::Name => 2,
         FullSearchSort::Size => 3,
     }
+}
+
+fn full_search_time_range(index: usize) -> FullSearchTimeRange {
+    FullSearchTimeRange::ALL
+        .get(index)
+        .copied()
+        .unwrap_or(FullSearchTimeRange::All)
+}
+
+fn full_search_time_index(filter: FullSearchTimeRange) -> usize {
+    FullSearchTimeRange::ALL
+        .iter()
+        .position(|item| *item == filter)
+        .unwrap_or(0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CivilDate {
+    year: i64,
+    month: u32,
+    day: u32,
+}
+
+fn civil_date_to_epoch_days(date: CivilDate) -> Option<i64> {
+    let year = date.year;
+    let month = date.month;
+    let day = date.day;
+    if !(1..=12).contains(&month) || day == 0 {
+        return None;
+    }
+    let leap = (year.rem_euclid(4) == 0 && year.rem_euclid(100) != 0) || year.rem_euclid(400) == 0;
+    let february = if leap { 29 } else { 28 };
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => february,
+        _ => 0,
+    };
+    if day > max_day {
+        return None;
+    }
+    let adjusted_year = if month <= 2 { year - 1 } else { year };
+    let adjusted_month = if month <= 2 { month + 12 } else { month };
+    let era = adjusted_year.div_euclid(400);
+    let year_of_era = adjusted_year.rem_euclid(400);
+    let month_index = i64::from(adjusted_month - 3);
+    let day_of_year = (153 * month_index + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era.checked_mul(146_097)
+        .and_then(|value| value.checked_add(day_of_era))
+        .and_then(|value| value.checked_sub(719_468))
+}
+
+fn epoch_days_to_civil_date(days: i64) -> Option<CivilDate> {
+    let shifted = days.checked_add(719_468)?;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era.checked_add(era.checked_mul(400)?)?;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    };
+    let year = if month <= 2 { year + 1 } else { year };
+    Some(CivilDate {
+        year,
+        month: u32::try_from(month).ok()?,
+        day: u32::try_from(day).ok()?,
+    })
+}
+
+fn system_time_to_epoch_millis(time: &SYSTEMTIME) -> Option<i64> {
+    if time.wDayOfWeek >= 7
+        || time.wHour >= 24
+        || time.wMinute >= 60
+        || time.wSecond >= 60
+        || time.wMilliseconds >= 1_000
+    {
+        return None;
+    }
+    let date = CivilDate {
+        year: i64::from(time.wYear),
+        month: u32::from(time.wMonth),
+        day: u32::from(time.wDay),
+    };
+    let days = civil_date_to_epoch_days(date)?;
+    let time_of_day = i64::from(time.wHour) * 3_600_000
+        + i64::from(time.wMinute) * 60_000
+        + i64::from(time.wSecond) * 1_000
+        + i64::from(time.wMilliseconds);
+    days.checked_mul(86_400_000)
+        .and_then(|value| value.checked_add(time_of_day))
+}
+
+fn civil_date_at_midnight(date: CivilDate) -> Option<i64> {
+    civil_date_to_epoch_days(date).and_then(|days| days.checked_mul(86_400_000))
+}
+
+fn full_search_time_bounds(filter: FullSearchTimeRange) -> Option<(i64, i64)> {
+    if filter == FullSearchTimeRange::All {
+        return Some((0, 0));
+    }
+    let mut now = SYSTEMTIME::default();
+    unsafe { GetLocalTime(&mut now) };
+    let end = system_time_to_epoch_millis(&now)?;
+    let today = CivilDate {
+        year: i64::from(now.wYear),
+        month: u32::from(now.wMonth),
+        day: u32::from(now.wDay),
+    };
+    let start_date = match filter {
+        FullSearchTimeRange::Today => today,
+        FullSearchTimeRange::ThisWeek => {
+            let days = civil_date_to_epoch_days(today)?;
+            let weekday = (days + 3).rem_euclid(7);
+            let days_since_monday = (weekday + 6) % 7;
+            let start_days = days.checked_sub(days_since_monday)?;
+            epoch_days_to_civil_date(start_days)?
+        }
+        FullSearchTimeRange::ThisMonth => CivilDate {
+            year: today.year,
+            month: today.month,
+            day: 1,
+        },
+        FullSearchTimeRange::ThisYear => CivilDate {
+            year: today.year,
+            month: 1,
+            day: 1,
+        },
+        FullSearchTimeRange::All => return Some((0, 0)),
+    };
+    let start = civil_date_at_midnight(start_date)?;
+    Some((start, end))
+}
+
+fn full_search_filters(
+    kind_filter: Option<&str>,
+    time_filter: FullSearchTimeRange,
+) -> Option<Vec<SearchFilter>> {
+    let mut filters = kind_filter
+        .map(|kind| vec![SearchFilter::Kind(kind.to_owned())])
+        .unwrap_or_default();
+    let (start, end) = full_search_time_bounds(time_filter)?;
+    if time_filter != FullSearchTimeRange::All {
+        filters.push(SearchFilter::MTimeStart(start));
+        filters.push(SearchFilter::MTimeEnd(end));
+    }
+    Some(filters)
 }
 
 unsafe fn subclass_full_search_edit(edit: HWND) {
@@ -3373,11 +3597,20 @@ unsafe fn layout_full_search(state: *mut FullSearchState) {
         SWP_NOZORDER | SWP_NOACTIVATE,
     );
     SetWindowPos(
+        state.time_combo,
+        std::ptr::null_mut(),
+        client.right - margin - scaled(336, dpi),
+        margin,
+        scaled(160, dpi),
+        toolbar_height,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    SetWindowPos(
         state.tab,
         std::ptr::null_mut(),
         margin + scaled(180, dpi) + gap,
         margin,
-        client.right - margin * 2 - scaled(340, dpi) - gap * 2,
+        client.right - margin * 2 - scaled(500, dpi) - gap * 2,
         toolbar_height,
         SWP_NOZORDER | SWP_NOACTIVATE,
     );
@@ -3427,6 +3660,12 @@ fn handle_full_search_command(
         let selected = unsafe { Win::SendMessageW(state.sort_combo, Win::CB_GETCURSEL, 0, 0) };
         state.sort = full_search_sort(selected as usize);
         refresh_full_search_results(state);
+        return 0;
+    }
+    if lparam == state.time_combo as isize && notification == CBN_SELCHANGE as usize {
+        let selected = unsafe { Win::SendMessageW(state.time_combo, Win::CB_GETCURSEL, 0, 0) };
+        state.time_filter = full_search_time_range(selected as usize);
+        submit_full_search(state);
         return 0;
     }
     if lparam == state.tab as isize && notification == TCN_SELCHANGE as usize {
@@ -3717,6 +3956,7 @@ fn save_current_full_search(state: &mut FullSearchState) {
         name: name.clone(),
         query: state.query.clone(),
         kind_filter: full_search_kind_key(state.kind_filter),
+        time_filter: state.time_filter.key().to_owned(),
         sort: state.sort,
     };
     state.saved_searches.retain(|item| item.name != name);
@@ -3764,6 +4004,8 @@ unsafe fn load_saved_full_search(state: &mut FullSearchState, index: usize) {
     state.selected = 0;
     state.status_text.clear();
     state.kind_filter = full_search_kind_from_key(&saved.kind_filter);
+    state.time_filter =
+        FullSearchTimeRange::parse(&saved.time_filter).unwrap_or(FullSearchTimeRange::All);
     state.sort = saved.sort;
     let text = wide_utf16(&state.query);
     Win::SetWindowTextW(state.edit, text.as_ptr());
@@ -3779,6 +4021,12 @@ unsafe fn load_saved_full_search(state: &mut FullSearchState, index: usize) {
         state.sort_combo,
         Win::CB_SETCURSEL,
         full_search_sort_index(state.sort),
+        0,
+    );
+    Win::SendMessageW(
+        state.time_combo,
+        Win::CB_SETCURSEL,
+        full_search_time_index(state.time_filter),
         0,
     );
     submit_full_search(state);
@@ -3843,16 +4091,17 @@ fn submit_full_search(state: &mut FullSearchState) {
     state.submitted_query = state.query.clone();
     state.selected = 0;
     unsafe { rebuild_full_search_tabs(state) };
+    let Some(filters) = full_search_filters(state.kind_filter, state.time_filter) else {
+        set_full_search_status(state, "无法计算时间筛选");
+        return;
+    };
     set_full_search_status(state, "正在搜索…");
     if state
         .tx
         .try_send(WorkerJob::FullSearchSearch {
             query: state.query.clone(),
             generation: state.generation,
-            filters: state
-                .kind_filter
-                .map(|kind| vec![SearchFilter::Kind(kind.to_owned())])
-                .unwrap_or_default(),
+            filters,
             options: SearchOptions::default(),
         })
         .is_err()
@@ -9882,12 +10131,14 @@ mod tests {
                 name: "报告".to_owned(),
                 query: "name contains report".to_owned(),
                 kind_filter: "file".to_owned(),
+                time_filter: "week".to_owned(),
                 sort: FullSearchSort::Modified,
             },
             SavedSearch {
                 name: "全部".to_owned(),
                 query: "机器人".to_owned(),
                 kind_filter: "all".to_owned(),
+                time_filter: "all".to_owned(),
                 sort: FullSearchSort::Size,
             },
         ];
@@ -9901,7 +10152,7 @@ mod tests {
         assert!(parse_saved_searches("saved_searches = 2").is_empty());
         let maximum = "长".repeat(FULL_SEARCH_SAVED_NAME_MAX_CHARS + 1);
         let raw = format!(
-            "[[saved_searches]]\nname = \"{maximum}\"\nquery = \"report\"\n\n[[saved_searches]]\nname = \"空\"\nquery = \"\"\n\n[[saved_searches]]\nname = \"全部\"\nquery = \"查询\"\nkind_filter = \"bad\"\nsort = \"bad\"\n"
+            "[[saved_searches]]\nname = \"{maximum}\"\nquery = \"report\"\n\n[[saved_searches]]\nname = \"空\"\nquery = \"\"\n\n[[saved_searches]]\nname = \"全部\"\nquery = \"查询\"\nkind_filter = \"bad\"\ntime_filter = \"bad\"\nsort = \"bad\"\n"
         );
         let saved = parse_saved_searches(&raw);
         assert_eq!(saved.len(), 2);
@@ -9910,6 +10161,7 @@ mod tests {
             FULL_SEARCH_SAVED_NAME_MAX_CHARS
         );
         assert_eq!(saved[1].kind_filter, "all");
+        assert_eq!(saved[1].time_filter, "all");
         assert_eq!(saved[1].sort, FullSearchSort::Relevance);
     }
 
@@ -9960,6 +10212,7 @@ mod tests {
                 name: format!("搜索{index}"),
                 query: format!("查询{index}"),
                 kind_filter: "all".to_owned(),
+                time_filter: "all".to_owned(),
                 sort: FullSearchSort::Relevance,
             })
             .collect::<Vec<_>>();
@@ -10027,7 +10280,117 @@ mod tests {
         assert!(session.evidence.is_empty());
         assert_eq!(session.selected, 0);
         assert_eq!(session.kind_filter, None);
+        assert_eq!(session.time_filter, FullSearchTimeRange::All);
         assert_eq!(session.sort, FullSearchSort::Relevance);
+    }
+
+    #[test]
+    fn full_search_time_ranges_round_trip_and_fall_back() {
+        for (index, filter) in FullSearchTimeRange::ALL.into_iter().enumerate() {
+            assert_eq!(full_search_time_range(index), filter);
+            assert_eq!(full_search_time_index(filter), index);
+            assert_eq!(FullSearchTimeRange::parse(filter.key()), Some(filter));
+        }
+        assert_eq!(full_search_time_range(5), FullSearchTimeRange::All);
+        assert_eq!(full_search_time_range(usize::MAX), FullSearchTimeRange::All);
+        assert_eq!(FullSearchTimeRange::parse("bad"), None);
+        assert_eq!(full_search_time_index(FullSearchTimeRange::All), 0);
+    }
+
+    #[test]
+    fn civil_dates_convert_to_epoch_days_across_boundaries() {
+        let epoch = CivilDate {
+            year: 1970,
+            month: 1,
+            day: 1,
+        };
+        assert_eq!(civil_date_to_epoch_days(epoch), Some(0));
+        assert_eq!(epoch_days_to_civil_date(0), Some(epoch));
+        let leap_day = CivilDate {
+            year: 2024,
+            month: 2,
+            day: 29,
+        };
+        assert!(civil_date_to_epoch_days(leap_day).is_some());
+        let invalid_leap_day = CivilDate {
+            year: 2023,
+            month: 2,
+            day: 29,
+        };
+        assert_eq!(civil_date_to_epoch_days(invalid_leap_day), None);
+        let monday = CivilDate {
+            year: 2026,
+            month: 10,
+            day: 5,
+        };
+        assert_eq!(epoch_days_to_civil_date(20_731), Some(monday));
+        assert_eq!(civil_date_to_epoch_days(monday), Some(20_731));
+    }
+
+    #[test]
+    fn system_time_conversion_rejects_invalid_fields() {
+        let mut time = SYSTEMTIME {
+            wYear: 1_970,
+            wMonth: 1,
+            wDayOfWeek: 4,
+            wDay: 1,
+            wHour: 0,
+            wMinute: 0,
+            wSecond: 0,
+            wMilliseconds: 123,
+        };
+        assert_eq!(system_time_to_epoch_millis(&time), Some(123));
+        time.wDayOfWeek = 7;
+        assert_eq!(system_time_to_epoch_millis(&time), None);
+        time.wDayOfWeek = 4;
+        time.wDay = 0;
+        assert_eq!(system_time_to_epoch_millis(&time), None);
+        time.wDay = 1;
+        time.wHour = 24;
+        assert_eq!(system_time_to_epoch_millis(&time), None);
+        time.wHour = 0;
+        time.wMinute = 60;
+        assert_eq!(system_time_to_epoch_millis(&time), None);
+        time.wMinute = 0;
+        time.wSecond = 60;
+        assert_eq!(system_time_to_epoch_millis(&time), None);
+        time.wSecond = 0;
+        time.wMilliseconds = 1_000;
+        assert_eq!(system_time_to_epoch_millis(&time), None);
+    }
+
+    #[test]
+    fn full_search_time_bounds_are_ordered() {
+        assert_eq!(
+            full_search_time_bounds(FullSearchTimeRange::All),
+            Some((0, 0))
+        );
+        for filter in [
+            FullSearchTimeRange::Today,
+            FullSearchTimeRange::ThisWeek,
+            FullSearchTimeRange::ThisMonth,
+            FullSearchTimeRange::ThisYear,
+        ] {
+            let (start, end) = full_search_time_bounds(filter).unwrap();
+            assert!(start <= end);
+        }
+    }
+
+    #[test]
+    fn full_search_filters_use_backend_metadata_bounds() {
+        assert_eq!(
+            full_search_filters(None, FullSearchTimeRange::All),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            full_search_filters(Some("file"), FullSearchTimeRange::All),
+            Some(vec![SearchFilter::Kind("file".to_owned())])
+        );
+        let filters = full_search_filters(Some("file"), FullSearchTimeRange::Today).unwrap();
+        assert_eq!(filters.len(), 3);
+        assert_eq!(filters[0], SearchFilter::Kind("file".to_owned()));
+        assert!(matches!(filters[1], SearchFilter::MTimeStart(_)));
+        assert!(matches!(filters[2], SearchFilter::MTimeEnd(_)));
     }
 
     #[test]
