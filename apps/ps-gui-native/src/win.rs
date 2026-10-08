@@ -24,7 +24,9 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ps_config::Config;
-use ps_ipc::messages::{FileNoteView, MAX_LABEL_LEN, MAX_QUERY_LEN, MAX_SEARCH_FILTER_EXPR_NODES};
+use ps_ipc::messages::{
+    FileNoteView, MAX_LABEL_LEN, MAX_QUERY_LEN, MAX_SEARCH_FILTER_EXPR_NODES, ScheduleEntryView,
+};
 use ps_ipc::{
     IndexAction, IndexMode, IndexStatus, MatchEvidence, ModelLaneStatus, ModelStatus, Request,
     Response, RootInfo, SceneView, SearchFilter, SearchFilterExpr, SearchHit, SearchOptions,
@@ -138,6 +140,7 @@ const APP_FULL_SEARCH_STATUS: u32 = Win::WM_APP + 24;
 const APP_FULL_SEARCH_SOURCES: u32 = Win::WM_APP + 26;
 const APP_FULL_SEARCH_SMART_RUN: u32 = Win::WM_APP + 27;
 const APP_AUX_SMART_COMMAND: u32 = Win::WM_APP + 28;
+const APP_AUX_SCHEDULE_COMMAND: u32 = Win::WM_APP + 32;
 const APP_FULL_SEARCH_TERMINAL_PREFERENCE_APPLIED: u32 = Win::WM_APP + 30;
 const APP_FULL_SEARCH_TERMINAL_COMMAND_APPLIED: u32 = Win::WM_APP + 31;
 const FULL_SEARCH_METADATA_QUEUE_CAPACITY: usize = 4;
@@ -214,6 +217,17 @@ const AUX_BUILDER_OPERATOR_ID: isize = 607;
 const AUX_BUILDER_VALUE_ID: isize = 608;
 const AUX_BUILDER_ADD_ID: usize = 609;
 const AUX_CLOSE_ID: usize = 610;
+const AUX_SCHEDULE_TITLE_LABEL_ID: isize = 611;
+const AUX_SCHEDULE_START_LABEL_ID: isize = 612;
+const AUX_SCHEDULE_END_LABEL_ID: isize = 613;
+const AUX_SCHEDULE_NOTE_LABEL_ID: isize = 614;
+const AUX_SCHEDULE_TITLE_EDIT_ID: isize = 615;
+const AUX_SCHEDULE_START_EDIT_ID: isize = 616;
+const AUX_SCHEDULE_END_EDIT_ID: isize = 617;
+const AUX_SCHEDULE_NOTE_EDIT_ID: isize = 618;
+const AUX_SCHEDULE_ADD_ID: usize = 619;
+const AUX_SCHEDULE_DELETE_ID: usize = 620;
+const SCHEDULE_ROW_MAX_CHARS: usize = 160;
 const AUX_WIDTH_DP: i32 = 360;
 const AUX_HEIGHT_DP: i32 = 640;
 const AUX_HEADER_DP: i32 = 42;
@@ -835,6 +849,15 @@ enum WorkerJob {
     AuxSmartRun {
         id: i64,
     },
+    AuxScheduleCreate {
+        title: String,
+        starts_at_ms: i64,
+        ends_at_ms: Option<i64>,
+        note: String,
+    },
+    AuxScheduleDelete {
+        id: i64,
+    },
     SettingsLoad,
     SettingsAddRoot(String),
     SettingsRoot(i64, bool),
@@ -1127,7 +1150,7 @@ enum SearchOutcome {
 
 #[derive(Debug)]
 enum AuxOutcome {
-    Schedule(Vec<String>),
+    Schedule(Vec<ScheduleEntryView>),
     Collections(Vec<String>),
     Sources(Vec<(i64, String, bool)>),
     Builder(Vec<SmartCollectionView>),
@@ -1715,6 +1738,18 @@ struct AuxState {
     smart_run: HWND,
     smart_delete: HWND,
     close: HWND,
+    schedule_title_label: HWND,
+    schedule_start_label: HWND,
+    schedule_end_label: HWND,
+    schedule_note_label: HWND,
+    schedule_title_edit: HWND,
+    schedule_start_edit: HWND,
+    schedule_end_edit: HWND,
+    schedule_note_edit: HWND,
+    schedule_add: HWND,
+    schedule_delete: HWND,
+    schedule_entries: Vec<ScheduleEntryView>,
+    selected_schedule: Option<usize>,
     smart_collections: Vec<SmartCollectionView>,
     selected_smart: Option<usize>,
     font: HFONT,
@@ -9242,6 +9277,8 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
         width - margin * 2,
         if kind == AuxKind::Builder {
             scaled(140, dpi)
+        } else if kind == AuxKind::Schedule {
+            scaled(150, dpi)
         } else {
             height - margin * 2
         },
@@ -9283,6 +9320,16 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
         std::ptr::null_mut(),
         std::ptr::null_mut(),
     );
+    let mut schedule_title_label = std::ptr::null_mut();
+    let mut schedule_start_label = std::ptr::null_mut();
+    let mut schedule_end_label = std::ptr::null_mut();
+    let mut schedule_note_label = std::ptr::null_mut();
+    let mut schedule_title_edit = std::ptr::null_mut();
+    let mut schedule_start_edit = std::ptr::null_mut();
+    let mut schedule_end_edit = std::ptr::null_mut();
+    let mut schedule_note_edit = std::ptr::null_mut();
+    let mut schedule_add = std::ptr::null_mut();
+    let mut schedule_delete = std::ptr::null_mut();
     let mut builder_expr_edit = std::ptr::null_mut();
     let mut field_combo = std::ptr::null_mut();
     let mut operator_combo = std::ptr::null_mut();
@@ -9494,6 +9541,208 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
         EnableWindow(smart_run, 0);
         EnableWindow(smart_delete, 0);
     }
+    if kind == AuxKind::Schedule {
+        let edit_class = wide_utf16("EDIT");
+        let button_class = wide_utf16("BUTTON");
+        let static_style = Win::WS_CHILD | Win::WS_VISIBLE;
+        let edit_style = Win::WS_CHILD
+            | Win::WS_VISIBLE
+            | Win::WS_TABSTOP
+            | Win::WS_BORDER
+            | Win::ES_AUTOHSCROLL as u32
+            | Win::ES_LEFT as u32;
+        let button_style =
+            Win::WS_CHILD | Win::WS_VISIBLE | Win::WS_TABSTOP | Win::BS_PUSHBUTTON as u32;
+        let button_width = (width - margin * 2 - scaled(12, dpi)) / 2;
+        let label_top = margin + scaled(158, dpi);
+        let row_step = scaled(58, dpi);
+        let input_height = scaled(34, dpi);
+
+        schedule_title_label = CreateWindowExW(
+            0,
+            wide_utf16("STATIC").as_ptr(),
+            wide_utf16("标题").as_ptr(),
+            static_style,
+            margin,
+            label_top,
+            width - margin * 2,
+            scaled(18, dpi),
+            hwnd,
+            AUX_SCHEDULE_TITLE_LABEL_ID as *mut _,
+            module,
+            std::ptr::null(),
+        );
+        schedule_title_edit = CreateWindowExW(
+            0,
+            edit_class.as_ptr(),
+            wide_utf16("").as_ptr(),
+            edit_style,
+            margin,
+            label_top + scaled(18, dpi),
+            width - margin * 2,
+            input_height,
+            hwnd,
+            AUX_SCHEDULE_TITLE_EDIT_ID as *mut _,
+            module,
+            std::ptr::null(),
+        );
+        schedule_start_label = CreateWindowExW(
+            0,
+            wide_utf16("STATIC").as_ptr(),
+            wide_utf16("开始（YYYY-MM-DD HH:MM）").as_ptr(),
+            static_style,
+            margin,
+            label_top + row_step,
+            width - margin * 2,
+            scaled(18, dpi),
+            hwnd,
+            AUX_SCHEDULE_START_LABEL_ID as *mut _,
+            module,
+            std::ptr::null(),
+        );
+        schedule_start_edit = CreateWindowExW(
+            0,
+            edit_class.as_ptr(),
+            wide_utf16("").as_ptr(),
+            edit_style,
+            margin,
+            label_top + row_step + scaled(18, dpi),
+            width - margin * 2,
+            input_height,
+            hwnd,
+            AUX_SCHEDULE_START_EDIT_ID as *mut _,
+            module,
+            std::ptr::null(),
+        );
+        schedule_end_label = CreateWindowExW(
+            0,
+            wide_utf16("STATIC").as_ptr(),
+            wide_utf16("结束（留空 = 无）").as_ptr(),
+            static_style,
+            margin,
+            label_top + row_step * 2,
+            width - margin * 2,
+            scaled(18, dpi),
+            hwnd,
+            AUX_SCHEDULE_END_LABEL_ID as *mut _,
+            module,
+            std::ptr::null(),
+        );
+        schedule_end_edit = CreateWindowExW(
+            0,
+            edit_class.as_ptr(),
+            wide_utf16("").as_ptr(),
+            edit_style,
+            margin,
+            label_top + row_step * 2 + scaled(18, dpi),
+            width - margin * 2,
+            input_height,
+            hwnd,
+            AUX_SCHEDULE_END_EDIT_ID as *mut _,
+            module,
+            std::ptr::null(),
+        );
+        schedule_note_label = CreateWindowExW(
+            0,
+            wide_utf16("STATIC").as_ptr(),
+            wide_utf16("备注").as_ptr(),
+            static_style,
+            margin,
+            label_top + row_step * 3,
+            width - margin * 2,
+            scaled(18, dpi),
+            hwnd,
+            AUX_SCHEDULE_NOTE_LABEL_ID as *mut _,
+            module,
+            std::ptr::null(),
+        );
+        let note_style = edit_style
+            | Win::ES_MULTILINE as u32
+            | Win::ES_AUTOVSCROLL as u32
+            | Win::ES_WANTRETURN as u32
+            | Win::WS_VSCROLL;
+        schedule_note_edit = CreateWindowExW(
+            0,
+            edit_class.as_ptr(),
+            wide_utf16("").as_ptr(),
+            note_style,
+            margin,
+            label_top + row_step * 3 + scaled(18, dpi),
+            width - margin * 2,
+            scaled(92, dpi),
+            hwnd,
+            AUX_SCHEDULE_NOTE_EDIT_ID as *mut _,
+            module,
+            std::ptr::null(),
+        );
+        schedule_add = CreateWindowExW(
+            0,
+            button_class.as_ptr(),
+            wide_utf16("添加").as_ptr(),
+            button_style,
+            margin,
+            height - margin - scaled(34, dpi),
+            button_width,
+            scaled(34, dpi),
+            hwnd,
+            AUX_SCHEDULE_ADD_ID as *mut _,
+            module,
+            std::ptr::null(),
+        );
+        schedule_delete = CreateWindowExW(
+            0,
+            button_class.as_ptr(),
+            wide_utf16("删除").as_ptr(),
+            button_style,
+            margin + button_width + scaled(12, dpi),
+            height - margin - scaled(34, dpi),
+            button_width,
+            scaled(34, dpi),
+            hwnd,
+            AUX_SCHEDULE_DELETE_ID as *mut _,
+            module,
+            std::ptr::null(),
+        );
+        if schedule_title_label.is_null()
+            || schedule_start_label.is_null()
+            || schedule_end_label.is_null()
+            || schedule_note_label.is_null()
+            || schedule_title_edit.is_null()
+            || schedule_start_edit.is_null()
+            || schedule_end_edit.is_null()
+            || schedule_note_edit.is_null()
+            || schedule_add.is_null()
+            || schedule_delete.is_null()
+        {
+            DeleteObject(font);
+            unsafe { DestroyWindow(hwnd) };
+            return std::ptr::null_mut();
+        }
+        for control in [
+            schedule_title_label,
+            schedule_start_label,
+            schedule_end_label,
+            schedule_note_label,
+            schedule_title_edit,
+            schedule_start_edit,
+            schedule_end_edit,
+            schedule_note_edit,
+            schedule_add,
+            schedule_delete,
+        ] {
+            unsafe { Win::SendMessageW(control, Win::WM_SETFONT, font as WPARAM, 1) };
+        }
+        for edit in [
+            schedule_title_edit,
+            schedule_start_edit,
+            schedule_end_edit,
+            schedule_note_edit,
+        ] {
+            unsafe { Win::SendMessageW(edit, EM_SETLIMITTEXT, MAX_QUERY_LEN as WPARAM, 0) };
+        }
+        EnableWindow(schedule_add, 0);
+        EnableWindow(schedule_delete, 0);
+    }
     let state = Box::new(AuxState {
         kind,
         main,
@@ -9509,6 +9758,18 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
         smart_run,
         smart_delete,
         close,
+        schedule_title_label,
+        schedule_start_label,
+        schedule_end_label,
+        schedule_note_label,
+        schedule_title_edit,
+        schedule_start_edit,
+        schedule_end_edit,
+        schedule_note_edit,
+        schedule_add,
+        schedule_delete,
+        schedule_entries: Vec::new(),
+        selected_schedule: None,
         smart_collections: Vec::new(),
         selected_smart: None,
         font,
@@ -12423,6 +12684,29 @@ unsafe extern "system" fn main_window_proc(
             }
             _ => 0,
         },
+        APP_AUX_SCHEDULE_COMMAND => match wparam {
+            AUX_SCHEDULE_ADD_ID => {
+                let payload = lparam as *mut (String, i64, Option<i64>, String);
+                if !payload.is_null() {
+                    let (title, starts_at_ms, ends_at_ms, note) =
+                        *unsafe { Box::from_raw(payload) };
+                    let _ = state.tx.try_send(WorkerJob::AuxScheduleCreate {
+                        title,
+                        starts_at_ms,
+                        ends_at_ms,
+                        note,
+                    });
+                }
+                0
+            }
+            AUX_SCHEDULE_DELETE_ID => {
+                let _ = state
+                    .tx
+                    .try_send(WorkerJob::AuxScheduleDelete { id: lparam as i64 });
+                0
+            }
+            _ => 0,
+        },
         APP_FILTER_TAB => {
             state.state.filter = FilterKind::from_index(wparam);
             submit_search(state);
@@ -12651,9 +12935,79 @@ unsafe extern "system" fn aux_window_proc(
                     }
                 }
             } else {
-                list_top = content_top;
-                list_height =
-                    (client.bottom - client.top - content_top - margin).max(scaled(40, dpi));
+                if state.kind == AuxKind::Schedule {
+                    let label_height = scaled(18, dpi);
+                    let input_height = scaled(34, dpi);
+                    let gap = scaled(8, dpi);
+                    let schedule_list_height = scaled(150, dpi);
+                    let content_width = client.right - client.left - margin * 2;
+                    let controls_top = content_top + schedule_list_height + gap;
+                    let row_step = input_height + label_height + gap;
+                    let button_height = scaled(34, dpi);
+                    let button_width = (content_width - gap) / 2;
+                    let buttons_top = client.bottom - client.top - button_height - margin;
+                    let note_height =
+                        (buttons_top - (controls_top + row_step * 3 + label_height) - gap)
+                            .max(scaled(64, dpi));
+                    let schedule_controls = [
+                        state.schedule_title_label,
+                        state.schedule_title_edit,
+                        state.schedule_start_label,
+                        state.schedule_start_edit,
+                        state.schedule_end_label,
+                        state.schedule_end_edit,
+                        state.schedule_note_label,
+                        state.schedule_note_edit,
+                    ];
+                    for (index, control) in schedule_controls.into_iter().enumerate() {
+                        let row = index / 2;
+                        let is_label = index % 2 == 0;
+                        let control_height = if index == 7 {
+                            note_height
+                        } else if is_label {
+                            label_height
+                        } else {
+                            input_height
+                        };
+                        unsafe {
+                            SetWindowPos(
+                                control,
+                                std::ptr::null_mut(),
+                                margin,
+                                controls_top + row_step * i32::try_from(row).unwrap_or(i32::MAX),
+                                content_width,
+                                control_height,
+                                SWP_NOZORDER | SWP_NOACTIVATE,
+                            );
+                        }
+                    }
+                    unsafe {
+                        SetWindowPos(
+                            state.schedule_add,
+                            std::ptr::null_mut(),
+                            margin,
+                            buttons_top,
+                            button_width,
+                            button_height,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                        SetWindowPos(
+                            state.schedule_delete,
+                            std::ptr::null_mut(),
+                            margin + button_width + gap,
+                            buttons_top,
+                            button_width,
+                            button_height,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                    list_top = content_top;
+                    list_height = schedule_list_height;
+                } else {
+                    list_top = content_top;
+                    list_height =
+                        (client.bottom - client.top - content_top - margin).max(scaled(40, dpi));
+                }
             }
             unsafe {
                 SetWindowPos(
@@ -12698,6 +13052,25 @@ unsafe extern "system" fn aux_window_proc(
                     let value = wide_utf16("是");
                     unsafe { Win::SetWindowTextW(state.value_edit, value.as_ptr()) };
                 }
+            }
+            0
+        }
+        Win::WM_COMMAND
+            if (lparam == state.schedule_title_edit as isize
+                || lparam == state.schedule_start_edit as isize
+                || lparam == state.schedule_end_edit as isize
+                || lparam == state.schedule_note_edit as isize)
+                && (wparam >> 16) & 0xFFFF == EN_CHANGE as WPARAM =>
+        {
+            let title = unsafe { read_edit_text(state.schedule_title_edit) };
+            let start = unsafe { read_edit_text(state.schedule_start_edit) };
+            let end = unsafe { read_edit_text(state.schedule_end_edit) };
+            let note = unsafe { read_edit_text(state.schedule_note_edit) };
+            unsafe {
+                EnableWindow(
+                    state.schedule_add,
+                    i32::from(schedule_add_enabled(&title, &start, &end, &note)),
+                );
             }
             0
         }
@@ -12771,6 +13144,29 @@ unsafe extern "system" fn aux_window_proc(
                     }
                     return 0;
                 }
+                if state.kind == AuxKind::Schedule {
+                    let index = selected as usize;
+                    if let Some(entry) = state.schedule_entries.get(index) {
+                        state.selected_schedule = Some(index);
+                        let title = wide_utf16(&entry.title);
+                        let start = wide_utf16(
+                            &format_schedule_timestamp(entry.starts_at_ms).unwrap_or_default(),
+                        );
+                        let end = wide_utf16(
+                            &entry
+                                .ends_at_ms
+                                .and_then(format_schedule_timestamp)
+                                .unwrap_or_default(),
+                        );
+                        let note = wide_utf16(&entry.note);
+                        unsafe { Win::SetWindowTextW(state.schedule_title_edit, title.as_ptr()) };
+                        unsafe { Win::SetWindowTextW(state.schedule_start_edit, start.as_ptr()) };
+                        unsafe { Win::SetWindowTextW(state.schedule_end_edit, end.as_ptr()) };
+                        unsafe { Win::SetWindowTextW(state.schedule_note_edit, note.as_ptr()) };
+                        EnableWindow(state.schedule_delete, 1);
+                    }
+                    return 0;
+                }
                 unsafe {
                     PostMessageW(
                         state.main,
@@ -12779,6 +13175,59 @@ unsafe extern "system" fn aux_window_proc(
                         selected as LPARAM,
                     )
                 };
+            }
+            0
+        }
+        Win::WM_COMMAND if wparam & 0xFFFF == AUX_SCHEDULE_ADD_ID => {
+            let title = unsafe { read_edit_text(state.schedule_title_edit) };
+            let start = unsafe { read_edit_text(state.schedule_start_edit) };
+            let end = unsafe { read_edit_text(state.schedule_end_edit) };
+            let note = unsafe { read_edit_text(state.schedule_note_edit) };
+            if let Some(error) = schedule_input_error(&title, &start, &end, &note) {
+                let text = wide_utf16(&error);
+                let caption = wide_utf16("日程无效");
+                unsafe {
+                    Win::MessageBoxW(
+                        hwnd,
+                        text.as_ptr(),
+                        caption.as_ptr(),
+                        Win::MB_OK | Win::MB_ICONWARNING,
+                    );
+                }
+                return 0;
+            }
+            let starts_at_ms = parse_schedule_datetime(&start).unwrap_or_default();
+            let ends_at_ms = if end.trim().is_empty() {
+                None
+            } else {
+                parse_schedule_datetime(&end)
+            };
+            let payload = Box::into_raw(Box::new((title, starts_at_ms, ends_at_ms, note)));
+            if unsafe {
+                PostMessageW(
+                    state.main,
+                    APP_AUX_SCHEDULE_COMMAND,
+                    AUX_SCHEDULE_ADD_ID,
+                    payload as LPARAM,
+                )
+            } == 0
+            {
+                drop(unsafe { Box::from_raw(payload) });
+            }
+            0
+        }
+        Win::WM_COMMAND if wparam & 0xFFFF == AUX_SCHEDULE_DELETE_ID => {
+            if let Some(id) =
+                selected_schedule_entry_id(&state.schedule_entries, state.selected_schedule)
+            {
+                unsafe {
+                    PostMessageW(
+                        state.main,
+                        APP_AUX_SCHEDULE_COMMAND,
+                        AUX_SCHEDULE_DELETE_ID,
+                        id as LPARAM,
+                    );
+                }
             }
             0
         }
@@ -12879,7 +13328,7 @@ unsafe fn close_aux_window(hwnd: HWND, state: &AuxState) {
     }
 }
 
-fn aux_font_controls(state: &AuxState) -> [HWND; 12] {
+fn aux_font_controls(state: &AuxState) -> Vec<HWND> {
     [
         state.list,
         state.field_combo,
@@ -12893,7 +13342,19 @@ fn aux_font_controls(state: &AuxState) -> [HWND; 12] {
         state.smart_run,
         state.smart_delete,
         state.close,
+        state.schedule_title_label,
+        state.schedule_start_label,
+        state.schedule_end_label,
+        state.schedule_note_label,
+        state.schedule_title_edit,
+        state.schedule_start_edit,
+        state.schedule_end_edit,
+        state.schedule_note_edit,
+        state.schedule_add,
+        state.schedule_delete,
     ]
+    .into_iter()
+    .collect()
 }
 
 fn handle_command(state: &mut AppState, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -14361,6 +14822,110 @@ fn aux_kind(index: usize) -> AuxKind {
     }
 }
 
+fn parse_schedule_datetime(value: &str) -> Option<i64> {
+    let value = value.trim();
+    let (date_text, time_text) = value.split_once(' ')?;
+    let date = parse_civil_date(date_text)?;
+    let time = time_text.as_bytes();
+    if time.len() != 5 || time[2] != b':' {
+        return None;
+    }
+    let hour = time_text.get(0..2)?.parse::<i64>().ok()?;
+    let minute = time_text.get(3..5)?.parse::<i64>().ok()?;
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) {
+        return None;
+    }
+    civil_date_at_midnight(date)?.checked_add(hour * 3_600_000 + minute * 60_000)
+}
+
+fn format_schedule_timestamp(timestamp: i64) -> Option<String> {
+    if timestamp < 0 {
+        return None;
+    }
+    let days = timestamp.div_euclid(86_400_000);
+    let time_of_day = timestamp.rem_euclid(86_400_000);
+    let date = epoch_days_to_civil_date(days)?;
+    if !(1..=9999).contains(&date.year) {
+        return None;
+    }
+    let hour = time_of_day / 3_600_000;
+    let minute = (time_of_day % 3_600_000) / 60_000;
+    Some(format!(
+        "{} {:02}:{:02}",
+        format_civil_date(date),
+        hour,
+        minute
+    ))
+}
+
+fn format_schedule_entry(entry: &ScheduleEntryView) -> String {
+    let mut row = format!("#{} {} · {}", entry.id, entry.title, entry.note);
+    if let Some(start) = format_schedule_timestamp(entry.starts_at_ms) {
+        row = format!("#{} {} · {}", entry.id, entry.title, start);
+        if let Some(end) = entry.ends_at_ms.and_then(format_schedule_timestamp) {
+            row.push_str(&format!(" – {end}"));
+        }
+        if !entry.note.is_empty() {
+            row.push_str(&format!(" · {}", entry.note));
+        }
+    }
+    row.chars().take(SCHEDULE_ROW_MAX_CHARS).collect()
+}
+
+fn clear_schedule_inputs(state: &mut AuxState) {
+    unsafe {
+        for edit in [
+            state.schedule_title_edit,
+            state.schedule_start_edit,
+            state.schedule_end_edit,
+            state.schedule_note_edit,
+        ] {
+            Win::SetWindowTextW(edit, wide_utf16("").as_ptr());
+        }
+    }
+    state.selected_schedule = None;
+    unsafe { EnableWindow(state.schedule_delete, 0) };
+}
+
+fn schedule_input_error(title: &str, start: &str, end: &str, note: &str) -> Option<String> {
+    if title.trim().is_empty() {
+        return Some("日程标题不能为空".to_owned());
+    }
+    if title.len() > MAX_LABEL_LEN {
+        return Some(format!("日程标题最多 {MAX_LABEL_LEN} 字节"));
+    }
+    if parse_schedule_datetime(start).is_none() {
+        return Some("开始时间必须是 YYYY-MM-DD HH:MM".to_owned());
+    }
+    let ends_at_ms = if end.trim().is_empty() {
+        None
+    } else {
+        match parse_schedule_datetime(end) {
+            Some(value) => Some(value),
+            None => return Some("结束时间必须是 YYYY-MM-DD HH:MM".to_owned()),
+        }
+    };
+    if note.len() > MAX_QUERY_LEN {
+        return Some(format!("备注最多 {MAX_QUERY_LEN} 字节"));
+    }
+    let starts_at_ms = parse_schedule_datetime(start)?;
+    if ends_at_ms.is_some_and(|end| end < starts_at_ms) {
+        return Some("结束时间不能早于开始时间".to_owned());
+    }
+    None
+}
+
+fn schedule_add_enabled(title: &str, start: &str, end: &str, note: &str) -> bool {
+    schedule_input_error(title, start, end, note).is_none()
+}
+
+fn selected_schedule_entry_id(
+    entries: &[ScheduleEntryView],
+    selected: Option<usize>,
+) -> Option<i64> {
+    entries.get(selected?).map(|entry| entry.id)
+}
+
 fn set_aux_items(state: &mut AuxState, outcome: &AuxOutcome) {
     unsafe { Win::SendMessageW(state.list, LB_RESETCONTENT, 0, 0) };
     if state.kind == AuxKind::Builder {
@@ -14374,8 +14939,20 @@ fn set_aux_items(state: &mut AuxState, outcome: &AuxOutcome) {
             EnableWindow(state.smart_delete, 0);
         }
     }
+    if state.kind == AuxKind::Schedule
+        && let AuxOutcome::Schedule(entries) = outcome
+    {
+        state.schedule_entries = entries.clone();
+        clear_schedule_inputs(state);
+    }
     let items = match outcome {
-        AuxOutcome::Schedule(items) => items.clone(),
+        AuxOutcome::Schedule(items) => {
+            if items.is_empty() {
+                vec!["暂无日程".to_owned()]
+            } else {
+                items.iter().map(format_schedule_entry).collect::<Vec<_>>()
+            }
+        }
         AuxOutcome::Collections(items) => items.clone(),
         AuxOutcome::Sources(items) => {
             let mut rows = vec!["全部来源".to_owned()];
@@ -15225,12 +15802,9 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
                                 _ => unreachable!("non-filter aux kinds are handled above"),
                             };
                             match connection.request(request) {
-                                Ok(Response::ScheduleList { entries }) => AuxOutcome::Schedule(
-                                    entries
-                                        .into_iter()
-                                        .map(|entry| format!("{} · {}", entry.title, entry.note))
-                                        .collect(),
-                                ),
+                                Ok(Response::ScheduleList { entries }) => {
+                                    AuxOutcome::Schedule(entries)
+                                }
                                 Ok(Response::CollectionList { collections }) => {
                                     AuxOutcome::Collections(
                                         collections
@@ -15365,6 +15939,68 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
                         }
                     },
                 }
+            }
+            WorkerJob::AuxScheduleCreate {
+                title,
+                starts_at_ms,
+                ends_at_ms,
+                note,
+            } => {
+                if connection.is_none() {
+                    connection = ps_ipc::Connection::connect(&endpoint).ok();
+                }
+                let outcome = match connection.as_mut() {
+                    None => AuxOutcome::Error("后台连接不可用".to_owned()),
+                    Some(connection) => {
+                        match connection.request(Request::PutSchedule {
+                            title,
+                            starts_at_ms,
+                            ends_at_ms,
+                            note,
+                        }) {
+                            Ok(Response::Ack { .. }) => {
+                                match connection.request(Request::ListSchedule) {
+                                    Ok(Response::ScheduleList { entries }) => {
+                                        AuxOutcome::Schedule(entries)
+                                    }
+                                    Ok(_) | Err(_) => {
+                                        AuxOutcome::Error("添加成功，但列表刷新失败".to_owned())
+                                    }
+                                }
+                            }
+                            Ok(Response::Error { message }) => {
+                                AuxOutcome::Error(format!("添加日程失败：{message}"))
+                            }
+                            Ok(_) | Err(_) => AuxOutcome::Error("添加日程失败".to_owned()),
+                        }
+                    }
+                };
+                post_aux(target, outcome);
+            }
+            WorkerJob::AuxScheduleDelete { id } => {
+                if connection.is_none() {
+                    connection = ps_ipc::Connection::connect(&endpoint).ok();
+                }
+                let outcome = match connection.as_mut() {
+                    None => AuxOutcome::Error("后台连接不可用".to_owned()),
+                    Some(connection) => match connection.request(Request::DeleteSchedule { id }) {
+                        Ok(Response::Ack { .. }) => {
+                            match connection.request(Request::ListSchedule) {
+                                Ok(Response::ScheduleList { entries }) => {
+                                    AuxOutcome::Schedule(entries)
+                                }
+                                Ok(_) | Err(_) => {
+                                    AuxOutcome::Error("删除成功，但列表刷新失败".to_owned())
+                                }
+                            }
+                        }
+                        Ok(Response::Error { message }) => {
+                            AuxOutcome::Error(format!("删除日程失败：{message}"))
+                        }
+                        Ok(_) | Err(_) => AuxOutcome::Error("删除日程失败".to_owned()),
+                    },
+                };
+                post_aux(target, outcome);
             }
             WorkerJob::SettingsLoad => {
                 if connection.is_none() {
@@ -18892,5 +19528,70 @@ mod tests {
         assert_eq!(actions.len(), 8);
         assert!(actions.contains(&ActionPanelAction::Inspector));
         assert!(available_action_panel_actions(None, None, None).is_empty());
+    }
+
+    fn schedule_entry(id: i64) -> ScheduleEntryView {
+        ScheduleEntryView {
+            id,
+            title: "评审".to_owned(),
+            starts_at_ms: 1_760_272_800_000,
+            ends_at_ms: Some(1_760_273_160_000),
+            note: "下午".to_owned(),
+        }
+    }
+
+    #[test]
+    fn schedule_datetime_parsing_covers_format_and_bounds() {
+        assert_eq!(
+            parse_schedule_datetime("2026-10-09 10:00"),
+            Some(1_791_540_000_000)
+        );
+        assert_eq!(parse_schedule_datetime("2026-10-09T10:00"), None);
+        assert_eq!(parse_schedule_datetime("2026-10-09  10:00"), None);
+        assert_eq!(parse_schedule_datetime("2026-02-30 10:00"), None);
+        assert_eq!(parse_schedule_datetime("2026-10-09 24:00"), None);
+        assert_eq!(parse_schedule_datetime("2026-10-09 10:60"), None);
+        assert_eq!(parse_schedule_datetime("2026-10-09 10"), None);
+        assert_eq!(parse_schedule_datetime("  "), None);
+    }
+
+    #[test]
+    fn schedule_timestamp_formatting_is_bounded_and_inverse() {
+        let timestamp = parse_schedule_datetime("2026-10-09 10:00").expect("valid timestamp");
+        assert_eq!(
+            format_schedule_timestamp(timestamp).as_deref(),
+            Some("2026-10-09 10:00")
+        );
+        assert_eq!(format_schedule_timestamp(-1), None);
+        assert_eq!(format_schedule_timestamp(i64::MAX), None);
+    }
+
+    #[test]
+    fn schedule_input_error_covers_required_fields_and_range() {
+        assert_eq!(
+            schedule_input_error("", "2026-10-09 10:00", "", ""),
+            Some("日程标题不能为空".to_owned())
+        );
+        assert!(schedule_input_error("", "2026-10-09 10:00", "", "").is_some());
+        assert!(schedule_input_error("标题", "2026-10-09", "", "").is_some());
+        assert!(schedule_input_error("标题", "2026-10-09 10:00", "2026-10-09 09:00", "").is_some());
+        assert!(schedule_input_error("标题", "2026-10-09 10:00", "", "备注").is_none());
+        assert!(
+            schedule_input_error("标题", "2026-10-09 10:00", "2026-10-09 11:00", "备注").is_none()
+        );
+    }
+
+    #[test]
+    fn schedule_entry_rows_are_bounded_and_selection_maps_ids() {
+        let long_note = "字".repeat(SCHEDULE_ROW_MAX_CHARS + 10);
+        let mut entry = schedule_entry(7);
+        entry.note = long_note;
+        let row = format_schedule_entry(&entry);
+        assert!(row.starts_with("#7 评审 · "));
+        assert!(row.chars().count() <= SCHEDULE_ROW_MAX_CHARS);
+        let entries = vec![schedule_entry(11)];
+        assert_eq!(selected_schedule_entry_id(&entries, Some(0)), Some(11));
+        assert_eq!(selected_schedule_entry_id(&entries, Some(1)), None);
+        assert_eq!(selected_schedule_entry_id(&[], Some(0)), None);
     }
 }
