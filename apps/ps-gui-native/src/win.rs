@@ -127,6 +127,7 @@ const FULL_SEARCH_TIME_ID: isize = 406;
 const FULL_SEARCH_SIZE_ID: isize = 407;
 const FULL_SEARCH_SOURCE_ID: isize = 408;
 const FULL_SEARCH_EXTENSION_EDIT_ID: isize = 409;
+const FULL_SEARCH_RELATION_ID: isize = 410;
 const SS_RIGHT_STYLE: u32 = 0x0000_0002;
 const ACTION_PANEL_TITLE_ID: isize = 500;
 const ACTION_PANEL_EDIT_ID: isize = 501;
@@ -229,6 +230,7 @@ const FULL_SEARCH_KIND_LABELS: [&str; 6] = ["全部类型", "文件", "笔记", 
 const FULL_SEARCH_TIME_LABELS: [&str; 5] = ["全部时间", "今天", "本周", "本月", "今年"];
 const FULL_SEARCH_SIZE_LABELS: [&str; 5] =
     ["全部大小", "<1 MB", "1–100 MB", "100 MB–1 GB", ">1 GB"];
+const FULL_SEARCH_RELATION_LABELS: [&str; 4] = ["全部关系", "有重复", "有笔记", "收藏"];
 const FULL_SEARCH_KIND_VALUES: [Option<&str>; 6] = [
     None,
     Some("file"),
@@ -1126,6 +1128,8 @@ struct FullSearchState {
     source_combo: HWND,
     extension_label: HWND,
     extension_edit: HWND,
+    relation_label: HWND,
+    relation_combo: HWND,
     sort_combo: HWND,
     tab: HWND,
     query: String,
@@ -1144,6 +1148,7 @@ struct FullSearchState {
     source_filter: Option<u64>,
     source_roots: Vec<(i64, String)>,
     extension_filter: String,
+    relation_filter: FullSearchRelationFilter,
     sort: FullSearchSort,
     relevance_order: Vec<usize>,
     sessions: Vec<FullSearchSession>,
@@ -1168,6 +1173,7 @@ struct FullSearchSession {
     size_filter: FullSearchSizeRange,
     source_filter: Option<u64>,
     extension_filter: String,
+    relation_filter: FullSearchRelationFilter,
     sort: FullSearchSort,
     relevance_order: Vec<usize>,
 }
@@ -1199,7 +1205,42 @@ struct SavedSearch {
     size_filter: String,
     source_filter: Option<u64>,
     extension_filter: String,
+    relation_filter: String,
     sort: FullSearchSort,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FullSearchRelationFilter {
+    All,
+    Duplicates,
+    Notes,
+    Collections,
+}
+
+impl FullSearchRelationFilter {
+    fn key(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Duplicates => "duplicates",
+            Self::Notes => "notes",
+            Self::Collections => "collections",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|item| item.key() == value)
+    }
+
+    fn filter(self) -> Option<SearchFilter> {
+        match self {
+            Self::All => None,
+            Self::Duplicates => Some(SearchFilter::HasDuplicates),
+            Self::Notes => Some(SearchFilter::HasNotes),
+            Self::Collections => Some(SearchFilter::InAnyCollection),
+        }
+    }
+
+    const ALL: [Self; 4] = [Self::All, Self::Duplicates, Self::Notes, Self::Collections];
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1871,6 +1912,11 @@ fn parse_saved_searches(raw: &str) -> Vec<SavedSearch> {
                         .and_then(toml::Value::as_str)
                         .map(full_search_extension_key)
                         .unwrap_or_default();
+                    let relation_filter = item
+                        .get("relation_filter")
+                        .and_then(toml::Value::as_str)
+                        .and_then(FullSearchRelationFilter::parse)
+                        .unwrap_or(FullSearchRelationFilter::All);
                     let sort = item
                         .get("sort")
                         .and_then(toml::Value::as_str)
@@ -1890,6 +1936,7 @@ fn parse_saved_searches(raw: &str) -> Vec<SavedSearch> {
                         size_filter: size_filter.key().to_owned(),
                         source_filter,
                         extension_filter,
+                        relation_filter: relation_filter.key().to_owned(),
                         sort,
                     })
                 })
@@ -1936,6 +1983,10 @@ fn save_saved_searches(path: &Path, saved: &[SavedSearch]) -> Result<(), &'stati
             table.insert(
                 "extension_filter".to_owned(),
                 toml::Value::String(item.extension_filter.clone()),
+            );
+            table.insert(
+                "relation_filter".to_owned(),
+                toml::Value::String(item.relation_filter.clone()),
             );
             if let Some(source_filter) = item.source_filter {
                 table.insert(
@@ -2325,6 +2376,22 @@ unsafe fn create_full_search_window(
         module,
         std::ptr::null(),
     );
+    let relation_label = CreateWindowExW(
+        0,
+        status_class.as_ptr(),
+        wide_utf16("关系").as_ptr(),
+        Win::WS_CHILD | Win::WS_VISIBLE | SS_RIGHT_STYLE,
+        scaled(276, dpi),
+        scaled(60, dpi),
+        scaled(34, dpi),
+        scaled(34, dpi),
+        hwnd,
+        std::ptr::null_mut(),
+        module,
+        std::ptr::null(),
+    );
+    let relation_combo =
+        create_full_search_combo(module, hwnd, font, FULL_SEARCH_RELATION_ID, 320, dpi);
     let tab = CreateWindowExW(
         0,
         WC_TABCONTROL,
@@ -2345,6 +2412,8 @@ unsafe fn create_full_search_window(
         || source_combo.is_null()
         || extension_label.is_null()
         || extension_edit.is_null()
+        || relation_label.is_null()
+        || relation_combo.is_null()
         || sort_combo.is_null()
         || tab.is_null()
     {
@@ -2357,9 +2426,12 @@ unsafe fn create_full_search_window(
     populate_full_search_combo(sort_combo, &FULL_SEARCH_SORT_LABELS);
     populate_full_search_combo(size_combo, &FULL_SEARCH_SIZE_LABELS);
     populate_full_search_combo(source_combo, &["全部来源"]);
+    populate_full_search_combo(relation_combo, &FULL_SEARCH_RELATION_LABELS);
     Win::SendMessageW(tab, Win::WM_SETFONT, font as WPARAM, 1);
     Win::SendMessageW(extension_label, Win::WM_SETFONT, font as WPARAM, 1);
     Win::SendMessageW(extension_edit, Win::WM_SETFONT, font as WPARAM, 1);
+    Win::SendMessageW(relation_label, Win::WM_SETFONT, font as WPARAM, 1);
+    Win::SendMessageW(relation_combo, Win::WM_SETFONT, font as WPARAM, 1);
     Win::SendMessageW(
         extension_edit,
         EM_SETLIMITTEXT,
@@ -2379,6 +2451,8 @@ unsafe fn create_full_search_window(
         source_combo,
         extension_label,
         extension_edit,
+        relation_label,
+        relation_combo,
         tab,
         query: String::new(),
         submitted_query: String::new(),
@@ -2403,6 +2477,7 @@ unsafe fn create_full_search_window(
         source_filter: None,
         source_roots,
         extension_filter: String::new(),
+        relation_filter: FullSearchRelationFilter::All,
         sort: FullSearchSort::Relevance,
         relevance_order: Vec::new(),
         sessions: Vec::new(),
@@ -3206,6 +3281,7 @@ fn full_search_session_from_state(state: &FullSearchState) -> FullSearchSession 
         size_filter: state.size_filter,
         source_filter: state.source_filter,
         extension_filter: state.extension_filter.clone(),
+        relation_filter: state.relation_filter,
         sort: state.sort,
         relevance_order: state.relevance_order.clone(),
     }
@@ -3226,6 +3302,7 @@ fn empty_full_search_session() -> FullSearchSession {
         size_filter: FullSearchSizeRange::All,
         source_filter: None,
         extension_filter: String::new(),
+        relation_filter: FullSearchRelationFilter::All,
         sort: FullSearchSort::Relevance,
         relevance_order: Vec::new(),
     }
@@ -3245,6 +3322,7 @@ unsafe fn load_full_search_session(state: &mut FullSearchState, session: &FullSe
     state.size_filter = session.size_filter;
     state.source_filter = session.source_filter;
     state.extension_filter = session.extension_filter.clone();
+    state.relation_filter = session.relation_filter;
     state.sort = session.sort;
     state.relevance_order = session.relevance_order.clone();
     let text = wide_utf16(&state.query);
@@ -3283,6 +3361,12 @@ unsafe fn load_full_search_session(state: &mut FullSearchState, session: &FullSe
     );
     let extension_text = wide_utf16(&state.extension_filter);
     Win::SetWindowTextW(state.extension_edit, extension_text.as_ptr());
+    Win::SendMessageW(
+        state.relation_combo,
+        Win::CB_SETCURSEL,
+        full_search_relation_index(state.relation_filter),
+        0,
+    );
     refresh_full_search_results(state);
     let status_text = state.status_text.clone();
     set_full_search_status(state, &status_text);
@@ -3392,6 +3476,20 @@ fn full_search_size_range(index: usize) -> FullSearchSizeRange {
 
 fn full_search_size_index(filter: FullSearchSizeRange) -> usize {
     FullSearchSizeRange::ALL
+        .iter()
+        .position(|item| *item == filter)
+        .unwrap_or(0)
+}
+
+fn full_search_relation_range(index: usize) -> FullSearchRelationFilter {
+    FullSearchRelationFilter::ALL
+        .get(index)
+        .copied()
+        .unwrap_or(FullSearchRelationFilter::All)
+}
+
+fn full_search_relation_index(filter: FullSearchRelationFilter) -> usize {
+    FullSearchRelationFilter::ALL
         .iter()
         .position(|item| *item == filter)
         .unwrap_or(0)
@@ -3634,6 +3732,7 @@ fn full_search_filters(
     size_filter: FullSearchSizeRange,
     source_filter: Option<u64>,
     extension_filters: &[SearchFilter],
+    relation_filter: FullSearchRelationFilter,
 ) -> Option<Vec<SearchFilter>> {
     let mut filters = kind_filter
         .map(|kind| vec![SearchFilter::Kind(kind.to_owned())])
@@ -3655,6 +3754,9 @@ fn full_search_filters(
         filters.push(SearchFilter::RootId(source_filter));
     }
     filters.extend(extension_filters.iter().cloned());
+    if let Some(relation_filter) = relation_filter.filter() {
+        filters.push(relation_filter);
+    }
     Some(filters)
 }
 
@@ -3991,11 +4093,29 @@ unsafe fn layout_full_search(state: *mut FullSearchState) {
         SWP_NOZORDER | SWP_NOACTIVATE,
     );
     SetWindowPos(
-        state.edit,
+        state.relation_label,
         std::ptr::null_mut(),
         margin + scaled(268, dpi),
         margin + toolbar_height + gap,
-        client.right - margin * 2 - scaled(268, dpi),
+        scaled(34, dpi),
+        edit_height,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    SetWindowPos(
+        state.relation_combo,
+        std::ptr::null_mut(),
+        margin + scaled(310, dpi),
+        margin + toolbar_height + gap,
+        scaled(160, dpi),
+        edit_height,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    SetWindowPos(
+        state.edit,
+        std::ptr::null_mut(),
+        margin + scaled(500, dpi),
+        margin + toolbar_height + gap,
+        client.right - margin * 2 - scaled(500, dpi),
         edit_height,
         SWP_NOZORDER | SWP_NOACTIVATE,
     );
@@ -4061,6 +4181,12 @@ fn handle_full_search_command(
             unsafe { read_edit_text(state.extension_edit) },
             FULL_SEARCH_EXTENSION_INPUT_MAX_CHARS,
         );
+        submit_full_search(state);
+        return 0;
+    }
+    if lparam == state.relation_combo as isize && notification == CBN_SELCHANGE as usize {
+        let selected = unsafe { Win::SendMessageW(state.relation_combo, Win::CB_GETCURSEL, 0, 0) };
+        state.relation_filter = full_search_relation_range(selected as usize);
         submit_full_search(state);
         return 0;
     }
@@ -4356,6 +4482,7 @@ fn save_current_full_search(state: &mut FullSearchState) {
         size_filter: state.size_filter.key().to_owned(),
         source_filter: state.source_filter,
         extension_filter: full_search_extension_key(&state.extension_filter),
+        relation_filter: state.relation_filter.key().to_owned(),
         sort: state.sort,
     };
     state.saved_searches.retain(|item| item.name != name);
@@ -4414,6 +4541,8 @@ unsafe fn load_saved_full_search(state: &mut FullSearchState, index: usize) {
             .any(|(root_id, _)| u64::try_from(*root_id).ok() == Some(*source_filter))
     });
     state.extension_filter = saved.extension_filter.clone();
+    state.relation_filter = FullSearchRelationFilter::parse(&saved.relation_filter)
+        .unwrap_or(FullSearchRelationFilter::All);
     state.sort = saved.sort;
     let text = wide_utf16(&state.query);
     Win::SetWindowTextW(state.edit, text.as_ptr());
@@ -4451,6 +4580,12 @@ unsafe fn load_saved_full_search(state: &mut FullSearchState, index: usize) {
     );
     let extension_text = wide_utf16(&state.extension_filter);
     Win::SetWindowTextW(state.extension_edit, extension_text.as_ptr());
+    Win::SendMessageW(
+        state.relation_combo,
+        Win::CB_SETCURSEL,
+        full_search_relation_index(state.relation_filter),
+        0,
+    );
     submit_full_search(state);
 }
 
@@ -4519,6 +4654,7 @@ fn submit_full_search(state: &mut FullSearchState) {
         state.size_filter,
         state.source_filter,
         &full_search_extension_filters(&state.extension_filter),
+        state.relation_filter,
     ) else {
         set_full_search_status(state, "无法计算筛选条件");
         return;
@@ -10583,6 +10719,7 @@ mod tests {
                 size_filter: "all".to_owned(),
                 source_filter: None,
                 extension_filter: "pdf,docx".to_owned(),
+                relation_filter: "duplicates".to_owned(),
                 sort: FullSearchSort::Modified,
             },
             SavedSearch {
@@ -10593,6 +10730,7 @@ mod tests {
                 size_filter: "all".to_owned(),
                 source_filter: Some(42),
                 extension_filter: String::new(),
+                relation_filter: "all".to_owned(),
                 sort: FullSearchSort::Size,
             },
         ];
@@ -10671,6 +10809,7 @@ mod tests {
                 size_filter: "all".to_owned(),
                 source_filter: None,
                 extension_filter: String::new(),
+                relation_filter: "all".to_owned(),
                 sort: FullSearchSort::Relevance,
             })
             .collect::<Vec<_>>();
@@ -10857,6 +10996,7 @@ mod tests {
                 FullSearchSizeRange::All,
                 None,
                 &[],
+                FullSearchRelationFilter::All,
             ),
             Some(Vec::new())
         );
@@ -10867,6 +11007,7 @@ mod tests {
                 FullSearchSizeRange::All,
                 None,
                 &[],
+                FullSearchRelationFilter::All,
             ),
             Some(vec![SearchFilter::Kind("file".to_owned())])
         );
@@ -10876,6 +11017,7 @@ mod tests {
             FullSearchSizeRange::All,
             None,
             &[],
+            FullSearchRelationFilter::All,
         )
         .unwrap();
         assert_eq!(filters.len(), 3);
@@ -10913,6 +11055,7 @@ mod tests {
             FullSearchSizeRange::OneTo100MiB,
             None,
             &[],
+            FullSearchRelationFilter::All,
         )
         .unwrap();
         assert_eq!(
@@ -10984,6 +11127,7 @@ mod tests {
             FullSearchSizeRange::All,
             None,
             &full_search_extension_filters("pdf, docx"),
+            FullSearchRelationFilter::All,
         )
         .unwrap();
         assert_eq!(
@@ -11003,6 +11147,7 @@ mod tests {
             FullSearchSizeRange::All,
             Some(42),
             &[],
+            FullSearchRelationFilter::All,
         )
         .unwrap();
         assert_eq!(
@@ -11012,6 +11157,65 @@ mod tests {
                 SearchFilter::RootId(42)
             ]
         );
+    }
+
+    #[test]
+    fn full_search_relation_selection_round_trips_and_is_bounded() {
+        assert_eq!(full_search_relation_range(0), FullSearchRelationFilter::All);
+        assert_eq!(
+            full_search_relation_range(1),
+            FullSearchRelationFilter::Duplicates
+        );
+        assert_eq!(
+            full_search_relation_range(2),
+            FullSearchRelationFilter::Notes
+        );
+        assert_eq!(
+            full_search_relation_range(3),
+            FullSearchRelationFilter::Collections
+        );
+        assert_eq!(full_search_relation_range(4), FullSearchRelationFilter::All);
+        assert_eq!(
+            full_search_relation_range(usize::MAX),
+            FullSearchRelationFilter::All
+        );
+        for (index, filter) in FullSearchRelationFilter::ALL.into_iter().enumerate() {
+            assert_eq!(full_search_relation_index(filter), index);
+            if index > 0 {
+                assert_eq!(FullSearchRelationFilter::parse(filter.key()), Some(filter));
+            }
+        }
+        assert_eq!(FullSearchRelationFilter::parse("invalid"), None);
+    }
+
+    #[test]
+    fn full_search_filters_emit_relations() {
+        let cases = [
+            (
+                FullSearchRelationFilter::Duplicates,
+                SearchFilter::HasDuplicates,
+            ),
+            (FullSearchRelationFilter::Notes, SearchFilter::HasNotes),
+            (
+                FullSearchRelationFilter::Collections,
+                SearchFilter::InAnyCollection,
+            ),
+        ];
+        for (relation, expected) in cases {
+            let filters = full_search_filters(
+                Some("file"),
+                FullSearchTimeRange::All,
+                FullSearchSizeRange::All,
+                None,
+                &[],
+                relation,
+            )
+            .unwrap();
+            assert_eq!(
+                filters,
+                vec![SearchFilter::Kind("file".to_owned()), expected]
+            );
+        }
     }
 
     #[test]
