@@ -156,6 +156,7 @@ const FULL_SEARCH_PIN_ID: isize = 416;
 const FULL_SEARCH_VIEW_ID: isize = 417;
 const FULL_SEARCH_DETAILS_LIST_ID: isize = 418;
 const FULL_SEARCH_GALLERY_LIST_ID: isize = 419;
+const FULL_SEARCH_TIMELINE_LIST_ID: isize = 420;
 const SS_RIGHT_STYLE: u32 = 0x0000_0002;
 const ACTION_PANEL_TITLE_ID: isize = 500;
 const ACTION_PANEL_EDIT_ID: isize = 501;
@@ -272,7 +273,7 @@ const FULL_SEARCH_KIND_VALUES: [Option<&str>; 6] = [
     Some("schedule"),
 ];
 const FULL_SEARCH_SORT_LABELS: [&str; 5] = ["相关度", "修改时间", "创建时间", "名称", "大小"];
-const FULL_SEARCH_VIEW_LABELS: [&str; 3] = ["列表视图", "详情视图", "图库视图"];
+const FULL_SEARCH_VIEW_LABELS: [&str; 4] = ["列表视图", "详情视图", "图库视图", "时间轴视图"];
 const ACTION_PANEL_WIDTH_DP: i32 = 380;
 const ACTION_PANEL_HEIGHT_DP: i32 = 520;
 const ACTION_PANEL_MAX_ACTIONS: usize = 7;
@@ -1235,6 +1236,7 @@ struct FullSearchState {
     gallery_images: HIMAGELIST,
     gallery_preview_cache: Vec<Option<u64>>,
     gallery_preview_requested: Vec<Option<u64>>,
+    timeline_list: HWND,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1242,6 +1244,7 @@ enum FullSearchView {
     List,
     Details,
     Gallery,
+    Timeline,
 }
 
 impl FullSearchView {
@@ -1250,6 +1253,7 @@ impl FullSearchView {
             Self::List => "list",
             Self::Details => "details",
             Self::Gallery => "gallery",
+            Self::Timeline => "timeline",
         }
     }
 
@@ -1257,7 +1261,13 @@ impl FullSearchView {
         Self::ALL.into_iter().find(|item| item.key() == value)
     }
 
-    const ALL: [Self; 3] = [Self::List, Self::Details, Self::Gallery];
+    const ALL: [Self; 4] = [Self::List, Self::Details, Self::Gallery, Self::Timeline];
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FullSearchTimelineRow {
+    Header { date: Option<CivilDate> },
+    Result(usize),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2088,6 +2098,14 @@ unsafe fn set_full_search_view(state: &mut FullSearchState, view: FullSearchView
     Win::ShowWindow(
         state.gallery_list,
         if view == FullSearchView::Gallery {
+            SW_SHOW
+        } else {
+            SW_HIDE
+        },
+    );
+    Win::ShowWindow(
+        state.timeline_list,
+        if view == FullSearchView::Timeline {
             SW_SHOW
         } else {
             SW_HIDE
@@ -3037,6 +3055,31 @@ unsafe fn create_full_search_window(
         LVS_EX_DOUBLEBUFFER as LPARAM,
     );
     Win::ShowWindow(gallery_list, SW_HIDE);
+    let timeline_list = CreateWindowExW(
+        Win::WS_EX_CLIENTEDGE,
+        list_class.as_ptr(),
+        wide_utf16("").as_ptr(),
+        Win::WS_CHILD
+            | Win::WS_TABSTOP
+            | Win::WS_VSCROLL
+            | Win::LBS_NOTIFY as u32
+            | Win::LBS_NOINTEGRALHEIGHT as u32,
+        scaled(16, dpi),
+        scaled(104, dpi),
+        scaled(FULL_SEARCH_WIDTH_DP - 32, dpi),
+        scaled(FULL_SEARCH_HEIGHT_DP - 160, dpi),
+        hwnd,
+        FULL_SEARCH_TIMELINE_LIST_ID as *mut _,
+        module,
+        std::ptr::null(),
+    );
+    if timeline_list.is_null() {
+        DeleteObject(font);
+        DestroyWindow(hwnd);
+        return std::ptr::null_mut();
+    }
+    Win::SendMessageW(timeline_list, Win::WM_SETFONT, font as WPARAM, 1);
+    Win::ShowWindow(timeline_list, SW_HIDE);
     let status_class = wide_utf16("STATIC");
     let status = CreateWindowExW(
         0,
@@ -3295,6 +3338,7 @@ unsafe fn create_full_search_window(
         || back_button.is_null()
         || forward_button.is_null()
         || pin_button.is_null()
+        || timeline_list.is_null()
     {
         DeleteObject(font);
         DestroyWindow(hwnd);
@@ -3444,6 +3488,7 @@ unsafe fn create_full_search_window(
         gallery_images,
         gallery_preview_cache: vec![None; TOP_K],
         gallery_preview_requested: vec![None; TOP_K],
+        timeline_list,
     });
     state.saved_searches = load_saved_searches(&state.saved_searches_path);
     let initial_source_roots = state.source_roots.clone();
@@ -5467,6 +5512,21 @@ unsafe fn layout_full_search_state(state: &mut FullSearchState) {
         SWP_NOZORDER | SWP_NOACTIVATE,
     );
     SetWindowPos(
+        state.timeline_list,
+        std::ptr::null_mut(),
+        margin,
+        margin + toolbar_height + gap + edit_height + custom_height + gap,
+        client.right - margin * 2,
+        client.bottom
+            - margin * 3
+            - toolbar_height
+            - edit_height
+            - custom_height
+            - gap * 2
+            - status_height,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    SetWindowPos(
         state.status,
         std::ptr::null_mut(),
         margin,
@@ -5583,6 +5643,25 @@ fn handle_full_search_command(
         }
         return 0;
     }
+    if lparam == state.timeline_list as isize {
+        let selected = unsafe { Win::SendMessageW(state.timeline_list, LB_GETCURSEL, 0, 0) };
+        let rows = unsafe { full_search_timeline_rows(&full_search_timeline_dates(state)) };
+        if let Some(hit_index) = full_search_timeline_selected_result(&rows, selected) {
+            match notification {
+                value if value == LBN_SELCHANGE as WPARAM => {
+                    select_full_search_object(state, hit_index);
+                }
+                value if value == LBN_DBLCLK as WPARAM => {
+                    select_full_search_object(state, hit_index);
+                    return open_full_search_selection(state, ShellAction::Open);
+                }
+                _ => {}
+            }
+        } else if notification == LBN_SELCHANGE as WPARAM {
+            unsafe { sync_full_search_timeline_selection(state) };
+        }
+        return 0;
+    }
     match command {
         1 => open_full_search_selection(state, ShellAction::Open),
         2 => unsafe {
@@ -5669,6 +5748,9 @@ fn move_full_search_selection(state: &mut FullSearchState, delta: i32) -> LRESUL
             Win::SendMessageW(state.list, LB_SETCURSEL, selected, 0);
             Win::SendMessageW(state.list, LB_SETTOPINDEX, selected.saturating_sub(4), 0);
         }
+        if state.view == FullSearchView::Timeline {
+            sync_full_search_timeline_selection(state);
+        }
     }
     0
 }
@@ -5682,6 +5764,138 @@ fn full_search_details_selection_item(selected: usize) -> Option<LVITEMW> {
         stateMask: LVIS_SELECTED | LVIS_FOCUSED,
         ..LVITEMW::default()
     })
+}
+
+fn full_search_timeline_timestamp_ms(
+    index: usize,
+    hit: &SearchHit,
+    created_meta: &[Option<u64>],
+    sort: FullSearchSort,
+) -> Option<i64> {
+    let timestamp = if sort == FullSearchSort::Created {
+        created_meta.get(index).copied().flatten()
+    } else {
+        hit.indexed_mtime_ms
+    };
+    timestamp.and_then(|value| i64::try_from(value).ok())
+}
+
+unsafe fn full_search_timeline_dates(state: &FullSearchState) -> Vec<Option<CivilDate>> {
+    state
+        .hits
+        .iter()
+        .enumerate()
+        .map(|(index, hit)| {
+            full_search_timeline_timestamp_ms(index, hit, &state.created_meta, state.sort)
+                .and_then(|timestamp| unsafe { full_search_timeline_local_date(timestamp) })
+        })
+        .collect()
+}
+
+unsafe fn full_search_timeline_local_date(timestamp_ms: i64) -> Option<CivilDate> {
+    const FILETIME_TICKS_PER_MS: i64 = 10_000;
+    const UNIX_EPOCH_FILETIME_TICKS: i64 = 11_644_473_600_000_000;
+    let ticks = timestamp_ms
+        .checked_mul(FILETIME_TICKS_PER_MS)?
+        .checked_add(UNIX_EPOCH_FILETIME_TICKS)?;
+    let file_time = FILETIME {
+        dwLowDateTime: (ticks & 0xFFFF_FFFF) as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    if FileTimeToSystemTime(&file_time, &mut utc) == 0
+        || SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) == 0
+    {
+        return None;
+    }
+    Some(CivilDate {
+        year: i64::from(local.wYear),
+        month: u32::from(local.wMonth),
+        day: u32::from(local.wDay),
+    })
+}
+
+fn full_search_timeline_rows(dates: &[Option<CivilDate>]) -> Vec<FullSearchTimelineRow> {
+    let mut rows = Vec::with_capacity(dates.len().saturating_add(1));
+    let mut previous = Option::<Option<CivilDate>>::None;
+    for (index, date) in dates.iter().enumerate() {
+        if previous != Some(*date) {
+            rows.push(FullSearchTimelineRow::Header { date: *date });
+        }
+        rows.push(FullSearchTimelineRow::Result(index));
+        previous = Some(*date);
+    }
+    rows
+}
+
+fn full_search_timeline_header_label(date: Option<CivilDate>) -> String {
+    date.map_or_else(|| "未知时间".to_owned(), format_civil_date)
+}
+
+fn full_search_timeline_selected_result(
+    rows: &[FullSearchTimelineRow],
+    selected: isize,
+) -> Option<usize> {
+    usize::try_from(selected)
+        .ok()
+        .and_then(|index| rows.get(index))
+        .and_then(|row| match row {
+            FullSearchTimelineRow::Result(hit_index) => Some(*hit_index),
+            FullSearchTimelineRow::Header { .. } => None,
+        })
+}
+
+fn full_search_timeline_result_row(
+    rows: &[FullSearchTimelineRow],
+    selected: usize,
+) -> Option<usize> {
+    rows.iter()
+        .position(|row| matches!(row, FullSearchTimelineRow::Result(index) if *index == selected))
+}
+
+unsafe fn sync_full_search_timeline_selection(state: &mut FullSearchState) {
+    let rows = full_search_timeline_rows(&full_search_timeline_dates(state));
+    if let Some(row) = full_search_timeline_result_row(&rows, state.selected) {
+        Win::SendMessageW(state.timeline_list, LB_SETCURSEL, row, 0);
+        Win::SendMessageW(
+            state.timeline_list,
+            LB_SETTOPINDEX,
+            row.saturating_sub(4),
+            0,
+        );
+    } else {
+        Win::SendMessageW(state.timeline_list, LB_SETCURSEL, usize::MAX, 0);
+    }
+}
+
+unsafe fn sync_full_search_result_selection(state: &mut FullSearchState) {
+    match state.view {
+        FullSearchView::Details => {
+            if let Some(item) = full_search_details_selection_item(state.selected) {
+                Win::SendMessageW(
+                    state.details_list,
+                    LVM_SETITEMSTATE,
+                    1,
+                    &item as *const LVITEMW as LPARAM,
+                );
+                Win::SendMessageW(state.details_list, LVM_ENSUREVISIBLE, state.selected, 0);
+            }
+        }
+        FullSearchView::Gallery => {
+            if let Some(item) = full_search_details_selection_item(state.selected) {
+                Win::SendMessageW(
+                    state.gallery_list,
+                    LVM_SETITEMSTATE,
+                    1,
+                    &item as *const LVITEMW as LPARAM,
+                );
+                Win::SendMessageW(state.gallery_list, LVM_ENSUREVISIBLE, state.selected, 0);
+            }
+        }
+        FullSearchView::Timeline => sync_full_search_timeline_selection(state),
+        FullSearchView::List => {}
+    }
 }
 
 unsafe fn full_search_date_from_picker(control: HWND) -> Option<CivilDate> {
@@ -6390,6 +6604,7 @@ fn clear_full_search_results(state: &mut FullSearchState) {
     unsafe {
         Win::SendMessageW(state.list, LB_RESETCONTENT, 0, 0);
         Win::SendMessageW(state.details_list, LVM_SETITEMCOUNT, 0, 0);
+        Win::SendMessageW(state.timeline_list, LB_RESETCONTENT, 0, 0);
         Win::SendMessageW(state.status, Win::WM_SETTEXT, 0, 0);
     }
     state.status_text.clear();
@@ -6467,6 +6682,32 @@ fn refresh_full_search_results(state: &mut FullSearchState) {
             sync_full_search_gallery_item_images(state);
             request_full_search_gallery_previews(state);
         }
+        if state.view == FullSearchView::Timeline {
+            let dates = full_search_timeline_dates(state);
+            let timeline_rows = full_search_timeline_rows(&dates);
+            Win::SendMessageW(state.timeline_list, Win::WM_SETREDRAW, 0, 0);
+            Win::SendMessageW(state.timeline_list, LB_RESETCONTENT, 0, 0);
+            for row in &timeline_rows {
+                let text = match row {
+                    FullSearchTimelineRow::Header { date } => {
+                        wide_utf16(&full_search_timeline_header_label(*date))
+                    }
+                    FullSearchTimelineRow::Result(index) => wide_utf16(&full_search_row_label(
+                        &state.hits[*index],
+                        state.evidence.get(*index).and_then(|item| item.as_ref()),
+                    )),
+                };
+                Win::SendMessageW(
+                    state.timeline_list,
+                    LB_ADDSTRING,
+                    0,
+                    text.as_ptr() as LPARAM,
+                );
+            }
+            Win::SendMessageW(state.timeline_list, Win::WM_SETREDRAW, 1, 0);
+            InvalidateRect(state.timeline_list, std::ptr::null(), 1);
+            sync_full_search_timeline_selection(state);
+        }
     }
 }
 
@@ -6493,18 +6734,7 @@ fn handle_full_search_outcome(state: &mut FullSearchState, outcome: SearchOutcom
             request_full_search_created_metadata(state);
             unsafe {
                 Win::SendMessageW(state.list, LB_SETCURSEL, state.selected, 0);
-                if matches!(
-                    state.view,
-                    FullSearchView::Details | FullSearchView::Gallery
-                ) && let Some(item) = full_search_details_selection_item(state.selected)
-                {
-                    let list = if state.view == FullSearchView::Details {
-                        state.details_list
-                    } else {
-                        state.gallery_list
-                    };
-                    Win::SendMessageW(list, LVM_SETITEMSTATE, 1, &item as *const LVITEMW as LPARAM);
-                }
+                sync_full_search_result_selection(state);
             }
             let status = full_search_status_text(state.hits.len(), terminal);
             set_full_search_status(state, &status);
@@ -6548,23 +6778,7 @@ fn handle_full_search_outcome(state: &mut FullSearchState, outcome: SearchOutcom
                 refresh_full_search_results(state);
                 unsafe {
                     Win::SendMessageW(state.list, LB_SETCURSEL, state.selected, 0);
-                    if matches!(
-                        state.view,
-                        FullSearchView::Details | FullSearchView::Gallery
-                    ) && let Some(item) = full_search_details_selection_item(state.selected)
-                    {
-                        let list = if state.view == FullSearchView::Details {
-                            state.details_list
-                        } else {
-                            state.gallery_list
-                        };
-                        Win::SendMessageW(
-                            list,
-                            LVM_SETITEMSTATE,
-                            1,
-                            &item as *const LVITEMW as LPARAM,
-                        );
-                    }
+                    sync_full_search_result_selection(state);
                 }
             }
         }
@@ -13558,6 +13772,93 @@ mod tests {
         assert_eq!(persisted.view, FullSearchView::Gallery);
         assert_eq!(FullSearchView::parse("invalid"), None);
         assert_eq!(empty_full_search_session().view, FullSearchView::List);
+    }
+
+    #[test]
+    fn full_search_timeline_rows_group_empty_one_and_many_results() {
+        assert!(full_search_timeline_rows(&[]).is_empty());
+        let day = CivilDate {
+            year: 2026,
+            month: 10,
+            day: 8,
+        };
+        assert_eq!(
+            full_search_timeline_rows(&[Some(day)]),
+            vec![
+                FullSearchTimelineRow::Header { date: Some(day) },
+                FullSearchTimelineRow::Result(0),
+            ]
+        );
+        let dates = [
+            Some(day),
+            Some(day),
+            None,
+            None,
+            Some(CivilDate {
+                year: 2026,
+                month: 10,
+                day: 9,
+            }),
+        ];
+        let rows = full_search_timeline_rows(&dates);
+        assert_eq!(rows.len(), 8);
+        assert_eq!(rows[0], FullSearchTimelineRow::Header { date: Some(day) });
+        assert_eq!(rows[1], FullSearchTimelineRow::Result(0));
+        assert_eq!(rows[2], FullSearchTimelineRow::Result(1));
+        assert_eq!(rows[3], FullSearchTimelineRow::Header { date: None });
+        assert_eq!(rows[5], FullSearchTimelineRow::Result(3));
+        assert_eq!(rows[7], FullSearchTimelineRow::Result(4));
+    }
+
+    #[test]
+    fn full_search_timeline_selection_maps_headers_and_results() {
+        let day = CivilDate {
+            year: 2026,
+            month: 10,
+            day: 8,
+        };
+        let rows = [
+            FullSearchTimelineRow::Header { date: Some(day) },
+            FullSearchTimelineRow::Result(0),
+            FullSearchTimelineRow::Header { date: None },
+            FullSearchTimelineRow::Result(1),
+        ];
+        assert_eq!(full_search_timeline_selected_result(&rows, -1), None);
+        assert_eq!(full_search_timeline_selected_result(&rows, 0), None);
+        assert_eq!(full_search_timeline_selected_result(&rows, 1), Some(0));
+        assert_eq!(full_search_timeline_selected_result(&rows, 3), Some(1));
+        assert_eq!(full_search_timeline_selected_result(&rows, 4), None);
+        assert_eq!(full_search_timeline_result_row(&rows, 0), Some(1));
+        assert_eq!(full_search_timeline_result_row(&rows, 1), Some(3));
+        assert_eq!(full_search_timeline_result_row(&rows, 2), None);
+        assert_eq!(full_search_timeline_header_label(Some(day)), "2026-10-08");
+        assert_eq!(full_search_timeline_header_label(None), "未知时间");
+    }
+
+    #[test]
+    fn full_search_timeline_timestamp_uses_sort_basis_and_bounds() {
+        let mut hit = search_test_hit(1, "a.txt");
+        hit.indexed_mtime_ms = Some(1_999);
+        assert_eq!(
+            full_search_timeline_timestamp_ms(0, &hit, &[Some(999)], FullSearchSort::Created),
+            Some(999)
+        );
+        assert_eq!(
+            full_search_timeline_timestamp_ms(0, &hit, &[None], FullSearchSort::Created),
+            None
+        );
+        assert_eq!(
+            full_search_timeline_timestamp_ms(0, &hit, &[Some(999)], FullSearchSort::Modified),
+            Some(1_999)
+        );
+        assert_eq!(
+            full_search_timeline_timestamp_ms(0, &hit, &[Some(u64::MAX)], FullSearchSort::Created),
+            None
+        );
+        assert_eq!(
+            full_search_timeline_timestamp_ms(1, &hit, &[Some(999)], FullSearchSort::Created),
+            None
+        );
     }
 
     #[test]
