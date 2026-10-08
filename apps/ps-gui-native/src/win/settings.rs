@@ -212,6 +212,7 @@ pub(crate) struct GuiSettings {
     pub(crate) startup: bool,
     pub(crate) query_behavior: LauncherQueryBehavior,
     pub(crate) default_open: DefaultOpenAction,
+    pub(crate) onboarding_completed: bool,
 }
 
 pub(crate) fn hotkey_capture_label(capturing: bool, hotkey: Option<&HotkeySpec>) -> String {
@@ -373,6 +374,7 @@ pub(crate) fn default_gui_settings() -> GuiSettings {
         startup: false,
         query_behavior: LauncherQueryBehavior::default(),
         default_open: DefaultOpenAction::default(),
+        onboarding_completed: false,
     }
 }
 
@@ -439,6 +441,10 @@ pub(crate) fn load_gui_settings(path: &Path) -> GuiSettings {
         .and_then(toml::Value::as_str)
         .and_then(DefaultOpenAction::parse)
         .unwrap_or(default.default_open);
+    let onboarding_completed = table
+        .get("onboarding_completed")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(default.onboarding_completed);
     GuiSettings {
         hotkey,
         duplicate_hover_ms,
@@ -452,6 +458,7 @@ pub(crate) fn load_gui_settings(path: &Path) -> GuiSettings {
         startup,
         query_behavior,
         default_open,
+        onboarding_completed,
     }
 }
 
@@ -501,6 +508,10 @@ pub(crate) fn save_gui_settings(path: &Path, settings: &GuiSettings) -> Result<(
     table.insert(
         "default_open".to_owned(),
         toml::Value::String(settings.default_open.key().to_owned()),
+    );
+    table.insert(
+        "onboarding_completed".to_owned(),
+        toml::Value::Boolean(settings.onboarding_completed),
     );
     let raw = toml::to_string(&table).map_err(|_| "无法序列化设置")?;
     let temporary = path.with_extension("toml.tmp");
@@ -670,6 +681,7 @@ mod tests {
             appearance: AppearanceMode::System,
             density: UiDensity::Standard,
             reduced_motion: false,
+            onboarding_completed: true,
         };
         save_gui_settings(&path, &settings).unwrap();
         assert_eq!(load_gui_settings(&path), settings);

@@ -1221,6 +1221,7 @@ struct AppState {
     welcome: HWND,
     full_search: HWND,
     welcome_shown: bool,
+    onboarding_completed: bool,
     active_aux: Option<AuxKind>,
     metrics: Metrics,
     dpi: i32,
@@ -1785,6 +1786,7 @@ struct SettingsState {
     startup: bool,
     query_behavior: LauncherQueryBehavior,
     default_open: DefaultOpenAction,
+    onboarding_completed: bool,
     appearance_mode: AppearanceMode,
     ui_density: UiDensity,
     reduced_motion: bool,
@@ -2719,6 +2721,7 @@ unsafe fn create_main_window(
         welcome: std::ptr::null_mut(),
         full_search: std::ptr::null_mut(),
         welcome_shown: false,
+        onboarding_completed: settings.onboarding_completed,
         active_aux: None,
         metrics: Metrics::for_dpi_density(dpi, settings.density),
         dpi,
@@ -8666,6 +8669,7 @@ unsafe fn show_settings(state: &mut AppState) {
                     appearance: state.appearance_mode,
                     density: state.ui_density,
                     reduced_motion: state.reduced_motion,
+                    onboarding_completed: state.onboarding_completed,
                 },
                 state.gui_settings_path.clone(),
             )
@@ -9608,6 +9612,7 @@ unsafe fn create_settings_window(
         startup: settings.startup,
         query_behavior: settings.query_behavior,
         default_open: settings.default_open,
+        onboarding_completed: settings.onboarding_completed,
         appearance_mode: settings.appearance,
         ui_density: settings.density,
         reduced_motion: settings.reduced_motion,
@@ -11158,6 +11163,7 @@ unsafe fn handle_settings_command(
             startup: state.startup,
             query_behavior: state.query_behavior,
             default_open: state.default_open,
+            onboarding_completed: state.onboarding_completed,
         }
     }
     if id == SETTINGS_FUZZY_CHECK || id == SETTINGS_SEMANTIC_CHECK {
@@ -11177,6 +11183,7 @@ unsafe fn handle_settings_command(
             appearance: state.appearance_mode,
             density: state.ui_density,
             reduced_motion: state.reduced_motion,
+            onboarding_completed: state.onboarding_completed,
         };
         if save_gui_settings(&state.settings_path, &next).is_ok() {
             state.fuzzy = fuzzy;
@@ -11226,6 +11233,7 @@ unsafe fn handle_settings_command(
                 appearance: state.appearance_mode,
                 density: state.ui_density,
                 reduced_motion: state.reduced_motion,
+                onboarding_completed: state.onboarding_completed,
             };
             if save_gui_settings(&state.settings_path, &next).is_ok() {
                 state.startup = enabled;
@@ -11380,6 +11388,7 @@ unsafe fn handle_settings_command(
                 appearance: state.appearance_mode,
                 density: state.ui_density,
                 reduced_motion: state.reduced_motion,
+                onboarding_completed: state.onboarding_completed,
             };
             if save_gui_settings(&state.settings_path, &next).is_ok() {
                 state.query_behavior = *behavior;
@@ -11422,6 +11431,7 @@ unsafe fn handle_settings_command(
                 appearance: state.appearance_mode,
                 density: state.ui_density,
                 reduced_motion: state.reduced_motion,
+                onboarding_completed: state.onboarding_completed,
             };
             if save_gui_settings(&state.settings_path, &next).is_ok() {
                 state.default_open = *action;
@@ -11494,6 +11504,7 @@ unsafe fn handle_settings_command(
                 appearance: state.appearance_mode,
                 density: state.ui_density,
                 reduced_motion: state.reduced_motion,
+                onboarding_completed: state.onboarding_completed,
             };
             if save_gui_settings(&state.settings_path, &next).is_ok() {
                 state.duplicate_hover_ms = *value;
@@ -11861,6 +11872,7 @@ unsafe fn apply_captured_hotkey(state: &mut SettingsState, next: HotkeySpec) -> 
             appearance: state.appearance_mode,
             density: state.ui_density,
             reduced_motion: state.reduced_motion,
+            onboarding_completed: state.onboarding_completed,
         },
     ) {
         Ok(()) => {
@@ -11901,6 +11913,7 @@ unsafe fn apply_terminal_preference(state: &mut SettingsState, preference: Termi
         appearance: state.appearance_mode,
         density: state.ui_density,
         reduced_motion: state.reduced_motion,
+        onboarding_completed: state.onboarding_completed,
     };
     if save_gui_settings(&state.settings_path, &next).is_ok() {
         state.terminal = preference;
@@ -11948,6 +11961,7 @@ unsafe fn apply_terminal_command(state: &mut SettingsState, launch_test: bool) {
         appearance: state.appearance_mode,
         density: state.ui_density,
         reduced_motion: state.reduced_motion,
+        onboarding_completed: state.onboarding_completed,
     };
     if save_gui_settings(&state.settings_path, &next).is_err() {
         set_settings_status(state, "设置保存失败");
@@ -12340,6 +12354,25 @@ unsafe extern "system" fn main_window_proc(
         }
         APP_WELCOME_FINISHED => {
             state.welcome_shown = true;
+            state.onboarding_completed = true;
+            let next = GuiSettings {
+                hotkey: state.hotkey,
+                duplicate_hover_ms: state.duplicate_hover_ms,
+                terminal: state.terminal,
+                terminal_command: state.terminal_command.clone(),
+                fuzzy: state.search_options.fuzzy,
+                semantic: state.search_options.semantic,
+                startup: state.startup,
+                query_behavior: state.query_behavior,
+                default_open: state.default_open,
+                appearance: state.appearance_mode,
+                density: state.ui_density,
+                reduced_motion: state.reduced_motion,
+                onboarding_completed: true,
+            };
+            if save_gui_settings(&state.gui_settings_path, &next).is_err() {
+                state.state.status = "欢迎状态保存失败".to_owned();
+            }
             toggle_main_window(state);
             0
         }
@@ -13040,7 +13073,9 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
             if welcome_active {
                 let payload = Box::into_raw(outcome);
                 unsafe { PostMessageW(state.welcome, APP_WELCOME_DATA, 0, payload as LPARAM) };
-            } else if outcome.roots.is_empty() && !state.welcome_shown {
+            } else if !state.onboarding_completed
+                || (outcome.roots.is_empty() && !state.welcome_shown)
+            {
                 show_welcome(state);
             } else if !state.settings.is_null() {
                 let payload = Box::into_raw(outcome);
