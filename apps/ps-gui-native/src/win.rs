@@ -7,12 +7,12 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ps_config::Config;
 use ps_ipc::{
-    IndexAction, IndexMode, IndexStatus, MatchEvidence, Request, Response, RootInfo, SearchFilter,
-    SearchHit, SearchOptions,
+    IndexAction, IndexMode, IndexStatus, MatchEvidence, ModelLaneStatus, ModelStatus, Request,
+    Response, RootInfo, SearchFilter, SearchHit, SearchOptions,
 };
 
 use windows_sys::Win32::Foundation::{
@@ -142,6 +142,10 @@ const SETTINGS_DENSITY_COMBO: i32 = 230;
 const SETTINGS_REDUCED_MOTION_CHECK: i32 = 231;
 const SETTINGS_PERFORMANCE_LABEL: i32 = 232;
 const SETTINGS_INDEX_MODE_COMBO: i32 = 233;
+const SETTINGS_DIAGNOSTICS_LABEL: i32 = 234;
+const SETTINGS_DIAGNOSTICS_LIST: i32 = 235;
+const SETTINGS_DIAGNOSTICS_REBUILD: i32 = 236;
+const SETTINGS_DIAGNOSTICS_EXPORT: i32 = 237;
 const INDEX_MODES: [IndexMode; 3] = [IndexMode::Auto, IndexMode::Quiet, IndexMode::Fast];
 const HOTKEY_SPEC_MAX_CHARS: usize = 64;
 const APP_HOTKEY_APPLIED: u32 = Win::WM_APP + 14;
@@ -163,6 +167,8 @@ const WELCOME_ROOT_LABELS: [&str; 5] = ["文档", "桌面", "下载", "图片", 
 const WELCOME_ROOTS_MAX: usize = 5;
 const FONT_TITLE_DP: i32 = 22;
 const FONT_INPUT_DP: i32 = 20;
+const DIAGNOSTICS_MAX_CAPABILITIES: usize = 64;
+const DIAGNOSTICS_MAX_TEXT: usize = 256;
 const FONT_BODY_DP: i32 = 18;
 const FONT_SMALL_DP: i32 = 16;
 const _: () = {
@@ -896,6 +902,8 @@ enum AuxOutcome {
 struct SettingsOutcome {
     roots: Vec<RootInfo>,
     status: IndexStatus,
+    models: ModelStatus,
+    capabilities: Vec<String>,
     error: Option<String>,
     notice: Option<String>,
 }
@@ -904,7 +912,7 @@ struct SettingsOutcome {
 enum UiEvent {
     Search(SearchOutcome),
     Aux(AuxOutcome),
-    Settings(SettingsOutcome),
+    Settings(Box<SettingsOutcome>),
     Shell(ShellAction, Result<(), String>),
 }
 
@@ -1041,6 +1049,8 @@ struct SettingsState {
     performance_label: HWND,
     index_mode_combo: HWND,
     performance_status: HWND,
+    diagnostics_label: HWND,
+    diagnostics_list: HWND,
     index_control: HWND,
     status: HWND,
     roots: Vec<RootInfo>,
@@ -1051,6 +1061,8 @@ struct SettingsState {
     semantic: bool,
     index_paused: bool,
     index_mode: IndexMode,
+    models: ModelStatus,
+    capabilities: Vec<String>,
     terminal: TerminalPreference,
     startup: bool,
     query_behavior: LauncherQueryBehavior,
@@ -2301,6 +2313,8 @@ unsafe fn create_settings_window(
         performance_label: std::ptr::null_mut(),
         index_mode_combo: std::ptr::null_mut(),
         performance_status: std::ptr::null_mut(),
+        diagnostics_label: std::ptr::null_mut(),
+        diagnostics_list: std::ptr::null_mut(),
         index_control: std::ptr::null_mut(),
         status: std::ptr::null_mut(),
         roots: Vec::new(),
@@ -2312,6 +2326,8 @@ unsafe fn create_settings_window(
         semantic: settings.semantic,
         index_paused: false,
         index_mode: IndexMode::default(),
+        models: ModelStatus::default(),
+        capabilities: Vec::new(),
         startup: settings.startup,
         query_behavior: settings.query_behavior,
         default_open: settings.default_open,
@@ -2328,7 +2344,7 @@ unsafe fn create_settings_window(
     let state_ptr = Box::into_raw(state);
     let title = wide_utf16("设置");
     let width = scaled(680, dpi);
-    let height = scaled(1310, dpi);
+    let height = scaled(1580, dpi);
     let hwnd = CreateWindowExW(
         Win::WS_EX_APPWINDOW,
         class_name.as_ptr(),
@@ -2355,7 +2371,7 @@ unsafe fn create_settings_window(
     }
     let dpi = unsafe { (GetDpiForWindow(hwnd) as i32).max(BASE_DPI) };
     let width = scaled(680, dpi);
-    let height = scaled(1310, dpi);
+    let height = scaled(1580, dpi);
     unsafe {
         SetWindowPos(
             hwnd,
@@ -2852,6 +2868,28 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             state.font,
         )
     };
+    state.diagnostics_label = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "STATIC",
+            "高级诊断",
+            static_style,
+            SETTINGS_DIAGNOSTICS_LABEL,
+            state.title_font,
+        )
+    };
+    state.diagnostics_list = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "LISTBOX",
+            "",
+            list_style,
+            SETTINGS_DIAGNOSTICS_LIST,
+            state.font,
+        )
+    };
     unsafe {
         Win::SendMessageW(
             state.fuzzy_check,
@@ -2925,6 +2963,8 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             SETTINGS_INDEX_CONTROL,
             index_control_label(state.index_paused),
         ),
+        (SETTINGS_DIAGNOSTICS_REBUILD, "重建索引"),
+        (SETTINGS_DIAGNOSTICS_EXPORT, "导出诊断"),
     ];
     for (id, text) in buttons {
         unsafe {
@@ -3000,7 +3040,7 @@ unsafe fn layout_settings(state_ptr: *mut SettingsState) {
     unsafe { GetClientRect(state.hwnd, &mut client) };
     let margin = scaled(18, dpi);
     let width = client.right - client.left;
-    let height = client.bottom - client.top;
+    let _height = client.bottom - client.top;
     let content_width = width - margin * 2;
     let control_height = scaled(38, dpi);
     let roots_height = scaled(168, dpi);
@@ -3307,7 +3347,23 @@ unsafe fn layout_settings(state_ptr: *mut SettingsState) {
             content_width - scaled(250, dpi),
             control_height,
         );
-        let index_control_top = performance_control_top + control_height + scaled(16, dpi);
+        let diagnostics_top = performance_control_top + control_height + scaled(16, dpi);
+        move_settings_control(
+            state.diagnostics_label,
+            margin,
+            diagnostics_top,
+            content_width,
+            scaled(28, dpi),
+        );
+        let diagnostics_list_top = diagnostics_top + scaled(32, dpi);
+        move_settings_control(
+            state.diagnostics_list,
+            margin,
+            diagnostics_list_top,
+            content_width,
+            scaled(148, dpi),
+        );
+        let index_control_top = diagnostics_list_top + scaled(148, dpi) + scaled(8, dpi);
         move_settings_control(
             Win::GetDlgItem(state.hwnd, SETTINGS_INDEX_CONTROL),
             margin,
@@ -3316,9 +3372,23 @@ unsafe fn layout_settings(state_ptr: *mut SettingsState) {
             control_height,
         );
         move_settings_control(
+            Win::GetDlgItem(state.hwnd, SETTINGS_DIAGNOSTICS_REBUILD),
+            margin,
+            index_control_top + control_height + scaled(8, dpi),
+            (content_width - scaled(8, dpi)) / 2,
+            control_height,
+        );
+        move_settings_control(
+            Win::GetDlgItem(state.hwnd, SETTINGS_DIAGNOSTICS_EXPORT),
+            margin + (content_width - scaled(8, dpi)) / 2 + scaled(8, dpi),
+            index_control_top + control_height + scaled(8, dpi),
+            (content_width - scaled(8, dpi)) / 2,
+            control_height,
+        );
+        move_settings_control(
             state.status,
             margin,
-            height - margin - scaled(24, dpi),
+            index_control_top + control_height * 2 + scaled(16, dpi),
             content_width,
             scaled(24, dpi),
         );
@@ -3611,6 +3681,13 @@ unsafe fn set_settings_items(state: &mut SettingsState, outcome: &SettingsOutcom
         .take(ps_ipc::messages::MAX_EXCLUDE_RULES)
         .cloned()
         .collect();
+    state.models = outcome.models.clone();
+    state.capabilities = outcome
+        .capabilities
+        .iter()
+        .take(DIAGNOSTICS_MAX_CAPABILITIES)
+        .cloned()
+        .collect();
     unsafe { Win::SendMessageW(state.roots_list, LB_RESETCONTENT, 0, 0) };
     unsafe { Win::SendMessageW(state.excludes_list, LB_RESETCONTENT, 0, 0) };
     for root in &state.roots {
@@ -3623,6 +3700,18 @@ unsafe fn set_settings_items(state: &mut SettingsState, outcome: &SettingsOutcom
         unsafe {
             Win::SendMessageW(
                 state.excludes_list,
+                LB_ADDSTRING,
+                0,
+                wide.as_ptr() as LPARAM,
+            )
+        };
+    }
+    unsafe { Win::SendMessageW(state.diagnostics_list, LB_RESETCONTENT, 0, 0) };
+    for row in &diagnostics_rows(&state.models, &state.capabilities) {
+        let wide = wide_utf16(row);
+        unsafe {
+            Win::SendMessageW(
+                state.diagnostics_list,
                 LB_ADDSTRING,
                 0,
                 wide.as_ptr() as LPARAM,
@@ -4206,6 +4295,21 @@ unsafe fn handle_settings_command(
                     set_settings_status(state, "操作队列已满");
                 }
             }
+            SETTINGS_DIAGNOSTICS_REBUILD => {
+                if state
+                    .tx
+                    .try_send(WorkerJob::SettingsControl(IndexAction::RescanAll))
+                    .is_err()
+                {
+                    set_settings_status(state, "操作队列已满");
+                } else {
+                    set_settings_status(state, "已请求重建索引");
+                }
+            }
+            SETTINGS_DIAGNOSTICS_EXPORT => match export_diagnostics(state) {
+                Ok(path) => set_settings_status(state, &format!("诊断已导出：{}", path.display())),
+                Err(error) => set_settings_status(state, &format!("诊断导出失败：{error}")),
+            },
             SETTINGS_CLEAR_NOTES | SETTINGS_CLEAR_BOOKMARKS | SETTINGS_CLEAR_PREVIEW_CACHE => {
                 let action = match id {
                     SETTINGS_CLEAR_NOTES => PrivacyAction::Notes,
@@ -4242,6 +4346,65 @@ fn desired_index_action(paused: bool) -> IndexAction {
     } else {
         IndexAction::Pause
     }
+}
+
+fn model_lane_label(lane: &ModelLaneStatus) -> String {
+    let state = if lane.ready { "就绪" } else { "不可用" };
+    if lane.detail.is_empty() {
+        return state.to_owned();
+    }
+    let detail = bounded_text(&lane.detail, 64);
+    format!("{}（{detail}）", state)
+}
+
+fn bounded_text(value: &str, limit: usize) -> String {
+    let mut text = value.chars().take(limit).collect::<String>();
+    if value.chars().count() > limit {
+        text.push('…');
+    }
+    text
+}
+
+fn diagnostics_rows(models: &ModelStatus, capabilities: &[String]) -> Vec<String> {
+    let mut rows = vec![
+        "日志：守护进程当前输出到 stdout，未写入文件".to_owned(),
+        format!("模型 BGE：{}", model_lane_label(&models.bge)),
+        format!("模型 OCR：{}", model_lane_label(&models.ocr)),
+        format!("模型 DET：{}", model_lane_label(&models.det)),
+        format!("模型 CLIP：{}", model_lane_label(&models.clip)),
+        format!("模型 VLM：{}", model_lane_label(&models.vlm)),
+        format!("模型 ASR：{}", model_lane_label(&models.asr)),
+    ];
+    if capabilities.is_empty() {
+        rows.push("平台能力：后台未报告".to_owned());
+    } else {
+        rows.push(format!(
+            "平台能力（{}）：{}",
+            capabilities.len(),
+            bounded_text(&capabilities.join("、"), DIAGNOSTICS_MAX_TEXT)
+        ));
+    }
+    rows
+}
+
+fn export_diagnostics(state: &SettingsState) -> Result<PathBuf, String> {
+    let directory = state
+        .settings_path
+        .parent()
+        .ok_or_else(|| "无法定位数据目录".to_owned())?;
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "系统时钟异常".to_owned())?
+        .as_nanos();
+    let path = directory.join(format!("diagnostics-{timestamp}.txt"));
+    let mut content = String::from("Personal Search 诊断\n");
+    content.push_str(&format!("重建/扫描状态：paused={}\n", state.index_paused));
+    for row in diagnostics_rows(&state.models, &state.capabilities) {
+        content.push_str(&row);
+        content.push('\n');
+    }
+    std::fs::write(&path, content).map_err(|error| error.to_string())?;
+    Ok(path)
 }
 
 fn index_mode_label(mode: IndexMode) -> &'static str {
@@ -5069,12 +5232,12 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
             let welcome_active =
                 !state.welcome.is_null() && unsafe { IsWindowVisible(state.welcome) } != 0;
             if welcome_active {
-                let payload = Box::into_raw(Box::new(outcome));
+                let payload = Box::into_raw(outcome);
                 unsafe { PostMessageW(state.welcome, APP_WELCOME_DATA, 0, payload as LPARAM) };
             } else if outcome.roots.is_empty() && !state.welcome_shown {
                 show_welcome(state);
             } else if !state.settings.is_null() {
-                let payload = Box::into_raw(Box::new(outcome));
+                let payload = Box::into_raw(outcome);
                 unsafe { PostMessageW(state.settings, APP_SETTINGS_DATA, 0, payload as LPARAM) };
             }
         }
@@ -6513,6 +6676,27 @@ fn load_settings(connection: &mut ps_ipc::Connection) -> SettingsOutcome {
         Ok(_) => outcome.error = Some("后台返回了不支持的索引状态响应".to_owned()),
         Err(error) => outcome.error = Some(error.to_string()),
     }
+    match connection.request(Request::ModelStatus) {
+        Ok(Response::ModelStatus { status }) => outcome.models = status,
+        Ok(Response::Error { message }) => {
+            outcome.error = Some(format!("模型状态：{message}"));
+        }
+        Ok(_) => outcome.error = Some("后台返回了不支持的模型状态响应".to_owned()),
+        Err(error) => outcome.error = Some(error.to_string()),
+    }
+    match connection.request(Request::Capabilities) {
+        Ok(Response::CapabilitiesList { capabilities }) => {
+            outcome.capabilities = capabilities
+                .into_iter()
+                .take(DIAGNOSTICS_MAX_CAPABILITIES)
+                .collect();
+        }
+        Ok(Response::Error { message }) => {
+            outcome.error = Some(format!("平台能力：{message}"));
+        }
+        Ok(_) => outcome.error = Some("后台返回了不支持的平台能力响应".to_owned()),
+        Err(error) => outcome.error = Some(error.to_string()),
+    }
     outcome
 }
 
@@ -6553,7 +6737,7 @@ fn run_settings_mutation(
 }
 
 fn post_settings(target: UiTarget, outcome: SettingsOutcome) {
-    post_event(target, UiEvent::Settings(outcome));
+    post_event(target, UiEvent::Settings(Box::new(outcome)));
 }
 fn post_search_batch(
     target: UiTarget,
@@ -7033,6 +7217,46 @@ mod tests {
             assert_eq!(action.request(), request);
             assert!(!action.success_message().is_empty());
         }
+    }
+
+    #[test]
+    fn diagnostics_rows_report_all_model_lanes_and_empty_capabilities() {
+        let models = ModelStatus {
+            bge: ModelLaneStatus {
+                ready: true,
+                detail: String::new(),
+            },
+            ocr: ModelLaneStatus {
+                ready: false,
+                detail: "未配置".to_owned(),
+            },
+            ..Default::default()
+        };
+        let rows = diagnostics_rows(&models, &[]);
+        assert_eq!(rows.len(), 8);
+        assert_eq!(rows[0], "日志：守护进程当前输出到 stdout，未写入文件");
+        assert_eq!(rows[1], "模型 BGE：就绪");
+        assert_eq!(rows[2], "模型 OCR：不可用（未配置）");
+        assert!(rows[7].contains("后台未报告"));
+    }
+
+    #[test]
+    fn diagnostics_rows_bound_displayed_capabilities() {
+        let mut capabilities = vec!["search".to_owned(); DIAGNOSTICS_MAX_CAPABILITIES + 1];
+        capabilities.truncate(DIAGNOSTICS_MAX_CAPABILITIES);
+        capabilities[0] = "very-long-capability".repeat(32);
+        let rows = diagnostics_rows(&ModelStatus::default(), &capabilities);
+        assert!(rows[7].contains(&DIAGNOSTICS_MAX_CAPABILITIES.to_string()));
+        assert!(rows[7].chars().count() <= DIAGNOSTICS_MAX_TEXT + 32);
+        assert!(rows[7].ends_with('…'));
+    }
+
+    #[test]
+    fn diagnostics_text_is_bounded_and_marked_when_truncated() {
+        assert_eq!(bounded_text("abc", 4), "abc");
+        let truncated = bounded_text(&"x".repeat(257), 256);
+        assert_eq!(truncated.chars().count(), 257);
+        assert!(truncated.ends_with('…'));
     }
 
     #[test]
