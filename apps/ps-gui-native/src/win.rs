@@ -126,6 +126,8 @@ const FULL_SEARCH_TAB_ID: isize = 405;
 const FULL_SEARCH_TIME_ID: isize = 406;
 const FULL_SEARCH_SIZE_ID: isize = 407;
 const FULL_SEARCH_SOURCE_ID: isize = 408;
+const FULL_SEARCH_EXTENSION_EDIT_ID: isize = 409;
+const SS_RIGHT_STYLE: u32 = 0x0000_0002;
 const ACTION_PANEL_TITLE_ID: isize = 500;
 const ACTION_PANEL_EDIT_ID: isize = 501;
 const ACTION_PANEL_LIST_ID: isize = 502;
@@ -217,6 +219,9 @@ const FULL_SEARCH_ROW_TEXT_MAX_CHARS: usize = 512;
 const FULL_SEARCH_MAX_SESSIONS: usize = 8;
 const FULL_SEARCH_TAB_LABEL_MAX_CHARS: usize = 32;
 const FULL_SEARCH_SOURCE_LABEL_MAX_CHARS: usize = 96;
+const FULL_SEARCH_EXTENSION_INPUT_MAX_CHARS: usize = 135;
+const FULL_SEARCH_EXTENSION_MAX: usize = 8;
+const FULL_SEARCH_EXTENSION_VALUE_MAX_CHARS: usize = 16;
 const FULL_SEARCH_SAVED_MAX: usize = 16;
 const FULL_SEARCH_SAVED_NAME_MAX_CHARS: usize = 64;
 const FULL_SEARCH_SAVED_FILE_MAX_BYTES: u64 = 128 * 1024;
@@ -1119,6 +1124,8 @@ struct FullSearchState {
     time_combo: HWND,
     size_combo: HWND,
     source_combo: HWND,
+    extension_label: HWND,
+    extension_edit: HWND,
     sort_combo: HWND,
     tab: HWND,
     query: String,
@@ -1136,6 +1143,7 @@ struct FullSearchState {
     size_filter: FullSearchSizeRange,
     source_filter: Option<u64>,
     source_roots: Vec<(i64, String)>,
+    extension_filter: String,
     sort: FullSearchSort,
     relevance_order: Vec<usize>,
     sessions: Vec<FullSearchSession>,
@@ -1159,6 +1167,7 @@ struct FullSearchSession {
     time_filter: FullSearchTimeRange,
     size_filter: FullSearchSizeRange,
     source_filter: Option<u64>,
+    extension_filter: String,
     sort: FullSearchSort,
     relevance_order: Vec<usize>,
 }
@@ -1189,6 +1198,7 @@ struct SavedSearch {
     time_filter: String,
     size_filter: String,
     source_filter: Option<u64>,
+    extension_filter: String,
     sort: FullSearchSort,
 }
 
@@ -1856,6 +1866,11 @@ fn parse_saved_searches(raw: &str) -> Vec<SavedSearch> {
                         .and_then(toml::Value::as_integer)
                         .and_then(|value| u64::try_from(value).ok())
                         .filter(|value| *value != 0);
+                    let extension_filter = item
+                        .get("extension_filter")
+                        .and_then(toml::Value::as_str)
+                        .map(full_search_extension_key)
+                        .unwrap_or_default();
                     let sort = item
                         .get("sort")
                         .and_then(toml::Value::as_str)
@@ -1874,6 +1889,7 @@ fn parse_saved_searches(raw: &str) -> Vec<SavedSearch> {
                         time_filter: time_filter.key().to_owned(),
                         size_filter: size_filter.key().to_owned(),
                         source_filter,
+                        extension_filter,
                         sort,
                     })
                 })
@@ -1916,6 +1932,10 @@ fn save_saved_searches(path: &Path, saved: &[SavedSearch]) -> Result<(), &'stati
             table.insert(
                 "size_filter".to_owned(),
                 toml::Value::String(item.size_filter.clone()),
+            );
+            table.insert(
+                "extension_filter".to_owned(),
+                toml::Value::String(item.extension_filter.clone()),
             );
             if let Some(source_filter) = item.source_filter {
                 table.insert(
@@ -2277,6 +2297,34 @@ unsafe fn create_full_search_window(
         FULL_SEARCH_WIDTH_DP - 686,
         dpi,
     );
+    let extension_label = CreateWindowExW(
+        0,
+        status_class.as_ptr(),
+        wide_utf16("扩展名").as_ptr(),
+        Win::WS_CHILD | Win::WS_VISIBLE | SS_RIGHT_STYLE,
+        scaled(16, dpi),
+        scaled(60, dpi),
+        scaled(58, dpi),
+        scaled(34, dpi),
+        hwnd,
+        std::ptr::null_mut(),
+        module,
+        std::ptr::null(),
+    );
+    let extension_edit = CreateWindowExW(
+        Win::WS_EX_CLIENTEDGE,
+        edit_class.as_ptr(),
+        wide_utf16("").as_ptr(),
+        Win::WS_CHILD | Win::WS_VISIBLE | Win::WS_TABSTOP | Win::ES_AUTOHSCROLL as u32,
+        scaled(84, dpi),
+        scaled(60, dpi),
+        scaled(180, dpi),
+        scaled(34, dpi),
+        hwnd,
+        FULL_SEARCH_EXTENSION_EDIT_ID as *mut _,
+        module,
+        std::ptr::null(),
+    );
     let tab = CreateWindowExW(
         0,
         WC_TABCONTROL,
@@ -2295,6 +2343,8 @@ unsafe fn create_full_search_window(
         || time_combo.is_null()
         || size_combo.is_null()
         || source_combo.is_null()
+        || extension_label.is_null()
+        || extension_edit.is_null()
         || sort_combo.is_null()
         || tab.is_null()
     {
@@ -2308,6 +2358,14 @@ unsafe fn create_full_search_window(
     populate_full_search_combo(size_combo, &FULL_SEARCH_SIZE_LABELS);
     populate_full_search_combo(source_combo, &["全部来源"]);
     Win::SendMessageW(tab, Win::WM_SETFONT, font as WPARAM, 1);
+    Win::SendMessageW(extension_label, Win::WM_SETFONT, font as WPARAM, 1);
+    Win::SendMessageW(extension_edit, Win::WM_SETFONT, font as WPARAM, 1);
+    Win::SendMessageW(
+        extension_edit,
+        EM_SETLIMITTEXT,
+        FULL_SEARCH_EXTENSION_INPUT_MAX_CHARS as WPARAM,
+        0,
+    );
     let mut state = Box::new(FullSearchState {
         hwnd,
         tx,
@@ -2319,6 +2377,8 @@ unsafe fn create_full_search_window(
         size_combo,
         sort_combo,
         source_combo,
+        extension_label,
+        extension_edit,
         tab,
         query: String::new(),
         submitted_query: String::new(),
@@ -2342,6 +2402,7 @@ unsafe fn create_full_search_window(
         size_filter: FullSearchSizeRange::All,
         source_filter: None,
         source_roots,
+        extension_filter: String::new(),
         sort: FullSearchSort::Relevance,
         relevance_order: Vec::new(),
         sessions: Vec::new(),
@@ -3144,6 +3205,7 @@ fn full_search_session_from_state(state: &FullSearchState) -> FullSearchSession 
         time_filter: state.time_filter,
         size_filter: state.size_filter,
         source_filter: state.source_filter,
+        extension_filter: state.extension_filter.clone(),
         sort: state.sort,
         relevance_order: state.relevance_order.clone(),
     }
@@ -3163,6 +3225,7 @@ fn empty_full_search_session() -> FullSearchSession {
         time_filter: FullSearchTimeRange::All,
         size_filter: FullSearchSizeRange::All,
         source_filter: None,
+        extension_filter: String::new(),
         sort: FullSearchSort::Relevance,
         relevance_order: Vec::new(),
     }
@@ -3181,6 +3244,7 @@ unsafe fn load_full_search_session(state: &mut FullSearchState, session: &FullSe
     state.time_filter = session.time_filter;
     state.size_filter = session.size_filter;
     state.source_filter = session.source_filter;
+    state.extension_filter = session.extension_filter.clone();
     state.sort = session.sort;
     state.relevance_order = session.relevance_order.clone();
     let text = wide_utf16(&state.query);
@@ -3217,6 +3281,8 @@ unsafe fn load_full_search_session(state: &mut FullSearchState, session: &FullSe
         full_search_source_index(&state.source_roots, state.source_filter),
         0,
     );
+    let extension_text = wide_utf16(&state.extension_filter);
+    Win::SetWindowTextW(state.extension_edit, extension_text.as_ptr());
     refresh_full_search_results(state);
     let status_text = state.status_text.clone();
     set_full_search_status(state, &status_text);
@@ -3517,11 +3583,57 @@ fn full_search_time_bounds(filter: FullSearchTimeRange) -> Option<(i64, i64)> {
     Some((start, end))
 }
 
+fn full_search_extension_filters(raw: &str) -> Vec<SearchFilter> {
+    let mut filters = Vec::new();
+    for token in raw.split([',', ';', ' ', '\t', '\r', '\n']) {
+        let token = token.strip_prefix('.').unwrap_or(token);
+        let valid = token.chars().all(|character| {
+            character.is_ascii_alphanumeric() || character == '-' || character == '_'
+        });
+        if !valid {
+            continue;
+        }
+        let mut extension = String::new();
+        for character in token.chars() {
+            if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
+                extension.push(character.to_ascii_lowercase());
+            }
+            if extension.len() >= FULL_SEARCH_EXTENSION_VALUE_MAX_CHARS {
+                break;
+            }
+        }
+        if extension.is_empty()
+            || filters
+                .iter()
+                .any(|filter| filter == &SearchFilter::Extension(extension.clone()))
+        {
+            continue;
+        }
+        filters.push(SearchFilter::Extension(extension));
+        if filters.len() >= FULL_SEARCH_EXTENSION_MAX {
+            break;
+        }
+    }
+    filters
+}
+
+fn full_search_extension_key(raw: &str) -> String {
+    full_search_extension_filters(raw)
+        .into_iter()
+        .filter_map(|filter| match filter {
+            SearchFilter::Extension(extension) => Some(extension),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 fn full_search_filters(
     kind_filter: Option<&str>,
     time_filter: FullSearchTimeRange,
     size_filter: FullSearchSizeRange,
     source_filter: Option<u64>,
+    extension_filters: &[SearchFilter],
 ) -> Option<Vec<SearchFilter>> {
     let mut filters = kind_filter
         .map(|kind| vec![SearchFilter::Kind(kind.to_owned())])
@@ -3542,6 +3654,7 @@ fn full_search_filters(
     if let Some(source_filter) = source_filter {
         filters.push(SearchFilter::RootId(source_filter));
     }
+    filters.extend(extension_filters.iter().cloned());
     Some(filters)
 }
 
@@ -3860,11 +3973,29 @@ unsafe fn layout_full_search(state: *mut FullSearchState) {
         SWP_NOZORDER | SWP_NOACTIVATE,
     );
     SetWindowPos(
-        state.edit,
+        state.extension_label,
         std::ptr::null_mut(),
         margin,
         margin + toolbar_height + gap,
-        client.right - margin * 2,
+        scaled(58, dpi),
+        edit_height,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    SetWindowPos(
+        state.extension_edit,
+        std::ptr::null_mut(),
+        margin + scaled(68, dpi),
+        margin + toolbar_height + gap,
+        scaled(180, dpi),
+        edit_height,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    SetWindowPos(
+        state.edit,
+        std::ptr::null_mut(),
+        margin + scaled(268, dpi),
+        margin + toolbar_height + gap,
+        client.right - margin * 2 - scaled(268, dpi),
         edit_height,
         SWP_NOZORDER | SWP_NOACTIVATE,
     );
@@ -3922,6 +4053,14 @@ fn handle_full_search_command(
     if lparam == state.source_combo as isize && notification == CBN_SELCHANGE as usize {
         let selected = unsafe { Win::SendMessageW(state.source_combo, Win::CB_GETCURSEL, 0, 0) };
         state.source_filter = full_search_source_filter(selected as usize, &state.source_roots);
+        submit_full_search(state);
+        return 0;
+    }
+    if lparam == state.extension_edit as isize && notification == EN_CHANGE as usize {
+        state.extension_filter = bounded_saved_search_text(
+            unsafe { read_edit_text(state.extension_edit) },
+            FULL_SEARCH_EXTENSION_INPUT_MAX_CHARS,
+        );
         submit_full_search(state);
         return 0;
     }
@@ -4216,6 +4355,7 @@ fn save_current_full_search(state: &mut FullSearchState) {
         time_filter: state.time_filter.key().to_owned(),
         size_filter: state.size_filter.key().to_owned(),
         source_filter: state.source_filter,
+        extension_filter: full_search_extension_key(&state.extension_filter),
         sort: state.sort,
     };
     state.saved_searches.retain(|item| item.name != name);
@@ -4273,6 +4413,7 @@ unsafe fn load_saved_full_search(state: &mut FullSearchState, index: usize) {
             .iter()
             .any(|(root_id, _)| u64::try_from(*root_id).ok() == Some(*source_filter))
     });
+    state.extension_filter = saved.extension_filter.clone();
     state.sort = saved.sort;
     let text = wide_utf16(&state.query);
     Win::SetWindowTextW(state.edit, text.as_ptr());
@@ -4308,6 +4449,8 @@ unsafe fn load_saved_full_search(state: &mut FullSearchState, index: usize) {
         full_search_source_index(&state.source_roots, state.source_filter),
         0,
     );
+    let extension_text = wide_utf16(&state.extension_filter);
+    Win::SetWindowTextW(state.extension_edit, extension_text.as_ptr());
     submit_full_search(state);
 }
 
@@ -4375,6 +4518,7 @@ fn submit_full_search(state: &mut FullSearchState) {
         state.time_filter,
         state.size_filter,
         state.source_filter,
+        &full_search_extension_filters(&state.extension_filter),
     ) else {
         set_full_search_status(state, "无法计算筛选条件");
         return;
@@ -10438,6 +10582,7 @@ mod tests {
                 time_filter: "week".to_owned(),
                 size_filter: "all".to_owned(),
                 source_filter: None,
+                extension_filter: "pdf,docx".to_owned(),
                 sort: FullSearchSort::Modified,
             },
             SavedSearch {
@@ -10447,6 +10592,7 @@ mod tests {
                 time_filter: "all".to_owned(),
                 size_filter: "all".to_owned(),
                 source_filter: Some(42),
+                extension_filter: String::new(),
                 sort: FullSearchSort::Size,
             },
         ];
@@ -10524,6 +10670,7 @@ mod tests {
                 time_filter: "all".to_owned(),
                 size_filter: "all".to_owned(),
                 source_filter: None,
+                extension_filter: String::new(),
                 sort: FullSearchSort::Relevance,
             })
             .collect::<Vec<_>>();
@@ -10708,7 +10855,8 @@ mod tests {
                 None,
                 FullSearchTimeRange::All,
                 FullSearchSizeRange::All,
-                None
+                None,
+                &[],
             ),
             Some(Vec::new())
         );
@@ -10717,7 +10865,8 @@ mod tests {
                 Some("file"),
                 FullSearchTimeRange::All,
                 FullSearchSizeRange::All,
-                None
+                None,
+                &[],
             ),
             Some(vec![SearchFilter::Kind("file".to_owned())])
         );
@@ -10726,6 +10875,7 @@ mod tests {
             FullSearchTimeRange::Today,
             FullSearchSizeRange::All,
             None,
+            &[],
         )
         .unwrap();
         assert_eq!(filters.len(), 3);
@@ -10762,6 +10912,7 @@ mod tests {
             FullSearchTimeRange::All,
             FullSearchSizeRange::OneTo100MiB,
             None,
+            &[],
         )
         .unwrap();
         assert_eq!(
@@ -10796,12 +10947,62 @@ mod tests {
     }
 
     #[test]
+    fn full_search_extension_filters_are_bounded_and_normalized() {
+        assert!(full_search_extension_filters("").is_empty());
+        assert!(full_search_extension_filters(",, ;\r\n").is_empty());
+        assert_eq!(
+            full_search_extension_filters(".PDF, docx;;md md"),
+            vec![
+                SearchFilter::Extension("pdf".to_owned()),
+                SearchFilter::Extension("docx".to_owned()),
+                SearchFilter::Extension("md".to_owned())
+            ]
+        );
+        let many = (0..FULL_SEARCH_EXTENSION_MAX + 4)
+            .map(|index| format!("ext{index}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let filters = full_search_extension_filters(&many);
+        assert_eq!(filters.len(), FULL_SEARCH_EXTENSION_MAX);
+        assert_eq!(filters[0], SearchFilter::Extension("ext0".to_owned()));
+        assert_eq!(filters[7], SearchFilter::Extension("ext7".to_owned()));
+        let long = "a".repeat(FULL_SEARCH_EXTENSION_VALUE_MAX_CHARS + 4);
+        assert_eq!(
+            full_search_extension_filters(&long),
+            vec![SearchFilter::Extension(
+                "a".repeat(FULL_SEARCH_EXTENSION_VALUE_MAX_CHARS)
+            )]
+        );
+        assert_eq!(full_search_extension_key(".PDF, bad!!,docx"), "pdf,docx");
+    }
+
+    #[test]
+    fn full_search_filters_emit_extensions() {
+        let filters = full_search_filters(
+            None,
+            FullSearchTimeRange::All,
+            FullSearchSizeRange::All,
+            None,
+            &full_search_extension_filters("pdf, docx"),
+        )
+        .unwrap();
+        assert_eq!(
+            filters,
+            vec![
+                SearchFilter::Extension("pdf".to_owned()),
+                SearchFilter::Extension("docx".to_owned())
+            ]
+        );
+    }
+
+    #[test]
     fn full_search_filters_emit_root_id() {
         let filters = full_search_filters(
             Some("video"),
             FullSearchTimeRange::All,
             FullSearchSizeRange::All,
             Some(42),
+            &[],
         )
         .unwrap();
         assert_eq!(
