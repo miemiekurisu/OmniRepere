@@ -213,6 +213,10 @@ const AUX_BUILDER_FIELD_ID: isize = 606;
 const AUX_BUILDER_OPERATOR_ID: isize = 607;
 const AUX_BUILDER_VALUE_ID: isize = 608;
 const AUX_BUILDER_ADD_ID: usize = 609;
+const AUX_CLOSE_ID: usize = 610;
+const AUX_HEADER_DP: i32 = 42;
+const AUX_CLOSE_WIDTH_DP: i32 = 64;
+const AUX_CLOSE_HEIGHT_DP: i32 = 30;
 const TOP_K: usize = 200;
 const MAX_VISIBLE_ROWS: usize = 7;
 const EXPANDED_DUPLICATE_ROWS: usize = 2;
@@ -1707,6 +1711,7 @@ struct AuxState {
     smart_save: HWND,
     smart_run: HWND,
     smart_delete: HWND,
+    close: HWND,
     smart_collections: Vec<SmartCollectionView>,
     selected_smart: Option<usize>,
     font: HFONT,
@@ -9241,9 +9246,30 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
     );
     if list.is_null() {
         DeleteObject(font);
+        unsafe { DestroyWindow(hwnd) };
         return std::ptr::null_mut();
     }
     Win::SendMessageW(list, Win::WM_SETFONT, font as WPARAM, 1);
+    let close = CreateWindowExW(
+        0,
+        wide_utf16("BUTTON").as_ptr(),
+        wide_utf16("收起").as_ptr(),
+        Win::WS_CHILD | Win::WS_VISIBLE | Win::WS_TABSTOP | Win::BS_PUSHBUTTON as u32,
+        width - margin - scaled(AUX_CLOSE_WIDTH_DP, dpi),
+        margin,
+        scaled(AUX_CLOSE_WIDTH_DP, dpi),
+        scaled(AUX_CLOSE_HEIGHT_DP, dpi),
+        hwnd,
+        AUX_CLOSE_ID as *mut _,
+        module,
+        std::ptr::null(),
+    );
+    if close.is_null() {
+        DeleteObject(font);
+        unsafe { DestroyWindow(hwnd) };
+        return std::ptr::null_mut();
+    }
+    Win::SendMessageW(close, Win::WM_SETFONT, font as WPARAM, 1);
     let (mut title_edit, mut query_edit, mut smart_save, mut smart_run, mut smart_delete) = (
         std::ptr::null_mut(),
         std::ptr::null_mut(),
@@ -9429,6 +9455,7 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
             || smart_delete.is_null()
         {
             DeleteObject(font);
+            unsafe { DestroyWindow(hwnd) };
             return std::ptr::null_mut();
         }
         Win::SendMessageW(title_edit, Win::WM_SETFONT, font as WPARAM, 1);
@@ -9475,6 +9502,7 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
         smart_save,
         smart_run,
         smart_delete,
+        close,
         smart_collections: Vec::new(),
         selected_smart: None,
         font,
@@ -12442,6 +12470,8 @@ unsafe extern "system" fn aux_window_proc(
         Win::WM_SIZE => {
             let dpi = unsafe { GetDpiForWindow(hwnd) as i32 }.max(BASE_DPI);
             let margin = scaled(12, dpi);
+            let header_height = scaled(AUX_HEADER_DP, dpi);
+            let content_top = margin + header_height;
             let mut client = RECT {
                 left: 0,
                 top: 0,
@@ -12464,7 +12494,7 @@ unsafe extern "system" fn aux_window_proc(
                         state.title_edit,
                         std::ptr::null_mut(),
                         margin,
-                        margin,
+                        content_top,
                         client.right - client.left - margin * 2,
                         input_height,
                         SWP_NOZORDER | SWP_NOACTIVATE,
@@ -12473,13 +12503,13 @@ unsafe extern "system" fn aux_window_proc(
                         state.query_edit,
                         std::ptr::null_mut(),
                         margin,
-                        margin + input_height + gap,
+                        content_top + input_height + gap,
                         client.right - client.left - margin * 2,
                         input_height,
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     );
                 }
-                list_top = margin + (input_height + gap) * 2;
+                list_top = content_top + (input_height + gap) * 2;
                 list_height = builder_list_height;
                 let condition_top = list_top + builder_list_height + gap;
                 let value_top = condition_top + combo_height + gap;
@@ -12553,8 +12583,20 @@ unsafe extern "system" fn aux_window_proc(
                     }
                 }
             } else {
-                list_top = margin;
-                list_height = client.bottom - client.top - margin * 2;
+                list_top = content_top;
+                list_height =
+                    (client.bottom - client.top - content_top - margin).max(scaled(40, dpi));
+            }
+            unsafe {
+                SetWindowPos(
+                    state.close,
+                    std::ptr::null_mut(),
+                    client.right - client.left - margin - scaled(AUX_CLOSE_WIDTH_DP, dpi),
+                    margin,
+                    scaled(AUX_CLOSE_WIDTH_DP, dpi),
+                    scaled(AUX_CLOSE_HEIGHT_DP, dpi),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
             }
             unsafe {
                 SetWindowPos(
@@ -12734,6 +12776,10 @@ unsafe extern "system" fn aux_window_proc(
             }
             0
         }
+        Win::WM_COMMAND if wparam & 0xFFFF == AUX_CLOSE_ID => {
+            unsafe { close_aux_window(hwnd, state) };
+            0
+        }
         APP_AUX_DATA => {
             let outcome = lparam as *mut AuxOutcome;
             if !outcome.is_null() {
@@ -12743,10 +12789,7 @@ unsafe extern "system" fn aux_window_proc(
             0
         }
         Win::WM_SYSCOMMAND if (wparam & 0xFFF0) == Win::SC_CLOSE as usize => {
-            unsafe {
-                PostMessageW(state.main, APP_AUX_CLOSED, state.kind as usize, 0);
-                ShowWindow(hwnd, SW_HIDE)
-            };
+            unsafe { close_aux_window(hwnd, state) };
             0
         }
         Win::WM_DESTROY => {
@@ -12758,6 +12801,13 @@ unsafe extern "system" fn aux_window_proc(
             0
         }
         _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+}
+
+unsafe fn close_aux_window(hwnd: HWND, state: &AuxState) {
+    unsafe {
+        PostMessageW(state.main, APP_AUX_CLOSED, state.kind as usize, 0);
+        ShowWindow(hwnd, SW_HIDE);
     }
 }
 
