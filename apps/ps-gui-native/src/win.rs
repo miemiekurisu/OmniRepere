@@ -16,8 +16,8 @@ use ps_ipc::{
 };
 
 use windows_sys::Win32::Foundation::{
-    COLORREF, ERROR_FILE_NOT_FOUND, GlobalFree, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT,
-    SYSTEMTIME, WPARAM,
+    COLORREF, ERROR_FILE_NOT_FOUND, FILETIME, GlobalFree, HMODULE, HWND, LPARAM, LRESULT, POINT,
+    RECT, SYSTEMTIME, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
@@ -44,11 +44,18 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::System::SystemServices::SS_LEFT;
+use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows_sys::Win32::UI::Controls::{
     DATETIMEPICK_CLASS, DTM_GETSYSTEMTIME, DTM_SETFORMAT, DTM_SETRANGE, DTM_SETSYSTEMTIME,
     DTN_DATETIMECHANGE, DTS_SHORTDATECENTURYFORMAT, EM_GETSEL, EM_SETLIMITTEXT, EM_SETSEL,
-    GDT_VALID, GDTR_MIN, NMDATETIMECHANGE, TCIF_TEXT, TCITEMW, TCM_DELETEALLITEMS, TCM_GETCURSEL,
-    TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE, WC_TABCONTROL, WM_MOUSELEAVE,
+    GDT_VALID, GDTR_MIN, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCOLUMNW, LVIF_STATE,
+    LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_ENSUREVISIBLE, LVM_INSERTCOLUMNW,
+    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMCOUNT, LVM_SETITEMSTATE, LVN_GETDISPINFOW,
+    LVN_ITEMCHANGED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_OWNERDATA, LVS_REPORT,
+    LVS_SHOWSELALWAYS, LVS_SINGLESEL, LVSICF_NOINVALIDATEALL, NM_DBLCLK, NM_RETURN,
+    NMDATETIMECHANGE, NMITEMACTIVATE, NMLISTVIEW, NMLVDISPINFOW, TCIF_TEXT, TCITEMW,
+    TCM_DELETEALLITEMS, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE,
+    WC_TABCONTROL, WM_MOUSELEAVE,
 };
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
@@ -137,6 +144,8 @@ const FULL_SEARCH_CUSTOM_END_ID: isize = 413;
 const FULL_SEARCH_BACK_ID: isize = 414;
 const FULL_SEARCH_FORWARD_ID: isize = 415;
 const FULL_SEARCH_PIN_ID: isize = 416;
+const FULL_SEARCH_VIEW_ID: isize = 417;
+const FULL_SEARCH_DETAILS_LIST_ID: isize = 418;
 const SS_RIGHT_STYLE: u32 = 0x0000_0002;
 const ACTION_PANEL_TITLE_ID: isize = 500;
 const ACTION_PANEL_EDIT_ID: isize = 501;
@@ -226,6 +235,7 @@ const FULL_SEARCH_MIN_WIDTH_DP: i32 = 960;
 const FULL_SEARCH_MIN_HEIGHT_DP: i32 = 640;
 const FULL_SEARCH_QUERY_MAX_CHARS: usize = 4096;
 const FULL_SEARCH_ROW_TEXT_MAX_CHARS: usize = 512;
+const FULL_SEARCH_DETAIL_TEXT_MAX_CHARS: usize = 256;
 const FULL_SEARCH_MAX_SESSIONS: usize = 8;
 const FULL_SEARCH_TAB_LABEL_MAX_CHARS: usize = 32;
 const FULL_SEARCH_SOURCE_LABEL_MAX_CHARS: usize = 96;
@@ -252,6 +262,7 @@ const FULL_SEARCH_KIND_VALUES: [Option<&str>; 6] = [
     Some("schedule"),
 ];
 const FULL_SEARCH_SORT_LABELS: [&str; 5] = ["相关度", "修改时间", "创建时间", "名称", "大小"];
+const FULL_SEARCH_VIEW_LABELS: [&str; 2] = ["列表视图", "详情视图"];
 const ACTION_PANEL_WIDTH_DP: i32 = 380;
 const ACTION_PANEL_HEIGHT_DP: i32 = 520;
 const ACTION_PANEL_MAX_ACTIONS: usize = 7;
@@ -1144,6 +1155,7 @@ struct FullSearchState {
     metadata_tx: SyncSender<WorkerJob>,
     edit: HWND,
     list: HWND,
+    details_list: HWND,
     status: HWND,
     kind_combo: HWND,
     time_combo: HWND,
@@ -1163,6 +1175,7 @@ struct FullSearchState {
     forward_button: HWND,
     pin_button: HWND,
     sort_combo: HWND,
+    view_combo: HWND,
     tab: HWND,
     query: String,
     submitted_query: String,
@@ -1187,6 +1200,7 @@ struct FullSearchState {
     custom_start_date: CivilDate,
     custom_end_date: CivilDate,
     sort: FullSearchSort,
+    view: FullSearchView,
     relevance_order: Vec<usize>,
     sessions: Vec<FullSearchSession>,
     active_session: usize,
@@ -1197,6 +1211,27 @@ struct FullSearchState {
     saved_searches_path: PathBuf,
     pinned_sessions_path: PathBuf,
     action_panel: HWND,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FullSearchView {
+    List,
+    Details,
+}
+
+impl FullSearchView {
+    fn key(self) -> &'static str {
+        match self {
+            Self::List => "list",
+            Self::Details => "details",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|item| item.key() == value)
+    }
+
+    const ALL: [Self; 2] = [Self::List, Self::Details];
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1221,6 +1256,7 @@ struct FullSearchSession {
     custom_start_date: CivilDate,
     custom_end_date: CivilDate,
     sort: FullSearchSort,
+    view: FullSearchView,
     relevance_order: Vec<usize>,
     pinned: bool,
 }
@@ -1238,6 +1274,7 @@ struct PersistedFullSearchSession {
     custom_start_date: String,
     custom_end_date: String,
     sort: FullSearchSort,
+    view: FullSearchView,
     selected_object_id: Option<u64>,
 }
 
@@ -1989,6 +2026,160 @@ fn bounded_saved_search_text(value: String, max_chars: usize) -> String {
     }
 }
 
+fn full_search_view_index(view: FullSearchView) -> usize {
+    FullSearchView::ALL
+        .iter()
+        .position(|item| *item == view)
+        .unwrap_or(0)
+}
+
+fn full_search_view(selected: usize) -> FullSearchView {
+    FullSearchView::ALL
+        .get(selected)
+        .copied()
+        .unwrap_or(FullSearchView::List)
+}
+
+unsafe fn set_full_search_view(state: &mut FullSearchState, view: FullSearchView) {
+    state.view = view;
+    Win::ShowWindow(
+        state.list,
+        if view == FullSearchView::List {
+            SW_SHOW
+        } else {
+            SW_HIDE
+        },
+    );
+    Win::ShowWindow(
+        state.details_list,
+        if view == FullSearchView::Details {
+            SW_SHOW
+        } else {
+            SW_HIDE
+        },
+    );
+    refresh_full_search_results(state);
+}
+
+unsafe fn populate_full_search_details_columns(list: HWND, dpi: i32) {
+    let columns: [(&str, i32); 6] = [
+        ("名称", 220),
+        ("类型", 90),
+        ("路径", 320),
+        ("修改时间", 150),
+        ("大小", 100),
+        ("重复", 90),
+    ];
+    for (index, (title, width_dp)) in columns.into_iter().enumerate() {
+        insert_full_search_details_column(list, index as i32, title, width_dp, dpi);
+    }
+}
+
+unsafe fn insert_full_search_details_column(
+    list: HWND,
+    index: i32,
+    title: &str,
+    width_dp: i32,
+    dpi: i32,
+) {
+    let mut title_buffer = wide_utf16(title);
+    let column = LVCOLUMNW {
+        mask: LVCF_FMT | LVCF_TEXT | LVCF_WIDTH,
+        fmt: LVCFMT_LEFT,
+        cx: scaled(width_dp, dpi),
+        pszText: title_buffer.as_mut_ptr(),
+        cchTextMax: title_buffer.len().saturating_sub(1) as i32,
+        iSubItem: index,
+        ..LVCOLUMNW::default()
+    };
+    Win::SendMessageW(
+        list,
+        LVM_INSERTCOLUMNW,
+        index as usize,
+        &column as *const LVCOLUMNW as LPARAM,
+    );
+}
+
+fn full_search_size_text(size: Option<u64>) -> String {
+    const UNIT: u64 = 1024;
+    const UNITS: [&str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"];
+    let Some(size) = size else {
+        return "-".to_owned();
+    };
+    let mut value = size;
+    let mut unit_index = 0;
+    while value >= UNIT && unit_index + 1 < UNITS.len() {
+        value /= UNIT;
+        unit_index += 1;
+    }
+    if unit_index == 0 {
+        format!("{value} {}", UNITS[0])
+    } else {
+        let fraction = (size % UNIT) as f64 / UNIT as f64;
+        format!("{:.2} {}", value as f64 + fraction, UNITS[unit_index])
+    }
+}
+
+fn full_search_modified_text(mtime_ms: Option<u64>) -> String {
+    const FILETIME_TICKS_PER_MS: u64 = 10_000;
+    const UNIX_EPOCH_FILETIME_TICKS: u64 = 116_444_736_000_000_000;
+    let Some(mtime_ms) = mtime_ms else {
+        return "-".to_owned();
+    };
+    let Some(ticks) = mtime_ms
+        .checked_mul(FILETIME_TICKS_PER_MS)
+        .and_then(|value| value.checked_add(UNIX_EPOCH_FILETIME_TICKS))
+    else {
+        return "-".to_owned();
+    };
+    let file_time = FILETIME {
+        dwLowDateTime: (ticks & 0xFFFF_FFFF) as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    if unsafe { FileTimeToSystemTime(&file_time, &mut utc) } == 0
+        || unsafe { SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) } == 0
+    {
+        return "-".to_owned();
+    }
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute
+    )
+}
+
+fn full_search_details_cell(hit: &SearchHit, column: usize) -> String {
+    let value = match column {
+        0 => hit.name.clone(),
+        1 => type_badge_label(hit).to_owned(),
+        2 => hit.path.clone(),
+        3 => full_search_modified_text(hit.indexed_mtime_ms),
+        4 => full_search_size_text(hit.indexed_size),
+        5 => hit.duplicates.to_string(),
+        _ => String::new(),
+    };
+    bounded_saved_search_text(value, FULL_SEARCH_DETAIL_TEXT_MAX_CHARS)
+}
+
+unsafe fn copy_utf16_to_display_buffer(dest: *mut u16, capacity: i32, text: &str) {
+    if dest.is_null() || capacity <= 0 {
+        return;
+    }
+    let capacity = capacity as usize;
+    let copied = text.encode_utf16().take(capacity.saturating_sub(1));
+    let mut written = 0usize;
+    for unit in copied {
+        unsafe {
+            *dest.add(written) = unit;
+        }
+        written += 1;
+    }
+    unsafe {
+        *dest.add(written) = 0;
+    }
+}
+
 fn saved_search_name_from_query(query: &str) -> String {
     let name = bounded_saved_search_text(query.trim().to_owned(), FULL_SEARCH_SAVED_NAME_MAX_CHARS);
     if name.is_empty() {
@@ -2067,6 +2258,7 @@ fn persisted_full_search_session_from_session(
         custom_start_date: format_civil_date(session.custom_start_date),
         custom_end_date: format_civil_date(session.custom_end_date),
         sort: session.sort,
+        view: session.view,
         selected_object_id: session.selected_object_id,
     })
 }
@@ -2130,6 +2322,11 @@ fn parse_pinned_full_search_sessions(raw: &str) -> Vec<FullSearchSession> {
                         .and_then(toml::Value::as_str)
                         .and_then(FullSearchSort::parse)
                         .unwrap_or(FullSearchSort::Relevance);
+                    let view = item
+                        .get("view")
+                        .and_then(toml::Value::as_str)
+                        .and_then(FullSearchView::parse)
+                        .unwrap_or(FullSearchView::List);
                     Some(FullSearchSession {
                         query: bounded_saved_search_text(
                             query.to_owned(),
@@ -2165,6 +2362,7 @@ fn parse_pinned_full_search_sessions(raw: &str) -> Vec<FullSearchSession> {
                         custom_start_date,
                         custom_end_date,
                         sort,
+                        view,
                         relevance_order: Vec::new(),
                         pinned: true,
                     })
@@ -2736,6 +2934,41 @@ unsafe fn create_full_search_window(
         return std::ptr::null_mut();
     }
     Win::SendMessageW(list, Win::WM_SETFONT, font as WPARAM, 1);
+    let details_list_class = wide_utf16("SysListView32");
+    let details_list = CreateWindowExW(
+        Win::WS_EX_CLIENTEDGE,
+        details_list_class.as_ptr(),
+        wide_utf16("").as_ptr(),
+        Win::WS_CHILD
+            | Win::WS_TABSTOP
+            | Win::WS_VSCROLL
+            | LVS_REPORT
+            | LVS_SINGLESEL
+            | LVS_SHOWSELALWAYS
+            | LVS_OWNERDATA,
+        scaled(16, dpi),
+        scaled(104, dpi),
+        scaled(FULL_SEARCH_WIDTH_DP - 32, dpi),
+        scaled(FULL_SEARCH_HEIGHT_DP - 160, dpi),
+        hwnd,
+        FULL_SEARCH_DETAILS_LIST_ID as *mut _,
+        module,
+        std::ptr::null(),
+    );
+    if details_list.is_null() {
+        DeleteObject(font);
+        DestroyWindow(hwnd);
+        return std::ptr::null_mut();
+    }
+    Win::SendMessageW(details_list, Win::WM_SETFONT, font as WPARAM, 1);
+    Win::SendMessageW(
+        details_list,
+        LVM_SETEXTENDEDLISTVIEWSTYLE,
+        0,
+        (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as LPARAM,
+    );
+    populate_full_search_details_columns(details_list, dpi);
+    Win::ShowWindow(details_list, SW_HIDE);
     let status_class = wide_utf16("STATIC");
     let status = CreateWindowExW(
         0,
@@ -2772,6 +3005,14 @@ unsafe fn create_full_search_window(
         font,
         FULL_SEARCH_SORT_ID,
         FULL_SEARCH_WIDTH_DP - 176,
+        dpi,
+    );
+    let view_combo = create_full_search_combo(
+        module,
+        hwnd,
+        font,
+        FULL_SEARCH_VIEW_ID,
+        FULL_SEARCH_WIDTH_DP - 808,
         dpi,
     );
     let size_combo = create_full_search_combo(
@@ -2967,6 +3208,7 @@ unsafe fn create_full_search_window(
         std::ptr::null(),
     );
     if kind_combo.is_null()
+        || view_combo.is_null()
         || time_combo.is_null()
         || size_combo.is_null()
         || source_combo.is_null()
@@ -2993,6 +3235,7 @@ unsafe fn create_full_search_window(
     populate_full_search_combo(kind_combo, &FULL_SEARCH_KIND_LABELS);
     populate_full_search_combo(time_combo, &FULL_SEARCH_TIME_LABELS);
     populate_full_search_combo(sort_combo, &FULL_SEARCH_SORT_LABELS);
+    populate_full_search_combo(view_combo, &FULL_SEARCH_VIEW_LABELS);
     populate_full_search_combo(size_combo, &FULL_SEARCH_SIZE_LABELS);
     populate_full_search_combo(source_combo, &["全部来源"]);
     populate_full_search_combo(relation_combo, &FULL_SEARCH_RELATION_LABELS);
@@ -3047,11 +3290,13 @@ unsafe fn create_full_search_window(
         metadata_tx,
         edit,
         list,
+        details_list,
         status,
         kind_combo,
         time_combo,
         size_combo,
         sort_combo,
+        view_combo,
         source_combo,
         extension_label,
         extension_edit,
@@ -3097,6 +3342,7 @@ unsafe fn create_full_search_window(
         custom_start_date: default_start,
         custom_end_date: default_end,
         sort: FullSearchSort::Relevance,
+        view: FullSearchView::List,
         relevance_order: Vec::new(),
         sessions: Vec::new(),
         active_session: 0,
@@ -3923,6 +4169,7 @@ fn full_search_session_from_state(state: &FullSearchState) -> FullSearchSession 
         custom_start_date: state.custom_start_date,
         custom_end_date: state.custom_end_date,
         sort: state.sort,
+        view: state.view,
         relevance_order: state.relevance_order.clone(),
         pinned: state.pinned,
     }
@@ -3950,6 +4197,7 @@ fn empty_full_search_session() -> FullSearchSession {
         custom_start_date: current_civil_date(),
         custom_end_date: current_civil_date(),
         sort: FullSearchSort::Relevance,
+        view: FullSearchView::List,
         relevance_order: Vec::new(),
         pinned: false,
     }
@@ -3976,6 +4224,7 @@ unsafe fn load_full_search_session(state: &mut FullSearchState, session: &FullSe
     state.custom_start_date = session.custom_start_date;
     state.custom_end_date = session.custom_end_date;
     state.sort = session.sort;
+    state.view = session.view;
     state.relevance_order = session.relevance_order.clone();
     state.pinned = session.pinned;
     let text = wide_utf16(&state.query);
@@ -3994,6 +4243,13 @@ unsafe fn load_full_search_session(state: &mut FullSearchState, session: &FullSe
         full_search_sort_index(state.sort),
         0,
     );
+    Win::SendMessageW(
+        state.view_combo,
+        Win::CB_SETCURSEL,
+        full_search_view_index(state.view),
+        0,
+    );
+    unsafe { set_full_search_view(state, state.view) };
     Win::SendMessageW(
         state.time_combo,
         Win::CB_SETCURSEL,
@@ -4937,6 +5193,15 @@ unsafe fn layout_full_search_state(state: &mut FullSearchState) {
         SWP_NOZORDER | SWP_NOACTIVATE,
     );
     SetWindowPos(
+        state.view_combo,
+        std::ptr::null_mut(),
+        client.right - margin - scaled(808, dpi),
+        margin,
+        scaled(110, dpi),
+        toolbar_height,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    SetWindowPos(
         state.tab,
         std::ptr::null_mut(),
         margin + scaled(296, dpi) + gap,
@@ -5080,6 +5345,21 @@ unsafe fn layout_full_search_state(state: &mut FullSearchState) {
         SWP_NOZORDER | SWP_NOACTIVATE,
     );
     SetWindowPos(
+        state.details_list,
+        std::ptr::null_mut(),
+        margin,
+        margin + toolbar_height + gap + edit_height + custom_height + gap,
+        client.right - margin * 2,
+        client.bottom
+            - margin * 3
+            - toolbar_height
+            - edit_height
+            - custom_height
+            - gap * 2
+            - status_height,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    SetWindowPos(
         state.status,
         std::ptr::null_mut(),
         margin,
@@ -5108,6 +5388,11 @@ fn handle_full_search_command(
         state.sort = full_search_sort(selected as usize);
         refresh_full_search_results(state);
         request_full_search_created_metadata(state);
+        return 0;
+    }
+    if lparam == state.view_combo as isize && notification == CBN_SELCHANGE as usize {
+        let selected = unsafe { Win::SendMessageW(state.view_combo, Win::CB_GETCURSEL, 0, 0) };
+        unsafe { set_full_search_view(state, full_search_view(selected as usize)) };
         return 0;
     }
     if lparam == state.time_combo as isize && notification == CBN_SELCHANGE as usize {
@@ -5253,10 +5538,33 @@ fn move_full_search_selection(state: &mut FullSearchState, delta: i32) -> LRESUL
     let selected = full_search_selected_index(state.selected, delta, count);
     select_full_search_object(state, selected);
     unsafe {
-        Win::SendMessageW(state.list, LB_SETCURSEL, selected, 0);
-        Win::SendMessageW(state.list, LB_SETTOPINDEX, selected.saturating_sub(4), 0);
+        if state.view == FullSearchView::Details {
+            if let Some(item) = full_search_details_selection_item(selected) {
+                Win::SendMessageW(
+                    state.details_list,
+                    LVM_SETITEMSTATE,
+                    1,
+                    &item as *const LVITEMW as LPARAM,
+                );
+                Win::SendMessageW(state.details_list, LVM_ENSUREVISIBLE, selected, 0);
+            }
+        } else {
+            Win::SendMessageW(state.list, LB_SETCURSEL, selected, 0);
+            Win::SendMessageW(state.list, LB_SETTOPINDEX, selected.saturating_sub(4), 0);
+        }
     }
     0
+}
+
+fn full_search_details_selection_item(selected: usize) -> Option<LVITEMW> {
+    let index = i32::try_from(selected).ok()?;
+    Some(LVITEMW {
+        mask: LVIF_STATE,
+        iItem: index,
+        state: LVIS_SELECTED | LVIS_FOCUSED,
+        stateMask: LVIS_SELECTED | LVIS_FOCUSED,
+        ..LVITEMW::default()
+    })
 }
 
 unsafe fn full_search_date_from_picker(control: HWND) -> Option<CivilDate> {
@@ -5279,10 +5587,63 @@ unsafe fn full_search_date_from_picker(control: HWND) -> Option<CivilDate> {
 
 unsafe fn handle_full_search_notify(state: &mut FullSearchState, lparam: LPARAM) -> LRESULT {
     let change = lparam as *const NMDATETIMECHANGE;
-    if change.is_null() || unsafe { (*change).nmhdr.code } != DTN_DATETIMECHANGE {
+    if change.is_null() {
         return 0;
     }
+    let code = unsafe { (*change).nmhdr.code };
     let control = unsafe { (*change).nmhdr.hwndFrom };
+    if control == state.details_list {
+        match code {
+            value if value == LVN_ITEMCHANGED => {
+                let changed = lparam as *const NMLISTVIEW;
+                if !changed.is_null() {
+                    let item = unsafe { *changed };
+                    if item.uChanged & LVIS_SELECTED != 0
+                        && item.uNewState & LVIS_SELECTED != 0
+                        && let Ok(selected) = usize::try_from(item.iItem)
+                        && selected < state.hits.len()
+                    {
+                        select_full_search_object(state, selected);
+                    }
+                }
+                return 0;
+            }
+            value if value == NM_DBLCLK || value == NM_RETURN => {
+                let activated = lparam as *const NMITEMACTIVATE;
+                if !activated.is_null() {
+                    let index = unsafe { (*activated).iItem };
+                    if index >= 0
+                        && let Some(selected) = usize::try_from(index).ok()
+                        && selected < state.hits.len()
+                    {
+                        select_full_search_object(state, selected);
+                        return open_full_search_selection(state, ShellAction::Open);
+                    }
+                }
+                return 0;
+            }
+            value if value == LVN_GETDISPINFOW => {
+                let info = lparam as *mut NMLVDISPINFOW;
+                if !info.is_null() {
+                    let item = unsafe { &mut (*info).item };
+                    if item.mask & LVIF_TEXT != 0
+                        && let Some(selected) = usize::try_from(item.iItem).ok()
+                        && let Some(hit) = state.hits.get(selected)
+                    {
+                        let cell = full_search_details_cell(hit, item.iSubItem.max(0) as usize);
+                        unsafe {
+                            copy_utf16_to_display_buffer(item.pszText, item.cchTextMax, &cell)
+                        };
+                    }
+                }
+                return 0;
+            }
+            _ => return 0,
+        }
+    }
+    if code != DTN_DATETIMECHANGE {
+        return 0;
+    }
     if control == state.custom_start {
         if let Some(date) = unsafe { full_search_date_from_picker(control) } {
             state.custom_start_date = date;
@@ -5806,6 +6167,7 @@ fn clear_full_search_results(state: &mut FullSearchState) {
     state.relevance_order.clear();
     unsafe {
         Win::SendMessageW(state.list, LB_RESETCONTENT, 0, 0);
+        Win::SendMessageW(state.details_list, LVM_SETITEMCOUNT, 0, 0);
         Win::SendMessageW(state.status, Win::WM_SETTEXT, 0, 0);
     }
     state.status_text.clear();
@@ -5847,6 +6209,23 @@ fn refresh_full_search_results(state: &mut FullSearchState) {
         Win::SendMessageW(state.list, Win::WM_SETREDRAW, 1, 0);
         InvalidateRect(state.list, std::ptr::null(), 1);
         Win::SendMessageW(state.list, LB_SETCURSEL, state.selected, 0);
+        if state.view == FullSearchView::Details {
+            Win::SendMessageW(
+                state.details_list,
+                LVM_SETITEMCOUNT,
+                state.hits.len(),
+                LVSICF_NOINVALIDATEALL as LPARAM,
+            );
+            if let Some(item) = full_search_details_selection_item(state.selected) {
+                Win::SendMessageW(
+                    state.details_list,
+                    LVM_SETITEMSTATE,
+                    1,
+                    &item as *const LVITEMW as LPARAM,
+                );
+                Win::SendMessageW(state.details_list, LVM_ENSUREVISIBLE, state.selected, 0);
+            }
+        }
     }
 }
 
@@ -5867,11 +6246,21 @@ fn handle_full_search_outcome(state: &mut FullSearchState, outcome: SearchOutcom
             state.evidence = evidence;
             state.created_meta = vec![None; state.hits.len()];
             state.relevance_order = (0..state.hits.len()).collect();
+            restore_full_search_selection(state);
             refresh_full_search_results(state);
             request_full_search_created_metadata(state);
-            restore_full_search_selection(state);
             unsafe {
                 Win::SendMessageW(state.list, LB_SETCURSEL, state.selected, 0);
+                if state.view == FullSearchView::Details
+                    && let Some(item) = full_search_details_selection_item(state.selected)
+                {
+                    Win::SendMessageW(
+                        state.details_list,
+                        LVM_SETITEMSTATE,
+                        1,
+                        &item as *const LVITEMW as LPARAM,
+                    );
+                }
             }
             let status = full_search_status_text(state.hits.len(), terminal);
             set_full_search_status(state, &status);
@@ -5904,6 +6293,16 @@ fn handle_full_search_outcome(state: &mut FullSearchState, outcome: SearchOutcom
                 refresh_full_search_results(state);
                 unsafe {
                     Win::SendMessageW(state.list, LB_SETCURSEL, state.selected, 0);
+                    if state.view == FullSearchView::Details
+                        && let Some(item) = full_search_details_selection_item(state.selected)
+                    {
+                        Win::SendMessageW(
+                            state.details_list,
+                            LVM_SETITEMSTATE,
+                            1,
+                            &item as *const LVITEMW as LPARAM,
+                        );
+                    }
                 }
             }
         }
@@ -12672,6 +13071,79 @@ mod tests {
             assert_eq!(full_search_sort_index(sort), index);
         }
         assert_eq!(FullSearchSort::parse("invalid"), None);
+    }
+
+    #[test]
+    fn full_search_view_parses_and_persists() {
+        for (index, view) in FullSearchView::ALL.into_iter().enumerate() {
+            assert_eq!(FullSearchView::parse(view.key()), Some(view));
+            assert_eq!(full_search_view_index(view), index);
+            assert_eq!(full_search_view(index), view);
+        }
+        assert_eq!(full_search_view(usize::MAX), FullSearchView::List);
+        let mut session = empty_full_search_session();
+        session.view = FullSearchView::Details;
+        session.pinned = true;
+        let persisted = persisted_full_search_session_from_session(&session)
+            .expect("pinned session should persist");
+        assert_eq!(persisted.view, FullSearchView::Details);
+        assert_eq!(empty_full_search_session().view, FullSearchView::List);
+    }
+
+    #[test]
+    fn full_search_details_cells_are_bounded_and_typed() {
+        let hit = SearchHit {
+            name: "a".repeat(FULL_SEARCH_DETAIL_TEXT_MAX_CHARS + 1),
+            kind: "video".to_owned(),
+            path: "w:/downloads/movie.mkv".to_owned(),
+            indexed_size: Some(0),
+            duplicates: 3,
+            ..Default::default()
+        };
+        assert_eq!(
+            full_search_details_cell(&hit, 0).chars().count(),
+            FULL_SEARCH_DETAIL_TEXT_MAX_CHARS
+        );
+        assert_eq!(full_search_details_cell(&hit, 1), "VID");
+        assert_eq!(full_search_details_cell(&hit, 2), hit.path);
+        assert_eq!(full_search_details_cell(&hit, 3), "-");
+        assert_eq!(full_search_details_cell(&hit, 4), "0 B");
+        assert_eq!(full_search_details_cell(&hit, 5), "3");
+        assert_eq!(full_search_details_cell(&hit, 6), String::new());
+    }
+
+    #[test]
+    fn full_search_size_text_has_boundaries() {
+        assert_eq!(full_search_size_text(None), "-");
+        assert_eq!(full_search_size_text(Some(0)), "0 B");
+        assert_eq!(full_search_size_text(Some(1)), "1 B");
+        assert_eq!(full_search_size_text(Some(999)), "999 B");
+        assert_eq!(full_search_size_text(Some(1000)), "1000 B");
+        assert_eq!(full_search_size_text(Some(1024)), "1.00 KB");
+        assert_eq!(full_search_size_text(Some(1024 * 1024)), "1.00 MB");
+        assert_eq!(
+            full_search_size_text(Some(u64::MAX)),
+            format!("{:.2} PB", u64::MAX as f64 / 1024f64.powi(5))
+        );
+    }
+
+    #[test]
+    fn full_search_modified_text_handles_missing_and_overflow() {
+        assert_eq!(full_search_modified_text(None), "-");
+        assert!(full_search_modified_text(Some(0)).starts_with("1970-01-01"));
+        assert_eq!(full_search_modified_text(Some(u64::MAX)), "-");
+    }
+
+    #[test]
+    fn copy_utf16_to_display_buffer_is_null_terminated_and_safe() {
+        let mut buffer = vec![0x1234_u16; 4];
+        unsafe { copy_utf16_to_display_buffer(buffer.as_mut_ptr(), 0, "abc") };
+        assert_eq!(buffer, vec![0x1234_u16; 4]);
+        unsafe { copy_utf16_to_display_buffer(buffer.as_mut_ptr(), 3, "abcd") };
+        assert_eq!(buffer[..3], [0x61, 0x62, 0]);
+        unsafe { copy_utf16_to_display_buffer(buffer.as_mut_ptr(), 4, "abc") };
+        assert_eq!(buffer, [0x61, 0x62, 0x63, 0]);
+        unsafe { copy_utf16_to_display_buffer(std::ptr::null_mut(), 4, "abc") };
     }
 
     #[test]
