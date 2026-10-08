@@ -138,6 +138,8 @@ const APP_FULL_SEARCH_STATUS: u32 = Win::WM_APP + 24;
 const APP_FULL_SEARCH_SOURCES: u32 = Win::WM_APP + 26;
 const APP_FULL_SEARCH_SMART_RUN: u32 = Win::WM_APP + 27;
 const APP_AUX_SMART_COMMAND: u32 = Win::WM_APP + 28;
+const APP_FULL_SEARCH_TERMINAL_PREFERENCE_APPLIED: u32 = Win::WM_APP + 30;
+const APP_FULL_SEARCH_TERMINAL_COMMAND_APPLIED: u32 = Win::WM_APP + 31;
 const FULL_SEARCH_METADATA_QUEUE_CAPACITY: usize = 4;
 const INSPECTOR_PREVIEW_QUEUE_CAPACITY: usize = 2;
 const GALLERY_THUMBNAIL_SIDE: i32 = 128;
@@ -222,7 +224,6 @@ const MENU_OPEN: usize = 1001;
 const MENU_REVEAL: usize = 1002;
 const MENU_NATIVE: usize = 1003;
 const MENU_TERMINAL: usize = 1004;
-const MENU_QUICKLOOK: usize = 1011;
 const MENU_SAVE_SEARCH: usize = 1005;
 const MENU_BUFFER_TOGGLE: usize = 1006;
 const MENU_BUFFER_OPEN: usize = 1007;
@@ -1322,6 +1323,19 @@ struct FullSearchState {
     buffer: Vec<SearchHit>,
     smart_filter_query: String,
     smart_filter_expr: Option<SearchFilterExpr>,
+    terminal: TerminalPreference,
+    terminal_command: String,
+}
+
+struct FullSearchWindowChannels {
+    tx: SyncSender<WorkerJob>,
+    metadata_tx: SyncSender<WorkerJob>,
+    preview_tx: SyncSender<WorkerJob>,
+}
+
+struct FullSearchTerminalConfig {
+    terminal: TerminalPreference,
+    terminal_command: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2819,13 +2833,17 @@ fn register_full_search_class(module: HMODULE) -> bool {
 
 unsafe fn create_full_search_window(
     module: HMODULE,
-    tx: SyncSender<WorkerJob>,
-    metadata_tx: SyncSender<WorkerJob>,
-    preview_tx: SyncSender<WorkerJob>,
+    channels: FullSearchWindowChannels,
     saved_searches_path: PathBuf,
     pinned_sessions_path: PathBuf,
     source_roots: Vec<(i64, String)>,
+    terminal_config: FullSearchTerminalConfig,
 ) -> HWND {
+    let FullSearchWindowChannels {
+        tx,
+        metadata_tx,
+        preview_tx,
+    } = channels;
     if !register_full_search_class(module) {
         return std::ptr::null_mut();
     }
@@ -3453,6 +3471,8 @@ unsafe fn create_full_search_window(
         buffer: Vec::new(),
         smart_filter_query: String::new(),
         smart_filter_expr: None,
+        terminal: terminal_config.terminal,
+        terminal_command: terminal_config.terminal_command,
     });
     state.saved_searches = load_saved_searches(&state.saved_searches_path);
     let initial_source_roots = state.source_roots.clone();
@@ -6869,6 +6889,20 @@ unsafe extern "system" fn full_search_window_proc(
             }
             0
         }
+        APP_FULL_SEARCH_TERMINAL_PREFERENCE_APPLIED => {
+            state.terminal = TerminalPreference::ALL
+                .get(wparam)
+                .copied()
+                .unwrap_or(TerminalPreference::SystemDefault);
+            0
+        }
+        APP_FULL_SEARCH_TERMINAL_COMMAND_APPLIED => {
+            let payload = lparam as *mut String;
+            if !payload.is_null() {
+                state.terminal_command = unsafe { *Box::from_raw(payload) };
+            }
+            0
+        }
         APP_FULL_SEARCH_SMART_RUN => {
             let payload = lparam as *mut SmartCollectionView;
             if !payload.is_null() {
@@ -7885,7 +7919,7 @@ unsafe fn show_full_search_action_menu(state: &mut FullSearchState) {
         MENU_OPEN => ShellAction::Open,
         MENU_REVEAL => ShellAction::Reveal,
         MENU_NATIVE => ShellAction::NativeMenu,
-        MENU_TERMINAL => ShellAction::Terminal(TerminalPreference::SystemDefault),
+        MENU_TERMINAL => terminal_shell_action(state.terminal, &state.terminal_command),
         _ => return,
     };
     if let Some(hit) = state.hits.get(state.selected) {
@@ -8575,15 +8609,23 @@ fn full_search_row_label(hit: &SearchHit, evidence: Option<&MatchEvidence>) -> S
 unsafe fn show_full_search(state: &mut AppState) {
     if state.full_search.is_null() {
         let module = unsafe { GetModuleHandleW(std::ptr::null()) };
+        let channels = FullSearchWindowChannels {
+            tx: state.tx.clone(),
+            metadata_tx: state.metadata_tx.clone(),
+            preview_tx: state.preview_tx.clone(),
+        };
+        let terminal_config = FullSearchTerminalConfig {
+            terminal: state.terminal,
+            terminal_command: state.terminal_command.clone(),
+        };
         state.full_search = unsafe {
             create_full_search_window(
                 module,
-                state.tx.clone(),
-                state.metadata_tx.clone(),
-                state.preview_tx.clone(),
+                channels,
                 state.full_search_saves_path.clone(),
                 state.full_search_sessions_path.clone(),
                 state.source_roots.clone(),
+                terminal_config,
             )
         };
     }
@@ -12199,6 +12241,14 @@ unsafe extern "system" fn main_window_proc(
                 .get(wparam)
                 .copied()
                 .unwrap_or(TerminalPreference::SystemDefault);
+            unsafe {
+                PostMessageW(
+                    state.full_search,
+                    APP_FULL_SEARCH_TERMINAL_PREFERENCE_APPLIED,
+                    wparam,
+                    0,
+                )
+            };
             0
         }
         APP_TERMINAL_COMMAND_APPLIED => {
@@ -12206,6 +12256,14 @@ unsafe extern "system" fn main_window_proc(
             if !payload.is_null() {
                 state.terminal_command = unsafe { *Box::from_raw(payload) };
             }
+            unsafe {
+                PostMessageW(
+                    state.full_search,
+                    APP_FULL_SEARCH_TERMINAL_COMMAND_APPLIED,
+                    0,
+                    Box::into_raw(Box::new(state.terminal_command.clone())) as LPARAM,
+                )
+            };
             0
         }
         APP_SEARCH_OPTIONS_APPLIED => {
@@ -16128,13 +16186,7 @@ fn show_action_menu(hwnd: HWND, state: &mut AppState) {
     if menu.is_null() {
         return;
     }
-    let items = [
-        (MENU_QUICKLOOK, "Quick Look"),
-        (MENU_OPEN, "打开文件"),
-        (MENU_REVEAL, "在文件管理器中显示"),
-        (MENU_NATIVE, "系统右键菜单"),
-        (MENU_TERMINAL, "在此处打开终端"),
-    ];
+    let items = quick_search_action_menu_items();
     for (id, text) in items {
         let wide = wide_utf16(text);
         unsafe { Win::AppendMenuW(menu, Win::MF_STRING, id, wide.as_ptr()) };
@@ -16154,17 +16206,30 @@ fn show_action_menu(hwnd: HWND, state: &mut AppState) {
     unsafe { Win::DestroyMenu(menu) };
     let path = PathBuf::from(&hit.path);
     let action = match command as usize {
-        MENU_QUICKLOOK => {
-            unsafe { show_quicklook(state) };
-            return;
-        }
         MENU_OPEN => ShellAction::Open,
         MENU_REVEAL => ShellAction::Reveal,
         MENU_NATIVE => ShellAction::NativeMenu,
-        MENU_TERMINAL => ShellAction::Terminal(state.terminal),
+        MENU_TERMINAL => terminal_shell_action(state.terminal, &state.terminal_command),
         _ => return,
     };
     start_shell_action(state, action, path);
+}
+
+fn terminal_shell_action(preference: TerminalPreference, command: &str) -> ShellAction {
+    if preference == TerminalPreference::Custom {
+        ShellAction::CustomTerminal(command.to_owned())
+    } else {
+        ShellAction::Terminal(preference)
+    }
+}
+
+fn quick_search_action_menu_items() -> [(usize, &'static str); 4] {
+    [
+        (MENU_OPEN, "打开文件"),
+        (MENU_REVEAL, "在文件管理器中显示"),
+        (MENU_NATIVE, "系统右键菜单"),
+        (MENU_TERMINAL, "在此处打开终端"),
+    ]
 }
 
 fn start_shell_action(state: &mut AppState, action: ShellAction, path: PathBuf) {
@@ -16344,6 +16409,32 @@ mod tests {
         ] {
             assert!(run_shell_action(&action, &missing).is_err());
         }
+    }
+
+    #[test]
+    fn quick_search_context_menu_has_exactly_authoritative_shell_actions() {
+        let items = quick_search_action_menu_items();
+        assert_eq!(
+            items.iter().map(|(_, label)| *label).collect::<Vec<_>>(),
+            [
+                "打开文件",
+                "在文件管理器中显示",
+                "系统右键菜单",
+                "在此处打开终端"
+            ]
+        );
+    }
+
+    #[test]
+    fn terminal_action_uses_selected_preference_and_custom_command() {
+        assert_eq!(
+            terminal_shell_action(TerminalPreference::WindowsTerminal, "ignored"),
+            ShellAction::Terminal(TerminalPreference::WindowsTerminal)
+        );
+        assert_eq!(
+            terminal_shell_action(TerminalPreference::Custom, "wt.exe -p Rust"),
+            ShellAction::CustomTerminal("wt.exe -p Rust".to_owned())
+        );
     }
 
     #[test]
