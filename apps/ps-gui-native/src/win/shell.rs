@@ -9,6 +9,107 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, SW_SHOWNORMAL};
 
 use super::{ShellAction, TerminalPreference};
 
+const TERMINAL_COMMAND_MAX_CHARS: usize = 512;
+const TERMINAL_COMMAND_MAX_TOKENS: usize = 64;
+const TERMINAL_COMMANDLINE_MAX_UTF16: usize = 32_767;
+
+pub(super) fn normalize_terminal_command(raw: &str) -> Result<String, &'static str> {
+    let command = raw.trim();
+    if command.is_empty() {
+        return Err("终端命令不能为空");
+    }
+    if command.chars().count() > TERMINAL_COMMAND_MAX_CHARS {
+        return Err("终端命令过长");
+    }
+    if command.contains(['\0', '\r', '\n']) {
+        return Err("终端命令包含非法换行或空字符");
+    }
+    Ok(command.to_owned())
+}
+
+pub(super) fn bounded_terminal_command(raw: &str) -> String {
+    normalize_terminal_command(raw).unwrap_or_else(|_| String::new())
+}
+
+fn quoted_terminal_directory(directory: &Path) -> Result<String, &'static str> {
+    let text = directory.as_os_str().to_string_lossy();
+    if text.contains('"') {
+        return Err("目录名包含非法引号");
+    }
+    Ok(format!("\"{text}\""))
+}
+
+fn custom_terminal_commandline(command: &str, directory: &Path) -> Result<String, &'static str> {
+    let command = normalize_terminal_command(command)?;
+    if !command.contains("{dir}") {
+        return Ok(command);
+    }
+    let expanded = command.replace("{dir}", &quoted_terminal_directory(directory)?);
+    if expanded.encode_utf16().count() > TERMINAL_COMMANDLINE_MAX_UTF16 {
+        return Err("展开后的终端命令过长");
+    }
+    Ok(expanded)
+}
+
+fn parse_terminal_commandline(commandline: &str) -> Result<Vec<String>, &'static str> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut has_token = false;
+    for character in commandline.chars() {
+        match character {
+            '"' => {
+                quoted = !quoted;
+                has_token = true;
+            }
+            ' ' | '\t' if !quoted => {
+                if has_token {
+                    if tokens.len() >= TERMINAL_COMMAND_MAX_TOKENS {
+                        return Err("终端命令参数过多");
+                    }
+                    tokens.push(std::mem::take(&mut current));
+                    has_token = false;
+                }
+            }
+            _ => {
+                current.push(character);
+                has_token = true;
+            }
+        }
+    }
+    if quoted {
+        return Err("终端命令引号未闭合");
+    }
+    if has_token {
+        if tokens.len() >= TERMINAL_COMMAND_MAX_TOKENS {
+            return Err("终端命令参数过多");
+        }
+        tokens.push(current);
+    }
+    if tokens.is_empty() {
+        return Err("终端命令不能为空");
+    }
+    Ok(tokens)
+}
+
+pub(super) fn custom_terminal_launch(command: &str, directory: &Path) -> Result<(), String> {
+    if !directory.is_dir() {
+        return Err(format!("终端目录不存在：{}", directory.display()));
+    }
+    let commandline =
+        custom_terminal_commandline(command, directory).map_err(|error| error.to_string())?;
+    let tokens = parse_terminal_commandline(&commandline).map_err(|error| error.to_string())?;
+    let Some((program, arguments)) = tokens.split_first() else {
+        return Err("终端命令为空".to_owned());
+    };
+    std::process::Command::new(program)
+        .args(arguments)
+        .current_dir(directory)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("自定义终端启动失败：{error}"))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ShellBatchOutcome {
     pub(super) succeeded: usize,
@@ -214,4 +315,53 @@ pub(super) fn find_windows_terminal() -> Option<PathBuf> {
     std::env::split_paths(&path)
         .map(|directory| directory.join("wt.exe"))
         .find(|candidate| candidate.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_custom_command_is_normalized_and_bounded() {
+        assert_eq!(
+            normalize_terminal_command("  wt.exe -d {dir}  ").unwrap(),
+            "wt.exe -d {dir}"
+        );
+        assert!(normalize_terminal_command("   ").is_err());
+        assert!(normalize_terminal_command("cmd\0.exe").is_err());
+        assert!(normalize_terminal_command("cmd\r\n.exe").is_err());
+        assert!(normalize_terminal_command(&"a".repeat(TERMINAL_COMMAND_MAX_CHARS)).is_ok());
+        assert!(normalize_terminal_command(&"a".repeat(TERMINAL_COMMAND_MAX_CHARS + 1)).is_err());
+        assert_eq!(bounded_terminal_command("bad\ncommand"), String::new());
+    }
+
+    #[test]
+    fn terminal_custom_commandline_expands_and_parses_bounded_tokens() {
+        let directory = PathBuf::from("D:/Projects/Test Dir");
+        let commandline = custom_terminal_commandline("cmd /k cd /d {dir}", &directory).unwrap();
+        assert_eq!(commandline, r#"cmd /k cd /d "D:/Projects/Test Dir""#);
+        assert_eq!(
+            parse_terminal_commandline(commandline.as_str()).unwrap(),
+            ["cmd", "/k", "cd", "/d", "D:/Projects/Test Dir"]
+        );
+        assert!(custom_terminal_commandline("cmd {dir}", &PathBuf::from("bad\"quote")).is_err());
+        let long_directory = PathBuf::from("x".repeat(TERMINAL_COMMANDLINE_MAX_UTF16 + 1));
+        assert!(custom_terminal_commandline("cmd {dir}", &long_directory).is_err());
+        assert!(parse_terminal_commandline("cmd \"unclosed").is_err());
+        assert!(parse_terminal_commandline("").is_err());
+        let oversized_tokens = ["cmd".to_owned()]
+            .into_iter()
+            .chain((0..TERMINAL_COMMAND_MAX_TOKENS - 1).map(|index| format!("arg{index}")))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(
+            parse_terminal_commandline(oversized_tokens.as_str())
+                .unwrap()
+                .len(),
+            TERMINAL_COMMAND_MAX_TOKENS
+        );
+        assert!(
+            parse_terminal_commandline(format!("{oversized_tokens} overflow").as_str()).is_err()
+        );
+    }
 }
