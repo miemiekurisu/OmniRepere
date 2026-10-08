@@ -171,6 +171,10 @@ const AUX_SMART_SAVE_ID: usize = 602;
 const AUX_SMART_RUN_ID: usize = 603;
 const AUX_SMART_DELETE_ID: usize = 604;
 const AUX_BUILDER_EXPR_EDIT_ID: isize = 605;
+const AUX_BUILDER_FIELD_ID: isize = 606;
+const AUX_BUILDER_OPERATOR_ID: isize = 607;
+const AUX_BUILDER_VALUE_ID: isize = 608;
+const AUX_BUILDER_ADD_ID: usize = 609;
 const TOP_K: usize = 200;
 const MAX_VISIBLE_ROWS: usize = 7;
 const EXPANDED_DUPLICATE_ROWS: usize = 2;
@@ -1791,6 +1795,10 @@ struct AuxState {
     kind: AuxKind,
     main: HWND,
     list: HWND,
+    field_combo: HWND,
+    operator_combo: HWND,
+    value_edit: HWND,
+    builder_add: HWND,
     title_edit: HWND,
     query_edit: HWND,
     builder_expr_edit: HWND,
@@ -1801,6 +1809,17 @@ struct AuxState {
     selected_smart: Option<usize>,
     font: HFONT,
     white_brush: HBRUSH,
+}
+
+fn populate_smart_builder_operator_combo(combo: HWND, field: SmartBuilderField) {
+    unsafe { Win::SendMessageW(combo, Win::CB_RESETCONTENT, 0, 0) };
+    for operator in field.operators() {
+        let label = wide_utf16(operator.label());
+        unsafe {
+            Win::SendMessageW(combo, Win::CB_ADDSTRING, 0, label.as_ptr() as LPARAM);
+        }
+    }
+    unsafe { Win::SendMessageW(combo, Win::CB_SETCURSEL, 0, 0) };
 }
 
 struct SettingsState {
@@ -7918,7 +7937,7 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
         margin,
         width - margin * 2,
         if kind == AuxKind::Builder {
-            scaled(170, dpi)
+            scaled(140, dpi)
         } else {
             height - margin * 2
         },
@@ -7940,6 +7959,10 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
         std::ptr::null_mut(),
     );
     let mut builder_expr_edit = std::ptr::null_mut();
+    let mut field_combo = std::ptr::null_mut();
+    let mut operator_combo = std::ptr::null_mut();
+    let mut value_edit = std::ptr::null_mut();
+    let mut builder_add = std::ptr::null_mut();
     if kind == AuxKind::Builder {
         let edit_class = wide_utf16("EDIT");
         let button_class = wide_utf16("BUTTON");
@@ -7950,6 +7973,68 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
             | Win::ES_LEFT as u32;
         let button_style =
             Win::WS_CHILD | Win::WS_VISIBLE | Win::WS_TABSTOP | Win::BS_PUSHBUTTON as u32;
+        let combo_style = Win::WS_CHILD
+            | Win::WS_VISIBLE
+            | Win::WS_TABSTOP
+            | Win::WS_VSCROLL
+            | Win::CBS_DROPDOWNLIST as u32;
+        let combo_width = (width - margin * 2 - scaled(12, dpi)) / 2;
+        field_combo = CreateWindowExW(
+            0,
+            wide_utf16("COMBOBOX").as_ptr(),
+            wide_utf16("").as_ptr(),
+            combo_style,
+            margin,
+            margin + scaled(184, dpi),
+            combo_width,
+            scaled(220, dpi),
+            hwnd,
+            AUX_BUILDER_FIELD_ID as *mut _,
+            module,
+            std::ptr::null(),
+        );
+        operator_combo = CreateWindowExW(
+            0,
+            wide_utf16("COMBOBOX").as_ptr(),
+            wide_utf16("").as_ptr(),
+            combo_style,
+            margin + combo_width + scaled(12, dpi),
+            margin + scaled(184, dpi),
+            combo_width,
+            scaled(220, dpi),
+            hwnd,
+            AUX_BUILDER_OPERATOR_ID as *mut _,
+            module,
+            std::ptr::null(),
+        );
+        value_edit = CreateWindowExW(
+            0,
+            edit_class.as_ptr(),
+            wide_utf16("").as_ptr(),
+            edit_style,
+            margin,
+            margin + scaled(222, dpi),
+            width - margin * 2,
+            scaled(34, dpi),
+            hwnd,
+            AUX_BUILDER_VALUE_ID as *mut _,
+            module,
+            std::ptr::null(),
+        );
+        builder_add = CreateWindowExW(
+            0,
+            button_class.as_ptr(),
+            wide_utf16("添加条件").as_ptr(),
+            button_style,
+            margin,
+            margin + scaled(262, dpi),
+            width - margin * 2,
+            scaled(34, dpi),
+            hwnd,
+            AUX_BUILDER_ADD_ID as *mut _,
+            module,
+            std::ptr::null(),
+        );
         title_edit = CreateWindowExW(
             0,
             edit_class.as_ptr(),
@@ -7989,9 +8074,9 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
             wide_utf16("").as_ptr(),
             builder_expr_style,
             margin,
-            margin + scaled(288, dpi),
+            margin + scaled(304, dpi),
             width - margin * 2,
-            scaled(120, dpi),
+            scaled(108, dpi),
             hwnd,
             AUX_BUILDER_EXPR_EDIT_ID as *mut _,
             module,
@@ -8041,6 +8126,10 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
         );
         if title_edit.is_null()
             || query_edit.is_null()
+            || field_combo.is_null()
+            || operator_combo.is_null()
+            || value_edit.is_null()
+            || builder_add.is_null()
             || builder_expr_edit.is_null()
             || smart_save.is_null()
             || smart_run.is_null()
@@ -8051,12 +8140,17 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
         }
         Win::SendMessageW(title_edit, Win::WM_SETFONT, font as WPARAM, 1);
         Win::SendMessageW(query_edit, Win::WM_SETFONT, font as WPARAM, 1);
+        Win::SendMessageW(field_combo, Win::WM_SETFONT, font as WPARAM, 1);
+        Win::SendMessageW(operator_combo, Win::WM_SETFONT, font as WPARAM, 1);
+        Win::SendMessageW(value_edit, Win::WM_SETFONT, font as WPARAM, 1);
+        Win::SendMessageW(builder_add, Win::WM_SETFONT, font as WPARAM, 1);
         Win::SendMessageW(builder_expr_edit, Win::WM_SETFONT, font as WPARAM, 1);
         Win::SendMessageW(smart_save, Win::WM_SETFONT, font as WPARAM, 1);
         Win::SendMessageW(smart_run, Win::WM_SETFONT, font as WPARAM, 1);
         Win::SendMessageW(smart_delete, Win::WM_SETFONT, font as WPARAM, 1);
         Win::SendMessageW(title_edit, EM_SETLIMITTEXT, MAX_LABEL_LEN as WPARAM, 0);
         Win::SendMessageW(query_edit, EM_SETLIMITTEXT, MAX_QUERY_LEN as WPARAM, 0);
+        Win::SendMessageW(value_edit, EM_SETLIMITTEXT, MAX_QUERY_LEN as WPARAM, 0);
         Win::SendMessageW(
             builder_expr_edit,
             EM_SETLIMITTEXT,
@@ -8064,6 +8158,13 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
             0,
         );
         EnableWindow(smart_save, 0);
+        for (index, field) in SmartBuilderField::ALL.into_iter().enumerate() {
+            let label = wide_utf16(field.label());
+            Win::SendMessageW(field_combo, Win::CB_ADDSTRING, 0, label.as_ptr() as LPARAM);
+            let _ = index;
+        }
+        Win::SendMessageW(field_combo, Win::CB_SETCURSEL, 0, 0);
+        populate_smart_builder_operator_combo(operator_combo, SmartBuilderField::Extension);
         EnableWindow(smart_run, 0);
         EnableWindow(smart_delete, 0);
     }
@@ -8071,6 +8172,10 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
         kind,
         main,
         list,
+        field_combo,
+        operator_combo,
+        value_edit,
+        builder_add,
         title_edit,
         query_edit,
         builder_expr_edit,
@@ -10964,8 +11069,12 @@ unsafe extern "system" fn aux_window_proc(
             let list_height;
             if state.kind == AuxKind::Builder {
                 let input_height = scaled(34, dpi);
+                let combo_height = scaled(32, dpi);
                 let button_height = scaled(34, dpi);
                 let gap = scaled(8, dpi);
+                let builder_list_height = scaled(140, dpi);
+                let content_width = client.right - client.left - margin * 2;
+                let combo_width = (content_width - gap) / 2;
                 unsafe {
                     SetWindowPos(
                         state.title_edit,
@@ -10987,8 +11096,60 @@ unsafe extern "system" fn aux_window_proc(
                     );
                 }
                 list_top = margin + (input_height + gap) * 2;
-                list_height = client.bottom - client.top - list_top - button_height - margin * 2;
-                let button_width = (client.right - client.left - margin * 2 - gap * 2) / 3;
+                list_height = builder_list_height;
+                let condition_top = list_top + builder_list_height + gap;
+                let value_top = condition_top + combo_height + gap;
+                let add_top = value_top + input_height + gap;
+                let expression_top = add_top + button_height + gap;
+                let button_width = (content_width - gap * 2) / 3;
+                let buttons_top = client.bottom - client.top - button_height - margin;
+                unsafe {
+                    SetWindowPos(
+                        state.field_combo,
+                        std::ptr::null_mut(),
+                        margin,
+                        condition_top,
+                        combo_width,
+                        combo_height,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    SetWindowPos(
+                        state.operator_combo,
+                        std::ptr::null_mut(),
+                        margin + combo_width + gap,
+                        condition_top,
+                        combo_width,
+                        combo_height,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    SetWindowPos(
+                        state.value_edit,
+                        std::ptr::null_mut(),
+                        margin,
+                        value_top,
+                        content_width,
+                        input_height,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    SetWindowPos(
+                        state.builder_add,
+                        std::ptr::null_mut(),
+                        margin,
+                        add_top,
+                        content_width,
+                        button_height,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    SetWindowPos(
+                        state.builder_expr_edit,
+                        std::ptr::null_mut(),
+                        margin,
+                        expression_top,
+                        content_width,
+                        (buttons_top - expression_top - gap).max(scaled(72, dpi)),
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
                 let buttons = [
                     (state.smart_save, 0),
                     (state.smart_run, 1),
@@ -11000,7 +11161,7 @@ unsafe extern "system" fn aux_window_proc(
                             button,
                             std::ptr::null_mut(),
                             margin + (button_width + gap) * column,
-                            client.bottom - client.top - button_height - margin,
+                            buttons_top,
                             button_width,
                             button_height,
                             SWP_NOZORDER | SWP_NOACTIVATE,
@@ -11021,6 +11182,77 @@ unsafe extern "system" fn aux_window_proc(
                     list_height,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
+            }
+            0
+        }
+        Win::WM_COMMAND
+            if lparam == state.field_combo as isize
+                && (wparam >> 16) & 0xFFFF == CBN_SELCHANGE as WPARAM =>
+        {
+            let selected = unsafe { Win::SendMessageW(state.field_combo, Win::CB_GETCURSEL, 0, 0) };
+            if let Some(field) = SmartBuilderField::from_index(selected) {
+                populate_smart_builder_operator_combo(state.operator_combo, field);
+                if matches!(
+                    field,
+                    SmartBuilderField::Duplicates
+                        | SmartBuilderField::Notes
+                        | SmartBuilderField::Collections
+                        | SmartBuilderField::Ocr
+                        | SmartBuilderField::Asr
+                        | SmartBuilderField::ImageSemantic
+                ) {
+                    let value = wide_utf16("是");
+                    unsafe { Win::SetWindowTextW(state.value_edit, value.as_ptr()) };
+                }
+            }
+            0
+        }
+        Win::WM_COMMAND if wparam & 0xFFFF == AUX_BUILDER_ADD_ID => {
+            let field_index =
+                unsafe { Win::SendMessageW(state.field_combo, Win::CB_GETCURSEL, 0, 0) };
+            let operator_index =
+                unsafe { Win::SendMessageW(state.operator_combo, Win::CB_GETCURSEL, 0, 0) };
+            let Some(field) = SmartBuilderField::from_index(field_index) else {
+                return 0;
+            };
+            let Some(operator) = SmartBuilderOperator::from_index(field, operator_index) else {
+                return 0;
+            };
+            let value = unsafe { read_edit_text(state.value_edit) };
+            match parse_smart_builder_condition(field, operator, &value).and_then(|condition| {
+                let current = unsafe { read_edit_text(state.builder_expr_edit) };
+                append_structured_smart_condition(
+                    if current.trim().is_empty() {
+                        None
+                    } else {
+                        Some(current.as_str())
+                    },
+                    condition,
+                )
+            }) {
+                Ok(Some(expression)) => {
+                    let text = wide_utf16(&expression);
+                    unsafe { Win::SetWindowTextW(state.builder_expr_edit, text.as_ptr()) };
+                    let title = unsafe { read_edit_text(state.title_edit) };
+                    let query = unsafe { read_edit_text(state.query_edit) };
+                    EnableWindow(
+                        state.smart_save,
+                        i32::from(smart_save_enabled(&title, &query, &expression)),
+                    );
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    let text = wide_utf16(error);
+                    let caption = wide_utf16("条件无效");
+                    unsafe {
+                        Win::MessageBoxW(
+                            hwnd,
+                            text.as_ptr(),
+                            caption.as_ptr(),
+                            Win::MB_OK | Win::MB_ICONWARNING,
+                        );
+                    }
+                }
             }
             0
         }
@@ -13404,6 +13636,282 @@ fn normalized_smart_builder_expr(raw: &str) -> Result<Option<String>, &'static s
 fn smart_save_enabled(title: &str, query: &str, builder_expr: &str) -> bool {
     smart_collection_input_error(title, query).is_none()
         && normalized_smart_builder_expr(builder_expr).is_ok()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SmartBuilderField {
+    Extension,
+    Kind,
+    Path,
+    Modified,
+    Size,
+    Duplicates,
+    Notes,
+    Collections,
+    Ocr,
+    Asr,
+    ImageSemantic,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SmartBuilderOperator {
+    Is,
+    Under,
+    NotUnder,
+    After,
+    Before,
+    Greater,
+    Less,
+}
+
+impl SmartBuilderField {
+    const ALL: [Self; 11] = [
+        Self::Extension,
+        Self::Kind,
+        Self::Path,
+        Self::Modified,
+        Self::Size,
+        Self::Duplicates,
+        Self::Notes,
+        Self::Collections,
+        Self::Ocr,
+        Self::Asr,
+        Self::ImageSemantic,
+    ];
+
+    fn from_index(index: isize) -> Option<Self> {
+        usize::try_from(index)
+            .ok()?
+            .checked_sub(1)
+            .and_then(|index| Self::ALL.get(index))
+            .copied()
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Extension => "扩展名",
+            Self::Kind => "对象类型",
+            Self::Path => "路径",
+            Self::Modified => "修改时间",
+            Self::Size => "大小",
+            Self::Duplicates => "重复文件",
+            Self::Notes => "笔记",
+            Self::Collections => "收藏",
+            Self::Ocr => "OCR",
+            Self::Asr => "语音文本",
+            Self::ImageSemantic => "图像语义",
+        }
+    }
+
+    fn operators(self) -> &'static [SmartBuilderOperator] {
+        match self {
+            Self::Extension | Self::Kind => &[SmartBuilderOperator::Is],
+            Self::Path => &[SmartBuilderOperator::Under, SmartBuilderOperator::NotUnder],
+            Self::Modified => &[SmartBuilderOperator::After, SmartBuilderOperator::Before],
+            Self::Size => &[SmartBuilderOperator::Greater, SmartBuilderOperator::Less],
+            Self::Duplicates
+            | Self::Notes
+            | Self::Collections
+            | Self::Ocr
+            | Self::Asr
+            | Self::ImageSemantic => &[SmartBuilderOperator::Is],
+        }
+    }
+}
+
+impl SmartBuilderOperator {
+    fn from_index(field: SmartBuilderField, index: isize) -> Option<Self> {
+        let index = usize::try_from(index).ok()?.checked_sub(1)?;
+        field.operators().get(index).copied()
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Is => "是",
+            Self::Under => "位于",
+            Self::NotUnder => "不位于",
+            Self::After => "不早于",
+            Self::Before => "早于",
+            Self::Greater => "大于",
+            Self::Less => "小于",
+        }
+    }
+}
+
+fn parse_smart_builder_size(raw: &str) -> Result<u64, &'static str> {
+    let text = raw.trim();
+    let (number, unit) = text.split_once(char::is_whitespace).unwrap_or((text, "B"));
+    let multiplier: u128 = match unit.trim().to_ascii_uppercase().as_str() {
+        "" | "B" => 1,
+        "KB" => 1_024,
+        "MB" => 1_048_576,
+        "GB" => 1_073_741_824,
+        "TB" => 1_099_511_627_776,
+        _ => return Err("大小单位无效"),
+    };
+    let number = number.trim().parse::<f64>().map_err(|_| "大小无效")?;
+    if !number.is_finite() || number < 0.0 || number > 1.0e15 {
+        return Err("大小无效");
+    }
+    let bytes = number * multiplier as f64;
+    if !bytes.is_finite() || bytes < 0.0 || bytes > u64::MAX as f64 {
+        return Err("大小超出限制");
+    }
+    Ok(bytes as u64)
+}
+
+fn parse_smart_builder_condition(
+    field: SmartBuilderField,
+    operator: SmartBuilderOperator,
+    raw_value: &str,
+) -> Result<SearchFilterExpr, &'static str> {
+    let supported = field.operators().contains(&operator);
+    let value = raw_value.trim();
+    let filter = match (field, operator) {
+        (SmartBuilderField::Extension, SmartBuilderOperator::Is) if supported => {
+            let extension = value.trim_start_matches('.').to_ascii_lowercase();
+            if extension.is_empty()
+                || extension.chars().any(|ch| {
+                    ch.is_whitespace() || ch.is_control() || matches!(ch, '.' | '/' | '\\')
+                })
+            {
+                return Err("扩展名无效");
+            }
+            SearchFilter::Extension(extension)
+        }
+        (SmartBuilderField::Kind, SmartBuilderOperator::Is) if supported => {
+            let kind = value.to_ascii_lowercase();
+            if !matches!(
+                kind.as_str(),
+                "file" | "note" | "bookmark" | "collection" | "schedule" | "setting"
+            ) {
+                return Err("对象类型无效");
+            }
+            SearchFilter::Kind(kind)
+        }
+        (SmartBuilderField::Path, SmartBuilderOperator::Under) if supported => {
+            if value.is_empty() || value.contains('\0') {
+                return Err("路径前缀无效");
+            }
+            SearchFilter::PathPrefix(value.to_owned())
+        }
+        (SmartBuilderField::Path, SmartBuilderOperator::NotUnder) if supported => {
+            if value.is_empty() || value.contains('\0') {
+                return Err("路径前缀无效");
+            }
+            SearchFilter::NotPathPrefix(value.to_owned())
+        }
+        (SmartBuilderField::Modified, SmartBuilderOperator::After) if supported => {
+            let date = parse_civil_date(value).ok_or("日期必须是 YYYY-MM-DD")?;
+            SearchFilter::MTimeStart(civil_date_at_midnight(date).ok_or("日期超出限制")?)
+        }
+        (SmartBuilderField::Modified, SmartBuilderOperator::Before) if supported => {
+            let date = parse_civil_date(value).ok_or("日期必须是 YYYY-MM-DD")?;
+            SearchFilter::MTimeEnd(civil_date_at_midnight(date).ok_or("日期超出限制")?)
+        }
+        (SmartBuilderField::Size, SmartBuilderOperator::Greater) if supported => {
+            SearchFilter::SizeMin(parse_smart_builder_size(value)?)
+        }
+        (SmartBuilderField::Size, SmartBuilderOperator::Less) if supported => {
+            SearchFilter::SizeMax(parse_smart_builder_size(value)?)
+        }
+        (
+            SmartBuilderField::Duplicates
+            | SmartBuilderField::Notes
+            | SmartBuilderField::Collections
+            | SmartBuilderField::Ocr
+            | SmartBuilderField::Asr
+            | SmartBuilderField::ImageSemantic,
+            SmartBuilderOperator::Is,
+        ) if supported => {
+            if !matches!(value, "是" | "true" | "1") {
+                return Err("布尔条件值必须是“是”");
+            }
+            match field {
+                SmartBuilderField::Duplicates => SearchFilter::HasDuplicates,
+                SmartBuilderField::Notes => SearchFilter::HasNotes,
+                SmartBuilderField::Collections => SearchFilter::InAnyCollection,
+                SmartBuilderField::Ocr => SearchFilter::HasOcr,
+                SmartBuilderField::Asr => SearchFilter::HasAsr,
+                SmartBuilderField::ImageSemantic => SearchFilter::HasImageSemantic,
+                _ => return Err("条件字段无效"),
+            }
+        }
+        _ => return Err("字段与操作符不匹配"),
+    };
+    Ok(SearchFilterExpr::Leaf(filter))
+}
+
+fn smart_filter_snapshot_value(filter: &SearchFilter) -> serde_json::Value {
+    match filter {
+        SearchFilter::Extension(value) => serde_json::json!({ "extension": value }),
+        SearchFilter::RootId(value) => serde_json::json!({ "root_id": value }),
+        SearchFilter::Kind(value) => serde_json::json!({ "kind": value }),
+        SearchFilter::MTimeStart(value) => serde_json::json!({ "mtime_start": value }),
+        SearchFilter::MTimeEnd(value) => serde_json::json!({ "mtime_end": value }),
+        SearchFilter::SizeMin(value) => serde_json::json!({ "size_min": value }),
+        SearchFilter::SizeMax(value) => serde_json::json!({ "size_max": value }),
+        SearchFilter::PathPrefix(value) => serde_json::json!({ "path_prefix": value }),
+        SearchFilter::NotPathPrefix(value) => serde_json::json!({ "not_path_prefix": value }),
+        SearchFilter::HasDuplicates => serde_json::json!({ "has_duplicates": true }),
+        SearchFilter::HasNotes => serde_json::json!({ "has_notes": true }),
+        SearchFilter::InAnyCollection => serde_json::json!({ "in_any_collection": true }),
+        SearchFilter::HasOcr => serde_json::json!({ "has_ocr": true }),
+        SearchFilter::HasAsr => serde_json::json!({ "has_asr": true }),
+        SearchFilter::HasImageSemantic => serde_json::json!({ "has_image_semantic": true }),
+    }
+}
+
+fn smart_filter_expr_snapshot(expression: &SearchFilterExpr) -> Result<String, &'static str> {
+    let value = match expression {
+        SearchFilterExpr::Leaf(filter) => smart_filter_snapshot_value(filter),
+        SearchFilterExpr::All(children) => serde_json::json!({
+            "all": children.iter().map(smart_filter_expr_snapshot_value).collect::<Vec<_>>()
+        }),
+        SearchFilterExpr::Any(children) => serde_json::json!({
+            "any": children.iter().map(smart_filter_expr_snapshot_value).collect::<Vec<_>>()
+        }),
+        SearchFilterExpr::Not(child) => {
+            serde_json::json!({ "not": smart_filter_expr_snapshot_value(child) })
+        }
+    };
+    let raw = serde_json::to_string(&value).map_err(|_| "筛选快照无法序列化")?;
+    if raw.len() > MAX_QUERY_LEN {
+        return Err("筛选快照过大");
+    }
+    Ok(raw)
+}
+
+fn smart_filter_expr_snapshot_value(expression: &SearchFilterExpr) -> serde_json::Value {
+    match expression {
+        SearchFilterExpr::Leaf(filter) => smart_filter_snapshot_value(filter),
+        SearchFilterExpr::All(children) => serde_json::json!({
+            "all": children.iter().map(smart_filter_expr_snapshot_value).collect::<Vec<_>>()
+        }),
+        SearchFilterExpr::Any(children) => serde_json::json!({
+            "any": children.iter().map(smart_filter_expr_snapshot_value).collect::<Vec<_>>()
+        }),
+        SearchFilterExpr::Not(child) => {
+            serde_json::json!({ "not": smart_filter_expr_snapshot_value(child) })
+        }
+    }
+}
+
+fn append_structured_smart_condition(
+    raw: Option<&str>,
+    condition: SearchFilterExpr,
+) -> Result<Option<String>, &'static str> {
+    let current = smart_filter_expr_from_snapshot(raw)?;
+    let combined = match current {
+        None => condition,
+        Some(SearchFilterExpr::All(mut children)) => {
+            children.push(condition);
+            SearchFilterExpr::All(children)
+        }
+        Some(existing) => SearchFilterExpr::All(vec![existing, condition]),
+    };
+    combined.validate().map_err(|_| "筛选快照无效")?;
+    smart_filter_expr_snapshot(&combined).map(Some)
 }
 
 fn smart_filter_from_value(value: &serde_json::Value) -> Result<SearchFilterExpr, &'static str> {
@@ -15841,6 +16349,277 @@ mod tests {
             smart_filter_expr_from_snapshot(Some(r#"{"size_min":1024,"size_max":1}"#)).unwrap_err(),
             "筛选快照无效"
         );
+    }
+
+    #[test]
+    fn smart_builder_indices_cover_all_fields_and_field_operators() {
+        assert_eq!(SmartBuilderField::from_index(0), None);
+        assert_eq!(SmartBuilderField::from_index(-1), None);
+        for (index, expected) in SmartBuilderField::ALL.into_iter().enumerate() {
+            assert_eq!(
+                SmartBuilderField::from_index(index as isize + 1),
+                Some(expected)
+            );
+        }
+        assert_eq!(
+            SmartBuilderField::from_index(SmartBuilderField::ALL.len() as isize + 1),
+            None
+        );
+
+        let expected_operators = [
+            &[SmartBuilderOperator::Is][..],
+            &[SmartBuilderOperator::Is][..],
+            &[SmartBuilderOperator::Under, SmartBuilderOperator::NotUnder],
+            &[SmartBuilderOperator::After, SmartBuilderOperator::Before],
+            &[SmartBuilderOperator::Greater, SmartBuilderOperator::Less],
+            &[SmartBuilderOperator::Is][..],
+            &[SmartBuilderOperator::Is][..],
+            &[SmartBuilderOperator::Is][..],
+            &[SmartBuilderOperator::Is][..],
+            &[SmartBuilderOperator::Is][..],
+            &[SmartBuilderOperator::Is][..],
+        ];
+        for (field, expected) in SmartBuilderField::ALL.into_iter().zip(expected_operators) {
+            assert_eq!(field.operators(), expected);
+            for (operator_index, operator) in expected.iter().enumerate() {
+                assert_eq!(
+                    SmartBuilderOperator::from_index(field, operator_index as isize + 1),
+                    Some(*operator)
+                );
+            }
+            assert_eq!(
+                SmartBuilderOperator::from_index(field, expected.len() as isize + 1),
+                None
+            );
+            assert_eq!(SmartBuilderOperator::from_index(field, -1), None);
+        }
+    }
+
+    #[test]
+    fn smart_builder_size_parser_accepts_bounds_and_rejects_invalid_input() {
+        assert_eq!(parse_smart_builder_size("0"), Ok(0));
+        assert_eq!(parse_smart_builder_size(" 1.5 MB "), Ok(1_572_864));
+        assert_eq!(parse_smart_builder_size("2 tb"), Ok(2_199_023_255_552));
+        assert!(parse_smart_builder_size("").is_err());
+        assert!(parse_smart_builder_size("1 XB").is_err());
+        assert!(parse_smart_builder_size("abc B").is_err());
+        assert!(parse_smart_builder_size("NaN MB").is_err());
+        assert!(parse_smart_builder_size("-1 B").is_err());
+        assert!(parse_smart_builder_size("1e15 TB").is_err());
+    }
+
+    #[test]
+    fn smart_builder_condition_parser_maps_fields_and_validates_boundaries() {
+        assert_eq!(
+            parse_smart_builder_condition(
+                SmartBuilderField::Extension,
+                SmartBuilderOperator::Is,
+                " .PDF "
+            ),
+            Ok(SearchFilterExpr::Leaf(SearchFilter::Extension(
+                "pdf".to_owned()
+            )))
+        );
+        assert_eq!(
+            parse_smart_builder_condition(
+                SmartBuilderField::Kind,
+                SmartBuilderOperator::Is,
+                " File "
+            ),
+            Ok(SearchFilterExpr::Leaf(SearchFilter::Kind(
+                "file".to_owned()
+            )))
+        );
+        assert_eq!(
+            parse_smart_builder_condition(
+                SmartBuilderField::Path,
+                SmartBuilderOperator::Under,
+                "D:/Archive"
+            ),
+            Ok(SearchFilterExpr::Leaf(SearchFilter::PathPrefix(
+                "D:/Archive".to_owned()
+            )))
+        );
+        assert_eq!(
+            parse_smart_builder_condition(
+                SmartBuilderField::Path,
+                SmartBuilderOperator::NotUnder,
+                "D:/Private"
+            ),
+            Ok(SearchFilterExpr::Leaf(SearchFilter::NotPathPrefix(
+                "D:/Private".to_owned()
+            )))
+        );
+        assert_eq!(
+            parse_smart_builder_condition(
+                SmartBuilderField::Modified,
+                SmartBuilderOperator::After,
+                "1970-01-01"
+            ),
+            Ok(SearchFilterExpr::Leaf(SearchFilter::MTimeStart(0)))
+        );
+        assert_eq!(
+            parse_smart_builder_condition(
+                SmartBuilderField::Modified,
+                SmartBuilderOperator::Before,
+                "1969-12-31"
+            ),
+            Ok(SearchFilterExpr::Leaf(SearchFilter::MTimeEnd(-86_400_000)))
+        );
+        assert_eq!(
+            parse_smart_builder_condition(
+                SmartBuilderField::Size,
+                SmartBuilderOperator::Greater,
+                "1.5 MB"
+            ),
+            Ok(SearchFilterExpr::Leaf(SearchFilter::SizeMin(1_572_864)))
+        );
+        assert_eq!(
+            parse_smart_builder_condition(
+                SmartBuilderField::Size,
+                SmartBuilderOperator::Less,
+                "0 B"
+            ),
+            Ok(SearchFilterExpr::Leaf(SearchFilter::SizeMax(0)))
+        );
+        assert_eq!(
+            parse_smart_builder_condition(
+                SmartBuilderField::Duplicates,
+                SmartBuilderOperator::Is,
+                "true"
+            ),
+            Ok(SearchFilterExpr::Leaf(SearchFilter::HasDuplicates))
+        );
+        assert_eq!(
+            parse_smart_builder_condition(SmartBuilderField::Notes, SmartBuilderOperator::Is, "是"),
+            Ok(SearchFilterExpr::Leaf(SearchFilter::HasNotes))
+        );
+        assert_eq!(
+            parse_smart_builder_condition(
+                SmartBuilderField::Collections,
+                SmartBuilderOperator::Is,
+                "1"
+            ),
+            Ok(SearchFilterExpr::Leaf(SearchFilter::InAnyCollection))
+        );
+        assert_eq!(
+            parse_smart_builder_condition(SmartBuilderField::Ocr, SmartBuilderOperator::Is, "true"),
+            Ok(SearchFilterExpr::Leaf(SearchFilter::HasOcr))
+        );
+        assert_eq!(
+            parse_smart_builder_condition(SmartBuilderField::Asr, SmartBuilderOperator::Is, "是"),
+            Ok(SearchFilterExpr::Leaf(SearchFilter::HasAsr))
+        );
+        assert_eq!(
+            parse_smart_builder_condition(
+                SmartBuilderField::ImageSemantic,
+                SmartBuilderOperator::Is,
+                "1"
+            ),
+            Ok(SearchFilterExpr::Leaf(SearchFilter::HasImageSemantic))
+        );
+
+        for (field, operator, value) in [
+            (SmartBuilderField::Extension, SmartBuilderOperator::Is, ""),
+            (
+                SmartBuilderField::Extension,
+                SmartBuilderOperator::Is,
+                ".pdf.png",
+            ),
+            (SmartBuilderField::Kind, SmartBuilderOperator::Is, "movie"),
+            (SmartBuilderField::Path, SmartBuilderOperator::Under, ""),
+            (SmartBuilderField::Path, SmartBuilderOperator::NotUnder, ""),
+            (
+                SmartBuilderField::Modified,
+                SmartBuilderOperator::After,
+                "2026-02-30",
+            ),
+            (SmartBuilderField::Size, SmartBuilderOperator::Less, "1 XB"),
+            (SmartBuilderField::Duplicates, SmartBuilderOperator::Is, "0"),
+            (
+                SmartBuilderField::Extension,
+                SmartBuilderOperator::Under,
+                "pdf",
+            ),
+            (SmartBuilderField::Size, SmartBuilderOperator::Is, "1 MB"),
+        ] {
+            assert!(parse_smart_builder_condition(field, operator, value).is_err());
+        }
+    }
+
+    #[test]
+    fn append_structured_smart_condition_combines_existing_expressions() {
+        let extension = SearchFilterExpr::Leaf(SearchFilter::Extension("pdf".to_owned()));
+        let ocr = SearchFilterExpr::Leaf(SearchFilter::HasOcr);
+        let any = SearchFilterExpr::Any(vec![
+            SearchFilterExpr::Leaf(SearchFilter::HasNotes),
+            SearchFilterExpr::Leaf(SearchFilter::HasAsr),
+        ]);
+        let not = SearchFilterExpr::Not(Box::new(SearchFilterExpr::Leaf(
+            SearchFilter::PathPrefix("D:/Private".to_owned()),
+        )));
+        let all = SearchFilterExpr::All(vec![
+            SearchFilterExpr::Leaf(SearchFilter::Extension("docx".to_owned())),
+            SearchFilterExpr::Leaf(SearchFilter::Kind("file".to_owned())),
+        ]);
+
+        let appended = append_structured_smart_condition(None, extension.clone()).unwrap();
+        let raw = appended.unwrap();
+        let parsed = smart_filter_expr_from_snapshot(Some(&raw))
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed, extension.clone());
+
+        let raw = smart_filter_expr_snapshot(&all).unwrap();
+        let appended = append_structured_smart_condition(Some(&raw), extension.clone()).unwrap();
+        let raw = appended.unwrap();
+        let parsed = smart_filter_expr_from_snapshot(Some(&raw))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            parsed,
+            SearchFilterExpr::All(vec![
+                SearchFilterExpr::Leaf(SearchFilter::Extension("docx".to_owned())),
+                SearchFilterExpr::Leaf(SearchFilter::Kind("file".to_owned())),
+                extension.clone(),
+            ])
+        );
+
+        for existing in [ocr.clone(), any.clone(), not.clone()] {
+            let raw = smart_filter_expr_snapshot(&existing).unwrap();
+            let appended =
+                append_structured_smart_condition(Some(&raw), extension.clone()).unwrap();
+            let raw = appended.unwrap();
+            let parsed = smart_filter_expr_from_snapshot(Some(&raw))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                parsed,
+                SearchFilterExpr::All(vec![existing, extension.clone()])
+            );
+        }
+
+        assert!(append_structured_smart_condition(Some("{bad"), extension).is_err());
+    }
+
+    #[test]
+    fn append_structured_smart_condition_enforces_ast_and_snapshot_bounds() {
+        let condition = SearchFilterExpr::Leaf(SearchFilter::Extension("pdf".to_owned()));
+        let valid_existing = SearchFilterExpr::All(
+            (0..MAX_SEARCH_FILTER_EXPR_NODES - 1)
+                .map(|index| SearchFilterExpr::Leaf(SearchFilter::Extension(format!("ext{index}"))))
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(valid_existing.node_count(), MAX_SEARCH_FILTER_EXPR_NODES);
+        let raw = smart_filter_expr_snapshot(&valid_existing).unwrap();
+        assert_eq!(
+            append_structured_smart_condition(Some(&raw), condition.clone()),
+            Err("筛选快照无效")
+        );
+
+        let oversized =
+            SearchFilterExpr::Leaf(SearchFilter::Extension("a".repeat(MAX_QUERY_LEN + 1)));
+        assert_eq!(smart_filter_expr_snapshot(&oversized), Err("筛选快照过大"));
     }
 
     #[test]
