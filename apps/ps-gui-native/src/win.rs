@@ -157,6 +157,7 @@ const FULL_SEARCH_VIEW_ID: isize = 417;
 const FULL_SEARCH_DETAILS_LIST_ID: isize = 418;
 const FULL_SEARCH_GALLERY_LIST_ID: isize = 419;
 const FULL_SEARCH_TIMELINE_LIST_ID: isize = 420;
+const FULL_SEARCH_BUFFER_ID: isize = 421;
 const SS_RIGHT_STYLE: u32 = 0x0000_0002;
 const ACTION_PANEL_TITLE_ID: isize = 500;
 const ACTION_PANEL_EDIT_ID: isize = 501;
@@ -172,6 +173,11 @@ const MENU_REVEAL: usize = 1002;
 const MENU_NATIVE: usize = 1003;
 const MENU_TERMINAL: usize = 1004;
 const MENU_SAVE_SEARCH: usize = 1005;
+const MENU_BUFFER_TOGGLE: usize = 1006;
+const MENU_BUFFER_OPEN: usize = 1007;
+const MENU_BUFFER_REVEAL: usize = 1008;
+const MENU_BUFFER_COPY: usize = 1009;
+const MENU_BUFFER_CLEAR: usize = 1010;
 const MENU_LOAD_SEARCH_FIRST: usize = 1100;
 const SETTINGS_ROOTS_LIST: i32 = 200;
 const SETTINGS_EXCLUDES_LIST: i32 = 201;
@@ -187,6 +193,7 @@ const SETTINGS_EXCLUDE_ADD: i32 = 210;
 const SETTINGS_EXCLUDE_REMOVE: i32 = 211;
 const VK_2: u16 = 0x32;
 const VK_T: u16 = 0x54;
+const VK_B: u16 = 0x42;
 const VK_W: u16 = 0x57;
 const VK_S: u16 = 0x53;
 const VK_L: u16 = 0x4C;
@@ -279,6 +286,8 @@ const ACTION_PANEL_HEIGHT_DP: i32 = 520;
 const ACTION_PANEL_MAX_ACTIONS: usize = 7;
 const ACTION_PANEL_FILTER_MAX_CHARS: usize = 128;
 const ACTION_PANEL_CLIPBOARD_MAX_CHARS: usize = 4096;
+const FILE_BUFFER_MAX_ITEMS: usize = 8;
+const FILE_BUFFER_CLIPBOARD_MAX_CHARS: usize = 8192;
 const _: () = {
     assert!(FONT_TITLE_DP > FONT_INPUT_DP);
     assert!(FONT_INPUT_DP > FONT_BODY_DP);
@@ -988,6 +997,7 @@ enum WorkerJob {
     SettingsPrivacy(PrivacyAction),
     Shell(ShellAction, PathBuf),
     FullSearchShell(ShellAction, PathBuf),
+    FullSearchShellBatch(ShellAction, Vec<PathBuf>),
     Exit,
 }
 
@@ -1029,6 +1039,176 @@ const ACTION_PANEL_COMMAND_EXECUTE: usize = 11;
 const ACTION_PANEL_COMMAND_HIDE: usize = 12;
 const ACTION_PANEL_COMMAND_MOVE: usize = 13;
 const ACTION_PANEL_COMMAND_TOGGLE: usize = 14;
+
+fn file_buffer_identity(hit: &SearchHit) -> (u64, &str) {
+    (hit.object_id, hit.path.as_str())
+}
+
+fn file_buffer_contains(buffer: &[SearchHit], hit: &SearchHit) -> bool {
+    let identity = file_buffer_identity(hit);
+    buffer
+        .iter()
+        .any(|item| file_buffer_identity(item) == identity)
+}
+
+fn file_buffer_toggle(buffer: &mut Vec<SearchHit>, hit: SearchHit) -> Result<bool, &'static str> {
+    if let Some(index) = buffer
+        .iter()
+        .position(|item| file_buffer_identity(item) == file_buffer_identity(&hit))
+    {
+        buffer.remove(index);
+        Ok(false)
+    } else if buffer.len() >= FILE_BUFFER_MAX_ITEMS {
+        Err("File Buffer 已满，最多保留 8 项")
+    } else {
+        buffer.push(hit);
+        Ok(true)
+    }
+}
+
+fn file_buffer_clipboard_text(buffer: &[SearchHit]) -> String {
+    let mut text = String::new();
+    let mut remaining = FILE_BUFFER_CLIPBOARD_MAX_CHARS;
+    for hit in buffer {
+        if remaining <= "\r\n".chars().count() {
+            break;
+        }
+        if !text.is_empty() {
+            text.push_str("\r\n");
+            remaining -= "\r\n".chars().count();
+        }
+        let prefix = hit.path.chars().take(remaining).collect::<String>();
+        if prefix.is_empty() {
+            break;
+        }
+        remaining -= prefix.chars().count();
+        text.push_str(&prefix);
+        if remaining == 0 {
+            break;
+        }
+    }
+    text
+}
+
+fn full_search_buffer_label(count: usize) -> String {
+    format!("Buffer · {count}")
+}
+
+fn full_search_status_with_buffer(buffer_count: usize, status: &str) -> String {
+    if buffer_count == 0 {
+        status.to_owned()
+    } else {
+        format!("{} · {}", full_search_buffer_label(buffer_count), status)
+    }
+}
+
+unsafe fn update_full_search_buffer_button(state: &mut FullSearchState) {
+    let text = wide_utf16(&full_search_buffer_label(state.buffer.len()));
+    unsafe { Win::SetWindowTextW(state.buffer_button, text.as_ptr()) };
+}
+
+fn toggle_selected_file_buffer(state: &mut FullSearchState) -> Result<bool, &'static str> {
+    let hit = state.hits.get(state.selected).cloned();
+    match hit {
+        Some(hit) => file_buffer_toggle(&mut state.buffer, hit),
+        None => Err("先选中一个搜索结果"),
+    }
+}
+
+unsafe fn execute_file_buffer_action(state: &mut FullSearchState, action: usize) -> bool {
+    if action == MENU_BUFFER_CLEAR {
+        state.buffer.clear();
+        unsafe { update_full_search_buffer_button(state) };
+        set_full_search_status(state, "File Buffer 已清空");
+        return true;
+    }
+    if action == MENU_BUFFER_COPY {
+        let text = file_buffer_clipboard_text(&state.buffer);
+        let result = copy_text_to_clipboard(state.hwnd, &text);
+        match result {
+            Ok(()) => set_full_search_status(state, "已复制 File Buffer 路径"),
+            Err(error) => set_full_search_status(state, &format!("操作失败：{error}")),
+        }
+        return true;
+    }
+    if action == MENU_BUFFER_OPEN || action == MENU_BUFFER_REVEAL {
+        let shell_action = if action == MENU_BUFFER_OPEN {
+            ShellAction::Open
+        } else {
+            ShellAction::Reveal
+        };
+        let paths = state
+            .buffer
+            .iter()
+            .map(|hit| PathBuf::from(&hit.path))
+            .collect::<Vec<_>>();
+        if state
+            .tx
+            .try_send(WorkerJob::FullSearchShellBatch(shell_action, paths))
+            .is_err()
+        {
+            set_full_search_status(state, "操作队列已满");
+        }
+        return true;
+    }
+    false
+}
+
+unsafe fn show_full_search_buffer_menu(state: &mut FullSearchState) {
+    if state.buffer.is_empty() {
+        set_full_search_status(state, "File Buffer 是空的");
+        return;
+    }
+    let menu = Win::CreatePopupMenu();
+    if menu.is_null() {
+        return;
+    }
+    unsafe {
+        Win::AppendMenuW(
+            menu,
+            Win::MF_STRING,
+            MENU_BUFFER_OPEN,
+            wide_utf16("打开全部").as_ptr(),
+        );
+        Win::AppendMenuW(
+            menu,
+            Win::MF_STRING,
+            MENU_BUFFER_REVEAL,
+            wide_utf16("在文件管理器中显示全部").as_ptr(),
+        );
+        Win::AppendMenuW(
+            menu,
+            Win::MF_STRING,
+            MENU_BUFFER_COPY,
+            wide_utf16("复制全部路径").as_ptr(),
+        );
+        Win::AppendMenuW(menu, Win::MF_SEPARATOR, 0, std::ptr::null());
+        Win::AppendMenuW(
+            menu,
+            Win::MF_STRING,
+            MENU_BUFFER_CLEAR,
+            wide_utf16("清空 File Buffer").as_ptr(),
+        );
+    }
+    let mut cursor = POINT { x: 0, y: 0 };
+    unsafe { Win::GetCursorPos(&mut cursor) };
+    unsafe { Win::SetForegroundWindow(state.hwnd) };
+    let command = unsafe {
+        Win::TrackPopupMenuEx(
+            menu,
+            Win::TPM_RETURNCMD | Win::TPM_RIGHTBUTTON,
+            cursor.x,
+            cursor.y,
+            state.hwnd,
+            std::ptr::null(),
+        )
+    };
+    unsafe { Win::DestroyMenu(menu) };
+    let handled = unsafe { execute_file_buffer_action(state, command as usize) };
+    if !handled {
+        set_full_search_status(state, "File Buffer 操作已取消");
+    }
+}
 
 #[derive(Debug)]
 enum SearchOutcome {
@@ -1179,6 +1359,7 @@ struct FullSearchState {
     details_list: HWND,
     gallery_list: HWND,
     status: HWND,
+    buffer_button: HWND,
     kind_combo: HWND,
     time_combo: HWND,
     size_combo: HWND,
@@ -1237,6 +1418,7 @@ struct FullSearchState {
     gallery_preview_cache: Vec<Option<u64>>,
     gallery_preview_requested: Vec<Option<u64>>,
     timeline_list: HWND,
+    buffer: Vec<SearchHit>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3101,6 +3283,27 @@ unsafe fn create_full_search_window(
         return std::ptr::null_mut();
     }
     Win::SendMessageW(status, Win::WM_SETFONT, font as WPARAM, 1);
+    let button_class = wide_utf16("BUTTON");
+    let buffer_button = CreateWindowExW(
+        0,
+        button_class.as_ptr(),
+        wide_utf16("Buffer").as_ptr(),
+        Win::WS_CHILD | Win::WS_VISIBLE | Win::WS_TABSTOP,
+        scaled(FULL_SEARCH_WIDTH_DP - 116, dpi),
+        scaled(FULL_SEARCH_HEIGHT_DP - 50, dpi),
+        scaled(100, dpi),
+        scaled(26, dpi),
+        hwnd,
+        FULL_SEARCH_BUFFER_ID as *mut _,
+        module,
+        std::ptr::null(),
+    );
+    if buffer_button.is_null() {
+        DeleteObject(font);
+        DestroyWindow(hwnd);
+        return std::ptr::null_mut();
+    }
+    Win::SendMessageW(buffer_button, Win::WM_SETFONT, font as WPARAM, 1);
     let kind_combo = create_full_search_combo(module, hwnd, font, FULL_SEARCH_KIND_ID, 16, dpi);
     let time_combo = create_full_search_combo(
         module,
@@ -3339,6 +3542,7 @@ unsafe fn create_full_search_window(
         || forward_button.is_null()
         || pin_button.is_null()
         || timeline_list.is_null()
+        || buffer_button.is_null()
     {
         DeleteObject(font);
         DestroyWindow(hwnd);
@@ -3424,6 +3628,7 @@ unsafe fn create_full_search_window(
         details_list,
         gallery_list,
         status,
+        buffer_button,
         kind_combo,
         time_combo,
         size_combo,
@@ -3489,6 +3694,7 @@ unsafe fn create_full_search_window(
         gallery_preview_cache: vec![None; TOP_K],
         gallery_preview_requested: vec![None; TOP_K],
         timeline_list,
+        buffer: Vec::new(),
     });
     state.saved_searches = load_saved_searches(&state.saved_searches_path);
     let initial_source_roots = state.source_roots.clone();
@@ -5061,6 +5267,10 @@ unsafe extern "system" fn full_search_edit_window_proc(
                 PostMessageW(parent, Win::WM_COMMAND, make_wparam(0, 10), 0);
                 return 0;
             }
+            VK_B if (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 => {
+                PostMessageW(parent, Win::WM_COMMAND, make_wparam(0, 16), 0);
+                return 0;
+            }
             VK_K if (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 => {
                 PostMessageW(parent, Win::WM_COMMAND, make_wparam(0, 11), 0);
                 return 0;
@@ -5141,6 +5351,7 @@ unsafe extern "system" fn full_search_window_proc(
                 state.tab,
                 state.list,
                 state.status,
+                state.buffer_button,
                 state.extension_label,
                 state.extension_edit,
                 state.relation_label,
@@ -5531,7 +5742,16 @@ unsafe fn layout_full_search_state(state: &mut FullSearchState) {
         std::ptr::null_mut(),
         margin,
         client.bottom - margin - status_height,
-        client.right - margin * 2,
+        client.right - margin * 2 - scaled(110, dpi),
+        status_height,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    SetWindowPos(
+        state.buffer_button,
+        std::ptr::null_mut(),
+        client.right - margin - scaled(100, dpi),
+        client.bottom - margin - status_height,
+        scaled(100, dpi),
         status_height,
         SWP_NOZORDER | SWP_NOACTIVATE,
     );
@@ -5710,6 +5930,19 @@ fn handle_full_search_command(
         }
         14 => {
             unsafe { toggle_pinned_full_search(state) };
+            0
+        }
+        15 => {
+            unsafe { show_full_search_buffer_menu(state) };
+            0
+        }
+        16 => {
+            match toggle_selected_file_buffer(state) {
+                Ok(true) => set_full_search_status(state, "已加入 File Buffer"),
+                Ok(false) => set_full_search_status(state, "已从 File Buffer 移除"),
+                Err(message) => set_full_search_status(state, message),
+            }
+            unsafe { update_full_search_buffer_button(state) };
             0
         }
         _ => 0,
@@ -6166,6 +6399,17 @@ unsafe fn show_full_search_action_menu(state: &mut FullSearchState) {
             MENU_TERMINAL,
             wide_utf16("在此处打开终端").as_ptr(),
         );
+        Win::AppendMenuW(menu, Win::MF_SEPARATOR, 0, std::ptr::null());
+        Win::AppendMenuW(
+            menu,
+            Win::MF_STRING,
+            MENU_BUFFER_TOGGLE,
+            if file_buffer_contains(&state.buffer, state.hits.get(state.selected).unwrap()) {
+                wide_utf16("从 File Buffer 移除").as_ptr()
+            } else {
+                wide_utf16("加入 File Buffer").as_ptr()
+            },
+        );
     }
     let mut cursor = POINT { x: 0, y: 0 };
     unsafe { Win::GetCursorPos(&mut cursor) };
@@ -6181,6 +6425,20 @@ unsafe fn show_full_search_action_menu(state: &mut FullSearchState) {
         )
     };
     unsafe { Win::DestroyMenu(menu) };
+    if command as usize == MENU_BUFFER_TOGGLE {
+        match toggle_selected_file_buffer(state) {
+            Ok(true) => {
+                unsafe { update_full_search_buffer_button(state) };
+                set_full_search_status(state, "已加入 File Buffer");
+            }
+            Ok(false) => {
+                unsafe { update_full_search_buffer_button(state) };
+                set_full_search_status(state, "已从 File Buffer 移除");
+            }
+            Err(message) => set_full_search_status(state, message),
+        }
+        return;
+    }
     let action = match command as usize {
         MENU_OPEN => ShellAction::Open,
         MENU_REVEAL => ShellAction::Reveal,
@@ -6612,8 +6870,10 @@ fn clear_full_search_results(state: &mut FullSearchState) {
 
 fn set_full_search_status(state: &mut FullSearchState, text: &str) {
     state.status_text = text.to_owned();
-    let text = wide_utf16(text);
+    let status = full_search_status_with_buffer(state.buffer.len(), text);
+    let text = wide_utf16(&status);
     unsafe { Win::SetWindowTextW(state.status, text.as_ptr()) };
+    unsafe { update_full_search_buffer_button(state) };
 }
 
 fn refresh_full_search_results(state: &mut FullSearchState) {
@@ -12160,6 +12420,15 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
             WorkerJob::FullSearchShell(action, path) => {
                 post_full_search_shell(target, action, run_shell_action(action, &path));
             }
+            WorkerJob::FullSearchShellBatch(action, paths) => {
+                let mut last_error = None;
+                for path in paths {
+                    if let Err(error) = run_shell_action(action, &path) {
+                        last_error = Some(error);
+                    }
+                }
+                post_full_search_shell(target, action, last_error.map_or(Ok(()), Err));
+            }
             WorkerJob::FullSearchCreatedMetadata { .. } => {}
             WorkerJob::FullSearchGalleryPreview { .. } => {}
         }
@@ -14249,6 +14518,60 @@ mod tests {
         assert_eq!(
             action_panel_clipboard_bytes(&max_clipboard),
             Some(ACTION_PANEL_CLIPBOARD_MAX_CHARS.checked_mul(2).unwrap() + 2)
+        );
+    }
+
+    #[test]
+    fn file_buffer_toggles_unique_items_and_enforces_bound() {
+        let mut buffer = Vec::new();
+        let first = search_test_hit(1, "alpha.txt");
+        let duplicate_identity = search_test_hit(1, "alpha.txt");
+        assert!(!file_buffer_contains(&buffer, &first));
+        assert_eq!(file_buffer_toggle(&mut buffer, first.clone()), Ok(true));
+        assert!(file_buffer_contains(&buffer, &first));
+        assert_eq!(
+            file_buffer_toggle(&mut buffer, duplicate_identity),
+            Ok(false)
+        );
+        assert!(buffer.is_empty());
+        for index in 0..FILE_BUFFER_MAX_ITEMS {
+            let hit = search_test_hit(index as u64, &format!("item-{index}.txt"));
+            assert_eq!(file_buffer_toggle(&mut buffer, hit), Ok(true));
+        }
+        let overflow = search_test_hit(FILE_BUFFER_MAX_ITEMS as u64, "overflow.txt");
+        assert_eq!(
+            file_buffer_toggle(&mut buffer, overflow),
+            Err("File Buffer 已满，最多保留 8 项")
+        );
+        assert_eq!(buffer.len(), FILE_BUFFER_MAX_ITEMS);
+        assert_eq!(
+            file_buffer_toggle(&mut buffer, search_test_hit(0, "item-0.txt")),
+            Ok(false)
+        );
+        assert_eq!(buffer.len(), FILE_BUFFER_MAX_ITEMS - 1);
+    }
+
+    #[test]
+    fn file_buffer_clipboard_paths_are_bounded() {
+        let path = "C:\\".to_owned() + &"f".repeat(FILE_BUFFER_CLIPBOARD_MAX_CHARS);
+        let hit = search_test_hit(1, "long.txt");
+        let mut hit = hit;
+        hit.path = path;
+        let buffer = vec![hit.clone(), hit];
+        let text = file_buffer_clipboard_text(&buffer);
+        assert_eq!(text.chars().count(), FILE_BUFFER_CLIPBOARD_MAX_CHARS);
+    }
+
+    #[test]
+    fn full_search_buffer_status_and_label_are_correct() {
+        assert_eq!(full_search_buffer_label(0), "Buffer · 0");
+        assert_eq!(
+            full_search_status_with_buffer(0, "没有匹配结果"),
+            "没有匹配结果"
+        );
+        assert_eq!(
+            full_search_status_with_buffer(3, "共 20 条结果"),
+            "Buffer · 3 · 共 20 条结果"
         );
     }
 
