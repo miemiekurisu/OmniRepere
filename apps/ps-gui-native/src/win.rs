@@ -10,9 +10,10 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ps_config::Config;
+use ps_ipc::messages::{MAX_LABEL_LEN, MAX_QUERY_LEN};
 use ps_ipc::{
     IndexAction, IndexMode, IndexStatus, MatchEvidence, ModelLaneStatus, ModelStatus, Request,
-    Response, RootInfo, SearchFilter, SearchHit, SearchOptions,
+    Response, RootInfo, SearchFilter, SearchHit, SearchOptions, SmartCollectionView,
 };
 
 use windows_sys::Win32::Foundation::{
@@ -117,6 +118,8 @@ const APP_EVENT: u32 = Win::WM_APP + 1;
 const APP_FULL_SEARCH_DATA: u32 = Win::WM_APP + 23;
 const APP_FULL_SEARCH_STATUS: u32 = Win::WM_APP + 24;
 const APP_FULL_SEARCH_SOURCES: u32 = Win::WM_APP + 26;
+const APP_FULL_SEARCH_SMART_RUN: u32 = Win::WM_APP + 27;
+const APP_AUX_SMART_COMMAND: u32 = Win::WM_APP + 28;
 const FULL_SEARCH_METADATA_QUEUE_CAPACITY: usize = 4;
 const GALLERY_THUMBNAIL_SIDE: i32 = 128;
 const APP_AUX_DATA: u32 = Win::WM_APP + 2;
@@ -161,6 +164,11 @@ const SS_RIGHT_STYLE: u32 = 0x0000_0002;
 const ACTION_PANEL_TITLE_ID: isize = 500;
 const ACTION_PANEL_EDIT_ID: isize = 501;
 const ACTION_PANEL_LIST_ID: isize = 502;
+const AUX_TITLE_EDIT_ID: isize = 600;
+const AUX_QUERY_EDIT_ID: isize = 601;
+const AUX_SMART_SAVE_ID: usize = 602;
+const AUX_SMART_RUN_ID: usize = 603;
+const AUX_SMART_DELETE_ID: usize = 604;
 const TOP_K: usize = 200;
 const MAX_VISIBLE_ROWS: usize = 7;
 const EXPANDED_DUPLICATE_ROWS: usize = 2;
@@ -994,6 +1002,16 @@ enum WorkerJob {
         path: String,
     },
     Aux(AuxKind),
+    AuxSmartCreate {
+        title: String,
+        query: String,
+    },
+    AuxSmartDelete {
+        id: i64,
+    },
+    AuxSmartRun {
+        id: i64,
+    },
     SettingsLoad,
     SettingsAddRoot(String),
     SettingsRoot(i64, bool),
@@ -1272,7 +1290,8 @@ enum AuxOutcome {
     Schedule(Vec<String>),
     Collections(Vec<String>),
     Sources(Vec<(i64, String, bool)>),
-    Builder(Vec<String>),
+    Builder(Vec<SmartCollectionView>),
+    Filters(Vec<String>),
     Error(String),
 }
 
@@ -1290,6 +1309,7 @@ struct SettingsOutcome {
 enum UiEvent {
     Search(SearchOutcome),
     FullSearch(SearchOutcome),
+    SmartRun(Box<SmartCollectionView>),
     Aux(AuxOutcome),
     Settings(Box<SettingsOutcome>),
     Shell(ShellAction, Result<(), String>),
@@ -1756,6 +1776,13 @@ struct AuxState {
     kind: AuxKind,
     main: HWND,
     list: HWND,
+    title_edit: HWND,
+    query_edit: HWND,
+    smart_save: HWND,
+    smart_run: HWND,
+    smart_delete: HWND,
+    smart_collections: Vec<SmartCollectionView>,
+    selected_smart: Option<usize>,
     font: HFONT,
     white_brush: HBRUSH,
 }
@@ -5613,6 +5640,17 @@ unsafe extern "system" fn full_search_window_proc(
             }
             0
         }
+        APP_FULL_SEARCH_SMART_RUN => {
+            let payload = lparam as *mut SmartCollectionView;
+            if !payload.is_null() {
+                let collection = unsafe { Box::from_raw(payload) };
+                state.query = bounded_full_search_query(collection.query.clone());
+                let query = wide_utf16(&state.query);
+                unsafe { Win::SetWindowTextW(state.edit, query.as_ptr()) };
+                submit_full_search(state);
+            }
+            0
+        }
         APP_ACTION_PANEL_STATUS => {
             let payload = lparam as *mut String;
             if !payload.is_null() {
@@ -7834,7 +7872,11 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
         margin,
         margin,
         width - margin * 2,
-        height - margin * 2,
+        if kind == AuxKind::Builder {
+            height - margin * 5
+        } else {
+            height - margin * 2
+        },
         hwnd,
         LIST_ID as *mut _,
         module,
@@ -7845,10 +7887,124 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
         return std::ptr::null_mut();
     }
     Win::SendMessageW(list, Win::WM_SETFONT, font as WPARAM, 1);
+    let (mut title_edit, mut query_edit, mut smart_save, mut smart_run, mut smart_delete) = (
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+    );
+    if kind == AuxKind::Builder {
+        let edit_class = wide_utf16("EDIT");
+        let button_class = wide_utf16("BUTTON");
+        let edit_style = Win::WS_CHILD
+            | Win::WS_VISIBLE
+            | Win::WS_TABSTOP
+            | Win::ES_AUTOHSCROLL as u32
+            | Win::ES_LEFT as u32;
+        let button_style =
+            Win::WS_CHILD | Win::WS_VISIBLE | Win::WS_TABSTOP | Win::BS_PUSHBUTTON as u32;
+        title_edit = CreateWindowExW(
+            0,
+            edit_class.as_ptr(),
+            wide_utf16("").as_ptr(),
+            edit_style,
+            margin,
+            margin,
+            width - margin * 2,
+            scaled(34, dpi),
+            hwnd,
+            AUX_TITLE_EDIT_ID as *mut _,
+            module,
+            std::ptr::null(),
+        );
+        query_edit = CreateWindowExW(
+            0,
+            edit_class.as_ptr(),
+            wide_utf16("").as_ptr(),
+            edit_style,
+            margin,
+            margin + scaled(40, dpi),
+            width - margin * 2,
+            scaled(34, dpi),
+            hwnd,
+            AUX_QUERY_EDIT_ID as *mut _,
+            module,
+            std::ptr::null(),
+        );
+        smart_save = CreateWindowExW(
+            0,
+            button_class.as_ptr(),
+            wide_utf16("保存").as_ptr(),
+            button_style,
+            margin,
+            height - margin - scaled(34, dpi),
+            (width - margin * 2 - scaled(16, dpi)) / 3,
+            scaled(34, dpi),
+            hwnd,
+            AUX_SMART_SAVE_ID as *mut _,
+            module,
+            std::ptr::null(),
+        );
+        smart_run = CreateWindowExW(
+            0,
+            button_class.as_ptr(),
+            wide_utf16("执行").as_ptr(),
+            button_style,
+            margin + (width - margin * 2 - scaled(16, dpi)) / 3 + scaled(8, dpi),
+            height - margin - scaled(34, dpi),
+            (width - margin * 2 - scaled(16, dpi)) / 3,
+            scaled(34, dpi),
+            hwnd,
+            AUX_SMART_RUN_ID as *mut _,
+            module,
+            std::ptr::null(),
+        );
+        smart_delete = CreateWindowExW(
+            0,
+            button_class.as_ptr(),
+            wide_utf16("删除").as_ptr(),
+            button_style,
+            margin + ((width - margin * 2 - scaled(16, dpi)) / 3 + scaled(8, dpi)) * 2,
+            height - margin - scaled(34, dpi),
+            (width - margin * 2 - scaled(16, dpi)) / 3,
+            scaled(34, dpi),
+            hwnd,
+            AUX_SMART_DELETE_ID as *mut _,
+            module,
+            std::ptr::null(),
+        );
+        if title_edit.is_null()
+            || query_edit.is_null()
+            || smart_save.is_null()
+            || smart_run.is_null()
+            || smart_delete.is_null()
+        {
+            DeleteObject(font);
+            return std::ptr::null_mut();
+        }
+        Win::SendMessageW(title_edit, Win::WM_SETFONT, font as WPARAM, 1);
+        Win::SendMessageW(query_edit, Win::WM_SETFONT, font as WPARAM, 1);
+        Win::SendMessageW(smart_save, Win::WM_SETFONT, font as WPARAM, 1);
+        Win::SendMessageW(smart_run, Win::WM_SETFONT, font as WPARAM, 1);
+        Win::SendMessageW(smart_delete, Win::WM_SETFONT, font as WPARAM, 1);
+        Win::SendMessageW(title_edit, EM_SETLIMITTEXT, MAX_LABEL_LEN as WPARAM, 0);
+        Win::SendMessageW(query_edit, EM_SETLIMITTEXT, MAX_QUERY_LEN as WPARAM, 0);
+        EnableWindow(smart_save, 0);
+        EnableWindow(smart_run, 0);
+        EnableWindow(smart_delete, 0);
+    }
     let state = Box::new(AuxState {
         kind,
         main,
         list,
+        title_edit,
+        query_edit,
+        smart_save,
+        smart_run,
+        smart_delete,
+        smart_collections: Vec::new(),
+        selected_smart: None,
         font,
         white_brush: CreateSolidBrush(0x00FFFFFF),
     });
@@ -10617,6 +10773,31 @@ unsafe extern "system" fn main_window_proc(
             }
             0
         }
+        APP_AUX_SMART_COMMAND => match wparam {
+            AUX_SMART_SAVE_ID => {
+                let payload = lparam as *mut (String, String);
+                if !payload.is_null() {
+                    let (title, query) = *unsafe { Box::from_raw(payload) };
+                    let _ = state
+                        .tx
+                        .try_send(WorkerJob::AuxSmartCreate { title, query });
+                }
+                0
+            }
+            AUX_SMART_RUN_ID => {
+                let _ = state
+                    .tx
+                    .try_send(WorkerJob::AuxSmartRun { id: lparam as i64 });
+                0
+            }
+            AUX_SMART_DELETE_ID => {
+                let _ = state
+                    .tx
+                    .try_send(WorkerJob::AuxSmartDelete { id: lparam as i64 });
+                0
+            }
+            _ => 0,
+        },
         APP_FILTER_TAB => {
             state.state.filter = FilterKind::from_index(wparam);
             submit_search(state);
@@ -10703,14 +10884,65 @@ unsafe extern "system" fn aux_window_proc(
                 bottom: 0,
             };
             unsafe { GetClientRect(hwnd, &mut client) };
+            let list_top;
+            let list_height;
+            if state.kind == AuxKind::Builder {
+                let input_height = scaled(34, dpi);
+                let button_height = scaled(34, dpi);
+                let gap = scaled(8, dpi);
+                unsafe {
+                    SetWindowPos(
+                        state.title_edit,
+                        std::ptr::null_mut(),
+                        margin,
+                        margin,
+                        client.right - client.left - margin * 2,
+                        input_height,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    SetWindowPos(
+                        state.query_edit,
+                        std::ptr::null_mut(),
+                        margin,
+                        margin + input_height + gap,
+                        client.right - client.left - margin * 2,
+                        input_height,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                list_top = margin + (input_height + gap) * 2;
+                list_height = client.bottom - client.top - list_top - button_height - margin * 2;
+                let button_width = (client.right - client.left - margin * 2 - gap * 2) / 3;
+                let buttons = [
+                    (state.smart_save, 0),
+                    (state.smart_run, 1),
+                    (state.smart_delete, 2),
+                ];
+                for (button, column) in buttons {
+                    unsafe {
+                        SetWindowPos(
+                            button,
+                            std::ptr::null_mut(),
+                            margin + (button_width + gap) * column,
+                            client.bottom - client.top - button_height - margin,
+                            button_width,
+                            button_height,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+            } else {
+                list_top = margin;
+                list_height = client.bottom - client.top - margin * 2;
+            }
             unsafe {
                 SetWindowPos(
                     state.list,
                     std::ptr::null_mut(),
                     margin,
-                    margin,
+                    list_top,
                     client.right - client.left - margin * 2,
-                    client.bottom - client.top - margin * 2,
+                    list_height,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
@@ -10719,6 +10951,19 @@ unsafe extern "system" fn aux_window_proc(
         Win::WM_COMMAND if (wparam >> 16) & 0xFFFF == LBN_SELCHANGE as WPARAM => {
             let selected = unsafe { Win::SendMessageW(state.list, LB_GETCURSEL, 0, 0) };
             if selected >= 0 {
+                if state.kind == AuxKind::Builder {
+                    let index = selected as usize;
+                    if let Some(collection) = state.smart_collections.get(index) {
+                        state.selected_smart = Some(index);
+                        let title = wide_utf16(&collection.title);
+                        let query = wide_utf16(&collection.query);
+                        unsafe { Win::SetWindowTextW(state.title_edit, title.as_ptr()) };
+                        unsafe { Win::SetWindowTextW(state.query_edit, query.as_ptr()) };
+                        EnableWindow(state.smart_run, 1);
+                        EnableWindow(state.smart_delete, 1);
+                    }
+                    return 0;
+                }
                 unsafe {
                     PostMessageW(
                         state.main,
@@ -10727,6 +10972,62 @@ unsafe extern "system" fn aux_window_proc(
                         selected as LPARAM,
                     )
                 };
+            }
+            0
+        }
+        Win::WM_COMMAND
+            if (lparam == state.title_edit as isize || lparam == state.query_edit as isize)
+                && (wparam >> 16) & 0xFFFF == EN_CHANGE as WPARAM =>
+        {
+            let title = unsafe { read_edit_text(state.title_edit) };
+            let query = unsafe { read_edit_text(state.query_edit) };
+            EnableWindow(
+                state.smart_save,
+                i32::from(smart_collection_input_error(&title, &query).is_none()),
+            );
+            0
+        }
+        Win::WM_COMMAND if wparam & 0xFFFF == AUX_SMART_SAVE_ID => {
+            let title = read_edit_text(state.title_edit);
+            let query = read_edit_text(state.query_edit);
+            if smart_collection_input_error(&title, &query).is_some() {
+                return 0;
+            }
+            let payload = Box::into_raw(Box::new((title, query)));
+            if PostMessageW(
+                state.main,
+                APP_AUX_SMART_COMMAND,
+                AUX_SMART_SAVE_ID,
+                payload as LPARAM,
+            ) == 0
+            {
+                drop(Box::from_raw(payload));
+            }
+            0
+        }
+        Win::WM_COMMAND if wparam & 0xFFFF == AUX_SMART_RUN_ID => {
+            if let Some(id) =
+                selected_smart_collection_id(&state.smart_collections, state.selected_smart)
+            {
+                PostMessageW(
+                    state.main,
+                    APP_AUX_SMART_COMMAND,
+                    AUX_SMART_RUN_ID,
+                    id as LPARAM,
+                );
+            }
+            0
+        }
+        Win::WM_COMMAND if wparam & 0xFFFF == AUX_SMART_DELETE_ID => {
+            if let Some(id) =
+                selected_smart_collection_id(&state.smart_collections, state.selected_smart)
+            {
+                PostMessageW(
+                    state.main,
+                    APP_AUX_SMART_COMMAND,
+                    AUX_SMART_DELETE_ID,
+                    id as LPARAM,
+                );
             }
             0
         }
@@ -10929,6 +11230,20 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
             if !window.is_null() {
                 let payload = Box::into_raw(Box::new(outcome));
                 unsafe { PostMessageW(window, APP_FULL_SEARCH_DATA, 0, payload as LPARAM) };
+            }
+        }
+        UiEvent::SmartRun(collection) => {
+            unsafe { show_full_search(state) };
+            if !state.full_search.is_null() {
+                let payload = Box::into_raw(collection);
+                unsafe {
+                    PostMessageW(
+                        state.full_search,
+                        APP_FULL_SEARCH_SMART_RUN,
+                        0,
+                        payload as LPARAM,
+                    )
+                };
             }
         }
         UiEvent::FullSearchShell(_action, result) => {
@@ -12128,6 +12443,17 @@ fn aux_kind(index: usize) -> AuxKind {
 
 fn set_aux_items(state: &mut AuxState, outcome: &AuxOutcome) {
     unsafe { Win::SendMessageW(state.list, LB_RESETCONTENT, 0, 0) };
+    if state.kind == AuxKind::Builder {
+        state.smart_collections.clear();
+        state.selected_smart = None;
+        unsafe { Win::SetWindowTextW(state.title_edit, wide_utf16("").as_ptr()) };
+        unsafe { Win::SetWindowTextW(state.query_edit, wide_utf16("").as_ptr()) };
+        unsafe {
+            EnableWindow(state.smart_save, 0);
+            EnableWindow(state.smart_run, 0);
+            EnableWindow(state.smart_delete, 0);
+        }
+    }
     let items = match outcome {
         AuxOutcome::Schedule(items) => items.clone(),
         AuxOutcome::Collections(items) => items.clone(),
@@ -12138,8 +12464,21 @@ fn set_aux_items(state: &mut AuxState, outcome: &AuxOutcome) {
             }));
             rows
         }
-        AuxOutcome::Builder(items) => items.clone(),
+        AuxOutcome::Builder(items) => {
+            let rows = items
+                .iter()
+                .map(|collection| format!("{} · {}", collection.title, collection.query))
+                .collect::<Vec<_>>();
+            state.smart_collections = items.clone();
+            rows
+        }
+        AuxOutcome::Filters(items) => items.clone(),
         AuxOutcome::Error(message) => vec![message.clone()],
+    };
+    let items = if state.kind == AuxKind::Builder && items.is_empty() {
+        vec!["暂无 Smart Collection".to_owned()]
+    } else {
+        items
     };
     for item in items.iter().take(1000) {
         let wide = wide_utf16(item);
@@ -12419,7 +12758,7 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
             }
             WorkerJob::Aux(kind) => {
                 let outcome = if kind == AuxKind::Filters {
-                    AuxOutcome::Builder(vec![
+                    AuxOutcome::Filters(vec![
                         "重复文件".to_owned(),
                         "有笔记".to_owned(),
                         "在任意收藏中".to_owned(),
@@ -12468,17 +12807,7 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
                                         .collect(),
                                 ),
                                 Ok(Response::SmartCollectionList { collections }) => {
-                                    AuxOutcome::Builder(
-                                        collections
-                                            .into_iter()
-                                            .map(|collection| {
-                                                format!(
-                                                    "{} · {}",
-                                                    collection.title, collection.query
-                                                )
-                                            })
-                                            .collect(),
-                                    )
+                                    AuxOutcome::Builder(collections)
                                 }
                                 Ok(_) | Err(_) => AuxOutcome::Error("暂无数据".to_owned()),
                             }
@@ -12486,6 +12815,108 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
                     }
                 };
                 post_aux(target, outcome);
+            }
+            WorkerJob::AuxSmartCreate { title, query } => {
+                if connection.is_none() {
+                    connection = ps_ipc::Connection::connect(&endpoint).ok();
+                }
+                let outcome = match connection.as_mut() {
+                    None => AuxOutcome::Error("后台连接不可用".to_owned()),
+                    Some(connection) => {
+                        match connection.request(Request::PutSmartCollection {
+                            title,
+                            query,
+                            filter: None,
+                            view: None,
+                            type_filter: None,
+                            builder: None,
+                            builder_expr: None,
+                        }) {
+                            Ok(Response::Ack { .. }) => {
+                                match connection.request(Request::ListSmartCollections) {
+                                    Ok(Response::SmartCollectionList { collections }) => {
+                                        AuxOutcome::Builder(collections)
+                                    }
+                                    Ok(_) | Err(_) => {
+                                        AuxOutcome::Error("保存成功，但列表刷新失败".to_owned())
+                                    }
+                                }
+                            }
+                            Ok(Response::Error { message }) => {
+                                AuxOutcome::Error(format!("保存 Smart Collection 失败：{message}"))
+                            }
+                            Err(_) => {
+                                AuxOutcome::Error("保存 Smart Collection 失败：连接错误".to_owned())
+                            }
+                            Ok(_) => AuxOutcome::Error("保存 Smart Collection 失败".to_owned()),
+                        }
+                    }
+                };
+                post_aux(target, outcome);
+            }
+            WorkerJob::AuxSmartDelete { id } => {
+                if connection.is_none() {
+                    connection = ps_ipc::Connection::connect(&endpoint).ok();
+                }
+                let outcome = match connection.as_mut() {
+                    None => AuxOutcome::Error("后台连接不可用".to_owned()),
+                    Some(connection) => {
+                        match connection.request(Request::DeleteSmartCollection { id }) {
+                            Ok(Response::Ack { .. }) => {
+                                match connection.request(Request::ListSmartCollections) {
+                                    Ok(Response::SmartCollectionList { collections }) => {
+                                        AuxOutcome::Builder(collections)
+                                    }
+                                    Ok(_) | Err(_) => {
+                                        AuxOutcome::Error("删除成功，但列表刷新失败".to_owned())
+                                    }
+                                }
+                            }
+                            Ok(Response::Error { message }) => {
+                                AuxOutcome::Error(format!("删除 Smart Collection 失败：{message}"))
+                            }
+                            Ok(_) | Err(_) => {
+                                AuxOutcome::Error("删除 Smart Collection 失败".to_owned())
+                            }
+                        }
+                    }
+                };
+                post_aux(target, outcome);
+            }
+            WorkerJob::AuxSmartRun { id } => {
+                if connection.is_none() {
+                    connection = ps_ipc::Connection::connect(&endpoint).ok();
+                }
+                match connection.as_mut() {
+                    None => post_aux(target, AuxOutcome::Error("后台连接不可用".to_owned())),
+                    Some(connection) => match connection.request(Request::ListSmartCollections) {
+                        Ok(Response::SmartCollectionList { collections }) => {
+                            match collections
+                                .into_iter()
+                                .find(|collection| collection.id == id)
+                            {
+                                Some(collection) => {
+                                    post_event(target, UiEvent::SmartRun(Box::new(collection)));
+                                }
+                                None => post_aux(
+                                    target,
+                                    AuxOutcome::Error("Smart Collection 不存在".to_owned()),
+                                ),
+                            }
+                        }
+                        Ok(Response::Error { message }) => post_aux(
+                            target,
+                            AuxOutcome::Error(format!("读取 Smart Collection 失败：{message}")),
+                        ),
+                        Err(_) => post_aux(
+                            target,
+                            AuxOutcome::Error("读取 Smart Collection 失败：连接错误".to_owned()),
+                        ),
+                        Ok(_) => {
+                            post_aux(target, AuxOutcome::Error("后台返回不支持的响应".to_owned()))
+                        }
+                    },
+                }
             }
             WorkerJob::SettingsLoad => {
                 if connection.is_none() {
@@ -12843,6 +13274,29 @@ unsafe fn read_edit_text(edit: HWND) -> String {
     let copied = GetWindowTextW(edit, buffer.as_mut_ptr(), buffer.len() as i32);
     buffer.truncate(usize::try_from(copied.max(0)).unwrap_or(0));
     String::from_utf16_lossy(&buffer)
+}
+
+fn smart_collection_input_error(title: &str, query: &str) -> Option<String> {
+    if title.trim().is_empty() {
+        return Some("标题不能为空".to_owned());
+    }
+    if title.len() > MAX_LABEL_LEN {
+        return Some(format!("标题最多 {MAX_LABEL_LEN} 字节"));
+    }
+    if query.trim().is_empty() {
+        return Some("查询不能为空".to_owned());
+    }
+    if query.len() > MAX_QUERY_LEN {
+        return Some(format!("查询最多 {MAX_QUERY_LEN} 字节"));
+    }
+    None
+}
+
+fn selected_smart_collection_id(
+    collections: &[SmartCollectionView],
+    selected: Option<usize>,
+) -> Option<i64> {
+    collections.get(selected?).map(|collection| collection.id)
 }
 
 fn show_action_menu(hwnd: HWND, state: &mut AppState) {
@@ -14942,5 +15396,51 @@ mod tests {
         bounded_full_search_history(&mut history, &mut index);
         assert!(history.is_empty());
         assert_eq!(index, 0);
+    }
+
+    fn smart_test_collection(id: i64) -> SmartCollectionView {
+        SmartCollectionView {
+            id,
+            title: "标题".to_owned(),
+            query: "query".to_owned(),
+            filter: None,
+            view: None,
+            type_filter: None,
+            builder: None,
+            builder_expr: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        }
+    }
+
+    #[test]
+    fn smart_collection_input_covers_empty_and_byte_boundaries() {
+        assert!(smart_collection_input_error("", "query").is_some());
+        assert!(smart_collection_input_error("   ", "query").is_some());
+        assert!(smart_collection_input_error("标题", "").is_some());
+        assert!(smart_collection_input_error("标题", "   ").is_some());
+        assert!(smart_collection_input_error(&"t".repeat(MAX_LABEL_LEN + 1), "query").is_some());
+        assert!(smart_collection_input_error("标题", &"q".repeat(MAX_QUERY_LEN + 1)).is_some());
+        assert!(smart_collection_input_error(&"t".repeat(MAX_LABEL_LEN), "query").is_none());
+        assert!(smart_collection_input_error("标题", &"q".repeat(MAX_QUERY_LEN)).is_none());
+    }
+
+    #[test]
+    fn selected_smart_collection_maps_index_to_id_and_ignores_out_of_bounds() {
+        let collections = [smart_test_collection(10), smart_test_collection(20)];
+        assert_eq!(selected_smart_collection_id(&collections, None), None);
+        assert_eq!(
+            selected_smart_collection_id(&collections, Some(0)),
+            Some(10)
+        );
+        assert_eq!(
+            selected_smart_collection_id(&collections, Some(1)),
+            Some(20)
+        );
+        assert_eq!(selected_smart_collection_id(&collections, Some(2)), None);
+        assert_eq!(
+            selected_smart_collection_id(&collections, Some(usize::MAX)),
+            None
+        );
     }
 }
