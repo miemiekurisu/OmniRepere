@@ -10,6 +10,7 @@ ps-ipc.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 toml.workspace = true
+serde_json.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 win-context-menu = "0.1.4"

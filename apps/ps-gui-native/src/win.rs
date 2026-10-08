@@ -10,10 +10,11 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ps_config::Config;
-use ps_ipc::messages::{MAX_LABEL_LEN, MAX_QUERY_LEN};
+use ps_ipc::messages::{MAX_LABEL_LEN, MAX_QUERY_LEN, MAX_SEARCH_FILTER_EXPR_NODES};
 use ps_ipc::{
     IndexAction, IndexMode, IndexStatus, MatchEvidence, ModelLaneStatus, ModelStatus, Request,
-    Response, RootInfo, SearchFilter, SearchHit, SearchOptions, SmartCollectionView,
+    Response, RootInfo, SearchFilter, SearchFilterExpr, SearchHit, SearchOptions,
+    SmartCollectionView,
 };
 
 use windows_sys::Win32::Foundation::{
@@ -295,6 +296,8 @@ const ACTION_PANEL_FILTER_MAX_CHARS: usize = 128;
 const ACTION_PANEL_CLIPBOARD_MAX_CHARS: usize = 4096;
 const FILE_BUFFER_MAX_ITEMS: usize = 8;
 const FILE_BUFFER_CLIPBOARD_MAX_CHARS: usize = 8192;
+const SMART_FILTER_MAX_DEPTH: usize = MAX_SEARCH_FILTER_EXPR_NODES;
+const SMART_FILTER_MAX_CONDITIONS: usize = 16;
 const _: () = {
     assert!(FONT_TITLE_DP > FONT_INPUT_DP);
     assert!(FONT_INPUT_DP > FONT_BODY_DP);
@@ -984,6 +987,7 @@ enum WorkerJob {
         query: String,
         generation: u64,
         filters: Vec<SearchFilter>,
+        filter_expr: Option<SearchFilterExpr>,
         options: SearchOptions,
     },
     FullSearchCreatedMetadata {
@@ -1473,6 +1477,8 @@ struct FullSearchState {
     gallery_preview_requested: Vec<Option<u64>>,
     timeline_list: HWND,
     buffer: Vec<SearchHit>,
+    smart_filter_query: String,
+    smart_filter_expr: Option<SearchFilterExpr>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1531,6 +1537,13 @@ struct FullSearchSession {
     view: FullSearchView,
     relevance_order: Vec<usize>,
     pinned: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct SmartCollectionSearchInput {
+    query: String,
+    filter_expr: Option<SearchFilterExpr>,
+    view: Option<FullSearchView>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -3759,6 +3772,8 @@ unsafe fn create_full_search_window(
         gallery_preview_requested: vec![None; TOP_K],
         timeline_list,
         buffer: Vec::new(),
+        smart_filter_query: String::new(),
+        smart_filter_expr: None,
     });
     state.saved_searches = load_saved_searches(&state.saved_searches_path);
     let initial_source_roots = state.source_roots.clone();
@@ -4752,6 +4767,8 @@ unsafe fn load_full_search_session(state: &mut FullSearchState, session: &FullSe
     state.view = session.view;
     state.relevance_order = session.relevance_order.clone();
     state.pinned = session.pinned;
+    state.smart_filter_query.clear();
+    state.smart_filter_expr = None;
     let text = wide_utf16(&state.query);
     Win::SetWindowTextW(state.edit, text.as_ptr());
     Win::KillTimer(state.hwnd, FULL_SEARCH_TIMER);
@@ -5644,10 +5661,27 @@ unsafe extern "system" fn full_search_window_proc(
             let payload = lparam as *mut SmartCollectionView;
             if !payload.is_null() {
                 let collection = unsafe { Box::from_raw(payload) };
-                state.query = bounded_full_search_query(collection.query.clone());
-                let query = wide_utf16(&state.query);
-                unsafe { Win::SetWindowTextW(state.edit, query.as_ptr()) };
-                submit_full_search(state);
+                match smart_collection_search_input(&collection) {
+                    Ok(input) => {
+                        let query = wide_utf16(&input.query);
+                        unsafe { Win::SetWindowTextW(state.edit, query.as_ptr()) };
+                        state.query = input.query.clone();
+                        state.smart_filter_query = input.query;
+                        state.smart_filter_expr = input.filter_expr;
+                        if let Some(view) = input.view {
+                            state.view = view;
+                            Win::SendMessageW(
+                                state.view_combo,
+                                Win::CB_SETCURSEL,
+                                full_search_view_index(view),
+                                0,
+                            );
+                            unsafe { set_full_search_view(state, view) };
+                        }
+                        submit_full_search(state);
+                    }
+                    Err(error) => set_full_search_status(state, error),
+                }
             }
             0
         }
@@ -6025,6 +6059,8 @@ fn handle_full_search_command(
     if lparam == state.edit as isize && notification == EN_CHANGE as usize {
         state.query = bounded_full_search_query(unsafe { read_edit_text(state.edit) });
         state.selected = 0;
+        state.smart_filter_query.clear();
+        state.smart_filter_expr = None;
         unsafe {
             KillTimer(state.hwnd, FULL_SEARCH_TIMER);
             SetTimer(
@@ -7025,12 +7061,18 @@ fn submit_full_search(state: &mut FullSearchState) {
         return;
     };
     set_full_search_status(state, "正在搜索…");
+    let filter_expr = if state.smart_filter_query == state.query {
+        state.smart_filter_expr.clone()
+    } else {
+        None
+    };
     if state
         .tx
         .try_send(WorkerJob::FullSearchSearch {
             query: state.query.clone(),
             generation: state.generation,
             filters,
+            filter_expr,
             options: SearchOptions::default(),
         })
         .is_err()
@@ -12984,6 +13026,7 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
                 query,
                 generation,
                 filters,
+                filter_expr,
                 options,
             } => {
                 if connection.is_none() {
@@ -12993,10 +13036,11 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
                     post_full_search_error(target, generation, "后台搜索连接不可用");
                     continue;
                 };
-                let request = Request::SearchFilteredOptions {
+                let request = Request::SearchFilteredExpr {
                     query,
                     top_k: TOP_K,
                     filters,
+                    filter_expr,
                     options,
                 };
                 match conn.request(request) {
@@ -13290,6 +13334,231 @@ fn smart_collection_input_error(title: &str, query: &str) -> Option<String> {
         return Some(format!("查询最多 {MAX_QUERY_LEN} 字节"));
     }
     None
+}
+
+fn smart_filter_from_value(value: &serde_json::Value) -> Result<SearchFilterExpr, &'static str> {
+    let object = value.as_object().ok_or("筛选快照必须是 JSON 对象")?;
+    if object.is_empty() || object.len() > SMART_FILTER_MAX_CONDITIONS {
+        return Err("筛选快照条件数量超出限制");
+    }
+    let mut filters = Vec::with_capacity(object.len());
+    for (key, value) in object {
+        let filter = match key.as_str() {
+            "extension" => {
+                let extension = value.as_str().ok_or("extension 必须是字符串")?;
+                let extension = extension
+                    .trim()
+                    .trim_start_matches('.')
+                    .to_ascii_lowercase();
+                SearchFilter::Extension(extension)
+            }
+            "kind" => {
+                let kind = value.as_str().ok_or("kind 必须是字符串")?;
+                SearchFilter::Kind(kind.trim().to_ascii_lowercase())
+            }
+            "root_id" => SearchFilter::RootId(value.as_u64().ok_or("root_id 必须是无符号整数")?),
+            "mtime_start" => {
+                SearchFilter::MTimeStart(value.as_i64().ok_or("mtime_start 必须是整数")?)
+            }
+            "mtime_end" => SearchFilter::MTimeEnd(value.as_i64().ok_or("mtime_end 必须是整数")?),
+            "size_min" => SearchFilter::SizeMin(value.as_u64().ok_or("size_min 必须是无符号整数")?),
+            "size_max" => SearchFilter::SizeMax(value.as_u64().ok_or("size_max 必须是无符号整数")?),
+            "path_prefix" => SearchFilter::PathPrefix(
+                value.as_str().ok_or("path_prefix 必须是字符串")?.to_owned(),
+            ),
+            "not_path_prefix" => SearchFilter::NotPathPrefix(
+                value
+                    .as_str()
+                    .ok_or("not_path_prefix 必须是字符串")?
+                    .to_owned(),
+            ),
+            "has_duplicates" => {
+                if value.as_bool() != Some(true) {
+                    return Err("布尔筛选必须为 true");
+                }
+                SearchFilter::HasDuplicates
+            }
+            "has_notes" => {
+                if value.as_bool() != Some(true) {
+                    return Err("布尔筛选必须为 true");
+                }
+                SearchFilter::HasNotes
+            }
+            "in_any_collection" => {
+                if value.as_bool() != Some(true) {
+                    return Err("布尔筛选必须为 true");
+                }
+                SearchFilter::InAnyCollection
+            }
+            "has_ocr" => {
+                if value.as_bool() != Some(true) {
+                    return Err("布尔筛选必须为 true");
+                }
+                SearchFilter::HasOcr
+            }
+            "has_asr" => {
+                if value.as_bool() != Some(true) {
+                    return Err("布尔筛选必须为 true");
+                }
+                SearchFilter::HasAsr
+            }
+            "has_image_semantic" => {
+                if value.as_bool() != Some(true) {
+                    return Err("布尔筛选必须为 true");
+                }
+                SearchFilter::HasImageSemantic
+            }
+            _ => return Err("筛选快照包含未知字段"),
+        };
+        filters.push(SearchFilterExpr::Leaf(filter));
+    }
+    if filters.len() == 1 {
+        Ok(filters.remove(0))
+    } else {
+        Ok(SearchFilterExpr::All(filters))
+    }
+}
+
+fn smart_filter_expr_from_value(
+    value: &serde_json::Value,
+    depth: usize,
+) -> Result<SearchFilterExpr, &'static str> {
+    if depth > SMART_FILTER_MAX_DEPTH {
+        return Err("筛选表达式嵌套过深");
+    }
+    let object = value.as_object().ok_or("筛选表达式必须是 JSON 对象")?;
+    if object.len() == 1 {
+        let Some((key, child)) = object.iter().next() else {
+            return Err("筛选快照条件数量超出限制");
+        };
+        match key.as_str() {
+            "all" | "any" => {
+                let values = child.as_array().ok_or("筛选组必须是数组")?;
+                if values.is_empty() {
+                    return Err("筛选组不能为空");
+                }
+                let mut children = Vec::with_capacity(values.len());
+                for child in values {
+                    children.push(smart_filter_expr_from_value(
+                        child,
+                        depth.checked_add(1).ok_or("筛选表达式嵌套过深")?,
+                    )?);
+                }
+                if key == "all" {
+                    Ok(SearchFilterExpr::All(children))
+                } else {
+                    Ok(SearchFilterExpr::Any(children))
+                }
+            }
+            "not" => Ok(SearchFilterExpr::Not(Box::new(
+                smart_filter_expr_from_value(
+                    child,
+                    depth.checked_add(1).ok_or("筛选表达式嵌套过深")?,
+                )?,
+            ))),
+            _ => smart_filter_from_value(value),
+        }
+    } else {
+        smart_filter_from_value(value)
+    }
+}
+
+fn smart_filter_expr_range_is_reversed(expression: &SearchFilterExpr) -> bool {
+    let mut mtime_start: Option<i64> = None;
+    let mut mtime_end: Option<i64> = None;
+    let mut size_min: Option<u64> = None;
+    let mut size_max: Option<u64> = None;
+    let mut nodes = 0usize;
+    let mut pending = vec![expression];
+
+    while let Some(expression) = pending.pop() {
+        nodes += 1;
+        if nodes > SMART_FILTER_MAX_DEPTH {
+            return true;
+        }
+        match expression {
+            SearchFilterExpr::Leaf(filter) => match filter {
+                SearchFilter::MTimeStart(value) => {
+                    mtime_start = Some(mtime_start.map_or(*value, |acc| acc.max(*value)));
+                }
+                SearchFilter::MTimeEnd(value) => {
+                    mtime_end = Some(mtime_end.map_or(*value, |acc| acc.min(*value)));
+                }
+                SearchFilter::SizeMin(value) => {
+                    size_min = Some(size_min.map_or(*value, |acc| acc.max(*value)));
+                }
+                SearchFilter::SizeMax(value) => {
+                    size_max = Some(size_max.map_or(*value, |acc| acc.min(*value)));
+                }
+                _ => {}
+            },
+            SearchFilterExpr::Not(child) => pending.push(child),
+            SearchFilterExpr::All(children) | SearchFilterExpr::Any(children) => {
+                pending.extend(children);
+            }
+        }
+    }
+    mtime_start.is_some_and(|start| mtime_end.is_some_and(|end| start > end))
+        || size_min.is_some_and(|min| size_max.is_some_and(|max| min > max))
+}
+
+fn smart_filter_expr_from_snapshot(
+    raw: Option<&str>,
+) -> Result<Option<SearchFilterExpr>, &'static str> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > MAX_QUERY_LEN {
+        return Err("筛选快照为空或过大");
+    }
+    let value =
+        serde_json::from_str::<serde_json::Value>(raw).map_err(|_| "筛选快照不是有效 JSON")?;
+    let expression = smart_filter_expr_from_value(&value, 0)?;
+    expression.validate().map_err(|_| "筛选快照无效")?;
+    if smart_filter_expr_range_is_reversed(&expression) {
+        return Err("筛选快照无效");
+    }
+    Ok(Some(expression))
+}
+
+fn smart_collection_search_input(
+    collection: &SmartCollectionView,
+) -> Result<SmartCollectionSearchInput, &'static str> {
+    let query = collection.query.trim();
+    if query.is_empty() || query.len() > MAX_QUERY_LEN {
+        return Err("Smart Collection 查询为空或过大");
+    }
+    let mut parts = Vec::new();
+    for raw in [
+        collection.filter.as_deref(),
+        collection.type_filter.as_deref(),
+        collection.builder_expr.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(expression) = smart_filter_expr_from_snapshot(Some(raw))? {
+            parts.push(expression);
+        }
+    }
+    let filter_expr = match parts.len() {
+        0 => None,
+        1 => Some(parts.remove(0)),
+        _ => Some(SearchFilterExpr::All(parts)),
+    };
+    if let Some(expression) = &filter_expr {
+        expression.validate().map_err(|_| "筛选快照无效")?;
+    }
+    let view = match collection.view.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(value) => Some(FullSearchView::parse(value).ok_or("Smart Collection 视图无效")?),
+    };
+    Ok(SmartCollectionSearchInput {
+        query: query.to_owned(),
+        filter_expr,
+        view,
+    })
 }
 
 fn selected_smart_collection_id(
@@ -15423,6 +15692,89 @@ mod tests {
         assert!(smart_collection_input_error("标题", &"q".repeat(MAX_QUERY_LEN + 1)).is_some());
         assert!(smart_collection_input_error(&"t".repeat(MAX_LABEL_LEN), "query").is_none());
         assert!(smart_collection_input_error("标题", &"q".repeat(MAX_QUERY_LEN)).is_none());
+    }
+
+    #[test]
+    fn smart_filter_snapshot_parses_filters_and_boolean_groups() {
+        assert_eq!(
+            smart_filter_expr_from_snapshot(Some(r#"{"extension":".PDF"}"#)),
+            Ok(Some(SearchFilterExpr::Leaf(SearchFilter::Extension(
+                "pdf".to_owned()
+            ))))
+        );
+        assert_eq!(
+            smart_filter_expr_from_snapshot(Some(
+                r#"{"all":[{"any":[{"extension":"pdf"},{"extension":"docx"}]},{"not":{"path_prefix":"D:/Archive"}}]}"#
+            )),
+            Ok(Some(SearchFilterExpr::All(vec![
+                SearchFilterExpr::Any(vec![
+                    SearchFilterExpr::Leaf(SearchFilter::Extension("pdf".to_owned())),
+                    SearchFilterExpr::Leaf(SearchFilter::Extension("docx".to_owned())),
+                ]),
+                SearchFilterExpr::Not(Box::new(SearchFilterExpr::Leaf(SearchFilter::PathPrefix(
+                    "D:/Archive".to_owned()
+                ),))),
+            ])))
+        );
+        assert_eq!(
+            smart_filter_expr_from_snapshot(Some(r#"{"size_min":1024,"size_max":1}"#)).unwrap_err(),
+            "筛选快照无效"
+        );
+    }
+
+    #[test]
+    fn smart_collection_search_input_combines_snapshots_and_view() {
+        let mut collection = smart_test_collection(7);
+        collection.query = " query ".to_owned();
+        collection.filter = Some(r#"{"extension":"PDF"}"#.to_owned());
+        collection.type_filter = Some(r#"{"kind":"file"}"#.to_owned());
+        collection.builder_expr = Some(r#"{"any":[{"has_ocr":true},{"has_asr":true}]}"#.to_owned());
+        collection.view = Some("gallery".to_owned());
+        assert_eq!(
+            smart_collection_search_input(&collection),
+            Ok(SmartCollectionSearchInput {
+                query: "query".to_owned(),
+                filter_expr: Some(SearchFilterExpr::All(vec![
+                    SearchFilterExpr::Leaf(SearchFilter::Extension("pdf".to_owned())),
+                    SearchFilterExpr::Leaf(SearchFilter::Kind("file".to_owned())),
+                    SearchFilterExpr::Any(vec![
+                        SearchFilterExpr::Leaf(SearchFilter::HasOcr),
+                        SearchFilterExpr::Leaf(SearchFilter::HasAsr),
+                    ]),
+                ])),
+                view: Some(FullSearchView::Gallery),
+            })
+        );
+    }
+
+    #[test]
+    fn smart_collection_search_input_rejects_invalid_and_oversized_snapshots() {
+        let mut collection = smart_test_collection(7);
+        collection.query = "  ".to_owned();
+        assert!(smart_collection_search_input(&collection).is_err());
+        collection.query = "q".repeat(MAX_QUERY_LEN + 1);
+        assert!(smart_collection_search_input(&collection).is_err());
+        collection.query = "query".to_owned();
+        collection.builder_expr = Some("{bad".to_owned());
+        assert!(smart_collection_search_input(&collection).is_err());
+        collection.builder_expr = Some(r#"{"all":[]}"#.to_owned());
+        assert!(smart_collection_search_input(&collection).is_err());
+        collection.builder_expr = Some(r#"{"body":"secret"}"#.to_owned());
+        assert!(smart_collection_search_input(&collection).is_err());
+        collection.view = Some("timeline2".to_owned());
+        collection.builder_expr = None;
+        assert!(smart_collection_search_input(&collection).is_err());
+    }
+
+    #[test]
+    fn smart_filter_snapshot_rejects_depth_boundary_plus_one() {
+        let mut value = serde_json::json!({"extension": "pdf"});
+        for _ in 0..SMART_FILTER_MAX_DEPTH - 1 {
+            value = serde_json::json!({"not": value});
+        }
+        assert!(smart_filter_expr_from_snapshot(Some(&value.to_string())).is_ok());
+        value = serde_json::json!({"not": value});
+        assert!(smart_filter_expr_from_snapshot(Some(&value.to_string())).is_err());
     }
 
     #[test]
