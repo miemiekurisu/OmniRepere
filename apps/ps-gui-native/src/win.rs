@@ -1651,6 +1651,7 @@ struct InspectorState {
     active_tab: InspectorTab,
     hit: Option<SearchHit>,
     evidence: Option<MatchEvidence>,
+    related_rows: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4941,6 +4942,7 @@ unsafe fn create_inspector_window(module: HMODULE, owner: HWND) -> HWND {
         active_tab: InspectorTab::Preview,
         hit: None,
         evidence: None,
+        related_rows: Vec::new(),
     });
     let state_ptr = Box::into_raw(state);
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
@@ -4999,10 +5001,13 @@ unsafe fn refresh_inspector(
     state_ptr: *mut InspectorState,
     hit: SearchHit,
     evidence: Option<MatchEvidence>,
+    related_hits: &[SearchHit],
 ) {
     let state = unsafe { &mut *state_ptr };
+    let related_rows = inspector_related_rows(&hit, related_hits);
     state.hit = Some(hit);
     state.evidence = evidence;
+    state.related_rows = related_rows;
     let title = state
         .hit
         .as_ref()
@@ -5028,7 +5033,7 @@ unsafe fn show_inspector_tab(state_ptr: *mut InspectorState, tab: InspectorTab) 
         InspectorTab::Related => state
             .hit
             .as_ref()
-            .map(|hit| inspector_related_rows(hit, &[]))
+            .map(|_| state.related_rows.clone())
             .unwrap_or_else(|| vec!["暂无选中结果".to_owned()]),
     };
     if tab == InspectorTab::Preview {
@@ -5125,7 +5130,7 @@ unsafe fn show_inspector(state: &mut FullSearchState) {
         set_full_search_status(state, "详情窗口状态不可用");
         return;
     }
-    refresh_inspector(inspector_ptr, hit, evidence);
+    refresh_inspector(inspector_ptr, hit, evidence, &state.hits);
     let dpi = GetDpiForWindow(state.inspector) as i32;
     let (left, top, width, height) = inspector_position(state.hwnd, dpi);
     SetWindowPos(
@@ -5646,7 +5651,7 @@ fn select_full_search_object(state: &mut FullSearchState, selected: usize) {
         let inspector_ptr =
             unsafe { GetWindowLongPtrW(state.inspector, GWLP_USERDATA) } as *mut InspectorState;
         if let (Some(hit), false) = (hit, inspector_ptr.is_null()) {
-            unsafe { refresh_inspector(inspector_ptr, hit, evidence) };
+            unsafe { refresh_inspector(inspector_ptr, hit, evidence, &state.hits) };
         }
     }
 }
@@ -17747,6 +17752,58 @@ mod tests {
         assert_eq!(
             bounded_inspector_rows(vec!["x".repeat(1024); INSPECTOR_ROW_MAX + 1]).len(),
             INSPECTOR_ROW_MAX
+        );
+    }
+
+    #[test]
+    fn inspector_related_rows_filter_same_folder_and_bound() {
+        let hit = SearchHit {
+            object_id: 1,
+            name: "hit.jpg".to_owned(),
+            path: r"W:\a\hit.jpg".to_owned(),
+            ..SearchHit::default()
+        };
+        let mut hits = vec![
+            SearchHit {
+                object_id: 2,
+                name: "same.jpg".to_owned(),
+                path: r"W:\a\same.jpg".to_owned(),
+                ..SearchHit::default()
+            },
+            SearchHit {
+                object_id: 3,
+                name: "other.jpg".to_owned(),
+                path: r"W:\b\other.jpg".to_owned(),
+                ..SearchHit::default()
+            },
+            SearchHit {
+                object_id: 4,
+                name: "duplicate-path.jpg".to_owned(),
+                path: r"W:\a\hit.jpg".to_owned(),
+                ..SearchHit::default()
+            },
+            SearchHit {
+                object_id: 1,
+                name: "self-id.jpg".to_owned(),
+                path: r"W:\b\self-id.jpg".to_owned(),
+                ..SearchHit::default()
+            },
+        ];
+        for index in 0..INSPECTOR_ROW_MAX + 4 {
+            hits.push(SearchHit {
+                object_id: u64::try_from(index + 10).unwrap_or(u64::MAX),
+                name: format!("same-{index}.jpg"),
+                path: format!(r"W:\a\same-{index}.jpg"),
+                ..SearchHit::default()
+            });
+        }
+        let related = inspector_related_rows(&hit, &hits);
+        assert_eq!(related.len(), INSPECTOR_ROW_MAX);
+        assert!(related.contains(&"同目录 · same.jpg · W:\\a\\same.jpg".to_owned()));
+        assert!(
+            !related
+                .iter()
+                .any(|row| row.contains("other.jpg") || row.contains("self-id.jpg"))
         );
     }
 
