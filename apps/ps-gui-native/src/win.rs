@@ -133,6 +133,8 @@ const FULL_SEARCH_RELATION_ID: isize = 410;
 const FULL_SEARCH_CONTENT_SOURCE_ID: isize = 411;
 const FULL_SEARCH_CUSTOM_START_ID: isize = 412;
 const FULL_SEARCH_CUSTOM_END_ID: isize = 413;
+const FULL_SEARCH_BACK_ID: isize = 414;
+const FULL_SEARCH_FORWARD_ID: isize = 415;
 const SS_RIGHT_STYLE: u32 = 0x0000_0002;
 const ACTION_PANEL_TITLE_ID: isize = 500;
 const ACTION_PANEL_EDIT_ID: isize = 501;
@@ -231,6 +233,7 @@ const FULL_SEARCH_EXTENSION_VALUE_MAX_CHARS: usize = 16;
 const FULL_SEARCH_SAVED_MAX: usize = 16;
 const FULL_SEARCH_SAVED_NAME_MAX_CHARS: usize = 64;
 const FULL_SEARCH_SAVED_FILE_MAX_BYTES: u64 = 128 * 1024;
+const FULL_SEARCH_HISTORY_MAX: usize = 64;
 const FULL_SEARCH_KIND_LABELS: [&str; 6] = ["全部类型", "文件", "笔记", "书签", "集合", "日程"];
 const FULL_SEARCH_TIME_LABELS: [&str; 6] = ["全部时间", "今天", "本周", "本月", "今年", "自定义"];
 const FULL_SEARCH_SIZE_LABELS: [&str; 5] =
@@ -1142,6 +1145,8 @@ struct FullSearchState {
     custom_start: HWND,
     custom_end_label: HWND,
     custom_end: HWND,
+    back_button: HWND,
+    forward_button: HWND,
     sort_combo: HWND,
     tab: HWND,
     query: String,
@@ -1168,12 +1173,14 @@ struct FullSearchState {
     relevance_order: Vec<usize>,
     sessions: Vec<FullSearchSession>,
     active_session: usize,
+    history: Vec<FullSearchSession>,
+    history_index: usize,
     saved_searches: Vec<SavedSearch>,
     saved_searches_path: PathBuf,
     action_panel: HWND,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct FullSearchSession {
     query: String,
     submitted_query: String,
@@ -2560,6 +2567,35 @@ unsafe fn create_full_search_window(
     );
     let content_source_combo =
         create_full_search_combo(module, hwnd, font, FULL_SEARCH_CONTENT_SOURCE_ID, 570, dpi);
+    let button_class = wide_utf16("BUTTON");
+    let back_button = CreateWindowExW(
+        0,
+        button_class.as_ptr(),
+        wide_utf16("◀").as_ptr(),
+        Win::WS_CHILD | Win::WS_VISIBLE | Win::WS_TABSTOP,
+        scaled(160, dpi),
+        scaled(16, dpi),
+        scaled(34, dpi),
+        scaled(30, dpi),
+        hwnd,
+        FULL_SEARCH_BACK_ID as *mut _,
+        module,
+        std::ptr::null(),
+    );
+    let forward_button = CreateWindowExW(
+        0,
+        button_class.as_ptr(),
+        wide_utf16("▶").as_ptr(),
+        Win::WS_CHILD | Win::WS_VISIBLE | Win::WS_TABSTOP,
+        scaled(196, dpi),
+        scaled(16, dpi),
+        scaled(34, dpi),
+        scaled(30, dpi),
+        hwnd,
+        FULL_SEARCH_FORWARD_ID as *mut _,
+        module,
+        std::ptr::null(),
+    );
     let custom_start_label = CreateWindowExW(
         0,
         status_class.as_ptr(),
@@ -2649,6 +2685,8 @@ unsafe fn create_full_search_window(
         || custom_end.is_null()
         || sort_combo.is_null()
         || tab.is_null()
+        || back_button.is_null()
+        || forward_button.is_null()
     {
         DeleteObject(font);
         DestroyWindow(hwnd);
@@ -2696,6 +2734,8 @@ unsafe fn create_full_search_window(
     Win::SendMessageW(custom_start, Win::WM_SETFONT, font as WPARAM, 1);
     Win::SendMessageW(custom_end_label, Win::WM_SETFONT, font as WPARAM, 1);
     Win::SendMessageW(custom_end, Win::WM_SETFONT, font as WPARAM, 1);
+    Win::SendMessageW(back_button, Win::WM_SETFONT, font as WPARAM, 1);
+    Win::SendMessageW(forward_button, Win::WM_SETFONT, font as WPARAM, 1);
     Win::SendMessageW(
         extension_edit,
         EM_SETLIMITTEXT,
@@ -2723,6 +2763,8 @@ unsafe fn create_full_search_window(
         custom_start,
         custom_end_label,
         custom_end,
+        back_button,
+        forward_button,
         tab,
         query: String::new(),
         submitted_query: String::new(),
@@ -2755,6 +2797,8 @@ unsafe fn create_full_search_window(
         relevance_order: Vec::new(),
         sessions: Vec::new(),
         active_session: 0,
+        history: Vec::new(),
+        history_index: 0,
         saved_searches: Vec::new(),
         saved_searches_path,
         action_panel: std::ptr::null_mut(),
@@ -2764,6 +2808,7 @@ unsafe fn create_full_search_window(
     unsafe { set_full_search_source_roots(&mut state, initial_source_roots) };
     state.sessions.push(full_search_session_from_state(&state));
     insert_full_search_tab(state.tab, 0, "新搜索");
+    update_full_search_history_buttons(&state);
     let state_ptr = Box::into_raw(state);
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
     hwnd
@@ -3641,6 +3686,12 @@ unsafe fn load_full_search_session(state: &mut FullSearchState, session: &FullSe
         full_search_source_index(&state.source_roots, state.source_filter),
         0,
     );
+    Win::SendMessageW(
+        state.content_source_combo,
+        Win::CB_SETCURSEL,
+        full_search_content_source_index(state.content_source_filter),
+        0,
+    );
     let extension_text = wide_utf16(&state.extension_filter);
     Win::SetWindowTextW(state.extension_edit, extension_text.as_ptr());
     Win::SendMessageW(
@@ -3649,9 +3700,93 @@ unsafe fn load_full_search_session(state: &mut FullSearchState, session: &FullSe
         full_search_relation_index(state.relation_filter),
         0,
     );
+    if let Some(start_time) = civil_date_to_system_time(state.custom_start_date) {
+        Win::SendMessageW(
+            state.custom_start,
+            DTM_SETSYSTEMTIME,
+            GDT_VALID as usize,
+            &start_time as *const SYSTEMTIME as LPARAM,
+        );
+    }
+    if let Some(end_time) = civil_date_to_system_time(state.custom_end_date) {
+        Win::SendMessageW(
+            state.custom_end,
+            DTM_SETSYSTEMTIME,
+            GDT_VALID as usize,
+            &end_time as *const SYSTEMTIME as LPARAM,
+        );
+    }
+    sync_full_search_custom_dates(state);
     refresh_full_search_results(state);
     let status_text = state.status_text.clone();
     set_full_search_status(state, &status_text);
+}
+
+fn full_search_history_target(
+    history_len: usize,
+    current_index: usize,
+    delta: i32,
+) -> Option<usize> {
+    if history_len == 0 {
+        return None;
+    }
+    if delta == 0 {
+        return None;
+    }
+    if delta >= 0 {
+        let next = current_index.saturating_add(delta as usize);
+        (next < history_len).then_some(next)
+    } else {
+        let previous = current_index
+            .saturating_sub(usize::try_from(delta.unsigned_abs()).unwrap_or(usize::MAX));
+        (previous < current_index).then_some(previous)
+    }
+}
+
+fn bounded_full_search_history(history: &mut Vec<FullSearchSession>, index: &mut usize) {
+    *index = (*index).min(history.len().saturating_sub(1));
+    if history.len() > FULL_SEARCH_HISTORY_MAX {
+        let overflow = history.len() - FULL_SEARCH_HISTORY_MAX;
+        history.drain(0..overflow);
+        *index = index.saturating_sub(overflow);
+    }
+}
+
+fn commit_full_search_history(state: &mut FullSearchState) {
+    let current = full_search_session_from_state(state);
+    if state.history.last() == Some(&current) {
+        return;
+    }
+    state
+        .history
+        .truncate(state.history_index.saturating_add(1));
+    state.history.push(current);
+    state.history_index = state.history.len().saturating_sub(1);
+    bounded_full_search_history(&mut state.history, &mut state.history_index);
+}
+
+unsafe fn update_full_search_history_buttons(state: &FullSearchState) {
+    EnableWindow(
+        state.back_button,
+        (full_search_history_target(state.history.len(), state.history_index, -1).is_some()) as i32,
+    );
+    EnableWindow(
+        state.forward_button,
+        (full_search_history_target(state.history.len(), state.history_index, 1).is_some()) as i32,
+    );
+}
+
+unsafe fn navigate_full_search_history(state: &mut FullSearchState, delta: i32) {
+    let Some(target) = full_search_history_target(state.history.len(), state.history_index, delta)
+    else {
+        return;
+    };
+    state.history_index = target;
+    if let Some(session) = state.history.get(target).cloned() {
+        load_full_search_session(state, &session);
+    }
+    unsafe { rebuild_full_search_tabs(state) };
+    unsafe { update_full_search_history_buttons(state) };
 }
 
 unsafe fn switch_full_search_session(state: &mut FullSearchState, selected: usize) {
@@ -4150,6 +4285,14 @@ unsafe extern "system" fn full_search_edit_window_proc(
                 PostMessageW(parent, Win::WM_COMMAND, make_wparam(0, 11), 0);
                 return 0;
             }
+            VK_LEFT if (GetKeyState(VK_MENU as i32) as u16 & 0x8000) != 0 => {
+                PostMessageW(parent, Win::WM_COMMAND, make_wparam(0, 12), 0);
+                return 0;
+            }
+            VK_RIGHT if (GetKeyState(VK_MENU as i32) as u16 & 0x8000) != 0 => {
+                PostMessageW(parent, Win::WM_COMMAND, make_wparam(0, 13), 0);
+                return 0;
+            }
             _ => {}
         }
     }
@@ -4228,6 +4371,8 @@ unsafe extern "system" fn full_search_window_proc(
                 state.custom_start,
                 state.custom_end_label,
                 state.custom_end,
+                state.back_button,
+                state.forward_button,
             ] {
                 Win::SendMessageW(control, Win::WM_SETFONT, state.font as WPARAM, 1);
             }
@@ -4404,9 +4549,9 @@ unsafe fn layout_full_search_state(state: &mut FullSearchState) {
     SetWindowPos(
         state.tab,
         std::ptr::null_mut(),
-        margin + scaled(180, dpi) + gap,
+        margin + scaled(240, dpi) + gap,
         margin,
-        client.right - scaled(702, dpi),
+        client.right - scaled(762, dpi),
         toolbar_height,
         SWP_NOZORDER | SWP_NOACTIVATE,
     );
@@ -4682,6 +4827,14 @@ fn handle_full_search_command(
         }
         11 => {
             unsafe { show_action_panel(state) };
+            0
+        }
+        12 => {
+            unsafe { navigate_full_search_history(state, -1) };
+            0
+        }
+        13 => {
+            unsafe { navigate_full_search_history(state, 1) };
             0
         }
         _ => 0,
@@ -5270,6 +5423,10 @@ fn handle_full_search_outcome(state: &mut FullSearchState, outcome: SearchOutcom
             refresh_full_search_results(state);
             let status = full_search_status_text(state.hits.len(), terminal);
             set_full_search_status(state, &status);
+            if terminal {
+                commit_full_search_history(state);
+                unsafe { update_full_search_history_buttons(state) };
+            }
         }
         SearchOutcome::Error {
             generation,
@@ -12185,5 +12342,36 @@ mod tests {
             action_panel_clipboard_bytes(&max_clipboard),
             Some(ACTION_PANEL_CLIPBOARD_MAX_CHARS.checked_mul(2).unwrap() + 2)
         );
+    }
+
+    #[test]
+    fn full_search_history_navigation_has_hard_bounds() {
+        assert_eq!(full_search_history_target(0, 0, -1), None);
+        assert_eq!(full_search_history_target(0, 0, 1), None);
+        assert_eq!(full_search_history_target(2, 0, -1), None);
+        assert_eq!(full_search_history_target(2, 0, 1), Some(1));
+        assert_eq!(full_search_history_target(2, 1, -1), Some(0));
+        assert_eq!(full_search_history_target(2, 1, 1), None);
+        assert_eq!(full_search_history_target(3, 1, 0), None);
+        assert_eq!(
+            full_search_history_target(usize::MAX, usize::MAX - 1, 1),
+            None
+        );
+    }
+
+    #[test]
+    fn full_search_history_is_bounded_and_preserves_current_index() {
+        let mut history = (0..FULL_SEARCH_HISTORY_MAX + 2)
+            .map(|_| empty_full_search_session())
+            .collect::<Vec<_>>();
+        let mut index = history.len() - 1;
+        bounded_full_search_history(&mut history, &mut index);
+        assert_eq!(history.len(), FULL_SEARCH_HISTORY_MAX);
+        assert_eq!(index, FULL_SEARCH_HISTORY_MAX - 1);
+        history.clear();
+        index = 8;
+        bounded_full_search_history(&mut history, &mut index);
+        assert!(history.is_empty());
+        assert_eq!(index, 0);
     }
 }
