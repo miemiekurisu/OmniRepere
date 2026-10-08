@@ -16,7 +16,7 @@ use ps_ipc::{
 };
 
 use windows_sys::Win32::Foundation::{
-    COLORREF, ERROR_FILE_NOT_FOUND, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    COLORREF, ERROR_FILE_NOT_FOUND, GlobalFree, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
@@ -32,7 +32,11 @@ use windows_sys::Win32::Graphics::Gdi::{
     TRANSPARENT,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
@@ -48,7 +52,7 @@ use windows_sys::Win32::UI::HiDpi::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetKeyState, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, RegisterHotKey,
     ReleaseCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey,
-    VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_LWIN, VK_MENU, VK_RETURN, VK_RIGHT, VK_RWIN,
+    VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_K, VK_LEFT, VK_LWIN, VK_MENU, VK_RETURN, VK_RIGHT, VK_RWIN,
     VK_SHIFT, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{
@@ -85,6 +89,7 @@ const WELCOME_CLASS: &[u16] = &[
 const FULL_SEARCH_CLASS: &[u16] = &[
     79, 109, 110, 105, 82, 101, 112, 101, 114, 101, 70, 117, 108, 108, 83, 101, 97, 114, 99, 104, 0,
 ];
+const APP_ACTION_PANEL_STATUS: u32 = Win::WM_APP + 25;
 const HOTKEY_ID: i32 = 1;
 const SEARCH_TIMER: usize = 2;
 const ANIMATION_TIMER: usize = 3;
@@ -115,6 +120,9 @@ const FULL_SEARCH_STATUS_ID: isize = 402;
 const FULL_SEARCH_KIND_ID: isize = 403;
 const FULL_SEARCH_SORT_ID: isize = 404;
 const FULL_SEARCH_TAB_ID: isize = 405;
+const ACTION_PANEL_TITLE_ID: isize = 500;
+const ACTION_PANEL_EDIT_ID: isize = 501;
+const ACTION_PANEL_LIST_ID: isize = 502;
 const TOP_K: usize = 200;
 const MAX_VISIBLE_ROWS: usize = 7;
 const EXPANDED_DUPLICATE_ROWS: usize = 2;
@@ -215,6 +223,11 @@ const FULL_SEARCH_KIND_VALUES: [Option<&str>; 6] = [
     Some("schedule"),
 ];
 const FULL_SEARCH_SORT_LABELS: [&str; 4] = ["相关度", "修改时间", "名称", "大小"];
+const ACTION_PANEL_WIDTH_DP: i32 = 380;
+const ACTION_PANEL_HEIGHT_DP: i32 = 520;
+const ACTION_PANEL_MAX_ACTIONS: usize = 7;
+const ACTION_PANEL_FILTER_MAX_CHARS: usize = 128;
+const ACTION_PANEL_CLIPBOARD_MAX_CHARS: usize = 4096;
 const _: () = {
     assert!(FONT_TITLE_DP > FONT_INPUT_DP);
     assert!(FONT_INPUT_DP > FONT_BODY_DP);
@@ -926,6 +939,37 @@ enum ShellAction {
     Terminal(TerminalPreference),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActionPanelAction {
+    Open,
+    Reveal,
+    NativeMenu,
+    Terminal,
+    CopyPath,
+    CopyName,
+    CopyMatch,
+}
+
+impl ActionPanelAction {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Open => "打开",
+            Self::Reveal => "在文件管理器中显示",
+            Self::NativeMenu => "系统右键菜单",
+            Self::Terminal => "在此处打开终端",
+            Self::CopyPath => "复制路径",
+            Self::CopyName => "复制名称",
+            Self::CopyMatch => "复制匹配内容",
+        }
+    }
+}
+
+const CF_UNICODETEXT_FORMAT: u32 = 13;
+const ACTION_PANEL_COMMAND_EXECUTE: usize = 11;
+const ACTION_PANEL_COMMAND_HIDE: usize = 12;
+const ACTION_PANEL_COMMAND_MOVE: usize = 13;
+const ACTION_PANEL_COMMAND_TOGGLE: usize = 14;
+
 #[derive(Debug)]
 enum SearchOutcome {
     Batch {
@@ -1080,6 +1124,7 @@ struct FullSearchState {
     active_session: usize,
     saved_searches: Vec<SavedSearch>,
     saved_searches_path: PathBuf,
+    action_panel: HWND,
 }
 
 #[derive(Clone)]
@@ -1095,6 +1140,24 @@ struct FullSearchSession {
     kind_filter: Option<&'static str>,
     sort: FullSearchSort,
     relevance_order: Vec<usize>,
+}
+
+struct ActionPanelState {
+    hwnd: HWND,
+    owner: HWND,
+    title: HWND,
+    edit: HWND,
+    list: HWND,
+    tx: SyncSender<WorkerJob>,
+    hit: Option<SearchHit>,
+    evidence: Option<MatchEvidence>,
+    actions: Vec<ActionPanelAction>,
+    filtered_actions: Vec<ActionPanelAction>,
+    filter: String,
+    selected: usize,
+    font: HFONT,
+    title_font: HFONT,
+    background: HBRUSH,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1231,6 +1294,8 @@ thread_local! { static EDIT_PROC: Cell<isize> = const { Cell::new(0) }; }
 thread_local! {
     static FULL_SEARCH_CLASS_REGISTERED: Cell<bool> = const { Cell::new(false) };
     static FULL_SEARCH_EDIT_PROC: Cell<isize> = const { Cell::new(0) };
+    static ACTION_PANEL_CLASS_REGISTERED: Cell<bool> = const { Cell::new(false) };
+    static ACTION_PANEL_EDIT_PROC: Cell<isize> = const { Cell::new(0) };
 }
 
 pub fn run(config_path: Option<std::path::PathBuf>) {
@@ -2118,6 +2183,7 @@ unsafe fn create_full_search_window(
         active_session: 0,
         saved_searches: Vec::new(),
         saved_searches_path,
+        action_panel: std::ptr::null_mut(),
     });
     state.saved_searches = load_saved_searches(&state.saved_searches_path);
     state.sessions.push(full_search_session_from_state(&state));
@@ -2156,6 +2222,188 @@ unsafe fn create_full_search_combo(
     combo
 }
 
+fn available_action_panel_actions(
+    hit: Option<&SearchHit>,
+    evidence: Option<&MatchEvidence>,
+) -> Vec<ActionPanelAction> {
+    if hit.is_none() {
+        return Vec::new();
+    }
+    let mut actions = vec![
+        ActionPanelAction::Open,
+        ActionPanelAction::Reveal,
+        ActionPanelAction::NativeMenu,
+        ActionPanelAction::Terminal,
+        ActionPanelAction::CopyPath,
+        ActionPanelAction::CopyName,
+    ];
+    if evidence.is_some_and(|item| !item.snippet.is_empty()) {
+        actions.push(ActionPanelAction::CopyMatch);
+    }
+    actions.truncate(ACTION_PANEL_MAX_ACTIONS);
+    actions
+}
+
+fn action_panel_filter_matches(label: &str, filter: &str) -> bool {
+    if filter.is_empty() {
+        return true;
+    }
+    let label = label.to_lowercase();
+    let filter = filter.to_lowercase();
+    label.contains(&filter)
+}
+
+fn action_panel_filtered_actions(
+    actions: &[ActionPanelAction],
+    filter: &str,
+) -> Vec<ActionPanelAction> {
+    actions
+        .iter()
+        .copied()
+        .filter(|action| action_panel_filter_matches(action.label(), filter))
+        .collect()
+}
+
+fn bounded_action_panel_filter(value: String) -> String {
+    if value.chars().count() <= ACTION_PANEL_FILTER_MAX_CHARS {
+        value
+    } else {
+        value.chars().take(ACTION_PANEL_FILTER_MAX_CHARS).collect()
+    }
+}
+
+fn bounded_action_panel_clipboard(value: String) -> String {
+    if value.chars().count() <= ACTION_PANEL_CLIPBOARD_MAX_CHARS {
+        value
+    } else {
+        value
+            .chars()
+            .take(ACTION_PANEL_CLIPBOARD_MAX_CHARS)
+            .collect()
+    }
+}
+
+fn action_panel_clipboard_bytes(value: &str) -> Option<usize> {
+    let units = value.encode_utf16().count().checked_add(1)?;
+    units.checked_mul(2)
+}
+
+fn copy_text_to_clipboard(owner: HWND, value: &str) -> Result<(), String> {
+    let value = bounded_action_panel_clipboard(value.to_owned());
+    let units: Vec<u16> = value.encode_utf16().collect();
+    let byte_count =
+        action_panel_clipboard_bytes(&value).ok_or_else(|| "剪贴板内容过长".to_owned())?;
+    let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE, byte_count) };
+    if handle.is_null() {
+        return Err("无法分配剪贴板内存".to_owned());
+    }
+    let mut locked = false;
+    let mut clipboard_open = false;
+    let result = (|| -> Result<(), String> {
+        let pointer = unsafe { GlobalLock(handle) };
+        if pointer.is_null() {
+            return Err("无法锁定剪贴板内存".to_owned());
+        }
+        locked = true;
+        unsafe {
+            std::ptr::copy_nonoverlapping(units.as_ptr(), pointer.cast(), units.len());
+            pointer.cast::<u16>().add(units.len()).write(0);
+        }
+        unsafe { GlobalUnlock(handle) };
+        locked = false;
+        if unsafe { OpenClipboard(owner) } == 0 {
+            return Err("无法打开剪贴板".to_owned());
+        }
+        clipboard_open = true;
+        if unsafe { EmptyClipboard() } == 0 {
+            return Err("无法清空剪贴板".to_owned());
+        }
+        let copied = unsafe { SetClipboardData(CF_UNICODETEXT_FORMAT, handle.cast()) };
+        if copied.is_null() {
+            return Err("无法写入剪贴板".to_owned());
+        }
+        clipboard_open = false;
+        unsafe { CloseClipboard() };
+        Ok(())
+    })();
+    if result.is_err() {
+        if clipboard_open {
+            unsafe { CloseClipboard() };
+        }
+        if locked {
+            unsafe { GlobalUnlock(handle) };
+        }
+        unsafe { GlobalFree(handle) };
+    }
+    result
+}
+
+fn action_panel_shell_action(action: ActionPanelAction) -> Option<ShellAction> {
+    match action {
+        ActionPanelAction::Open => Some(ShellAction::Open),
+        ActionPanelAction::Reveal => Some(ShellAction::Reveal),
+        ActionPanelAction::NativeMenu => Some(ShellAction::NativeMenu),
+        ActionPanelAction::Terminal => {
+            Some(ShellAction::Terminal(TerminalPreference::SystemDefault))
+        }
+        ActionPanelAction::CopyPath
+        | ActionPanelAction::CopyName
+        | ActionPanelAction::CopyMatch => None,
+    }
+}
+
+fn action_panel_clipboard_text(
+    action: ActionPanelAction,
+    hit: &SearchHit,
+    evidence: Option<&MatchEvidence>,
+) -> Option<String> {
+    match action {
+        ActionPanelAction::CopyPath => Some(hit.path.clone()),
+        ActionPanelAction::CopyName => Some(hit.name.clone()),
+        ActionPanelAction::CopyMatch => evidence.map(|item| item.snippet.clone()),
+        _ => None,
+    }
+}
+
+fn execute_action_panel_action(state_ptr: *mut ActionPanelState, action: ActionPanelAction) {
+    let state = unsafe { &mut *state_ptr };
+    let Some(hit) = state.hit.clone() else {
+        return;
+    };
+    if let Some(shell_action) = action_panel_shell_action(action) {
+        if state
+            .tx
+            .try_send(WorkerJob::FullSearchShell(
+                shell_action,
+                PathBuf::from(&hit.path),
+            ))
+            .is_err()
+        {
+            post_action_panel_status(state.owner, "操作队列已满");
+        }
+        return;
+    }
+    let text = action_panel_clipboard_text(action, &hit, state.evidence.as_ref());
+    let Some(text) = text else {
+        return;
+    };
+    let result = copy_text_to_clipboard(state.owner, &text);
+    let message = match result {
+        Ok(()) => format!("已复制：{}", action.label()),
+        Err(error) => format!("操作失败：{error}"),
+    };
+    post_action_panel_status(state.owner, &message);
+}
+
+fn post_action_panel_status(owner: HWND, message: &str) {
+    let payload = Box::into_raw(Box::new(message.to_owned()));
+    unsafe {
+        if PostMessageW(owner, APP_ACTION_PANEL_STATUS, 0, payload as LPARAM) == 0 {
+            drop(Box::from_raw(payload));
+        }
+    }
+}
+
 fn populate_full_search_combo(combo: HWND, labels: &[&str]) {
     for label in labels {
         let text = wide_utf16(label);
@@ -2165,6 +2413,523 @@ fn populate_full_search_combo(combo: HWND, labels: &[&str]) {
     }
     unsafe {
         Win::SendMessageW(combo, Win::CB_SETCURSEL, 0, 0);
+    }
+}
+
+fn register_action_panel_class(module: HMODULE) -> bool {
+    ACTION_PANEL_CLASS_REGISTERED.with(|registered| {
+        if registered.get() {
+            return true;
+        }
+        let class_name = wide_utf16("OmniRepereActionPanel");
+        let class = WNDCLASSEXW {
+            cbSize: u32::try_from(std::mem::size_of::<WNDCLASSEXW>()).unwrap_or(u32::MAX),
+            style: Win::CS_HREDRAW | Win::CS_VREDRAW,
+            lpfnWndProc: Some(action_panel_window_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: module,
+            hIcon: std::ptr::null_mut(),
+            hCursor: unsafe { LoadCursorW(std::ptr::null_mut(), Win::IDC_ARROW) },
+            hbrBackground: std::ptr::null_mut(),
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: class_name.as_ptr(),
+            hIconSm: std::ptr::null_mut(),
+        };
+        let success = unsafe { RegisterClassExW(&class) } != 0;
+        registered.set(success);
+        success
+    })
+}
+
+unsafe fn create_action_panel_window(
+    module: HMODULE,
+    owner: HWND,
+    tx: SyncSender<WorkerJob>,
+) -> HWND {
+    if !register_action_panel_class(module) {
+        return std::ptr::null_mut();
+    }
+    let probe = CreateWindowExW(
+        0,
+        wide_utf16("OmniRepereActionPanel").as_ptr(),
+        wide_utf16("操作").as_ptr(),
+        Win::WS_POPUP,
+        0,
+        0,
+        scaled(ACTION_PANEL_WIDTH_DP, BASE_DPI),
+        scaled(ACTION_PANEL_HEIGHT_DP, BASE_DPI),
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        module,
+        std::ptr::null(),
+    );
+    let dpi = if probe.is_null() {
+        BASE_DPI
+    } else {
+        let value = GetDpiForWindow(probe) as i32;
+        DestroyWindow(probe);
+        value.max(BASE_DPI)
+    };
+    let class_name = wide_utf16("OmniRepereActionPanel");
+    let hwnd = CreateWindowExW(
+        0,
+        class_name.as_ptr(),
+        wide_utf16("操作").as_ptr(),
+        Win::WS_OVERLAPPEDWINDOW,
+        Win::CW_USEDEFAULT,
+        Win::CW_USEDEFAULT,
+        scaled(ACTION_PANEL_WIDTH_DP, dpi),
+        scaled(ACTION_PANEL_HEIGHT_DP, dpi),
+        owner,
+        std::ptr::null_mut(),
+        module,
+        std::ptr::null(),
+    );
+    if hwnd.is_null() {
+        return std::ptr::null_mut();
+    }
+    let font = create_font(dpi, FONT_BODY_DP, false);
+    let title_font = create_font(dpi, FONT_TITLE_DP, true);
+    let palette = Palette::resolve(AppearanceMode::System, system_prefers_dark());
+    let title_class = wide_utf16("STATIC");
+    let title = CreateWindowExW(
+        0,
+        title_class.as_ptr(),
+        wide_utf16("操作").as_ptr(),
+        Win::WS_CHILD | Win::WS_VISIBLE | SS_LEFT,
+        scaled(16, dpi),
+        scaled(14, dpi),
+        scaled(ACTION_PANEL_WIDTH_DP - 32, dpi),
+        scaled(30, dpi),
+        hwnd,
+        ACTION_PANEL_TITLE_ID as *mut _,
+        module,
+        std::ptr::null(),
+    );
+    let edit_class = wide_utf16("EDIT");
+    let edit = CreateWindowExW(
+        Win::WS_EX_CLIENTEDGE,
+        edit_class.as_ptr(),
+        wide_utf16("").as_ptr(),
+        Win::WS_CHILD | Win::WS_VISIBLE | Win::WS_TABSTOP | Win::ES_AUTOHSCROLL as u32,
+        scaled(16, dpi),
+        scaled(54, dpi),
+        scaled(ACTION_PANEL_WIDTH_DP - 32, dpi),
+        scaled(34, dpi),
+        hwnd,
+        ACTION_PANEL_EDIT_ID as *mut _,
+        module,
+        std::ptr::null(),
+    );
+    let list_class = wide_utf16("LISTBOX");
+    let list = CreateWindowExW(
+        Win::WS_EX_CLIENTEDGE,
+        list_class.as_ptr(),
+        wide_utf16("").as_ptr(),
+        Win::WS_CHILD
+            | Win::WS_VISIBLE
+            | Win::WS_TABSTOP
+            | Win::WS_VSCROLL
+            | Win::LBS_NOTIFY as u32
+            | LBS_NOINTEGRALHEIGHT as u32,
+        scaled(16, dpi),
+        scaled(98, dpi),
+        scaled(ACTION_PANEL_WIDTH_DP - 32, dpi),
+        scaled(ACTION_PANEL_HEIGHT_DP - 130, dpi),
+        hwnd,
+        ACTION_PANEL_LIST_ID as *mut _,
+        module,
+        std::ptr::null(),
+    );
+    if title.is_null() || edit.is_null() || list.is_null() {
+        DeleteObject(font);
+        DeleteObject(title_font);
+        DestroyWindow(hwnd);
+        return std::ptr::null_mut();
+    }
+    Win::SendMessageW(
+        edit,
+        EM_SETLIMITTEXT,
+        ACTION_PANEL_FILTER_MAX_CHARS as WPARAM,
+        0,
+    );
+    subclass_action_panel_edit(edit);
+    Win::SendMessageW(title, Win::WM_SETFONT, title_font as WPARAM, 1);
+    Win::SendMessageW(edit, Win::WM_SETFONT, font as WPARAM, 1);
+    Win::SendMessageW(list, Win::WM_SETFONT, font as WPARAM, 1);
+    let state = Box::new(ActionPanelState {
+        hwnd,
+        owner,
+        title,
+        edit,
+        list,
+        tx,
+        hit: None,
+        evidence: None,
+        actions: Vec::new(),
+        filtered_actions: Vec::new(),
+        filter: String::new(),
+        selected: 0,
+        font,
+        title_font,
+        background: CreateSolidBrush(palette.field),
+    });
+    let state_ptr = Box::into_raw(state);
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+    apply_rounded_corners(
+        hwnd,
+        scaled(ACTION_PANEL_WIDTH_DP, dpi),
+        scaled(ACTION_PANEL_HEIGHT_DP, dpi),
+        dpi,
+    );
+    unsafe { layout_action_panel(state_ptr) };
+    hwnd
+}
+
+unsafe fn subclass_action_panel_edit(edit: HWND) {
+    let original = SetWindowLongPtrW(
+        edit,
+        GWLP_WNDPROC,
+        std::mem::transmute::<WNDPROC, isize>(Some(action_panel_edit_window_proc)),
+    );
+    ACTION_PANEL_EDIT_PROC.set(original);
+}
+
+unsafe extern "system" fn action_panel_edit_window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let original = ACTION_PANEL_EDIT_PROC.get();
+    if original != 0 && message == Win::WM_KEYDOWN {
+        let parent = Win::GetParent(hwnd);
+        match wparam as u16 {
+            VK_RETURN => {
+                PostMessageW(
+                    parent,
+                    Win::WM_COMMAND,
+                    make_wparam(0, ACTION_PANEL_COMMAND_EXECUTE),
+                    0,
+                );
+                return 0;
+            }
+            VK_ESCAPE => {
+                PostMessageW(
+                    parent,
+                    Win::WM_COMMAND,
+                    make_wparam(0, ACTION_PANEL_COMMAND_HIDE),
+                    0,
+                );
+                return 0;
+            }
+            VK_DOWN | VK_UP => {
+                let delta = if wparam as u16 == VK_DOWN { 1 } else { -1 };
+                PostMessageW(
+                    parent,
+                    Win::WM_COMMAND,
+                    make_wparam(0, ACTION_PANEL_COMMAND_MOVE),
+                    delta as LPARAM,
+                );
+                return 0;
+            }
+            VK_K if (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 => {
+                PostMessageW(
+                    parent,
+                    Win::WM_COMMAND,
+                    make_wparam(0, ACTION_PANEL_COMMAND_TOGGLE),
+                    0,
+                );
+                return 0;
+            }
+            _ => {}
+        }
+    }
+    CallWindowProcW(
+        std::mem::transmute::<isize, WNDPROC>(original),
+        hwnd,
+        message,
+        wparam,
+        lparam,
+    )
+}
+
+unsafe fn action_panel_apply_filter(state_ptr: *mut ActionPanelState) {
+    let state = unsafe { &mut *state_ptr };
+    state.filtered_actions = action_panel_filtered_actions(&state.actions, &state.filter);
+    Win::SendMessageW(state.list, LB_RESETCONTENT, 0, 0);
+    for action in &state.filtered_actions {
+        let label = wide_utf16(action.label());
+        Win::SendMessageW(state.list, LB_ADDSTRING, 0, label.as_ptr() as LPARAM);
+    }
+    state.selected = 0;
+    if !state.filtered_actions.is_empty() {
+        Win::SendMessageW(state.list, LB_SETCURSEL, 0, 0);
+    }
+}
+
+unsafe fn refresh_action_panel(
+    state_ptr: *mut ActionPanelState,
+    hit: SearchHit,
+    evidence: Option<MatchEvidence>,
+) {
+    let state = unsafe { &mut *state_ptr };
+    state.hit = Some(hit);
+    state.evidence = evidence;
+    state.actions = available_action_panel_actions(state.hit.as_ref(), state.evidence.as_ref());
+    let title = state
+        .hit
+        .as_ref()
+        .map(|hit| middle_ellipsis(&hit.name, 64))
+        .unwrap_or_else(|| "无选中结果".to_owned());
+    let text = wide_utf16(&format!("操作 · {title}"));
+    Win::SetWindowTextW(state.title, text.as_ptr());
+    Win::SetWindowTextW(state.edit, wide_utf16("").as_ptr());
+    state.filter.clear();
+    action_panel_apply_filter(state_ptr);
+}
+
+fn action_panel_position(owner: HWND, dpi: i32) -> (i32, i32, i32, i32) {
+    let mut owner_rect = RECT::default();
+    unsafe { Win::GetWindowRect(owner, &mut owner_rect) };
+    let width = scaled(ACTION_PANEL_WIDTH_DP, dpi);
+    let height = scaled(ACTION_PANEL_HEIGHT_DP, dpi);
+    let gap = scaled(8, dpi);
+    let monitor = unsafe { MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: u32::try_from(std::mem::size_of::<MONITORINFO>()).unwrap_or(u32::MAX),
+        rcMonitor: RECT::default(),
+        rcWork: RECT::default(),
+        dwFlags: 0,
+    };
+    if unsafe { GetMonitorInfoW(monitor, &mut info) } != 0 {
+        let right_position = owner_rect
+            .right
+            .checked_add(gap)
+            .unwrap_or(info.rcWork.right);
+        let left = if right_position
+            .checked_add(width)
+            .is_some_and(|right| right <= info.rcWork.right)
+        {
+            right_position
+        } else {
+            owner_rect
+                .left
+                .saturating_sub(width + gap)
+                .max(info.rcWork.left)
+        };
+        let top = owner_rect
+            .top
+            .clamp(info.rcWork.top, info.rcWork.bottom.saturating_sub(height));
+        return (left, top, width, height);
+    }
+    (
+        owner_rect.right.saturating_add(gap),
+        owner_rect.top,
+        width,
+        height,
+    )
+}
+
+unsafe fn show_action_panel(state: &mut FullSearchState) {
+    let Some(hit) = state.hits.get(state.selected).cloned() else {
+        return;
+    };
+    let evidence = state.evidence.get(state.selected).cloned().flatten();
+    if state.action_panel.is_null() {
+        let module = GetModuleHandleW(std::ptr::null());
+        state.action_panel = create_action_panel_window(module, state.hwnd, state.tx.clone());
+    }
+    if state.action_panel.is_null() {
+        set_full_search_status(state, "无法创建操作面板");
+        return;
+    }
+    let panel_ptr = GetWindowLongPtrW(state.action_panel, GWLP_USERDATA) as *mut ActionPanelState;
+    if panel_ptr.is_null() {
+        set_full_search_status(state, "操作面板状态不可用");
+        return;
+    }
+    unsafe { refresh_action_panel(panel_ptr, hit, evidence) };
+    let dpi = GetDpiForWindow(state.action_panel) as i32;
+    let (left, top, width, height) = action_panel_position(state.hwnd, dpi);
+    SetWindowPos(
+        state.action_panel,
+        std::ptr::null_mut(),
+        left,
+        top,
+        width,
+        height,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    ShowWindow(state.action_panel, SW_SHOW);
+    SetForegroundWindow(state.action_panel);
+    SetFocus((*panel_ptr).edit);
+}
+
+unsafe fn layout_action_panel(state_ptr: *mut ActionPanelState) {
+    let state = unsafe { &mut *state_ptr };
+    let dpi = GetDpiForWindow(state.hwnd) as i32;
+    let margin = scaled(16, dpi);
+    let mut client = RECT::default();
+    GetClientRect(state.hwnd, &mut client);
+    SetWindowPos(
+        state.title,
+        std::ptr::null_mut(),
+        margin,
+        scaled(14, dpi),
+        client.right - margin * 2,
+        scaled(30, dpi),
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    SetWindowPos(
+        state.edit,
+        std::ptr::null_mut(),
+        margin,
+        scaled(54, dpi),
+        client.right - margin * 2,
+        scaled(34, dpi),
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    SetWindowPos(
+        state.list,
+        std::ptr::null_mut(),
+        margin,
+        scaled(98, dpi),
+        client.right - margin * 2,
+        client.bottom - scaled(112, dpi),
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+}
+
+unsafe extern "system" fn action_panel_window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message == Win::WM_CREATE {
+        return 0;
+    }
+    let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ActionPanelState;
+    if state_ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+    }
+    let state = unsafe { &mut *state_ptr };
+    match message {
+        Win::WM_ERASEBKGND => {
+            let hdc = wparam as HDC;
+            if !hdc.is_null() {
+                let mut rect = RECT::default();
+                GetClientRect(hwnd, &mut rect);
+                FillRect(hdc, &rect, state.background);
+            }
+            1
+        }
+        Win::WM_SIZE => {
+            layout_action_panel(state_ptr);
+            0
+        }
+        WM_DPICHANGED => {
+            if lparam != 0 {
+                let suggested = lparam as *const RECT;
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    (*suggested).left,
+                    (*suggested).top,
+                    (*suggested).right - (*suggested).left,
+                    (*suggested).bottom - (*suggested).top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            let dpi = GetDpiForWindow(hwnd) as i32;
+            DeleteObject(state.font);
+            DeleteObject(state.title_font);
+            state.font = create_font(dpi.max(BASE_DPI), FONT_BODY_DP, false);
+            state.title_font = create_font(dpi.max(BASE_DPI), FONT_TITLE_DP, true);
+            for control in [state.title, state.edit, state.list] {
+                Win::SendMessageW(control, Win::WM_SETFONT, state.font as WPARAM, 1);
+            }
+            Win::SendMessageW(state.title, Win::WM_SETFONT, state.title_font as WPARAM, 1);
+            layout_action_panel(state_ptr);
+            0
+        }
+        Win::WM_GETMINMAXINFO => {
+            let info = lparam as *mut Win::MINMAXINFO;
+            if !info.is_null() {
+                let dpi = GetDpiForWindow(hwnd) as i32;
+                (*info).ptMinTrackSize.x = scaled(ACTION_PANEL_WIDTH_DP, dpi);
+                (*info).ptMinTrackSize.y = scaled(ACTION_PANEL_HEIGHT_DP, dpi);
+            }
+            0
+        }
+        Win::WM_COMMAND => {
+            let command = wparam & 0xFFFF;
+            let notification = (wparam >> 16) & 0xFFFF;
+            if lparam == state.edit as isize && notification == EN_CHANGE as usize {
+                state.filter = bounded_action_panel_filter(unsafe { read_edit_text(state.edit) });
+                action_panel_apply_filter(state_ptr);
+                return 0;
+            }
+            if lparam == state.list as isize {
+                match notification {
+                    value if value == LBN_SELCHANGE as WPARAM => {
+                        let selected = Win::SendMessageW(state.list, LB_GETCURSEL, 0, 0);
+                        if selected >= 0 {
+                            state.selected = selected as usize;
+                        }
+                    }
+                    value if value == LBN_DBLCLK as WPARAM => {
+                        let selected = Win::SendMessageW(state.list, LB_GETCURSEL, 0, 0);
+                        if selected >= 0 {
+                            state.selected = selected as usize;
+                            if let Some(action) =
+                                state.filtered_actions.get(state.selected).copied()
+                            {
+                                execute_action_panel_action(state_ptr, action);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                return 0;
+            }
+            match command {
+                ACTION_PANEL_COMMAND_EXECUTE => {
+                    if let Some(action) = state.filtered_actions.get(state.selected).copied() {
+                        execute_action_panel_action(state_ptr, action);
+                    }
+                    0
+                }
+                ACTION_PANEL_COMMAND_HIDE => ShowWindow(hwnd, SW_HIDE) as LRESULT,
+                ACTION_PANEL_COMMAND_MOVE => {
+                    if !state.filtered_actions.is_empty() {
+                        state.selected = full_search_selected_index(
+                            state.selected,
+                            lparam as i32,
+                            state.filtered_actions.len(),
+                        );
+                        Win::SendMessageW(state.list, LB_SETCURSEL, state.selected, 0);
+                    }
+                    0
+                }
+                ACTION_PANEL_COMMAND_TOGGLE => ShowWindow(hwnd, SW_HIDE) as LRESULT,
+                _ => 0,
+            }
+        }
+        Win::WM_CLOSE => {
+            ShowWindow(hwnd, SW_HIDE);
+            0
+        }
+        Win::WM_DESTROY => {
+            DeleteObject(state.font);
+            DeleteObject(state.title_font);
+            DeleteObject(state.background);
+            let _ = unsafe { Box::from_raw(state_ptr) };
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
     }
 }
 
@@ -2399,6 +3164,10 @@ unsafe extern "system" fn full_search_edit_window_proc(
                 PostMessageW(parent, Win::WM_COMMAND, make_wparam(0, 10), 0);
                 return 0;
             }
+            VK_K if (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 => {
+                PostMessageW(parent, Win::WM_COMMAND, make_wparam(0, 11), 0);
+                return 0;
+            }
             _ => {}
         }
     }
@@ -2548,7 +3317,19 @@ unsafe extern "system" fn full_search_window_proc(
             }
             0
         }
+        APP_ACTION_PANEL_STATUS => {
+            let payload = lparam as *mut String;
+            if !payload.is_null() {
+                let message = Box::from_raw(payload);
+                set_full_search_status(state, &message);
+            }
+            0
+        }
         Win::WM_DESTROY => {
+            if !state.action_panel.is_null() {
+                DestroyWindow(state.action_panel);
+                state.action_panel = std::ptr::null_mut();
+            }
             DeleteObject(state.font);
             DeleteObject(state.field_brush);
             let _ = Box::from_raw(state_ptr);
@@ -2690,7 +3471,12 @@ fn handle_full_search_command(
     }
     match command {
         1 => open_full_search_selection(state, ShellAction::Open),
-        2 => unsafe { ShowWindow(state.hwnd, SW_HIDE) as LRESULT },
+        2 => unsafe {
+            if !state.action_panel.is_null() {
+                ShowWindow(state.action_panel, SW_HIDE);
+            }
+            ShowWindow(state.hwnd, SW_HIDE) as LRESULT
+        },
         3 => move_full_search_selection(state, lparam as i32),
         4 => open_full_search_selection(state, ShellAction::Reveal),
         5 => {
@@ -2715,6 +3501,10 @@ fn handle_full_search_command(
         }
         10 => {
             unsafe { show_full_search_saved_menu(state) };
+            0
+        }
+        11 => {
+            unsafe { show_action_panel(state) };
             0
         }
         _ => 0,
@@ -9473,5 +10263,53 @@ mod tests {
             indexed_size: None,
             indexed_mtime_ms: None,
         }
+    }
+    #[test]
+    fn action_panel_actions_are_bounded_and_require_evidence_for_copy_match() {
+        let hit = search_test_hit(1, "alpha.txt");
+        assert_eq!(
+            available_action_panel_actions(Some(&hit), None),
+            vec![
+                ActionPanelAction::Open,
+                ActionPanelAction::Reveal,
+                ActionPanelAction::NativeMenu,
+                ActionPanelAction::Terminal,
+                ActionPanelAction::CopyPath,
+                ActionPanelAction::CopyName,
+            ]
+        );
+        assert!(available_action_panel_actions(None, None).is_empty());
+        let evidence = MatchEvidence {
+            snippet: "alpha".to_owned(),
+            ..MatchEvidence::default()
+        };
+        assert_eq!(
+            available_action_panel_actions(Some(&hit), Some(&evidence)).len(),
+            ACTION_PANEL_MAX_ACTIONS
+        );
+    }
+
+    #[test]
+    fn action_panel_filter_supports_chinese_and_case_insensitive_text() {
+        assert!(action_panel_filter_matches("打开", ""));
+        assert!(action_panel_filter_matches("打开", "打"));
+        assert!(action_panel_filter_matches("Copy Path", "copy"));
+        assert!(!action_panel_filter_matches("打开", "关闭"));
+    }
+
+    #[test]
+    fn action_panel_inputs_and_clipboard_are_bounded() {
+        let max_filter = "f".repeat(ACTION_PANEL_FILTER_MAX_CHARS);
+        let oversized_filter = format!("{max_filter}x");
+        assert_eq!(bounded_action_panel_filter(oversized_filter), max_filter);
+        let max_clipboard = "c".repeat(ACTION_PANEL_CLIPBOARD_MAX_CHARS);
+        assert_eq!(
+            bounded_action_panel_clipboard(format!("{max_clipboard}x")),
+            max_clipboard
+        );
+        assert_eq!(
+            action_panel_clipboard_bytes(&max_clipboard),
+            Some(ACTION_PANEL_CLIPBOARD_MAX_CHARS.checked_mul(2).unwrap() + 2)
+        );
     }
 }
