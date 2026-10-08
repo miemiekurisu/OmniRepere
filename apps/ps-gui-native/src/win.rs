@@ -1,11 +1,18 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
+mod settings;
 mod shell;
 
+use settings::{
+    AppearanceMode, DUPLICATE_HOVER_OPTIONS_MS, DefaultOpenAction, GuiSettings, HotkeySpec,
+    LauncherQueryBehavior, TerminalPreference, UiDensity, current_hotkey_modifiers,
+    default_gui_settings, gui_settings_path, hotkey_capture_label, hotkey_from_captured_key,
+    load_gui_settings, save_gui_settings, set_login_startup,
+};
 use shell::{
-    bounded_terminal_command, custom_terminal_launch, display_shell_action, native_context_menu,
-    normalize_terminal_command, open_terminal_here, reveal_in_explorer, shell_batch_outcome,
-    shell_batch_status, shell_open, wide_path,
+    custom_terminal_launch, display_shell_action, native_context_menu, normalize_terminal_command,
+    open_terminal_here, reveal_in_explorer, shell_batch_outcome, shell_batch_status, shell_open,
+    wide_path,
 };
 
 use std::cell::Cell;
@@ -25,8 +32,8 @@ use ps_ipc::{
 };
 
 use windows_sys::Win32::Foundation::{
-    COLORREF, ERROR_FILE_NOT_FOUND, FILETIME, GlobalFree, HMODULE, HWND, LPARAM, LRESULT, POINT,
-    RECT, SIZE, SYSTEMTIME, WPARAM,
+    COLORREF, FILETIME, GlobalFree, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, SYSTEMTIME,
+    WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
@@ -56,8 +63,7 @@ use windows_sys::Win32::System::DataExchange::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
 };
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::System::SystemServices::SS_LEFT;
@@ -80,10 +86,9 @@ use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetKeyState, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, RegisterHotKey,
-    ReleaseCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey,
-    VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F2, VK_K, VK_LEFT, VK_LWIN, VK_MENU, VK_RETURN, VK_RIGHT,
-    VK_RWIN, VK_SHIFT, VK_SPACE, VK_UP,
+    EnableWindow, GetKeyState, RegisterHotKey, ReleaseCapture, SetFocus, TME_LEAVE,
+    TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F2,
+    VK_K, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{
     BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, FOLDERID_Desktop, FOLDERID_Documents,
@@ -237,7 +242,6 @@ const SETTINGS_ROOT_BROWSE: i32 = 208;
 const SETTINGS_ROOT_ADD: i32 = 209;
 const SETTINGS_EXCLUDE_ADD: i32 = 210;
 const SETTINGS_EXCLUDE_REMOVE: i32 = 211;
-const VK_2: u16 = 0x32;
 const VK_T: u16 = 0x54;
 const VK_B: u16 = 0x42;
 const VK_W: u16 = 0x57;
@@ -271,7 +275,6 @@ const SETTINGS_DIAGNOSTICS_EXPORT: i32 = 237;
 const SETTINGS_TERMINAL_EDIT: i32 = 238;
 const SETTINGS_TERMINAL_TEST: i32 = 239;
 const INDEX_MODES: [IndexMode; 3] = [IndexMode::Auto, IndexMode::Quiet, IndexMode::Fast];
-const HOTKEY_SPEC_MAX_CHARS: usize = 64;
 const APP_HOTKEY_APPLIED: u32 = Win::WM_APP + 14;
 const APP_DUPLICATE_HOVER_APPLIED: u32 = Win::WM_APP + 15;
 const APP_TERMINAL_PREFERENCE_APPLIED: u32 = Win::WM_APP + 19;
@@ -282,8 +285,6 @@ const APP_QUERY_BEHAVIOR_APPLIED: u32 = Win::WM_APP + 20;
 const APP_DEFAULT_OPEN_APPLIED: u32 = Win::WM_APP + 21;
 const APP_APPEARANCE_APPLIED: u32 = Win::WM_APP + 22;
 const APP_TERMINAL_COMMAND_APPLIED: u32 = Win::WM_APP + 29;
-const DEFAULT_DUPLICATE_HOVER_MS: u32 = 1000;
-const DUPLICATE_HOVER_OPTIONS_MS: [u32; 5] = [0, 500, 1000, 1500, 2000];
 const DUPLICATE_HOVER_LABELS: [&str; 5] = ["关闭", "0.5 秒", "1.0 秒", "1.5 秒", "2.0 秒"];
 const WELCOME_ROOTS_LIST: i32 = 300;
 const WELCOME_START: i32 = 301;
@@ -352,197 +353,6 @@ const _: () = {
     assert!(FONT_BODY_DP > FONT_SMALL_DP);
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct HotkeySpec {
-    vk: u16,
-    modifiers: u32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TerminalPreference {
-    SystemDefault,
-    WindowsTerminal,
-    Custom,
-}
-
-impl TerminalPreference {
-    const ALL: [TerminalPreference; 3] = [
-        TerminalPreference::SystemDefault,
-        TerminalPreference::WindowsTerminal,
-        TerminalPreference::Custom,
-    ];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::SystemDefault => "系统默认",
-            Self::WindowsTerminal => "Windows Terminal",
-            Self::Custom => "自定义命令",
-        }
-    }
-
-    fn key(self) -> &'static str {
-        match self {
-            Self::SystemDefault => "system_default",
-            Self::WindowsTerminal => "windows_terminal",
-            Self::Custom => "custom",
-        }
-    }
-
-    fn parse(value: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|preference| preference.key() == value)
-    }
-
-    fn index(self) -> usize {
-        Self::ALL
-            .iter()
-            .position(|preference| *preference == self)
-            .unwrap_or(0)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-enum LauncherQueryBehavior {
-    #[default]
-    SelectAll,
-    Clear,
-}
-
-impl LauncherQueryBehavior {
-    const ALL: [LauncherQueryBehavior; 2] = [
-        LauncherQueryBehavior::SelectAll,
-        LauncherQueryBehavior::Clear,
-    ];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::SelectAll => "全选上次查询",
-            Self::Clear => "自动清空",
-        }
-    }
-
-    fn key(self) -> &'static str {
-        match self {
-            Self::SelectAll => "select_all",
-            Self::Clear => "clear",
-        }
-    }
-
-    fn parse(value: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|item| item.key() == value)
-    }
-
-    fn index(self) -> usize {
-        Self::ALL.iter().position(|item| *item == self).unwrap_or(0)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-enum DefaultOpenAction {
-    #[default]
-    Open,
-    Reveal,
-}
-
-impl DefaultOpenAction {
-    const ALL: [DefaultOpenAction; 2] = [DefaultOpenAction::Open, DefaultOpenAction::Reveal];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Open => "打开文件",
-            Self::Reveal => "在文件管理器中显示",
-        }
-    }
-
-    fn key(self) -> &'static str {
-        match self {
-            Self::Open => "open",
-            Self::Reveal => "reveal",
-        }
-    }
-
-    fn parse(value: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|item| item.key() == value)
-    }
-
-    fn index(self) -> usize {
-        Self::ALL.iter().position(|item| *item == self).unwrap_or(0)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct GuiSettings {
-    hotkey: HotkeySpec,
-    duplicate_hover_ms: u32,
-    appearance: AppearanceMode,
-    density: UiDensity,
-    reduced_motion: bool,
-    fuzzy: bool,
-    semantic: bool,
-    terminal: TerminalPreference,
-    terminal_command: String,
-    startup: bool,
-    query_behavior: LauncherQueryBehavior,
-    default_open: DefaultOpenAction,
-}
-
-impl HotkeySpec {
-    fn display(self) -> String {
-        let mut text = String::new();
-        if self.modifiers & MOD_CONTROL != 0 {
-            text.push_str("ctrl+");
-        }
-        if self.modifiers & MOD_ALT != 0 {
-            text.push_str("alt+");
-        }
-        if self.modifiers & MOD_SHIFT != 0 {
-            text.push_str("shift+");
-        }
-        if self.modifiers & MOD_WIN != 0 {
-            text.push_str("win+");
-        }
-        text.push_str(&hotkey_display_name(self.vk));
-        text
-    }
-}
-
-fn hotkey_capture_label(capturing: bool, hotkey: Option<&HotkeySpec>) -> String {
-    if capturing {
-        return "请按下完整组合（Esc 取消）".to_owned();
-    }
-    hotkey.map(|hotkey| hotkey.display()).unwrap_or_default()
-}
-
-fn hotkey_from_captured_key(vk: u16, modifiers: u32) -> Result<HotkeySpec, &'static str> {
-    if modifiers == 0 {
-        return Err("快捷键必须包含 Ctrl、Alt、Shift 或 Win");
-    }
-    let is_modifier = matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C);
-    let is_supported = matches!(vk, 0x08..=0x09 | 0x0D | 0x20..=0x28 | 0x2E | 0x30..=0x39 | 0x41..=0x5A | 0x70..=0x87);
-    if is_modifier || !is_supported {
-        return Err("快捷键主键无效");
-    }
-    Ok(HotkeySpec { vk, modifiers })
-}
-
-fn current_hotkey_modifiers() -> u32 {
-    let mut modifiers = 0_u32;
-    if unsafe { GetKeyState(VK_CONTROL as i32) } < 0 {
-        modifiers |= MOD_CONTROL;
-    }
-    if unsafe { GetKeyState(VK_MENU as i32) } < 0 {
-        modifiers |= MOD_ALT;
-    }
-    if unsafe { GetKeyState(VK_SHIFT as i32) } < 0 {
-        modifiers |= MOD_SHIFT;
-    }
-    if unsafe { GetKeyState(VK_LWIN as i32) } < 0 || unsafe { GetKeyState(VK_RWIN as i32) } < 0 {
-        modifiers |= MOD_WIN;
-    }
-    modifiers
-}
-
 const COLOR_BACKGROUND: COLORREF = 0x00F7F7F7;
 const COLOR_FIELD: COLORREF = 0x00FFFFFF;
 const COLOR_TEXT: COLORREF = 0x001F1F1F;
@@ -596,73 +406,6 @@ const COLOR_ROW_HOVER: COLORREF = 0x00F2F2F2;
 const COLOR_SOFT_FILL: COLORREF = 0x00ECECEC;
 const COLOR_SEPARATOR: COLORREF = 0x00E4E4E4;
 const COLOR_FIELD_BORDER: COLORREF = 0x00D8D8D8;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AppearanceMode {
-    System,
-    Light,
-    Dark,
-}
-
-impl AppearanceMode {
-    const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::System => "跟随系统",
-            Self::Light => "浅色",
-            Self::Dark => "深色",
-        }
-    }
-
-    fn key(self) -> &'static str {
-        match self {
-            Self::System => "system",
-            Self::Light => "light",
-            Self::Dark => "dark",
-        }
-    }
-
-    fn parse(value: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|item| item.key() == value)
-    }
-
-    fn index(self) -> usize {
-        Self::ALL.iter().position(|item| *item == self).unwrap_or(0)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum UiDensity {
-    Standard,
-    Compact,
-}
-
-impl UiDensity {
-    const ALL: [Self; 2] = [Self::Standard, Self::Compact];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Standard => "标准",
-            Self::Compact => "紧凑",
-        }
-    }
-
-    fn key(self) -> &'static str {
-        match self {
-            Self::Standard => "standard",
-            Self::Compact => "compact",
-        }
-    }
-
-    fn parse(value: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|item| item.key() == value)
-    }
-
-    fn index(self) -> usize {
-        Self::ALL.iter().position(|item| *item == self).unwrap_or(0)
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Palette {
@@ -2219,267 +1962,6 @@ fn apply_hotkey(hwnd: HWND, next: HotkeySpec, current: HotkeySpec) -> bool {
     }
     register_hotkey(hwnd, current);
     false
-}
-
-fn parse_hotkey(raw: &str) -> Result<HotkeySpec, &'static str> {
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return Err("快捷键不能为空");
-    }
-    if raw.chars().count() > HOTKEY_SPEC_MAX_CHARS {
-        return Err("快捷键过长");
-    }
-    let parts: Vec<&str> = raw.split('+').map(str::trim).collect();
-    if parts.iter().any(|part| part.is_empty()) {
-        return Err("快捷键格式无效");
-    }
-    let (modifier_parts, key_part) = parts.split_at(parts.len() - 1);
-    let mut modifiers = 0_u32;
-    for part in modifier_parts {
-        let bit = match part.to_ascii_lowercase().as_str() {
-            "ctrl" | "control" => MOD_CONTROL,
-            "alt" => MOD_ALT,
-            "shift" => MOD_SHIFT,
-            "win" => MOD_WIN,
-            _ => return Err("快捷键修饰键无效"),
-        };
-        if modifiers & bit != 0 {
-            return Err("快捷键修饰键重复");
-        }
-        modifiers |= bit;
-    }
-    if modifiers == 0 {
-        return Err("快捷键必须包含 Ctrl、Alt、Shift 或 Win");
-    }
-    let vk = hotkey_virtual_key(&key_part[0].to_ascii_lowercase()).ok_or("快捷键主键无效")?;
-    Ok(HotkeySpec { vk, modifiers })
-}
-
-fn hotkey_virtual_key(name: &str) -> Option<u16> {
-    let mapped = match name {
-        "space" => 0x20,
-        "backspace" => 0x08,
-        "tab" => 0x09,
-        "enter" => 0x0D,
-        "pageup" => 0x21,
-        "pagedown" => 0x22,
-        "end" => 0x23,
-        "home" => 0x24,
-        "left" => 0x25,
-        "up" => 0x26,
-        "right" => 0x27,
-        "down" => 0x28,
-        "delete" => 0x2E,
-        _ => {
-            let bytes = name.as_bytes();
-            if bytes.len() == 1 {
-                let byte = bytes[0].to_ascii_uppercase();
-                if byte.is_ascii_alphanumeric() {
-                    u16::from(byte)
-                } else {
-                    return None;
-                }
-            } else if name.len() >= 2
-                && name.starts_with('f')
-                && name[1..]
-                    .parse::<u8>()
-                    .is_ok_and(|number| (1..=24).contains(&number))
-            {
-                0x70 + u16::from(name[1..].parse::<u8>().unwrap_or(0) - 1)
-            } else {
-                return None;
-            }
-        }
-    };
-    Some(mapped)
-}
-
-fn hotkey_display_name(vk: u16) -> String {
-    match vk {
-        0x08 => "backspace".to_owned(),
-        0x09 => "tab".to_owned(),
-        0x0D => "enter".to_owned(),
-        0x20 => "space".to_owned(),
-        0x21 => "pageup".to_owned(),
-        0x22 => "pagedown".to_owned(),
-        0x23 => "end".to_owned(),
-        0x24 => "home".to_owned(),
-        0x25..=0x28 => [
-            "left", "up", "right", "down", "left", "up", "right", "down", "left", "up", "right",
-            "down", "left", "up", "right", "down",
-        ][(vk - 0x25) as usize]
-            .to_owned(),
-        0x2E => "delete".to_owned(),
-        0x30..=0x39 => char::from_u32(u32::from(vk)).unwrap_or('?').to_string(),
-        0x41..=0x5A => char::from_u32(u32::from(vk))
-            .unwrap_or('?')
-            .to_string()
-            .to_lowercase(),
-        0x70..=0x87 => format!("f{}", vk - 0x70 + 1),
-        _ => format!("0x{vk:02X}"),
-    }
-}
-
-fn gui_settings_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("gui.toml")
-}
-
-fn default_gui_settings() -> GuiSettings {
-    GuiSettings {
-        hotkey: parse_hotkey("alt+2").unwrap_or(HotkeySpec {
-            vk: VK_2,
-            modifiers: MOD_ALT,
-        }),
-        duplicate_hover_ms: DEFAULT_DUPLICATE_HOVER_MS,
-        appearance: AppearanceMode::System,
-        density: UiDensity::Standard,
-        reduced_motion: false,
-        fuzzy: true,
-        semantic: true,
-        terminal: TerminalPreference::SystemDefault,
-        terminal_command: String::new(),
-        startup: false,
-        query_behavior: LauncherQueryBehavior::default(),
-        default_open: DefaultOpenAction::default(),
-    }
-}
-
-fn load_gui_settings(path: &Path) -> GuiSettings {
-    let default = default_gui_settings();
-    let table = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| toml::from_str::<toml::Table>(&raw).ok())
-        .unwrap_or_default();
-    let hotkey = table
-        .get("hotkey")
-        .and_then(toml::Value::as_str)
-        .and_then(|value| parse_hotkey(value).ok())
-        .unwrap_or(default.hotkey);
-    let duplicate_hover_ms = table
-        .get("duplicate_hover_ms")
-        .and_then(toml::Value::as_integer)
-        .and_then(|value| u32::try_from(value).ok())
-        .filter(|value| DUPLICATE_HOVER_OPTIONS_MS.contains(value))
-        .unwrap_or(default.duplicate_hover_ms);
-    let appearance = table
-        .get("appearance")
-        .and_then(toml::Value::as_str)
-        .and_then(AppearanceMode::parse)
-        .unwrap_or(default.appearance);
-    let density = table
-        .get("density")
-        .and_then(toml::Value::as_str)
-        .and_then(UiDensity::parse)
-        .unwrap_or(default.density);
-    let reduced_motion = table
-        .get("reduced_motion")
-        .and_then(toml::Value::as_bool)
-        .unwrap_or(default.reduced_motion);
-    let fuzzy = table
-        .get("fuzzy")
-        .and_then(toml::Value::as_bool)
-        .unwrap_or(default.fuzzy);
-    let semantic = table
-        .get("semantic")
-        .and_then(toml::Value::as_bool)
-        .unwrap_or(default.semantic);
-    let terminal = table
-        .get("terminal")
-        .and_then(toml::Value::as_str)
-        .and_then(TerminalPreference::parse)
-        .unwrap_or(default.terminal);
-    let terminal_command = table
-        .get("terminal_command")
-        .and_then(toml::Value::as_str)
-        .map(bounded_terminal_command)
-        .unwrap_or(default.terminal_command.clone());
-    let startup = table
-        .get("startup")
-        .and_then(toml::Value::as_bool)
-        .unwrap_or(default.startup);
-    let query_behavior = table
-        .get("query_behavior")
-        .and_then(toml::Value::as_str)
-        .and_then(LauncherQueryBehavior::parse)
-        .unwrap_or(default.query_behavior);
-    let default_open = table
-        .get("default_open")
-        .and_then(toml::Value::as_str)
-        .and_then(DefaultOpenAction::parse)
-        .unwrap_or(default.default_open);
-    GuiSettings {
-        hotkey,
-        duplicate_hover_ms,
-        appearance,
-        density,
-        reduced_motion,
-        fuzzy,
-        semantic,
-        terminal,
-        terminal_command,
-        startup,
-        query_behavior,
-        default_open,
-    }
-}
-
-fn save_gui_settings(path: &Path, settings: &GuiSettings) -> Result<(), &'static str> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|_| "无法创建设置目录")?;
-    }
-    let mut table = toml::Table::new();
-    table.insert(
-        "hotkey".to_owned(),
-        toml::Value::String(settings.hotkey.display()),
-    );
-    table.insert(
-        "duplicate_hover_ms".to_owned(),
-        toml::Value::Integer(i64::from(settings.duplicate_hover_ms)),
-    );
-    table.insert(
-        "appearance".to_owned(),
-        toml::Value::String(settings.appearance.key().to_owned()),
-    );
-    table.insert(
-        "density".to_owned(),
-        toml::Value::String(settings.density.key().to_owned()),
-    );
-    table.insert(
-        "reduced_motion".to_owned(),
-        toml::Value::Boolean(settings.reduced_motion),
-    );
-    table.insert("fuzzy".to_owned(), toml::Value::Boolean(settings.fuzzy));
-    table.insert(
-        "semantic".to_owned(),
-        toml::Value::Boolean(settings.semantic),
-    );
-    table.insert(
-        "terminal".to_owned(),
-        toml::Value::String(settings.terminal.key().to_owned()),
-    );
-    table.insert(
-        "terminal_command".to_owned(),
-        toml::Value::String(settings.terminal_command.clone()),
-    );
-    table.insert("startup".to_owned(), toml::Value::Boolean(settings.startup));
-    table.insert(
-        "query_behavior".to_owned(),
-        toml::Value::String(settings.query_behavior.key().to_owned()),
-    );
-    table.insert(
-        "default_open".to_owned(),
-        toml::Value::String(settings.default_open.key().to_owned()),
-    );
-    let raw = toml::to_string(&table).map_err(|_| "无法序列化设置")?;
-    let temporary = path.with_extension("toml.tmp");
-    {
-        let mut file = std::fs::File::create(&temporary).map_err(|_| "无法写入设置")?;
-        file.write_all(raw.as_bytes())
-            .and_then(|()| file.sync_all())
-            .map_err(|_| "无法写入设置")?;
-    }
-    std::fs::rename(&temporary, path).map_err(|_| "无法提交设置")?;
-    Ok(())
 }
 
 fn full_search_saves_path(data_dir: &Path) -> PathBuf {
@@ -12426,63 +11908,6 @@ unsafe fn apply_terminal_command(state: &mut SettingsState, launch_test: bool) {
     }
 }
 
-fn startup_command(program: &Path) -> Result<String, &'static str> {
-    if !program.is_absolute() {
-        return Err("启动程序路径必须是绝对路径");
-    }
-    let text = program.as_os_str().to_string_lossy();
-    if text.contains('\0') || text.chars().count() > ps_ipc::messages::MAX_PATH_LEN {
-        return Err("启动程序路径无效或过长");
-    }
-    Ok(format!("\"{text}\""))
-}
-
-fn set_login_startup(enabled: bool) -> Result<(), &'static str> {
-    let program = std::env::current_exe().map_err(|_| "无法获取启动程序路径")?;
-    let subkey = wide_utf16("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-    let value_name = wide_utf16("OmniReperePersonalSearch");
-    let mut key: HKEY = std::ptr::null_mut();
-    let status = unsafe {
-        RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            subkey.as_ptr(),
-            0,
-            std::ptr::null(),
-            REG_OPTION_NON_VOLATILE,
-            KEY_SET_VALUE,
-            std::ptr::null(),
-            &mut key,
-            std::ptr::null_mut(),
-        )
-    };
-    if status != 0 || key.is_null() {
-        return Err("无法更新开机启动");
-    }
-    let result = if enabled {
-        let command = startup_command(&program)?;
-        let mut data: Vec<u8> = command
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .flat_map(u16::to_le_bytes)
-            .collect();
-        let size = u32::try_from(data.len()).map_err(|_| "启动命令过长")?;
-        unsafe { RegSetValueExW(key, value_name.as_ptr(), 0, REG_SZ, data.as_mut_ptr(), size) }
-    } else {
-        let status = unsafe { RegDeleteValueW(key, value_name.as_ptr()) };
-        if status == ERROR_FILE_NOT_FOUND {
-            0
-        } else {
-            status
-        }
-    };
-    unsafe { RegCloseKey(key) };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err("无法更新开机启动")
-    }
-}
-
 unsafe fn set_hotkey_display(state: &SettingsState, value: String) {
     let text = wide_utf16(&value);
     unsafe { Win::SetWindowTextW(state.hotkey_value, text.as_ptr()) };
@@ -16791,137 +16216,6 @@ mod tests {
     }
 
     #[test]
-    fn hotkey_parser_rejects_invalid_specs() {
-        for raw in ["", "   ", "2", "alt+", "alt++2", "alt+menu+2", "alt+nokey"] {
-            assert!(parse_hotkey(raw).is_err(), "{raw} should be invalid");
-        }
-        assert!(parse_hotkey(&format!("alt+{}", "a".repeat(65))).is_err());
-    }
-
-    #[test]
-    fn hotkey_parser_accepts_supported_specs() {
-        assert_eq!(
-            parse_hotkey(" alt + 2 ").unwrap(),
-            HotkeySpec {
-                vk: 0x32,
-                modifiers: MOD_ALT
-            }
-        );
-        assert_eq!(
-            parse_hotkey("ctrl+alt+f24").unwrap(),
-            HotkeySpec {
-                vk: 0x87,
-                modifiers: MOD_CONTROL | MOD_ALT
-            }
-        );
-        assert_eq!(
-            parse_hotkey("win+left").unwrap(),
-            HotkeySpec {
-                vk: 0x25,
-                modifiers: MOD_WIN
-            }
-        );
-    }
-
-    #[test]
-    fn hotkey_display_round_trips() {
-        for raw in ["alt+2", "ctrl+alt+f24", "win+left", "shift+enter"] {
-            let spec = parse_hotkey(raw).unwrap();
-            assert_eq!(parse_hotkey(&spec.display()).unwrap(), spec);
-        }
-    }
-
-    #[test]
-    fn hotkey_capture_label_shows_capture_and_current_values() {
-        let hotkey = parse_hotkey("ctrl+alt+f2").unwrap();
-        assert_eq!(
-            hotkey_capture_label(true, Some(&hotkey)),
-            "请按下完整组合（Esc 取消）"
-        );
-        assert_eq!(hotkey_capture_label(false, Some(&hotkey)), hotkey.display());
-        assert_eq!(hotkey_capture_label(false, None), "");
-    }
-
-    #[test]
-    fn hotkey_capture_accepts_only_modified_supported_keys() {
-        let modifiers = MOD_CONTROL | MOD_ALT;
-        assert_eq!(
-            hotkey_from_captured_key(0x70, modifiers).unwrap(),
-            parse_hotkey("ctrl+alt+f1").unwrap()
-        );
-        assert_eq!(
-            hotkey_from_captured_key(0x20, MOD_WIN).unwrap(),
-            parse_hotkey("win+space").unwrap()
-        );
-        assert!(hotkey_from_captured_key(0x20, 0).is_err());
-        assert!(hotkey_from_captured_key(VK_CONTROL, modifiers).is_err());
-        assert!(hotkey_from_captured_key(0x5B, MOD_WIN).is_err());
-        assert!(hotkey_from_captured_key(0x88, modifiers).is_err());
-    }
-
-    #[test]
-    fn gui_settings_round_trip_to_repo_tmp() {
-        let run_id = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let directory =
-            PathBuf::from("_tmp/tests/ps-gui-native").join(format!("gui-settings-{run_id}"));
-        let path = directory.join("gui.toml");
-        let settings = GuiSettings {
-            hotkey: parse_hotkey("ctrl+alt+f2").unwrap(),
-            duplicate_hover_ms: 1500,
-            terminal: TerminalPreference::WindowsTerminal,
-            terminal_command: String::new(),
-            fuzzy: false,
-            semantic: true,
-            startup: true,
-            query_behavior: LauncherQueryBehavior::Clear,
-            default_open: DefaultOpenAction::Reveal,
-            appearance: AppearanceMode::System,
-            density: UiDensity::Standard,
-            reduced_motion: false,
-        };
-        save_gui_settings(&path, &settings).unwrap();
-        assert_eq!(load_gui_settings(&path), settings);
-    }
-
-    #[test]
-    fn gui_settings_reject_invalid_values() {
-        let run_id = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let path = PathBuf::from("_tmp/tests/ps-gui-native")
-            .join(format!("gui-settings-invalid-{run_id}"))
-            .join("gui.toml");
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).unwrap();
-        }
-        std::fs::write(
-            &path,
-            "hotkey = \"bad\"\nduplicate_hover_ms = 1200\nterminal = \"bad\"\nfuzzy = 1\nsemantic = \"bad\"\nstartup = 1\nquery_behavior = \"bad\"\ndefault_open = 2\n",
-        )
-        .unwrap();
-        assert_eq!(load_gui_settings(&path), default_gui_settings());
-    }
-
-    #[test]
-    fn appearance_settings_round_trip_and_fallback() {
-        assert_eq!(AppearanceMode::parse("dark"), Some(AppearanceMode::Dark));
-        assert_eq!(AppearanceMode::parse("bad"), None);
-        assert_eq!(UiDensity::parse("compact"), Some(UiDensity::Compact));
-        assert_eq!(UiDensity::parse("bad"), None);
-        assert_eq!(
-            Palette::resolve(AppearanceMode::System, false),
-            LIGHT_PALETTE
-        );
-        assert_eq!(Palette::resolve(AppearanceMode::System, true), DARK_PALETTE);
-        assert_eq!(Palette::resolve(AppearanceMode::Dark, false), DARK_PALETTE);
-        assert_eq!(Palette::resolve(AppearanceMode::Light, true), LIGHT_PALETTE);
-    }
-
-    #[test]
     fn compact_density_reduces_vertical_metrics() {
         let standard = Metrics::for_dpi_density(96, UiDensity::Standard);
         let compact = Metrics::for_dpi_density(96, UiDensity::Compact);
@@ -16929,51 +16223,6 @@ mod tests {
         assert!(compact.row_height < standard.row_height);
         assert!(compact.footer_height < standard.footer_height);
         assert!(compact.status_height < standard.status_height);
-    }
-
-    #[test]
-    fn terminal_preference_round_trip_and_fallback() {
-        assert_eq!(
-            TerminalPreference::parse("system_default"),
-            Some(TerminalPreference::SystemDefault)
-        );
-        assert_eq!(
-            TerminalPreference::parse("windows_terminal"),
-            Some(TerminalPreference::WindowsTerminal)
-        );
-        assert_eq!(TerminalPreference::parse("invalid"), None);
-        assert_eq!(TerminalPreference::SystemDefault.index(), 0);
-        assert_eq!(TerminalPreference::WindowsTerminal.index(), 1);
-        assert_eq!(TerminalPreference::Custom.index(), 2);
-        assert_eq!(
-            TerminalPreference::parse("custom"),
-            Some(TerminalPreference::Custom)
-        );
-    }
-
-    #[test]
-    fn general_preferences_round_trip_and_apply() {
-        for preference in LauncherQueryBehavior::ALL {
-            assert_eq!(
-                LauncherQueryBehavior::parse(preference.key()),
-                Some(preference)
-            );
-        }
-        for preference in DefaultOpenAction::ALL {
-            assert_eq!(DefaultOpenAction::parse(preference.key()), Some(preference));
-        }
-        assert_eq!(LauncherQueryBehavior::parse("invalid"), None);
-        assert_eq!(DefaultOpenAction::parse("invalid"), None);
-        assert_eq!(LauncherQueryBehavior::SelectAll.index(), 0);
-        assert_eq!(LauncherQueryBehavior::Clear.index(), 1);
-        assert_eq!(DefaultOpenAction::Open.index(), 0);
-        assert_eq!(DefaultOpenAction::Reveal.index(), 1);
-        assert_eq!(
-            startup_command(Path::new("C:\\Program Files\\ps.exe")).unwrap(),
-            "\"C:\\Program Files\\ps.exe\""
-        );
-        assert!(startup_command(Path::new("relative/ps.exe")).is_err());
-        assert!(startup_command(Path::new("ps\0.exe")).is_err());
     }
 
     #[test]
