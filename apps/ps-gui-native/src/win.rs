@@ -123,6 +123,7 @@ const FULL_SEARCH_KIND_ID: isize = 403;
 const FULL_SEARCH_SORT_ID: isize = 404;
 const FULL_SEARCH_TAB_ID: isize = 405;
 const FULL_SEARCH_TIME_ID: isize = 406;
+const FULL_SEARCH_SIZE_ID: isize = 407;
 const ACTION_PANEL_TITLE_ID: isize = 500;
 const ACTION_PANEL_EDIT_ID: isize = 501;
 const ACTION_PANEL_LIST_ID: isize = 502;
@@ -218,6 +219,8 @@ const FULL_SEARCH_SAVED_NAME_MAX_CHARS: usize = 64;
 const FULL_SEARCH_SAVED_FILE_MAX_BYTES: u64 = 128 * 1024;
 const FULL_SEARCH_KIND_LABELS: [&str; 6] = ["全部类型", "文件", "笔记", "书签", "集合", "日程"];
 const FULL_SEARCH_TIME_LABELS: [&str; 5] = ["全部时间", "今天", "本周", "本月", "今年"];
+const FULL_SEARCH_SIZE_LABELS: [&str; 5] =
+    ["全部大小", "<1 MB", "1–100 MB", "100 MB–1 GB", ">1 GB"];
 const FULL_SEARCH_KIND_VALUES: [Option<&str>; 6] = [
     None,
     Some("file"),
@@ -1110,6 +1113,7 @@ struct FullSearchState {
     status: HWND,
     kind_combo: HWND,
     time_combo: HWND,
+    size_combo: HWND,
     sort_combo: HWND,
     tab: HWND,
     query: String,
@@ -1124,6 +1128,7 @@ struct FullSearchState {
     field_brush: HBRUSH,
     kind_filter: Option<&'static str>,
     time_filter: FullSearchTimeRange,
+    size_filter: FullSearchSizeRange,
     sort: FullSearchSort,
     relevance_order: Vec<usize>,
     sessions: Vec<FullSearchSession>,
@@ -1145,6 +1150,7 @@ struct FullSearchSession {
     status_text: String,
     kind_filter: Option<&'static str>,
     time_filter: FullSearchTimeRange,
+    size_filter: FullSearchSizeRange,
     sort: FullSearchSort,
     relevance_order: Vec<usize>,
 }
@@ -1173,6 +1179,7 @@ struct SavedSearch {
     query: String,
     kind_filter: String,
     time_filter: String,
+    size_filter: String,
     sort: FullSearchSort,
 }
 
@@ -1206,6 +1213,39 @@ impl FullSearchTimeRange {
         Self::ThisWeek,
         Self::ThisMonth,
         Self::ThisYear,
+    ];
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FullSearchSizeRange {
+    All,
+    Under1MiB,
+    OneTo100MiB,
+    HundredMiBToOneGiB,
+    Over1GiB,
+}
+
+impl FullSearchSizeRange {
+    fn key(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Under1MiB => "under-1m",
+            Self::OneTo100MiB => "1m-100m",
+            Self::HundredMiBToOneGiB => "100m-1g",
+            Self::Over1GiB => "over-1g",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|item| item.key() == value)
+    }
+
+    const ALL: [Self; 5] = [
+        Self::All,
+        Self::Under1MiB,
+        Self::OneTo100MiB,
+        Self::HundredMiBToOneGiB,
+        Self::Over1GiB,
     ];
 }
 
@@ -1796,6 +1836,11 @@ fn parse_saved_searches(raw: &str) -> Vec<SavedSearch> {
                         .and_then(toml::Value::as_str)
                         .and_then(FullSearchTimeRange::parse)
                         .unwrap_or(FullSearchTimeRange::All);
+                    let size_filter = item
+                        .get("size_filter")
+                        .and_then(toml::Value::as_str)
+                        .and_then(FullSearchSizeRange::parse)
+                        .unwrap_or(FullSearchSizeRange::All);
                     let sort = item
                         .get("sort")
                         .and_then(toml::Value::as_str)
@@ -1812,6 +1857,7 @@ fn parse_saved_searches(raw: &str) -> Vec<SavedSearch> {
                         ),
                         kind_filter: kind_filter.to_owned(),
                         time_filter: time_filter.key().to_owned(),
+                        size_filter: size_filter.key().to_owned(),
                         sort,
                     })
                 })
@@ -1850,6 +1896,10 @@ fn save_saved_searches(path: &Path, saved: &[SavedSearch]) -> Result<(), &'stati
             table.insert(
                 "time_filter".to_owned(),
                 toml::Value::String(item.time_filter.clone()),
+            );
+            table.insert(
+                "size_filter".to_owned(),
+                toml::Value::String(item.size_filter.clone()),
             );
             table.insert(
                 "sort".to_owned(),
@@ -2187,6 +2237,14 @@ unsafe fn create_full_search_window(
         FULL_SEARCH_WIDTH_DP - 176,
         dpi,
     );
+    let size_combo = create_full_search_combo(
+        module,
+        hwnd,
+        font,
+        FULL_SEARCH_SIZE_ID,
+        FULL_SEARCH_WIDTH_DP - 506,
+        dpi,
+    );
     let tab = CreateWindowExW(
         0,
         WC_TABCONTROL,
@@ -2194,14 +2252,19 @@ unsafe fn create_full_search_window(
         Win::WS_CHILD | Win::WS_VISIBLE | Win::WS_CLIPSIBLINGS,
         scaled(196, dpi),
         scaled(16, dpi),
-        scaled(FULL_SEARCH_WIDTH_DP - 516, dpi),
+        scaled(FULL_SEARCH_WIDTH_DP - 702, dpi),
         scaled(30, dpi),
         hwnd,
         FULL_SEARCH_TAB_ID as *mut _,
         module,
         std::ptr::null(),
     );
-    if kind_combo.is_null() || time_combo.is_null() || sort_combo.is_null() || tab.is_null() {
+    if kind_combo.is_null()
+        || time_combo.is_null()
+        || size_combo.is_null()
+        || sort_combo.is_null()
+        || tab.is_null()
+    {
         DeleteObject(font);
         DestroyWindow(hwnd);
         return std::ptr::null_mut();
@@ -2209,6 +2272,7 @@ unsafe fn create_full_search_window(
     populate_full_search_combo(kind_combo, &FULL_SEARCH_KIND_LABELS);
     populate_full_search_combo(time_combo, &FULL_SEARCH_TIME_LABELS);
     populate_full_search_combo(sort_combo, &FULL_SEARCH_SORT_LABELS);
+    populate_full_search_combo(size_combo, &FULL_SEARCH_SIZE_LABELS);
     Win::SendMessageW(tab, Win::WM_SETFONT, font as WPARAM, 1);
     let mut state = Box::new(FullSearchState {
         hwnd,
@@ -2218,6 +2282,7 @@ unsafe fn create_full_search_window(
         status,
         kind_combo,
         time_combo,
+        size_combo,
         sort_combo,
         tab,
         query: String::new(),
@@ -2239,6 +2304,7 @@ unsafe fn create_full_search_window(
         ),
         kind_filter: None,
         time_filter: FullSearchTimeRange::All,
+        size_filter: FullSearchSizeRange::All,
         sort: FullSearchSort::Relevance,
         relevance_order: Vec::new(),
         sessions: Vec::new(),
@@ -3037,6 +3103,7 @@ fn full_search_session_from_state(state: &FullSearchState) -> FullSearchSession 
         status_text: state.status_text.clone(),
         kind_filter: state.kind_filter,
         time_filter: state.time_filter,
+        size_filter: state.size_filter,
         sort: state.sort,
         relevance_order: state.relevance_order.clone(),
     }
@@ -3054,6 +3121,7 @@ fn empty_full_search_session() -> FullSearchSession {
         status_text: String::new(),
         kind_filter: None,
         time_filter: FullSearchTimeRange::All,
+        size_filter: FullSearchSizeRange::All,
         sort: FullSearchSort::Relevance,
         relevance_order: Vec::new(),
     }
@@ -3070,6 +3138,7 @@ unsafe fn load_full_search_session(state: &mut FullSearchState, session: &FullSe
     state.status_text = session.status_text.clone();
     state.kind_filter = session.kind_filter;
     state.time_filter = session.time_filter;
+    state.size_filter = session.size_filter;
     state.sort = session.sort;
     state.relevance_order = session.relevance_order.clone();
     let text = wide_utf16(&state.query);
@@ -3092,6 +3161,12 @@ unsafe fn load_full_search_session(state: &mut FullSearchState, session: &FullSe
         state.time_combo,
         Win::CB_SETCURSEL,
         full_search_time_index(state.time_filter),
+        0,
+    );
+    Win::SendMessageW(
+        state.size_combo,
+        Win::CB_SETCURSEL,
+        full_search_size_index(state.size_filter),
         0,
     );
     refresh_full_search_results(state);
@@ -3189,6 +3264,20 @@ fn full_search_time_range(index: usize) -> FullSearchTimeRange {
 
 fn full_search_time_index(filter: FullSearchTimeRange) -> usize {
     FullSearchTimeRange::ALL
+        .iter()
+        .position(|item| *item == filter)
+        .unwrap_or(0)
+}
+
+fn full_search_size_range(index: usize) -> FullSearchSizeRange {
+    FullSearchSizeRange::ALL
+        .get(index)
+        .copied()
+        .unwrap_or(FullSearchSizeRange::All)
+}
+
+fn full_search_size_index(filter: FullSearchSizeRange) -> usize {
+    FullSearchSizeRange::ALL
         .iter()
         .position(|item| *item == filter)
         .unwrap_or(0)
@@ -3321,6 +3410,7 @@ fn full_search_time_bounds(filter: FullSearchTimeRange) -> Option<(i64, i64)> {
 fn full_search_filters(
     kind_filter: Option<&str>,
     time_filter: FullSearchTimeRange,
+    size_filter: FullSearchSizeRange,
 ) -> Option<Vec<SearchFilter>> {
     let mut filters = kind_filter
         .map(|kind| vec![SearchFilter::Kind(kind.to_owned())])
@@ -3330,7 +3420,31 @@ fn full_search_filters(
         filters.push(SearchFilter::MTimeStart(start));
         filters.push(SearchFilter::MTimeEnd(end));
     }
+    if let Some((size_min, size_max)) = full_search_size_bounds(size_filter) {
+        if let Some(size_min) = size_min {
+            filters.push(SearchFilter::SizeMin(size_min));
+        }
+        if let Some(size_max) = size_max {
+            filters.push(SearchFilter::SizeMax(size_max));
+        }
+    }
     Some(filters)
+}
+
+fn full_search_size_bounds(filter: FullSearchSizeRange) -> Option<(Option<u64>, Option<u64>)> {
+    const MIB: u64 = 1_048_576;
+    match filter {
+        FullSearchSizeRange::All => Some((None, None)),
+        FullSearchSizeRange::Under1MiB => Some((None, Some(MIB.saturating_sub(1)))),
+        FullSearchSizeRange::OneTo100MiB => {
+            Some((Some(MIB), Some(MIB.checked_mul(100)?.saturating_sub(1))))
+        }
+        FullSearchSizeRange::HundredMiBToOneGiB => Some((
+            Some(MIB.checked_mul(100)?),
+            Some(MIB.checked_mul(1_024)?.saturating_sub(1)),
+        )),
+        FullSearchSizeRange::Over1GiB => Some((Some(MIB.checked_mul(1_024)?), None)),
+    }
 }
 
 unsafe fn subclass_full_search_edit(edit: HWND) {
@@ -3610,7 +3724,7 @@ unsafe fn layout_full_search(state: *mut FullSearchState) {
         std::ptr::null_mut(),
         margin + scaled(180, dpi) + gap,
         margin,
-        client.right - margin * 2 - scaled(500, dpi) - gap * 2,
+        client.right - scaled(702, dpi),
         toolbar_height,
         SWP_NOZORDER | SWP_NOACTIVATE,
     );
@@ -3665,6 +3779,12 @@ fn handle_full_search_command(
     if lparam == state.time_combo as isize && notification == CBN_SELCHANGE as usize {
         let selected = unsafe { Win::SendMessageW(state.time_combo, Win::CB_GETCURSEL, 0, 0) };
         state.time_filter = full_search_time_range(selected as usize);
+        submit_full_search(state);
+        return 0;
+    }
+    if lparam == state.size_combo as isize && notification == CBN_SELCHANGE as usize {
+        let selected = unsafe { Win::SendMessageW(state.size_combo, Win::CB_GETCURSEL, 0, 0) };
+        state.size_filter = full_search_size_range(selected as usize);
         submit_full_search(state);
         return 0;
     }
@@ -3957,6 +4077,7 @@ fn save_current_full_search(state: &mut FullSearchState) {
         query: state.query.clone(),
         kind_filter: full_search_kind_key(state.kind_filter),
         time_filter: state.time_filter.key().to_owned(),
+        size_filter: state.size_filter.key().to_owned(),
         sort: state.sort,
     };
     state.saved_searches.retain(|item| item.name != name);
@@ -4006,6 +4127,8 @@ unsafe fn load_saved_full_search(state: &mut FullSearchState, index: usize) {
     state.kind_filter = full_search_kind_from_key(&saved.kind_filter);
     state.time_filter =
         FullSearchTimeRange::parse(&saved.time_filter).unwrap_or(FullSearchTimeRange::All);
+    state.size_filter =
+        FullSearchSizeRange::parse(&saved.size_filter).unwrap_or(FullSearchSizeRange::All);
     state.sort = saved.sort;
     let text = wide_utf16(&state.query);
     Win::SetWindowTextW(state.edit, text.as_ptr());
@@ -4027,6 +4150,12 @@ unsafe fn load_saved_full_search(state: &mut FullSearchState, index: usize) {
         state.time_combo,
         Win::CB_SETCURSEL,
         full_search_time_index(state.time_filter),
+        0,
+    );
+    Win::SendMessageW(
+        state.size_combo,
+        Win::CB_SETCURSEL,
+        full_search_size_index(state.size_filter),
         0,
     );
     submit_full_search(state);
@@ -4091,8 +4220,10 @@ fn submit_full_search(state: &mut FullSearchState) {
     state.submitted_query = state.query.clone();
     state.selected = 0;
     unsafe { rebuild_full_search_tabs(state) };
-    let Some(filters) = full_search_filters(state.kind_filter, state.time_filter) else {
-        set_full_search_status(state, "无法计算时间筛选");
+    let Some(filters) =
+        full_search_filters(state.kind_filter, state.time_filter, state.size_filter)
+    else {
+        set_full_search_status(state, "无法计算筛选条件");
         return;
     };
     set_full_search_status(state, "正在搜索…");
@@ -10132,6 +10263,7 @@ mod tests {
                 query: "name contains report".to_owned(),
                 kind_filter: "file".to_owned(),
                 time_filter: "week".to_owned(),
+                size_filter: "all".to_owned(),
                 sort: FullSearchSort::Modified,
             },
             SavedSearch {
@@ -10139,6 +10271,7 @@ mod tests {
                 query: "机器人".to_owned(),
                 kind_filter: "all".to_owned(),
                 time_filter: "all".to_owned(),
+                size_filter: "all".to_owned(),
                 sort: FullSearchSort::Size,
             },
         ];
@@ -10162,6 +10295,7 @@ mod tests {
         );
         assert_eq!(saved[1].kind_filter, "all");
         assert_eq!(saved[1].time_filter, "all");
+        assert_eq!(saved[1].size_filter, "all");
         assert_eq!(saved[1].sort, FullSearchSort::Relevance);
     }
 
@@ -10213,6 +10347,7 @@ mod tests {
                 query: format!("查询{index}"),
                 kind_filter: "all".to_owned(),
                 time_filter: "all".to_owned(),
+                size_filter: "all".to_owned(),
                 sort: FullSearchSort::Relevance,
             })
             .collect::<Vec<_>>();
@@ -10281,7 +10416,21 @@ mod tests {
         assert_eq!(session.selected, 0);
         assert_eq!(session.kind_filter, None);
         assert_eq!(session.time_filter, FullSearchTimeRange::All);
+        assert_eq!(session.size_filter, FullSearchSizeRange::All);
         assert_eq!(session.sort, FullSearchSort::Relevance);
+    }
+
+    #[test]
+    fn full_search_size_ranges_round_trip_and_fall_back() {
+        for (index, filter) in FullSearchSizeRange::ALL.into_iter().enumerate() {
+            assert_eq!(full_search_size_range(index), filter);
+            assert_eq!(full_search_size_index(filter), index);
+            assert_eq!(FullSearchSizeRange::parse(filter.key()), Some(filter));
+        }
+        assert_eq!(full_search_size_range(5), FullSearchSizeRange::All);
+        assert_eq!(full_search_size_range(usize::MAX), FullSearchSizeRange::All);
+        assert_eq!(FullSearchSizeRange::parse("bad"), None);
+        assert_eq!(full_search_size_index(FullSearchSizeRange::All), 0);
     }
 
     #[test]
@@ -10379,18 +10528,65 @@ mod tests {
     #[test]
     fn full_search_filters_use_backend_metadata_bounds() {
         assert_eq!(
-            full_search_filters(None, FullSearchTimeRange::All),
+            full_search_filters(None, FullSearchTimeRange::All, FullSearchSizeRange::All),
             Some(Vec::new())
         );
         assert_eq!(
-            full_search_filters(Some("file"), FullSearchTimeRange::All),
+            full_search_filters(
+                Some("file"),
+                FullSearchTimeRange::All,
+                FullSearchSizeRange::All
+            ),
             Some(vec![SearchFilter::Kind("file".to_owned())])
         );
-        let filters = full_search_filters(Some("file"), FullSearchTimeRange::Today).unwrap();
+        let filters = full_search_filters(
+            Some("file"),
+            FullSearchTimeRange::Today,
+            FullSearchSizeRange::All,
+        )
+        .unwrap();
         assert_eq!(filters.len(), 3);
         assert_eq!(filters[0], SearchFilter::Kind("file".to_owned()));
         assert!(matches!(filters[1], SearchFilter::MTimeStart(_)));
         assert!(matches!(filters[2], SearchFilter::MTimeEnd(_)));
+    }
+
+    #[test]
+    fn full_search_size_bounds_are_bounded_and_generate_filters() {
+        const MIB: u64 = 1_048_576;
+        assert_eq!(
+            full_search_size_bounds(FullSearchSizeRange::All),
+            Some((None, None))
+        );
+        assert_eq!(
+            full_search_size_bounds(FullSearchSizeRange::Under1MiB),
+            Some((None, Some(MIB - 1)))
+        );
+        assert_eq!(
+            full_search_size_bounds(FullSearchSizeRange::OneTo100MiB),
+            Some((Some(MIB), Some(MIB * 100 - 1)))
+        );
+        assert_eq!(
+            full_search_size_bounds(FullSearchSizeRange::HundredMiBToOneGiB),
+            Some((Some(MIB * 100), Some(MIB * 1_024 - 1)))
+        );
+        assert_eq!(
+            full_search_size_bounds(FullSearchSizeRange::Over1GiB),
+            Some((Some(MIB * 1_024), None))
+        );
+        let filters = full_search_filters(
+            None,
+            FullSearchTimeRange::All,
+            FullSearchSizeRange::OneTo100MiB,
+        )
+        .unwrap();
+        assert_eq!(
+            filters,
+            vec![
+                SearchFilter::SizeMin(MIB),
+                SearchFilter::SizeMax(MIB * 100 - 1)
+            ]
+        );
     }
 
     #[test]
