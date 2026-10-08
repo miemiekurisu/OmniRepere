@@ -38,7 +38,7 @@ use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows_sys::Win32::System::SystemServices::SS_LEFT;
-use windows_sys::Win32::UI::Controls::{EM_GETSEL, EM_SETSEL, WM_MOUSELEAVE};
+use windows_sys::Win32::UI::Controls::{EM_GETSEL, EM_SETLIMITTEXT, EM_SETSEL, WM_MOUSELEAVE};
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
@@ -59,11 +59,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EN_CHANGE,
     GWLP_USERDATA, GWLP_WNDPROC, GetClientRect, GetMessageW, GetWindowLongPtrW,
     GetWindowTextLengthW, GetWindowTextW, IsWindowVisible, KillTimer, LB_ADDSTRING, LB_GETCURSEL,
-    LB_GETSELCOUNT, LB_GETSELITEMS, LB_RESETCONTENT, LB_SETSEL, LBN_SELCHANGE, LBS_MULTIPLESEL,
-    LBS_NOINTEGRALHEIGHT, LoadCursorW, PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOW,
-    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenuEx, TranslateMessage, WM_DPICHANGED,
-    WNDCLASSEXW, WNDPROC,
+    LB_GETSELCOUNT, LB_GETSELITEMS, LB_ITEMFROMPOINT, LB_RESETCONTENT, LB_SETCURSEL, LB_SETSEL,
+    LB_SETTOPINDEX, LBN_DBLCLK, LBN_SELCHANGE, LBS_MULTIPLESEL, LBS_NOINTEGRALHEIGHT, LoadCursorW,
+    PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TrackPopupMenuEx, TranslateMessage, WM_DPICHANGED, WNDCLASSEXW, WNDPROC,
 };
 
 const WINDOW_CLASS: &[u16] = &[
@@ -78,11 +78,17 @@ const SETTINGS_CLASS: &[u16] = &[
 const WELCOME_CLASS: &[u16] = &[
     79, 109, 110, 105, 82, 101, 112, 101, 114, 101, 87, 101, 108, 99, 111, 109, 101, 0,
 ];
+const FULL_SEARCH_CLASS: &[u16] = &[
+    79, 109, 110, 105, 82, 101, 112, 101, 114, 101, 70, 117, 108, 108, 83, 101, 97, 114, 99, 104, 0,
+];
 const HOTKEY_ID: i32 = 1;
 const SEARCH_TIMER: usize = 2;
 const ANIMATION_TIMER: usize = 3;
 const DUPLICATE_TIMER: usize = 4;
+const FULL_SEARCH_TIMER: usize = 5;
 const APP_EVENT: u32 = Win::WM_APP + 1;
+const APP_FULL_SEARCH_DATA: u32 = Win::WM_APP + 23;
+const APP_FULL_SEARCH_STATUS: u32 = Win::WM_APP + 24;
 const APP_AUX_DATA: u32 = Win::WM_APP + 2;
 const APP_AUX_TOGGLE: u32 = Win::WM_APP + 3;
 const APP_AUX_CLOSED: u32 = Win::WM_APP + 9;
@@ -96,8 +102,12 @@ const TRAY_SHOW_HIDE: usize = 9001;
 const TRAY_SETTINGS: usize = 9003;
 const TRAY_QUIT: usize = 9002;
 const TRAY_INDEX_CONTROL: usize = 9004;
+const TRAY_FULL_SEARCH: usize = 9005;
 const EDIT_ID: isize = 100;
 const LIST_ID: isize = 101;
+const FULL_SEARCH_EDIT_ID: isize = 400;
+const FULL_SEARCH_LIST_ID: isize = 401;
+const FULL_SEARCH_STATUS_ID: isize = 402;
 const TOP_K: usize = 200;
 const MAX_VISIBLE_ROWS: usize = 7;
 const EXPANDED_DUPLICATE_ROWS: usize = 2;
@@ -171,6 +181,12 @@ const DIAGNOSTICS_MAX_CAPABILITIES: usize = 64;
 const DIAGNOSTICS_MAX_TEXT: usize = 256;
 const FONT_BODY_DP: i32 = 18;
 const FONT_SMALL_DP: i32 = 16;
+const FULL_SEARCH_WIDTH_DP: i32 = 1180;
+const FULL_SEARCH_HEIGHT_DP: i32 = 760;
+const FULL_SEARCH_MIN_WIDTH_DP: i32 = 960;
+const FULL_SEARCH_MIN_HEIGHT_DP: i32 = 640;
+const FULL_SEARCH_QUERY_MAX_CHARS: usize = 4096;
+const FULL_SEARCH_ROW_TEXT_MAX_CHARS: usize = 512;
 const _: () = {
     assert!(FONT_TITLE_DP > FONT_INPUT_DP);
     assert!(FONT_INPUT_DP > FONT_BODY_DP);
@@ -856,6 +872,12 @@ enum WorkerJob {
         filters: Vec<SearchFilter>,
         options: SearchOptions,
     },
+    FullSearchSearch {
+        query: String,
+        generation: u64,
+        filters: Vec<SearchFilter>,
+        options: SearchOptions,
+    },
     Aux(AuxKind),
     SettingsLoad,
     SettingsAddRoot(String),
@@ -864,6 +886,7 @@ enum WorkerJob {
     SettingsControl(IndexAction),
     SettingsPrivacy(PrivacyAction),
     Shell(ShellAction, PathBuf),
+    FullSearchShell(ShellAction, PathBuf),
     Exit,
 }
 
@@ -911,9 +934,11 @@ struct SettingsOutcome {
 #[derive(Debug)]
 enum UiEvent {
     Search(SearchOutcome),
+    FullSearch(SearchOutcome),
     Aux(AuxOutcome),
     Settings(Box<SettingsOutcome>),
     Shell(ShellAction, Result<(), String>),
+    FullSearchShell(ShellAction, Result<(), String>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -971,6 +996,7 @@ struct AppState {
     aux: [HWND; 5],
     settings: HWND,
     welcome: HWND,
+    full_search: HWND,
     welcome_shown: bool,
     active_aux: Option<AuxKind>,
     metrics: Metrics,
@@ -997,6 +1023,24 @@ struct AppState {
     hover_started: Option<Instant>,
     gui_settings_path: PathBuf,
     height_animation: Option<HeightAnimation>,
+}
+
+struct FullSearchState {
+    hwnd: HWND,
+    tx: SyncSender<WorkerJob>,
+    edit: HWND,
+    list: HWND,
+    status: HWND,
+    query: String,
+    submitted_query: String,
+    generation: u64,
+    active_generation: u64,
+    hits: Vec<SearchHit>,
+    evidence: Vec<Option<MatchEvidence>>,
+    selected: usize,
+    status_text: String,
+    font: HFONT,
+    field_brush: HBRUSH,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1097,6 +1141,10 @@ struct WelcomeState {
     background: HBRUSH,
 }
 thread_local! { static EDIT_PROC: Cell<isize> = const { Cell::new(0) }; }
+thread_local! {
+    static FULL_SEARCH_CLASS_REGISTERED: Cell<bool> = const { Cell::new(false) };
+    static FULL_SEARCH_EDIT_PROC: Cell<isize> = const { Cell::new(0) };
+}
 
 pub fn run(config_path: Option<std::path::PathBuf>) {
     unsafe {
@@ -1195,6 +1243,12 @@ unsafe fn show_tray_menu(state: &mut AppState) {
             Win::MF_STRING,
             TRAY_SETTINGS,
             wide_utf16("设置…").as_ptr(),
+        );
+        Win::AppendMenuW(
+            menu,
+            Win::MF_STRING,
+            TRAY_FULL_SEARCH,
+            wide_utf16("Full Search…").as_ptr(),
         );
         Win::AppendMenuW(
             menu,
@@ -1541,6 +1595,7 @@ unsafe fn create_main_window(
         aux: [std::ptr::null_mut(); 5],
         settings: std::ptr::null_mut(),
         welcome: std::ptr::null_mut(),
+        full_search: std::ptr::null_mut(),
         welcome_shown: false,
         active_aux: None,
         metrics: Metrics::for_dpi_density(dpi, settings.density),
@@ -1625,6 +1680,739 @@ unsafe fn create_main_window(
     ];
     apply_window_metrics(hwnd, state_ptr, dpi, false);
     hwnd
+}
+
+fn register_full_search_class(module: HMODULE) -> bool {
+    FULL_SEARCH_CLASS_REGISTERED.with(|registered| {
+        if registered.get() {
+            return true;
+        }
+        let class_name = wide(FULL_SEARCH_CLASS);
+        let class = WNDCLASSEXW {
+            cbSize: u32::try_from(std::mem::size_of::<WNDCLASSEXW>()).unwrap_or(u32::MAX),
+            style: Win::CS_HREDRAW | Win::CS_VREDRAW,
+            lpfnWndProc: Some(full_search_window_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: module,
+            hIcon: std::ptr::null_mut(),
+            hCursor: unsafe { LoadCursorW(std::ptr::null_mut(), Win::IDC_ARROW) },
+            hbrBackground: std::ptr::null_mut(),
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: class_name.as_ptr(),
+            hIconSm: std::ptr::null_mut(),
+        };
+        let success = unsafe { RegisterClassExW(&class) } != 0;
+        registered.set(success);
+        success
+    })
+}
+
+unsafe fn create_full_search_window(module: HMODULE, tx: SyncSender<WorkerJob>) -> HWND {
+    if !register_full_search_class(module) {
+        return std::ptr::null_mut();
+    }
+    let probe = CreateWindowExW(
+        0,
+        wide(FULL_SEARCH_CLASS).as_ptr(),
+        wide_utf16("OmniRepere Full Search").as_ptr(),
+        Win::WS_POPUP,
+        0,
+        0,
+        scaled(FULL_SEARCH_WIDTH_DP, BASE_DPI),
+        scaled(FULL_SEARCH_HEIGHT_DP, BASE_DPI),
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        module,
+        std::ptr::null_mut(),
+    );
+    let dpi = if probe.is_null() {
+        BASE_DPI
+    } else {
+        let value = GetDpiForWindow(probe) as i32;
+        DestroyWindow(probe);
+        value.max(BASE_DPI)
+    };
+    let hwnd = CreateWindowExW(
+        0,
+        wide(FULL_SEARCH_CLASS).as_ptr(),
+        wide_utf16("OmniRepere Full Search").as_ptr(),
+        Win::WS_OVERLAPPEDWINDOW,
+        Win::CW_USEDEFAULT,
+        Win::CW_USEDEFAULT,
+        scaled(FULL_SEARCH_WIDTH_DP, dpi),
+        scaled(FULL_SEARCH_HEIGHT_DP, dpi),
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        module,
+        std::ptr::null_mut(),
+    );
+    if hwnd.is_null() {
+        return std::ptr::null_mut();
+    }
+    let font = create_font(dpi, FONT_BODY_DP, false);
+    let edit_class = wide_utf16("EDIT");
+    let edit = CreateWindowExW(
+        Win::WS_EX_CLIENTEDGE,
+        edit_class.as_ptr(),
+        wide_utf16("").as_ptr(),
+        Win::WS_CHILD | Win::WS_VISIBLE | Win::WS_TABSTOP | Win::ES_AUTOHSCROLL as u32,
+        scaled(16, dpi),
+        scaled(16, dpi),
+        scaled(FULL_SEARCH_WIDTH_DP - 32, dpi),
+        scaled(34, dpi),
+        hwnd,
+        FULL_SEARCH_EDIT_ID as *mut _,
+        module,
+        std::ptr::null(),
+    );
+    if edit.is_null() {
+        DeleteObject(font);
+        DestroyWindow(hwnd);
+        return std::ptr::null_mut();
+    }
+    Win::SendMessageW(
+        edit,
+        EM_SETLIMITTEXT,
+        FULL_SEARCH_QUERY_MAX_CHARS as WPARAM,
+        0,
+    );
+    subclass_full_search_edit(edit);
+    Win::SendMessageW(edit, Win::WM_SETFONT, font as WPARAM, 1);
+    let list_class = wide_utf16("LISTBOX");
+    let list = CreateWindowExW(
+        Win::WS_EX_CLIENTEDGE,
+        list_class.as_ptr(),
+        wide_utf16("").as_ptr(),
+        Win::WS_CHILD
+            | Win::WS_VISIBLE
+            | Win::WS_TABSTOP
+            | Win::WS_VSCROLL
+            | Win::LBS_NOTIFY as u32
+            | Win::LBS_NOINTEGRALHEIGHT as u32,
+        scaled(16, dpi),
+        scaled(60, dpi),
+        scaled(FULL_SEARCH_WIDTH_DP - 32, dpi),
+        scaled(FULL_SEARCH_HEIGHT_DP - 116, dpi),
+        hwnd,
+        FULL_SEARCH_LIST_ID as *mut _,
+        module,
+        std::ptr::null(),
+    );
+    if list.is_null() {
+        DeleteObject(font);
+        DestroyWindow(hwnd);
+        return std::ptr::null_mut();
+    }
+    Win::SendMessageW(list, Win::WM_SETFONT, font as WPARAM, 1);
+    let status_class = wide_utf16("STATIC");
+    let status = CreateWindowExW(
+        0,
+        status_class.as_ptr(),
+        wide_utf16("").as_ptr(),
+        Win::WS_CHILD | Win::WS_VISIBLE | SS_LEFT,
+        scaled(16, dpi),
+        scaled(FULL_SEARCH_HEIGHT_DP - 50, dpi),
+        scaled(FULL_SEARCH_WIDTH_DP - 32, dpi),
+        scaled(26, dpi),
+        hwnd,
+        FULL_SEARCH_STATUS_ID as *mut _,
+        module,
+        std::ptr::null(),
+    );
+    if status.is_null() {
+        DeleteObject(font);
+        DestroyWindow(hwnd);
+        return std::ptr::null_mut();
+    }
+    Win::SendMessageW(status, Win::WM_SETFONT, font as WPARAM, 1);
+    let state = Box::new(FullSearchState {
+        hwnd,
+        tx,
+        edit,
+        list,
+        status,
+        query: String::new(),
+        submitted_query: String::new(),
+        generation: 0,
+        active_generation: 0,
+        hits: Vec::new(),
+        evidence: Vec::new(),
+        selected: 0,
+        status_text: "输入查询后开始 Full Search".to_owned(),
+        font,
+        field_brush: CreateSolidBrush(
+            if system_prefers_dark() {
+                DARK_PALETTE
+            } else {
+                LIGHT_PALETTE
+            }
+            .field,
+        ),
+    });
+    let state_ptr = Box::into_raw(state);
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+    hwnd
+}
+
+unsafe fn subclass_full_search_edit(edit: HWND) {
+    let original = SetWindowLongPtrW(
+        edit,
+        GWLP_WNDPROC,
+        std::mem::transmute::<WNDPROC, isize>(Some(full_search_edit_window_proc)),
+    );
+    FULL_SEARCH_EDIT_PROC.set(original);
+}
+
+unsafe extern "system" fn full_search_edit_window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let original = FULL_SEARCH_EDIT_PROC.get();
+    if original != 0 && message == Win::WM_KEYDOWN {
+        let parent = Win::GetParent(hwnd);
+        match wparam as u16 {
+            VK_RETURN => {
+                let command = if (GetKeyState(VK_MENU as i32) as u16 & 0x8000) != 0 {
+                    5
+                } else if (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 {
+                    4
+                } else {
+                    1
+                };
+                PostMessageW(parent, Win::WM_COMMAND, make_wparam(0, command), 0);
+                return 0;
+            }
+            VK_ESCAPE => {
+                PostMessageW(parent, Win::WM_COMMAND, make_wparam(0, 2), 0);
+                return 0;
+            }
+            VK_DOWN | VK_UP => {
+                let delta = if wparam as u16 == VK_DOWN { 1 } else { -1 };
+                PostMessageW(parent, Win::WM_COMMAND, make_wparam(0, 3), delta as LPARAM);
+                return 0;
+            }
+            _ => {}
+        }
+    }
+    CallWindowProcW(
+        std::mem::transmute::<isize, WNDPROC>(original),
+        hwnd,
+        message,
+        wparam,
+        lparam,
+    )
+}
+
+unsafe extern "system" fn full_search_window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message == Win::WM_CREATE {
+        return 0;
+    }
+    let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut FullSearchState;
+    if state_ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+    }
+    let state = unsafe { &mut *state_ptr };
+    match message {
+        Win::WM_ERASEBKGND => {
+            let hdc = wparam as HDC;
+            if !hdc.is_null() {
+                let mut rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                GetClientRect(hwnd, &mut rect);
+                FillRect(hdc, &rect, state.field_brush);
+            }
+            1
+        }
+        Win::WM_SIZE => {
+            layout_full_search(state_ptr);
+            0
+        }
+        WM_DPICHANGED => {
+            if lparam != 0 {
+                let suggested = lparam as *const RECT;
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    (*suggested).left,
+                    (*suggested).top,
+                    (*suggested).right - (*suggested).left,
+                    (*suggested).bottom - (*suggested).top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            let dpi = GetDpiForWindow(hwnd) as i32;
+            DeleteObject(state.font);
+            state.font = create_font(dpi.max(BASE_DPI), FONT_BODY_DP, false);
+            for control in [state.edit, state.list, state.status] {
+                Win::SendMessageW(control, Win::WM_SETFONT, state.font as WPARAM, 1);
+            }
+            layout_full_search(state_ptr);
+            0
+        }
+        Win::WM_GETMINMAXINFO => {
+            let info = lparam as *mut Win::MINMAXINFO;
+            if !info.is_null() {
+                let dpi = GetDpiForWindow(hwnd) as i32;
+                (*info).ptMinTrackSize.x = scaled(FULL_SEARCH_MIN_WIDTH_DP, dpi);
+                (*info).ptMinTrackSize.y = scaled(FULL_SEARCH_MIN_HEIGHT_DP, dpi);
+            }
+            0
+        }
+        Win::WM_TIMER if wparam == FULL_SEARCH_TIMER => {
+            KillTimer(hwnd, FULL_SEARCH_TIMER);
+            submit_full_search(state);
+            0
+        }
+        Win::WM_COMMAND => handle_full_search_command(state, wparam, lparam),
+        Win::WM_CLOSE => {
+            ShowWindow(hwnd, SW_HIDE);
+            0
+        }
+        Win::WM_CONTEXTMENU => {
+            if lparam != -1_isize {
+                let mut cursor = POINT { x: 0, y: 0 };
+                unsafe { Win::GetCursorPos(&mut cursor) };
+                unsafe { ScreenToClient(hwnd, &mut cursor) };
+                let point_parameter =
+                    ((cursor.y as usize & 0xFFFF) << 16) | (cursor.x as usize & 0xFFFF);
+                let item = unsafe {
+                    Win::SendMessageW(state.list, LB_ITEMFROMPOINT, 0, point_parameter as LPARAM)
+                };
+                let item = item as usize & 0xFFFF;
+                if item != usize::MAX {
+                    state.selected = item.min(state.hits.len().saturating_sub(1));
+                    unsafe {
+                        Win::SendMessageW(state.list, LB_SETCURSEL, state.selected, 0);
+                    }
+                }
+            }
+            show_full_search_action_menu(state);
+            0
+        }
+        Win::WM_CTLCOLORSTATIC => {
+            let hdc = wparam as HDC;
+            unsafe {
+                SetBkMode(hdc, TRANSPARENT as i32);
+                SetTextColor(
+                    hdc,
+                    if system_prefers_dark() {
+                        DARK_PALETTE
+                    } else {
+                        LIGHT_PALETTE
+                    }
+                    .text,
+                );
+            }
+            state.field_brush as LRESULT
+        }
+        APP_FULL_SEARCH_DATA => {
+            let payload = lparam as *mut SearchOutcome;
+            if !payload.is_null() {
+                let outcome = Box::from_raw(payload);
+                handle_full_search_outcome(state, *outcome);
+            }
+            0
+        }
+        APP_FULL_SEARCH_STATUS => {
+            let payload = lparam as *mut Result<(), String>;
+            if !payload.is_null() {
+                let result = Box::from_raw(payload);
+                match *result {
+                    Ok(()) => set_full_search_status(state, "文件操作完成"),
+                    Err(error) => set_full_search_status(state, &format!("操作失败：{error}")),
+                }
+            }
+            0
+        }
+        Win::WM_DESTROY => {
+            DeleteObject(state.font);
+            DeleteObject(state.field_brush);
+            let _ = Box::from_raw(state_ptr);
+            0
+        }
+        _ => DefWindowProcW(hwnd, message, wparam, lparam),
+    }
+}
+
+unsafe fn layout_full_search(state: *mut FullSearchState) {
+    let state = unsafe { &mut *state };
+    let dpi = GetDpiForWindow(state.hwnd) as i32;
+    let margin = scaled(16, dpi);
+    let edit_height = scaled(34, dpi);
+    let status_height = scaled(26, dpi);
+    let gap = scaled(10, dpi);
+    let mut client = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    GetClientRect(state.hwnd, &mut client);
+    SetWindowPos(
+        state.edit,
+        std::ptr::null_mut(),
+        margin,
+        margin,
+        client.right - margin * 2,
+        edit_height,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    SetWindowPos(
+        state.list,
+        std::ptr::null_mut(),
+        margin,
+        margin + edit_height + gap,
+        client.right - margin * 2,
+        client.bottom - margin * 3 - edit_height - status_height,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    SetWindowPos(
+        state.status,
+        std::ptr::null_mut(),
+        margin,
+        client.bottom - margin - status_height,
+        client.right - margin * 2,
+        status_height,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+}
+
+fn handle_full_search_command(
+    state: &mut FullSearchState,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let command = wparam & 0xFFFF;
+    let notification = (wparam >> 16) & 0xFFFF;
+    if lparam == state.edit as isize && notification == EN_CHANGE as usize {
+        state.query = bounded_full_search_query(unsafe { read_edit_text(state.edit) });
+        state.selected = 0;
+        unsafe {
+            KillTimer(state.hwnd, FULL_SEARCH_TIMER);
+            SetTimer(
+                state.hwnd,
+                FULL_SEARCH_TIMER,
+                u32::try_from(DEBOUNCE.as_millis()).unwrap_or(70),
+                None,
+            );
+        }
+        return 0;
+    }
+    if lparam == state.list as isize {
+        match notification {
+            value if value == LBN_SELCHANGE as WPARAM => {
+                let selected = unsafe { Win::SendMessageW(state.list, LB_GETCURSEL, 0, 0) };
+                if selected >= 0 {
+                    state.selected = selected as usize;
+                }
+            }
+            value if value == LBN_DBLCLK as WPARAM => {
+                let selected = unsafe { Win::SendMessageW(state.list, LB_GETCURSEL, 0, 0) };
+                if selected >= 0 {
+                    state.selected = selected as usize;
+                    return open_full_search_selection(state, ShellAction::Open);
+                }
+            }
+            _ => {}
+        }
+        return 0;
+    }
+    match command {
+        1 => open_full_search_selection(state, ShellAction::Open),
+        2 => unsafe { ShowWindow(state.hwnd, SW_HIDE) as LRESULT },
+        3 => move_full_search_selection(state, lparam as i32),
+        4 => open_full_search_selection(state, ShellAction::Reveal),
+        5 => {
+            unsafe { show_full_search_action_menu(state) };
+            0
+        }
+        6 => {
+            let terminal = TerminalPreference::SystemDefault;
+            open_full_search_selection(state, ShellAction::Terminal(terminal))
+        }
+        _ => 0,
+    }
+}
+
+fn move_full_search_selection(state: &mut FullSearchState, delta: i32) -> LRESULT {
+    if state.hits.is_empty() {
+        return 0;
+    }
+    let count = state.hits.len();
+    let selected = full_search_selected_index(state.selected, delta, count);
+    state.selected = selected;
+    unsafe {
+        Win::SendMessageW(state.list, LB_SETCURSEL, selected, 0);
+        Win::SendMessageW(state.list, LB_SETTOPINDEX, selected.saturating_sub(4), 0);
+    }
+    0
+}
+
+fn full_search_selected_index(current: usize, delta: i32, count: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    if delta >= 0 {
+        current.saturating_add(delta as usize).min(count - 1)
+    } else {
+        current.saturating_sub(usize::try_from(delta.unsigned_abs()).unwrap_or(usize::MAX))
+    }
+}
+
+fn bounded_full_search_results(
+    mut hits: Vec<SearchHit>,
+    mut evidence: Vec<Option<MatchEvidence>>,
+) -> (Vec<SearchHit>, Vec<Option<MatchEvidence>>) {
+    evidence.truncate(hits.len());
+    evidence.resize_with(hits.len(), || None);
+    hits.truncate(TOP_K);
+    evidence.truncate(TOP_K);
+    (hits, evidence)
+}
+
+fn bounded_full_search_query(value: String) -> String {
+    if value.len() <= FULL_SEARCH_QUERY_MAX_CHARS {
+        value
+    } else {
+        value.chars().take(FULL_SEARCH_QUERY_MAX_CHARS).collect()
+    }
+}
+
+fn full_search_status_text(hit_count: usize, terminal: bool) -> String {
+    if hit_count == 0 {
+        "没有匹配结果".to_owned()
+    } else if terminal {
+        format!("共 {hit_count} 条结果")
+    } else {
+        format!("已加载前 {hit_count} 条结果，还有更多结果")
+    }
+}
+
+fn open_full_search_selection(state: &mut FullSearchState, action: ShellAction) -> LRESULT {
+    let Some(hit) = state.hits.get(state.selected) else {
+        return 0;
+    };
+    let path = PathBuf::from(&hit.path);
+    if state
+        .tx
+        .try_send(WorkerJob::FullSearchShell(action, path))
+        .is_err()
+    {
+        set_full_search_status(state, "操作队列已满");
+    }
+    0
+}
+
+unsafe fn show_full_search_action_menu(state: &mut FullSearchState) {
+    if state.hits.get(state.selected).is_none() {
+        return;
+    }
+    let menu = Win::CreatePopupMenu();
+    if menu.is_null() {
+        return;
+    }
+    unsafe {
+        Win::AppendMenuW(
+            menu,
+            Win::MF_STRING,
+            MENU_OPEN,
+            wide_utf16("打开文件").as_ptr(),
+        );
+        Win::AppendMenuW(
+            menu,
+            Win::MF_STRING,
+            MENU_REVEAL,
+            wide_utf16("在文件管理器中显示").as_ptr(),
+        );
+        Win::AppendMenuW(
+            menu,
+            Win::MF_STRING,
+            MENU_NATIVE,
+            wide_utf16("系统右键菜单").as_ptr(),
+        );
+        Win::AppendMenuW(
+            menu,
+            Win::MF_STRING,
+            MENU_TERMINAL,
+            wide_utf16("在此处打开终端").as_ptr(),
+        );
+    }
+    let mut cursor = POINT { x: 0, y: 0 };
+    unsafe { Win::GetCursorPos(&mut cursor) };
+    unsafe { Win::SetForegroundWindow(state.hwnd) };
+    let command = unsafe {
+        Win::TrackPopupMenuEx(
+            menu,
+            Win::TPM_RETURNCMD | Win::TPM_RIGHTBUTTON,
+            cursor.x,
+            cursor.y,
+            state.hwnd,
+            std::ptr::null(),
+        )
+    };
+    unsafe { Win::DestroyMenu(menu) };
+    let action = match command as usize {
+        MENU_OPEN => ShellAction::Open,
+        MENU_REVEAL => ShellAction::Reveal,
+        MENU_NATIVE => ShellAction::NativeMenu,
+        MENU_TERMINAL => ShellAction::Terminal(TerminalPreference::SystemDefault),
+        _ => return,
+    };
+    if let Some(hit) = state.hits.get(state.selected) {
+        let path = PathBuf::from(&hit.path);
+        if state
+            .tx
+            .try_send(WorkerJob::FullSearchShell(action, path))
+            .is_err()
+        {
+            set_full_search_status(state, "操作队列已满");
+        }
+    }
+}
+
+fn submit_full_search(state: &mut FullSearchState) {
+    if state.query.is_empty() {
+        clear_full_search_results(state);
+        return;
+    }
+    state.generation = state.generation.wrapping_add(1);
+    state.submitted_query = state.query.clone();
+    state.selected = 0;
+    set_full_search_status(state, "正在搜索…");
+    if state
+        .tx
+        .try_send(WorkerJob::FullSearchSearch {
+            query: state.query.clone(),
+            generation: state.generation,
+            filters: Vec::new(),
+            options: SearchOptions::default(),
+        })
+        .is_err()
+    {
+        set_full_search_status(state, "搜索请求队列已满");
+    }
+}
+
+fn clear_full_search_results(state: &mut FullSearchState) {
+    state.hits.clear();
+    state.evidence.clear();
+    state.submitted_query.clear();
+    state.generation = state.generation.wrapping_add(1);
+    state.active_generation = 0;
+    state.selected = 0;
+    unsafe {
+        Win::SendMessageW(state.list, LB_RESETCONTENT, 0, 0);
+        Win::SendMessageW(state.status, Win::WM_SETTEXT, 0, 0);
+    }
+    state.status_text.clear();
+}
+
+fn set_full_search_status(state: &mut FullSearchState, text: &str) {
+    state.status_text = text.to_owned();
+    let text = wide_utf16(text);
+    unsafe { Win::SetWindowTextW(state.status, text.as_ptr()) };
+}
+
+fn handle_full_search_outcome(state: &mut FullSearchState, outcome: SearchOutcome) {
+    match outcome {
+        SearchOutcome::Batch {
+            generation,
+            hits,
+            evidence,
+            terminal,
+        } => {
+            if generation != state.generation {
+                return;
+            }
+            state.active_generation = generation;
+            let (hits, evidence) = bounded_full_search_results(hits, evidence);
+            state.hits = hits;
+            state.evidence = evidence;
+            state.selected = state.selected.min(state.hits.len().saturating_sub(1));
+            let rows: Vec<String> = state
+                .hits
+                .iter()
+                .enumerate()
+                .map(|(index, hit)| {
+                    full_search_row_label(
+                        hit,
+                        state.evidence.get(index).and_then(|item| item.as_ref()),
+                    )
+                })
+                .collect();
+            unsafe {
+                Win::SendMessageW(state.list, Win::WM_SETREDRAW, 0, 0);
+                Win::SendMessageW(state.list, LB_RESETCONTENT, 0, 0);
+                for row in &rows {
+                    let text = wide_utf16(row);
+                    Win::SendMessageW(state.list, LB_ADDSTRING, 0, text.as_ptr() as LPARAM);
+                }
+                Win::SendMessageW(state.list, Win::WM_SETREDRAW, 1, 0);
+                InvalidateRect(state.list, std::ptr::null(), 1);
+                Win::SendMessageW(state.list, LB_SETCURSEL, state.selected, 0);
+            }
+            let status = full_search_status_text(state.hits.len(), terminal);
+            set_full_search_status(state, &status);
+        }
+        SearchOutcome::Error {
+            generation,
+            message,
+        } => {
+            if generation == state.generation {
+                set_full_search_status(state, &message);
+            }
+        }
+    }
+}
+
+fn full_search_row_label(hit: &SearchHit, evidence: Option<&MatchEvidence>) -> String {
+    let mut label = hit.name.clone();
+    if label.chars().count() > FULL_SEARCH_ROW_TEXT_MAX_CHARS {
+        label = middle_ellipsis(&label, FULL_SEARCH_ROW_TEXT_MAX_CHARS);
+    }
+    if let Some(evidence) = evidence
+        && !evidence.snippet.is_empty()
+        && evidence.snippet != hit.name
+    {
+        let snippet = middle_ellipsis(&evidence.snippet, 160);
+        label.push_str(" — ");
+        label.push_str(&snippet);
+    }
+    let path = middle_ellipsis(&hit.path, 220);
+    label.push_str(" · ");
+    label.push_str(&path);
+    if label.chars().count() > FULL_SEARCH_ROW_TEXT_MAX_CHARS {
+        label = middle_ellipsis(&label, FULL_SEARCH_ROW_TEXT_MAX_CHARS);
+    }
+    label
+}
+
+unsafe fn show_full_search(state: &mut AppState) {
+    if state.full_search.is_null() {
+        let module = unsafe { GetModuleHandleW(std::ptr::null()) };
+        state.full_search = unsafe { create_full_search_window(module, state.tx.clone()) };
+    }
+    if state.full_search.is_null() {
+        state.state.status = "Full Search 窗口创建失败".to_owned();
+        unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
+        return;
+    }
+    unsafe {
+        ShowWindow(state.full_search, SW_SHOWNORMAL);
+        SetForegroundWindow(state.full_search);
+    }
 }
 
 unsafe fn show_settings(state: &mut AppState) {
@@ -5009,6 +5797,9 @@ unsafe extern "system" fn main_window_proc(
                 if !state.welcome.is_null() {
                     PostMessageW(state.welcome, Win::WM_CLOSE, 0, 0);
                 }
+                if !state.full_search.is_null() {
+                    PostMessageW(state.full_search, Win::WM_CLOSE, 0, 0);
+                }
             }
             let _ = unsafe { Box::from_raw(state_ptr) };
             0
@@ -5143,6 +5934,10 @@ fn handle_command(state: &mut AppState, wparam: WPARAM, lparam: LPARAM) -> LRESU
             unsafe { show_settings(state) };
             0
         }
+        TRAY_FULL_SEARCH => {
+            unsafe { show_full_search(state) };
+            0
+        }
         TRAY_INDEX_CONTROL => {
             request_index_control(state, !state.index_paused);
             0
@@ -5250,6 +6045,20 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
                 unsafe { ShowWindow(state.hwnd, SW_HIDE) as i32 };
             }
             unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
+        }
+        UiEvent::FullSearch(outcome) => {
+            let window = state.full_search;
+            if !window.is_null() {
+                let payload = Box::into_raw(Box::new(outcome));
+                unsafe { PostMessageW(window, APP_FULL_SEARCH_DATA, 0, payload as LPARAM) };
+            }
+        }
+        UiEvent::FullSearchShell(_action, result) => {
+            let window = state.full_search;
+            if !window.is_null() {
+                let payload = Box::into_raw(Box::new(result));
+                unsafe { PostMessageW(window, APP_FULL_SEARCH_STATUS, 0, payload as LPARAM) };
+            }
         }
     }
 }
@@ -6647,6 +7456,57 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
                     UiEvent::Shell(action, run_shell_action(action, &path)),
                 );
             }
+            WorkerJob::FullSearchSearch {
+                query,
+                generation,
+                filters,
+                options,
+            } => {
+                if connection.is_none() {
+                    connection = ps_ipc::Connection::connect(&endpoint).ok();
+                }
+                let Some(conn) = connection.as_mut() else {
+                    post_full_search_error(target, generation, "后台搜索连接不可用");
+                    continue;
+                };
+                let request = Request::SearchFilteredOptions {
+                    query,
+                    top_k: TOP_K,
+                    filters,
+                    options,
+                };
+                match conn.request(request) {
+                    Ok(Response::SearchPageFound {
+                        hits,
+                        evidence,
+                        next_cursor,
+                        ..
+                    }) => post_full_search_batch(
+                        target,
+                        generation,
+                        hits,
+                        evidence,
+                        next_cursor.is_none(),
+                    ),
+                    Ok(Response::Error { message }) => {
+                        post_full_search_error(target, generation, format!("后台错误：{message}"))
+                    }
+                    Ok(_) => {
+                        post_full_search_error(target, generation, "后台返回了不支持的搜索响应")
+                    }
+                    Err(error) => {
+                        connection = None;
+                        post_full_search_error(
+                            target,
+                            generation,
+                            format!("后台搜索连接不可用（{error}）"),
+                        );
+                    }
+                }
+            }
+            WorkerJob::FullSearchShell(action, path) => {
+                post_full_search_shell(target, action, run_shell_action(action, &path));
+            }
         }
     }
 }
@@ -6767,6 +7627,35 @@ fn post_search_error<S: Into<String>>(target: UiTarget, generation: u64, message
 }
 fn post_aux(target: UiTarget, outcome: AuxOutcome) {
     post_event(target, UiEvent::Aux(outcome));
+}
+fn post_full_search_batch(
+    target: UiTarget,
+    generation: u64,
+    hits: Vec<SearchHit>,
+    evidence: Vec<Option<MatchEvidence>>,
+    terminal: bool,
+) {
+    post_event(
+        target,
+        UiEvent::FullSearch(SearchOutcome::Batch {
+            generation,
+            hits,
+            evidence,
+            terminal,
+        }),
+    );
+}
+fn post_full_search_error<S: Into<String>>(target: UiTarget, generation: u64, message: S) {
+    post_event(
+        target,
+        UiEvent::FullSearch(SearchOutcome::Error {
+            generation,
+            message: message.into(),
+        }),
+    );
+}
+fn post_full_search_shell(target: UiTarget, action: ShellAction, result: Result<(), String>) {
+    post_event(target, UiEvent::FullSearchShell(action, result));
 }
 fn post_event(target: UiTarget, event: UiEvent) {
     let payload = Box::into_raw(Box::new(event));
@@ -7389,6 +8278,80 @@ mod tests {
                 .position(|&value| value == 0)
                 .unwrap_or_default(),
             "OmniRepere".encode_utf16().count()
+        );
+    }
+
+    #[test]
+    fn full_search_query_is_bounded_by_char_count() {
+        assert_eq!(bounded_full_search_query(String::new()), "");
+        assert_eq!(bounded_full_search_query("查询".to_owned()), "查询");
+        let maximum = "a".repeat(FULL_SEARCH_QUERY_MAX_CHARS);
+        assert_eq!(
+            bounded_full_search_query(maximum.clone()).chars().count(),
+            FULL_SEARCH_QUERY_MAX_CHARS
+        );
+        let over_limit = format!("{maximum}中文");
+        assert_eq!(bounded_full_search_query(over_limit), maximum);
+    }
+
+    #[test]
+    fn full_search_selection_stays_within_result_bounds() {
+        assert_eq!(full_search_selected_index(0, 0, 0), 0);
+        assert_eq!(full_search_selected_index(0, 1, 1), 0);
+        assert_eq!(full_search_selected_index(0, -1, 1), 0);
+        assert_eq!(full_search_selected_index(0, 5, 3), 2);
+        assert_eq!(full_search_selected_index(2, -5, 3), 0);
+        assert_eq!(full_search_selected_index(0, -1, 3), 0);
+        assert_eq!(full_search_selected_index(2, 1, 3), 2);
+    }
+
+    #[test]
+    fn full_search_status_reports_empty_paged_and_terminal_results() {
+        assert_eq!(full_search_status_text(0, true), "没有匹配结果");
+        assert_eq!(
+            full_search_status_text(TOP_K, false),
+            format!("已加载前 {TOP_K} 条结果，还有更多结果")
+        );
+        assert_eq!(full_search_status_text(1, true), "共 1 条结果");
+    }
+
+    #[test]
+    fn full_search_results_align_evidence_and_enforce_top_k() {
+        let hits = (0..TOP_K + 1)
+            .map(|index| search_test_hit(index as u64, &format!("hit-{index}")))
+            .collect::<Vec<_>>();
+        let mut evidence: Vec<_> = hits
+            .iter()
+            .map(|_| Some(MatchEvidence::default()))
+            .collect();
+        evidence.push(Some(MatchEvidence::default()));
+        evidence[1] = None;
+        let (hits, evidence) = bounded_full_search_results(hits, evidence);
+        assert_eq!(hits.len(), TOP_K);
+        assert_eq!(evidence.len(), TOP_K);
+        assert!(evidence[1].is_none());
+    }
+
+    #[test]
+    fn full_search_result_label_is_bounded_and_includes_evidence_path() {
+        let hit = search_test_hit(1, "video.mkv");
+        let evidence = MatchEvidence {
+            kind: "body".to_owned(),
+            snippet: "机器人动画片".to_owned(),
+            ..MatchEvidence::default()
+        };
+        let label = full_search_row_label(&hit, Some(&evidence));
+        assert!(label.contains("video.mkv"));
+        assert!(label.contains("机器人动画片"));
+        assert!(label.contains(r"C:\video.mkv"));
+
+        let long_hit = SearchHit {
+            name: "长".repeat(FULL_SEARCH_ROW_TEXT_MAX_CHARS + 1),
+            ..search_test_hit(2, "unused")
+        };
+        assert_eq!(
+            full_search_row_label(&long_hit, None).chars().count(),
+            FULL_SEARCH_ROW_TEXT_MAX_CHARS
         );
     }
 
