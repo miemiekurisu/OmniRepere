@@ -1102,6 +1102,13 @@ enum ShellAction {
     CustomTerminal(String),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ShellBatchOutcome {
+    succeeded: usize,
+    failed: usize,
+    last_error: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ActionPanelAction {
     QuickLook,
@@ -1141,6 +1148,75 @@ const ACTION_PANEL_COMMAND_TOGGLE: usize = 14;
 
 fn file_buffer_identity(hit: &SearchHit) -> (u64, &str) {
     (hit.object_id, hit.path.as_str())
+}
+
+fn shell_batch_outcome<I>(results: I) -> ShellBatchOutcome
+where
+    I: IntoIterator<Item = Result<(), String>>,
+{
+    let mut outcome = ShellBatchOutcome {
+        succeeded: 0,
+        failed: 0,
+        last_error: None,
+    };
+    for result in results {
+        match result {
+            Ok(()) => outcome.succeeded = outcome.succeeded.saturating_add(1),
+            Err(error) => {
+                outcome.failed = outcome.failed.saturating_add(1);
+                outcome.last_error = Some(error);
+            }
+        }
+    }
+    outcome
+}
+
+fn shell_batch_status(action: &ShellAction, outcome: &ShellBatchOutcome) -> String {
+    let total = outcome.succeeded.saturating_add(outcome.failed);
+    let success_text = match action {
+        ShellAction::Open => format!("已打开 {} 项", outcome.succeeded),
+        ShellAction::Reveal => format!("已在文件管理器中定位 {} 项", outcome.succeeded),
+        ShellAction::NativeMenu => format!("已显示 {} 个系统右键菜单", outcome.succeeded),
+        ShellAction::Terminal(_) | ShellAction::CustomTerminal(_) => {
+            format!("已打开 {} 个终端", outcome.succeeded)
+        }
+    };
+    if outcome.failed == 0 {
+        return success_text;
+    }
+    if outcome.succeeded == 0 {
+        return format!(
+            "0/{total} 项处理成功：{}",
+            outcome.last_error.as_deref().unwrap_or("未知错误")
+        );
+    }
+    format!(
+        "{}/{} 项处理成功：{}",
+        outcome.succeeded,
+        total,
+        outcome.last_error.as_deref().unwrap_or("未知错误")
+    )
+}
+
+fn display_shell_action(action: &ShellAction) -> &'static str {
+    match action {
+        ShellAction::Open => "打开文件",
+        ShellAction::Reveal => "在文件管理器中显示",
+        ShellAction::NativeMenu => "系统右键菜单",
+        ShellAction::Terminal(_) => "在此处打开终端",
+        ShellAction::CustomTerminal(_) => "打开自定义终端",
+    }
+}
+
+fn explorer_shell_path(path: &Path) -> PathBuf {
+    let text = path.as_os_str().to_string_lossy();
+    let stripped = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    let stripped = if let Some(unc) = stripped.strip_prefix(r"UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        stripped.to_owned()
+    };
+    PathBuf::from(stripped)
 }
 
 fn file_buffer_contains(buffer: &[SearchHit], hit: &SearchHit) -> bool {
@@ -15892,7 +15968,8 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
                 post_settings(target, outcome);
             }
             WorkerJob::Shell(action, path) => {
-                let result = run_shell_action(&action, &path);
+                let result = run_shell_action(&action, &path)
+                    .map_err(|error| format!("{}失败：{error}", display_shell_action(&action)));
                 post_event(target, UiEvent::Shell(action, result));
             }
             WorkerJob::FullSearchSearch {
@@ -15986,13 +16063,14 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
                 }
             }
             WorkerJob::FullSearchShellBatch(action, paths) => {
-                let mut last_error = None;
-                for path in paths {
-                    if let Err(error) = run_shell_action(&action, &path) {
-                        last_error = Some(error);
-                    }
-                }
-                post_full_search_shell(target, action, last_error.map_or(Ok(()), Err));
+                let outcome =
+                    shell_batch_outcome(paths.iter().map(|path| run_shell_action(&action, path)));
+                let result = if outcome.failed == 0 {
+                    Ok(())
+                } else {
+                    Err(shell_batch_status(&action, &outcome))
+                };
+                post_full_search_shell(target, action, result);
             }
             WorkerJob::FullSearchCreatedMetadata { .. } => {}
             WorkerJob::FullSearchGalleryPreview { .. } => {}
@@ -16893,7 +16971,8 @@ fn reveal_in_explorer(path: &Path) -> Result<(), String> {
     if result == 0 {
         return Ok(());
     }
-    let params = wide_utf16(&format!("/select,\"{}\"", path.display()));
+    let shell_path = explorer_shell_path(&absolute);
+    let params = wide_utf16(&format!("/select,\"{}\"", shell_path.display()));
     let explorer = wide_utf16("explorer.exe");
     let result = unsafe {
         ShellExecuteW(
@@ -17347,6 +17426,98 @@ mod tests {
         ] {
             assert!(run_shell_action(&action, &missing).is_err());
         }
+    }
+
+    #[test]
+    fn shell_batch_outcome_counts_success_and_preserves_last_error() {
+        let outcome = shell_batch_outcome([
+            Ok(()),
+            Err("first".to_owned()),
+            Ok(()),
+            Err("last".to_owned()),
+        ]);
+        assert_eq!(
+            outcome,
+            ShellBatchOutcome {
+                succeeded: 2,
+                failed: 2,
+                last_error: Some("last".to_owned())
+            }
+        );
+    }
+
+    #[test]
+    fn shell_batch_status_covers_success_partial_and_total_failure() {
+        let success = ShellBatchOutcome {
+            succeeded: 3,
+            failed: 0,
+            last_error: None,
+        };
+        assert_eq!(
+            shell_batch_status(&ShellAction::Open, &success),
+            "已打开 3 项"
+        );
+        assert_eq!(
+            shell_batch_status(&ShellAction::Reveal, &success),
+            "已在文件管理器中定位 3 项"
+        );
+
+        let partial = ShellBatchOutcome {
+            succeeded: 2,
+            failed: 1,
+            last_error: Some("路径不存在".to_owned()),
+        };
+        assert_eq!(
+            shell_batch_status(&ShellAction::Open, &partial),
+            "2/3 项处理成功：路径不存在"
+        );
+
+        let failed = ShellBatchOutcome {
+            succeeded: 0,
+            failed: 2,
+            last_error: Some("路径不存在".to_owned()),
+        };
+        assert_eq!(
+            shell_batch_status(&ShellAction::Terminal(TerminalPreference::Custom), &failed),
+            "0/2 项处理成功：路径不存在"
+        );
+    }
+
+    #[test]
+    fn display_shell_action_covers_all_logical_slots() {
+        assert_eq!(display_shell_action(&ShellAction::Open), "打开文件");
+        assert_eq!(
+            display_shell_action(&ShellAction::Reveal),
+            "在文件管理器中显示"
+        );
+        assert_eq!(
+            display_shell_action(&ShellAction::NativeMenu),
+            "系统右键菜单"
+        );
+        assert_eq!(
+            display_shell_action(&ShellAction::Terminal(TerminalPreference::SystemDefault)),
+            "在此处打开终端"
+        );
+        assert_eq!(
+            display_shell_action(&ShellAction::CustomTerminal("pwsh.exe".to_owned())),
+            "打开自定义终端"
+        );
+    }
+
+    #[test]
+    fn explorer_shell_path_removes_extended_path_prefixes() {
+        assert_eq!(
+            explorer_shell_path(Path::new(r"\\?\C:\temp\a.txt")),
+            Path::new(r"C:\temp\a.txt")
+        );
+        assert_eq!(
+            explorer_shell_path(Path::new(r"\\?\UNC\server\share\a.txt")),
+            Path::new(r"\\server\share\a.txt")
+        );
+        assert_eq!(
+            explorer_shell_path(Path::new(r"C:\temp\a.txt")),
+            Path::new(r"C:\temp\a.txt")
+        );
     }
 
     #[test]
