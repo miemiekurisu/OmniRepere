@@ -214,6 +214,8 @@ const AUX_BUILDER_OPERATOR_ID: isize = 607;
 const AUX_BUILDER_VALUE_ID: isize = 608;
 const AUX_BUILDER_ADD_ID: usize = 609;
 const AUX_CLOSE_ID: usize = 610;
+const AUX_WIDTH_DP: i32 = 360;
+const AUX_HEIGHT_DP: i32 = 640;
 const AUX_HEADER_DP: i32 = 42;
 const AUX_CLOSE_WIDTH_DP: i32 = 64;
 const AUX_CLOSE_HEIGHT_DP: i32 = 30;
@@ -9209,8 +9211,8 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
         value
     };
     let margin = scaled(12, dpi);
-    let width = scaled(360, dpi);
-    let height = scaled(640, dpi);
+    let width = scaled(AUX_WIDTH_DP, dpi);
+    let height = scaled(AUX_HEIGHT_DP, dpi);
     let hwnd = CreateWindowExW(
         0,
         wide(AUX_CLASS).as_ptr(),
@@ -12486,6 +12488,39 @@ unsafe extern "system" fn aux_window_proc(
     }
     let state = unsafe { &mut *state_ptr };
     match message {
+        Win::WM_DPICHANGED => {
+            let suggested = lparam as *const RECT;
+            if !suggested.is_null() {
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        (*suggested).left,
+                        (*suggested).top,
+                        (*suggested).right - (*suggested).left,
+                        (*suggested).bottom - (*suggested).top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+            let dpi = unsafe { GetDpiForWindow(hwnd) as i32 }.max(BASE_DPI);
+            let new_font = create_font(dpi, FONT_BODY_DP, false);
+            if !new_font.is_null() {
+                unsafe {
+                    for control in aux_font_controls(state) {
+                        if control.is_null() {
+                            continue;
+                        }
+                        Win::SendMessageW(control, Win::WM_SETFONT, new_font as WPARAM, 1);
+                    }
+                    DeleteObject(state.font);
+                    state.font = new_font;
+                    Win::SendMessageW(hwnd, Win::WM_SIZE, 0, 0);
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            }
+            0
+        }
         Win::WM_ERASEBKGND => {
             let hdc = wparam as HDC;
             if !hdc.is_null() {
@@ -12842,6 +12877,23 @@ unsafe fn close_aux_window(hwnd: HWND, state: &AuxState) {
         PostMessageW(state.main, APP_AUX_CLOSED, state.kind as usize, 0);
         ShowWindow(hwnd, SW_HIDE);
     }
+}
+
+fn aux_font_controls(state: &AuxState) -> [HWND; 12] {
+    [
+        state.list,
+        state.field_combo,
+        state.operator_combo,
+        state.value_edit,
+        state.builder_add,
+        state.title_edit,
+        state.query_edit,
+        state.builder_expr_edit,
+        state.smart_save,
+        state.smart_run,
+        state.smart_delete,
+        state.close,
+    ]
 }
 
 fn handle_command(state: &mut AppState, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -13447,8 +13499,9 @@ fn position_aux(state: &mut AppState, index: usize) {
         bottom: 0,
     };
     unsafe { Win::GetWindowRect(state.hwnd, &mut main_rect) };
-    let width = scaled(360, state.dpi);
-    let height = scaled(520, state.dpi);
+    let dpi = unsafe { GetDpiForWindow(hwnd) as i32 }.max(BASE_DPI);
+    let width = scaled(AUX_WIDTH_DP, dpi);
+    let height = scaled(AUX_HEIGHT_DP, dpi);
     let monitor = unsafe { MonitorFromWindow(state.hwnd, MONITOR_DEFAULTTONEAREST) };
     let mut info = MONITORINFO {
         cbSize: u32::try_from(std::mem::size_of::<MONITORINFO>()).unwrap_or(u32::MAX),
@@ -16278,6 +16331,7 @@ fn show_action_menu(hwnd: HWND, state: &mut AppState) {
     }
     let mut cursor = POINT { x: 0, y: 0 };
     unsafe { Win::GetCursorPos(&mut cursor) };
+    unsafe { Win::SetForegroundWindow(hwnd) };
     let command = unsafe {
         TrackPopupMenuEx(
             menu,
