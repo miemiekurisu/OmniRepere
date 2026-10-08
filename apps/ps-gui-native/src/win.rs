@@ -51,8 +51,8 @@ use windows_sys::Win32::UI::Controls::{
     GDT_VALID, GDTR_MIN, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCOLUMNW, LVIF_STATE,
     LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_ENSUREVISIBLE, LVM_INSERTCOLUMNW,
     LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMCOUNT, LVM_SETITEMSTATE, LVN_GETDISPINFOW,
-    LVN_ITEMCHANGED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_OWNERDATA, LVS_REPORT,
-    LVS_SHOWSELALWAYS, LVS_SINGLESEL, LVSICF_NOINVALIDATEALL, NM_DBLCLK, NM_RETURN,
+    LVN_ITEMCHANGED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_ICON, LVS_OWNERDATA,
+    LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, LVSICF_NOINVALIDATEALL, NM_DBLCLK, NM_RETURN,
     NMDATETIMECHANGE, NMITEMACTIVATE, NMLISTVIEW, NMLVDISPINFOW, TCIF_TEXT, TCITEMW,
     TCM_DELETEALLITEMS, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE,
     WC_TABCONTROL, WM_MOUSELEAVE,
@@ -146,6 +146,7 @@ const FULL_SEARCH_FORWARD_ID: isize = 415;
 const FULL_SEARCH_PIN_ID: isize = 416;
 const FULL_SEARCH_VIEW_ID: isize = 417;
 const FULL_SEARCH_DETAILS_LIST_ID: isize = 418;
+const FULL_SEARCH_GALLERY_LIST_ID: isize = 419;
 const SS_RIGHT_STYLE: u32 = 0x0000_0002;
 const ACTION_PANEL_TITLE_ID: isize = 500;
 const ACTION_PANEL_EDIT_ID: isize = 501;
@@ -262,7 +263,7 @@ const FULL_SEARCH_KIND_VALUES: [Option<&str>; 6] = [
     Some("schedule"),
 ];
 const FULL_SEARCH_SORT_LABELS: [&str; 5] = ["相关度", "修改时间", "创建时间", "名称", "大小"];
-const FULL_SEARCH_VIEW_LABELS: [&str; 2] = ["列表视图", "详情视图"];
+const FULL_SEARCH_VIEW_LABELS: [&str; 3] = ["列表视图", "详情视图", "图库视图"];
 const ACTION_PANEL_WIDTH_DP: i32 = 380;
 const ACTION_PANEL_HEIGHT_DP: i32 = 520;
 const ACTION_PANEL_MAX_ACTIONS: usize = 7;
@@ -1156,6 +1157,7 @@ struct FullSearchState {
     edit: HWND,
     list: HWND,
     details_list: HWND,
+    gallery_list: HWND,
     status: HWND,
     kind_combo: HWND,
     time_combo: HWND,
@@ -1217,6 +1219,7 @@ struct FullSearchState {
 enum FullSearchView {
     List,
     Details,
+    Gallery,
 }
 
 impl FullSearchView {
@@ -1224,6 +1227,7 @@ impl FullSearchView {
         match self {
             Self::List => "list",
             Self::Details => "details",
+            Self::Gallery => "gallery",
         }
     }
 
@@ -1231,7 +1235,7 @@ impl FullSearchView {
         Self::ALL.into_iter().find(|item| item.key() == value)
     }
 
-    const ALL: [Self; 2] = [Self::List, Self::Details];
+    const ALL: [Self; 3] = [Self::List, Self::Details, Self::Gallery];
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2053,6 +2057,14 @@ unsafe fn set_full_search_view(state: &mut FullSearchState, view: FullSearchView
     Win::ShowWindow(
         state.details_list,
         if view == FullSearchView::Details {
+            SW_SHOW
+        } else {
+            SW_HIDE
+        },
+    );
+    Win::ShowWindow(
+        state.gallery_list,
+        if view == FullSearchView::Gallery {
             SW_SHOW
         } else {
             SW_HIDE
@@ -2969,6 +2981,39 @@ unsafe fn create_full_search_window(
     );
     populate_full_search_details_columns(details_list, dpi);
     Win::ShowWindow(details_list, SW_HIDE);
+    let gallery_list = CreateWindowExW(
+        0,
+        details_list_class.as_ptr(),
+        wide_utf16("").as_ptr(),
+        Win::WS_CHILD
+            | Win::WS_TABSTOP
+            | Win::WS_VSCROLL
+            | LVS_ICON
+            | LVS_SINGLESEL
+            | LVS_SHOWSELALWAYS
+            | LVS_OWNERDATA,
+        scaled(16, dpi),
+        scaled(104, dpi),
+        scaled(FULL_SEARCH_WIDTH_DP - 32, dpi),
+        scaled(FULL_SEARCH_HEIGHT_DP - 160, dpi),
+        hwnd,
+        FULL_SEARCH_GALLERY_LIST_ID as *mut _,
+        module,
+        std::ptr::null(),
+    );
+    if gallery_list.is_null() {
+        DeleteObject(font);
+        DestroyWindow(hwnd);
+        return std::ptr::null_mut();
+    }
+    Win::SendMessageW(gallery_list, Win::WM_SETFONT, font as WPARAM, 1);
+    Win::SendMessageW(
+        gallery_list,
+        LVM_SETEXTENDEDLISTVIEWSTYLE,
+        0,
+        LVS_EX_DOUBLEBUFFER as LPARAM,
+    );
+    Win::ShowWindow(gallery_list, SW_HIDE);
     let status_class = wide_utf16("STATIC");
     let status = CreateWindowExW(
         0,
@@ -3291,6 +3336,7 @@ unsafe fn create_full_search_window(
         edit,
         list,
         details_list,
+        gallery_list,
         status,
         kind_combo,
         time_combo,
@@ -5360,6 +5406,21 @@ unsafe fn layout_full_search_state(state: &mut FullSearchState) {
         SWP_NOZORDER | SWP_NOACTIVATE,
     );
     SetWindowPos(
+        state.gallery_list,
+        std::ptr::null_mut(),
+        margin,
+        margin + toolbar_height + gap + edit_height + custom_height + gap,
+        client.right - margin * 2,
+        client.bottom
+            - margin * 3
+            - toolbar_height
+            - edit_height
+            - custom_height
+            - gap * 2
+            - status_height,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    SetWindowPos(
         state.status,
         std::ptr::null_mut(),
         margin,
@@ -5548,6 +5609,16 @@ fn move_full_search_selection(state: &mut FullSearchState, delta: i32) -> LRESUL
                 );
                 Win::SendMessageW(state.details_list, LVM_ENSUREVISIBLE, selected, 0);
             }
+        } else if state.view == FullSearchView::Gallery {
+            if let Some(item) = full_search_details_selection_item(selected) {
+                Win::SendMessageW(
+                    state.gallery_list,
+                    LVM_SETITEMSTATE,
+                    1,
+                    &item as *const LVITEMW as LPARAM,
+                );
+                Win::SendMessageW(state.gallery_list, LVM_ENSUREVISIBLE, selected, 0);
+            }
         } else {
             Win::SendMessageW(state.list, LB_SETCURSEL, selected, 0);
             Win::SendMessageW(state.list, LB_SETTOPINDEX, selected.saturating_sub(4), 0);
@@ -5592,7 +5663,7 @@ unsafe fn handle_full_search_notify(state: &mut FullSearchState, lparam: LPARAM)
     }
     let code = unsafe { (*change).nmhdr.code };
     let control = unsafe { (*change).nmhdr.hwndFrom };
-    if control == state.details_list {
+    if control == state.details_list || control == state.gallery_list {
         match code {
             value if value == LVN_ITEMCHANGED => {
                 let changed = lparam as *const NMLISTVIEW;
@@ -6226,6 +6297,23 @@ fn refresh_full_search_results(state: &mut FullSearchState) {
                 Win::SendMessageW(state.details_list, LVM_ENSUREVISIBLE, state.selected, 0);
             }
         }
+        if state.view == FullSearchView::Gallery {
+            Win::SendMessageW(
+                state.gallery_list,
+                LVM_SETITEMCOUNT,
+                state.hits.len(),
+                LVSICF_NOINVALIDATEALL as LPARAM,
+            );
+            if let Some(item) = full_search_details_selection_item(state.selected) {
+                Win::SendMessageW(
+                    state.gallery_list,
+                    LVM_SETITEMSTATE,
+                    1,
+                    &item as *const LVITEMW as LPARAM,
+                );
+                Win::SendMessageW(state.gallery_list, LVM_ENSUREVISIBLE, state.selected, 0);
+            }
+        }
     }
 }
 
@@ -6251,15 +6339,17 @@ fn handle_full_search_outcome(state: &mut FullSearchState, outcome: SearchOutcom
             request_full_search_created_metadata(state);
             unsafe {
                 Win::SendMessageW(state.list, LB_SETCURSEL, state.selected, 0);
-                if state.view == FullSearchView::Details
-                    && let Some(item) = full_search_details_selection_item(state.selected)
+                if matches!(
+                    state.view,
+                    FullSearchView::Details | FullSearchView::Gallery
+                ) && let Some(item) = full_search_details_selection_item(state.selected)
                 {
-                    Win::SendMessageW(
-                        state.details_list,
-                        LVM_SETITEMSTATE,
-                        1,
-                        &item as *const LVITEMW as LPARAM,
-                    );
+                    let list = if state.view == FullSearchView::Details {
+                        state.details_list
+                    } else {
+                        state.gallery_list
+                    };
+                    Win::SendMessageW(list, LVM_SETITEMSTATE, 1, &item as *const LVITEMW as LPARAM);
                 }
             }
             let status = full_search_status_text(state.hits.len(), terminal);
@@ -6293,11 +6383,18 @@ fn handle_full_search_outcome(state: &mut FullSearchState, outcome: SearchOutcom
                 refresh_full_search_results(state);
                 unsafe {
                     Win::SendMessageW(state.list, LB_SETCURSEL, state.selected, 0);
-                    if state.view == FullSearchView::Details
-                        && let Some(item) = full_search_details_selection_item(state.selected)
+                    if matches!(
+                        state.view,
+                        FullSearchView::Details | FullSearchView::Gallery
+                    ) && let Some(item) = full_search_details_selection_item(state.selected)
                     {
+                        let list = if state.view == FullSearchView::Details {
+                            state.details_list
+                        } else {
+                            state.gallery_list
+                        };
                         Win::SendMessageW(
-                            state.details_list,
+                            list,
                             LVM_SETITEMSTATE,
                             1,
                             &item as *const LVITEMW as LPARAM,
@@ -13087,6 +13184,11 @@ mod tests {
         let persisted = persisted_full_search_session_from_session(&session)
             .expect("pinned session should persist");
         assert_eq!(persisted.view, FullSearchView::Details);
+        session.view = FullSearchView::Gallery;
+        let persisted = persisted_full_search_session_from_session(&session)
+            .expect("pinned gallery session should persist");
+        assert_eq!(persisted.view, FullSearchView::Gallery);
+        assert_eq!(FullSearchView::parse("invalid"), None);
         assert_eq!(empty_full_search_session().view, FullSearchView::List);
     }
 
