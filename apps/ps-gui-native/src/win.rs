@@ -170,6 +170,7 @@ const AUX_QUERY_EDIT_ID: isize = 601;
 const AUX_SMART_SAVE_ID: usize = 602;
 const AUX_SMART_RUN_ID: usize = 603;
 const AUX_SMART_DELETE_ID: usize = 604;
+const AUX_BUILDER_EXPR_EDIT_ID: isize = 605;
 const TOP_K: usize = 200;
 const MAX_VISIBLE_ROWS: usize = 7;
 const EXPANDED_DUPLICATE_ROWS: usize = 2;
@@ -1009,6 +1010,7 @@ enum WorkerJob {
     AuxSmartCreate {
         title: String,
         query: String,
+        builder_expr: Option<String>,
     },
     AuxSmartDelete {
         id: i64,
@@ -1791,6 +1793,7 @@ struct AuxState {
     list: HWND,
     title_edit: HWND,
     query_edit: HWND,
+    builder_expr_edit: HWND,
     smart_save: HWND,
     smart_run: HWND,
     smart_delete: HWND,
@@ -7886,7 +7889,7 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
     };
     let margin = scaled(12, dpi);
     let width = scaled(360, dpi);
-    let height = scaled(520, dpi);
+    let height = scaled(640, dpi);
     let hwnd = CreateWindowExW(
         0,
         wide(AUX_CLASS).as_ptr(),
@@ -7915,7 +7918,7 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
         margin,
         width - margin * 2,
         if kind == AuxKind::Builder {
-            height - margin * 5
+            scaled(170, dpi)
         } else {
             height - margin * 2
         },
@@ -7936,6 +7939,7 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
         std::ptr::null_mut(),
         std::ptr::null_mut(),
     );
+    let mut builder_expr_edit = std::ptr::null_mut();
     if kind == AuxKind::Builder {
         let edit_class = wide_utf16("EDIT");
         let button_class = wide_utf16("BUTTON");
@@ -7971,6 +7975,25 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
             scaled(34, dpi),
             hwnd,
             AUX_QUERY_EDIT_ID as *mut _,
+            module,
+            std::ptr::null(),
+        );
+        let builder_expr_style = edit_style
+            | Win::ES_MULTILINE as u32
+            | Win::ES_AUTOVSCROLL as u32
+            | Win::ES_WANTRETURN as u32
+            | Win::WS_VSCROLL;
+        builder_expr_edit = CreateWindowExW(
+            0,
+            edit_class.as_ptr(),
+            wide_utf16("").as_ptr(),
+            builder_expr_style,
+            margin,
+            margin + scaled(288, dpi),
+            width - margin * 2,
+            scaled(120, dpi),
+            hwnd,
+            AUX_BUILDER_EXPR_EDIT_ID as *mut _,
             module,
             std::ptr::null(),
         );
@@ -8018,6 +8041,7 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
         );
         if title_edit.is_null()
             || query_edit.is_null()
+            || builder_expr_edit.is_null()
             || smart_save.is_null()
             || smart_run.is_null()
             || smart_delete.is_null()
@@ -8027,11 +8051,18 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
         }
         Win::SendMessageW(title_edit, Win::WM_SETFONT, font as WPARAM, 1);
         Win::SendMessageW(query_edit, Win::WM_SETFONT, font as WPARAM, 1);
+        Win::SendMessageW(builder_expr_edit, Win::WM_SETFONT, font as WPARAM, 1);
         Win::SendMessageW(smart_save, Win::WM_SETFONT, font as WPARAM, 1);
         Win::SendMessageW(smart_run, Win::WM_SETFONT, font as WPARAM, 1);
         Win::SendMessageW(smart_delete, Win::WM_SETFONT, font as WPARAM, 1);
         Win::SendMessageW(title_edit, EM_SETLIMITTEXT, MAX_LABEL_LEN as WPARAM, 0);
         Win::SendMessageW(query_edit, EM_SETLIMITTEXT, MAX_QUERY_LEN as WPARAM, 0);
+        Win::SendMessageW(
+            builder_expr_edit,
+            EM_SETLIMITTEXT,
+            MAX_QUERY_LEN as WPARAM,
+            0,
+        );
         EnableWindow(smart_save, 0);
         EnableWindow(smart_run, 0);
         EnableWindow(smart_delete, 0);
@@ -8042,6 +8073,7 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
         list,
         title_edit,
         query_edit,
+        builder_expr_edit,
         smart_save,
         smart_run,
         smart_delete,
@@ -10817,12 +10849,14 @@ unsafe extern "system" fn main_window_proc(
         }
         APP_AUX_SMART_COMMAND => match wparam {
             AUX_SMART_SAVE_ID => {
-                let payload = lparam as *mut (String, String);
+                let payload = lparam as *mut (String, String, Option<String>);
                 if !payload.is_null() {
-                    let (title, query) = *unsafe { Box::from_raw(payload) };
-                    let _ = state
-                        .tx
-                        .try_send(WorkerJob::AuxSmartCreate { title, query });
+                    let (title, query, builder_expr) = *unsafe { Box::from_raw(payload) };
+                    let _ = state.tx.try_send(WorkerJob::AuxSmartCreate {
+                        title,
+                        query,
+                        builder_expr,
+                    });
                 }
                 0
             }
@@ -10999,8 +11033,13 @@ unsafe extern "system" fn aux_window_proc(
                         state.selected_smart = Some(index);
                         let title = wide_utf16(&collection.title);
                         let query = wide_utf16(&collection.query);
+                        let builder_expr =
+                            wide_utf16(collection.builder_expr.as_deref().unwrap_or(""));
                         unsafe { Win::SetWindowTextW(state.title_edit, title.as_ptr()) };
                         unsafe { Win::SetWindowTextW(state.query_edit, query.as_ptr()) };
+                        unsafe {
+                            Win::SetWindowTextW(state.builder_expr_edit, builder_expr.as_ptr())
+                        };
                         EnableWindow(state.smart_run, 1);
                         EnableWindow(state.smart_delete, 1);
                     }
@@ -11019,23 +11058,29 @@ unsafe extern "system" fn aux_window_proc(
         }
         Win::WM_COMMAND
             if (lparam == state.title_edit as isize || lparam == state.query_edit as isize)
-                && (wparam >> 16) & 0xFFFF == EN_CHANGE as WPARAM =>
+                || lparam == state.builder_expr_edit as isize
+                    && (wparam >> 16) & 0xFFFF == EN_CHANGE as WPARAM =>
         {
             let title = unsafe { read_edit_text(state.title_edit) };
             let query = unsafe { read_edit_text(state.query_edit) };
+            let builder_expr = unsafe { read_edit_text(state.builder_expr_edit) };
             EnableWindow(
                 state.smart_save,
-                i32::from(smart_collection_input_error(&title, &query).is_none()),
+                i32::from(smart_save_enabled(&title, &query, &builder_expr)),
             );
             0
         }
         Win::WM_COMMAND if wparam & 0xFFFF == AUX_SMART_SAVE_ID => {
             let title = read_edit_text(state.title_edit);
             let query = read_edit_text(state.query_edit);
+            let builder_expr = read_edit_text(state.builder_expr_edit);
+            let Ok(builder_expr) = normalized_smart_builder_expr(&builder_expr) else {
+                return 0;
+            };
             if smart_collection_input_error(&title, &query).is_some() {
                 return 0;
             }
-            let payload = Box::into_raw(Box::new((title, query)));
+            let payload = Box::into_raw(Box::new((title, query, builder_expr)));
             if PostMessageW(
                 state.main,
                 APP_AUX_SMART_COMMAND,
@@ -12858,7 +12903,11 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
                 };
                 post_aux(target, outcome);
             }
-            WorkerJob::AuxSmartCreate { title, query } => {
+            WorkerJob::AuxSmartCreate {
+                title,
+                query,
+                builder_expr,
+            } => {
                 if connection.is_none() {
                     connection = ps_ipc::Connection::connect(&endpoint).ok();
                 }
@@ -12872,7 +12921,7 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
                             view: None,
                             type_filter: None,
                             builder: None,
-                            builder_expr: None,
+                            builder_expr,
                         }) {
                             Ok(Response::Ack { .. }) => {
                                 match connection.request(Request::ListSmartCollections) {
@@ -13334,6 +13383,27 @@ fn smart_collection_input_error(title: &str, query: &str) -> Option<String> {
         return Some(format!("查询最多 {MAX_QUERY_LEN} 字节"));
     }
     None
+}
+
+fn normalized_smart_builder_expr(raw: &str) -> Result<Option<String>, &'static str> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    if raw.len() > MAX_QUERY_LEN {
+        return Err("筛选快照为空或过大");
+    }
+    let value =
+        serde_json::from_str::<serde_json::Value>(raw).map_err(|_| "筛选快照不是有效 JSON")?;
+    smart_filter_expr_from_snapshot(Some(raw))?;
+    serde_json::to_string(&value)
+        .map(Some)
+        .map_err(|_| "筛选快照无法序列化")
+}
+
+fn smart_save_enabled(title: &str, query: &str, builder_expr: &str) -> bool {
+    smart_collection_input_error(title, query).is_none()
+        && normalized_smart_builder_expr(builder_expr).is_ok()
 }
 
 fn smart_filter_from_value(value: &serde_json::Value) -> Result<SearchFilterExpr, &'static str> {
@@ -15692,6 +15762,57 @@ mod tests {
         assert!(smart_collection_input_error("标题", &"q".repeat(MAX_QUERY_LEN + 1)).is_some());
         assert!(smart_collection_input_error(&"t".repeat(MAX_LABEL_LEN), "query").is_none());
         assert!(smart_collection_input_error("标题", &"q".repeat(MAX_QUERY_LEN)).is_none());
+    }
+
+    #[test]
+    fn normalized_smart_builder_expr_covers_empty_valid_and_invalid() {
+        assert_eq!(normalized_smart_builder_expr("  "), Ok(None));
+        assert_eq!(
+            normalized_smart_builder_expr(r#"  {"extension":"PDF"}  "#),
+            Ok(Some(r#"{"extension":"PDF"}"#.to_owned()))
+        );
+        assert_eq!(
+            normalized_smart_builder_expr(r#"{"any":[{"has_ocr":true},{"has_asr":true}]}"#),
+            Ok(Some(
+                r#"{"any":[{"has_ocr":true},{"has_asr":true}]}"#.to_owned()
+            ))
+        );
+        assert_eq!(
+            normalized_smart_builder_expr("{bad"),
+            Err("筛选快照不是有效 JSON")
+        );
+        assert_eq!(
+            normalized_smart_builder_expr(r#"{"unknown":true}"#),
+            Err("筛选快照包含未知字段")
+        );
+        assert_eq!(
+            normalized_smart_builder_expr(r#"{"size_min":2,"size_max":1}"#),
+            Err("筛选快照无效")
+        );
+        assert_eq!(
+            normalized_smart_builder_expr(&" ".repeat(MAX_QUERY_LEN + 1)),
+            Ok(None)
+        );
+        assert_eq!(
+            normalized_smart_builder_expr(&format!(
+                r#"{{"extension":"{}"}}"#,
+                "a".repeat(MAX_QUERY_LEN)
+            )),
+            Err("筛选快照为空或过大")
+        );
+    }
+
+    #[test]
+    fn smart_save_enabled_requires_valid_inputs_and_expression() {
+        assert!(smart_save_enabled("标题", "query", ""));
+        assert!(smart_save_enabled(
+            "标题",
+            "query",
+            r#"{"extension":"pdf"}"#
+        ));
+        assert!(!smart_save_enabled("", "query", ""));
+        assert!(!smart_save_enabled("标题", "", ""));
+        assert!(!smart_save_enabled("标题", "query", "{bad"));
     }
 
     #[test]
