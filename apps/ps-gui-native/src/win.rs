@@ -19,7 +19,7 @@ use ps_ipc::{
 
 use windows_sys::Win32::Foundation::{
     COLORREF, ERROR_FILE_NOT_FOUND, FILETIME, GlobalFree, HMODULE, HWND, LPARAM, LRESULT, POINT,
-    RECT, SYSTEMTIME, WPARAM,
+    RECT, SIZE, SYSTEMTIME, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
@@ -40,7 +40,9 @@ use windows_sys::Win32::Graphics::GdiPlus::{
     GdipGetImageHeight, GdipGetImageWidth, GdiplusShutdown, GdiplusStartup, GdiplusStartupInput,
     GpBitmap, GpGraphics,
 };
-use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
@@ -79,8 +81,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::Shell::{
     BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, FOLDERID_Desktop, FOLDERID_Documents,
     FOLDERID_Downloads, FOLDERID_Pictures, FOLDERID_Videos, ILCreateFromPathW, NIF_MESSAGE,
-    NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, SHBrowseForFolderW, SHGetKnownFolderPath,
-    SHGetPathFromIDListW, SHOpenFolderAndSelectItems, Shell_NotifyIconW, ShellExecuteW,
+    NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, SHBrowseForFolderW, SHCreateItemFromParsingName,
+    SHGetKnownFolderPath, SHGetPathFromIDListW, SHOpenFolderAndSelectItems, SIIGBF_BIGGERSIZEOK,
+    SIIGBF_RESIZETOFIT, Shell_NotifyIconW, ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging as Win;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -5453,7 +5456,7 @@ fn quicklook_preview_request(
         || object_id == 0
         || path.is_empty()
         || path.len() > QUICKLOOK_PREVIEW_PATH_MAX_BYTES
-        || !is_gallery_photo_ext(Path::new(path))
+        || !(is_gallery_photo_ext(Path::new(path)) || is_shell_preview_ext(Path::new(path)))
     {
         return None;
     }
@@ -5938,7 +5941,9 @@ unsafe fn refresh_quicklook(state_ptr: *mut QuickLookState) {
     let text = state.hit.as_ref().map_or_else(
         || "暂无选中结果".to_owned(),
         |hit| {
-            if is_gallery_photo_ext(Path::new(&hit.path)) {
+            if is_gallery_photo_ext(Path::new(&hit.path))
+                || is_shell_preview_ext(Path::new(&hit.path))
+            {
                 if state.preview_bitmap.is_some() {
                     quicklook_text(hit, state.evidence.as_ref(), state.note.as_ref())
                 } else if state.preview_failed {
@@ -14884,6 +14889,41 @@ fn is_gallery_photo_ext(path: &Path) -> bool {
         })
 }
 
+fn is_shell_preview_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "avi"
+                    | "bmp"
+                    | "doc"
+                    | "docx"
+                    | "flac"
+                    | "gif"
+                    | "heic"
+                    | "m4a"
+                    | "m4v"
+                    | "mkv"
+                    | "mov"
+                    | "mp3"
+                    | "mp4"
+                    | "one"
+                    | "pdf"
+                    | "ppt"
+                    | "pptx"
+                    | "tif"
+                    | "tiff"
+                    | "wav"
+                    | "webm"
+                    | "webp"
+                    | "wmv"
+                    | "xls"
+                    | "xlsx"
+            )
+        })
+}
+
 fn full_search_metadata_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String) {
     let mut connection = None;
     let gdiplus_input = GdiplusStartupInput {
@@ -14950,6 +14990,10 @@ fn full_search_metadata_worker(receiver: Receiver<WorkerJob>, target: UiTarget, 
 
 fn inspector_preview_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String) {
     let mut connection = None;
+    let com_ready = matches!(
+        unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) },
+        0 | 1
+    );
     let gdiplus_input = GdiplusStartupInput {
         GdiplusVersion: 1,
         ..GdiplusStartupInput::default()
@@ -14998,8 +15042,18 @@ fn inspector_preview_worker(receiver: Receiver<WorkerJob>, target: UiTarget, end
                 object_id,
                 path,
             } => {
-                if !gdiplus_ready {
+                let shell_preview = is_shell_preview_ext(Path::new(&path));
+                if !gdiplus_ready && !shell_preview {
                     post_quicklook_preview(target, generation, object_id, path, None);
+                    continue;
+                }
+                if shell_preview {
+                    let outcome = if com_ready {
+                        unsafe { shell_thumbnail_from_path(Path::new(&path)) }
+                    } else {
+                        None
+                    };
+                    post_quicklook_preview(target, generation, object_id, path, outcome);
                     continue;
                 }
                 if connection.is_none() {
@@ -15064,6 +15118,9 @@ fn inspector_preview_worker(receiver: Receiver<WorkerJob>, target: UiTarget, end
     }
     if gdiplus_ready {
         unsafe { GdiplusShutdown(gdiplus_token) };
+    }
+    if com_ready {
+        unsafe { CoUninitialize() };
     }
 }
 
@@ -15185,17 +15242,17 @@ mod quicklook_tests {
     };
 
     #[test]
-    fn quicklook_preview_request_rejects_empty_oversized_and_non_images() {
+    fn quicklook_preview_request_rejects_empty_oversized_and_unsupported_types() {
         assert!(quicklook_preview_request(1, 1, "", None).is_none());
         assert!(quicklook_preview_request(0, 1, "a.jpg", None).is_none());
         assert!(quicklook_preview_request(1, 0, "a.jpg", None).is_none());
         let oversized = format!("{}.jpg", "a".repeat(4_100));
         assert!(quicklook_preview_request(1, 1, &oversized, None).is_none());
-        assert!(quicklook_preview_request(1, 1, "a.webp", None).is_none());
+        assert!(quicklook_preview_request(1, 1, "a.unknown", None).is_none());
     }
 
     #[test]
-    fn quicklook_preview_request_accepts_valid_and_blocks_duplicates() {
+    fn quicklook_preview_request_accepts_photos_shell_previews_and_blocks_duplicates() {
         let request =
             quicklook_preview_request(7, 42, "图片.JPG", None).expect("valid image request");
         assert_eq!(
@@ -15207,6 +15264,12 @@ mod quicklook_tests {
             }
         );
         assert!(quicklook_preview_request(7, 42, "图片.JPG", Some(&request)).is_none());
+        let pdf = quicklook_preview_request(7, 43, "资料.PDF", None)
+            .expect("valid shell preview request");
+        assert_eq!(pdf.path, "资料.PDF");
+        let video = quicklook_preview_request(7, 44, "影片.MKV", None)
+            .expect("valid video preview request");
+        assert_eq!(video.path, "影片.MKV");
     }
 
     #[test]
@@ -15392,6 +15455,68 @@ fn gallery_aspect_fit(source_width: u32, source_height: u32) -> Option<RECT> {
 }
 
 const GALLERY_PIXEL_FORMAT_32BPP_ARGB: i32 = 0x0026_200A;
+
+#[repr(C)]
+struct ShellItemImageFactoryVtbl {
+    query_interface: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *const windows_sys::core::GUID,
+        *mut *mut core::ffi::c_void,
+    ) -> i32,
+    add_ref: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    get_image: unsafe extern "system" fn(*mut core::ffi::c_void, SIZE, i32, *mut HBITMAP) -> i32,
+}
+
+#[repr(C)]
+struct ShellItemImageFactory {
+    vtbl: *const ShellItemImageFactoryVtbl,
+}
+
+const SHELL_PREVIEW_SIDE: i32 = 256;
+
+unsafe fn shell_thumbnail_from_path(path: &Path) -> Option<HBITMAP> {
+    const IID_ISHELL_ITEM_IMAGE_FACTORY: windows_sys::core::GUID =
+        windows_sys::core::GUID::from_u128(0xbcc18b79_ba16_442f_a4af_8996d336c721);
+    let wide_path = wide_path(path);
+    let mut factory: *mut ShellItemImageFactory = std::ptr::null_mut();
+    // SAFETY: `path` is valid for the duration of this call, the GUID is
+    // initialized, and `factory` is only used after a successful HRESULT.
+    if unsafe {
+        SHCreateItemFromParsingName(
+            wide_path.as_ptr(),
+            std::ptr::null_mut(),
+            &IID_ISHELL_ITEM_IMAGE_FACTORY,
+            (&mut factory as *mut *mut ShellItemImageFactory).cast(),
+        )
+    } != 0
+        || factory.is_null()
+    {
+        return None;
+    }
+
+    let vtbl = (unsafe { (*factory).vtbl.as_ref() })?;
+    let mut bitmap: HBITMAP = std::ptr::null_mut();
+    // SAFETY: `factory` is a live COM object, `vtbl` was copied from it, and
+    // `bitmap` is an out parameter owned by the caller on success.
+    let result = unsafe {
+        (vtbl.get_image)(
+            factory.cast(),
+            SIZE {
+                cx: SHELL_PREVIEW_SIDE,
+                cy: SHELL_PREVIEW_SIDE,
+            },
+            SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK,
+            &mut bitmap,
+        )
+    };
+    unsafe { (vtbl.release)(factory.cast()) };
+    if result != 0 || bitmap.is_null() {
+        None
+    } else {
+        Some(bitmap)
+    }
+}
 
 unsafe fn gallery_thumbnail_from_path(path: &Path) -> Option<HBITMAP> {
     let wide_path = wide_path(path);
