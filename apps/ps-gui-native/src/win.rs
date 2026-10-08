@@ -282,7 +282,7 @@ const FULL_SEARCH_SORT_LABELS: [&str; 5] = ["相关度", "修改时间", "创建
 const FULL_SEARCH_VIEW_LABELS: [&str; 4] = ["列表视图", "详情视图", "图库视图", "时间轴视图"];
 const ACTION_PANEL_WIDTH_DP: i32 = 380;
 const ACTION_PANEL_HEIGHT_DP: i32 = 520;
-const ACTION_PANEL_MAX_ACTIONS: usize = 7;
+const ACTION_PANEL_MAX_ACTIONS: usize = 8;
 const ACTION_PANEL_FILTER_MAX_CHARS: usize = 128;
 const ACTION_PANEL_CLIPBOARD_MAX_CHARS: usize = 4096;
 const FILE_BUFFER_MAX_ITEMS: usize = 8;
@@ -987,6 +987,12 @@ enum WorkerJob {
         object_id: u64,
         path: String,
     },
+    FullSearchSimilar {
+        generation: u64,
+        root_id: u64,
+        object_id: u64,
+        path: String,
+    },
     Aux(AuxKind),
     SettingsLoad,
     SettingsAddRoot(String),
@@ -1017,6 +1023,7 @@ enum ActionPanelAction {
     CopyPath,
     CopyName,
     CopyMatch,
+    FindSimilar,
 }
 
 impl ActionPanelAction {
@@ -1029,6 +1036,7 @@ impl ActionPanelAction {
             Self::CopyPath => "复制路径",
             Self::CopyName => "复制名称",
             Self::CopyMatch => "复制匹配内容",
+            Self::FindSimilar => "查找相似",
         }
     }
 }
@@ -1531,6 +1539,8 @@ struct ActionPanelState {
     tx: SyncSender<WorkerJob>,
     hit: Option<SearchHit>,
     evidence: Option<MatchEvidence>,
+    root_id: Option<u64>,
+    generation: u64,
     actions: Vec<ActionPanelAction>,
     filtered_actions: Vec<ActionPanelAction>,
     filter: String,
@@ -3778,6 +3788,7 @@ unsafe fn create_full_search_combo(
 fn available_action_panel_actions(
     hit: Option<&SearchHit>,
     evidence: Option<&MatchEvidence>,
+    root_id: Option<u64>,
 ) -> Vec<ActionPanelAction> {
     if hit.is_none() {
         return Vec::new();
@@ -3792,6 +3803,9 @@ fn available_action_panel_actions(
     ];
     if evidence.is_some_and(|item| !item.snippet.is_empty()) {
         actions.push(ActionPanelAction::CopyMatch);
+    }
+    if root_id.is_some() {
+        actions.push(ActionPanelAction::FindSimilar);
     }
     actions.truncate(ACTION_PANEL_MAX_ACTIONS);
     actions
@@ -3902,6 +3916,7 @@ fn action_panel_shell_action(action: ActionPanelAction) -> Option<ShellAction> {
         ActionPanelAction::CopyPath
         | ActionPanelAction::CopyName
         | ActionPanelAction::CopyMatch => None,
+        ActionPanelAction::FindSimilar => None,
     }
 }
 
@@ -3915,6 +3930,84 @@ fn action_panel_clipboard_text(
         ActionPanelAction::CopyName => Some(hit.name.clone()),
         ActionPanelAction::CopyMatch => evidence.map(|item| item.snippet.clone()),
         _ => None,
+    }
+}
+
+fn full_search_similar_root_id(
+    roots: &[(i64, String)],
+    selected: Option<u64>,
+    hit: Option<&SearchHit>,
+) -> Option<u64> {
+    if let Some(selected) = selected {
+        return roots
+            .iter()
+            .any(|(root_id, _)| u64::try_from(*root_id).ok() == Some(selected))
+            .then_some(selected);
+    }
+    let hit = hit?;
+    let mut best = None;
+    for (root_id, root_path) in roots {
+        let Ok(root_id) = u64::try_from(*root_id) else {
+            continue;
+        };
+        if full_search_path_starts_with_root(&hit.path, root_path) {
+            let depth = Path::new(root_path).components().count();
+            if best.is_none_or(|(_, best_depth)| depth > best_depth) {
+                best = Some((root_id, depth));
+            }
+        }
+    }
+    best.map(|(root_id, _)| root_id)
+}
+
+fn full_search_path_starts_with_root(path: &str, root: &str) -> bool {
+    if path.is_empty() || root.is_empty() {
+        return false;
+    }
+    let path = Path::new(path);
+    let root = Path::new(root);
+    let mut path_components = path.components();
+    root.components().all(|root_component| {
+        path_components.next().is_some_and(|path_component| {
+            path_component
+                .as_os_str()
+                .eq_ignore_ascii_case(root_component.as_os_str())
+        })
+    })
+}
+
+fn full_search_similar_request(root_id: u64, object_id: u64, path: &str) -> Request {
+    let extension = Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| extension.to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_photo = matches!(
+        extension.as_str(),
+        "jpg" | "jpeg" | "png" | "gif" | "bmp" | "heic" | "heif" | "tif" | "tiff"
+    );
+    let is_video = matches!(
+        extension.as_str(),
+        "mp4" | "mkv" | "avi" | "mov" | "m4v" | "webm" | "wmv" | "flv" | "ts"
+    );
+    if is_photo {
+        Request::PhotoSimilar {
+            root_id,
+            object_id,
+            top_k: TOP_K,
+        }
+    } else if is_video {
+        Request::VideoSimilar {
+            root_id,
+            object_id,
+            top_k: TOP_K,
+        }
+    } else {
+        Request::SimilarTo {
+            root_id,
+            object_id,
+            top_k: TOP_K,
+        }
     }
 }
 
@@ -3934,6 +4027,30 @@ fn execute_action_panel_action(state_ptr: *mut ActionPanelState, action: ActionP
         {
             post_action_panel_status(state.owner, "操作队列已满");
         }
+        return;
+    }
+    if action == ActionPanelAction::FindSimilar {
+        let (root_id, generation) = match (state.root_id, state.generation) {
+            (Some(root_id), generation) => (root_id, generation),
+            _ => {
+                post_action_panel_status(state.owner, "无法确定相似搜索范围");
+                return;
+            }
+        };
+        if state
+            .tx
+            .try_send(WorkerJob::FullSearchSimilar {
+                generation,
+                root_id,
+                object_id: hit.object_id,
+                path: hit.path.clone(),
+            })
+            .is_err()
+        {
+            post_action_panel_status(state.owner, "相似搜索队列已满");
+            return;
+        }
+        post_action_panel_status(state.owner, "正在查找相似…");
         return;
     }
     let text = action_panel_clipboard_text(action, &hit, state.evidence.as_ref());
@@ -4120,6 +4237,8 @@ unsafe fn create_action_panel_window(
         tx,
         hit: None,
         evidence: None,
+        root_id: None,
+        generation: 0,
         actions: Vec::new(),
         filtered_actions: Vec::new(),
         filter: String::new(),
@@ -4226,11 +4345,16 @@ unsafe fn refresh_action_panel(
     state_ptr: *mut ActionPanelState,
     hit: SearchHit,
     evidence: Option<MatchEvidence>,
+    root_id: Option<u64>,
+    generation: u64,
 ) {
     let state = unsafe { &mut *state_ptr };
     state.hit = Some(hit);
     state.evidence = evidence;
-    state.actions = available_action_panel_actions(state.hit.as_ref(), state.evidence.as_ref());
+    state.root_id = root_id;
+    state.generation = generation;
+    state.actions =
+        available_action_panel_actions(state.hit.as_ref(), state.evidence.as_ref(), state.root_id);
     let title = state
         .hit
         .as_ref()
@@ -4303,7 +4427,12 @@ unsafe fn show_action_panel(state: &mut FullSearchState) {
         set_full_search_status(state, "操作面板状态不可用");
         return;
     }
-    unsafe { refresh_action_panel(panel_ptr, hit, evidence) };
+    let root_id = full_search_similar_root_id(
+        &state.source_roots,
+        state.source_filter,
+        state.hits.get(state.selected),
+    );
+    unsafe { refresh_action_panel(panel_ptr, hit, evidence, root_id, state.generation) };
     let dpi = GetDpiForWindow(state.action_panel) as i32;
     let (left, top, width, height) = action_panel_position(state.hwnd, dpi);
     SetWindowPos(
@@ -6839,6 +6968,9 @@ fn submit_full_search(state: &mut FullSearchState) {
     state.submitted_query = state.query.clone();
     state.selected = 0;
     state.created_meta.clear();
+    if !state.action_panel.is_null() {
+        unsafe { ShowWindow(state.action_panel, SW_HIDE) };
+    }
     unsafe { rebuild_full_search_tabs(state) };
     let Some(filters) = full_search_filters(
         state.kind_filter,
@@ -6878,6 +7010,9 @@ fn clear_full_search_results(state: &mut FullSearchState) {
     state.active_generation = 0;
     state.selected = 0;
     state.relevance_order.clear();
+    if !state.action_panel.is_null() {
+        unsafe { ShowWindow(state.action_panel, SW_HIDE) };
+    }
     unsafe {
         Win::SendMessageW(state.list, LB_RESETCONTENT, 0, 0);
         Win::SendMessageW(state.details_list, LVM_SETITEMCOUNT, 0, 0);
@@ -12465,6 +12600,42 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
             WorkerJob::FullSearchShell(action, path) => {
                 post_full_search_shell(target, action, run_shell_action(action, &path));
             }
+            WorkerJob::FullSearchSimilar {
+                generation,
+                root_id,
+                object_id,
+                path,
+            } => {
+                if connection.is_none() {
+                    connection = ps_ipc::Connection::connect(&endpoint).ok();
+                }
+                let Some(conn) = connection.as_mut() else {
+                    post_full_search_error(target, generation, "后台相似搜索连接不可用");
+                    continue;
+                };
+                let request = full_search_similar_request(root_id, object_id, &path);
+                match conn.request(request) {
+                    Ok(
+                        Response::SimilarList { hits, .. }
+                        | Response::PhotoSimilarList { hits, .. }
+                        | Response::VideoSimilarList { hits, .. },
+                    ) => post_full_search_batch(target, generation, hits, Vec::new(), true),
+                    Ok(Response::Error { message }) => {
+                        post_full_search_error(target, generation, format!("后台错误：{message}"))
+                    }
+                    Ok(_) => {
+                        post_full_search_error(target, generation, "后台返回了不支持的相似搜索响应")
+                    }
+                    Err(error) => {
+                        connection = None;
+                        post_full_search_error(
+                            target,
+                            generation,
+                            format!("后台相似搜索连接不可用（{error}）"),
+                        );
+                    }
+                }
+            }
             WorkerJob::FullSearchShellBatch(action, paths) => {
                 let mut last_error = None;
                 for path in paths {
@@ -14521,7 +14692,7 @@ mod tests {
     fn action_panel_actions_are_bounded_and_require_evidence_for_copy_match() {
         let hit = search_test_hit(1, "alpha.txt");
         assert_eq!(
-            available_action_panel_actions(Some(&hit), None),
+            available_action_panel_actions(Some(&hit), None, Some(2)),
             vec![
                 ActionPanelAction::Open,
                 ActionPanelAction::Reveal,
@@ -14529,16 +14700,103 @@ mod tests {
                 ActionPanelAction::Terminal,
                 ActionPanelAction::CopyPath,
                 ActionPanelAction::CopyName,
+                ActionPanelAction::FindSimilar,
             ]
         );
-        assert!(available_action_panel_actions(None, None).is_empty());
+        assert!(available_action_panel_actions(None, None, Some(2)).is_empty());
         let evidence = MatchEvidence {
             snippet: "alpha".to_owned(),
             ..MatchEvidence::default()
         };
         assert_eq!(
-            available_action_panel_actions(Some(&hit), Some(&evidence)).len(),
+            available_action_panel_actions(Some(&hit), Some(&evidence), Some(2)).len(),
             ACTION_PANEL_MAX_ACTIONS
+        );
+    }
+
+    #[test]
+    fn full_search_similar_root_respects_filter_then_path_prefix() {
+        let hit = search_test_hit(7, "alpha.txt");
+        assert_eq!(hit.path, r"C:\alpha.txt");
+        assert_eq!(
+            full_search_similar_root_id(
+                &[(3, r"C:\docs".to_owned()), (8, r"C:\alpha".to_owned())],
+                Some(8),
+                Some(&hit),
+            ),
+            Some(8),
+        );
+        assert_eq!(
+            full_search_similar_root_id(
+                &[(3, r"C:\docs".to_owned()), (8, r"C:\alpha".to_owned())],
+                Some(9),
+                Some(&hit),
+            ),
+            None,
+        );
+        assert_eq!(
+            full_search_similar_root_id(
+                &[(3, r"c:\docs".to_owned()), (8, r"C:\alpha".to_owned())],
+                None,
+                Some(&hit),
+            ),
+            None,
+        );
+        assert_eq!(
+            full_search_similar_root_id(&[(8, r"C:\".to_owned())], None, Some(&hit),),
+            Some(8),
+        );
+        assert_eq!(
+            full_search_similar_root_id(
+                &[
+                    (3, r"C:\alpha".to_owned()),
+                    (9, r"C:\alpha\beta".to_owned()),
+                ],
+                None,
+                Some(&SearchHit {
+                    path: r"C:\alpha\beta\file.txt".to_owned(),
+                    ..search_test_hit(7, "file.txt")
+                }),
+            ),
+            Some(9),
+        );
+        assert!(full_search_path_starts_with_root(
+            r"C:\alpha\beta.txt",
+            r"c:\alpha\"
+        ));
+        assert!(!full_search_path_starts_with_root(
+            r"C:\alpha.txt",
+            r"C:\alpha\"
+        ));
+        assert!(!full_search_path_starts_with_root(r"", r"C:\"));
+        assert!(!full_search_path_starts_with_root(r"C:\", ""));
+    }
+
+    #[test]
+    fn full_search_similar_request_uses_media_aware_backend() {
+        assert_eq!(
+            full_search_similar_request(3, 7, r"C:\photo.JPG"),
+            Request::PhotoSimilar {
+                root_id: 3,
+                object_id: 7,
+                top_k: TOP_K,
+            },
+        );
+        assert_eq!(
+            full_search_similar_request(3, 7, r"C:\movie.MKV"),
+            Request::VideoSimilar {
+                root_id: 3,
+                object_id: 7,
+                top_k: TOP_K,
+            },
+        );
+        assert_eq!(
+            full_search_similar_request(3, 7, r"C:\report.txt"),
+            Request::SimilarTo {
+                root_id: 3,
+                object_id: 7,
+                top_k: TOP_K,
+            },
         );
     }
 
