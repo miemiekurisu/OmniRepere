@@ -135,6 +135,7 @@ const FULL_SEARCH_CUSTOM_START_ID: isize = 412;
 const FULL_SEARCH_CUSTOM_END_ID: isize = 413;
 const FULL_SEARCH_BACK_ID: isize = 414;
 const FULL_SEARCH_FORWARD_ID: isize = 415;
+const FULL_SEARCH_PIN_ID: isize = 416;
 const SS_RIGHT_STYLE: u32 = 0x0000_0002;
 const ACTION_PANEL_TITLE_ID: isize = 500;
 const ACTION_PANEL_EDIT_ID: isize = 501;
@@ -234,6 +235,7 @@ const FULL_SEARCH_SAVED_MAX: usize = 16;
 const FULL_SEARCH_SAVED_NAME_MAX_CHARS: usize = 64;
 const FULL_SEARCH_SAVED_FILE_MAX_BYTES: u64 = 128 * 1024;
 const FULL_SEARCH_HISTORY_MAX: usize = 64;
+const FULL_SEARCH_SESSIONS_FILE_MAX_BYTES: u64 = 128 * 1024;
 const FULL_SEARCH_KIND_LABELS: [&str; 6] = ["全部类型", "文件", "笔记", "书签", "集合", "日程"];
 const FULL_SEARCH_TIME_LABELS: [&str; 6] = ["全部时间", "今天", "本周", "本月", "今年", "自定义"];
 const FULL_SEARCH_SIZE_LABELS: [&str; 5] =
@@ -1122,6 +1124,7 @@ struct AppState {
     hover_started: Option<Instant>,
     gui_settings_path: PathBuf,
     full_search_saves_path: PathBuf,
+    full_search_sessions_path: PathBuf,
     height_animation: Option<HeightAnimation>,
 }
 
@@ -1147,6 +1150,7 @@ struct FullSearchState {
     custom_end: HWND,
     back_button: HWND,
     forward_button: HWND,
+    pin_button: HWND,
     sort_combo: HWND,
     tab: HWND,
     query: String,
@@ -1156,6 +1160,7 @@ struct FullSearchState {
     hits: Vec<SearchHit>,
     evidence: Vec<Option<MatchEvidence>>,
     selected: usize,
+    selected_object_id: Option<u64>,
     status_text: String,
     font: HFONT,
     field_brush: HBRUSH,
@@ -1175,12 +1180,14 @@ struct FullSearchState {
     active_session: usize,
     history: Vec<FullSearchSession>,
     history_index: usize,
+    pinned: bool,
     saved_searches: Vec<SavedSearch>,
     saved_searches_path: PathBuf,
+    pinned_sessions_path: PathBuf,
     action_panel: HWND,
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct FullSearchSession {
     query: String,
     submitted_query: String,
@@ -1189,6 +1196,7 @@ struct FullSearchSession {
     hits: Vec<SearchHit>,
     evidence: Vec<Option<MatchEvidence>>,
     selected: usize,
+    selected_object_id: Option<u64>,
     status_text: String,
     kind_filter: Option<&'static str>,
     time_filter: FullSearchTimeRange,
@@ -1201,6 +1209,23 @@ struct FullSearchSession {
     custom_end_date: CivilDate,
     sort: FullSearchSort,
     relevance_order: Vec<usize>,
+    pinned: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct PersistedFullSearchSession {
+    query: String,
+    kind_filter: String,
+    time_filter: String,
+    size_filter: String,
+    source_filter: Option<u64>,
+    extension_filter: String,
+    relation_filter: String,
+    content_source_filter: String,
+    custom_start_date: String,
+    custom_end_date: String,
+    sort: FullSearchSort,
+    selected_object_id: Option<u64>,
 }
 
 struct ActionPanelState {
@@ -1521,6 +1546,7 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
     let endpoint = config.ipc.endpoint_name.clone();
     let gui_settings_path_value = gui_settings_path(&config.data.data_dir);
     let full_search_saves_path_value = full_search_saves_path(&config.data.data_dir);
+    let full_search_sessions_path_value = full_search_sessions_path(&config.data.data_dir);
     let settings = load_gui_settings(&gui_settings_path_value);
     let (job_tx, job_rx) = sync_channel::<WorkerJob>(8);
     let module: HMODULE = unsafe { GetModuleHandleW(std::ptr::null()) };
@@ -1531,6 +1557,7 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
             settings,
             gui_settings_path_value.clone(),
             full_search_saves_path_value.clone(),
+            full_search_sessions_path_value.clone(),
         )
     };
     if hwnd.is_null() {
@@ -1913,6 +1940,10 @@ fn full_search_saves_path(data_dir: &Path) -> PathBuf {
     data_dir.join("full-search-saves.toml")
 }
 
+fn full_search_sessions_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("full-search-sessions.toml")
+}
+
 fn full_search_kind_key(filter: Option<&str>) -> String {
     filter.unwrap_or("all").to_owned()
 }
@@ -1994,6 +2025,226 @@ fn civil_date_to_system_time(date: CivilDate) -> Option<SYSTEMTIME> {
         wSecond: 0,
         wMilliseconds: 0,
     })
+}
+
+fn persisted_full_search_session_from_session(
+    session: &FullSearchSession,
+) -> Option<PersistedFullSearchSession> {
+    session.pinned.then(|| PersistedFullSearchSession {
+        query: bounded_saved_search_text(session.query.clone(), FULL_SEARCH_QUERY_MAX_CHARS),
+        kind_filter: full_search_kind_key(session.kind_filter),
+        time_filter: session.time_filter.key().to_owned(),
+        size_filter: session.size_filter.key().to_owned(),
+        source_filter: session.source_filter,
+        extension_filter: full_search_extension_key(&session.extension_filter),
+        relation_filter: session.relation_filter.key().to_owned(),
+        content_source_filter: session.content_source_filter.key().to_owned(),
+        custom_start_date: format_civil_date(session.custom_start_date),
+        custom_end_date: format_civil_date(session.custom_end_date),
+        sort: session.sort,
+        selected_object_id: session.selected_object_id,
+    })
+}
+
+fn parse_pinned_full_search_sessions(raw: &str) -> Vec<FullSearchSession> {
+    toml::from_str::<toml::Table>(raw)
+        .ok()
+        .and_then(|table| {
+            table
+                .get("sessions")
+                .and_then(toml::Value::as_array)
+                .cloned()
+        })
+        .map(|items| {
+            items
+                .into_iter()
+                .filter_map(|item| {
+                    let item = item.as_table()?;
+                    let query = item.get("query").and_then(toml::Value::as_str)?;
+                    if query.trim().is_empty() {
+                        return None;
+                    }
+                    let time_filter = item
+                        .get("time_filter")
+                        .and_then(toml::Value::as_str)
+                        .and_then(FullSearchTimeRange::parse)
+                        .unwrap_or(FullSearchTimeRange::All);
+                    let (default_start, default_end) = default_custom_date_range();
+                    let custom_start_date = item
+                        .get("custom_start_date")
+                        .and_then(toml::Value::as_str)
+                        .and_then(parse_civil_date)
+                        .unwrap_or(default_start);
+                    let custom_end_date = item
+                        .get("custom_end_date")
+                        .and_then(toml::Value::as_str)
+                        .and_then(parse_civil_date)
+                        .unwrap_or(default_end);
+                    let size_filter = item
+                        .get("size_filter")
+                        .and_then(toml::Value::as_str)
+                        .and_then(FullSearchSizeRange::parse)
+                        .unwrap_or(FullSearchSizeRange::All);
+                    let source_filter = item
+                        .get("source_filter")
+                        .and_then(toml::Value::as_integer)
+                        .and_then(|value| u64::try_from(value).ok())
+                        .filter(|value| *value != 0);
+                    let relation_filter = item
+                        .get("relation_filter")
+                        .and_then(toml::Value::as_str)
+                        .and_then(FullSearchRelationFilter::parse)
+                        .unwrap_or(FullSearchRelationFilter::All);
+                    let content_source_filter = item
+                        .get("content_source_filter")
+                        .and_then(toml::Value::as_str)
+                        .and_then(FullSearchContentSource::parse)
+                        .unwrap_or(FullSearchContentSource::All);
+                    let sort = item
+                        .get("sort")
+                        .and_then(toml::Value::as_str)
+                        .and_then(FullSearchSort::parse)
+                        .unwrap_or(FullSearchSort::Relevance);
+                    Some(FullSearchSession {
+                        query: bounded_saved_search_text(
+                            query.to_owned(),
+                            FULL_SEARCH_QUERY_MAX_CHARS,
+                        ),
+                        submitted_query: String::new(),
+                        generation: 0,
+                        active_generation: 0,
+                        hits: Vec::new(),
+                        evidence: Vec::new(),
+                        selected: 0,
+                        selected_object_id: item
+                            .get("selected_object_id")
+                            .and_then(toml::Value::as_str)
+                            .and_then(|value| value.parse().ok()),
+                        status_text: String::new(),
+                        kind_filter: item
+                            .get("kind_filter")
+                            .and_then(toml::Value::as_str)
+                            .map(full_search_kind_key_from_string)
+                            .and_then(|key| full_search_kind_from_key(&key)),
+                        time_filter,
+                        size_filter,
+                        source_filter,
+                        extension_filter: item
+                            .get("extension_filter")
+                            .and_then(toml::Value::as_str)
+                            .map(full_search_extension_key)
+                            .unwrap_or_default(),
+                        relation_filter,
+                        content_source_filter,
+                        custom_start_date,
+                        custom_end_date,
+                        sort,
+                        relevance_order: Vec::new(),
+                        pinned: true,
+                    })
+                })
+                .take(FULL_SEARCH_MAX_SESSIONS)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn load_pinned_full_search_sessions(path: &Path) -> Vec<FullSearchSession> {
+    std::fs::metadata(path)
+        .ok()
+        .filter(|metadata| metadata.len() <= FULL_SEARCH_SESSIONS_FILE_MAX_BYTES)
+        .and_then(|_| std::fs::read_to_string(path).ok())
+        .map(|raw| parse_pinned_full_search_sessions(&raw))
+        .unwrap_or_default()
+}
+
+fn save_pinned_full_search_sessions(
+    path: &Path,
+    sessions: &[FullSearchSession],
+) -> Result<(), &'static str> {
+    let pinned = sessions
+        .iter()
+        .filter(|session| session.pinned)
+        .filter_map(persisted_full_search_session_from_session)
+        .take(FULL_SEARCH_MAX_SESSIONS)
+        .collect::<Vec<_>>();
+    if pinned.len() > FULL_SEARCH_MAX_SESSIONS {
+        return Err("固定搜索会话数量超过上限");
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|_| "无法创建固定会话目录")?;
+    }
+    let items = pinned
+        .iter()
+        .map(|session| {
+            let mut table = toml::Table::new();
+            table.insert(
+                "query".to_owned(),
+                toml::Value::String(session.query.clone()),
+            );
+            table.insert(
+                "kind_filter".to_owned(),
+                toml::Value::String(full_search_kind_key_from_string(&session.kind_filter)),
+            );
+            table.insert(
+                "time_filter".to_owned(),
+                toml::Value::String(session.time_filter.clone()),
+            );
+            table.insert(
+                "size_filter".to_owned(),
+                toml::Value::String(session.size_filter.clone()),
+            );
+            if let Some(source_filter) = session.source_filter {
+                table.insert(
+                    "source_filter".to_owned(),
+                    toml::Value::Integer(i64::try_from(source_filter).unwrap_or(i64::MAX)),
+                );
+            }
+            table.insert(
+                "extension_filter".to_owned(),
+                toml::Value::String(session.extension_filter.clone()),
+            );
+            table.insert(
+                "relation_filter".to_owned(),
+                toml::Value::String(session.relation_filter.clone()),
+            );
+            table.insert(
+                "content_source_filter".to_owned(),
+                toml::Value::String(session.content_source_filter.clone()),
+            );
+            table.insert(
+                "custom_start_date".to_owned(),
+                toml::Value::String(session.custom_start_date.clone()),
+            );
+            table.insert(
+                "custom_end_date".to_owned(),
+                toml::Value::String(session.custom_end_date.clone()),
+            );
+            table.insert(
+                "sort".to_owned(),
+                toml::Value::String(session.sort.key().to_owned()),
+            );
+            if let Some(selected_object_id) = session.selected_object_id {
+                table.insert(
+                    "selected_object_id".to_owned(),
+                    toml::Value::String(selected_object_id.to_string()),
+                );
+            }
+            toml::Value::Table(table)
+        })
+        .collect::<toml::value::Array>();
+    let mut root = toml::Table::new();
+    root.insert("sessions".to_owned(), toml::Value::Array(items));
+    let raw = toml::to_string(&root).map_err(|_| "无法序列化固定会话")?;
+    let temporary = path.with_extension("toml.tmp");
+    {
+        let mut file = std::fs::File::create(&temporary).map_err(|_| "无法写入固定会话")?;
+        file.write_all(raw.as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|_| "无法写入固定会话")?;
+    }
+    std::fs::rename(&temporary, path).map_err(|_| "无法提交固定会话")?;
+    Ok(())
 }
 
 fn parse_saved_searches(raw: &str) -> Vec<SavedSearch> {
@@ -2192,6 +2443,7 @@ unsafe fn create_main_window(
     settings: GuiSettings,
     gui_settings_path: PathBuf,
     full_search_saves_path: PathBuf,
+    full_search_sessions_path: PathBuf,
 ) -> HWND {
     let class_name = wide(WINDOW_CLASS);
     let class = WNDCLASSEXW {
@@ -2269,6 +2521,7 @@ unsafe fn create_main_window(
         hover_started: None,
         gui_settings_path,
         full_search_saves_path,
+        full_search_sessions_path,
         height_animation: None,
     });
     let state_ptr = Box::into_raw(state);
@@ -2355,6 +2608,7 @@ unsafe fn create_full_search_window(
     module: HMODULE,
     tx: SyncSender<WorkerJob>,
     saved_searches_path: PathBuf,
+    pinned_sessions_path: PathBuf,
     source_roots: Vec<(i64, String)>,
 ) -> HWND {
     if !register_full_search_class(module) {
@@ -2596,6 +2850,20 @@ unsafe fn create_full_search_window(
         module,
         std::ptr::null(),
     );
+    let pin_button = CreateWindowExW(
+        0,
+        button_class.as_ptr(),
+        wide_utf16("固定").as_ptr(),
+        Win::WS_CHILD | Win::WS_VISIBLE | Win::WS_TABSTOP,
+        scaled(232, dpi),
+        scaled(16, dpi),
+        scaled(56, dpi),
+        scaled(30, dpi),
+        hwnd,
+        FULL_SEARCH_PIN_ID as *mut _,
+        module,
+        std::ptr::null(),
+    );
     let custom_start_label = CreateWindowExW(
         0,
         status_class.as_ptr(),
@@ -2687,6 +2955,7 @@ unsafe fn create_full_search_window(
         || tab.is_null()
         || back_button.is_null()
         || forward_button.is_null()
+        || pin_button.is_null()
     {
         DeleteObject(font);
         DestroyWindow(hwnd);
@@ -2736,6 +3005,7 @@ unsafe fn create_full_search_window(
     Win::SendMessageW(custom_end, Win::WM_SETFONT, font as WPARAM, 1);
     Win::SendMessageW(back_button, Win::WM_SETFONT, font as WPARAM, 1);
     Win::SendMessageW(forward_button, Win::WM_SETFONT, font as WPARAM, 1);
+    Win::SendMessageW(pin_button, Win::WM_SETFONT, font as WPARAM, 1);
     Win::SendMessageW(
         extension_edit,
         EM_SETLIMITTEXT,
@@ -2765,6 +3035,7 @@ unsafe fn create_full_search_window(
         custom_end,
         back_button,
         forward_button,
+        pin_button,
         tab,
         query: String::new(),
         submitted_query: String::new(),
@@ -2773,6 +3044,7 @@ unsafe fn create_full_search_window(
         hits: Vec::new(),
         evidence: Vec::new(),
         selected: 0,
+        selected_object_id: None,
         status_text: "输入查询后开始 Full Search".to_owned(),
         font,
         field_brush: CreateSolidBrush(
@@ -2799,15 +3071,29 @@ unsafe fn create_full_search_window(
         active_session: 0,
         history: Vec::new(),
         history_index: 0,
+        pinned: false,
         saved_searches: Vec::new(),
         saved_searches_path,
+        pinned_sessions_path,
         action_panel: std::ptr::null_mut(),
     });
     state.saved_searches = load_saved_searches(&state.saved_searches_path);
     let initial_source_roots = state.source_roots.clone();
     unsafe { set_full_search_source_roots(&mut state, initial_source_roots) };
-    state.sessions.push(full_search_session_from_state(&state));
-    insert_full_search_tab(state.tab, 0, "新搜索");
+    let pinned_sessions = load_pinned_full_search_sessions(&state.pinned_sessions_path);
+    if pinned_sessions.is_empty() {
+        state.sessions.push(full_search_session_from_state(&state));
+        insert_full_search_tab(state.tab, 0, "新搜索");
+    } else {
+        state.sessions = pinned_sessions;
+        state.active_session = 0;
+        state.pinned = true;
+        if let Some(session) = state.sessions.first().cloned() {
+            unsafe { load_full_search_session(&mut state, &session) };
+        }
+        unsafe { rebuild_full_search_tabs(&state) };
+        unsafe { update_full_search_pin_button(&state) };
+    }
     update_full_search_history_buttons(&state);
     let state_ptr = Box::into_raw(state);
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
@@ -3593,6 +3879,7 @@ fn full_search_session_from_state(state: &FullSearchState) -> FullSearchSession 
         hits: state.hits.clone(),
         evidence: state.evidence.clone(),
         selected: state.selected,
+        selected_object_id: state.selected_object_id,
         status_text: state.status_text.clone(),
         kind_filter: state.kind_filter,
         time_filter: state.time_filter,
@@ -3605,6 +3892,7 @@ fn full_search_session_from_state(state: &FullSearchState) -> FullSearchSession 
         custom_end_date: state.custom_end_date,
         sort: state.sort,
         relevance_order: state.relevance_order.clone(),
+        pinned: state.pinned,
     }
 }
 
@@ -3617,6 +3905,7 @@ fn empty_full_search_session() -> FullSearchSession {
         hits: Vec::new(),
         evidence: Vec::new(),
         selected: 0,
+        selected_object_id: None,
         status_text: String::new(),
         kind_filter: None,
         time_filter: FullSearchTimeRange::All,
@@ -3629,6 +3918,7 @@ fn empty_full_search_session() -> FullSearchSession {
         custom_end_date: current_civil_date(),
         sort: FullSearchSort::Relevance,
         relevance_order: Vec::new(),
+        pinned: false,
     }
 }
 
@@ -3640,6 +3930,7 @@ unsafe fn load_full_search_session(state: &mut FullSearchState, session: &FullSe
     state.hits = session.hits.clone();
     state.evidence = session.evidence.clone();
     state.selected = session.selected;
+    state.selected_object_id = session.selected_object_id;
     state.status_text = session.status_text.clone();
     state.kind_filter = session.kind_filter;
     state.time_filter = session.time_filter;
@@ -3652,6 +3943,7 @@ unsafe fn load_full_search_session(state: &mut FullSearchState, session: &FullSe
     state.custom_end_date = session.custom_end_date;
     state.sort = session.sort;
     state.relevance_order = session.relevance_order.clone();
+    state.pinned = session.pinned;
     let text = wide_utf16(&state.query);
     Win::SetWindowTextW(state.edit, text.as_ptr());
     Win::KillTimer(state.hwnd, FULL_SEARCH_TIMER);
@@ -3718,8 +4010,69 @@ unsafe fn load_full_search_session(state: &mut FullSearchState, session: &FullSe
     }
     sync_full_search_custom_dates(state);
     refresh_full_search_results(state);
+    restore_full_search_selection(state);
+    unsafe { update_full_search_pin_button(state) };
     let status_text = state.status_text.clone();
     set_full_search_status(state, &status_text);
+}
+
+fn restore_full_search_selection(state: &mut FullSearchState) {
+    state.selected = full_search_selected_object_index(&state.hits, state.selected_object_id);
+}
+
+fn full_search_selected_object_index(hits: &[SearchHit], selected_object_id: Option<u64>) -> usize {
+    selected_object_id
+        .and_then(|object_id| hits.iter().position(|hit| hit.object_id == object_id))
+        .unwrap_or(0)
+        .min(hits.len().saturating_sub(1))
+}
+
+fn select_full_search_object(state: &mut FullSearchState, selected: usize) {
+    state.selected = selected.min(state.hits.len().saturating_sub(1));
+    state.selected_object_id = state.hits.get(state.selected).map(|hit| hit.object_id);
+}
+
+unsafe fn update_full_search_pin_button(state: &FullSearchState) {
+    let text = if state.pinned { "已固定" } else { "固定" };
+    Win::SetWindowTextW(state.pin_button, wide_utf16(text).as_ptr());
+}
+
+unsafe fn toggle_pinned_full_search(state: &mut FullSearchState) {
+    state.pinned = !state.pinned;
+    let mut current = full_search_session_from_state(state);
+    current.pinned = state.pinned;
+    if let Some(session) = state.sessions.get_mut(state.active_session) {
+        *session = current;
+    }
+    unsafe { update_full_search_pin_button(state) };
+    match save_pinned_full_search_sessions(&state.pinned_sessions_path, &state.sessions) {
+        Ok(()) => {
+            let message = if state.pinned {
+                "已固定当前搜索会话"
+            } else {
+                "已取消固定当前搜索会话"
+            };
+            set_full_search_status(state, message);
+        }
+        Err(message) => {
+            state.pinned = !state.pinned;
+            let mut current = full_search_session_from_state(state);
+            current.pinned = state.pinned;
+            if let Some(session) = state.sessions.get_mut(state.active_session) {
+                *session = current;
+            }
+            unsafe { update_full_search_pin_button(state) };
+            set_full_search_status(state, message);
+        }
+    }
+}
+
+unsafe fn save_full_search_pinned_sessions(state: &mut FullSearchState) {
+    let current = full_search_session_from_state(state);
+    if let Some(session) = state.sessions.get_mut(state.active_session) {
+        *session = current;
+    }
+    let _ = save_pinned_full_search_sessions(&state.pinned_sessions_path, &state.sessions);
 }
 
 fn full_search_history_target(
@@ -4373,6 +4726,7 @@ unsafe extern "system" fn full_search_window_proc(
                 state.custom_end,
                 state.back_button,
                 state.forward_button,
+                state.pin_button,
             ] {
                 Win::SendMessageW(control, Win::WM_SETFONT, state.font as WPARAM, 1);
             }
@@ -4476,6 +4830,7 @@ unsafe extern "system" fn full_search_window_proc(
             0
         }
         Win::WM_DESTROY => {
+            unsafe { save_full_search_pinned_sessions(state) };
             if !state.action_panel.is_null() {
                 DestroyWindow(state.action_panel);
                 state.action_panel = std::ptr::null_mut();
@@ -4549,9 +4904,18 @@ unsafe fn layout_full_search_state(state: &mut FullSearchState) {
     SetWindowPos(
         state.tab,
         std::ptr::null_mut(),
-        margin + scaled(240, dpi) + gap,
+        margin + scaled(296, dpi) + gap,
         margin,
-        client.right - scaled(762, dpi),
+        client.right - scaled(818, dpi),
+        toolbar_height,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    SetWindowPos(
+        state.pin_button,
+        std::ptr::null_mut(),
+        margin + scaled(232, dpi),
+        margin,
+        scaled(56, dpi),
         toolbar_height,
         SWP_NOZORDER | SWP_NOACTIVATE,
     );
@@ -4777,13 +5141,13 @@ fn handle_full_search_command(
             value if value == LBN_SELCHANGE as WPARAM => {
                 let selected = unsafe { Win::SendMessageW(state.list, LB_GETCURSEL, 0, 0) };
                 if selected >= 0 {
-                    state.selected = selected as usize;
+                    select_full_search_object(state, selected as usize);
                 }
             }
             value if value == LBN_DBLCLK as WPARAM => {
                 let selected = unsafe { Win::SendMessageW(state.list, LB_GETCURSEL, 0, 0) };
                 if selected >= 0 {
-                    state.selected = selected as usize;
+                    select_full_search_object(state, selected as usize);
                     return open_full_search_selection(state, ShellAction::Open);
                 }
             }
@@ -4837,6 +5201,10 @@ fn handle_full_search_command(
             unsafe { navigate_full_search_history(state, 1) };
             0
         }
+        14 => {
+            unsafe { toggle_pinned_full_search(state) };
+            0
+        }
         _ => 0,
     }
 }
@@ -4847,7 +5215,7 @@ fn move_full_search_selection(state: &mut FullSearchState, delta: i32) -> LRESUL
     }
     let count = state.hits.len();
     let selected = full_search_selected_index(state.selected, delta, count);
-    state.selected = selected;
+    select_full_search_object(state, selected);
     unsafe {
         Win::SendMessageW(state.list, LB_SETCURSEL, selected, 0);
         Win::SendMessageW(state.list, LB_SETTOPINDEX, selected.saturating_sub(4), 0);
@@ -5421,6 +5789,10 @@ fn handle_full_search_outcome(state: &mut FullSearchState, outcome: SearchOutcom
             state.evidence = evidence;
             state.relevance_order = (0..state.hits.len()).collect();
             refresh_full_search_results(state);
+            restore_full_search_selection(state);
+            unsafe {
+                Win::SendMessageW(state.list, LB_SETCURSEL, state.selected, 0);
+            }
             let status = full_search_status_text(state.hits.len(), terminal);
             set_full_search_status(state, &status);
             if terminal {
@@ -5469,6 +5841,7 @@ unsafe fn show_full_search(state: &mut AppState) {
                 module,
                 state.tx.clone(),
                 state.full_search_saves_path.clone(),
+                state.full_search_sessions_path.clone(),
                 state.source_roots.clone(),
             )
         };
@@ -11566,10 +11939,88 @@ mod tests {
         assert!(session.hits.is_empty());
         assert!(session.evidence.is_empty());
         assert_eq!(session.selected, 0);
+        assert_eq!(session.selected_object_id, None);
         assert_eq!(session.kind_filter, None);
         assert_eq!(session.time_filter, FullSearchTimeRange::All);
         assert_eq!(session.size_filter, FullSearchSizeRange::All);
         assert_eq!(session.sort, FullSearchSort::Relevance);
+        assert!(!session.pinned);
+    }
+
+    #[test]
+    fn pinned_full_search_sessions_round_trip_and_drop_unpinned() {
+        let run_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = PathBuf::from("_tmp/tests/ps-gui-native")
+            .join(format!("pinned-sessions-{run_id}"))
+            .join("full-search-sessions.toml");
+        let mut first = empty_full_search_session();
+        first.query = "第一个".to_owned();
+        first.pinned = true;
+        first.selected_object_id = Some(u64::MAX);
+        let second = empty_full_search_session();
+        assert_eq!(
+            save_pinned_full_search_sessions(&path, &[first.clone(), second]),
+            Ok(())
+        );
+        assert_eq!(load_pinned_full_search_sessions(&path), vec![first]);
+    }
+
+    #[test]
+    fn pinned_full_search_sessions_parse_is_bounded_and_safe() {
+        let raw = (0..FULL_SEARCH_MAX_SESSIONS + 1)
+            .map(|index| {
+                format!(
+                    "[[sessions]]\nquery = \"查询{index}\"\nselected_object_id = \"{}\"\n",
+                    u64::MAX
+                )
+            })
+            .collect::<String>();
+        let sessions = parse_pinned_full_search_sessions(&raw);
+        assert_eq!(sessions.len(), FULL_SEARCH_MAX_SESSIONS);
+        assert!(sessions.iter().all(|session| session.pinned));
+        assert_eq!(sessions[0].selected_object_id, Some(u64::MAX));
+        assert!(parse_pinned_full_search_sessions("[[sessions]]\nquery = \" \"\n").is_empty());
+        assert!(parse_pinned_full_search_sessions("sessions = 8").is_empty());
+    }
+
+    #[test]
+    fn full_search_selected_object_index_restores_or_falls_back() {
+        let hits = vec![
+            SearchHit {
+                object_id: 10,
+                score: 0.0,
+                kind: "file".to_owned(),
+                name: "first".to_owned(),
+                path: String::new(),
+                duplicates: 0,
+                group_token: None,
+                duplicate_sample: Vec::new(),
+                evidence: None,
+                indexed_size: None,
+                indexed_mtime_ms: None,
+            },
+            SearchHit {
+                object_id: u64::MAX,
+                score: 0.0,
+                kind: "file".to_owned(),
+                name: "last".to_owned(),
+                path: String::new(),
+                duplicates: 0,
+                group_token: None,
+                duplicate_sample: Vec::new(),
+                evidence: None,
+                indexed_size: None,
+                indexed_mtime_ms: None,
+            },
+        ];
+        assert_eq!(full_search_selected_object_index(&hits, None), 0);
+        assert_eq!(full_search_selected_object_index(&hits, Some(10)), 0);
+        assert_eq!(full_search_selected_object_index(&hits, Some(u64::MAX)), 1);
+        assert_eq!(full_search_selected_object_index(&hits, Some(99)), 0);
+        assert_eq!(full_search_selected_object_index(&[], Some(99)), 0);
     }
 
     #[test]
