@@ -10,7 +10,7 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ps_config::Config;
-use ps_ipc::messages::{MAX_LABEL_LEN, MAX_QUERY_LEN, MAX_SEARCH_FILTER_EXPR_NODES};
+use ps_ipc::messages::{FileNoteView, MAX_LABEL_LEN, MAX_QUERY_LEN, MAX_SEARCH_FILTER_EXPR_NODES};
 use ps_ipc::{
     IndexAction, IndexMode, IndexStatus, MatchEvidence, ModelLaneStatus, ModelStatus, Request,
     Response, RootInfo, SearchFilter, SearchFilterExpr, SearchHit, SearchOptions,
@@ -1054,6 +1054,11 @@ enum WorkerJob {
         object_id: u64,
         path: String,
     },
+    QuickLookNote {
+        generation: u64,
+        object_id: u64,
+        path: String,
+    },
     FullSearchSimilar {
         generation: u64,
         root_id: u64,
@@ -1383,6 +1388,14 @@ struct SettingsOutcome {
 }
 
 #[derive(Debug)]
+struct QuickLookNote {
+    generation: u64,
+    object_id: u64,
+    path: String,
+    note: Option<FileNoteView>,
+}
+
+#[derive(Debug)]
 enum UiEvent {
     Search(SearchOutcome),
     FullSearch(SearchOutcome),
@@ -1391,6 +1404,7 @@ enum UiEvent {
     Settings(Box<SettingsOutcome>),
     Shell(ShellAction, Result<(), String>),
     FullSearchShell(ShellAction, Result<(), String>),
+    QuickLookNote(Box<QuickLookNote>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5420,8 +5434,10 @@ struct QuickLookState {
     background: HBRUSH,
     hit: Option<SearchHit>,
     evidence: Option<MatchEvidence>,
+    note: Option<FileNoteView>,
     generation: u64,
     preview_request: Option<InspectorPreviewRequest>,
+    note_request: Option<InspectorPreviewRequest>,
     preview_bitmap: Option<HBITMAP>,
     preview_failed: bool,
 }
@@ -5467,7 +5483,54 @@ fn quicklook_preview_is_current(
         && !path.is_empty()
 }
 
-fn quicklook_text(hit: &SearchHit, evidence: Option<&MatchEvidence>) -> String {
+fn quicklook_note_request(
+    generation: u64,
+    object_id: u64,
+    path: &str,
+    requested: Option<&InspectorPreviewRequest>,
+) -> Option<InspectorPreviewRequest> {
+    if generation == 0
+        || object_id == 0
+        || path.is_empty()
+        || path.len() > QUICKLOOK_PREVIEW_PATH_MAX_BYTES
+    {
+        return None;
+    }
+    let request = InspectorPreviewRequest {
+        generation,
+        object_id,
+        path: path.to_owned(),
+    };
+    if requested == Some(&request) {
+        None
+    } else {
+        Some(request)
+    }
+}
+
+fn quicklook_note_is_current(
+    generation: u64,
+    object_id: u64,
+    path: &str,
+    current_generation: u64,
+    current_object_id: u64,
+    current_path: &str,
+) -> bool {
+    quicklook_preview_is_current(
+        generation,
+        object_id,
+        path,
+        current_generation,
+        current_object_id,
+        current_path,
+    )
+}
+
+fn quicklook_text(
+    hit: &SearchHit,
+    evidence: Option<&MatchEvidence>,
+    note: Option<&FileNoteView>,
+) -> String {
     let mut lines = vec![
         format!("名称：{}", hit.name),
         format!("路径：{}", hit.path),
@@ -5490,6 +5553,12 @@ fn quicklook_text(hit: &SearchHit, evidence: Option<&MatchEvidence>) -> String {
             evidence_kind_label(&evidence.kind),
             evidence.snippet
         ));
+    }
+    if let Some(note) = note {
+        lines.push(format!("备注标题：{}", note.title));
+        if !note.body.is_empty() {
+            lines.push(format!("备注：{}", note.body));
+        }
     }
     if let Some(page) = evidence.and_then(|item| item.page_no) {
         lines.push(format!("页码：{page}"));
@@ -5650,8 +5719,10 @@ unsafe fn create_quicklook_window(module: HMODULE, owner: HWND) -> HWND {
         background: CreateSolidBrush(palette.field),
         hit: None,
         evidence: None,
+        note: None,
         generation: 0,
         preview_request: None,
+        note_request: None,
         preview_bitmap: None,
         preview_failed: false,
     });
@@ -5832,14 +5903,14 @@ unsafe fn refresh_quicklook(state_ptr: *mut QuickLookState) {
         |hit| {
             if is_gallery_photo_ext(Path::new(&hit.path)) {
                 if state.preview_bitmap.is_some() {
-                    quicklook_text(hit, state.evidence.as_ref())
+                    quicklook_text(hit, state.evidence.as_ref(), state.note.as_ref())
                 } else if state.preview_failed {
                     "图片预览不可用".to_owned()
                 } else {
                     "图片预览加载中…".to_owned()
                 }
             } else {
-                quicklook_text(hit, state.evidence.as_ref())
+                quicklook_text(hit, state.evidence.as_ref(), state.note.as_ref())
             }
         },
     );
@@ -5938,6 +6009,35 @@ unsafe fn request_quicklook_preview(state: &mut AppState) {
     }
 }
 
+unsafe fn request_quicklook_note(state: &mut AppState) {
+    if state.quicklook.is_null() || unsafe { IsWindowVisible(state.quicklook) } == 0 {
+        return;
+    }
+    let Some(hit) = state.state.hits.get(state.state.selected).cloned() else {
+        return;
+    };
+    let state_ptr =
+        unsafe { GetWindowLongPtrW(state.quicklook, GWLP_USERDATA) } as *mut QuickLookState;
+    if state_ptr.is_null() {
+        return;
+    }
+    let requested = unsafe { (*state_ptr).note_request.as_ref() };
+    let Some(request) =
+        quicklook_note_request(state.state.generation, hit.object_id, &hit.path, requested)
+    else {
+        return;
+    };
+    if let Ok(()) = state.preview_tx.try_send(WorkerJob::QuickLookNote {
+        generation: request.generation,
+        object_id: request.object_id,
+        path: request.path.clone(),
+    }) {
+        unsafe {
+            (*state_ptr).note_request = Some(request);
+        }
+    }
+}
+
 unsafe fn show_quicklook(state: &mut AppState) {
     let Some(hit) = state.state.hits.get(state.state.selected).cloned() else {
         state.state.status = "请先选择搜索结果".to_owned();
@@ -5968,8 +6068,10 @@ unsafe fn show_quicklook(state: &mut AppState) {
             .get(state.state.selected)
             .cloned()
             .flatten();
+        (*state_ptr).note = None;
         (*state_ptr).generation = state.state.generation;
         (*state_ptr).preview_request = None;
+        (*state_ptr).note_request = None;
         (*state_ptr).preview_failed = false;
         discard_quicklook_preview_image(state_ptr);
         refresh_quicklook(state_ptr);
@@ -5986,6 +6088,7 @@ unsafe fn show_quicklook(state: &mut AppState) {
         );
         ShowWindow(state.quicklook, Win::SW_SHOWNOACTIVATE);
     }
+    unsafe { request_quicklook_note(state) };
     unsafe { request_quicklook_preview(state) };
 }
 
@@ -13386,6 +13489,33 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
                 unsafe { refresh_quicklook(quicklook_ptr) };
             }
         },
+        UiEvent::QuickLookNote(outcome) => {
+            if state.quicklook.is_null() {
+                return;
+            }
+            let quicklook_ptr =
+                unsafe { GetWindowLongPtrW(state.quicklook, GWLP_USERDATA) } as *mut QuickLookState;
+            if quicklook_ptr.is_null() {
+                return;
+            }
+            let Some(hit) = (unsafe { (*quicklook_ptr).hit.as_ref() }) else {
+                return;
+            };
+            if !quicklook_note_is_current(
+                outcome.generation,
+                outcome.object_id,
+                &outcome.path,
+                unsafe { (*quicklook_ptr).generation },
+                hit.object_id,
+                &hit.path,
+            ) {
+                return;
+            }
+            unsafe {
+                (*quicklook_ptr).note = outcome.note;
+                refresh_quicklook(quicklook_ptr);
+            }
+        }
         UiEvent::Aux(outcome) => {
             if let AuxOutcome::Sources(items) = &outcome {
                 state.source_root_ids = items.iter().map(|(id, _, _)| *id).collect();
@@ -14859,6 +14989,39 @@ fn inspector_preview_worker(receiver: Receiver<WorkerJob>, target: UiTarget, end
                 };
                 post_quicklook_preview(target, generation, object_id, path, outcome);
             }
+            WorkerJob::QuickLookNote {
+                generation,
+                object_id,
+                path,
+            } => {
+                if connection.is_none() {
+                    connection = ps_ipc::Connection::connect(&endpoint).ok();
+                }
+                let mut reconnect = false;
+                let note = connection.as_mut().and_then(|conn| {
+                    match conn.request(Request::GetFileNote { path: path.clone() }) {
+                        Ok(Response::FileNote { note }) => note,
+                        Ok(_) => None,
+                        Err(error) => {
+                            reconnect = true;
+                            tracing::debug!(object_id, error = %error, "quick look note unavailable");
+                            None
+                        }
+                    }
+                });
+                if reconnect {
+                    connection = None;
+                }
+                post_quicklook_note(
+                    target,
+                    QuickLookNote {
+                        generation,
+                        object_id,
+                        path,
+                        note,
+                    },
+                );
+            }
             _ => {}
         }
     }
@@ -14977,9 +15140,10 @@ mod inspector_preview_tests {
 #[cfg(test)]
 mod quicklook_tests {
     use super::{
-        InspectorPreviewRequest, MatchEvidence, QUICKLOOK_TEXT_MAX_CHARS, SearchHit, VK_ESCAPE,
-        VK_RETURN, VK_SPACE, bounded_quicklook_text, quicklook_close_key,
-        quicklook_preview_is_current, quicklook_preview_request, quicklook_text,
+        FileNoteView, InspectorPreviewRequest, MatchEvidence, QUICKLOOK_TEXT_MAX_CHARS, SearchHit,
+        VK_ESCAPE, VK_RETURN, VK_SPACE, bounded_quicklook_text, quicklook_close_key,
+        quicklook_note_is_current, quicklook_note_request, quicklook_preview_is_current,
+        quicklook_preview_request, quicklook_text,
     };
 
     #[test]
@@ -15029,6 +15193,42 @@ mod quicklook_tests {
     }
 
     #[test]
+    fn quicklook_note_request_rejects_empty_oversized_and_duplicate_requests() {
+        assert!(quicklook_note_request(1, 1, "", None).is_none());
+        assert!(quicklook_note_request(0, 1, "note.md", None).is_none());
+        assert!(quicklook_note_request(1, 0, "note.md", None).is_none());
+        let oversized = format!("{}.md", "a".repeat(4_100));
+        assert!(quicklook_note_request(1, 1, &oversized, None).is_none());
+
+        let request = quicklook_note_request(7, 42, "note.md", None).expect("valid note request");
+        assert_eq!(
+            request,
+            InspectorPreviewRequest {
+                generation: 7,
+                object_id: 42,
+                path: "note.md".to_owned(),
+            }
+        );
+        assert!(quicklook_note_request(7, 42, "note.md", Some(&request)).is_none());
+    }
+
+    #[test]
+    fn quicklook_note_result_requires_exact_identity() {
+        assert!(quicklook_note_is_current(
+            7, 42, "same.md", 7, 42, "same.md"
+        ));
+        assert!(!quicklook_note_is_current(
+            8, 42, "same.md", 7, 42, "same.md"
+        ));
+        assert!(!quicklook_note_is_current(
+            7, 43, "same.md", 7, 42, "same.md"
+        ));
+        assert!(!quicklook_note_is_current(
+            7, 42, "other.md", 7, 42, "same.md"
+        ));
+    }
+
+    #[test]
     fn quicklook_text_is_bounded_and_includes_evidence() {
         let hit = SearchHit {
             object_id: 1,
@@ -15042,7 +15242,7 @@ mod quicklook_tests {
             best_ts_secs: Some(83),
             ..MatchEvidence::default()
         };
-        let text = quicklook_text(&hit, Some(&evidence));
+        let text = quicklook_text(&hit, Some(&evidence), None);
         assert!(text.contains("short.jpg"));
         assert!(text.contains("命中内容"));
         assert!(text.contains("大小：-"));
@@ -15052,6 +15252,18 @@ mod quicklook_tests {
         assert!(text.contains("时间点：01:23"));
         let long = "长".repeat(QUICKLOOK_TEXT_MAX_CHARS + 8);
         assert!(bounded_quicklook_text(long).chars().count() == QUICKLOOK_TEXT_MAX_CHARS + 1);
+
+        let note = FileNoteView {
+            id: 1,
+            path: hit.path.clone(),
+            title: "备注标题".to_owned(),
+            body: "备注内容".to_owned(),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        let text = quicklook_text(&hit, Some(&evidence), Some(&note));
+        assert!(text.contains("备注标题：备注标题"));
+        assert!(text.contains("备注：备注内容"));
     }
 
     #[test]
@@ -15542,6 +15754,7 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
             WorkerJob::FullSearchGalleryPreview { .. } => {}
             WorkerJob::InspectorPreview { .. } => {}
             WorkerJob::QuickLookPreview { .. } => {}
+            WorkerJob::QuickLookNote { .. } => {}
         }
     }
 }
@@ -15755,6 +15968,10 @@ fn post_quicklook_preview(
             bitmap,
         }),
     );
+}
+
+fn post_quicklook_note(target: UiTarget, note: QuickLookNote) {
+    post_event(target, UiEvent::QuickLookNote(Box::new(note)));
 }
 
 fn post_event(target: UiTarget, event: UiEvent) {
