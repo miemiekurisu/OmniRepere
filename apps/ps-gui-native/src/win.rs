@@ -74,7 +74,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetKeyState, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, RegisterHotKey,
     ReleaseCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey,
     VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F2, VK_K, VK_LEFT, VK_LWIN, VK_MENU, VK_RETURN, VK_RIGHT,
-    VK_RWIN, VK_SHIFT, VK_UP,
+    VK_RWIN, VK_SHIFT, VK_SPACE, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{
     BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, FOLDERID_Desktop, FOLDERID_Documents,
@@ -5442,7 +5442,20 @@ fn quicklook_preview_is_current(
 }
 
 fn quicklook_text(hit: &SearchHit, evidence: Option<&MatchEvidence>) -> String {
-    let mut lines = vec![format!("名称：{}", hit.name), format!("路径：{}", hit.path)];
+    let mut lines = vec![
+        format!("名称：{}", hit.name),
+        format!("路径：{}", hit.path),
+        format!("类型：{}", type_badge_label(hit)),
+        format!("大小：{}", full_search_size_text(hit.indexed_size)),
+        format!(
+            "修改时间：{}",
+            hit.indexed_mtime_ms.map_or_else(
+                || "-".to_owned(),
+                |value| full_search_modified_text(Some(value))
+            )
+        ),
+        format!("已知副本：{}", hit.duplicates),
+    ];
     if let Some(evidence) = evidence
         && !evidence.snippet.is_empty()
     {
@@ -5451,6 +5464,12 @@ fn quicklook_text(hit: &SearchHit, evidence: Option<&MatchEvidence>) -> String {
             evidence_kind_label(&evidence.kind),
             evidence.snippet
         ));
+    }
+    if let Some(page) = evidence.and_then(|item| item.page_no) {
+        lines.push(format!("页码：{page}"));
+    }
+    if let Some(seconds) = evidence.and_then(|item| item.best_ts_secs) {
+        lines.push(format!("时间点：{:02}:{:02}", seconds / 60, seconds % 60));
     }
     bounded_quicklook_text(lines.join("\n"))
 }
@@ -5462,6 +5481,10 @@ fn bounded_quicklook_text(value: String) -> String {
         let text: String = value.chars().take(QUICKLOOK_TEXT_MAX_CHARS).collect();
         format!("{text}…")
     }
+}
+
+fn quicklook_close_key(virtual_key: u16) -> bool {
+    virtual_key == VK_ESCAPE || virtual_key == VK_SPACE
 }
 
 fn register_quicklook_class(module: HMODULE) -> bool {
@@ -5643,6 +5666,10 @@ unsafe extern "system" fn quicklook_window_proc(
         }
         Win::WM_SIZE => {
             unsafe { layout_quicklook(state_ptr) };
+            0
+        }
+        Win::WM_KEYDOWN if quicklook_close_key(wparam as u16) => {
+            unsafe { PostMessageW(hwnd, Win::WM_CLOSE, 0, 0) };
             0
         }
         WM_DPICHANGED => {
@@ -14913,9 +14940,9 @@ mod inspector_preview_tests {
 
 #[cfg(test)]
 mod quicklook_tests {
-    use super::MatchEvidence;
     use super::{
-        InspectorPreviewRequest, QUICKLOOK_TEXT_MAX_CHARS, SearchHit, bounded_quicklook_text,
+        InspectorPreviewRequest, MatchEvidence, QUICKLOOK_TEXT_MAX_CHARS, SearchHit, VK_ESCAPE,
+        VK_RETURN, VK_SPACE, bounded_quicklook_text, quicklook_close_key,
         quicklook_preview_is_current, quicklook_preview_request, quicklook_text,
     };
 
@@ -14975,13 +15002,28 @@ mod quicklook_tests {
         };
         let evidence = MatchEvidence {
             snippet: "命中内容".to_owned(),
+            page_no: Some(3),
+            best_ts_secs: Some(83),
             ..MatchEvidence::default()
         };
         let text = quicklook_text(&hit, Some(&evidence));
         assert!(text.contains("short.jpg"));
         assert!(text.contains("命中内容"));
+        assert!(text.contains("大小：-"));
+        assert!(text.contains("修改时间：-"));
+        assert!(text.contains("已知副本：0"));
+        assert!(text.contains("页码：3"));
+        assert!(text.contains("时间点：01:23"));
         let long = "长".repeat(QUICKLOOK_TEXT_MAX_CHARS + 8);
         assert!(bounded_quicklook_text(long).chars().count() == QUICKLOOK_TEXT_MAX_CHARS + 1);
+    }
+
+    #[test]
+    fn quicklook_close_keys_match_specification() {
+        assert!(quicklook_close_key(VK_ESCAPE));
+        assert!(quicklook_close_key(VK_SPACE));
+        assert!(!quicklook_close_key(VK_RETURN));
+        assert!(!quicklook_close_key(0));
     }
 }
 
