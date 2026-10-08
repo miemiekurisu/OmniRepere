@@ -123,6 +123,7 @@ const APP_FULL_SEARCH_SOURCES: u32 = Win::WM_APP + 26;
 const APP_FULL_SEARCH_SMART_RUN: u32 = Win::WM_APP + 27;
 const APP_AUX_SMART_COMMAND: u32 = Win::WM_APP + 28;
 const FULL_SEARCH_METADATA_QUEUE_CAPACITY: usize = 4;
+const INSPECTOR_PREVIEW_QUEUE_CAPACITY: usize = 2;
 const GALLERY_THUMBNAIL_SIDE: i32 = 128;
 const APP_AUX_DATA: u32 = Win::WM_APP + 2;
 const APP_AUX_TOGGLE: u32 = Win::WM_APP + 3;
@@ -166,7 +167,12 @@ const FULL_SEARCH_INSPECTOR_ID: usize = 422;
 const INSPECTOR_TAB_ID: isize = 510;
 const INSPECTOR_PREVIEW_ID: isize = 511;
 const INSPECTOR_LIST_ID: isize = 512;
+const INSPECTOR_IMAGE_ID: isize = 513;
 const SS_RIGHT_STYLE: u32 = 0x0000_0002;
+const STATIC_BITMAP_STYLE: u32 = 0x0000_0080;
+const STATIC_CENTER_IMAGE_STYLE: u32 = 0x0000_0200;
+const STM_SETIMAGE: u32 = 0x0000_0172;
+const IMAGE_BITMAP: usize = 0;
 const ACTION_PANEL_TITLE_ID: isize = 500;
 const ACTION_PANEL_EDIT_ID: isize = 501;
 const ACTION_PANEL_LIST_ID: isize = 502;
@@ -315,6 +321,8 @@ const INSPECTOR_HEIGHT_DP: i32 = 680;
 const INSPECTOR_ROW_MAX: usize = 128;
 const INSPECTOR_ROW_TEXT_MAX_CHARS: usize = 256;
 const INSPECTOR_TEXT_MAX_CHARS: usize = 8192;
+const INSPECTOR_PREVIEW_IMAGE_DP: i32 = 160;
+const INSPECTOR_PREVIEW_PATH_MAX_BYTES: usize = 4096;
 const FILE_BUFFER_MAX_ITEMS: usize = 8;
 const FILE_BUFFER_CLIPBOARD_MAX_CHARS: usize = 8192;
 const SMART_FILTER_MAX_DEPTH: usize = MAX_SEARCH_FILTER_EXPR_NODES;
@@ -1025,6 +1033,11 @@ enum WorkerJob {
         object_id: u64,
         path: String,
     },
+    InspectorPreview {
+        generation: u64,
+        object_id: u64,
+        path: String,
+    },
     FullSearchSimilar {
         generation: u64,
         root_id: u64,
@@ -1317,6 +1330,12 @@ enum SearchOutcome {
         object_id: u64,
         bitmap: HBITMAP,
     },
+    InspectorPreview {
+        generation: u64,
+        object_id: u64,
+        path: String,
+        bitmap: Option<HBITMAP>,
+    },
 }
 
 #[derive(Debug)]
@@ -1418,6 +1437,7 @@ struct AppState {
     field_brush: HBRUSH,
     tx: SyncSender<WorkerJob>,
     metadata_tx: SyncSender<WorkerJob>,
+    preview_tx: SyncSender<WorkerJob>,
     state: SearchState,
     extra_filters: Vec<SearchFilter>,
     selected_root: Option<i64>,
@@ -1443,6 +1463,7 @@ struct FullSearchState {
     hwnd: HWND,
     tx: SyncSender<WorkerJob>,
     metadata_tx: SyncSender<WorkerJob>,
+    preview_tx: SyncSender<WorkerJob>,
     edit: HWND,
     list: HWND,
     details_list: HWND,
@@ -1640,10 +1661,18 @@ impl InspectorTab {
     const ALL: [Self; 4] = [Self::Preview, Self::Matches, Self::Info, Self::Related];
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InspectorPreviewRequest {
+    generation: u64,
+    object_id: u64,
+    path: String,
+}
+
 struct InspectorState {
     hwnd: HWND,
     tab: HWND,
     preview: HWND,
+    image: HWND,
     list: HWND,
     font: HFONT,
     title_font: HFONT,
@@ -1652,6 +1681,10 @@ struct InspectorState {
     hit: Option<SearchHit>,
     evidence: Option<MatchEvidence>,
     related_rows: Vec<String>,
+    generation: u64,
+    preview_request: Option<InspectorPreviewRequest>,
+    preview_bitmap: Option<HBITMAP>,
+    preview_failed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1993,12 +2026,14 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
     let settings = load_gui_settings(&gui_settings_path_value);
     let (job_tx, job_rx) = sync_channel::<WorkerJob>(8);
     let (metadata_tx, metadata_rx) = sync_channel::<WorkerJob>(FULL_SEARCH_METADATA_QUEUE_CAPACITY);
+    let (preview_tx, preview_rx) = sync_channel::<WorkerJob>(INSPECTOR_PREVIEW_QUEUE_CAPACITY);
     let module: HMODULE = unsafe { GetModuleHandleW(std::ptr::null()) };
     let hwnd = unsafe {
         create_main_window(
             module,
             job_tx.clone(),
             metadata_tx.clone(),
+            preview_tx.clone(),
             settings.clone(),
             gui_settings_path_value.clone(),
             full_search_saves_path_value.clone(),
@@ -2013,7 +2048,10 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
     let target = UiTarget(hwnd);
     let ipc_endpoint = endpoint.clone();
     std::thread::spawn(move || ipc_worker(job_rx, target, ipc_endpoint));
-    std::thread::spawn(move || full_search_metadata_worker(metadata_rx, target, endpoint));
+    let metadata_endpoint = endpoint.clone();
+    let preview_endpoint = endpoint.clone();
+    std::thread::spawn(move || full_search_metadata_worker(metadata_rx, target, metadata_endpoint));
+    std::thread::spawn(move || inspector_preview_worker(preview_rx, target, preview_endpoint));
     let _ = job_tx.try_send(WorkerJob::Aux(AuxKind::Sources));
     register_hotkey(hwnd, settings.hotkey);
     let mut message = Win::MSG {
@@ -2032,6 +2070,7 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
     }
     let _ = job_tx.send(WorkerJob::Exit);
     let _ = metadata_tx.send(WorkerJob::Exit);
+    let _ = preview_tx.send(WorkerJob::Exit);
 }
 
 fn install_tray_icon(hwnd: HWND) {
@@ -3168,10 +3207,12 @@ fn duplicate_hover_index(value: u32) -> usize {
         .unwrap_or(DUPLICATE_HOVER_LABELS.len() - 1)
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn create_main_window(
     module: HMODULE,
     tx: SyncSender<WorkerJob>,
     metadata_tx: SyncSender<WorkerJob>,
+    preview_tx: SyncSender<WorkerJob>,
     settings: GuiSettings,
     gui_settings_path: PathBuf,
     full_search_saves_path: PathBuf,
@@ -3235,6 +3276,7 @@ unsafe fn create_main_window(
         ),
         tx,
         metadata_tx,
+        preview_tx,
         state: SearchState::default(),
         extra_filters: Vec::new(),
         selected_root: None,
@@ -3342,6 +3384,7 @@ unsafe fn create_full_search_window(
     module: HMODULE,
     tx: SyncSender<WorkerJob>,
     metadata_tx: SyncSender<WorkerJob>,
+    preview_tx: SyncSender<WorkerJob>,
     saved_searches_path: PathBuf,
     pinned_sessions_path: PathBuf,
     source_roots: Vec<(i64, String)>,
@@ -3897,6 +3940,7 @@ unsafe fn create_full_search_window(
         hwnd,
         tx,
         metadata_tx,
+        preview_tx,
         edit,
         list,
         details_list,
@@ -4202,6 +4246,47 @@ fn bounded_inspector_text(value: String) -> String {
         result.push(character);
     }
     result
+}
+
+fn inspector_preview_request(
+    generation: u64,
+    object_id: u64,
+    path: &str,
+    requested: Option<&InspectorPreviewRequest>,
+) -> Option<InspectorPreviewRequest> {
+    if generation == 0
+        || object_id == 0
+        || path.is_empty()
+        || path.len() > INSPECTOR_PREVIEW_PATH_MAX_BYTES
+        || !is_gallery_photo_ext(Path::new(path))
+    {
+        return None;
+    }
+    let request = InspectorPreviewRequest {
+        generation,
+        object_id,
+        path: path.to_owned(),
+    };
+    if requested == Some(&request) {
+        None
+    } else {
+        Some(request)
+    }
+}
+
+fn inspector_preview_is_current(
+    generation: u64,
+    object_id: u64,
+    path: &str,
+    current_generation: u64,
+    current_object_id: u64,
+    current_path: &str,
+) -> bool {
+    generation == current_generation
+        && object_id == current_object_id
+        && object_id != 0
+        && path == current_path
+        && !path.is_empty()
 }
 
 fn inspector_preview_text(hit: &SearchHit, evidence: Option<&MatchEvidence>) -> String {
@@ -4903,6 +4988,20 @@ unsafe fn create_inspector_window(module: HMODULE, owner: HWND) -> HWND {
         module,
         std::ptr::null(),
     );
+    let image = CreateWindowExW(
+        0,
+        wide_utf16("STATIC").as_ptr(),
+        wide_utf16("").as_ptr(),
+        Win::WS_CHILD | STATIC_BITMAP_STYLE | STATIC_CENTER_IMAGE_STYLE,
+        scaled(16, dpi),
+        scaled(96, dpi),
+        scaled(INSPECTOR_PREVIEW_IMAGE_DP, dpi),
+        scaled(INSPECTOR_PREVIEW_IMAGE_DP, dpi),
+        hwnd,
+        INSPECTOR_IMAGE_ID as *mut _,
+        module,
+        std::ptr::null(),
+    );
     let list = CreateWindowExW(
         Win::WS_EX_CLIENTEDGE,
         wide_utf16("LISTBOX").as_ptr(),
@@ -4917,7 +5016,7 @@ unsafe fn create_inspector_window(module: HMODULE, owner: HWND) -> HWND {
         module,
         std::ptr::null(),
     );
-    if title.is_null() || tab.is_null() || preview.is_null() || list.is_null() {
+    if title.is_null() || tab.is_null() || preview.is_null() || image.is_null() || list.is_null() {
         DeleteObject(font);
         DeleteObject(title_font);
         DestroyWindow(hwnd);
@@ -4926,6 +5025,7 @@ unsafe fn create_inspector_window(module: HMODULE, owner: HWND) -> HWND {
     Win::SendMessageW(title, Win::WM_SETFONT, title_font as WPARAM, 1);
     Win::SendMessageW(tab, Win::WM_SETFONT, font as WPARAM, 1);
     Win::SendMessageW(preview, Win::WM_SETFONT, font as WPARAM, 1);
+    Win::SendMessageW(image, Win::WM_SETFONT, font as WPARAM, 1);
     Win::SendMessageW(list, Win::WM_SETFONT, font as WPARAM, 1);
     for (index, tab_kind) in InspectorTab::ALL.iter().enumerate() {
         insert_full_search_tab(tab, index, tab_kind.label());
@@ -4935,6 +5035,7 @@ unsafe fn create_inspector_window(module: HMODULE, owner: HWND) -> HWND {
         hwnd,
         tab,
         preview,
+        image,
         list,
         font,
         title_font,
@@ -4943,6 +5044,10 @@ unsafe fn create_inspector_window(module: HMODULE, owner: HWND) -> HWND {
         hit: None,
         evidence: None,
         related_rows: Vec::new(),
+        generation: 0,
+        preview_request: None,
+        preview_bitmap: None,
+        preview_failed: false,
     });
     let state_ptr = Box::into_raw(state);
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
@@ -5002,9 +5107,22 @@ unsafe fn refresh_inspector(
     hit: SearchHit,
     evidence: Option<MatchEvidence>,
     related_hits: &[SearchHit],
+    generation: u64,
 ) {
     let state = unsafe { &mut *state_ptr };
+    let preview_identity_changed = state.generation != generation
+        || state
+            .hit
+            .as_ref()
+            .map(|old| (old.object_id, old.path.as_str()))
+            != Some((hit.object_id, hit.path.as_str()));
     let related_rows = inspector_related_rows(&hit, related_hits);
+    if preview_identity_changed {
+        unsafe { discard_inspector_preview_image(state_ptr) };
+        state.preview_request = None;
+        state.preview_failed = false;
+    }
+    state.generation = generation;
     state.hit = Some(hit);
     state.evidence = evidence;
     state.related_rows = related_rows;
@@ -5016,6 +5134,33 @@ unsafe fn refresh_inspector(
     let text = wide_utf16(&format!("详情 · {title}"));
     Win::SetWindowTextW(state.hwnd, text.as_ptr());
     show_inspector_tab(state_ptr, state.active_tab);
+}
+
+unsafe fn discard_inspector_preview_image(state_ptr: *mut InspectorState) {
+    let state = unsafe { &mut *state_ptr };
+    let Some(bitmap) = state.preview_bitmap.take() else {
+        return;
+    };
+    let previous =
+        unsafe { Win::SendMessageW(state.image, STM_SETIMAGE, IMAGE_BITMAP, 0) } as HBITMAP;
+    if !previous.is_null() && previous != bitmap {
+        unsafe { DeleteObject(previous) };
+    }
+    unsafe { DeleteObject(bitmap) };
+    unsafe { layout_inspector(state_ptr) };
+}
+
+unsafe fn set_inspector_preview_bitmap(state_ptr: *mut InspectorState, bitmap: HBITMAP) {
+    let state = unsafe { &mut *state_ptr };
+    let previous =
+        unsafe { Win::SendMessageW(state.image, STM_SETIMAGE, IMAGE_BITMAP, bitmap as LPARAM) }
+            as HBITMAP;
+    if !previous.is_null() && previous != bitmap {
+        unsafe { DeleteObject(previous) };
+    }
+    state.preview_bitmap = Some(bitmap);
+    state.preview_failed = false;
+    unsafe { layout_inspector(state_ptr) };
 }
 
 unsafe fn show_inspector_tab(state_ptr: *mut InspectorState, tab: InspectorTab) {
@@ -5037,11 +5182,22 @@ unsafe fn show_inspector_tab(state_ptr: *mut InspectorState, tab: InspectorTab) 
             .unwrap_or_else(|| vec!["暂无选中结果".to_owned()]),
     };
     if tab == InspectorTab::Preview {
-        let text = state
-            .hit
-            .as_ref()
-            .map(|hit| bounded_inspector_text(inspector_preview_text(hit, state.evidence.as_ref())))
-            .unwrap_or_else(|| "暂无选中结果".to_owned());
+        let text = state.hit.as_ref().map_or_else(
+            || "暂无选中结果".to_owned(),
+            |hit| {
+                if is_gallery_photo_ext(Path::new(&hit.path)) {
+                    if state.preview_bitmap.is_some() {
+                        bounded_inspector_text(inspector_preview_text(hit, state.evidence.as_ref()))
+                    } else if state.preview_failed {
+                        "图片预览不可用".to_owned()
+                    } else {
+                        "图片预览加载中…".to_owned()
+                    }
+                } else {
+                    bounded_inspector_text(inspector_preview_text(hit, state.evidence.as_ref()))
+                }
+            },
+        );
         let text = wide_utf16(&text);
         Win::SetWindowTextW(state.preview, text.as_ptr());
     } else {
@@ -5055,6 +5211,18 @@ unsafe fn show_inspector_tab(state_ptr: *mut InspectorState, tab: InspectorTab) 
         state.preview,
         if tab == InspectorTab::Preview {
             SW_SHOW
+        } else {
+            SW_HIDE
+        },
+    );
+    ShowWindow(
+        state.image,
+        if tab == InspectorTab::Preview {
+            if state.preview_bitmap.is_some() {
+                SW_SHOW
+            } else {
+                SW_HIDE
+            }
         } else {
             SW_HIDE
         },
@@ -5130,7 +5298,8 @@ unsafe fn show_inspector(state: &mut FullSearchState) {
         set_full_search_status(state, "详情窗口状态不可用");
         return;
     }
-    refresh_inspector(inspector_ptr, hit, evidence, &state.hits);
+    refresh_inspector(inspector_ptr, hit, evidence, &state.hits, state.generation);
+    request_inspector_preview(state);
     let dpi = GetDpiForWindow(state.inspector) as i32;
     let (left, top, width, height) = inspector_position(state.hwnd, dpi);
     SetWindowPos(
@@ -5144,6 +5313,41 @@ unsafe fn show_inspector(state: &mut FullSearchState) {
     );
     ShowWindow(state.inspector, SW_SHOW);
     SetForegroundWindow(state.inspector);
+}
+
+unsafe fn request_inspector_preview(state: &mut FullSearchState) {
+    if state.inspector.is_null() || unsafe { IsWindowVisible(state.inspector) } == 0 {
+        return;
+    }
+    let Some(hit) = state.hits.get(state.selected).cloned() else {
+        return;
+    };
+    let inspector_ptr =
+        unsafe { GetWindowLongPtrW(state.inspector, GWLP_USERDATA) } as *mut InspectorState;
+    if inspector_ptr.is_null() {
+        return;
+    }
+    let requested = unsafe { (*inspector_ptr).preview_request.as_ref() };
+    let Some(request) =
+        inspector_preview_request(state.generation, hit.object_id, &hit.path, requested)
+    else {
+        return;
+    };
+    match state.preview_tx.try_send(WorkerJob::InspectorPreview {
+        generation: request.generation,
+        object_id: request.object_id,
+        path: request.path.clone(),
+    }) {
+        Ok(()) => unsafe {
+            (*inspector_ptr).preview_request = Some(request);
+            (*inspector_ptr).preview_failed = false;
+            show_inspector_tab(inspector_ptr, (*inspector_ptr).active_tab);
+        },
+        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+            unsafe { (*inspector_ptr).preview_failed = true };
+        }
+        Err(std::sync::mpsc::TrySendError::Full(_)) => {}
+    }
 }
 
 unsafe fn layout_inspector(state_ptr: *mut InspectorState) {
@@ -5163,12 +5367,31 @@ unsafe fn layout_inspector(state_ptr: *mut InspectorState) {
     );
     let content_top = scaled(96, dpi);
     let content_height = client.bottom - content_top - margin;
+    let image_width = if state.preview_bitmap.is_some() {
+        scaled(INSPECTOR_PREVIEW_IMAGE_DP, dpi)
+    } else {
+        0
+    };
+    let preview_gap = if state.preview_bitmap.is_some() {
+        scaled(12, dpi)
+    } else {
+        0
+    };
     SetWindowPos(
-        state.preview,
+        state.image,
         std::ptr::null_mut(),
         margin,
         content_top,
-        client.right - margin * 2,
+        image_width,
+        image_width,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    SetWindowPos(
+        state.preview,
+        std::ptr::null_mut(),
+        margin + image_width + preview_gap,
+        content_top,
+        client.right - margin * 2 - image_width - preview_gap,
         content_height,
         SWP_NOZORDER | SWP_NOACTIVATE,
     );
@@ -5264,6 +5487,7 @@ unsafe extern "system" fn inspector_window_proc(
             0
         }
         Win::WM_DESTROY => {
+            unsafe { discard_inspector_preview_image(state_ptr) };
             DeleteObject(state.font);
             DeleteObject(state.title_font);
             DeleteObject(state.background);
@@ -5651,7 +5875,10 @@ fn select_full_search_object(state: &mut FullSearchState, selected: usize) {
         let inspector_ptr =
             unsafe { GetWindowLongPtrW(state.inspector, GWLP_USERDATA) } as *mut InspectorState;
         if let (Some(hit), false) = (hit, inspector_ptr.is_null()) {
-            unsafe { refresh_inspector(inspector_ptr, hit, evidence, &state.hits) };
+            unsafe {
+                refresh_inspector(inspector_ptr, hit, evidence, &state.hits, state.generation)
+            };
+            unsafe { request_inspector_preview(state) };
         }
     }
 }
@@ -8062,6 +8289,48 @@ fn handle_full_search_outcome(state: &mut FullSearchState, outcome: SearchOutcom
             }
             unsafe { install_full_search_gallery_preview(state, object_id, bitmap) };
         }
+        SearchOutcome::InspectorPreview {
+            generation,
+            object_id,
+            path,
+            bitmap,
+        } => {
+            if !inspector_preview_is_current(
+                generation,
+                object_id,
+                &path,
+                state.generation,
+                state.selected_object_id.unwrap_or(0),
+                state
+                    .hits
+                    .get(state.selected)
+                    .map(|hit| hit.path.as_str())
+                    .unwrap_or_default(),
+            ) {
+                if let Some(bitmap) = bitmap {
+                    unsafe { DeleteObject(bitmap) };
+                }
+                return;
+            }
+            let inspector_ptr =
+                unsafe { GetWindowLongPtrW(state.inspector, GWLP_USERDATA) } as *mut InspectorState;
+            if inspector_ptr.is_null() {
+                if let Some(bitmap) = bitmap {
+                    unsafe { DeleteObject(bitmap) };
+                }
+                return;
+            }
+            match bitmap {
+                Some(bitmap) => unsafe { set_inspector_preview_bitmap(inspector_ptr, bitmap) },
+                None => {
+                    let inspector = unsafe { &mut *inspector_ptr };
+                    inspector.preview_failed = true;
+                    inspector.preview_request = None;
+                    unsafe { layout_inspector(inspector_ptr) };
+                }
+            }
+            unsafe { show_inspector_tab(inspector_ptr, (*inspector_ptr).active_tab) };
+        }
         SearchOutcome::CreatedMetadata {
             generation,
             created_ms,
@@ -8115,6 +8384,7 @@ unsafe fn show_full_search(state: &mut AppState) {
                 module,
                 state.tx.clone(),
                 state.metadata_tx.clone(),
+                state.preview_tx.clone(),
                 state.full_search_saves_path.clone(),
                 state.full_search_sessions_path.clone(),
                 state.source_roots.clone(),
@@ -12398,6 +12668,7 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
             }
             SearchOutcome::CreatedMetadata { .. } => {}
             SearchOutcome::GalleryPreview { .. } => {}
+            SearchOutcome::InspectorPreview { .. } => {}
         },
         UiEvent::Aux(outcome) => {
             if let AuxOutcome::Sources(items) = &outcome {
@@ -13794,6 +14065,59 @@ fn full_search_metadata_worker(receiver: Receiver<WorkerJob>, target: UiTarget, 
     unsafe { GdiplusShutdown(gdiplus_token) };
 }
 
+fn inspector_preview_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String) {
+    let mut connection = None;
+    let gdiplus_input = GdiplusStartupInput {
+        GdiplusVersion: 1,
+        ..GdiplusStartupInput::default()
+    };
+    let mut gdiplus_token = 0usize;
+    let gdiplus_ready =
+        unsafe { GdiplusStartup(&mut gdiplus_token, &gdiplus_input, std::ptr::null_mut()) } == 0;
+    for job in receiver {
+        match job {
+            WorkerJob::Exit => break,
+            WorkerJob::InspectorPreview {
+                generation,
+                object_id,
+                path,
+            } => {
+                if !gdiplus_ready {
+                    post_full_search_inspector_preview(target, generation, object_id, path, None);
+                    continue;
+                }
+                if connection.is_none() {
+                    connection = ps_ipc::Connection::connect(&endpoint).ok();
+                }
+                let Some(conn) = connection.as_mut() else {
+                    post_full_search_inspector_preview(target, generation, object_id, path, None);
+                    continue;
+                };
+                let outcome = match conn.request(Request::PhotoPreview { path: path.clone() }) {
+                    Ok(Response::PreviewPath { path }) => unsafe {
+                        gallery_thumbnail_from_path(Path::new(&path))
+                    },
+                    Ok(Response::Error { message }) => {
+                        tracing::debug!(object_id, message, "inspector preview rejected");
+                        None
+                    }
+                    Ok(_) => None,
+                    Err(error) => {
+                        connection = None;
+                        tracing::debug!(object_id, error = %error, "inspector preview unavailable");
+                        None
+                    }
+                };
+                post_full_search_inspector_preview(target, generation, object_id, path, outcome);
+            }
+            _ => {}
+        }
+    }
+    if gdiplus_ready {
+        unsafe { GdiplusShutdown(gdiplus_token) };
+    }
+}
+
 #[cfg(test)]
 mod gallery_tests {
     use super::{gallery_aspect_fit, is_gallery_photo_ext};
@@ -13832,6 +14156,72 @@ mod gallery_tests {
     fn gallery_aspect_fit_rejects_zero_dimensions() {
         assert!(gallery_aspect_fit(0, 1).is_none());
         assert!(gallery_aspect_fit(1, 0).is_none());
+    }
+}
+
+#[cfg(test)]
+mod inspector_preview_tests {
+    use super::{InspectorPreviewRequest, inspector_preview_is_current, inspector_preview_request};
+
+    #[test]
+    fn inspector_preview_request_rejects_empty_oversized_and_non_images() {
+        assert!(inspector_preview_request(1, 1, "", None).is_none());
+        assert!(inspector_preview_request(0, 1, "a.jpg", None).is_none());
+        assert!(inspector_preview_request(1, 0, "a.jpg", None).is_none());
+        let oversized = format!("{}.jpg", "a".repeat(4_100));
+        assert!(inspector_preview_request(1, 1, &oversized, None).is_none());
+        assert!(inspector_preview_request(1, 1, "a.webp", None).is_none());
+    }
+
+    #[test]
+    fn inspector_preview_request_accepts_valid_and_blocks_duplicates() {
+        let request =
+            inspector_preview_request(7, 42, "图片.JPG", None).expect("valid image request");
+        assert_eq!(request.generation, 7);
+        assert_eq!(request.object_id, 42);
+        assert_eq!(request.path, "图片.JPG");
+        assert!(inspector_preview_request(7, 42, "图片.JPG", Some(&request)).is_none());
+    }
+
+    #[test]
+    fn inspector_preview_result_requires_exact_identity() {
+        let request = InspectorPreviewRequest {
+            generation: 7,
+            object_id: 42,
+            path: "图片.jpg".to_owned(),
+        };
+        assert!(inspector_preview_is_current(
+            request.generation,
+            request.object_id,
+            &request.path,
+            request.generation,
+            request.object_id,
+            &request.path
+        ));
+        assert!(!inspector_preview_is_current(
+            request.generation + 1,
+            request.object_id,
+            &request.path,
+            request.generation,
+            request.object_id,
+            &request.path
+        ));
+        assert!(!inspector_preview_is_current(
+            request.generation,
+            request.object_id + 1,
+            &request.path,
+            request.generation,
+            request.object_id,
+            &request.path
+        ));
+        assert!(!inspector_preview_is_current(
+            request.generation,
+            request.object_id,
+            &request.path,
+            request.generation,
+            request.object_id,
+            "其他.jpg"
+        ));
     }
 }
 
@@ -14312,6 +14702,7 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
             }
             WorkerJob::FullSearchCreatedMetadata { .. } => {}
             WorkerJob::FullSearchGalleryPreview { .. } => {}
+            WorkerJob::InspectorPreview { .. } => {}
         }
     }
 }
@@ -14490,6 +14881,25 @@ fn post_full_search_gallery_preview(
         }),
     );
 }
+
+fn post_full_search_inspector_preview(
+    target: UiTarget,
+    generation: u64,
+    object_id: u64,
+    path: String,
+    bitmap: Option<HBITMAP>,
+) {
+    post_event(
+        target,
+        UiEvent::FullSearch(SearchOutcome::InspectorPreview {
+            generation,
+            object_id,
+            path,
+            bitmap,
+        }),
+    );
+}
+
 fn post_event(target: UiTarget, event: UiEvent) {
     let payload = Box::into_raw(Box::new(event));
     unsafe {
