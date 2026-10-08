@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use ps_config::Config;
 use ps_ipc::{
-    IndexAction, IndexStatus, MatchEvidence, Request, Response, RootInfo, SearchFilter, SearchHit,
-    SearchOptions,
+    IndexAction, IndexMode, IndexStatus, MatchEvidence, Request, Response, RootInfo, SearchFilter,
+    SearchHit, SearchOptions,
 };
 
 use windows_sys::Win32::Foundation::{
@@ -140,6 +140,9 @@ const SETTINGS_APPEARANCE_LABEL: i32 = 228;
 const SETTINGS_APPEARANCE_COMBO: i32 = 229;
 const SETTINGS_DENSITY_COMBO: i32 = 230;
 const SETTINGS_REDUCED_MOTION_CHECK: i32 = 231;
+const SETTINGS_PERFORMANCE_LABEL: i32 = 232;
+const SETTINGS_INDEX_MODE_COMBO: i32 = 233;
+const INDEX_MODES: [IndexMode; 3] = [IndexMode::Auto, IndexMode::Quiet, IndexMode::Fast];
 const HOTKEY_SPEC_MAX_CHARS: usize = 64;
 const APP_HOTKEY_APPLIED: u32 = Win::WM_APP + 14;
 const APP_DUPLICATE_HOVER_APPLIED: u32 = Win::WM_APP + 15;
@@ -1035,6 +1038,9 @@ struct SettingsState {
     search_label: HWND,
     fuzzy_check: HWND,
     semantic_check: HWND,
+    performance_label: HWND,
+    index_mode_combo: HWND,
+    performance_status: HWND,
     index_control: HWND,
     status: HWND,
     roots: Vec<RootInfo>,
@@ -1044,6 +1050,7 @@ struct SettingsState {
     fuzzy: bool,
     semantic: bool,
     index_paused: bool,
+    index_mode: IndexMode,
     terminal: TerminalPreference,
     startup: bool,
     query_behavior: LauncherQueryBehavior,
@@ -2291,6 +2298,9 @@ unsafe fn create_settings_window(
         search_label: std::ptr::null_mut(),
         fuzzy_check: std::ptr::null_mut(),
         semantic_check: std::ptr::null_mut(),
+        performance_label: std::ptr::null_mut(),
+        index_mode_combo: std::ptr::null_mut(),
+        performance_status: std::ptr::null_mut(),
         index_control: std::ptr::null_mut(),
         status: std::ptr::null_mut(),
         roots: Vec::new(),
@@ -2301,6 +2311,7 @@ unsafe fn create_settings_window(
         fuzzy: settings.fuzzy,
         semantic: settings.semantic,
         index_paused: false,
+        index_mode: IndexMode::default(),
         startup: settings.startup,
         query_behavior: settings.query_behavior,
         default_open: settings.default_open,
@@ -2317,7 +2328,7 @@ unsafe fn create_settings_window(
     let state_ptr = Box::into_raw(state);
     let title = wide_utf16("设置");
     let width = scaled(680, dpi);
-    let height = scaled(1240, dpi);
+    let height = scaled(1310, dpi);
     let hwnd = CreateWindowExW(
         Win::WS_EX_APPWINDOW,
         class_name.as_ptr(),
@@ -2344,7 +2355,7 @@ unsafe fn create_settings_window(
     }
     let dpi = unsafe { (GetDpiForWindow(hwnd) as i32).max(BASE_DPI) };
     let width = scaled(680, dpi);
-    let height = scaled(1240, dpi);
+    let height = scaled(1310, dpi);
     unsafe {
         SetWindowPos(
             hwnd,
@@ -2788,6 +2799,59 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             state.font,
         )
     };
+    state.performance_label = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "STATIC",
+            "索引与性能",
+            static_style,
+            SETTINGS_PERFORMANCE_LABEL,
+            state.title_font,
+        )
+    };
+    state.index_mode_combo = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "COMBOBOX",
+            "",
+            duplicate_combo_style,
+            SETTINGS_INDEX_MODE_COMBO,
+            state.font,
+        )
+    };
+    if !state.index_mode_combo.is_null() {
+        for mode in INDEX_MODES {
+            unsafe {
+                Win::SendMessageW(
+                    state.index_mode_combo,
+                    Win::CB_ADDSTRING,
+                    0,
+                    wide_utf16(index_mode_label(mode)).as_ptr() as LPARAM,
+                )
+            };
+        }
+        unsafe {
+            Win::SendMessageW(
+                state.index_mode_combo,
+                Win::CB_SETCURSEL,
+                index_mode_index(state.index_mode),
+                0,
+            )
+        };
+    }
+    state.performance_status = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "STATIC",
+            "正在读取后台资源策略…",
+            static_style,
+            0,
+            state.font,
+        )
+    };
     unsafe {
         Win::SendMessageW(
             state.fuzzy_check,
@@ -3219,8 +3283,31 @@ unsafe fn layout_settings(state_ptr: *mut SettingsState) {
             content_width,
             control_height,
         );
-        let index_control_top =
+        let performance_label_top =
             search_label_top + scaled(34, dpi) + control_height * 2 + scaled(16, dpi);
+        let performance_control_top = performance_label_top + scaled(32, dpi);
+        move_settings_control(
+            state.performance_label,
+            margin,
+            performance_label_top,
+            content_width,
+            scaled(28, dpi),
+        );
+        move_settings_control(
+            state.index_mode_combo,
+            width - margin - scaled(232, dpi),
+            performance_control_top,
+            scaled(232, dpi),
+            control_height,
+        );
+        move_settings_control(
+            state.performance_status,
+            margin,
+            performance_control_top,
+            content_width - scaled(250, dpi),
+            control_height,
+        );
+        let index_control_top = performance_control_top + control_height + scaled(16, dpi);
         move_settings_control(
             Win::GetDlgItem(state.hwnd, SETTINGS_INDEX_CONTROL),
             margin,
@@ -3388,6 +3475,9 @@ unsafe fn set_settings_font(state_ptr: *mut SettingsState) {
         state.reduced_motion_check,
         state.fuzzy_check,
         state.semantic_check,
+        state.performance_label,
+        state.index_mode_combo,
+        state.performance_status,
         state.index_control,
         state.status,
         state.title,
@@ -3507,6 +3597,7 @@ fn validate_exclude_rule(value: &str) -> Result<&str, &'static str> {
 
 unsafe fn set_settings_items(state: &mut SettingsState, outcome: &SettingsOutcome) {
     state.index_paused = outcome.status.paused;
+    state.index_mode = outcome.status.index_mode;
     state.roots = outcome
         .roots
         .iter()
@@ -3555,6 +3646,16 @@ unsafe fn set_settings_items(state: &mut SettingsState, outcome: &SettingsOutcom
             text.as_ptr(),
         )
     };
+    let performance = wide_utf16(&performance_status_text(&outcome.status));
+    unsafe {
+        Win::SetWindowTextW(state.performance_status, performance.as_ptr());
+        Win::SendMessageW(
+            state.index_mode_combo,
+            Win::CB_SETCURSEL,
+            index_mode_index(state.index_mode),
+            0,
+        );
+    }
 }
 
 fn set_settings_status(state: &mut SettingsState, message: &str) {
@@ -3897,6 +3998,38 @@ unsafe fn handle_settings_command(
         }
         return 0;
     }
+    if id == SETTINGS_INDEX_MODE_COMBO
+        && notification == Win::CBN_SELCHANGE as i32
+        && std::ptr::eq(sender, state.index_mode_combo)
+    {
+        let selected =
+            unsafe { Win::SendMessageW(state.index_mode_combo, Win::CB_GETCURSEL, 0, 0) };
+        let next = usize::try_from(selected)
+            .ok()
+            .and_then(|index| INDEX_MODES.get(index))
+            .copied();
+        if let Some(next) = next {
+            if state
+                .tx
+                .try_send(WorkerJob::SettingsControl(IndexAction::SetIndexMode(next)))
+                .is_ok()
+            {
+                state.index_mode = next;
+                set_settings_status(state, "索引策略已更新");
+            } else {
+                unsafe {
+                    Win::SendMessageW(
+                        state.index_mode_combo,
+                        Win::CB_SETCURSEL,
+                        index_mode_index(state.index_mode),
+                        0,
+                    )
+                };
+                set_settings_status(state, "操作队列已满");
+            }
+        }
+        return 0;
+    }
     if id == SETTINGS_DUPLICATE_COMBO
         && notification == Win::CBN_SELCHANGE as i32
         && std::ptr::eq(sender, state.duplicate_combo)
@@ -4109,6 +4242,41 @@ fn desired_index_action(paused: bool) -> IndexAction {
     } else {
         IndexAction::Pause
     }
+}
+
+fn index_mode_label(mode: IndexMode) -> &'static str {
+    match mode {
+        IndexMode::Auto => "自适应（默认）",
+        IndexMode::Quiet => "安静",
+        IndexMode::Fast => "快速索引",
+    }
+}
+
+fn index_mode_index(mode: IndexMode) -> usize {
+    INDEX_MODES
+        .iter()
+        .position(|candidate| *candidate == mode)
+        .unwrap_or(0)
+}
+
+fn performance_status_text(status: &IndexStatus) -> String {
+    let battery = match status.on_battery {
+        Some(true) => "电池供电",
+        Some(false) => "外接电源",
+        None => "未知",
+    };
+    let fullscreen = match status.user_uninterruptible {
+        Some(true) => "全屏/演示中",
+        Some(false) => "未全屏",
+        None => "未知",
+    };
+    format!(
+        "策略：{} · 电池：{} · 全屏：{} · 深处理队列：{}",
+        index_mode_label(status.index_mode),
+        battery,
+        fullscreen,
+        status.heavy_pending
+    )
 }
 
 fn request_index_control(state: &mut AppState, paused: bool) {
@@ -6816,6 +6984,42 @@ mod tests {
         assert_eq!(desired_index_action(true), IndexAction::Resume);
         assert_eq!(index_control_label(false), "暂停索引");
         assert_eq!(index_control_label(true), "恢复索引");
+    }
+
+    #[test]
+    fn index_mode_controls_cover_all_modes_and_fall_back_to_auto() {
+        for (index, mode) in INDEX_MODES.iter().enumerate() {
+            assert_eq!(index_mode_index(*mode), index);
+            assert_eq!(IndexMode::from_tag(mode.tag()), *mode);
+        }
+        assert_eq!(IndexMode::from_tag("unknown"), IndexMode::Auto);
+        assert_eq!(index_mode_index(IndexMode::from_tag("unknown")), 0);
+    }
+
+    #[test]
+    fn performance_status_exposes_governor_signals_and_queue_bound() {
+        let status = IndexStatus {
+            index_mode: IndexMode::Fast,
+            on_battery: Some(false),
+            user_uninterruptible: Some(true),
+            heavy_pending: 7,
+            ..Default::default()
+        };
+        assert_eq!(
+            performance_status_text(&status),
+            "策略：快速索引 · 电池：外接电源 · 全屏：全屏/演示中 · 深处理队列：7"
+        );
+        let status = IndexStatus {
+            index_mode: IndexMode::Auto,
+            on_battery: None,
+            user_uninterruptible: None,
+            heavy_pending: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            performance_status_text(&status),
+            "策略：自适应（默认） · 电池：未知 · 全屏：未知 · 深处理队列：0"
+        );
     }
 
     #[test]
