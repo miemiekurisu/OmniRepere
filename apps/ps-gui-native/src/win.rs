@@ -13,7 +13,7 @@ use ps_config::Config;
 use ps_ipc::messages::{FileNoteView, MAX_LABEL_LEN, MAX_QUERY_LEN, MAX_SEARCH_FILTER_EXPR_NODES};
 use ps_ipc::{
     IndexAction, IndexMode, IndexStatus, MatchEvidence, ModelLaneStatus, ModelStatus, Request,
-    Response, RootInfo, SearchFilter, SearchFilterExpr, SearchHit, SearchOptions,
+    Response, RootInfo, SceneView, SearchFilter, SearchFilterExpr, SearchHit, SearchOptions,
     SmartCollectionView,
 };
 
@@ -176,6 +176,7 @@ const QUICKLOOK_WIDTH_DP: i32 = 620;
 const QUICKLOOK_HEIGHT_DP: i32 = 460;
 const QUICKLOOK_IMAGE_DP: i32 = 360;
 const QUICKLOOK_TEXT_MAX_CHARS: usize = 4096;
+const QUICKLOOK_SCENE_ROWS_MAX: usize = 6;
 const QUICKLOOK_PREVIEW_PATH_MAX_BYTES: usize = 4096;
 const SS_RIGHT_STYLE: u32 = 0x0000_0002;
 const STATIC_BITMAP_STYLE: u32 = 0x0000_0080;
@@ -5560,13 +5561,49 @@ fn quicklook_text(
             lines.push(format!("备注：{}", note.body));
         }
     }
-    if let Some(page) = evidence.and_then(|item| item.page_no) {
-        lines.push(format!("页码：{page}"));
-    }
-    if let Some(seconds) = evidence.and_then(|item| item.best_ts_secs) {
-        lines.push(format!("时间点：{:02}:{:02}", seconds / 60, seconds % 60));
+    if let Some(evidence) = evidence {
+        if let Some(page) = evidence.page_no {
+            lines.push(format!("页码：{page}"));
+        }
+        if let Some(seconds) = evidence.best_ts_secs {
+            lines.push(format!("时间点：{}", quicklook_time_label(seconds)));
+        }
+        let scene_rows = quicklook_scene_rows(&evidence.scenes);
+        if !scene_rows.is_empty() {
+            lines.push(format!(
+                "命中场景：{}（显示 {}）",
+                evidence.scenes.len(),
+                scene_rows.len()
+            ));
+            lines.extend(scene_rows);
+        }
     }
     bounded_quicklook_text(lines.join("\n"))
+}
+
+fn quicklook_time_label(seconds: u32) -> String {
+    format!("{:02}:{:02}", seconds / 60, seconds % 60)
+}
+
+fn quicklook_scene_rows(scenes: &[SceneView]) -> Vec<String> {
+    scenes
+        .iter()
+        .take(QUICKLOOK_SCENE_ROWS_MAX)
+        .filter(|scene| !scene.label.is_empty() || !scene.text.is_empty())
+        .map(|scene| {
+            let label = if scene.label.is_empty() {
+                "场景"
+            } else {
+                &scene.label
+            };
+            format!(
+                "{} {}：{}",
+                quicklook_time_label(scene.start_s),
+                label,
+                scene.text
+            )
+        })
+        .collect()
 }
 
 fn bounded_quicklook_text(value: String) -> String {
@@ -15140,10 +15177,11 @@ mod inspector_preview_tests {
 #[cfg(test)]
 mod quicklook_tests {
     use super::{
-        FileNoteView, InspectorPreviewRequest, MatchEvidence, QUICKLOOK_TEXT_MAX_CHARS, SearchHit,
-        VK_ESCAPE, VK_RETURN, VK_SPACE, bounded_quicklook_text, quicklook_close_key,
-        quicklook_note_is_current, quicklook_note_request, quicklook_preview_is_current,
-        quicklook_preview_request, quicklook_text,
+        FileNoteView, InspectorPreviewRequest, MatchEvidence, QUICKLOOK_SCENE_ROWS_MAX,
+        QUICKLOOK_TEXT_MAX_CHARS, SceneView, SearchHit, VK_ESCAPE, VK_RETURN, VK_SPACE,
+        bounded_quicklook_text, quicklook_close_key, quicklook_note_is_current,
+        quicklook_note_request, quicklook_preview_is_current, quicklook_preview_request,
+        quicklook_scene_rows, quicklook_text,
     };
 
     #[test]
@@ -15264,6 +15302,63 @@ mod quicklook_tests {
         let text = quicklook_text(&hit, Some(&evidence), Some(&note));
         assert!(text.contains("备注标题：备注标题"));
         assert!(text.contains("备注：备注内容"));
+    }
+
+    #[test]
+    fn quicklook_scene_rows_are_bounded_and_hide_empty_scenes() {
+        assert!(quicklook_scene_rows(&[]).is_empty());
+
+        let scene = SceneView {
+            start_s: 83,
+            label: String::new(),
+            text: "命中台词".to_owned(),
+        };
+        let rows = quicklook_scene_rows(std::slice::from_ref(&scene));
+        assert_eq!(rows, vec!["01:23 场景：命中台词".to_owned()]);
+
+        let empty = SceneView::default();
+        assert!(quicklook_scene_rows(std::slice::from_ref(&empty)).is_empty());
+
+        let overflow: Vec<SceneView> = (0..QUICKLOOK_SCENE_ROWS_MAX + 2)
+            .map(|index| SceneView {
+                start_s: u32::try_from(index).unwrap_or(u32::MAX),
+                label: format!("scene-{index}"),
+                text: format!("text-{index}"),
+            })
+            .collect();
+        let rows = quicklook_scene_rows(&overflow);
+        assert_eq!(rows.len(), QUICKLOOK_SCENE_ROWS_MAX);
+        assert!(rows[0].contains("00:00"));
+        assert!(rows.last().is_some_and(|row| row.contains("text-5")));
+    }
+
+    #[test]
+    fn quicklook_text_shows_document_page_and_video_scene_evidence() {
+        let hit = SearchHit {
+            object_id: 2,
+            name: "movie.mp4".to_owned(),
+            path: r"W:\movie.mp4".to_owned(),
+            ..Default::default()
+        };
+        let evidence = MatchEvidence {
+            snippet: "命中字幕".to_owned(),
+            best_ts_secs: Some(83),
+            scenes: vec![
+                SceneView {
+                    start_s: 83,
+                    label: "scene-3".to_owned(),
+                    text: "命中台词".to_owned(),
+                },
+                SceneView::default(),
+            ],
+            page_no: Some(12),
+            ..MatchEvidence::default()
+        };
+        let text = quicklook_text(&hit, Some(&evidence), None);
+        assert!(text.contains("页码：12"));
+        assert!(text.contains("时间点：01:23"));
+        assert!(text.contains("命中场景：2（显示 1）"));
+        assert!(text.contains("01:23 scene-3：命中台词"));
     }
 
     #[test]
