@@ -26,11 +26,17 @@ use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleBitmap,
     CreateCompatibleDC, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DT_CENTER,
     DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW,
-    Ellipse, EndPaint, FillRect, GetMonitorInfoW, GetStockObject, HBRUSH, HDC, HFONT,
+    Ellipse, EndPaint, FillRect, GetMonitorInfoW, GetStockObject, HBITMAP, HBRUSH, HDC, HFONT,
     InvalidateRect, LineTo, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
     MonitorFromWindow, MoveToEx, NULL_BRUSH, OUT_DEFAULT_PRECIS, PS_NULL, PS_SOLID, RoundRect,
     SRCCOPY, ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor, SetWindowRgn,
     TRANSPARENT,
+};
+use windows_sys::Win32::Graphics::GdiPlus::{
+    GdipCreateBitmapFromFile, GdipCreateBitmapFromScan0, GdipCreateHBITMAPFromBitmap,
+    GdipDeleteGraphics, GdipDisposeImage, GdipDrawImageRectI, GdipGetImageGraphicsContext,
+    GdipGetImageHeight, GdipGetImageWidth, GdiplusShutdown, GdiplusStartup, GdiplusStartupInput,
+    GpBitmap, GpGraphics,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::DataExchange::{
@@ -48,14 +54,16 @@ use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpeci
 use windows_sys::Win32::UI::Controls::{
     DATETIMEPICK_CLASS, DTM_GETSYSTEMTIME, DTM_SETFORMAT, DTM_SETRANGE, DTM_SETSYSTEMTIME,
     DTN_DATETIMECHANGE, DTS_SHORTDATECENTURYFORMAT, EM_GETSEL, EM_SETLIMITTEXT, EM_SETSEL,
-    GDT_VALID, GDTR_MIN, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCOLUMNW, LVIF_STATE,
-    LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_ENSUREVISIBLE, LVM_INSERTCOLUMNW,
-    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMCOUNT, LVM_SETITEMSTATE, LVN_GETDISPINFOW,
-    LVN_ITEMCHANGED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_ICON, LVS_OWNERDATA,
-    LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, LVSICF_NOINVALIDATEALL, NM_DBLCLK, NM_RETURN,
-    NMDATETIMECHANGE, NMITEMACTIVATE, NMLISTVIEW, NMLVDISPINFOW, TCIF_TEXT, TCITEMW,
-    TCM_DELETEALLITEMS, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE,
-    WC_TABCONTROL, WM_MOUSELEAVE,
+    GDT_VALID, GDTR_MIN, HIMAGELIST, ILC_COLOR32, ImageList_Create, ImageList_Destroy,
+    ImageList_Replace, ImageList_SetImageCount, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT,
+    LVCOLUMNW, LVIF_IMAGE, LVIF_STATE, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW,
+    LVM_ENSUREVISIBLE, LVM_GETCOUNTPERPAGE, LVM_GETTOPINDEX, LVM_INSERTCOLUMNW,
+    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEM, LVM_SETITEMCOUNT,
+    LVM_SETITEMSTATE, LVN_GETDISPINFOW, LVN_ITEMCHANGED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT,
+    LVS_ICON, LVS_OWNERDATA, LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, LVSICF_NOINVALIDATEALL,
+    LVSIL_NORMAL, NM_DBLCLK, NM_RETURN, NMDATETIMECHANGE, NMITEMACTIVATE, NMLISTVIEW,
+    NMLVDISPINFOW, TCIF_TEXT, TCITEMW, TCM_DELETEALLITEMS, TCM_GETCURSEL, TCM_INSERTITEMW,
+    TCM_SETCURSEL, TCN_SELCHANGE, WC_TABCONTROL, WM_MOUSELEAVE,
 };
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
@@ -111,6 +119,7 @@ const APP_FULL_SEARCH_DATA: u32 = Win::WM_APP + 23;
 const APP_FULL_SEARCH_STATUS: u32 = Win::WM_APP + 24;
 const APP_FULL_SEARCH_SOURCES: u32 = Win::WM_APP + 26;
 const FULL_SEARCH_METADATA_QUEUE_CAPACITY: usize = 4;
+const GALLERY_THUMBNAIL_SIDE: i32 = 128;
 const APP_AUX_DATA: u32 = Win::WM_APP + 2;
 const APP_AUX_TOGGLE: u32 = Win::WM_APP + 3;
 const APP_AUX_CLOSED: u32 = Win::WM_APP + 9;
@@ -964,6 +973,11 @@ enum WorkerJob {
         generation: u64,
         paths: Vec<PathBuf>,
     },
+    FullSearchGalleryPreview {
+        generation: u64,
+        object_id: u64,
+        path: String,
+    },
     Aux(AuxKind),
     SettingsLoad,
     SettingsAddRoot(String),
@@ -1030,6 +1044,11 @@ enum SearchOutcome {
     CreatedMetadata {
         generation: u64,
         created_ms: Vec<Option<u64>>,
+    },
+    GalleryPreview {
+        generation: u64,
+        object_id: u64,
+        bitmap: HBITMAP,
     },
 }
 
@@ -1213,6 +1232,9 @@ struct FullSearchState {
     saved_searches_path: PathBuf,
     pinned_sessions_path: PathBuf,
     action_panel: HWND,
+    gallery_images: HIMAGELIST,
+    gallery_preview_cache: Vec<Option<u64>>,
+    gallery_preview_requested: Vec<Option<u64>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1630,8 +1652,9 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
     }
     install_tray_icon(hwnd);
     let target = UiTarget(hwnd);
-    std::thread::spawn(move || ipc_worker(job_rx, target, endpoint));
-    std::thread::spawn(move || full_search_metadata_worker(metadata_rx, target));
+    let ipc_endpoint = endpoint.clone();
+    std::thread::spawn(move || ipc_worker(job_rx, target, ipc_endpoint));
+    std::thread::spawn(move || full_search_metadata_worker(metadata_rx, target, endpoint));
     let _ = job_tx.try_send(WorkerJob::Aux(AuxKind::Sources));
     register_hotkey(hwnd, settings.hotkey);
     let mut message = Win::MSG {
@@ -3329,6 +3352,25 @@ unsafe fn create_full_search_window(
         FULL_SEARCH_EXTENSION_INPUT_MAX_CHARS as WPARAM,
         0,
     );
+    let gallery_images = ImageList_Create(
+        GALLERY_THUMBNAIL_SIDE,
+        GALLERY_THUMBNAIL_SIDE,
+        ILC_COLOR32,
+        0,
+        i32::try_from(TOP_K).unwrap_or(i32::MAX),
+    );
+    if gallery_images == 0 || ImageList_SetImageCount(gallery_images, TOP_K as u32) == 0 {
+        ImageList_Destroy(gallery_images);
+        DeleteObject(font);
+        DestroyWindow(hwnd);
+        return std::ptr::null_mut();
+    }
+    Win::SendMessageW(
+        gallery_list,
+        LVM_SETIMAGELIST,
+        LVSIL_NORMAL as WPARAM,
+        gallery_images as LPARAM,
+    );
     let mut state = Box::new(FullSearchState {
         hwnd,
         tx,
@@ -3399,6 +3441,9 @@ unsafe fn create_full_search_window(
         saved_searches_path,
         pinned_sessions_path,
         action_panel: std::ptr::null_mut(),
+        gallery_images,
+        gallery_preview_cache: vec![None; TOP_K],
+        gallery_preview_requested: vec![None; TOP_K],
     });
     state.saved_searches = load_saved_searches(&state.saved_searches_path);
     let initial_source_roots = state.source_roots.clone();
@@ -5174,6 +5219,7 @@ unsafe extern "system" fn full_search_window_proc(
             }
             DeleteObject(state.font);
             DeleteObject(state.field_brush);
+            ImageList_Destroy(state.gallery_images);
             let _ = Box::from_raw(state_ptr);
             0
         }
@@ -6188,6 +6234,111 @@ fn request_full_search_created_metadata(state: &mut FullSearchState) {
     }
 }
 
+unsafe fn reset_full_search_gallery_previews(state: &mut FullSearchState) {
+    state.gallery_preview_cache.iter_mut().for_each(|slot| {
+        *slot = None;
+    });
+    state.gallery_preview_requested.iter_mut().for_each(|slot| {
+        *slot = None;
+    });
+    if state.gallery_images != 0 {
+        ImageList_SetImageCount(state.gallery_images, 0);
+        ImageList_SetImageCount(state.gallery_images, TOP_K as u32);
+    }
+}
+
+unsafe fn sync_full_search_gallery_item_images(state: &mut FullSearchState) {
+    for (index, _) in state.hits.iter().enumerate() {
+        let Ok(index_i32) = i32::try_from(index) else {
+            break;
+        };
+        let item = LVITEMW {
+            mask: LVIF_IMAGE,
+            iItem: index_i32,
+            iImage: index_i32,
+            ..LVITEMW::default()
+        };
+        Win::SendMessageW(
+            state.gallery_list,
+            LVM_SETITEM,
+            0,
+            &item as *const LVITEMW as LPARAM,
+        );
+    }
+}
+
+unsafe fn request_full_search_gallery_previews(state: &mut FullSearchState) {
+    if state.hits.is_empty() || state.gallery_images == 0 {
+        return;
+    }
+    let first = Win::SendMessageW(state.gallery_list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
+    let page = Win::SendMessageW(state.gallery_list, LVM_GETCOUNTPERPAGE, 0, 0).max(1) as usize;
+    let end = state
+        .hits
+        .len()
+        .min(first.saturating_add(page.saturating_mul(3)));
+    for index in first.min(state.hits.len())..end {
+        let Some(hit) = state.hits.get(index) else {
+            break;
+        };
+        let object_id = hit.object_id;
+        if !is_gallery_photo_ext(Path::new(&hit.path))
+            || state.gallery_preview_requested.get(index) == Some(&Some(object_id))
+        {
+            continue;
+        }
+        if let Some(slot) = state.gallery_preview_requested.get_mut(index) {
+            *slot = Some(object_id);
+        }
+        let _ = state
+            .metadata_tx
+            .try_send(WorkerJob::FullSearchGalleryPreview {
+                generation: state.generation,
+                object_id,
+                path: hit.path.clone(),
+            });
+    }
+}
+
+unsafe fn install_full_search_gallery_preview(
+    state: &mut FullSearchState,
+    object_id: u64,
+    bitmap: HBITMAP,
+) -> bool {
+    let Some(index) = state.hits.iter().position(|hit| hit.object_id == object_id) else {
+        return false;
+    };
+    let Ok(image_index) = i32::try_from(index) else {
+        return false;
+    };
+    let installed = ImageList_Replace(
+        state.gallery_images,
+        image_index,
+        bitmap,
+        std::ptr::null_mut(),
+    ) != 0;
+    unsafe { DeleteObject(bitmap) };
+    if !installed {
+        return false;
+    }
+    if let Some(slot) = state.gallery_preview_cache.get_mut(index) {
+        *slot = Some(object_id);
+    }
+    let item = LVITEMW {
+        mask: LVIF_IMAGE,
+        iItem: image_index,
+        iImage: image_index,
+        ..LVITEMW::default()
+    };
+    Win::SendMessageW(
+        state.gallery_list,
+        LVM_SETITEM,
+        0,
+        &item as *const LVITEMW as LPARAM,
+    );
+    true
+}
+
 fn submit_full_search(state: &mut FullSearchState) {
     if state.query.is_empty() {
         clear_full_search_results(state);
@@ -6313,6 +6464,8 @@ fn refresh_full_search_results(state: &mut FullSearchState) {
                 );
                 Win::SendMessageW(state.gallery_list, LVM_ENSUREVISIBLE, state.selected, 0);
             }
+            sync_full_search_gallery_item_images(state);
+            request_full_search_gallery_previews(state);
         }
     }
 }
@@ -6335,6 +6488,7 @@ fn handle_full_search_outcome(state: &mut FullSearchState, outcome: SearchOutcom
             state.created_meta = vec![None; state.hits.len()];
             state.relevance_order = (0..state.hits.len()).collect();
             restore_full_search_selection(state);
+            unsafe { reset_full_search_gallery_previews(state) };
             refresh_full_search_results(state);
             request_full_search_created_metadata(state);
             unsafe {
@@ -6366,6 +6520,17 @@ fn handle_full_search_outcome(state: &mut FullSearchState, outcome: SearchOutcom
             if generation == state.generation {
                 set_full_search_status(state, &message);
             }
+        }
+        SearchOutcome::GalleryPreview {
+            generation,
+            object_id,
+            bitmap,
+        } => {
+            if generation != state.generation {
+                unsafe { DeleteObject(bitmap) };
+                return;
+            }
+            unsafe { install_full_search_gallery_preview(state, object_id, bitmap) };
         }
         SearchOutcome::CreatedMetadata {
             generation,
@@ -10048,6 +10213,7 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
                 }
             }
             SearchOutcome::CreatedMetadata { .. } => {}
+            SearchOutcome::GalleryPreview { .. } => {}
         },
         UiEvent::Aux(outcome) => {
             if let AuxOutcome::Sources(items) = &outcome {
@@ -11331,7 +11497,27 @@ fn system_time_epoch_ms(time: SystemTime) -> Option<u64> {
     u64::try_from(time.duration_since(UNIX_EPOCH).ok()?.as_millis()).ok()
 }
 
-fn full_search_metadata_worker(receiver: Receiver<WorkerJob>, target: UiTarget) {
+fn is_gallery_photo_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "jpg" | "jpeg" | "png"
+            )
+        })
+}
+
+fn full_search_metadata_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String) {
+    let mut connection = None;
+    let gdiplus_input = GdiplusStartupInput {
+        GdiplusVersion: 1,
+        ..GdiplusStartupInput::default()
+    };
+    let mut gdiplus_token = 0usize;
+    if unsafe { GdiplusStartup(&mut gdiplus_token, &gdiplus_input, std::ptr::null_mut()) } != 0 {
+        return;
+    }
     for job in receiver {
         match job {
             WorkerJob::Exit => break,
@@ -11351,9 +11537,175 @@ fn full_search_metadata_worker(receiver: Receiver<WorkerJob>, target: UiTarget) 
                     .collect();
                 post_full_search_created_metadata(target, generation, created_ms);
             }
+            WorkerJob::FullSearchGalleryPreview {
+                generation,
+                object_id,
+                path,
+            } => {
+                if connection.is_none() {
+                    connection = ps_ipc::Connection::connect(&endpoint).ok();
+                }
+                let Some(conn) = connection.as_mut() else {
+                    continue;
+                };
+                match conn.request(Request::PhotoPreview { path }) {
+                    Ok(Response::PreviewPath { path }) => {
+                        if let Some(bitmap) =
+                            unsafe { gallery_thumbnail_from_path(Path::new(&path)) }
+                        {
+                            post_full_search_gallery_preview(target, generation, object_id, bitmap);
+                        }
+                    }
+                    Ok(Response::Error { message }) => {
+                        tracing::debug!(object_id, message, "gallery preview rejected");
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        connection = None;
+                        tracing::debug!(object_id, error = %error, "gallery preview unavailable");
+                    }
+                }
+            }
             _ => {}
         }
     }
+    unsafe { GdiplusShutdown(gdiplus_token) };
+}
+
+#[cfg(test)]
+mod gallery_tests {
+    use super::{gallery_aspect_fit, is_gallery_photo_ext};
+    use std::path::Path;
+
+    #[test]
+    fn gallery_photo_extension_is_case_insensitive() {
+        assert!(is_gallery_photo_ext(Path::new("a.JPG")));
+        assert!(is_gallery_photo_ext(Path::new("a.Jpeg")));
+        assert!(is_gallery_photo_ext(Path::new("中文.PNG")));
+        assert!(!is_gallery_photo_ext(Path::new("a.webp")));
+        assert!(!is_gallery_photo_ext(Path::new("a")));
+        assert!(!is_gallery_photo_ext(Path::new("")));
+    }
+
+    #[test]
+    fn gallery_aspect_fit_centers_and_preserves_ratio() {
+        let rect = gallery_aspect_fit(400, 200).expect("valid source");
+        assert_eq!((rect.left, rect.top), (0, 32));
+        assert_eq!((rect.right, rect.bottom), (128, 96));
+        let rect = gallery_aspect_fit(1, 2).expect("valid source");
+        assert_eq!((rect.left, rect.top), (32, 0));
+        assert_eq!((rect.right, rect.bottom), (96, 128));
+    }
+
+    #[test]
+    fn gallery_aspect_fit_clamps_very_small_images() {
+        let rect = gallery_aspect_fit(1, 1).expect("valid source");
+        assert_eq!(
+            (rect.left, rect.top, rect.right, rect.bottom),
+            (0, 0, 128, 128)
+        );
+    }
+
+    #[test]
+    fn gallery_aspect_fit_rejects_zero_dimensions() {
+        assert!(gallery_aspect_fit(0, 1).is_none());
+        assert!(gallery_aspect_fit(1, 0).is_none());
+    }
+}
+
+fn gallery_aspect_fit(source_width: u32, source_height: u32) -> Option<RECT> {
+    let source_width = i32::try_from(source_width).ok()?;
+    let source_height = i32::try_from(source_height).ok()?;
+    if source_width <= 0 || source_height <= 0 {
+        return None;
+    }
+    let larger = source_width.max(source_height);
+    let width = (i64::from(source_width) * i64::from(GALLERY_THUMBNAIL_SIDE) / i64::from(larger))
+        .clamp(1, i64::from(GALLERY_THUMBNAIL_SIDE));
+    let height = (i64::from(source_height) * i64::from(GALLERY_THUMBNAIL_SIDE) / i64::from(larger))
+        .clamp(1, i64::from(GALLERY_THUMBNAIL_SIDE));
+    let x = (i64::from(GALLERY_THUMBNAIL_SIDE) - width) / 2;
+    let y = (i64::from(GALLERY_THUMBNAIL_SIDE) - height) / 2;
+    Some(RECT {
+        left: i32::try_from(x).ok()?,
+        top: i32::try_from(y).ok()?,
+        right: i32::try_from(x + width).ok()?,
+        bottom: i32::try_from(y + height).ok()?,
+    })
+}
+
+const GALLERY_PIXEL_FORMAT_32BPP_ARGB: i32 = 0x0026_200A;
+
+unsafe fn gallery_thumbnail_from_path(path: &Path) -> Option<HBITMAP> {
+    let wide_path = wide_path(path);
+    let mut source: *mut GpBitmap = std::ptr::null_mut();
+    if unsafe { GdipCreateBitmapFromFile(wide_path.as_ptr(), &mut source) } != 0 || source.is_null()
+    {
+        return None;
+    }
+    let mut source_width = 0u32;
+    let mut source_height = 0u32;
+    unsafe {
+        GdipGetImageWidth(source.cast(), &mut source_width);
+        GdipGetImageHeight(source.cast(), &mut source_height);
+    }
+    if gallery_aspect_fit(source_width, source_height).is_none() {
+        unsafe { GdipDisposeImage(source.cast()) };
+        return None;
+    }
+    let mut tile: *mut GpBitmap = std::ptr::null_mut();
+    if unsafe {
+        GdipCreateBitmapFromScan0(
+            GALLERY_THUMBNAIL_SIDE,
+            GALLERY_THUMBNAIL_SIDE,
+            0,
+            GALLERY_PIXEL_FORMAT_32BPP_ARGB,
+            std::ptr::null(),
+            &mut tile,
+        )
+    } != 0
+        || tile.is_null()
+    {
+        unsafe { GdipDisposeImage(source.cast()) };
+        return None;
+    }
+    let mut graphics: *mut GpGraphics = std::ptr::null_mut();
+    if unsafe { GdipGetImageGraphicsContext(tile.cast(), &mut graphics) } != 0 || graphics.is_null()
+    {
+        unsafe {
+            GdipDisposeImage(tile.cast());
+            GdipDisposeImage(source.cast());
+        }
+        return None;
+    }
+    let rect = gallery_aspect_fit(source_width, source_height)?;
+    let mut bitmap: HBITMAP = std::ptr::null_mut();
+    if unsafe {
+        GdipDrawImageRectI(
+            graphics,
+            source.cast(),
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+        )
+    } != 0
+        || unsafe { GdipCreateHBITMAPFromBitmap(tile, &mut bitmap, 0) } != 0
+        || bitmap.is_null()
+    {
+        unsafe {
+            GdipDeleteGraphics(graphics);
+            GdipDisposeImage(tile.cast());
+            GdipDisposeImage(source.cast());
+        }
+        return None;
+    }
+    unsafe {
+        GdipDeleteGraphics(graphics);
+        GdipDisposeImage(tile.cast());
+        GdipDisposeImage(source.cast());
+    }
+    Some(bitmap)
 }
 
 fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String) {
@@ -11595,6 +11947,7 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
                 post_full_search_shell(target, action, run_shell_action(action, &path));
             }
             WorkerJob::FullSearchCreatedMetadata { .. } => {}
+            WorkerJob::FullSearchGalleryPreview { .. } => {}
         }
     }
 }
@@ -11755,6 +12108,21 @@ fn post_full_search_created_metadata(
         UiEvent::FullSearch(SearchOutcome::CreatedMetadata {
             generation,
             created_ms,
+        }),
+    );
+}
+fn post_full_search_gallery_preview(
+    target: UiTarget,
+    generation: u64,
+    object_id: u64,
+    bitmap: HBITMAP,
+) {
+    post_event(
+        target,
+        UiEvent::FullSearch(SearchOutcome::GalleryPreview {
+            generation,
+            object_id,
+            bitmap,
         }),
     );
 }
