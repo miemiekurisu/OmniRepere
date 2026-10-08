@@ -73,8 +73,8 @@ use windows_sys::Win32::UI::HiDpi::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetKeyState, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, RegisterHotKey,
     ReleaseCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey,
-    VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_K, VK_LEFT, VK_LWIN, VK_MENU, VK_RETURN, VK_RIGHT, VK_RWIN,
-    VK_SHIFT, VK_UP,
+    VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F2, VK_K, VK_LEFT, VK_LWIN, VK_MENU, VK_RETURN, VK_RIGHT,
+    VK_RWIN, VK_SHIFT, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{
     BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, FOLDERID_Desktop, FOLDERID_Documents,
@@ -168,6 +168,14 @@ const INSPECTOR_TAB_ID: isize = 510;
 const INSPECTOR_PREVIEW_ID: isize = 511;
 const INSPECTOR_LIST_ID: isize = 512;
 const INSPECTOR_IMAGE_ID: isize = 513;
+const QUICKLOOK_TITLE_ID: isize = 620;
+const QUICKLOOK_IMAGE_ID: isize = 621;
+const QUICKLOOK_PREVIEW_ID: isize = 622;
+const QUICKLOOK_WIDTH_DP: i32 = 620;
+const QUICKLOOK_HEIGHT_DP: i32 = 460;
+const QUICKLOOK_IMAGE_DP: i32 = 360;
+const QUICKLOOK_TEXT_MAX_CHARS: usize = 4096;
+const QUICKLOOK_PREVIEW_PATH_MAX_BYTES: usize = 4096;
 const SS_RIGHT_STYLE: u32 = 0x0000_0002;
 const STATIC_BITMAP_STYLE: u32 = 0x0000_0080;
 const STATIC_CENTER_IMAGE_STYLE: u32 = 0x0000_0200;
@@ -196,6 +204,7 @@ const MENU_OPEN: usize = 1001;
 const MENU_REVEAL: usize = 1002;
 const MENU_NATIVE: usize = 1003;
 const MENU_TERMINAL: usize = 1004;
+const MENU_QUICKLOOK: usize = 1011;
 const MENU_SAVE_SEARCH: usize = 1005;
 const MENU_BUFFER_TOGGLE: usize = 1006;
 const MENU_BUFFER_OPEN: usize = 1007;
@@ -313,7 +322,7 @@ const FULL_SEARCH_SORT_LABELS: [&str; 5] = ["相关度", "修改时间", "创建
 const FULL_SEARCH_VIEW_LABELS: [&str; 4] = ["列表视图", "详情视图", "图库视图", "时间轴视图"];
 const ACTION_PANEL_WIDTH_DP: i32 = 380;
 const ACTION_PANEL_HEIGHT_DP: i32 = 520;
-const ACTION_PANEL_MAX_ACTIONS: usize = 9;
+const ACTION_PANEL_MAX_ACTIONS: usize = 10;
 const ACTION_PANEL_FILTER_MAX_CHARS: usize = 128;
 const ACTION_PANEL_CLIPBOARD_MAX_CHARS: usize = 4096;
 const INSPECTOR_WIDTH_DP: i32 = 520;
@@ -1038,6 +1047,11 @@ enum WorkerJob {
         object_id: u64,
         path: String,
     },
+    QuickLookPreview {
+        generation: u64,
+        object_id: u64,
+        path: String,
+    },
     FullSearchSimilar {
         generation: u64,
         root_id: u64,
@@ -1079,6 +1093,7 @@ enum ShellAction {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ActionPanelAction {
+    QuickLook,
     Open,
     Reveal,
     NativeMenu,
@@ -1093,6 +1108,7 @@ enum ActionPanelAction {
 impl ActionPanelAction {
     fn label(self) -> &'static str {
         match self {
+            Self::QuickLook => "Quick Look",
             Self::Open => "打开",
             Self::Reveal => "在文件管理器中显示",
             Self::NativeMenu => "系统右键菜单",
@@ -1336,6 +1352,12 @@ enum SearchOutcome {
         path: String,
         bitmap: Option<HBITMAP>,
     },
+    QuickLookPreview {
+        generation: u64,
+        object_id: u64,
+        path: String,
+        bitmap: Option<HBITMAP>,
+    },
 }
 
 #[derive(Debug)]
@@ -1421,6 +1443,7 @@ enum VisibleItem {
 struct AppState {
     hwnd: HWND,
     edit: HWND,
+    quicklook: HWND,
     aux: [HWND; 5],
     settings: HWND,
     welcome: HWND,
@@ -2012,6 +2035,7 @@ thread_local! {
     static ACTION_PANEL_CLASS_REGISTERED: Cell<bool> = const { Cell::new(false) };
     static ACTION_PANEL_EDIT_PROC: Cell<isize> = const { Cell::new(0) };
     static INSPECTOR_CLASS_REGISTERED: Cell<bool> = const { Cell::new(false) };
+    static QUICKLOOK_CLASS_REGISTERED: Cell<bool> = const { Cell::new(false) };
 }
 
 pub fn run(config_path: Option<std::path::PathBuf>) {
@@ -3258,6 +3282,7 @@ unsafe fn create_main_window(
     let state = Box::new(AppState {
         hwnd: std::ptr::null_mut(),
         edit: std::ptr::null_mut(),
+        quicklook: std::ptr::null_mut(),
         aux: [std::ptr::null_mut(); 5],
         settings: std::ptr::null_mut(),
         welcome: std::ptr::null_mut(),
@@ -4078,6 +4103,7 @@ fn available_action_panel_actions(
         return Vec::new();
     }
     let mut actions = vec![
+        ActionPanelAction::QuickLook,
         ActionPanelAction::Open,
         ActionPanelAction::Reveal,
         ActionPanelAction::NativeMenu,
@@ -4192,6 +4218,7 @@ fn copy_text_to_clipboard(owner: HWND, value: &str) -> Result<(), String> {
 
 fn action_panel_shell_action(action: ActionPanelAction) -> Option<ShellAction> {
     match action {
+        ActionPanelAction::QuickLook => None,
         ActionPanelAction::Open => Some(ShellAction::Open),
         ActionPanelAction::Reveal => Some(ShellAction::Reveal),
         ActionPanelAction::NativeMenu => Some(ShellAction::NativeMenu),
@@ -4291,14 +4318,14 @@ fn inspector_preview_is_current(
 
 fn inspector_preview_text(hit: &SearchHit, evidence: Option<&MatchEvidence>) -> String {
     let mut lines = vec![format!("名称：{}", hit.name), format!("路径：{}", hit.path)];
-    if let Some(evidence) = evidence {
-        if !evidence.snippet.is_empty() {
-            lines.push(format!(
-                "{}：{}",
-                evidence_kind_label(&evidence.kind),
-                evidence.snippet
-            ));
-        }
+    if let Some(evidence) = evidence
+        && !evidence.snippet.is_empty()
+    {
+        lines.push(format!(
+            "{}：{}",
+            evidence_kind_label(&evidence.kind),
+            evidence.snippet
+        ));
     } else {
         lines.push("预览：暂无可加载的本地预览".to_owned());
     }
@@ -4509,6 +4536,12 @@ fn execute_action_panel_action(state_ptr: *mut ActionPanelState, action: ActionP
                 make_wparam(0, FULL_SEARCH_INSPECTOR_ID),
                 0,
             );
+        }
+        return;
+    }
+    if action == ActionPanelAction::QuickLook {
+        unsafe {
+            PostMessageW(state.owner, Win::WM_COMMAND, make_wparam(0, 7), 0);
         }
         return;
     }
@@ -5347,6 +5380,567 @@ unsafe fn request_inspector_preview(state: &mut FullSearchState) {
             unsafe { (*inspector_ptr).preview_failed = true };
         }
         Err(std::sync::mpsc::TrySendError::Full(_)) => {}
+    }
+}
+
+#[derive(Debug)]
+struct QuickLookState {
+    hwnd: HWND,
+    title: HWND,
+    image: HWND,
+    preview: HWND,
+    font: HFONT,
+    title_font: HFONT,
+    background: HBRUSH,
+    hit: Option<SearchHit>,
+    evidence: Option<MatchEvidence>,
+    generation: u64,
+    preview_request: Option<InspectorPreviewRequest>,
+    preview_bitmap: Option<HBITMAP>,
+    preview_failed: bool,
+}
+
+fn quicklook_preview_request(
+    generation: u64,
+    object_id: u64,
+    path: &str,
+    requested: Option<&InspectorPreviewRequest>,
+) -> Option<InspectorPreviewRequest> {
+    if generation == 0
+        || object_id == 0
+        || path.is_empty()
+        || path.len() > QUICKLOOK_PREVIEW_PATH_MAX_BYTES
+        || !is_gallery_photo_ext(Path::new(path))
+    {
+        return None;
+    }
+    let request = InspectorPreviewRequest {
+        generation,
+        object_id,
+        path: path.to_owned(),
+    };
+    if requested == Some(&request) {
+        None
+    } else {
+        Some(request)
+    }
+}
+
+fn quicklook_preview_is_current(
+    generation: u64,
+    object_id: u64,
+    path: &str,
+    current_generation: u64,
+    current_object_id: u64,
+    current_path: &str,
+) -> bool {
+    generation == current_generation
+        && object_id == current_object_id
+        && object_id != 0
+        && path == current_path
+        && !path.is_empty()
+}
+
+fn quicklook_text(hit: &SearchHit, evidence: Option<&MatchEvidence>) -> String {
+    let mut lines = vec![format!("名称：{}", hit.name), format!("路径：{}", hit.path)];
+    if let Some(evidence) = evidence
+        && !evidence.snippet.is_empty()
+    {
+        lines.push(format!(
+            "{}：{}",
+            evidence_kind_label(&evidence.kind),
+            evidence.snippet
+        ));
+    }
+    bounded_quicklook_text(lines.join("\n"))
+}
+
+fn bounded_quicklook_text(value: String) -> String {
+    if value.chars().count() <= QUICKLOOK_TEXT_MAX_CHARS {
+        value
+    } else {
+        let text: String = value.chars().take(QUICKLOOK_TEXT_MAX_CHARS).collect();
+        format!("{text}…")
+    }
+}
+
+fn register_quicklook_class(module: HMODULE) -> bool {
+    QUICKLOOK_CLASS_REGISTERED.with(|registered| {
+        if registered.get() {
+            return true;
+        }
+        let class_name = wide_utf16("OmniRepereQuickLook");
+        let class = WNDCLASSEXW {
+            cbSize: u32::try_from(std::mem::size_of::<WNDCLASSEXW>()).unwrap_or(u32::MAX),
+            style: Win::CS_HREDRAW | Win::CS_VREDRAW,
+            lpfnWndProc: Some(quicklook_window_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: module,
+            hIcon: std::ptr::null_mut(),
+            hCursor: unsafe { LoadCursorW(std::ptr::null_mut(), Win::IDC_ARROW) },
+            hbrBackground: std::ptr::null_mut(),
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: class_name.as_ptr(),
+            hIconSm: std::ptr::null_mut(),
+        };
+        let success = unsafe { RegisterClassExW(&class) } != 0;
+        registered.set(success);
+        success
+    })
+}
+
+unsafe fn create_quicklook_window(module: HMODULE, owner: HWND) -> HWND {
+    if !register_quicklook_class(module) {
+        return std::ptr::null_mut();
+    }
+    let probe = CreateWindowExW(
+        0,
+        wide_utf16("OmniRepereQuickLook").as_ptr(),
+        wide_utf16("Quick Look").as_ptr(),
+        Win::WS_POPUP,
+        0,
+        0,
+        scaled(QUICKLOOK_WIDTH_DP, BASE_DPI),
+        scaled(QUICKLOOK_HEIGHT_DP, BASE_DPI),
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        module,
+        std::ptr::null(),
+    );
+    let dpi = if probe.is_null() {
+        BASE_DPI
+    } else {
+        let value = GetDpiForWindow(probe) as i32;
+        DestroyWindow(probe);
+        value.max(BASE_DPI)
+    };
+    let class_name = wide_utf16("OmniRepereQuickLook");
+    let hwnd = CreateWindowExW(
+        0,
+        class_name.as_ptr(),
+        wide_utf16("Quick Look").as_ptr(),
+        Win::WS_OVERLAPPEDWINDOW,
+        Win::CW_USEDEFAULT,
+        Win::CW_USEDEFAULT,
+        scaled(QUICKLOOK_WIDTH_DP, dpi),
+        scaled(QUICKLOOK_HEIGHT_DP, dpi),
+        owner,
+        std::ptr::null_mut(),
+        module,
+        std::ptr::null(),
+    );
+    if hwnd.is_null() {
+        return std::ptr::null_mut();
+    }
+    let font = create_font(dpi, FONT_BODY_DP, false);
+    let title_font = create_font(dpi, FONT_TITLE_DP, true);
+    let palette = Palette::resolve(AppearanceMode::System, system_prefers_dark());
+    let title = CreateWindowExW(
+        0,
+        wide_utf16("STATIC").as_ptr(),
+        wide_utf16("Quick Look").as_ptr(),
+        Win::WS_CHILD | Win::WS_VISIBLE | SS_LEFT,
+        scaled(16, dpi),
+        scaled(14, dpi),
+        scaled(QUICKLOOK_WIDTH_DP - 32, dpi),
+        scaled(34, dpi),
+        hwnd,
+        QUICKLOOK_TITLE_ID as *mut _,
+        module,
+        std::ptr::null(),
+    );
+    let image = CreateWindowExW(
+        0,
+        wide_utf16("STATIC").as_ptr(),
+        wide_utf16("").as_ptr(),
+        Win::WS_CHILD | STATIC_BITMAP_STYLE | STATIC_CENTER_IMAGE_STYLE,
+        scaled(16, dpi),
+        scaled(60, dpi),
+        scaled(QUICKLOOK_IMAGE_DP, dpi),
+        scaled(QUICKLOOK_IMAGE_DP, dpi),
+        hwnd,
+        QUICKLOOK_IMAGE_ID as *mut _,
+        module,
+        std::ptr::null(),
+    );
+    let preview = CreateWindowExW(
+        0,
+        wide_utf16("EDIT").as_ptr(),
+        wide_utf16("").as_ptr(),
+        Win::WS_CHILD
+            | Win::WS_VISIBLE
+            | Win::WS_VSCROLL
+            | Win::ES_MULTILINE as u32
+            | Win::ES_READONLY as u32
+            | Win::ES_AUTOVSCROLL as u32,
+        scaled(16, dpi),
+        scaled(60, dpi),
+        scaled(QUICKLOOK_WIDTH_DP - 32, dpi),
+        scaled(QUICKLOOK_HEIGHT_DP - 100, dpi),
+        hwnd,
+        QUICKLOOK_PREVIEW_ID as *mut _,
+        module,
+        std::ptr::null(),
+    );
+    if title.is_null() || image.is_null() || preview.is_null() {
+        DeleteObject(font);
+        DeleteObject(title_font);
+        DestroyWindow(hwnd);
+        return std::ptr::null_mut();
+    }
+    Win::SendMessageW(title, Win::WM_SETFONT, title_font as WPARAM, 1);
+    Win::SendMessageW(preview, Win::WM_SETFONT, font as WPARAM, 1);
+    let state = Box::new(QuickLookState {
+        hwnd,
+        title,
+        image,
+        preview,
+        font,
+        title_font,
+        background: CreateSolidBrush(palette.field),
+        hit: None,
+        evidence: None,
+        generation: 0,
+        preview_request: None,
+        preview_bitmap: None,
+        preview_failed: false,
+    });
+    let state_ptr = Box::into_raw(state);
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+    apply_rounded_corners(
+        hwnd,
+        scaled(QUICKLOOK_WIDTH_DP, dpi),
+        scaled(QUICKLOOK_HEIGHT_DP, dpi),
+        dpi,
+    );
+    unsafe { layout_quicklook(state_ptr) };
+    hwnd
+}
+
+unsafe extern "system" fn quicklook_window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message == Win::WM_CREATE {
+        return 0;
+    }
+    let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut QuickLookState;
+    if state_ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+    }
+    match message {
+        Win::WM_ERASEBKGND => {
+            let hdc = wparam as HDC;
+            if !hdc.is_null() {
+                let mut rect = RECT::default();
+                unsafe { GetClientRect(hwnd, &mut rect) };
+                unsafe { FillRect(hdc, &rect, (*state_ptr).background) };
+            }
+            1
+        }
+        Win::WM_SIZE => {
+            unsafe { layout_quicklook(state_ptr) };
+            0
+        }
+        WM_DPICHANGED => {
+            let state = unsafe { &mut *state_ptr };
+            if lparam != 0 {
+                let suggested = lparam as *const RECT;
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        (*suggested).left,
+                        (*suggested).top,
+                        (*suggested).right - (*suggested).left,
+                        (*suggested).bottom - (*suggested).top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+            let dpi = unsafe { GetDpiForWindow(hwnd) as i32 }.max(BASE_DPI);
+            unsafe {
+                Win::SendMessageW(state.title, Win::WM_SETFONT, 0, 1);
+                Win::SendMessageW(state.preview, Win::WM_SETFONT, 0, 1);
+                DeleteObject(state.font);
+                DeleteObject(state.title_font);
+                state.font = create_font(dpi, FONT_BODY_DP, false);
+                state.title_font = create_font(dpi, FONT_TITLE_DP, true);
+                Win::SendMessageW(state.title, Win::WM_SETFONT, state.title_font as WPARAM, 1);
+                Win::SendMessageW(state.preview, Win::WM_SETFONT, state.font as WPARAM, 1);
+                layout_quicklook(state_ptr);
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+            0
+        }
+        Win::WM_CLOSE => {
+            unsafe { ShowWindow(hwnd, SW_HIDE) };
+            0
+        }
+        Win::WM_DESTROY => {
+            unsafe { discard_quicklook_preview_image(state_ptr) };
+            let state = unsafe { Box::from_raw(state_ptr) };
+            DeleteObject(state.font);
+            DeleteObject(state.title_font);
+            DeleteObject(state.background);
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+}
+
+unsafe fn layout_quicklook(state_ptr: *mut QuickLookState) {
+    let state = unsafe { &mut *state_ptr };
+    let dpi = unsafe { GetDpiForWindow(state.hwnd) as i32 }.max(BASE_DPI);
+    let margin = scaled(16, dpi);
+    let mut client = RECT::default();
+    unsafe { GetClientRect(state.hwnd, &mut client) };
+    let content_top = scaled(60, dpi);
+    let content_height = client.bottom.saturating_sub(content_top + margin);
+    let image_width = if state.preview_bitmap.is_some() {
+        scaled(QUICKLOOK_IMAGE_DP, dpi)
+    } else {
+        0
+    };
+    let preview_gap = if state.preview_bitmap.is_some() {
+        scaled(12, dpi)
+    } else {
+        0
+    };
+    unsafe {
+        SetWindowPos(
+            state.title,
+            std::ptr::null_mut(),
+            margin,
+            scaled(14, dpi),
+            client.right - margin * 2,
+            scaled(34, dpi),
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        SetWindowPos(
+            state.image,
+            std::ptr::null_mut(),
+            margin,
+            content_top,
+            image_width,
+            content_height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        SetWindowPos(
+            state.preview,
+            std::ptr::null_mut(),
+            margin + image_width + preview_gap,
+            content_top,
+            client.right - margin * 2 - image_width - preview_gap,
+            content_height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+unsafe fn discard_quicklook_preview_image(state_ptr: *mut QuickLookState) {
+    let state = unsafe { &mut *state_ptr };
+    let Some(bitmap) = state.preview_bitmap.take() else {
+        return;
+    };
+    let previous =
+        unsafe { Win::SendMessageW(state.image, STM_SETIMAGE, IMAGE_BITMAP, 0) } as HBITMAP;
+    if !previous.is_null() && previous != bitmap {
+        unsafe { DeleteObject(previous) };
+    }
+    unsafe { DeleteObject(bitmap) };
+    unsafe { layout_quicklook(state_ptr) };
+}
+
+unsafe fn set_quicklook_preview_bitmap(state_ptr: *mut QuickLookState, bitmap: HBITMAP) {
+    let state = unsafe { &mut *state_ptr };
+    let previous =
+        unsafe { Win::SendMessageW(state.image, STM_SETIMAGE, IMAGE_BITMAP, bitmap as LPARAM) }
+            as HBITMAP;
+    if !previous.is_null() && previous != bitmap {
+        unsafe { DeleteObject(previous) };
+    }
+    state.preview_bitmap = Some(bitmap);
+    state.preview_failed = false;
+    unsafe { layout_quicklook(state_ptr) };
+}
+
+unsafe fn refresh_quicklook(state_ptr: *mut QuickLookState) {
+    let state = unsafe { &mut *state_ptr };
+    let title = state.hit.as_ref().map_or_else(
+        || "Quick Look".to_owned(),
+        |hit| bounded_quicklook_text(hit.name.clone()),
+    );
+    let text = state.hit.as_ref().map_or_else(
+        || "暂无选中结果".to_owned(),
+        |hit| {
+            if is_gallery_photo_ext(Path::new(&hit.path)) {
+                if state.preview_bitmap.is_some() {
+                    quicklook_text(hit, state.evidence.as_ref())
+                } else if state.preview_failed {
+                    "图片预览不可用".to_owned()
+                } else {
+                    "图片预览加载中…".to_owned()
+                }
+            } else {
+                quicklook_text(hit, state.evidence.as_ref())
+            }
+        },
+    );
+    let title_wide = wide_utf16(&title);
+    let text_wide = wide_utf16(&text);
+    unsafe {
+        Win::SetWindowTextW(state.title, title_wide.as_ptr());
+        Win::SetWindowTextW(state.preview, text_wide.as_ptr());
+        ShowWindow(
+            state.image,
+            if state.preview_bitmap.is_some() {
+                SW_SHOW
+            } else {
+                SW_HIDE
+            },
+        );
+        ShowWindow(state.preview, SW_SHOW);
+        layout_quicklook(state_ptr);
+    }
+}
+
+unsafe fn quicklook_position(owner: HWND, dpi: i32) -> (i32, i32, i32, i32) {
+    let mut owner_rect = RECT::default();
+    unsafe { Win::GetWindowRect(owner, &mut owner_rect) };
+    let width = scaled(QUICKLOOK_WIDTH_DP, dpi);
+    let height = scaled(QUICKLOOK_HEIGHT_DP, dpi);
+    let gap = scaled(8, dpi);
+    let monitor = unsafe { MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: u32::try_from(std::mem::size_of::<MONITORINFO>()).unwrap_or(u32::MAX),
+        rcMonitor: RECT::default(),
+        rcWork: RECT::default(),
+        dwFlags: 0,
+    };
+    if unsafe { GetMonitorInfoW(monitor, &mut info) } != 0 {
+        let right_position = owner_rect
+            .right
+            .checked_add(gap)
+            .unwrap_or(info.rcWork.right);
+        let left = if right_position
+            .checked_add(width)
+            .is_some_and(|right| right <= info.rcWork.right)
+        {
+            right_position
+        } else {
+            owner_rect
+                .left
+                .saturating_sub(width + gap)
+                .max(info.rcWork.left)
+        };
+        let top = owner_rect
+            .top
+            .clamp(info.rcWork.top, info.rcWork.bottom.saturating_sub(height));
+        return (left, top, width, height);
+    }
+    (
+        owner_rect.right.saturating_add(gap),
+        owner_rect.top,
+        width,
+        height,
+    )
+}
+
+unsafe fn request_quicklook_preview(state: &mut AppState) {
+    if state.quicklook.is_null() || unsafe { IsWindowVisible(state.quicklook) } == 0 {
+        return;
+    }
+    let Some(hit) = state.state.hits.get(state.state.selected).cloned() else {
+        return;
+    };
+    let state_ptr =
+        unsafe { GetWindowLongPtrW(state.quicklook, GWLP_USERDATA) } as *mut QuickLookState;
+    if state_ptr.is_null() {
+        return;
+    }
+    let requested = unsafe { (*state_ptr).preview_request.as_ref() };
+    let Some(request) =
+        quicklook_preview_request(state.state.generation, hit.object_id, &hit.path, requested)
+    else {
+        return;
+    };
+    match state.preview_tx.try_send(WorkerJob::QuickLookPreview {
+        generation: request.generation,
+        object_id: request.object_id,
+        path: request.path.clone(),
+    }) {
+        Ok(()) => unsafe {
+            (*state_ptr).preview_request = Some(request);
+            (*state_ptr).preview_failed = false;
+            refresh_quicklook(state_ptr);
+        },
+        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => unsafe {
+            (*state_ptr).preview_failed = true;
+        },
+        Err(std::sync::mpsc::TrySendError::Full(_)) => {}
+    }
+}
+
+unsafe fn show_quicklook(state: &mut AppState) {
+    let Some(hit) = state.state.hits.get(state.state.selected).cloned() else {
+        state.state.status = "请先选择搜索结果".to_owned();
+        unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
+        return;
+    };
+    if state.quicklook.is_null() {
+        let module = unsafe { GetModuleHandleW(std::ptr::null()) };
+        state.quicklook = unsafe { create_quicklook_window(module, state.hwnd) };
+    }
+    if state.quicklook.is_null() {
+        state.state.status = "无法创建 Quick Look 窗口".to_owned();
+        unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
+        return;
+    }
+    let state_ptr =
+        unsafe { GetWindowLongPtrW(state.quicklook, GWLP_USERDATA) } as *mut QuickLookState;
+    if state_ptr.is_null() {
+        state.state.status = "Quick Look 状态不可用".to_owned();
+        unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
+        return;
+    }
+    unsafe {
+        (*state_ptr).hit = Some(hit);
+        (*state_ptr).evidence = state
+            .state
+            .evidence
+            .get(state.state.selected)
+            .cloned()
+            .flatten();
+        (*state_ptr).generation = state.state.generation;
+        (*state_ptr).preview_request = None;
+        (*state_ptr).preview_failed = false;
+        discard_quicklook_preview_image(state_ptr);
+        refresh_quicklook(state_ptr);
+        let dpi = GetDpiForWindow(state.quicklook) as i32;
+        let (left, top, width, height) = quicklook_position(state.hwnd, dpi);
+        SetWindowPos(
+            state.quicklook,
+            std::ptr::null_mut(),
+            left,
+            top,
+            width,
+            height,
+            SWP_NOACTIVATE,
+        );
+        ShowWindow(state.quicklook, Win::SW_SHOWNOACTIVATE);
+    }
+    unsafe { request_quicklook_preview(state) };
+}
+
+fn toggle_quicklook(state: &mut AppState) {
+    if state.quicklook.is_null() || unsafe { IsWindowVisible(state.quicklook) } == 0 {
+        unsafe { show_quicklook(state) };
+    } else {
+        unsafe { ShowWindow(state.quicklook, SW_HIDE) };
     }
 }
 
@@ -8351,6 +8945,7 @@ fn handle_full_search_outcome(state: &mut FullSearchState, outcome: SearchOutcom
                 }
             }
         }
+        SearchOutcome::QuickLookPreview { .. } => {}
     }
 }
 
@@ -11809,6 +12404,10 @@ unsafe extern "system" fn edit_window_proc(
                 PostMessageW(Win::GetParent(hwnd), Win::WM_COMMAND, make_wparam(0, 2), 0);
                 return 0;
             }
+            VK_F2 => {
+                PostMessageW(Win::GetParent(hwnd), Win::WM_COMMAND, make_wparam(0, 7), 0);
+                return 0;
+            }
             VK_DOWN | VK_UP => {
                 let delta = if wparam as u16 == VK_DOWN { 1 } else { -1 };
                 PostMessageW(
@@ -12185,6 +12784,9 @@ unsafe extern "system" fn main_window_proc(
                 UnregisterHotKey(hwnd, HOTKEY_ID);
                 state.fonts.delete();
                 DeleteObject(state.field_brush);
+                if !state.quicklook.is_null() {
+                    PostMessageW(state.quicklook, Win::WM_CLOSE, 0, 0);
+                }
                 for aux_window in state.aux {
                     if !aux_window.is_null() {
                         PostMessageW(aux_window, Win::WM_CLOSE, 0, 0);
@@ -12605,6 +13207,10 @@ fn handle_command(state: &mut AppState, wparam: WPARAM, lparam: LPARAM) -> LRESU
         4 => reveal_selection(state),
         5 => toggle_duplicate_expansion(state, 1),
         6 => toggle_duplicate_expansion(state, -1),
+        7 => {
+            toggle_quicklook(state);
+            0
+        }
         _ => 0,
     }
 }
@@ -12669,6 +13275,53 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
             SearchOutcome::CreatedMetadata { .. } => {}
             SearchOutcome::GalleryPreview { .. } => {}
             SearchOutcome::InspectorPreview { .. } => {}
+            SearchOutcome::QuickLookPreview {
+                generation,
+                object_id,
+                path,
+                bitmap,
+            } => {
+                if !quicklook_preview_is_current(
+                    generation,
+                    object_id,
+                    &path,
+                    state.state.generation,
+                    state
+                        .state
+                        .hits
+                        .get(state.state.selected)
+                        .map(|hit| hit.object_id)
+                        .unwrap_or_default(),
+                    state
+                        .state
+                        .hits
+                        .get(state.state.selected)
+                        .map(|hit| hit.path.as_str())
+                        .unwrap_or_default(),
+                ) {
+                    if let Some(bitmap) = bitmap {
+                        unsafe { DeleteObject(bitmap) };
+                    }
+                    return;
+                }
+                let quicklook_ptr = unsafe { GetWindowLongPtrW(state.quicklook, GWLP_USERDATA) }
+                    as *mut QuickLookState;
+                if quicklook_ptr.is_null() {
+                    if let Some(bitmap) = bitmap {
+                        unsafe { DeleteObject(bitmap) };
+                    }
+                    return;
+                }
+                match bitmap {
+                    Some(bitmap) => unsafe { set_quicklook_preview_bitmap(quicklook_ptr, bitmap) },
+                    None => unsafe {
+                        (*quicklook_ptr).preview_failed = true;
+                        (*quicklook_ptr).preview_request = None;
+                        layout_quicklook(quicklook_ptr);
+                    },
+                }
+                unsafe { refresh_quicklook(quicklook_ptr) };
+            }
         },
         UiEvent::Aux(outcome) => {
             if let AuxOutcome::Sources(items) = &outcome {
@@ -14110,6 +14763,39 @@ fn inspector_preview_worker(receiver: Receiver<WorkerJob>, target: UiTarget, end
                 };
                 post_full_search_inspector_preview(target, generation, object_id, path, outcome);
             }
+            WorkerJob::QuickLookPreview {
+                generation,
+                object_id,
+                path,
+            } => {
+                if !gdiplus_ready {
+                    post_quicklook_preview(target, generation, object_id, path, None);
+                    continue;
+                }
+                if connection.is_none() {
+                    connection = ps_ipc::Connection::connect(&endpoint).ok();
+                }
+                let Some(conn) = connection.as_mut() else {
+                    post_quicklook_preview(target, generation, object_id, path, None);
+                    continue;
+                };
+                let outcome = match conn.request(Request::PhotoPreview { path: path.clone() }) {
+                    Ok(Response::PreviewPath { path }) => unsafe {
+                        gallery_thumbnail_from_path(Path::new(&path))
+                    },
+                    Ok(Response::Error { message }) => {
+                        tracing::debug!(object_id, message, "quick look preview rejected");
+                        None
+                    }
+                    Ok(_) => None,
+                    Err(error) => {
+                        connection = None;
+                        tracing::debug!(object_id, error = %error, "quick look preview unavailable");
+                        None
+                    }
+                };
+                post_quicklook_preview(target, generation, object_id, path, outcome);
+            }
             _ => {}
         }
     }
@@ -14222,6 +14908,80 @@ mod inspector_preview_tests {
             request.object_id,
             "其他.jpg"
         ));
+    }
+}
+
+#[cfg(test)]
+mod quicklook_tests {
+    use super::MatchEvidence;
+    use super::{
+        InspectorPreviewRequest, QUICKLOOK_TEXT_MAX_CHARS, SearchHit, bounded_quicklook_text,
+        quicklook_preview_is_current, quicklook_preview_request, quicklook_text,
+    };
+
+    #[test]
+    fn quicklook_preview_request_rejects_empty_oversized_and_non_images() {
+        assert!(quicklook_preview_request(1, 1, "", None).is_none());
+        assert!(quicklook_preview_request(0, 1, "a.jpg", None).is_none());
+        assert!(quicklook_preview_request(1, 0, "a.jpg", None).is_none());
+        let oversized = format!("{}.jpg", "a".repeat(4_100));
+        assert!(quicklook_preview_request(1, 1, &oversized, None).is_none());
+        assert!(quicklook_preview_request(1, 1, "a.webp", None).is_none());
+    }
+
+    #[test]
+    fn quicklook_preview_request_accepts_valid_and_blocks_duplicates() {
+        let request =
+            quicklook_preview_request(7, 42, "图片.JPG", None).expect("valid image request");
+        assert_eq!(
+            request,
+            InspectorPreviewRequest {
+                generation: 7,
+                object_id: 42,
+                path: "图片.JPG".to_owned(),
+            }
+        );
+        assert!(quicklook_preview_request(7, 42, "图片.JPG", Some(&request)).is_none());
+    }
+
+    #[test]
+    fn quicklook_preview_result_requires_exact_identity() {
+        assert!(quicklook_preview_is_current(
+            7, 42, "same.jpg", 7, 42, "same.jpg"
+        ));
+        assert!(!quicklook_preview_is_current(
+            8, 42, "same.jpg", 7, 42, "same.jpg"
+        ));
+        assert!(!quicklook_preview_is_current(
+            7, 43, "same.jpg", 7, 42, "same.jpg"
+        ));
+        assert!(!quicklook_preview_is_current(
+            7,
+            42,
+            "other.jpg",
+            7,
+            42,
+            "same.jpg"
+        ));
+    }
+
+    #[test]
+    fn quicklook_text_is_bounded_and_includes_evidence() {
+        let hit = SearchHit {
+            object_id: 1,
+            name: "short.jpg".to_owned(),
+            path: r"W:\short.jpg".to_owned(),
+            ..Default::default()
+        };
+        let evidence = MatchEvidence {
+            snippet: "命中内容".to_owned(),
+            ..MatchEvidence::default()
+        };
+        let text = quicklook_text(&hit, Some(&evidence));
+        assert!(text.contains("short.jpg"));
+        assert!(text.contains("命中内容"));
+        let long = "长".repeat(QUICKLOOK_TEXT_MAX_CHARS + 8);
+        assert!(bounded_quicklook_text(long).chars().count() == QUICKLOOK_TEXT_MAX_CHARS + 1);
     }
 }
 
@@ -14703,6 +15463,7 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
             WorkerJob::FullSearchCreatedMetadata { .. } => {}
             WorkerJob::FullSearchGalleryPreview { .. } => {}
             WorkerJob::InspectorPreview { .. } => {}
+            WorkerJob::QuickLookPreview { .. } => {}
         }
     }
 }
@@ -14892,6 +15653,24 @@ fn post_full_search_inspector_preview(
     post_event(
         target,
         UiEvent::FullSearch(SearchOutcome::InspectorPreview {
+            generation,
+            object_id,
+            path,
+            bitmap,
+        }),
+    );
+}
+
+fn post_quicklook_preview(
+    target: UiTarget,
+    generation: u64,
+    object_id: u64,
+    path: String,
+    bitmap: Option<HBITMAP>,
+) {
+    post_event(
+        target,
+        UiEvent::Search(SearchOutcome::QuickLookPreview {
             generation,
             object_id,
             path,
@@ -15474,6 +16253,7 @@ fn show_action_menu(hwnd: HWND, state: &mut AppState) {
         return;
     }
     let items = [
+        (MENU_QUICKLOOK, "Quick Look"),
         (MENU_OPEN, "打开文件"),
         (MENU_REVEAL, "在文件管理器中显示"),
         (MENU_NATIVE, "系统右键菜单"),
@@ -15498,6 +16278,10 @@ fn show_action_menu(hwnd: HWND, state: &mut AppState) {
     unsafe { Win::DestroyMenu(menu) };
     let path = PathBuf::from(&hit.path);
     let action = match command as usize {
+        MENU_QUICKLOOK => {
+            unsafe { show_quicklook(state) };
+            return;
+        }
         MENU_OPEN => ShellAction::Open,
         MENU_REVEAL => ShellAction::Reveal,
         MENU_NATIVE => ShellAction::NativeMenu,
@@ -17365,6 +18149,7 @@ mod tests {
         assert_eq!(
             available_action_panel_actions(Some(&hit), None, Some(2)),
             vec![
+                ActionPanelAction::QuickLook,
                 ActionPanelAction::Open,
                 ActionPanelAction::Reveal,
                 ActionPanelAction::NativeMenu,
@@ -18221,7 +19006,7 @@ mod tests {
     fn action_panel_includes_inspector_action_for_selected_result() {
         let hit = SearchHit::default();
         let actions = available_action_panel_actions(Some(&hit), None, None);
-        assert_eq!(actions.len(), 7);
+        assert_eq!(actions.len(), 8);
         assert!(actions.contains(&ActionPanelAction::Inspector));
         assert!(available_action_panel_actions(None, None, None).is_empty());
     }
