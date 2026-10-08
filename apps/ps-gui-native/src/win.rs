@@ -103,6 +103,7 @@ const APP_EVENT: u32 = Win::WM_APP + 1;
 const APP_FULL_SEARCH_DATA: u32 = Win::WM_APP + 23;
 const APP_FULL_SEARCH_STATUS: u32 = Win::WM_APP + 24;
 const APP_FULL_SEARCH_SOURCES: u32 = Win::WM_APP + 26;
+const FULL_SEARCH_METADATA_QUEUE_CAPACITY: usize = 4;
 const APP_AUX_DATA: u32 = Win::WM_APP + 2;
 const APP_AUX_TOGGLE: u32 = Win::WM_APP + 3;
 const APP_AUX_CLOSED: u32 = Win::WM_APP + 9;
@@ -250,7 +251,7 @@ const FULL_SEARCH_KIND_VALUES: [Option<&str>; 6] = [
     Some("collection"),
     Some("schedule"),
 ];
-const FULL_SEARCH_SORT_LABELS: [&str; 4] = ["相关度", "修改时间", "名称", "大小"];
+const FULL_SEARCH_SORT_LABELS: [&str; 5] = ["相关度", "修改时间", "创建时间", "名称", "大小"];
 const ACTION_PANEL_WIDTH_DP: i32 = 380;
 const ACTION_PANEL_HEIGHT_DP: i32 = 520;
 const ACTION_PANEL_MAX_ACTIONS: usize = 7;
@@ -947,6 +948,10 @@ enum WorkerJob {
         filters: Vec<SearchFilter>,
         options: SearchOptions,
     },
+    FullSearchCreatedMetadata {
+        generation: u64,
+        paths: Vec<PathBuf>,
+    },
     Aux(AuxKind),
     SettingsLoad,
     SettingsAddRoot(String),
@@ -1009,6 +1014,10 @@ enum SearchOutcome {
     Error {
         generation: u64,
         message: String,
+    },
+    CreatedMetadata {
+        generation: u64,
+        created_ms: Vec<Option<u64>>,
     },
 }
 
@@ -1108,6 +1117,7 @@ struct AppState {
     reduced_motion: bool,
     field_brush: HBRUSH,
     tx: SyncSender<WorkerJob>,
+    metadata_tx: SyncSender<WorkerJob>,
     state: SearchState,
     extra_filters: Vec<SearchFilter>,
     selected_root: Option<i64>,
@@ -1131,6 +1141,7 @@ struct AppState {
 struct FullSearchState {
     hwnd: HWND,
     tx: SyncSender<WorkerJob>,
+    metadata_tx: SyncSender<WorkerJob>,
     edit: HWND,
     list: HWND,
     status: HWND,
@@ -1159,6 +1170,7 @@ struct FullSearchState {
     active_generation: u64,
     hits: Vec<SearchHit>,
     evidence: Vec<Option<MatchEvidence>>,
+    created_meta: Vec<Option<u64>>,
     selected: usize,
     selected_object_id: Option<u64>,
     status_text: String,
@@ -1195,6 +1207,7 @@ struct FullSearchSession {
     active_generation: u64,
     hits: Vec<SearchHit>,
     evidence: Vec<Option<MatchEvidence>>,
+    created_meta: Vec<Option<u64>>,
     selected: usize,
     selected_object_id: Option<u64>,
     status_text: String,
@@ -1412,6 +1425,7 @@ impl FullSearchSizeRange {
 enum FullSearchSort {
     Relevance,
     Modified,
+    Created,
     Name,
     Size,
 }
@@ -1421,6 +1435,7 @@ impl FullSearchSort {
         match self {
             Self::Relevance => "relevance",
             Self::Modified => "modified",
+            Self::Created => "created",
             Self::Name => "name",
             Self::Size => "size",
         }
@@ -1430,7 +1445,13 @@ impl FullSearchSort {
         Self::ALL.into_iter().find(|item| item.key() == value)
     }
 
-    const ALL: [Self; 4] = [Self::Relevance, Self::Modified, Self::Name, Self::Size];
+    const ALL: [Self; 5] = [
+        Self::Relevance,
+        Self::Modified,
+        Self::Created,
+        Self::Name,
+        Self::Size,
+    ];
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1549,11 +1570,13 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
     let full_search_sessions_path_value = full_search_sessions_path(&config.data.data_dir);
     let settings = load_gui_settings(&gui_settings_path_value);
     let (job_tx, job_rx) = sync_channel::<WorkerJob>(8);
+    let (metadata_tx, metadata_rx) = sync_channel::<WorkerJob>(FULL_SEARCH_METADATA_QUEUE_CAPACITY);
     let module: HMODULE = unsafe { GetModuleHandleW(std::ptr::null()) };
     let hwnd = unsafe {
         create_main_window(
             module,
             job_tx.clone(),
+            metadata_tx.clone(),
             settings,
             gui_settings_path_value.clone(),
             full_search_saves_path_value.clone(),
@@ -1567,6 +1590,7 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
     install_tray_icon(hwnd);
     let target = UiTarget(hwnd);
     std::thread::spawn(move || ipc_worker(job_rx, target, endpoint));
+    std::thread::spawn(move || full_search_metadata_worker(metadata_rx, target));
     let _ = job_tx.try_send(WorkerJob::Aux(AuxKind::Sources));
     register_hotkey(hwnd, settings.hotkey);
     let mut message = Win::MSG {
@@ -1584,6 +1608,7 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
         }
     }
     let _ = job_tx.send(WorkerJob::Exit);
+    let _ = metadata_tx.send(WorkerJob::Exit);
 }
 
 fn install_tray_icon(hwnd: HWND) {
@@ -2115,6 +2140,7 @@ fn parse_pinned_full_search_sessions(raw: &str) -> Vec<FullSearchSession> {
                         active_generation: 0,
                         hits: Vec::new(),
                         evidence: Vec::new(),
+                        created_meta: Vec::new(),
                         selected: 0,
                         selected_object_id: item
                             .get("selected_object_id")
@@ -2440,6 +2466,7 @@ fn duplicate_hover_index(value: u32) -> usize {
 unsafe fn create_main_window(
     module: HMODULE,
     tx: SyncSender<WorkerJob>,
+    metadata_tx: SyncSender<WorkerJob>,
     settings: GuiSettings,
     gui_settings_path: PathBuf,
     full_search_saves_path: PathBuf,
@@ -2502,6 +2529,7 @@ unsafe fn create_main_window(
             Palette::resolve(settings.appearance, system_prefers_dark()).field,
         ),
         tx,
+        metadata_tx,
         state: SearchState::default(),
         extra_filters: Vec::new(),
         selected_root: None,
@@ -2607,6 +2635,7 @@ fn register_full_search_class(module: HMODULE) -> bool {
 unsafe fn create_full_search_window(
     module: HMODULE,
     tx: SyncSender<WorkerJob>,
+    metadata_tx: SyncSender<WorkerJob>,
     saved_searches_path: PathBuf,
     pinned_sessions_path: PathBuf,
     source_roots: Vec<(i64, String)>,
@@ -3015,6 +3044,7 @@ unsafe fn create_full_search_window(
     let mut state = Box::new(FullSearchState {
         hwnd,
         tx,
+        metadata_tx,
         edit,
         list,
         status,
@@ -3043,6 +3073,7 @@ unsafe fn create_full_search_window(
         active_generation: 0,
         hits: Vec::new(),
         evidence: Vec::new(),
+        created_meta: Vec::new(),
         selected: 0,
         selected_object_id: None,
         status_text: "输入查询后开始 Full Search".to_owned(),
@@ -3878,6 +3909,7 @@ fn full_search_session_from_state(state: &FullSearchState) -> FullSearchSession 
         active_generation: state.active_generation,
         hits: state.hits.clone(),
         evidence: state.evidence.clone(),
+        created_meta: state.created_meta.clone(),
         selected: state.selected,
         selected_object_id: state.selected_object_id,
         status_text: state.status_text.clone(),
@@ -3904,6 +3936,7 @@ fn empty_full_search_session() -> FullSearchSession {
         active_generation: 0,
         hits: Vec::new(),
         evidence: Vec::new(),
+        created_meta: Vec::new(),
         selected: 0,
         selected_object_id: None,
         status_text: String::new(),
@@ -3929,6 +3962,7 @@ unsafe fn load_full_search_session(state: &mut FullSearchState, session: &FullSe
     state.active_generation = session.active_generation;
     state.hits = session.hits.clone();
     state.evidence = session.evidence.clone();
+    state.created_meta = session.created_meta.clone();
     state.selected = session.selected;
     state.selected_object_id = session.selected_object_id;
     state.status_text = session.status_text.clone();
@@ -4218,8 +4252,9 @@ fn full_search_sort_index(sort: FullSearchSort) -> usize {
     match sort {
         FullSearchSort::Relevance => 0,
         FullSearchSort::Modified => 1,
-        FullSearchSort::Name => 2,
-        FullSearchSort::Size => 3,
+        FullSearchSort::Created => 2,
+        FullSearchSort::Name => 3,
+        FullSearchSort::Size => 4,
     }
 }
 
@@ -5072,6 +5107,7 @@ fn handle_full_search_command(
         let selected = unsafe { Win::SendMessageW(state.sort_combo, Win::CB_GETCURSEL, 0, 0) };
         state.sort = full_search_sort(selected as usize);
         refresh_full_search_results(state);
+        request_full_search_created_metadata(state);
         return 0;
     }
     if lparam == state.time_combo as isize && notification == CBN_SELCHANGE as usize {
@@ -5323,8 +5359,9 @@ fn full_search_kind_filter(index: usize) -> Option<&'static str> {
 fn full_search_sort(index: usize) -> FullSearchSort {
     match index {
         1 => FullSearchSort::Modified,
-        2 => FullSearchSort::Name,
-        3 => FullSearchSort::Size,
+        2 => FullSearchSort::Created,
+        3 => FullSearchSort::Name,
+        4 => FullSearchSort::Size,
         _ => FullSearchSort::Relevance,
     }
 }
@@ -5332,6 +5369,7 @@ fn full_search_sort(index: usize) -> FullSearchSort {
 fn sort_full_search_results(
     hits: &mut Vec<SearchHit>,
     evidence: &mut Vec<Option<MatchEvidence>>,
+    created_meta: &mut Vec<Option<u64>>,
     relevance_order: &mut Vec<usize>,
     sort: FullSearchSort,
 ) {
@@ -5341,6 +5379,10 @@ fn sort_full_search_results(
     }
     if relevance_order.len() != hits.len() {
         *relevance_order = (0..hits.len()).collect();
+    }
+    if created_meta.len() != hits.len() {
+        created_meta.truncate(hits.len());
+        created_meta.resize_with(hits.len(), || None);
     }
     let mut indexes = (0..hits.len()).collect::<Vec<_>>();
     indexes.sort_by(|&left_index, &right_index| {
@@ -5355,6 +5397,12 @@ fn sort_full_search_results(
                 .indexed_mtime_ms
                 .unwrap_or(0)
                 .cmp(&left.indexed_mtime_ms.unwrap_or(0)),
+            FullSearchSort::Created => created_meta
+                .get(right_index)
+                .copied()
+                .flatten()
+                .cmp(&created_meta.get(left_index).copied().flatten())
+                .then_with(|| relevance_order[left_index].cmp(&relevance_order[right_index])),
             FullSearchSort::Name => left.name.cmp(&right.name),
             FullSearchSort::Size => right
                 .indexed_size
@@ -5367,12 +5415,14 @@ fn sort_full_search_results(
         .iter()
         .map(|&index| evidence[index].clone())
         .collect();
+    let ordered_created_meta = indexes.iter().map(|&index| created_meta[index]).collect();
     let ordered_relevance = indexes
         .iter()
         .map(|&index| relevance_order[index])
         .collect();
     *hits = ordered_hits;
     *evidence = ordered_evidence;
+    *created_meta = ordered_created_meta;
     *relevance_order = ordered_relevance;
 }
 
@@ -5681,6 +5731,31 @@ unsafe fn show_full_search_saved_menu(state: &mut FullSearchState) {
     }
 }
 
+fn request_full_search_created_metadata(state: &mut FullSearchState) {
+    if state.hits.is_empty()
+        || state.created_meta.len() == state.hits.len()
+        || state.generation == 0
+    {
+        return;
+    }
+    let paths = state
+        .hits
+        .iter()
+        .take(TOP_K)
+        .map(|hit| PathBuf::from(hit.path.as_str()))
+        .collect();
+    if state
+        .metadata_tx
+        .try_send(WorkerJob::FullSearchCreatedMetadata {
+            generation: state.generation,
+            paths,
+        })
+        .is_err()
+    {
+        state.created_meta.resize_with(state.hits.len(), || None);
+    }
+}
+
 fn submit_full_search(state: &mut FullSearchState) {
     if state.query.is_empty() {
         clear_full_search_results(state);
@@ -5689,6 +5764,7 @@ fn submit_full_search(state: &mut FullSearchState) {
     state.generation = state.generation.wrapping_add(1);
     state.submitted_query = state.query.clone();
     state.selected = 0;
+    state.created_meta.clear();
     unsafe { rebuild_full_search_tabs(state) };
     let Some(filters) = full_search_filters(
         state.kind_filter,
@@ -5722,6 +5798,7 @@ fn submit_full_search(state: &mut FullSearchState) {
 fn clear_full_search_results(state: &mut FullSearchState) {
     state.hits.clear();
     state.evidence.clear();
+    state.created_meta.clear();
     state.submitted_query.clear();
     state.generation = state.generation.wrapping_add(1);
     state.active_generation = 0;
@@ -5744,6 +5821,7 @@ fn refresh_full_search_results(state: &mut FullSearchState) {
     sort_full_search_results(
         &mut state.hits,
         &mut state.evidence,
+        &mut state.created_meta,
         &mut state.relevance_order,
         state.sort,
     );
@@ -5787,8 +5865,10 @@ fn handle_full_search_outcome(state: &mut FullSearchState, outcome: SearchOutcom
             let (hits, evidence) = bounded_full_search_results(hits, evidence);
             state.hits = hits;
             state.evidence = evidence;
+            state.created_meta = vec![None; state.hits.len()];
             state.relevance_order = (0..state.hits.len()).collect();
             refresh_full_search_results(state);
+            request_full_search_created_metadata(state);
             restore_full_search_selection(state);
             unsafe {
                 Win::SendMessageW(state.list, LB_SETCURSEL, state.selected, 0);
@@ -5806,6 +5886,25 @@ fn handle_full_search_outcome(state: &mut FullSearchState, outcome: SearchOutcom
         } => {
             if generation == state.generation {
                 set_full_search_status(state, &message);
+            }
+        }
+        SearchOutcome::CreatedMetadata {
+            generation,
+            created_ms,
+        } => {
+            if generation != state.generation {
+                return;
+            }
+            if created_ms.len() > state.hits.len() {
+                return;
+            }
+            state.created_meta = created_ms;
+            state.created_meta.resize_with(state.hits.len(), || None);
+            if state.sort == FullSearchSort::Created {
+                refresh_full_search_results(state);
+                unsafe {
+                    Win::SendMessageW(state.list, LB_SETCURSEL, state.selected, 0);
+                }
             }
         }
     }
@@ -5840,6 +5939,7 @@ unsafe fn show_full_search(state: &mut AppState) {
             create_full_search_window(
                 module,
                 state.tx.clone(),
+                state.metadata_tx.clone(),
                 state.full_search_saves_path.clone(),
                 state.full_search_sessions_path.clone(),
                 state.source_roots.clone(),
@@ -9451,6 +9551,7 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
                     unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
                 }
             }
+            SearchOutcome::CreatedMetadata { .. } => {}
         },
         UiEvent::Aux(outcome) => {
             if let AuxOutcome::Sources(items) = &outcome {
@@ -10730,6 +10831,35 @@ fn set_aux_items(state: &mut AuxState, outcome: &AuxOutcome) {
     }
 }
 
+fn system_time_epoch_ms(time: SystemTime) -> Option<u64> {
+    u64::try_from(time.duration_since(UNIX_EPOCH).ok()?.as_millis()).ok()
+}
+
+fn full_search_metadata_worker(receiver: Receiver<WorkerJob>, target: UiTarget) {
+    for job in receiver {
+        match job {
+            WorkerJob::Exit => break,
+            WorkerJob::FullSearchCreatedMetadata {
+                generation,
+                mut paths,
+            } => {
+                paths.truncate(TOP_K);
+                let created_ms = paths
+                    .into_iter()
+                    .map(|path| {
+                        std::fs::metadata(path)
+                            .ok()
+                            .and_then(|metadata| metadata.created().ok())
+                            .and_then(system_time_epoch_ms)
+                    })
+                    .collect();
+                post_full_search_created_metadata(target, generation, created_ms);
+            }
+            _ => {}
+        }
+    }
+}
+
 fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String) {
     let mut connection = None;
     while let Ok(job) = receiver.recv() {
@@ -10968,6 +11098,7 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
             WorkerJob::FullSearchShell(action, path) => {
                 post_full_search_shell(target, action, run_shell_action(action, &path));
             }
+            WorkerJob::FullSearchCreatedMetadata { .. } => {}
         }
     }
 }
@@ -11117,6 +11248,19 @@ fn post_full_search_error<S: Into<String>>(target: UiTarget, generation: u64, me
 }
 fn post_full_search_shell(target: UiTarget, action: ShellAction, result: Result<(), String>) {
     post_event(target, UiEvent::FullSearchShell(action, result));
+}
+fn post_full_search_created_metadata(
+    target: UiTarget,
+    generation: u64,
+    created_ms: Vec<Option<u64>>,
+) {
+    post_event(
+        target,
+        UiEvent::FullSearch(SearchOutcome::CreatedMetadata {
+            generation,
+            created_ms,
+        }),
+    );
 }
 fn post_event(target: UiTarget, event: UiEvent) {
     let payload = Box::into_raw(Box::new(event));
@@ -11922,6 +12066,7 @@ mod tests {
         for (index, sort) in [
             FullSearchSort::Relevance,
             FullSearchSort::Modified,
+            FullSearchSort::Created,
             FullSearchSort::Name,
             FullSearchSort::Size,
         ]
@@ -11938,6 +12083,7 @@ mod tests {
         assert!(session.query.is_empty());
         assert!(session.hits.is_empty());
         assert!(session.evidence.is_empty());
+        assert!(session.created_meta.is_empty());
         assert_eq!(session.selected, 0);
         assert_eq!(session.selected_object_id, None);
         assert_eq!(session.kind_filter, None);
@@ -12516,10 +12662,16 @@ mod tests {
     fn full_search_sort_index_falls_back_to_relevance() {
         assert_eq!(full_search_sort(0), FullSearchSort::Relevance);
         assert_eq!(full_search_sort(1), FullSearchSort::Modified);
-        assert_eq!(full_search_sort(2), FullSearchSort::Name);
-        assert_eq!(full_search_sort(3), FullSearchSort::Size);
-        assert_eq!(full_search_sort(4), FullSearchSort::Relevance);
+        assert_eq!(full_search_sort(2), FullSearchSort::Created);
+        assert_eq!(full_search_sort(3), FullSearchSort::Name);
+        assert_eq!(full_search_sort(4), FullSearchSort::Size);
+        assert_eq!(full_search_sort(5), FullSearchSort::Relevance);
         assert_eq!(full_search_sort(usize::MAX), FullSearchSort::Relevance);
+        for (index, sort) in FullSearchSort::ALL.into_iter().enumerate() {
+            assert_eq!(FullSearchSort::parse(sort.key()), Some(sort));
+            assert_eq!(full_search_sort_index(sort), index);
+        }
+        assert_eq!(FullSearchSort::parse("invalid"), None);
     }
 
     #[test]
@@ -12548,10 +12700,12 @@ mod tests {
             },
         ];
         let mut evidence: Vec<Option<MatchEvidence>> = vec![None, None, None];
+        let mut created_meta: Vec<Option<u64>> = vec![Some(100), Some(300), None];
         let mut relevance_order = vec![0, 1, 2];
         sort_full_search_results(
             &mut hits,
             &mut evidence,
+            &mut created_meta,
             &mut relevance_order,
             FullSearchSort::Modified,
         );
@@ -12563,9 +12717,11 @@ mod tests {
             ],
             ["a", "b", "c"]
         );
+        assert_eq!(created_meta, [Some(300), Some(100), None]);
         sort_full_search_results(
             &mut hits,
             &mut evidence,
+            &mut created_meta,
             &mut relevance_order,
             FullSearchSort::Size,
         );
@@ -12580,6 +12736,7 @@ mod tests {
         sort_full_search_results(
             &mut hits,
             &mut evidence,
+            &mut created_meta,
             &mut relevance_order,
             FullSearchSort::Name,
         );
@@ -12594,6 +12751,7 @@ mod tests {
         sort_full_search_results(
             &mut hits,
             &mut evidence,
+            &mut created_meta,
             &mut relevance_order,
             FullSearchSort::Relevance,
         );
@@ -12606,6 +12764,62 @@ mod tests {
             ["c", "b", "a"]
         );
         assert_eq!(relevance_order, [2, 0, 1]);
+    }
+
+    #[test]
+    fn full_search_created_sort_handles_missing_and_out_of_bounds_metadata() {
+        let mut hits = vec![
+            SearchHit {
+                name: "old".to_owned(),
+                score: 2.0,
+                ..SearchHit::default()
+            },
+            SearchHit {
+                name: "new".to_owned(),
+                score: 1.0,
+                ..SearchHit::default()
+            },
+            SearchHit {
+                name: "missing".to_owned(),
+                score: 3.0,
+                ..SearchHit::default()
+            },
+        ];
+        let mut evidence: Vec<Option<MatchEvidence>> = vec![None, None, None];
+        let mut created_meta: Vec<Option<u64>> = vec![Some(100)];
+        let mut relevance_order = vec![0, 1, 2];
+        sort_full_search_results(
+            &mut hits,
+            &mut evidence,
+            &mut created_meta,
+            &mut relevance_order,
+            FullSearchSort::Created,
+        );
+        assert_eq!(
+            [
+                hits[0].name.as_str(),
+                hits[1].name.as_str(),
+                hits[2].name.as_str()
+            ],
+            ["old", "new", "missing"]
+        );
+        assert_eq!(created_meta, [Some(100), None, None]);
+        assert_eq!(relevance_order, [0, 1, 2]);
+    }
+
+    #[test]
+    fn system_time_epoch_ms_is_bounded_and_safe() {
+        assert_eq!(system_time_epoch_ms(UNIX_EPOCH), Some(0));
+        assert_eq!(
+            system_time_epoch_ms(UNIX_EPOCH + Duration::from_millis(1_234)),
+            Some(1_234)
+        );
+        assert_eq!(
+            UNIX_EPOCH
+                .checked_sub(Duration::from_millis(1))
+                .and_then(system_time_epoch_ms),
+            None
+        );
     }
 
     #[test]
