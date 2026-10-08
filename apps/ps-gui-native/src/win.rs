@@ -116,6 +116,7 @@ const SEARCH_TIMER: usize = 2;
 const ANIMATION_TIMER: usize = 3;
 const DUPLICATE_TIMER: usize = 4;
 const FULL_SEARCH_TIMER: usize = 5;
+const INSPECTOR_PREVIEW_TIMER: usize = 6;
 const APP_EVENT: u32 = Win::WM_APP + 1;
 const APP_FULL_SEARCH_DATA: u32 = Win::WM_APP + 23;
 const APP_FULL_SEARCH_STATUS: u32 = Win::WM_APP + 24;
@@ -199,6 +200,7 @@ const MAX_VISIBLE_ROWS: usize = 7;
 const EXPANDED_DUPLICATE_ROWS: usize = 2;
 const BASE_DPI: i32 = 96;
 const DEBOUNCE: Duration = Duration::from_millis(70);
+const INSPECTOR_PREVIEW_DEBOUNCE: Duration = Duration::from_millis(100);
 const HEIGHT_ANIMATION: Duration = Duration::from_millis(120);
 const MENU_OPEN: usize = 1001;
 const MENU_REVEAL: usize = 1002;
@@ -5332,7 +5334,6 @@ unsafe fn show_inspector(state: &mut FullSearchState) {
         return;
     }
     refresh_inspector(inspector_ptr, hit, evidence, &state.hits, state.generation);
-    request_inspector_preview(state);
     let dpi = GetDpiForWindow(state.inspector) as i32;
     let (left, top, width, height) = inspector_position(state.hwnd, dpi);
     SetWindowPos(
@@ -5346,6 +5347,31 @@ unsafe fn show_inspector(state: &mut FullSearchState) {
     );
     ShowWindow(state.inspector, SW_SHOW);
     SetForegroundWindow(state.inspector);
+    schedule_inspector_preview(state);
+}
+
+fn preview_debounce_millis(duration: Duration) -> u32 {
+    let millis = duration.as_millis();
+    if millis == 0 {
+        1
+    } else {
+        u32::try_from(millis).unwrap_or(u32::MAX)
+    }
+}
+
+unsafe fn schedule_inspector_preview(state: &mut FullSearchState) {
+    if state.inspector.is_null() || unsafe { IsWindowVisible(state.inspector) } == 0 {
+        return;
+    }
+    unsafe {
+        KillTimer(state.hwnd, INSPECTOR_PREVIEW_TIMER);
+        SetTimer(
+            state.hwnd,
+            INSPECTOR_PREVIEW_TIMER,
+            preview_debounce_millis(INSPECTOR_PREVIEW_DEBOUNCE),
+            None,
+        );
+    }
 }
 
 unsafe fn request_inspector_preview(state: &mut FullSearchState) {
@@ -6499,7 +6525,7 @@ fn select_full_search_object(state: &mut FullSearchState, selected: usize) {
             unsafe {
                 refresh_inspector(inspector_ptr, hit, evidence, &state.hits, state.generation)
             };
-            unsafe { request_inspector_preview(state) };
+            unsafe { schedule_inspector_preview(state) };
         }
     }
 }
@@ -7223,6 +7249,14 @@ unsafe extern "system" fn full_search_window_proc(
         Win::WM_TIMER if wparam == FULL_SEARCH_TIMER => {
             KillTimer(hwnd, FULL_SEARCH_TIMER);
             submit_full_search(state);
+            0
+        }
+        Win::WM_TIMER if wparam == INSPECTOR_PREVIEW_TIMER => {
+            KillTimer(hwnd, INSPECTOR_PREVIEW_TIMER);
+            let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut FullSearchState;
+            if !state.is_null() {
+                request_inspector_preview(&mut *state);
+            }
             0
         }
         Win::WM_COMMAND => {
@@ -8696,6 +8730,7 @@ fn submit_full_search(state: &mut FullSearchState) {
     if !state.inspector.is_null() {
         unsafe { ShowWindow(state.inspector, SW_HIDE) };
     }
+    unsafe { KillTimer(state.hwnd, INSPECTOR_PREVIEW_TIMER) };
     unsafe { rebuild_full_search_tabs(state) };
     let Some(filters) = full_search_filters(
         state.kind_filter,
@@ -8747,6 +8782,7 @@ fn clear_full_search_results(state: &mut FullSearchState) {
     if !state.inspector.is_null() {
         unsafe { ShowWindow(state.inspector, SW_HIDE) };
     }
+    unsafe { KillTimer(state.hwnd, INSPECTOR_PREVIEW_TIMER) };
     unsafe {
         Win::SendMessageW(state.list, LB_RESETCONTENT, 0, 0);
         Win::SendMessageW(state.details_list, LVM_SETITEMCOUNT, 0, 0);
@@ -16475,6 +16511,31 @@ fn find_windows_terminal() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inspector_preview_debounce_is_bounded() {
+        assert_eq!(preview_debounce_millis(INSPECTOR_PREVIEW_DEBOUNCE), 100);
+        assert_eq!(preview_debounce_millis(Duration::from_millis(0)), 1);
+        assert_eq!(
+            preview_debounce_millis(Duration::from_secs(u64::from(u32::MAX))),
+            u32::MAX
+        );
+        assert!((80..=120).contains(&preview_debounce_millis(INSPECTOR_PREVIEW_DEBOUNCE)));
+    }
+
+    #[test]
+    fn inspector_preview_timer_id_is_distinct() {
+        let ids = [
+            SEARCH_TIMER,
+            ANIMATION_TIMER,
+            DUPLICATE_TIMER,
+            FULL_SEARCH_TIMER,
+            INSPECTOR_PREVIEW_TIMER,
+        ];
+        for (index, id) in ids.iter().enumerate() {
+            assert!(!ids[..index].contains(id));
+        }
+    }
 
     #[test]
     fn hotkey_parser_rejects_invalid_specs() {
