@@ -4305,7 +4305,7 @@ fn inspector_preview_request(
         || object_id == 0
         || path.is_empty()
         || path.len() > INSPECTOR_PREVIEW_PATH_MAX_BYTES
-        || !is_gallery_photo_ext(Path::new(path))
+        || !(is_gallery_photo_ext(Path::new(path)) || is_shell_preview_ext(Path::new(path)))
     {
         return None;
     }
@@ -5238,13 +5238,14 @@ unsafe fn show_inspector_tab(state_ptr: *mut InspectorState, tab: InspectorTab) 
         let text = state.hit.as_ref().map_or_else(
             || "暂无选中结果".to_owned(),
             |hit| {
-                if is_gallery_photo_ext(Path::new(&hit.path)) {
+                let path = Path::new(&hit.path);
+                if is_gallery_photo_ext(path) || is_shell_preview_ext(path) {
                     if state.preview_bitmap.is_some() {
                         bounded_inspector_text(inspector_preview_text(hit, state.evidence.as_ref()))
                     } else if state.preview_failed {
-                        "图片预览不可用".to_owned()
+                        "预览不可用".to_owned()
                     } else {
-                        "图片预览加载中…".to_owned()
+                        "预览加载中…".to_owned()
                     }
                 } else {
                     bounded_inspector_text(inspector_preview_text(hit, state.evidence.as_ref()))
@@ -15009,8 +15010,20 @@ fn inspector_preview_worker(receiver: Receiver<WorkerJob>, target: UiTarget, end
                 object_id,
                 path,
             } => {
-                if !gdiplus_ready {
+                let shell_preview = is_shell_preview_ext(Path::new(&path));
+                if !gdiplus_ready && !shell_preview {
                     post_full_search_inspector_preview(target, generation, object_id, path, None);
+                    continue;
+                }
+                if shell_preview {
+                    let outcome = if com_ready {
+                        unsafe { shell_thumbnail_from_path(Path::new(&path)) }
+                    } else {
+                        None
+                    };
+                    post_full_search_inspector_preview(
+                        target, generation, object_id, path, outcome,
+                    );
                     continue;
                 }
                 if connection.is_none() {
@@ -15167,26 +15180,37 @@ mod gallery_tests {
 
 #[cfg(test)]
 mod inspector_preview_tests {
-    use super::{InspectorPreviewRequest, inspector_preview_is_current, inspector_preview_request};
+    use super::{
+        InspectorPreviewRequest, inspector_preview_is_current, inspector_preview_request,
+        is_gallery_photo_ext, is_shell_preview_ext,
+    };
+    use std::path::Path;
 
     #[test]
-    fn inspector_preview_request_rejects_empty_oversized_and_non_images() {
+    fn inspector_preview_request_rejects_empty_oversized_and_unsupported_types() {
         assert!(inspector_preview_request(1, 1, "", None).is_none());
         assert!(inspector_preview_request(0, 1, "a.jpg", None).is_none());
         assert!(inspector_preview_request(1, 0, "a.jpg", None).is_none());
         let oversized = format!("{}.jpg", "a".repeat(4_100));
         assert!(inspector_preview_request(1, 1, &oversized, None).is_none());
-        assert!(inspector_preview_request(1, 1, "a.webp", None).is_none());
+        assert!(inspector_preview_request(1, 1, "a.unsupported", None).is_none());
     }
 
     #[test]
-    fn inspector_preview_request_accepts_valid_and_blocks_duplicates() {
+    fn inspector_preview_request_accepts_photos_shell_previews_and_blocks_duplicates() {
         let request =
             inspector_preview_request(7, 42, "图片.JPG", None).expect("valid image request");
         assert_eq!(request.generation, 7);
         assert_eq!(request.object_id, 42);
         assert_eq!(request.path, "图片.JPG");
         assert!(inspector_preview_request(7, 42, "图片.JPG", Some(&request)).is_none());
+        assert!(is_gallery_photo_ext(Path::new("图片.JPG")));
+        assert!(is_shell_preview_ext(Path::new("report.pdf")));
+        assert!(is_shell_preview_ext(Path::new("video.MKV")));
+        assert!(
+            inspector_preview_request(8, 43, "report.pdf", None)
+                .is_some_and(|request| request.path == "report.pdf")
+        );
     }
 
     #[test]
