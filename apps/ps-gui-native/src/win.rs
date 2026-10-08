@@ -38,7 +38,10 @@ use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows_sys::Win32::System::SystemServices::SS_LEFT;
-use windows_sys::Win32::UI::Controls::{EM_GETSEL, EM_SETLIMITTEXT, EM_SETSEL, WM_MOUSELEAVE};
+use windows_sys::Win32::UI::Controls::{
+    EM_GETSEL, EM_SETLIMITTEXT, EM_SETSEL, TCIF_TEXT, TCITEMW, TCM_DELETEALLITEMS, TCM_GETCURSEL,
+    TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE, WC_TABCONTROL, WM_MOUSELEAVE,
+};
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
@@ -111,6 +114,7 @@ const FULL_SEARCH_LIST_ID: isize = 401;
 const FULL_SEARCH_STATUS_ID: isize = 402;
 const FULL_SEARCH_KIND_ID: isize = 403;
 const FULL_SEARCH_SORT_ID: isize = 404;
+const FULL_SEARCH_TAB_ID: isize = 405;
 const TOP_K: usize = 200;
 const MAX_VISIBLE_ROWS: usize = 7;
 const EXPANDED_DUPLICATE_ROWS: usize = 2;
@@ -134,6 +138,8 @@ const SETTINGS_ROOT_ADD: i32 = 209;
 const SETTINGS_EXCLUDE_ADD: i32 = 210;
 const SETTINGS_EXCLUDE_REMOVE: i32 = 211;
 const VK_2: u16 = 0x32;
+const VK_T: u16 = 0x54;
+const VK_W: u16 = 0x57;
 const SETTINGS_HOTKEY_CAPTURE: i32 = 213;
 const SETTINGS_HOTKEY_RESET: i32 = 214;
 const SETTINGS_DUPLICATE_COMBO: i32 = 215;
@@ -190,6 +196,8 @@ const FULL_SEARCH_MIN_WIDTH_DP: i32 = 960;
 const FULL_SEARCH_MIN_HEIGHT_DP: i32 = 640;
 const FULL_SEARCH_QUERY_MAX_CHARS: usize = 4096;
 const FULL_SEARCH_ROW_TEXT_MAX_CHARS: usize = 512;
+const FULL_SEARCH_MAX_SESSIONS: usize = 8;
+const FULL_SEARCH_TAB_LABEL_MAX_CHARS: usize = 32;
 const FULL_SEARCH_KIND_LABELS: [&str; 6] = ["全部类型", "文件", "笔记", "书签", "集合", "日程"];
 const FULL_SEARCH_KIND_VALUES: [Option<&str>; 6] = [
     None,
@@ -1046,6 +1054,7 @@ struct FullSearchState {
     status: HWND,
     kind_combo: HWND,
     sort_combo: HWND,
+    tab: HWND,
     query: String,
     submitted_query: String,
     generation: u64,
@@ -1056,6 +1065,23 @@ struct FullSearchState {
     status_text: String,
     font: HFONT,
     field_brush: HBRUSH,
+    kind_filter: Option<&'static str>,
+    sort: FullSearchSort,
+    relevance_order: Vec<usize>,
+    sessions: Vec<FullSearchSession>,
+    active_session: usize,
+}
+
+#[derive(Clone)]
+struct FullSearchSession {
+    query: String,
+    submitted_query: String,
+    generation: u64,
+    active_generation: u64,
+    hits: Vec<SearchHit>,
+    evidence: Vec<Option<MatchEvidence>>,
+    selected: usize,
+    status_text: String,
     kind_filter: Option<&'static str>,
     sort: FullSearchSort,
     relevance_order: Vec<usize>,
@@ -1861,14 +1887,29 @@ unsafe fn create_full_search_window(module: HMODULE, tx: SyncSender<WorkerJob>) 
         FULL_SEARCH_WIDTH_DP - 176,
         dpi,
     );
-    if kind_combo.is_null() || sort_combo.is_null() {
+    let tab = CreateWindowExW(
+        0,
+        WC_TABCONTROL,
+        wide_utf16("").as_ptr(),
+        Win::WS_CHILD | Win::WS_VISIBLE | Win::WS_CLIPSIBLINGS,
+        scaled(196, dpi),
+        scaled(16, dpi),
+        scaled(FULL_SEARCH_WIDTH_DP - 516, dpi),
+        scaled(30, dpi),
+        hwnd,
+        FULL_SEARCH_TAB_ID as *mut _,
+        module,
+        std::ptr::null(),
+    );
+    if kind_combo.is_null() || sort_combo.is_null() || tab.is_null() {
         DeleteObject(font);
         DestroyWindow(hwnd);
         return std::ptr::null_mut();
     }
     populate_full_search_combo(kind_combo, &FULL_SEARCH_KIND_LABELS);
     populate_full_search_combo(sort_combo, &FULL_SEARCH_SORT_LABELS);
-    let state = Box::new(FullSearchState {
+    Win::SendMessageW(tab, Win::WM_SETFONT, font as WPARAM, 1);
+    let mut state = Box::new(FullSearchState {
         hwnd,
         tx,
         edit,
@@ -1876,6 +1917,7 @@ unsafe fn create_full_search_window(module: HMODULE, tx: SyncSender<WorkerJob>) 
         status,
         kind_combo,
         sort_combo,
+        tab,
         query: String::new(),
         submitted_query: String::new(),
         generation: 0,
@@ -1896,7 +1938,11 @@ unsafe fn create_full_search_window(module: HMODULE, tx: SyncSender<WorkerJob>) 
         kind_filter: None,
         sort: FullSearchSort::Relevance,
         relevance_order: Vec::new(),
+        sessions: Vec::new(),
+        active_session: 0,
     });
+    state.sessions.push(full_search_session_from_state(&state));
+    insert_full_search_tab(state.tab, 0, "新搜索");
     let state_ptr = Box::into_raw(state);
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
     hwnd
@@ -1943,6 +1989,182 @@ fn populate_full_search_combo(combo: HWND, labels: &[&str]) {
     }
 }
 
+unsafe fn insert_full_search_tab(tab: HWND, index: usize, label: &str) {
+    let text = wide_utf16(label);
+    let mut item = TCITEMW {
+        mask: TCIF_TEXT,
+        iImage: -1,
+        ..TCITEMW::default()
+    };
+    item.pszText = text.as_ptr() as *mut u16;
+    item.cchTextMax = i32::try_from(text.len()).unwrap_or(i32::MAX);
+    Win::SendMessageW(
+        tab,
+        TCM_INSERTITEMW,
+        index,
+        &item as *const TCITEMW as LPARAM,
+    );
+}
+
+unsafe fn rebuild_full_search_tabs(state: &FullSearchState) {
+    Win::SendMessageW(state.tab, TCM_DELETEALLITEMS, 0, 0);
+    for (index, session) in state.sessions.iter().enumerate() {
+        let query = if index == state.active_session {
+            state.query.as_str()
+        } else {
+            session.query.as_str()
+        };
+        insert_full_search_tab(state.tab, index, &full_search_tab_label(query, index));
+    }
+    Win::SendMessageW(state.tab, TCM_SETCURSEL, state.active_session, 0);
+}
+
+fn full_search_session_from_state(state: &FullSearchState) -> FullSearchSession {
+    FullSearchSession {
+        query: state.query.clone(),
+        submitted_query: state.submitted_query.clone(),
+        generation: state.generation,
+        active_generation: state.active_generation,
+        hits: state.hits.clone(),
+        evidence: state.evidence.clone(),
+        selected: state.selected,
+        status_text: state.status_text.clone(),
+        kind_filter: state.kind_filter,
+        sort: state.sort,
+        relevance_order: state.relevance_order.clone(),
+    }
+}
+
+fn empty_full_search_session() -> FullSearchSession {
+    FullSearchSession {
+        query: String::new(),
+        submitted_query: String::new(),
+        generation: 0,
+        active_generation: 0,
+        hits: Vec::new(),
+        evidence: Vec::new(),
+        selected: 0,
+        status_text: String::new(),
+        kind_filter: None,
+        sort: FullSearchSort::Relevance,
+        relevance_order: Vec::new(),
+    }
+}
+
+unsafe fn load_full_search_session(state: &mut FullSearchState, session: &FullSearchSession) {
+    state.query = session.query.clone();
+    state.submitted_query = session.submitted_query.clone();
+    state.generation = session.generation;
+    state.active_generation = session.active_generation;
+    state.hits = session.hits.clone();
+    state.evidence = session.evidence.clone();
+    state.selected = session.selected;
+    state.status_text = session.status_text.clone();
+    state.kind_filter = session.kind_filter;
+    state.sort = session.sort;
+    state.relevance_order = session.relevance_order.clone();
+    let text = wide_utf16(&state.query);
+    Win::SetWindowTextW(state.edit, text.as_ptr());
+    Win::KillTimer(state.hwnd, FULL_SEARCH_TIMER);
+    state.selected = session.selected;
+    Win::SendMessageW(
+        state.kind_combo,
+        Win::CB_SETCURSEL,
+        full_search_kind_filter_index(state.kind_filter),
+        0,
+    );
+    Win::SendMessageW(
+        state.sort_combo,
+        Win::CB_SETCURSEL,
+        full_search_sort_index(state.sort),
+        0,
+    );
+    refresh_full_search_results(state);
+    let status_text = state.status_text.clone();
+    set_full_search_status(state, &status_text);
+}
+
+unsafe fn switch_full_search_session(state: &mut FullSearchState, selected: usize) {
+    if selected >= state.sessions.len() {
+        return;
+    }
+    let current = full_search_session_from_state(state);
+    if let Some(session) = state.sessions.get_mut(state.active_session) {
+        *session = current;
+    }
+    state.active_session = selected;
+    if let Some(session) = state.sessions.get(selected).cloned() {
+        load_full_search_session(state, &session);
+    }
+    rebuild_full_search_tabs(state);
+}
+
+unsafe fn new_full_search_session(state: &mut FullSearchState) {
+    if state.sessions.len() >= FULL_SEARCH_MAX_SESSIONS {
+        set_full_search_status(
+            state,
+            &format!("最多保留 {FULL_SEARCH_MAX_SESSIONS} 个搜索会话"),
+        );
+        return;
+    }
+    let current = full_search_session_from_state(state);
+    if let Some(session) = state.sessions.get_mut(state.active_session) {
+        *session = current;
+    }
+    state.sessions.push(empty_full_search_session());
+    state.active_session = state.sessions.len() - 1;
+    if let Some(session) = state.sessions.get(state.active_session).cloned() {
+        load_full_search_session(state, &session);
+    }
+    rebuild_full_search_tabs(state);
+}
+
+unsafe fn close_full_search_session(state: &mut FullSearchState) {
+    if state.sessions.len() <= 1 {
+        set_full_search_status(state, "至少保留一个搜索会话");
+        return;
+    }
+    state.sessions.remove(state.active_session);
+    state.active_session = state.active_session.min(state.sessions.len() - 1);
+    if let Some(session) = state.sessions.get(state.active_session).cloned() {
+        load_full_search_session(state, &session);
+    }
+    rebuild_full_search_tabs(state);
+}
+
+fn full_search_tab_label(query: &str, index: usize) -> String {
+    let trimmed = query.trim();
+    let label = if trimmed.is_empty() {
+        format!("会话 {}", index + 1)
+    } else {
+        trimmed.to_owned()
+    };
+    if label.chars().count() <= FULL_SEARCH_TAB_LABEL_MAX_CHARS {
+        label
+    } else {
+        middle_ellipsis(&label, FULL_SEARCH_TAB_LABEL_MAX_CHARS)
+    }
+}
+
+fn full_search_kind_filter_index(filter: Option<&str>) -> usize {
+    match filter {
+        None => 0,
+        Some(kind) => FULL_SEARCH_KIND_VALUES
+            .iter()
+            .position(|value| *value == Some(kind))
+            .unwrap_or(0),
+    }
+}
+
+fn full_search_sort_index(sort: FullSearchSort) -> usize {
+    match sort {
+        FullSearchSort::Relevance => 0,
+        FullSearchSort::Modified => 1,
+        FullSearchSort::Name => 2,
+        FullSearchSort::Size => 3,
+    }
+}
+
 unsafe fn subclass_full_search_edit(edit: HWND) {
     let original = SetWindowLongPtrW(
         edit,
@@ -1980,6 +2202,14 @@ unsafe extern "system" fn full_search_edit_window_proc(
             VK_DOWN | VK_UP => {
                 let delta = if wparam as u16 == VK_DOWN { 1 } else { -1 };
                 PostMessageW(parent, Win::WM_COMMAND, make_wparam(0, 3), delta as LPARAM);
+                return 0;
+            }
+            VK_T if (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 => {
+                PostMessageW(parent, Win::WM_COMMAND, make_wparam(0, 7), 0);
+                return 0;
+            }
+            VK_W if (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 => {
+                PostMessageW(parent, Win::WM_COMMAND, make_wparam(0, 8), 0);
                 return 0;
             }
             _ => {}
@@ -2047,6 +2277,7 @@ unsafe extern "system" fn full_search_window_proc(
                 state.edit,
                 state.kind_combo,
                 state.sort_combo,
+                state.tab,
                 state.list,
                 state.status,
             ] {
@@ -2174,10 +2405,19 @@ unsafe fn layout_full_search(state: *mut FullSearchState) {
         SWP_NOZORDER | SWP_NOACTIVATE,
     );
     SetWindowPos(
+        state.tab,
+        std::ptr::null_mut(),
+        margin + scaled(180, dpi) + gap,
+        margin,
+        client.right - margin * 2 - scaled(340, dpi) - gap * 2,
+        toolbar_height,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    SetWindowPos(
         state.edit,
         std::ptr::null_mut(),
-        margin + toolbar_height + gap,
         margin,
+        margin + toolbar_height + gap,
         client.right - margin * 2,
         edit_height,
         SWP_NOZORDER | SWP_NOACTIVATE,
@@ -2219,6 +2459,13 @@ fn handle_full_search_command(
         let selected = unsafe { Win::SendMessageW(state.sort_combo, Win::CB_GETCURSEL, 0, 0) };
         state.sort = full_search_sort(selected as usize);
         refresh_full_search_results(state);
+        return 0;
+    }
+    if lparam == state.tab as isize && notification == TCN_SELCHANGE as usize {
+        let selected = unsafe { Win::SendMessageW(state.tab, TCM_GETCURSEL, 0, 0) };
+        if selected >= 0 {
+            unsafe { switch_full_search_session(state, selected as usize) };
+        }
         return 0;
     }
     if lparam == state.edit as isize && notification == EN_CHANGE as usize {
@@ -2266,6 +2513,14 @@ fn handle_full_search_command(
         6 => {
             let terminal = TerminalPreference::SystemDefault;
             open_full_search_selection(state, ShellAction::Terminal(terminal))
+        }
+        7 => {
+            unsafe { new_full_search_session(state) };
+            0
+        }
+        8 => {
+            unsafe { close_full_search_session(state) };
+            0
         }
         _ => 0,
     }
@@ -2475,6 +2730,7 @@ fn submit_full_search(state: &mut FullSearchState) {
     state.generation = state.generation.wrapping_add(1);
     state.submitted_query = state.query.clone();
     state.selected = 0;
+    unsafe { rebuild_full_search_tabs(state) };
     set_full_search_status(state, "正在搜索…");
     if state
         .tx
@@ -8512,6 +8768,47 @@ mod tests {
         assert_eq!(full_search_kind_filter(5), Some("schedule"));
         assert_eq!(full_search_kind_filter(6), None);
         assert_eq!(full_search_kind_filter(usize::MAX), None);
+    }
+
+    #[test]
+    fn full_search_session_tab_labels_are_bounded_and_fallback() {
+        assert_eq!(full_search_tab_label("  ", 0), "会话 1");
+        assert_eq!(full_search_tab_label("报告", 7), "报告");
+        let long = "长".repeat(FULL_SEARCH_TAB_LABEL_MAX_CHARS + 1);
+        assert_eq!(
+            full_search_tab_label(&long, 0).chars().count(),
+            FULL_SEARCH_TAB_LABEL_MAX_CHARS
+        );
+    }
+
+    #[test]
+    fn full_search_session_indices_round_trip() {
+        for (index, filter) in FULL_SEARCH_KIND_VALUES.iter().enumerate() {
+            assert_eq!(full_search_kind_filter_index(*filter), index);
+        }
+        assert_eq!(full_search_kind_filter_index(Some("unsupported")), 0);
+        for (index, sort) in [
+            FullSearchSort::Relevance,
+            FullSearchSort::Modified,
+            FullSearchSort::Name,
+            FullSearchSort::Size,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(full_search_sort_index(sort), index);
+        }
+    }
+
+    #[test]
+    fn empty_full_search_session_has_bounded_state() {
+        let session = empty_full_search_session();
+        assert!(session.query.is_empty());
+        assert!(session.hits.is_empty());
+        assert!(session.evidence.is_empty());
+        assert_eq!(session.selected, 0);
+        assert_eq!(session.kind_filter, None);
+        assert_eq!(session.sort, FullSearchSort::Relevance);
     }
 
     #[test]
