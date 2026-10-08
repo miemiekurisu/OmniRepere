@@ -86,11 +86,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, EN_CHANGE, GWLP_USERDATA, GWLP_WNDPROC, GetClientRect, GetMessageW,
     GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible, KillTimer,
     LB_ADDSTRING, LB_GETCURSEL, LB_GETSELCOUNT, LB_GETSELITEMS, LB_ITEMFROMPOINT, LB_RESETCONTENT,
-    LB_SETCURSEL, LB_SETSEL, LB_SETTOPINDEX, LBN_DBLCLK, LBN_SELCHANGE, LBS_MULTIPLESEL,
-    LBS_NOINTEGRALHEIGHT, LoadCursorW, PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOW,
-    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenuEx, TranslateMessage, WM_DPICHANGED,
-    WNDCLASSEXW, WNDPROC,
+    LB_SETCURSEL, LB_SETSEL, LB_SETTOPINDEX, LBN_DBLCLK, LBN_SELCHANGE, LBS_NOINTEGRALHEIGHT,
+    LoadCursorW, PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TrackPopupMenuEx, TranslateMessage, WM_DPICHANGED, WNDCLASSEXW, WNDPROC,
 };
 
 const WINDOW_CLASS: &[u16] = &[
@@ -1051,21 +1050,6 @@ fn file_buffer_contains(buffer: &[SearchHit], hit: &SearchHit) -> bool {
         .any(|item| file_buffer_identity(item) == identity)
 }
 
-fn file_buffer_toggle(buffer: &mut Vec<SearchHit>, hit: SearchHit) -> Result<bool, &'static str> {
-    if let Some(index) = buffer
-        .iter()
-        .position(|item| file_buffer_identity(item) == file_buffer_identity(&hit))
-    {
-        buffer.remove(index);
-        Ok(false)
-    } else if buffer.len() >= FILE_BUFFER_MAX_ITEMS {
-        Err("File Buffer 已满，最多保留 8 项")
-    } else {
-        buffer.push(hit);
-        Ok(true)
-    }
-}
-
 fn file_buffer_clipboard_text(buffer: &[SearchHit]) -> String {
     let mut text = String::new();
     let mut remaining = FILE_BUFFER_CLIPBOARD_MAX_CHARS;
@@ -1090,6 +1074,41 @@ fn file_buffer_clipboard_text(buffer: &[SearchHit]) -> String {
     text
 }
 
+fn file_buffer_toggle_batch(
+    buffer: &mut Vec<SearchHit>,
+    hits: Vec<SearchHit>,
+) -> Result<usize, &'static str> {
+    if !hits.is_empty() && hits.iter().all(|hit| file_buffer_contains(buffer, hit)) {
+        buffer.retain(|item| {
+            !hits
+                .iter()
+                .any(|hit| file_buffer_identity(hit) == file_buffer_identity(item))
+        });
+        return Ok(hits.len());
+    }
+
+    let mut additions = Vec::new();
+    for hit in hits {
+        if !file_buffer_contains(buffer, &hit)
+            && !additions
+                .iter()
+                .any(|item| file_buffer_identity(item) == file_buffer_identity(&hit))
+        {
+            additions.push(hit);
+        }
+    }
+    let total = buffer
+        .len()
+        .checked_add(additions.len())
+        .ok_or("File Buffer 已满，最多保留 8 项")?;
+    if total > FILE_BUFFER_MAX_ITEMS {
+        return Err("File Buffer 已满，最多保留 8 项");
+    }
+    let added = additions.len();
+    buffer.extend(additions);
+    Ok(added)
+}
+
 fn full_search_buffer_label(count: usize) -> String {
     format!("Buffer · {count}")
 }
@@ -1107,12 +1126,19 @@ unsafe fn update_full_search_buffer_button(state: &mut FullSearchState) {
     unsafe { Win::SetWindowTextW(state.buffer_button, text.as_ptr()) };
 }
 
-fn toggle_selected_file_buffer(state: &mut FullSearchState) -> Result<bool, &'static str> {
-    let hit = state.hits.get(state.selected).cloned();
-    match hit {
-        Some(hit) => file_buffer_toggle(&mut state.buffer, hit),
-        None => Err("先选中一个搜索结果"),
+fn toggle_selected_file_buffer(state: &mut FullSearchState) -> Result<usize, &'static str> {
+    let mut selected = full_search_selected_indices(&state.list);
+    if selected.is_empty() {
+        selected.push(state.selected);
     }
+    let hits = selected
+        .into_iter()
+        .filter_map(|index| state.hits.get(index).cloned())
+        .collect::<Vec<_>>();
+    if hits.is_empty() {
+        return Err("先选中一个搜索结果");
+    }
+    file_buffer_toggle_batch(&mut state.buffer, hits)
 }
 
 unsafe fn execute_file_buffer_action(state: &mut FullSearchState, action: usize) -> bool {
@@ -3153,6 +3179,7 @@ unsafe fn create_full_search_window(
             | Win::WS_TABSTOP
             | Win::WS_VSCROLL
             | Win::LBS_NOTIFY as u32
+            | Win::LBS_EXTENDEDSEL as u32
             | Win::LBS_NOINTEGRALHEIGHT as u32,
         scaled(16, dpi),
         scaled(104, dpi),
@@ -5408,9 +5435,7 @@ unsafe extern "system" fn full_search_window_proc(
                 let item = item as usize & 0xFFFF;
                 if item != usize::MAX {
                     state.selected = item.min(state.hits.len().saturating_sub(1));
-                    unsafe {
-                        Win::SendMessageW(state.list, LB_SETCURSEL, state.selected, 0);
-                    }
+                    set_full_search_list_selection(state, state.selected);
                 }
             }
             show_full_search_action_menu(state);
@@ -5938,11 +5963,11 @@ fn handle_full_search_command(
         }
         16 => {
             match toggle_selected_file_buffer(state) {
-                Ok(true) => set_full_search_status(state, "已加入 File Buffer"),
-                Ok(false) => set_full_search_status(state, "已从 File Buffer 移除"),
+                Ok(count) => {
+                    set_full_search_status(state, &format!("已更新 File Buffer：{count} 项"))
+                }
                 Err(message) => set_full_search_status(state, message),
             }
-            unsafe { update_full_search_buffer_button(state) };
             0
         }
         _ => 0,
@@ -5978,8 +6003,7 @@ fn move_full_search_selection(state: &mut FullSearchState, delta: i32) -> LRESUL
                 Win::SendMessageW(state.gallery_list, LVM_ENSUREVISIBLE, selected, 0);
             }
         } else {
-            Win::SendMessageW(state.list, LB_SETCURSEL, selected, 0);
-            Win::SendMessageW(state.list, LB_SETTOPINDEX, selected.saturating_sub(4), 0);
+            set_full_search_list_selection(state, selected);
         }
         if state.view == FullSearchView::Timeline {
             sync_full_search_timeline_selection(state);
@@ -6427,13 +6451,8 @@ unsafe fn show_full_search_action_menu(state: &mut FullSearchState) {
     unsafe { Win::DestroyMenu(menu) };
     if command as usize == MENU_BUFFER_TOGGLE {
         match toggle_selected_file_buffer(state) {
-            Ok(true) => {
-                unsafe { update_full_search_buffer_button(state) };
-                set_full_search_status(state, "已加入 File Buffer");
-            }
-            Ok(false) => {
-                unsafe { update_full_search_buffer_button(state) };
-                set_full_search_status(state, "已从 File Buffer 移除");
+            Ok(count) => {
+                set_full_search_status(state, &format!("已更新 File Buffer：{count} 项"));
             }
             Err(message) => set_full_search_status(state, message),
         }
@@ -6905,7 +6924,7 @@ fn refresh_full_search_results(state: &mut FullSearchState) {
         }
         Win::SendMessageW(state.list, Win::WM_SETREDRAW, 1, 0);
         InvalidateRect(state.list, std::ptr::null(), 1);
-        Win::SendMessageW(state.list, LB_SETCURSEL, state.selected, 0);
+        set_full_search_list_selection(state, state.selected);
         if state.view == FullSearchView::Details {
             Win::SendMessageW(
                 state.details_list,
@@ -6993,7 +7012,7 @@ fn handle_full_search_outcome(state: &mut FullSearchState, outcome: SearchOutcom
             refresh_full_search_results(state);
             request_full_search_created_metadata(state);
             unsafe {
-                Win::SendMessageW(state.list, LB_SETCURSEL, state.selected, 0);
+                set_full_search_list_selection(state, state.selected);
                 sync_full_search_result_selection(state);
             }
             let status = full_search_status_text(state.hits.len(), terminal);
@@ -7037,7 +7056,7 @@ fn handle_full_search_outcome(state: &mut FullSearchState, outcome: SearchOutcom
             if state.sort == FullSearchSort::Created {
                 refresh_full_search_results(state);
                 unsafe {
-                    Win::SendMessageW(state.list, LB_SETCURSEL, state.selected, 0);
+                    set_full_search_list_selection(state, state.selected);
                     sync_full_search_result_selection(state);
                 }
             }
@@ -7292,7 +7311,6 @@ unsafe fn create_welcome_window(module: HMODULE, main: HWND, tx: SyncSender<Work
         | Win::WS_VISIBLE
         | Win::WS_TABSTOP
         | Win::WS_VSCROLL
-        | LBS_MULTIPLESEL as u32
         | LBS_NOINTEGRALHEIGHT as u32;
     let start_style =
         Win::WS_CHILD | Win::WS_VISIBLE | Win::WS_TABSTOP | Win::BS_DEFPUSHBUTTON as u32;
@@ -9081,6 +9099,33 @@ unsafe fn set_settings_font(state_ptr: *mut SettingsState) {
 fn selected_list_index(list: HWND) -> Option<usize> {
     let selected = unsafe { Win::SendMessageW(list, LB_GETCURSEL, 0, 0) };
     usize::try_from(selected).ok()
+}
+
+fn full_search_selected_indices(list: &HWND) -> Vec<usize> {
+    let count = unsafe { Win::SendMessageW(*list, LB_GETSELCOUNT, 0, 0) };
+    let count = usize::try_from(count).unwrap_or(0).min(TOP_K);
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut indices = vec![0i32; count];
+    let copied =
+        unsafe { Win::SendMessageW(*list, LB_GETSELITEMS, count, indices.as_mut_ptr() as LPARAM) };
+    let copied = usize::try_from(copied).unwrap_or(0).min(count);
+    indices
+        .into_iter()
+        .take(copied)
+        .filter_map(|index| usize::try_from(index).ok())
+        .collect()
+}
+
+fn set_full_search_list_selection(state: &mut FullSearchState, index: usize) {
+    unsafe {
+        Win::SendMessageW(state.list, LB_SETSEL, 0, -1);
+        if index < state.hits.len() {
+            Win::SendMessageW(state.list, LB_SETSEL, 1, index as LPARAM);
+        }
+    }
+    unsafe { Win::SendMessageW(state.list, LB_SETTOPINDEX, index.saturating_sub(4), 0) };
 }
 
 fn settings_root_label(root: &RootInfo, status: &IndexStatus) -> String {
@@ -14527,26 +14572,24 @@ mod tests {
         let first = search_test_hit(1, "alpha.txt");
         let duplicate_identity = search_test_hit(1, "alpha.txt");
         assert!(!file_buffer_contains(&buffer, &first));
-        assert_eq!(file_buffer_toggle(&mut buffer, first.clone()), Ok(true));
-        assert!(file_buffer_contains(&buffer, &first));
         assert_eq!(
-            file_buffer_toggle(&mut buffer, duplicate_identity),
-            Ok(false)
+            file_buffer_toggle_batch(&mut buffer, vec![first.clone(), duplicate_identity]),
+            Ok(1)
         );
-        assert!(buffer.is_empty());
-        for index in 0..FILE_BUFFER_MAX_ITEMS {
+        assert!(file_buffer_contains(&buffer, &first));
+        for index in 0..FILE_BUFFER_MAX_ITEMS - 1 {
             let hit = search_test_hit(index as u64, &format!("item-{index}.txt"));
-            assert_eq!(file_buffer_toggle(&mut buffer, hit), Ok(true));
+            assert_eq!(file_buffer_toggle_batch(&mut buffer, vec![hit]), Ok(1));
         }
         let overflow = search_test_hit(FILE_BUFFER_MAX_ITEMS as u64, "overflow.txt");
         assert_eq!(
-            file_buffer_toggle(&mut buffer, overflow),
+            file_buffer_toggle_batch(&mut buffer, vec![overflow]),
             Err("File Buffer 已满，最多保留 8 项")
         );
         assert_eq!(buffer.len(), FILE_BUFFER_MAX_ITEMS);
         assert_eq!(
-            file_buffer_toggle(&mut buffer, search_test_hit(0, "item-0.txt")),
-            Ok(false)
+            file_buffer_toggle_batch(&mut buffer, vec![search_test_hit(0, "item-0.txt")]),
+            Ok(1)
         );
         assert_eq!(buffer.len(), FILE_BUFFER_MAX_ITEMS - 1);
     }
@@ -14560,6 +14603,43 @@ mod tests {
         let buffer = vec![hit.clone(), hit];
         let text = file_buffer_clipboard_text(&buffer);
         assert_eq!(text.chars().count(), FILE_BUFFER_CLIPBOARD_MAX_CHARS);
+    }
+
+    #[test]
+    fn file_buffer_batch_toggle_is_atomic_and_bounded() {
+        let mut buffer = Vec::new();
+        let first = search_test_hit(1, "alpha.txt");
+        let second = search_test_hit(2, "beta.txt");
+        let third = search_test_hit(3, "gamma.txt");
+        assert_eq!(
+            file_buffer_toggle_batch(&mut buffer, vec![first.clone(), second.clone()]),
+            Ok(2)
+        );
+        assert_eq!(
+            file_buffer_toggle_batch(
+                &mut buffer,
+                vec![third.clone(), second.clone(), third.clone()]
+            ),
+            Ok(1)
+        );
+        assert_eq!(buffer.len(), 3);
+        for index in 4..=FILE_BUFFER_MAX_ITEMS {
+            let hit = search_test_hit(index as u64, &format!("item-{index}.txt"));
+            assert_eq!(file_buffer_toggle_batch(&mut buffer, vec![hit]), Ok(1));
+        }
+        assert_eq!(buffer.len(), FILE_BUFFER_MAX_ITEMS);
+        let overflow = search_test_hit(FILE_BUFFER_MAX_ITEMS as u64, "overflow.txt");
+        assert_eq!(
+            file_buffer_toggle_batch(&mut buffer, vec![overflow]),
+            Err("File Buffer 已满，最多保留 8 项")
+        );
+        assert_eq!(buffer.len(), FILE_BUFFER_MAX_ITEMS);
+        let selected = buffer.clone();
+        assert_eq!(
+            file_buffer_toggle_batch(&mut buffer, selected),
+            Ok(FILE_BUFFER_MAX_ITEMS)
+        );
+        assert!(buffer.is_empty());
     }
 
     #[test]
