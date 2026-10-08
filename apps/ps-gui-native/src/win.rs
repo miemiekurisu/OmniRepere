@@ -28,13 +28,14 @@ use windows_sys::Win32::Graphics::Gdi::{
     Ellipse, EndPaint, FillRect, GetMonitorInfoW, GetStockObject, HBRUSH, HDC, HFONT,
     InvalidateRect, LineTo, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
     MonitorFromWindow, MoveToEx, NULL_BRUSH, OUT_DEFAULT_PRECIS, PS_NULL, PS_SOLID, RoundRect,
-    SRCCOPY, ScreenToClient, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
+    SRCCOPY, ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor, SetWindowRgn,
+    TRANSPARENT,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
-    RegCreateKeyExW, RegDeleteValueW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows_sys::Win32::System::SystemServices::SS_LEFT;
 use windows_sys::Win32::UI::Controls::{EM_GETSEL, EM_SETSEL, WM_MOUSELEAVE};
@@ -135,6 +136,10 @@ const SETTINGS_PRIVACY_LABEL: i32 = 224;
 const SETTINGS_CLEAR_NOTES: i32 = 225;
 const SETTINGS_CLEAR_BOOKMARKS: i32 = 226;
 const SETTINGS_CLEAR_PREVIEW_CACHE: i32 = 227;
+const SETTINGS_APPEARANCE_LABEL: i32 = 228;
+const SETTINGS_APPEARANCE_COMBO: i32 = 229;
+const SETTINGS_DENSITY_COMBO: i32 = 230;
+const SETTINGS_REDUCED_MOTION_CHECK: i32 = 231;
 const HOTKEY_SPEC_MAX_CHARS: usize = 64;
 const APP_HOTKEY_APPLIED: u32 = Win::WM_APP + 14;
 const APP_DUPLICATE_HOVER_APPLIED: u32 = Win::WM_APP + 15;
@@ -144,6 +149,7 @@ const APP_WELCOME_DATA: u32 = Win::WM_APP + 17;
 const APP_SEARCH_OPTIONS_APPLIED: u32 = Win::WM_APP + 18;
 const APP_QUERY_BEHAVIOR_APPLIED: u32 = Win::WM_APP + 20;
 const APP_DEFAULT_OPEN_APPLIED: u32 = Win::WM_APP + 21;
+const APP_APPEARANCE_APPLIED: u32 = Win::WM_APP + 22;
 const DEFAULT_DUPLICATE_HOVER_MS: u32 = 1000;
 const DUPLICATE_HOVER_OPTIONS_MS: [u32; 5] = [0, 500, 1000, 1500, 2000];
 const DUPLICATE_HOVER_LABELS: [&str; 5] = ["关闭", "0.5 秒", "1.0 秒", "1.5 秒", "2.0 秒"];
@@ -281,6 +287,9 @@ impl DefaultOpenAction {
 struct GuiSettings {
     hotkey: HotkeySpec,
     duplicate_hover_ms: u32,
+    appearance: AppearanceMode,
+    density: UiDensity,
+    reduced_motion: bool,
     fuzzy: bool,
     semantic: bool,
     terminal: TerminalPreference,
@@ -372,16 +381,17 @@ struct Metrics {
 }
 
 impl Metrics {
-    fn for_dpi(dpi: i32) -> Self {
+    fn for_dpi_density(dpi: i32, density: UiDensity) -> Self {
         let edge = scaled(8, dpi);
-        let box_height = scaled(56, dpi);
+        let compact = density == UiDensity::Compact;
+        let box_height = scaled(if compact { 48 } else { 56 }, dpi);
         Self {
             window_width: scaled(740, dpi),
             box_height,
             tab_height: scaled(30, dpi),
-            row_height: scaled(62, dpi),
-            footer_height: scaled(44, dpi),
-            status_height: scaled(32, dpi),
+            row_height: scaled(if compact { 54 } else { 62 }, dpi),
+            footer_height: scaled(if compact { 38 } else { 44 }, dpi),
+            status_height: scaled(if compact { 28 } else { 32 }, dpi),
             edge,
             edit_left: edge + scaled(52, dpi),
             edit_right: edge + scaled(12, dpi),
@@ -397,6 +407,150 @@ const COLOR_ROW_HOVER: COLORREF = 0x00F2F2F2;
 const COLOR_SOFT_FILL: COLORREF = 0x00ECECEC;
 const COLOR_SEPARATOR: COLORREF = 0x00E4E4E4;
 const COLOR_FIELD_BORDER: COLORREF = 0x00D8D8D8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AppearanceMode {
+    System,
+    Light,
+    Dark,
+}
+
+impl AppearanceMode {
+    const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::System => "跟随系统",
+            Self::Light => "浅色",
+            Self::Dark => "深色",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|item| item.key() == value)
+    }
+
+    fn index(self) -> usize {
+        Self::ALL.iter().position(|item| *item == self).unwrap_or(0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UiDensity {
+    Standard,
+    Compact,
+}
+
+impl UiDensity {
+    const ALL: [Self; 2] = [Self::Standard, Self::Compact];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "标准",
+            Self::Compact => "紧凑",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Compact => "compact",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|item| item.key() == value)
+    }
+
+    fn index(self) -> usize {
+        Self::ALL.iter().position(|item| *item == self).unwrap_or(0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Palette {
+    background: COLORREF,
+    field: COLORREF,
+    text: COLORREF,
+    muted: COLORREF,
+    accent: COLORREF,
+    tab_active: COLORREF,
+    row_hover: COLORREF,
+    soft_fill: COLORREF,
+    separator: COLORREF,
+    field_border: COLORREF,
+}
+
+const LIGHT_PALETTE: Palette = Palette {
+    background: COLOR_BACKGROUND,
+    field: COLOR_FIELD,
+    text: COLOR_TEXT,
+    muted: COLOR_MUTED,
+    accent: COLOR_ACCENT,
+    tab_active: COLOR_TAB_ACTIVE,
+    row_hover: COLOR_ROW_HOVER,
+    soft_fill: COLOR_SOFT_FILL,
+    separator: COLOR_SEPARATOR,
+    field_border: COLOR_FIELD_BORDER,
+};
+
+const DARK_PALETTE: Palette = Palette {
+    background: 0x00202020,
+    field: 0x002D2D2D,
+    text: 0x00F2F2F2,
+    muted: 0x00A8A8A8,
+    accent: 0x00F2934B,
+    tab_active: 0x004A4A4A,
+    row_hover: 0x003A3A3A,
+    soft_fill: 0x00383838,
+    separator: 0x00525252,
+    field_border: 0x005F5F5F,
+};
+
+impl Palette {
+    fn resolve(mode: AppearanceMode, system_dark: bool) -> Self {
+        match mode {
+            AppearanceMode::System if system_dark => DARK_PALETTE,
+            AppearanceMode::Dark => DARK_PALETTE,
+            _ => LIGHT_PALETTE,
+        }
+    }
+}
+
+fn system_prefers_dark() -> bool {
+    let subkey = wide_utf16("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+    let value_name = wide_utf16("AppsUseLightTheme");
+    let mut key: HKEY = std::ptr::null_mut();
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut key) } != 0 {
+        return false;
+    }
+    let mut data = 0_u32;
+    let mut data_size = u32::try_from(std::mem::size_of::<u32>()).unwrap_or(4);
+    let mut value_type = 0_u32;
+    let result = unsafe {
+        RegQueryValueExW(
+            key,
+            value_name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut value_type,
+            std::ptr::addr_of_mut!(data).cast(),
+            &mut data_size,
+        )
+    };
+    unsafe { RegCloseKey(key) };
+    result == 0
+        && value_type == REG_DWORD
+        && data_size as usize == std::mem::size_of::<u32>()
+        && data == 0
+}
 
 fn scaled(value: i32, dpi: i32) -> i32 {
     let product = i64::from(value) * i64::from(dpi.max(BASE_DPI));
@@ -811,6 +965,10 @@ struct AppState {
     metrics: Metrics,
     dpi: i32,
     fonts: Fonts,
+    palette: Palette,
+    appearance_mode: AppearanceMode,
+    ui_density: UiDensity,
+    reduced_motion: bool,
     field_brush: HBRUSH,
     tx: SyncSender<WorkerJob>,
     state: SearchState,
@@ -868,6 +1026,10 @@ struct SettingsState {
     privacy_label: HWND,
     open_label: HWND,
     open_combo: HWND,
+    appearance_label: HWND,
+    appearance_combo: HWND,
+    density_combo: HWND,
+    reduced_motion_check: HWND,
     terminal_label: HWND,
     terminal_combo: HWND,
     search_label: HWND,
@@ -886,6 +1048,11 @@ struct SettingsState {
     startup: bool,
     query_behavior: LauncherQueryBehavior,
     default_open: DefaultOpenAction,
+    appearance_mode: AppearanceMode,
+    ui_density: UiDensity,
+    reduced_motion: bool,
+    palette: Palette,
+    field_brush: HBRUSH,
     settings_path: PathBuf,
     font: HFONT,
     title_font: HFONT,
@@ -1159,6 +1326,9 @@ fn default_gui_settings() -> GuiSettings {
             modifiers: MOD_ALT,
         }),
         duplicate_hover_ms: DEFAULT_DUPLICATE_HOVER_MS,
+        appearance: AppearanceMode::System,
+        density: UiDensity::Standard,
+        reduced_motion: false,
         fuzzy: true,
         semantic: true,
         terminal: TerminalPreference::SystemDefault,
@@ -1185,6 +1355,20 @@ fn load_gui_settings(path: &Path) -> GuiSettings {
         .and_then(|value| u32::try_from(value).ok())
         .filter(|value| DUPLICATE_HOVER_OPTIONS_MS.contains(value))
         .unwrap_or(default.duplicate_hover_ms);
+    let appearance = table
+        .get("appearance")
+        .and_then(toml::Value::as_str)
+        .and_then(AppearanceMode::parse)
+        .unwrap_or(default.appearance);
+    let density = table
+        .get("density")
+        .and_then(toml::Value::as_str)
+        .and_then(UiDensity::parse)
+        .unwrap_or(default.density);
+    let reduced_motion = table
+        .get("reduced_motion")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(default.reduced_motion);
     let fuzzy = table
         .get("fuzzy")
         .and_then(toml::Value::as_bool)
@@ -1215,6 +1399,9 @@ fn load_gui_settings(path: &Path) -> GuiSettings {
     GuiSettings {
         hotkey,
         duplicate_hover_ms,
+        appearance,
+        density,
+        reduced_motion,
         fuzzy,
         semantic,
         terminal,
@@ -1236,6 +1423,18 @@ fn save_gui_settings(path: &Path, settings: GuiSettings) -> Result<(), &'static 
     table.insert(
         "duplicate_hover_ms".to_owned(),
         toml::Value::Integer(i64::from(settings.duplicate_hover_ms)),
+    );
+    table.insert(
+        "appearance".to_owned(),
+        toml::Value::String(settings.appearance.key().to_owned()),
+    );
+    table.insert(
+        "density".to_owned(),
+        toml::Value::String(settings.density.key().to_owned()),
+    );
+    table.insert(
+        "reduced_motion".to_owned(),
+        toml::Value::Boolean(settings.reduced_motion),
     );
     table.insert("fuzzy".to_owned(), toml::Value::Boolean(settings.fuzzy));
     table.insert(
@@ -1325,10 +1524,16 @@ unsafe fn create_main_window(
         welcome: std::ptr::null_mut(),
         welcome_shown: false,
         active_aux: None,
-        metrics: Metrics::for_dpi(dpi),
+        metrics: Metrics::for_dpi_density(dpi, settings.density),
         dpi,
         fonts: Fonts::new(dpi),
-        field_brush: CreateSolidBrush(COLOR_FIELD),
+        palette: Palette::resolve(settings.appearance, system_prefers_dark()),
+        appearance_mode: settings.appearance,
+        ui_density: settings.density,
+        reduced_motion: settings.reduced_motion,
+        field_brush: CreateSolidBrush(
+            Palette::resolve(settings.appearance, system_prefers_dark()).field,
+        ),
         tx,
         state: SearchState::default(),
         extra_filters: Vec::new(),
@@ -1420,6 +1625,9 @@ unsafe fn show_settings(state: &mut AppState) {
                     startup: state.startup,
                     query_behavior: state.query_behavior,
                     default_open: state.default_open,
+                    appearance: state.appearance_mode,
+                    density: state.ui_density,
+                    reduced_motion: state.reduced_motion,
                 },
                 state.gui_settings_path.clone(),
             )
@@ -1819,6 +2027,20 @@ unsafe extern "system" fn welcome_window_proc(
     }
     let state = unsafe { &mut *state_ptr };
     match message {
+        Win::WM_ERASEBKGND => {
+            let hdc = wparam as HDC;
+            if !hdc.is_null() {
+                let mut rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                unsafe { GetClientRect(hwnd, &mut rect) };
+                unsafe { FillRect(hdc, &rect, state.background) };
+            }
+            1
+        }
         Win::WM_SIZE => {
             unsafe { layout_welcome(state_ptr) };
             0
@@ -2016,7 +2238,7 @@ unsafe fn create_settings_window(
         hInstance: module,
         hIcon: std::ptr::null_mut(),
         hCursor: LoadCursorW(std::ptr::null_mut(), Win::IDC_ARROW),
-        hbrBackground: CreateSolidBrush(COLOR_BACKGROUND),
+        hbrBackground: std::ptr::null_mut(),
         lpszMenuName: std::ptr::null(),
         lpszClassName: class_name.as_ptr(),
         hIconSm: std::ptr::null_mut(),
@@ -2027,11 +2249,14 @@ unsafe fn create_settings_window(
     let dpi = BASE_DPI;
     let font = create_font(dpi, FONT_BODY_DP, false);
     let title_font = create_font(dpi, FONT_TITLE_DP, true);
-    let background = CreateSolidBrush(COLOR_BACKGROUND);
-    if font.is_null() || title_font.is_null() || background.is_null() {
+    let palette = Palette::resolve(settings.appearance, system_prefers_dark());
+    let background = CreateSolidBrush(palette.background);
+    let field_brush = CreateSolidBrush(palette.field);
+    if font.is_null() || title_font.is_null() || background.is_null() || field_brush.is_null() {
         DeleteObject(font);
         DeleteObject(title_font);
         DeleteObject(background);
+        DeleteObject(field_brush);
         return std::ptr::null_mut();
     }
     let state = Box::new(SettingsState {
@@ -2056,6 +2281,10 @@ unsafe fn create_settings_window(
         query_combo: std::ptr::null_mut(),
         open_label: std::ptr::null_mut(),
         open_combo: std::ptr::null_mut(),
+        appearance_label: std::ptr::null_mut(),
+        appearance_combo: std::ptr::null_mut(),
+        density_combo: std::ptr::null_mut(),
+        reduced_motion_check: std::ptr::null_mut(),
         privacy_label: std::ptr::null_mut(),
         terminal_label: std::ptr::null_mut(),
         terminal_combo: std::ptr::null_mut(),
@@ -2075,6 +2304,11 @@ unsafe fn create_settings_window(
         startup: settings.startup,
         query_behavior: settings.query_behavior,
         default_open: settings.default_open,
+        appearance_mode: settings.appearance,
+        ui_density: settings.density,
+        reduced_motion: settings.reduced_motion,
+        palette,
+        field_brush,
         settings_path,
         font,
         title_font,
@@ -2103,6 +2337,7 @@ unsafe fn create_settings_window(
             DeleteObject((*state_ptr).font);
             DeleteObject((*state_ptr).title_font);
             DeleteObject((*state_ptr).background);
+            DeleteObject((*state_ptr).field_brush);
         }
         drop(Box::from_raw(state_ptr));
         return std::ptr::null_mut();
@@ -2310,6 +2545,98 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             state.title_font,
         )
     };
+    state.appearance_label = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "STATIC",
+            "外观",
+            static_style,
+            SETTINGS_APPEARANCE_LABEL,
+            state.title_font,
+        )
+    };
+    state.appearance_combo = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "COMBOBOX",
+            "",
+            combo_style,
+            SETTINGS_APPEARANCE_COMBO,
+            state.font,
+        )
+    };
+    state.density_combo = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "COMBOBOX",
+            "",
+            combo_style,
+            SETTINGS_DENSITY_COMBO,
+            state.font,
+        )
+    };
+    state.reduced_motion_check = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "BUTTON",
+            "减少动画",
+            check_style,
+            SETTINGS_REDUCED_MOTION_CHECK,
+            state.font,
+        )
+    };
+    if !state.appearance_combo.is_null() {
+        for mode in AppearanceMode::ALL {
+            unsafe {
+                Win::SendMessageW(
+                    state.appearance_combo,
+                    Win::CB_ADDSTRING,
+                    0,
+                    wide_utf16(mode.label()).as_ptr() as LPARAM,
+                )
+            };
+        }
+        unsafe {
+            Win::SendMessageW(
+                state.appearance_combo,
+                Win::CB_SETCURSEL,
+                state.appearance_mode.index(),
+                0,
+            )
+        };
+    }
+    if !state.density_combo.is_null() {
+        for density in UiDensity::ALL {
+            unsafe {
+                Win::SendMessageW(
+                    state.density_combo,
+                    Win::CB_ADDSTRING,
+                    0,
+                    wide_utf16(density.label()).as_ptr() as LPARAM,
+                )
+            };
+        }
+        unsafe {
+            Win::SendMessageW(
+                state.density_combo,
+                Win::CB_SETCURSEL,
+                state.ui_density.index(),
+                0,
+            )
+        };
+    }
+    unsafe {
+        Win::SendMessageW(
+            state.reduced_motion_check,
+            Win::BM_SETCHECK,
+            usize::from(state.reduced_motion),
+            0,
+        );
+    }
     unsafe {
         Win::SendMessageW(
             state.startup_check,
@@ -2694,7 +3021,37 @@ unsafe fn layout_settings(state_ptr: *mut SettingsState) {
                 control_height,
             );
         }
-        let roots_label_top = privacy_button_top + control_height + scaled(16, dpi);
+        let appearance_label_top = privacy_button_top + control_height + scaled(16, dpi);
+        move_settings_control(
+            state.appearance_label,
+            margin,
+            appearance_label_top,
+            content_width,
+            scaled(28, dpi),
+        );
+        let appearance_control_top = appearance_label_top + scaled(32, dpi);
+        move_settings_control(
+            state.appearance_combo,
+            margin,
+            appearance_control_top,
+            scaled(232, dpi),
+            control_height,
+        );
+        move_settings_control(
+            state.density_combo,
+            width - margin - scaled(232, dpi),
+            appearance_control_top,
+            scaled(232, dpi),
+            control_height,
+        );
+        move_settings_control(
+            state.reduced_motion_check,
+            margin,
+            appearance_control_top + control_height + scaled(8, dpi),
+            content_width,
+            control_height,
+        );
+        let roots_label_top = appearance_control_top + control_height * 2 + scaled(16, dpi);
         move_settings_control(
             state.roots_label,
             margin,
@@ -2900,6 +3257,20 @@ unsafe extern "system" fn settings_window_proc(
             unsafe { layout_settings(state_ptr) };
             0
         }
+        Win::WM_ERASEBKGND => {
+            let hdc = wparam as HDC;
+            if !hdc.is_null() {
+                let mut rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                unsafe { GetClientRect(hwnd, &mut rect) };
+                unsafe { FillRect(hdc, &rect, state.background) };
+            }
+            1
+        }
         Win::WM_DPICHANGED => {
             if lparam != 0 {
                 let suggested = lparam as *const RECT;
@@ -2928,9 +3299,32 @@ unsafe extern "system" fn settings_window_proc(
             let hdc = wparam as HDC;
             unsafe {
                 SetBkMode(hdc, TRANSPARENT as i32);
-                SetTextColor(hdc, COLOR_TEXT);
+                SetTextColor(hdc, state.palette.text);
             }
             state.background as LRESULT
+        }
+        Win::WM_CTLCOLOREDIT | Win::WM_CTLCOLORLISTBOX => {
+            let hdc = wparam as HDC;
+            unsafe {
+                SetBkMode(hdc, TRANSPARENT as i32);
+                SetTextColor(hdc, state.palette.text);
+                SetBkColor(hdc, state.palette.field);
+            }
+            state.field_brush as LRESULT
+        }
+        Win::WM_SETTINGCHANGE => {
+            if state.appearance_mode == AppearanceMode::System {
+                let palette = Palette::resolve(AppearanceMode::System, system_prefers_dark());
+                if palette != state.palette {
+                    state.palette = palette;
+                    unsafe { DeleteObject(state.background) };
+                    state.background = unsafe { CreateSolidBrush(palette.background) };
+                    unsafe { DeleteObject(state.field_brush) };
+                    state.field_brush = unsafe { CreateSolidBrush(palette.field) };
+                    unsafe { InvalidateRect(hwnd, std::ptr::null(), 1) };
+                }
+            }
+            0
         }
         Win::WM_COMMAND => unsafe { handle_settings_command(state, wparam, lparam) },
         Win::WM_KEYDOWN if state.capturing_hotkey => {
@@ -2964,6 +3358,7 @@ unsafe extern "system" fn settings_window_proc(
                 DeleteObject(state.font);
                 DeleteObject(state.title_font);
                 DeleteObject(state.background);
+                DeleteObject(state.field_brush);
             }
             let _ = unsafe { Box::from_raw(state_ptr) };
             0
@@ -2988,6 +3383,9 @@ unsafe fn set_settings_font(state_ptr: *mut SettingsState) {
         state.query_combo,
         state.open_label,
         state.open_combo,
+        state.appearance_combo,
+        state.density_combo,
+        state.reduced_motion_check,
         state.fuzzy_check,
         state.semantic_check,
         state.index_control,
@@ -3005,6 +3403,14 @@ unsafe fn set_settings_font(state_ptr: *mut SettingsState) {
     unsafe {
         Win::SendMessageW(
             state.general_label,
+            Win::WM_SETFONT,
+            state.title_font as WPARAM,
+            1,
+        )
+    };
+    unsafe {
+        Win::SendMessageW(
+            state.appearance_label,
             Win::WM_SETFONT,
             state.title_font as WPARAM,
             1,
@@ -3194,6 +3600,26 @@ unsafe fn handle_settings_command(
     let id = low_i32(wparam as LPARAM);
     let notification = ((wparam >> 16) & 0xFFFF) as i32;
     let sender = lparam as HWND;
+    fn appearance_snapshot(
+        state: &SettingsState,
+        appearance: AppearanceMode,
+        density: UiDensity,
+        reduced_motion: bool,
+    ) -> GuiSettings {
+        GuiSettings {
+            hotkey: state.hotkey,
+            duplicate_hover_ms: state.duplicate_hover_ms,
+            appearance,
+            density,
+            reduced_motion,
+            fuzzy: state.fuzzy,
+            semantic: state.semantic,
+            terminal: state.terminal,
+            startup: state.startup,
+            query_behavior: state.query_behavior,
+            default_open: state.default_open,
+        }
+    }
     if id == SETTINGS_FUZZY_CHECK || id == SETTINGS_SEMANTIC_CHECK {
         let fuzzy = unsafe { Win::SendMessageW(state.fuzzy_check, Win::BM_GETCHECK, 0, 0) != 0 };
         let semantic =
@@ -3207,6 +3633,9 @@ unsafe fn handle_settings_command(
             startup: state.startup,
             query_behavior: state.query_behavior,
             default_open: state.default_open,
+            appearance: state.appearance_mode,
+            density: state.ui_density,
+            reduced_motion: state.reduced_motion,
         };
         if save_gui_settings(&state.settings_path, next).is_ok() {
             state.fuzzy = fuzzy;
@@ -3252,6 +3681,9 @@ unsafe fn handle_settings_command(
                 startup: enabled,
                 query_behavior: state.query_behavior,
                 default_open: state.default_open,
+                appearance: state.appearance_mode,
+                density: state.ui_density,
+                reduced_motion: state.reduced_motion,
             };
             if save_gui_settings(&state.settings_path, next).is_ok() {
                 state.startup = enabled;
@@ -3281,6 +3713,110 @@ unsafe fn handle_settings_command(
         }
         return 0;
     }
+    if id == SETTINGS_APPEARANCE_COMBO
+        && notification == Win::CBN_SELCHANGE as i32
+        && std::ptr::eq(sender, state.appearance_combo)
+    {
+        let selected =
+            unsafe { Win::SendMessageW(state.appearance_combo, Win::CB_GETCURSEL, 0, 0) };
+        if let Some(index) = usize::try_from(selected).ok()
+            && let Some(mode) = AppearanceMode::ALL.get(index)
+        {
+            let next = appearance_snapshot(state, *mode, state.ui_density, state.reduced_motion);
+            if save_gui_settings(&state.settings_path, next).is_ok() {
+                state.appearance_mode = *mode;
+                set_settings_status(state, "外观已更新");
+                unsafe {
+                    PostMessageW(
+                        state.main,
+                        APP_APPEARANCE_APPLIED,
+                        mode.index()
+                            | state.ui_density.index() << 4
+                            | usize::from(state.reduced_motion) << 8,
+                        0,
+                    )
+                };
+            } else {
+                unsafe {
+                    Win::SendMessageW(
+                        state.appearance_combo,
+                        Win::CB_SETCURSEL,
+                        state.appearance_mode.index(),
+                        0,
+                    )
+                };
+                set_settings_status(state, "设置保存失败");
+            }
+        }
+        return 0;
+    }
+    if id == SETTINGS_DENSITY_COMBO
+        && notification == Win::CBN_SELCHANGE as i32
+        && std::ptr::eq(sender, state.density_combo)
+    {
+        let selected = unsafe { Win::SendMessageW(state.density_combo, Win::CB_GETCURSEL, 0, 0) };
+        if let Some(index) = usize::try_from(selected).ok()
+            && let Some(density) = UiDensity::ALL.get(index)
+        {
+            let next =
+                appearance_snapshot(state, state.appearance_mode, *density, state.reduced_motion);
+            if save_gui_settings(&state.settings_path, next).is_ok() {
+                state.ui_density = *density;
+                set_settings_status(state, "界面密度已更新");
+                unsafe {
+                    PostMessageW(
+                        state.main,
+                        APP_APPEARANCE_APPLIED,
+                        state.appearance_mode.index()
+                            | density.index() << 4
+                            | usize::from(state.reduced_motion) << 8,
+                        0,
+                    )
+                };
+            } else {
+                unsafe {
+                    Win::SendMessageW(
+                        state.density_combo,
+                        Win::CB_SETCURSEL,
+                        state.ui_density.index(),
+                        0,
+                    )
+                };
+                set_settings_status(state, "设置保存失败");
+            }
+        }
+        return 0;
+    }
+    if id == SETTINGS_REDUCED_MOTION_CHECK {
+        let enabled =
+            unsafe { Win::SendMessageW(state.reduced_motion_check, Win::BM_GETCHECK, 0, 0) != 0 };
+        let next = appearance_snapshot(state, state.appearance_mode, state.ui_density, enabled);
+        if save_gui_settings(&state.settings_path, next).is_ok() {
+            state.reduced_motion = enabled;
+            set_settings_status(state, "动画设置已更新");
+            unsafe {
+                PostMessageW(
+                    state.main,
+                    APP_APPEARANCE_APPLIED,
+                    state.appearance_mode.index()
+                        | state.ui_density.index() << 4
+                        | usize::from(enabled) << 8,
+                    0,
+                )
+            };
+        } else {
+            unsafe {
+                Win::SendMessageW(
+                    state.reduced_motion_check,
+                    Win::BM_SETCHECK,
+                    usize::from(state.reduced_motion),
+                    0,
+                )
+            };
+            set_settings_status(state, "设置保存失败");
+        }
+        return 0;
+    }
     if id == SETTINGS_QUERY_COMBO
         && notification == Win::CBN_SELCHANGE as i32
         && std::ptr::eq(sender, state.query_combo)
@@ -3298,6 +3834,9 @@ unsafe fn handle_settings_command(
                 startup: state.startup,
                 query_behavior: *behavior,
                 default_open: state.default_open,
+                appearance: state.appearance_mode,
+                density: state.ui_density,
+                reduced_motion: state.reduced_motion,
             };
             if save_gui_settings(&state.settings_path, next).is_ok() {
                 state.query_behavior = *behavior;
@@ -3336,6 +3875,9 @@ unsafe fn handle_settings_command(
                 startup: state.startup,
                 query_behavior: state.query_behavior,
                 default_open: *action,
+                appearance: state.appearance_mode,
+                density: state.ui_density,
+                reduced_motion: state.reduced_motion,
             };
             if save_gui_settings(&state.settings_path, next).is_ok() {
                 state.default_open = *action;
@@ -3372,6 +3914,9 @@ unsafe fn handle_settings_command(
                 startup: state.startup,
                 query_behavior: state.query_behavior,
                 default_open: state.default_open,
+                appearance: state.appearance_mode,
+                density: state.ui_density,
+                reduced_motion: state.reduced_motion,
             };
             if save_gui_settings(&state.settings_path, next).is_ok() {
                 state.duplicate_hover_ms = *value;
@@ -3616,6 +4161,9 @@ unsafe fn apply_captured_hotkey(state: &mut SettingsState, next: HotkeySpec) -> 
             startup: state.startup,
             query_behavior: state.query_behavior,
             default_open: state.default_open,
+            appearance: state.appearance_mode,
+            density: state.ui_density,
+            reduced_motion: state.reduced_motion,
         },
     ) {
         Ok(()) => {
@@ -3652,6 +4200,9 @@ unsafe fn apply_terminal_preference(state: &mut SettingsState, preference: Termi
         startup: state.startup,
         query_behavior: state.query_behavior,
         default_open: state.default_open,
+        appearance: state.appearance_mode,
+        density: state.ui_density,
+        reduced_motion: state.reduced_motion,
     };
     if save_gui_settings(&state.settings_path, next).is_ok() {
         state.terminal = preference;
@@ -3982,6 +4533,27 @@ unsafe extern "system" fn main_window_proc(
             toggle_main_window(state);
             0
         }
+        Win::WM_SETTINGCHANGE => {
+            if state.appearance_mode == AppearanceMode::System {
+                let palette = Palette::resolve(AppearanceMode::System, system_prefers_dark());
+                if palette != state.palette {
+                    state.palette = palette;
+                    unsafe { DeleteObject(state.field_brush) };
+                    state.field_brush = unsafe { CreateSolidBrush(palette.field) };
+                    unsafe { InvalidateRect(hwnd, std::ptr::null(), 1) };
+                }
+            }
+            0
+        }
+        Win::WM_CTLCOLOREDIT => {
+            let hdc = wparam as HDC;
+            unsafe {
+                SetBkMode(hdc, TRANSPARENT as i32);
+                SetTextColor(hdc, state.palette.text);
+                SetBkColor(hdc, state.palette.field);
+            }
+            state.field_brush as LRESULT
+        }
         APP_HOTKEY_APPLIED => {
             state.hotkey = HotkeySpec {
                 vk: wparam as u16,
@@ -4022,6 +4594,28 @@ unsafe extern "system" fn main_window_proc(
                 .get(wparam)
                 .copied()
                 .unwrap_or(DefaultOpenAction::default());
+            0
+        }
+        APP_APPEARANCE_APPLIED => {
+            state.appearance_mode = AppearanceMode::ALL
+                .get(wparam & 0xF)
+                .copied()
+                .unwrap_or(AppearanceMode::System);
+            state.ui_density = UiDensity::ALL
+                .get((wparam >> 4) & 0xF)
+                .copied()
+                .unwrap_or(UiDensity::Standard);
+            state.reduced_motion = wparam & (1 << 8) != 0;
+            state.palette = Palette::resolve(state.appearance_mode, system_prefers_dark());
+            unsafe { DeleteObject(state.field_brush) };
+            state.field_brush = unsafe { CreateSolidBrush(state.palette.field) };
+            if state.reduced_motion {
+                state.height_animation = None;
+                unsafe { KillTimer(hwnd, ANIMATION_TIMER) };
+            }
+            let next_dpi = unsafe { GetDpiForWindow(hwnd) as i32 };
+            unsafe { apply_window_metrics(hwnd, state_ptr, next_dpi, false) };
+            unsafe { InvalidateRect(hwnd, std::ptr::null(), 1) };
             0
         }
         APP_WELCOME_FINISHED => {
@@ -4779,7 +5373,7 @@ unsafe fn apply_window_metrics(hwnd: HWND, state_ptr: *mut AppState, dpi: i32, _
         state.fonts = Fonts::new(new_dpi);
         unsafe { Win::SendMessageW(state.edit, Win::WM_SETFONT, state.fonts.input as WPARAM, 1) };
     }
-    state.metrics = Metrics::for_dpi(new_dpi);
+    state.metrics = Metrics::for_dpi_density(new_dpi, state.ui_density);
     let target = desired_height(state);
     let mut rect = RECT {
         left: 0,
@@ -4792,7 +5386,7 @@ unsafe fn apply_window_metrics(hwnd: HWND, state_ptr: *mut AppState, dpi: i32, _
     if current == target {
         state.height_animation = None;
         unsafe { KillTimer(hwnd, ANIMATION_TIMER) };
-    } else {
+    } else if !state.reduced_motion {
         state.height_animation = Some(HeightAnimation {
             from: current,
             to: target,
@@ -4930,7 +5524,7 @@ unsafe fn paint_main(hwnd: HWND, state: &mut AppState) {
     let memory = unsafe { CreateCompatibleDC(hdc) };
     let bitmap = unsafe { CreateCompatibleBitmap(hdc, width, height) };
     let old_bitmap = unsafe { SelectObject(memory, bitmap) };
-    let background = unsafe { CreateSolidBrush(COLOR_BACKGROUND) };
+    let background = unsafe { CreateSolidBrush(state.palette.background) };
     unsafe {
         FillRect(memory, &client, background);
         DeleteObject(background)
@@ -4952,12 +5546,12 @@ unsafe fn draw_quick_search(hdc: HDC, state: &mut AppState, client: RECT) {
         draw_round_rect(
             hdc,
             field,
-            COLOR_FIELD,
-            COLOR_FIELD_BORDER,
+            state.palette.field,
+            state.palette.field_border,
             scaled(16, state.dpi),
         )
     };
-    unsafe { draw_magnifier(hdc, state.dpi, field) };
+    unsafe { draw_magnifier(hdc, state, field) };
     if state.state.query.is_empty() {
         let mut text_rect = field;
         text_rect.left = metrics.edit_left;
@@ -4967,7 +5561,7 @@ unsafe fn draw_quick_search(hdc: HDC, state: &mut AppState, client: RECT) {
                 hdc,
                 "搜索电脑上的任何内容…",
                 text_rect,
-                COLOR_MUTED,
+                state.palette.muted,
                 state.fonts.input,
             )
         };
@@ -4985,7 +5579,7 @@ unsafe fn draw_quick_search(hdc: HDC, state: &mut AppState, client: RECT) {
                     hdc,
                     &state.state.status,
                     status_rect,
-                    COLOR_ACCENT,
+                    state.palette.accent,
                     state.fonts.small,
                 )
             };
@@ -4996,14 +5590,25 @@ unsafe fn draw_quick_search(hdc: HDC, state: &mut AppState, client: RECT) {
     for (index, kind) in FilterKind::ALL.iter().enumerate() {
         let selected = state.state.filter == *kind;
         if selected {
-            unsafe { fill_round_rect(hdc, tabs[index], COLOR_TAB_ACTIVE, scaled(8, state.dpi)) };
+            unsafe {
+                fill_round_rect(
+                    hdc,
+                    tabs[index],
+                    state.palette.tab_active,
+                    scaled(8, state.dpi),
+                )
+            };
         }
         unsafe {
             draw_text_centered(
                 hdc,
                 kind.label(),
                 tabs[index],
-                if selected { COLOR_TEXT } else { COLOR_MUTED },
+                if selected {
+                    state.palette.text
+                } else {
+                    state.palette.muted
+                },
                 state.fonts.body,
             )
         };
@@ -5022,7 +5627,7 @@ unsafe fn draw_quick_search(hdc: HDC, state: &mut AppState, client: RECT) {
         right: client.right,
         bottom: footer.top + 1,
     };
-    let separator_brush = unsafe { CreateSolidBrush(COLOR_SEPARATOR) };
+    let separator_brush = unsafe { CreateSolidBrush(state.palette.separator) };
     unsafe {
         FillRect(hdc, &separator, separator_brush);
         DeleteObject(separator_brush)
@@ -5040,7 +5645,7 @@ unsafe fn draw_quick_search(hdc: HDC, state: &mut AppState, client: RECT) {
                 hdc,
                 &state.state.status,
                 status_rect,
-                COLOR_MUTED,
+                state.palette.muted,
                 state.fonts.small,
             )
         };
@@ -5049,14 +5654,18 @@ unsafe fn draw_quick_search(hdc: HDC, state: &mut AppState, client: RECT) {
         let active = state.active_aux == Some(aux_kind(index));
         let hovered = state.state.hover_button == Some(index);
         if active || hovered {
-            unsafe { fill_round_rect(hdc, *rect, COLOR_SOFT_FILL, scaled(8, state.dpi)) };
+            unsafe { fill_round_rect(hdc, *rect, state.palette.soft_fill, scaled(8, state.dpi)) };
         }
         unsafe {
             draw_text_centered(
                 hdc,
                 AUX_LABELS[index],
                 *rect,
-                if active { COLOR_ACCENT } else { COLOR_MUTED },
+                if active {
+                    state.palette.accent
+                } else {
+                    state.palette.muted
+                },
                 state.fonts.small,
             )
         };
@@ -5075,9 +5684,9 @@ unsafe fn draw_result_row(hdc: HDC, state: &mut AppState, index: usize, rect: RE
             bottom: rect.bottom - 1,
         };
         let fill = if selected {
-            COLOR_TAB_ACTIVE
+            state.palette.tab_active
         } else {
-            COLOR_ROW_HOVER
+            state.palette.row_hover
         };
         unsafe { fill_round_rect(hdc, hover, fill, scaled(9, state.dpi)) };
     }
@@ -5091,13 +5700,13 @@ unsafe fn draw_result_row(hdc: HDC, state: &mut AppState, index: usize, rect: RE
         right: badge_left + badge_size,
         bottom: badge_top + badge_size,
     };
-    unsafe { fill_round_rect(hdc, badge, COLOR_SOFT_FILL, scaled(8, state.dpi)) };
+    unsafe { fill_round_rect(hdc, badge, state.palette.soft_fill, scaled(8, state.dpi)) };
     unsafe {
         draw_text_centered(
             hdc,
             type_badge_label(hit),
             badge,
-            COLOR_MUTED,
+            state.palette.muted,
             state.fonts.small,
         )
     };
@@ -5109,7 +5718,15 @@ unsafe fn draw_result_row(hdc: HDC, state: &mut AppState, index: usize, rect: RE
         right: rect.right - scaled(52, state.dpi),
         bottom: rect.top + scaled(27, state.dpi),
     };
-    unsafe { draw_text(hdc, &hit.name, title_rect, COLOR_TEXT, state.fonts.title) };
+    unsafe {
+        draw_text(
+            hdc,
+            &hit.name,
+            title_rect,
+            state.palette.text,
+            state.fonts.title,
+        )
+    };
     if let Some(evidence) = evidence {
         let text = if evidence.snippet.is_empty() {
             evidence_kind_label(&evidence.kind).to_owned()
@@ -5126,7 +5743,15 @@ unsafe fn draw_result_row(hdc: HDC, state: &mut AppState, index: usize, rect: RE
             right: rect.right - scaled(16, state.dpi),
             bottom: rect.top + scaled(47, state.dpi),
         };
-        unsafe { draw_text(hdc, &text, evidence_rect, COLOR_MUTED, state.fonts.body) };
+        unsafe {
+            draw_text(
+                hdc,
+                &text,
+                evidence_rect,
+                state.palette.muted,
+                state.fonts.body,
+            )
+        };
     }
     let path = middle_ellipsis(&hit.path, 78);
     let meta_rect = RECT {
@@ -5135,7 +5760,15 @@ unsafe fn draw_result_row(hdc: HDC, state: &mut AppState, index: usize, rect: RE
         right: rect.right - scaled(16, state.dpi),
         bottom: rect.top + scaled(60, state.dpi),
     };
-    unsafe { draw_text(hdc, &path, meta_rect, COLOR_MUTED, state.fonts.small) };
+    unsafe {
+        draw_text(
+            hdc,
+            &path,
+            meta_rect,
+            state.palette.muted,
+            state.fonts.small,
+        )
+    };
     if hit.duplicates > 0 {
         let badge = RECT {
             left: rect.right - scaled(48, state.dpi),
@@ -5148,7 +5781,7 @@ unsafe fn draw_result_row(hdc: HDC, state: &mut AppState, index: usize, rect: RE
                 hdc,
                 &format!("×{}", hit.duplicates + 1),
                 badge,
-                COLOR_ACCENT,
+                state.palette.accent,
                 state.fonts.body,
             )
         };
@@ -5184,7 +5817,7 @@ unsafe fn draw_duplicate_subrow(
     };
     let hovered = state.state.hover_item == Some(VisibleItem::Duplicate(row_index, sample_index));
     if hovered {
-        unsafe { fill_round_rect(hdc, rect, COLOR_ROW_HOVER, scaled(7, state.dpi)) };
+        unsafe { fill_round_rect(hdc, rect, state.palette.row_hover, scaled(7, state.dpi)) };
     }
     let badge_size = scaled(24, state.dpi);
     let badge_top = top + (scaled(36, state.dpi) - badge_size) / 2;
@@ -5194,9 +5827,9 @@ unsafe fn draw_duplicate_subrow(
         right: rect.left + scaled(6, state.dpi) + badge_size,
         bottom: badge_top + badge_size,
     };
-    unsafe { fill_round_rect(hdc, badge, COLOR_SOFT_FILL, scaled(6, state.dpi)) };
+    unsafe { fill_round_rect(hdc, badge, state.palette.soft_fill, scaled(6, state.dpi)) };
     unsafe {
-        draw_text_centered(hdc, "DUP", badge, COLOR_MUTED, state.fonts.small);
+        draw_text_centered(hdc, "DUP", badge, state.palette.muted, state.fonts.small);
     }
     let text_rect = RECT {
         left: badge.right + scaled(10, state.dpi),
@@ -5204,7 +5837,15 @@ unsafe fn draw_duplicate_subrow(
         right: rect.right - scaled(12, state.dpi),
         bottom: top + scaled(36, state.dpi),
     };
-    unsafe { draw_text(hdc, &sample.name, text_rect, COLOR_MUTED, state.fonts.body) };
+    unsafe {
+        draw_text(
+            hdc,
+            &sample.name,
+            text_rect,
+            state.palette.muted,
+            state.fonts.body,
+        )
+    };
 }
 
 fn evidence_kind_label(kind: &str) -> &str {
@@ -5339,11 +5980,12 @@ unsafe fn draw_round_rect(hdc: HDC, rect: RECT, fill: COLORREF, border: COLORREF
     };
 }
 
-unsafe fn draw_magnifier(hdc: HDC, dpi: i32, field: RECT) {
+unsafe fn draw_magnifier(hdc: HDC, state: &AppState, field: RECT) {
+    let dpi = state.dpi;
     let radius = scaled(8, dpi);
     let center_x = field.left + scaled(23, dpi);
     let center_y = field.top + (field.bottom - field.top) / 2;
-    let pen = unsafe { CreatePen(PS_SOLID, scaled(2, dpi).max(1), COLOR_MUTED) };
+    let pen = unsafe { CreatePen(PS_SOLID, scaled(2, dpi).max(1), state.palette.muted) };
     let old_pen = unsafe { SelectObject(hdc, pen) };
     let old_brush = unsafe { SelectObject(hdc, GetStockObject(NULL_BRUSH)) };
     unsafe {
@@ -6065,6 +6707,9 @@ mod tests {
             startup: true,
             query_behavior: LauncherQueryBehavior::Clear,
             default_open: DefaultOpenAction::Reveal,
+            appearance: AppearanceMode::System,
+            density: UiDensity::Standard,
+            reduced_motion: false,
         };
         save_gui_settings(&path, settings).unwrap();
         assert_eq!(load_gui_settings(&path), settings);
@@ -6088,6 +6733,31 @@ mod tests {
         )
         .unwrap();
         assert_eq!(load_gui_settings(&path), default_gui_settings());
+    }
+
+    #[test]
+    fn appearance_settings_round_trip_and_fallback() {
+        assert_eq!(AppearanceMode::parse("dark"), Some(AppearanceMode::Dark));
+        assert_eq!(AppearanceMode::parse("bad"), None);
+        assert_eq!(UiDensity::parse("compact"), Some(UiDensity::Compact));
+        assert_eq!(UiDensity::parse("bad"), None);
+        assert_eq!(
+            Palette::resolve(AppearanceMode::System, false),
+            LIGHT_PALETTE
+        );
+        assert_eq!(Palette::resolve(AppearanceMode::System, true), DARK_PALETTE);
+        assert_eq!(Palette::resolve(AppearanceMode::Dark, false), DARK_PALETTE);
+        assert_eq!(Palette::resolve(AppearanceMode::Light, true), LIGHT_PALETTE);
+    }
+
+    #[test]
+    fn compact_density_reduces_vertical_metrics() {
+        let standard = Metrics::for_dpi_density(96, UiDensity::Standard);
+        let compact = Metrics::for_dpi_density(96, UiDensity::Compact);
+        assert!(compact.box_height < standard.box_height);
+        assert!(compact.row_height < standard.row_height);
+        assert!(compact.footer_height < standard.footer_height);
+        assert!(compact.status_height < standard.status_height);
     }
 
     #[test]
@@ -6180,15 +6850,18 @@ mod tests {
         assert_eq!(scaled(100, 96), 100);
         assert_eq!(scaled(100, 144), 150);
         assert_eq!(
-            Metrics::for_dpi(0).window_width,
-            Metrics::for_dpi(96).window_width
+            Metrics::for_dpi_density(0, UiDensity::Standard).window_width,
+            Metrics::for_dpi_density(96, UiDensity::Standard).window_width
         );
-        assert!(Metrics::for_dpi(192).window_width > Metrics::for_dpi(96).window_width);
+        assert!(
+            Metrics::for_dpi_density(192, UiDensity::Standard).window_width
+                > Metrics::for_dpi_density(96, UiDensity::Standard).window_width
+        );
     }
 
     #[test]
     fn quick_search_metrics_match_authority_document() {
-        let metrics = Metrics::for_dpi(96);
+        let metrics = Metrics::for_dpi_density(96, UiDensity::Standard);
         assert!((720..=760).contains(&metrics.window_width));
         assert!((54..=58).contains(&metrics.box_height));
         assert!((58..=62).contains(&metrics.row_height));
