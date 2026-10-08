@@ -162,6 +162,10 @@ const FULL_SEARCH_DETAILS_LIST_ID: isize = 418;
 const FULL_SEARCH_GALLERY_LIST_ID: isize = 419;
 const FULL_SEARCH_TIMELINE_LIST_ID: isize = 420;
 const FULL_SEARCH_BUFFER_ID: isize = 421;
+const FULL_SEARCH_INSPECTOR_ID: usize = 422;
+const INSPECTOR_TAB_ID: isize = 510;
+const INSPECTOR_PREVIEW_ID: isize = 511;
+const INSPECTOR_LIST_ID: isize = 512;
 const SS_RIGHT_STYLE: u32 = 0x0000_0002;
 const ACTION_PANEL_TITLE_ID: isize = 500;
 const ACTION_PANEL_EDIT_ID: isize = 501;
@@ -303,9 +307,14 @@ const FULL_SEARCH_SORT_LABELS: [&str; 5] = ["相关度", "修改时间", "创建
 const FULL_SEARCH_VIEW_LABELS: [&str; 4] = ["列表视图", "详情视图", "图库视图", "时间轴视图"];
 const ACTION_PANEL_WIDTH_DP: i32 = 380;
 const ACTION_PANEL_HEIGHT_DP: i32 = 520;
-const ACTION_PANEL_MAX_ACTIONS: usize = 8;
+const ACTION_PANEL_MAX_ACTIONS: usize = 9;
 const ACTION_PANEL_FILTER_MAX_CHARS: usize = 128;
 const ACTION_PANEL_CLIPBOARD_MAX_CHARS: usize = 4096;
+const INSPECTOR_WIDTH_DP: i32 = 520;
+const INSPECTOR_HEIGHT_DP: i32 = 680;
+const INSPECTOR_ROW_MAX: usize = 128;
+const INSPECTOR_ROW_TEXT_MAX_CHARS: usize = 256;
+const INSPECTOR_TEXT_MAX_CHARS: usize = 8192;
 const FILE_BUFFER_MAX_ITEMS: usize = 8;
 const FILE_BUFFER_CLIPBOARD_MAX_CHARS: usize = 8192;
 const SMART_FILTER_MAX_DEPTH: usize = MAX_SEARCH_FILTER_EXPR_NODES;
@@ -1065,6 +1074,7 @@ enum ActionPanelAction {
     CopyName,
     CopyMatch,
     FindSimilar,
+    Inspector,
 }
 
 impl ActionPanelAction {
@@ -1078,6 +1088,7 @@ impl ActionPanelAction {
             Self::CopyName => "复制名称",
             Self::CopyMatch => "复制匹配内容",
             Self::FindSimilar => "查找相似",
+            Self::Inspector => "详情",
         }
     }
 }
@@ -1492,6 +1503,7 @@ struct FullSearchState {
     saved_searches_path: PathBuf,
     pinned_sessions_path: PathBuf,
     action_panel: HWND,
+    inspector: HWND,
     gallery_images: HIMAGELIST,
     gallery_preview_cache: Vec<Option<u64>>,
     gallery_preview_requested: Vec<Option<u64>>,
@@ -1601,6 +1613,44 @@ struct ActionPanelState {
     font: HFONT,
     title_font: HFONT,
     background: HBRUSH,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InspectorTab {
+    Preview,
+    Matches,
+    Info,
+    Related,
+}
+
+impl InspectorTab {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Preview => "预览",
+            Self::Matches => "匹配",
+            Self::Info => "信息",
+            Self::Related => "相关",
+        }
+    }
+
+    fn index(self) -> usize {
+        Self::ALL.iter().position(|tab| *tab == self).unwrap_or(0)
+    }
+
+    const ALL: [Self; 4] = [Self::Preview, Self::Matches, Self::Info, Self::Related];
+}
+
+struct InspectorState {
+    hwnd: HWND,
+    tab: HWND,
+    preview: HWND,
+    list: HWND,
+    font: HFONT,
+    title_font: HFONT,
+    background: HBRUSH,
+    active_tab: InspectorTab,
+    hit: Option<SearchHit>,
+    evidence: Option<MatchEvidence>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1927,6 +1977,7 @@ thread_local! {
     static FULL_SEARCH_EDIT_PROC: Cell<isize> = const { Cell::new(0) };
     static ACTION_PANEL_CLASS_REGISTERED: Cell<bool> = const { Cell::new(false) };
     static ACTION_PANEL_EDIT_PROC: Cell<isize> = const { Cell::new(0) };
+    static INSPECTOR_CLASS_REGISTERED: Cell<bool> = const { Cell::new(false) };
 }
 
 pub fn run(config_path: Option<std::path::PathBuf>) {
@@ -3912,6 +3963,7 @@ unsafe fn create_full_search_window(
         saved_searches_path,
         pinned_sessions_path,
         action_panel: std::ptr::null_mut(),
+        inspector: std::ptr::null_mut(),
         gallery_images,
         gallery_preview_cache: vec![None; TOP_K],
         gallery_preview_requested: vec![None; TOP_K],
@@ -3994,6 +4046,7 @@ fn available_action_panel_actions(
     if root_id.is_some() {
         actions.push(ActionPanelAction::FindSimilar);
     }
+    actions.push(ActionPanelAction::Inspector);
     actions.truncate(ACTION_PANEL_MAX_ACTIONS);
     actions
 }
@@ -4104,6 +4157,7 @@ fn action_panel_shell_action(action: ActionPanelAction) -> Option<ShellAction> {
         | ActionPanelAction::CopyName
         | ActionPanelAction::CopyMatch => None,
         ActionPanelAction::FindSimilar => None,
+        ActionPanelAction::Inspector => None,
     }
 }
 
@@ -4118,6 +4172,127 @@ fn action_panel_clipboard_text(
         ActionPanelAction::CopyMatch => evidence.map(|item| item.snippet.clone()),
         _ => None,
     }
+}
+
+fn bounded_inspector_row(value: String) -> String {
+    if value.chars().count() <= INSPECTOR_ROW_TEXT_MAX_CHARS {
+        value
+    } else {
+        let text: String = value.chars().take(INSPECTOR_ROW_TEXT_MAX_CHARS).collect();
+        format!("{text}…")
+    }
+}
+
+fn bounded_inspector_rows(rows: Vec<String>) -> Vec<String> {
+    rows.into_iter()
+        .take(INSPECTOR_ROW_MAX)
+        .map(bounded_inspector_row)
+        .collect()
+}
+
+fn bounded_inspector_text(value: String) -> String {
+    let mut result = String::new();
+    for character in value.chars() {
+        if result.chars().count() == INSPECTOR_TEXT_MAX_CHARS {
+            result.pop();
+            result.push('…');
+            break;
+        }
+        result.push(character);
+    }
+    result
+}
+
+fn inspector_preview_text(hit: &SearchHit, evidence: Option<&MatchEvidence>) -> String {
+    let mut lines = vec![format!("名称：{}", hit.name), format!("路径：{}", hit.path)];
+    if let Some(evidence) = evidence {
+        if !evidence.snippet.is_empty() {
+            lines.push(format!(
+                "{}：{}",
+                evidence_kind_label(&evidence.kind),
+                evidence.snippet
+            ));
+        }
+    } else {
+        lines.push("预览：暂无可加载的本地预览".to_owned());
+    }
+    lines.join("\n")
+}
+
+fn inspector_match_rows(evidence: Option<&MatchEvidence>) -> Vec<String> {
+    let Some(evidence) = evidence else {
+        return vec!["暂无匹配证据".to_owned()];
+    };
+    let mut rows = Vec::new();
+    if evidence.snippet.is_empty() {
+        rows.push(evidence_kind_label(&evidence.kind).to_owned());
+    } else {
+        rows.push(format!(
+            "{} · {}",
+            evidence_kind_label(&evidence.kind),
+            evidence.snippet
+        ));
+    }
+    if evidence.extra_matches > 0 {
+        rows.push(format!("另有 {} 处匹配", evidence.extra_matches));
+    }
+    if let Some(page) = evidence.page_no {
+        rows.push(format!("第 {page} 页"));
+    }
+    if let Some(seconds) = evidence.best_ts_secs {
+        rows.push(format!("最佳命中 {}:{}", seconds / 60, seconds % 60));
+    }
+    for scene in &evidence.scenes {
+        rows.push(format!("{} · {}", scene.label, scene.text));
+    }
+    bounded_inspector_rows(rows)
+}
+
+fn inspector_info_rows(hit: &SearchHit) -> Vec<String> {
+    bounded_inspector_rows(vec![
+        format!("类型 · {}", type_badge_label(hit)),
+        format!("名称 · {}", hit.name),
+        format!("路径 · {}", hit.path),
+        format!("大小 · {}", full_search_size_text(hit.indexed_size)),
+        format!(
+            "修改时间 · {}",
+            hit.indexed_mtime_ms.map_or_else(
+                || "-".to_owned(),
+                |value| { full_search_modified_text(Some(value)) }
+            )
+        ),
+        format!("已知副本 · {}", hit.duplicates),
+    ])
+}
+
+fn inspector_related_rows(hit: &SearchHit, hits: &[SearchHit]) -> Vec<String> {
+    let mut rows = Vec::new();
+    for sample in &hit.duplicate_sample {
+        rows.push(format!("副本 · {} · {}", sample.name, sample.path));
+    }
+    let unlisted = hit
+        .duplicates
+        .saturating_sub(u16::try_from(hit.duplicate_sample.len()).unwrap_or(u16::MAX));
+    if unlisted > 0 {
+        rows.push(format!("副本 · 另有 {unlisted} 个未列出"));
+    }
+    if hit.group_token.is_some() {
+        rows.push("内容组 · 已建立重复关联".to_owned());
+    }
+    let current_folder = Path::new(&hit.path).parent();
+    for item in hits {
+        if item.object_id == hit.object_id || item.path == hit.path {
+            continue;
+        }
+        let same_folder = Path::new(&item.path).parent() == current_folder;
+        if same_folder {
+            rows.push(format!("同目录 · {} · {}", item.name, item.path));
+        }
+    }
+    if rows.is_empty() {
+        rows.push("暂无相关内容".to_owned());
+    }
+    bounded_inspector_rows(rows)
 }
 
 fn full_search_similar_root_id(
@@ -4238,6 +4413,17 @@ fn execute_action_panel_action(state_ptr: *mut ActionPanelState, action: ActionP
             return;
         }
         post_action_panel_status(state.owner, "正在查找相似…");
+        return;
+    }
+    if action == ActionPanelAction::Inspector {
+        unsafe {
+            PostMessageW(
+                state.owner,
+                Win::WM_COMMAND,
+                make_wparam(0, FULL_SEARCH_INSPECTOR_ID),
+                0,
+            );
+        }
         return;
     }
     let text = action_panel_clipboard_text(action, &hit, state.evidence.as_ref());
@@ -4596,6 +4782,179 @@ fn action_panel_position(owner: HWND, dpi: i32) -> (i32, i32, i32, i32) {
     )
 }
 
+fn register_inspector_class(module: HMODULE) -> bool {
+    INSPECTOR_CLASS_REGISTERED.with(|registered| {
+        if registered.get() {
+            return true;
+        }
+        let class_name = wide_utf16("OmniRepereInspector");
+        let class = WNDCLASSEXW {
+            cbSize: u32::try_from(std::mem::size_of::<WNDCLASSEXW>()).unwrap_or(u32::MAX),
+            style: Win::CS_HREDRAW | Win::CS_VREDRAW,
+            lpfnWndProc: Some(inspector_window_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: module,
+            hIcon: std::ptr::null_mut(),
+            hCursor: unsafe { LoadCursorW(std::ptr::null_mut(), Win::IDC_ARROW) },
+            hbrBackground: std::ptr::null_mut(),
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: class_name.as_ptr(),
+            hIconSm: std::ptr::null_mut(),
+        };
+        let success = unsafe { RegisterClassExW(&class) } != 0;
+        registered.set(success);
+        success
+    })
+}
+
+unsafe fn create_inspector_window(module: HMODULE, owner: HWND) -> HWND {
+    if !register_inspector_class(module) {
+        return std::ptr::null_mut();
+    }
+    let probe = CreateWindowExW(
+        0,
+        wide_utf16("OmniRepereInspector").as_ptr(),
+        wide_utf16("详情").as_ptr(),
+        Win::WS_POPUP,
+        0,
+        0,
+        scaled(INSPECTOR_WIDTH_DP, BASE_DPI),
+        scaled(INSPECTOR_HEIGHT_DP, BASE_DPI),
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        module,
+        std::ptr::null(),
+    );
+    let dpi = if probe.is_null() {
+        BASE_DPI
+    } else {
+        let value = GetDpiForWindow(probe) as i32;
+        DestroyWindow(probe);
+        value.max(BASE_DPI)
+    };
+    let class_name = wide_utf16("OmniRepereInspector");
+    let hwnd = CreateWindowExW(
+        0,
+        class_name.as_ptr(),
+        wide_utf16("详情").as_ptr(),
+        Win::WS_OVERLAPPEDWINDOW,
+        Win::CW_USEDEFAULT,
+        Win::CW_USEDEFAULT,
+        scaled(INSPECTOR_WIDTH_DP, dpi),
+        scaled(INSPECTOR_HEIGHT_DP, dpi),
+        owner,
+        std::ptr::null_mut(),
+        module,
+        std::ptr::null(),
+    );
+    if hwnd.is_null() {
+        return std::ptr::null_mut();
+    }
+    let font = create_font(dpi, FONT_BODY_DP, false);
+    let title_font = create_font(dpi, FONT_TITLE_DP, true);
+    let palette = Palette::resolve(AppearanceMode::System, system_prefers_dark());
+    let title = CreateWindowExW(
+        0,
+        wide_utf16("STATIC").as_ptr(),
+        wide_utf16("详情").as_ptr(),
+        Win::WS_CHILD | Win::WS_VISIBLE | SS_LEFT,
+        scaled(16, dpi),
+        scaled(14, dpi),
+        scaled(INSPECTOR_WIDTH_DP - 32, dpi),
+        scaled(30, dpi),
+        hwnd,
+        std::ptr::null_mut(),
+        module,
+        std::ptr::null(),
+    );
+    let tab = CreateWindowExW(
+        0,
+        WC_TABCONTROL,
+        wide_utf16("").as_ptr(),
+        Win::WS_CHILD | Win::WS_VISIBLE | Win::WS_TABSTOP,
+        scaled(16, dpi),
+        scaled(54, dpi),
+        scaled(INSPECTOR_WIDTH_DP - 32, dpi),
+        scaled(34, dpi),
+        hwnd,
+        INSPECTOR_TAB_ID as *mut _,
+        module,
+        std::ptr::null(),
+    );
+    let preview = CreateWindowExW(
+        Win::WS_EX_CLIENTEDGE,
+        wide_utf16("EDIT").as_ptr(),
+        wide_utf16("").as_ptr(),
+        Win::WS_CHILD
+            | Win::WS_VISIBLE
+            | Win::WS_TABSTOP
+            | Win::WS_VSCROLL
+            | Win::ES_MULTILINE as u32
+            | Win::ES_READONLY as u32
+            | Win::ES_AUTOVSCROLL as u32,
+        scaled(16, dpi),
+        scaled(96, dpi),
+        scaled(INSPECTOR_WIDTH_DP - 32, dpi),
+        scaled(INSPECTOR_HEIGHT_DP - 130, dpi),
+        hwnd,
+        INSPECTOR_PREVIEW_ID as *mut _,
+        module,
+        std::ptr::null(),
+    );
+    let list = CreateWindowExW(
+        Win::WS_EX_CLIENTEDGE,
+        wide_utf16("LISTBOX").as_ptr(),
+        wide_utf16("").as_ptr(),
+        Win::WS_CHILD | Win::WS_TABSTOP | Win::WS_VSCROLL | LBS_NOINTEGRALHEIGHT as u32,
+        scaled(16, dpi),
+        scaled(96, dpi),
+        scaled(INSPECTOR_WIDTH_DP - 32, dpi),
+        scaled(INSPECTOR_HEIGHT_DP - 130, dpi),
+        hwnd,
+        INSPECTOR_LIST_ID as *mut _,
+        module,
+        std::ptr::null(),
+    );
+    if title.is_null() || tab.is_null() || preview.is_null() || list.is_null() {
+        DeleteObject(font);
+        DeleteObject(title_font);
+        DestroyWindow(hwnd);
+        return std::ptr::null_mut();
+    }
+    Win::SendMessageW(title, Win::WM_SETFONT, title_font as WPARAM, 1);
+    Win::SendMessageW(tab, Win::WM_SETFONT, font as WPARAM, 1);
+    Win::SendMessageW(preview, Win::WM_SETFONT, font as WPARAM, 1);
+    Win::SendMessageW(list, Win::WM_SETFONT, font as WPARAM, 1);
+    for (index, tab_kind) in InspectorTab::ALL.iter().enumerate() {
+        insert_full_search_tab(tab, index, tab_kind.label());
+    }
+    Win::SendMessageW(tab, TCM_SETCURSEL, 0, 0);
+    let state = Box::new(InspectorState {
+        hwnd,
+        tab,
+        preview,
+        list,
+        font,
+        title_font,
+        background: CreateSolidBrush(palette.background),
+        active_tab: InspectorTab::Preview,
+        hit: None,
+        evidence: None,
+    });
+    let state_ptr = Box::into_raw(state);
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+    apply_rounded_corners(
+        hwnd,
+        scaled(INSPECTOR_WIDTH_DP, dpi),
+        scaled(INSPECTOR_HEIGHT_DP, dpi),
+        dpi,
+    );
+    layout_inspector(state_ptr);
+    show_inspector_tab(state_ptr, InspectorTab::Preview);
+    hwnd
+}
+
 unsafe fn show_action_panel(state: &mut FullSearchState) {
     let Some(hit) = state.hits.get(state.selected).cloned() else {
         return;
@@ -4634,6 +4993,280 @@ unsafe fn show_action_panel(state: &mut FullSearchState) {
     ShowWindow(state.action_panel, SW_SHOW);
     SetForegroundWindow(state.action_panel);
     SetFocus((*panel_ptr).edit);
+}
+
+unsafe fn refresh_inspector(
+    state_ptr: *mut InspectorState,
+    hit: SearchHit,
+    evidence: Option<MatchEvidence>,
+) {
+    let state = unsafe { &mut *state_ptr };
+    state.hit = Some(hit);
+    state.evidence = evidence;
+    let title = state
+        .hit
+        .as_ref()
+        .map(|hit| middle_ellipsis(&hit.name, 64))
+        .unwrap_or_else(|| "无选中结果".to_owned());
+    let text = wide_utf16(&format!("详情 · {title}"));
+    Win::SetWindowTextW(state.hwnd, text.as_ptr());
+    show_inspector_tab(state_ptr, state.active_tab);
+}
+
+unsafe fn show_inspector_tab(state_ptr: *mut InspectorState, tab: InspectorTab) {
+    let state = unsafe { &mut *state_ptr };
+    state.active_tab = tab;
+    Win::SendMessageW(state.tab, TCM_SETCURSEL, tab.index(), 0);
+    let rows = match tab {
+        InspectorTab::Preview => Vec::new(),
+        InspectorTab::Matches => inspector_match_rows(state.evidence.as_ref()),
+        InspectorTab::Info => state
+            .hit
+            .as_ref()
+            .map(inspector_info_rows)
+            .unwrap_or_else(|| vec!["暂无选中结果".to_owned()]),
+        InspectorTab::Related => state
+            .hit
+            .as_ref()
+            .map(|hit| inspector_related_rows(hit, &[]))
+            .unwrap_or_else(|| vec!["暂无选中结果".to_owned()]),
+    };
+    if tab == InspectorTab::Preview {
+        let text = state
+            .hit
+            .as_ref()
+            .map(|hit| bounded_inspector_text(inspector_preview_text(hit, state.evidence.as_ref())))
+            .unwrap_or_else(|| "暂无选中结果".to_owned());
+        let text = wide_utf16(&text);
+        Win::SetWindowTextW(state.preview, text.as_ptr());
+    } else {
+        Win::SendMessageW(state.list, LB_RESETCONTENT, 0, 0);
+        for row in rows {
+            let text = wide_utf16(&row);
+            Win::SendMessageW(state.list, LB_ADDSTRING, 0, text.as_ptr() as LPARAM);
+        }
+    }
+    ShowWindow(
+        state.preview,
+        if tab == InspectorTab::Preview {
+            SW_SHOW
+        } else {
+            SW_HIDE
+        },
+    );
+    ShowWindow(
+        state.list,
+        if tab == InspectorTab::Preview {
+            SW_HIDE
+        } else {
+            SW_SHOW
+        },
+    );
+}
+
+unsafe fn inspector_position(owner: HWND, dpi: i32) -> (i32, i32, i32, i32) {
+    let mut owner_rect = RECT::default();
+    unsafe { Win::GetWindowRect(owner, &mut owner_rect) };
+    let width = scaled(INSPECTOR_WIDTH_DP, dpi);
+    let height = scaled(INSPECTOR_HEIGHT_DP, dpi);
+    let gap = scaled(8, dpi);
+    let monitor = unsafe { MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: u32::try_from(std::mem::size_of::<MONITORINFO>()).unwrap_or(u32::MAX),
+        rcMonitor: RECT::default(),
+        rcWork: RECT::default(),
+        dwFlags: 0,
+    };
+    if unsafe { GetMonitorInfoW(monitor, &mut info) } != 0 {
+        let right_position = owner_rect
+            .right
+            .checked_add(gap)
+            .unwrap_or(info.rcWork.right);
+        let left = if right_position
+            .checked_add(width)
+            .is_some_and(|right| right <= info.rcWork.right)
+        {
+            right_position
+        } else {
+            owner_rect
+                .left
+                .saturating_sub(width + gap)
+                .max(info.rcWork.left)
+        };
+        let top = owner_rect
+            .top
+            .clamp(info.rcWork.top, info.rcWork.bottom.saturating_sub(height));
+        return (left, top, width, height);
+    }
+    (
+        owner_rect.right.saturating_add(gap),
+        owner_rect.top,
+        width,
+        height,
+    )
+}
+
+unsafe fn show_inspector(state: &mut FullSearchState) {
+    let Some(hit) = state.hits.get(state.selected).cloned() else {
+        set_full_search_status(state, "请先选择搜索结果");
+        return;
+    };
+    let evidence = state.evidence.get(state.selected).cloned().flatten();
+    if state.inspector.is_null() {
+        let module = GetModuleHandleW(std::ptr::null());
+        state.inspector = create_inspector_window(module, state.hwnd);
+    }
+    if state.inspector.is_null() {
+        set_full_search_status(state, "无法创建详情窗口");
+        return;
+    }
+    let inspector_ptr = GetWindowLongPtrW(state.inspector, GWLP_USERDATA) as *mut InspectorState;
+    if inspector_ptr.is_null() {
+        set_full_search_status(state, "详情窗口状态不可用");
+        return;
+    }
+    refresh_inspector(inspector_ptr, hit, evidence);
+    let dpi = GetDpiForWindow(state.inspector) as i32;
+    let (left, top, width, height) = inspector_position(state.hwnd, dpi);
+    SetWindowPos(
+        state.inspector,
+        std::ptr::null_mut(),
+        left,
+        top,
+        width,
+        height,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    ShowWindow(state.inspector, SW_SHOW);
+    SetForegroundWindow(state.inspector);
+}
+
+unsafe fn layout_inspector(state_ptr: *mut InspectorState) {
+    let state = unsafe { &mut *state_ptr };
+    let dpi = GetDpiForWindow(state.hwnd) as i32;
+    let margin = scaled(16, dpi);
+    let mut client = RECT::default();
+    GetClientRect(state.hwnd, &mut client);
+    SetWindowPos(
+        state.tab,
+        std::ptr::null_mut(),
+        margin,
+        scaled(54, dpi),
+        client.right - margin * 2,
+        scaled(34, dpi),
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    let content_top = scaled(96, dpi);
+    let content_height = client.bottom - content_top - margin;
+    SetWindowPos(
+        state.preview,
+        std::ptr::null_mut(),
+        margin,
+        content_top,
+        client.right - margin * 2,
+        content_height,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    SetWindowPos(
+        state.list,
+        std::ptr::null_mut(),
+        margin,
+        content_top,
+        client.right - margin * 2,
+        content_height,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+}
+
+unsafe extern "system" fn inspector_window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut InspectorState;
+    if state_ptr.is_null() {
+        return DefWindowProcW(hwnd, message, wparam, lparam);
+    }
+    let state = unsafe { &mut *state_ptr };
+    match message {
+        Win::WM_ERASEBKGND => {
+            let hdc = wparam as HDC;
+            if !hdc.is_null() {
+                let mut rect = RECT::default();
+                GetClientRect(hwnd, &mut rect);
+                FillRect(hdc, &rect, state.background);
+            }
+            1
+        }
+        Win::WM_SIZE => {
+            layout_inspector(state_ptr);
+            0
+        }
+        WM_DPICHANGED => {
+            if lparam != 0 {
+                let suggested = lparam as *const RECT;
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    (*suggested).left,
+                    (*suggested).top,
+                    (*suggested).right - (*suggested).left,
+                    (*suggested).bottom - (*suggested).top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            let dpi = GetDpiForWindow(hwnd).max(BASE_DPI as u32) as i32;
+            DeleteObject(state.font);
+            DeleteObject(state.title_font);
+            state.font = create_font(dpi, FONT_BODY_DP, false);
+            state.title_font = create_font(dpi, FONT_TITLE_DP, true);
+            for control in [state.tab, state.preview, state.list] {
+                Win::SendMessageW(control, Win::WM_SETFONT, state.font as WPARAM, 1);
+            }
+            Win::SendMessageW(state.tab, Win::WM_SETFONT, state.title_font as WPARAM, 1);
+            layout_inspector(state_ptr);
+            0
+        }
+        Win::WM_GETMINMAXINFO => {
+            let info = lparam as *mut Win::MINMAXINFO;
+            if !info.is_null() {
+                let dpi = GetDpiForWindow(hwnd) as i32;
+                (*info).ptMinTrackSize.x = scaled(INSPECTOR_WIDTH_DP, dpi);
+                (*info).ptMinTrackSize.y = scaled(INSPECTOR_HEIGHT_DP, dpi);
+            }
+            0
+        }
+        Win::WM_NOTIFY => {
+            let notify = lparam as *const windows_sys::Win32::UI::Controls::NMHDR;
+            if !notify.is_null() {
+                let notify_from = unsafe { (*notify).hwndFrom };
+                let code = unsafe { (*notify).code };
+                if notify_from == state.tab && code == TCN_SELCHANGE {
+                    let selected = Win::SendMessageW(state.tab, TCM_GETCURSEL, 0, 0);
+                    if selected >= 0
+                        && let Some(tab) = InspectorTab::ALL.get(selected as usize).copied()
+                    {
+                        show_inspector_tab(state_ptr, tab);
+                    }
+                    return 0;
+                }
+            }
+            DefWindowProcW(hwnd, message, wparam, lparam)
+        }
+        Win::WM_CLOSE => {
+            ShowWindow(hwnd, SW_HIDE);
+            0
+        }
+        Win::WM_DESTROY => {
+            DeleteObject(state.font);
+            DeleteObject(state.title_font);
+            DeleteObject(state.background);
+            drop(Box::from_raw(state_ptr));
+            0
+        }
+        _ => DefWindowProcW(hwnd, message, wparam, lparam),
+    }
 }
 
 unsafe fn layout_action_panel(state_ptr: *mut ActionPanelState) {
@@ -5007,6 +5640,15 @@ fn full_search_selected_object_index(hits: &[SearchHit], selected_object_id: Opt
 fn select_full_search_object(state: &mut FullSearchState, selected: usize) {
     state.selected = selected.min(state.hits.len().saturating_sub(1));
     state.selected_object_id = state.hits.get(state.selected).map(|hit| hit.object_id);
+    if !state.inspector.is_null() && unsafe { IsWindowVisible(state.inspector) } != 0 {
+        let hit = state.hits.get(state.selected).cloned();
+        let evidence = state.evidence.get(state.selected).cloned().flatten();
+        let inspector_ptr =
+            unsafe { GetWindowLongPtrW(state.inspector, GWLP_USERDATA) } as *mut InspectorState;
+        if let (Some(hit), false) = (hit, inspector_ptr.is_null()) {
+            unsafe { refresh_inspector(inspector_ptr, hit, evidence) };
+        }
+    }
 }
 
 unsafe fn update_full_search_pin_button(state: &FullSearchState) {
@@ -5844,6 +6486,10 @@ unsafe extern "system" fn full_search_window_proc(
                 DestroyWindow(state.action_panel);
                 state.action_panel = std::ptr::null_mut();
             }
+            if !state.inspector.is_null() {
+                DestroyWindow(state.inspector);
+                state.inspector = std::ptr::null_mut();
+            }
             DeleteObject(state.font);
             DeleteObject(state.field_brush);
             ImageList_Destroy(state.gallery_images);
@@ -6291,6 +6937,10 @@ fn handle_full_search_command(
         }
         11 => {
             unsafe { show_action_panel(state) };
+            0
+        }
+        value if value == FULL_SEARCH_INSPECTOR_ID => {
+            unsafe { show_inspector(state) };
             0
         }
         12 => {
@@ -7190,6 +7840,9 @@ fn submit_full_search(state: &mut FullSearchState) {
     if !state.action_panel.is_null() {
         unsafe { ShowWindow(state.action_panel, SW_HIDE) };
     }
+    if !state.inspector.is_null() {
+        unsafe { ShowWindow(state.inspector, SW_HIDE) };
+    }
     unsafe { rebuild_full_search_tabs(state) };
     let Some(filters) = full_search_filters(
         state.kind_filter,
@@ -7237,6 +7890,9 @@ fn clear_full_search_results(state: &mut FullSearchState) {
     state.relevance_order.clear();
     if !state.action_panel.is_null() {
         unsafe { ShowWindow(state.action_panel, SW_HIDE) };
+    }
+    if !state.inspector.is_null() {
+        unsafe { ShowWindow(state.inspector, SW_HIDE) };
     }
     unsafe {
         Win::SendMessageW(state.list, LB_RESETCONTENT, 0, 0);
@@ -16301,6 +16957,7 @@ mod tests {
                 ActionPanelAction::CopyPath,
                 ActionPanelAction::CopyName,
                 ActionPanelAction::FindSimilar,
+                ActionPanelAction::Inspector,
             ]
         );
         assert!(available_action_panel_actions(None, None, Some(2)).is_empty());
@@ -16993,5 +17650,112 @@ mod tests {
             selected_smart_collection_id(&collections, Some(usize::MAX)),
             None
         );
+    }
+
+    #[test]
+    fn inspector_tabs_cover_four_required_sections_in_order() {
+        assert_eq!(InspectorTab::ALL.len(), 4);
+        assert_eq!(
+            InspectorTab::ALL
+                .iter()
+                .map(|tab| tab.label())
+                .collect::<Vec<_>>(),
+            vec!["预览", "匹配", "信息", "相关"]
+        );
+        assert_eq!(InspectorTab::Related.index(), 3);
+    }
+
+    #[test]
+    fn inspector_preview_and_match_rows_are_bounded_and_localized() {
+        let mut hit = SearchHit {
+            name: "报告.pdf".to_owned(),
+            path: "W:\\docs\\报告.pdf".to_owned(),
+            score: 7.25,
+            ..SearchHit::default()
+        };
+        let evidence = MatchEvidence {
+            kind: "body".to_owned(),
+            snippet: "季度目标".to_owned(),
+            extra_matches: 2,
+            page_no: Some(4),
+            ..MatchEvidence::default()
+        };
+        let preview = inspector_preview_text(&hit, Some(&evidence));
+        assert!(preview.contains("名称：报告.pdf"));
+        assert!(preview.contains("正文：季度目标"));
+        let rows = inspector_match_rows(Some(&evidence));
+        assert_eq!(rows[0], "正文 · 季度目标");
+        assert!(rows.contains(&"另有 2 处匹配".to_owned()));
+        assert!(rows.contains(&"第 4 页".to_owned()));
+        assert_eq!(inspector_match_rows(None), vec!["暂无匹配证据".to_owned()]);
+        hit.name = "x".repeat(INSPECTOR_TEXT_MAX_CHARS);
+        assert_eq!(
+            bounded_inspector_text(inspector_preview_text(&hit, None))
+                .chars()
+                .count(),
+            INSPECTOR_TEXT_MAX_CHARS
+        );
+    }
+
+    #[test]
+    fn inspector_info_rows_do_not_expose_ranking_score() {
+        let hit = SearchHit {
+            kind: "file".to_owned(),
+            name: "secret.txt".to_owned(),
+            path: "W:\\secret.txt".to_owned(),
+            score: 123.456,
+            indexed_size: Some(1024),
+            indexed_mtime_ms: Some(1_700_000_000_000),
+            ..SearchHit::default()
+        };
+        let text = inspector_info_rows(&hit).join("\n");
+        assert!(text.contains("secret.txt"));
+        assert!(text.contains("1.00 KB"));
+        assert!(!text.contains("123.456"));
+    }
+
+    #[test]
+    fn inspector_related_rows_cover_duplicates_group_and_overflow() {
+        let hit = SearchHit {
+            object_id: 1,
+            duplicates: 3,
+            group_token: Some([7; 32]),
+            duplicate_sample: vec![ps_ipc::GroupSample {
+                object_id: 2,
+                name: "copy.jpg".to_owned(),
+                path: "W:\\a\\copy.jpg".to_owned(),
+            }],
+            ..SearchHit::default()
+        };
+        let rows = inspector_related_rows(&hit, &[]);
+        assert!(rows.contains(&"副本 · copy.jpg · W:\\a\\copy.jpg".to_owned()));
+        assert!(rows.contains(&"副本 · 另有 2 个未列出".to_owned()));
+        assert!(rows.contains(&"内容组 · 已建立重复关联".to_owned()));
+    }
+
+    #[test]
+    fn inspector_related_rows_are_bounded() {
+        let mut hit = SearchHit::default();
+        for index in 0..INSPECTOR_ROW_MAX + 4 {
+            hit.duplicate_sample.push(ps_ipc::GroupSample {
+                object_id: u64::try_from(index).unwrap_or(u64::MAX),
+                name: format!("file-{index}.jpg"),
+                path: format!("W:\\media\\file-{index}.jpg"),
+            });
+        }
+        assert_eq!(inspector_related_rows(&hit, &[]).len(), INSPECTOR_ROW_MAX);
+        assert_eq!(
+            bounded_inspector_rows(vec!["x".repeat(1024); INSPECTOR_ROW_MAX + 1]).len(),
+            INSPECTOR_ROW_MAX
+        );
+    }
+
+    #[test]
+    fn action_panel_includes_inspector_action_for_selected_result() {
+        let hit = SearchHit::default();
+        let actions = available_action_panel_actions(Some(&hit), None, None);
+        assert_eq!(actions.len(), 7);
+        assert!(actions.contains(&ActionPanelAction::Inspector));
+        assert!(available_action_panel_actions(None, None, None).is_empty());
     }
 }
