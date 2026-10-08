@@ -125,6 +125,8 @@ const MENU_OPEN: usize = 1001;
 const MENU_REVEAL: usize = 1002;
 const MENU_NATIVE: usize = 1003;
 const MENU_TERMINAL: usize = 1004;
+const MENU_SAVE_SEARCH: usize = 1005;
+const MENU_LOAD_SEARCH_FIRST: usize = 1100;
 const SETTINGS_ROOTS_LIST: i32 = 200;
 const SETTINGS_EXCLUDES_LIST: i32 = 201;
 const SETTINGS_ROOT_EDIT: i32 = 202;
@@ -140,6 +142,8 @@ const SETTINGS_EXCLUDE_REMOVE: i32 = 211;
 const VK_2: u16 = 0x32;
 const VK_T: u16 = 0x54;
 const VK_W: u16 = 0x57;
+const VK_S: u16 = 0x53;
+const VK_L: u16 = 0x4C;
 const SETTINGS_HOTKEY_CAPTURE: i32 = 213;
 const SETTINGS_HOTKEY_RESET: i32 = 214;
 const SETTINGS_DUPLICATE_COMBO: i32 = 215;
@@ -198,6 +202,9 @@ const FULL_SEARCH_QUERY_MAX_CHARS: usize = 4096;
 const FULL_SEARCH_ROW_TEXT_MAX_CHARS: usize = 512;
 const FULL_SEARCH_MAX_SESSIONS: usize = 8;
 const FULL_SEARCH_TAB_LABEL_MAX_CHARS: usize = 32;
+const FULL_SEARCH_SAVED_MAX: usize = 16;
+const FULL_SEARCH_SAVED_NAME_MAX_CHARS: usize = 64;
+const FULL_SEARCH_SAVED_FILE_MAX_BYTES: u64 = 128 * 1024;
 const FULL_SEARCH_KIND_LABELS: [&str; 6] = ["全部类型", "文件", "笔记", "书签", "集合", "日程"];
 const FULL_SEARCH_KIND_VALUES: [Option<&str>; 6] = [
     None,
@@ -1043,6 +1050,7 @@ struct AppState {
     default_open: DefaultOpenAction,
     hover_started: Option<Instant>,
     gui_settings_path: PathBuf,
+    full_search_saves_path: PathBuf,
     height_animation: Option<HeightAnimation>,
 }
 
@@ -1070,6 +1078,8 @@ struct FullSearchState {
     relevance_order: Vec<usize>,
     sessions: Vec<FullSearchSession>,
     active_session: usize,
+    saved_searches: Vec<SavedSearch>,
+    saved_searches_path: PathBuf,
 }
 
 #[derive(Clone)]
@@ -1087,12 +1097,37 @@ struct FullSearchSession {
     relevance_order: Vec<usize>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SavedSearch {
+    name: String,
+    query: String,
+    kind_filter: String,
+    sort: FullSearchSort,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FullSearchSort {
     Relevance,
     Modified,
     Name,
     Size,
+}
+
+impl FullSearchSort {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Relevance => "relevance",
+            Self::Modified => "modified",
+            Self::Name => "name",
+            Self::Size => "size",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|item| item.key() == value)
+    }
+
+    const ALL: [Self; 4] = [Self::Relevance, Self::Modified, Self::Name, Self::Size];
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1205,6 +1240,7 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
     let config = Config::load(config_path.as_deref()).unwrap_or_default();
     let endpoint = config.ipc.endpoint_name.clone();
     let gui_settings_path_value = gui_settings_path(&config.data.data_dir);
+    let full_search_saves_path_value = full_search_saves_path(&config.data.data_dir);
     let settings = load_gui_settings(&gui_settings_path_value);
     let (job_tx, job_rx) = sync_channel::<WorkerJob>(8);
     let module: HMODULE = unsafe { GetModuleHandleW(std::ptr::null()) };
@@ -1214,6 +1250,7 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
             job_tx.clone(),
             settings,
             gui_settings_path_value.clone(),
+            full_search_saves_path_value.clone(),
         )
     };
     if hwnd.is_null() {
@@ -1591,6 +1628,139 @@ fn save_gui_settings(path: &Path, settings: GuiSettings) -> Result<(), &'static 
     Ok(())
 }
 
+fn full_search_saves_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("full-search-saves.toml")
+}
+
+fn full_search_kind_key(filter: Option<&str>) -> String {
+    filter.unwrap_or("all").to_owned()
+}
+
+fn full_search_kind_from_key(value: &str) -> Option<&'static str> {
+    FULL_SEARCH_KIND_VALUES
+        .iter()
+        .find(|item| item.map(|kind| kind) == Some(value))
+        .copied()
+        .flatten()
+}
+
+fn bounded_saved_search_text(value: String, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        value
+    } else {
+        value.chars().take(max_chars).collect()
+    }
+}
+
+fn saved_search_name_from_query(query: &str) -> String {
+    let name = bounded_saved_search_text(query.trim().to_owned(), FULL_SEARCH_SAVED_NAME_MAX_CHARS);
+    if name.is_empty() {
+        "未命名搜索".to_owned()
+    } else {
+        name
+    }
+}
+
+fn parse_saved_searches(raw: &str) -> Vec<SavedSearch> {
+    toml::from_str::<toml::Table>(raw)
+        .ok()
+        .and_then(|table| {
+            table
+                .get("saved_searches")
+                .and_then(toml::Value::as_array)
+                .cloned()
+        })
+        .map(|items| {
+            items
+                .into_iter()
+                .filter_map(|item| {
+                    let item = item.as_table()?;
+                    let name = item.get("name").and_then(toml::Value::as_str)?;
+                    let query = item.get("query").and_then(toml::Value::as_str)?;
+                    if name.trim().is_empty() || query.trim().is_empty() {
+                        return None;
+                    }
+                    let kind_filter = item
+                        .get("kind_filter")
+                        .and_then(toml::Value::as_str)
+                        .map(full_search_kind_key_from_string)
+                        .unwrap_or_else(|| "all".to_owned());
+                    let sort = item
+                        .get("sort")
+                        .and_then(toml::Value::as_str)
+                        .and_then(FullSearchSort::parse)
+                        .unwrap_or(FullSearchSort::Relevance);
+                    Some(SavedSearch {
+                        name: bounded_saved_search_text(
+                            name.trim().to_owned(),
+                            FULL_SEARCH_SAVED_NAME_MAX_CHARS,
+                        ),
+                        query: bounded_saved_search_text(
+                            query.to_owned(),
+                            FULL_SEARCH_QUERY_MAX_CHARS,
+                        ),
+                        kind_filter: kind_filter.to_owned(),
+                        sort,
+                    })
+                })
+                .take(FULL_SEARCH_SAVED_MAX)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn load_saved_searches(path: &Path) -> Vec<SavedSearch> {
+    std::fs::metadata(path)
+        .ok()
+        .filter(|metadata| metadata.len() <= FULL_SEARCH_SAVED_FILE_MAX_BYTES)
+        .and_then(|_| std::fs::read_to_string(path).ok())
+        .map(|raw| parse_saved_searches(&raw))
+        .unwrap_or_default()
+}
+
+fn save_saved_searches(path: &Path, saved: &[SavedSearch]) -> Result<(), &'static str> {
+    if saved.len() > FULL_SEARCH_SAVED_MAX {
+        return Err("保存搜索数量超过上限");
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|_| "无法创建保存搜索目录")?;
+    }
+    let items = saved
+        .iter()
+        .map(|item| {
+            let mut table = toml::Table::new();
+            table.insert("name".to_owned(), toml::Value::String(item.name.clone()));
+            table.insert("query".to_owned(), toml::Value::String(item.query.clone()));
+            table.insert(
+                "kind_filter".to_owned(),
+                toml::Value::String(full_search_kind_key_from_string(&item.kind_filter)),
+            );
+            table.insert(
+                "sort".to_owned(),
+                toml::Value::String(item.sort.key().to_owned()),
+            );
+            toml::Value::Table(table)
+        })
+        .collect::<Vec<_>>();
+    let mut root = toml::Table::new();
+    root.insert("saved_searches".to_owned(), toml::Value::Array(items));
+    let raw = toml::to_string(&root).map_err(|_| "无法序列化保存搜索")?;
+    let temporary = path.with_extension("toml.tmp");
+    {
+        let mut file = std::fs::File::create(&temporary).map_err(|_| "无法写入保存搜索")?;
+        file.write_all(raw.as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|_| "无法写入保存搜索")?;
+    }
+    std::fs::rename(&temporary, path).map_err(|_| "无法提交保存搜索")
+}
+
+fn full_search_kind_key_from_string(value: &str) -> String {
+    full_search_kind_from_key(value)
+        .map(str::to_owned)
+        .unwrap_or_else(|| "all".to_owned())
+}
+
 fn duplicate_hover_index(value: u32) -> usize {
     DUPLICATE_HOVER_OPTIONS_MS
         .iter()
@@ -1603,6 +1773,7 @@ unsafe fn create_main_window(
     tx: SyncSender<WorkerJob>,
     settings: GuiSettings,
     gui_settings_path: PathBuf,
+    full_search_saves_path: PathBuf,
 ) -> HWND {
     let class_name = wide(WINDOW_CLASS);
     let class = WNDCLASSEXW {
@@ -1678,6 +1849,7 @@ unsafe fn create_main_window(
         terminal: settings.terminal,
         hover_started: None,
         gui_settings_path,
+        full_search_saves_path,
         height_animation: None,
     });
     let state_ptr = Box::into_raw(state);
@@ -1760,7 +1932,11 @@ fn register_full_search_class(module: HMODULE) -> bool {
     })
 }
 
-unsafe fn create_full_search_window(module: HMODULE, tx: SyncSender<WorkerJob>) -> HWND {
+unsafe fn create_full_search_window(
+    module: HMODULE,
+    tx: SyncSender<WorkerJob>,
+    saved_searches_path: PathBuf,
+) -> HWND {
     if !register_full_search_class(module) {
         return std::ptr::null_mut();
     }
@@ -1940,7 +2116,10 @@ unsafe fn create_full_search_window(module: HMODULE, tx: SyncSender<WorkerJob>) 
         relevance_order: Vec::new(),
         sessions: Vec::new(),
         active_session: 0,
+        saved_searches: Vec::new(),
+        saved_searches_path,
     });
+    state.saved_searches = load_saved_searches(&state.saved_searches_path);
     state.sessions.push(full_search_session_from_state(&state));
     insert_full_search_tab(state.tab, 0, "新搜索");
     let state_ptr = Box::into_raw(state);
@@ -2210,6 +2389,14 @@ unsafe extern "system" fn full_search_edit_window_proc(
             }
             VK_W if (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 => {
                 PostMessageW(parent, Win::WM_COMMAND, make_wparam(0, 8), 0);
+                return 0;
+            }
+            VK_S if (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 => {
+                PostMessageW(parent, Win::WM_COMMAND, make_wparam(0, 9), 0);
+                return 0;
+            }
+            VK_L if (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 => {
+                PostMessageW(parent, Win::WM_COMMAND, make_wparam(0, 10), 0);
                 return 0;
             }
             _ => {}
@@ -2522,6 +2709,14 @@ fn handle_full_search_command(
             unsafe { close_full_search_session(state) };
             0
         }
+        9 => {
+            save_current_full_search(state);
+            0
+        }
+        10 => {
+            unsafe { show_full_search_saved_menu(state) };
+            0
+        }
         _ => 0,
     }
 }
@@ -2722,6 +2917,133 @@ unsafe fn show_full_search_action_menu(state: &mut FullSearchState) {
     }
 }
 
+fn save_current_full_search(state: &mut FullSearchState) {
+    if state.query.trim().is_empty() {
+        set_full_search_status(state, "没有可保存的搜索条件");
+        return;
+    }
+    let name = saved_search_name_from_query(&state.query);
+    let saved = SavedSearch {
+        name: name.clone(),
+        query: state.query.clone(),
+        kind_filter: full_search_kind_key(state.kind_filter),
+        sort: state.sort,
+    };
+    state.saved_searches.retain(|item| item.name != name);
+    if state.saved_searches.len() >= FULL_SEARCH_SAVED_MAX {
+        set_full_search_status(
+            state,
+            &format!("最多保留 {FULL_SEARCH_SAVED_MAX} 个保存搜索"),
+        );
+        return;
+    }
+    state.saved_searches.push(saved);
+    match save_saved_searches(&state.saved_searches_path, &state.saved_searches) {
+        Ok(()) => set_full_search_status(state, &format!("已保存搜索：{name}")),
+        Err(message) => {
+            state.saved_searches.pop();
+            set_full_search_status(state, message);
+        }
+    }
+}
+
+unsafe fn load_saved_full_search(state: &mut FullSearchState, index: usize) {
+    let Some(saved) = state.saved_searches.get(index).cloned() else {
+        return;
+    };
+    if state.sessions.len() >= FULL_SEARCH_MAX_SESSIONS {
+        set_full_search_status(
+            state,
+            &format!("最多保留 {FULL_SEARCH_MAX_SESSIONS} 个搜索会话"),
+        );
+        return;
+    }
+    let current = full_search_session_from_state(state);
+    if let Some(session) = state.sessions.get_mut(state.active_session) {
+        *session = current;
+    }
+    state.sessions.push(empty_full_search_session());
+    state.active_session = state.sessions.len() - 1;
+    state.query = saved.query.clone();
+    state.submitted_query.clear();
+    state.generation = 0;
+    state.active_generation = 0;
+    state.hits.clear();
+    state.evidence.clear();
+    state.relevance_order.clear();
+    state.selected = 0;
+    state.status_text.clear();
+    state.kind_filter = full_search_kind_from_key(&saved.kind_filter);
+    state.sort = saved.sort;
+    let text = wide_utf16(&state.query);
+    Win::SetWindowTextW(state.edit, text.as_ptr());
+    Win::KillTimer(state.hwnd, FULL_SEARCH_TIMER);
+    state.selected = 0;
+    Win::SendMessageW(
+        state.kind_combo,
+        Win::CB_SETCURSEL,
+        full_search_kind_filter_index(state.kind_filter),
+        0,
+    );
+    Win::SendMessageW(
+        state.sort_combo,
+        Win::CB_SETCURSEL,
+        full_search_sort_index(state.sort),
+        0,
+    );
+    submit_full_search(state);
+}
+
+unsafe fn show_full_search_saved_menu(state: &mut FullSearchState) {
+    let menu = Win::CreatePopupMenu();
+    if menu.is_null() {
+        return;
+    }
+    unsafe {
+        Win::AppendMenuW(
+            menu,
+            Win::MF_STRING,
+            MENU_SAVE_SEARCH,
+            wide_utf16("保存当前搜索").as_ptr(),
+        );
+        if state.saved_searches.is_empty() {
+            Win::AppendMenuW(menu, Win::MF_GRAYED, 0, wide_utf16("暂无保存搜索").as_ptr());
+        } else {
+            Win::AppendMenuW(menu, Win::MF_SEPARATOR, 0, std::ptr::null());
+            for (index, saved) in state.saved_searches.iter().enumerate() {
+                Win::AppendMenuW(
+                    menu,
+                    Win::MF_STRING,
+                    MENU_LOAD_SEARCH_FIRST + index,
+                    wide_utf16(&saved.name).as_ptr(),
+                );
+            }
+        }
+    }
+    let mut cursor = POINT { x: 0, y: 0 };
+    unsafe { Win::GetCursorPos(&mut cursor) };
+    unsafe { Win::SetForegroundWindow(state.hwnd) };
+    let command = unsafe {
+        Win::TrackPopupMenuEx(
+            menu,
+            Win::TPM_RETURNCMD | Win::TPM_RIGHTBUTTON,
+            cursor.x,
+            cursor.y,
+            state.hwnd,
+            std::ptr::null(),
+        )
+    };
+    unsafe { Win::DestroyMenu(menu) };
+    if command as usize == MENU_SAVE_SEARCH {
+        save_current_full_search(state);
+    } else if command >= MENU_LOAD_SEARCH_FIRST as i32
+        && command < (MENU_LOAD_SEARCH_FIRST + FULL_SEARCH_SAVED_MAX) as i32
+    {
+        let index = (command - MENU_LOAD_SEARCH_FIRST as i32) as usize;
+        unsafe { load_saved_full_search(state, index) };
+    }
+}
+
 fn submit_full_search(state: &mut FullSearchState) {
     if state.query.is_empty() {
         clear_full_search_results(state);
@@ -2858,7 +3180,13 @@ fn full_search_row_label(hit: &SearchHit, evidence: Option<&MatchEvidence>) -> S
 unsafe fn show_full_search(state: &mut AppState) {
     if state.full_search.is_null() {
         let module = unsafe { GetModuleHandleW(std::ptr::null()) };
-        state.full_search = unsafe { create_full_search_window(module, state.tx.clone()) };
+        state.full_search = unsafe {
+            create_full_search_window(
+                module,
+                state.tx.clone(),
+                state.full_search_saves_path.clone(),
+            )
+        };
     }
     if state.full_search.is_null() {
         state.state.status = "Full Search 窗口创建失败".to_owned();
@@ -8748,6 +9076,107 @@ mod tests {
         );
         let over_limit = format!("{maximum}中文");
         assert_eq!(bounded_full_search_query(over_limit), maximum);
+    }
+
+    #[test]
+    fn saved_searches_round_trip_to_repo_tmp() {
+        let run_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = PathBuf::from("_tmp/tests/ps-gui-native")
+            .join(format!("saved-search-{run_id}"))
+            .join("full-search-saves.toml");
+        let saved = vec![
+            SavedSearch {
+                name: "报告".to_owned(),
+                query: "name contains report".to_owned(),
+                kind_filter: "file".to_owned(),
+                sort: FullSearchSort::Modified,
+            },
+            SavedSearch {
+                name: "全部".to_owned(),
+                query: "机器人".to_owned(),
+                kind_filter: "all".to_owned(),
+                sort: FullSearchSort::Size,
+            },
+        ];
+        save_saved_searches(&path, &saved).unwrap();
+        assert_eq!(load_saved_searches(&path), saved);
+    }
+
+    #[test]
+    fn saved_searches_parse_rejects_invalid_and_enforces_bounds() {
+        assert!(parse_saved_searches("").is_empty());
+        assert!(parse_saved_searches("saved_searches = 2").is_empty());
+        let maximum = "长".repeat(FULL_SEARCH_SAVED_NAME_MAX_CHARS + 1);
+        let raw = format!(
+            "[[saved_searches]]\nname = \"{maximum}\"\nquery = \"report\"\n\n[[saved_searches]]\nname = \"空\"\nquery = \"\"\n\n[[saved_searches]]\nname = \"全部\"\nquery = \"查询\"\nkind_filter = \"bad\"\nsort = \"bad\"\n"
+        );
+        let saved = parse_saved_searches(&raw);
+        assert_eq!(saved.len(), 2);
+        assert_eq!(
+            saved[0].name.chars().count(),
+            FULL_SEARCH_SAVED_NAME_MAX_CHARS
+        );
+        assert_eq!(saved[1].kind_filter, "all");
+        assert_eq!(saved[1].sort, FullSearchSort::Relevance);
+    }
+
+    #[test]
+    fn saved_searches_are_capped_at_sixteen() {
+        let raw = (0..FULL_SEARCH_SAVED_MAX + 1)
+            .map(|index| {
+                format!("[[saved_searches]]\nname = \"搜索{index}\"\nquery = \"查询{index}\"\n")
+            })
+            .collect::<String>();
+        let saved = parse_saved_searches(&raw);
+        assert_eq!(saved.len(), FULL_SEARCH_SAVED_MAX);
+        assert_eq!(saved[0].name, "搜索0");
+        assert_eq!(saved[FULL_SEARCH_SAVED_MAX - 1].name, "搜索15");
+    }
+
+    #[test]
+    fn oversized_saved_search_files_are_rejected() {
+        let run_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = PathBuf::from("_tmp/tests/ps-gui-native")
+            .join(format!("saved-search-oversized-{run_id}"))
+            .join("full-search-saves.toml");
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(
+            &path,
+            "saved_searches = []\n".repeat(FULL_SEARCH_SAVED_FILE_MAX_BYTES as usize + 1),
+        )
+        .unwrap();
+        assert!(load_saved_searches(&path).is_empty());
+    }
+
+    #[test]
+    fn saving_over_sixteen_saved_searches_is_rejected() {
+        let run_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = PathBuf::from("_tmp/tests/ps-gui-native")
+            .join(format!("saved-search-over-{run_id}"))
+            .join("full-search-saves.toml");
+        let saved = (0..FULL_SEARCH_SAVED_MAX + 1)
+            .map(|index| SavedSearch {
+                name: format!("搜索{index}"),
+                query: format!("查询{index}"),
+                kind_filter: "all".to_owned(),
+                sort: FullSearchSort::Relevance,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            save_saved_searches(&path, &saved),
+            Err("保存搜索数量超过上限")
+        );
     }
 
     #[test]
