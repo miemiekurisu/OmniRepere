@@ -15922,27 +15922,45 @@ unsafe extern "system" fn main_window_proc(
         }
         APP_SMOKE_SHELL => {
             let smoke_path = std::env::var_os(SMOKE_ENV).map(PathBuf::from);
+            let action = match wparam {
+                1 => ShellAction::Open,
+                2 => ShellAction::Reveal,
+                3 => ShellAction::NativeMenu,
+                _ => terminal_shell_action(state.terminal, &state.terminal_command),
+            };
             if let Some(path) = smoke_path.as_deref() {
                 smoke_merge(
                     path,
-                    "shell_action_requested",
-                    serde_json::Value::from(true),
+                    "shell_requested_action",
+                    serde_json::Value::from(shell_action_smoke_name(&action)),
                 );
             }
-            if let Some(hit) = state.state.hits.get(state.state.selected) {
-                let path = PathBuf::from(&hit.path);
-                let directory = path
-                    .parent()
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-                start_shell_action(
-                    state,
-                    terminal_shell_action(state.terminal, &state.terminal_command),
-                    directory,
-                );
+            if matches!(
+                action,
+                ShellAction::Terminal(_) | ShellAction::CustomTerminal(_)
+            ) {
+                if let Some(hit) = state.state.hits.get(state.state.selected) {
+                    let path = PathBuf::from(&hit.path);
+                    let directory = path
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+                    start_shell_action(state, action, directory);
+                } else {
+                    state.state.status = "烟测 Shell 动作没有命中结果".to_owned();
+                    unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+                }
             } else {
-                state.state.status = "烟测 Shell 动作没有命中结果".to_owned();
-                unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+                let missing = smoke_path
+                    .as_ref()
+                    .and_then(|path| path.parent())
+                    .map(|root| root.join("missing-shell-target.bin"))
+                    .unwrap_or_else(|| {
+                        std::env::current_dir()
+                            .unwrap_or_default()
+                            .join("missing-shell-target.bin")
+                    });
+                start_shell_action(state, action, missing);
             }
             0
         }
@@ -17131,21 +17149,17 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
         UiEvent::Shell(action, result) => {
             if let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) {
                 let success = result.is_ok();
+                let action_name = shell_action_smoke_name(&action);
+                let result_key = format!("shell_{action_name}_ok");
                 smoke_merge(
                     path.as_path(),
-                    "shell_terminal_ok",
-                    serde_json::Value::from(
-                        success
-                            && matches!(
-                                action,
-                                ShellAction::Terminal(_) | ShellAction::CustomTerminal(_)
-                            ),
-                    ),
+                    &result_key,
+                    serde_json::Value::from(success),
                 );
                 if let Err(error) = &result {
                     smoke_merge(
                         path.as_path(),
-                        "shell_terminal_error",
+                        &format!("shell_{action_name}_error"),
                         serde_json::Value::from(error.clone()),
                     );
                 }
@@ -21124,6 +21138,15 @@ fn shell_success_hides_launcher(action: &ShellAction) -> bool {
     matches!(action, ShellAction::Open | ShellAction::Reveal)
 }
 
+fn shell_action_smoke_name(action: &ShellAction) -> &'static str {
+    match action {
+        ShellAction::Open => "open",
+        ShellAction::Reveal => "reveal",
+        ShellAction::NativeMenu => "native_menu",
+        ShellAction::Terminal(_) | ShellAction::CustomTerminal(_) => "terminal",
+    }
+}
+
 fn run_shell_action(action: &ShellAction, path: &Path) -> Result<(), String> {
     match action {
         ShellAction::Open => shell_open(path),
@@ -21270,6 +21293,24 @@ mod tests {
         assert!(!shell_success_hides_launcher(&ShellAction::CustomTerminal(
             "pwsh.exe".to_owned()
         )));
+    }
+
+    #[test]
+    fn shell_action_smoke_names_cover_all_native_actions() {
+        assert_eq!(shell_action_smoke_name(&ShellAction::Open), "open");
+        assert_eq!(shell_action_smoke_name(&ShellAction::Reveal), "reveal");
+        assert_eq!(
+            shell_action_smoke_name(&ShellAction::NativeMenu),
+            "native_menu"
+        );
+        assert_eq!(
+            shell_action_smoke_name(&ShellAction::Terminal(TerminalPreference::SystemDefault)),
+            "terminal"
+        );
+        assert_eq!(
+            shell_action_smoke_name(&ShellAction::CustomTerminal("cmd.exe".to_owned())),
+            "terminal"
+        );
     }
 
     #[test]

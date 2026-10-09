@@ -287,6 +287,36 @@ fn native_process_search_reaches_real_daemon_pair() {
         "smoke shell action failed: {shell_value}"
     );
     wait_for_file(&corpus.join("shell-smoke-marker"), Duration::from_secs(5));
+    let shell_cases = [
+        (1, "shell_open_ok", "shell_open_error"),
+        (2, "shell_reveal_ok", "shell_reveal_error"),
+        (3, "shell_native_menu_ok", "shell_native_menu_error"),
+    ];
+    for (message, result_key, error_key) in shell_cases {
+        assert_ne!(
+            unsafe { PostMessageW(hwnd, APP_SMOKE_SHELL, message, 0) },
+            0,
+            "could not post shell action smoke message"
+        );
+        let action_value = wait_status(&status_path, GUI_WAIT_BUDGET, |value| {
+            value.get(result_key).is_some()
+        });
+        assert_eq!(
+            action_value
+                .get(result_key)
+                .and_then(serde_json::Value::as_bool),
+            Some(false),
+            "missing-path shell action unexpectedly succeeded: {action_value}"
+        );
+        let error = action_value
+            .get(error_key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        assert!(
+            error.contains("文件不存在") || error.contains("路径不存在"),
+            "shell action did not reach its real Win32 validation path: {error}"
+        );
+    }
     assert_ne!(
         unsafe { PostMessageW(hwnd, APP_SMOKE_QUIT, 0, 0) },
         0,
