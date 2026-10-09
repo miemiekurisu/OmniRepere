@@ -18,6 +18,7 @@ use shell::{
     wide_path,
 };
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::ffi::OsString;
 use std::io::Write;
@@ -10937,7 +10938,7 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
                     state.index_mode_combo,
                     Win::CB_ADDSTRING,
                     0,
-                    wide_utf16(index_mode_label(mode)).as_ptr() as LPARAM,
+                    wide_utf16(index_mode_label(mode, &text)).as_ptr() as LPARAM,
                 )
             };
         }
@@ -11935,7 +11936,10 @@ unsafe fn set_settings_items(state: &mut SettingsState, outcome: &SettingsOutcom
             text.as_ptr(),
         )
     };
-    let performance = wide_utf16(&performance_status_text(&outcome.status));
+    let performance = wide_utf16(&performance_status_text(
+        &outcome.status,
+        &settings_text(state.language),
+    ));
     unsafe {
         Win::SetWindowTextW(state.performance_status, performance.as_ptr());
         Win::SendMessageW(
@@ -11956,8 +11960,99 @@ unsafe fn set_settings_items(state: &mut SettingsState, outcome: &SettingsOutcom
 }
 
 fn set_settings_status(state: &mut SettingsState, message: &str) {
-    let wide = wide_utf16(message);
+    let english = settings_text(state.language).english;
+    let message = localized_settings_status(message, english);
+    let wide = wide_utf16(&message);
     unsafe { Win::SetWindowTextW(state.status, wide.as_ptr()) };
+}
+
+fn localized_settings_status(message: &str, english: bool) -> Cow<'_, str> {
+    if !english {
+        return Cow::Borrowed(message);
+    }
+    let exact = match message {
+        "设置保存失败" => "Settings save failed",
+        "重复文件悬停展开已更新" => "Duplicate hover expansion updated",
+        "快捷键捕获已取消" => "Hotkey capture cancelled",
+        "搜索设置已更新" => "Search settings updated",
+        "默认搜索范围已更新" => "Default search scope updated",
+        "重复文件数量 badge 设置已更新" => "Duplicate badge setting updated",
+        "正在更新隐藏文件索引策略…" => "Updating hidden-file indexing policy…",
+        "操作队列已满" => "Operation queue is full",
+        "开机启动设置已更新" => "Startup setting updated",
+        "开机启动设置失败" => "Startup setting failed",
+        "外观已更新" => "Appearance updated",
+        "界面密度已更新" => "UI density updated",
+        "动画设置已更新" => "Animation setting updated",
+        "唤起行为已更新" => "Launch behavior updated",
+        "默认打开方式已更新" => "Default open action updated",
+        "索引策略已更新" => "Indexing policy updated",
+        "正在更新扫描位置…" => "Updating scan locations…",
+        "正在重新同步扫描位置…" => "Re-syncing scan locations…",
+        "已请求完整重扫…" => "Full re-scan requested…",
+        "正在移除扫描位置（不删除文件）…" => {
+            "Removing scan location (files are not deleted)…"
+        }
+        "正在添加扫描位置…" => "Adding scan location…",
+        "排除规则数量已达上限" => "Exclude rule limit reached",
+        "排除规则已存在" => "Exclude rule already exists",
+        "正在更新排除规则…" => "Updating exclude rules…",
+        "正在移除排除规则…" => "Removing exclude rule…",
+        "正在捕获新的快捷键…" => "Capturing a new hotkey…",
+        "已请求重建索引" => "Index rebuild requested",
+        "正在清理隐私数据…" => "Clearing private data…",
+        "快捷键注册失败，可能已被其他程序占用" => {
+            "Hotkey registration failed; it may already be in use"
+        }
+        "快捷键已更新" => "Hotkey updated",
+        "终端偏好已更新" => "Terminal preference updated",
+        "正在测试自定义终端…" => "Testing custom terminal…",
+        "终端命令已保存" => "Terminal command saved",
+        "尚未添加扫描位置" => "No scan locations added yet",
+        "索引设置已更新" => "Index settings updated",
+        "路径不能为空" => "Path cannot be empty",
+        "路径过长" => "Path is too long",
+        "扫描路径必须是绝对路径" => "Scan path must be absolute",
+        "排除规则不能为空" => "Exclude rule cannot be empty",
+        "排除规则过长" => "Exclude rule is too long",
+        "自定义悬停时长不能为空" => "Custom hover duration cannot be empty",
+        "自定义悬停时长需为 100–10000 毫秒" => {
+            "Custom hover duration must be 100–10000 ms"
+        }
+        "快捷键必须包含 Ctrl、Alt、Shift 或 Win" => {
+            "Hotkey must include Ctrl, Alt, Shift, or Win"
+        }
+        "快捷键主键无效" => "Hotkey primary key is invalid",
+        "快捷键不能为空" => "Hotkey cannot be empty",
+        "快捷键过长" => "Hotkey is too long",
+        "快捷键格式无效" => "Hotkey format is invalid",
+        "快捷键修饰键无效" => "Hotkey modifier is invalid",
+        "快捷键修饰键重复" => "Hotkey modifier is duplicated",
+        "启动程序路径必须是绝对路径" => "Startup program path must be absolute",
+        "启动程序路径无效或过长" => "Startup program path is invalid or too long",
+        "无法更新开机启动" => "Unable to update login startup",
+        "无法获取启动程序路径" => "Unable to get startup program path",
+        "启动命令过长" => "Startup command is too long",
+        "无法序列化设置" => "Unable to serialize settings",
+        "无法写入设置" => "Unable to write settings",
+        "无法提交设置" => "Unable to commit settings",
+        _ => "",
+    };
+    if !exact.is_empty() {
+        return Cow::Borrowed(exact);
+    }
+    for (chinese, english_prefix) in [
+        ("设置载入失败：", "Settings load failed: "),
+        ("诊断已导出：", "Diagnostics exported: "),
+        ("诊断导出失败：", "Diagnostics export failed: "),
+        ("已打开日志目录：", "Opened log directory: "),
+        ("打开日志目录失败：", "Failed to open log directory: "),
+    ] {
+        if let Some(rest) = message.strip_prefix(chinese) {
+            return Cow::Owned(format!("{english_prefix}{rest}"));
+        }
+    }
+    Cow::Borrowed(message)
 }
 
 unsafe fn browse_for_folder(owner: HWND) -> Option<PathBuf> {
@@ -12680,6 +12775,14 @@ fn index_control_label(paused: bool, text: SettingsText) -> &'static str {
     if paused { text.resume } else { text.pause }
 }
 
+fn index_mode_label(mode: IndexMode, text: &SettingsText) -> &'static str {
+    match mode {
+        IndexMode::Auto => text.index_mode_auto,
+        IndexMode::Quiet => text.index_mode_quiet,
+        IndexMode::Fast => text.index_mode_fast,
+    }
+}
+
 fn desired_index_action(paused: bool) -> IndexAction {
     if paused {
         IndexAction::Resume
@@ -12761,14 +12864,6 @@ fn open_diagnostics_log_dir(state: &SettingsState) -> Result<PathBuf, String> {
     Ok(directory)
 }
 
-fn index_mode_label(mode: IndexMode) -> &'static str {
-    match mode {
-        IndexMode::Auto => "自适应（默认）",
-        IndexMode::Quiet => "安静",
-        IndexMode::Fast => "快速索引",
-    }
-}
-
 fn index_mode_index(mode: IndexMode) -> usize {
     INDEX_MODES
         .iter()
@@ -12776,24 +12871,44 @@ fn index_mode_index(mode: IndexMode) -> usize {
         .unwrap_or(0)
 }
 
-fn performance_status_text(status: &IndexStatus) -> String {
-    let battery = match status.on_battery {
-        Some(true) => "电池供电",
-        Some(false) => "外接电源",
-        None => "未知",
-    };
-    let fullscreen = match status.user_uninterruptible {
-        Some(true) => "全屏/演示中",
-        Some(false) => "未全屏",
-        None => "未知",
-    };
-    format!(
-        "策略：{} · 电池：{} · 全屏：{} · 深处理队列：{}",
-        index_mode_label(status.index_mode),
-        battery,
-        fullscreen,
-        status.heavy_pending
-    )
+fn performance_status_text(status: &IndexStatus, text: &SettingsText) -> String {
+    if text.english {
+        let battery = match status.on_battery {
+            Some(true) => "Battery",
+            Some(false) => "External power",
+            None => "Unknown",
+        };
+        let fullscreen = match status.user_uninterruptible {
+            Some(true) => "Fullscreen/presenting",
+            Some(false) => "Not fullscreen",
+            None => "Unknown",
+        };
+        format!(
+            "Policy: {} · Battery: {} · Fullscreen: {} · Heavy queue: {}",
+            index_mode_label(status.index_mode, text),
+            battery,
+            fullscreen,
+            status.heavy_pending
+        )
+    } else {
+        let battery = match status.on_battery {
+            Some(true) => "电池供电",
+            Some(false) => "外接电源",
+            None => "未知",
+        };
+        let fullscreen = match status.user_uninterruptible {
+            Some(true) => "全屏/演示中",
+            Some(false) => "未全屏",
+            None => "未知",
+        };
+        format!(
+            "策略：{} · 电池：{} · 全屏：{} · 深处理队列：{}",
+            index_mode_label(status.index_mode, text),
+            battery,
+            fullscreen,
+            status.heavy_pending
+        )
+    }
 }
 
 fn request_index_control(state: &mut AppState, paused: bool) {
@@ -12898,6 +13013,10 @@ unsafe fn apply_settings_language(state: &mut SettingsState, language: UiLanguag
         }
         for (combo, labels) in [
             (
+                state.duplicate_combo,
+                text.duplicate_hover_labels().to_vec(),
+            ),
+            (
                 state.appearance_combo,
                 AppearanceMode::ALL
                     .iter()
@@ -12925,6 +13044,13 @@ unsafe fn apply_settings_language(state: &mut SettingsState, language: UiLanguag
                     .map(|preference| text.terminal_preference_label(*preference))
                     .collect::<Vec<_>>(),
             ),
+            (
+                state.index_mode_combo,
+                INDEX_MODES
+                    .iter()
+                    .map(|mode| index_mode_label(*mode, &text))
+                    .collect::<Vec<_>>(),
+            ),
         ] {
             Win::SendMessageW(combo, Win::CB_RESETCONTENT, 0, 0);
             for label in labels {
@@ -12936,6 +13062,13 @@ unsafe fn apply_settings_language(state: &mut SettingsState, language: UiLanguag
                 );
             }
         }
+        Win::SendMessageW(
+            state.duplicate_combo,
+            Win::CB_SETCURSEL,
+            duplicate_hover_index(state.duplicate_hover_ms),
+            0,
+        );
+        apply_duplicate_hover_edit_visibility(state);
         Win::SendMessageW(
             state.appearance_combo,
             Win::CB_SETCURSEL,
@@ -12958,6 +13091,12 @@ unsafe fn apply_settings_language(state: &mut SettingsState, language: UiLanguag
             state.terminal_combo,
             Win::CB_SETCURSEL,
             state.terminal.index(),
+            0,
+        );
+        Win::SendMessageW(
+            state.index_mode_combo,
+            Win::CB_SETCURSEL,
+            index_mode_index(state.index_mode),
             0,
         );
         Win::SendMessageW(state.query_combo, Win::CB_RESETCONTENT, 0, 0);
@@ -18080,12 +18219,19 @@ mod tests {
 
     #[test]
     fn index_mode_controls_cover_all_modes_and_fall_back_to_auto() {
+        let english = settings_text(UiLanguage::English);
+        let chinese = settings_text(UiLanguage::SimplifiedChinese);
         for (index, mode) in INDEX_MODES.iter().enumerate() {
             assert_eq!(index_mode_index(*mode), index);
             assert_eq!(IndexMode::from_tag(mode.tag()), *mode);
+            assert_eq!(
+                index_mode_label(*mode, &english),
+                ["Adaptive (default)", "Quiet", "Fast indexing"][index]
+            );
         }
         assert_eq!(IndexMode::from_tag("unknown"), IndexMode::Auto);
         assert_eq!(index_mode_index(IndexMode::from_tag("unknown")), 0);
+        assert_eq!(index_mode_label(IndexMode::Fast, &chinese), "快速索引");
     }
 
     #[test]
@@ -18097,8 +18243,14 @@ mod tests {
             heavy_pending: 7,
             ..Default::default()
         };
+        let english = settings_text(UiLanguage::English);
+        let chinese = settings_text(UiLanguage::SimplifiedChinese);
         assert_eq!(
-            performance_status_text(&status),
+            performance_status_text(&status, &english),
+            "Policy: Fast indexing · Battery: External power · Fullscreen: Fullscreen/presenting · Heavy queue: 7"
+        );
+        assert_eq!(
+            performance_status_text(&status, &chinese),
             "策略：快速索引 · 电池：外接电源 · 全屏：全屏/演示中 · 深处理队列：7"
         );
         let status = IndexStatus {
@@ -18109,8 +18261,29 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            performance_status_text(&status),
+            performance_status_text(&status, &chinese),
             "策略：自适应（默认） · 电池：未知 · 全屏：未知 · 深处理队列：0"
+        );
+    }
+
+    #[test]
+    fn localized_settings_status_covers_exact_and_dynamic_messages() {
+        assert_eq!(
+            localized_settings_status("设置保存失败", true),
+            "Settings save failed"
+        );
+        assert_eq!(
+            localized_settings_status("设置载入失败：disk", true),
+            "Settings load failed: disk"
+        );
+        assert_eq!(
+            localized_settings_status("诊断已导出：C:\\diag", true),
+            "Diagnostics exported: C:\\diag"
+        );
+        assert_eq!(localized_settings_status("unknown", true), "unknown");
+        assert_eq!(
+            localized_settings_status("设置保存失败", false),
+            "设置保存失败"
         );
     }
 

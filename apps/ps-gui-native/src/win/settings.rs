@@ -289,6 +289,9 @@ pub(crate) struct SettingsText {
     pub(crate) hidden_files: &'static str,
     pub(crate) duplicate_badge: &'static str,
     pub(crate) performance: &'static str,
+    pub(crate) index_mode_auto: &'static str,
+    pub(crate) index_mode_quiet: &'static str,
+    pub(crate) index_mode_fast: &'static str,
     pub(crate) performance_loading: &'static str,
     pub(crate) diagnostics: &'static str,
     pub(crate) settings_loading: &'static str,
@@ -386,6 +389,17 @@ pub(crate) fn settings_text(language: UiLanguage) -> SettingsText {
             "Indexing & Performance"
         } else {
             "索引与性能"
+        },
+        index_mode_auto: if english {
+            "Adaptive (default)"
+        } else {
+            "自适应（默认）"
+        },
+        index_mode_quiet: if english { "Quiet" } else { "安静" },
+        index_mode_fast: if english {
+            "Fast indexing"
+        } else {
+            "快速索引"
         },
         performance_loading: if english {
             "Reading background resource policy…"
