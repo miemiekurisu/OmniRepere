@@ -157,6 +157,7 @@ const APP_FULL_SEARCH_QUICKLOOK: u32 = Win::WM_APP + 34;
 const APP_FULL_SEARCH_VIEW_MODE: u32 = Win::WM_APP + 35;
 const APP_FULL_SEARCH_BUFFER_COLLECTIONS: u32 = Win::WM_APP + 42;
 const APP_FULL_SEARCH_BUFFER_ADD: u32 = Win::WM_APP + 43;
+const APP_FULL_SEARCH_APPEARANCE_APPLIED: u32 = Win::WM_APP + 47;
 const SMOKE_ENV: &str = "PS_GUI_NATIVE_SMOKE";
 const SMOKE_SETTINGS_ENV: &str = "PS_GUI_NATIVE_SMOKE_SETTINGS";
 const FULL_SEARCH_METADATA_QUEUE_CAPACITY: usize = 4;
@@ -558,6 +559,17 @@ fn system_prefers_dark() -> bool {
         && value_type == REG_DWORD
         && data_size as usize == std::mem::size_of::<u32>()
         && data == 0
+}
+
+unsafe fn replace_full_search_field_brush(state: &mut FullSearchState, palette: Palette) -> bool {
+    let brush = unsafe { CreateSolidBrush(palette.field) };
+    if brush.is_null() {
+        return false;
+    }
+    unsafe { DeleteObject(state.field_brush) };
+    state.palette = palette;
+    state.field_brush = brush;
+    true
 }
 
 fn scaled(value: i32, dpi: i32) -> i32 {
@@ -2257,6 +2269,8 @@ struct FullSearchState {
     selected_object_id: Option<u64>,
     status_text: String,
     font: HFONT,
+    palette: Palette,
+    appearance_mode: AppearanceMode,
     field_brush: HBRUSH,
     kind_filter: Option<&'static str>,
     time_filter: FullSearchTimeRange,
@@ -2312,6 +2326,7 @@ struct FullSearchWindowResources {
 struct FullSearchTerminalConfig {
     terminal: TerminalPreference,
     terminal_command: String,
+    appearance_mode: AppearanceMode,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5009,14 +5024,9 @@ unsafe fn create_full_search_window(
         selected_object_id: None,
         status_text: "输入查询后开始 Full Search".to_owned(),
         font,
-        field_brush: CreateSolidBrush(
-            if system_prefers_dark() {
-                DARK_PALETTE
-            } else {
-                LIGHT_PALETTE
-            }
-            .field,
-        ),
+        palette: Palette::resolve(terminal_config.appearance_mode, system_prefers_dark()),
+        appearance_mode: terminal_config.appearance_mode,
+        field_brush: std::ptr::null_mut(),
         kind_filter: None,
         time_filter: FullSearchTimeRange::All,
         size_filter: FullSearchSizeRange::All,
@@ -5054,6 +5064,12 @@ unsafe fn create_full_search_window(
         quicklook: std::ptr::null_mut(),
         collections: Vec::new(),
     });
+    state.field_brush = unsafe { CreateSolidBrush(state.palette.field) };
+    if state.field_brush.is_null() {
+        DeleteObject(font);
+        unsafe { DestroyWindow(hwnd) };
+        return std::ptr::null_mut();
+    }
     state.saved_searches = load_saved_searches(&state.saved_searches_path);
     let initial_source_roots = state.source_roots.clone();
     unsafe { set_full_search_source_roots(&mut state, initial_source_roots) };
@@ -8717,17 +8733,31 @@ unsafe extern "system" fn full_search_window_proc(
             let hdc = wparam as HDC;
             unsafe {
                 SetBkMode(hdc, TRANSPARENT as i32);
-                SetTextColor(
-                    hdc,
-                    if system_prefers_dark() {
-                        DARK_PALETTE
-                    } else {
-                        LIGHT_PALETTE
-                    }
-                    .text,
-                );
+                SetTextColor(hdc, state.palette.text);
             }
             state.field_brush as LRESULT
+        }
+        Win::WM_SETTINGCHANGE => {
+            let palette = Palette::resolve(state.appearance_mode, system_prefers_dark());
+            if palette != state.palette
+                && unsafe { replace_full_search_field_brush(state, palette) }
+            {
+                unsafe { InvalidateRect(hwnd, std::ptr::null(), 1) };
+            }
+            0
+        }
+        APP_FULL_SEARCH_APPEARANCE_APPLIED => {
+            state.appearance_mode = AppearanceMode::ALL
+                .get(wparam)
+                .copied()
+                .unwrap_or(AppearanceMode::System);
+            let palette = Palette::resolve(state.appearance_mode, system_prefers_dark());
+            if palette != state.palette
+                && unsafe { replace_full_search_field_brush(state, palette) }
+            {
+                unsafe { InvalidateRect(hwnd, std::ptr::null(), 1) };
+            }
+            0
         }
         APP_FULL_SEARCH_DATA => {
             let payload = lparam as *mut SearchOutcome;
@@ -10672,6 +10702,7 @@ unsafe fn show_full_search(state: &mut AppState) {
         let terminal_config = FullSearchTerminalConfig {
             terminal: state.terminal,
             terminal_command: state.terminal_command.clone(),
+            appearance_mode: state.appearance_mode,
         };
         let resources = FullSearchWindowResources {
             saved_searches_path: state.full_search_saves_path.clone(),
@@ -14141,6 +14172,22 @@ unsafe fn handle_settings_command(
                         i64::from(*days) as LPARAM,
                     )
                 };
+                if !state.main.is_null() {
+                    let main_state = GetWindowLongPtrW(state.main, GWLP_USERDATA) as *mut AppState;
+                    if !main_state.is_null() {
+                        let full_search = unsafe { (*main_state).full_search };
+                        if !full_search.is_null() {
+                            unsafe {
+                                PostMessageW(
+                                    full_search,
+                                    APP_FULL_SEARCH_APPEARANCE_APPLIED,
+                                    state.appearance_mode.index(),
+                                    0,
+                                )
+                            };
+                        }
+                    }
+                }
             } else {
                 unsafe {
                     Win::SendMessageW(
@@ -19128,6 +19175,36 @@ mod full_search_quicklook_tests {
         assert_eq!(full_search_view(1), FullSearchView::Details);
         assert_eq!(full_search_view(2), FullSearchView::Gallery);
         assert_eq!(full_search_view(3), FullSearchView::Timeline);
+    }
+}
+
+#[cfg(test)]
+mod full_search_palette_tests {
+    use super::{
+        APP_FULL_SEARCH_APPEARANCE_APPLIED, APP_QUERY_HISTORY_APPLIED, APP_SMOKE_BUFFER,
+        AppearanceMode, DARK_PALETTE, LIGHT_PALETTE, Palette, Win,
+    };
+
+    #[test]
+    fn full_search_appearance_message_is_unique() {
+        assert_eq!(APP_FULL_SEARCH_APPEARANCE_APPLIED, Win::WM_APP + 47);
+        assert_ne!(APP_FULL_SEARCH_APPEARANCE_APPLIED & 0xFFFF, 7);
+        assert_ne!(APP_FULL_SEARCH_APPEARANCE_APPLIED, APP_SMOKE_BUFFER);
+        assert_ne!(
+            APP_FULL_SEARCH_APPEARANCE_APPLIED,
+            APP_QUERY_HISTORY_APPLIED
+        );
+    }
+
+    #[test]
+    fn palette_resolution_follows_mode_and_system_theme() {
+        assert_eq!(Palette::resolve(AppearanceMode::System, true), DARK_PALETTE);
+        assert_eq!(
+            Palette::resolve(AppearanceMode::System, false),
+            LIGHT_PALETTE
+        );
+        assert_eq!(Palette::resolve(AppearanceMode::Dark, false), DARK_PALETTE);
+        assert_eq!(Palette::resolve(AppearanceMode::Light, true), LIGHT_PALETTE);
     }
 }
 
