@@ -4432,36 +4432,27 @@ unsafe fn create_full_search_window(
     if !register_full_search_class(module) {
         return std::ptr::null_mut();
     }
-    let probe = CreateWindowExW(
-        0,
-        wide(FULL_SEARCH_CLASS).as_ptr(),
-        wide_utf16("OmniRepere Full Search").as_ptr(),
-        Win::WS_POPUP,
-        0,
-        0,
-        scaled(FULL_SEARCH_WIDTH_DP, BASE_DPI),
-        scaled(FULL_SEARCH_HEIGHT_DP, BASE_DPI),
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-        module,
-        std::ptr::null_mut(),
-    );
-    let dpi = if probe.is_null() {
-        BASE_DPI
-    } else {
-        let value = GetDpiForWindow(probe) as i32;
-        DestroyWindow(probe);
-        value.max(BASE_DPI)
-    };
+    let cursor = cursor_position();
+    let monitor = monitor_from_position(std::ptr::null_mut(), cursor);
+    let mut dpi_x = 0_u32;
+    let mut dpi_y = 0_u32;
+    let monitor_dpi_ok =
+        unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) } == 0;
+    let dpi = monitor_dpi(dpi_x, dpi_y, monitor_dpi_ok).unwrap_or(BASE_DPI);
+    let width = scaled(FULL_SEARCH_WIDTH_DP, dpi);
+    let height = scaled(FULL_SEARCH_HEIGHT_DP, dpi);
+    let (left, top) = monitor_work_area(monitor)
+        .map(|info| centered_origin(info.rcMonitor, width, height))
+        .unwrap_or((Win::CW_USEDEFAULT, Win::CW_USEDEFAULT));
     let hwnd = CreateWindowExW(
         0,
         wide(FULL_SEARCH_CLASS).as_ptr(),
         wide_utf16("OmniRepere Full Search").as_ptr(),
         Win::WS_OVERLAPPEDWINDOW,
-        Win::CW_USEDEFAULT,
-        Win::CW_USEDEFAULT,
-        scaled(FULL_SEARCH_WIDTH_DP, dpi),
-        scaled(FULL_SEARCH_HEIGHT_DP, dpi),
+        left,
+        top,
+        width,
+        height,
         std::ptr::null_mut(),
         std::ptr::null_mut(),
         module,
@@ -10726,8 +10717,76 @@ unsafe fn show_full_search(state: &mut AppState) {
         return;
     }
     unsafe {
+        center_full_search_window(state.full_search);
         ShowWindow(state.full_search, SW_SHOWNORMAL);
         SetForegroundWindow(state.full_search);
+    }
+}
+
+unsafe fn center_full_search_window(hwnd: HWND) {
+    let cursor = unsafe { cursor_position() };
+    let monitor = unsafe { monitor_from_position(hwnd, cursor) };
+    let Some(info) = (unsafe { monitor_work_area(monitor) }) else {
+        return;
+    };
+    let mut window_rect = RECT::default();
+    if unsafe { Win::GetWindowRect(hwnd, &mut window_rect) } == 0 {
+        return;
+    }
+    let current_dpi = unsafe { GetDpiForWindow(hwnd) } as i32;
+    let mut dpi_x = 0_u32;
+    let mut dpi_y = 0_u32;
+    let monitor_dpi_ok =
+        unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) } == 0;
+    let target_dpi = monitor_dpi(dpi_x, dpi_y, monitor_dpi_ok)
+        .unwrap_or(current_dpi.max(BASE_DPI))
+        .max(BASE_DPI);
+    let width = if current_dpi > 0 {
+        (window_rect.right - window_rect.left) * BASE_DPI / current_dpi
+    } else {
+        FULL_SEARCH_WIDTH_DP
+    };
+    let height = if current_dpi > 0 {
+        (window_rect.bottom - window_rect.top) * BASE_DPI / current_dpi
+    } else {
+        FULL_SEARCH_HEIGHT_DP
+    };
+    if target_dpi != current_dpi {
+        let scaled_width = scaled(width, target_dpi);
+        let scaled_height = scaled(height, target_dpi);
+        let (left, top) = centered_origin(info.rcMonitor, scaled_width, scaled_height);
+        let suggested = RECT {
+            left,
+            top,
+            right: left + scaled_width,
+            bottom: top + scaled_height,
+        };
+        let wparam = ((dpi_y & 0xFFFF) << 16) | (dpi_x & 0xFFFF);
+        unsafe {
+            Win::SendMessageW(
+                hwnd,
+                WM_DPICHANGED,
+                wparam as usize,
+                std::ptr::addr_of!(suggested) as LPARAM,
+            );
+        }
+        return;
+    }
+    let (left, top) = centered_origin(
+        info.rcMonitor,
+        window_rect.right - window_rect.left,
+        window_rect.bottom - window_rect.top,
+    );
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            left,
+            top,
+            window_rect.right - window_rect.left,
+            window_rect.bottom - window_rect.top,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
     }
 }
 
