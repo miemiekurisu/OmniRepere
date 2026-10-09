@@ -14551,7 +14551,7 @@ fn handle_command(state: &mut AppState, wparam: WPARAM, lparam: LPARAM) -> LRESU
             0
         }
         1 => activate_selection(state),
-        2 => (unsafe { ShowWindow(state.hwnd, SW_HIDE) as i32 }) as LRESULT,
+        2 => hide_launcher(state) as LRESULT,
         3 => move_selection(state, lparam as i32),
         4 => reveal_selection(state),
         5 => toggle_duplicate_expansion(state, 1),
@@ -14566,6 +14566,7 @@ fn handle_command(state: &mut AppState, wparam: WPARAM, lparam: LPARAM) -> LRESU
 
 fn handle_ui_event(state: &mut AppState, event: UiEvent) {
     match event {
+        UiEvent::Search(_) if unsafe { IsWindowVisible(state.hwnd) } == 0 => {}
         UiEvent::Search(outcome) => match outcome {
             SearchOutcome::Batch {
                 generation,
@@ -14753,7 +14754,7 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
                 Err(error) => format!("操作失败：{error}"),
             };
             if result.is_ok() && action == ShellAction::Open {
-                unsafe { ShowWindow(state.hwnd, SW_HIDE) as i32 };
+                hide_launcher(state);
             }
             unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
         }
@@ -14910,7 +14911,7 @@ fn reveal_selection(state: &mut AppState) -> LRESULT {
     };
     let path = PathBuf::from(&hit.path);
     match reveal_in_explorer(&path) {
-        Ok(()) => (unsafe { ShowWindow(state.hwnd, SW_HIDE) as i32 }) as LRESULT,
+        Ok(()) => hide_launcher(state) as LRESULT,
         Err(error) => {
             state.state.status = format!("定位失败：{error}");
             unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
@@ -15170,9 +15171,7 @@ fn position_aux(state: &mut AppState, index: usize) {
 
 fn toggle_main_window(state: &mut AppState) {
     if unsafe { IsWindowVisible(state.hwnd) } != 0 {
-        cancel_duplicate_hover(state);
-        hide_active_aux(state);
-        unsafe { ShowWindow(state.hwnd, SW_HIDE) };
+        hide_launcher(state);
     } else {
         position_main(state);
         unsafe {
@@ -15191,6 +15190,20 @@ fn toggle_main_window(state: &mut AppState) {
             unsafe { ShowWindow(state.aux[index], SW_SHOW) };
         }
     }
+}
+
+fn hide_launcher(state: &mut AppState) -> i32 {
+    cancel_duplicate_hover(state);
+    unsafe {
+        KillTimer(state.hwnd, SEARCH_TIMER);
+        KillTimer(state.hwnd, ANIMATION_TIMER);
+    }
+    state.height_animation = None;
+    hide_active_aux(state);
+    if !state.quicklook.is_null() {
+        unsafe { ShowWindow(state.quicklook, SW_HIDE) };
+    }
+    unsafe { ShowWindow(state.hwnd, SW_HIDE) as i32 }
 }
 
 fn hide_active_aux(state: &mut AppState) {
