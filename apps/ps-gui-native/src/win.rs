@@ -25,7 +25,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ps_config::Config;
 use ps_ipc::messages::{
-    FileNoteView, MAX_LABEL_LEN, MAX_QUERY_LEN, MAX_SEARCH_FILTER_EXPR_NODES, ScheduleEntryView,
+    FileNoteView, MAX_LABEL_LEN, MAX_PATH_LEN, MAX_QUERY_LEN, MAX_SEARCH_FILTER_EXPR_NODES,
+    ScheduleEntryView,
 };
 use ps_ipc::{
     IndexAction, IndexMode, IndexStatus, MatchEvidence, ModelLaneStatus, ModelStatus, Request,
@@ -143,6 +144,7 @@ const APP_AUX_SMART_COMMAND: u32 = Win::WM_APP + 28;
 const APP_AUX_SCHEDULE_COMMAND: u32 = Win::WM_APP + 32;
 const APP_FULL_SEARCH_TERMINAL_PREFERENCE_APPLIED: u32 = Win::WM_APP + 30;
 const APP_FULL_SEARCH_TERMINAL_COMMAND_APPLIED: u32 = Win::WM_APP + 31;
+const APP_ACTION_PANEL_NAVIGATION: u32 = Win::WM_APP + 33;
 const FULL_SEARCH_METADATA_QUEUE_CAPACITY: usize = 4;
 const INSPECTOR_PREVIEW_QUEUE_CAPACITY: usize = 2;
 const GALLERY_THUMBNAIL_SIDE: i32 = 128;
@@ -354,7 +356,7 @@ const FULL_SEARCH_SORT_LABELS: [&str; 5] = ["相关度", "修改时间", "创建
 const FULL_SEARCH_VIEW_LABELS: [&str; 4] = ["列表视图", "详情视图", "图库视图", "时间轴视图"];
 const ACTION_PANEL_WIDTH_DP: i32 = 380;
 const ACTION_PANEL_HEIGHT_DP: i32 = 520;
-const ACTION_PANEL_MAX_ACTIONS: usize = 10;
+const ACTION_PANEL_MAX_ACTIONS: usize = 12;
 const ACTION_PANEL_FILTER_MAX_CHARS: usize = 128;
 const ACTION_PANEL_CLIPBOARD_MAX_CHARS: usize = 4096;
 const INSPECTOR_WIDTH_DP: i32 = 520;
@@ -890,6 +892,8 @@ enum ActionPanelAction {
     CopyName,
     CopyMatch,
     FindSimilar,
+    SearchFolder,
+    Duplicates,
     Inspector,
 }
 
@@ -905,9 +909,17 @@ impl ActionPanelAction {
             Self::CopyName => "复制名称",
             Self::CopyMatch => "复制匹配内容",
             Self::FindSimilar => "查找相似",
+            Self::SearchFolder => "搜索所在文件夹",
+            Self::Duplicates => "显示重复文件",
             Self::Inspector => "详情",
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FullSearchNavigation {
+    Folder(String),
+    Duplicates,
 }
 
 const CF_UNICODETEXT_FORMAT: u32 = 13;
@@ -1329,6 +1341,7 @@ struct FullSearchState {
     source_filter: Option<u64>,
     source_roots: Vec<(i64, String)>,
     extension_filter: String,
+    path_prefix_filter: Option<String>,
     relation_filter: FullSearchRelationFilter,
     content_source_filter: FullSearchContentSource,
     custom_start_date: CivilDate,
@@ -1416,6 +1429,7 @@ struct FullSearchSession {
     size_filter: FullSearchSizeRange,
     source_filter: Option<u64>,
     extension_filter: String,
+    path_prefix_filter: Option<String>,
     relation_filter: FullSearchRelationFilter,
     content_source_filter: FullSearchContentSource,
     custom_start_date: CivilDate,
@@ -1441,6 +1455,7 @@ struct PersistedFullSearchSession {
     size_filter: String,
     source_filter: Option<u64>,
     extension_filter: String,
+    path_prefix_filter: Option<String>,
     relation_filter: String,
     content_source_filter: String,
     custom_start_date: String,
@@ -2293,6 +2308,10 @@ fn persisted_full_search_session_from_session(
         size_filter: session.size_filter.key().to_owned(),
         source_filter: session.source_filter,
         extension_filter: full_search_extension_key(&session.extension_filter),
+        path_prefix_filter: session
+            .path_prefix_filter
+            .as_deref()
+            .and_then(full_search_bounded_path_prefix),
         relation_filter: session.relation_filter.key().to_owned(),
         content_source_filter: session.content_source_filter.key().to_owned(),
         custom_start_date: format_civil_date(session.custom_start_date),
@@ -2397,6 +2416,10 @@ fn parse_pinned_full_search_sessions(raw: &str) -> Vec<FullSearchSession> {
                             .and_then(toml::Value::as_str)
                             .map(full_search_extension_key)
                             .unwrap_or_default(),
+                        path_prefix_filter: item
+                            .get("path_prefix_filter")
+                            .and_then(toml::Value::as_str)
+                            .and_then(full_search_bounded_path_prefix),
                         relation_filter,
                         content_source_filter,
                         custom_start_date,
@@ -2468,6 +2491,12 @@ fn save_pinned_full_search_sessions(
                 "extension_filter".to_owned(),
                 toml::Value::String(session.extension_filter.clone()),
             );
+            if let Some(path_prefix_filter) = session.path_prefix_filter.as_ref() {
+                table.insert(
+                    "path_prefix_filter".to_owned(),
+                    toml::Value::String(path_prefix_filter.clone()),
+                );
+            }
             table.insert(
                 "relation_filter".to_owned(),
                 toml::Value::String(session.relation_filter.clone()),
@@ -3492,6 +3521,7 @@ unsafe fn create_full_search_window(
         source_filter: None,
         source_roots,
         extension_filter: String::new(),
+        path_prefix_filter: None,
         relation_filter: FullSearchRelationFilter::All,
         content_source_filter: FullSearchContentSource::All,
         custom_start_date: default_start,
@@ -3576,9 +3606,9 @@ fn available_action_panel_actions(
     evidence: Option<&MatchEvidence>,
     root_id: Option<u64>,
 ) -> Vec<ActionPanelAction> {
-    if hit.is_none() {
+    let Some(hit) = hit else {
         return Vec::new();
-    }
+    };
     let mut actions = vec![
         ActionPanelAction::QuickLook,
         ActionPanelAction::Open,
@@ -3588,6 +3618,12 @@ fn available_action_panel_actions(
         ActionPanelAction::CopyPath,
         ActionPanelAction::CopyName,
     ];
+    if hit.kind == "file" {
+        actions.push(ActionPanelAction::SearchFolder);
+    }
+    if hit.duplicates > 0 || hit.group_token.is_some() || !hit.duplicate_sample.is_empty() {
+        actions.push(ActionPanelAction::Duplicates);
+    }
     if evidence.is_some_and(|item| !item.snippet.is_empty()) {
         actions.push(ActionPanelAction::CopyMatch);
     }
@@ -3597,6 +3633,31 @@ fn available_action_panel_actions(
     actions.push(ActionPanelAction::Inspector);
     actions.truncate(ACTION_PANEL_MAX_ACTIONS);
     actions
+}
+
+fn full_search_bounded_path_prefix(value: &str) -> Option<String> {
+    (!value.is_empty()
+        && !value.trim().is_empty()
+        && !value.contains('\0')
+        && value.len() <= MAX_PATH_LEN)
+        .then(|| value.to_owned())
+}
+
+fn action_panel_navigation(
+    action: ActionPanelAction,
+    hit: &SearchHit,
+) -> Option<FullSearchNavigation> {
+    match action {
+        ActionPanelAction::SearchFolder if hit.kind == "file" => {
+            let prefix = Path::new(&hit.path)
+                .parent()
+                .map(|parent| parent.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            full_search_bounded_path_prefix(&prefix).map(FullSearchNavigation::Folder)
+        }
+        ActionPanelAction::Duplicates => Some(FullSearchNavigation::Duplicates),
+        _ => None,
+    }
 }
 
 fn action_panel_filter_matches(label: &str, filter: &str) -> bool {
@@ -3706,6 +3767,7 @@ fn action_panel_shell_action(action: ActionPanelAction) -> Option<ShellAction> {
         | ActionPanelAction::CopyName
         | ActionPanelAction::CopyMatch => None,
         ActionPanelAction::FindSimilar => None,
+        ActionPanelAction::SearchFolder | ActionPanelAction::Duplicates => None,
         ActionPanelAction::Inspector => None,
     }
 }
@@ -4019,6 +4081,21 @@ fn execute_action_panel_action(state_ptr: *mut ActionPanelState, action: ActionP
     if action == ActionPanelAction::QuickLook {
         unsafe {
             PostMessageW(state.owner, Win::WM_COMMAND, make_wparam(0, 7), 0);
+        }
+        return;
+    }
+    if let Some(navigation) = action_panel_navigation(action, &hit) {
+        let payload = Box::into_raw(Box::new(navigation));
+        unsafe {
+            if PostMessageW(
+                state.owner,
+                APP_ACTION_PANEL_NAVIGATION,
+                0,
+                payload as LPARAM,
+            ) == 0
+            {
+                drop(Box::from_raw(payload));
+            }
         }
         return;
     }
@@ -5961,6 +6038,7 @@ fn full_search_session_from_state(state: &FullSearchState) -> FullSearchSession 
         size_filter: state.size_filter,
         source_filter: state.source_filter,
         extension_filter: state.extension_filter.clone(),
+        path_prefix_filter: state.path_prefix_filter.clone(),
         relation_filter: state.relation_filter,
         content_source_filter: state.content_source_filter,
         custom_start_date: state.custom_start_date,
@@ -5989,6 +6067,7 @@ fn empty_full_search_session() -> FullSearchSession {
         size_filter: FullSearchSizeRange::All,
         source_filter: None,
         extension_filter: String::new(),
+        path_prefix_filter: None,
         relation_filter: FullSearchRelationFilter::All,
         content_source_filter: FullSearchContentSource::All,
         custom_start_date: current_civil_date(),
@@ -6016,6 +6095,7 @@ unsafe fn load_full_search_session(state: &mut FullSearchState, session: &FullSe
     state.size_filter = session.size_filter;
     state.source_filter = session.source_filter;
     state.extension_filter = session.extension_filter.clone();
+    state.path_prefix_filter = session.path_prefix_filter.clone();
     state.relation_filter = session.relation_filter;
     state.content_source_filter = session.content_source_filter;
     state.custom_start_date = session.custom_start_date;
@@ -6984,6 +7064,43 @@ unsafe extern "system" fn full_search_window_proc(
             }
             0
         }
+        APP_ACTION_PANEL_NAVIGATION => {
+            if lparam != 0 {
+                let payload = lparam as *mut FullSearchNavigation;
+                let navigation = unsafe { *Box::from_raw(payload) };
+                match navigation {
+                    FullSearchNavigation::Folder(prefix) => {
+                        if full_search_bounded_path_prefix(&prefix).is_none() {
+                            set_full_search_status(state, "无法确定所在文件夹");
+                        } else {
+                            if state.query.is_empty()
+                                && let Some(hit) = state.hits.get(state.selected)
+                            {
+                                state.query = hit.name.clone();
+                                let query = wide_utf16(&state.query);
+                                unsafe { Win::SetWindowTextW(state.edit, query.as_ptr()) };
+                            }
+                            state.path_prefix_filter = full_search_bounded_path_prefix(&prefix);
+                            unsafe { KillTimer(state.hwnd, FULL_SEARCH_TIMER) };
+                            submit_full_search(state);
+                        }
+                    }
+                    FullSearchNavigation::Duplicates => {
+                        state.relation_filter = FullSearchRelationFilter::Duplicates;
+                        unsafe {
+                            Win::SendMessageW(
+                                state.relation_combo,
+                                Win::CB_SETCURSEL,
+                                full_search_relation_index(state.relation_filter),
+                                0,
+                            )
+                        };
+                        submit_full_search(state);
+                    }
+                }
+            }
+            0
+        }
         Win::WM_DESTROY => {
             unsafe { save_full_search_pinned_sessions(state) };
             if !state.action_panel.is_null() {
@@ -7356,6 +7473,7 @@ fn handle_full_search_command(
         state.selected = 0;
         state.smart_filter_query.clear();
         state.smart_filter_expr = None;
+        state.path_prefix_filter = None;
         unsafe {
             KillTimer(state.hwnd, FULL_SEARCH_TIMER);
             SetTimer(
@@ -8349,7 +8467,7 @@ fn submit_full_search(state: &mut FullSearchState) {
     }
     unsafe { KillTimer(state.hwnd, INSPECTOR_PREVIEW_TIMER) };
     unsafe { rebuild_full_search_tabs(state) };
-    let Some(filters) = full_search_filters(
+    let Some(mut filters) = full_search_filters(
         state.kind_filter,
         state.time_filter,
         state.size_filter,
@@ -8363,6 +8481,9 @@ fn submit_full_search(state: &mut FullSearchState) {
         set_full_search_status(state, "无法计算筛选条件");
         return;
     };
+    if let Some(prefix) = state.path_prefix_filter.as_ref() {
+        filters.push(SearchFilter::PathPrefix(prefix.clone()));
+    }
     set_full_search_status(state, "正在搜索…");
     let filter_expr = if state.smart_filter_query == state.query {
         state.smart_filter_expr.clone()
@@ -17643,6 +17764,7 @@ mod tests {
         first.query = "第一个".to_owned();
         first.pinned = true;
         first.selected_object_id = Some(u64::MAX);
+        first.path_prefix_filter = Some("D:/文档".to_owned());
         let second = empty_full_search_session();
         assert_eq!(
             save_pinned_full_search_sessions(&path, &[first.clone(), second]),
@@ -17667,6 +17789,44 @@ mod tests {
         assert_eq!(sessions[0].selected_object_id, Some(u64::MAX));
         assert!(parse_pinned_full_search_sessions("[[sessions]]\nquery = \" \"\n").is_empty());
         assert!(parse_pinned_full_search_sessions("sessions = 8").is_empty());
+    }
+
+    #[test]
+    fn full_search_path_prefix_is_bounded_and_rejects_invalid_values() {
+        assert_eq!(
+            full_search_bounded_path_prefix("D:/文档"),
+            Some("D:/文档".to_owned())
+        );
+        assert_eq!(full_search_bounded_path_prefix(""), None);
+        assert_eq!(full_search_bounded_path_prefix("   "), None);
+        assert_eq!(full_search_bounded_path_prefix("bad\0path"), None);
+        assert_eq!(
+            full_search_bounded_path_prefix(&"D".repeat(MAX_PATH_LEN + 1)),
+            None
+        );
+        assert_eq!(
+            full_search_bounded_path_prefix(&"D".repeat(MAX_PATH_LEN)),
+            Some("D".repeat(MAX_PATH_LEN))
+        );
+    }
+
+    #[test]
+    fn action_panel_navigation_maps_scope_and_duplicates() {
+        let hit = search_test_hit(1, "alpha.txt");
+        assert_eq!(
+            action_panel_navigation(ActionPanelAction::SearchFolder, &hit),
+            Some(FullSearchNavigation::Folder("C:\\".to_owned()))
+        );
+        assert_eq!(
+            action_panel_navigation(ActionPanelAction::Duplicates, &hit),
+            Some(FullSearchNavigation::Duplicates)
+        );
+        assert!(action_panel_navigation(ActionPanelAction::Open, &hit).is_none());
+        let non_file = SearchHit {
+            kind: "note".to_owned(),
+            ..hit
+        };
+        assert!(action_panel_navigation(ActionPanelAction::SearchFolder, &non_file).is_none());
     }
 
     #[test]
@@ -18664,7 +18824,7 @@ mod tests {
     }
     #[test]
     fn action_panel_actions_are_bounded_and_require_evidence_for_copy_match() {
-        let hit = search_test_hit(1, "alpha.txt");
+        let mut hit = search_test_hit(1, "alpha.txt");
         assert_eq!(
             available_action_panel_actions(Some(&hit), None, Some(2)),
             vec![
@@ -18675,6 +18835,7 @@ mod tests {
                 ActionPanelAction::Terminal,
                 ActionPanelAction::CopyPath,
                 ActionPanelAction::CopyName,
+                ActionPanelAction::SearchFolder,
                 ActionPanelAction::FindSimilar,
                 ActionPanelAction::Inspector,
             ]
@@ -18684,6 +18845,7 @@ mod tests {
             snippet: "alpha".to_owned(),
             ..MatchEvidence::default()
         };
+        hit.duplicates = 1;
         assert_eq!(
             available_action_panel_actions(Some(&hit), Some(&evidence), Some(2)).len(),
             ACTION_PANEL_MAX_ACTIONS
