@@ -7,12 +7,12 @@ use crate::suggestions::TextCandidate;
 use crate::suggestions::{QuerySuggestion, query_suggestions};
 use settings::{
     AppearanceMode, DEFAULT_DUPLICATE_HOVER_MS, DUPLICATE_HOVER_OPTIONS_MS, DefaultOpenAction,
-    DefaultSearchScope, GuiSettings, HotkeySpec, LauncherQueryBehavior, SettingsText,
-    TerminalPreference, UiDensity, UiLanguage, current_hotkey_modifiers, default_gui_settings,
-    default_open_action_label, duplicate_hover_ms_is_valid, gui_settings_path,
-    hotkey_capture_label, hotkey_from_captured_key, launcher_query_behavior_label,
-    load_gui_settings, parse_duplicate_hover_ms, save_gui_settings, set_login_startup,
-    settings_text,
+    DefaultSearchScope, GuiSettings, HotkeySpec, LauncherQueryBehavior,
+    QUERY_HISTORY_RETENTION_OPTIONS_DAYS, SettingsText, TerminalPreference, UiDensity, UiLanguage,
+    current_hotkey_modifiers, default_gui_settings, default_open_action_label,
+    duplicate_hover_ms_is_valid, gui_settings_path, hotkey_capture_label, hotkey_from_captured_key,
+    launcher_query_behavior_label, load_gui_settings, parse_duplicate_hover_ms, save_gui_settings,
+    set_login_startup, settings_text,
 };
 use shell::{
     custom_terminal_launch, display_shell_action, native_context_menu, normalize_terminal_command,
@@ -325,6 +325,9 @@ const SETTINGS_DUPLICATE_EDIT: i32 = 243;
 const SETTINGS_DIAGNOSTICS_OPEN_LOG: i32 = 244;
 const SETTINGS_LANGUAGE_LABEL: i32 = 245;
 const SETTINGS_LANGUAGE_COMBO: i32 = 246;
+const SETTINGS_HISTORY_CHECK: i32 = 247;
+const SETTINGS_HISTORY_RETENTION_COMBO: i32 = 248;
+const SETTINGS_CLEAR_HISTORY: i32 = 249;
 const INDEX_MODES: [IndexMode; 3] = [IndexMode::Auto, IndexMode::Quiet, IndexMode::Fast];
 const APP_HOTKEY_APPLIED: u32 = Win::WM_APP + 14;
 const APP_DUPLICATE_HOVER_APPLIED: u32 = Win::WM_APP + 15;
@@ -345,6 +348,8 @@ const APP_SMOKE_AUX_OPEN: u32 = Win::WM_APP + 39;
 const APP_SMOKE_HOTKEY: u32 = Win::WM_APP + 40;
 const APP_SMOKE_AUX_CLICK: u32 = Win::WM_APP + 41;
 const APP_SMOKE_BUFFER: u32 = Win::WM_APP + 44;
+const APP_QUERY_HISTORY_APPLIED: u32 = Win::WM_APP + 45;
+const APP_QUERY_HISTORY_CLEARED: u32 = Win::WM_APP + 46;
 const SMOKE_BACKEND_QUERY: &str = "7f31c9";
 const CUSTOM_DUPLICATE_HOVER_INDEX: usize = 5;
 const WELCOME_ROOTS_LIST: i32 = 300;
@@ -377,7 +382,7 @@ const FULL_SEARCH_SAVED_FILE_MAX_BYTES: u64 = 128 * 1024;
 const QUERY_HISTORY_MAX: usize = 128;
 const QUERY_HISTORY_ENTRY_MAX_CHARS: usize = 256;
 const QUERY_HISTORY_FILE_MAX_BYTES: u64 = 64 * 1024;
-const QUERY_HISTORY_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+const QUERY_HISTORY_DAY_MS: u64 = 24 * 60 * 60 * 1000;
 const FULL_SEARCH_HISTORY_MAX: usize = 64;
 const FULL_SEARCH_SESSIONS_FILE_MAX_BYTES: u64 = 128 * 1024;
 const FULL_SEARCH_KIND_LABELS: [&str; 6] = ["全部类型", "文件", "笔记", "书签", "集合", "日程"];
@@ -2198,6 +2203,8 @@ struct AppState {
     full_search_sessions_path: PathBuf,
     query_history_path: PathBuf,
     query_history_entries: Vec<QueryHistoryEntry>,
+    query_history_enabled: bool,
+    query_history_retention_days: u32,
     query_history: Vec<String>,
     saved_search_candidates: Vec<(String, String)>,
     file_buffer: FileBuffer,
@@ -2738,6 +2745,10 @@ struct SettingsState {
     language_label: HWND,
     language_combo: HWND,
     privacy_label: HWND,
+    query_history_check: HWND,
+    query_history_retention_combo: HWND,
+    query_history_retention_label: HWND,
+    clear_history_button: HWND,
     open_label: HWND,
     open_combo: HWND,
     appearance_label: HWND,
@@ -2780,6 +2791,8 @@ struct SettingsState {
     startup: bool,
     language: UiLanguage,
     query_behavior: LauncherQueryBehavior,
+    query_history_enabled: bool,
+    query_history_retention_days: u32,
     default_open: DefaultOpenAction,
     onboarding_completed: bool,
     appearance_mode: AppearanceMode,
@@ -2788,6 +2801,7 @@ struct SettingsState {
     palette: Palette,
     field_brush: HBRUSH,
     settings_path: PathBuf,
+    query_history_path: PathBuf,
     font: HFONT,
     title_font: HFONT,
     background: HBRUSH,
@@ -2847,7 +2861,10 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
     let full_search_saves_path_value = full_search_saves_path(&config.data.data_dir);
     let full_search_sessions_path_value = full_search_sessions_path(&config.data.data_dir);
     let query_history_path_value = query_history_path(&config.data.data_dir);
-    let query_history_entries = load_query_history(&query_history_path_value);
+    let settings = load_gui_settings(&gui_settings_path_value);
+    let query_history_retention_days = settings.query_history_retention_days;
+    let query_history_entries =
+        load_query_history(&query_history_path_value, query_history_retention_days);
     let query_history = query_history_entries
         .iter()
         .map(|entry| entry.query.clone())
@@ -2858,7 +2875,6 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
         .collect::<Vec<_>>();
     let file_buffer_path_value = file_buffer_path(&config.data.data_dir);
     let file_buffer = Arc::new(Mutex::new(load_file_buffer(&file_buffer_path_value)));
-    let settings = load_gui_settings(&gui_settings_path_value);
     let (job_tx, job_rx) = sync_channel::<WorkerJob>(8);
     let (metadata_tx, metadata_rx) = sync_channel::<WorkerJob>(FULL_SEARCH_METADATA_QUEUE_CAPACITY);
     let (preview_tx, preview_rx) = sync_channel::<WorkerJob>(INSPECTOR_PREVIEW_QUEUE_CAPACITY);
@@ -2877,6 +2893,8 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
             full_search_sessions_path_value.clone(),
             query_history_path_value.clone(),
             query_history_entries,
+            settings.query_history_enabled,
+            settings.query_history_retention_days,
             query_history,
             saved_search_candidates,
             file_buffer.clone(),
@@ -3931,12 +3949,22 @@ fn bounded_query_history(mut entries: Vec<QueryHistoryEntry>) -> Vec<QueryHistor
     entries
 }
 
-fn load_query_history(path: &Path) -> Vec<QueryHistoryEntry> {
+fn query_history_retention_ms(days: u32) -> u64 {
+    u64::from(days).saturating_mul(QUERY_HISTORY_DAY_MS)
+}
+
+fn load_query_history(path: &Path, retention_days: u32) -> Vec<QueryHistoryEntry> {
     std::fs::metadata(path)
         .ok()
         .filter(|metadata| metadata.len() <= QUERY_HISTORY_FILE_MAX_BYTES)
         .and_then(|_| std::fs::read_to_string(path).ok())
-        .map(|raw| prune_query_history(parse_query_history(&raw), current_time_ms()))
+        .map(|raw| {
+            prune_query_history(
+                parse_query_history(&raw),
+                current_time_ms(),
+                query_history_retention_ms(retention_days),
+            )
+        })
         .unwrap_or_default()
 }
 
@@ -3979,17 +4007,23 @@ fn current_time_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn prune_query_history(entries: Vec<QueryHistoryEntry>, now_ms: u64) -> Vec<QueryHistoryEntry> {
+fn prune_query_history(
+    entries: Vec<QueryHistoryEntry>,
+    now_ms: u64,
+    retention_ms: u64,
+) -> Vec<QueryHistoryEntry> {
     entries
         .into_iter()
         .filter(|entry| {
-            entry.created_at_ms != 0
-                && now_ms.saturating_sub(entry.created_at_ms) <= QUERY_HISTORY_RETENTION_MS
+            entry.created_at_ms != 0 && now_ms.saturating_sub(entry.created_at_ms) <= retention_ms
         })
         .collect()
 }
 
 fn record_query_history(state: &mut AppState, query: &str) {
+    if !state.query_history_enabled {
+        return;
+    }
     if query.trim().is_empty() || query.chars().count() > QUERY_HISTORY_ENTRY_MAX_CHARS {
         return;
     }
@@ -4081,7 +4115,11 @@ unsafe fn apply_fixed_duplicate_hover(state: &mut SettingsState, value: u32) {
         onboarding_completed: state.onboarding_completed,
         ..default_gui_settings()
     }
-    .with_search_defaults(state.default_scope, state.duplicate_badge);
+    .with_search_defaults(state.default_scope, state.duplicate_badge)
+    .with_query_history_defaults(
+        state.query_history_enabled,
+        state.query_history_retention_days,
+    );
     if save_gui_settings(&state.settings_path, &next).is_ok() {
         state.duplicate_hover_ms = value;
         set_settings_status(state, "重复文件悬停展开已更新");
@@ -4126,7 +4164,11 @@ unsafe fn apply_custom_duplicate_hover(state: &mut SettingsState) {
         onboarding_completed: state.onboarding_completed,
         ..default_gui_settings()
     }
-    .with_search_defaults(state.default_scope, state.duplicate_badge);
+    .with_search_defaults(state.default_scope, state.duplicate_badge)
+    .with_query_history_defaults(
+        state.query_history_enabled,
+        state.query_history_retention_days,
+    );
     if save_gui_settings(&state.settings_path, &next).is_ok() {
         state.duplicate_hover_ms = value;
         set_settings_status(state, "重复文件悬停展开已更新");
@@ -4167,6 +4209,8 @@ unsafe fn create_main_window(
     full_search_sessions_path: PathBuf,
     query_history_path: PathBuf,
     query_history_entries: Vec<QueryHistoryEntry>,
+    query_history_enabled: bool,
+    query_history_retention_days: u32,
     query_history: Vec<String>,
     saved_search_candidates: Vec<(String, String)>,
     file_buffer: FileBuffer,
@@ -4263,6 +4307,8 @@ unsafe fn create_main_window(
         full_search_sessions_path,
         query_history_path,
         query_history_entries,
+        query_history_enabled,
+        query_history_retention_days,
         query_history,
         saved_search_candidates,
         file_buffer,
@@ -10679,8 +10725,13 @@ unsafe fn show_settings(state: &mut AppState) {
                     onboarding_completed: state.onboarding_completed,
                     ..default_gui_settings()
                 }
-                .with_search_defaults(state.default_scope, state.duplicate_badge),
+                .with_search_defaults(state.default_scope, state.duplicate_badge)
+                .with_query_history_defaults(
+                    state.query_history_enabled,
+                    state.query_history_retention_days,
+                ),
                 state.gui_settings_path.clone(),
+                state.query_history_path.clone(),
             )
         };
     }
@@ -11769,6 +11820,7 @@ unsafe fn create_settings_window(
     tx: SyncSender<WorkerJob>,
     settings: GuiSettings,
     settings_path: PathBuf,
+    query_history_path: PathBuf,
 ) -> HWND {
     let class_name = wide(SETTINGS_CLASS);
     let class = WNDCLASSEXW {
@@ -11831,6 +11883,10 @@ unsafe fn create_settings_window(
         density_combo: std::ptr::null_mut(),
         reduced_motion_check: std::ptr::null_mut(),
         privacy_label: std::ptr::null_mut(),
+        query_history_check: std::ptr::null_mut(),
+        query_history_retention_combo: std::ptr::null_mut(),
+        query_history_retention_label: std::ptr::null_mut(),
+        clear_history_button: std::ptr::null_mut(),
         terminal_label: std::ptr::null_mut(),
         terminal_combo: std::ptr::null_mut(),
         terminal_edit: std::ptr::null_mut(),
@@ -11867,6 +11923,8 @@ unsafe fn create_settings_window(
         startup: settings.startup,
         language: settings.language,
         query_behavior: settings.query_behavior,
+        query_history_enabled: settings.query_history_enabled,
+        query_history_retention_days: settings.query_history_retention_days,
         default_open: settings.default_open,
         onboarding_completed: settings.onboarding_completed,
         appearance_mode: settings.appearance,
@@ -11875,6 +11933,7 @@ unsafe fn create_settings_window(
         palette,
         field_brush,
         settings_path,
+        query_history_path,
         font,
         title_font,
         background,
@@ -12153,6 +12212,86 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             static_style,
             SETTINGS_PRIVACY_LABEL,
             state.title_font,
+        )
+    };
+    state.query_history_check = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "BUTTON",
+            text.query_history,
+            check_style,
+            SETTINGS_HISTORY_CHECK,
+            state.font,
+        )
+    };
+    state.query_history_retention_label = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "STATIC",
+            text.query_history_retention,
+            static_style,
+            0,
+            state.font,
+        )
+    };
+    state.query_history_retention_combo = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "COMBOBOX",
+            "",
+            combo_style,
+            SETTINGS_HISTORY_RETENTION_COMBO,
+            state.font,
+        )
+    };
+    if !state.query_history_retention_combo.is_null() {
+        for days in QUERY_HISTORY_RETENTION_OPTIONS_DAYS {
+            let label = if text.english {
+                format!("{days} days")
+            } else {
+                format!("{days} 天")
+            };
+            unsafe {
+                Win::SendMessageW(
+                    state.query_history_retention_combo,
+                    Win::CB_ADDSTRING,
+                    0,
+                    wide_utf16(&label).as_ptr() as LPARAM,
+                )
+            };
+        }
+        unsafe {
+            Win::SendMessageW(
+                state.query_history_retention_combo,
+                Win::CB_SETCURSEL,
+                QUERY_HISTORY_RETENTION_OPTIONS_DAYS
+                    .iter()
+                    .position(|days| *days == state.query_history_retention_days)
+                    .unwrap_or(1),
+                0,
+            )
+        };
+    }
+    unsafe {
+        Win::SendMessageW(
+            state.query_history_check,
+            Win::BM_SETCHECK,
+            usize::from(state.query_history_enabled),
+            0,
+        );
+    }
+    state.clear_history_button = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "BUTTON",
+            text.clear_query_history,
+            button_style,
+            SETTINGS_CLEAR_HISTORY,
+            state.font,
         )
     };
     state.appearance_label = unsafe {
@@ -12829,7 +12968,38 @@ unsafe fn layout_settings(state_ptr: *mut SettingsState) {
                 control_height,
             );
         }
-        let appearance_label_top = privacy_button_top + control_height + scaled(16, dpi);
+        let history_check_top = privacy_button_top + control_height + scaled(8, dpi);
+        move_settings_control(
+            state.query_history_check,
+            margin,
+            history_check_top,
+            content_width,
+            control_height,
+        );
+        let history_retention_top = history_check_top + control_height + scaled(8, dpi);
+        move_settings_control(
+            state.query_history_retention_label,
+            margin,
+            history_retention_top,
+            content_width - scaled(250, dpi),
+            control_height,
+        );
+        move_settings_control(
+            state.query_history_retention_combo,
+            width - margin - scaled(232, dpi),
+            history_retention_top,
+            scaled(232, dpi),
+            control_height,
+        );
+        let clear_history_top = history_retention_top + control_height + scaled(8, dpi);
+        move_settings_control(
+            state.clear_history_button,
+            margin,
+            clear_history_top,
+            content_width,
+            control_height,
+        );
+        let appearance_label_top = clear_history_top + control_height + scaled(16, dpi);
         move_settings_control(
             state.appearance_label,
             margin,
@@ -13301,6 +13471,10 @@ unsafe fn set_settings_font(state_ptr: *mut SettingsState) {
         state.language_combo,
         state.open_label,
         state.open_combo,
+        state.query_history_check,
+        state.query_history_retention_label,
+        state.query_history_retention_combo,
+        state.clear_history_button,
         state.appearance_combo,
         state.density_combo,
         state.reduced_motion_check,
@@ -13372,6 +13546,7 @@ unsafe fn set_settings_font(state_ptr: *mut SettingsState) {
         SETTINGS_CLEAR_NOTES,
         SETTINGS_CLEAR_BOOKMARKS,
         SETTINGS_CLEAR_PREVIEW_CACHE,
+        SETTINGS_CLEAR_HISTORY,
     ] {
         let hwnd = unsafe { Win::GetDlgItem(state.hwnd, id) };
         unsafe { Win::SendMessageW(hwnd, Win::WM_SETFONT, state.font as WPARAM, 1) };
@@ -13724,6 +13899,10 @@ unsafe fn handle_settings_command(
             ..default_gui_settings()
         }
         .with_search_defaults(state.default_scope, state.duplicate_badge)
+        .with_query_history_defaults(
+            state.query_history_enabled,
+            state.query_history_retention_days,
+        )
     }
     if id == SETTINGS_FUZZY_CHECK || id == SETTINGS_SEMANTIC_CHECK {
         let fuzzy = unsafe { Win::SendMessageW(state.fuzzy_check, Win::BM_GETCHECK, 0, 0) != 0 };
@@ -13745,7 +13924,11 @@ unsafe fn handle_settings_command(
             onboarding_completed: state.onboarding_completed,
             ..default_gui_settings()
         }
-        .with_search_defaults(state.default_scope, state.duplicate_badge);
+        .with_search_defaults(state.default_scope, state.duplicate_badge)
+        .with_query_history_defaults(
+            state.query_history_enabled,
+            state.query_history_retention_days,
+        );
         if save_gui_settings(&state.settings_path, &next).is_ok() {
             state.fuzzy = fuzzy;
             state.semantic = semantic;
@@ -13798,7 +13981,11 @@ unsafe fn handle_settings_command(
                 onboarding_completed: state.onboarding_completed,
                 ..default_gui_settings()
             }
-            .with_search_defaults(*scope, state.duplicate_badge);
+            .with_search_defaults(*scope, state.duplicate_badge)
+            .with_query_history_defaults(
+                state.query_history_enabled,
+                state.query_history_retention_days,
+            );
             if save_gui_settings(&state.settings_path, &next).is_ok() {
                 state.default_scope = *scope;
                 set_settings_status(state, "默认搜索范围已更新");
@@ -13836,7 +14023,11 @@ unsafe fn handle_settings_command(
             onboarding_completed: state.onboarding_completed,
             ..default_gui_settings()
         }
-        .with_search_defaults(state.default_scope, enabled);
+        .with_search_defaults(state.default_scope, enabled)
+        .with_query_history_defaults(
+            state.query_history_enabled,
+            state.query_history_retention_days,
+        );
         if save_gui_settings(&state.settings_path, &next).is_ok() {
             state.duplicate_badge = enabled;
             set_settings_status(state, "重复文件数量 badge 设置已更新");
@@ -13885,6 +14076,97 @@ unsafe fn handle_settings_command(
         }
         return 0;
     }
+    if id == SETTINGS_HISTORY_CHECK {
+        let enabled =
+            unsafe { Win::SendMessageW(state.query_history_check, Win::BM_GETCHECK, 0, 0) != 0 };
+        let mut next = appearance_snapshot(
+            state,
+            state.appearance_mode,
+            state.ui_density,
+            state.reduced_motion,
+        );
+        next.language = state.language;
+        next.query_history_enabled = enabled;
+        next.query_history_retention_days = state.query_history_retention_days;
+        if save_gui_settings(&state.settings_path, &next).is_ok() {
+            state.query_history_enabled = enabled;
+            set_settings_status(state, "搜索历史设置已更新");
+            unsafe {
+                PostMessageW(
+                    state.main,
+                    APP_QUERY_HISTORY_APPLIED,
+                    usize::from(enabled),
+                    state.query_history_retention_days as LPARAM,
+                )
+            };
+        } else {
+            unsafe {
+                Win::SendMessageW(
+                    state.query_history_check,
+                    Win::BM_SETCHECK,
+                    usize::from(state.query_history_enabled),
+                    0,
+                )
+            };
+            set_settings_status(state, "设置保存失败");
+        }
+        return 0;
+    }
+    if id == SETTINGS_HISTORY_RETENTION_COMBO
+        && notification == Win::CBN_SELCHANGE as i32
+        && std::ptr::eq(sender, state.query_history_retention_combo)
+    {
+        let selected = unsafe {
+            Win::SendMessageW(state.query_history_retention_combo, Win::CB_GETCURSEL, 0, 0)
+        };
+        if let Some(index) = usize::try_from(selected).ok()
+            && let Some(days) = QUERY_HISTORY_RETENTION_OPTIONS_DAYS.get(index)
+        {
+            let mut next = appearance_snapshot(
+                state,
+                state.appearance_mode,
+                state.ui_density,
+                state.reduced_motion,
+            );
+            next.language = state.language;
+            next.query_history_retention_days = *days;
+            if save_gui_settings(&state.settings_path, &next).is_ok() {
+                state.query_history_retention_days = *days;
+                set_settings_status(state, "搜索历史保留时间已更新");
+                unsafe {
+                    PostMessageW(
+                        state.main,
+                        APP_QUERY_HISTORY_APPLIED,
+                        usize::from(state.query_history_enabled),
+                        i64::from(*days) as LPARAM,
+                    )
+                };
+            } else {
+                unsafe {
+                    Win::SendMessageW(
+                        state.query_history_retention_combo,
+                        Win::CB_SETCURSEL,
+                        QUERY_HISTORY_RETENTION_OPTIONS_DAYS
+                            .iter()
+                            .position(|value| *value == state.query_history_retention_days)
+                            .unwrap_or(1),
+                        0,
+                    )
+                };
+                set_settings_status(state, "设置保存失败");
+            }
+        }
+        return 0;
+    }
+    if id == SETTINGS_CLEAR_HISTORY {
+        if save_query_history(&state.query_history_path, &[]).is_ok() {
+            set_settings_status(state, "搜索历史已清空");
+            unsafe { PostMessageW(state.main, APP_QUERY_HISTORY_CLEARED, 0, 0) };
+        } else {
+            set_settings_status(state, "搜索历史清空失败");
+        }
+        return 0;
+    }
     if id == SETTINGS_STARTUP_CHECK {
         let enabled =
             unsafe { Win::SendMessageW(state.startup_check, Win::BM_GETCHECK, 0, 0) != 0 };
@@ -13905,7 +14187,11 @@ unsafe fn handle_settings_command(
                 onboarding_completed: state.onboarding_completed,
                 ..default_gui_settings()
             }
-            .with_search_defaults(state.default_scope, state.duplicate_badge);
+            .with_search_defaults(state.default_scope, state.duplicate_badge)
+            .with_query_history_defaults(
+                state.query_history_enabled,
+                state.query_history_retention_days,
+            );
             if save_gui_settings(&state.settings_path, &next).is_ok() {
                 state.startup = enabled;
                 set_settings_status(state, "开机启动设置已更新");
@@ -14074,7 +14360,11 @@ unsafe fn handle_settings_command(
                 onboarding_completed: state.onboarding_completed,
                 ..default_gui_settings()
             }
-            .with_search_defaults(state.default_scope, state.duplicate_badge);
+            .with_search_defaults(state.default_scope, state.duplicate_badge)
+            .with_query_history_defaults(
+                state.query_history_enabled,
+                state.query_history_retention_days,
+            );
             if save_gui_settings(&state.settings_path, &next).is_ok() {
                 state.query_behavior = *behavior;
                 set_settings_status(state, "唤起行为已更新");
@@ -14119,7 +14409,11 @@ unsafe fn handle_settings_command(
                 onboarding_completed: state.onboarding_completed,
                 ..default_gui_settings()
             }
-            .with_search_defaults(state.default_scope, state.duplicate_badge);
+            .with_search_defaults(state.default_scope, state.duplicate_badge)
+            .with_query_history_defaults(
+                state.query_history_enabled,
+                state.query_history_retention_days,
+            );
             if save_gui_settings(&state.settings_path, &next).is_ok() {
                 state.default_open = *action;
                 set_settings_status(state, "默认打开方式已更新");
@@ -14593,6 +14887,8 @@ unsafe fn apply_settings_language(state: &mut SettingsState, language: UiLanguag
         terminal: state.terminal,
         terminal_command: state.terminal_command.clone(),
         startup: state.startup,
+        query_history_enabled: state.query_history_enabled,
+        query_history_retention_days: state.query_history_retention_days,
         language,
         query_behavior: state.query_behavior,
         default_open: state.default_open,
@@ -14839,7 +15135,11 @@ unsafe fn apply_captured_hotkey(state: &mut SettingsState, next: HotkeySpec) -> 
             onboarding_completed: state.onboarding_completed,
             ..default_gui_settings()
         }
-        .with_search_defaults(state.default_scope, state.duplicate_badge),
+        .with_search_defaults(state.default_scope, state.duplicate_badge)
+        .with_query_history_defaults(
+            state.query_history_enabled,
+            state.query_history_retention_days,
+        ),
     ) {
         Ok(()) => {
             state.hotkey = next;
@@ -14882,7 +15182,11 @@ unsafe fn apply_terminal_preference(state: &mut SettingsState, preference: Termi
         onboarding_completed: state.onboarding_completed,
         ..default_gui_settings()
     }
-    .with_search_defaults(state.default_scope, state.duplicate_badge);
+    .with_search_defaults(state.default_scope, state.duplicate_badge)
+    .with_query_history_defaults(
+        state.query_history_enabled,
+        state.query_history_retention_days,
+    );
     if save_gui_settings(&state.settings_path, &next).is_ok() {
         state.terminal = preference;
         set_settings_status(state, "终端偏好已更新");
@@ -15393,6 +15697,34 @@ unsafe extern "system" fn main_window_proc(
                 .get(wparam)
                 .copied()
                 .unwrap_or(LauncherQueryBehavior::default());
+            0
+        }
+        APP_QUERY_HISTORY_APPLIED => {
+            state.query_history_enabled = wparam & 1 != 0;
+            if let Ok(days) = u32::try_from(lparam)
+                && QUERY_HISTORY_RETENTION_OPTIONS_DAYS.contains(&days)
+            {
+                state.query_history_retention_days = days;
+            }
+            state.query_history_entries = load_query_history(
+                &state.query_history_path,
+                state.query_history_retention_days,
+            );
+            state.query_history = state
+                .query_history_entries
+                .iter()
+                .map(|entry| entry.query.clone())
+                .collect();
+            if !state.query_history_enabled {
+                state.query_history.clear();
+            }
+            refresh_query_suggestions(state);
+            0
+        }
+        APP_QUERY_HISTORY_CLEARED => {
+            state.query_history_entries.clear();
+            state.query_history.clear();
+            refresh_query_suggestions(state);
             0
         }
         APP_SMOKE_SEARCH => {
@@ -17378,7 +17710,7 @@ fn center_welcome_window(hwnd: HWND, width: i32, height: i32) {
     let Some(info) = (unsafe { monitor_work_area(monitor) }) else {
         return;
     };
-    let (left, top) = centered_origin(info.rcWork, width, height);
+    let (left, top) = centered_origin(info.rcMonitor, width, height);
     unsafe {
         SetWindowPos(
             hwnd,
@@ -17462,7 +17794,7 @@ fn position_main(state: &mut AppState) {
     };
     let width = state.metrics.window_width;
     let height = desired_height(state);
-    let (left, top) = centered_origin(info.rcWork, width, height);
+    let (left, top) = centered_origin(info.rcMonitor, width, height);
     state.height_animation = None;
     unsafe {
         KillTimer(state.hwnd, ANIMATION_TIMER);
@@ -21343,6 +21675,8 @@ mod tests {
                 full_search_sessions_path: PathBuf::new(),
                 query_history_path: PathBuf::new(),
                 query_history_entries: Vec::new(),
+                query_history_enabled: true,
+                query_history_retention_days: 30,
                 query_history: Vec::new(),
                 saved_search_candidates: Vec::new(),
                 file_buffer: Arc::new(Mutex::new(Vec::new())),
@@ -21659,7 +21993,7 @@ mod tests {
             },
         ];
         save_query_history(&path, &entries).unwrap();
-        assert_eq!(load_query_history(&path), entries);
+        assert_eq!(load_query_history(&path, 30), entries);
     }
 
     #[test]
@@ -21679,7 +22013,8 @@ mod tests {
 
     #[test]
     fn query_history_prunes_expired_entries() {
-        let now: u64 = QUERY_HISTORY_RETENTION_MS + 1_000_000;
+        let retention_ms = query_history_retention_ms(30);
+        let now: u64 = retention_ms + 1_000_000;
         let entries = vec![
             QueryHistoryEntry {
                 query: "expired".to_owned(),
@@ -21687,14 +22022,14 @@ mod tests {
             },
             QueryHistoryEntry {
                 query: "old".to_owned(),
-                created_at_ms: now.saturating_sub(QUERY_HISTORY_RETENTION_MS + 1),
+                created_at_ms: now.saturating_sub(retention_ms + 1),
             },
             QueryHistoryEntry {
                 query: "current".to_owned(),
-                created_at_ms: now.saturating_sub(QUERY_HISTORY_RETENTION_MS),
+                created_at_ms: now.saturating_sub(retention_ms),
             },
         ];
-        let pruned = prune_query_history(entries, now);
+        let pruned = prune_query_history(entries, now, retention_ms);
         assert_eq!(pruned.len(), 1);
         assert_eq!(pruned[0].query, "current");
     }

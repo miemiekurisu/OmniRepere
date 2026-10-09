@@ -87,14 +87,14 @@ fn assert_window_centered(value: &serde_json::Value, key: &str) {
         .get("window_rect")
         .and_then(serde_json::Value::as_object)
         .expect("window rect missing");
-    let work = diagnostics
-        .get("monitor_work_rect")
+    let monitor = diagnostics
+        .get("monitor_rect")
         .and_then(serde_json::Value::as_object)
-        .expect("monitor work rect missing");
-    let cursor_work = diagnostics
-        .get("cursor_monitor_work_rect")
+        .expect("monitor rect missing");
+    let cursor_monitor = diagnostics
+        .get("cursor_monitor_rect")
         .and_then(serde_json::Value::as_object)
-        .expect("cursor monitor work rect missing");
+        .expect("cursor monitor rect missing");
     let rect_value = |rect: &serde_json::Map<String, serde_json::Value>, key: &str| {
         rect.get(key)
             .and_then(serde_json::Value::as_i64)
@@ -104,38 +104,38 @@ fn assert_window_centered(value: &serde_json::Value, key: &str) {
     let window_top = rect_value(rect, "top");
     let window_width = rect_value(rect, "right") - window_left;
     let window_height = rect_value(rect, "bottom") - window_top;
-    let work_left = rect_value(work, "left");
-    let work_top = rect_value(work, "top");
-    let work_width = rect_value(work, "right") - work_left;
-    let work_height = rect_value(work, "bottom") - work_top;
+    let monitor_left = rect_value(monitor, "left");
+    let monitor_top = rect_value(monitor, "top");
+    let monitor_width = rect_value(monitor, "right") - monitor_left;
+    let monitor_height = rect_value(monitor, "bottom") - monitor_top;
     assert_eq!(
-        work_left,
-        rect_value(cursor_work, "left"),
+        monitor_left,
+        rect_value(cursor_monitor, "left"),
         "search window monitor differed from cursor monitor"
     );
     assert_eq!(
-        work_top,
-        rect_value(cursor_work, "top"),
+        monitor_top,
+        rect_value(cursor_monitor, "top"),
         "search window monitor differed from cursor monitor"
     );
     assert_eq!(
-        work_width,
-        rect_value(cursor_work, "right") - rect_value(cursor_work, "left"),
+        monitor_width,
+        rect_value(cursor_monitor, "right") - rect_value(cursor_monitor, "left"),
         "search window monitor differed from cursor monitor"
     );
     assert_eq!(
-        work_height,
-        rect_value(cursor_work, "bottom") - rect_value(cursor_work, "top"),
+        monitor_height,
+        rect_value(cursor_monitor, "bottom") - rect_value(cursor_monitor, "top"),
         "search window monitor differed from cursor monitor"
     );
     assert_eq!(
         window_left,
-        work_left + (work_width - window_width) / 2,
+        monitor_left + (monitor_width - window_width) / 2,
         "search window was not horizontally centered on cursor monitor"
     );
     assert_eq!(
         window_top,
-        work_top + (work_height - window_height) / 2,
+        monitor_top + (monitor_height - window_height) / 2,
         "search window was not vertically centered on cursor monitor"
     );
 }

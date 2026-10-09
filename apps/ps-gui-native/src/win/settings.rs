@@ -19,6 +19,7 @@ const VK_2: u16 = 0x32;
 const HOTKEY_SPEC_MAX_CHARS: usize = 64;
 pub(crate) const DEFAULT_DUPLICATE_HOVER_MS: u32 = 1000;
 pub(crate) const DUPLICATE_HOVER_OPTIONS_MS: [u32; 5] = [0, 500, 1000, 1500, 2000];
+pub(crate) const QUERY_HISTORY_RETENTION_OPTIONS_DAYS: [u32; 4] = [7, 30, 90, 365];
 pub(crate) const MIN_CUSTOM_DUPLICATE_HOVER_MS: u32 = 100;
 pub(crate) const MAX_CUSTOM_DUPLICATE_HOVER_MS: u32 = 10_000;
 
@@ -104,6 +105,16 @@ impl GuiSettings {
     ) -> Self {
         self.default_scope = default_scope;
         self.duplicate_badge = duplicate_badge;
+        self
+    }
+
+    pub(crate) fn with_query_history_defaults(
+        mut self,
+        enabled: bool,
+        retention_days: u32,
+    ) -> Self {
+        self.query_history_enabled = enabled;
+        self.query_history_retention_days = retention_days;
         self
     }
 }
@@ -276,6 +287,9 @@ pub(crate) struct SettingsText {
     pub(crate) open: &'static str,
     pub(crate) language: &'static str,
     pub(crate) privacy: &'static str,
+    pub(crate) query_history: &'static str,
+    pub(crate) query_history_retention: &'static str,
+    pub(crate) clear_query_history: &'static str,
     pub(crate) appearance: &'static str,
     pub(crate) reduced_motion: &'static str,
     pub(crate) hotkey: &'static str,
@@ -352,6 +366,21 @@ pub(crate) fn settings_text(language: UiLanguage) -> SettingsText {
         },
         language: if english { "Language" } else { "语言" },
         privacy: if english { "Privacy" } else { "隐私" },
+        query_history: if english {
+            "Save search history"
+        } else {
+            "保存搜索历史"
+        },
+        query_history_retention: if english {
+            "History retention"
+        } else {
+            "历史保留"
+        },
+        clear_query_history: if english {
+            "Clear search history"
+        } else {
+            "立即清空搜索历史"
+        },
         appearance: if english { "Appearance" } else { "外观" },
         reduced_motion: if english {
             "Reduced motion"
@@ -667,6 +696,8 @@ pub(crate) struct GuiSettings {
     pub(crate) duplicate_badge: bool,
     pub(crate) terminal: TerminalPreference,
     pub(crate) terminal_command: String,
+    pub(crate) query_history_enabled: bool,
+    pub(crate) query_history_retention_days: u32,
     pub(crate) startup: bool,
     pub(crate) language: UiLanguage,
     pub(crate) query_behavior: LauncherQueryBehavior,
@@ -832,6 +863,8 @@ pub(crate) fn default_gui_settings() -> GuiSettings {
         duplicate_badge: true,
         terminal: TerminalPreference::SystemDefault,
         terminal_command: String::new(),
+        query_history_enabled: true,
+        query_history_retention_days: 30,
         startup: false,
         language: UiLanguage::default(),
         query_behavior: LauncherQueryBehavior::default(),
@@ -900,6 +933,16 @@ pub(crate) fn load_gui_settings(path: &Path) -> GuiSettings {
         .and_then(toml::Value::as_str)
         .map(bounded_terminal_command)
         .unwrap_or(default.terminal_command.clone());
+    let query_history_enabled = table
+        .get("query_history_enabled")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(default.query_history_enabled);
+    let query_history_retention_days = table
+        .get("query_history_retention_days")
+        .and_then(toml::Value::as_integer)
+        .and_then(|value| u32::try_from(value).ok())
+        .filter(|value| QUERY_HISTORY_RETENTION_OPTIONS_DAYS.contains(value))
+        .unwrap_or(default.query_history_retention_days);
     let startup = table
         .get("startup")
         .and_then(toml::Value::as_bool)
@@ -935,6 +978,8 @@ pub(crate) fn load_gui_settings(path: &Path) -> GuiSettings {
         duplicate_badge,
         terminal,
         terminal_command,
+        query_history_enabled,
+        query_history_retention_days,
         startup,
         language,
         query_behavior,
@@ -988,6 +1033,14 @@ pub(crate) fn save_gui_settings(path: &Path, settings: &GuiSettings) -> Result<(
     table.insert(
         "terminal_command".to_owned(),
         toml::Value::String(settings.terminal_command.clone()),
+    );
+    table.insert(
+        "query_history_enabled".to_owned(),
+        toml::Value::Boolean(settings.query_history_enabled),
+    );
+    table.insert(
+        "query_history_retention_days".to_owned(),
+        toml::Value::Integer(i64::from(settings.query_history_retention_days)),
     );
     table.insert("startup".to_owned(), toml::Value::Boolean(settings.startup));
     table.insert(
@@ -1194,6 +1247,8 @@ mod tests {
             default_scope: DefaultSearchScope::Videos,
             duplicate_badge: false,
             onboarding_completed: true,
+            query_history_enabled: false,
+            query_history_retention_days: 7,
         };
         save_gui_settings(&path, &settings).unwrap();
         assert_eq!(load_gui_settings(&path), settings);
