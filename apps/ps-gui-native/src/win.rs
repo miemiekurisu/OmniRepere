@@ -14808,6 +14808,10 @@ fn submit_search(state: &mut AppState) {
         cancel_duplicate_hover(state);
         state.state.hits.clear();
         state.state.evidence.clear();
+        state.state.status.clear();
+        state.state.selected = 0;
+        state.state.scroll = 0;
+        state.state.expanded_duplicate = None;
         state.state.submitted_query.clear();
         state.state.generation = state.state.generation.wrapping_add(1);
         state.state.visible_order_locked = false;
@@ -15179,11 +15183,16 @@ fn toggle_main_window(state: &mut AppState) {
             SetForegroundWindow(state.hwnd);
             SetFocus(state.edit);
             if state.query_behavior == LauncherQueryBehavior::Clear {
-                Win::SetWindowTextW(state.edit, wide_utf16("").as_ptr());
+                let empty = wide_utf16("");
+                Win::SetWindowTextW(state.edit, empty.as_ptr());
+                state.state.query.clear();
             } else {
                 Win::SendMessageW(state.edit, EM_SETSEL, 0, -1);
             }
         };
+        if state.query_behavior == LauncherQueryBehavior::Clear {
+            submit_search(state);
+        }
         if let Some(kind) = state.active_aux {
             let index = aux_index(kind);
             position_aux(state, index);
