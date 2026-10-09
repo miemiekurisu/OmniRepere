@@ -135,8 +135,8 @@ fn assert_window_centered(value: &serde_json::Value, key: &str) {
     );
     assert_eq!(
         window_top,
-        monitor_top + (monitor_height - window_height) / 2,
-        "search window was not vertically centered on cursor monitor"
+        monitor_top + (monitor_height - window_height).saturating_mul(225) / 1_000,
+        "search window was not positioned at 22.5% height on cursor monitor"
     );
 }
 

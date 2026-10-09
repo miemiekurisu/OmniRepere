@@ -17,7 +17,7 @@ use settings::{
 use shell::{
     custom_terminal_launch, display_shell_action, native_context_menu, normalize_terminal_command,
     open_terminal_here, reveal_in_explorer, save_text_file_dialog, shell_batch_outcome,
-    shell_batch_status, shell_open, wide_path,
+    shell_batch_status, shell_open, shell_open_with, shell_properties, wide_path,
 };
 
 use std::borrow::Cow;
@@ -411,7 +411,7 @@ const FULL_SEARCH_SORT_LABELS: [&str; 5] = ["相关度", "修改时间", "创建
 const FULL_SEARCH_VIEW_LABELS: [&str; 4] = ["列表视图", "详情视图", "图库视图", "时间轴视图"];
 const ACTION_PANEL_WIDTH_DP: i32 = 380;
 const ACTION_PANEL_HEIGHT_DP: i32 = 520;
-const ACTION_PANEL_MAX_ACTIONS: usize = 13;
+const ACTION_PANEL_MAX_ACTIONS: usize = 15;
 const ACTION_PANEL_FILTER_MAX_CHARS: usize = 128;
 const ACTION_PANEL_CLIPBOARD_MAX_CHARS: usize = 4096;
 const FULL_SEARCH_TIME_NEIGHBOR_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
@@ -1283,6 +1283,8 @@ enum WorkerJob {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ShellAction {
     Open,
+    OpenWith,
+    Properties,
     Reveal,
     NativeMenu,
     Terminal(TerminalPreference),
@@ -1293,6 +1295,7 @@ enum ShellAction {
 enum ActionPanelAction {
     QuickLook,
     Open,
+    OpenWith,
     Reveal,
     NativeMenu,
     Terminal,
@@ -1304,6 +1307,7 @@ enum ActionPanelAction {
     SearchFolder,
     Duplicates,
     Inspector,
+    Properties,
 }
 
 impl ActionPanelAction {
@@ -1311,6 +1315,7 @@ impl ActionPanelAction {
         match self {
             Self::QuickLook => "Quick Look",
             Self::Open => "打开",
+            Self::OpenWith => "打开方式…",
             Self::Reveal => "在文件管理器中显示",
             Self::NativeMenu => "系统右键菜单",
             Self::Terminal => "在此处打开终端",
@@ -1322,6 +1327,7 @@ impl ActionPanelAction {
             Self::SearchFolder => "搜索所在文件夹",
             Self::Duplicates => "显示重复文件",
             Self::Inspector => "详情",
+            Self::Properties => "属性",
         }
     }
 }
@@ -5192,6 +5198,7 @@ fn available_action_panel_actions(
     let mut actions = vec![
         ActionPanelAction::QuickLook,
         ActionPanelAction::Open,
+        ActionPanelAction::OpenWith,
         ActionPanelAction::Reveal,
         ActionPanelAction::NativeMenu,
         ActionPanelAction::Terminal,
@@ -5214,6 +5221,7 @@ fn available_action_panel_actions(
         actions.push(ActionPanelAction::TimeNeighbors);
     }
     actions.push(ActionPanelAction::Inspector);
+    actions.push(ActionPanelAction::Properties);
     actions.truncate(ACTION_PANEL_MAX_ACTIONS);
     actions
 }
@@ -5341,6 +5349,7 @@ fn action_panel_shell_action(action: ActionPanelAction) -> Option<ShellAction> {
     match action {
         ActionPanelAction::QuickLook => None,
         ActionPanelAction::Open => Some(ShellAction::Open),
+        ActionPanelAction::OpenWith => Some(ShellAction::OpenWith),
         ActionPanelAction::Reveal => Some(ShellAction::Reveal),
         ActionPanelAction::NativeMenu => Some(ShellAction::NativeMenu),
         ActionPanelAction::Terminal => {
@@ -5353,6 +5362,7 @@ fn action_panel_shell_action(action: ActionPanelAction) -> Option<ShellAction> {
         ActionPanelAction::TimeNeighbors => None,
         ActionPanelAction::SearchFolder | ActionPanelAction::Duplicates => None,
         ActionPanelAction::Inspector => None,
+        ActionPanelAction::Properties => Some(ShellAction::Properties),
     }
 }
 
@@ -18269,6 +18279,18 @@ fn centered_origin(work_rect: RECT, width: i32, height: i32) -> (i32, i32) {
     (left, top)
 }
 
+fn launcher_origin(monitor_rect: RECT, width: i32, height: i32) -> (i32, i32) {
+    let (left, _) = centered_origin(monitor_rect, width, height);
+    let monitor_top = i64::from(monitor_rect.top);
+    let monitor_height = i64::from(monitor_rect.bottom) - monitor_top;
+    let remaining_height = monitor_height.saturating_sub(i64::from(height));
+    let top = monitor_top + remaining_height.saturating_mul(225) / 1_000;
+    let top = top
+        .clamp(monitor_top, i64::from(monitor_rect.bottom))
+        .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    (left, top)
+}
+
 struct CursorPosition {
     found: bool,
     point: POINT,
@@ -18388,7 +18410,7 @@ fn position_main(state: &mut AppState) {
     };
     let width = state.metrics.window_width;
     let height = desired_height(state);
-    let (left, top) = centered_origin(info.rcMonitor, width, height);
+    let (left, top) = launcher_origin(info.rcMonitor, width, height);
     state.height_animation = None;
     unsafe {
         KillTimer(state.hwnd, ANIMATION_TIMER);
@@ -21822,6 +21844,8 @@ fn shell_success_hides_launcher(action: &ShellAction) -> bool {
 fn shell_action_smoke_name(action: &ShellAction) -> &'static str {
     match action {
         ShellAction::Open => "open",
+        ShellAction::OpenWith => "open_with",
+        ShellAction::Properties => "properties",
         ShellAction::Reveal => "reveal",
         ShellAction::NativeMenu => "native_menu",
         ShellAction::Terminal(_) | ShellAction::CustomTerminal(_) => "terminal",
@@ -21831,6 +21855,8 @@ fn shell_action_smoke_name(action: &ShellAction) -> &'static str {
 fn run_shell_action(action: &ShellAction, path: &Path) -> Result<(), String> {
     match action {
         ShellAction::Open => shell_open(path),
+        ShellAction::OpenWith => shell_open_with(path),
+        ShellAction::Properties => shell_properties(path),
         ShellAction::Reveal => reveal_in_explorer(path),
         ShellAction::NativeMenu => native_context_menu(path),
         ShellAction::Terminal(preference) => open_terminal_here(path, *preference),
@@ -21979,6 +22005,11 @@ mod tests {
     #[test]
     fn shell_action_smoke_names_cover_all_native_actions() {
         assert_eq!(shell_action_smoke_name(&ShellAction::Open), "open");
+        assert_eq!(shell_action_smoke_name(&ShellAction::OpenWith), "open_with");
+        assert_eq!(
+            shell_action_smoke_name(&ShellAction::Properties),
+            "properties"
+        );
         assert_eq!(shell_action_smoke_name(&ShellAction::Reveal), "reveal");
         assert_eq!(
             shell_action_smoke_name(&ShellAction::NativeMenu),
@@ -22436,6 +22467,8 @@ mod tests {
     #[test]
     fn display_shell_action_covers_all_logical_slots() {
         assert_eq!(display_shell_action(&ShellAction::Open), "打开文件");
+        assert_eq!(display_shell_action(&ShellAction::OpenWith), "打开方式…");
+        assert_eq!(display_shell_action(&ShellAction::Properties), "属性");
         assert_eq!(
             display_shell_action(&ShellAction::Reveal),
             "在文件管理器中显示"
@@ -24234,6 +24267,7 @@ mod tests {
             vec![
                 ActionPanelAction::QuickLook,
                 ActionPanelAction::Open,
+                ActionPanelAction::OpenWith,
                 ActionPanelAction::Reveal,
                 ActionPanelAction::NativeMenu,
                 ActionPanelAction::Terminal,
@@ -24243,6 +24277,7 @@ mod tests {
                 ActionPanelAction::FindSimilar,
                 ActionPanelAction::TimeNeighbors,
                 ActionPanelAction::Inspector,
+                ActionPanelAction::Properties,
             ]
         );
         assert!(available_action_panel_actions(None, None, Some(2)).is_empty());
@@ -25272,9 +25307,31 @@ mod tests {
     fn action_panel_includes_inspector_action_for_selected_result() {
         let hit = SearchHit::default();
         let actions = available_action_panel_actions(Some(&hit), None, None);
-        assert_eq!(actions.len(), 8);
+        assert_eq!(actions.len(), 10);
         assert!(actions.contains(&ActionPanelAction::Inspector));
         assert!(available_action_panel_actions(None, None, None).is_empty());
+    }
+
+    #[test]
+    fn launcher_origin_centers_horizontally_and_positions_at_specified_height() {
+        let monitor = RECT {
+            left: -2_000,
+            top: -1_000,
+            right: -1_000,
+            bottom: 0,
+        };
+        assert_eq!(launcher_origin(monitor, 500, 100), (-1_750, -798));
+    }
+
+    #[test]
+    fn launcher_origin_clamps_when_window_exceeds_monitor() {
+        let monitor = RECT {
+            left: 100,
+            top: 50,
+            right: 500,
+            bottom: 300,
+        };
+        assert_eq!(launcher_origin(monitor, 800, 500), (100, 50));
     }
 
     #[test]

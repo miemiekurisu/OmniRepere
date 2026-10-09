@@ -147,6 +147,8 @@ pub(super) fn shell_batch_status(action: &ShellAction, outcome: &ShellBatchOutco
     let total = outcome.succeeded.saturating_add(outcome.failed);
     let success_text = match action {
         ShellAction::Open => format!("已打开 {} 项", outcome.succeeded),
+        ShellAction::OpenWith => format!("已打开 {} 个打开方式窗口", outcome.succeeded),
+        ShellAction::Properties => format!("已打开 {} 个属性窗口", outcome.succeeded),
         ShellAction::Reveal => format!("已在文件管理器中定位 {} 项", outcome.succeeded),
         ShellAction::NativeMenu => format!("已显示 {} 个系统右键菜单", outcome.succeeded),
         ShellAction::Terminal(_) | ShellAction::CustomTerminal(_) => {
@@ -173,6 +175,8 @@ pub(super) fn shell_batch_status(action: &ShellAction, outcome: &ShellBatchOutco
 pub(super) fn display_shell_action(action: &ShellAction) -> &'static str {
     match action {
         ShellAction::Open => "打开文件",
+        ShellAction::OpenWith => "打开方式…",
+        ShellAction::Properties => "属性",
         ShellAction::Reveal => "在文件管理器中显示",
         ShellAction::NativeMenu => "系统右键菜单",
         ShellAction::Terminal(_) => "在此处打开终端",
@@ -276,6 +280,52 @@ pub(super) fn shell_open(path: &Path) -> Result<(), String> {
     };
     if result as isize <= 32 {
         Err(format!("ShellExecute 失败（{}）", result as isize))
+    } else {
+        Ok(())
+    }
+}
+
+pub(super) fn shell_open_with(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err(format!("文件不存在：{}", path.display()));
+    }
+    let wide = wide_path(path);
+    let verb = wide_utf16("openas");
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            wide.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result as isize <= 32 {
+        Err(format!("打开方式失败（{}）", result as isize))
+    } else {
+        Ok(())
+    }
+}
+
+pub(super) fn shell_properties(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err(format!("文件不存在：{}", path.display()));
+    }
+    let wide = wide_path(path);
+    let verb = wide_utf16("properties");
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            wide.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result as isize <= 32 {
+        Err(format!("属性窗口失败（{}）", result as isize))
     } else {
         Ok(())
     }
