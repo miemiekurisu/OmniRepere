@@ -24,6 +24,7 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1092,11 +1093,7 @@ unsafe fn execute_file_buffer_action(state: &mut FullSearchState, action: usize)
             .iter()
             .map(|hit| PathBuf::from(&hit.path))
             .collect::<Vec<_>>();
-        if state
-            .tx
-            .try_send(WorkerJob::FullSearchShellBatch(shell_action, paths))
-            .is_err()
-        {
+        if enqueue_shell_job(WorkerJob::FullSearchShellBatch(shell_action, paths)).is_err() {
             set_full_search_status(state, "操作队列已满");
         }
         return true;
@@ -1924,6 +1921,7 @@ struct WelcomeState {
     background: HBRUSH,
 }
 thread_local! { static EDIT_PROC: Cell<isize> = const { Cell::new(0) }; }
+static SHELL_TX: OnceLock<SyncSender<WorkerJob>> = OnceLock::new();
 thread_local! {
     static FULL_SEARCH_CLASS_REGISTERED: Cell<bool> = const { Cell::new(false) };
     static FULL_SEARCH_EDIT_PROC: Cell<isize> = const { Cell::new(0) };
@@ -1946,6 +1944,8 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
     let (job_tx, job_rx) = sync_channel::<WorkerJob>(8);
     let (metadata_tx, metadata_rx) = sync_channel::<WorkerJob>(FULL_SEARCH_METADATA_QUEUE_CAPACITY);
     let (preview_tx, preview_rx) = sync_channel::<WorkerJob>(INSPECTOR_PREVIEW_QUEUE_CAPACITY);
+    let (shell_tx, shell_rx) = sync_channel::<WorkerJob>(8);
+    let _ = SHELL_TX.set(shell_tx.clone());
     let module: HMODULE = unsafe { GetModuleHandleW(std::ptr::null()) };
     let hwnd = unsafe {
         create_main_window(
@@ -1967,6 +1967,7 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
     let target = UiTarget(hwnd);
     let ipc_endpoint = endpoint.clone();
     std::thread::spawn(move || ipc_worker(job_rx, target, ipc_endpoint));
+    std::thread::spawn(move || shell_worker(shell_rx, target));
     let metadata_endpoint = endpoint.clone();
     let preview_endpoint = endpoint.clone();
     std::thread::spawn(move || full_search_metadata_worker(metadata_rx, target, metadata_endpoint));
@@ -1990,6 +1991,7 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
     let _ = job_tx.send(WorkerJob::Exit);
     let _ = metadata_tx.send(WorkerJob::Exit);
     let _ = preview_tx.send(WorkerJob::Exit);
+    let _ = shell_tx.send(WorkerJob::Exit);
 }
 
 fn install_tray_icon(hwnd: HWND) {
@@ -4223,13 +4225,11 @@ fn execute_action_panel_action(state_ptr: *mut ActionPanelState, action: ActionP
         return;
     };
     if let Some(shell_action) = action_panel_shell_action(action) {
-        if state
-            .tx
-            .try_send(WorkerJob::FullSearchShell(
-                shell_action,
-                PathBuf::from(&hit.path),
-            ))
-            .is_err()
+        if enqueue_shell_job(WorkerJob::FullSearchShell(
+            shell_action,
+            PathBuf::from(&hit.path),
+        ))
+        .is_err()
         {
             post_action_panel_status(state.owner, "操作队列已满");
         }
@@ -8233,11 +8233,7 @@ fn open_full_search_selection(state: &mut FullSearchState, action: ShellAction) 
         return 0;
     };
     let path = PathBuf::from(&hit.path);
-    if state
-        .tx
-        .try_send(WorkerJob::FullSearchShell(action, path))
-        .is_err()
-    {
+    if enqueue_shell_job(WorkerJob::FullSearchShell(action, path)).is_err() {
         set_full_search_status(state, "操作队列已满");
     }
     0
@@ -8320,11 +8316,7 @@ unsafe fn show_full_search_action_menu(state: &mut FullSearchState) {
     };
     if let Some(hit) = state.hits.get(state.selected) {
         let path = PathBuf::from(&hit.path);
-        if state
-            .tx
-            .try_send(WorkerJob::FullSearchShell(action, path))
-            .is_err()
-        {
+        if enqueue_shell_job(WorkerJob::FullSearchShell(action, path)).is_err() {
             set_full_search_status(state, "操作队列已满");
         }
     }
@@ -13374,9 +13366,10 @@ unsafe fn apply_terminal_command(state: &mut SettingsState, launch_test: bool) {
             .parent()
             .unwrap_or(Path::new("."))
             .to_path_buf();
-        let _ = state
-            .tx
-            .try_send(WorkerJob::SettingsShell(action, directory));
+        if enqueue_shell_job(WorkerJob::SettingsShell(action, directory)).is_err() {
+            set_settings_status(state, "文件操作队列已满");
+            return;
+        }
         set_settings_status(state, "正在测试终端…");
     } else if saved_command.is_some() {
         set_settings_status(state, "终端命令已保存");
@@ -16895,6 +16888,43 @@ unsafe fn gallery_thumbnail_from_path(path: &Path) -> Option<HBITMAP> {
     Some(bitmap)
 }
 
+fn enqueue_shell_job(job: WorkerJob) -> Result<(), &'static str> {
+    let sender = SHELL_TX.get().ok_or("文件操作队列不可用")?;
+    sender.try_send(job).map_err(|_| "文件操作队列已满")
+}
+
+fn shell_worker(receiver: Receiver<WorkerJob>, target: UiTarget) {
+    while let Ok(job) = receiver.recv() {
+        match job {
+            WorkerJob::Exit => break,
+            WorkerJob::Shell(action, path) => {
+                let result = run_shell_action(&action, &path)
+                    .map_err(|error| format!("{}失败：{error}", display_shell_action(&action)));
+                post_event(target, UiEvent::Shell(action, result));
+            }
+            WorkerJob::SettingsShell(action, path) => {
+                let result = run_shell_action(&action, &path);
+                post_event(target, UiEvent::SettingsShell(action, result));
+            }
+            WorkerJob::FullSearchShell(action, path) => {
+                let result = run_shell_action(&action, &path);
+                post_full_search_shell(target, action, result);
+            }
+            WorkerJob::FullSearchShellBatch(action, paths) => {
+                let outcome =
+                    shell_batch_outcome(paths.iter().map(|path| run_shell_action(&action, path)));
+                let result = if outcome.failed == 0 {
+                    Ok(())
+                } else {
+                    Err(shell_batch_status(&action, &outcome))
+                };
+                post_full_search_shell(target, action, result);
+            }
+            _ => {}
+        }
+    }
+}
+
 fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String) {
     let mut connection = None;
     while let Ok(job) = receiver.recv() {
@@ -17231,15 +17261,6 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
                 }
                 post_settings(target, outcome);
             }
-            WorkerJob::Shell(action, path) => {
-                let result = run_shell_action(&action, &path)
-                    .map_err(|error| format!("{}失败：{error}", display_shell_action(&action)));
-                post_event(target, UiEvent::Shell(action, result));
-            }
-            WorkerJob::SettingsShell(action, path) => {
-                let result = run_shell_action(&action, &path);
-                post_event(target, UiEvent::SettingsShell(action, result));
-            }
             WorkerJob::FullSearchSearch {
                 query,
                 generation,
@@ -17289,10 +17310,6 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
                         );
                     }
                 }
-            }
-            WorkerJob::FullSearchShell(action, path) => {
-                let result = run_shell_action(&action, &path);
-                post_full_search_shell(target, action, result);
             }
             WorkerJob::FullSearchSimilar {
                 generation,
@@ -17369,21 +17386,12 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
                     }
                 }
             }
-            WorkerJob::FullSearchShellBatch(action, paths) => {
-                let outcome =
-                    shell_batch_outcome(paths.iter().map(|path| run_shell_action(&action, path)));
-                let result = if outcome.failed == 0 {
-                    Ok(())
-                } else {
-                    Err(shell_batch_status(&action, &outcome))
-                };
-                post_full_search_shell(target, action, result);
-            }
             WorkerJob::FullSearchCreatedMetadata { .. } => {}
             WorkerJob::FullSearchGalleryPreview { .. } => {}
             WorkerJob::InspectorPreview { .. } => {}
             WorkerJob::QuickLookPreview { .. } => {}
             WorkerJob::QuickLookNote { .. } => {}
+            _ => {}
         }
     }
 }
@@ -18240,7 +18248,7 @@ fn quick_search_action_menu_items() -> [(usize, &'static str); 4] {
 
 fn start_shell_action(state: &mut AppState, action: ShellAction, path: PathBuf) {
     state.state.status = "正在执行文件操作…".to_owned();
-    if state.tx.try_send(WorkerJob::Shell(action, path)).is_err() {
+    if enqueue_shell_job(WorkerJob::Shell(action, path)).is_err() {
         state.state.status = "操作队列已满".to_owned();
     }
     unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
