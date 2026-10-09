@@ -1,3 +1,5 @@
+mod suggestions;
+
 #[cfg(windows)]
 mod win;
 
