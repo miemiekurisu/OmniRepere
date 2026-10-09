@@ -356,9 +356,10 @@ const FULL_SEARCH_SORT_LABELS: [&str; 5] = ["相关度", "修改时间", "创建
 const FULL_SEARCH_VIEW_LABELS: [&str; 4] = ["列表视图", "详情视图", "图库视图", "时间轴视图"];
 const ACTION_PANEL_WIDTH_DP: i32 = 380;
 const ACTION_PANEL_HEIGHT_DP: i32 = 520;
-const ACTION_PANEL_MAX_ACTIONS: usize = 12;
+const ACTION_PANEL_MAX_ACTIONS: usize = 13;
 const ACTION_PANEL_FILTER_MAX_CHARS: usize = 128;
 const ACTION_PANEL_CLIPBOARD_MAX_CHARS: usize = 4096;
+const FULL_SEARCH_TIME_NEIGHBOR_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
 const INSPECTOR_WIDTH_DP: i32 = 520;
 const INSPECTOR_HEIGHT_DP: i32 = 680;
 const INSPECTOR_ROW_MAX: usize = 128;
@@ -839,6 +840,12 @@ enum WorkerJob {
         object_id: u64,
         path: String,
     },
+    FullSearchTimeNeighbors {
+        generation: u64,
+        root_id: u64,
+        object_id: u64,
+        source_name: String,
+    },
     Aux(AuxKind),
     AuxSmartCreate {
         title: String,
@@ -892,6 +899,7 @@ enum ActionPanelAction {
     CopyName,
     CopyMatch,
     FindSimilar,
+    TimeNeighbors,
     SearchFolder,
     Duplicates,
     Inspector,
@@ -909,6 +917,7 @@ impl ActionPanelAction {
             Self::CopyName => "复制名称",
             Self::CopyMatch => "复制匹配内容",
             Self::FindSimilar => "查找相似",
+            Self::TimeNeighbors => "同时间附近",
             Self::SearchFolder => "搜索所在文件夹",
             Self::Duplicates => "显示重复文件",
             Self::Inspector => "详情",
@@ -1144,6 +1153,11 @@ enum SearchOutcome {
     Error {
         generation: u64,
         message: String,
+    },
+    TimeNeighbors {
+        generation: u64,
+        center_name: String,
+        hits: Vec<SearchHit>,
     },
     CreatedMetadata {
         generation: u64,
@@ -3638,6 +3652,9 @@ fn available_action_panel_actions(
     if root_id.is_some() {
         actions.push(ActionPanelAction::FindSimilar);
     }
+    if hit.kind == "file" {
+        actions.push(ActionPanelAction::TimeNeighbors);
+    }
     actions.push(ActionPanelAction::Inspector);
     actions.truncate(ACTION_PANEL_MAX_ACTIONS);
     actions
@@ -3775,6 +3792,7 @@ fn action_panel_shell_action(action: ActionPanelAction) -> Option<ShellAction> {
         | ActionPanelAction::CopyName
         | ActionPanelAction::CopyMatch => None,
         ActionPanelAction::FindSimilar => None,
+        ActionPanelAction::TimeNeighbors => None,
         ActionPanelAction::SearchFolder | ActionPanelAction::Duplicates => None,
         ActionPanelAction::Inspector => None,
     }
@@ -4073,6 +4091,34 @@ fn execute_action_panel_action(state_ptr: *mut ActionPanelState, action: ActionP
             return;
         }
         post_action_panel_status(state.owner, "正在查找相似…");
+        return;
+    }
+    if action == ActionPanelAction::TimeNeighbors {
+        let (root_id, generation) = match (state.root_id, state.generation) {
+            (Some(root_id), generation) => (root_id, generation),
+            _ => {
+                post_action_panel_status(state.owner, "无法确定时间邻接范围");
+                return;
+            }
+        };
+        if hit.object_id == 0 {
+            post_action_panel_status(state.owner, "该结果没有可用的对象 ID");
+            return;
+        }
+        if state
+            .tx
+            .try_send(WorkerJob::FullSearchTimeNeighbors {
+                generation,
+                root_id,
+                object_id: hit.object_id,
+                source_name: hit.name.clone(),
+            })
+            .is_err()
+        {
+            post_action_panel_status(state.owner, "时间邻接搜索队列已满");
+            return;
+        }
+        post_action_panel_status(state.owner, "正在查找同时间附近的文件…");
         return;
     }
     if action == ActionPanelAction::Inspector {
@@ -8697,6 +8743,35 @@ fn handle_full_search_outcome(state: &mut FullSearchState, outcome: SearchOutcom
             if generation == state.generation {
                 set_full_search_status(state, &message);
             }
+        }
+        SearchOutcome::TimeNeighbors {
+            generation,
+            center_name,
+            hits,
+        } => {
+            if generation != state.generation {
+                return;
+            }
+            state.active_generation = generation;
+            let (hits, evidence) = bounded_full_search_results(hits, Vec::new());
+            state.hits = hits;
+            state.evidence = evidence;
+            state.created_meta = vec![None; state.hits.len()];
+            state.relevance_order = (0..state.hits.len()).collect();
+            restore_full_search_selection(state);
+            unsafe { reset_full_search_gallery_previews(state) };
+            refresh_full_search_results(state);
+            request_full_search_created_metadata(state);
+            unsafe {
+                set_full_search_list_selection(state, state.selected);
+                sync_full_search_result_selection(state);
+            }
+            let status = format!(
+                "时间邻接 · {} · {}",
+                bounded_inspector_row(center_name),
+                full_search_status_text(state.hits.len(), true)
+            );
+            set_full_search_status(state, &status);
         }
         SearchOutcome::GalleryPreview {
             generation,
@@ -13616,6 +13691,7 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
                     unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
                 }
             }
+            SearchOutcome::TimeNeighbors { .. } => {}
             SearchOutcome::CreatedMetadata { .. } => {}
             SearchOutcome::GalleryPreview { .. } => {}
             SearchOutcome::InspectorPreview { .. } => {}
@@ -16299,6 +16375,45 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
                     }
                 }
             }
+            WorkerJob::FullSearchTimeNeighbors {
+                generation,
+                root_id,
+                object_id,
+                source_name,
+            } => {
+                if connection.is_none() {
+                    connection = ps_ipc::Connection::connect(&endpoint).ok();
+                }
+                let Some(conn) = connection.as_mut() else {
+                    post_full_search_error(target, generation, "后台时间邻接连接不可用");
+                    continue;
+                };
+                let request = Request::TimeNeighbors {
+                    root_id,
+                    object_id,
+                    window_ms: FULL_SEARCH_TIME_NEIGHBOR_WINDOW_MS,
+                    top_k: TOP_K,
+                };
+                match conn.request(request) {
+                    Ok(Response::SimilarList { hits, .. }) => {
+                        post_full_search_time_neighbors(target, generation, source_name, hits)
+                    }
+                    Ok(Response::Error { message }) => {
+                        post_full_search_error(target, generation, format!("后台错误：{message}"))
+                    }
+                    Ok(_) => {
+                        post_full_search_error(target, generation, "后台返回了不支持的时间邻接响应")
+                    }
+                    Err(error) => {
+                        connection = None;
+                        post_full_search_error(
+                            target,
+                            generation,
+                            format!("后台时间邻接连接不可用（{error}）"),
+                        );
+                    }
+                }
+            }
             WorkerJob::FullSearchShellBatch(action, paths) => {
                 let outcome =
                     shell_batch_outcome(paths.iter().map(|path| run_shell_action(&action, path)));
@@ -16458,6 +16573,21 @@ fn post_full_search_error<S: Into<String>>(target: UiTarget, generation: u64, me
         UiEvent::FullSearch(SearchOutcome::Error {
             generation,
             message: message.into(),
+        }),
+    );
+}
+fn post_full_search_time_neighbors(
+    target: UiTarget,
+    generation: u64,
+    center_name: String,
+    hits: Vec<SearchHit>,
+) {
+    post_event(
+        target,
+        UiEvent::FullSearch(SearchOutcome::TimeNeighbors {
+            generation,
+            center_name,
+            hits,
         }),
     );
 }
@@ -18862,6 +18992,7 @@ mod tests {
                 ActionPanelAction::CopyName,
                 ActionPanelAction::SearchFolder,
                 ActionPanelAction::FindSimilar,
+                ActionPanelAction::TimeNeighbors,
                 ActionPanelAction::Inspector,
             ]
         );
@@ -19719,6 +19850,35 @@ mod tests {
         assert_eq!(actions.len(), 8);
         assert!(actions.contains(&ActionPanelAction::Inspector));
         assert!(available_action_panel_actions(None, None, None).is_empty());
+    }
+
+    #[test]
+    fn action_panel_time_neighbors_requires_file_and_root() {
+        let mut file = search_test_hit(7, "alpha.mp4");
+        let actions = available_action_panel_actions(Some(&file), None, Some(3));
+        assert!(actions.contains(&ActionPanelAction::TimeNeighbors));
+
+        file.kind = "note".to_owned();
+        assert!(
+            !available_action_panel_actions(Some(&file), None, Some(3))
+                .contains(&ActionPanelAction::TimeNeighbors)
+        );
+        assert!(
+            !available_action_panel_actions(Some(&file), None, None)
+                .contains(&ActionPanelAction::FindSimilar)
+        );
+        assert!(
+            !available_action_panel_actions(Some(&file), None, None)
+                .contains(&ActionPanelAction::TimeNeighbors)
+        );
+    }
+
+    #[test]
+    fn time_neighbor_window_is_within_ipc_contract() {
+        const {
+            assert!(FULL_SEARCH_TIME_NEIGHBOR_WINDOW_MS > 0);
+            assert!(FULL_SEARCH_TIME_NEIGHBOR_WINDOW_MS <= ps_ipc::MAX_TIME_NEIGHBOR_WINDOW_MS);
+        }
     }
 
     fn schedule_entry(id: i64) -> ScheduleEntryView {
