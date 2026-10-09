@@ -6222,6 +6222,7 @@ unsafe extern "system" fn quicklook_window_proc(
             0
         }
         Win::WM_DESTROY => {
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
             unsafe { discard_quicklook_preview_image(state_ptr) };
             let state = unsafe { Box::from_raw(state_ptr) };
             DeleteObject(state.font);
@@ -6827,6 +6828,7 @@ unsafe extern "system" fn inspector_window_proc(
             0
         }
         Win::WM_DESTROY => {
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
             unsafe { discard_inspector_preview_image(state_ptr) };
             DeleteObject(state.font);
             DeleteObject(state.title_font);
@@ -6994,6 +6996,7 @@ unsafe extern "system" fn action_panel_window_proc(
             0
         }
         Win::WM_DESTROY => {
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
             DeleteObject(state.font);
             DeleteObject(state.title_font);
             DeleteObject(state.background);
@@ -8172,6 +8175,7 @@ unsafe extern "system" fn full_search_window_proc(
             0
         }
         Win::WM_DESTROY => {
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
             unsafe { save_full_search_pinned_sessions(state) };
             if !state.action_panel.is_null() {
                 DestroyWindow(state.action_panel);
@@ -10467,6 +10471,7 @@ unsafe extern "system" fn welcome_window_proc(
             0
         }
         Win::WM_DESTROY => {
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
             unsafe {
                 DeleteObject(state.font);
                 DeleteObject(state.title_font);
@@ -12548,6 +12553,7 @@ unsafe extern "system" fn settings_window_proc(
             0
         }
         Win::WM_DESTROY => {
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
             unsafe {
                 DeleteObject(state.font);
                 DeleteObject(state.title_font);
@@ -14912,6 +14918,7 @@ unsafe extern "system" fn main_window_proc(
             }
         }
         Win::WM_DESTROY => {
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
             let _ = state.tx.try_send(WorkerJob::Exit);
             if let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) {
                 smoke_write(path.as_path(), 8, [("exit_requested", true)]);
@@ -15493,6 +15500,7 @@ unsafe extern "system" fn aux_window_proc(
             0
         }
         Win::WM_DESTROY => {
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
             unsafe {
                 DeleteObject(state.font);
                 DeleteObject(state.white_brush);
