@@ -27,3 +27,4 @@ process-wrap = { version = "10.0", default-features = false, features = ["std", 
 ps-config = { path = "../ps-config" }
 ps-eval = { path = "../ps-eval" }
 ps-ipc = { path = "../ps-ipc" }
+serde_json.workspace = true

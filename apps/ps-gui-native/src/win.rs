@@ -150,6 +150,8 @@ const APP_AUX_SCHEDULE_COMMAND: u32 = Win::WM_APP + 32;
 const APP_FULL_SEARCH_TERMINAL_PREFERENCE_APPLIED: u32 = Win::WM_APP + 30;
 const APP_FULL_SEARCH_TERMINAL_COMMAND_APPLIED: u32 = Win::WM_APP + 31;
 const APP_ACTION_PANEL_NAVIGATION: u32 = Win::WM_APP + 33;
+const SMOKE_ENV: &str = "PS_GUI_NATIVE_SMOKE";
+const SMOKE_SETTINGS_ENV: &str = "PS_GUI_NATIVE_SMOKE_SETTINGS";
 const FULL_SEARCH_METADATA_QUEUE_CAPACITY: usize = 4;
 const INSPECTOR_PREVIEW_QUEUE_CAPACITY: usize = 2;
 const GALLERY_THUMBNAIL_SIDE: i32 = 128;
@@ -1932,12 +1934,27 @@ thread_local! {
 }
 
 pub fn run(config_path: Option<std::path::PathBuf>) {
+    let smoke_path = std::env::var_os(SMOKE_ENV).map(PathBuf::from);
+    if let Some(path) = smoke_path.as_deref() {
+        smoke_write(
+            path,
+            1,
+            [
+                ("startup", false),
+                ("visible", false),
+                ("hotkey_registered", false),
+            ],
+        );
+    }
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     let config = Config::load(config_path.as_deref()).unwrap_or_default();
     let endpoint = config.ipc.endpoint_name.clone();
-    let gui_settings_path_value = gui_settings_path(&config.data.data_dir);
+    let gui_settings_path_value = smoke_path
+        .as_ref()
+        .and_then(|_| std::env::var_os(SMOKE_SETTINGS_ENV).map(PathBuf::from))
+        .unwrap_or_else(|| gui_settings_path(&config.data.data_dir));
     let full_search_saves_path_value = full_search_saves_path(&config.data.data_dir);
     let full_search_sessions_path_value = full_search_sessions_path(&config.data.data_dir);
     let settings = load_gui_settings(&gui_settings_path_value);
@@ -1961,7 +1978,13 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
     };
     if hwnd.is_null() {
         eprintln!("unable to create Quick Search window");
+        if let Some(path) = smoke_path.as_deref() {
+            smoke_write(path, 1, [("startup", false)]);
+        }
         return;
+    }
+    if let Some(path) = smoke_path.as_deref() {
+        smoke_write(path, 2, [("startup", true), ("visible", true)]);
     }
     install_tray_icon(hwnd);
     let target = UiTarget(hwnd);
@@ -1973,7 +1996,27 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
     std::thread::spawn(move || full_search_metadata_worker(metadata_rx, target, metadata_endpoint));
     std::thread::spawn(move || inspector_preview_worker(preview_rx, target, preview_endpoint));
     let _ = job_tx.try_send(WorkerJob::Aux(AuxKind::Sources));
-    register_hotkey(hwnd, settings.hotkey);
+    let hotkey_registered = register_hotkey(hwnd, settings.hotkey);
+    if let Some(path) = smoke_path.as_deref() {
+        smoke_write(path, 3, [("hotkey_registered", hotkey_registered)]);
+    }
+    if let Some(status_path) = smoke_path.clone() {
+        let window_handle = hwnd as isize;
+        std::thread::spawn(move || {
+            for _ in 0..200 {
+                if let Ok(raw) = std::fs::read_to_string(&status_path)
+                    && let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw)
+                    && value.get("phase").and_then(serde_json::Value::as_u64) == Some(6)
+                {
+                    // SAFETY: the main thread owns this HWND while the smoke watcher posts a
+                    // window message; converting through isize only avoids non-Send HWND.
+                    unsafe { PostMessageW(window_handle as HWND, Win::WM_CLOSE, 0, 0) };
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+    }
     let mut message = Win::MSG {
         hwnd: std::ptr::null_mut(),
         message: 0,
@@ -1988,10 +2031,51 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
             DispatchMessageW(&message);
         }
     }
+    if let Some(path) = smoke_path.as_deref() {
+        smoke_write(path, 8, [("exit_requested", true)]);
+    }
     let _ = job_tx.send(WorkerJob::Exit);
     let _ = metadata_tx.send(WorkerJob::Exit);
     let _ = preview_tx.send(WorkerJob::Exit);
     let _ = shell_tx.send(WorkerJob::Exit);
+}
+
+fn smoke_write<const STATUS_COUNT: usize>(
+    path: &Path,
+    phase: u64,
+    statuses: [(&str, bool); STATUS_COUNT],
+) {
+    let initial = serde_json::json!({
+        "phase": 0_u64,
+        "startup": false,
+        "visible": false,
+        "hotkey_registered": false,
+        "hotkey_event": false,
+        "hidden": false,
+        "hidden_before_quit": false,
+        "exit_requested": false,
+        "failed": false,
+    });
+    let mut value = match std::fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str::<serde_json::Value>(&raw).unwrap_or(initial),
+        Err(_) => initial,
+    };
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    object.insert("phase".to_owned(), serde_json::Value::from(phase));
+    for (key, status) in statuses {
+        object.insert(key.to_owned(), serde_json::Value::from(status));
+    }
+    if let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return;
+    }
+    let Ok(raw) = serde_json::to_string(&value) else {
+        return;
+    };
+    let _ = std::fs::write(path, raw + "\n");
 }
 
 fn install_tray_icon(hwnd: HWND) {
@@ -13647,7 +13731,20 @@ unsafe extern "system" fn main_window_proc(
             0
         }
         Win::WM_HOTKEY if wparam == HOTKEY_ID as usize => {
+            let smoke_path = std::env::var_os(SMOKE_ENV).map(PathBuf::from);
+            if let Some(path) = smoke_path.as_deref() {
+                let was_visible = IsWindowVisible(hwnd) != 0;
+                smoke_write(path, 4, [("hotkey_event", true), ("visible", was_visible)]);
+            }
             toggle_main_window(state);
+            if let Some(path) = smoke_path.as_deref() {
+                let is_visible = IsWindowVisible(hwnd) != 0;
+                if is_visible {
+                    smoke_write(path, 5, [("visible", true)]);
+                } else {
+                    smoke_write(path, 6, [("hidden", true), ("hidden_before_quit", true)]);
+                }
+            }
             0
         }
         Win::WM_SETTINGCHANGE => {
@@ -13887,6 +13984,9 @@ unsafe extern "system" fn main_window_proc(
         }
         Win::WM_DESTROY => {
             let _ = state.tx.try_send(WorkerJob::Exit);
+            if let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) {
+                smoke_write(path.as_path(), 8, [("exit_requested", true)]);
+            }
             unsafe {
                 remove_tray_icon(hwnd);
                 UnregisterHotKey(hwnd, HOTKEY_ID);
