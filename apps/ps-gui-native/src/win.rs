@@ -6,9 +6,11 @@ mod shell;
 use settings::{
     AppearanceMode, DEFAULT_DUPLICATE_HOVER_MS, DUPLICATE_HOVER_OPTIONS_MS, DefaultOpenAction,
     DefaultSearchScope, GuiSettings, HotkeySpec, LauncherQueryBehavior, TerminalPreference,
-    UiDensity, current_hotkey_modifiers, default_gui_settings, duplicate_hover_ms_is_valid,
-    gui_settings_path, hotkey_capture_label, hotkey_from_captured_key, load_gui_settings,
-    parse_duplicate_hover_ms, save_gui_settings, set_login_startup,
+    UiDensity, UiLanguage, current_hotkey_modifiers, default_gui_settings,
+    default_open_action_label, duplicate_hover_ms_is_valid, gui_settings_path,
+    hotkey_capture_label, hotkey_from_captured_key, launcher_query_behavior_label,
+    load_gui_settings, parse_duplicate_hover_ms, save_gui_settings, set_login_startup,
+    system_ui_language,
 };
 use shell::{
     custom_terminal_launch, display_shell_action, native_context_menu, normalize_terminal_command,
@@ -303,6 +305,8 @@ const SETTINGS_SCOPE_COMBO: i32 = 241;
 const SETTINGS_DUPLICATE_BADGE_CHECK: i32 = 242;
 const SETTINGS_DUPLICATE_EDIT: i32 = 243;
 const SETTINGS_DIAGNOSTICS_OPEN_LOG: i32 = 244;
+const SETTINGS_LANGUAGE_LABEL: i32 = 245;
+const SETTINGS_LANGUAGE_COMBO: i32 = 246;
 const INDEX_MODES: [IndexMode; 3] = [IndexMode::Auto, IndexMode::Quiet, IndexMode::Fast];
 const APP_HOTKEY_APPLIED: u32 = Win::WM_APP + 14;
 const APP_DUPLICATE_HOVER_APPLIED: u32 = Win::WM_APP + 15;
@@ -1320,6 +1324,7 @@ struct AppState {
     terminal: TerminalPreference,
     terminal_command: String,
     startup: bool,
+    language: UiLanguage,
     query_behavior: LauncherQueryBehavior,
     default_open: DefaultOpenAction,
     default_scope: DefaultSearchScope,
@@ -1841,6 +1846,8 @@ struct SettingsState {
     startup_check: HWND,
     query_label: HWND,
     query_combo: HWND,
+    language_label: HWND,
+    language_combo: HWND,
     privacy_label: HWND,
     open_label: HWND,
     open_combo: HWND,
@@ -1882,6 +1889,7 @@ struct SettingsState {
     terminal: TerminalPreference,
     terminal_command: String,
     startup: bool,
+    language: UiLanguage,
     query_behavior: LauncherQueryBehavior,
     default_open: DefaultOpenAction,
     onboarding_completed: bool,
@@ -2816,6 +2824,7 @@ unsafe fn apply_fixed_duplicate_hover(state: &mut SettingsState, value: u32) {
         fuzzy: state.fuzzy,
         semantic: state.semantic,
         startup: state.startup,
+        language: state.language,
         query_behavior: state.query_behavior,
         default_open: state.default_open,
         appearance: state.appearance_mode,
@@ -2860,6 +2869,7 @@ unsafe fn apply_custom_duplicate_hover(state: &mut SettingsState) {
         fuzzy: state.fuzzy,
         semantic: state.semantic,
         startup: state.startup,
+        language: state.language,
         query_behavior: state.query_behavior,
         default_open: state.default_open,
         appearance: state.appearance_mode,
@@ -2983,6 +2993,7 @@ unsafe fn create_main_window(
             semantic: settings.semantic,
         },
         startup: settings.startup,
+        language: settings.language,
         query_behavior: settings.query_behavior,
         default_open: settings.default_open,
         default_scope: settings.default_scope,
@@ -9072,6 +9083,7 @@ unsafe fn show_settings(state: &mut AppState) {
                     fuzzy: state.search_options.fuzzy,
                     semantic: state.search_options.semantic,
                     startup: state.startup,
+                    language: state.language,
                     query_behavior: state.query_behavior,
                     default_open: state.default_open,
                     appearance: state.appearance_mode,
@@ -10213,6 +10225,8 @@ unsafe fn create_settings_window(
         startup_check: std::ptr::null_mut(),
         query_label: std::ptr::null_mut(),
         query_combo: std::ptr::null_mut(),
+        language_label: std::ptr::null_mut(),
+        language_combo: std::ptr::null_mut(),
         open_label: std::ptr::null_mut(),
         open_combo: std::ptr::null_mut(),
         appearance_label: std::ptr::null_mut(),
@@ -10254,6 +10268,7 @@ unsafe fn create_settings_window(
         models: ModelStatus::default(),
         capabilities: Vec::new(),
         startup: settings.startup,
+        language: settings.language,
         query_behavior: settings.query_behavior,
         default_open: settings.default_open,
         onboarding_completed: settings.onboarding_completed,
@@ -10270,7 +10285,7 @@ unsafe fn create_settings_window(
     let state_ptr = Box::into_raw(state);
     let title = wide_utf16("设置");
     let width = scaled(680, dpi);
-    let height = scaled(1704, dpi);
+    let height = scaled(1748, dpi);
     let hwnd = CreateWindowExW(
         Win::WS_EX_APPWINDOW,
         class_name.as_ptr(),
@@ -10297,7 +10312,7 @@ unsafe fn create_settings_window(
     }
     let dpi = unsafe { (GetDpiForWindow(hwnd) as i32).max(BASE_DPI) };
     let width = scaled(680, dpi);
-    let height = scaled(1660, dpi);
+    let height = scaled(1704, dpi);
     unsafe {
         SetWindowPos(
             hwnd,
@@ -10381,12 +10396,13 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             state.font,
         )
     };
+    let english = state.language.resolve(system_ui_language()) == UiLanguage::English;
     state.general_label = unsafe {
         create_settings_control(
             module,
             state.hwnd,
             "STATIC",
-            "通用",
+            if english { "General" } else { "通用" },
             static_style,
             SETTINGS_GENERAL_LABEL,
             state.title_font,
@@ -10397,7 +10413,11 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             module,
             state.hwnd,
             "BUTTON",
-            "开机自动启动",
+            if english {
+                "Start at login"
+            } else {
+                "开机自动启动"
+            },
             check_style,
             SETTINGS_STARTUP_CHECK,
             state.font,
@@ -10408,7 +10428,11 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             module,
             state.hwnd,
             "STATIC",
-            "唤起时查询内容",
+            if english {
+                "Query on launch"
+            } else {
+                "唤起时查询内容"
+            },
             static_style,
             0,
             state.font,
@@ -10432,7 +10456,8 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
                     state.query_combo,
                     Win::CB_ADDSTRING,
                     0,
-                    wide_utf16(behavior.label()).as_ptr() as LPARAM,
+                    wide_utf16(launcher_query_behavior_label(behavior, state.language)).as_ptr()
+                        as LPARAM,
                 )
             };
         }
@@ -10450,12 +10475,62 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             module,
             state.hwnd,
             "STATIC",
-            "默认打开方式",
+            if english {
+                "Default open action"
+            } else {
+                "默认打开方式"
+            },
             static_style,
             0,
             state.font,
         )
     };
+    state.language_label = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "STATIC",
+            if state.language.resolve(system_ui_language()) == UiLanguage::English {
+                "Language"
+            } else {
+                "语言"
+            },
+            static_style,
+            SETTINGS_LANGUAGE_LABEL,
+            state.font,
+        )
+    };
+    state.language_combo = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "COMBOBOX",
+            "",
+            combo_style,
+            SETTINGS_LANGUAGE_COMBO,
+            state.font,
+        )
+    };
+    if !state.language_combo.is_null() {
+        for language in UiLanguage::ALL {
+            unsafe {
+                Win::SendMessageW(
+                    state.language_combo,
+                    Win::CB_ADDSTRING,
+                    0,
+                    wide_utf16(language.label()).as_ptr() as LPARAM,
+                )
+            };
+        }
+        unsafe {
+            Win::SendMessageW(
+                state.language_combo,
+                Win::CB_SETCURSEL,
+                state.language.index(),
+                0,
+            )
+        };
+    }
     state.open_combo = unsafe {
         create_settings_control(
             module,
@@ -10474,7 +10549,8 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
                     state.open_combo,
                     Win::CB_ADDSTRING,
                     0,
-                    wide_utf16(action.label()).as_ptr() as LPARAM,
+                    wide_utf16(default_open_action_label(action, state.language)).as_ptr()
+                        as LPARAM,
                 )
             };
         }
@@ -11106,12 +11182,26 @@ unsafe fn layout_settings(state_ptr: *mut SettingsState) {
         move_settings_control(
             state.query_label,
             margin,
-            margin + control_height + scaled(84, dpi),
+            margin + control_height + scaled(126, dpi),
             content_width - scaled(250, dpi),
             control_height,
         );
         move_settings_control(
             state.query_combo,
+            width - margin - scaled(232, dpi),
+            margin + control_height + scaled(126, dpi),
+            scaled(232, dpi),
+            control_height,
+        );
+        move_settings_control(
+            state.language_label,
+            margin,
+            margin + control_height + scaled(84, dpi),
+            content_width - scaled(250, dpi),
+            control_height,
+        );
+        move_settings_control(
+            state.language_combo,
             width - margin - scaled(232, dpi),
             margin + control_height + scaled(84, dpi),
             scaled(232, dpi),
@@ -11120,18 +11210,18 @@ unsafe fn layout_settings(state_ptr: *mut SettingsState) {
         move_settings_control(
             state.open_label,
             margin,
-            margin + control_height + scaled(126, dpi),
+            margin + control_height + scaled(168, dpi),
             content_width - scaled(250, dpi),
             control_height,
         );
         move_settings_control(
             state.open_combo,
             width - margin - scaled(232, dpi),
-            margin + control_height + scaled(126, dpi),
+            margin + control_height + scaled(168, dpi),
             scaled(232, dpi),
             control_height,
         );
-        let privacy_label_top = margin + control_height + scaled(168, dpi);
+        let privacy_label_top = margin + control_height + scaled(210, dpi);
         move_settings_control(
             state.privacy_label,
             margin,
@@ -11625,6 +11715,8 @@ unsafe fn set_settings_font(state_ptr: *mut SettingsState) {
         state.startup_check,
         state.query_label,
         state.query_combo,
+        state.language_label,
+        state.language_combo,
         state.open_label,
         state.open_combo,
         state.appearance_combo,
@@ -12254,6 +12346,18 @@ unsafe fn handle_settings_command(
         }
         return 0;
     }
+    if id == SETTINGS_LANGUAGE_COMBO
+        && notification == Win::CBN_SELCHANGE as i32
+        && std::ptr::eq(sender, state.language_combo)
+    {
+        let selected = unsafe { Win::SendMessageW(state.language_combo, Win::CB_GETCURSEL, 0, 0) };
+        if let Some(index) = usize::try_from(selected).ok()
+            && let Some(language) = UiLanguage::ALL.get(index)
+        {
+            unsafe { apply_settings_language(state, *language) };
+        }
+        return 0;
+    }
     if id == SETTINGS_QUERY_COMBO
         && notification == Win::CBN_SELCHANGE as i32
         && std::ptr::eq(sender, state.query_combo)
@@ -12719,6 +12823,110 @@ fn request_index_control(state: &mut AppState, paused: bool) {
         state.state.status = "操作队列已满".to_owned();
         unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
     }
+}
+
+unsafe fn apply_settings_language(state: &mut SettingsState, language: UiLanguage) {
+    let mut next = GuiSettings {
+        hotkey: state.hotkey,
+        duplicate_hover_ms: state.duplicate_hover_ms,
+        appearance: state.appearance_mode,
+        density: state.ui_density,
+        reduced_motion: state.reduced_motion,
+        fuzzy: state.fuzzy,
+        semantic: state.semantic,
+        default_scope: state.default_scope,
+        duplicate_badge: state.duplicate_badge,
+        terminal: state.terminal,
+        terminal_command: state.terminal_command.clone(),
+        startup: state.startup,
+        language,
+        query_behavior: state.query_behavior,
+        default_open: state.default_open,
+        onboarding_completed: state.onboarding_completed,
+    };
+    next.language = language;
+    if save_gui_settings(&state.settings_path, &next).is_err() {
+        unsafe {
+            Win::SendMessageW(
+                state.language_combo,
+                Win::CB_SETCURSEL,
+                state.language.index(),
+                0,
+            )
+        };
+        set_settings_status(state, "设置保存失败");
+        return;
+    }
+    state.language = language;
+    let english = language.resolve(system_ui_language()) == UiLanguage::English;
+    let title = wide_utf16(if english { "Settings" } else { "设置" });
+    let general = wide_utf16(if english { "General" } else { "通用" });
+    let startup = wide_utf16(if english {
+        "Start at login"
+    } else {
+        "开机自动启动"
+    });
+    let query = wide_utf16(if english {
+        "Query on launch"
+    } else {
+        "唤起时查询内容"
+    });
+    let open = wide_utf16(if english {
+        "Default open action"
+    } else {
+        "默认打开方式"
+    });
+    let language_label = wide_utf16(if english { "Language" } else { "语言" });
+    unsafe {
+        Win::SetWindowTextW(state.hwnd, title.as_ptr());
+        Win::SetWindowTextW(state.general_label, general.as_ptr());
+        Win::SetWindowTextW(state.startup_check, startup.as_ptr());
+        Win::SetWindowTextW(state.query_label, query.as_ptr());
+        Win::SetWindowTextW(state.open_label, open.as_ptr());
+        Win::SetWindowTextW(state.language_label, language_label.as_ptr());
+    }
+    unsafe {
+        Win::SendMessageW(state.query_combo, Win::CB_RESETCONTENT, 0, 0);
+        for behavior in LauncherQueryBehavior::ALL {
+            let label = wide_utf16(launcher_query_behavior_label(behavior, language));
+            Win::SendMessageW(
+                state.query_combo,
+                Win::CB_ADDSTRING,
+                0,
+                label.as_ptr() as LPARAM,
+            );
+        }
+        Win::SendMessageW(
+            state.query_combo,
+            Win::CB_SETCURSEL,
+            state.query_behavior.index(),
+            0,
+        );
+        Win::SendMessageW(state.open_combo, Win::CB_RESETCONTENT, 0, 0);
+        for action in DefaultOpenAction::ALL {
+            let label = wide_utf16(default_open_action_label(action, language));
+            Win::SendMessageW(
+                state.open_combo,
+                Win::CB_ADDSTRING,
+                0,
+                label.as_ptr() as LPARAM,
+            );
+        }
+        Win::SendMessageW(
+            state.open_combo,
+            Win::CB_SETCURSEL,
+            state.default_open.index(),
+            0,
+        );
+    }
+    set_settings_status(
+        state,
+        if english {
+            "Language updated"
+        } else {
+            "语言设置已更新"
+        },
+    );
 }
 
 unsafe fn handle_hotkey_capture(state: &mut SettingsState, vk: u16) {

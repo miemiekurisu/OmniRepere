@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use ps_ipc::messages::MAX_PATH_LEN;
 use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
     RegCreateKeyExW, RegDeleteValueW, RegSetValueExW,
@@ -178,6 +179,93 @@ pub(crate) enum LauncherQueryBehavior {
     Clear,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum UiLanguage {
+    #[default]
+    System,
+    English,
+    SimplifiedChinese,
+}
+
+impl UiLanguage {
+    pub(crate) const ALL: [Self; 3] = [Self::System, Self::English, Self::SimplifiedChinese];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::System => "跟随系统",
+            Self::English => "English",
+            Self::SimplifiedChinese => "简体中文",
+        }
+    }
+
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::English => "english",
+            Self::SimplifiedChinese => "simplified_chinese",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|item| item.key() == value)
+    }
+
+    pub(crate) fn index(self) -> usize {
+        Self::ALL.iter().position(|item| *item == self).unwrap_or(0)
+    }
+
+    pub(crate) fn resolve(self, system_language: Self) -> Self {
+        match self {
+            Self::System => {
+                if system_language == Self::System {
+                    Self::English
+                } else {
+                    system_language
+                }
+            }
+            resolved => resolved,
+        }
+    }
+}
+
+pub(crate) fn ui_language_from_windows_id(langid: u16) -> UiLanguage {
+    if langid & 0x03FF == 0x0004 {
+        UiLanguage::SimplifiedChinese
+    } else {
+        UiLanguage::English
+    }
+}
+
+pub(crate) fn system_ui_language() -> UiLanguage {
+    ui_language_from_windows_id(unsafe { GetUserDefaultUILanguage() })
+}
+
+pub(crate) fn launcher_query_behavior_label(
+    behavior: LauncherQueryBehavior,
+    language: UiLanguage,
+) -> &'static str {
+    match language.resolve(system_ui_language()) {
+        UiLanguage::English => match behavior {
+            LauncherQueryBehavior::SelectAll => "Select previous query",
+            LauncherQueryBehavior::Clear => "Clear automatically",
+        },
+        _ => behavior.label(),
+    }
+}
+
+pub(crate) fn default_open_action_label(
+    action: DefaultOpenAction,
+    language: UiLanguage,
+) -> &'static str {
+    match language.resolve(system_ui_language()) {
+        UiLanguage::English => match action {
+            DefaultOpenAction::Open => "Open file",
+            DefaultOpenAction::Reveal => "Reveal in File Explorer",
+        },
+        _ => action.label(),
+    }
+}
+
 impl LauncherQueryBehavior {
     pub(crate) const ALL: [Self; 2] = [Self::SelectAll, Self::Clear];
     pub(crate) fn label(self) -> &'static str {
@@ -291,6 +379,7 @@ pub(crate) struct GuiSettings {
     pub(crate) terminal: TerminalPreference,
     pub(crate) terminal_command: String,
     pub(crate) startup: bool,
+    pub(crate) language: UiLanguage,
     pub(crate) query_behavior: LauncherQueryBehavior,
     pub(crate) default_open: DefaultOpenAction,
     pub(crate) onboarding_completed: bool,
@@ -455,6 +544,7 @@ pub(crate) fn default_gui_settings() -> GuiSettings {
         terminal: TerminalPreference::SystemDefault,
         terminal_command: String::new(),
         startup: false,
+        language: UiLanguage::default(),
         query_behavior: LauncherQueryBehavior::default(),
         default_open: DefaultOpenAction::default(),
         onboarding_completed: false,
@@ -525,6 +615,11 @@ pub(crate) fn load_gui_settings(path: &Path) -> GuiSettings {
         .get("startup")
         .and_then(toml::Value::as_bool)
         .unwrap_or(default.startup);
+    let language = table
+        .get("language")
+        .and_then(toml::Value::as_str)
+        .and_then(UiLanguage::parse)
+        .unwrap_or(default.language);
     let query_behavior = table
         .get("query_behavior")
         .and_then(toml::Value::as_str)
@@ -552,6 +647,7 @@ pub(crate) fn load_gui_settings(path: &Path) -> GuiSettings {
         terminal,
         terminal_command,
         startup,
+        language,
         query_behavior,
         default_open,
         onboarding_completed,
@@ -605,6 +701,10 @@ pub(crate) fn save_gui_settings(path: &Path, settings: &GuiSettings) -> Result<(
         toml::Value::String(settings.terminal_command.clone()),
     );
     table.insert("startup".to_owned(), toml::Value::Boolean(settings.startup));
+    table.insert(
+        "language".to_owned(),
+        toml::Value::String(settings.language.key().to_owned()),
+    );
     table.insert(
         "query_behavior".to_owned(),
         toml::Value::String(settings.query_behavior.key().to_owned()),
@@ -796,6 +896,7 @@ mod tests {
             fuzzy: false,
             semantic: true,
             startup: true,
+            language: UiLanguage::SimplifiedChinese,
             query_behavior: LauncherQueryBehavior::Clear,
             default_open: DefaultOpenAction::Reveal,
             appearance: AppearanceMode::System,
@@ -822,6 +923,42 @@ mod tests {
             std::fs::create_dir_all(parent).unwrap();
         }
         std::fs::write(&path, "hotkey = \"bad\"\nduplicate_hover_ms = 99999\nterminal = \"bad\"\nfuzzy = 1\nsemantic = \"bad\"\nstartup = 1\nquery_behavior = \"bad\"\ndefault_open = 2\ndefault_scope = \"invalid\"\nduplicate_badge = 3\n").unwrap();
+        assert_eq!(load_gui_settings(&path), default_gui_settings());
+    }
+
+    #[test]
+    fn ui_language_round_trip_and_windows_id_mapping() {
+        for language in UiLanguage::ALL {
+            assert_eq!(UiLanguage::parse(language.key()), Some(language));
+        }
+        assert_eq!(UiLanguage::parse("invalid"), None);
+        assert_eq!(
+            UiLanguage::ALL
+                .iter()
+                .map(|item| item.label())
+                .collect::<Vec<_>>(),
+            ["跟随系统", "English", "简体中文"]
+        );
+        assert_eq!(
+            ui_language_from_windows_id(0x0804),
+            UiLanguage::SimplifiedChinese
+        );
+        assert_eq!(ui_language_from_windows_id(0x0409), UiLanguage::English);
+    }
+
+    #[test]
+    fn ui_language_invalid_persisted_value_falls_back_to_default() {
+        let run_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = PathBuf::from("_tmp/tests/ps-gui-native")
+            .join(format!("gui-settings-language-invalid-{run_id}"))
+            .join("gui.toml");
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&path, "language = \"invalid\"\n").unwrap();
         assert_eq!(load_gui_settings(&path), default_gui_settings());
     }
 
