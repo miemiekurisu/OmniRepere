@@ -890,6 +890,7 @@ enum WorkerJob {
     SettingsRemoveRoot(i64),
     SettingsControl(IndexAction),
     SettingsPrivacy(PrivacyAction),
+    SettingsShell(ShellAction, PathBuf),
     Shell(ShellAction, PathBuf),
     FullSearchShell(ShellAction, PathBuf),
     FullSearchShellBatch(ShellAction, Vec<PathBuf>),
@@ -1235,6 +1236,7 @@ enum UiEvent {
     Aux(AuxOutcome),
     Settings(Box<SettingsOutcome>),
     Shell(ShellAction, Result<(), String>),
+    SettingsShell(ShellAction, Result<(), String>),
     FullSearchShell(ShellAction, Result<(), String>),
     QuickLookNote(Box<QuickLookNote>),
 }
@@ -12017,6 +12019,8 @@ fn localized_settings_status(message: &str, english: bool) -> Cow<'_, str> {
         "快捷键已更新" => "Hotkey updated",
         "终端偏好已更新" => "Terminal preference updated",
         "正在测试自定义终端…" => "Testing custom terminal…",
+        "正在测试终端…" => "Testing terminal…",
+        "终端测试已启动" => "Terminal test started",
         "终端命令已保存" => "Terminal command saved",
         "尚未添加扫描位置" => "No scan locations added yet",
         "索引设置已更新" => "Index settings updated",
@@ -12057,6 +12061,7 @@ fn localized_settings_status(message: &str, english: bool) -> Cow<'_, str> {
         ("诊断导出失败：", "Diagnostics export failed: "),
         ("已打开日志目录：", "Opened log directory: "),
         ("打开日志目录失败：", "Failed to open log directory: "),
+        ("终端测试失败：", "Terminal test failed: "),
     ] {
         if let Some(rest) = message.strip_prefix(chinese) {
             return Cow::Owned(format!("{english_prefix}{rest}"));
@@ -13311,56 +13316,84 @@ unsafe fn apply_terminal_preference(state: &mut SettingsState, preference: Termi
 
 unsafe fn apply_terminal_command(state: &mut SettingsState, launch_test: bool) {
     let raw = unsafe { read_edit_text(state.terminal_edit) };
-    let command = match normalize_terminal_command(&raw) {
-        Ok(command) => command,
-        Err(error) => {
-            set_settings_status(state, error);
+    let launch_action = if launch_test {
+        match settings_terminal_test_action(state.terminal, &raw) {
+            Ok(action) => Some(action),
+            Err(error) => {
+                set_settings_status(state, error);
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let mut saved_command = None;
+    if state.terminal == TerminalPreference::Custom {
+        let command = match normalize_terminal_command(&raw) {
+            Ok(command) => command,
+            Err(error) => {
+                set_settings_status(state, error);
+                return;
+            }
+        };
+        let next = GuiSettings {
+            hotkey: state.hotkey,
+            duplicate_hover_ms: state.duplicate_hover_ms,
+            terminal: state.terminal,
+            terminal_command: command.clone(),
+            fuzzy: state.fuzzy,
+            semantic: state.semantic,
+            startup: state.startup,
+            query_behavior: state.query_behavior,
+            default_open: state.default_open,
+            appearance: state.appearance_mode,
+            density: state.ui_density,
+            reduced_motion: state.reduced_motion,
+            onboarding_completed: state.onboarding_completed,
+            ..default_gui_settings()
+        }
+        .with_search_defaults(state.default_scope, state.duplicate_badge);
+        if save_gui_settings(&state.settings_path, &next).is_err() {
+            set_settings_status(state, "设置保存失败");
             return;
         }
-    };
-    let next = GuiSettings {
-        hotkey: state.hotkey,
-        duplicate_hover_ms: state.duplicate_hover_ms,
-        terminal: state.terminal,
-        terminal_command: command.clone(),
-        fuzzy: state.fuzzy,
-        semantic: state.semantic,
-        startup: state.startup,
-        query_behavior: state.query_behavior,
-        default_open: state.default_open,
-        appearance: state.appearance_mode,
-        density: state.ui_density,
-        reduced_motion: state.reduced_motion,
-        onboarding_completed: state.onboarding_completed,
-        ..default_gui_settings()
+        state.terminal_command = command.clone();
+        unsafe {
+            PostMessageW(
+                state.main,
+                APP_TERMINAL_COMMAND_APPLIED,
+                0,
+                Box::into_raw(Box::new(command.clone())) as LPARAM,
+            )
+        };
+        saved_command = Some(command);
     }
-    .with_search_defaults(state.default_scope, state.duplicate_badge);
-    if save_gui_settings(&state.settings_path, &next).is_err() {
-        set_settings_status(state, "设置保存失败");
-        return;
-    }
-    state.terminal_command = command.clone();
-    unsafe {
-        PostMessageW(
-            state.main,
-            APP_TERMINAL_COMMAND_APPLIED,
-            0,
-            Box::into_raw(Box::new(command.clone())) as LPARAM,
-        )
-    };
-    if launch_test {
+    if let Some(action) = launch_action {
         let directory = state
             .settings_path
             .parent()
             .unwrap_or(Path::new("."))
             .to_path_buf();
-        let _ = state.tx.try_send(WorkerJob::Shell(
-            ShellAction::CustomTerminal(command),
-            directory,
-        ));
-        set_settings_status(state, "正在测试自定义终端…");
-    } else {
+        let _ = state
+            .tx
+            .try_send(WorkerJob::SettingsShell(action, directory));
+        set_settings_status(state, "正在测试终端…");
+    } else if saved_command.is_some() {
         set_settings_status(state, "终端命令已保存");
+    }
+}
+
+fn settings_terminal_test_action(
+    preference: TerminalPreference,
+    command: &str,
+) -> Result<ShellAction, &'static str> {
+    match preference {
+        TerminalPreference::Custom => Ok(ShellAction::CustomTerminal(normalize_terminal_command(
+            command,
+        )?)),
+        TerminalPreference::SystemDefault | TerminalPreference::WindowsTerminal => {
+            Ok(ShellAction::Terminal(preference))
+        }
     }
 }
 
@@ -14730,6 +14763,20 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
                 unsafe { ShowWindow(state.hwnd, SW_HIDE) as i32 };
             }
             unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
+        }
+        UiEvent::SettingsShell(_action, result) => {
+            if !state.settings.is_null() {
+                let settings_ptr = unsafe { GetWindowLongPtrW(state.settings, GWLP_USERDATA) }
+                    as *mut SettingsState;
+                if !settings_ptr.is_null() {
+                    let settings = unsafe { &mut *settings_ptr };
+                    let message = match &result {
+                        Ok(()) => "终端测试已启动",
+                        Err(error) => &format!("终端测试失败：{error}"),
+                    };
+                    set_settings_status(settings, message);
+                }
+            }
         }
         UiEvent::FullSearch(outcome) => {
             let window = state.full_search;
@@ -17189,6 +17236,10 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
                     .map_err(|error| format!("{}失败：{error}", display_shell_action(&action)));
                 post_event(target, UiEvent::Shell(action, result));
             }
+            WorkerJob::SettingsShell(action, path) => {
+                let result = run_shell_action(&action, &path);
+                post_event(target, UiEvent::SettingsShell(action, result));
+            }
             WorkerJob::FullSearchSearch {
                 query,
                 generation,
@@ -18336,6 +18387,14 @@ mod tests {
             localized_settings_status("诊断已导出：C:\\diag", true),
             "Diagnostics exported: C:\\diag"
         );
+        assert_eq!(
+            localized_settings_status("正在测试终端…", true),
+            "Testing terminal…"
+        );
+        assert_eq!(
+            localized_settings_status("终端测试失败：not found", true),
+            "Terminal test failed: not found"
+        );
         assert_eq!(localized_settings_status("unknown", true), "unknown");
         assert_eq!(
             localized_settings_status("设置保存失败", false),
@@ -18475,6 +18534,23 @@ mod tests {
             terminal_shell_action(TerminalPreference::Custom, "wt.exe -p Rust"),
             ShellAction::CustomTerminal("wt.exe -p Rust".to_owned())
         );
+    }
+
+    #[test]
+    fn settings_terminal_test_follows_selected_preference() {
+        assert_eq!(
+            settings_terminal_test_action(TerminalPreference::SystemDefault, ""),
+            Ok(ShellAction::Terminal(TerminalPreference::SystemDefault))
+        );
+        assert_eq!(
+            settings_terminal_test_action(TerminalPreference::WindowsTerminal, ""),
+            Ok(ShellAction::Terminal(TerminalPreference::WindowsTerminal))
+        );
+        assert_eq!(
+            settings_terminal_test_action(TerminalPreference::Custom, "wt.exe -p Rust"),
+            Ok(ShellAction::CustomTerminal("wt.exe -p Rust".to_owned()))
+        );
+        assert!(settings_terminal_test_action(TerminalPreference::Custom, "").is_err());
     }
 
     #[test]
