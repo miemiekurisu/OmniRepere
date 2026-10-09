@@ -3,6 +3,7 @@
 mod settings;
 mod shell;
 
+use crate::suggestions::TextCandidate;
 use crate::suggestions::{QuerySuggestion, query_suggestions};
 use settings::{
     AppearanceMode, DEFAULT_DUPLICATE_HOVER_MS, DUPLICATE_HOVER_OPTIONS_MS, DefaultOpenAction,
@@ -52,7 +53,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DT_CENTER,
     DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW,
     Ellipse, EndPaint, FillRect, GetMonitorInfoW, GetStockObject, HBITMAP, HBRUSH, HDC, HFONT,
-    InvalidateRect, LineTo, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    HMONITOR, InvalidateRect, LineTo, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
     MonitorFromWindow, MoveToEx, NULL_BRUSH, OUT_DEFAULT_PRECIS, PS_NULL, PS_SOLID, RoundRect,
     SRCCOPY, ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor, SetWindowRgn,
     TRANSPARENT,
@@ -373,6 +374,10 @@ const FULL_SEARCH_EXTENSION_VALUE_MAX_CHARS: usize = 16;
 const FULL_SEARCH_SAVED_MAX: usize = 16;
 const FULL_SEARCH_SAVED_NAME_MAX_CHARS: usize = 64;
 const FULL_SEARCH_SAVED_FILE_MAX_BYTES: u64 = 128 * 1024;
+const QUERY_HISTORY_MAX: usize = 128;
+const QUERY_HISTORY_ENTRY_MAX_CHARS: usize = 256;
+const QUERY_HISTORY_FILE_MAX_BYTES: u64 = 64 * 1024;
+const QUERY_HISTORY_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 const FULL_SEARCH_HISTORY_MAX: usize = 64;
 const FULL_SEARCH_SESSIONS_FILE_MAX_BYTES: u64 = 128 * 1024;
 const FULL_SEARCH_KIND_LABELS: [&str; 6] = ["全部类型", "文件", "笔记", "书签", "集合", "日程"];
@@ -2191,6 +2196,10 @@ struct AppState {
     gui_settings_path: PathBuf,
     full_search_saves_path: PathBuf,
     full_search_sessions_path: PathBuf,
+    query_history_path: PathBuf,
+    query_history_entries: Vec<QueryHistoryEntry>,
+    query_history: Vec<String>,
+    saved_search_candidates: Vec<(String, String)>,
     file_buffer: FileBuffer,
     file_buffer_path: PathBuf,
     height_animation: Option<HeightAnimation>,
@@ -2451,6 +2460,12 @@ struct InspectorState {
     preview_request: Option<InspectorPreviewRequest>,
     preview_bitmap: Option<HBITMAP>,
     preview_failed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct QueryHistoryEntry {
+    query: String,
+    created_at_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2831,6 +2846,16 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
         .unwrap_or_else(|| gui_settings_path(&config.data.data_dir));
     let full_search_saves_path_value = full_search_saves_path(&config.data.data_dir);
     let full_search_sessions_path_value = full_search_sessions_path(&config.data.data_dir);
+    let query_history_path_value = query_history_path(&config.data.data_dir);
+    let query_history_entries = load_query_history(&query_history_path_value);
+    let query_history = query_history_entries
+        .iter()
+        .map(|entry| entry.query.clone())
+        .collect::<Vec<_>>();
+    let saved_search_candidates = load_saved_searches(&full_search_saves_path_value)
+        .into_iter()
+        .map(|saved| (saved.name, saved.query))
+        .collect::<Vec<_>>();
     let file_buffer_path_value = file_buffer_path(&config.data.data_dir);
     let file_buffer = Arc::new(Mutex::new(load_file_buffer(&file_buffer_path_value)));
     let settings = load_gui_settings(&gui_settings_path_value);
@@ -2850,6 +2875,10 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
             gui_settings_path_value.clone(),
             full_search_saves_path_value.clone(),
             full_search_sessions_path_value.clone(),
+            query_history_path_value.clone(),
+            query_history_entries,
+            query_history,
+            saved_search_candidates,
             file_buffer.clone(),
             file_buffer_path_value.clone(),
         )
@@ -3029,11 +3058,19 @@ fn smoke_window_diagnostics(hwnd: HWND, point: POINT) -> serde_json::Value {
         dwFlags: 0,
     };
     let dpi = unsafe { GetDpiForWindow(hwnd) };
+    let cursor_monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
+    let mut cursor_monitor_info = MONITORINFO {
+        cbSize: u32::try_from(std::mem::size_of::<MONITORINFO>()).unwrap_or(u32::MAX),
+        rcMonitor: RECT::default(),
+        rcWork: RECT::default(),
+        dwFlags: 0,
+    };
     unsafe {
         Win::GetWindowRect(hwnd, &mut window_rect);
         Win::GetClientRect(hwnd, &mut client_rect);
         let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         GetMonitorInfoW(monitor, &mut monitor_info);
+        GetMonitorInfoW(cursor_monitor, &mut cursor_monitor_info);
     }
     serde_json::json!({
         "point": { "x": point.x, "y": point.y },
@@ -3042,6 +3079,8 @@ fn smoke_window_diagnostics(hwnd: HWND, point: POINT) -> serde_json::Value {
         "client_rect": smoke_rect_json(client_rect),
         "monitor_rect": smoke_rect_json(monitor_info.rcMonitor),
         "monitor_work_rect": smoke_rect_json(monitor_info.rcWork),
+        "cursor_monitor_rect": smoke_rect_json(cursor_monitor_info.rcMonitor),
+        "cursor_monitor_work_rect": smoke_rect_json(cursor_monitor_info.rcWork),
     })
 }
 
@@ -3155,6 +3194,10 @@ fn full_search_saves_path(data_dir: &Path) -> PathBuf {
 
 fn full_search_sessions_path(data_dir: &Path) -> PathBuf {
     data_dir.join("full-search-sessions.toml")
+}
+
+fn query_history_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("query-history.toml")
 }
 
 fn full_search_kind_key(filter: Option<&str>) -> String {
@@ -3829,6 +3872,147 @@ fn save_saved_searches(path: &Path, saved: &[SavedSearch]) -> Result<(), &'stati
     std::fs::rename(&temporary, path).map_err(|_| "无法提交保存搜索")
 }
 
+fn parse_query_history(raw: &str) -> Vec<QueryHistoryEntry> {
+    toml::from_str::<toml::Table>(raw)
+        .ok()
+        .and_then(|table| {
+            table
+                .get("queries")
+                .and_then(toml::Value::as_array)
+                .cloned()
+        })
+        .map(|items| {
+            items
+                .into_iter()
+                .filter_map(|item| {
+                    let table = item.as_table()?;
+                    let query = table.get("query")?.as_str()?;
+                    let query = query.trim();
+                    if query.is_empty() || query.chars().count() > QUERY_HISTORY_ENTRY_MAX_CHARS {
+                        return None;
+                    }
+                    let created_at_ms = table
+                        .get("created_at_ms")
+                        .and_then(toml::Value::as_integer)
+                        .and_then(|value| u64::try_from(value).ok())
+                        .unwrap_or(0);
+                    Some(QueryHistoryEntry {
+                        query: query.to_owned(),
+                        created_at_ms,
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .fold(Vec::new(), |mut items, entry| {
+                    if items
+                        .iter()
+                        .all(|existing: &QueryHistoryEntry| existing.query != entry.query)
+                    {
+                        items.push(entry);
+                    }
+                    items
+                })
+        })
+        .map(bounded_query_history)
+        .unwrap_or_default()
+}
+
+fn bounded_query_history(mut entries: Vec<QueryHistoryEntry>) -> Vec<QueryHistoryEntry> {
+    if entries.len() > QUERY_HISTORY_MAX {
+        let excess = entries.len() - QUERY_HISTORY_MAX;
+        entries.drain(..excess);
+    }
+    entries
+}
+
+fn load_query_history(path: &Path) -> Vec<QueryHistoryEntry> {
+    std::fs::metadata(path)
+        .ok()
+        .filter(|metadata| metadata.len() <= QUERY_HISTORY_FILE_MAX_BYTES)
+        .and_then(|_| std::fs::read_to_string(path).ok())
+        .map(|raw| prune_query_history(parse_query_history(&raw), current_time_ms()))
+        .unwrap_or_default()
+}
+
+fn save_query_history(path: &Path, entries: &[QueryHistoryEntry]) -> Result<(), &'static str> {
+    if entries.len() > QUERY_HISTORY_MAX {
+        return Err("搜索历史数量超过上限");
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|_| "无法创建搜索历史目录")?;
+    }
+    let items = entries
+        .iter()
+        .map(|entry| {
+            let mut table = toml::Table::new();
+            table.insert("query".to_owned(), toml::Value::String(entry.query.clone()));
+            table.insert(
+                "created_at_ms".to_owned(),
+                toml::Value::Integer(i64::try_from(entry.created_at_ms).unwrap_or(i64::MAX)),
+            );
+            toml::Value::Table(table)
+        })
+        .collect::<Vec<_>>();
+    let mut root = toml::Table::new();
+    root.insert("queries".to_owned(), toml::Value::Array(items));
+    let raw = toml::to_string(&root).map_err(|_| "无法序列化搜索历史")?;
+    let temporary = path.with_extension("toml.tmp");
+    {
+        let mut file = std::fs::File::create(&temporary).map_err(|_| "无法写入搜索历史")?;
+        file.write_all(raw.as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|_| "无法写入搜索历史")?;
+    }
+    std::fs::rename(&temporary, path).map_err(|_| "无法提交搜索历史")
+}
+
+fn current_time_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn prune_query_history(entries: Vec<QueryHistoryEntry>, now_ms: u64) -> Vec<QueryHistoryEntry> {
+    entries
+        .into_iter()
+        .filter(|entry| {
+            entry.created_at_ms != 0
+                && now_ms.saturating_sub(entry.created_at_ms) <= QUERY_HISTORY_RETENTION_MS
+        })
+        .collect()
+}
+
+fn record_query_history(state: &mut AppState, query: &str) {
+    if query.trim().is_empty() || query.chars().count() > QUERY_HISTORY_ENTRY_MAX_CHARS {
+        return;
+    }
+    let mut entries = std::mem::take(&mut state.query_history_entries);
+    record_query_history_entry(&mut entries, query);
+    state.query_history = entries.iter().map(|entry| entry.query.clone()).collect();
+    let save_result = save_query_history(&state.query_history_path, &entries);
+    state.query_history_entries = entries;
+    if save_result.is_err() {
+        state.state.status = "搜索历史保存失败".to_owned();
+    }
+}
+
+fn record_query_history_entry(entries: &mut Vec<QueryHistoryEntry>, query: &str) -> bool {
+    if query.trim().is_empty() || query.chars().count() > QUERY_HISTORY_ENTRY_MAX_CHARS {
+        return false;
+    }
+    entries.retain(|entry| entry.query != query);
+    entries.push(QueryHistoryEntry {
+        query: query.to_owned(),
+        created_at_ms: current_time_ms(),
+    });
+    if entries.len() > QUERY_HISTORY_MAX {
+        let excess = entries.len() - QUERY_HISTORY_MAX;
+        entries.drain(..excess);
+    }
+    true
+}
+
 fn full_search_kind_key_from_string(value: &str) -> String {
     full_search_kind_from_key(value)
         .map(str::to_owned)
@@ -3975,6 +4159,10 @@ unsafe fn create_main_window(
     gui_settings_path: PathBuf,
     full_search_saves_path: PathBuf,
     full_search_sessions_path: PathBuf,
+    query_history_path: PathBuf,
+    query_history_entries: Vec<QueryHistoryEntry>,
+    query_history: Vec<String>,
+    saved_search_candidates: Vec<(String, String)>,
     file_buffer: FileBuffer,
     file_buffer_storage_path: PathBuf,
 ) -> HWND {
@@ -4067,6 +4255,10 @@ unsafe fn create_main_window(
         gui_settings_path,
         full_search_saves_path,
         full_search_sessions_path,
+        query_history_path,
+        query_history_entries,
+        query_history,
+        saved_search_candidates,
         file_buffer,
         file_buffer_path: file_buffer_storage_path,
         height_animation: None,
@@ -16165,7 +16357,12 @@ fn handle_command(state: &mut AppState, wparam: WPARAM, lparam: LPARAM) -> LRESU
 }
 
 fn refresh_query_suggestions(state: &mut AppState) {
-    let next = query_suggestions(&state.state.query, &[], &[], &[], &[]);
+    let saved = state
+        .saved_search_candidates
+        .iter()
+        .map(|(label, replacement)| TextCandidate { label, replacement })
+        .collect::<Vec<_>>();
+    let next = query_suggestions(&state.state.query, &state.query_history, &saved, &[], &[]);
     if next != state.query_suggestions {
         state.query_suggestions = next;
         state.suggestion_index = 0;
@@ -16644,6 +16841,8 @@ fn submit_search(state: &mut AppState) {
         .is_err()
     {
         state.state.status = "搜索请求队列已满".to_owned();
+    } else {
+        record_query_history(state, &state.state.query.clone());
     }
     unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
 }
@@ -17138,19 +17337,41 @@ fn centered_origin(work_rect: RECT, width: i32, height: i32) -> (i32, i32) {
     (left, top)
 }
 
-fn center_welcome_window(hwnd: HWND, width: i32, height: i32) {
-    let mut cursor = POINT { x: 0, y: 0 };
-    unsafe { Win::GetCursorPos(&mut cursor) };
-    let monitor = unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) };
+struct CursorPosition {
+    found: bool,
+    point: POINT,
+}
+
+unsafe fn monitor_from_position(hwnd: HWND, cursor: CursorPosition) -> HMONITOR {
+    if cursor.found {
+        unsafe { MonitorFromPoint(cursor.point, MONITOR_DEFAULTTONEAREST) }
+    } else {
+        unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }
+    }
+}
+
+unsafe fn monitor_work_area(monitor: HMONITOR) -> Option<MONITORINFO> {
     let mut info = MONITORINFO {
         cbSize: u32::try_from(std::mem::size_of::<MONITORINFO>()).unwrap_or(u32::MAX),
         rcMonitor: RECT::default(),
         rcWork: RECT::default(),
         dwFlags: 0,
     };
-    if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+    (unsafe { GetMonitorInfoW(monitor, &mut info) } != 0).then_some(info)
+}
+
+unsafe fn cursor_position() -> CursorPosition {
+    let mut point = POINT { x: 0, y: 0 };
+    let found = unsafe { Win::GetCursorPos(&mut point) } != 0;
+    CursorPosition { found, point }
+}
+
+fn center_welcome_window(hwnd: HWND, width: i32, height: i32) {
+    let cursor = unsafe { cursor_position() };
+    let monitor = unsafe { monitor_from_position(hwnd, cursor) };
+    let Some(info) = (unsafe { monitor_work_area(monitor) }) else {
         return;
-    }
+    };
     let (left, top) = centered_origin(info.rcWork, width, height);
     unsafe {
         SetWindowPos(
@@ -17214,28 +17435,11 @@ fn hide_active_aux(state: &mut AppState) {
 }
 
 fn position_main(state: &mut AppState) {
-    let mut cursor = POINT { x: 0, y: 0 };
-    unsafe { Win::GetCursorPos(&mut cursor) };
-    let monitor = unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) };
-    let mut info = MONITORINFO {
-        cbSize: u32::try_from(std::mem::size_of::<MONITORINFO>()).unwrap_or(u32::MAX),
-        rcMonitor: RECT {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        },
-        rcWork: RECT {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        },
-        dwFlags: 0,
-    };
-    if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+    let cursor = unsafe { cursor_position() };
+    let monitor = unsafe { monitor_from_position(state.hwnd, cursor) };
+    let Some(info) = (unsafe { monitor_work_area(monitor) }) else {
         return;
-    }
+    };
     let mut dpi_x = 0_u32;
     let mut dpi_y = 0_u32;
     let monitor_dpi_ok =
@@ -21131,6 +21335,10 @@ mod tests {
                 gui_settings_path: PathBuf::new(),
                 full_search_saves_path: PathBuf::new(),
                 full_search_sessions_path: PathBuf::new(),
+                query_history_path: PathBuf::new(),
+                query_history_entries: Vec::new(),
+                query_history: Vec::new(),
+                saved_search_candidates: Vec::new(),
                 file_buffer: Arc::new(Mutex::new(Vec::new())),
                 file_buffer_path: PathBuf::new(),
                 height_animation: None,
@@ -21421,6 +21629,113 @@ mod tests {
         assert_eq!(
             save_saved_searches(&path, &saved),
             Err("保存搜索数量超过上限")
+        );
+    }
+
+    #[test]
+    fn query_history_round_trip_to_repo_tmp() {
+        let run_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = PathBuf::from("_tmp/tests/ps-gui-native")
+            .join(format!("query-history-{run_id}"))
+            .join("query-history.toml");
+        let now = current_time_ms();
+        let entries = vec![
+            QueryHistoryEntry {
+                query: "中文 查询".to_owned(),
+                created_at_ms: now,
+            },
+            QueryHistoryEntry {
+                query: "ext:pdf".to_owned(),
+                created_at_ms: now,
+            },
+        ];
+        save_query_history(&path, &entries).unwrap();
+        assert_eq!(load_query_history(&path), entries);
+    }
+
+    #[test]
+    fn query_history_parse_rejects_invalid_and_enforces_bounds() {
+        assert!(parse_query_history("").is_empty());
+        assert!(parse_query_history("queries = 2").is_empty());
+        let long = "长".repeat(QUERY_HISTORY_ENTRY_MAX_CHARS + 1);
+        let raw = format!(
+            "queries = [\n{{ query = \"{long}\", created_at_ms = 1 }},\n{{ query = \"\", created_at_ms = 2 }},\n{{ query = \"有效\", created_at_ms = 3 }},\n{{ query = \"有效\", created_at_ms = 4 }},\n{{ query = \"保留\", created_at_ms = 5 }},\n]\n"
+        );
+        let entries = parse_query_history(&raw);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].query, "有效");
+        assert_eq!(entries[0].created_at_ms, 3);
+        assert_eq!(entries[1].query, "保留");
+    }
+
+    #[test]
+    fn query_history_prunes_expired_entries() {
+        let now: u64 = QUERY_HISTORY_RETENTION_MS + 1_000_000;
+        let entries = vec![
+            QueryHistoryEntry {
+                query: "expired".to_owned(),
+                created_at_ms: 0,
+            },
+            QueryHistoryEntry {
+                query: "old".to_owned(),
+                created_at_ms: now.saturating_sub(QUERY_HISTORY_RETENTION_MS + 1),
+            },
+            QueryHistoryEntry {
+                query: "current".to_owned(),
+                created_at_ms: now.saturating_sub(QUERY_HISTORY_RETENTION_MS),
+            },
+        ];
+        let pruned = prune_query_history(entries, now);
+        assert_eq!(pruned.len(), 1);
+        assert_eq!(pruned[0].query, "current");
+    }
+
+    #[test]
+    fn query_history_entry_is_deduplicated_blank_rejected_and_bounded() {
+        let mut entries = Vec::new();
+        assert!(!record_query_history_entry(&mut entries, "  "));
+        assert!(entries.is_empty());
+        let long = "长".repeat(QUERY_HISTORY_ENTRY_MAX_CHARS + 1);
+        assert!(!record_query_history_entry(&mut entries, &long));
+
+        assert!(record_query_history_entry(&mut entries, "查询"));
+        assert!(record_query_history_entry(&mut entries, "查询"));
+        assert_eq!(
+            entries,
+            vec![QueryHistoryEntry {
+                query: "查询".to_owned(),
+                created_at_ms: entries[0].created_at_ms,
+            }]
+        );
+
+        for index in 0..QUERY_HISTORY_MAX + 2 {
+            assert!(record_query_history_entry(
+                &mut entries,
+                &format!("query-{index}")
+            ));
+        }
+        assert_eq!(entries.len(), QUERY_HISTORY_MAX);
+        assert_eq!(entries[0].query, "query-2");
+        assert_eq!(entries[QUERY_HISTORY_MAX - 1].query, "query-129");
+    }
+
+    #[test]
+    fn saving_over_query_history_limit_is_rejected() {
+        let entries = (0..QUERY_HISTORY_MAX + 1)
+            .map(|index| QueryHistoryEntry {
+                query: format!("query-{index}"),
+                created_at_ms: 1,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            save_query_history(
+                Path::new("_tmp/tests/ps-gui-native/never/query-history.toml"),
+                &entries
+            ),
+            Err("搜索历史数量超过上限")
         );
     }
 

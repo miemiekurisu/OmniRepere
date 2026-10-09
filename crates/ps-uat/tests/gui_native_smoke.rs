@@ -91,6 +91,10 @@ fn assert_window_centered(value: &serde_json::Value, key: &str) {
         .get("monitor_work_rect")
         .and_then(serde_json::Value::as_object)
         .expect("monitor work rect missing");
+    let cursor_work = diagnostics
+        .get("cursor_monitor_work_rect")
+        .and_then(serde_json::Value::as_object)
+        .expect("cursor monitor work rect missing");
     let rect_value = |rect: &serde_json::Map<String, serde_json::Value>, key: &str| {
         rect.get(key)
             .and_then(serde_json::Value::as_i64)
@@ -104,6 +108,26 @@ fn assert_window_centered(value: &serde_json::Value, key: &str) {
     let work_top = rect_value(work, "top");
     let work_width = rect_value(work, "right") - work_left;
     let work_height = rect_value(work, "bottom") - work_top;
+    assert_eq!(
+        work_left,
+        rect_value(cursor_work, "left"),
+        "search window monitor differed from cursor monitor"
+    );
+    assert_eq!(
+        work_top,
+        rect_value(cursor_work, "top"),
+        "search window monitor differed from cursor monitor"
+    );
+    assert_eq!(
+        work_width,
+        rect_value(cursor_work, "right") - rect_value(cursor_work, "left"),
+        "search window monitor differed from cursor monitor"
+    );
+    assert_eq!(
+        work_height,
+        rect_value(cursor_work, "bottom") - rect_value(cursor_work, "top"),
+        "search window monitor differed from cursor monitor"
+    );
     assert_eq!(
         window_left,
         work_left + (work_width - window_width) / 2,
