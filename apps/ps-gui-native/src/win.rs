@@ -297,6 +297,7 @@ const SETTINGS_DIAGNOSTICS_REBUILD: i32 = 236;
 const SETTINGS_DIAGNOSTICS_EXPORT: i32 = 237;
 const SETTINGS_TERMINAL_EDIT: i32 = 238;
 const SETTINGS_TERMINAL_TEST: i32 = 239;
+const SETTINGS_HIDDEN_CHECK: i32 = 240;
 const INDEX_MODES: [IndexMode; 3] = [IndexMode::Auto, IndexMode::Quiet, IndexMode::Fast];
 const APP_HOTKEY_APPLIED: u32 = Win::WM_APP + 14;
 const APP_DUPLICATE_HOVER_APPLIED: u32 = Win::WM_APP + 15;
@@ -1838,6 +1839,7 @@ struct SettingsState {
     search_label: HWND,
     fuzzy_check: HWND,
     semantic_check: HWND,
+    hidden_check: HWND,
     performance_label: HWND,
     index_mode_combo: HWND,
     performance_status: HWND,
@@ -1851,6 +1853,7 @@ struct SettingsState {
     duplicate_hover_ms: u32,
     fuzzy: bool,
     semantic: bool,
+    include_hidden: bool,
     index_paused: bool,
     index_mode: IndexMode,
     models: ModelStatus,
@@ -10074,6 +10077,7 @@ unsafe fn create_settings_window(
         search_label: std::ptr::null_mut(),
         fuzzy_check: std::ptr::null_mut(),
         semantic_check: std::ptr::null_mut(),
+        hidden_check: std::ptr::null_mut(),
         performance_label: std::ptr::null_mut(),
         index_mode_combo: std::ptr::null_mut(),
         performance_status: std::ptr::null_mut(),
@@ -10089,6 +10093,7 @@ unsafe fn create_settings_window(
         terminal_command: settings.terminal_command.clone(),
         fuzzy: settings.fuzzy,
         semantic: settings.semantic,
+        include_hidden: false,
         index_paused: false,
         index_mode: IndexMode::default(),
         models: ModelStatus::default(),
@@ -10110,7 +10115,7 @@ unsafe fn create_settings_window(
     let state_ptr = Box::into_raw(state);
     let title = wide_utf16("设置");
     let width = scaled(680, dpi);
-    let height = scaled(1580, dpi);
+    let height = scaled(1624, dpi);
     let hwnd = CreateWindowExW(
         Win::WS_EX_APPWINDOW,
         class_name.as_ptr(),
@@ -10609,6 +10614,17 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             state.font,
         )
     };
+    state.hidden_check = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "BUTTON",
+            "索引隐藏文件",
+            check_style,
+            SETTINGS_HIDDEN_CHECK,
+            state.font,
+        )
+    };
     state.performance_label = unsafe {
         create_settings_control(
             module,
@@ -10697,6 +10713,7 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             usize::from(state.semantic),
             0,
         );
+        Win::SendMessageW(state.hidden_check, Win::BM_SETCHECK, 0, 0);
     }
     state.status = unsafe {
         create_settings_control(
@@ -11132,8 +11149,15 @@ unsafe fn layout_settings(state_ptr: *mut SettingsState) {
             content_width,
             control_height,
         );
+        move_settings_control(
+            state.hidden_check,
+            margin,
+            search_label_top + scaled(34, dpi) + control_height * 2,
+            content_width,
+            control_height,
+        );
         let performance_label_top =
-            search_label_top + scaled(34, dpi) + control_height * 2 + scaled(16, dpi);
+            search_label_top + scaled(34, dpi) + control_height * 3 + scaled(16, dpi);
         let performance_control_top = performance_label_top + scaled(32, dpi);
         move_settings_control(
             state.performance_label,
@@ -11356,6 +11380,7 @@ unsafe fn set_settings_font(state_ptr: *mut SettingsState) {
         state.reduced_motion_check,
         state.fuzzy_check,
         state.semantic_check,
+        state.hidden_check,
         state.performance_label,
         state.index_mode_combo,
         state.performance_status,
@@ -11506,6 +11531,7 @@ fn validate_exclude_rule(value: &str) -> Result<&str, &'static str> {
 unsafe fn set_settings_items(state: &mut SettingsState, outcome: &SettingsOutcome) {
     state.index_paused = outcome.status.paused;
     state.index_mode = outcome.status.index_mode;
+    state.include_hidden = outcome.status.include_hidden;
     state.roots = outcome
         .roots
         .iter()
@@ -11583,6 +11609,14 @@ unsafe fn set_settings_items(state: &mut SettingsState, outcome: &SettingsOutcom
             0,
         );
     }
+    unsafe {
+        Win::SendMessageW(
+            state.hidden_check,
+            Win::BM_SETCHECK,
+            usize::from(state.include_hidden),
+            0,
+        )
+    };
 }
 
 fn set_settings_status(state: &mut SettingsState, message: &str) {
@@ -11697,6 +11731,30 @@ unsafe fn handle_settings_command(
                 );
             }
             set_settings_status(state, "设置保存失败");
+        }
+        return 0;
+    }
+    if id == SETTINGS_HIDDEN_CHECK {
+        let enabled = unsafe { Win::SendMessageW(state.hidden_check, Win::BM_GETCHECK, 0, 0) != 0 };
+        if state
+            .tx
+            .try_send(WorkerJob::SettingsControl(IndexAction::SetIncludeHidden(
+                enabled,
+            )))
+            .is_ok()
+        {
+            state.include_hidden = enabled;
+            set_settings_status(state, "正在更新隐藏文件索引策略…");
+        } else {
+            unsafe {
+                Win::SendMessageW(
+                    state.hidden_check,
+                    Win::BM_SETCHECK,
+                    usize::from(state.include_hidden),
+                    0,
+                )
+            };
+            set_settings_status(state, "操作队列已满");
         }
         return 0;
     }
