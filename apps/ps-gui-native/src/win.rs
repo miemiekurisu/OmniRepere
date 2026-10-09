@@ -84,11 +84,11 @@ use windows_sys::Win32::UI::Controls::{
     LVCOLUMNW, LVIF_IMAGE, LVIF_STATE, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW,
     LVM_ENSUREVISIBLE, LVM_GETCOUNTPERPAGE, LVM_GETTOPINDEX, LVM_INSERTCOLUMNW,
     LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEM, LVM_SETITEMCOUNT,
-    LVM_SETITEMSTATE, LVN_GETDISPINFOW, LVN_ITEMCHANGED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT,
-    LVS_ICON, LVS_OWNERDATA, LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, LVSICF_NOINVALIDATEALL,
-    LVSIL_NORMAL, NM_DBLCLK, NM_RETURN, NMDATETIMECHANGE, NMITEMACTIVATE, NMLISTVIEW,
-    NMLVDISPINFOW, TCIF_TEXT, TCITEMW, TCM_DELETEALLITEMS, TCM_GETCURSEL, TCM_INSERTITEMW,
-    TCM_SETCURSEL, TCN_SELCHANGE, WC_TABCONTROL, WM_MOUSELEAVE,
+    LVM_SETITEMSTATE, LVN_GETDISPINFOW, LVN_ITEMCHANGED, LVN_KEYDOWN, LVS_EX_DOUBLEBUFFER,
+    LVS_EX_FULLROWSELECT, LVS_ICON, LVS_OWNERDATA, LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL,
+    LVSICF_NOINVALIDATEALL, LVSIL_NORMAL, NM_DBLCLK, NM_RETURN, NMDATETIMECHANGE, NMITEMACTIVATE,
+    NMLISTVIEW, NMLVDISPINFOW, NMLVKEYDOWN, TCIF_TEXT, TCITEMW, TCM_DELETEALLITEMS, TCM_GETCURSEL,
+    TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE, WC_TABCONTROL, WM_MOUSELEAVE,
 };
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
@@ -3486,6 +3486,7 @@ unsafe fn create_full_search_window(
             | Win::WS_TABSTOP
             | Win::WS_VSCROLL
             | Win::LBS_NOTIFY as u32
+            | Win::LBS_WANTKEYBOARDINPUT as u32
             | Win::LBS_NOINTEGRALHEIGHT as u32,
         scaled(16, dpi),
         scaled(104, dpi),
@@ -8456,6 +8457,14 @@ unsafe fn handle_full_search_notify(state: &mut FullSearchState, lparam: LPARAM)
                     {
                         select_full_search_object(state, selected);
                     }
+                }
+                return 0;
+            }
+            value if value == LVN_KEYDOWN => {
+                let keydown = lparam as *const NMLVKEYDOWN;
+                if !keydown.is_null() && unsafe { (*keydown).wVKey } == VK_SPACE {
+                    toggle_full_search_quicklook(state);
+                    return 1;
                 }
                 return 0;
             }
