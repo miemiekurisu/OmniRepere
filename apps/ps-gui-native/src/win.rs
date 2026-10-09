@@ -10321,7 +10321,7 @@ unsafe fn create_welcome_window(module: HMODULE, main: HWND, tx: SyncSender<Work
     let dpi = unsafe { (GetDpiForWindow(hwnd) as i32).max(BASE_DPI) };
     let width = scaled(660, dpi);
     let height = scaled(580, dpi);
-    center_welcome_window(hwnd, main, width, height);
+    center_welcome_window(hwnd, width, height);
     unsafe {
         SetWindowPos(
             hwnd,
@@ -16592,8 +16592,10 @@ fn centered_origin(work_rect: RECT, width: i32, height: i32) -> (i32, i32) {
     (left, top)
 }
 
-fn center_welcome_window(hwnd: HWND, main: HWND, width: i32, height: i32) {
-    let monitor = unsafe { MonitorFromWindow(main, MONITOR_DEFAULTTONEAREST) };
+fn center_welcome_window(hwnd: HWND, width: i32, height: i32) {
+    let mut cursor = POINT { x: 0, y: 0 };
+    unsafe { Win::GetCursorPos(&mut cursor) };
+    let monitor = unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) };
     let mut info = MONITORINFO {
         cbSize: u32::try_from(std::mem::size_of::<MONITORINFO>()).unwrap_or(u32::MAX),
         rcMonitor: RECT::default(),
