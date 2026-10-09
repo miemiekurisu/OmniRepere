@@ -8277,7 +8277,9 @@ unsafe fn show_full_search_action_menu(state: &mut FullSearchState) {
             menu,
             Win::MF_STRING,
             MENU_BUFFER_TOGGLE,
-            if file_buffer_contains(&state.buffer, state.hits.get(state.selected).unwrap()) {
+            if let Some(hit) = state.hits.get(state.selected)
+                && file_buffer_contains(&state.buffer, hit)
+            {
                 wide_utf16("从 File Buffer 移除").as_ptr()
             } else {
                 wide_utf16("加入 File Buffer").as_ptr()
@@ -15154,11 +15156,7 @@ fn position_aux(state: &mut AppState, index: usize) {
         dwFlags: 0,
     };
     if unsafe { GetMonitorInfoW(monitor, &mut info) } != 0 {
-        let left = main_rect
-            .right
-            .saturating_add(scaled(8, state.dpi))
-            .min(info.rcWork.right.saturating_sub(width));
-        let top = main_rect.top.min(info.rcWork.bottom.saturating_sub(height));
+        let (left, top) = aux_anchor(main_rect, info.rcWork, width, height, scaled(8, state.dpi));
         unsafe {
             SetWindowPos(
                 hwnd,
@@ -15183,6 +15181,17 @@ fn position_aux(state: &mut AppState, index: usize) {
             SWP_NOZORDER | SWP_NOACTIVATE,
         );
     }
+}
+
+fn aux_anchor(main_rect: RECT, work_rect: RECT, width: i32, height: i32, gap: i32) -> (i32, i32) {
+    let left = main_rect
+        .right
+        .saturating_add(gap)
+        .min(work_rect.right.saturating_sub(width))
+        .max(work_rect.left);
+    let maximum_top = work_rect.bottom.saturating_sub(height).max(work_rect.top);
+    let top = main_rect.top.clamp(work_rect.top, maximum_top);
+    (left, top)
 }
 
 fn toggle_main_window(state: &mut AppState) {
@@ -18319,6 +18328,53 @@ mod tests {
         assert!(!duplicate_badge_visible(true, 0));
         assert!(!duplicate_badge_visible(false, 2));
         assert!(duplicate_badge_visible(true, 1));
+    }
+
+    #[test]
+    fn aux_anchor_magnets_right_and_clamps_to_monitor_work_area() {
+        let work = RECT {
+            left: 100,
+            top: 50,
+            right: 2_000,
+            bottom: 1_200,
+        };
+        let main = RECT {
+            left: 500,
+            top: 100,
+            right: 1_200,
+            bottom: 400,
+        };
+        assert_eq!(aux_anchor(main, work, 300, 400, 8), (1_208, 100));
+        assert_eq!(
+            aux_anchor(
+                RECT {
+                    left: 1_800,
+                    top: 2_000,
+                    right: 2_200,
+                    bottom: 2_400,
+                },
+                work,
+                300,
+                400,
+                8,
+            ),
+            (1_700, 800),
+        );
+        assert_eq!(
+            aux_anchor(
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: 10,
+                    bottom: 10,
+                },
+                work,
+                3_000,
+                2_000,
+                8,
+            ),
+            (100, 50),
+        );
     }
 
     #[test]
