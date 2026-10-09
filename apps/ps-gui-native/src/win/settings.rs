@@ -294,9 +294,24 @@ pub(crate) struct SettingsText {
     pub(crate) index_mode_fast: &'static str,
     pub(crate) performance_loading: &'static str,
     pub(crate) diagnostics: &'static str,
+    pub(crate) diagnostics_log_details: &'static str,
+    pub(crate) model_prefix: &'static str,
+    pub(crate) label_separator: &'static str,
+    pub(crate) left_paren: &'static str,
+    pub(crate) right_paren: &'static str,
+    pub(crate) model_ready: &'static str,
+    pub(crate) model_unavailable: &'static str,
+    pub(crate) platform_capabilities_missing: &'static str,
+    pub(crate) platform_capabilities_prefix: &'static str,
     pub(crate) settings_loading: &'static str,
     pub(crate) roots: &'static str,
     pub(crate) excludes: &'static str,
+    pub(crate) root_status_unknown: &'static str,
+    pub(crate) root_files: &'static str,
+    pub(crate) root_watching: &'static str,
+    pub(crate) root_watch_interrupted: &'static str,
+    pub(crate) root_offline: &'static str,
+    pub(crate) root_acl_skipped: &'static str,
     pub(crate) root_toggle: &'static str,
     pub(crate) reconcile: &'static str,
     pub(crate) rescan: &'static str,
@@ -411,6 +426,27 @@ pub(crate) fn settings_text(language: UiLanguage) -> SettingsText {
         } else {
             "高级诊断"
         },
+        diagnostics_log_details: if english {
+            "Logs: data/logs (daemon/indexd/queryd, ~2 MiB rolling cap each)"
+        } else {
+            "日志：data/logs（daemon/indexd/queryd，各滚动约 2 MiB 上限）"
+        },
+        model_prefix: if english { "Model" } else { "模型" },
+        label_separator: if english { ": " } else { "：" },
+        left_paren: if english { " (" } else { "（" },
+        right_paren: if english { ")" } else { "）" },
+        model_ready: if english { "ready" } else { "就绪" },
+        model_unavailable: if english { "unavailable" } else { "不可用" },
+        platform_capabilities_missing: if english {
+            "Platform capabilities: not reported by backend"
+        } else {
+            "平台能力：后台未报告"
+        },
+        platform_capabilities_prefix: if english {
+            "Platform capabilities"
+        } else {
+            "平台能力"
+        },
         settings_loading: if english {
             "Loading index settings…"
         } else {
@@ -426,6 +462,20 @@ pub(crate) fn settings_text(language: UiLanguage) -> SettingsText {
         } else {
             "排除位置"
         },
+        root_status_unknown: if english {
+            "status unknown"
+        } else {
+            "状态未知"
+        },
+        root_files: if english { "files" } else { "个文件" },
+        root_watching: if english { "watching" } else { "监视中" },
+        root_watch_interrupted: if english {
+            "watch interrupted"
+        } else {
+            "监视中断"
+        },
+        root_offline: if english { "offline" } else { "离线" },
+        root_acl_skipped: if english { "ACL skipped" } else { "ACL 跳过" },
         root_toggle: if english {
             "Enable / Pause"
         } else {

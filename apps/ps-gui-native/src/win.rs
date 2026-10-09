@@ -11815,24 +11815,33 @@ fn set_full_search_list_selection(state: &mut FullSearchState, index: usize) {
     unsafe { Win::SendMessageW(state.list, LB_SETTOPINDEX, index.saturating_sub(4), 0) };
 }
 
-fn settings_root_label(root: &RootInfo, status: &IndexStatus) -> String {
+fn settings_root_label(root: &RootInfo, status: &IndexStatus, text: &SettingsText) -> String {
     let root_status = status.roots.iter().find(|item| item.id == root.id);
     let enabled = if root.enabled { "✓" } else { "⏸" };
     let mut label = match root_status {
         Some(item) => format!(
-            "{enabled} {} · {} 个文件 · {}",
+            "{enabled} {} · {} {} · {}",
             root.path,
             item.indexed_files,
+            text.root_files,
             if item.watcher_alive {
-                "监视中"
+                text.root_watching
             } else {
-                "监视中断"
+                text.root_watch_interrupted
             }
         ),
-        None => format!("{enabled} {} · 状态未知", root.path),
+        None => format!("{enabled} {} · {}", root.path, text.root_status_unknown),
     };
     if root_status.is_some_and(|item| item.offline) {
-        label.push_str(" · 离线");
+        label.push_str(&format!(" · {}", text.root_offline));
+    }
+    if let Some(item) = root_status
+        && item.permission_denied_skipped > 0
+    {
+        label.push_str(&format!(
+            " · {} {}",
+            text.root_acl_skipped, item.permission_denied_skipped
+        ));
     }
     label
 }
@@ -11888,8 +11897,9 @@ unsafe fn set_settings_items(state: &mut SettingsState, outcome: &SettingsOutcom
         .collect();
     unsafe { Win::SendMessageW(state.roots_list, LB_RESETCONTENT, 0, 0) };
     unsafe { Win::SendMessageW(state.excludes_list, LB_RESETCONTENT, 0, 0) };
+    let text = settings_text(state.language);
     for root in &state.roots {
-        let row = settings_root_label(root, &outcome.status);
+        let row = settings_root_label(root, &outcome.status, &text);
         let wide = wide_utf16(&row);
         unsafe { Win::SendMessageW(state.roots_list, LB_ADDSTRING, 0, wide.as_ptr() as LPARAM) };
     }
@@ -11905,7 +11915,7 @@ unsafe fn set_settings_items(state: &mut SettingsState, outcome: &SettingsOutcom
         };
     }
     unsafe { Win::SendMessageW(state.diagnostics_list, LB_RESETCONTENT, 0, 0) };
-    for row in &diagnostics_rows(&state.models, &state.capabilities) {
+    for row in &diagnostics_rows(&state.models, &state.capabilities, &text) {
         let wide = wide_utf16(row);
         unsafe {
             Win::SendMessageW(
@@ -12791,8 +12801,12 @@ fn desired_index_action(paused: bool) -> IndexAction {
     }
 }
 
-fn model_lane_label(lane: &ModelLaneStatus) -> String {
-    let state = if lane.ready { "就绪" } else { "不可用" };
+fn model_lane_label(lane: &ModelLaneStatus, text: &SettingsText) -> String {
+    let state = if lane.ready {
+        text.model_ready
+    } else {
+        text.model_unavailable
+    };
     if lane.detail.is_empty() {
         return state.to_owned();
     }
@@ -12808,22 +12822,60 @@ fn bounded_text(value: &str, limit: usize) -> String {
     text
 }
 
-fn diagnostics_rows(models: &ModelStatus, capabilities: &[String]) -> Vec<String> {
+fn diagnostics_rows(
+    models: &ModelStatus,
+    capabilities: &[String],
+    text: &SettingsText,
+) -> Vec<String> {
     let mut rows = vec![
-        "日志：data/logs（daemon/indexd/queryd，各滚动约 2 MiB 上限）".to_owned(),
-        format!("模型 BGE：{}", model_lane_label(&models.bge)),
-        format!("模型 OCR：{}", model_lane_label(&models.ocr)),
-        format!("模型 DET：{}", model_lane_label(&models.det)),
-        format!("模型 CLIP：{}", model_lane_label(&models.clip)),
-        format!("模型 VLM：{}", model_lane_label(&models.vlm)),
-        format!("模型 ASR：{}", model_lane_label(&models.asr)),
+        text.diagnostics_log_details.to_owned(),
+        format!(
+            "{} BGE{}{}",
+            text.model_prefix,
+            text.label_separator,
+            model_lane_label(&models.bge, text)
+        ),
+        format!(
+            "{} OCR{}{}",
+            text.model_prefix,
+            text.label_separator,
+            model_lane_label(&models.ocr, text)
+        ),
+        format!(
+            "{} DET{}{}",
+            text.model_prefix,
+            text.label_separator,
+            model_lane_label(&models.det, text)
+        ),
+        format!(
+            "{} CLIP{}{}",
+            text.model_prefix,
+            text.label_separator,
+            model_lane_label(&models.clip, text)
+        ),
+        format!(
+            "{} VLM{}{}",
+            text.model_prefix,
+            text.label_separator,
+            model_lane_label(&models.vlm, text)
+        ),
+        format!(
+            "{} ASR{}{}",
+            text.model_prefix,
+            text.label_separator,
+            model_lane_label(&models.asr, text)
+        ),
     ];
     if capabilities.is_empty() {
-        rows.push("平台能力：后台未报告".to_owned());
+        rows.push(text.platform_capabilities_missing.to_owned());
     } else {
         rows.push(format!(
-            "平台能力（{}）：{}",
+            "{}{}{}{}{}{}",
+            text.platform_capabilities_prefix,
+            text.left_paren,
             capabilities.len(),
+            text.right_paren,
+            text.label_separator,
             bounded_text(&capabilities.join("、"), DIAGNOSTICS_MAX_TEXT)
         ));
     }
@@ -12842,7 +12894,11 @@ fn export_diagnostics(state: &SettingsState) -> Result<PathBuf, String> {
     let path = directory.join(format!("diagnostics-{timestamp}.txt"));
     let mut content = String::from("Personal Search 诊断\n");
     content.push_str(&format!("重建/扫描状态：paused={}\n", state.index_paused));
-    for row in diagnostics_rows(&state.models, &state.capabilities) {
+    for row in diagnostics_rows(
+        &state.models,
+        &state.capabilities,
+        &settings_text(state.language),
+    ) {
         content.push_str(&row);
         content.push('\n');
     }
@@ -18325,7 +18381,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let rows = diagnostics_rows(&models, &[]);
+        let rows = diagnostics_rows(&models, &[], &settings_text(UiLanguage::SimplifiedChinese));
         assert_eq!(rows.len(), 8);
         assert_eq!(
             rows[0],
@@ -18337,11 +18393,37 @@ mod tests {
     }
 
     #[test]
+    fn diagnostics_rows_localize_english_capabilities() {
+        let models = ModelStatus {
+            bge: ModelLaneStatus {
+                ready: true,
+                detail: String::new(),
+            },
+            ..Default::default()
+        };
+        let rows = diagnostics_rows(
+            &models,
+            &["search".to_owned()],
+            &settings_text(UiLanguage::English),
+        );
+        assert_eq!(
+            rows[0],
+            "Logs: data/logs (daemon/indexd/queryd, ~2 MiB rolling cap each)"
+        );
+        assert_eq!(rows[1], "Model BGE: ready");
+        assert!(rows[7].contains("Platform capabilities (1): "));
+    }
+
+    #[test]
     fn diagnostics_rows_bound_displayed_capabilities() {
         let mut capabilities = vec!["search".to_owned(); DIAGNOSTICS_MAX_CAPABILITIES + 1];
         capabilities.truncate(DIAGNOSTICS_MAX_CAPABILITIES);
         capabilities[0] = "very-long-capability".repeat(32);
-        let rows = diagnostics_rows(&ModelStatus::default(), &capabilities);
+        let rows = diagnostics_rows(
+            &ModelStatus::default(),
+            &capabilities,
+            &settings_text(UiLanguage::SimplifiedChinese),
+        );
         assert!(rows[7].contains(&DIAGNOSTICS_MAX_CAPABILITIES.to_string()));
         assert!(rows[7].chars().count() <= DIAGNOSTICS_MAX_TEXT + 32);
         assert!(rows[7].ends_with('…'));
@@ -19862,11 +19944,44 @@ mod tests {
             offline: true,
             offline_since_ms: 42,
         });
-        let label = settings_root_label(&root, &status);
+        let label = settings_root_label(
+            &root,
+            &status,
+            &settings_text(UiLanguage::SimplifiedChinese),
+        );
         assert!(label.contains(r"W:\media"));
         assert!(label.contains("12 个文件"));
         assert!(label.contains("监视中断"));
         assert!(label.contains("离线"));
+    }
+
+    #[test]
+    fn settings_root_labels_localize_english_and_acl_state() {
+        let root = RootInfo {
+            id: 9,
+            path: r"W:\media".to_owned(),
+            label: "media".to_owned(),
+            enabled: false,
+        };
+        let mut status = IndexStatus::default();
+        status.roots.push(ps_ipc::RootStatus {
+            id: 9,
+            path: root.path.clone(),
+            enabled: false,
+            needs_reconcile: false,
+            indexed_files: 3,
+            watcher_alive: true,
+            permission_denied_skipped: 2,
+            hash_reuses: 0,
+            hash_computes: 0,
+            offline: false,
+            offline_since_ms: 0,
+        });
+        let label = settings_root_label(&root, &status, &settings_text(UiLanguage::English));
+        assert!(label.contains(r"W:\media"));
+        assert!(label.contains("3 files"));
+        assert!(label.contains("watching"));
+        assert!(label.contains("ACL skipped 2"));
     }
 
     fn search_test_hit(object_id: u64, name: &str) -> SearchHit {
