@@ -14,18 +14,18 @@ use settings::{
 };
 use shell::{
     custom_terminal_launch, display_shell_action, native_context_menu, normalize_terminal_command,
-    open_terminal_here, reveal_in_explorer, shell_batch_outcome, shell_batch_status, shell_open,
-    wide_path,
+    open_terminal_here, reveal_in_explorer, save_text_file_dialog, shell_batch_outcome,
+    shell_batch_status, shell_open, wide_path,
 };
 
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ps_config::Config;
@@ -34,9 +34,9 @@ use ps_ipc::messages::{
     ScheduleEntryView,
 };
 use ps_ipc::{
-    IndexAction, IndexMode, IndexStatus, MatchEvidence, ModelLaneStatus, ModelStatus, Request,
-    Response, RootInfo, SceneView, SearchFilter, SearchFilterExpr, SearchHit, SearchOptions,
-    SmartCollectionView,
+    CollectionView, IndexAction, IndexMode, IndexStatus, MatchEvidence, ModelLaneStatus,
+    ModelStatus, Request, Response, RootInfo, SceneView, SearchFilter, SearchFilterExpr, SearchHit,
+    SearchOptions, SmartCollectionView,
 };
 
 use windows_sys::Win32::Foundation::{
@@ -152,6 +152,8 @@ const APP_FULL_SEARCH_TERMINAL_COMMAND_APPLIED: u32 = Win::WM_APP + 31;
 const APP_ACTION_PANEL_NAVIGATION: u32 = Win::WM_APP + 33;
 const APP_FULL_SEARCH_QUICKLOOK: u32 = Win::WM_APP + 34;
 const APP_FULL_SEARCH_VIEW_MODE: u32 = Win::WM_APP + 35;
+const APP_FULL_SEARCH_BUFFER_COLLECTIONS: u32 = Win::WM_APP + 42;
+const APP_FULL_SEARCH_BUFFER_ADD: u32 = Win::WM_APP + 43;
 const SMOKE_ENV: &str = "PS_GUI_NATIVE_SMOKE";
 const SMOKE_SETTINGS_ENV: &str = "PS_GUI_NATIVE_SMOKE_SETTINGS";
 const FULL_SEARCH_METADATA_QUEUE_CAPACITY: usize = 4;
@@ -261,6 +263,13 @@ const MENU_BUFFER_OPEN: usize = 1007;
 const MENU_BUFFER_REVEAL: usize = 1008;
 const MENU_BUFFER_COPY: usize = 1009;
 const MENU_BUFFER_CLEAR: usize = 1010;
+const MENU_BUFFER_EXPORT: usize = 1011;
+const MENU_BUFFER_COPY_NAMES: usize = 1012;
+const MENU_BUFFER_ADD_COLLECTION: usize = 1013;
+const MENU_BUFFER_COLLECTION_FIRST: usize = 10200;
+const MENU_BUFFER_COLLECTION_MAX: usize = 1000;
+
+type FileBuffer = Arc<Mutex<Vec<SearchHit>>>;
 const MENU_LOAD_SEARCH_FIRST: usize = 1100;
 const SETTINGS_ROOTS_LIST: i32 = 200;
 const SETTINGS_EXCLUDES_LIST: i32 = 201;
@@ -906,6 +915,11 @@ enum WorkerJob {
     Shell(ShellAction, PathBuf),
     FullSearchShell(ShellAction, PathBuf),
     FullSearchShellBatch(ShellAction, Vec<PathBuf>),
+    FullSearchBufferCollections,
+    FullSearchBufferAddToCollection {
+        collection_id: i64,
+        paths: Vec<String>,
+    },
     Exit,
 }
 
@@ -978,6 +992,142 @@ fn file_buffer_contains(buffer: &[SearchHit], hit: &SearchHit) -> bool {
         .any(|item| file_buffer_identity(item) == identity)
 }
 
+fn file_buffer_shared_contains(buffer: &FileBuffer, hit: &SearchHit) -> bool {
+    buffer
+        .lock()
+        .map(|items| file_buffer_contains(&items, hit))
+        .unwrap_or(false)
+}
+
+fn file_buffer_copy_text(buffer: &FileBuffer) -> Result<String, &'static str> {
+    buffer
+        .lock()
+        .map(|guard| file_buffer_clipboard_text(&guard))
+        .map_err(|_| "File Buffer 状态不可用")
+}
+
+fn file_buffer_copy_names(buffer: &FileBuffer) -> Result<String, &'static str> {
+    buffer
+        .lock()
+        .map(|guard| file_buffer_names_text(&guard))
+        .map_err(|_| "File Buffer 状态不可用")
+}
+
+fn file_buffer_paths(buffer: &FileBuffer) -> Result<Vec<PathBuf>, &'static str> {
+    buffer
+        .lock()
+        .map(|guard| guard.iter().map(|hit| PathBuf::from(&hit.path)).collect())
+        .map_err(|_| "File Buffer 状态不可用")
+}
+
+fn file_buffer_path_strings(buffer: &FileBuffer) -> Result<Vec<String>, &'static str> {
+    buffer
+        .lock()
+        .map(|guard| guard.iter().map(|hit| hit.path.clone()).collect())
+        .map_err(|_| "File Buffer 状态不可用")
+}
+
+fn full_search_buffer_add_collection_requests(
+    collection_id: i64,
+    paths: Vec<String>,
+) -> Result<Vec<Request>, &'static str> {
+    if collection_id <= 0 {
+        return Err("收藏 ID 无效");
+    }
+    if paths.is_empty() || paths.len() > FILE_BUFFER_MAX_ITEMS {
+        return Err("File Buffer 没有可添加的文件");
+    }
+    if paths
+        .iter()
+        .any(|path| path.is_empty() || path.len() > MAX_PATH_LEN || path.contains('\0'))
+    {
+        return Err("File Buffer 包含无效文件路径");
+    }
+    Ok(paths
+        .into_iter()
+        .map(|path| Request::AddFileToCollection {
+            collection_id,
+            path,
+        })
+        .collect())
+}
+
+fn full_search_collection_label(collection: &CollectionView) -> String {
+    format!("{}（{} 项）", collection.title, collection.member_count)
+}
+
+fn file_buffer_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("file-buffer.toml")
+}
+
+fn save_file_buffer(path: &Path, buffer: &[SearchHit]) -> Result<(), &'static str> {
+    if buffer.len() > FILE_BUFFER_MAX_ITEMS {
+        return Err("File Buffer 已满，最多保留 8 项");
+    }
+    if buffer.iter().any(|hit| {
+        hit.object_id == 0
+            || !hit.score.is_finite()
+            || hit.path.is_empty()
+            || hit.path.len() > MAX_PATH_LEN
+            || hit.path.contains('\0')
+    }) {
+        return Err("File Buffer 包含无效文件标识、评分或路径");
+    }
+    let mut items = Vec::with_capacity(buffer.len());
+    for hit in buffer {
+        let item = toml::Value::try_from(hit).map_err(|_| "无法序列化 File Buffer")?;
+        items.push(item);
+    }
+    let mut document = toml::map::Map::new();
+    document.insert("buffer".to_owned(), toml::Value::Array(items));
+    let raw = toml::to_string(&document).map_err(|_| "无法序列化 File Buffer")?;
+    if let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return Err("无法创建 File Buffer 存储目录");
+    }
+    let temp = path.with_extension("toml.tmp");
+    if std::fs::write(&temp, raw.as_bytes()).is_err() {
+        return Err("无法写入 File Buffer");
+    }
+    if std::fs::rename(&temp, path).is_err() {
+        let _ = std::fs::remove_file(&temp);
+        return Err("无法提交 File Buffer 存储");
+    }
+    Ok(())
+}
+
+fn load_file_buffer(path: &Path) -> Vec<SearchHit> {
+    const FILE_BUFFER_MAX_DOCUMENT_BYTES: u64 = 256 * 1024;
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let mut raw = String::new();
+    if std::io::Read::read_to_string(&mut file.take(FILE_BUFFER_MAX_DOCUMENT_BYTES), &mut raw)
+        .is_err()
+    {
+        return Vec::new();
+    }
+    let Ok(document) = toml::from_str::<toml::Table>(&raw) else {
+        return Vec::new();
+    };
+    let Some(toml::Value::Array(items)) = document.get("buffer") else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| item.clone().try_into::<SearchHit>().ok())
+        .filter(|hit| {
+            hit.object_id != 0
+                && !hit.path.is_empty()
+                && hit.path.len() <= MAX_PATH_LEN
+                && !hit.path.contains('\0')
+                && hit.score.is_finite()
+        })
+        .take(FILE_BUFFER_MAX_ITEMS)
+        .collect()
+}
+
 fn file_buffer_clipboard_text(buffer: &[SearchHit]) -> String {
     let mut text = String::new();
     let mut remaining = FILE_BUFFER_CLIPBOARD_MAX_CHARS;
@@ -995,6 +1145,67 @@ fn file_buffer_clipboard_text(buffer: &[SearchHit]) -> String {
         }
         remaining -= prefix.chars().count();
         text.push_str(&prefix);
+        if remaining == 0 {
+            break;
+        }
+    }
+    text
+}
+
+fn file_buffer_names_text(buffer: &[SearchHit]) -> String {
+    let mut text = String::new();
+    let mut remaining = FILE_BUFFER_CLIPBOARD_MAX_CHARS;
+    for hit in buffer {
+        if remaining <= "\r\n".chars().count() {
+            break;
+        }
+        if !text.is_empty() {
+            text.push_str("\r\n");
+            remaining -= "\r\n".chars().count();
+        }
+        let name = hit.name.chars().take(remaining).collect::<String>();
+        if name.is_empty() {
+            break;
+        }
+        remaining -= name.chars().count();
+        text.push_str(&name);
+        if remaining == 0 {
+            break;
+        }
+    }
+    text
+}
+
+fn file_buffer_export_text(buffer: &[SearchHit]) -> String {
+    const FILE_BUFFER_EXPORT_MAX_CHARS: usize = FILE_BUFFER_CLIPBOARD_MAX_CHARS * 2;
+    let mut text = String::new();
+    let mut remaining = FILE_BUFFER_EXPORT_MAX_CHARS;
+    for hit in buffer {
+        if remaining <= "\r\n".chars().count() {
+            break;
+        }
+        if !text.is_empty() {
+            text.push_str("\r\n");
+            remaining -= "\r\n".chars().count();
+        }
+        let path = hit
+            .path
+            .chars()
+            .take(remaining.saturating_sub(1))
+            .collect::<String>();
+        let name = hit
+            .name
+            .chars()
+            .take(remaining.saturating_sub(path.chars().count() + 1))
+            .collect::<String>();
+        if path.is_empty() {
+            break;
+        }
+        let used = path.chars().count() + name.chars().count() + 1;
+        remaining = remaining.saturating_sub(used);
+        text.push_str(&path);
+        text.push('\t');
+        text.push_str(&name);
         if remaining == 0 {
             break;
         }
@@ -1058,7 +1269,8 @@ fn full_search_status_with_buffer(
 }
 
 unsafe fn update_full_search_buffer_button(state: &mut FullSearchState) {
-    let text = wide_utf16(&full_search_buffer_label(state.buffer.len()));
+    let count = state.buffer.lock().map(|buffer| buffer.len()).unwrap_or(0);
+    let text = wide_utf16(&full_search_buffer_label(count));
     unsafe { Win::SetWindowTextW(state.buffer_button, text.as_ptr()) };
 }
 
@@ -1074,22 +1286,121 @@ fn toggle_selected_file_buffer(state: &mut FullSearchState) -> Result<usize, &'s
     if hits.is_empty() {
         return Err("先选中一个搜索结果");
     }
-    file_buffer_toggle_batch(&mut state.buffer, hits)
+    let mut buffer = state.buffer.lock().map_err(|_| "File Buffer 状态不可用")?;
+    let added = file_buffer_toggle_batch(&mut buffer, hits)?;
+    save_file_buffer(&state.file_buffer_path, &buffer)?;
+    Ok(added)
+}
+
+unsafe fn request_full_search_buffer_collections(state: &mut FullSearchState) {
+    if state
+        .tx
+        .try_send(WorkerJob::FullSearchBufferCollections)
+        .is_err()
+    {
+        set_full_search_status(state, "IPC 请求队列已满");
+    }
+}
+
+unsafe fn request_full_search_buffer_add_to_collection(
+    state: &mut FullSearchState,
+    collection_id: i64,
+) {
+    let paths = match file_buffer_path_strings(&state.buffer) {
+        Ok(paths) => paths,
+        Err(message) => {
+            set_full_search_status(state, message);
+            return;
+        }
+    };
+    if state
+        .tx
+        .try_send(WorkerJob::FullSearchBufferAddToCollection {
+            collection_id,
+            paths,
+        })
+        .is_err()
+    {
+        set_full_search_status(state, "IPC 请求队列已满");
+    }
 }
 
 unsafe fn execute_file_buffer_action(state: &mut FullSearchState, action: usize) -> bool {
     if action == MENU_BUFFER_CLEAR {
-        state.buffer.clear();
+        let shared_buffer = state.buffer.clone();
+        let mut buffer = match shared_buffer.lock() {
+            Ok(buffer) => buffer,
+            Err(_) => {
+                set_full_search_status(state, "File Buffer 状态不可用");
+                return true;
+            }
+        };
+        buffer.clear();
+        let save_result = save_file_buffer(&state.file_buffer_path, &buffer);
+        drop(buffer);
+        if save_result.is_err() {
+            set_full_search_status(state, "File Buffer 已清空，但保存失败");
+        } else {
+            set_full_search_status(state, "File Buffer 已清空");
+        }
         unsafe { update_full_search_buffer_button(state) };
-        set_full_search_status(state, "File Buffer 已清空");
         return true;
     }
     if action == MENU_BUFFER_COPY {
-        let text = file_buffer_clipboard_text(&state.buffer);
+        let text = match file_buffer_copy_text(&state.buffer) {
+            Ok(text) => text,
+            Err(_) => {
+                set_full_search_status(state, "File Buffer 状态不可用");
+                return true;
+            }
+        };
         let result = copy_text_to_clipboard(state.hwnd, &text);
         match result {
             Ok(()) => set_full_search_status(state, "已复制 File Buffer 路径"),
             Err(error) => set_full_search_status(state, &format!("操作失败：{error}")),
+        }
+        return true;
+    }
+    if action == MENU_BUFFER_COPY_NAMES {
+        let text = match file_buffer_copy_names(&state.buffer) {
+            Ok(text) => text,
+            Err(_) => {
+                set_full_search_status(state, "File Buffer 状态不可用");
+                return true;
+            }
+        };
+        let result = copy_text_to_clipboard(state.hwnd, &text);
+        match result {
+            Ok(()) => set_full_search_status(state, "已复制 File Buffer 文件名"),
+            Err(error) => set_full_search_status(state, &format!("复制文件名失败：{error}")),
+        }
+        return true;
+    }
+    if action == MENU_BUFFER_EXPORT {
+        let shared_buffer = state.buffer.clone();
+        let text = match shared_buffer
+            .lock()
+            .map(|buffer| file_buffer_export_text(&buffer))
+            .map_err(|_| "File Buffer 状态不可用")
+        {
+            Ok(text) => text,
+            Err(_) => {
+                set_full_search_status(state, "File Buffer 状态不可用");
+                return true;
+            }
+        };
+        let Some(path) =
+            save_text_file_dialog(state.hwnd, "导出 File Buffer", "personal-search-buffer.txt")
+        else {
+            set_full_search_status(state, "File Buffer 导出已取消");
+            return true;
+        };
+        let result = std::fs::write(&path, text.as_bytes()).map_err(|error| error.to_string());
+        match result {
+            Ok(()) => {
+                set_full_search_status(state, &format!("已导出 File Buffer：{}", path.display()))
+            }
+            Err(error) => set_full_search_status(state, &format!("导出 File Buffer 失败：{error}")),
         }
         return true;
     }
@@ -1099,21 +1410,32 @@ unsafe fn execute_file_buffer_action(state: &mut FullSearchState, action: usize)
         } else {
             ShellAction::Reveal
         };
-        let paths = state
-            .buffer
-            .iter()
-            .map(|hit| PathBuf::from(&hit.path))
-            .collect::<Vec<_>>();
+        let paths = match file_buffer_paths(&state.buffer) {
+            Ok(paths) => paths,
+            Err(_) => {
+                set_full_search_status(state, "File Buffer 状态不可用");
+                return true;
+            }
+        };
         if enqueue_shell_job(WorkerJob::FullSearchShellBatch(shell_action, paths)).is_err() {
             set_full_search_status(state, "操作队列已满");
         }
+        return true;
+    }
+    if action == MENU_BUFFER_ADD_COLLECTION {
+        unsafe { request_full_search_buffer_collections(state) };
         return true;
     }
     false
 }
 
 unsafe fn show_full_search_buffer_menu(state: &mut FullSearchState) {
-    if state.buffer.is_empty() {
+    if state
+        .buffer
+        .lock()
+        .map(|buffer| buffer.is_empty())
+        .unwrap_or(true)
+    {
         set_full_search_status(state, "File Buffer 是空的");
         return;
     }
@@ -1140,6 +1462,24 @@ unsafe fn show_full_search_buffer_menu(state: &mut FullSearchState) {
             MENU_BUFFER_COPY,
             wide_utf16("复制全部路径").as_ptr(),
         );
+        Win::AppendMenuW(
+            menu,
+            Win::MF_STRING,
+            MENU_BUFFER_COPY_NAMES,
+            wide_utf16("复制全部文件名").as_ptr(),
+        );
+        Win::AppendMenuW(
+            menu,
+            Win::MF_STRING,
+            MENU_BUFFER_EXPORT,
+            wide_utf16("导出结果列表…").as_ptr(),
+        );
+        Win::AppendMenuW(
+            menu,
+            Win::MF_STRING,
+            MENU_BUFFER_ADD_COLLECTION,
+            wide_utf16("加入收藏…").as_ptr(),
+        );
         Win::AppendMenuW(menu, Win::MF_SEPARATOR, 0, std::ptr::null());
         Win::AppendMenuW(
             menu,
@@ -1165,6 +1505,48 @@ unsafe fn show_full_search_buffer_menu(state: &mut FullSearchState) {
     let handled = unsafe { execute_file_buffer_action(state, command as usize) };
     if !handled {
         set_full_search_status(state, "File Buffer 操作已取消");
+    }
+}
+
+unsafe fn show_full_search_buffer_collection_menu(state: &mut FullSearchState) {
+    if state.collections.is_empty() {
+        set_full_search_status(state, "没有可用收藏");
+        return;
+    }
+    let menu = Win::CreatePopupMenu();
+    if menu.is_null() {
+        set_full_search_status(state, "创建收藏菜单失败");
+        return;
+    }
+    let count = state.collections.len().min(MENU_BUFFER_COLLECTION_MAX);
+    for (index, collection) in state.collections.iter().take(count).enumerate() {
+        let command = MENU_BUFFER_COLLECTION_FIRST + index;
+        let label = wide_utf16(&full_search_collection_label(collection));
+        unsafe {
+            Win::AppendMenuW(menu, Win::MF_STRING, command, label.as_ptr());
+        }
+    }
+    let mut cursor = POINT { x: 0, y: 0 };
+    unsafe { Win::GetCursorPos(&mut cursor) };
+    unsafe { Win::SetForegroundWindow(state.hwnd) };
+    let command = unsafe {
+        Win::TrackPopupMenuEx(
+            menu,
+            Win::TPM_RETURNCMD | Win::TPM_RIGHTBUTTON,
+            cursor.x,
+            cursor.y,
+            state.hwnd,
+            std::ptr::null(),
+        )
+    };
+    unsafe { Win::DestroyMenu(menu) };
+    let index = (command as usize).wrapping_sub(MENU_BUFFER_COLLECTION_FIRST);
+    if index < state.collections.len() {
+        let collection_id = state.collections[index].id;
+        unsafe { request_full_search_buffer_add_to_collection(state, collection_id) };
+        set_full_search_status(state, "正在加入收藏…");
+    } else {
+        set_full_search_status(state, "加入收藏已取消");
     }
 }
 
@@ -1246,6 +1628,8 @@ enum UiEvent {
     Shell(ShellAction, Result<(), String>),
     SettingsShell(ShellAction, Result<(), String>),
     FullSearchShell(ShellAction, Result<(), String>),
+    FullSearchBufferCollections(Box<Result<Vec<CollectionView>, String>>),
+    FullSearchBufferAdd(Box<Result<String, String>>),
     QuickLookNote(Box<QuickLookNote>),
 }
 
@@ -1267,18 +1651,29 @@ impl Fonts {
         }
     }
 
-    unsafe fn delete(self) {
-        DeleteObject(self.title);
-        DeleteObject(self.input);
-        DeleteObject(self.body);
-        DeleteObject(self.small);
+    unsafe fn delete(&mut self) {
+        unsafe {
+            if !self.title.is_null() {
+                DeleteObject(self.title);
+                self.title = std::ptr::null_mut();
+            }
+            if !self.input.is_null() {
+                DeleteObject(self.input);
+                self.input = std::ptr::null_mut();
+            }
+            if !self.body.is_null() {
+                DeleteObject(self.body);
+                self.body = std::ptr::null_mut();
+            }
+            if !self.small.is_null() {
+                DeleteObject(self.small);
+                self.small = std::ptr::null_mut();
+            }
+        }
     }
 
     unsafe fn delete_mut(&mut self) {
-        DeleteObject(self.title);
-        DeleteObject(self.input);
-        DeleteObject(self.body);
-        DeleteObject(self.small);
+        unsafe { self.delete() };
         self.title = std::ptr::null_mut();
         self.input = std::ptr::null_mut();
         self.body = std::ptr::null_mut();
@@ -1352,6 +1747,8 @@ struct AppState {
     gui_settings_path: PathBuf,
     full_search_saves_path: PathBuf,
     full_search_sessions_path: PathBuf,
+    file_buffer: FileBuffer,
+    file_buffer_path: PathBuf,
     height_animation: Option<HeightAnimation>,
     smoke_aux_click: Option<usize>,
 }
@@ -1421,24 +1818,33 @@ struct FullSearchState {
     saved_searches: Vec<SavedSearch>,
     saved_searches_path: PathBuf,
     pinned_sessions_path: PathBuf,
+    file_buffer_path: PathBuf,
     action_panel: HWND,
     inspector: HWND,
     gallery_images: HIMAGELIST,
     gallery_preview_cache: Vec<Option<u64>>,
     gallery_preview_requested: Vec<Option<u64>>,
     timeline_list: HWND,
-    buffer: Vec<SearchHit>,
+    buffer: FileBuffer,
     smart_filter_query: String,
     smart_filter_expr: Option<SearchFilterExpr>,
     terminal: TerminalPreference,
     terminal_command: String,
     quicklook: HWND,
+    collections: Vec<CollectionView>,
 }
 
 struct FullSearchWindowChannels {
     tx: SyncSender<WorkerJob>,
     metadata_tx: SyncSender<WorkerJob>,
     preview_tx: SyncSender<WorkerJob>,
+}
+
+struct FullSearchWindowResources {
+    saved_searches_path: PathBuf,
+    pinned_sessions_path: PathBuf,
+    file_buffer: FileBuffer,
+    file_buffer_path: PathBuf,
 }
 
 struct FullSearchTerminalConfig {
@@ -1979,6 +2385,8 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
         .unwrap_or_else(|| gui_settings_path(&config.data.data_dir));
     let full_search_saves_path_value = full_search_saves_path(&config.data.data_dir);
     let full_search_sessions_path_value = full_search_sessions_path(&config.data.data_dir);
+    let file_buffer_path_value = file_buffer_path(&config.data.data_dir);
+    let file_buffer = Arc::new(Mutex::new(load_file_buffer(&file_buffer_path_value)));
     let settings = load_gui_settings(&gui_settings_path_value);
     let (job_tx, job_rx) = sync_channel::<WorkerJob>(8);
     let (metadata_tx, metadata_rx) = sync_channel::<WorkerJob>(FULL_SEARCH_METADATA_QUEUE_CAPACITY);
@@ -1996,6 +2404,8 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
             gui_settings_path_value.clone(),
             full_search_saves_path_value.clone(),
             full_search_sessions_path_value.clone(),
+            file_buffer.clone(),
+            file_buffer_path_value.clone(),
         )
     };
     if hwnd.is_null() {
@@ -3119,6 +3529,8 @@ unsafe fn create_main_window(
     gui_settings_path: PathBuf,
     full_search_saves_path: PathBuf,
     full_search_sessions_path: PathBuf,
+    file_buffer: FileBuffer,
+    file_buffer_storage_path: PathBuf,
 ) -> HWND {
     let class_name = wide(WINDOW_CLASS);
     let class = WNDCLASSEXW {
@@ -3208,6 +3620,8 @@ unsafe fn create_main_window(
         gui_settings_path,
         full_search_saves_path,
         full_search_sessions_path,
+        file_buffer,
+        file_buffer_path: file_buffer_storage_path,
         height_animation: None,
         smoke_aux_click: None,
     });
@@ -3298,8 +3712,7 @@ fn register_full_search_class(module: HMODULE) -> bool {
 unsafe fn create_full_search_window(
     module: HMODULE,
     channels: FullSearchWindowChannels,
-    saved_searches_path: PathBuf,
-    pinned_sessions_path: PathBuf,
+    resources: FullSearchWindowResources,
     source_roots: Vec<(i64, String)>,
     terminal_config: FullSearchTerminalConfig,
 ) -> HWND {
@@ -3931,20 +4344,22 @@ unsafe fn create_full_search_window(
         history_index: 0,
         pinned: false,
         saved_searches: Vec::new(),
-        saved_searches_path,
-        pinned_sessions_path,
+        saved_searches_path: resources.saved_searches_path,
+        pinned_sessions_path: resources.pinned_sessions_path,
         action_panel: std::ptr::null_mut(),
         inspector: std::ptr::null_mut(),
         gallery_images,
         gallery_preview_cache: vec![None; TOP_K],
         gallery_preview_requested: vec![None; TOP_K],
         timeline_list,
-        buffer: Vec::new(),
+        buffer: resources.file_buffer,
+        file_buffer_path: resources.file_buffer_path,
         smart_filter_query: String::new(),
         smart_filter_expr: None,
         terminal: terminal_config.terminal,
         terminal_command: terminal_config.terminal_command,
         quicklook: std::ptr::null_mut(),
+        collections: Vec::new(),
     });
     state.saved_searches = load_saved_searches(&state.saved_searches_path);
     let initial_source_roots = state.source_roots.clone();
@@ -4512,17 +4927,13 @@ fn execute_action_panel_action(state_ptr: *mut ActionPanelState, action: ActionP
         return;
     }
     if let Some(navigation) = action_panel_navigation(action, &hit) {
-        let payload = Box::into_raw(Box::new(navigation));
         unsafe {
-            if PostMessageW(
+            post_boxed_message(
                 state.owner,
                 APP_ACTION_PANEL_NAVIGATION,
                 0,
-                payload as LPARAM,
-            ) == 0
-            {
-                drop(Box::from_raw(payload));
-            }
+                Box::new(navigation),
+            );
         }
         return;
     }
@@ -4539,12 +4950,14 @@ fn execute_action_panel_action(state_ptr: *mut ActionPanelState, action: ActionP
 }
 
 fn post_action_panel_status(owner: HWND, message: &str) {
-    let payload = Box::into_raw(Box::new(message.to_owned()));
     unsafe {
-        if PostMessageW(owner, APP_ACTION_PANEL_STATUS, 0, payload as LPARAM) == 0 {
-            drop(Box::from_raw(payload));
-        }
-    }
+        post_boxed_message(
+            owner,
+            APP_ACTION_PANEL_STATUS,
+            0,
+            Box::new(message.to_owned()),
+        )
+    };
 }
 
 fn populate_full_search_combo(combo: HWND, labels: &[&str]) {
@@ -7683,6 +8096,32 @@ unsafe extern "system" fn full_search_window_proc(
             }
             0
         }
+        APP_FULL_SEARCH_BUFFER_COLLECTIONS => {
+            let payload = lparam as *mut Result<Vec<CollectionView>, String>;
+            if !payload.is_null() {
+                let result = unsafe { Box::from_raw(payload) };
+                match *result {
+                    Ok(collections) => {
+                        state.collections = collections;
+                        unsafe { show_full_search_buffer_collection_menu(state) };
+                    }
+                    Err(error) => set_full_search_status(state, &format!("读取收藏失败：{error}")),
+                }
+            }
+            0
+        }
+        APP_FULL_SEARCH_BUFFER_ADD => {
+            let payload = lparam as *mut Result<String, String>;
+            if !payload.is_null() {
+                let result = unsafe { Box::from_raw(payload) };
+                match *result {
+                    Ok(message) => set_full_search_status(state, &message),
+                    Err(error) => set_full_search_status(state, &format!("加入收藏失败：{error}")),
+                }
+                unsafe { update_full_search_buffer_button(state) };
+            }
+            0
+        }
         APP_ACTION_PANEL_STATUS => {
             let payload = lparam as *mut String;
             if !payload.is_null() {
@@ -8697,7 +9136,7 @@ unsafe fn show_full_search_action_menu(state: &mut FullSearchState) {
             Win::MF_STRING,
             MENU_BUFFER_TOGGLE,
             if let Some(hit) = state.hits.get(state.selected)
-                && file_buffer_contains(&state.buffer, hit)
+                && file_buffer_shared_contains(&state.buffer, hit)
             {
                 wide_utf16("从 File Buffer 移除").as_ptr()
             } else {
@@ -9182,7 +9621,7 @@ fn clear_full_search_results(state: &mut FullSearchState) {
 fn set_full_search_status(state: &mut FullSearchState, text: &str) {
     state.status_text = text.to_owned();
     let status = full_search_status_with_buffer(
-        state.buffer.len(),
+        state.buffer.lock().map(|buffer| buffer.len()).unwrap_or(0),
         text,
         state.path_prefix_filter.as_deref(),
     );
@@ -9472,12 +9911,17 @@ unsafe fn show_full_search(state: &mut AppState) {
             terminal: state.terminal,
             terminal_command: state.terminal_command.clone(),
         };
+        let resources = FullSearchWindowResources {
+            saved_searches_path: state.full_search_saves_path.clone(),
+            pinned_sessions_path: state.full_search_sessions_path.clone(),
+            file_buffer: state.file_buffer.clone(),
+            file_buffer_path: state.file_buffer_path.clone(),
+        };
         state.full_search = unsafe {
             create_full_search_window(
                 module,
                 channels,
-                state.full_search_saves_path.clone(),
-                state.full_search_sessions_path.clone(),
+                resources,
                 state.source_roots.clone(),
                 terminal_config,
             )
@@ -13789,11 +14233,11 @@ unsafe fn apply_terminal_command(state: &mut SettingsState, launch_test: bool) {
         }
         state.terminal_command = command.clone();
         unsafe {
-            PostMessageW(
+            post_boxed_message(
                 state.main,
                 APP_TERMINAL_COMMAND_APPLIED,
                 0,
-                Box::into_raw(Box::new(command.clone())) as LPARAM,
+                Box::new(command.clone()),
             )
         };
         saved_command = Some(command);
@@ -14181,11 +14625,11 @@ unsafe extern "system" fn main_window_proc(
                 state.terminal_command = unsafe { *Box::from_raw(payload) };
             }
             unsafe {
-                PostMessageW(
+                post_boxed_message(
                     state.full_search,
                     APP_FULL_SEARCH_TERMINAL_COMMAND_APPLIED,
                     0,
-                    Box::into_raw(Box::new(state.terminal_command.clone())) as LPARAM,
+                    Box::new(state.terminal_command.clone()),
                 )
             };
             0
@@ -14947,17 +15391,13 @@ unsafe extern "system" fn aux_window_proc(
             } else {
                 parse_schedule_datetime(&end)
             };
-            let payload = Box::into_raw(Box::new((title, starts_at_ms, ends_at_ms, note)));
-            if unsafe {
-                PostMessageW(
+            unsafe {
+                post_boxed_message(
                     state.main,
                     APP_AUX_SCHEDULE_COMMAND,
                     AUX_SCHEDULE_ADD_ID,
-                    payload as LPARAM,
-                )
-            } == 0
-            {
-                drop(unsafe { Box::from_raw(payload) });
+                    Box::new((title, starts_at_ms, ends_at_ms, note)),
+                );
             }
             0
         }
@@ -15000,15 +15440,13 @@ unsafe extern "system" fn aux_window_proc(
             if smart_collection_input_error(&title, &query).is_some() {
                 return 0;
             }
-            let payload = Box::into_raw(Box::new((title, query, builder_expr)));
-            if PostMessageW(
-                state.main,
-                APP_AUX_SMART_COMMAND,
-                AUX_SMART_SAVE_ID,
-                payload as LPARAM,
-            ) == 0
-            {
-                drop(Box::from_raw(payload));
+            unsafe {
+                post_boxed_message(
+                    state.main,
+                    APP_AUX_SMART_COMMAND,
+                    AUX_SMART_SAVE_ID,
+                    Box::new((title, query, builder_expr)),
+                );
             }
             0
         }
@@ -15395,25 +15833,22 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
                     .map(|(id, path, _)| (*id, path.clone()))
                     .collect::<Vec<_>>();
                 if !state.full_search.is_null() {
-                    let payload = Box::into_raw(Box::new(source_roots));
-                    let posted = unsafe {
-                        PostMessageW(
+                    unsafe {
+                        post_boxed_message(
                             state.full_search,
                             APP_FULL_SEARCH_SOURCES,
                             0,
-                            payload as LPARAM,
-                        )
-                    };
-                    if posted == 0 {
-                        drop(unsafe { Box::from_raw(payload) });
+                            Box::new(source_roots),
+                        );
                     }
                 }
             }
             if let Some(kind) = state.active_aux {
                 let index = aux_index(kind);
                 if !state.aux[index].is_null() {
-                    let payload = Box::into_raw(Box::new(outcome));
-                    unsafe { PostMessageW(state.aux[index], APP_AUX_DATA, 0, payload as LPARAM) };
+                    unsafe {
+                        post_boxed_message(state.aux[index], APP_AUX_DATA, 0, Box::new(outcome));
+                    }
                 }
             }
         }
@@ -15422,15 +15857,13 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
             let welcome_active =
                 !state.welcome.is_null() && unsafe { IsWindowVisible(state.welcome) } != 0;
             if welcome_active {
-                let payload = Box::into_raw(outcome);
-                unsafe { PostMessageW(state.welcome, APP_WELCOME_DATA, 0, payload as LPARAM) };
+                unsafe { post_boxed_message(state.welcome, APP_WELCOME_DATA, 0, outcome) };
             } else if !state.onboarding_completed
                 || (outcome.roots.is_empty() && !state.welcome_shown)
             {
                 show_welcome(state);
             } else if !state.settings.is_null() {
-                let payload = Box::into_raw(outcome);
-                unsafe { PostMessageW(state.settings, APP_SETTINGS_DATA, 0, payload as LPARAM) };
+                unsafe { post_boxed_message(state.settings, APP_SETTINGS_DATA, 0, outcome) };
             }
         }
         UiEvent::Shell(action, result) => {
@@ -15481,29 +15914,40 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
         UiEvent::FullSearch(outcome) => {
             let window = state.full_search;
             if !window.is_null() {
-                let payload = Box::into_raw(Box::new(outcome));
-                unsafe { PostMessageW(window, APP_FULL_SEARCH_DATA, 0, payload as LPARAM) };
+                unsafe { post_boxed_message(window, APP_FULL_SEARCH_DATA, 0, Box::new(outcome)) };
             }
         }
         UiEvent::SmartRun(collection) => {
             unsafe { show_full_search(state) };
             if !state.full_search.is_null() {
-                let payload = Box::into_raw(collection);
                 unsafe {
-                    PostMessageW(
-                        state.full_search,
-                        APP_FULL_SEARCH_SMART_RUN,
-                        0,
-                        payload as LPARAM,
-                    )
+                    post_boxed_message(state.full_search, APP_FULL_SEARCH_SMART_RUN, 0, collection)
                 };
             }
         }
         UiEvent::FullSearchShell(_action, result) => {
             let window = state.full_search;
             if !window.is_null() {
-                let payload = Box::into_raw(Box::new(result));
-                unsafe { PostMessageW(window, APP_FULL_SEARCH_STATUS, 0, payload as LPARAM) };
+                unsafe { post_boxed_message(window, APP_FULL_SEARCH_STATUS, 0, Box::new(result)) };
+            }
+        }
+        UiEvent::FullSearchBufferCollections(result) => {
+            if !state.full_search.is_null() {
+                unsafe {
+                    post_boxed_message(
+                        state.full_search,
+                        APP_FULL_SEARCH_BUFFER_COLLECTIONS,
+                        0,
+                        result,
+                    )
+                };
+            }
+        }
+        UiEvent::FullSearchBufferAdd(result) => {
+            if !state.full_search.is_null() {
+                unsafe {
+                    post_boxed_message(state.full_search, APP_FULL_SEARCH_BUFFER_ADD, 0, result)
+                };
             }
         }
     }
@@ -17909,6 +18353,70 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
                     },
                 }
             }
+            WorkerJob::FullSearchBufferCollections => {
+                if connection.is_none() {
+                    connection = ps_ipc::Connection::connect(&endpoint).ok();
+                }
+                let result = match connection.as_mut() {
+                    None => Err("后台连接不可用".to_owned()),
+                    Some(connection) => match connection.request(Request::ListCollections) {
+                        Ok(Response::CollectionList { collections }) => Ok(collections
+                            .into_iter()
+                            .take(MENU_BUFFER_COLLECTION_MAX)
+                            .collect()),
+                        Ok(Response::Error { message }) => Err(message),
+                        Ok(_) => Err("后台返回不支持的响应".to_owned()),
+                        Err(_) => Err("连接错误".to_owned()),
+                    },
+                };
+                post_event(
+                    target,
+                    UiEvent::FullSearchBufferCollections(Box::new(result)),
+                );
+            }
+            WorkerJob::FullSearchBufferAddToCollection {
+                collection_id,
+                paths,
+            } => {
+                let result = match full_search_buffer_add_collection_requests(collection_id, paths)
+                {
+                    Err(message) => Err(message.to_owned()),
+                    Ok(requests) => {
+                        if connection.is_none() {
+                            connection = ps_ipc::Connection::connect(&endpoint).ok();
+                        }
+                        match connection.as_mut() {
+                            None => Err("后台连接不可用".to_owned()),
+                            Some(connection) => {
+                                let mut added = 0usize;
+                                let mut error = None;
+                                for request in requests {
+                                    match connection.request(request) {
+                                        Ok(Response::Ack { .. }) => added += 1,
+                                        Ok(Response::Error { message }) => {
+                                            error = Some(message);
+                                            break;
+                                        }
+                                        Ok(_) => {
+                                            error = Some("后台返回不支持的响应".to_owned());
+                                            break;
+                                        }
+                                        Err(_) => {
+                                            error = Some("连接错误".to_owned());
+                                            break;
+                                        }
+                                    }
+                                }
+                                match error {
+                                    Some(error) => Err(format!("已加入 {added} 项：{error}")),
+                                    None => Ok(format!("已加入收藏：{added} 项")),
+                                }
+                            }
+                        }
+                    }
+                };
+                post_event(target, UiEvent::FullSearchBufferAdd(Box::new(result)));
+            }
             WorkerJob::AuxScheduleCreate {
                 title,
                 starts_at_ms,
@@ -18390,6 +18898,15 @@ fn post_event(target: UiTarget, event: UiEvent) {
             drop(Box::from_raw(payload));
         }
     };
+}
+
+unsafe fn post_boxed_message<T>(window: HWND, message: u32, wparam: WPARAM, payload: Box<T>) {
+    let payload = Box::into_raw(payload);
+    unsafe {
+        if PostMessageW(window, message, wparam, payload as LPARAM) == 0 {
+            drop(Box::from_raw(payload));
+        }
+    }
 }
 
 unsafe fn read_edit_text(edit: HWND) -> String {
@@ -19558,6 +20075,8 @@ mod tests {
                 gui_settings_path: PathBuf::new(),
                 full_search_saves_path: PathBuf::new(),
                 full_search_sessions_path: PathBuf::new(),
+                file_buffer: Arc::new(Mutex::new(Vec::new())),
+                file_buffer_path: PathBuf::new(),
                 height_animation: None,
                 smoke_aux_click: None,
             };
@@ -21199,6 +21718,108 @@ mod tests {
     }
 
     #[test]
+    fn file_buffer_names_and_export_are_bounded() {
+        let max_name = "名".repeat(FILE_BUFFER_CLIPBOARD_MAX_CHARS);
+        let mut hit = search_test_hit(1, "file.txt");
+        hit.name = max_name;
+        hit.path = r"C:\file.txt".to_owned();
+        let names = file_buffer_names_text(&[hit.clone(), hit.clone()]);
+        assert_eq!(names.chars().count(), FILE_BUFFER_CLIPBOARD_MAX_CHARS);
+
+        let export = file_buffer_export_text(&[hit.clone(), hit]);
+        assert_eq!(export.chars().count(), FILE_BUFFER_CLIPBOARD_MAX_CHARS * 2);
+        assert!(export.starts_with("C:\\file.txt\t"));
+    }
+
+    #[test]
+    fn file_buffer_persists_bounded_valid_items() {
+        let run_id = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let directory =
+            PathBuf::from("_tmp/tests/ps-gui-native").join(format!("file-buffer-{run_id}"));
+        let path = directory.join("file-buffer.toml");
+        let mut buffer = Vec::new();
+        for index in 0..FILE_BUFFER_MAX_ITEMS {
+            buffer.push(search_test_hit(
+                index as u64 + 1,
+                &format!("文件-{index}.txt"),
+            ));
+        }
+        assert_eq!(save_file_buffer(&path, &buffer), Ok(()));
+        assert_eq!(load_file_buffer(&path), buffer);
+        let overflow = search_test_hit(u64::MAX, "overflow.txt");
+        assert_eq!(
+            save_file_buffer(&path, &buffer[..FILE_BUFFER_MAX_ITEMS]),
+            Ok(())
+        );
+        assert_eq!(
+            save_file_buffer(&path, &{
+                let mut items = buffer.clone();
+                items.push(overflow);
+                items
+            }),
+            Err("File Buffer 已满，最多保留 8 项")
+        );
+    }
+
+    #[test]
+    fn file_buffer_persistence_rejects_invalid_data_and_load_is_safe() {
+        let run_id = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let directory =
+            PathBuf::from("_tmp/tests/ps-gui-native").join(format!("file-buffer-invalid-{run_id}"));
+        std::fs::create_dir_all(&directory).unwrap_or(());
+        let path = directory.join("file-buffer.toml");
+        let mut invalid_path = search_test_hit(1, "bad.txt");
+        invalid_path.path = "bad\0path".to_owned();
+        assert_eq!(
+            save_file_buffer(&path, &[invalid_path]),
+            Err("File Buffer 包含无效文件标识、评分或路径")
+        );
+        let mut invalid_id = search_test_hit(1, "bad-id.txt");
+        invalid_id.object_id = 0;
+        assert_eq!(
+            save_file_buffer(&path, &[invalid_id]),
+            Err("File Buffer 包含无效文件标识、评分或路径")
+        );
+        let mut invalid_score = search_test_hit(1, "bad-score.txt");
+        invalid_score.score = f64::NAN;
+        assert_eq!(
+            save_file_buffer(&path, &[invalid_score]),
+            Err("File Buffer 包含无效文件标识、评分或路径")
+        );
+        std::fs::write(&path, "buffer = 'invalid'").unwrap_or(());
+        assert!(load_file_buffer(&path).is_empty());
+        let mut invalid_hit = search_test_hit(1, "nan.txt");
+        invalid_hit.score = f64::NAN;
+        let mut document = toml::map::Map::new();
+        if let Ok(item) = toml::Value::try_from(invalid_hit) {
+            document.insert("buffer".to_owned(), toml::Value::Array(vec![item]));
+        }
+        let raw = toml::Value::Table(document).to_string();
+        std::fs::write(&path, raw).unwrap_or(());
+        assert!(load_file_buffer(&path).is_empty());
+    }
+
+    #[test]
+    fn poisoned_file_buffer_lock_is_reported_not_panicked() {
+        let buffer: FileBuffer = Arc::new(Mutex::new(Vec::new()));
+        let poison = buffer.clone();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = poison
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            panic!("test poisoning");
+        }));
+        assert!(result.is_err());
+        assert!(file_buffer_copy_text(&buffer).is_err());
+    }
+
+    #[test]
     fn file_buffer_batch_toggle_is_atomic_and_bounded() {
         let mut buffer = Vec::new();
         let first = search_test_hit(1, "alpha.txt");
@@ -21250,6 +21871,61 @@ mod tests {
             full_search_status_with_buffer(0, "共 4 条结果", Some("W:/downloads")),
             "共 4 条结果 · 路径筛选: W:/downloads（Ctrl+P 清除）"
         );
+    }
+
+    #[test]
+    fn full_search_buffer_collection_requests_are_bounded_and_validated() {
+        assert_eq!(
+            full_search_buffer_add_collection_requests(0, vec![r"C:\a.txt".to_owned()]),
+            Err("收藏 ID 无效")
+        );
+        assert_eq!(
+            full_search_buffer_add_collection_requests(3, Vec::new()),
+            Err("File Buffer 没有可添加的文件")
+        );
+        assert_eq!(
+            full_search_buffer_add_collection_requests(
+                3,
+                (0..=FILE_BUFFER_MAX_ITEMS)
+                    .map(|index| format!(r"C:\{index}.txt"))
+                    .collect(),
+            ),
+            Err("File Buffer 没有可添加的文件")
+        );
+        assert_eq!(
+            full_search_buffer_add_collection_requests(3, vec![String::new()]),
+            Err("File Buffer 包含无效文件路径")
+        );
+        assert_eq!(
+            full_search_buffer_add_collection_requests(3, vec!["bad\0path".to_owned()]),
+            Err("File Buffer 包含无效文件路径")
+        );
+        let paths = vec![r"C:\a.txt".to_owned(), r"C:\b.txt".to_owned()];
+        let requests =
+            full_search_buffer_add_collection_requests(7, paths.clone()).unwrap_or_default();
+        assert_eq!(
+            requests,
+            paths
+                .into_iter()
+                .map(|path| Request::AddFileToCollection {
+                    collection_id: 7,
+                    path
+                })
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn full_search_collection_labels_are_display_ready() {
+        let collection = CollectionView {
+            id: 2,
+            title: "电影".to_owned(),
+            description: "待看".to_owned(),
+            member_count: 3,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        assert_eq!(full_search_collection_label(&collection), "电影（3 项）");
     }
 
     #[test]

@@ -1,8 +1,13 @@
-use std::os::windows::ffi::OsStrExt;
+use std::ffi::OsString;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
-use windows_sys::Win32::Foundation::POINT;
+use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::UI::Controls::Dialogs::{
+    GetSaveFileNameW, OFN_DONTADDTORECENT, OFN_EXPLORER, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
+    OPENFILENAMEW,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
 use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, SHOpenFolderAndSelectItems, ShellExecuteW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, SW_SHOWNORMAL};
@@ -191,6 +196,63 @@ pub(super) fn wide_path(path: &Path) -> Vec<u16> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect()
+}
+
+pub(super) fn save_text_file_dialog(
+    owner: HWND,
+    title: &str,
+    default_file_name: &str,
+) -> Option<PathBuf> {
+    let mut buffer = vec![0u16; 32_768];
+    let default_file: Vec<u16> = default_file_name
+        .encode_utf16()
+        .take(255)
+        .chain(std::iter::once(0))
+        .collect();
+    buffer
+        .iter_mut()
+        .zip(default_file)
+        .for_each(|(destination, source)| *destination = source);
+    let filter: Vec<u16> = "文本文件\0*.txt\0所有文件\0*.*\0\0"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let extension: Vec<u16> = "txt".encode_utf16().chain(std::iter::once(0)).collect();
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        hInstance: std::ptr::null_mut(),
+        lpstrFilter: filter.as_ptr(),
+        lpstrCustomFilter: std::ptr::null_mut(),
+        nMaxCustFilter: 0,
+        nFilterIndex: 1,
+        lpstrFile: buffer.as_mut_ptr(),
+        nMaxFile: buffer.len() as u32,
+        lpstrFileTitle: std::ptr::null_mut(),
+        nMaxFileTitle: 0,
+        lpstrInitialDir: std::ptr::null(),
+        lpstrTitle: title.as_ptr(),
+        Flags: OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_DONTADDTORECENT,
+        nFileOffset: 0,
+        nFileExtension: 0,
+        lpstrDefExt: extension.as_ptr(),
+        lCustData: 0,
+        lpfnHook: None,
+        lpTemplateName: std::ptr::null(),
+        pvReserved: std::ptr::null_mut(),
+        dwReserved: 0,
+        FlagsEx: 0,
+    };
+    let accepted = unsafe { GetSaveFileNameW(&mut dialog) };
+    if accepted == 0 {
+        return None;
+    }
+    let length = buffer.iter().position(|character| *character == 0)?;
+    if length == 0 {
+        return None;
+    }
+    Some(PathBuf::from(OsString::from_wide(&buffer[..length])))
 }
 
 fn wide_utf16(value: &str) -> Vec<u16> {
