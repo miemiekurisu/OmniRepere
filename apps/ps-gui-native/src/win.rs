@@ -326,6 +326,9 @@ const APP_SEARCH_SCOPE_APPLIED: u32 = Win::WM_APP + 34;
 const APP_DUPLICATE_BADGE_APPLIED: u32 = Win::WM_APP + 35;
 const APP_SMOKE_SEARCH: u32 = Win::WM_APP + 36;
 const APP_SMOKE_QUIT: u32 = Win::WM_APP + 37;
+const APP_SMOKE_SHELL: u32 = Win::WM_APP + 38;
+const APP_SMOKE_AUX_OPEN: u32 = Win::WM_APP + 39;
+const APP_SMOKE_HOTKEY: u32 = Win::WM_APP + 40;
 const SMOKE_BACKEND_QUERY: &str = "7f31c9";
 const CUSTOM_DUPLICATE_HOVER_INDEX: usize = 5;
 const WELCOME_ROOTS_LIST: i32 = 300;
@@ -2002,31 +2005,6 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
     let hotkey_registered = register_hotkey(hwnd, settings.hotkey);
     if let Some(path) = smoke_path.as_deref() {
         smoke_write(path, 3, [("hotkey_registered", hotkey_registered)]);
-    }
-    if let Some(status_path) = smoke_path.clone() {
-        let window_handle = hwnd as isize;
-        std::thread::spawn(move || {
-            for _ in 0..200 {
-                if let Ok(raw) = std::fs::read_to_string(&status_path)
-                    && let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw)
-                    && value.get("phase").and_then(serde_json::Value::as_u64) == Some(6)
-                    && value
-                        .get("aux_lifecycle_done")
-                        .and_then(serde_json::Value::as_bool)
-                        == Some(true)
-                    && value
-                        .get("hotkey_visible_after_aux")
-                        .and_then(serde_json::Value::as_bool)
-                        == Some(true)
-                {
-                    // SAFETY: the main thread owns this HWND while the smoke watcher posts a
-                    // window message; converting through isize only avoids non-Send HWND.
-                    unsafe { PostMessageW(window_handle as HWND, Win::WM_CLOSE, 0, 0) };
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        });
     }
     let mut message = Win::MSG {
         hwnd: std::ptr::null_mut(),
@@ -13801,6 +13779,20 @@ unsafe extern "system" fn main_window_proc(
             let smoke_path = std::env::var_os(SMOKE_ENV).map(PathBuf::from);
             if let Some(path) = smoke_path.as_deref() {
                 let was_visible = IsWindowVisible(hwnd) != 0;
+                let hotkey_events = std::fs::read_to_string(path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                    .and_then(|value| {
+                        value
+                            .get("hotkey_event_count")
+                            .and_then(serde_json::Value::as_u64)
+                    })
+                    .unwrap_or_default();
+                smoke_merge(
+                    path,
+                    "hotkey_event_count",
+                    serde_json::Value::from(hotkey_events + 1),
+                );
                 smoke_write(path, 4, [("hotkey_event", true), ("visible", was_visible)]);
             }
             toggle_main_window(state);
@@ -13928,6 +13920,51 @@ unsafe extern "system" fn main_window_proc(
         }
         APP_SMOKE_QUIT => {
             unsafe { PostMessageW(hwnd, Win::WM_CLOSE, 0, 0) };
+            0
+        }
+        APP_SMOKE_HOTKEY => {
+            unsafe { Win::SendMessageW(hwnd, Win::WM_HOTKEY, HOTKEY_ID as usize, 0) };
+            0
+        }
+        APP_SMOKE_AUX_OPEN => {
+            open_aux(state, aux_kind(wparam));
+            if let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) {
+                smoke_merge(
+                    path.as_path(),
+                    "main_visible_after_aux",
+                    serde_json::Value::from(unsafe { IsWindowVisible(state.hwnd) != 0 }),
+                );
+                let mut statuses = smoke_aux_statuses(state).to_vec();
+                statuses.push(("aux_closed", false));
+                statuses.push(("aux_lifecycle_done", false));
+                smoke_write::<8>(&path, 10, statuses.try_into().expect("smoke status count"));
+            }
+            0
+        }
+        APP_SMOKE_SHELL => {
+            let smoke_path = std::env::var_os(SMOKE_ENV).map(PathBuf::from);
+            if let Some(path) = smoke_path.as_deref() {
+                smoke_merge(
+                    path,
+                    "shell_action_requested",
+                    serde_json::Value::from(true),
+                );
+            }
+            if let Some(hit) = state.state.hits.get(state.state.selected) {
+                let path = PathBuf::from(&hit.path);
+                let directory = path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+                start_shell_action(
+                    state,
+                    terminal_shell_action(state.terminal, &state.terminal_command),
+                    directory,
+                );
+            } else {
+                state.state.status = "烟测 Shell 动作没有命中结果".to_owned();
+                unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+            }
             0
         }
         APP_DEFAULT_OPEN_APPLIED => {
@@ -14986,6 +15023,27 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
             }
         }
         UiEvent::Shell(action, result) => {
+            if let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) {
+                let success = result.is_ok();
+                smoke_merge(
+                    path.as_path(),
+                    "shell_terminal_ok",
+                    serde_json::Value::from(
+                        success
+                            && matches!(
+                                action,
+                                ShellAction::Terminal(_) | ShellAction::CustomTerminal(_)
+                            ),
+                    ),
+                );
+                if let Err(error) = &result {
+                    smoke_merge(
+                        path.as_path(),
+                        "shell_terminal_error",
+                        serde_json::Value::from(error.clone()),
+                    );
+                }
+            }
             state.state.status = match &result {
                 Ok(()) => String::new(),
                 Err(error) => format!("操作失败：{error}"),
@@ -15321,6 +15379,7 @@ fn open_aux(state: &mut AppState, kind: AuxKind) {
         }
         position_aux(state, index);
         unsafe {
+            ShowWindow(state.hwnd, SW_SHOW);
             ShowWindow(hwnd, SW_SHOW);
             SetForegroundWindow(hwnd)
         };

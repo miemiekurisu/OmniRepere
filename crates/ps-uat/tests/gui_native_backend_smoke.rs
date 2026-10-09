@@ -12,6 +12,7 @@ const ENV_RUN: &str = "PS_GUI_NATIVE_SMOKE";
 const ENV_GUI_BIN: &str = "PS_GUI_NATIVE_BIN";
 const APP_SMOKE_SEARCH: u32 = 0x8000 + 36;
 const APP_SMOKE_QUIT: u32 = 0x8000 + 37;
+const APP_SMOKE_SHELL: u32 = 0x8000 + 38;
 const MAIN_TITLE: &str = "OmniRepere Quick Search";
 const FILE_NAME: &str = "native_real_smoke_7f31c9.txt";
 const GUI_WAIT_BUDGET: Duration = Duration::from_secs(15);
@@ -112,7 +113,7 @@ fn native_process_search_reaches_real_daemon_pair() {
     .expect("write smoke document");
     std::fs::write(
         &settings,
-        "hotkey = \"ctrl+alt+9\"\nonboarding_completed = true\nstartup = false\n",
+        "hotkey = \"ctrl+alt+9\"\nonboarding_completed = true\nstartup = false\nterminal = \"custom\"\nterminal_command = \"cmd.exe /c \\\"type nul > shell-smoke-marker\\\"\"\n",
     )
     .expect("write smoke settings");
 
@@ -188,6 +189,25 @@ fn native_process_search_reaches_real_daemon_pair() {
         "real backend search returned no result; value={value}"
     );
     assert_eq!(hit_name, FILE_NAME, "unexpected first backend hit");
+    assert_ne!(
+        unsafe { PostMessageW(hwnd, APP_SMOKE_SHELL, 0, 0) },
+        0,
+        "could not post smoke shell message"
+    );
+    let shell_value = wait_status(&status_path, SEARCH_WAIT_BUDGET, |value| {
+        value
+            .get("shell_terminal_ok")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    });
+    assert!(
+        shell_value.get("shell_terminal_error").is_none(),
+        "smoke shell action failed: {shell_value}"
+    );
+    assert!(
+        corpus.join("shell-smoke-marker").is_file(),
+        "real shell worker did not execute the bounded custom terminal command"
+    );
     assert_ne!(
         unsafe { PostMessageW(hwnd, APP_SMOKE_QUIT, 0, 0) },
         0,

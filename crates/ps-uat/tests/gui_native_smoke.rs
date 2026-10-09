@@ -6,16 +6,17 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, PostMessageW, WM_COMMAND, WM_HOTKEY,
+    FindWindowW, IsWindowVisible, PostMessageW, SC_CLOSE, WM_SYSCOMMAND,
 };
 
 const ENV_RUN: &str = "PS_GUI_NATIVE_SMOKE";
 const ENV_GUI_BIN: &str = "PS_GUI_NATIVE_BIN";
 const WAIT_BUDGET: Duration = Duration::from_secs(10);
-const APP_AUX_TOGGLE: u32 = 0x8000 + 3;
-const AUX_CLOSE_ID: usize = 610;
+const APP_SMOKE_AUX_OPEN: u32 = 0x8000 + 39;
+const APP_SMOKE_QUIT: u32 = 0x8000 + 37;
+const APP_SMOKE_HOTKEY: u32 = 0x8000 + 40;
 const MAIN_TITLE: &str = "OmniRepere Quick Search";
-const FILTER_TITLE: &str = "筛选";
+const FILTER_TITLE: &str = "更多筛选";
 
 struct ChildGuard(Child);
 
@@ -130,6 +131,7 @@ fn native_process_smoke_passes_panels_hotkey_toggle_and_quit() {
     let mut aux_close_sent = false;
     let mut aux_closed = false;
     let mut hotkey_sent = 0_usize;
+    let mut quit_sent = false;
     let mut observed = None;
     while started.elapsed() < WAIT_BUDGET {
         if let Ok(Some(exit_status)) = child
@@ -140,7 +142,7 @@ fn native_process_smoke_passes_panels_hotkey_toggle_and_quit() {
             panic!("native GUI smoke exited early: {exit_status:?}");
         }
         if let Some(value) = read_smoke(&status_path) {
-            if phase_at_least(&value, 8) {
+            if status(&value, "exit_requested") {
                 observed = Some(value);
                 break;
             }
@@ -160,7 +162,9 @@ fn native_process_smoke_passes_panels_hotkey_toggle_and_quit() {
             } else if status(value, "hotkey_registered") && !aux_open_sent {
                 aux_open_sent = true;
                 assert_ne!(
-                    unsafe { PostMessageW(find_window(MAIN_TITLE), APP_AUX_TOGGLE, aux_index, 0) },
+                    unsafe {
+                        PostMessageW(find_window(MAIN_TITLE), APP_SMOKE_AUX_OPEN, aux_index, 0)
+                    },
                     0,
                     "could not post aux toggle message"
                 );
@@ -170,7 +174,12 @@ fn native_process_smoke_passes_panels_hotkey_toggle_and_quit() {
             let hwnd = find_window(FILTER_TITLE);
             assert!(!hwnd.is_null(), "filter aux window was not found");
             assert_ne!(
-                unsafe { PostMessageW(hwnd, WM_COMMAND, AUX_CLOSE_ID, 0) },
+                unsafe { IsWindowVisible(hwnd) },
+                0,
+                "filter aux window was not visible"
+            );
+            assert_ne!(
+                unsafe { PostMessageW(hwnd, WM_SYSCOMMAND, SC_CLOSE as usize, 0) },
                 0,
                 "could not post aux close command"
             );
@@ -179,23 +188,33 @@ fn native_process_smoke_passes_panels_hotkey_toggle_and_quit() {
         } else if hotkey_sent == 0 {
             hotkey_sent = 1;
             assert_ne!(
-                unsafe { PostMessageW(find_window(MAIN_TITLE), WM_HOTKEY, 1, 0) },
+                unsafe { PostMessageW(find_window(MAIN_TITLE), APP_SMOKE_HOTKEY, 1, 0) },
                 0,
                 "could not post first hotkey message"
             );
         } else if hotkey_sent == 1 && phase_at_least(value, 6) {
             hotkey_sent = 2;
             assert_ne!(
-                unsafe { PostMessageW(find_window(MAIN_TITLE), WM_HOTKEY, 1, 0) },
+                unsafe { PostMessageW(find_window(MAIN_TITLE), APP_SMOKE_HOTKEY, 1, 0) },
                 0,
                 "could not post second hotkey message"
             );
-        } else if hotkey_sent == 2 && phase_at_least(value, 5) {
+        } else if hotkey_sent == 2
+            && status(value, "hotkey_visible_after_aux")
+            && phase_at_least(value, 5)
+        {
             hotkey_sent = 3;
             assert_ne!(
-                unsafe { PostMessageW(find_window(MAIN_TITLE), WM_HOTKEY, 1, 0) },
+                unsafe { PostMessageW(find_window(MAIN_TITLE), APP_SMOKE_HOTKEY, 1, 0) },
                 0,
                 "could not post third hotkey message"
+            );
+        } else if hotkey_sent == 3 && phase_at_least(value, 6) && !quit_sent {
+            quit_sent = true;
+            assert_ne!(
+                unsafe { PostMessageW(find_window(MAIN_TITLE), APP_SMOKE_QUIT, 0, 0) },
+                0,
+                "could not post quit message"
             );
         }
         std::thread::sleep(Duration::from_millis(50));
