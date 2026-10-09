@@ -4453,6 +4453,7 @@ unsafe fn create_main_window(
         create_aux_window(module, hwnd, AuxKind::Filters),
     ];
     apply_window_metrics(hwnd, state_ptr, dpi, false);
+    position_main(&mut *state_ptr);
     hwnd
 }
 
