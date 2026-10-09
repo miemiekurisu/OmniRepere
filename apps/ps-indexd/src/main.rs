@@ -11,6 +11,7 @@ use ps_ipc::{Response, ServerShutdown, serve_until};
 
 use ps_config::{IndexConfig, WatchPolicy};
 use ps_fs::WatchMode;
+use ps_log::RollingLogWriter;
 
 /// Config loading, fail-closed on an explicit-but-missing config path:
 /// silently falling back to the default config would materialize a
@@ -39,9 +40,14 @@ where
     ps_config::Config::load(path.as_deref()).context("load config")
 }
 
-fn init_tracing() {
+fn init_tracing(config: &ps_config::Config) {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    let writer =
+        RollingLogWriter::open(ps_log::log_file_path(&config.data.data_dir, "indexd"), true);
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(writer)
+        .init();
 }
 
 /// Config → engine policy mapping. Same mapping as ps-daemon: clamps are
@@ -102,8 +108,8 @@ fn l2_clip_enabled_with(config_flag: bool, env: Option<String>) -> bool {
 }
 
 fn main() -> anyhow::Result<()> {
-    init_tracing();
     let config = engine_config()?;
+    init_tracing(&config);
     // Full writer engine: tantivy writers, EngineState single-writer,
     // model planes for the ingest lanes (ADR-EXEC-002).
     let engine = std::sync::Arc::new(

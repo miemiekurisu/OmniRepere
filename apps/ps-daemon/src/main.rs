@@ -8,6 +8,7 @@ use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 use ps_config::Config;
+use ps_log::RollingLogWriter;
 
 const INDEXD_NAME: &str = "personal-indexd";
 const QUERYD_NAME: &str = "personal-queryd";
@@ -35,9 +36,14 @@ where
     Config::load(path.as_deref()).context("load config")
 }
 
-fn init_tracing() {
+fn init_tracing(config: &Config) {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    let writer =
+        RollingLogWriter::open(ps_log::log_file_path(&config.data.data_dir, "daemon"), true);
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(writer)
+        .init();
 }
 
 fn sibling_path(name: &str) -> anyhow::Result<std::path::PathBuf> {
@@ -147,8 +153,8 @@ fn stop_child(pair: &mut ChildPair, kind: ProcessKind) {
 }
 
 fn main() -> anyhow::Result<()> {
-    init_tracing();
     let config = load_config()?;
+    init_tracing(&config);
     let config_args: Vec<_> = std::env::args_os().skip(1).collect();
     let mut children = ChildPair::default();
     children.children.insert(

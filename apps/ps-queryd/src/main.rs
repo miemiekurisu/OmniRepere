@@ -7,9 +7,16 @@ use tracing_subscriber::EnvFilter;
 use ps_engine::{Engine, indexd_endpoint};
 use ps_ipc::{Request, Response, ServerShutdown, serve_until};
 
-fn init_tracing() {
+fn init_tracing(config: &ps_config::Config) {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    let writer = ps_log::RollingLogWriter::open(
+        ps_log::log_file_path(&config.data.data_dir, "queryd"),
+        true,
+    );
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(writer)
+        .init();
 }
 
 /// Fail-closed on an explicit-but-missing config path: a silent default
@@ -39,8 +46,8 @@ where
 }
 
 fn main() -> anyhow::Result<()> {
-    init_tracing();
     let config = load_config()?;
+    init_tracing(&config);
     // Query mirror: opens read-only tantivy mirrors + the query-side BGE
     // session. Ingest process absent? Dirty-read semantics (ADR-EXEC-002
     // §2): whatever the last commit produced is queryable.

@@ -4,9 +4,10 @@ members = [
     "crates/ps-domain",
     "crates/ps-eval",
     "crates/ps-config",
-    "crates/ps-exec",
-    "crates/ps-ipc",
-    "crates/ps-engine",
+  "crates/ps-exec",
+  "crates/ps-ipc",
+  "crates/ps-log",
+  "crates/ps-engine",
     "crates/ps-media",
     "crates/ps-business",
     "crates/ps-concepts",
@@ -66,6 +67,7 @@ ps-domain = { path = "crates/ps-domain" }
 ps-config = { path = "crates/ps-config" }
 ps-exec = { path = "crates/ps-exec" }
 ps-ipc = { path = "crates/ps-ipc" }
+ps-log = { path = "crates/ps-log" }
 ps-engine = { path = "crates/ps-engine" }
 ps-media = { path = "crates/ps-media" }
 ps-business = { path = "crates/ps-business" }

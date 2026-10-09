@@ -15,5 +15,6 @@ ps-config.workspace = true
 ps-engine.workspace = true
 ps-fs.workspace = true
 ps-ipc.workspace = true
+ps-log.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

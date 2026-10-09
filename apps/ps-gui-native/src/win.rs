@@ -302,6 +302,7 @@ const SETTINGS_HIDDEN_CHECK: i32 = 240;
 const SETTINGS_SCOPE_COMBO: i32 = 241;
 const SETTINGS_DUPLICATE_BADGE_CHECK: i32 = 242;
 const SETTINGS_DUPLICATE_EDIT: i32 = 243;
+const SETTINGS_DIAGNOSTICS_OPEN_LOG: i32 = 244;
 const INDEX_MODES: [IndexMode; 3] = [IndexMode::Auto, IndexMode::Quiet, IndexMode::Fast];
 const APP_HOTKEY_APPLIED: u32 = Win::WM_APP + 14;
 const APP_DUPLICATE_HOVER_APPLIED: u32 = Win::WM_APP + 15;
@@ -10996,6 +10997,7 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
         ),
         (SETTINGS_DIAGNOSTICS_REBUILD, "重建索引"),
         (SETTINGS_DIAGNOSTICS_EXPORT, "导出诊断"),
+        (SETTINGS_DIAGNOSTICS_OPEN_LOG, "打开日志文件夹"),
     ];
     for (id, text) in buttons {
         unsafe {
@@ -11470,7 +11472,7 @@ unsafe fn layout_settings(state_ptr: *mut SettingsState) {
         move_settings_control(
             state.status,
             margin,
-            index_control_top + control_height * 2 + scaled(16, dpi),
+            index_control_top + control_height * 3 + scaled(24, dpi),
             content_width,
             scaled(24, dpi),
         );
@@ -12550,6 +12552,12 @@ unsafe fn handle_settings_command(
                 Ok(path) => set_settings_status(state, &format!("诊断已导出：{}", path.display())),
                 Err(error) => set_settings_status(state, &format!("诊断导出失败：{error}")),
             },
+            SETTINGS_DIAGNOSTICS_OPEN_LOG => match open_diagnostics_log_dir(state) {
+                Ok(path) => {
+                    set_settings_status(state, &format!("已打开日志目录：{}", path.display()))
+                }
+                Err(error) => set_settings_status(state, &format!("打开日志目录失败：{error}")),
+            },
             SETTINGS_CLEAR_NOTES | SETTINGS_CLEAR_BOOKMARKS | SETTINGS_CLEAR_PREVIEW_CACHE => {
                 let action = match id {
                     SETTINGS_CLEAR_NOTES => PrivacyAction::Notes,
@@ -12610,7 +12618,7 @@ fn bounded_text(value: &str, limit: usize) -> String {
 
 fn diagnostics_rows(models: &ModelStatus, capabilities: &[String]) -> Vec<String> {
     let mut rows = vec![
-        "日志：守护进程当前输出到 stdout，未写入文件".to_owned(),
+        "日志：data/logs（daemon/indexd/queryd，各滚动约 2 MiB 上限）".to_owned(),
         format!("模型 BGE：{}", model_lane_label(&models.bge)),
         format!("模型 OCR：{}", model_lane_label(&models.ocr)),
         format!("模型 DET：{}", model_lane_label(&models.det)),
@@ -12648,6 +12656,20 @@ fn export_diagnostics(state: &SettingsState) -> Result<PathBuf, String> {
     }
     std::fs::write(&path, content).map_err(|error| error.to_string())?;
     Ok(path)
+}
+
+fn diagnostics_log_dir(settings_path: &Path) -> PathBuf {
+    settings_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("logs")
+}
+
+fn open_diagnostics_log_dir(state: &SettingsState) -> Result<PathBuf, String> {
+    let directory = diagnostics_log_dir(&state.settings_path);
+    std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    shell_open(&directory)?;
+    Ok(directory)
 }
 
 fn index_mode_label(mode: IndexMode) -> &'static str {
@@ -17823,6 +17845,18 @@ mod tests {
     }
 
     #[test]
+    fn diagnostics_log_directory_is_beneath_settings_parent() {
+        assert_eq!(
+            diagnostics_log_dir(Path::new(r"D:\idx\gui-settings.toml")),
+            PathBuf::from(r"D:\idx\logs")
+        );
+        assert_eq!(
+            diagnostics_log_dir(Path::new("gui-settings.toml")),
+            PathBuf::from("logs")
+        );
+    }
+
+    #[test]
     fn diagnostics_rows_report_all_model_lanes_and_empty_capabilities() {
         let models = ModelStatus {
             bge: ModelLaneStatus {
@@ -17837,7 +17871,10 @@ mod tests {
         };
         let rows = diagnostics_rows(&models, &[]);
         assert_eq!(rows.len(), 8);
-        assert_eq!(rows[0], "日志：守护进程当前输出到 stdout，未写入文件");
+        assert_eq!(
+            rows[0],
+            "日志：data/logs（daemon/indexd/queryd，各滚动约 2 MiB 上限）"
+        );
         assert_eq!(rows[1], "模型 BGE：就绪");
         assert_eq!(rows[2], "模型 OCR：不可用（未配置）");
         assert!(rows[7].contains("后台未报告"));
