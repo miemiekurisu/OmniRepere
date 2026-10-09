@@ -91,7 +91,8 @@ use windows_sys::Win32::UI::Controls::{
     TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE, WC_TABCONTROL, WM_MOUSELEAVE,
 };
 use windows_sys::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForWindow,
+    MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetKeyState, RegisterHotKey, ReleaseCapture, SetFocus, TME_LEAVE,
@@ -17088,21 +17089,20 @@ fn position_main(state: &mut AppState) {
     if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
         return;
     }
-    let anchor_x = info.rcWork.left + (info.rcWork.right - info.rcWork.left) / 2;
-    let anchor_y = info.rcWork.top + (info.rcWork.bottom - info.rcWork.top) / 2;
+    let mut dpi_x = 0_u32;
+    let mut dpi_y = 0_u32;
+    let monitor_dpi_ok =
+        unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) } == 0;
+    let target_dpi = monitor_dpi(dpi_x, dpi_y, monitor_dpi_ok)
+        .unwrap_or_else(|| unsafe { GetDpiForWindow(state.hwnd) as i32 }.max(BASE_DPI));
     unsafe {
-        SetWindowPos(
+        apply_window_metrics(
             state.hwnd,
-            std::ptr::null_mut(),
-            anchor_x,
-            anchor_y,
-            state.metrics.window_width,
-            state.metrics.box_height,
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-        let dpi = GetDpiForWindow(state.hwnd) as i32;
-        apply_window_metrics(state.hwnd, std::ptr::from_mut(state).cast(), dpi, false);
-    }
+            std::ptr::from_mut(state).cast(),
+            target_dpi,
+            false,
+        )
+    };
     let width = state.metrics.window_width;
     let height = desired_height(state);
     let (left, top) = centered_origin(info.rcWork, width, height);
@@ -17122,6 +17122,15 @@ fn position_main(state: &mut AppState) {
         resize_child_controls(state);
         InvalidateRect(state.hwnd, std::ptr::null(), 0);
     }
+}
+
+fn monitor_dpi(dpi_x: u32, dpi_y: u32, succeeded: bool) -> Option<i32> {
+    if !succeeded || dpi_x == 0 || dpi_y == 0 {
+        return None;
+    }
+    let dpi_x = i32::try_from(dpi_x).ok()?;
+    let dpi_y = i32::try_from(dpi_y).ok()?;
+    Some(dpi_x.max(dpi_y))
 }
 
 unsafe fn apply_window_metrics(hwnd: HWND, state_ptr: *mut AppState, dpi: i32, _reposition: bool) {
@@ -20484,6 +20493,16 @@ mod tests {
             bottom: 300,
         };
         assert_eq!(centered_origin(work, 800, 500), (100, 50));
+    }
+
+    #[test]
+    fn monitor_dpi_rejects_invalid_and_uncertain_values() {
+        assert_eq!(monitor_dpi(0, 96, false), None);
+        assert_eq!(monitor_dpi(0, 96, true), None);
+        assert_eq!(monitor_dpi(96, 0, true), None);
+        assert_eq!(monitor_dpi(96, 96, false), None);
+        assert_eq!(monitor_dpi(96, 120, true), Some(120));
+        assert_eq!(monitor_dpi(u32::MAX, 1, true), None);
     }
 
     #[test]
