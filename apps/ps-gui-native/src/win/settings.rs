@@ -266,6 +266,231 @@ pub(crate) fn default_open_action_label(
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SettingsText {
+    pub(crate) english: bool,
+    pub(crate) title: &'static str,
+    pub(crate) general: &'static str,
+    pub(crate) startup: &'static str,
+    pub(crate) query: &'static str,
+    pub(crate) open: &'static str,
+    pub(crate) language: &'static str,
+    pub(crate) privacy: &'static str,
+    pub(crate) appearance: &'static str,
+    pub(crate) reduced_motion: &'static str,
+    pub(crate) hotkey: &'static str,
+    pub(crate) duplicate_hover: &'static str,
+    pub(crate) terminal: &'static str,
+    pub(crate) terminal_test: &'static str,
+    pub(crate) search: &'static str,
+    pub(crate) scope: &'static str,
+    pub(crate) fuzzy: &'static str,
+    pub(crate) semantic: &'static str,
+    pub(crate) hidden_files: &'static str,
+    pub(crate) duplicate_badge: &'static str,
+    pub(crate) performance: &'static str,
+    pub(crate) performance_loading: &'static str,
+    pub(crate) diagnostics: &'static str,
+    pub(crate) settings_loading: &'static str,
+    pub(crate) roots: &'static str,
+    pub(crate) excludes: &'static str,
+    pub(crate) root_toggle: &'static str,
+    pub(crate) reconcile: &'static str,
+    pub(crate) rescan: &'static str,
+    pub(crate) remove: &'static str,
+    pub(crate) browse: &'static str,
+    pub(crate) add: &'static str,
+    pub(crate) remove_selected: &'static str,
+    pub(crate) recapture_hotkey: &'static str,
+    pub(crate) reset_hotkey: &'static str,
+    pub(crate) rebuild_index: &'static str,
+    pub(crate) export_diagnostics: &'static str,
+    pub(crate) open_logs: &'static str,
+    pub(crate) pause: &'static str,
+    pub(crate) resume: &'static str,
+}
+
+pub(crate) fn settings_text(language: UiLanguage) -> SettingsText {
+    let resolved = language.resolve(system_ui_language());
+    let english = resolved == UiLanguage::English;
+    SettingsText {
+        english,
+        title: if english { "Settings" } else { "索引设置" },
+        general: if english { "General" } else { "通用" },
+        startup: if english {
+            "Start at login"
+        } else {
+            "开机自动启动"
+        },
+        query: if english {
+            "Query on launch"
+        } else {
+            "唤起时查询内容"
+        },
+        open: if english {
+            "Default open action"
+        } else {
+            "默认打开方式"
+        },
+        language: if english { "Language" } else { "语言" },
+        privacy: if english { "Privacy" } else { "隐私" },
+        appearance: if english { "Appearance" } else { "外观" },
+        reduced_motion: if english {
+            "Reduced motion"
+        } else {
+            "减少动画"
+        },
+        hotkey: if english {
+            "Global hotkey"
+        } else {
+            "全局快捷键"
+        },
+        duplicate_hover: if english {
+            "Duplicate hover expansion"
+        } else {
+            "重复文件悬停展开"
+        },
+        terminal: if english { "Terminal" } else { "终端" },
+        terminal_test: if english {
+            "Test Open Terminal Here"
+        } else {
+            "测试在此处打开终端"
+        },
+        search: if english { "Search" } else { "搜索" },
+        scope: if english {
+            "Default scope"
+        } else {
+            "默认范围"
+        },
+        fuzzy: if english {
+            "Fuzzy matching"
+        } else {
+            "模糊匹配"
+        },
+        semantic: if english {
+            "Semantic search"
+        } else {
+            "语义搜索"
+        },
+        hidden_files: if english {
+            "Index hidden files"
+        } else {
+            "索引隐藏文件"
+        },
+        duplicate_badge: if english {
+            "Show Exact Duplicate badge"
+        } else {
+            "Exact Duplicate 显示数量 badge"
+        },
+        performance: if english {
+            "Indexing & Performance"
+        } else {
+            "索引与性能"
+        },
+        performance_loading: if english {
+            "Reading background resource policy…"
+        } else {
+            "正在读取后台资源策略…"
+        },
+        diagnostics: if english {
+            "Advanced Diagnostics"
+        } else {
+            "高级诊断"
+        },
+        settings_loading: if english {
+            "Loading index settings…"
+        } else {
+            "正在载入索引设置…"
+        },
+        roots: if english {
+            "Scan locations"
+        } else {
+            "扫描位置"
+        },
+        excludes: if english {
+            "Excluded locations"
+        } else {
+            "排除位置"
+        },
+        root_toggle: if english {
+            "Enable / Pause"
+        } else {
+            "启用 / 暂停"
+        },
+        reconcile: if english { "Re-sync" } else { "重新同步" },
+        rescan: if english { "Re-scan" } else { "重新扫描" },
+        remove: if english { "Remove" } else { "移除" },
+        browse: if english { "Browse…" } else { "浏览…" },
+        add: if english { "Add" } else { "添加" },
+        remove_selected: if english {
+            "Remove selected"
+        } else {
+            "移除选中"
+        },
+        recapture_hotkey: if english { "Change" } else { "重新设置" },
+        reset_hotkey: if english { "Reset" } else { "恢复默认" },
+        rebuild_index: if english {
+            "Rebuild index"
+        } else {
+            "重建索引"
+        },
+        export_diagnostics: if english {
+            "Export diagnostics"
+        } else {
+            "导出诊断"
+        },
+        open_logs: if english {
+            "Open log folder"
+        } else {
+            "打开日志文件夹"
+        },
+        pause: if english { "Pause" } else { "暂停" },
+        resume: if english { "Resume" } else { "恢复" },
+    }
+}
+
+impl SettingsText {
+    pub(crate) fn appearance_mode_label(&self, mode: AppearanceMode) -> &'static str {
+        mode.label()
+    }
+
+    pub(crate) fn density_label(&self, density: UiDensity) -> &'static str {
+        match (density, self.english) {
+            (UiDensity::Standard, true) => "Standard",
+            (UiDensity::Compact, true) => "Compact",
+            _ => density.label(),
+        }
+    }
+
+    pub(crate) fn terminal_preference_label(&self, preference: TerminalPreference) -> &'static str {
+        match (preference, self.english) {
+            (TerminalPreference::SystemDefault, true) => "System default",
+            (TerminalPreference::WindowsTerminal, true) => "Windows Terminal",
+            (TerminalPreference::Custom, true) => "Custom command",
+            _ => preference.label(),
+        }
+    }
+
+    pub(crate) fn scope_label(&self, scope: DefaultSearchScope) -> &'static str {
+        match (scope, self.english) {
+            (DefaultSearchScope::All, true) => "All",
+            (DefaultSearchScope::Documents, true) => "Documents",
+            (DefaultSearchScope::Images, true) => "Images",
+            (DefaultSearchScope::Videos, true) => "Videos",
+            (DefaultSearchScope::Audio, true) => "Audio",
+            _ => scope.label(),
+        }
+    }
+
+    pub(crate) fn duplicate_hover_labels(&self) -> [&'static str; 6] {
+        if self.english {
+            ["Off", "0.5s", "1.0s", "1.5s", "2.0s", "Custom"]
+        } else {
+            ["关闭", "0.5 秒", "1.0 秒", "1.5 秒", "2.0 秒", "自定义"]
+        }
+    }
+}
+
 impl LauncherQueryBehavior {
     pub(crate) const ALL: [Self; 2] = [Self::SelectAll, Self::Clear];
     pub(crate) fn label(self) -> &'static str {

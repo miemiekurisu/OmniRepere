@@ -5,12 +5,12 @@ mod shell;
 
 use settings::{
     AppearanceMode, DEFAULT_DUPLICATE_HOVER_MS, DUPLICATE_HOVER_OPTIONS_MS, DefaultOpenAction,
-    DefaultSearchScope, GuiSettings, HotkeySpec, LauncherQueryBehavior, TerminalPreference,
-    UiDensity, UiLanguage, current_hotkey_modifiers, default_gui_settings,
+    DefaultSearchScope, GuiSettings, HotkeySpec, LauncherQueryBehavior, SettingsText,
+    TerminalPreference, UiDensity, UiLanguage, current_hotkey_modifiers, default_gui_settings,
     default_open_action_label, duplicate_hover_ms_is_valid, gui_settings_path,
     hotkey_capture_label, hotkey_from_captured_key, launcher_query_behavior_label,
     load_gui_settings, parse_duplicate_hover_ms, save_gui_settings, set_login_startup,
-    system_ui_language,
+    settings_text,
 };
 use shell::{
     custom_terminal_launch, display_shell_action, native_context_menu, normalize_terminal_command,
@@ -320,8 +320,6 @@ const APP_APPEARANCE_APPLIED: u32 = Win::WM_APP + 22;
 const APP_TERMINAL_COMMAND_APPLIED: u32 = Win::WM_APP + 29;
 const APP_SEARCH_SCOPE_APPLIED: u32 = Win::WM_APP + 34;
 const APP_DUPLICATE_BADGE_APPLIED: u32 = Win::WM_APP + 35;
-const DUPLICATE_HOVER_LABELS: [&str; 6] =
-    ["关闭", "0.5 秒", "1.0 秒", "1.5 秒", "2.0 秒", "自定义"];
 const CUSTOM_DUPLICATE_HOVER_INDEX: usize = 5;
 const WELCOME_ROOTS_LIST: i32 = 300;
 const WELCOME_START: i32 = 301;
@@ -2056,7 +2054,11 @@ unsafe fn show_tray_menu(state: &mut AppState) {
             menu,
             Win::MF_STRING,
             TRAY_INDEX_CONTROL,
-            wide_utf16(index_control_label(state.index_paused)).as_ptr(),
+            wide_utf16(index_control_label(
+                state.index_paused,
+                settings_text(state.language),
+            ))
+            .as_ptr(),
         );
         Win::AppendMenuW(menu, Win::MF_SEPARATOR, 0, std::ptr::null());
         Win::AppendMenuW(menu, Win::MF_STRING, TRAY_QUIT, wide_utf16("退出").as_ptr());
@@ -10338,6 +10340,7 @@ unsafe fn create_settings_window(
 
 unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState) {
     let state = unsafe { &mut *state_ptr };
+    let text = settings_text(state.language);
     let list_style = Win::WS_CHILD
         | Win::WS_VISIBLE
         | Win::WS_VSCROLL
@@ -10396,13 +10399,12 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             state.font,
         )
     };
-    let english = state.language.resolve(system_ui_language()) == UiLanguage::English;
     state.general_label = unsafe {
         create_settings_control(
             module,
             state.hwnd,
             "STATIC",
-            if english { "General" } else { "通用" },
+            text.general,
             static_style,
             SETTINGS_GENERAL_LABEL,
             state.title_font,
@@ -10413,11 +10415,7 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             module,
             state.hwnd,
             "BUTTON",
-            if english {
-                "Start at login"
-            } else {
-                "开机自动启动"
-            },
+            text.startup,
             check_style,
             SETTINGS_STARTUP_CHECK,
             state.font,
@@ -10428,11 +10426,7 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             module,
             state.hwnd,
             "STATIC",
-            if english {
-                "Query on launch"
-            } else {
-                "唤起时查询内容"
-            },
+            text.query,
             static_style,
             0,
             state.font,
@@ -10475,11 +10469,7 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             module,
             state.hwnd,
             "STATIC",
-            if english {
-                "Default open action"
-            } else {
-                "默认打开方式"
-            },
+            text.open,
             static_style,
             0,
             state.font,
@@ -10490,11 +10480,7 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             module,
             state.hwnd,
             "STATIC",
-            if state.language.resolve(system_ui_language()) == UiLanguage::English {
-                "Language"
-            } else {
-                "语言"
-            },
+            text.language,
             static_style,
             SETTINGS_LANGUAGE_LABEL,
             state.font,
@@ -10568,7 +10554,7 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             module,
             state.hwnd,
             "STATIC",
-            "隐私",
+            text.privacy,
             static_style,
             SETTINGS_PRIVACY_LABEL,
             state.title_font,
@@ -10579,7 +10565,7 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             module,
             state.hwnd,
             "STATIC",
-            "外观",
+            text.appearance,
             static_style,
             SETTINGS_APPEARANCE_LABEL,
             state.title_font,
@@ -10612,7 +10598,7 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             module,
             state.hwnd,
             "BUTTON",
-            "减少动画",
+            text.reduced_motion,
             check_style,
             SETTINGS_REDUCED_MOTION_CHECK,
             state.font,
@@ -10625,7 +10611,7 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
                     state.appearance_combo,
                     Win::CB_ADDSTRING,
                     0,
-                    wide_utf16(mode.label()).as_ptr() as LPARAM,
+                    wide_utf16(text.appearance_mode_label(mode)).as_ptr() as LPARAM,
                 )
             };
         }
@@ -10645,7 +10631,7 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
                     state.density_combo,
                     Win::CB_ADDSTRING,
                     0,
-                    wide_utf16(density.label()).as_ptr() as LPARAM,
+                    wide_utf16(text.density_label(density)).as_ptr() as LPARAM,
                 )
             };
         }
@@ -10679,7 +10665,7 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             module,
             state.hwnd,
             "STATIC",
-            "全局快捷键",
+            text.hotkey,
             static_style,
             0,
             state.font,
@@ -10701,7 +10687,7 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             module,
             state.hwnd,
             "STATIC",
-            "重复文件悬停展开",
+            text.duplicate_hover,
             static_style,
             0,
             state.font,
@@ -10733,7 +10719,7 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
         )
     };
     if !state.duplicate_combo.is_null() {
-        for label in DUPLICATE_HOVER_LABELS {
+        for label in text.duplicate_hover_labels() {
             unsafe {
                 Win::SendMessageW(
                     state.duplicate_combo,
@@ -10758,7 +10744,7 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             module,
             state.hwnd,
             "STATIC",
-            "终端",
+            text.terminal,
             static_style,
             0,
             state.font,
@@ -10782,7 +10768,7 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
                     state.terminal_combo,
                     Win::CB_ADDSTRING,
                     0,
-                    wide_utf16(preference.label()).as_ptr() as LPARAM,
+                    wide_utf16(text.terminal_preference_label(preference)).as_ptr() as LPARAM,
                 )
             };
         }
@@ -10811,7 +10797,7 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             module,
             state.hwnd,
             "BUTTON",
-            "测试在此处打开终端",
+            text.terminal_test,
             button_style,
             SETTINGS_TERMINAL_TEST,
             state.font,
@@ -10830,7 +10816,7 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             module,
             state.hwnd,
             "STATIC",
-            "搜索",
+            text.search,
             static_style,
             0,
             state.title_font,
@@ -10841,7 +10827,7 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             module,
             state.hwnd,
             "STATIC",
-            "默认范围",
+            text.scope,
             static_style,
             0,
             state.font,
@@ -10865,7 +10851,7 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
                     state.scope_combo,
                     Win::CB_ADDSTRING,
                     0,
-                    wide_utf16(scope.label()).as_ptr() as LPARAM,
+                    wide_utf16(text.scope_label(scope)).as_ptr() as LPARAM,
                 )
             };
         }
@@ -10883,7 +10869,7 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             module,
             state.hwnd,
             "BUTTON",
-            "模糊匹配",
+            text.fuzzy,
             check_style,
             SETTINGS_FUZZY_CHECK,
             state.font,
@@ -10894,7 +10880,7 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             module,
             state.hwnd,
             "BUTTON",
-            "语义搜索",
+            text.semantic,
             check_style,
             SETTINGS_SEMANTIC_CHECK,
             state.font,
@@ -10905,7 +10891,7 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             module,
             state.hwnd,
             "BUTTON",
-            "索引隐藏文件",
+            text.hidden_files,
             check_style,
             SETTINGS_HIDDEN_CHECK,
             state.font,
@@ -10916,7 +10902,7 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             module,
             state.hwnd,
             "BUTTON",
-            "Exact Duplicate 显示数量 badge",
+            text.duplicate_badge,
             check_style,
             SETTINGS_DUPLICATE_BADGE_CHECK,
             state.font,
@@ -10927,7 +10913,7 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             module,
             state.hwnd,
             "STATIC",
-            "索引与性能",
+            text.performance,
             static_style,
             SETTINGS_PERFORMANCE_LABEL,
             state.title_font,
@@ -10969,7 +10955,7 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             module,
             state.hwnd,
             "STATIC",
-            "正在读取后台资源策略…",
+            text.performance_loading,
             static_style,
             0,
             state.font,
@@ -10980,7 +10966,7 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             module,
             state.hwnd,
             "STATIC",
-            "高级诊断",
+            text.diagnostics,
             static_style,
             SETTINGS_DIAGNOSTICS_LABEL,
             state.title_font,
@@ -11017,7 +11003,7 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             module,
             state.hwnd,
             "STATIC",
-            "正在载入索引设置…",
+            text.settings_loading,
             static_style,
             0,
             state.font,
@@ -11028,7 +11014,7 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             module,
             state.hwnd,
             "STATIC",
-            "索引设置",
+            text.title,
             static_style,
             0,
             state.title_font,
@@ -11039,7 +11025,7 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             module,
             state.hwnd,
             "STATIC",
-            "扫描位置",
+            text.roots,
             static_style,
             0,
             state.title_font,
@@ -11050,30 +11036,30 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             module,
             state.hwnd,
             "STATIC",
-            "排除位置",
+            text.excludes,
             static_style,
             0,
             state.title_font,
         )
     };
     let buttons = [
-        (SETTINGS_ROOT_TOGGLE, "启用 / 暂停"),
-        (SETTINGS_ROOT_RECONCILE, "重新同步"),
-        (SETTINGS_ROOT_RESCAN, "重新扫描"),
-        (SETTINGS_ROOT_REMOVE, "移除"),
-        (SETTINGS_ROOT_BROWSE, "浏览…"),
-        (SETTINGS_ROOT_ADD, "添加"),
-        (SETTINGS_EXCLUDE_ADD, "添加"),
-        (SETTINGS_EXCLUDE_REMOVE, "移除选中"),
-        (SETTINGS_HOTKEY_CAPTURE, "重新设置"),
-        (SETTINGS_HOTKEY_RESET, "恢复默认"),
+        (SETTINGS_ROOT_TOGGLE, text.root_toggle),
+        (SETTINGS_ROOT_RECONCILE, text.reconcile),
+        (SETTINGS_ROOT_RESCAN, text.rescan),
+        (SETTINGS_ROOT_REMOVE, text.remove),
+        (SETTINGS_ROOT_BROWSE, text.browse),
+        (SETTINGS_ROOT_ADD, text.add),
+        (SETTINGS_EXCLUDE_ADD, text.add),
+        (SETTINGS_EXCLUDE_REMOVE, text.remove_selected),
+        (SETTINGS_HOTKEY_CAPTURE, text.recapture_hotkey),
+        (SETTINGS_HOTKEY_RESET, text.reset_hotkey),
         (
             SETTINGS_INDEX_CONTROL,
-            index_control_label(state.index_paused),
+            index_control_label(state.index_paused, text),
         ),
-        (SETTINGS_DIAGNOSTICS_REBUILD, "重建索引"),
-        (SETTINGS_DIAGNOSTICS_EXPORT, "导出诊断"),
-        (SETTINGS_DIAGNOSTICS_OPEN_LOG, "打开日志文件夹"),
+        (SETTINGS_DIAGNOSTICS_REBUILD, text.rebuild_index),
+        (SETTINGS_DIAGNOSTICS_EXPORT, text.export_diagnostics),
+        (SETTINGS_DIAGNOSTICS_OPEN_LOG, text.open_logs),
     ];
     for (id, text) in buttons {
         unsafe {
@@ -11939,7 +11925,10 @@ unsafe fn set_settings_items(state: &mut SettingsState, outcome: &SettingsOutcom
         "索引设置已更新".to_owned()
     };
     set_settings_status(state, &message);
-    let text = wide_utf16(index_control_label(state.index_paused));
+    let text = wide_utf16(index_control_label(
+        state.index_paused,
+        settings_text(state.language),
+    ));
     unsafe {
         Win::SetWindowTextW(
             Win::GetDlgItem(state.hwnd, SETTINGS_INDEX_CONTROL),
@@ -12687,12 +12676,8 @@ unsafe fn handle_settings_command(
     0
 }
 
-fn index_control_label(paused: bool) -> &'static str {
-    if paused {
-        "恢复索引"
-    } else {
-        "暂停索引"
-    }
+fn index_control_label(paused: bool, text: SettingsText) -> &'static str {
+    if paused { text.resume } else { text.pause }
 }
 
 fn desired_index_action(paused: bool) -> IndexAction {
@@ -12858,34 +12843,123 @@ unsafe fn apply_settings_language(state: &mut SettingsState, language: UiLanguag
         return;
     }
     state.language = language;
-    let english = language.resolve(system_ui_language()) == UiLanguage::English;
-    let title = wide_utf16(if english { "Settings" } else { "设置" });
-    let general = wide_utf16(if english { "General" } else { "通用" });
-    let startup = wide_utf16(if english {
-        "Start at login"
-    } else {
-        "开机自动启动"
-    });
-    let query = wide_utf16(if english {
-        "Query on launch"
-    } else {
-        "唤起时查询内容"
-    });
-    let open = wide_utf16(if english {
-        "Default open action"
-    } else {
-        "默认打开方式"
-    });
-    let language_label = wide_utf16(if english { "Language" } else { "语言" });
+    let text = settings_text(language);
+    let labels = [
+        (state.hwnd, text.title),
+        (state.general_label, text.general),
+        (state.startup_check, text.startup),
+        (state.query_label, text.query),
+        (state.open_label, text.open),
+        (state.language_label, text.language),
+        (state.privacy_label, text.privacy),
+        (state.appearance_label, text.appearance),
+        (state.reduced_motion_check, text.reduced_motion),
+        (state.hotkey_label, text.hotkey),
+        (state.duplicate_label, text.duplicate_hover),
+        (state.terminal_label, text.terminal),
+        (state.terminal_test, text.terminal_test),
+        (state.search_label, text.search),
+        (state.scope_label, text.scope),
+        (state.fuzzy_check, text.fuzzy),
+        (state.semantic_check, text.semantic),
+        (state.hidden_check, text.hidden_files),
+        (state.duplicate_badge_check, text.duplicate_badge),
+        (state.performance_label, text.performance),
+        (state.performance_status, text.performance_loading),
+        (state.diagnostics_label, text.diagnostics),
+        (state.status, text.settings_loading),
+        (state.roots_label, text.roots),
+        (state.excludes_label, text.excludes),
+    ];
     unsafe {
-        Win::SetWindowTextW(state.hwnd, title.as_ptr());
-        Win::SetWindowTextW(state.general_label, general.as_ptr());
-        Win::SetWindowTextW(state.startup_check, startup.as_ptr());
-        Win::SetWindowTextW(state.query_label, query.as_ptr());
-        Win::SetWindowTextW(state.open_label, open.as_ptr());
-        Win::SetWindowTextW(state.language_label, language_label.as_ptr());
-    }
-    unsafe {
+        for (hwnd, label) in labels {
+            Win::SetWindowTextW(hwnd, wide_utf16(label).as_ptr());
+        }
+        for (id, label) in [
+            (SETTINGS_ROOT_TOGGLE, text.root_toggle),
+            (SETTINGS_ROOT_RECONCILE, text.reconcile),
+            (SETTINGS_ROOT_RESCAN, text.rescan),
+            (SETTINGS_ROOT_REMOVE, text.remove),
+            (SETTINGS_ROOT_BROWSE, text.browse),
+            (SETTINGS_ROOT_ADD, text.add),
+            (SETTINGS_EXCLUDE_ADD, text.add),
+            (SETTINGS_EXCLUDE_REMOVE, text.remove_selected),
+            (SETTINGS_HOTKEY_CAPTURE, text.recapture_hotkey),
+            (SETTINGS_HOTKEY_RESET, text.reset_hotkey),
+            (
+                SETTINGS_INDEX_CONTROL,
+                index_control_label(state.index_paused, text),
+            ),
+            (SETTINGS_DIAGNOSTICS_REBUILD, text.rebuild_index),
+            (SETTINGS_DIAGNOSTICS_EXPORT, text.export_diagnostics),
+            (SETTINGS_DIAGNOSTICS_OPEN_LOG, text.open_logs),
+        ] {
+            Win::SetWindowTextW(Win::GetDlgItem(state.hwnd, id), wide_utf16(label).as_ptr());
+        }
+        for (combo, labels) in [
+            (
+                state.appearance_combo,
+                AppearanceMode::ALL
+                    .iter()
+                    .map(|mode| text.appearance_mode_label(*mode))
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                state.density_combo,
+                UiDensity::ALL
+                    .iter()
+                    .map(|density| text.density_label(*density))
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                state.scope_combo,
+                DefaultSearchScope::ALL
+                    .iter()
+                    .map(|scope| text.scope_label(*scope))
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                state.terminal_combo,
+                TerminalPreference::ALL
+                    .iter()
+                    .map(|preference| text.terminal_preference_label(*preference))
+                    .collect::<Vec<_>>(),
+            ),
+        ] {
+            Win::SendMessageW(combo, Win::CB_RESETCONTENT, 0, 0);
+            for label in labels {
+                Win::SendMessageW(
+                    combo,
+                    Win::CB_ADDSTRING,
+                    0,
+                    wide_utf16(label).as_ptr() as LPARAM,
+                );
+            }
+        }
+        Win::SendMessageW(
+            state.appearance_combo,
+            Win::CB_SETCURSEL,
+            state.appearance_mode.index(),
+            0,
+        );
+        Win::SendMessageW(
+            state.density_combo,
+            Win::CB_SETCURSEL,
+            state.ui_density.index(),
+            0,
+        );
+        Win::SendMessageW(
+            state.scope_combo,
+            Win::CB_SETCURSEL,
+            state.default_scope.index(),
+            0,
+        );
+        Win::SendMessageW(
+            state.terminal_combo,
+            Win::CB_SETCURSEL,
+            state.terminal.index(),
+            0,
+        );
         Win::SendMessageW(state.query_combo, Win::CB_RESETCONTENT, 0, 0);
         for behavior in LauncherQueryBehavior::ALL {
             let label = wide_utf16(launcher_query_behavior_label(behavior, language));
@@ -12921,7 +12995,7 @@ unsafe fn apply_settings_language(state: &mut SettingsState, language: UiLanguag
     }
     set_settings_status(
         state,
-        if english {
+        if text.english {
             "Language updated"
         } else {
             "语言设置已更新"
@@ -17999,8 +18073,9 @@ mod tests {
     fn index_control_actions_follow_pause_state() {
         assert_eq!(desired_index_action(false), IndexAction::Pause);
         assert_eq!(desired_index_action(true), IndexAction::Resume);
-        assert_eq!(index_control_label(false), "暂停索引");
-        assert_eq!(index_control_label(true), "恢复索引");
+        let text = settings_text(UiLanguage::SimplifiedChinese);
+        assert_eq!(index_control_label(false, text), "暂停");
+        assert_eq!(index_control_label(true, text), "恢复");
     }
 
     #[test]
