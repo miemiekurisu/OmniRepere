@@ -14990,7 +14990,7 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
                 Ok(()) => String::new(),
                 Err(error) => format!("操作失败：{error}"),
             };
-            if result.is_ok() && action == ShellAction::Open {
+            if result.is_ok() && shell_success_hides_launcher(&action) {
                 hide_launcher(state);
             }
             unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
@@ -15151,14 +15151,8 @@ fn reveal_selection(state: &mut AppState) -> LRESULT {
         return 0;
     };
     let path = PathBuf::from(&hit.path);
-    match reveal_in_explorer(&path) {
-        Ok(()) => hide_launcher(state) as LRESULT,
-        Err(error) => {
-            state.state.status = format!("定位失败：{error}");
-            unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
-            0
-        }
-    }
+    start_shell_action(state, ShellAction::Reveal, path);
+    0
 }
 
 fn move_selection(state: &mut AppState, delta: i32) -> LRESULT {
@@ -18522,6 +18516,10 @@ fn start_shell_action(state: &mut AppState, action: ShellAction, path: PathBuf) 
     unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
 }
 
+fn shell_success_hides_launcher(action: &ShellAction) -> bool {
+    matches!(action, ShellAction::Open | ShellAction::Reveal)
+}
+
 fn run_shell_action(action: &ShellAction, path: &Path) -> Result<(), String> {
     match action {
         ShellAction::Open => shell_open(path),
@@ -18546,6 +18544,19 @@ mod tests {
             u32::MAX
         );
         assert!((80..=120).contains(&preview_debounce_millis(INSPECTOR_PREVIEW_DEBOUNCE)));
+    }
+
+    #[test]
+    fn shell_success_closes_launcher_only_for_open_and_reveal() {
+        assert!(shell_success_hides_launcher(&ShellAction::Open));
+        assert!(shell_success_hides_launcher(&ShellAction::Reveal));
+        assert!(!shell_success_hides_launcher(&ShellAction::NativeMenu));
+        assert!(!shell_success_hides_launcher(&ShellAction::Terminal(
+            TerminalPreference::SystemDefault
+        )));
+        assert!(!shell_success_hides_launcher(&ShellAction::CustomTerminal(
+            "pwsh.exe".to_owned()
+        )));
     }
 
     #[test]
