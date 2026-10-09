@@ -15080,23 +15080,45 @@ fn apply_duplicate_hover_timeout(state: &mut AppState) {
 }
 
 fn open_aux(state: &mut AppState, kind: AuxKind) {
-    let next = if state.active_aux == Some(kind) {
-        None
-    } else {
-        Some(kind)
-    };
+    let next = next_aux_kind(state.active_aux, kind);
     if let Some(previous) = state.active_aux {
-        unsafe { ShowWindow(state.aux[aux_index(previous)], SW_HIDE) };
+        let previous_hwnd = state.aux[aux_index(previous)];
+        if unsafe { Win::IsWindow(previous_hwnd) } != 0 {
+            unsafe { ShowWindow(previous_hwnd, SW_HIDE) };
+        }
     }
     state.active_aux = next;
     if let Some(kind) = next {
         let index = aux_index(kind);
+        let mut hwnd = state.aux[index];
+        if hwnd.is_null() || unsafe { Win::IsWindow(hwnd) } == 0 {
+            let module = unsafe { GetModuleHandleW(std::ptr::null()) };
+            hwnd = unsafe { create_aux_window(module, state.hwnd, kind) };
+            state.aux[index] = hwnd;
+        }
+        if hwnd.is_null() {
+            state.active_aux = None;
+            state.state.status = "无法创建辅助面板".to_owned();
+            unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
+            return;
+        }
         position_aux(state, index);
         unsafe {
-            ShowWindow(state.aux[index], SW_SHOW);
-            SetForegroundWindow(state.aux[index])
+            ShowWindow(hwnd, SW_SHOW);
+            SetForegroundWindow(hwnd)
         };
-        let _ = state.tx.try_send(WorkerJob::Aux(kind));
+        if state.tx.try_send(WorkerJob::Aux(kind)).is_err() {
+            state.state.status = "辅助面板请求队列已满".to_owned();
+            unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
+        }
+    }
+}
+
+fn next_aux_kind(active: Option<AuxKind>, requested: AuxKind) -> Option<AuxKind> {
+    if active == Some(requested) {
+        None
+    } else {
+        Some(requested)
     }
 }
 
@@ -18374,6 +18396,22 @@ mod tests {
                 8,
             ),
             (100, 50),
+        );
+    }
+
+    #[test]
+    fn aux_selection_toggles_one_active_panel() {
+        assert_eq!(
+            next_aux_kind(None, AuxKind::Filters),
+            Some(AuxKind::Filters)
+        );
+        assert_eq!(
+            next_aux_kind(Some(AuxKind::Filters), AuxKind::Filters),
+            None
+        );
+        assert_eq!(
+            next_aux_kind(Some(AuxKind::Filters), AuxKind::Sources),
+            Some(AuxKind::Sources)
         );
     }
 
