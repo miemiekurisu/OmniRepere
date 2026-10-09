@@ -13,6 +13,7 @@ const ENV_GUI_BIN: &str = "PS_GUI_NATIVE_BIN";
 const APP_SMOKE_SEARCH: u32 = 0x8000 + 36;
 const APP_SMOKE_QUIT: u32 = 0x8000 + 37;
 const APP_SMOKE_SHELL: u32 = 0x8000 + 38;
+const APP_SMOKE_BUFFER: u32 = 0x8000 + 44;
 const MAIN_TITLE: &str = "OmniRepere Quick Search";
 const FILE_NAME: &str = "native_real_smoke_7f31c9.txt";
 const GUI_WAIT_BUDGET: Duration = Duration::from_secs(15);
@@ -88,6 +89,17 @@ fn wait_status(
     );
 }
 
+fn wait_for_file(path: &std::path::Path, budget: Duration) {
+    let started = Instant::now();
+    while started.elapsed() < budget {
+        if path.is_file() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("file was not created within {budget:?}: {}", path.display());
+}
+
 #[test]
 fn native_process_search_reaches_real_daemon_pair() {
     if std::env::var(ENV_RUN).as_deref() != Ok("1") {
@@ -133,6 +145,18 @@ fn native_process_search_reaches_real_daemon_pair() {
         .expect("real smoke index converged");
     ps_uat::wait_docs(&daemons.indexd_endpoint, 1, INDEX_WAIT_BUDGET)
         .expect("real smoke document indexed");
+    let collection_id =
+        match ps_uat::request(&daemons.query_endpoint, Duration::from_secs(10), || {
+            Request::CreateCollection {
+                title: "Native Smoke Buffer".to_owned(),
+                description: "GUI File Buffer smoke".to_owned(),
+            }
+        })
+        .expect("create real smoke collection")
+        {
+            Response::CollectionStored { id } if id > 0 => id,
+            other => panic!("unexpected collection creation response: {other:?}"),
+        };
     let preflight = ps_uat::request(&daemons.query_endpoint, Duration::from_secs(10), || {
         Request::Search {
             query: "7f31c9".to_owned(),
@@ -190,6 +214,64 @@ fn native_process_search_reaches_real_daemon_pair() {
     );
     assert_eq!(hit_name, FILE_NAME, "unexpected first backend hit");
     assert_ne!(
+        unsafe { PostMessageW(hwnd, APP_SMOKE_BUFFER, 0, 0) },
+        0,
+        "could not post full search buffer smoke message"
+    );
+    wait_status(&status_path, SEARCH_WAIT_BUDGET, |value| {
+        value
+            .get("full_search_hit_count")
+            .and_then(serde_json::Value::as_u64)
+            == Some(1)
+    });
+    assert_ne!(
+        unsafe { PostMessageW(hwnd, APP_SMOKE_BUFFER, 2, 0) },
+        0,
+        "could not post file buffer smoke message"
+    );
+    let buffer_value = wait_status(&status_path, SEARCH_WAIT_BUDGET, |value| {
+        value
+            .get("collection_add_ok")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    });
+    assert_eq!(
+        buffer_value
+            .get("file_buffer_added")
+            .and_then(serde_json::Value::as_bool),
+        Some(true),
+        "GUI did not add the real hit to File Buffer: {buffer_value}"
+    );
+    assert_eq!(
+        buffer_value
+            .get("collections_loaded")
+            .and_then(serde_json::Value::as_u64),
+        Some(1),
+        "GUI did not load the real collection list: {buffer_value}"
+    );
+    let hit_path = buffer_value
+        .get("full_search_hit_path")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    assert!(!hit_path.is_empty(), "GUI did not report the real hit path");
+    let member = ps_uat::request(&daemons.query_endpoint, Duration::from_secs(10), || {
+        Request::GetFileCollections {
+            path: hit_path.to_owned(),
+        }
+    })
+    .expect("get real file collections");
+    match member {
+        Response::FileCollections { collections } => {
+            assert!(
+                collections
+                    .iter()
+                    .any(|collection| collection.id == collection_id),
+                "real collection does not contain the smoke file: {collections:?}"
+            );
+        }
+        other => panic!("unexpected file collection response: {other:?}"),
+    }
+    assert_ne!(
         unsafe { PostMessageW(hwnd, APP_SMOKE_SHELL, 0, 0) },
         0,
         "could not post smoke shell message"
@@ -204,10 +286,7 @@ fn native_process_search_reaches_real_daemon_pair() {
         shell_value.get("shell_terminal_error").is_none(),
         "smoke shell action failed: {shell_value}"
     );
-    assert!(
-        corpus.join("shell-smoke-marker").is_file(),
-        "real shell worker did not execute the bounded custom terminal command"
-    );
+    wait_for_file(&corpus.join("shell-smoke-marker"), Duration::from_secs(5));
     assert_ne!(
         unsafe { PostMessageW(hwnd, APP_SMOKE_QUIT, 0, 0) },
         0,

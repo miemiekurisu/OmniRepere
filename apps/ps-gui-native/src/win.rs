@@ -30,8 +30,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ps_config::Config;
 use ps_ipc::messages::{
-    FileNoteView, MAX_LABEL_LEN, MAX_PATH_LEN, MAX_QUERY_LEN, MAX_SEARCH_FILTER_EXPR_NODES,
-    ScheduleEntryView,
+    FileNoteView, GroupSample, MAX_LABEL_LEN, MAX_PATH_LEN, MAX_QUERY_LEN,
+    MAX_SEARCH_FILTER_EXPR_NODES, ScheduleEntryView,
 };
 use ps_ipc::{
     CollectionView, IndexAction, IndexMode, IndexStatus, MatchEvidence, ModelLaneStatus,
@@ -341,6 +341,7 @@ const APP_SMOKE_SHELL: u32 = Win::WM_APP + 38;
 const APP_SMOKE_AUX_OPEN: u32 = Win::WM_APP + 39;
 const APP_SMOKE_HOTKEY: u32 = Win::WM_APP + 40;
 const APP_SMOKE_AUX_CLICK: u32 = Win::WM_APP + 41;
+const APP_SMOKE_BUFFER: u32 = Win::WM_APP + 44;
 const SMOKE_BACKEND_QUERY: &str = "7f31c9";
 const CUSTOM_DUPLICATE_HOVER_INDEX: usize = 5;
 const WELCOME_ROOTS_LIST: i32 = 300;
@@ -1060,6 +1061,100 @@ fn file_buffer_path(data_dir: &Path) -> PathBuf {
     data_dir.join("file-buffer.toml")
 }
 
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct FileBufferGroupSample {
+    object_id: String,
+    name: String,
+    path: String,
+}
+
+impl From<&GroupSample> for FileBufferGroupSample {
+    fn from(sample: &GroupSample) -> Self {
+        Self {
+            object_id: sample.object_id.to_string(),
+            name: sample.name.clone(),
+            path: sample.path.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct FileBufferHit {
+    object_id: String,
+    score: f64,
+    kind: String,
+    name: String,
+    path: String,
+    #[serde(default)]
+    duplicates: u16,
+    #[serde(default)]
+    group_token: Option<[u8; 32]>,
+    #[serde(default)]
+    duplicate_sample: Vec<FileBufferGroupSample>,
+    #[serde(default)]
+    indexed_size: Option<u64>,
+    #[serde(default)]
+    indexed_mtime_ms: Option<u64>,
+}
+
+impl TryFrom<FileBufferHit> for SearchHit {
+    type Error = &'static str;
+
+    fn try_from(value: FileBufferHit) -> Result<Self, Self::Error> {
+        let object_id = value.object_id.parse::<u64>().map_err(|_| "无效对象ID")?;
+        let duplicate_sample = value
+            .duplicate_sample
+            .into_iter()
+            .map(|sample| {
+                sample
+                    .object_id
+                    .parse::<u64>()
+                    .ok()
+                    .map(|object_id| GroupSample {
+                        object_id,
+                        name: sample.name,
+                        path: sample.path,
+                    })
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or("无效重复样本ID")?;
+        Ok(Self {
+            object_id,
+            score: value.score,
+            kind: value.kind,
+            name: value.name,
+            path: value.path,
+            duplicates: value.duplicates,
+            group_token: value.group_token,
+            duplicate_sample,
+            evidence: None,
+            indexed_size: value.indexed_size,
+            indexed_mtime_ms: value.indexed_mtime_ms,
+        })
+    }
+}
+
+impl From<&SearchHit> for FileBufferHit {
+    fn from(hit: &SearchHit) -> Self {
+        Self {
+            object_id: hit.object_id.to_string(),
+            score: hit.score,
+            kind: hit.kind.clone(),
+            name: hit.name.clone(),
+            path: hit.path.clone(),
+            duplicates: hit.duplicates,
+            group_token: hit.group_token,
+            duplicate_sample: hit
+                .duplicate_sample
+                .iter()
+                .map(FileBufferGroupSample::from)
+                .collect(),
+            indexed_size: hit.indexed_size,
+            indexed_mtime_ms: hit.indexed_mtime_ms,
+        }
+    }
+}
+
 fn save_file_buffer(path: &Path, buffer: &[SearchHit]) -> Result<(), &'static str> {
     if buffer.len() > FILE_BUFFER_MAX_ITEMS {
         return Err("File Buffer 已满，最多保留 8 项");
@@ -1075,12 +1170,15 @@ fn save_file_buffer(path: &Path, buffer: &[SearchHit]) -> Result<(), &'static st
     }
     let mut items = Vec::with_capacity(buffer.len());
     for hit in buffer {
-        let item = toml::Value::try_from(hit).map_err(|_| "无法序列化 File Buffer")?;
+        let item = match toml::Value::try_from(FileBufferHit::from(hit)) {
+            Ok(item) => item,
+            Err(_) => return Err("File Buffer 字段无法序列化"),
+        };
         items.push(item);
     }
     let mut document = toml::map::Map::new();
     document.insert("buffer".to_owned(), toml::Value::Array(items));
-    let raw = toml::to_string(&document).map_err(|_| "无法序列化 File Buffer")?;
+    let raw = toml::to_string(&document).map_err(|_| "File Buffer 文档无法序列化")?;
     if let Some(parent) = path.parent()
         && std::fs::create_dir_all(parent).is_err()
     {
@@ -1116,7 +1214,10 @@ fn load_file_buffer(path: &Path) -> Vec<SearchHit> {
     };
     items
         .iter()
-        .filter_map(|item| item.clone().try_into::<SearchHit>().ok())
+        .filter_map(|item| {
+            let buffered: FileBufferHit = item.clone().try_into().ok()?;
+            SearchHit::try_from(buffered).ok()
+        })
         .filter(|hit| {
             hit.object_id != 0
                 && !hit.path.is_empty()
@@ -1322,6 +1423,40 @@ unsafe fn request_full_search_buffer_add_to_collection(
         .is_err()
     {
         set_full_search_status(state, "IPC 请求队列已满");
+    }
+}
+
+unsafe fn run_full_search_buffer_smoke_step(state: &mut FullSearchState, step: usize) {
+    let smoke_path = std::env::var_os(SMOKE_ENV).map(PathBuf::from);
+    if step == 1 {
+        state.query = SMOKE_BACKEND_QUERY.to_owned();
+        let query = wide_utf16(&state.query);
+        unsafe { Win::SetWindowTextW(state.edit, query.as_ptr()) };
+        submit_full_search(state);
+        if let Some(path) = smoke_path.as_deref() {
+            smoke_merge(path, "full_search_submitted", serde_json::Value::from(true));
+        }
+        return;
+    }
+    if step == 2 {
+        set_full_search_list_selection(state, 0);
+        state.selected = 0;
+        let toggle_result = toggle_selected_file_buffer(state);
+        let added = toggle_result.is_ok();
+        if let Some(path) = smoke_path.as_deref() {
+            smoke_merge(path, "file_buffer_added", serde_json::Value::from(added));
+            smoke_merge(
+                path,
+                "file_buffer_error",
+                serde_json::Value::from(toggle_result.err()),
+            );
+        }
+        if added {
+            unsafe { request_full_search_buffer_collections(state) };
+            if let Some(path) = smoke_path.as_deref() {
+                smoke_merge(path, "file_buffer_requested", serde_json::Value::from(true));
+            }
+        }
     }
 }
 
@@ -8106,7 +8241,29 @@ unsafe extern "system" fn full_search_window_proc(
                 match *result {
                     Ok(collections) => {
                         state.collections = collections;
-                        unsafe { show_full_search_buffer_collection_menu(state) };
+                        let smoke_path = std::env::var_os(SMOKE_ENV).map(PathBuf::from);
+                        if let Some(path) = smoke_path.as_deref() {
+                            smoke_merge(
+                                path,
+                                "collections_loaded",
+                                serde_json::Value::from(state.collections.len()),
+                            );
+                        }
+                        if smoke_path.is_some() {
+                            if let Some(collection) = state.collections.first().cloned() {
+                                unsafe {
+                                    request_full_search_buffer_add_to_collection(
+                                        state,
+                                        collection.id,
+                                    )
+                                };
+                                set_full_search_status(state, "正在加入收藏…");
+                            } else {
+                                set_full_search_status(state, "没有可用收藏");
+                            }
+                        } else {
+                            unsafe { show_full_search_buffer_collection_menu(state) };
+                        }
                     }
                     Err(error) => set_full_search_status(state, &format!("读取收藏失败：{error}")),
                 }
@@ -8118,11 +8275,29 @@ unsafe extern "system" fn full_search_window_proc(
             if !payload.is_null() {
                 let result = unsafe { Box::from_raw(payload) };
                 match *result {
-                    Ok(message) => set_full_search_status(state, &message),
-                    Err(error) => set_full_search_status(state, &format!("加入收藏失败：{error}")),
+                    Ok(message) => {
+                        if let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) {
+                            smoke_merge(&path, "collection_add_ok", serde_json::Value::from(true));
+                        }
+                        set_full_search_status(state, &message);
+                    }
+                    Err(error) => {
+                        if let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) {
+                            smoke_merge(
+                                &path,
+                                "collection_add_error",
+                                serde_json::Value::from(error.clone()),
+                            );
+                        }
+                        set_full_search_status(state, &format!("加入收藏失败：{error}"));
+                    }
                 }
                 unsafe { update_full_search_buffer_button(state) };
             }
+            0
+        }
+        APP_SMOKE_BUFFER => {
+            unsafe { run_full_search_buffer_smoke_step(state, wparam) };
             0
         }
         APP_ACTION_PANEL_STATUS => {
@@ -8220,11 +8395,13 @@ unsafe fn layout_full_search_state(state: &mut FullSearchState) {
         bottom: 0,
     };
     GetClientRect(state.hwnd, &mut client);
+    let filter_top = margin + edit_height + gap;
+    let secondary_top = filter_top + toolbar_height + gap;
     SetWindowPos(
         state.kind_combo,
         std::ptr::null_mut(),
         margin,
-        margin,
+        filter_top,
         scaled(180, dpi),
         toolbar_height,
         SWP_NOZORDER | SWP_NOACTIVATE,
@@ -8233,7 +8410,7 @@ unsafe fn layout_full_search_state(state: &mut FullSearchState) {
         state.sort_combo,
         std::ptr::null_mut(),
         client.right - margin - scaled(160, dpi),
-        margin,
+        filter_top,
         scaled(160, dpi),
         toolbar_height,
         SWP_NOZORDER | SWP_NOACTIVATE,
@@ -8242,7 +8419,7 @@ unsafe fn layout_full_search_state(state: &mut FullSearchState) {
         state.time_combo,
         std::ptr::null_mut(),
         client.right - margin - scaled(336, dpi),
-        margin,
+        filter_top,
         scaled(160, dpi),
         toolbar_height,
         SWP_NOZORDER | SWP_NOACTIVATE,
@@ -8251,7 +8428,7 @@ unsafe fn layout_full_search_state(state: &mut FullSearchState) {
         state.source_combo,
         std::ptr::null_mut(),
         client.right - margin - scaled(686, dpi),
-        margin,
+        filter_top,
         scaled(160, dpi),
         toolbar_height,
         SWP_NOZORDER | SWP_NOACTIVATE,
@@ -8260,7 +8437,7 @@ unsafe fn layout_full_search_state(state: &mut FullSearchState) {
         state.view_combo,
         std::ptr::null_mut(),
         client.right - margin - scaled(808, dpi),
-        margin,
+        filter_top,
         scaled(110, dpi),
         toolbar_height,
         SWP_NOZORDER | SWP_NOACTIVATE,
@@ -8269,7 +8446,7 @@ unsafe fn layout_full_search_state(state: &mut FullSearchState) {
         state.tab,
         std::ptr::null_mut(),
         margin + scaled(296, dpi) + gap,
-        margin,
+        filter_top,
         client.right - scaled(818, dpi),
         toolbar_height,
         SWP_NOZORDER | SWP_NOACTIVATE,
@@ -8278,7 +8455,7 @@ unsafe fn layout_full_search_state(state: &mut FullSearchState) {
         state.pin_button,
         std::ptr::null_mut(),
         margin + scaled(232, dpi),
-        margin,
+        filter_top,
         scaled(56, dpi),
         toolbar_height,
         SWP_NOZORDER | SWP_NOACTIVATE,
@@ -8287,7 +8464,7 @@ unsafe fn layout_full_search_state(state: &mut FullSearchState) {
         state.extension_label,
         std::ptr::null_mut(),
         margin,
-        margin + toolbar_height + gap,
+        secondary_top,
         scaled(58, dpi),
         edit_height,
         SWP_NOZORDER | SWP_NOACTIVATE,
@@ -8296,7 +8473,7 @@ unsafe fn layout_full_search_state(state: &mut FullSearchState) {
         state.extension_edit,
         std::ptr::null_mut(),
         margin + scaled(68, dpi),
-        margin + toolbar_height + gap,
+        secondary_top,
         scaled(180, dpi),
         edit_height,
         SWP_NOZORDER | SWP_NOACTIVATE,
@@ -8305,7 +8482,7 @@ unsafe fn layout_full_search_state(state: &mut FullSearchState) {
         state.relation_label,
         std::ptr::null_mut(),
         margin + scaled(268, dpi),
-        margin + toolbar_height + gap,
+        secondary_top,
         scaled(34, dpi),
         edit_height,
         SWP_NOZORDER | SWP_NOACTIVATE,
@@ -8314,7 +8491,7 @@ unsafe fn layout_full_search_state(state: &mut FullSearchState) {
         state.relation_combo,
         std::ptr::null_mut(),
         margin + scaled(310, dpi),
-        margin + toolbar_height + gap,
+        secondary_top,
         scaled(160, dpi),
         edit_height,
         SWP_NOZORDER | SWP_NOACTIVATE,
@@ -8323,7 +8500,7 @@ unsafe fn layout_full_search_state(state: &mut FullSearchState) {
         state.content_source_label,
         std::ptr::null_mut(),
         margin + scaled(486, dpi),
-        margin + toolbar_height + gap,
+        secondary_top,
         scaled(76, dpi),
         edit_height,
         SWP_NOZORDER | SWP_NOACTIVATE,
@@ -8332,12 +8509,12 @@ unsafe fn layout_full_search_state(state: &mut FullSearchState) {
         state.content_source_combo,
         std::ptr::null_mut(),
         margin + scaled(570, dpi),
-        margin + toolbar_height + gap,
+        secondary_top,
         scaled(160, dpi),
         edit_height,
         SWP_NOZORDER | SWP_NOACTIVATE,
     );
-    let custom_top = margin + (toolbar_height + gap) * 2;
+    let custom_top = secondary_top + edit_height + gap;
     let custom_visible = state.time_filter == FullSearchTimeRange::Custom;
     let custom_height = if custom_visible { edit_height } else { 0 };
     SetWindowPos(
@@ -8387,9 +8564,9 @@ unsafe fn layout_full_search_state(state: &mut FullSearchState) {
     SetWindowPos(
         state.edit,
         std::ptr::null_mut(),
-        margin + scaled(746, dpi),
-        margin + toolbar_height + gap,
-        client.right - margin * 2 - scaled(746, dpi),
+        margin,
+        margin,
+        client.right - margin * 2,
         edit_height,
         SWP_NOZORDER | SWP_NOACTIVATE,
     );
@@ -8397,7 +8574,7 @@ unsafe fn layout_full_search_state(state: &mut FullSearchState) {
         state.list,
         std::ptr::null_mut(),
         margin,
-        margin + toolbar_height + gap + edit_height + custom_height + gap,
+        custom_top + custom_height + gap,
         client.right - margin * 2,
         client.bottom
             - margin * 3
@@ -8412,7 +8589,7 @@ unsafe fn layout_full_search_state(state: &mut FullSearchState) {
         state.details_list,
         std::ptr::null_mut(),
         margin,
-        margin + toolbar_height + gap + edit_height + custom_height + gap,
+        custom_top + custom_height + gap,
         client.right - margin * 2,
         client.bottom
             - margin * 3
@@ -8427,7 +8604,7 @@ unsafe fn layout_full_search_state(state: &mut FullSearchState) {
         state.gallery_list,
         std::ptr::null_mut(),
         margin,
-        margin + toolbar_height + gap + edit_height + custom_height + gap,
+        custom_top + custom_height + gap,
         client.right - margin * 2,
         client.bottom
             - margin * 3
@@ -8442,7 +8619,7 @@ unsafe fn layout_full_search_state(state: &mut FullSearchState) {
         state.timeline_list,
         std::ptr::null_mut(),
         margin,
-        margin + toolbar_height + gap + edit_height + custom_height + gap,
+        custom_top + custom_height + gap,
         client.right - margin * 2,
         client.bottom
             - margin * 3
@@ -9756,6 +9933,23 @@ fn handle_full_search_outcome(state: &mut FullSearchState, outcome: SearchOutcom
             }
             let status = full_search_status_text(state.hits.len(), terminal);
             set_full_search_status(state, &status);
+            if let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) {
+                smoke_merge(
+                    &path,
+                    "full_search_hit_count",
+                    serde_json::Value::from(state.hits.len()),
+                );
+                smoke_merge(
+                    &path,
+                    "full_search_hit_name",
+                    serde_json::Value::from(state.hits.first().map(|hit| hit.name.as_str())),
+                );
+                smoke_merge(
+                    &path,
+                    "full_search_hit_path",
+                    serde_json::Value::from(state.hits.first().map(|hit| hit.path.as_str())),
+                );
+            }
             if terminal {
                 commit_full_search_history(state);
                 unsafe { update_full_search_history_buttons(state) };
@@ -14688,6 +14882,17 @@ unsafe extern "system" fn main_window_proc(
             unsafe { PostMessageW(hwnd, Win::WM_CLOSE, 0, 0) };
             0
         }
+        APP_SMOKE_BUFFER => {
+            if wparam == 0 {
+                unsafe { show_full_search(state) };
+                if !state.full_search.is_null() {
+                    unsafe { PostMessageW(state.full_search, APP_SMOKE_BUFFER, 1, 0) };
+                }
+            } else if !state.full_search.is_null() {
+                unsafe { PostMessageW(state.full_search, APP_SMOKE_BUFFER, wparam, 0) };
+            }
+            0
+        }
         APP_SMOKE_HOTKEY => {
             unsafe { Win::SendMessageW(hwnd, Win::WM_HOTKEY, HOTKEY_ID as usize, 0) };
             0
@@ -16355,6 +16560,20 @@ fn aux_anchor(main_rect: RECT, work_rect: RECT, width: i32, height: i32, gap: i3
     (left, top)
 }
 
+fn centered_origin(work_rect: RECT, width: i32, height: i32) -> (i32, i32) {
+    let work_width = i64::from(work_rect.right) - i64::from(work_rect.left);
+    let work_height = i64::from(work_rect.bottom) - i64::from(work_rect.top);
+    let left = i64::from(work_rect.left) + ((work_width - i64::from(width)) / 2).max(0);
+    let top = i64::from(work_rect.top) + ((work_height - i64::from(height)) / 2).max(0);
+    let left = left
+        .clamp(i64::from(work_rect.left), i64::from(work_rect.right))
+        .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    let top = top
+        .clamp(i64::from(work_rect.top), i64::from(work_rect.bottom))
+        .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    (left, top)
+}
+
 fn toggle_main_window(state: &mut AppState) {
     if unsafe { IsWindowVisible(state.hwnd) } != 0 {
         hide_launcher(state);
@@ -16426,11 +16645,27 @@ fn position_main(state: &mut AppState) {
     if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
         return;
     }
-    let width = state.metrics.window_width;
-    let height = state.metrics.box_height;
-    let left = info.rcWork.left + (info.rcWork.right - info.rcWork.left - width) / 2;
-    let top = info.rcWork.top + (info.rcWork.bottom - info.rcWork.top) / 4;
+    let anchor_x = info.rcWork.left + (info.rcWork.right - info.rcWork.left) / 2;
+    let anchor_y = info.rcWork.top + (info.rcWork.bottom - info.rcWork.top) / 2;
     unsafe {
+        SetWindowPos(
+            state.hwnd,
+            std::ptr::null_mut(),
+            anchor_x,
+            anchor_y,
+            state.metrics.window_width,
+            state.metrics.box_height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        let dpi = GetDpiForWindow(state.hwnd) as i32;
+        apply_window_metrics(state.hwnd, std::ptr::from_mut(state).cast(), dpi, false);
+    }
+    let width = state.metrics.window_width;
+    let height = desired_height(state);
+    let (left, top) = centered_origin(info.rcWork, width, height);
+    state.height_animation = None;
+    unsafe {
+        KillTimer(state.hwnd, ANIMATION_TIMER);
         SetWindowPos(
             state.hwnd,
             std::ptr::null_mut(),
@@ -16438,10 +16673,11 @@ fn position_main(state: &mut AppState) {
             top,
             width,
             height,
-            SWP_NOZORDER,
+            SWP_NOZORDER | SWP_NOACTIVATE,
         );
-        let dpi = GetDpiForWindow(state.hwnd) as i32;
-        apply_window_metrics(state.hwnd, std::ptr::from_mut(state).cast(), dpi, false);
+        apply_rounded_corners(state.hwnd, width, height, state.dpi);
+        resize_child_controls(state);
+        InvalidateRect(state.hwnd, std::ptr::null(), 0);
     }
 }
 
@@ -19634,6 +19870,28 @@ mod tests {
     }
 
     #[test]
+    fn centered_origin_centers_inside_negative_coordinate_work_area() {
+        let work = RECT {
+            left: -2_000,
+            top: -1_000,
+            right: -1_000,
+            bottom: 0,
+        };
+        assert_eq!(centered_origin(work, 500, 100), (-1_750, -550));
+    }
+
+    #[test]
+    fn centered_origin_clamps_when_window_exceeds_work_area() {
+        let work = RECT {
+            left: 100,
+            top: 50,
+            right: 500,
+            bottom: 300,
+        };
+        assert_eq!(centered_origin(work, 800, 500), (100, 50));
+    }
+
+    #[test]
     fn aux_selection_toggles_one_active_panel() {
         assert_eq!(
             next_aux_kind(None, AuxKind::Filters),
@@ -21770,6 +22028,24 @@ mod tests {
             }),
             Err("File Buffer 已满，最多保留 8 项")
         );
+    }
+
+    #[test]
+    fn file_buffer_persists_backend_identity_fields() {
+        let run_id = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let directory =
+            PathBuf::from("_tmp/tests/ps-gui-native").join(format!("file-buffer-real-{run_id}"));
+        std::fs::create_dir_all(&directory).unwrap_or(());
+        let path = directory.join("file-buffer.toml");
+        let mut hit = search_test_hit(u64::MAX, "real.txt");
+        hit.group_token = Some([7; 32]);
+        hit.indexed_size = Some(128);
+        hit.indexed_mtime_ms = Some(1_700_000_000_000);
+        assert_eq!(save_file_buffer(&path, &[hit.clone()]), Ok(()));
+        assert_eq!(load_file_buffer(&path), vec![hit]);
     }
 
     #[test]
