@@ -2105,6 +2105,7 @@ struct AppState {
     preview_tx: SyncSender<WorkerJob>,
     state: SearchState,
     extra_filters: Vec<SearchFilter>,
+    time_preset: Option<FullSearchTimeRange>,
     selected_root: Option<i64>,
     source_root_ids: Vec<i64>,
     source_roots: Vec<(i64, String)>,
@@ -3975,6 +3976,7 @@ unsafe fn create_main_window(
             ..SearchState::default()
         },
         extra_filters: Vec::new(),
+        time_preset: None,
         selected_root: None,
         source_root_ids: Vec::new(),
         source_roots: Vec::new(),
@@ -8003,6 +8005,34 @@ fn civil_date_at_midnight(date: CivilDate) -> Option<i64> {
     civil_date_to_epoch_days(date).and_then(|days| days.checked_mul(86_400_000))
 }
 
+fn time_range_bounds(
+    filter: FullSearchTimeRange,
+    today: CivilDate,
+    now_ms: i64,
+) -> Option<(i64, i64)> {
+    let start_date = match filter {
+        FullSearchTimeRange::All => return Some((0, 0)),
+        FullSearchTimeRange::Custom => return None,
+        FullSearchTimeRange::Today => today,
+        FullSearchTimeRange::ThisWeek => {
+            let days = civil_date_to_epoch_days(today)?;
+            let weekday = (days + 3).rem_euclid(7);
+            epoch_days_to_civil_date(days.checked_sub(weekday)?)?
+        }
+        FullSearchTimeRange::ThisMonth => CivilDate {
+            year: today.year,
+            month: today.month,
+            day: 1,
+        },
+        FullSearchTimeRange::ThisYear => CivilDate {
+            year: today.year,
+            month: 1,
+            day: 1,
+        },
+    };
+    Some((civil_date_at_midnight(start_date)?, now_ms))
+}
+
 fn full_search_time_bounds(
     filter: FullSearchTimeRange,
     custom_start: CivilDate,
@@ -8027,29 +8057,7 @@ fn full_search_time_bounds(
         month: u32::from(now.wMonth),
         day: u32::from(now.wDay),
     };
-    let start_date = match filter {
-        FullSearchTimeRange::Today => today,
-        FullSearchTimeRange::ThisWeek => {
-            let days = civil_date_to_epoch_days(today)?;
-            let weekday = (days + 3).rem_euclid(7);
-            let days_since_monday = (weekday + 6) % 7;
-            let start_days = days.checked_sub(days_since_monday)?;
-            epoch_days_to_civil_date(start_days)?
-        }
-        FullSearchTimeRange::ThisMonth => CivilDate {
-            year: today.year,
-            month: today.month,
-            day: 1,
-        },
-        FullSearchTimeRange::ThisYear => CivilDate {
-            year: today.year,
-            month: 1,
-            day: 1,
-        },
-        FullSearchTimeRange::All | FullSearchTimeRange::Custom => return Some((0, 0)),
-    };
-    let start = civil_date_at_midnight(start_date)?;
-    Some((start, end))
+    time_range_bounds(filter, today, end)
 }
 
 fn full_search_extension_filters(raw: &str) -> Vec<SearchFilter> {
@@ -16298,6 +16306,11 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
             }
         }
         UiEvent::Aux(outcome) => {
+            let outcome = if matches!(outcome, AuxOutcome::Filters(_)) {
+                AuxOutcome::Filters(filter_panel_rows(&state.extra_filters, state.time_preset))
+            } else {
+                outcome
+            };
             if let AuxOutcome::Sources(items) = &outcome {
                 state.source_root_ids = items.iter().map(|(id, _, _)| *id).collect();
                 let source_roots = items
@@ -16460,6 +16473,24 @@ fn submit_search(state: &mut AppState) {
         filters.push(SearchFilter::RootId(root as u64));
     }
     filters.extend(state.extra_filters.iter().cloned());
+    if let Some(preset) = state.time_preset
+        && let Some((start, end)) = full_search_time_bounds(
+            preset,
+            CivilDate {
+                year: 1970,
+                month: 1,
+                day: 1,
+            },
+            CivilDate {
+                year: 1970,
+                month: 1,
+                day: 1,
+            },
+        )
+    {
+        filters.push(SearchFilter::MTimeStart(start));
+        filters.push(SearchFilter::MTimeEnd(end));
+    }
     let chip_filters = filter_chip_filters(&state.state.query);
     if filters.len() + chip_filters.len() > MAX_SEARCH_FILTERS {
         state.state.status = "筛选条件过多，请减少后重试".to_owned();
@@ -16757,10 +16788,101 @@ fn next_aux_kind(active: Option<AuxKind>, requested: AuxKind) -> Option<AuxKind>
     }
 }
 
+const FILTER_PANEL_RELATION_LABELS: [&str; 6] = [
+    "重复文件",
+    "有笔记",
+    "在任意收藏中",
+    "有 OCR",
+    "有 ASR",
+    "有图像语义",
+];
+const FILTER_PANEL_TIME_LABELS: [&str; 4] = ["今天", "本周", "本月", "今年"];
+const FILTER_PANEL_RELATION_MAX: usize = 8;
+
+fn filter_panel_relation(item: usize) -> Option<SearchFilter> {
+    match item {
+        0 => Some(SearchFilter::HasDuplicates),
+        1 => Some(SearchFilter::HasNotes),
+        2 => Some(SearchFilter::InAnyCollection),
+        3 => Some(SearchFilter::HasOcr),
+        4 => Some(SearchFilter::HasAsr),
+        5 => Some(SearchFilter::HasImageSemantic),
+        _ => None,
+    }
+}
+
+fn filter_panel_time_preset(item: usize) -> Option<FullSearchTimeRange> {
+    match item {
+        6 => Some(FullSearchTimeRange::Today),
+        7 => Some(FullSearchTimeRange::ThisWeek),
+        8 => Some(FullSearchTimeRange::ThisMonth),
+        9 => Some(FullSearchTimeRange::ThisYear),
+        _ => None,
+    }
+}
+
+fn next_filter_time_preset(
+    current: Option<FullSearchTimeRange>,
+    selected: FullSearchTimeRange,
+) -> Option<FullSearchTimeRange> {
+    if current == Some(selected) {
+        None
+    } else {
+        Some(selected)
+    }
+}
+
+fn filter_panel_rows(
+    extra_filters: &[SearchFilter],
+    time_preset: Option<FullSearchTimeRange>,
+) -> Vec<String> {
+    let mut rows =
+        Vec::with_capacity(FILTER_PANEL_RELATION_LABELS.len() + FILTER_PANEL_TIME_LABELS.len());
+    for (item, label) in FILTER_PANEL_RELATION_LABELS.iter().enumerate() {
+        let active =
+            filter_panel_relation(item).is_some_and(|filter| extra_filters.contains(&filter));
+        rows.push(if active {
+            format!("✓ {label}")
+        } else {
+            (*label).to_owned()
+        });
+    }
+    for (item, label) in FILTER_PANEL_TIME_LABELS.iter().enumerate() {
+        let active =
+            filter_panel_time_preset(item + FILTER_PANEL_RELATION_LABELS.len()) == time_preset;
+        rows.push(if active {
+            format!("✓ {label}")
+        } else {
+            (*label).to_owned()
+        });
+    }
+    rows
+}
+
+fn refresh_filters_aux(state: &AppState) {
+    if state.active_aux != Some(AuxKind::Filters) {
+        return;
+    }
+    let index = aux_index(AuxKind::Filters);
+    if !state.aux[index].is_null() {
+        unsafe {
+            post_boxed_message(
+                state.aux[index],
+                APP_AUX_DATA,
+                0,
+                Box::new(AuxOutcome::Filters(filter_panel_rows(
+                    &state.extra_filters,
+                    state.time_preset,
+                ))),
+            );
+        }
+    }
+}
+
 fn toggle_aux_filter(state: &mut AppState, kind: usize, item: usize) {
     match aux_kind(kind) {
         AuxKind::Filters => {
-            let filters = [
+            const RELATION_FILTERS: [SearchFilter; 6] = [
                 SearchFilter::HasDuplicates,
                 SearchFilter::HasNotes,
                 SearchFilter::InAnyCollection,
@@ -16768,15 +16890,18 @@ fn toggle_aux_filter(state: &mut AppState, kind: usize, item: usize) {
                 SearchFilter::HasAsr,
                 SearchFilter::HasImageSemantic,
             ];
-            if let Some(filter) = filters.get(item) {
-                let filter = filter.clone();
-                if state.extra_filters.contains(&filter) {
-                    state.extra_filters.retain(|existing| existing != &filter);
-                } else if state.extra_filters.len() < 8 {
-                    state.extra_filters.push(filter);
+            if let Some(filter) = RELATION_FILTERS.get(item) {
+                if state.extra_filters.contains(filter) {
+                    state.extra_filters.retain(|existing| existing != filter);
+                } else if state.extra_filters.len() < FILTER_PANEL_RELATION_MAX {
+                    state.extra_filters.push(filter.clone());
                 }
                 submit_search(state);
+            } else if let Some(preset) = filter_panel_time_preset(item) {
+                state.time_preset = next_filter_time_preset(state.time_preset, preset);
+                submit_search(state);
             }
+            refresh_filters_aux(state);
         }
         AuxKind::Sources => {
             state.selected_root = if item == 0 {
@@ -18799,14 +18924,12 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
             }
             WorkerJob::Aux(kind) => {
                 let outcome = if kind == AuxKind::Filters {
-                    AuxOutcome::Filters(vec![
-                        "重复文件".to_owned(),
-                        "有笔记".to_owned(),
-                        "在任意收藏中".to_owned(),
-                        "有 OCR".to_owned(),
-                        "有 ASR".to_owned(),
-                        "有图像语义".to_owned(),
-                    ])
+                    AuxOutcome::Filters(
+                        FILTER_PANEL_RELATION_LABELS
+                            .iter()
+                            .map(|label| (*label).to_owned())
+                            .collect(),
+                    )
                 } else {
                     if connection.is_none() {
                         connection = ps_ipc::Connection::connect(&endpoint).ok();
@@ -20791,6 +20914,7 @@ mod tests {
                 preview_tx,
                 state: SearchState::default(),
                 extra_filters: Vec::new(),
+                time_preset: None,
                 selected_root: None,
                 source_root_ids: Vec::new(),
                 source_roots: Vec::new(),
@@ -21398,6 +21522,115 @@ mod tests {
             let (start, end) = full_search_time_bounds(filter, test_date(), test_date()).unwrap();
             assert!(start <= end);
         }
+    }
+
+    #[test]
+    fn filter_panel_time_items_map_to_exclusive_presets() {
+        for item in 0..5 {
+            assert_eq!(filter_panel_time_preset(item), None);
+        }
+        assert_eq!(
+            filter_panel_time_preset(6),
+            Some(FullSearchTimeRange::Today)
+        );
+        assert_eq!(
+            filter_panel_time_preset(7),
+            Some(FullSearchTimeRange::ThisWeek)
+        );
+        assert_eq!(
+            filter_panel_time_preset(8),
+            Some(FullSearchTimeRange::ThisMonth)
+        );
+        assert_eq!(
+            filter_panel_time_preset(9),
+            Some(FullSearchTimeRange::ThisYear)
+        );
+        assert_eq!(filter_panel_time_preset(10), None);
+        assert_eq!(
+            next_filter_time_preset(None, FullSearchTimeRange::Today),
+            Some(FullSearchTimeRange::Today)
+        );
+        assert_eq!(
+            next_filter_time_preset(Some(FullSearchTimeRange::Today), FullSearchTimeRange::Today),
+            None
+        );
+        assert_eq!(
+            next_filter_time_preset(
+                Some(FullSearchTimeRange::Today),
+                FullSearchTimeRange::ThisWeek
+            ),
+            Some(FullSearchTimeRange::ThisWeek)
+        );
+    }
+
+    #[test]
+    fn time_range_bounds_uses_monday_month_and_year_starts() {
+        let today = CivilDate {
+            year: 2026,
+            month: 10,
+            day: 7,
+        };
+        let now_ms = 1_791_417_600_000;
+        assert_eq!(
+            time_range_bounds(FullSearchTimeRange::Custom, today, now_ms),
+            None
+        );
+        assert_eq!(
+            time_range_bounds(FullSearchTimeRange::Today, today, now_ms),
+            Some((civil_date_at_midnight(today).expect("today epoch"), now_ms))
+        );
+        assert_eq!(
+            time_range_bounds(FullSearchTimeRange::ThisWeek, today, now_ms),
+            Some((
+                civil_date_at_midnight(CivilDate {
+                    year: 2026,
+                    month: 10,
+                    day: 5,
+                })
+                .expect("week epoch"),
+                now_ms
+            ))
+        );
+        assert_eq!(
+            time_range_bounds(FullSearchTimeRange::ThisMonth, today, now_ms),
+            Some((
+                civil_date_at_midnight(CivilDate {
+                    year: 2026,
+                    month: 10,
+                    day: 1,
+                })
+                .expect("month epoch"),
+                now_ms
+            ))
+        );
+        assert_eq!(
+            time_range_bounds(FullSearchTimeRange::ThisYear, today, now_ms),
+            Some((
+                civil_date_at_midnight(CivilDate {
+                    year: 2026,
+                    month: 1,
+                    day: 1,
+                })
+                .expect("year epoch"),
+                now_ms
+            ))
+        );
+    }
+
+    #[test]
+    fn filter_panel_rows_mark_active_relations_and_time() {
+        let rows = filter_panel_rows(
+            &[SearchFilter::HasNotes, SearchFilter::HasOcr],
+            Some(FullSearchTimeRange::ThisWeek),
+        );
+        assert_eq!(rows.len(), 10);
+        assert_eq!(rows[0], "重复文件");
+        assert_eq!(rows[1], "✓ 有笔记");
+        assert_eq!(rows[3], "✓ 有 OCR");
+        assert_eq!(rows[6], "今天");
+        assert_eq!(rows[7], "✓ 本周");
+        assert_eq!(rows[8], "本月");
+        assert_eq!(rows[9], "今年");
     }
 
     #[test]
