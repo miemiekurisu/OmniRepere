@@ -91,7 +91,7 @@ use windows_sys::Win32::UI::HiDpi::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetKeyState, RegisterHotKey, ReleaseCapture, SetFocus, TME_LEAVE,
     TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F2,
-    VK_K, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
+    VK_K, VK_LEFT, VK_MENU, VK_P, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{
     BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, FOLDERID_Desktop, FOLDERID_Documents,
@@ -1002,12 +1002,20 @@ fn full_search_buffer_label(count: usize) -> String {
     format!("Buffer · {count}")
 }
 
-fn full_search_status_with_buffer(buffer_count: usize, status: &str) -> String {
-    if buffer_count == 0 {
-        status.to_owned()
-    } else {
-        format!("{} · {}", full_search_buffer_label(buffer_count), status)
+fn full_search_status_with_buffer(
+    buffer_count: usize,
+    status: &str,
+    path_prefix: Option<&str>,
+) -> String {
+    let mut parts = Vec::new();
+    if buffer_count > 0 {
+        parts.push(full_search_buffer_label(buffer_count));
     }
+    parts.push(status.to_owned());
+    if let Some(path_prefix) = path_prefix {
+        parts.push(format!("路径筛选: {path_prefix}（Ctrl+P 清除）"));
+    }
+    parts.join(" · ")
 }
 
 unsafe fn update_full_search_buffer_button(state: &mut FullSearchState) {
@@ -6824,6 +6832,10 @@ unsafe extern "system" fn full_search_edit_window_proc(
                 PostMessageW(parent, Win::WM_COMMAND, make_wparam(0, 11), 0);
                 return 0;
             }
+            VK_P if (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 => {
+                PostMessageW(parent, Win::WM_COMMAND, make_wparam(0, 17), 0);
+                return 0;
+            }
             VK_LEFT if (GetKeyState(VK_MENU as i32) as u16 & 0x8000) != 0 => {
                 PostMessageW(parent, Win::WM_COMMAND, make_wparam(0, 12), 0);
                 return 0;
@@ -7587,6 +7599,15 @@ fn handle_full_search_command(
                     set_full_search_status(state, &format!("已更新 File Buffer：{count} 项"))
                 }
                 Err(message) => set_full_search_status(state, message),
+            }
+            0
+        }
+        17 => {
+            if state.path_prefix_filter.is_some() {
+                state.path_prefix_filter = None;
+                submit_full_search(state);
+            } else {
+                set_full_search_status(state, "没有路径筛选");
             }
             0
         }
@@ -8532,7 +8553,11 @@ fn clear_full_search_results(state: &mut FullSearchState) {
 
 fn set_full_search_status(state: &mut FullSearchState, text: &str) {
     state.status_text = text.to_owned();
-    let status = full_search_status_with_buffer(state.buffer.len(), text);
+    let status = full_search_status_with_buffer(
+        state.buffer.len(),
+        text,
+        state.path_prefix_filter.as_deref(),
+    );
     let text = wide_utf16(&status);
     unsafe { Win::SetWindowTextW(state.status, text.as_ptr()) };
     unsafe { update_full_search_buffer_button(state) };
@@ -19042,12 +19067,16 @@ mod tests {
     fn full_search_buffer_status_and_label_are_correct() {
         assert_eq!(full_search_buffer_label(0), "Buffer · 0");
         assert_eq!(
-            full_search_status_with_buffer(0, "没有匹配结果"),
+            full_search_status_with_buffer(0, "没有匹配结果", None),
             "没有匹配结果"
         );
         assert_eq!(
-            full_search_status_with_buffer(3, "共 20 条结果"),
+            full_search_status_with_buffer(3, "共 20 条结果", None),
             "Buffer · 3 · 共 20 条结果"
+        );
+        assert_eq!(
+            full_search_status_with_buffer(0, "共 4 条结果", Some("W:/downloads")),
+            "共 4 条结果 · 路径筛选: W:/downloads（Ctrl+P 清除）"
         );
     }
 
