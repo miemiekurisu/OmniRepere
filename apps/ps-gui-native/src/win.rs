@@ -1271,6 +1271,17 @@ impl Fonts {
         DeleteObject(self.body);
         DeleteObject(self.small);
     }
+
+    unsafe fn delete_mut(&mut self) {
+        DeleteObject(self.title);
+        DeleteObject(self.input);
+        DeleteObject(self.body);
+        DeleteObject(self.small);
+        self.title = std::ptr::null_mut();
+        self.input = std::ptr::null_mut();
+        self.body = std::ptr::null_mut();
+        self.small = std::ptr::null_mut();
+    }
 }
 
 #[derive(Debug, Default)]
@@ -3214,7 +3225,9 @@ unsafe fn create_main_window(
         state_ptr.cast(),
     );
     if hwnd.is_null() {
-        drop(Box::from_raw(state_ptr));
+        let mut state = Box::from_raw(state_ptr);
+        state.fonts.delete_mut();
+        DeleteObject(state.field_brush);
         return std::ptr::null_mut();
     }
     (*state_ptr).hwnd = hwnd;
@@ -3234,7 +3247,9 @@ unsafe fn create_main_window(
         std::ptr::null(),
     );
     if edit.is_null() {
-        drop(Box::from_raw(state_ptr));
+        let mut state = Box::from_raw(state_ptr);
+        state.fonts.delete_mut();
+        DeleteObject(state.field_brush);
         return std::ptr::null_mut();
     }
     (*state_ptr).edit = edit;
@@ -3332,6 +3347,10 @@ unsafe fn create_full_search_window(
         return std::ptr::null_mut();
     }
     let font = create_font(dpi, FONT_BODY_DP, false);
+    if font.is_null() {
+        unsafe { DestroyWindow(hwnd) };
+        return std::ptr::null_mut();
+    }
     let edit_class = wide_utf16("EDIT");
     let edit = CreateWindowExW(
         Win::WS_EX_CLIENTEDGE,
@@ -10315,6 +10334,14 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
         EnableWindow(schedule_add, 0);
         EnableWindow(schedule_delete, 0);
     }
+    let white_brush = CreateSolidBrush(0x00FFFFFF);
+    if white_brush.is_null() {
+        unsafe {
+            DeleteObject(font);
+            DestroyWindow(hwnd);
+        }
+        return std::ptr::null_mut();
+    }
     let state = Box::new(AuxState {
         kind,
         main,
@@ -10345,7 +10372,7 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
         smart_collections: Vec::new(),
         selected_smart: None,
         font,
-        white_brush: CreateSolidBrush(0x00FFFFFF),
+        white_brush,
     });
     let state_ptr = Box::into_raw(state);
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
@@ -14225,28 +14252,28 @@ unsafe extern "system" fn main_window_proc(
                 smoke_write(path.as_path(), 8, [("exit_requested", true)]);
             }
             unsafe {
-                PostQuitMessage(0);
                 remove_tray_icon(hwnd);
                 UnregisterHotKey(hwnd, HOTKEY_ID);
-                state.fonts.delete();
-                DeleteObject(state.field_brush);
                 if !state.quicklook.is_null() {
-                    PostMessageW(state.quicklook, Win::WM_CLOSE, 0, 0);
+                    DestroyWindow(state.quicklook);
                 }
                 for aux_window in state.aux {
                     if !aux_window.is_null() {
-                        PostMessageW(aux_window, Win::WM_CLOSE, 0, 0);
+                        DestroyWindow(aux_window);
                     }
                 }
                 if !state.settings.is_null() {
-                    PostMessageW(state.settings, Win::WM_CLOSE, 0, 0);
+                    DestroyWindow(state.settings);
                 }
                 if !state.welcome.is_null() {
-                    PostMessageW(state.welcome, Win::WM_CLOSE, 0, 0);
+                    DestroyWindow(state.welcome);
                 }
                 if !state.full_search.is_null() {
-                    PostMessageW(state.full_search, Win::WM_CLOSE, 0, 0);
+                    DestroyWindow(state.full_search);
                 }
+                state.fonts.delete_mut();
+                DeleteObject(state.field_brush);
+                PostQuitMessage(0);
             }
             let _ = unsafe { Box::from_raw(state_ptr) };
             0
