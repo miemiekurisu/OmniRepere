@@ -310,6 +310,34 @@ pub(super) fn native_context_menu(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NativeContextMenuProbe {
+    item_count: usize,
+    default_verb: Option<String>,
+}
+
+#[cfg(test)]
+fn native_context_menu_probe(path: &Path) -> Result<NativeContextMenuProbe, String> {
+    if !path.exists() {
+        return Err(format!("文件不存在：{}", path.display()));
+    }
+    let _guard = win_context_menu::init_com().map_err(|error| error.to_string())?;
+    let items = win_context_menu::ShellItems::from_path(path).map_err(|error| error.to_string())?;
+    let menu = win_context_menu::ContextMenu::new(items).map_err(|error| error.to_string())?;
+    let entries = menu
+        .enumerate()
+        .map_err(|error| format!("枚举系统右键菜单失败：{error}"))?;
+    let default_verb = entries
+        .iter()
+        .find(|item| item.is_default && !item.is_disabled)
+        .and_then(|item| item.command_string.clone());
+    Ok(NativeContextMenuProbe {
+        item_count: entries.iter().filter(|item| !item.is_separator).count(),
+        default_verb,
+    })
+}
+
 pub(super) fn find_windows_terminal() -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
@@ -320,6 +348,38 @@ pub(super) fn find_windows_terminal() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn native_context_menu_probe_builds_real_shell_menu() {
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("manifest has repository root")
+            .to_path_buf();
+        let run_id = format!(
+            "{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock is after Unix epoch")
+                .as_nanos()
+        );
+        let directory = repo_root
+            .join("_tmp")
+            .join("tests")
+            .join("ps-gui-native")
+            .join("native-context-menu-probe")
+            .join(run_id);
+        std::fs::create_dir_all(&directory).expect("create repository test directory");
+        let path = directory.join("probe.txt");
+        std::fs::write(&path, b"probe").expect("create probe file");
+
+        let probe = native_context_menu_probe(&path).expect("probe native context menu");
+        assert!(probe.item_count > 0);
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
 
     #[test]
     fn terminal_custom_command_is_normalized_and_bounded() {
