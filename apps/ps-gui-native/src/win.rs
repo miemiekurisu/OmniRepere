@@ -10321,6 +10321,7 @@ unsafe fn create_welcome_window(module: HMODULE, main: HWND, tx: SyncSender<Work
     let dpi = unsafe { (GetDpiForWindow(hwnd) as i32).max(BASE_DPI) };
     let width = scaled(660, dpi);
     let height = scaled(580, dpi);
+    center_welcome_window(hwnd, main, width, height);
     unsafe {
         SetWindowPos(
             hwnd,
@@ -14759,6 +14760,15 @@ unsafe extern "system" fn main_window_proc(
             if let Some(path) = smoke_path.as_deref() {
                 let is_visible = IsWindowVisible(hwnd) != 0;
                 if is_visible {
+                    let mut cursor = POINT { x: 0, y: 0 };
+                    unsafe { Win::GetCursorPos(&mut cursor) };
+                    smoke_merge(
+                        path,
+                        "hotkey_window_diagnostics",
+                        smoke_window_diagnostics(hwnd, cursor),
+                    );
+                }
+                if is_visible {
                     smoke_write(
                         path,
                         5,
@@ -14865,15 +14875,23 @@ unsafe extern "system" fn main_window_proc(
         }
         APP_SMOKE_SEARCH => {
             let query = wide_utf16(SMOKE_BACKEND_QUERY);
+            position_main(state);
             unsafe { ShowWindow(state.hwnd, SW_SHOW) };
             unsafe { Win::SetWindowTextW(state.edit, query.as_ptr()) };
             state.state.query = SMOKE_BACKEND_QUERY.to_owned();
             submit_search(state);
             if let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) {
+                let mut cursor = POINT { x: 0, y: 0 };
+                unsafe { Win::GetCursorPos(&mut cursor) };
                 smoke_merge(
                     path.as_path(),
                     "search_requested",
                     serde_json::Value::from(true),
+                );
+                smoke_merge(
+                    path.as_path(),
+                    "search_window_diagnostics",
+                    smoke_window_diagnostics(state.hwnd, cursor),
                 );
             }
             0
@@ -16572,6 +16590,31 @@ fn centered_origin(work_rect: RECT, width: i32, height: i32) -> (i32, i32) {
         .clamp(i64::from(work_rect.top), i64::from(work_rect.bottom))
         .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
     (left, top)
+}
+
+fn center_welcome_window(hwnd: HWND, main: HWND, width: i32, height: i32) {
+    let monitor = unsafe { MonitorFromWindow(main, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: u32::try_from(std::mem::size_of::<MONITORINFO>()).unwrap_or(u32::MAX),
+        rcMonitor: RECT::default(),
+        rcWork: RECT::default(),
+        dwFlags: 0,
+    };
+    if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+        return;
+    }
+    let (left, top) = centered_origin(info.rcWork, width, height);
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            left,
+            top,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
 }
 
 fn toggle_main_window(state: &mut AppState) {

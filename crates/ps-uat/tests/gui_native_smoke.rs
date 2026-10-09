@@ -78,6 +78,44 @@ fn only_aux_visible(value: &serde_json::Value, visible: usize) -> bool {
     (0..5).all(|index| status(value, &format!("aux_{index}_visible")) == (index == visible))
 }
 
+fn assert_window_centered(value: &serde_json::Value, key: &str) {
+    let diagnostics = value
+        .get(key)
+        .and_then(serde_json::Value::as_object)
+        .expect("search window geometry diagnostics missing");
+    let rect = diagnostics
+        .get("window_rect")
+        .and_then(serde_json::Value::as_object)
+        .expect("window rect missing");
+    let work = diagnostics
+        .get("monitor_work_rect")
+        .and_then(serde_json::Value::as_object)
+        .expect("monitor work rect missing");
+    let rect_value = |rect: &serde_json::Map<String, serde_json::Value>, key: &str| {
+        rect.get(key)
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or_else(|| panic!("rect {key} missing"))
+    };
+    let window_left = rect_value(rect, "left");
+    let window_top = rect_value(rect, "top");
+    let window_width = rect_value(rect, "right") - window_left;
+    let window_height = rect_value(rect, "bottom") - window_top;
+    let work_left = rect_value(work, "left");
+    let work_top = rect_value(work, "top");
+    let work_width = rect_value(work, "right") - work_left;
+    let work_height = rect_value(work, "bottom") - work_top;
+    assert_eq!(
+        window_left,
+        work_left + (work_width - window_width) / 2,
+        "search window was not horizontally centered on cursor monitor"
+    );
+    assert_eq!(
+        window_top,
+        work_top + (work_height - window_height) / 2,
+        "search window was not vertically centered on cursor monitor"
+    );
+}
+
 fn find_window(title: &str) -> HWND {
     let encoded: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe { FindWindowW(std::ptr::null(), encoded.as_ptr()) }
@@ -250,6 +288,7 @@ fn native_process_smoke_passes_panels_hotkey_toggle_and_quit() {
         Some(8),
         "smoke phases incomplete; result={value}"
     );
+    assert_window_centered(&value, "hotkey_window_diagnostics");
     for (index, seen) in aux_seen.iter().enumerate() {
         assert!(seen, "aux panel {index} was not shown exclusively");
     }
