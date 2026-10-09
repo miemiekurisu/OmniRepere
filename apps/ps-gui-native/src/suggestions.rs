@@ -1,7 +1,3 @@
-// Staged for the next Quick Search integration pass; the engine is intentionally
-// UI-independent so its ranking, bounds, and Unicode spans can be locked first.
-#![allow(dead_code)]
-
 pub const MAX_QUERY_SUGGESTIONS: usize = 8;
 const MAX_SUGGESTION_TEXT_CHARS: usize = 256;
 const MAX_HISTORY_CANDIDATES: usize = 256;

@@ -3,6 +3,7 @@
 mod settings;
 mod shell;
 
+use crate::suggestions::{QuerySuggestion, query_suggestions};
 use settings::{
     AppearanceMode, DEFAULT_DUPLICATE_HOVER_MS, DUPLICATE_HOVER_OPTIONS_MS, DefaultOpenAction,
     DefaultSearchScope, GuiSettings, HotkeySpec, LauncherQueryBehavior, SettingsText,
@@ -97,7 +98,7 @@ use windows_sys::Win32::UI::HiDpi::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetKeyState, RegisterHotKey, ReleaseCapture, SetFocus, TME_LEAVE,
     TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F2,
-    VK_K, VK_LEFT, VK_MENU, VK_P, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
+    VK_K, VK_LEFT, VK_MENU, VK_P, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{
     BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, FOLDERID_Desktop, FOLDERID_Documents,
@@ -423,6 +424,7 @@ const COLOR_TEXT: COLORREF = 0x001F1F1F;
 const COLOR_MUTED: COLORREF = 0x00666666;
 const COLOR_ACCENT: COLORREF = 0x00D15C1E;
 const COLOR_TAB_ACTIVE: COLORREF = 0x00E7E7E7;
+const SUGGESTION_ROW_HEIGHT_DP: i32 = 34;
 
 #[derive(Clone, Copy)]
 struct UiTarget(HWND);
@@ -581,6 +583,7 @@ fn filter_chip_rects_for_chips(
     chips: &[FilterChip],
     metrics: Metrics,
     dpi: i32,
+    suggestion_band: i32,
 ) -> [Option<RECT>; FILTER_CHIP_MAX] {
     let mut rects = [None; FILTER_CHIP_MAX];
     for (index, slot) in rects.iter_mut().enumerate() {
@@ -594,8 +597,11 @@ fn filter_chip_rects_for_chips(
         let column = i32::try_from(column).unwrap_or(0);
         let row = i32::try_from(row).unwrap_or(0);
         let left = metrics.edge + column * (width + scaled(6, dpi));
-        let top =
-            metrics.edge + metrics.box_height + scaled(4, dpi) + row * (height + scaled(6, dpi));
+        let top = metrics.edge
+            + metrics.box_height
+            + suggestion_band
+            + scaled(4, dpi)
+            + row * (height + scaled(6, dpi));
         *slot = Some(RECT {
             left,
             top,
@@ -606,8 +612,13 @@ fn filter_chip_rects_for_chips(
     rects
 }
 
-fn filter_chip_rects(metrics: Metrics, dpi: i32, query: &str) -> [Option<RECT>; FILTER_CHIP_MAX] {
-    filter_chip_rects_for_chips(&parse_filter_chips(query), metrics, dpi)
+fn filter_chip_rects(
+    metrics: Metrics,
+    dpi: i32,
+    query: &str,
+    suggestion_band: i32,
+) -> [Option<RECT>; FILTER_CHIP_MAX] {
+    filter_chip_rects_for_chips(&parse_filter_chips(query), metrics, dpi, suggestion_band)
 }
 
 fn tabs_rect(metrics: Metrics, dpi: i32, chip_band: i32) -> RECT {
@@ -692,7 +703,8 @@ fn visible_row_extent(state: &AppState, visible_index: usize) -> i32 {
 }
 
 fn visible_row_top(state: &AppState, visible_index: usize) -> i32 {
-    let chip_band = filter_chip_band_height(&state.state.query, state.dpi);
+    let chip_band = filter_chip_band_height(&state.state.query, state.dpi)
+        + suggestions_band_height(state, state.dpi);
     let tabs_bottom = tabs_rect(state.metrics, state.dpi, chip_band).bottom;
     (0..visible_index)
         .map(|index| visible_row_extent(state, index))
@@ -725,7 +737,8 @@ fn aux_button_rects(state: &AppState, client: RECT) -> [RECT; 5] {
 }
 
 fn tab_at(state: &AppState, _client: RECT, point: POINT) -> Option<usize> {
-    let chip_band = filter_chip_band_height(&state.state.query, state.dpi);
+    let chip_band = filter_chip_band_height(&state.state.query, state.dpi)
+        + suggestions_band_height(state, state.dpi);
     tab_rects(state.metrics, state.dpi, chip_band)
         .iter()
         .position(|rect| {
@@ -736,8 +749,59 @@ fn tab_at(state: &AppState, _client: RECT, point: POINT) -> Option<usize> {
         })
 }
 
+fn suggestions_band_height(state: &AppState, dpi: i32) -> i32 {
+    if state.query_suggestions.is_empty() {
+        return 0;
+    }
+    let rows = i32::try_from(state.query_suggestions.len()).unwrap_or(0);
+    scaled(4, dpi) + rows * scaled(SUGGESTION_ROW_HEIGHT_DP, dpi) + scaled(4, dpi)
+}
+
+fn suggestions_rect(state: &AppState, client: RECT) -> RECT {
+    let field = field_rect(state.metrics);
+    let height = suggestions_band_height(state, state.dpi);
+    RECT {
+        left: field.left,
+        top: field.bottom + scaled(4, state.dpi),
+        right: field.right,
+        bottom: (field.bottom + scaled(4, state.dpi) + height).min(client.bottom),
+    }
+}
+
+fn suggestion_rects(state: &AppState, client: RECT) -> Vec<RECT> {
+    let band = suggestions_rect(state, client);
+    let row_height = scaled(SUGGESTION_ROW_HEIGHT_DP, state.dpi);
+    state
+        .query_suggestions
+        .iter()
+        .enumerate()
+        .map(|(index, _)| RECT {
+            left: band.left + scaled(2, state.dpi),
+            top: band.top + scaled(4, state.dpi) + index as i32 * row_height,
+            right: band.right - scaled(2, state.dpi),
+            bottom: band.top + scaled(4, state.dpi) + (index as i32 + 1) * row_height,
+        })
+        .collect()
+}
+
+fn suggestion_at(state: &AppState, client: RECT, point: POINT) -> Option<usize> {
+    suggestion_rects(state, client)
+        .into_iter()
+        .position(|rect| {
+            point.x >= rect.left
+                && point.x < rect.right
+                && point.y >= rect.top
+                && point.y < rect.bottom
+        })
+}
+
 fn filter_chip_at(state: &AppState, point: POINT) -> Option<(usize, bool)> {
-    let rects = filter_chip_rects(state.metrics, state.dpi, &state.state.query);
+    let rects = filter_chip_rects(
+        state.metrics,
+        state.dpi,
+        &state.state.query,
+        suggestions_band_height(state, state.dpi),
+    );
     let close_width = scaled(18, state.dpi);
     rects
         .iter()
@@ -776,7 +840,8 @@ fn filter_chip_utf16_span(query: &str, index: usize) -> Option<(i32, i32)> {
 
 fn visible_item_at(state: &AppState, client: RECT, point: POINT) -> Option<VisibleItem> {
     let metrics = state.metrics;
-    let chip_band = filter_chip_band_height(&state.state.query, state.dpi);
+    let chip_band = filter_chip_band_height(&state.state.query, state.dpi)
+        + suggestions_band_height(state, state.dpi);
     let tabs = tabs_rect(metrics, state.dpi, chip_band);
     let footer_top = client.bottom - metrics.footer_height;
     if point.y < tabs.bottom
@@ -2130,6 +2195,8 @@ struct AppState {
     file_buffer_path: PathBuf,
     height_animation: Option<HeightAnimation>,
     smoke_aux_click: Option<usize>,
+    query_suggestions: Vec<QuerySuggestion>,
+    suggestion_index: usize,
 }
 
 struct FullSearchState {
@@ -4004,6 +4071,8 @@ unsafe fn create_main_window(
         file_buffer_path: file_buffer_storage_path,
         height_animation: None,
         smoke_aux_click: None,
+        query_suggestions: Vec::new(),
+        suggestion_index: 0,
     });
     let state_ptr = Box::into_raw(state);
     let title = wide_utf16("OmniRepere Quick Search");
@@ -14761,7 +14830,11 @@ unsafe extern "system" fn edit_window_proc(
                 return 0;
             }
             VK_ESCAPE => {
-                PostMessageW(Win::GetParent(hwnd), Win::WM_COMMAND, make_wparam(0, 2), 0);
+                PostMessageW(Win::GetParent(hwnd), Win::WM_COMMAND, make_wparam(0, 21), 0);
+                return 0;
+            }
+            VK_TAB => {
+                PostMessageW(Win::GetParent(hwnd), Win::WM_COMMAND, make_wparam(0, 20), 0);
                 return 0;
             }
             VK_F2 => {
@@ -16028,6 +16101,7 @@ fn handle_command(state: &mut AppState, wparam: WPARAM, lparam: LPARAM) -> LRESU
         state.state.query = unsafe { read_edit_text(state.edit) };
         state.state.selected = 0;
         state.state.scroll = 0;
+        refresh_query_suggestions(state);
         unsafe {
             KillTimer(state.hwnd, SEARCH_TIMER);
             SetTimer(
@@ -16074,8 +16148,68 @@ fn handle_command(state: &mut AppState, wparam: WPARAM, lparam: LPARAM) -> LRESU
             toggle_quicklook(state);
             0
         }
+        20 => {
+            adopt_query_suggestion(state, state.suggestion_index);
+            0
+        }
+        21 => {
+            if state.query_suggestions.is_empty() {
+                hide_launcher(state);
+            } else {
+                clear_query_suggestions(state);
+            }
+            0
+        }
         _ => 0,
     }
+}
+
+fn refresh_query_suggestions(state: &mut AppState) {
+    let next = query_suggestions(&state.state.query, &[], &[], &[], &[]);
+    if next != state.query_suggestions {
+        state.query_suggestions = next;
+        state.suggestion_index = 0;
+        unsafe {
+            apply_window_metrics(
+                state.hwnd,
+                std::ptr::from_mut(state).cast(),
+                state.dpi,
+                false,
+            )
+        };
+    }
+    state.suggestion_index = state
+        .suggestion_index
+        .min(state.query_suggestions.len().saturating_sub(1));
+}
+
+fn clear_query_suggestions(state: &mut AppState) {
+    if state.query_suggestions.is_empty() {
+        return;
+    }
+    state.query_suggestions.clear();
+    state.suggestion_index = 0;
+    unsafe {
+        apply_window_metrics(
+            state.hwnd,
+            std::ptr::from_mut(state).cast(),
+            state.dpi,
+            false,
+        )
+    };
+}
+
+fn adopt_query_suggestion(state: &mut AppState, index: usize) {
+    let Some(suggestion) = state.query_suggestions.get(index) else {
+        return;
+    };
+    let replacement = suggestion.replacement.clone();
+    let query = wide_utf16(&replacement);
+    unsafe { Win::SetWindowTextW(state.edit, query.as_ptr()) };
+    state.state.query = replacement;
+    clear_query_suggestions(state);
+    unsafe { KillTimer(state.hwnd, SEARCH_TIMER) };
+    submit_search(state);
 }
 
 fn handle_ui_event(state: &mut AppState, event: UiEvent) {
@@ -16619,6 +16753,14 @@ fn update_hover(state: &mut AppState, point: POINT) {
         bottom: 0,
     };
     unsafe { GetClientRect(state.hwnd, &mut client) };
+    if suggestion_at(state, client, point).is_some() {
+        if state.state.hover_item.is_some() || state.state.hover_button.is_some() {
+            state.state.hover_item = None;
+            state.state.hover_button = None;
+            unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
+        }
+        return;
+    }
     let item = visible_item_at(state, client, point);
     let button = footer_button_at(state, client, point);
     if item.is_some() {
@@ -16649,6 +16791,11 @@ fn handle_click(state: &mut AppState, point: POINT) {
         bottom: 0,
     };
     unsafe { GetClientRect(state.hwnd, &mut client) };
+    if let Some(index) = suggestion_at(state, client, point) {
+        state.suggestion_index = index;
+        adopt_query_suggestion(state, index);
+        return;
+    }
     if let Some((index, close)) = filter_chip_at(state, point) {
         if close {
             let Some(next_query) = remove_filter_chip_token(&state.state.query, index) else {
@@ -17187,7 +17334,8 @@ unsafe fn apply_window_metrics(hwnd: HWND, state_ptr: *mut AppState, dpi: i32, _
 
 fn desired_height(state: &AppState) -> i32 {
     let metrics = state.metrics;
-    let chip_band = filter_chip_band_height(&state.state.query, state.dpi);
+    let suggestion_band = suggestions_band_height(state, state.dpi);
+    let chip_band = filter_chip_band_height(&state.state.query, state.dpi) + suggestion_band;
     if state.state.hits.is_empty() {
         if state.state.query.is_empty() && state.state.status.is_empty() {
             return metrics.box_height + metrics.edge * 2;
@@ -17339,9 +17487,36 @@ unsafe fn draw_quick_search(hdc: HDC, state: &mut AppState, client: RECT) {
             )
         };
     }
-    let chip_band = filter_chip_band_height(&state.state.query, state.dpi);
+    let suggestion_band = suggestions_band_height(state, state.dpi);
+    if suggestion_band > 0 {
+        let band = suggestions_rect(state, client);
+        unsafe { fill_round_rect(hdc, band, state.palette.soft_fill, scaled(8, state.dpi)) };
+        for (index, (rect, suggestion)) in suggestion_rects(state, client)
+            .into_iter()
+            .zip(state.query_suggestions.iter())
+            .enumerate()
+        {
+            if state.suggestion_index == index {
+                unsafe {
+                    fill_round_rect(hdc, rect, state.palette.tab_active, scaled(6, state.dpi))
+                };
+            }
+            let label = if suggestion.label.is_empty() {
+                suggestion.replacement.as_str()
+            } else {
+                suggestion.label.as_str()
+            };
+            let text_rect = RECT {
+                left: rect.left + scaled(10, state.dpi),
+                right: rect.right - scaled(10, state.dpi),
+                ..rect
+            };
+            unsafe { draw_text(hdc, label, text_rect, state.palette.text, state.fonts.body) };
+        }
+    }
+    let chip_band = filter_chip_band_height(&state.state.query, state.dpi) + suggestion_band;
     let chips = parse_filter_chips(&state.state.query);
-    let chip_rects = filter_chip_rects_for_chips(&chips, metrics, state.dpi);
+    let chip_rects = filter_chip_rects_for_chips(&chips, metrics, state.dpi, suggestion_band);
     let close_width = scaled(18, state.dpi);
     for (index, rect) in chip_rects.into_iter().enumerate() {
         let Some(rect) = rect else {
@@ -20367,8 +20542,8 @@ mod tests {
             four + scaled(FILTER_CHIP_HEIGHT_DP, 96) + scaled(6, 96)
         );
         let chips = parse_filter_chips("ext:pdf");
-        let direct = filter_chip_rects(metrics, 96, "ext:pdf")[0].unwrap_or_default();
-        let reused = filter_chip_rects_for_chips(&chips, metrics, 96)[0].unwrap_or_default();
+        let direct = filter_chip_rects(metrics, 96, "ext:pdf", 0)[0].unwrap_or_default();
+        let reused = filter_chip_rects_for_chips(&chips, metrics, 96, 0)[0].unwrap_or_default();
         assert_eq!(direct.left, reused.left);
         assert_eq!(direct.top, reused.top);
         assert_eq!(direct.right, reused.right);
@@ -20960,6 +21135,8 @@ mod tests {
                 file_buffer_path: PathBuf::new(),
                 height_animation: None,
                 smoke_aux_click: None,
+                query_suggestions: Vec::new(),
+                suggestion_index: 0,
             };
             state.state.hits.push(search_test_hit(1, "layout"));
 
