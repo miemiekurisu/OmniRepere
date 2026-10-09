@@ -1,0 +1,208 @@
+#![cfg(windows)]
+
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use ps_ipc::{Request, Response};
+use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
+
+const ENV_RUN: &str = "PS_GUI_NATIVE_SMOKE";
+const ENV_GUI_BIN: &str = "PS_GUI_NATIVE_BIN";
+const APP_SMOKE_SEARCH: u32 = 0x8000 + 36;
+const APP_SMOKE_QUIT: u32 = 0x8000 + 37;
+const MAIN_TITLE: &str = "OmniRepere Quick Search";
+const FILE_NAME: &str = "native_real_smoke_7f31c9.txt";
+const GUI_WAIT_BUDGET: Duration = Duration::from_secs(15);
+const INDEX_WAIT_BUDGET: Duration = Duration::from_secs(60);
+const SEARCH_WAIT_BUDGET: Duration = Duration::from_secs(20);
+
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn native_exe() -> PathBuf {
+    if let Some(dir) = std::env::var_os(ENV_GUI_BIN) {
+        return PathBuf::from(dir).join("ps-gui-native.exe");
+    }
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut candidates = Vec::new();
+    if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR") {
+        candidates.push(PathBuf::from(dir).join("release"));
+    }
+    candidates.push(repo.join("_tmp/target/release"));
+    candidates.push(repo.join("target/release"));
+    candidates
+        .into_iter()
+        .map(|dir| dir.join("ps-gui-native.exe"))
+        .find(|path| path.exists())
+        .unwrap_or_else(|| repo.join("_tmp/target/release/ps-gui-native.exe"))
+}
+
+fn smoke_root() -> PathBuf {
+    let id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../_tmp/tests/ps-uat/gui-native-backend-smoke")
+        .join(id.to_string())
+}
+
+fn read_smoke(path: &std::path::Path) -> Option<serde_json::Value> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn find_window(title: &str) -> HWND {
+    let encoded: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe { FindWindowW(std::ptr::null(), encoded.as_ptr()) }
+}
+
+fn wait_status(
+    path: &std::path::Path,
+    budget: Duration,
+    ready: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    let started = Instant::now();
+    let mut observed = None;
+    while started.elapsed() < budget {
+        if let Some(value) = read_smoke(path) {
+            observed = Some(value);
+            if ready(observed.as_ref().unwrap()) {
+                return observed.unwrap();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!(
+        "native GUI backend smoke did not converge in {budget:?}; last={}",
+        observed.map(|value| value.to_string()).unwrap_or_default()
+    );
+}
+
+#[test]
+fn native_process_search_reaches_real_daemon_pair() {
+    if std::env::var(ENV_RUN).as_deref() != Ok("1") {
+        return;
+    }
+    let binary = native_exe();
+    assert!(
+        binary.exists(),
+        "native GUI release binary missing: {}",
+        binary.display()
+    );
+    let root = smoke_root();
+    let corpus = root.join("corpus");
+    let data_dir = root.join("data");
+    let settings = root.join("gui-settings.toml");
+    let status_path = root.join("smoke.json");
+    std::fs::create_dir_all(&corpus).expect("create smoke corpus");
+    std::fs::create_dir_all(&data_dir).expect("create smoke data dir");
+    std::fs::write(
+        corpus.join(FILE_NAME),
+        "native real smoke 7f31c9 exact backend integration test\n",
+    )
+    .expect("write smoke document");
+    std::fs::write(
+        &settings,
+        "hotkey = \"ctrl+alt+9\"\nonboarding_completed = true\nstartup = false\n",
+    )
+    .expect("write smoke settings");
+
+    let daemons = ps_uat::spawn_pair(&data_dir).expect("spawn real daemon pair");
+    ps_uat::request(&daemons.indexd_endpoint, Duration::from_secs(10), || {
+        Request::AddRoot {
+            root: corpus.display().to_string(),
+            label: "Native Smoke".to_owned(),
+        }
+    })
+    .and_then(|response| match response {
+        Response::Ack { .. } => Ok(()),
+        other => Err(format!("unexpected AddRoot response: {other:?}")),
+    })
+    .expect("add real smoke root");
+    ps_uat::wait_converged(&daemons.indexd_endpoint, INDEX_WAIT_BUDGET)
+        .expect("real smoke index converged");
+    ps_uat::wait_docs(&daemons.indexd_endpoint, 1, INDEX_WAIT_BUDGET)
+        .expect("real smoke document indexed");
+    let preflight = ps_uat::request(&daemons.query_endpoint, Duration::from_secs(10), || {
+        Request::Search {
+            query: "7f31c9".to_owned(),
+            top_k: 10,
+        }
+    })
+    .expect("direct backend search responds");
+    let Response::SearchFound { hits, .. } = preflight else {
+        panic!("direct backend search did not return SearchFound: {preflight:?}");
+    };
+    assert!(
+        hits.iter().any(|hit| hit.name == FILE_NAME),
+        "direct backend search missed smoke document: {hits:?}"
+    );
+
+    let child = Command::new(&binary)
+        .arg(data_dir.join("uat.toml"))
+        .env("PS_GUI_NATIVE_SMOKE", &status_path)
+        .env("PS_GUI_NATIVE_SMOKE_SETTINGS", &settings)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn native GUI backend smoke process");
+    let mut child = ChildGuard(child);
+    wait_status(&status_path, GUI_WAIT_BUDGET, |value| {
+        value
+            .get("hotkey_registered")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    });
+    let hwnd = find_window(MAIN_TITLE);
+    assert!(!hwnd.is_null(), "Quick Search window was not found");
+    assert_ne!(
+        unsafe { PostMessageW(hwnd, APP_SMOKE_SEARCH, 0, 0) },
+        0,
+        "could not post smoke search message"
+    );
+    let value = wait_status(&status_path, SEARCH_WAIT_BUDGET, |value| {
+        value
+            .get("backend_search_ok")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    });
+    let hit_count = value
+        .get("search_hit_count")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_default();
+    let hit_name = value
+        .get("search_hit_name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    assert!(
+        hit_count >= 1,
+        "real backend search returned no result; value={value}"
+    );
+    assert_eq!(hit_name, FILE_NAME, "unexpected first backend hit");
+    assert_ne!(
+        unsafe { PostMessageW(hwnd, APP_SMOKE_QUIT, 0, 0) },
+        0,
+        "could not post smoke quit message"
+    );
+    wait_status(&status_path, GUI_WAIT_BUDGET, |value| {
+        value
+            .get("exit_requested")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    });
+    let exit = child
+        .0
+        .wait()
+        .expect("wait native GUI backend smoke process");
+    assert!(exit.success(), "native GUI exited with failure: {exit:?}");
+    drop(daemons);
+}

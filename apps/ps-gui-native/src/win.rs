@@ -112,10 +112,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible,
     KillTimer, LB_ADDSTRING, LB_GETCURSEL, LB_GETSELCOUNT, LB_GETSELITEMS, LB_ITEMFROMPOINT,
     LB_RESETCONTENT, LB_SETCURSEL, LB_SETSEL, LB_SETTOPINDEX, LBN_DBLCLK, LBN_SELCHANGE,
-    LBS_NOINTEGRALHEIGHT, LoadCursorW, PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOW,
-    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenuEx, TranslateMessage, WM_DPICHANGED,
-    WNDCLASSEXW, WNDPROC,
+    LBS_NOINTEGRALHEIGHT, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE,
+    SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenuEx, TranslateMessage,
+    WM_DPICHANGED, WNDCLASSEXW, WNDPROC,
 };
 
 const WINDOW_CLASS: &[u16] = &[
@@ -324,6 +324,9 @@ const APP_APPEARANCE_APPLIED: u32 = Win::WM_APP + 22;
 const APP_TERMINAL_COMMAND_APPLIED: u32 = Win::WM_APP + 29;
 const APP_SEARCH_SCOPE_APPLIED: u32 = Win::WM_APP + 34;
 const APP_DUPLICATE_BADGE_APPLIED: u32 = Win::WM_APP + 35;
+const APP_SMOKE_SEARCH: u32 = Win::WM_APP + 36;
+const APP_SMOKE_QUIT: u32 = Win::WM_APP + 37;
+const SMOKE_BACKEND_QUERY: &str = "7f31c9";
 const CUSTOM_DUPLICATE_HOVER_INDEX: usize = 5;
 const WELCOME_ROOTS_LIST: i32 = 300;
 const WELCOME_START: i32 = 301;
@@ -2042,10 +2045,10 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
     if let Some(path) = smoke_path.as_deref() {
         smoke_write(path, 8, [("exit_requested", true)]);
     }
-    let _ = job_tx.send(WorkerJob::Exit);
-    let _ = metadata_tx.send(WorkerJob::Exit);
-    let _ = preview_tx.send(WorkerJob::Exit);
-    let _ = shell_tx.send(WorkerJob::Exit);
+    let _ = job_tx.try_send(WorkerJob::Exit);
+    let _ = metadata_tx.try_send(WorkerJob::Exit);
+    let _ = preview_tx.try_send(WorkerJob::Exit);
+    let _ = shell_tx.try_send(WorkerJob::Exit);
 }
 
 fn smoke_write<const STATUS_COUNT: usize>(
@@ -2090,6 +2093,27 @@ fn smoke_write<const STATUS_COUNT: usize>(
         return;
     }
     let Ok(raw) = serde_json::to_string(&value) else {
+        return;
+    };
+    let _ = std::fs::write(path, raw + "\n");
+}
+
+fn smoke_merge(path: &Path, key: &str, value: serde_json::Value) {
+    let initial = serde_json::json!({});
+    let mut value_doc = match std::fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str::<serde_json::Value>(&raw).unwrap_or(initial.clone()),
+        Err(_) => initial,
+    };
+    let Some(object) = value_doc.as_object_mut() else {
+        return;
+    };
+    object.insert(key.to_owned(), value);
+    if let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return;
+    }
+    let Ok(raw) = serde_json::to_string(&value_doc) else {
         return;
     };
     let _ = std::fs::write(path, raw + "\n");
@@ -13887,6 +13911,25 @@ unsafe extern "system" fn main_window_proc(
                 .unwrap_or(LauncherQueryBehavior::default());
             0
         }
+        APP_SMOKE_SEARCH => {
+            let query = wide_utf16(SMOKE_BACKEND_QUERY);
+            unsafe { ShowWindow(state.hwnd, SW_SHOW) };
+            unsafe { Win::SetWindowTextW(state.edit, query.as_ptr()) };
+            state.state.query = SMOKE_BACKEND_QUERY.to_owned();
+            submit_search(state);
+            if let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) {
+                smoke_merge(
+                    path.as_path(),
+                    "search_requested",
+                    serde_json::Value::from(true),
+                );
+            }
+            0
+        }
+        APP_SMOKE_QUIT => {
+            unsafe { PostMessageW(hwnd, Win::WM_CLOSE, 0, 0) };
+            0
+        }
         APP_DEFAULT_OPEN_APPLIED => {
             state.default_open = DefaultOpenAction::ALL
                 .get(wparam)
@@ -14047,6 +14090,7 @@ unsafe extern "system" fn main_window_proc(
                 smoke_write(path.as_path(), 8, [("exit_requested", true)]);
             }
             unsafe {
+                PostQuitMessage(0);
                 remove_tray_icon(hwnd);
                 UnregisterHotKey(hwnd, HOTKEY_ID);
                 state.fonts.delete();
@@ -14743,6 +14787,9 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
             } => {
                 if generation == state.state.generation {
                     state.state.active_generation = generation;
+                    let hit_count = hits.len();
+                    let first_hit_name =
+                        hits.first().map(|hit| hit.name.clone()).unwrap_or_default();
                     if !state.state.visible_order_locked {
                         let (selected, scroll) = preserve_selection(
                             &state.state.hits,
@@ -14769,6 +14816,23 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
                     } else {
                         "正在精排…".to_owned()
                     };
+                    if let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) {
+                        smoke_merge(
+                            path.as_path(),
+                            "backend_search_ok",
+                            serde_json::Value::from(true),
+                        );
+                        smoke_merge(
+                            path.as_path(),
+                            "search_hit_count",
+                            serde_json::Value::from(hit_count),
+                        );
+                        smoke_merge(
+                            path.as_path(),
+                            "search_hit_name",
+                            serde_json::Value::from(first_hit_name),
+                        );
+                    }
                     unsafe {
                         apply_window_metrics(
                             state.hwnd,
@@ -14785,7 +14849,7 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
                 message,
             } => {
                 if generation == state.state.generation {
-                    state.state.status = message;
+                    state.state.status = message.clone();
                     unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
                 }
             }
@@ -17174,19 +17238,8 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
                     options,
                 };
                 match conn.request(request) {
-                    Ok(Response::SearchPageFound {
-                        hits,
-                        evidence,
-                        next_cursor,
-                        ..
-                    }) => {
-                        post_search_batch(
-                            target,
-                            generation,
-                            hits,
-                            evidence,
-                            next_cursor.is_none(),
-                        );
+                    Ok(Response::SearchFound { hits, evidence, .. }) => {
+                        post_search_batch(target, generation, hits, evidence, true);
                     }
                     Ok(Response::Error { message }) => {
                         post_search_error(target, generation, format!("后台错误：{message}"));
@@ -17507,18 +17560,9 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
                     options,
                 };
                 match conn.request(request) {
-                    Ok(Response::SearchPageFound {
-                        hits,
-                        evidence,
-                        next_cursor,
-                        ..
-                    }) => post_full_search_batch(
-                        target,
-                        generation,
-                        hits,
-                        evidence,
-                        next_cursor.is_none(),
-                    ),
+                    Ok(Response::SearchFound { hits, evidence, .. }) => {
+                        post_full_search_batch(target, generation, hits, evidence, true)
+                    }
                     Ok(Response::Error { message }) => {
                         post_full_search_error(target, generation, format!("后台错误：{message}"))
                     }
