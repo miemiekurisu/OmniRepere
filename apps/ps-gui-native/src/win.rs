@@ -19069,6 +19069,103 @@ mod tests {
     }
 
     #[test]
+    fn quick_search_hit_regions_match_layout_at_all_densities() {
+        for dpi in [96, 144, 192] {
+            let (tx, _rx) = std::sync::mpsc::sync_channel::<WorkerJob>(1);
+            let (metadata_tx, _rx) = std::sync::mpsc::sync_channel::<WorkerJob>(1);
+            let (preview_tx, _rx) = std::sync::mpsc::sync_channel::<WorkerJob>(1);
+            let fonts = Fonts::new(dpi);
+            let metrics = Metrics::for_dpi_density(dpi, UiDensity::Standard);
+            let mut state = AppState {
+                hwnd: std::ptr::null_mut(),
+                edit: std::ptr::null_mut(),
+                quicklook: std::ptr::null_mut(),
+                aux: [std::ptr::null_mut(); 5],
+                settings: std::ptr::null_mut(),
+                welcome: std::ptr::null_mut(),
+                full_search: std::ptr::null_mut(),
+                welcome_shown: false,
+                onboarding_completed: true,
+                active_aux: None,
+                metrics,
+                dpi,
+                fonts,
+                palette: LIGHT_PALETTE,
+                appearance_mode: AppearanceMode::System,
+                ui_density: UiDensity::Standard,
+                reduced_motion: false,
+                field_brush: std::ptr::null_mut(),
+                tx,
+                metadata_tx,
+                preview_tx,
+                state: SearchState::default(),
+                extra_filters: Vec::new(),
+                selected_root: None,
+                source_root_ids: Vec::new(),
+                source_roots: Vec::new(),
+                index_paused: false,
+                search_options: SearchOptions::default(),
+                hotkey: HotkeySpec {
+                    vk: 49,
+                    modifiers: windows_sys::Win32::UI::Input::KeyboardAndMouse::MOD_ALT,
+                },
+                duplicate_hover_ms: 600,
+                duplicate_badge: true,
+                terminal: TerminalPreference::SystemDefault,
+                terminal_command: String::new(),
+                startup: false,
+                language: UiLanguage::System,
+                query_behavior: LauncherQueryBehavior::SelectAll,
+                default_open: DefaultOpenAction::Open,
+                default_scope: DefaultSearchScope::All,
+                hover_started: None,
+                gui_settings_path: PathBuf::new(),
+                full_search_saves_path: PathBuf::new(),
+                full_search_sessions_path: PathBuf::new(),
+                height_animation: None,
+            };
+            state.state.hits.push(search_test_hit(1, "layout"));
+
+            let client = RECT {
+                left: 0,
+                top: 0,
+                right: metrics.window_width,
+                bottom: desired_height(&state),
+            };
+            for (index, tab) in tab_rects(metrics, dpi).iter().enumerate() {
+                assert!(tab.right > tab.left && tab.bottom > tab.top);
+                let point = POINT {
+                    x: tab.left + (tab.right - tab.left) / 2,
+                    y: tab.top + (tab.bottom - tab.top) / 2,
+                };
+                assert_eq!(tab_at(&state, client, point), Some(index));
+            }
+
+            let tabs = tabs_rect(metrics, dpi);
+            let row_point = POINT {
+                x: metrics.window_width / 2,
+                y: tabs.bottom + metrics.row_height / 2,
+            };
+            assert_eq!(
+                visible_item_at(&state, client, row_point),
+                Some(VisibleItem::Row(0))
+            );
+
+            for (index, button) in aux_button_rects(&state, client).iter().enumerate() {
+                assert!(button.right > button.left && button.bottom > button.top);
+                let point = POINT {
+                    x: button.left + (button.right - button.left) / 2,
+                    y: button.top + (button.bottom - button.top) / 2,
+                };
+                assert_eq!(footer_button_at(&state, client, point), Some(index));
+            }
+            unsafe {
+                state.fonts.delete();
+            }
+        }
+    }
+
+    #[test]
     fn quick_search_metrics_match_authority_document() {
         let metrics = Metrics::for_dpi_density(96, UiDensity::Standard);
         assert!((720..=760).contains(&metrics.window_width));
