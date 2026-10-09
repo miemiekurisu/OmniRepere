@@ -18,6 +18,25 @@ const VK_2: u16 = 0x32;
 const HOTKEY_SPEC_MAX_CHARS: usize = 64;
 pub(crate) const DEFAULT_DUPLICATE_HOVER_MS: u32 = 1000;
 pub(crate) const DUPLICATE_HOVER_OPTIONS_MS: [u32; 5] = [0, 500, 1000, 1500, 2000];
+pub(crate) const MIN_CUSTOM_DUPLICATE_HOVER_MS: u32 = 100;
+pub(crate) const MAX_CUSTOM_DUPLICATE_HOVER_MS: u32 = 10_000;
+
+pub(crate) fn duplicate_hover_ms_is_valid(value: u32) -> bool {
+    (MIN_CUSTOM_DUPLICATE_HOVER_MS..=MAX_CUSTOM_DUPLICATE_HOVER_MS).contains(&value)
+}
+
+pub(crate) fn parse_duplicate_hover_ms(raw: &str) -> Result<u32, &'static str> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("自定义悬停时长不能为空");
+    }
+    raw.parse::<u32>()
+        .ok()
+        .filter(|value| {
+            DUPLICATE_HOVER_OPTIONS_MS.contains(value) || duplicate_hover_ms_is_valid(*value)
+        })
+        .ok_or("自定义悬停时长需为 100–10000 毫秒")
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct HotkeySpec {
@@ -457,7 +476,9 @@ pub(crate) fn load_gui_settings(path: &Path) -> GuiSettings {
         .get("duplicate_hover_ms")
         .and_then(toml::Value::as_integer)
         .and_then(|value| u32::try_from(value).ok())
-        .filter(|value| DUPLICATE_HOVER_OPTIONS_MS.contains(value))
+        .filter(|value| {
+            DUPLICATE_HOVER_OPTIONS_MS.contains(value) || duplicate_hover_ms_is_valid(*value)
+        })
         .unwrap_or(default.duplicate_hover_ms);
     let appearance = table
         .get("appearance")
@@ -800,8 +821,32 @@ mod tests {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).unwrap();
         }
-        std::fs::write(&path, "hotkey = \"bad\"\nduplicate_hover_ms = 1200\nterminal = \"bad\"\nfuzzy = 1\nsemantic = \"bad\"\nstartup = 1\nquery_behavior = \"bad\"\ndefault_open = 2\ndefault_scope = \"invalid\"\nduplicate_badge = 3\n").unwrap();
+        std::fs::write(&path, "hotkey = \"bad\"\nduplicate_hover_ms = 99999\nterminal = \"bad\"\nfuzzy = 1\nsemantic = \"bad\"\nstartup = 1\nquery_behavior = \"bad\"\ndefault_open = 2\ndefault_scope = \"invalid\"\nduplicate_badge = 3\n").unwrap();
         assert_eq!(load_gui_settings(&path), default_gui_settings());
+    }
+
+    #[test]
+    fn duplicate_hover_custom_values_round_trip_and_parse_bounds() {
+        let run_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = PathBuf::from("_tmp/tests/ps-gui-native")
+            .join(format!("gui-settings-custom-hover-{run_id}"))
+            .join("gui.toml");
+        let mut settings = default_gui_settings();
+        settings.duplicate_hover_ms = 1200;
+        save_gui_settings(&path, &settings).unwrap();
+        assert_eq!(load_gui_settings(&path), settings);
+        assert_eq!(parse_duplicate_hover_ms("1200"), Ok(1200));
+        assert_eq!(parse_duplicate_hover_ms("100"), Ok(100));
+        assert_eq!(parse_duplicate_hover_ms("10000"), Ok(10000));
+        assert_eq!(parse_duplicate_hover_ms("0"), Ok(0));
+        assert!(parse_duplicate_hover_ms("").is_err());
+        assert!(parse_duplicate_hover_ms("abc").is_err());
+        assert!(parse_duplicate_hover_ms("99").is_err());
+        assert!(parse_duplicate_hover_ms("10001").is_err());
+        assert!(parse_duplicate_hover_ms(" 99999 ").is_err());
     }
 
     #[test]

@@ -4,10 +4,11 @@ mod settings;
 mod shell;
 
 use settings::{
-    AppearanceMode, DUPLICATE_HOVER_OPTIONS_MS, DefaultOpenAction, DefaultSearchScope, GuiSettings,
-    HotkeySpec, LauncherQueryBehavior, TerminalPreference, UiDensity, current_hotkey_modifiers,
-    default_gui_settings, gui_settings_path, hotkey_capture_label, hotkey_from_captured_key,
-    load_gui_settings, save_gui_settings, set_login_startup,
+    AppearanceMode, DEFAULT_DUPLICATE_HOVER_MS, DUPLICATE_HOVER_OPTIONS_MS, DefaultOpenAction,
+    DefaultSearchScope, GuiSettings, HotkeySpec, LauncherQueryBehavior, TerminalPreference,
+    UiDensity, current_hotkey_modifiers, default_gui_settings, duplicate_hover_ms_is_valid,
+    gui_settings_path, hotkey_capture_label, hotkey_from_captured_key, load_gui_settings,
+    parse_duplicate_hover_ms, save_gui_settings, set_login_startup,
 };
 use shell::{
     custom_terminal_launch, display_shell_action, native_context_menu, normalize_terminal_command,
@@ -300,6 +301,7 @@ const SETTINGS_TERMINAL_TEST: i32 = 239;
 const SETTINGS_HIDDEN_CHECK: i32 = 240;
 const SETTINGS_SCOPE_COMBO: i32 = 241;
 const SETTINGS_DUPLICATE_BADGE_CHECK: i32 = 242;
+const SETTINGS_DUPLICATE_EDIT: i32 = 243;
 const INDEX_MODES: [IndexMode; 3] = [IndexMode::Auto, IndexMode::Quiet, IndexMode::Fast];
 const APP_HOTKEY_APPLIED: u32 = Win::WM_APP + 14;
 const APP_DUPLICATE_HOVER_APPLIED: u32 = Win::WM_APP + 15;
@@ -313,7 +315,9 @@ const APP_APPEARANCE_APPLIED: u32 = Win::WM_APP + 22;
 const APP_TERMINAL_COMMAND_APPLIED: u32 = Win::WM_APP + 29;
 const APP_SEARCH_SCOPE_APPLIED: u32 = Win::WM_APP + 34;
 const APP_DUPLICATE_BADGE_APPLIED: u32 = Win::WM_APP + 35;
-const DUPLICATE_HOVER_LABELS: [&str; 5] = ["关闭", "0.5 秒", "1.0 秒", "1.5 秒", "2.0 秒"];
+const DUPLICATE_HOVER_LABELS: [&str; 6] =
+    ["关闭", "0.5 秒", "1.0 秒", "1.5 秒", "2.0 秒", "自定义"];
+const CUSTOM_DUPLICATE_HOVER_INDEX: usize = 5;
 const WELCOME_ROOTS_LIST: i32 = 300;
 const WELCOME_START: i32 = 301;
 const WELCOME_SKIP: i32 = 302;
@@ -1831,6 +1835,7 @@ struct SettingsState {
     capturing_hotkey: bool,
     duplicate_label: HWND,
     duplicate_combo: HWND,
+    duplicate_edit: HWND,
     general_label: HWND,
     startup_check: HWND,
     query_label: HWND,
@@ -2767,7 +2772,118 @@ fn duplicate_hover_index(value: u32) -> usize {
     DUPLICATE_HOVER_OPTIONS_MS
         .iter()
         .position(|option| *option == value)
-        .unwrap_or(DUPLICATE_HOVER_LABELS.len() - 1)
+        .unwrap_or(if duplicate_hover_ms_is_valid(value) {
+            CUSTOM_DUPLICATE_HOVER_INDEX
+        } else {
+            DUPLICATE_HOVER_OPTIONS_MS
+                .iter()
+                .position(|option| *option == DEFAULT_DUPLICATE_HOVER_MS)
+                .unwrap_or(0)
+        })
+}
+
+unsafe fn apply_duplicate_hover_edit_visibility(state: &mut SettingsState) {
+    let selected = unsafe { Win::SendMessageW(state.duplicate_combo, Win::CB_GETCURSEL, 0, 0) };
+    let custom = usize::try_from(selected).ok() == Some(CUSTOM_DUPLICATE_HOVER_INDEX);
+    unsafe {
+        ShowWindow(
+            state.duplicate_edit,
+            if custom { Win::SW_SHOW } else { Win::SW_HIDE },
+        )
+    };
+    if custom && unsafe { Win::GetWindowTextLengthW(state.duplicate_edit) } <= 0 {
+        let value = if DUPLICATE_HOVER_OPTIONS_MS.contains(&state.duplicate_hover_ms) {
+            state.duplicate_hover_ms
+        } else {
+            DEFAULT_DUPLICATE_HOVER_MS
+        };
+        unsafe {
+            Win::SetWindowTextW(
+                state.duplicate_edit,
+                wide_utf16(&value.to_string()).as_ptr(),
+            )
+        };
+    }
+}
+
+unsafe fn apply_fixed_duplicate_hover(state: &mut SettingsState, value: u32) {
+    let next = GuiSettings {
+        hotkey: state.hotkey,
+        duplicate_hover_ms: value,
+        terminal: state.terminal,
+        terminal_command: state.terminal_command.clone(),
+        fuzzy: state.fuzzy,
+        semantic: state.semantic,
+        startup: state.startup,
+        query_behavior: state.query_behavior,
+        default_open: state.default_open,
+        appearance: state.appearance_mode,
+        density: state.ui_density,
+        reduced_motion: state.reduced_motion,
+        onboarding_completed: state.onboarding_completed,
+        ..default_gui_settings()
+    }
+    .with_search_defaults(state.default_scope, state.duplicate_badge);
+    if save_gui_settings(&state.settings_path, &next).is_ok() {
+        state.duplicate_hover_ms = value;
+        set_settings_status(state, "重复文件悬停展开已更新");
+        unsafe { PostMessageW(state.main, APP_DUPLICATE_HOVER_APPLIED, value as usize, 0) };
+    } else {
+        unsafe {
+            Win::SendMessageW(
+                state.duplicate_combo,
+                Win::CB_SETCURSEL,
+                duplicate_hover_index(state.duplicate_hover_ms),
+                0,
+            )
+        };
+        set_settings_status(state, "设置保存失败");
+    }
+    unsafe { apply_duplicate_hover_edit_visibility(state) };
+}
+
+unsafe fn apply_custom_duplicate_hover(state: &mut SettingsState) {
+    let raw = unsafe { read_edit_text(state.duplicate_edit) };
+    let value = match parse_duplicate_hover_ms(&raw) {
+        Ok(value) => value,
+        Err(error) => {
+            set_settings_status(state, error);
+            return;
+        }
+    };
+    let next = GuiSettings {
+        hotkey: state.hotkey,
+        duplicate_hover_ms: value,
+        terminal: state.terminal,
+        terminal_command: state.terminal_command.clone(),
+        fuzzy: state.fuzzy,
+        semantic: state.semantic,
+        startup: state.startup,
+        query_behavior: state.query_behavior,
+        default_open: state.default_open,
+        appearance: state.appearance_mode,
+        density: state.ui_density,
+        reduced_motion: state.reduced_motion,
+        onboarding_completed: state.onboarding_completed,
+        ..default_gui_settings()
+    }
+    .with_search_defaults(state.default_scope, state.duplicate_badge);
+    if save_gui_settings(&state.settings_path, &next).is_ok() {
+        state.duplicate_hover_ms = value;
+        set_settings_status(state, "重复文件悬停展开已更新");
+        unsafe { PostMessageW(state.main, APP_DUPLICATE_HOVER_APPLIED, value as usize, 0) };
+    } else {
+        unsafe {
+            Win::SendMessageW(
+                state.duplicate_combo,
+                Win::CB_SETCURSEL,
+                duplicate_hover_index(state.duplicate_hover_ms),
+                0,
+            )
+        };
+        set_settings_status(state, "设置保存失败");
+    }
+    unsafe { apply_duplicate_hover_edit_visibility(state) };
 }
 
 fn search_scope_filter(scope: DefaultSearchScope) -> FilterKind {
@@ -10091,6 +10207,7 @@ unsafe fn create_settings_window(
         capturing_hotkey: false,
         duplicate_label: std::ptr::null_mut(),
         duplicate_combo: std::ptr::null_mut(),
+        duplicate_edit: std::ptr::null_mut(),
         general_label: std::ptr::null_mut(),
         startup_check: std::ptr::null_mut(),
         query_label: std::ptr::null_mut(),
@@ -10526,6 +10643,18 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             state.font,
         )
     };
+    let duplicate_edit_style = Win::WS_CHILD | Win::WS_TABSTOP | Win::ES_AUTOHSCROLL as u32;
+    state.duplicate_edit = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "EDIT",
+            "",
+            duplicate_edit_style,
+            SETTINGS_DUPLICATE_EDIT,
+            state.font,
+        )
+    };
     if !state.duplicate_combo.is_null() {
         for label in DUPLICATE_HOVER_LABELS {
             unsafe {
@@ -10545,6 +10674,7 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
                 0,
             )
         };
+        unsafe { apply_duplicate_hover_edit_visibility(state) };
     }
     state.terminal_label = unsafe {
         create_settings_control(
@@ -11187,7 +11317,15 @@ unsafe fn layout_settings(state_ptr: *mut SettingsState) {
             scaled(232, dpi),
             control_height,
         );
-        let terminal_top = duplicate_top + control_height + scaled(16, dpi);
+        move_settings_control(
+            state.duplicate_edit,
+            width - margin - scaled(232, dpi),
+            duplicate_top + control_height + scaled(8, dpi),
+            scaled(232, dpi),
+            control_height,
+        );
+        let terminal_top =
+            duplicate_top + control_height + scaled(8, dpi) + control_height + scaled(16, dpi);
         move_settings_control(
             state.terminal_label,
             margin,
@@ -11477,6 +11615,7 @@ unsafe fn set_settings_font(state_ptr: *mut SettingsState) {
         state.exclude_edit,
         state.hotkey_value,
         state.duplicate_combo,
+        state.duplicate_edit,
         state.terminal_combo,
         state.terminal_edit,
         state.terminal_test,
@@ -12238,44 +12377,20 @@ unsafe fn handle_settings_command(
         && std::ptr::eq(sender, state.duplicate_combo)
     {
         let selected = unsafe { Win::SendMessageW(state.duplicate_combo, Win::CB_GETCURSEL, 0, 0) };
-        if let Some(index) = usize::try_from(selected).ok()
-            && let Some(value) = DUPLICATE_HOVER_OPTIONS_MS.get(index)
-        {
-            let next = GuiSettings {
-                hotkey: state.hotkey,
-                duplicate_hover_ms: *value,
-                terminal: state.terminal,
-                terminal_command: state.terminal_command.clone(),
-                fuzzy: state.fuzzy,
-                semantic: state.semantic,
-                startup: state.startup,
-                query_behavior: state.query_behavior,
-                default_open: state.default_open,
-                appearance: state.appearance_mode,
-                density: state.ui_density,
-                reduced_motion: state.reduced_motion,
-                onboarding_completed: state.onboarding_completed,
-                ..default_gui_settings()
-            }
-            .with_search_defaults(state.default_scope, state.duplicate_badge);
-            if save_gui_settings(&state.settings_path, &next).is_ok() {
-                state.duplicate_hover_ms = *value;
-                set_settings_status(state, "重复文件悬停展开已更新");
-                unsafe {
-                    PostMessageW(state.main, APP_DUPLICATE_HOVER_APPLIED, *value as usize, 0)
-                };
-            } else {
-                unsafe {
-                    Win::SendMessageW(
-                        state.duplicate_combo,
-                        Win::CB_SETCURSEL,
-                        duplicate_hover_index(state.duplicate_hover_ms),
-                        0,
-                    )
-                };
-                set_settings_status(state, "设置保存失败");
+        if let Ok(index) = usize::try_from(selected) {
+            if index == CUSTOM_DUPLICATE_HOVER_INDEX {
+                unsafe { apply_duplicate_hover_edit_visibility(state) };
+            } else if let Some(value) = DUPLICATE_HOVER_OPTIONS_MS.get(index) {
+                unsafe { apply_fixed_duplicate_hover(state, *value) };
             }
         }
+        return 0;
+    }
+    if id == SETTINGS_DUPLICATE_EDIT
+        && notification == EN_KILLFOCUS as i32
+        && std::ptr::eq(sender, state.duplicate_edit)
+    {
+        unsafe { apply_custom_duplicate_hover(state) };
         return 0;
     }
     if id == SETTINGS_TERMINAL_COMBO
@@ -17645,7 +17760,9 @@ mod tests {
         assert_eq!(duplicate_hover_index(1000), 2);
         assert_eq!(duplicate_hover_index(1500), 3);
         assert_eq!(duplicate_hover_index(2000), 4);
-        assert_eq!(duplicate_hover_index(1200), 4);
+        assert_eq!(duplicate_hover_index(1200), 5);
+        assert_eq!(duplicate_hover_index(10000), 5);
+        assert_eq!(duplicate_hover_index(99999), 2);
     }
 
     #[test]
