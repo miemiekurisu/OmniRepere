@@ -150,6 +150,8 @@ const APP_AUX_SCHEDULE_COMMAND: u32 = Win::WM_APP + 32;
 const APP_FULL_SEARCH_TERMINAL_PREFERENCE_APPLIED: u32 = Win::WM_APP + 30;
 const APP_FULL_SEARCH_TERMINAL_COMMAND_APPLIED: u32 = Win::WM_APP + 31;
 const APP_ACTION_PANEL_NAVIGATION: u32 = Win::WM_APP + 33;
+const APP_FULL_SEARCH_QUICKLOOK: u32 = Win::WM_APP + 34;
+const APP_FULL_SEARCH_VIEW_MODE: u32 = Win::WM_APP + 35;
 const SMOKE_ENV: &str = "PS_GUI_NATIVE_SMOKE";
 const SMOKE_SETTINGS_ENV: &str = "PS_GUI_NATIVE_SMOKE_SETTINGS";
 const FULL_SEARCH_METADATA_QUEUE_CAPACITY: usize = 4;
@@ -1430,6 +1432,7 @@ struct FullSearchState {
     smart_filter_expr: Option<SearchFilterExpr>,
     terminal: TerminalPreference,
     terminal_command: String,
+    quicklook: HWND,
 }
 
 struct FullSearchWindowChannels {
@@ -3389,6 +3392,7 @@ unsafe fn create_full_search_window(
             | Win::WS_TABSTOP
             | Win::WS_VSCROLL
             | Win::LBS_NOTIFY as u32
+            | Win::LBS_WANTKEYBOARDINPUT as u32
             | Win::LBS_EXTENDEDSEL as u32
             | Win::LBS_NOINTEGRALHEIGHT as u32,
         scaled(16, dpi),
@@ -3939,6 +3943,7 @@ unsafe fn create_full_search_window(
         smart_filter_expr: None,
         terminal: terminal_config.terminal,
         terminal_command: terminal_config.terminal_command,
+        quicklook: std::ptr::null_mut(),
     });
     state.saved_searches = load_saved_searches(&state.saved_searches_path);
     let initial_source_roots = state.source_roots.clone();
@@ -4501,7 +4506,7 @@ fn execute_action_panel_action(state_ptr: *mut ActionPanelState, action: ActionP
     }
     if action == ActionPanelAction::QuickLook {
         unsafe {
-            PostMessageW(state.owner, Win::WM_COMMAND, make_wparam(0, 7), 0);
+            PostMessageW(state.owner, APP_FULL_SEARCH_QUICKLOOK, 0, 0);
         }
         return;
     }
@@ -5385,6 +5390,7 @@ unsafe fn request_inspector_preview(state: &mut FullSearchState) {
 
 #[derive(Debug)]
 struct QuickLookState {
+    owner: HWND,
     hwnd: HWND,
     title: HWND,
     image: HWND,
@@ -5706,6 +5712,7 @@ unsafe fn create_quicklook_window(module: HMODULE, owner: HWND) -> HWND {
     Win::SendMessageW(title, Win::WM_SETFONT, title_font as WPARAM, 1);
     Win::SendMessageW(preview, Win::WM_SETFONT, font as WPARAM, 1);
     let state = Box::new(QuickLookState {
+        owner,
         hwnd,
         title,
         image,
@@ -6095,6 +6102,177 @@ fn toggle_quicklook(state: &mut AppState) {
         unsafe { show_quicklook(state) };
     } else {
         unsafe { ShowWindow(state.quicklook, SW_HIDE) };
+    }
+}
+
+fn toggle_full_search_quicklook(state: &mut FullSearchState) {
+    if state.quicklook.is_null() || unsafe { IsWindowVisible(state.quicklook) } == 0 {
+        unsafe { show_full_search_quicklook(state) };
+    } else {
+        unsafe { ShowWindow(state.quicklook, SW_HIDE) };
+    }
+}
+
+unsafe fn show_full_search_quicklook(state: &mut FullSearchState) {
+    let Some(hit) = state.hits.get(state.selected).cloned() else {
+        set_full_search_status(state, "请先选择搜索结果");
+        return;
+    };
+    if state.quicklook.is_null() {
+        let module = unsafe { GetModuleHandleW(std::ptr::null()) };
+        state.quicklook = unsafe { create_quicklook_window(module, state.hwnd) };
+    }
+    if state.quicklook.is_null() {
+        set_full_search_status(state, "无法创建 Quick Look 窗口");
+        return;
+    }
+    let state_ptr =
+        unsafe { GetWindowLongPtrW(state.quicklook, GWLP_USERDATA) } as *mut QuickLookState;
+    if state_ptr.is_null() {
+        set_full_search_status(state, "Quick Look 状态不可用");
+        return;
+    }
+    unsafe {
+        (*state_ptr).hit = Some(hit);
+        (*state_ptr).evidence = state.evidence.get(state.selected).cloned().flatten();
+        (*state_ptr).note = None;
+        (*state_ptr).generation = state.generation;
+        (*state_ptr).preview_request = None;
+        (*state_ptr).note_request = None;
+        (*state_ptr).preview_failed = false;
+        discard_quicklook_preview_image(state_ptr);
+        refresh_quicklook(state_ptr);
+        let dpi = GetDpiForWindow(state.quicklook) as i32;
+        let (left, top, width, height) = quicklook_position(state.hwnd, dpi);
+        SetWindowPos(
+            state.quicklook,
+            std::ptr::null_mut(),
+            left,
+            top,
+            width,
+            height,
+            SWP_NOACTIVATE,
+        );
+        ShowWindow(state.quicklook, Win::SW_SHOWNOACTIVATE);
+    }
+    unsafe { request_full_search_quicklook_note(state) };
+    unsafe { request_full_search_quicklook_preview(state) };
+}
+
+unsafe fn request_full_search_quicklook_preview(state: &mut FullSearchState) {
+    if state.quicklook.is_null() || unsafe { IsWindowVisible(state.quicklook) } == 0 {
+        return;
+    }
+    let state_ptr =
+        unsafe { GetWindowLongPtrW(state.quicklook, GWLP_USERDATA) } as *mut QuickLookState;
+    if state_ptr.is_null() {
+        return;
+    }
+    let Some(hit) = state.hits.get(state.selected) else {
+        return;
+    };
+    let requested = unsafe { (*state_ptr).preview_request.as_ref() };
+    let Some(request) =
+        quicklook_preview_request(state.generation, hit.object_id, &hit.path, requested)
+    else {
+        return;
+    };
+    match state.preview_tx.try_send(WorkerJob::QuickLookPreview {
+        generation: request.generation,
+        object_id: request.object_id,
+        path: request.path.clone(),
+    }) {
+        Ok(()) => unsafe {
+            (*state_ptr).preview_request = Some(request);
+            (*state_ptr).preview_failed = false;
+            refresh_quicklook(state_ptr);
+        },
+        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => unsafe {
+            (*state_ptr).preview_failed = true;
+        },
+        Err(std::sync::mpsc::TrySendError::Full(_)) => {}
+    }
+}
+
+unsafe fn request_full_search_quicklook_note(state: &mut FullSearchState) {
+    if state.quicklook.is_null() || unsafe { IsWindowVisible(state.quicklook) } == 0 {
+        return;
+    }
+    let state_ptr =
+        unsafe { GetWindowLongPtrW(state.quicklook, GWLP_USERDATA) } as *mut QuickLookState;
+    if state_ptr.is_null() {
+        return;
+    }
+    let Some(hit) = state.hits.get(state.selected) else {
+        return;
+    };
+    let requested = unsafe { (*state_ptr).note_request.as_ref() };
+    let Some(request) =
+        quicklook_note_request(state.generation, hit.object_id, &hit.path, requested)
+    else {
+        return;
+    };
+    if let Ok(()) = state.preview_tx.try_send(WorkerJob::QuickLookNote {
+        generation: request.generation,
+        object_id: request.object_id,
+        path: request.path.clone(),
+    }) {
+        unsafe {
+            (*state_ptr).note_request = Some(request);
+        }
+    }
+}
+
+fn handle_full_search_quicklook_preview(
+    state: &mut FullSearchState,
+    generation: u64,
+    object_id: u64,
+    path: String,
+    bitmap: Option<HBITMAP>,
+) {
+    if unsafe { IsWindowVisible(state.quicklook) } == 0 {
+        if let Some(bitmap) = bitmap {
+            unsafe { DeleteObject(bitmap) };
+        }
+        return;
+    }
+    let Some(hit) = state.hits.get(state.selected) else {
+        if let Some(bitmap) = bitmap {
+            unsafe { DeleteObject(bitmap) };
+        }
+        return;
+    };
+    if !quicklook_preview_is_current(
+        generation,
+        object_id,
+        &path,
+        state.generation,
+        hit.object_id,
+        &hit.path,
+    ) {
+        if let Some(bitmap) = bitmap {
+            unsafe { DeleteObject(bitmap) };
+        }
+        return;
+    }
+    let state_ptr =
+        unsafe { GetWindowLongPtrW(state.quicklook, GWLP_USERDATA) } as *mut QuickLookState;
+    if state_ptr.is_null() {
+        if let Some(bitmap) = bitmap {
+            unsafe { DeleteObject(bitmap) };
+        }
+        return;
+    }
+    unsafe {
+        match bitmap {
+            Some(bitmap) => set_quicklook_preview_bitmap(state_ptr, bitmap),
+            None => {
+                (*state_ptr).preview_failed = true;
+                (*state_ptr).preview_request = None;
+                layout_quicklook(state_ptr);
+            }
+        }
+        refresh_quicklook(state_ptr);
     }
 }
 
@@ -7249,6 +7427,10 @@ unsafe extern "system" fn full_search_edit_window_proc(
                 PostMessageW(parent, Win::WM_COMMAND, make_wparam(0, 17), 0);
                 return 0;
             }
+            key @ 0x31..=0x34 if (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 => {
+                PostMessageW(parent, APP_FULL_SEARCH_VIEW_MODE, (key - 0x31) as usize, 0);
+                return 0;
+            }
             VK_LEFT if (GetKeyState(VK_MENU as i32) as u16 & 0x8000) != 0 => {
                 PostMessageW(parent, Win::WM_COMMAND, make_wparam(0, 12), 0);
                 return 0;
@@ -7367,6 +7549,16 @@ unsafe extern "system" fn full_search_window_proc(
             }
             0
         }
+        Win::WM_VKEYTOITEM if wparam == VK_SPACE as usize => {
+            toggle_full_search_quicklook(state);
+            -2
+        }
+        APP_FULL_SEARCH_VIEW_MODE => {
+            if wparam <= full_search_view_index(FullSearchView::Timeline) {
+                unsafe { set_full_search_view(state, full_search_view(wparam)) };
+            }
+            0
+        }
         Win::WM_COMMAND => {
             let result = handle_full_search_command(state, wparam, lparam);
             unsafe { layout_full_search(state_ptr) };
@@ -7375,6 +7567,15 @@ unsafe extern "system" fn full_search_window_proc(
         Win::WM_NOTIFY => unsafe { handle_full_search_notify(state, lparam) },
         Win::WM_CLOSE => {
             ShowWindow(hwnd, SW_HIDE);
+            if !state.action_panel.is_null() {
+                ShowWindow(state.action_panel, SW_HIDE);
+            }
+            if !state.inspector.is_null() {
+                ShowWindow(state.inspector, SW_HIDE);
+            }
+            if !state.quicklook.is_null() {
+                ShowWindow(state.quicklook, SW_HIDE);
+            }
             0
         }
         Win::WM_CONTEXTMENU => {
@@ -7489,6 +7690,10 @@ unsafe extern "system" fn full_search_window_proc(
             }
             0
         }
+        APP_FULL_SEARCH_QUICKLOOK => {
+            toggle_full_search_quicklook(state);
+            0
+        }
         APP_ACTION_PANEL_NAVIGATION => {
             if lparam != 0 {
                 let payload = lparam as *mut FullSearchNavigation;
@@ -7535,6 +7740,10 @@ unsafe extern "system" fn full_search_window_proc(
             if !state.inspector.is_null() {
                 DestroyWindow(state.inspector);
                 state.inspector = std::ptr::null_mut();
+            }
+            if !state.quicklook.is_null() {
+                DestroyWindow(state.quicklook);
+                state.quicklook = std::ptr::null_mut();
             }
             DeleteObject(state.font);
             DeleteObject(state.field_brush);
@@ -8889,6 +9098,9 @@ fn submit_full_search(state: &mut FullSearchState) {
     state.created_meta.clear();
     if !state.action_panel.is_null() {
         unsafe { ShowWindow(state.action_panel, SW_HIDE) };
+    }
+    if !state.quicklook.is_null() {
+        unsafe { ShowWindow(state.quicklook, SW_HIDE) };
     }
     if !state.inspector.is_null() {
         unsafe { ShowWindow(state.inspector, SW_HIDE) };
@@ -14938,6 +15150,71 @@ fn handle_command(state: &mut AppState, wparam: WPARAM, lparam: LPARAM) -> LRESU
 }
 
 fn handle_ui_event(state: &mut AppState, event: UiEvent) {
+    if let UiEvent::Search(SearchOutcome::QuickLookPreview {
+        generation,
+        object_id,
+        path,
+        bitmap,
+    }) = &event
+        && !state.full_search.is_null()
+    {
+        let full_ptr =
+            unsafe { GetWindowLongPtrW(state.full_search, GWLP_USERDATA) } as *mut FullSearchState;
+        if !full_ptr.is_null() {
+            let full = unsafe { &mut *full_ptr };
+            if !full.quicklook.is_null() && unsafe { IsWindowVisible(full.quicklook) } != 0 {
+                handle_full_search_quicklook_preview(
+                    full,
+                    *generation,
+                    *object_id,
+                    path.clone(),
+                    *bitmap,
+                );
+                return;
+            }
+        }
+    }
+    if let UiEvent::Search(SearchOutcome::QuickLookPreview { bitmap, .. }) = &event
+        && unsafe { IsWindowVisible(state.quicklook) } == 0
+    {
+        if let Some(bitmap) = bitmap {
+            unsafe { DeleteObject(*bitmap) };
+        }
+        return;
+    }
+    if let UiEvent::QuickLookNote(outcome) = &event
+        && !state.full_search.is_null()
+    {
+        let full_ptr =
+            unsafe { GetWindowLongPtrW(state.full_search, GWLP_USERDATA) } as *mut FullSearchState;
+        if !full_ptr.is_null() {
+            let full = unsafe { &mut *full_ptr };
+            if !full.quicklook.is_null() {
+                let quick_ptr = unsafe { GetWindowLongPtrW(full.quicklook, GWLP_USERDATA) }
+                    as *mut QuickLookState;
+                if !quick_ptr.is_null()
+                    && unsafe { IsWindowVisible(full.quicklook) } != 0
+                    && unsafe { (*quick_ptr).owner } == full.hwnd
+                {
+                    let quick = unsafe { &mut *quick_ptr };
+                    if let Some(hit) = quick.hit.as_ref()
+                        && quicklook_note_is_current(
+                            outcome.generation,
+                            outcome.object_id,
+                            &outcome.path,
+                            quick.generation,
+                            hit.object_id,
+                            &hit.path,
+                        )
+                    {
+                        quick.note = outcome.note.clone();
+                        unsafe { refresh_quicklook(quick_ptr) };
+                    }
+                    return;
+                }
+            }
+        }
+    }
     match event {
         UiEvent::Search(_) if unsafe { IsWindowVisible(state.hwnd) } == 0 => {}
         UiEvent::Search(outcome) => match outcome {
@@ -16915,6 +17192,31 @@ mod gallery_tests {
     fn gallery_aspect_fit_rejects_zero_dimensions() {
         assert!(gallery_aspect_fit(0, 1).is_none());
         assert!(gallery_aspect_fit(1, 0).is_none());
+    }
+}
+
+#[cfg(test)]
+mod full_search_quicklook_tests {
+    use super::{
+        APP_FULL_SEARCH_QUICKLOOK, FullSearchView, Win, full_search_view, full_search_view_index,
+    };
+
+    #[test]
+    fn full_search_quicklook_uses_dedicated_message_not_new_session() {
+        assert_eq!(APP_FULL_SEARCH_QUICKLOOK, Win::WM_APP + 34);
+        assert_ne!(APP_FULL_SEARCH_QUICKLOOK & 0xFFFF, 7);
+    }
+
+    #[test]
+    fn full_search_ctrl_view_modes_round_trip() {
+        for index in 0..=full_search_view_index(FullSearchView::Timeline) {
+            let view = full_search_view(index);
+            assert_eq!(full_search_view_index(view), index);
+        }
+        assert_eq!(full_search_view(0), FullSearchView::List);
+        assert_eq!(full_search_view(1), FullSearchView::Details);
+        assert_eq!(full_search_view(2), FullSearchView::Gallery);
+        assert_eq!(full_search_view(3), FullSearchView::Timeline);
     }
 }
 
