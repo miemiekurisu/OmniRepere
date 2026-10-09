@@ -30,8 +30,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ps_config::Config;
 use ps_ipc::messages::{
-    FileNoteView, GroupSample, MAX_LABEL_LEN, MAX_PATH_LEN, MAX_QUERY_LEN,
-    MAX_SEARCH_FILTER_EXPR_NODES, ScheduleEntryView,
+    FileNoteView, GroupSample, MAX_EXTENSION_LEN, MAX_LABEL_LEN, MAX_PATH_LEN, MAX_QUERY_LEN,
+    MAX_SEARCH_FILTER_EXPR_NODES, MAX_SEARCH_FILTERS, ScheduleEntryView,
 };
 use ps_ipc::{
     CollectionView, IndexAction, IndexMode, IndexStatus, MatchEvidence, ModelLaneStatus,
@@ -406,6 +406,10 @@ const FILE_BUFFER_MAX_ITEMS: usize = 8;
 const FILE_BUFFER_CLIPBOARD_MAX_CHARS: usize = 8192;
 const SMART_FILTER_MAX_DEPTH: usize = MAX_SEARCH_FILTER_EXPR_NODES;
 const SMART_FILTER_MAX_CONDITIONS: usize = 16;
+const FILTER_CHIP_MAX: usize = 8;
+const FILTER_CHIP_PER_ROW: usize = 4;
+const FILTER_CHIP_WIDTH_DP: i32 = 118;
+const FILTER_CHIP_HEIGHT_DP: i32 = 26;
 const _: () = {
     assert!(FONT_TITLE_DP > FONT_INPUT_DP);
     assert!(FONT_INPUT_DP > FONT_BODY_DP);
@@ -557,8 +561,56 @@ fn field_rect(metrics: Metrics) -> RECT {
     }
 }
 
-fn tabs_rect(metrics: Metrics, dpi: i32) -> RECT {
-    let top = metrics.edge + metrics.box_height + scaled(4, dpi);
+fn filter_chip_band_height_for_chips(chips: &[FilterChip], dpi: i32) -> i32 {
+    let rows = chips.len().div_ceil(FILTER_CHIP_PER_ROW);
+    let rows = i32::try_from(rows).unwrap_or(0);
+    if rows == 0 {
+        return 0;
+    }
+    let height = scaled(FILTER_CHIP_HEIGHT_DP, dpi);
+    let gap = scaled(6, dpi);
+    rows * height + (rows - 1) * gap + scaled(4, dpi)
+}
+
+fn filter_chip_band_height(query: &str, dpi: i32) -> i32 {
+    filter_chip_band_height_for_chips(&parse_filter_chips(query), dpi)
+}
+
+fn filter_chip_rects_for_chips(
+    chips: &[FilterChip],
+    metrics: Metrics,
+    dpi: i32,
+) -> [Option<RECT>; FILTER_CHIP_MAX] {
+    let mut rects = [None; FILTER_CHIP_MAX];
+    for (index, slot) in rects.iter_mut().enumerate() {
+        if chips.len() <= index {
+            break;
+        }
+        let row = index / FILTER_CHIP_PER_ROW;
+        let column = index % FILTER_CHIP_PER_ROW;
+        let width = scaled(FILTER_CHIP_WIDTH_DP, dpi);
+        let height = scaled(FILTER_CHIP_HEIGHT_DP, dpi);
+        let column = i32::try_from(column).unwrap_or(0);
+        let row = i32::try_from(row).unwrap_or(0);
+        let left = metrics.edge + column * (width + scaled(6, dpi));
+        let top =
+            metrics.edge + metrics.box_height + scaled(4, dpi) + row * (height + scaled(6, dpi));
+        *slot = Some(RECT {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        });
+    }
+    rects
+}
+
+fn filter_chip_rects(metrics: Metrics, dpi: i32, query: &str) -> [Option<RECT>; FILTER_CHIP_MAX] {
+    filter_chip_rects_for_chips(&parse_filter_chips(query), metrics, dpi)
+}
+
+fn tabs_rect(metrics: Metrics, dpi: i32, chip_band: i32) -> RECT {
+    let top = metrics.edge + metrics.box_height + scaled(4, dpi) + chip_band;
     RECT {
         left: 0,
         top,
@@ -567,8 +619,8 @@ fn tabs_rect(metrics: Metrics, dpi: i32) -> RECT {
     }
 }
 
-fn tab_rects(metrics: Metrics, dpi: i32) -> [RECT; 5] {
-    let band = tabs_rect(metrics, dpi);
+fn tab_rects(metrics: Metrics, dpi: i32, chip_band: i32) -> [RECT; 5] {
+    let band = tabs_rect(metrics, dpi, chip_band);
     let gap = scaled(6, dpi);
     let width = (band.right - band.left - metrics.edge * 2 - gap * 4) / 5;
     let mut rects = [RECT {
@@ -639,7 +691,8 @@ fn visible_row_extent(state: &AppState, visible_index: usize) -> i32 {
 }
 
 fn visible_row_top(state: &AppState, visible_index: usize) -> i32 {
-    let tabs_bottom = tabs_rect(state.metrics, state.dpi).bottom;
+    let chip_band = filter_chip_band_height(&state.state.query, state.dpi);
+    let tabs_bottom = tabs_rect(state.metrics, state.dpi, chip_band).bottom;
     (0..visible_index)
         .map(|index| visible_row_extent(state, index))
         .sum::<i32>()
@@ -671,14 +724,59 @@ fn aux_button_rects(state: &AppState, client: RECT) -> [RECT; 5] {
 }
 
 fn tab_at(state: &AppState, _client: RECT, point: POINT) -> Option<usize> {
-    tab_rects(state.metrics, state.dpi).iter().position(|rect| {
-        point.x >= rect.left && point.x < rect.right && point.y >= rect.top && point.y < rect.bottom
-    })
+    let chip_band = filter_chip_band_height(&state.state.query, state.dpi);
+    tab_rects(state.metrics, state.dpi, chip_band)
+        .iter()
+        .position(|rect| {
+            point.x >= rect.left
+                && point.x < rect.right
+                && point.y >= rect.top
+                && point.y < rect.bottom
+        })
+}
+
+fn filter_chip_at(state: &AppState, point: POINT) -> Option<(usize, bool)> {
+    let rects = filter_chip_rects(state.metrics, state.dpi, &state.state.query);
+    let close_width = scaled(18, state.dpi);
+    rects
+        .iter()
+        .position(|rect| {
+            rect.is_some_and(|rect| {
+                point.x >= rect.left
+                    && point.x < rect.right
+                    && point.y >= rect.top
+                    && point.y < rect.bottom
+            })
+        })
+        .map(|index| {
+            let rect = rects[index].unwrap_or_default();
+            (index, point.x >= rect.right - close_width)
+        })
+}
+
+fn filter_chip_utf16_span(query: &str, index: usize) -> Option<(i32, i32)> {
+    let chips = parse_filter_chips(query);
+    let chip = chips.get(index)?;
+    let start = query
+        .get(..chip.byte_start)?
+        .chars()
+        .map(char::len_utf16)
+        .sum::<usize>();
+    let length = query
+        .get(chip.byte_start..chip.byte_end)?
+        .chars()
+        .map(char::len_utf16)
+        .sum::<usize>();
+    Some((
+        start.try_into().unwrap_or(0),
+        start.checked_add(length)?.try_into().unwrap_or(0),
+    ))
 }
 
 fn visible_item_at(state: &AppState, client: RECT, point: POINT) -> Option<VisibleItem> {
     let metrics = state.metrics;
-    let tabs = tabs_rect(metrics, state.dpi);
+    let chip_band = filter_chip_band_height(&state.state.query, state.dpi);
+    let tabs = tabs_rect(metrics, state.dpi, chip_band);
     let footer_top = client.bottom - metrics.footer_height;
     if point.y < tabs.bottom
         || point.y >= footer_top
@@ -786,6 +884,150 @@ impl FilterKind {
             .map(|e| SearchFilter::Extension((*e).to_owned()))
             .collect()
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FilterChip {
+    label: String,
+    byte_start: usize,
+    byte_end: usize,
+    filter: Option<SearchFilter>,
+}
+
+fn parse_filter_chips(query: &str) -> Vec<FilterChip> {
+    let mut chips = Vec::new();
+    let mut token_start: Option<usize> = None;
+    for (index, character) in query
+        .char_indices()
+        .chain(std::iter::once((query.len(), '\0')))
+    {
+        if character.is_whitespace() && token_start.is_none() {
+            continue;
+        }
+        if character == '\0' || character.is_whitespace() {
+            let start = token_start.take().unwrap_or_default();
+            if let Some(chip) = parse_filter_chip(query, start, index)
+                && chips.len() < FILTER_CHIP_MAX
+            {
+                chips.push(chip);
+            }
+        } else if token_start.is_none() {
+            token_start = Some(index);
+        }
+    }
+    chips
+}
+
+fn parse_filter_chip(query: &str, start: usize, end: usize) -> Option<FilterChip> {
+    let token = query.get(start..end)?;
+    let (key, value) = token.split_once(':')?;
+    if key.is_empty() || value.is_empty() {
+        return None;
+    }
+    let normalized_key = key.to_ascii_lowercase();
+    let normalized_value = value.trim();
+    if normalized_value.is_empty() {
+        return None;
+    }
+    let (label, filter) = match normalized_key.as_str() {
+        "ext" => {
+            let extension = normalized_value.to_ascii_lowercase();
+            let valid = !extension.is_empty()
+                && extension.len() <= MAX_EXTENSION_LEN
+                && !extension.contains(['/', '\\', '.'])
+                && !extension
+                    .chars()
+                    .any(|character| character.is_control() || character.is_whitespace());
+            (
+                format!("扩展 {normalized_value}"),
+                valid.then_some(SearchFilter::Extension(extension)),
+            )
+        }
+        "kind" => {
+            let known_kind = matches!(
+                normalized_value.to_ascii_lowercase().as_str(),
+                "file" | "note" | "bookmark" | "collection" | "schedule" | "setting"
+            );
+            if known_kind {
+                (
+                    format!("类型 {normalized_value}"),
+                    Some(SearchFilter::Kind(normalized_value.to_ascii_lowercase())),
+                )
+            } else {
+                let extension = normalized_value.to_ascii_lowercase();
+                let valid = !extension.is_empty()
+                    && extension.len() <= MAX_EXTENSION_LEN
+                    && !extension.contains(['/', '\\', '.'])
+                    && !extension
+                        .chars()
+                        .any(|character| character.is_control() || character.is_whitespace());
+                (
+                    format!("类型 {normalized_value}"),
+                    valid.then_some(SearchFilter::Extension(extension)),
+                )
+            }
+        }
+        "path" => {
+            let valid = normalized_value.len() <= MAX_PATH_LEN && !normalized_value.contains('\0');
+            (
+                format!("路径 {normalized_value}"),
+                valid.then(|| SearchFilter::PathPrefix(normalized_value.to_owned())),
+            )
+        }
+        "after" => {
+            let filter = parse_civil_date(normalized_value)
+                .and_then(civil_date_at_midnight)
+                .map(SearchFilter::MTimeStart);
+            (format!("始于 {normalized_value}"), filter)
+        }
+        "before" => {
+            let filter = parse_civil_date(normalized_value)
+                .and_then(civil_date_at_midnight)
+                .and_then(|millis| millis.checked_add(86_399_999))
+                .map(SearchFilter::MTimeEnd);
+            (format!("止于 {normalized_value}"), filter)
+        }
+        "tag" => (format!("标签 {normalized_value}"), None),
+        _ => return None,
+    };
+    if filter.is_none() && normalized_key != "tag" {
+        return None;
+    }
+    Some(FilterChip {
+        label,
+        byte_start: start,
+        byte_end: end,
+        filter,
+    })
+}
+
+fn remove_filter_chip_token(query: &str, index: usize) -> Option<String> {
+    let chips = parse_filter_chips(query);
+    let chip = chips.get(index)?;
+    let mut start = chip.byte_start;
+    let mut end = chip.byte_end;
+    if start > 0
+        && query
+            .as_bytes()
+            .get(start - 1)
+            .is_some_and(u8::is_ascii_whitespace)
+    {
+        start -= 1;
+    } else if query
+        .as_bytes()
+        .get(end)
+        .is_some_and(u8::is_ascii_whitespace)
+    {
+        end += 1;
+    }
+    Some(format!("{}{}", query.get(..start)?, query.get(end..)?))
+}
+
+fn filter_chip_filters(query: &str) -> Vec<SearchFilter> {
+    parse_filter_chips(query)
+        .into_iter()
+        .filter_map(|chip| chip.filter)
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16218,6 +16460,13 @@ fn submit_search(state: &mut AppState) {
         filters.push(SearchFilter::RootId(root as u64));
     }
     filters.extend(state.extra_filters.iter().cloned());
+    let chip_filters = filter_chip_filters(&state.state.query);
+    if filters.len() + chip_filters.len() > MAX_SEARCH_FILTERS {
+        state.state.status = "筛选条件过多，请减少后重试".to_owned();
+        unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
+        return;
+    }
+    filters.extend(chip_filters);
     if state
         .tx
         .try_send(WorkerJob::Search {
@@ -16368,6 +16617,27 @@ fn handle_click(state: &mut AppState, point: POINT) {
         bottom: 0,
     };
     unsafe { GetClientRect(state.hwnd, &mut client) };
+    if let Some((index, close)) = filter_chip_at(state, point) {
+        if close {
+            let Some(next_query) = remove_filter_chip_token(&state.state.query, index) else {
+                return;
+            };
+            let query = wide_utf16(&next_query);
+            unsafe { Win::SetWindowTextW(state.edit, query.as_ptr()) };
+            state.state.query = next_query;
+            unsafe { KillTimer(state.hwnd, SEARCH_TIMER) };
+            submit_search(state);
+        } else {
+            let Some((start, end)) = filter_chip_utf16_span(&state.state.query, index) else {
+                return;
+            };
+            unsafe {
+                SetFocus(state.edit);
+                Win::SendMessageW(state.edit, EM_SETSEL, start as WPARAM, end as LPARAM);
+            }
+        }
+        return;
+    }
     if let Some(index) = footer_button_at(state, client, point) {
         open_aux(state, aux_kind(index));
         return;
@@ -16442,6 +16712,9 @@ fn apply_duplicate_hover_timeout(state: &mut AppState) {
 
 fn open_aux(state: &mut AppState, kind: AuxKind) {
     let next = next_aux_kind(state.active_aux, kind);
+    if unsafe { Win::IsWindowVisible(state.hwnd) } == 0 {
+        position_main(state);
+    }
     if let Some(previous) = state.active_aux {
         let previous_hwnd = state.aux[aux_index(previous)];
         if unsafe { Win::IsWindow(previous_hwnd) } != 0 {
@@ -16780,13 +17053,14 @@ unsafe fn apply_window_metrics(hwnd: HWND, state_ptr: *mut AppState, dpi: i32, _
 
 fn desired_height(state: &AppState) -> i32 {
     let metrics = state.metrics;
+    let chip_band = filter_chip_band_height(&state.state.query, state.dpi);
     if state.state.hits.is_empty() {
         if state.state.query.is_empty() && state.state.status.is_empty() {
             return metrics.box_height + metrics.edge * 2;
         }
-        return metrics.box_height + metrics.edge * 2 + metrics.status_height;
+        return metrics.box_height + metrics.edge * 2 + chip_band.max(metrics.status_height);
     }
-    let tabs_bottom = tabs_rect(metrics, state.dpi).bottom;
+    let tabs_bottom = tabs_rect(metrics, state.dpi, chip_band).bottom;
     let rows = state
         .state
         .hits
@@ -16931,13 +17205,56 @@ unsafe fn draw_quick_search(hdc: HDC, state: &mut AppState, client: RECT) {
             )
         };
     }
+    let chip_band = filter_chip_band_height(&state.state.query, state.dpi);
+    let chips = parse_filter_chips(&state.state.query);
+    let chip_rects = filter_chip_rects_for_chips(&chips, metrics, state.dpi);
+    let close_width = scaled(18, state.dpi);
+    for (index, rect) in chip_rects.into_iter().enumerate() {
+        let Some(rect) = rect else {
+            continue;
+        };
+        let Some(chip) = chips.get(index) else {
+            continue;
+        };
+        unsafe {
+            draw_round_rect(
+                hdc,
+                rect,
+                state.palette.soft_fill,
+                state.palette.separator,
+                scaled(13, state.dpi),
+            )
+        };
+        let text_rect = RECT {
+            left: rect.left + scaled(10, state.dpi),
+            right: rect.right - close_width,
+            ..rect
+        };
+        unsafe {
+            draw_text(
+                hdc,
+                &chip.label,
+                text_rect,
+                state.palette.text,
+                state.fonts.small,
+            )
+        };
+        let close_rect = RECT {
+            left: rect.right - close_width,
+            right: rect.right,
+            ..rect
+        };
+        unsafe {
+            draw_text_centered(hdc, "×", close_rect, state.palette.muted, state.fonts.small)
+        };
+    }
     if state.state.hits.is_empty() {
         if !state.state.status.is_empty() {
             let status_rect = RECT {
                 left: metrics.edit_left,
-                top: field.bottom + scaled(4, state.dpi),
+                top: field.bottom + chip_band + scaled(4, state.dpi),
                 right: field.right,
-                bottom: field.bottom + metrics.status_height,
+                bottom: field.bottom + chip_band + metrics.status_height,
             };
             unsafe {
                 draw_text(
@@ -16951,7 +17268,8 @@ unsafe fn draw_quick_search(hdc: HDC, state: &mut AppState, client: RECT) {
         }
         return;
     }
-    let tabs = tab_rects(metrics, state.dpi);
+    let chip_band = filter_chip_band_height(&state.state.query, state.dpi);
+    let tabs = tab_rects(metrics, state.dpi, chip_band);
     for (index, kind) in FilterKind::ALL.iter().enumerate() {
         let selected = state.state.filter == *kind;
         if selected {
@@ -19837,6 +20155,115 @@ mod tests {
     use shell::{ShellBatchOutcome, explorer_shell_path};
 
     #[test]
+    fn filter_chips_parse_supported_tokens_and_filters() {
+        let query = "风险 ext:pdf tag:工作 path:W:\\downloads after:2026-01-01 before:2026-06-30 kind:file kind:mp4";
+        let chips = parse_filter_chips(query);
+        assert_eq!(chips.len(), 7);
+        assert_eq!(chips[0].label, "扩展 pdf");
+        assert_eq!(
+            chips[0].filter,
+            Some(SearchFilter::Extension("pdf".to_owned()))
+        );
+        assert_eq!(chips[1].label, "标签 工作");
+        assert_eq!(chips[1].filter, None);
+        assert_eq!(
+            chips[2].filter,
+            Some(SearchFilter::PathPrefix("W:\\downloads".to_owned()))
+        );
+        assert_eq!(
+            chips[3].filter,
+            Some(SearchFilter::MTimeStart(1_767_225_600_000))
+        );
+        assert_eq!(
+            chips[4].filter,
+            Some(SearchFilter::MTimeEnd(1_782_863_999_999))
+        );
+        assert_eq!(chips[5].filter, Some(SearchFilter::Kind("file".to_owned())));
+        assert_eq!(
+            chips[6].filter,
+            Some(SearchFilter::Extension("mp4".to_owned()))
+        );
+        assert_eq!(filter_chip_filters(query).len(), 6);
+    }
+
+    #[test]
+    fn filter_chips_reject_invalid_tokens_and_values() {
+        assert!(parse_filter_chips("").is_empty());
+        assert!(parse_filter_chips("keyword ext: tag:").is_empty());
+        assert!(parse_filter_chips("keyword unknown:pdf").is_empty());
+        assert!(parse_filter_chips("keyword ext:pdf/x").is_empty());
+        assert!(parse_filter_chips("keyword after:2026-02-30").is_empty());
+        assert!(filter_chip_filters("ext:pdf ext:.txt").len() == 1);
+    }
+
+    #[test]
+    fn filter_chip_utf16_span_and_removal_preserve_cjk_text() {
+        let query = "中文 ext:pdf 尾部";
+        let chips = parse_filter_chips(query);
+        assert_eq!(chips.len(), 1);
+        assert_eq!(filter_chip_utf16_span(query, 0), Some((3, 10)));
+        assert_eq!(
+            remove_filter_chip_token(query, 0).as_deref(),
+            Some("中文 尾部")
+        );
+    }
+
+    #[test]
+    fn filter_chips_are_bounded_to_two_rows() {
+        let query: String = (0..9).map(|index| format!(" ext:file{index}")).collect();
+        assert_eq!(parse_filter_chips(&query).len(), FILTER_CHIP_MAX);
+        assert_eq!(filter_chip_filters(&query).len(), FILTER_CHIP_MAX);
+        assert_eq!(
+            remove_filter_chip_token(&query, FILTER_CHIP_MAX - 1).as_deref(),
+            Some(
+                " ext:file0 ext:file1 ext:file2 ext:file3 ext:file4 ext:file5 ext:file6 ext:file8"
+            )
+        );
+    }
+
+    #[test]
+    fn filter_chip_layout_matches_chip_count_boundaries() {
+        let metrics = Metrics::for_dpi_density(96, UiDensity::Standard);
+        assert_eq!(filter_chip_band_height("", 96), 0);
+        let one = filter_chip_band_height("ext:pdf", 96);
+        let four = filter_chip_band_height(" ext:a ext:b ext:c ext:d", 96);
+        let eight = filter_chip_band_height(" ext:a ext:b ext:c ext:d ext:e ext:f ext:g ext:h", 96);
+        assert!(one > 0);
+        assert_eq!(four, one);
+        assert_eq!(
+            eight,
+            four + scaled(FILTER_CHIP_HEIGHT_DP, 96) + scaled(6, 96)
+        );
+        let chips = parse_filter_chips("ext:pdf");
+        let direct = filter_chip_rects(metrics, 96, "ext:pdf")[0].unwrap_or_default();
+        let reused = filter_chip_rects_for_chips(&chips, metrics, 96)[0].unwrap_or_default();
+        assert_eq!(direct.left, reused.left);
+        assert_eq!(direct.top, reused.top);
+        assert_eq!(direct.right, reused.right);
+        assert_eq!(direct.bottom, reused.bottom);
+    }
+
+    #[test]
+    fn filter_chip_ascii_value_property_round_trips_removal() {
+        for seed in 0..64_u32 {
+            let token = format!("ext:e{seed}");
+            let query = format!("中文{seed} {token} 尾部");
+            let chips = parse_filter_chips(&query);
+            assert_eq!(chips.len(), 1);
+            assert_eq!(chips[0].byte_start, query.find(&token).unwrap_or_default());
+            assert_eq!(chips[0].byte_end, chips[0].byte_start + token.len());
+            assert_eq!(
+                filter_chip_utf16_span(&query, 0).map(|(start, end)| end - start),
+                Some(i32::try_from(token.chars().map(char::len_utf16).sum::<usize>()).unwrap_or(0))
+            );
+            let removed = remove_filter_chip_token(&query, 0).unwrap_or_default();
+            assert_eq!(parse_filter_chips(&removed).len(), 0);
+            assert!(removed.contains(&format!("中文{seed}")));
+            assert!(removed.contains("尾部"));
+        }
+    }
+
+    #[test]
     fn inspector_preview_debounce_is_bounded() {
         assert_eq!(preview_debounce_millis(INSPECTOR_PREVIEW_DEBOUNCE), 100);
         assert_eq!(preview_debounce_millis(Duration::from_millis(0)), 1);
@@ -20399,7 +20826,7 @@ mod tests {
                 right: metrics.window_width,
                 bottom: desired_height(&state),
             };
-            for (index, tab) in tab_rects(metrics, dpi).iter().enumerate() {
+            for (index, tab) in tab_rects(metrics, dpi, 0).iter().enumerate() {
                 assert!(tab.right > tab.left && tab.bottom > tab.top);
                 let point = POINT {
                     x: tab.left + (tab.right - tab.left) / 2,
@@ -20408,7 +20835,7 @@ mod tests {
                 assert_eq!(tab_at(&state, client, point), Some(index));
             }
 
-            let tabs = tabs_rect(metrics, dpi);
+            let tabs = tabs_rect(metrics, dpi, 0);
             let row_point = POINT {
                 x: metrics.window_width / 2,
                 y: tabs.bottom + metrics.row_height / 2,
