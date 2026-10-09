@@ -4,8 +4,8 @@ mod settings;
 mod shell;
 
 use settings::{
-    AppearanceMode, DUPLICATE_HOVER_OPTIONS_MS, DefaultOpenAction, GuiSettings, HotkeySpec,
-    LauncherQueryBehavior, TerminalPreference, UiDensity, current_hotkey_modifiers,
+    AppearanceMode, DUPLICATE_HOVER_OPTIONS_MS, DefaultOpenAction, DefaultSearchScope, GuiSettings,
+    HotkeySpec, LauncherQueryBehavior, TerminalPreference, UiDensity, current_hotkey_modifiers,
     default_gui_settings, gui_settings_path, hotkey_capture_label, hotkey_from_captured_key,
     load_gui_settings, save_gui_settings, set_login_startup,
 };
@@ -298,6 +298,8 @@ const SETTINGS_DIAGNOSTICS_EXPORT: i32 = 237;
 const SETTINGS_TERMINAL_EDIT: i32 = 238;
 const SETTINGS_TERMINAL_TEST: i32 = 239;
 const SETTINGS_HIDDEN_CHECK: i32 = 240;
+const SETTINGS_SCOPE_COMBO: i32 = 241;
+const SETTINGS_DUPLICATE_BADGE_CHECK: i32 = 242;
 const INDEX_MODES: [IndexMode; 3] = [IndexMode::Auto, IndexMode::Quiet, IndexMode::Fast];
 const APP_HOTKEY_APPLIED: u32 = Win::WM_APP + 14;
 const APP_DUPLICATE_HOVER_APPLIED: u32 = Win::WM_APP + 15;
@@ -309,6 +311,8 @@ const APP_QUERY_BEHAVIOR_APPLIED: u32 = Win::WM_APP + 20;
 const APP_DEFAULT_OPEN_APPLIED: u32 = Win::WM_APP + 21;
 const APP_APPEARANCE_APPLIED: u32 = Win::WM_APP + 22;
 const APP_TERMINAL_COMMAND_APPLIED: u32 = Win::WM_APP + 29;
+const APP_SEARCH_SCOPE_APPLIED: u32 = Win::WM_APP + 34;
+const APP_DUPLICATE_BADGE_APPLIED: u32 = Win::WM_APP + 35;
 const DUPLICATE_HOVER_LABELS: [&str; 5] = ["关闭", "0.5 秒", "1.0 秒", "1.5 秒", "2.0 秒"];
 const WELCOME_ROOTS_LIST: i32 = 300;
 const WELCOME_START: i32 = 301;
@@ -581,6 +585,10 @@ fn expanded_duplicate_rows(hit: &SearchHit, expanded: bool) -> usize {
     } else {
         0
     }
+}
+
+fn duplicate_badge_visible(settings_enabled: bool, duplicates: usize) -> bool {
+    duplicates > 0 && settings_enabled
 }
 
 fn visible_row_extent(state: &AppState, visible_index: usize) -> i32 {
@@ -1303,11 +1311,13 @@ struct AppState {
     search_options: SearchOptions,
     hotkey: HotkeySpec,
     duplicate_hover_ms: u32,
+    duplicate_badge: bool,
     terminal: TerminalPreference,
     terminal_command: String,
     startup: bool,
     query_behavior: LauncherQueryBehavior,
     default_open: DefaultOpenAction,
+    default_scope: DefaultSearchScope,
     hover_started: Option<Instant>,
     gui_settings_path: PathBuf,
     full_search_saves_path: PathBuf,
@@ -1840,6 +1850,9 @@ struct SettingsState {
     fuzzy_check: HWND,
     semantic_check: HWND,
     hidden_check: HWND,
+    scope_label: HWND,
+    scope_combo: HWND,
+    duplicate_badge_check: HWND,
     performance_label: HWND,
     index_mode_combo: HWND,
     performance_status: HWND,
@@ -1851,6 +1864,8 @@ struct SettingsState {
     excludes: Vec<String>,
     hotkey: HotkeySpec,
     duplicate_hover_ms: u32,
+    default_scope: DefaultSearchScope,
+    duplicate_badge: bool,
     fuzzy: bool,
     semantic: bool,
     include_hidden: bool,
@@ -2755,6 +2770,16 @@ fn duplicate_hover_index(value: u32) -> usize {
         .unwrap_or(DUPLICATE_HOVER_LABELS.len() - 1)
 }
 
+fn search_scope_filter(scope: DefaultSearchScope) -> FilterKind {
+    match scope {
+        DefaultSearchScope::All => FilterKind::All,
+        DefaultSearchScope::Documents => FilterKind::Documents,
+        DefaultSearchScope::Images => FilterKind::Images,
+        DefaultSearchScope::Videos => FilterKind::Videos,
+        DefaultSearchScope::Audio => FilterKind::Audio,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn create_main_window(
     module: HMODULE,
@@ -2827,7 +2852,10 @@ unsafe fn create_main_window(
         tx,
         metadata_tx,
         preview_tx,
-        state: SearchState::default(),
+        state: SearchState {
+            filter: search_scope_filter(settings.default_scope),
+            ..SearchState::default()
+        },
         extra_filters: Vec::new(),
         selected_root: None,
         source_root_ids: Vec::new(),
@@ -2840,8 +2868,10 @@ unsafe fn create_main_window(
         startup: settings.startup,
         query_behavior: settings.query_behavior,
         default_open: settings.default_open,
+        default_scope: settings.default_scope,
         hotkey: settings.hotkey,
         duplicate_hover_ms: settings.duplicate_hover_ms,
+        duplicate_badge: settings.duplicate_badge,
         terminal: settings.terminal,
         terminal_command: settings.terminal_command.clone(),
         hover_started: None,
@@ -8931,7 +8961,9 @@ unsafe fn show_settings(state: &mut AppState) {
                     density: state.ui_density,
                     reduced_motion: state.reduced_motion,
                     onboarding_completed: state.onboarding_completed,
-                },
+                    ..default_gui_settings()
+                }
+                .with_search_defaults(state.default_scope, state.duplicate_badge),
                 state.gui_settings_path.clone(),
             )
         };
@@ -10078,6 +10110,9 @@ unsafe fn create_settings_window(
         fuzzy_check: std::ptr::null_mut(),
         semantic_check: std::ptr::null_mut(),
         hidden_check: std::ptr::null_mut(),
+        scope_label: std::ptr::null_mut(),
+        scope_combo: std::ptr::null_mut(),
+        duplicate_badge_check: std::ptr::null_mut(),
         performance_label: std::ptr::null_mut(),
         index_mode_combo: std::ptr::null_mut(),
         performance_status: std::ptr::null_mut(),
@@ -10093,6 +10128,8 @@ unsafe fn create_settings_window(
         terminal_command: settings.terminal_command.clone(),
         fuzzy: settings.fuzzy,
         semantic: settings.semantic,
+        default_scope: settings.default_scope,
+        duplicate_badge: settings.duplicate_badge,
         include_hidden: false,
         index_paused: false,
         index_mode: IndexMode::default(),
@@ -10115,7 +10152,7 @@ unsafe fn create_settings_window(
     let state_ptr = Box::into_raw(state);
     let title = wide_utf16("设置");
     let width = scaled(680, dpi);
-    let height = scaled(1624, dpi);
+    let height = scaled(1704, dpi);
     let hwnd = CreateWindowExW(
         Win::WS_EX_APPWINDOW,
         class_name.as_ptr(),
@@ -10142,7 +10179,7 @@ unsafe fn create_settings_window(
     }
     let dpi = unsafe { (GetDpiForWindow(hwnd) as i32).max(BASE_DPI) };
     let width = scaled(680, dpi);
-    let height = scaled(1580, dpi);
+    let height = scaled(1660, dpi);
     unsafe {
         SetWindowPos(
             hwnd,
@@ -10592,6 +10629,48 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             state.title_font,
         )
     };
+    state.scope_label = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "STATIC",
+            "默认范围",
+            static_style,
+            0,
+            state.font,
+        )
+    };
+    state.scope_combo = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "COMBOBOX",
+            "",
+            duplicate_combo_style,
+            SETTINGS_SCOPE_COMBO,
+            state.font,
+        )
+    };
+    if !state.scope_combo.is_null() {
+        for scope in DefaultSearchScope::ALL {
+            unsafe {
+                Win::SendMessageW(
+                    state.scope_combo,
+                    Win::CB_ADDSTRING,
+                    0,
+                    wide_utf16(scope.label()).as_ptr() as LPARAM,
+                )
+            };
+        }
+        unsafe {
+            Win::SendMessageW(
+                state.scope_combo,
+                Win::CB_SETCURSEL,
+                state.default_scope.index(),
+                0,
+            )
+        };
+    }
     state.fuzzy_check = unsafe {
         create_settings_control(
             module,
@@ -10622,6 +10701,17 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             "索引隐藏文件",
             check_style,
             SETTINGS_HIDDEN_CHECK,
+            state.font,
+        )
+    };
+    state.duplicate_badge_check = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "BUTTON",
+            "Exact Duplicate 显示数量 badge",
+            check_style,
+            SETTINGS_DUPLICATE_BADGE_CHECK,
             state.font,
         )
     };
@@ -11136,28 +11226,49 @@ unsafe fn layout_settings(state_ptr: *mut SettingsState) {
             scaled(28, dpi),
         );
         move_settings_control(
-            state.fuzzy_check,
+            state.scope_label,
             margin,
             search_label_top + scaled(34, dpi),
+            scaled(184, dpi),
+            control_height,
+        );
+        move_settings_control(
+            state.scope_combo,
+            margin + scaled(184, dpi),
+            search_label_top + scaled(34, dpi),
+            content_width - scaled(184, dpi),
+            control_height,
+        );
+        move_settings_control(
+            state.fuzzy_check,
+            margin,
+            search_label_top + scaled(34, dpi) + control_height + scaled(8, dpi),
             content_width,
             control_height,
         );
         move_settings_control(
             state.semantic_check,
             margin,
-            search_label_top + scaled(34, dpi) + control_height,
+            search_label_top + scaled(34, dpi) + control_height * 2 + scaled(8, dpi),
             content_width,
             control_height,
         );
         move_settings_control(
             state.hidden_check,
             margin,
-            search_label_top + scaled(34, dpi) + control_height * 2,
+            search_label_top + scaled(34, dpi) + control_height * 3 + scaled(8, dpi),
+            content_width,
+            control_height,
+        );
+        move_settings_control(
+            state.duplicate_badge_check,
+            margin,
+            search_label_top + scaled(34, dpi) + control_height * 4 + scaled(8, dpi),
             content_width,
             control_height,
         );
         let performance_label_top =
-            search_label_top + scaled(34, dpi) + control_height * 3 + scaled(16, dpi);
+            search_label_top + scaled(34, dpi) + control_height * 5 + scaled(16, dpi);
         let performance_control_top = performance_label_top + scaled(32, dpi);
         move_settings_control(
             state.performance_label,
@@ -11381,6 +11492,9 @@ unsafe fn set_settings_font(state_ptr: *mut SettingsState) {
         state.fuzzy_check,
         state.semantic_check,
         state.hidden_check,
+        state.scope_label,
+        state.scope_combo,
+        state.duplicate_badge_check,
         state.performance_label,
         state.index_mode_combo,
         state.performance_status,
@@ -11682,7 +11796,9 @@ unsafe fn handle_settings_command(
             query_behavior: state.query_behavior,
             default_open: state.default_open,
             onboarding_completed: state.onboarding_completed,
+            ..default_gui_settings()
         }
+        .with_search_defaults(state.default_scope, state.duplicate_badge)
     }
     if id == SETTINGS_FUZZY_CHECK || id == SETTINGS_SEMANTIC_CHECK {
         let fuzzy = unsafe { Win::SendMessageW(state.fuzzy_check, Win::BM_GETCHECK, 0, 0) != 0 };
@@ -11702,7 +11818,9 @@ unsafe fn handle_settings_command(
             density: state.ui_density,
             reduced_motion: state.reduced_motion,
             onboarding_completed: state.onboarding_completed,
-        };
+            ..default_gui_settings()
+        }
+        .with_search_defaults(state.default_scope, state.duplicate_badge);
         if save_gui_settings(&state.settings_path, &next).is_ok() {
             state.fuzzy = fuzzy;
             state.semantic = semantic;
@@ -11730,6 +11848,90 @@ unsafe fn handle_settings_command(
                     0,
                 );
             }
+            set_settings_status(state, "设置保存失败");
+        }
+        return 0;
+    }
+    if id == SETTINGS_SCOPE_COMBO && notification == Win::CBN_SELCHANGE as i32 {
+        let selected = unsafe { Win::SendMessageW(state.scope_combo, Win::CB_GETCURSEL, 0, 0) };
+        if let Some(scope) =
+            DefaultSearchScope::ALL.get(usize::try_from(selected).unwrap_or(usize::MAX))
+        {
+            let next = GuiSettings {
+                hotkey: state.hotkey,
+                duplicate_hover_ms: state.duplicate_hover_ms,
+                terminal: state.terminal,
+                terminal_command: state.terminal_command.clone(),
+                fuzzy: state.fuzzy,
+                semantic: state.semantic,
+                startup: state.startup,
+                query_behavior: state.query_behavior,
+                default_open: state.default_open,
+                appearance: state.appearance_mode,
+                density: state.ui_density,
+                reduced_motion: state.reduced_motion,
+                onboarding_completed: state.onboarding_completed,
+                ..default_gui_settings()
+            }
+            .with_search_defaults(*scope, state.duplicate_badge);
+            if save_gui_settings(&state.settings_path, &next).is_ok() {
+                state.default_scope = *scope;
+                set_settings_status(state, "默认搜索范围已更新");
+                unsafe { PostMessageW(state.main, APP_SEARCH_SCOPE_APPLIED, scope.index(), 0) };
+            } else {
+                unsafe {
+                    Win::SendMessageW(
+                        state.scope_combo,
+                        Win::CB_SETCURSEL,
+                        state.default_scope.index(),
+                        0,
+                    )
+                };
+                set_settings_status(state, "设置保存失败");
+            }
+        }
+        return 0;
+    }
+    if id == SETTINGS_DUPLICATE_BADGE_CHECK {
+        let enabled =
+            unsafe { Win::SendMessageW(state.duplicate_badge_check, Win::BM_GETCHECK, 0, 0) != 0 };
+        let next = GuiSettings {
+            hotkey: state.hotkey,
+            duplicate_hover_ms: state.duplicate_hover_ms,
+            terminal: state.terminal,
+            terminal_command: state.terminal_command.clone(),
+            fuzzy: state.fuzzy,
+            semantic: state.semantic,
+            startup: state.startup,
+            query_behavior: state.query_behavior,
+            default_open: state.default_open,
+            appearance: state.appearance_mode,
+            density: state.ui_density,
+            reduced_motion: state.reduced_motion,
+            onboarding_completed: state.onboarding_completed,
+            ..default_gui_settings()
+        }
+        .with_search_defaults(state.default_scope, enabled);
+        if save_gui_settings(&state.settings_path, &next).is_ok() {
+            state.duplicate_badge = enabled;
+            set_settings_status(state, "重复文件数量 badge 设置已更新");
+            unsafe {
+                PostMessageW(
+                    state.main,
+                    APP_DUPLICATE_BADGE_APPLIED,
+                    usize::from(enabled),
+                    0,
+                )
+            };
+        } else {
+            unsafe {
+                Win::SendMessageW(
+                    state.duplicate_badge_check,
+                    Win::BM_SETCHECK,
+                    usize::from(state.duplicate_badge),
+                    0,
+                )
+            };
             set_settings_status(state, "设置保存失败");
         }
         return 0;
@@ -11776,7 +11978,9 @@ unsafe fn handle_settings_command(
                 density: state.ui_density,
                 reduced_motion: state.reduced_motion,
                 onboarding_completed: state.onboarding_completed,
-            };
+                ..default_gui_settings()
+            }
+            .with_search_defaults(state.default_scope, state.duplicate_badge);
             if save_gui_settings(&state.settings_path, &next).is_ok() {
                 state.startup = enabled;
                 set_settings_status(state, "开机启动设置已更新");
@@ -11931,7 +12135,9 @@ unsafe fn handle_settings_command(
                 density: state.ui_density,
                 reduced_motion: state.reduced_motion,
                 onboarding_completed: state.onboarding_completed,
-            };
+                ..default_gui_settings()
+            }
+            .with_search_defaults(state.default_scope, state.duplicate_badge);
             if save_gui_settings(&state.settings_path, &next).is_ok() {
                 state.query_behavior = *behavior;
                 set_settings_status(state, "唤起行为已更新");
@@ -11974,7 +12180,9 @@ unsafe fn handle_settings_command(
                 density: state.ui_density,
                 reduced_motion: state.reduced_motion,
                 onboarding_completed: state.onboarding_completed,
-            };
+                ..default_gui_settings()
+            }
+            .with_search_defaults(state.default_scope, state.duplicate_badge);
             if save_gui_settings(&state.settings_path, &next).is_ok() {
                 state.default_open = *action;
                 set_settings_status(state, "默认打开方式已更新");
@@ -12047,7 +12255,9 @@ unsafe fn handle_settings_command(
                 density: state.ui_density,
                 reduced_motion: state.reduced_motion,
                 onboarding_completed: state.onboarding_completed,
-            };
+                ..default_gui_settings()
+            }
+            .with_search_defaults(state.default_scope, state.duplicate_badge);
             if save_gui_settings(&state.settings_path, &next).is_ok() {
                 state.duplicate_hover_ms = *value;
                 set_settings_status(state, "重复文件悬停展开已更新");
@@ -12415,7 +12625,9 @@ unsafe fn apply_captured_hotkey(state: &mut SettingsState, next: HotkeySpec) -> 
             density: state.ui_density,
             reduced_motion: state.reduced_motion,
             onboarding_completed: state.onboarding_completed,
-        },
+            ..default_gui_settings()
+        }
+        .with_search_defaults(state.default_scope, state.duplicate_badge),
     ) {
         Ok(()) => {
             state.hotkey = next;
@@ -12456,7 +12668,9 @@ unsafe fn apply_terminal_preference(state: &mut SettingsState, preference: Termi
         density: state.ui_density,
         reduced_motion: state.reduced_motion,
         onboarding_completed: state.onboarding_completed,
-    };
+        ..default_gui_settings()
+    }
+    .with_search_defaults(state.default_scope, state.duplicate_badge);
     if save_gui_settings(&state.settings_path, &next).is_ok() {
         state.terminal = preference;
         set_settings_status(state, "终端偏好已更新");
@@ -12504,7 +12718,9 @@ unsafe fn apply_terminal_command(state: &mut SettingsState, launch_test: bool) {
         density: state.ui_density,
         reduced_motion: state.reduced_motion,
         onboarding_completed: state.onboarding_completed,
-    };
+        ..default_gui_settings()
+    }
+    .with_search_defaults(state.default_scope, state.duplicate_badge);
     if save_gui_settings(&state.settings_path, &next).is_err() {
         set_settings_status(state, "设置保存失败");
         return;
@@ -12858,6 +13074,20 @@ unsafe extern "system" fn main_window_proc(
             submit_search(state);
             0
         }
+        APP_SEARCH_SCOPE_APPLIED => {
+            state.default_scope = DefaultSearchScope::ALL
+                .get(wparam)
+                .copied()
+                .unwrap_or(DefaultSearchScope::default());
+            state.state.filter = search_scope_filter(state.default_scope);
+            submit_search(state);
+            0
+        }
+        APP_DUPLICATE_BADGE_APPLIED => {
+            state.duplicate_badge = wparam & 1 != 0;
+            unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+            0
+        }
         APP_QUERY_BEHAVIOR_APPLIED => {
             state.query_behavior = LauncherQueryBehavior::ALL
                 .get(wparam)
@@ -12911,7 +13141,9 @@ unsafe extern "system" fn main_window_proc(
                 density: state.ui_density,
                 reduced_motion: state.reduced_motion,
                 onboarding_completed: true,
-            };
+                ..default_gui_settings()
+            }
+            .with_search_defaults(state.default_scope, state.duplicate_badge);
             if save_gui_settings(&state.gui_settings_path, &next).is_err() {
                 state.state.status = "欢迎状态保存失败".to_owned();
             }
@@ -14763,7 +14995,7 @@ unsafe fn draw_result_row(hdc: HDC, state: &mut AppState, index: usize, rect: RE
             state.fonts.small,
         )
     };
-    if hit.duplicates > 0 {
+    if duplicate_badge_visible(state.duplicate_badge, usize::from(hit.duplicates)) {
         let badge = RECT {
             left: rect.right - scaled(48, state.dpi),
             top: rect.top + scaled(8, state.dpi),
@@ -17373,6 +17605,13 @@ mod tests {
             u32::MAX
         );
         assert!((80..=120).contains(&preview_debounce_millis(INSPECTOR_PREVIEW_DEBOUNCE)));
+    }
+
+    #[test]
+    fn duplicate_badge_requires_duplicates_and_setting() {
+        assert!(!duplicate_badge_visible(true, 0));
+        assert!(!duplicate_badge_visible(false, 2));
+        assert!(duplicate_badge_visible(true, 1));
     }
 
     #[test]

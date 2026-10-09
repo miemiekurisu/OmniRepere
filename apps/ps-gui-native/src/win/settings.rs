@@ -76,6 +76,18 @@ impl AppearanceMode {
     }
 }
 
+impl GuiSettings {
+    pub(crate) fn with_search_defaults(
+        mut self,
+        default_scope: DefaultSearchScope,
+        duplicate_badge: bool,
+    ) -> Self {
+        self.default_scope = default_scope;
+        self.duplicate_badge = duplicate_badge;
+        self
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UiDensity {
     Standard,
@@ -198,6 +210,54 @@ impl DefaultOpenAction {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum DefaultSearchScope {
+    #[default]
+    All,
+    Documents,
+    Images,
+    Videos,
+    Audio,
+}
+
+impl DefaultSearchScope {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::All,
+        Self::Documents,
+        Self::Images,
+        Self::Videos,
+        Self::Audio,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Documents => "文档",
+            Self::Images => "图片",
+            Self::Videos => "视频",
+            Self::Audio => "音频",
+        }
+    }
+
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Documents => "documents",
+            Self::Images => "images",
+            Self::Videos => "videos",
+            Self::Audio => "audio",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|item| item.key() == value)
+    }
+
+    pub(crate) fn index(self) -> usize {
+        Self::ALL.iter().position(|item| *item == self).unwrap_or(0)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct GuiSettings {
     pub(crate) hotkey: HotkeySpec,
@@ -207,6 +267,8 @@ pub(crate) struct GuiSettings {
     pub(crate) reduced_motion: bool,
     pub(crate) fuzzy: bool,
     pub(crate) semantic: bool,
+    pub(crate) default_scope: DefaultSearchScope,
+    pub(crate) duplicate_badge: bool,
     pub(crate) terminal: TerminalPreference,
     pub(crate) terminal_command: String,
     pub(crate) startup: bool,
@@ -369,6 +431,8 @@ pub(crate) fn default_gui_settings() -> GuiSettings {
         reduced_motion: false,
         fuzzy: true,
         semantic: true,
+        default_scope: DefaultSearchScope::default(),
+        duplicate_badge: true,
         terminal: TerminalPreference::SystemDefault,
         terminal_command: String::new(),
         startup: false,
@@ -417,6 +481,15 @@ pub(crate) fn load_gui_settings(path: &Path) -> GuiSettings {
         .get("semantic")
         .and_then(toml::Value::as_bool)
         .unwrap_or(default.semantic);
+    let default_scope = table
+        .get("default_scope")
+        .and_then(toml::Value::as_str)
+        .and_then(DefaultSearchScope::parse)
+        .unwrap_or(default.default_scope);
+    let duplicate_badge = table
+        .get("duplicate_badge")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(default.duplicate_badge);
     let terminal = table
         .get("terminal")
         .and_then(toml::Value::as_str)
@@ -453,6 +526,8 @@ pub(crate) fn load_gui_settings(path: &Path) -> GuiSettings {
         reduced_motion,
         fuzzy,
         semantic,
+        default_scope,
+        duplicate_badge,
         terminal,
         terminal_command,
         startup,
@@ -491,6 +566,14 @@ pub(crate) fn save_gui_settings(path: &Path, settings: &GuiSettings) -> Result<(
     table.insert(
         "semantic".to_owned(),
         toml::Value::Boolean(settings.semantic),
+    );
+    table.insert(
+        "default_scope".to_owned(),
+        toml::Value::String(settings.default_scope.key().to_owned()),
+    );
+    table.insert(
+        "duplicate_badge".to_owned(),
+        toml::Value::Boolean(settings.duplicate_badge),
     );
     table.insert(
         "terminal".to_owned(),
@@ -660,6 +743,22 @@ mod tests {
     }
 
     #[test]
+    fn default_search_scope_parse_index_and_labels_round_trip() {
+        for scope in DefaultSearchScope::ALL {
+            assert_eq!(DefaultSearchScope::parse(scope.key()), Some(scope));
+        }
+        assert!(DefaultSearchScope::parse("invalid").is_none());
+        assert_eq!(DefaultSearchScope::default(), DefaultSearchScope::All);
+        assert_eq!(
+            DefaultSearchScope::ALL
+                .iter()
+                .map(|scope| scope.label())
+                .collect::<Vec<_>>(),
+            ["全部", "文档", "图片", "视频", "音频"]
+        );
+    }
+
+    #[test]
     fn gui_settings_round_trip_to_repo_tmp() {
         let run_id = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -681,6 +780,8 @@ mod tests {
             appearance: AppearanceMode::System,
             density: UiDensity::Standard,
             reduced_motion: false,
+            default_scope: DefaultSearchScope::Videos,
+            duplicate_badge: false,
             onboarding_completed: true,
         };
         save_gui_settings(&path, &settings).unwrap();
@@ -699,7 +800,7 @@ mod tests {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).unwrap();
         }
-        std::fs::write(&path, "hotkey = \"bad\"\nduplicate_hover_ms = 1200\nterminal = \"bad\"\nfuzzy = 1\nsemantic = \"bad\"\nstartup = 1\nquery_behavior = \"bad\"\ndefault_open = 2\n").unwrap();
+        std::fs::write(&path, "hotkey = \"bad\"\nduplicate_hover_ms = 1200\nterminal = \"bad\"\nfuzzy = 1\nsemantic = \"bad\"\nstartup = 1\nquery_behavior = \"bad\"\ndefault_open = 2\ndefault_scope = \"invalid\"\nduplicate_badge = 3\n").unwrap();
         assert_eq!(load_gui_settings(&path), default_gui_settings());
     }
 
