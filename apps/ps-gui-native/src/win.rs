@@ -74,7 +74,7 @@ use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
 };
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
-use windows_sys::Win32::System::SystemServices::SS_LEFT;
+use windows_sys::Win32::System::SystemServices::{MK_LBUTTON, SS_LEFT};
 use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows_sys::Win32::UI::Controls::{
     DATETIMEPICK_CLASS, DTM_GETSYSTEMTIME, DTM_SETFORMAT, DTM_SETRANGE, DTM_SETSYSTEMTIME,
@@ -329,6 +329,7 @@ const APP_SMOKE_QUIT: u32 = Win::WM_APP + 37;
 const APP_SMOKE_SHELL: u32 = Win::WM_APP + 38;
 const APP_SMOKE_AUX_OPEN: u32 = Win::WM_APP + 39;
 const APP_SMOKE_HOTKEY: u32 = Win::WM_APP + 40;
+const APP_SMOKE_AUX_CLICK: u32 = Win::WM_APP + 41;
 const SMOKE_BACKEND_QUERY: &str = "7f31c9";
 const CUSTOM_DUPLICATE_HOVER_INDEX: usize = 5;
 const WELCOME_ROOTS_LIST: i32 = 300;
@@ -1339,6 +1340,7 @@ struct AppState {
     full_search_saves_path: PathBuf,
     full_search_sessions_path: PathBuf,
     height_animation: Option<HeightAnimation>,
+    smoke_aux_click: Option<usize>,
 }
 
 struct FullSearchState {
@@ -2121,6 +2123,56 @@ fn smoke_aux_statuses(state: &AppState) -> [(&'static str, bool); 6] {
         ),
         ("aux_visible", state.active_aux.is_some()),
     ]
+}
+
+fn center_of_rect(rect: RECT) -> POINT {
+    POINT {
+        x: rect
+            .left
+            .saturating_add((rect.right.saturating_sub(rect.left)) / 2),
+        y: rect
+            .top
+            .saturating_add((rect.bottom.saturating_sub(rect.top)) / 2),
+    }
+}
+
+fn client_point_lparam(point: POINT) -> LPARAM {
+    ((point.x & 0xFFFF) as LPARAM) | (((point.y & 0xFFFF) as LPARAM) << 16)
+}
+
+fn smoke_rect_json(rect: RECT) -> serde_json::Value {
+    serde_json::json!({
+        "left": rect.left,
+        "top": rect.top,
+        "right": rect.right,
+        "bottom": rect.bottom,
+    })
+}
+
+fn smoke_window_diagnostics(hwnd: HWND, point: POINT) -> serde_json::Value {
+    let mut window_rect = RECT::default();
+    let mut client_rect = RECT::default();
+    let mut monitor_info = MONITORINFO {
+        cbSize: u32::try_from(std::mem::size_of::<MONITORINFO>()).unwrap_or(u32::MAX),
+        rcMonitor: RECT::default(),
+        rcWork: RECT::default(),
+        dwFlags: 0,
+    };
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    unsafe {
+        Win::GetWindowRect(hwnd, &mut window_rect);
+        Win::GetClientRect(hwnd, &mut client_rect);
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        GetMonitorInfoW(monitor, &mut monitor_info);
+    }
+    serde_json::json!({
+        "point": { "x": point.x, "y": point.y },
+        "dpi": dpi,
+        "window_rect": smoke_rect_json(window_rect),
+        "client_rect": smoke_rect_json(client_rect),
+        "monitor_rect": smoke_rect_json(monitor_info.rcMonitor),
+        "monitor_work_rect": smoke_rect_json(monitor_info.rcWork),
+    })
 }
 
 fn install_tray_icon(hwnd: HWND) {
@@ -3143,6 +3195,7 @@ unsafe fn create_main_window(
         full_search_saves_path,
         full_search_sessions_path,
         height_animation: None,
+        smoke_aux_click: None,
     });
     let state_ptr = Box::into_raw(state);
     let title = wide_utf16("OmniRepere Quick Search");
@@ -13769,6 +13822,21 @@ unsafe extern "system" fn main_window_proc(
                     y: high_i32(lparam),
                 },
             );
+            if let Some(requested) = state.smoke_aux_click.take()
+                && let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from)
+            {
+                let accepted = state
+                    .active_aux
+                    .is_none_or(|kind| aux_index(kind) == requested);
+                for (key, value) in smoke_aux_statuses(state) {
+                    smoke_merge(&path, key, serde_json::Value::from(value));
+                }
+                smoke_merge(
+                    &path,
+                    &format!("click_aux_{requested}_accepted"),
+                    serde_json::Value::from(accepted),
+                );
+            }
             0
         }
         Win::WM_LBUTTONUP => {
@@ -13938,6 +14006,36 @@ unsafe extern "system" fn main_window_proc(
                 statuses.push(("aux_closed", false));
                 statuses.push(("aux_lifecycle_done", false));
                 smoke_write::<8>(&path, 10, statuses.try_into().expect("smoke status count"));
+            }
+            0
+        }
+        APP_SMOKE_AUX_CLICK => {
+            let requested = wparam.min(4);
+            state.smoke_aux_click = Some(requested);
+            let mut client = RECT::default();
+            unsafe { Win::GetClientRect(hwnd, &mut client) };
+            let point = center_of_rect(aux_button_rects(state, client)[requested]);
+            let point_lparam = client_point_lparam(point);
+            let down_sent = unsafe {
+                PostMessageW(
+                    hwnd,
+                    Win::WM_LBUTTONDOWN,
+                    MK_LBUTTON as WPARAM,
+                    point_lparam,
+                )
+            };
+            let up_sent = unsafe { PostMessageW(hwnd, Win::WM_LBUTTONUP, 0, point_lparam) };
+            if let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) {
+                smoke_merge(
+                    &path,
+                    &format!("click_aux_{requested}_point"),
+                    smoke_window_diagnostics(hwnd, point),
+                );
+                smoke_merge(
+                    &path,
+                    &format!("click_aux_{requested}_sent"),
+                    serde_json::Value::from(down_sent != 0 && up_sent != 0),
+                );
             }
             0
         }
@@ -19123,6 +19221,7 @@ mod tests {
                 full_search_saves_path: PathBuf::new(),
                 full_search_sessions_path: PathBuf::new(),
                 height_animation: None,
+                smoke_aux_click: None,
             };
             state.state.hits.push(search_test_hit(1, "layout"));
 

@@ -15,6 +15,7 @@ const WAIT_BUDGET: Duration = Duration::from_secs(10);
 const APP_SMOKE_AUX_OPEN: u32 = 0x8000 + 39;
 const APP_SMOKE_QUIT: u32 = 0x8000 + 37;
 const APP_SMOKE_HOTKEY: u32 = 0x8000 + 40;
+const APP_SMOKE_AUX_CLICK: u32 = 0x8000 + 41;
 const MAIN_TITLE: &str = "OmniRepere Quick Search";
 const FILTER_TITLE: &str = "更多筛选";
 
@@ -128,6 +129,8 @@ fn native_process_smoke_passes_panels_hotkey_toggle_and_quit() {
     let mut aux_seen = [false; 5];
     let mut aux_index = 0_usize;
     let mut aux_open_sent = false;
+    let mut aux_closing = false;
+    let mut filter_reopened = false;
     let mut aux_close_sent = false;
     let mut aux_closed = false;
     let mut hotkey_sent = 0_usize;
@@ -153,23 +156,43 @@ fn native_process_smoke_passes_panels_hotkey_toggle_and_quit() {
             continue;
         };
         if aux_index < 5 {
-            if status(value, &format!("aux_{aux_index}_visible"))
-                && only_aux_visible(value, aux_index)
-            {
-                aux_seen[aux_index] = true;
-                aux_index += 1;
-                aux_open_sent = false;
-            } else if status(value, "hotkey_registered") && !aux_open_sent {
+            if status(value, "hotkey_registered") && !aux_open_sent {
                 aux_open_sent = true;
                 assert_ne!(
                     unsafe {
-                        PostMessageW(find_window(MAIN_TITLE), APP_SMOKE_AUX_OPEN, aux_index, 0)
+                        PostMessageW(find_window(MAIN_TITLE), APP_SMOKE_AUX_CLICK, aux_index, 0)
                     },
                     0,
                     "could not post aux toggle message"
                 );
+            } else if !aux_closing
+                && status(value, &format!("aux_{aux_index}_visible"))
+                && only_aux_visible(value, aux_index)
+            {
+                aux_seen[aux_index] = true;
+                aux_closing = true;
+                assert_ne!(
+                    unsafe {
+                        PostMessageW(find_window(MAIN_TITLE), APP_SMOKE_AUX_CLICK, aux_index, 0)
+                    },
+                    0,
+                    "could not post aux close click"
+                );
+            } else if aux_closing
+                && (0..5).all(|index| !status(value, &format!("aux_{index}_visible")))
+            {
+                aux_closing = false;
+                aux_open_sent = false;
+                aux_index += 1;
             }
-        } else if !aux_close_sent {
+        } else if !filter_reopened {
+            filter_reopened = true;
+            assert_ne!(
+                unsafe { PostMessageW(find_window(MAIN_TITLE), APP_SMOKE_AUX_OPEN, 4, 0) },
+                0,
+                "could not post filter reopen message"
+            );
+        } else if !aux_close_sent && status(value, "aux_4_visible") && only_aux_visible(value, 4) {
             aux_close_sent = true;
             let hwnd = find_window(FILTER_TITLE);
             assert!(!hwnd.is_null(), "filter aux window was not found");
@@ -229,6 +252,24 @@ fn native_process_smoke_passes_panels_hotkey_toggle_and_quit() {
     );
     for (index, seen) in aux_seen.iter().enumerate() {
         assert!(seen, "aux panel {index} was not shown exclusively");
+    }
+    for index in 0..5 {
+        assert!(
+            status(&value, &format!("click_aux_{index}_sent")),
+            "aux panel {index} click was not sent"
+        );
+        assert!(
+            status(&value, &format!("click_aux_{index}_accepted")),
+            "aux panel {index} click was not accepted"
+        );
+        let diagnostics = value
+            .get(format!("click_aux_{index}_point"))
+            .and_then(serde_json::Value::as_object)
+            .unwrap_or_else(|| panic!("aux panel {index} geometry diagnostics missing"));
+        assert!(diagnostics.contains_key("dpi"));
+        assert!(diagnostics.contains_key("window_rect"));
+        assert!(diagnostics.contains_key("client_rect"));
+        assert!(diagnostics.contains_key("monitor_work_rect"));
     }
     assert!(
         status(&value, "aux_lifecycle_done"),
