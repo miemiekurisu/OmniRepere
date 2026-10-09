@@ -2894,6 +2894,12 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
         smoke_write(path, 2, [("startup", true), ("visible", true)]);
     }
     install_tray_icon(hwnd);
+    unsafe {
+        let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState;
+        if !state_ptr.is_null() {
+            position_main(&mut *state_ptr);
+        }
+    }
     let target = UiTarget(hwnd);
     let ipc_endpoint = endpoint.clone();
     std::thread::spawn(move || ipc_worker(job_rx, target, ipc_endpoint));
