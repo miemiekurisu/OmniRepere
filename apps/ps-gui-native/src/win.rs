@@ -32,8 +32,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ps_config::Config;
 use ps_ipc::messages::{
-    FileNoteView, GroupSample, MAX_EXTENSION_LEN, MAX_LABEL_LEN, MAX_PATH_LEN, MAX_QUERY_LEN,
-    MAX_SEARCH_FILTER_EXPR_NODES, MAX_SEARCH_FILTERS, ScheduleEntryView,
+    FileNoteView, GroupSample, MAX_EXTENSION_LEN, MAX_LABEL_LEN, MAX_NOTE_BODY, MAX_PATH_LEN,
+    MAX_QUERY_LEN, MAX_SEARCH_FILTER_EXPR_NODES, MAX_SEARCH_FILTERS, ScheduleEntryView,
 };
 use ps_ipc::{
     CollectionView, IndexAction, IndexMode, IndexStatus, MatchEvidence, ModelLaneStatus,
@@ -206,6 +206,11 @@ const INSPECTOR_TAB_ID: isize = 510;
 const INSPECTOR_PREVIEW_ID: isize = 511;
 const INSPECTOR_LIST_ID: isize = 512;
 const INSPECTOR_IMAGE_ID: isize = 513;
+const INSPECTOR_NOTE_TITLE_ID: isize = 514;
+const INSPECTOR_NOTE_BODY_ID: isize = 515;
+const INSPECTOR_NOTE_SAVE_ID: isize = 516;
+const INSPECTOR_NOTE_DELETE_ID: isize = 517;
+const INSPECTOR_NOTE_STATUS_ID: isize = 518;
 const QUICKLOOK_TITLE_ID: isize = 620;
 const QUICKLOOK_IMAGE_ID: isize = 621;
 const QUICKLOOK_PREVIEW_ID: isize = 622;
@@ -415,6 +420,8 @@ const INSPECTOR_ROW_TEXT_MAX_CHARS: usize = 256;
 const INSPECTOR_TEXT_MAX_CHARS: usize = 8192;
 const INSPECTOR_PREVIEW_IMAGE_DP: i32 = 160;
 const INSPECTOR_PREVIEW_PATH_MAX_BYTES: usize = 4096;
+const INSPECTOR_NOTE_TITLE_MAX_CHARS: usize = 256;
+const INSPECTOR_NOTE_BODY_MAX_CHARS: usize = 65_536;
 const FILE_BUFFER_MAX_ITEMS: usize = 8;
 const FILE_BUFFER_CLIPBOARD_MAX_CHARS: usize = 8192;
 const SMART_FILTER_MAX_DEPTH: usize = MAX_SEARCH_FILTER_EXPR_NODES;
@@ -1189,6 +1196,23 @@ enum WorkerJob {
         path: String,
     },
     InspectorPreview {
+        generation: u64,
+        object_id: u64,
+        path: String,
+    },
+    InspectorNoteGet {
+        generation: u64,
+        object_id: u64,
+        path: String,
+    },
+    InspectorNoteSave {
+        generation: u64,
+        object_id: u64,
+        path: String,
+        title: String,
+        body: String,
+    },
+    InspectorNoteDelete {
         generation: u64,
         object_id: u64,
         path: String,
@@ -2083,6 +2107,22 @@ struct QuickLookNote {
     note: Option<FileNoteView>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InspectorNoteOperation {
+    Load,
+    Save,
+    Delete,
+}
+
+#[derive(Debug)]
+struct InspectorNoteOutcome {
+    operation: InspectorNoteOperation,
+    generation: u64,
+    object_id: u64,
+    path: String,
+    result: Result<Option<FileNoteView>, String>,
+}
+
 #[derive(Debug)]
 enum UiEvent {
     Search(SearchOutcome),
@@ -2096,6 +2136,7 @@ enum UiEvent {
     FullSearchBufferCollections(Box<Result<Vec<CollectionView>, String>>),
     FullSearchBufferAdd(Box<Result<String, String>>),
     QuickLookNote(Box<QuickLookNote>),
+    InspectorNote(Box<InspectorNoteOutcome>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2439,6 +2480,7 @@ enum InspectorTab {
     Matches,
     Info,
     Related,
+    Notes,
 }
 
 impl InspectorTab {
@@ -2448,6 +2490,7 @@ impl InspectorTab {
             Self::Matches => "匹配",
             Self::Info => "信息",
             Self::Related => "相关",
+            Self::Notes => "笔记",
         }
     }
 
@@ -2455,7 +2498,13 @@ impl InspectorTab {
         Self::ALL.iter().position(|tab| *tab == self).unwrap_or(0)
     }
 
-    const ALL: [Self; 4] = [Self::Preview, Self::Matches, Self::Info, Self::Related];
+    const ALL: [Self; 5] = [
+        Self::Preview,
+        Self::Matches,
+        Self::Info,
+        Self::Related,
+        Self::Notes,
+    ];
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2471,6 +2520,11 @@ struct InspectorState {
     preview: HWND,
     image: HWND,
     list: HWND,
+    note_title: HWND,
+    note_body: HWND,
+    note_save: HWND,
+    note_delete: HWND,
+    note_status_label: HWND,
     font: HFONT,
     title_font: HFONT,
     background: HBRUSH,
@@ -2482,6 +2536,10 @@ struct InspectorState {
     preview_request: Option<InspectorPreviewRequest>,
     preview_bitmap: Option<HBITMAP>,
     preview_failed: bool,
+    note_request: Option<InspectorPreviewRequest>,
+    note: Option<FileNoteView>,
+    note_status: String,
+    tx: SyncSender<WorkerJob>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2924,15 +2982,22 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
         return;
     }
     if let Some(path) = smoke_path.as_deref() {
+        let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut AppState;
+        if !state_ptr.is_null() {
+            unsafe {
+                position_main(&mut *state_ptr);
+                let mut cursor = POINT { x: 0, y: 0 };
+                Win::GetCursorPos(&mut cursor);
+                smoke_merge(
+                    path,
+                    "startup_window_diagnostics",
+                    smoke_window_diagnostics(hwnd, cursor),
+                );
+            }
+        }
         smoke_write(path, 2, [("startup", true), ("visible", true)]);
     }
     install_tray_icon(hwnd);
-    unsafe {
-        let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState;
-        if !state_ptr.is_null() {
-            position_main(&mut *state_ptr);
-        }
-    }
     let target = UiTarget(hwnd);
     let ipc_endpoint = endpoint.clone();
     std::thread::spawn(move || ipc_worker(job_rx, target, ipc_endpoint));
@@ -5371,6 +5436,74 @@ fn inspector_preview_is_current(
         && !path.is_empty()
 }
 
+fn inspector_note_request(
+    generation: u64,
+    object_id: u64,
+    path: &str,
+    requested: Option<&InspectorPreviewRequest>,
+) -> Option<InspectorPreviewRequest> {
+    if generation == 0 || object_id == 0 || path.is_empty() || path.len() > MAX_PATH_LEN {
+        return None;
+    }
+    let request = InspectorPreviewRequest {
+        generation,
+        object_id,
+        path: path.to_owned(),
+    };
+    (requested != Some(&request)).then_some(request)
+}
+
+fn inspector_note_is_current(
+    generation: u64,
+    object_id: u64,
+    path: &str,
+    current_generation: u64,
+    current_object_id: u64,
+    current_path: &str,
+) -> bool {
+    generation == current_generation
+        && object_id == current_object_id
+        && object_id != 0
+        && path == current_path
+        && !path.is_empty()
+}
+
+fn inspector_note_input_error(title: &str, body: &str) -> Option<String> {
+    if title.len() > MAX_LABEL_LEN {
+        return Some(format!("备注标题最多 {MAX_LABEL_LEN} 字节"));
+    }
+    if body.len() > MAX_NOTE_BODY {
+        return Some(format!("备注内容最多 {MAX_NOTE_BODY} 字节"));
+    }
+    None
+}
+
+unsafe fn request_inspector_note_from_state(state_ptr: *mut InspectorState) {
+    let state = unsafe { &mut *state_ptr };
+    let Some(hit) = state.hit.clone() else {
+        return;
+    };
+    let Some(request) = inspector_note_request(
+        state.generation,
+        hit.object_id,
+        &hit.path,
+        state.note_request.as_ref(),
+    ) else {
+        return;
+    };
+    if state
+        .tx
+        .try_send(WorkerJob::InspectorNoteGet {
+            generation: request.generation,
+            object_id: request.object_id,
+            path: request.path.clone(),
+        })
+        .is_ok()
+    {
+        state.note_request = Some(request);
+    }
+}
+
 fn inspector_preview_text(hit: &SearchHit, evidence: Option<&MatchEvidence>) -> String {
     let mut lines = vec![format!("名称：{}", hit.name), format!("路径：{}", hit.path)];
     if let Some(evidence) = evidence
@@ -6021,7 +6154,7 @@ fn register_inspector_class(module: HMODULE) -> bool {
     })
 }
 
-unsafe fn create_inspector_window(module: HMODULE, owner: HWND) -> HWND {
+unsafe fn create_inspector_window(module: HMODULE, owner: HWND, tx: SyncSender<WorkerJob>) -> HWND {
     if !register_inspector_class(module) {
         return std::ptr::null_mut();
     }
@@ -6143,7 +6276,92 @@ unsafe fn create_inspector_window(module: HMODULE, owner: HWND) -> HWND {
         module,
         std::ptr::null(),
     );
-    if title.is_null() || tab.is_null() || preview.is_null() || image.is_null() || list.is_null() {
+    let note_title = CreateWindowExW(
+        Win::WS_EX_CLIENTEDGE,
+        wide_utf16("EDIT").as_ptr(),
+        wide_utf16("").as_ptr(),
+        Win::WS_CHILD | Win::WS_TABSTOP | Win::ES_AUTOHSCROLL as u32,
+        scaled(16, dpi),
+        scaled(96, dpi),
+        scaled(INSPECTOR_WIDTH_DP - 32, dpi),
+        scaled(30, dpi),
+        hwnd,
+        INSPECTOR_NOTE_TITLE_ID as *mut _,
+        module,
+        std::ptr::null(),
+    );
+    let note_body = CreateWindowExW(
+        Win::WS_EX_CLIENTEDGE,
+        wide_utf16("EDIT").as_ptr(),
+        wide_utf16("").as_ptr(),
+        Win::WS_CHILD
+            | Win::WS_TABSTOP
+            | Win::WS_VSCROLL
+            | Win::ES_MULTILINE as u32
+            | Win::ES_AUTOVSCROLL as u32,
+        scaled(16, dpi),
+        scaled(134, dpi),
+        scaled(INSPECTOR_WIDTH_DP - 32, dpi),
+        scaled(INSPECTOR_HEIGHT_DP - 204, dpi),
+        hwnd,
+        INSPECTOR_NOTE_BODY_ID as *mut _,
+        module,
+        std::ptr::null(),
+    );
+    let button_style = Win::WS_CHILD | Win::WS_TABSTOP | Win::BS_PUSHBUTTON as u32;
+    let note_save = CreateWindowExW(
+        0,
+        wide_utf16("BUTTON").as_ptr(),
+        wide_utf16("保存").as_ptr(),
+        button_style,
+        scaled(16, dpi),
+        scaled(INSPECTOR_HEIGHT_DP - 62, dpi),
+        scaled(96, dpi),
+        scaled(30, dpi),
+        hwnd,
+        INSPECTOR_NOTE_SAVE_ID as *mut _,
+        module,
+        std::ptr::null(),
+    );
+    let note_delete = CreateWindowExW(
+        0,
+        wide_utf16("BUTTON").as_ptr(),
+        wide_utf16("删除").as_ptr(),
+        button_style,
+        scaled(INSPECTOR_WIDTH_DP - 112, dpi),
+        scaled(INSPECTOR_HEIGHT_DP - 62, dpi),
+        scaled(96, dpi),
+        scaled(30, dpi),
+        hwnd,
+        INSPECTOR_NOTE_DELETE_ID as *mut _,
+        module,
+        std::ptr::null(),
+    );
+    let note_status_label = CreateWindowExW(
+        0,
+        wide_utf16("STATIC").as_ptr(),
+        wide_utf16("").as_ptr(),
+        Win::WS_CHILD | SS_LEFT,
+        scaled(124, dpi),
+        scaled(INSPECTOR_HEIGHT_DP - 62, dpi),
+        scaled(INSPECTOR_WIDTH_DP - 240, dpi),
+        scaled(30, dpi),
+        hwnd,
+        INSPECTOR_NOTE_STATUS_ID as *mut _,
+        module,
+        std::ptr::null(),
+    );
+    if title.is_null()
+        || tab.is_null()
+        || preview.is_null()
+        || image.is_null()
+        || list.is_null()
+        || note_title.is_null()
+        || note_body.is_null()
+        || note_save.is_null()
+        || note_delete.is_null()
+        || note_status_label.is_null()
+    {
         DeleteObject(font);
         DeleteObject(title_font);
         DestroyWindow(hwnd);
@@ -6154,6 +6372,23 @@ unsafe fn create_inspector_window(module: HMODULE, owner: HWND) -> HWND {
     Win::SendMessageW(preview, Win::WM_SETFONT, font as WPARAM, 1);
     Win::SendMessageW(image, Win::WM_SETFONT, font as WPARAM, 1);
     Win::SendMessageW(list, Win::WM_SETFONT, font as WPARAM, 1);
+    Win::SendMessageW(note_title, Win::WM_SETFONT, font as WPARAM, 1);
+    Win::SendMessageW(note_body, Win::WM_SETFONT, font as WPARAM, 1);
+    Win::SendMessageW(note_save, Win::WM_SETFONT, font as WPARAM, 1);
+    Win::SendMessageW(note_delete, Win::WM_SETFONT, font as WPARAM, 1);
+    Win::SendMessageW(note_status_label, Win::WM_SETFONT, font as WPARAM, 1);
+    Win::SendMessageW(
+        note_title,
+        EM_SETLIMITTEXT,
+        INSPECTOR_NOTE_TITLE_MAX_CHARS as WPARAM,
+        0,
+    );
+    Win::SendMessageW(
+        note_body,
+        EM_SETLIMITTEXT,
+        INSPECTOR_NOTE_BODY_MAX_CHARS as WPARAM,
+        0,
+    );
     for (index, tab_kind) in InspectorTab::ALL.iter().enumerate() {
         insert_full_search_tab(tab, index, tab_kind.label());
     }
@@ -6164,6 +6399,11 @@ unsafe fn create_inspector_window(module: HMODULE, owner: HWND) -> HWND {
         preview,
         image,
         list,
+        note_title,
+        note_body,
+        note_save,
+        note_delete,
+        note_status_label,
         font,
         title_font,
         background: CreateSolidBrush(palette.background),
@@ -6175,6 +6415,10 @@ unsafe fn create_inspector_window(module: HMODULE, owner: HWND) -> HWND {
         preview_request: None,
         preview_bitmap: None,
         preview_failed: false,
+        note_request: None,
+        note: None,
+        note_status: String::new(),
+        tx,
     });
     let state_ptr = Box::into_raw(state);
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
@@ -6248,6 +6492,11 @@ unsafe fn refresh_inspector(
         unsafe { discard_inspector_preview_image(state_ptr) };
         state.preview_request = None;
         state.preview_failed = false;
+        state.note_request = None;
+        state.note = None;
+        state.note_status.clear();
+        Win::SetWindowTextW(state.note_title, wide_utf16("").as_ptr());
+        Win::SetWindowTextW(state.note_body, wide_utf16("").as_ptr());
     }
     state.generation = generation;
     state.hit = Some(hit);
@@ -6296,6 +6545,7 @@ unsafe fn show_inspector_tab(state_ptr: *mut InspectorState, tab: InspectorTab) 
     Win::SendMessageW(state.tab, TCM_SETCURSEL, tab.index(), 0);
     let rows = match tab {
         InspectorTab::Preview => Vec::new(),
+        InspectorTab::Notes => Vec::new(),
         InspectorTab::Matches => inspector_match_rows(state.evidence.as_ref()),
         InspectorTab::Info => state
             .hit
@@ -6357,12 +6607,30 @@ unsafe fn show_inspector_tab(state_ptr: *mut InspectorState, tab: InspectorTab) 
     );
     ShowWindow(
         state.list,
-        if tab == InspectorTab::Preview {
+        if tab == InspectorTab::Preview || tab == InspectorTab::Notes {
             SW_HIDE
         } else {
             SW_SHOW
         },
     );
+    let notes_tab = tab == InspectorTab::Notes;
+    ShowWindow(state.note_title, if notes_tab { SW_SHOW } else { SW_HIDE });
+    ShowWindow(state.note_body, if notes_tab { SW_SHOW } else { SW_HIDE });
+    ShowWindow(state.note_save, if notes_tab { SW_SHOW } else { SW_HIDE });
+    ShowWindow(state.note_delete, if notes_tab { SW_SHOW } else { SW_HIDE });
+    ShowWindow(
+        state.note_status_label,
+        if notes_tab { SW_SHOW } else { SW_HIDE },
+    );
+    if notes_tab {
+        if let Some(note) = state.note.as_ref() {
+            let title = wide_utf16(&note.title);
+            let body = wide_utf16(&note.body);
+            Win::SetWindowTextW(state.note_title, title.as_ptr());
+            Win::SetWindowTextW(state.note_body, body.as_ptr());
+        }
+        unsafe { request_inspector_note_from_state(state_ptr) };
+    }
 }
 
 unsafe fn inspector_position(owner: HWND, dpi: i32) -> (i32, i32, i32, i32) {
@@ -6415,7 +6683,7 @@ unsafe fn show_inspector(state: &mut FullSearchState) {
     let evidence = state.evidence.get(state.selected).cloned().flatten();
     if state.inspector.is_null() {
         let module = GetModuleHandleW(std::ptr::null());
-        state.inspector = create_inspector_window(module, state.hwnd);
+        state.inspector = create_inspector_window(module, state.hwnd, state.preview_tx.clone());
     }
     if state.inspector.is_null() {
         set_full_search_status(state, "无法创建详情窗口");
@@ -7445,6 +7713,131 @@ unsafe fn layout_inspector(state_ptr: *mut InspectorState) {
         content_height,
         SWP_NOZORDER | SWP_NOACTIVATE,
     );
+    let button_height = scaled(30, dpi);
+    let button_top = (client.bottom - margin - button_height).max(content_top);
+    let note_body_height = (button_top - scaled(134, dpi) - scaled(8, dpi)).max(scaled(80, dpi));
+    SetWindowPos(
+        state.note_title,
+        std::ptr::null_mut(),
+        margin,
+        content_top,
+        client.right - margin * 2,
+        scaled(30, dpi),
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    SetWindowPos(
+        state.note_body,
+        std::ptr::null_mut(),
+        margin,
+        scaled(134, dpi),
+        client.right - margin * 2,
+        note_body_height,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    SetWindowPos(
+        state.note_save,
+        std::ptr::null_mut(),
+        margin,
+        button_top,
+        scaled(96, dpi),
+        button_height,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    SetWindowPos(
+        state.note_delete,
+        std::ptr::null_mut(),
+        client.right - margin - scaled(96, dpi),
+        button_top,
+        scaled(96, dpi),
+        button_height,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    SetWindowPos(
+        state.note_status_label,
+        std::ptr::null_mut(),
+        margin + scaled(104, dpi),
+        button_top,
+        client.right - margin * 2 - scaled(200, dpi),
+        button_height,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+}
+
+unsafe fn set_inspector_note_status(state_ptr: *mut InspectorState, message: &str) {
+    let state = unsafe { &mut *state_ptr };
+    state.note_status = message.to_owned();
+    let text = wide_utf16(message);
+    Win::SetWindowTextW(state.note_status_label, text.as_ptr());
+}
+
+unsafe fn save_inspector_note_from_state(state_ptr: *mut InspectorState) {
+    let state = unsafe { &mut *state_ptr };
+    let Some(hit) = state.hit.clone() else {
+        unsafe { set_inspector_note_status(state_ptr, "请先选择搜索结果") };
+        return;
+    };
+    let title = unsafe { read_edit_text(state.note_title) };
+    let body = unsafe { read_edit_text(state.note_body) };
+    if let Some(error) = inspector_note_input_error(&title, &body) {
+        unsafe { set_inspector_note_status(state_ptr, &error) };
+        return;
+    }
+    let request = InspectorPreviewRequest {
+        generation: state.generation,
+        object_id: hit.object_id,
+        path: hit.path.clone(),
+    };
+    let sent = state
+        .tx
+        .try_send(WorkerJob::InspectorNoteSave {
+            generation: request.generation,
+            object_id: request.object_id,
+            path: request.path.clone(),
+            title,
+            body,
+        })
+        .is_ok();
+    unsafe {
+        set_inspector_note_status(
+            state_ptr,
+            if sent {
+                "保存中…"
+            } else {
+                "请求队列已满"
+            },
+        )
+    };
+}
+
+unsafe fn delete_inspector_note_from_state(state_ptr: *mut InspectorState) {
+    let state = unsafe { &mut *state_ptr };
+    let Some(hit) = state.hit.clone() else {
+        unsafe { set_inspector_note_status(state_ptr, "请先选择搜索结果") };
+        return;
+    };
+    let request = InspectorPreviewRequest {
+        generation: state.generation,
+        object_id: hit.object_id,
+        path: hit.path.clone(),
+    };
+    let sent = state
+        .tx
+        .try_send(WorkerJob::InspectorNoteDelete {
+            generation: request.generation,
+            object_id: request.object_id,
+            path: request.path.clone(),
+        })
+        .is_ok();
+    unsafe {
+        set_inspector_note_status(
+            state_ptr,
+            if sent {
+                "删除中…"
+            } else {
+                "请求队列已满"
+            },
+        )
+    };
 }
 
 unsafe extern "system" fn inspector_window_proc(
@@ -7490,7 +7883,16 @@ unsafe extern "system" fn inspector_window_proc(
             DeleteObject(state.title_font);
             state.font = create_font(dpi, FONT_BODY_DP, false);
             state.title_font = create_font(dpi, FONT_TITLE_DP, true);
-            for control in [state.tab, state.preview, state.list] {
+            for control in [
+                state.tab,
+                state.preview,
+                state.list,
+                state.note_title,
+                state.note_body,
+                state.note_save,
+                state.note_delete,
+                state.note_status_label,
+            ] {
                 Win::SendMessageW(control, Win::WM_SETFONT, state.font as WPARAM, 1);
             }
             Win::SendMessageW(state.tab, Win::WM_SETFONT, state.title_font as WPARAM, 1);
@@ -7522,6 +7924,17 @@ unsafe extern "system" fn inspector_window_proc(
                 }
             }
             DefWindowProcW(hwnd, message, wparam, lparam)
+        }
+        Win::WM_COMMAND
+            if wparam as isize == INSPECTOR_NOTE_SAVE_ID
+                || wparam as isize == INSPECTOR_NOTE_DELETE_ID =>
+        {
+            if wparam as isize == INSPECTOR_NOTE_SAVE_ID {
+                unsafe { save_inspector_note_from_state(state_ptr) };
+            } else {
+                unsafe { delete_inspector_note_from_state(state_ptr) };
+            }
+            0
         }
         Win::WM_CLOSE => {
             ShowWindow(hwnd, SW_HIDE);
@@ -15555,7 +15968,7 @@ unsafe extern "system" fn main_window_proc(
         }
         WM_DPICHANGED => {
             let dpi = (wparam & 0xFFFF) as i32;
-            if lparam != 0 {
+            if lparam != 0 && dpi != state.dpi {
                 let suggested = lparam as *const RECT;
                 unsafe {
                     SetWindowPos(
@@ -17097,6 +17510,61 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
             unsafe {
                 (*quicklook_ptr).note = outcome.note;
                 refresh_quicklook(quicklook_ptr);
+            }
+        }
+        UiEvent::InspectorNote(outcome) => {
+            if state.full_search.is_null() {
+                return;
+            }
+            let full_state = unsafe { GetWindowLongPtrW(state.full_search, GWLP_USERDATA) }
+                as *mut FullSearchState;
+            if full_state.is_null() || unsafe { (*full_state).inspector.is_null() } {
+                return;
+            }
+            let inspector_ptr = unsafe { GetWindowLongPtrW((*full_state).inspector, GWLP_USERDATA) }
+                as *mut InspectorState;
+            if inspector_ptr.is_null() {
+                return;
+            }
+            let Some(hit) = (unsafe { (*inspector_ptr).hit.as_ref() }) else {
+                return;
+            };
+            if !inspector_note_is_current(
+                outcome.generation,
+                outcome.object_id,
+                &outcome.path,
+                unsafe { (*inspector_ptr).generation },
+                hit.object_id,
+                &hit.path,
+            ) {
+                return;
+            }
+            unsafe {
+                match &outcome.result {
+                    Ok(note) => {
+                        (*inspector_ptr).note = note.clone();
+                        if outcome.operation == InspectorNoteOperation::Delete {
+                            (*inspector_ptr).note_request = None;
+                            Win::SetWindowTextW(
+                                (*inspector_ptr).note_title,
+                                wide_utf16("").as_ptr(),
+                            );
+                            Win::SetWindowTextW(
+                                (*inspector_ptr).note_body,
+                                wide_utf16("").as_ptr(),
+                            );
+                            set_inspector_note_status(inspector_ptr, "备注已删除");
+                        } else if outcome.operation == InspectorNoteOperation::Save {
+                            (*inspector_ptr).note_request = None;
+                            set_inspector_note_status(inspector_ptr, "备注已保存");
+                            request_inspector_note_from_state(inspector_ptr);
+                        } else {
+                            set_inspector_note_status(inspector_ptr, "");
+                        }
+                        show_inspector_tab(inspector_ptr, (*inspector_ptr).active_tab);
+                    }
+                    Err(error) => set_inspector_note_status(inspector_ptr, error),
+                }
             }
         }
         UiEvent::Aux(outcome) => {
@@ -19098,6 +19566,124 @@ fn inspector_preview_worker(receiver: Receiver<WorkerJob>, target: UiTarget, end
                 };
                 post_full_search_inspector_preview(target, generation, object_id, path, outcome);
             }
+            WorkerJob::InspectorNoteGet {
+                generation,
+                object_id,
+                path,
+            } => {
+                if connection.is_none() {
+                    connection = ps_ipc::Connection::connect(&endpoint).ok();
+                }
+                let mut reconnect = false;
+                let mut result = Err("后台连接不可用".to_owned());
+                if let Some(conn) = connection.as_mut() {
+                    match conn.request(Request::GetFileNote { path: path.clone() }) {
+                        Ok(Response::FileNote { note }) => result = Ok(note),
+                        Ok(_) => result = Err("后台返回了意外的备注响应".to_owned()),
+                        Err(error) => {
+                            reconnect = true;
+                            result = Err(error.to_string());
+                        }
+                    }
+                }
+                if reconnect {
+                    connection = None;
+                }
+                post_inspector_note(
+                    target,
+                    InspectorNoteOutcome {
+                        operation: InspectorNoteOperation::Load,
+                        generation,
+                        object_id,
+                        path,
+                        result,
+                    },
+                );
+            }
+            WorkerJob::InspectorNoteSave {
+                generation,
+                object_id,
+                path,
+                title,
+                body,
+            } => {
+                if connection.is_none() {
+                    connection = ps_ipc::Connection::connect(&endpoint).ok();
+                }
+                let mut reconnect = false;
+                let mut result = Err("后台连接不可用".to_owned());
+                if let Some(conn) = connection.as_mut() {
+                    match conn.request(Request::PutFileNote {
+                        path: path.clone(),
+                        title,
+                        body,
+                    }) {
+                        Ok(Response::NoteStored { .. }) => {
+                            result = match conn.request(Request::GetFileNote { path: path.clone() })
+                            {
+                                Ok(Response::FileNote { note }) => Ok(note),
+                                Ok(_) => Err("备注已保存，但读取失败".to_owned()),
+                                Err(error) => {
+                                    reconnect = true;
+                                    Err(error.to_string())
+                                }
+                            };
+                        }
+                        Ok(_) => result = Err("后台返回了意外的保存响应".to_owned()),
+                        Err(error) => {
+                            reconnect = true;
+                            result = Err(error.to_string());
+                        }
+                    }
+                }
+                if reconnect {
+                    connection = None;
+                }
+                post_inspector_note(
+                    target,
+                    InspectorNoteOutcome {
+                        operation: InspectorNoteOperation::Save,
+                        generation,
+                        object_id,
+                        path,
+                        result,
+                    },
+                );
+            }
+            WorkerJob::InspectorNoteDelete {
+                generation,
+                object_id,
+                path,
+            } => {
+                if connection.is_none() {
+                    connection = ps_ipc::Connection::connect(&endpoint).ok();
+                }
+                let mut reconnect = false;
+                let mut result = Err("后台连接不可用".to_owned());
+                if let Some(conn) = connection.as_mut() {
+                    match conn.request(Request::DeleteFileNote { path: path.clone() }) {
+                        Ok(Response::Ack { .. }) => result = Ok(None),
+                        Ok(_) => result = Err("后台返回了意外的删除响应".to_owned()),
+                        Err(error) => {
+                            reconnect = true;
+                            result = Err(error.to_string());
+                        }
+                    }
+                }
+                if reconnect {
+                    connection = None;
+                }
+                post_inspector_note(
+                    target,
+                    InspectorNoteOutcome {
+                        operation: InspectorNoteOperation::Delete,
+                        generation,
+                        object_id,
+                        path,
+                        result,
+                    },
+                );
+            }
             WorkerJob::QuickLookPreview {
                 generation,
                 object_id,
@@ -19355,6 +19941,88 @@ mod inspector_preview_tests {
             request.object_id,
             "其他.jpg"
         ));
+    }
+}
+
+#[cfg(test)]
+mod inspector_note_tests {
+    use super::{
+        InspectorNoteOperation, InspectorPreviewRequest, MAX_LABEL_LEN, MAX_NOTE_BODY,
+        MAX_PATH_LEN, inspector_note_input_error, inspector_note_is_current,
+        inspector_note_request,
+    };
+
+    #[test]
+    fn inspector_note_request_rejects_invalid_identity_and_duplicates() {
+        assert!(inspector_note_request(0, 1, "报告.pdf", None).is_none());
+        assert!(inspector_note_request(1, 0, "报告.pdf", None).is_none());
+        assert!(inspector_note_request(1, 1, "", None).is_none());
+        let oversized = format!("{}.pdf", "a".repeat(MAX_PATH_LEN));
+        assert!(inspector_note_request(1, 1, &oversized, None).is_none());
+        let request = inspector_note_request(7, 42, "报告.pdf", None).expect("valid note request");
+        assert!(inspector_note_request(7, 42, "报告.pdf", Some(&request)).is_none());
+        assert!(
+            inspector_note_request(8, 42, "报告.pdf", Some(&request))
+                .is_some_and(|next| next.generation == 8)
+        );
+    }
+
+    #[test]
+    fn inspector_note_result_requires_exact_identity() {
+        let request = InspectorPreviewRequest {
+            generation: 7,
+            object_id: 42,
+            path: "报告.pdf".to_owned(),
+        };
+        assert!(inspector_note_is_current(
+            request.generation,
+            request.object_id,
+            &request.path,
+            request.generation,
+            request.object_id,
+            &request.path
+        ));
+        assert!(!inspector_note_is_current(
+            request.generation + 1,
+            request.object_id,
+            &request.path,
+            request.generation,
+            request.object_id,
+            &request.path
+        ));
+        assert!(!inspector_note_is_current(
+            request.generation,
+            request.object_id + 1,
+            &request.path,
+            request.generation,
+            request.object_id,
+            &request.path
+        ));
+        assert!(!inspector_note_is_current(
+            request.generation,
+            request.object_id,
+            &request.path,
+            request.generation,
+            request.object_id,
+            "其他.pdf"
+        ));
+    }
+
+    #[test]
+    fn inspector_note_input_accepts_empty_and_rejects_bounds() {
+        assert_eq!(inspector_note_input_error("", ""), None);
+        assert_eq!(inspector_note_input_error("", "正文"), None);
+        let oversized_title = "标".repeat(MAX_LABEL_LEN + 1);
+        assert!(inspector_note_input_error(&oversized_title, "").is_some());
+        let oversized_body = "文".repeat(MAX_NOTE_BODY + 1);
+        assert!(inspector_note_input_error("标题", &oversized_body).is_some());
+    }
+
+    #[test]
+    fn inspector_note_operations_are_distinguishable() {
+        assert_ne!(InspectorNoteOperation::Load, InspectorNoteOperation::Save);
+        assert_ne!(InspectorNoteOperation::Save, InspectorNoteOperation::Delete);
+        assert_ne!(InspectorNoteOperation::Delete, InspectorNoteOperation::Load);
     }
 }
 
@@ -20260,6 +20928,9 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
             WorkerJob::FullSearchCreatedMetadata { .. } => {}
             WorkerJob::FullSearchGalleryPreview { .. } => {}
             WorkerJob::InspectorPreview { .. } => {}
+            WorkerJob::InspectorNoteGet { .. } => {}
+            WorkerJob::InspectorNoteSave { .. } => {}
+            WorkerJob::InspectorNoteDelete { .. } => {}
             WorkerJob::QuickLookPreview { .. } => {}
             WorkerJob::QuickLookNote { .. } => {}
             _ => {}
@@ -20495,6 +21166,10 @@ fn post_quicklook_preview(
 
 fn post_quicklook_note(target: UiTarget, note: QuickLookNote) {
     post_event(target, UiEvent::QuickLookNote(Box::new(note)));
+}
+
+fn post_inspector_note(target: UiTarget, outcome: InspectorNoteOutcome) {
+    post_event(target, UiEvent::InspectorNote(Box::new(outcome)));
 }
 
 fn post_event(target: UiTarget, event: UiEvent) {
@@ -24429,16 +25104,17 @@ mod tests {
     }
 
     #[test]
-    fn inspector_tabs_cover_four_required_sections_in_order() {
-        assert_eq!(InspectorTab::ALL.len(), 4);
+    fn inspector_tabs_cover_five_required_sections_in_order() {
+        assert_eq!(InspectorTab::ALL.len(), 5);
         assert_eq!(
             InspectorTab::ALL
                 .iter()
                 .map(|tab| tab.label())
                 .collect::<Vec<_>>(),
-            vec!["预览", "匹配", "信息", "相关"]
+            vec!["预览", "匹配", "信息", "相关", "笔记"]
         );
         assert_eq!(InspectorTab::Related.index(), 3);
+        assert_eq!(InspectorTab::Notes.index(), 4);
     }
 
     #[test]

@@ -312,6 +312,7 @@ fn native_process_smoke_passes_panels_hotkey_toggle_and_quit() {
         Some(8),
         "smoke phases incomplete; result={value}"
     );
+    assert_window_centered(&value, "startup_window_diagnostics");
     assert_window_centered(&value, "hotkey_window_diagnostics");
     for (index, seen) in aux_seen.iter().enumerate() {
         assert!(seen, "aux panel {index} was not shown exclusively");
