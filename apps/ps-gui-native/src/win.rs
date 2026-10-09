@@ -363,6 +363,8 @@ const WELCOME_START: i32 = 301;
 const WELCOME_SKIP: i32 = 302;
 const WELCOME_ROOT_LABELS: [&str; 5] = ["文档", "桌面", "下载", "图片", "视频"];
 const WELCOME_ROOTS_MAX: usize = 5;
+const WELCOME_READY_STATUS: &str =
+    "文件名搜索已可用\r\n正在后台加入文档内容…\r\n图片和视频理解稍后逐步完善";
 const FONT_TITLE_DP: i32 = 22;
 const FONT_INPUT_DP: i32 = 20;
 const DIAGNOSTICS_MAX_CAPABILITIES: usize = 64;
@@ -11293,6 +11295,10 @@ fn default_welcome_roots() -> Vec<(usize, PathBuf)> {
     roots
 }
 
+fn welcome_error_status(error: &str) -> String {
+    format!("文件名搜索已可用\r\n{error}\r\n图片和视频理解稍后逐步完善")
+}
+
 fn show_welcome(state: &mut AppState) {
     if state.welcome_shown {
         return;
@@ -11461,7 +11467,7 @@ unsafe fn create_welcome_window(module: HMODULE, main: HWND, tx: SyncSender<Work
             module,
             hwnd,
             "STATIC",
-            "默认位置已预选，你也可以稍后在设置中修改。",
+            WELCOME_READY_STATUS,
             static_style,
             0,
             (*state_ptr).font,
@@ -11528,7 +11534,7 @@ unsafe fn layout_welcome(state_ptr: *mut WelcomeState) {
     let info_height = scaled(84, dpi);
     let label_height = scaled(30, dpi);
     let list_height = scaled(210, dpi);
-    let status_height = scaled(56, dpi);
+    let status_height = scaled(92, dpi);
     let button_height = scaled(46, dpi);
     let button_width = scaled(140, dpi);
     let mut top = margin;
@@ -11612,9 +11618,8 @@ unsafe fn start_welcome_roots(state: &mut WelcomeState) {
     }
     unsafe {
         EnableWindow(state.start, 0);
-        EnableWindow(state.skip, 0);
     }
-    let text = wide_utf16("正在添加扫描位置…");
+    let text = wide_utf16(WELCOME_READY_STATUS);
     unsafe { Win::SetWindowTextW(state.status, text.as_ptr()) };
 }
 
@@ -11715,13 +11720,13 @@ unsafe extern "system" fn welcome_window_proc(
                 if let Some(error) = outcome.error
                     && state.last_error.is_none()
                 {
-                    let text = wide_utf16(&error);
+                    let text = wide_utf16(&welcome_error_status(&error));
                     unsafe { Win::SetWindowTextW(state.status, text.as_ptr()) };
                     state.last_error = Some(error);
                 }
                 if state.pending_adds == 0 {
                     if let Some(error) = state.last_error.take() {
-                        let text = wide_utf16(&error);
+                        let text = wide_utf16(&welcome_error_status(&error));
                         unsafe { Win::SetWindowTextW(state.status, text.as_ptr()) };
                         unsafe {
                             EnableWindow(state.start, 1);
@@ -22063,6 +22068,14 @@ mod tests {
             bottom: 300,
         };
         assert_eq!(centered_origin(work, 800, 500), (100, 50));
+    }
+
+    #[test]
+    fn welcome_error_status_wraps_error_between_onboarding_lines() {
+        assert_eq!(
+            welcome_error_status("扫描位置无效"),
+            "文件名搜索已可用\r\n扫描位置无效\r\n图片和视频理解稍后逐步完善"
+        );
     }
 
     #[test]
