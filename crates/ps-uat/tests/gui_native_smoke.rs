@@ -4,11 +4,18 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_HOTKEY};
+use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, PostMessageW, WM_COMMAND, WM_HOTKEY,
+};
 
 const ENV_RUN: &str = "PS_GUI_NATIVE_SMOKE";
 const ENV_GUI_BIN: &str = "PS_GUI_NATIVE_BIN";
 const WAIT_BUDGET: Duration = Duration::from_secs(10);
+const APP_AUX_TOGGLE: u32 = 0x8000 + 3;
+const AUX_CLOSE_ID: usize = 610;
+const MAIN_TITLE: &str = "OmniRepere Quick Search";
+const FILTER_TITLE: &str = "筛选";
 
 struct ChildGuard(Child);
 
@@ -47,28 +54,35 @@ fn smoke_root() -> PathBuf {
         .join(id.to_string())
 }
 
-fn read_smoke(path: &Path) -> Option<(u64, bool, bool, bool, bool, bool, bool, bool, bool)> {
+fn read_smoke(path: &Path) -> Option<serde_json::Value> {
     let text = std::fs::read_to_string(path).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let phase = value.get("phase")?.as_u64()?;
-    fn status(value: &serde_json::Value, key: &str) -> Option<bool> {
-        value.get(key).and_then(serde_json::Value::as_bool)
-    }
-    Some((
-        phase,
-        status(&value, "startup")?,
-        status(&value, "visible")?,
-        status(&value, "hotkey_registered")?,
-        status(&value, "hotkey_event")?,
-        status(&value, "hidden")?,
-        status(&value, "hidden_before_quit")?,
-        status(&value, "exit_requested")?,
-        status(&value, "failed")?,
-    ))
+    value.get("phase")?.as_u64()?;
+    Some(value)
+}
+
+fn status(value: &serde_json::Value, key: &str) -> bool {
+    value.get(key).and_then(serde_json::Value::as_bool) == Some(true)
+}
+
+fn phase_at_least(value: &serde_json::Value, phase: u64) -> bool {
+    value
+        .get("phase")
+        .and_then(serde_json::Value::as_u64)
+        .is_some_and(|observed| observed >= phase)
+}
+
+fn only_aux_visible(value: &serde_json::Value, visible: usize) -> bool {
+    (0..5).all(|index| status(value, &format!("aux_{index}_visible")) == (index == visible))
+}
+
+fn find_window(title: &str) -> HWND {
+    let encoded: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe { FindWindowW(std::ptr::null(), encoded.as_ptr()) }
 }
 
 #[test]
-fn native_process_smoke_passes_startup_toggle_and_quit() {
+fn native_process_smoke_passes_panels_hotkey_toggle_and_quit() {
     if std::env::var(ENV_RUN).as_deref() != Ok("1") {
         return;
     }
@@ -110,79 +124,125 @@ fn native_process_smoke_passes_startup_toggle_and_quit() {
     let mut child = ChildGuard(child);
 
     let started = Instant::now();
-    let mut first_hotkey_sent = false;
-    let mut second_hotkey_sent = false;
+    let mut aux_seen = [false; 5];
+    let mut aux_index = 0_usize;
+    let mut aux_open_sent = false;
+    let mut aux_close_sent = false;
+    let mut aux_closed = false;
+    let mut hotkey_sent = 0_usize;
     let mut observed = None;
     while started.elapsed() < WAIT_BUDGET {
-        if let Ok(Some(status)) = child
+        if let Ok(Some(exit_status)) = child
             .0
             .try_wait()
             .map_err(|_| std::io::Error::other("smoke process wait failed"))
         {
-            panic!("native GUI smoke exited early: {status:?}");
+            panic!("native GUI smoke exited early: {exit_status:?}");
         }
         if let Some(value) = read_smoke(&status_path) {
-            observed = Some(value);
-            if value.0 >= 3 {
-                first_hotkey_sent = true;
-            }
-            if value.0 >= 8 {
+            if phase_at_least(&value, 8) {
+                observed = Some(value);
                 break;
             }
+            observed = Some(value);
         }
-        if first_hotkey_sent && !second_hotkey_sent && observed.is_some_and(|value| value.0 >= 5) {
-            second_hotkey_sent = true;
-            let window_title: Vec<u16> = "OmniRepere Quick Search"
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            let hwnd = unsafe { FindWindowW(std::ptr::null(), window_title.as_ptr()) };
-            if !hwnd.is_null() {
+        let Some(value) = observed.as_ref() else {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        };
+        if aux_index < 5 {
+            if status(value, &format!("aux_{aux_index}_visible"))
+                && only_aux_visible(value, aux_index)
+            {
+                aux_seen[aux_index] = true;
+                aux_index += 1;
+                aux_open_sent = false;
+            } else if status(value, "hotkey_registered") && !aux_open_sent {
+                aux_open_sent = true;
                 assert_ne!(
-                    unsafe { PostMessageW(hwnd, WM_HOTKEY, 1, 0) },
+                    unsafe { PostMessageW(find_window(MAIN_TITLE), APP_AUX_TOGGLE, aux_index, 0) },
                     0,
-                    "could not post second hotkey message"
+                    "could not post aux toggle message"
                 );
             }
-        } else if !first_hotkey_sent {
-            let window_title: Vec<u16> = "OmniRepere Quick Search"
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            let hwnd = unsafe { FindWindowW(std::ptr::null(), window_title.as_ptr()) };
-            if !hwnd.is_null() {
-                assert_ne!(
-                    unsafe { PostMessageW(hwnd, WM_HOTKEY, 1, 0) },
-                    0,
-                    "could not post hotkey message"
-                );
-                first_hotkey_sent = true;
-            }
+        } else if !aux_close_sent {
+            aux_close_sent = true;
+            let hwnd = find_window(FILTER_TITLE);
+            assert!(!hwnd.is_null(), "filter aux window was not found");
+            assert_ne!(
+                unsafe { PostMessageW(hwnd, WM_COMMAND, AUX_CLOSE_ID, 0) },
+                0,
+                "could not post aux close command"
+            );
+        } else if !aux_closed {
+            aux_closed = status(value, "aux_lifecycle_done");
+        } else if hotkey_sent == 0 {
+            hotkey_sent = 1;
+            assert_ne!(
+                unsafe { PostMessageW(find_window(MAIN_TITLE), WM_HOTKEY, 1, 0) },
+                0,
+                "could not post first hotkey message"
+            );
+        } else if hotkey_sent == 1 && phase_at_least(value, 6) {
+            hotkey_sent = 2;
+            assert_ne!(
+                unsafe { PostMessageW(find_window(MAIN_TITLE), WM_HOTKEY, 1, 0) },
+                0,
+                "could not post second hotkey message"
+            );
+        } else if hotkey_sent == 2 && phase_at_least(value, 5) {
+            hotkey_sent = 3;
+            assert_ne!(
+                unsafe { PostMessageW(find_window(MAIN_TITLE), WM_HOTKEY, 1, 0) },
+                0,
+                "could not post third hotkey message"
+            );
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let (
-        phase,
-        startup,
-        visible,
-        hotkey_registered,
-        hotkey_event,
-        hidden,
-        hidden_before_quit,
-        exit_requested,
-        failed,
-    ) = observed
+
+    let value = observed
         .unwrap_or_else(|| panic!("native GUI smoke did not report within {WAIT_BUDGET:?}"));
-    assert_eq!(phase, 8, "smoke phases incomplete; result={observed:?}");
-    assert!(startup, "startup marker missing");
-    assert!(visible, "Quick Search was not made visible");
-    assert!(hotkey_registered, "global hotkey was not registered");
-    assert!(hotkey_event, "global hotkey message was not processed");
-    assert!(hidden, "Quick Search was not hidden");
+    assert_eq!(
+        value.get("phase").and_then(serde_json::Value::as_u64),
+        Some(8),
+        "smoke phases incomplete; result={value}"
+    );
+    for (index, seen) in aux_seen.iter().enumerate() {
+        assert!(seen, "aux panel {index} was not shown exclusively");
+    }
     assert!(
-        hidden_before_quit,
+        status(&value, "aux_lifecycle_done"),
+        "aux panel close marker missing"
+    );
+    assert!(
+        status(&value, "hotkey_visible_after_aux"),
+        "Quick Search was not shown after aux lifecycle"
+    );
+    assert!(status(&value, "startup"), "startup marker missing");
+    assert!(
+        status(&value, "visible"),
+        "Quick Search was not made visible"
+    );
+    assert!(
+        status(&value, "hotkey_registered"),
+        "global hotkey was not registered"
+    );
+    assert!(
+        status(&value, "hotkey_event"),
+        "global hotkey message was not processed"
+    );
+    assert!(status(&value, "hidden"), "Quick Search was not hidden");
+    assert!(
+        status(&value, "hidden_before_quit"),
         "hidden state was not maintained before quit"
     );
-    assert!(exit_requested, "smoke shutdown was not requested");
-    assert!(!failed, "native GUI smoke reported failure");
+    assert!(
+        status(&value, "exit_requested"),
+        "smoke shutdown was not requested"
+    );
+    assert!(
+        !status(&value, "failed"),
+        "native GUI smoke reported failure"
+    );
 }

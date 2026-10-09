@@ -2007,6 +2007,14 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
                 if let Ok(raw) = std::fs::read_to_string(&status_path)
                     && let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw)
                     && value.get("phase").and_then(serde_json::Value::as_u64) == Some(6)
+                    && value
+                        .get("aux_lifecycle_done")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true)
+                    && value
+                        .get("hotkey_visible_after_aux")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true)
                 {
                     // SAFETY: the main thread owns this HWND while the smoke watcher posts a
                     // window message; converting through isize only avoids non-Send HWND.
@@ -2055,6 +2063,15 @@ fn smoke_write<const STATUS_COUNT: usize>(
         "hidden_before_quit": false,
         "exit_requested": false,
         "failed": false,
+        "aux_visible": false,
+        "aux_closed": false,
+        "aux_lifecycle_done": false,
+        "hotkey_visible_after_aux": false,
+        "aux_0_visible": false,
+        "aux_1_visible": false,
+        "aux_2_visible": false,
+        "aux_3_visible": false,
+        "aux_4_visible": false,
     });
     let mut value = match std::fs::read_to_string(path) {
         Ok(raw) => serde_json::from_str::<serde_json::Value>(&raw).unwrap_or(initial),
@@ -2076,6 +2093,32 @@ fn smoke_write<const STATUS_COUNT: usize>(
         return;
     };
     let _ = std::fs::write(path, raw + "\n");
+}
+
+fn smoke_aux_statuses(state: &AppState) -> [(&'static str, bool); 6] {
+    [
+        (
+            "aux_0_visible",
+            unsafe { Win::IsWindowVisible(state.aux[0]) } != 0,
+        ),
+        (
+            "aux_1_visible",
+            unsafe { Win::IsWindowVisible(state.aux[1]) } != 0,
+        ),
+        (
+            "aux_2_visible",
+            unsafe { Win::IsWindowVisible(state.aux[2]) } != 0,
+        ),
+        (
+            "aux_3_visible",
+            unsafe { Win::IsWindowVisible(state.aux[3]) } != 0,
+        ),
+        (
+            "aux_4_visible",
+            unsafe { Win::IsWindowVisible(state.aux[4]) } != 0,
+        ),
+        ("aux_visible", state.active_aux.is_some()),
+    ]
 }
 
 fn install_tray_icon(hwnd: HWND) {
@@ -13740,7 +13783,11 @@ unsafe extern "system" fn main_window_proc(
             if let Some(path) = smoke_path.as_deref() {
                 let is_visible = IsWindowVisible(hwnd) != 0;
                 if is_visible {
-                    smoke_write(path, 5, [("visible", true)]);
+                    smoke_write(
+                        path,
+                        5,
+                        [("visible", true), ("hotkey_visible_after_aux", true)],
+                    );
                 } else {
                     smoke_write(path, 6, [("hidden", true), ("hidden_before_quit", true)]);
                 }
@@ -13905,11 +13952,23 @@ unsafe extern "system" fn main_window_proc(
         }
         APP_AUX_TOGGLE => {
             toggle_aux_filter(state, wparam, lparam as usize);
+            if let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) {
+                let mut statuses = smoke_aux_statuses(state).to_vec();
+                statuses.push(("aux_closed", false));
+                statuses.push(("aux_lifecycle_done", false));
+                smoke_write::<8>(&path, 10, statuses.try_into().expect("smoke status count"));
+            }
             0
         }
         APP_AUX_CLOSED => {
             if state.active_aux == Some(aux_kind(wparam)) {
                 state.active_aux = None;
+            }
+            if let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) {
+                let mut statuses = smoke_aux_statuses(state).to_vec();
+                statuses.push(("aux_closed", true));
+                statuses.push(("aux_lifecycle_done", wparam == aux_index(AuxKind::Filters)));
+                smoke_write::<8>(&path, 9, statuses.try_into().expect("smoke status count"));
             }
             0
         }
