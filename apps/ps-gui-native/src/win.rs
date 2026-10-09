@@ -8948,6 +8948,12 @@ fn handle_full_search_outcome(state: &mut FullSearchState, outcome: SearchOutcom
             path,
             bitmap,
         } => {
+            if unsafe { IsWindowVisible(state.inspector) } == 0 {
+                if let Some(bitmap) = bitmap {
+                    unsafe { DeleteObject(bitmap) };
+                }
+                return;
+            }
             if !inspector_preview_is_current(
                 generation,
                 object_id,
@@ -14632,6 +14638,12 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
                 path,
                 bitmap,
             } => {
+                if unsafe { IsWindowVisible(state.quicklook) } == 0 {
+                    if let Some(bitmap) = bitmap {
+                        unsafe { DeleteObject(bitmap) };
+                    }
+                    return;
+                }
                 if !quicklook_preview_is_current(
                     generation,
                     object_id,
