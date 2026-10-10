@@ -9,7 +9,10 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
     OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
-use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, SHOpenFolderAndSelectItems, ShellExecuteW};
+use windows_sys::Win32::UI::Shell::{
+    FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, ILCreateFromPathW,
+    SHFILEOPSTRUCTW, SHFileOperationW, SHOpenFolderAndSelectItems, ShellExecuteW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, SW_SHOWNORMAL};
 
 use super::{ShellAction, TerminalPreference};
@@ -154,6 +157,7 @@ pub(super) fn shell_batch_status(action: &ShellAction, outcome: &ShellBatchOutco
         ShellAction::Terminal(_) | ShellAction::CustomTerminal(_) => {
             format!("已打开 {} 个终端", outcome.succeeded)
         }
+        ShellAction::MoveToTrash => format!("已将 {} 项移到回收站", outcome.succeeded),
     };
     if outcome.failed == 0 {
         return success_text;
@@ -181,6 +185,7 @@ pub(super) fn display_shell_action(action: &ShellAction) -> &'static str {
         ShellAction::NativeMenu => "系统右键菜单",
         ShellAction::Terminal(_) => "在此处打开终端",
         ShellAction::CustomTerminal(_) => "打开自定义终端",
+        ShellAction::MoveToTrash => "移到回收站…",
     }
 }
 
@@ -329,6 +334,29 @@ pub(super) fn shell_properties(path: &Path) -> Result<(), String> {
     } else {
         Ok(())
     }
+}
+
+pub(super) fn move_to_trash(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err(format!("路径不存在：{}", path.display()));
+    }
+    let mut from = wide_path(path);
+    from.push(0);
+    let mut operation = SHFILEOPSTRUCTW {
+        hwnd: std::ptr::null_mut(),
+        wFunc: FO_DELETE,
+        pFrom: from.as_ptr(),
+        pTo: std::ptr::null(),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT) as u16,
+        fAnyOperationsAborted: 0,
+        hNameMappings: std::ptr::null_mut(),
+        lpszProgressTitle: std::ptr::null(),
+    };
+    let result = unsafe { SHFileOperationW(&mut operation) };
+    if result != 0 || operation.fAnyOperationsAborted != 0 {
+        return Err(format!("移到回收站失败（{result}）"));
+    }
+    Ok(())
 }
 
 pub(super) fn reveal_in_explorer(path: &Path) -> Result<(), String> {

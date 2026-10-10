@@ -15,9 +15,10 @@ use settings::{
     set_login_startup, settings_text,
 };
 use shell::{
-    custom_terminal_launch, display_shell_action, native_context_menu, normalize_terminal_command,
-    open_terminal_here, reveal_in_explorer, save_text_file_dialog, shell_batch_outcome,
-    shell_batch_status, shell_open, shell_open_with, shell_properties, wide_path,
+    custom_terminal_launch, display_shell_action, move_to_trash, native_context_menu,
+    normalize_terminal_command, open_terminal_here, reveal_in_explorer, save_text_file_dialog,
+    shell_batch_outcome, shell_batch_status, shell_open, shell_open_with, shell_properties,
+    wide_path,
 };
 
 use std::borrow::Cow;
@@ -1323,6 +1324,7 @@ enum ShellAction {
     NativeMenu,
     Terminal(TerminalPreference),
     CustomTerminal(String),
+    MoveToTrash,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1349,6 +1351,7 @@ enum ActionPanelAction {
     FindVisuallySimilar,
     OpenUrl,
     CopyUrl,
+    MoveToTrash,
 }
 
 impl ActionPanelAction {
@@ -1376,6 +1379,7 @@ impl ActionPanelAction {
             Self::FindVisuallySimilar => "查找视觉相似",
             Self::OpenUrl => "打开 URL",
             Self::CopyUrl => "复制 URL",
+            Self::MoveToTrash => "移到回收站…",
         }
     }
 }
@@ -5343,6 +5347,9 @@ fn available_action_panel_actions(
     if hit.kind == "file" {
         actions.push(ActionPanelAction::SearchFolder);
     }
+    if hit.kind == "file" {
+        actions.push(ActionPanelAction::MoveToTrash);
+    }
     if hit.duplicates > 0 || hit.group_token.is_some() || !hit.duplicate_sample.is_empty() {
         actions.push(ActionPanelAction::Duplicates);
     }
@@ -5509,6 +5516,7 @@ fn action_panel_shell_action(action: ActionPanelAction) -> Option<ShellAction> {
         ActionPanelAction::PlayFromHit => Some(ShellAction::Open),
         ActionPanelAction::OpenUrl => Some(ShellAction::Open),
         ActionPanelAction::CopyUrl => None,
+        ActionPanelAction::MoveToTrash => Some(ShellAction::MoveToTrash),
         ActionPanelAction::TimeNeighbors => None,
         ActionPanelAction::SearchFolder | ActionPanelAction::Duplicates => None,
         ActionPanelAction::Inspector => None,
@@ -5526,6 +5534,29 @@ fn action_panel_requests_inspector_notes(action: ActionPanelAction) -> bool {
             | ActionPanelAction::AddToCollection
             | ActionPanelAction::AddTag
     )
+}
+
+fn move_to_trash_confirmation_message(path: &str) -> Option<String> {
+    if path.is_empty() {
+        return None;
+    }
+    Some(format!("确定要将以下物理路径移到回收站？\n\n{path}"))
+}
+
+fn confirm_move_to_trash(owner: HWND, path: &str) -> bool {
+    let Some(message) = move_to_trash_confirmation_message(path) else {
+        return false;
+    };
+    let text = wide_utf16(&message);
+    let title = wide_utf16("移动到回收站");
+    unsafe {
+        Win::MessageBoxW(
+            owner,
+            text.as_ptr(),
+            title.as_ptr(),
+            Win::MB_YESNO | Win::MB_ICONWARNING | Win::MB_DEFBUTTON2,
+        ) == Win::IDYES
+    }
 }
 
 fn action_panel_clipboard_text(
@@ -5912,6 +5943,11 @@ fn execute_action_panel_action(state_ptr: *mut ActionPanelState, action: ActionP
         return;
     };
     if let Some(shell_action) = action_panel_shell_action(action) {
+        if shell_action == ShellAction::MoveToTrash
+            && !confirm_move_to_trash(state.owner, &hit.path)
+        {
+            return;
+        }
         if enqueue_shell_job(WorkerJob::FullSearchShell(
             shell_action,
             PathBuf::from(&hit.path),
@@ -22955,6 +22991,7 @@ fn shell_action_smoke_name(action: &ShellAction) -> &'static str {
         ShellAction::Reveal => "reveal",
         ShellAction::NativeMenu => "native_menu",
         ShellAction::Terminal(_) | ShellAction::CustomTerminal(_) => "terminal",
+        ShellAction::MoveToTrash => "move_to_trash",
     }
 }
 
@@ -22967,6 +23004,7 @@ fn run_shell_action(action: &ShellAction, path: &Path) -> Result<(), String> {
         ShellAction::NativeMenu => native_context_menu(path),
         ShellAction::Terminal(preference) => open_terminal_here(path, *preference),
         ShellAction::CustomTerminal(command) => custom_terminal_launch(command, path),
+        ShellAction::MoveToTrash => move_to_trash(path),
     }
 }
 
@@ -23607,6 +23645,10 @@ mod tests {
         assert_eq!(
             display_shell_action(&ShellAction::CustomTerminal("pwsh.exe".to_owned())),
             "打开自定义终端"
+        );
+        assert_eq!(
+            display_shell_action(&ShellAction::MoveToTrash),
+            "移到回收站…"
         );
     }
 
@@ -25443,6 +25485,7 @@ mod tests {
                 ActionPanelAction::AddToCollection,
                 ActionPanelAction::AddTag,
                 ActionPanelAction::SearchFolder,
+                ActionPanelAction::MoveToTrash,
                 ActionPanelAction::FindSimilar,
                 ActionPanelAction::TimeNeighbors,
                 ActionPanelAction::Inspector,
@@ -25456,7 +25499,7 @@ mod tests {
         };
         hit.duplicates = 1;
         let all_actions = available_action_panel_actions(Some(&hit), Some(&evidence), Some(2));
-        assert_eq!(all_actions.len(), 18);
+        assert_eq!(all_actions.len(), 19);
         assert!(all_actions.len() < ACTION_PANEL_MAX_ACTIONS);
     }
 
@@ -25516,6 +25559,28 @@ mod tests {
         assert_eq!(
             action_panel_clipboard_text(ActionPanelAction::CopyUrl, &bookmark, None),
             Some(bookmark.path.clone())
+        );
+    }
+
+    #[test]
+    fn move_to_trash_requires_physical_path_confirmation() {
+        assert_eq!(move_to_trash_confirmation_message(""), None);
+        assert_eq!(
+            move_to_trash_confirmation_message(r"W:\videos\movie.mkv"),
+            Some("确定要将以下物理路径移到回收站？\n\nW:\\videos\\movie.mkv".to_owned())
+        );
+        let mut file = search_test_hit(5, "movie.mkv");
+        let actions = available_action_panel_actions(Some(&file), None, None);
+        assert!(actions.contains(&ActionPanelAction::MoveToTrash));
+        assert_eq!(
+            action_panel_shell_action(ActionPanelAction::MoveToTrash),
+            Some(ShellAction::MoveToTrash)
+        );
+
+        file.kind = "bookmark".to_owned();
+        assert!(
+            !available_action_panel_actions(Some(&file), None, None)
+                .contains(&ActionPanelAction::MoveToTrash)
         );
     }
 
