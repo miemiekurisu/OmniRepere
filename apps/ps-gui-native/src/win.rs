@@ -55,9 +55,9 @@ use windows_sys::Win32::Graphics::Gdi::{
     DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW,
     Ellipse, EndPaint, FillRect, GetMonitorInfoW, GetStockObject, HBITMAP, HBRUSH, HDC, HFONT,
     HMONITOR, InvalidateRect, LineTo, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
-    MonitorFromWindow, MoveToEx, NULL_BRUSH, OUT_DEFAULT_PRECIS, PS_NULL, PS_SOLID, RoundRect,
-    SRCCOPY, ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor, SetWindowRgn,
-    TRANSPARENT,
+    MonitorFromRect, MonitorFromWindow, MoveToEx, NULL_BRUSH, OUT_DEFAULT_PRECIS, PS_NULL,
+    PS_SOLID, RoundRect, SRCCOPY, ScreenToClient, SelectObject, SetBkColor, SetBkMode,
+    SetTextColor, SetWindowRgn, TRANSPARENT,
 };
 use windows_sys::Win32::Graphics::GdiPlus::{
     GdipCreateBitmapFromFile, GdipCreateBitmapFromScan0, GdipCreateHBITMAPFromBitmap,
@@ -16447,21 +16447,29 @@ unsafe extern "system" fn main_window_proc(
         }
         WM_DPICHANGED => {
             let dpi = (wparam & 0xFFFF) as i32;
-            if lparam != 0 && dpi != state.dpi {
+            if lparam != 0 {
                 let suggested = lparam as *const RECT;
+                let suggested_rect = unsafe { *suggested };
+                let width = suggested_rect.right - suggested_rect.left;
+                let height = suggested_rect.bottom - suggested_rect.top;
+                let monitor = unsafe { MonitorFromRect(&suggested_rect, MONITOR_DEFAULTTONEAREST) };
+                let (left, top) = unsafe { monitor_work_area(monitor) }
+                    .map(|info| centered_origin(info.rcMonitor, width, height))
+                    .unwrap_or((suggested_rect.left, suggested_rect.top));
                 unsafe {
                     SetWindowPos(
                         hwnd,
                         std::ptr::null_mut(),
-                        (*suggested).left,
-                        (*suggested).top,
-                        (*suggested).right - (*suggested).left,
-                        (*suggested).bottom - (*suggested).top,
+                        left,
+                        top,
+                        width,
+                        height,
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     );
                 }
             }
             unsafe { apply_window_metrics(hwnd, state_ptr, dpi, false) };
+            unsafe { center_window_on_current_monitor(hwnd) };
             0
         }
         Win::WM_TIMER if wparam == SEARCH_TIMER => {
@@ -16562,9 +16570,10 @@ unsafe extern "system" fn main_window_proc(
         }
         Win::WM_HOTKEY if wparam == HOTKEY_ID as usize => {
             let smoke_path = std::env::var_os(SMOKE_ENV).map(PathBuf::from);
+            let mut hotkey_events = 0_u64;
             if let Some(path) = smoke_path.as_deref() {
                 let was_visible = IsWindowVisible(hwnd) != 0;
-                let hotkey_events = std::fs::read_to_string(path)
+                hotkey_events = std::fs::read_to_string(path)
                     .ok()
                     .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
                     .and_then(|value| {
@@ -16578,6 +16587,7 @@ unsafe extern "system" fn main_window_proc(
                     "hotkey_event_count",
                     serde_json::Value::from(hotkey_events + 1),
                 );
+                hotkey_events += 1;
                 smoke_write(path, 4, [("hotkey_event", true), ("visible", was_visible)]);
             }
             toggle_main_window(state);
@@ -16586,11 +16596,12 @@ unsafe extern "system" fn main_window_proc(
                 if is_visible {
                     let mut cursor = POINT { x: 0, y: 0 };
                     unsafe { Win::GetCursorPos(&mut cursor) };
-                    smoke_merge(
-                        path,
-                        "hotkey_window_diagnostics",
-                        smoke_window_diagnostics(hwnd, cursor),
-                    );
+                    let diagnostics = smoke_window_diagnostics(hwnd, cursor);
+                    smoke_merge(path, "hotkey_window_diagnostics", diagnostics.clone());
+                    if let Some(monitor) = diagnostics.get("monitor_rect") {
+                        let key = format!("hotkey_diagnostics_{hotkey_events}_{monitor}");
+                        smoke_merge(path, &key, diagnostics);
+                    }
                 }
                 if is_visible {
                     smoke_write(
@@ -18973,6 +18984,31 @@ fn center_welcome_window(hwnd: HWND, width: i32, height: i32) {
     }
 }
 
+unsafe fn center_window_on_current_monitor(hwnd: HWND) {
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let Some(info) = (unsafe { monitor_work_area(monitor) }) else {
+        return;
+    };
+    let mut rect = RECT::default();
+    if unsafe { Win::GetWindowRect(hwnd, &mut rect) } == 0 {
+        return;
+    }
+    let width = rect.right - rect.left;
+    let height = rect.bottom - rect.top;
+    let (left, top) = centered_origin(info.rcMonitor, width, height);
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            left,
+            top,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
 fn toggle_main_window(state: &mut AppState) {
     if unsafe { IsWindowVisible(state.hwnd) } != 0 {
         hide_launcher(state);
@@ -19043,7 +19079,9 @@ fn position_main(state: &mut AppState) {
     };
     let width = state.metrics.window_width;
     let height = desired_height(state);
-    let (left, top) = launcher_origin(info.rcMonitor, width, height);
+    let (left, _) = launcher_origin(info.rcMonitor, width, height);
+    let centered_top =
+        info.rcMonitor.top + (info.rcMonitor.bottom - info.rcMonitor.top - height) / 2;
     state.height_animation = None;
     unsafe {
         KillTimer(state.hwnd, ANIMATION_TIMER);
@@ -19051,7 +19089,7 @@ fn position_main(state: &mut AppState) {
             state.hwnd,
             std::ptr::null_mut(),
             left,
-            top,
+            centered_top,
             width,
             height,
             SWP_NOZORDER | SWP_NOACTIVATE,
