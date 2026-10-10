@@ -1345,6 +1345,10 @@ enum ActionPanelAction {
     Favorite,
     AddToCollection,
     AddTag,
+    PlayFromHit,
+    FindVisuallySimilar,
+    OpenUrl,
+    CopyUrl,
 }
 
 impl ActionPanelAction {
@@ -1368,6 +1372,10 @@ impl ActionPanelAction {
             Self::Favorite => "收藏",
             Self::AddToCollection => "加入收藏集…",
             Self::AddTag => "添加标签…",
+            Self::PlayFromHit => "从命中处播放",
+            Self::FindVisuallySimilar => "查找视觉相似",
+            Self::OpenUrl => "打开 URL",
+            Self::CopyUrl => "复制 URL",
         }
     }
 }
@@ -5342,7 +5350,18 @@ fn available_action_panel_actions(
         actions.push(ActionPanelAction::CopyMatch);
     }
     if root_id.is_some() {
-        actions.push(ActionPanelAction::FindSimilar);
+        if hit.kind == "image" {
+            actions.push(ActionPanelAction::FindVisuallySimilar);
+        } else {
+            actions.push(ActionPanelAction::FindSimilar);
+        }
+    }
+    if hit.kind == "video" || hit.kind == "audio" {
+        actions.push(ActionPanelAction::PlayFromHit);
+    }
+    if hit.kind == "bookmark" {
+        actions.push(ActionPanelAction::OpenUrl);
+        actions.push(ActionPanelAction::CopyUrl);
     }
     if hit.kind == "file" {
         actions.push(ActionPanelAction::TimeNeighbors);
@@ -5486,6 +5505,10 @@ fn action_panel_shell_action(action: ActionPanelAction) -> Option<ShellAction> {
         | ActionPanelAction::CopyName
         | ActionPanelAction::CopyMatch => None,
         ActionPanelAction::FindSimilar => None,
+        ActionPanelAction::FindVisuallySimilar => None,
+        ActionPanelAction::PlayFromHit => Some(ShellAction::Open),
+        ActionPanelAction::OpenUrl => Some(ShellAction::Open),
+        ActionPanelAction::CopyUrl => None,
         ActionPanelAction::TimeNeighbors => None,
         ActionPanelAction::SearchFolder | ActionPanelAction::Duplicates => None,
         ActionPanelAction::Inspector => None,
@@ -5513,6 +5536,7 @@ fn action_panel_clipboard_text(
     match action {
         ActionPanelAction::CopyPath => Some(hit.path.clone()),
         ActionPanelAction::CopyName => Some(hit.name.clone()),
+        ActionPanelAction::CopyUrl => Some(hit.path.clone()),
         ActionPanelAction::CopyMatch => evidence.map(|item| item.snippet.clone()),
         _ => None,
     }
@@ -5898,7 +5922,8 @@ fn execute_action_panel_action(state_ptr: *mut ActionPanelState, action: ActionP
         }
         return;
     }
-    if action == ActionPanelAction::FindSimilar {
+    if action == ActionPanelAction::FindSimilar || action == ActionPanelAction::FindVisuallySimilar
+    {
         let (root_id, generation) = match (state.root_id, state.generation) {
             (Some(root_id), generation) => (root_id, generation),
             _ => {
@@ -25452,6 +25477,46 @@ mod tests {
         assert!(!action_panel_requests_inspector_notes(
             ActionPanelAction::Properties
         ));
+    }
+
+    #[test]
+    fn action_panel_type_actions_follow_authority_contract() {
+        let mut image = search_test_hit(1, "poster.jpg");
+        image.kind = "image".to_owned();
+        let actions = available_action_panel_actions(Some(&image), None, Some(2));
+        assert!(actions.contains(&ActionPanelAction::FindVisuallySimilar));
+        assert!(!actions.contains(&ActionPanelAction::FindSimilar));
+
+        let mut video = search_test_hit(2, "movie.mkv");
+        video.kind = "video".to_owned();
+        let actions = available_action_panel_actions(Some(&video), None, Some(2));
+        assert!(actions.contains(&ActionPanelAction::FindSimilar));
+        assert!(actions.contains(&ActionPanelAction::PlayFromHit));
+        assert_eq!(
+            action_panel_shell_action(ActionPanelAction::PlayFromHit),
+            Some(ShellAction::Open)
+        );
+
+        let mut audio = search_test_hit(3, "song.mp3");
+        audio.kind = "audio".to_owned();
+        assert!(
+            available_action_panel_actions(Some(&audio), None, Some(2))
+                .contains(&ActionPanelAction::PlayFromHit)
+        );
+
+        let mut bookmark = search_test_hit(4, "reference");
+        bookmark.kind = "bookmark".to_owned();
+        let actions = available_action_panel_actions(Some(&bookmark), None, Some(2));
+        assert!(actions.contains(&ActionPanelAction::OpenUrl));
+        assert!(actions.contains(&ActionPanelAction::CopyUrl));
+        assert_eq!(
+            action_panel_shell_action(ActionPanelAction::OpenUrl),
+            Some(ShellAction::Open)
+        );
+        assert_eq!(
+            action_panel_clipboard_text(ActionPanelAction::CopyUrl, &bookmark, None),
+            Some(bookmark.path.clone())
+        );
     }
 
     #[test]
