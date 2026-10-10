@@ -18280,15 +18280,7 @@ fn centered_origin(work_rect: RECT, width: i32, height: i32) -> (i32, i32) {
 }
 
 fn launcher_origin(monitor_rect: RECT, width: i32, height: i32) -> (i32, i32) {
-    let (left, _) = centered_origin(monitor_rect, width, height);
-    let monitor_top = i64::from(monitor_rect.top);
-    let monitor_height = i64::from(monitor_rect.bottom) - monitor_top;
-    let remaining_height = monitor_height.saturating_sub(i64::from(height));
-    let top = monitor_top + remaining_height.saturating_mul(225) / 1_000;
-    let top = top
-        .clamp(monitor_top, i64::from(monitor_rect.bottom))
-        .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
-    (left, top)
+    centered_origin(monitor_rect, width, height)
 }
 
 struct CursorPosition {
@@ -25313,14 +25305,14 @@ mod tests {
     }
 
     #[test]
-    fn launcher_origin_centers_horizontally_and_positions_at_specified_height() {
+    fn launcher_origin_centers_on_monitor() {
         let monitor = RECT {
             left: -2_000,
             top: -1_000,
             right: -1_000,
             bottom: 0,
         };
-        assert_eq!(launcher_origin(monitor, 500, 100), (-1_750, -798));
+        assert_eq!(launcher_origin(monitor, 500, 100), (-1_750, -550));
     }
 
     #[test]
