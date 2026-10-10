@@ -4,7 +4,9 @@ mod settings;
 mod shell;
 
 use crate::suggestions::TextCandidate;
-use crate::suggestions::{QuerySuggestion, query_suggestions};
+use crate::suggestions::{
+    QuerySuggestion, QuerySuggestionKind, query_suggestions, revisit_suggestions,
+};
 use settings::{
     AppearanceMode, DEFAULT_DUPLICATE_HOVER_MS, DUPLICATE_HOVER_OPTIONS_MS, DefaultOpenAction,
     DefaultSearchScope, GuiSettings, HotkeySpec, LauncherQueryBehavior,
@@ -403,6 +405,8 @@ const QUERY_HISTORY_MAX: usize = 128;
 const QUERY_HISTORY_ENTRY_MAX_CHARS: usize = 256;
 const QUERY_HISTORY_FILE_MAX_BYTES: u64 = 64 * 1024;
 const QUERY_HISTORY_DAY_MS: u64 = 24 * 60 * 60 * 1000;
+const OPEN_HISTORY_MAX: usize = 96;
+const OPEN_HISTORY_FILE_MAX_BYTES: u64 = 64 * 1024;
 const FULL_SEARCH_HISTORY_MAX: usize = 64;
 const FULL_SEARCH_SESSIONS_FILE_MAX_BYTES: u64 = 128 * 1024;
 const FULL_SEARCH_KIND_LABELS: [&str; 6] = ["全部类型", "文件", "笔记", "书签", "集合", "日程"];
@@ -2219,9 +2223,9 @@ enum UiEvent {
     SmartRun(Box<SmartCollectionView>),
     Aux(AuxOutcome),
     Settings(Box<SettingsOutcome>),
-    Shell(ShellAction, Result<(), String>),
+    Shell(ShellAction, PathBuf, Result<(), String>),
     SettingsShell(ShellAction, Result<(), String>),
-    FullSearchShell(ShellAction, Result<(), String>),
+    FullSearchShell(ShellAction, PathBuf, Result<(), String>),
     FullSearchBufferCollections(Box<Result<Vec<CollectionView>, String>>),
     FullSearchBufferAdd(Box<Result<String, String>>),
     QuickLookNote(Box<QuickLookNote>),
@@ -2346,10 +2350,13 @@ struct AppState {
     full_search_saves_path: PathBuf,
     full_search_sessions_path: PathBuf,
     query_history_path: PathBuf,
+    open_history_path: PathBuf,
     query_history_entries: Vec<QueryHistoryEntry>,
+    open_history_entries: Vec<OpenHistoryEntry>,
     query_history_enabled: bool,
     query_history_retention_days: u32,
     query_history: Vec<String>,
+    full_search_continue_query: String,
     saved_search_candidates: Vec<(String, String)>,
     file_buffer: FileBuffer,
     file_buffer_path: PathBuf,
@@ -2646,6 +2653,13 @@ struct InspectorState {
 struct QueryHistoryEntry {
     query: String,
     created_at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OpenHistoryEntry {
+    path: String,
+    opened_at_ms: u64,
+    open_count: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3037,10 +3051,13 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
     let full_search_saves_path_value = full_search_saves_path(&config.data.data_dir);
     let full_search_sessions_path_value = full_search_sessions_path(&config.data.data_dir);
     let query_history_path_value = query_history_path(&config.data.data_dir);
+    let open_history_path_value = open_history_path(&config.data.data_dir);
     let settings = load_gui_settings(&gui_settings_path_value);
     let query_history_retention_days = settings.query_history_retention_days;
     let query_history_entries =
         load_query_history(&query_history_path_value, query_history_retention_days);
+    let open_history_entries =
+        load_open_history(&open_history_path_value, query_history_retention_days);
     let query_history = query_history_entries
         .iter()
         .map(|entry| entry.query.clone())
@@ -3068,7 +3085,9 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
             full_search_saves_path_value.clone(),
             full_search_sessions_path_value.clone(),
             query_history_path_value.clone(),
+            open_history_path_value.clone(),
             query_history_entries,
+            open_history_entries,
             settings.query_history_enabled,
             settings.query_history_retention_days,
             query_history,
@@ -3438,6 +3457,10 @@ fn full_search_sessions_path(data_dir: &Path) -> PathBuf {
 
 fn query_history_path(data_dir: &Path) -> PathBuf {
     data_dir.join("query-history.toml")
+}
+
+fn open_history_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("open-history.toml")
 }
 
 fn full_search_kind_key(filter: Option<&str>) -> String {
@@ -4269,6 +4292,175 @@ fn record_query_history_entry(entries: &mut Vec<QueryHistoryEntry>, query: &str)
     true
 }
 
+fn parse_open_history(raw: &str) -> Vec<OpenHistoryEntry> {
+    toml::from_str::<toml::Table>(raw)
+        .ok()
+        .and_then(|table| {
+            table
+                .get("entries")
+                .and_then(toml::Value::as_array)
+                .cloned()
+        })
+        .map(|items| {
+            items
+                .into_iter()
+                .filter_map(|item| {
+                    let table = item.as_table()?;
+                    let path = table.get("path")?.as_str()?;
+                    if path.is_empty()
+                        || path.len() > MAX_PATH_LEN
+                        || path.contains('\0')
+                        || Path::new(path).as_os_str().is_empty()
+                    {
+                        return None;
+                    }
+                    let opened_at_ms = table
+                        .get("opened_at_ms")
+                        .and_then(toml::Value::as_integer)
+                        .and_then(|value| u64::try_from(value).ok())
+                        .unwrap_or(0);
+                    let open_count = table
+                        .get("open_count")
+                        .and_then(toml::Value::as_integer)
+                        .and_then(|value| u32::try_from(value).ok())
+                        .filter(|value| *value != 0)
+                        .unwrap_or(1);
+                    Some(OpenHistoryEntry {
+                        path: path.to_owned(),
+                        opened_at_ms,
+                        open_count,
+                    })
+                })
+                .fold(Vec::<OpenHistoryEntry>::new(), |mut entries, entry| {
+                    if let Some(existing) = entries
+                        .iter_mut()
+                        .find(|existing| existing.path == entry.path)
+                    {
+                        existing.open_count = existing.open_count.saturating_add(entry.open_count);
+                        existing.opened_at_ms = existing.opened_at_ms.max(entry.opened_at_ms);
+                    } else {
+                        entries.push(entry);
+                    }
+                    entries
+                })
+        })
+        .map(bounded_open_history)
+        .unwrap_or_default()
+}
+
+fn bounded_open_history(mut entries: Vec<OpenHistoryEntry>) -> Vec<OpenHistoryEntry> {
+    if entries.len() > OPEN_HISTORY_MAX {
+        let excess = entries.len() - OPEN_HISTORY_MAX;
+        entries.drain(..excess);
+    }
+    entries
+}
+
+fn prune_open_history(
+    entries: Vec<OpenHistoryEntry>,
+    now_ms: u64,
+    retention_ms: u64,
+) -> Vec<OpenHistoryEntry> {
+    entries
+        .into_iter()
+        .filter(|entry| {
+            entry.opened_at_ms != 0 && now_ms.saturating_sub(entry.opened_at_ms) <= retention_ms
+        })
+        .collect()
+}
+
+fn load_open_history(path: &Path, retention_days: u32) -> Vec<OpenHistoryEntry> {
+    std::fs::metadata(path)
+        .ok()
+        .filter(|metadata| metadata.len() <= OPEN_HISTORY_FILE_MAX_BYTES)
+        .and_then(|_| std::fs::read_to_string(path).ok())
+        .map(|raw| {
+            prune_open_history(
+                parse_open_history(&raw),
+                current_time_ms(),
+                query_history_retention_ms(retention_days),
+            )
+        })
+        .unwrap_or_default()
+}
+
+fn save_open_history(path: &Path, entries: &[OpenHistoryEntry]) -> Result<(), &'static str> {
+    if entries.len() > OPEN_HISTORY_MAX {
+        return Err("打开历史数量超过上限");
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|_| "无法创建打开历史目录")?;
+    }
+    let items = entries
+        .iter()
+        .map(|entry| {
+            let mut table = toml::Table::new();
+            table.insert("path".to_owned(), toml::Value::String(entry.path.clone()));
+            table.insert(
+                "opened_at_ms".to_owned(),
+                toml::Value::Integer(i64::try_from(entry.opened_at_ms).unwrap_or(i64::MAX)),
+            );
+            table.insert(
+                "open_count".to_owned(),
+                toml::Value::Integer(i64::from(entry.open_count)),
+            );
+            toml::Value::Table(table)
+        })
+        .collect::<Vec<_>>();
+    let mut root = toml::Table::new();
+    root.insert("entries".to_owned(), toml::Value::Array(items));
+    let raw = toml::to_string(&root).map_err(|_| "无法序列化打开历史")?;
+    let temporary = path.with_extension("toml.tmp");
+    {
+        let mut file = std::fs::File::create(&temporary).map_err(|_| "无法写入打开历史")?;
+        file.write_all(raw.as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|_| "无法写入打开历史")?;
+    }
+    std::fs::rename(&temporary, path).map_err(|_| "无法提交打开历史")
+}
+
+fn record_open_history(state: &mut AppState, path: &Path) {
+    if !state.query_history_enabled {
+        return;
+    }
+    let Some(path_text) = path.to_str() else {
+        return;
+    };
+    if path_text.is_empty() || path_text.len() > MAX_PATH_LEN || path_text.contains('\0') {
+        return;
+    }
+    let mut entries = std::mem::take(&mut state.open_history_entries);
+    record_open_history_entry(&mut entries, path_text);
+    let save_result = save_open_history(&state.open_history_path, &entries);
+    state.open_history_entries = entries;
+    if save_result.is_err() {
+        state.state.status = "打开历史保存失败".to_owned();
+    }
+}
+
+fn record_open_history_entry(entries: &mut Vec<OpenHistoryEntry>, path: &str) -> bool {
+    if path.is_empty() || path.len() > MAX_PATH_LEN || path.contains('\0') {
+        return false;
+    }
+    let previous_count = entries
+        .iter()
+        .find(|entry| entry.path == path)
+        .map(|entry| entry.open_count)
+        .unwrap_or(0);
+    entries.retain(|entry| entry.path != path);
+    entries.push(OpenHistoryEntry {
+        path: path.to_owned(),
+        opened_at_ms: current_time_ms(),
+        open_count: previous_count.saturating_add(1).max(1),
+    });
+    if entries.len() > OPEN_HISTORY_MAX {
+        let excess = entries.len() - OPEN_HISTORY_MAX;
+        entries.drain(..excess);
+    }
+    true
+}
+
 fn full_search_kind_key_from_string(value: &str) -> String {
     full_search_kind_from_key(value)
         .map(str::to_owned)
@@ -4426,7 +4618,9 @@ unsafe fn create_main_window(
     full_search_saves_path: PathBuf,
     full_search_sessions_path: PathBuf,
     query_history_path: PathBuf,
+    open_history_path: PathBuf,
     query_history_entries: Vec<QueryHistoryEntry>,
+    open_history_entries: Vec<OpenHistoryEntry>,
     query_history_enabled: bool,
     query_history_retention_days: u32,
     query_history: Vec<String>,
@@ -4482,6 +4676,10 @@ unsafe fn create_main_window(
     let (initial_left, initial_top) = monitor_work_area(monitor)
         .map(|info| centered_origin(info.rcMonitor, initial_metrics.window_width, initial_height))
         .unwrap_or((Win::CW_USEDEFAULT, Win::CW_USEDEFAULT));
+    let full_search_continue_query = load_pinned_full_search_sessions(&full_search_sessions_path)
+        .first()
+        .map(|session| session.query.clone())
+        .unwrap_or_default();
     let state = Box::new(AppState {
         hwnd: std::ptr::null_mut(),
         edit: std::ptr::null_mut(),
@@ -4536,10 +4734,13 @@ unsafe fn create_main_window(
         full_search_saves_path,
         full_search_sessions_path,
         query_history_path,
+        open_history_path,
         query_history_entries,
+        open_history_entries,
         query_history_enabled,
         query_history_retention_days,
         query_history,
+        full_search_continue_query,
         saved_search_candidates,
         file_buffer,
         file_buffer_path: file_buffer_storage_path,
@@ -17018,6 +17219,8 @@ unsafe extern "system" fn main_window_proc(
                 &state.query_history_path,
                 state.query_history_retention_days,
             );
+            state.open_history_entries =
+                load_open_history(&state.open_history_path, state.query_history_retention_days);
             state.query_history = state
                 .query_history_entries
                 .iter()
@@ -18117,7 +18320,41 @@ fn refresh_query_suggestions(state: &mut AppState) {
         .iter()
         .map(|(label, replacement)| TextCandidate { label, replacement })
         .collect::<Vec<_>>();
-    let next = query_suggestions(&state.state.query, &state.query_history, &saved, &[], &[]);
+    let next = if state.state.query.is_empty() {
+        let recent: Vec<_> = state
+            .open_history_entries
+            .iter()
+            .rev()
+            .take(4)
+            .map(|entry| TextCandidate {
+                label: entry.path.as_str(),
+                replacement: entry.path.as_str(),
+            })
+            .collect();
+        let mut frequent_entries = state.open_history_entries.iter().collect::<Vec<_>>();
+        frequent_entries.sort_by(|left, right| {
+            right
+                .open_count
+                .cmp(&left.open_count)
+                .then_with(|| right.opened_at_ms.cmp(&left.opened_at_ms))
+        });
+        let frequent: Vec<_> = frequent_entries
+            .iter()
+            .take(4)
+            .map(|entry| TextCandidate {
+                label: entry.path.as_str(),
+                replacement: entry.path.as_str(),
+            })
+            .collect();
+        revisit_suggestions(
+            Some(&state.full_search_continue_query),
+            &recent,
+            &frequent,
+            &saved,
+        )
+    } else {
+        query_suggestions(&state.state.query, &state.query_history, &saved, &[], &[])
+    };
     if next != state.query_suggestions {
         state.query_suggestions = next;
         state.suggestion_index = 0;
@@ -18156,6 +18393,14 @@ fn adopt_query_suggestion(state: &mut AppState, index: usize) {
         return;
     };
     let replacement = suggestion.replacement.clone();
+    if matches!(
+        suggestion.kind,
+        QuerySuggestionKind::RecentFile | QuerySuggestionKind::FrequentFile
+    ) {
+        clear_query_suggestions(state);
+        start_shell_action(state, ShellAction::Open, PathBuf::from(replacement));
+        return;
+    }
     let query = wide_utf16(&replacement);
     unsafe { Win::SetWindowTextW(state.edit, query.as_ptr()) };
     state.state.query = replacement;
@@ -18583,7 +18828,7 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
                 unsafe { post_boxed_message(state.settings, APP_SETTINGS_DATA, 0, outcome) };
             }
         }
-        UiEvent::Shell(action, result) => {
+        UiEvent::Shell(action, path, result) => {
             if let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) {
                 let success = result.is_ok();
                 let action_name = shell_action_smoke_name(&action);
@@ -18605,6 +18850,9 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
                 Ok(()) => String::new(),
                 Err(error) => format!("操作失败：{error}"),
             };
+            if result.is_ok() && action == ShellAction::Open {
+                record_open_history(state, &path);
+            }
             if result.is_ok() && shell_success_hides_launcher(&action) {
                 hide_launcher(state);
             }
@@ -18638,10 +18886,14 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
                 };
             }
         }
-        UiEvent::FullSearchShell(_action, result) => {
+        UiEvent::FullSearchShell(action, path, result) => {
             let window = state.full_search;
+            let succeeded = result.is_ok();
             if !window.is_null() {
                 unsafe { post_boxed_message(window, APP_FULL_SEARCH_STATUS, 0, Box::new(result)) };
+            }
+            if succeeded && action == ShellAction::Open {
+                record_open_history(state, &path);
             }
         }
         UiEvent::FullSearchBufferCollections(result) => {
@@ -21592,7 +21844,7 @@ fn shell_worker(receiver: Receiver<WorkerJob>, target: UiTarget) {
             WorkerJob::Shell(action, path) => {
                 let result = run_shell_action(&action, &path)
                     .map_err(|error| format!("{}失败：{error}", display_shell_action(&action)));
-                post_event(target, UiEvent::Shell(action, result));
+                post_event(target, UiEvent::Shell(action, path, result));
             }
             WorkerJob::SettingsShell(action, path) => {
                 let result = run_shell_action(&action, &path);
@@ -21600,7 +21852,7 @@ fn shell_worker(receiver: Receiver<WorkerJob>, target: UiTarget) {
             }
             WorkerJob::FullSearchShell(action, path) => {
                 let result = run_shell_action(&action, &path);
-                post_full_search_shell(target, action, result);
+                post_full_search_shell(target, action, PathBuf::new(), result);
             }
             WorkerJob::FullSearchShellBatch(action, paths) => {
                 let outcome =
@@ -21610,7 +21862,7 @@ fn shell_worker(receiver: Receiver<WorkerJob>, target: UiTarget) {
                 } else {
                     Err(shell_batch_status(&action, &outcome))
                 };
-                post_full_search_shell(target, action, result);
+                post_full_search_shell(target, action, PathBuf::new(), result);
             }
             _ => {}
         }
@@ -22295,8 +22547,13 @@ fn post_full_search_time_neighbors(
         }),
     );
 }
-fn post_full_search_shell(target: UiTarget, action: ShellAction, result: Result<(), String>) {
-    post_event(target, UiEvent::FullSearchShell(action, result));
+fn post_full_search_shell(
+    target: UiTarget,
+    action: ShellAction,
+    path: PathBuf,
+    result: Result<(), String>,
+) {
+    post_event(target, UiEvent::FullSearchShell(action, path, result));
 }
 fn post_full_search_created_metadata(
     target: UiTarget,
@@ -23819,10 +24076,13 @@ mod tests {
                 full_search_saves_path: PathBuf::new(),
                 full_search_sessions_path: PathBuf::new(),
                 query_history_path: PathBuf::new(),
+                open_history_path: PathBuf::new(),
                 query_history_entries: Vec::new(),
+                open_history_entries: Vec::new(),
                 query_history_enabled: true,
                 query_history_retention_days: 30,
                 query_history: Vec::new(),
+                full_search_continue_query: String::new(),
                 saved_search_candidates: Vec::new(),
                 file_buffer: Arc::new(Mutex::new(Vec::new())),
                 file_buffer_path: PathBuf::new(),
@@ -24180,6 +24440,81 @@ mod tests {
         ];
         save_query_history(&path, &entries).unwrap();
         assert_eq!(load_query_history(&path, 30), entries);
+    }
+
+    #[test]
+    fn open_history_round_trip_to_repo_tmp() {
+        let run_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = native_test_path(&format!("open-history-{run_id}"), "open-history.toml");
+        let now = current_time_ms();
+        let entries = vec![
+            OpenHistoryEntry {
+                path: "D:\\资料\\中文.mp4".to_owned(),
+                opened_at_ms: now,
+                open_count: 3,
+            },
+            OpenHistoryEntry {
+                path: "D:\\资料\\report.pdf".to_owned(),
+                opened_at_ms: now,
+                open_count: 1,
+            },
+        ];
+        save_open_history(&path, &entries).unwrap();
+        assert_eq!(load_open_history(&path, 30), entries);
+    }
+
+    #[test]
+    fn open_history_parse_rejects_invalid_and_enforces_bounds() {
+        assert!(parse_open_history("").is_empty());
+        assert!(parse_open_history("entries = 2").is_empty());
+        let raw = "[[entries]]\npath = \"\"\nopened_at_ms = 1\n\n[[entries]]\npath = \"D:/a.mp4\"\nopened_at_ms = 0\n\n[[entries]]\npath = \"D:/b.mp4\"\nopened_at_ms = 2\nopen_count = 0\n\n[[entries]]\npath = \"D:/b.mp4\"\nopened_at_ms = 3\nopen_count = 2\n";
+        let entries = parse_open_history(raw);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].path, "D:/b.mp4");
+        assert_eq!(entries[1].opened_at_ms, 3);
+        assert_eq!(entries[1].open_count, 3);
+    }
+
+    #[test]
+    fn open_history_record_deduplicates_counts_and_caps() {
+        let mut entries = Vec::new();
+        assert!(record_open_history_entry(&mut entries, "D:\\a.mp4"));
+        assert!(record_open_history_entry(&mut entries, "D:\\b.mp4"));
+        assert!(record_open_history_entry(&mut entries, "D:\\a.mp4"));
+        assert!(!record_open_history_entry(&mut entries, ""));
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.last().unwrap().path, "D:\\a.mp4");
+        assert_eq!(entries.last().unwrap().open_count, 2);
+        for index in 0..OPEN_HISTORY_MAX + 2 {
+            record_open_history_entry(&mut entries, &format!("D:\\{index}.mp4"));
+        }
+        assert_eq!(entries.len(), OPEN_HISTORY_MAX);
+        assert_eq!(
+            entries.last().unwrap().path,
+            format!("D:\\{}.mp4", OPEN_HISTORY_MAX + 1)
+        );
+    }
+
+    #[test]
+    fn open_history_prunes_expired_entries() {
+        let entries = vec![
+            OpenHistoryEntry {
+                path: "D:\\old.mp4".to_owned(),
+                opened_at_ms: 100,
+                open_count: 1,
+            },
+            OpenHistoryEntry {
+                path: "D:\\new.mp4".to_owned(),
+                opened_at_ms: 1000,
+                open_count: 1,
+            },
+        ];
+        let pruned = prune_open_history(entries, 1000, 899);
+        assert_eq!(pruned.len(), 1);
+        assert_eq!(pruned[0].path, "D:\\new.mp4");
     }
 
     #[test]

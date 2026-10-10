@@ -9,6 +9,9 @@ const MAX_MACRO_CANDIDATES: usize = 32;
 pub enum QuerySuggestionKind {
     History,
     SavedSearch,
+    Continue,
+    RecentFile,
+    FrequentFile,
     FieldOperator,
     Extension,
     Tag,
@@ -148,6 +151,59 @@ pub fn query_suggestions(
     suggestions
 }
 
+pub fn revisit_suggestions(
+    continue_query: Option<&str>,
+    recent: &[TextCandidate<'_>],
+    frequent: &[TextCandidate<'_>],
+    pinned: &[TextCandidate<'_>],
+) -> Vec<QuerySuggestion> {
+    let mut suggestions = Vec::with_capacity(MAX_QUERY_SUGGESTIONS);
+    if let Some(query) = continue_query.filter(|query| !query.trim().is_empty()) {
+        suggestions.push(QuerySuggestion {
+            label: format!(
+                "继续 · {}",
+                middle_ellipsis(query, MAX_SUGGESTION_TEXT_CHARS)
+            ),
+            replacement: query.to_owned(),
+            kind: QuerySuggestionKind::Continue,
+        });
+    }
+    let capacities = [
+        (recent, QuerySuggestionKind::RecentFile, "最近"),
+        (frequent, QuerySuggestionKind::FrequentFile, "常用"),
+        (pinned, QuerySuggestionKind::SavedSearch, "固定"),
+    ];
+    for (candidates, kind, prefix) in capacities {
+        for candidate in candidates {
+            if suggestions.len() >= MAX_QUERY_SUGGESTIONS {
+                return suggestions;
+            }
+            suggestions.push(QuerySuggestion {
+                label: format!(
+                    "{} · {}",
+                    prefix,
+                    middle_ellipsis(candidate.label, MAX_SUGGESTION_TEXT_CHARS)
+                ),
+                replacement: candidate.replacement.to_owned(),
+                kind,
+            });
+        }
+    }
+    suggestions
+}
+
+fn middle_ellipsis(text: &str, max_chars: usize) -> String {
+    let length = text.chars().count();
+    if length <= max_chars {
+        return text.to_owned();
+    }
+    let head_chars = 12.min(max_chars.saturating_sub(1));
+    let tail_chars = max_chars.saturating_sub(head_chars + 1);
+    let head = text.chars().take(head_chars).collect::<String>();
+    let tail = text.chars().skip(length - tail_chars).collect::<String>();
+    format!("{head}…{tail}")
+}
+
 fn push_extensions(
     suggestions: &mut Vec<QuerySuggestion>,
     seen: &mut Vec<String>,
@@ -265,6 +321,27 @@ fn last_non_space_token(query: &str) -> Option<(usize, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn middle_ellipsis_bounded_and_preserves_tail() {
+        assert_eq!(middle_ellipsis("short", 16), "short");
+        let text = "abcdefghij".repeat(64);
+        let ellipsized = middle_ellipsis(&text, 16);
+        assert_eq!(ellipsized.chars().count(), 16);
+        assert!(ellipsized.contains('…'));
+        assert!(
+            ellipsized.ends_with(
+                text.chars()
+                    .rev()
+                    .take(3)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect::<String>()
+                    .as_str()
+            )
+        );
+    }
 
     fn text_candidate<'a>(label: &'a str, replacement: &'a str) -> TextCandidate<'a> {
         TextCandidate { label, replacement }
@@ -411,6 +488,40 @@ mod tests {
         let text = "中".repeat(MAX_SUGGESTION_TEXT_CHARS + 1);
         let history = [text];
         let suggestions = query_suggestions("中", &history, &[], &[], &[]);
+        assert!(suggestions.is_empty());
+    }
+
+    #[test]
+    fn revisit_suggestions_compose_empty_query_and_cap_results() {
+        let recent = [text_candidate("D:\\a.mp4", "D:\\a.mp4")];
+        let frequent = [
+            text_candidate("D:\\b.mp4", "D:\\b.mp4"),
+            text_candidate("D:\\c.mp4", "D:\\c.mp4"),
+        ];
+        let pinned = [text_candidate("报告", "报告 kind:document")];
+        let suggestions = revisit_suggestions(Some("报告"), &recent, &frequent, &pinned);
+        assert_eq!(suggestions.len(), 5);
+        assert_eq!(suggestions[0].kind, QuerySuggestionKind::Continue);
+        assert_eq!(suggestions[0].replacement, "报告");
+        assert_eq!(suggestions[1].kind, QuerySuggestionKind::RecentFile);
+        assert_eq!(suggestions[2].kind, QuerySuggestionKind::FrequentFile);
+        assert_eq!(suggestions[4].kind, QuerySuggestionKind::SavedSearch);
+        let recent_paths = (0..MAX_QUERY_SUGGESTIONS + 4)
+            .map(|index| format!("D:\\{index}.mp4"))
+            .collect::<Vec<_>>();
+        let many_recent = recent_paths
+            .iter()
+            .map(|path| text_candidate("recent", path))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            revisit_suggestions(None, &many_recent, &[], &[]).len(),
+            MAX_QUERY_SUGGESTIONS
+        );
+    }
+
+    #[test]
+    fn revisit_suggestions_ignore_blank_continue_query() {
+        let suggestions = revisit_suggestions(Some("  "), &[], &[], &[]);
         assert!(suggestions.is_empty());
     }
 }
