@@ -22855,6 +22855,13 @@ mod tests {
     use super::*;
     use shell::{ShellBatchOutcome, explorer_shell_path};
 
+    fn native_test_path(test_name: &str, file_name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../_tmp/tests/ps-gui-native")
+            .join(test_name)
+            .join(file_name)
+    }
+
     #[test]
     fn filter_chips_parse_supported_tokens_and_filters() {
         let query = "风险 ext:pdf tag:工作 path:W:\\downloads after:2026-01-01 before:2026-06-30 kind:file kind:mp4";
@@ -23340,8 +23347,7 @@ mod tests {
 
     #[test]
     fn shell_actions_map_all_logical_slots_and_reject_missing_paths() {
-        let missing =
-            PathBuf::from("_tmp/tests/ps-gui-native/missing-shell-actions/no-such-target");
+        let missing = native_test_path("missing-shell-actions", "no-such-target");
         for action in [
             ShellAction::Open,
             ShellAction::Reveal,
@@ -23748,9 +23754,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let path = PathBuf::from("_tmp/tests/ps-gui-native")
-            .join(format!("saved-search-{run_id}"))
-            .join("full-search-saves.toml");
+        let path = native_test_path(&format!("saved-search-{run_id}"), "full-search-saves.toml");
         let saved = vec![
             SavedSearch {
                 name: "报告".to_owned(),
@@ -23824,9 +23828,10 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let path = PathBuf::from("_tmp/tests/ps-gui-native")
-            .join(format!("saved-search-oversized-{run_id}"))
-            .join("full-search-saves.toml");
+        let path = native_test_path(
+            &format!("saved-search-oversized-{run_id}"),
+            "full-search-saves.toml",
+        );
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).unwrap();
         }
@@ -23844,9 +23849,10 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let path = PathBuf::from("_tmp/tests/ps-gui-native")
-            .join(format!("saved-search-over-{run_id}"))
-            .join("full-search-saves.toml");
+        let path = native_test_path(
+            &format!("saved-search-over-{run_id}"),
+            "full-search-saves.toml",
+        );
         let saved = (0..FULL_SEARCH_SAVED_MAX + 1)
             .map(|index| SavedSearch {
                 name: format!("搜索{index}"),
@@ -23875,9 +23881,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let path = PathBuf::from("_tmp/tests/ps-gui-native")
-            .join(format!("query-history-{run_id}"))
-            .join("query-history.toml");
+        let path = native_test_path(&format!("query-history-{run_id}"), "query-history.toml");
         let now = current_time_ms();
         let entries = vec![
             QueryHistoryEntry {
@@ -23970,7 +23974,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             save_query_history(
-                Path::new("_tmp/tests/ps-gui-native/never/query-history.toml"),
+                &native_test_path("query-history-never", "query-history.toml"),
                 &entries
             ),
             Err("搜索历史数量超过上限")
@@ -24050,9 +24054,10 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let path = PathBuf::from("_tmp/tests/ps-gui-native")
-            .join(format!("pinned-sessions-{run_id}"))
-            .join("full-search-sessions.toml");
+        let path = native_test_path(
+            &format!("pinned-sessions-{run_id}"),
+            "full-search-sessions.toml",
+        );
         let mut first = empty_full_search_session();
         first.query = "第一个".to_owned();
         first.pinned = true;
@@ -25459,8 +25464,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let directory =
-            PathBuf::from("_tmp/tests/ps-gui-native").join(format!("file-buffer-{run_id}"));
+        let directory = native_test_path(&format!("file-buffer-{run_id}"), "");
         let path = directory.join("file-buffer.toml");
         let mut buffer = Vec::new();
         for index in 0..FILE_BUFFER_MAX_ITEMS {
@@ -25492,8 +25496,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let directory =
-            PathBuf::from("_tmp/tests/ps-gui-native").join(format!("file-buffer-real-{run_id}"));
+        let directory = native_test_path(&format!("file-buffer-real-{run_id}"), "");
         std::fs::create_dir_all(&directory).unwrap_or(());
         let path = directory.join("file-buffer.toml");
         let mut hit = search_test_hit(u64::MAX, "real.txt");
@@ -25510,8 +25513,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let directory =
-            PathBuf::from("_tmp/tests/ps-gui-native").join(format!("file-buffer-invalid-{run_id}"));
+        let directory = native_test_path(&format!("file-buffer-invalid-{run_id}"), "");
         std::fs::create_dir_all(&directory).unwrap_or(());
         let path = directory.join("file-buffer.toml");
         let mut invalid_path = search_test_hit(1, "bad.txt");
