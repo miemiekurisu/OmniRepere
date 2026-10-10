@@ -28,7 +28,7 @@ use std::cell::Cell;
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::os::windows::ffi::OsStringExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -107,8 +107,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Shell::{
     BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, FOLDERID_Desktop, FOLDERID_Documents,
-    FOLDERID_Downloads, FOLDERID_Pictures, FOLDERID_Videos, NIF_MESSAGE, NIF_TIP, NIM_ADD,
-    NIM_DELETE, NOTIFYICONDATAW, SHBrowseForFolderW, SHCreateItemFromParsingName,
+    FOLDERID_Downloads, FOLDERID_Pictures, FOLDERID_Videos, NIF_ICON, NIF_MESSAGE, NIF_TIP,
+    NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, SHBrowseForFolderW, SHCreateItemFromParsingName,
     SHGetKnownFolderPath, SHGetPathFromIDListW, SIIGBF_BIGGERSIZEOK, SIIGBF_RESIZETOFIT,
     Shell_NotifyIconW,
 };
@@ -116,14 +116,17 @@ use windows_sys::Win32::UI::WindowsAndMessaging as Win;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CBN_SELCHANGE, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, EN_CHANGE, EN_KILLFOCUS, GWLP_USERDATA, GWLP_WNDPROC, GetClientRect,
-    GetMessageW, GetPhysicalCursorPos, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
-    IsWindowVisible, KillTimer, LB_ADDSTRING, LB_GETCURSEL, LB_GETSELCOUNT, LB_GETSELITEMS,
-    LB_ITEMFROMPOINT, LB_RESETCONTENT, LB_SETCURSEL, LB_SETSEL, LB_SETTOPINDEX, LBN_DBLCLK,
-    LBN_SELCHANGE, LBS_NOINTEGRALHEIGHT, LoadCursorW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenuEx,
-    TranslateMessage, WM_DPICHANGED, WNDCLASSEXW, WNDPROC,
+    GetMessageW, GetPhysicalCursorPos, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW,
+    GetWindowTextW, IMAGE_ICON, IsWindowVisible, KillTimer, LB_ADDSTRING, LB_GETCURSEL,
+    LB_GETSELCOUNT, LB_GETSELITEMS, LB_ITEMFROMPOINT, LB_RESETCONTENT, LB_SETCURSEL, LB_SETSEL,
+    LB_SETTOPINDEX, LBN_DBLCLK, LBN_SELCHANGE, LBS_NOINTEGRALHEIGHT, LR_DEFAULTCOLOR, LoadCursorW,
+    LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXSMICON, SM_CYSMICON, SW_HIDE,
+    SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenuEx, TranslateMessage,
+    WM_DPICHANGED, WNDCLASSEXW, WNDPROC,
 };
+
+const APP_ICON_RESOURCE: &[u16] = &[65, 80, 80, 73, 67, 79, 78, 0];
 
 const WINDOW_CLASS: &[u16] = &[
     79, 109, 110, 105, 82, 101, 112, 101, 114, 101, 81, 117, 105, 99, 107, 0,
@@ -376,6 +379,7 @@ const APP_SMOKE_AUX_CLICK: u32 = Win::WM_APP + 41;
 const APP_SMOKE_BUFFER: u32 = Win::WM_APP + 44;
 const APP_SMOKE_INSPECTOR: u32 = Win::WM_APP + 48;
 const APP_SMOKE_CURSOR: u32 = Win::WM_APP + 52;
+const APP_SMOKE_CONTEXT: u32 = Win::WM_APP + 53;
 const APP_QUERY_HISTORY_APPLIED: u32 = Win::WM_APP + 45;
 const APP_QUERY_HISTORY_CLEARED: u32 = Win::WM_APP + 46;
 const APP_QUERY_MACROS_APPLIED: u32 = Win::WM_APP + 51;
@@ -1264,6 +1268,7 @@ enum WorkerJob {
         generation: u64,
         root_id: u64,
         object_id: u64,
+        source_path: String,
         source_name: String,
     },
     Aux(AuxKind),
@@ -1893,6 +1898,85 @@ unsafe fn run_full_search_buffer_smoke_step(state: &mut FullSearchState, step: u
     }
 }
 
+unsafe fn run_full_search_context_smoke_step(state: &mut FullSearchState, step: usize) {
+    if let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) {
+        smoke_merge(
+            path.as_path(),
+            &format!("context_{step}_state"),
+            serde_json::Value::from(format!(
+                "hits={} selected={} roots={}",
+                state.hits.len(),
+                state.selected,
+                state.source_roots.len()
+            )),
+        );
+        smoke_merge(
+            path.as_path(),
+            &format!("context_{step}_roots"),
+            serde_json::json!(
+                state
+                    .source_roots
+                    .iter()
+                    .map(|(root_id, root_path)| serde_json::json!({
+                        "id": root_id,
+                        "path": root_path,
+                    }))
+                    .collect::<Vec<_>>()
+            ),
+        );
+        smoke_merge(
+            path.as_path(),
+            &format!("context_{step}_filter"),
+            serde_json::json!(state.source_filter),
+        );
+    }
+    let Some((hit, generation)) = state
+        .hits
+        .get(state.selected)
+        .cloned()
+        .map(|hit| (hit, state.generation))
+    else {
+        return;
+    };
+    let Some(root_id) =
+        full_search_similar_root_id(&state.source_roots, state.source_filter, Some(&hit))
+    else {
+        if let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) {
+            smoke_merge(
+                path.as_path(),
+                &format!("context_{step}_root_error"),
+                serde_json::Value::from(hit.path.clone()),
+            );
+        }
+        set_full_search_status(state, "无法确定上下文搜索范围");
+        return;
+    };
+    let job = match step {
+        0 => WorkerJob::FullSearchSimilar {
+            generation,
+            root_id,
+            object_id: hit.object_id,
+            path: hit.path.clone(),
+        },
+        1 => WorkerJob::FullSearchTimeNeighbors {
+            generation,
+            root_id,
+            object_id: hit.object_id,
+            source_path: hit.path.clone(),
+            source_name: hit.name.clone(),
+        },
+        _ => return,
+    };
+    let requested = state.tx.try_send(job).is_ok();
+    if let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) {
+        smoke_merge(
+            path.as_path(),
+            &format!("context_{step}_requested"),
+            serde_json::Value::from(requested),
+        );
+    }
+}
+
 unsafe fn execute_file_buffer_action(state: &mut FullSearchState, action: usize) -> bool {
     if action == MENU_BUFFER_CLEAR {
         let shared_buffer = state.buffer.clone();
@@ -2130,8 +2214,11 @@ enum SearchOutcome {
         generation: u64,
         message: String,
     },
-    TimeNeighbors {
+    Context {
         generation: u64,
+        kind: ContextLensKind,
+        center_object_id: u64,
+        center_path: String,
         center_name: String,
         hits: Vec<SearchHit>,
     },
@@ -2166,6 +2253,12 @@ enum AuxOutcome {
     Builder(Vec<SmartCollectionView>),
     Filters(Vec<String>),
     Error(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContextLensKind {
+    Similar,
+    TimeNeighbors,
 }
 
 #[derive(Debug, Default)]
@@ -2474,6 +2567,7 @@ struct FullSearchState {
     file_buffer_path: PathBuf,
     action_panel: HWND,
     inspector: HWND,
+    inspector_visible: bool,
     gallery_images: HIMAGELIST,
     gallery_preview_cache: Vec<Option<u64>>,
     gallery_preview_requested: Vec<Option<u64>>,
@@ -2674,6 +2768,7 @@ struct InspectorState {
     hit: Option<SearchHit>,
     evidence: Option<MatchEvidence>,
     related_rows: Vec<String>,
+    context_rows: Vec<String>,
     generation: u64,
     preview_request: Option<InspectorPreviewRequest>,
     preview_bitmap: Option<HBITMAP>,
@@ -3369,18 +3464,33 @@ fn smoke_window_diagnostics(hwnd: HWND, point: POINT) -> serde_json::Value {
 }
 
 fn install_tray_icon(hwnd: HWND) {
+    let icon = unsafe { load_app_small_icon() };
     let mut data = NOTIFYICONDATAW {
         cbSize: u32::try_from(std::mem::size_of::<NOTIFYICONDATAW>()).unwrap_or(u32::MAX),
         hWnd: hwnd,
         uID: TRAY_ID,
-        uFlags: NIF_MESSAGE | NIF_TIP,
+        uFlags: NIF_MESSAGE | NIF_TIP | if icon.is_null() { 0 } else { NIF_ICON },
         uCallbackMessage: APP_TRAY_ICON,
-        hIcon: unsafe { Win::LoadIconW(std::ptr::null_mut(), Win::IDI_APPLICATION) },
+        hIcon: icon,
         ..NOTIFYICONDATAW::default()
     };
     set_tray_tip(&mut data, "OmniRepere Personal Search");
     if unsafe { Shell_NotifyIconW(NIM_ADD, &data) } == 0 {
         eprintln!("unable to create tray icon");
+    }
+}
+
+unsafe fn load_app_small_icon() -> Win::HICON {
+    let module = unsafe { GetModuleHandleW(std::ptr::null()) };
+    unsafe {
+        LoadImageW(
+            module,
+            APP_ICON_RESOURCE.as_ptr(),
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_DEFAULTCOLOR,
+        ) as Win::HICON
     }
 }
 
@@ -5809,6 +5919,7 @@ unsafe fn create_full_search_window(
         pinned_sessions_path: resources.pinned_sessions_path,
         action_panel: std::ptr::null_mut(),
         inspector: std::ptr::null_mut(),
+        inspector_visible: false,
         gallery_images,
         gallery_preview_cache: vec![None; TOP_K],
         gallery_preview_requested: vec![None; TOP_K],
@@ -6447,6 +6558,59 @@ fn inspector_related_rows(hit: &SearchHit, hits: &[SearchHit]) -> Vec<String> {
     bounded_inspector_rows(rows)
 }
 
+fn context_lens_kind_label(kind: ContextLensKind) -> &'static str {
+    match kind {
+        ContextLensKind::Similar => "相似内容",
+        ContextLensKind::TimeNeighbors => "同时间",
+    }
+}
+
+fn inspector_context_rows(
+    kind: ContextLensKind,
+    center_path: &str,
+    hits: &[SearchHit],
+) -> Vec<String> {
+    let label = context_lens_kind_label(kind);
+    let mut rows = Vec::new();
+    for item in hits {
+        if item.object_id == 0 || item.path == center_path {
+            continue;
+        }
+        rows.push(format!("{} · {} · {}", label, item.name, item.path));
+    }
+    if rows.is_empty() {
+        rows.push(format!("{label} · 暂无结果"));
+    }
+    bounded_inspector_rows(rows)
+}
+
+fn merge_inspector_context_rows(existing: &[String], incoming: &[String]) -> Vec<String> {
+    let mut rows = existing.to_vec();
+    for row in incoming {
+        if !rows.contains(row) {
+            rows.push(row.clone());
+        }
+    }
+    bounded_inspector_rows(rows)
+}
+
+fn inspector_related_tab_rows(
+    hit: &SearchHit,
+    related_rows: &[String],
+    context_rows: &[String],
+) -> Vec<String> {
+    let mut rows = related_rows.to_vec();
+    let has_context = context_rows.iter().any(|row| !row.ends_with("· 暂无结果"));
+    if has_context {
+        rows.push(format!("上下文 · {} 所在位置", hit.name));
+        rows.extend(context_rows.iter().cloned());
+    }
+    if rows.is_empty() {
+        rows.push("暂无相关内容".to_owned());
+    }
+    bounded_inspector_rows(rows)
+}
+
 fn full_search_similar_root_id(
     roots: &[(i64, String)],
     selected: Option<u64>,
@@ -6478,10 +6642,21 @@ fn full_search_path_starts_with_root(path: &str, root: &str) -> bool {
     if path.is_empty() || root.is_empty() {
         return false;
     }
-    let path = Path::new(path);
-    let root = Path::new(root);
-    let mut path_components = path.components();
-    root.components().all(|root_component| {
+    let mut root_components = Vec::new();
+    for component in Path::new(root).components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let Some(Component::Normal(_)) = root_components.last().copied() else {
+                    return false;
+                };
+                root_components.pop();
+            }
+            component => root_components.push(component),
+        }
+    }
+    let mut path_components = Path::new(path).components();
+    root_components.into_iter().all(|root_component| {
         path_components.next().is_some_and(|path_component| {
             path_component
                 .as_os_str()
@@ -6589,6 +6764,14 @@ fn execute_action_panel_action(state_ptr: *mut ActionPanelState, action: ActionP
             return;
         }
         post_action_panel_status(state.owner, "正在查找相似…");
+        unsafe {
+            PostMessageW(
+                state.owner,
+                Win::WM_COMMAND,
+                make_wparam(0, FULL_SEARCH_INSPECTOR_ID),
+                0,
+            );
+        }
         return;
     }
     if action == ActionPanelAction::TimeNeighbors {
@@ -6609,6 +6792,7 @@ fn execute_action_panel_action(state_ptr: *mut ActionPanelState, action: ActionP
                 generation,
                 root_id,
                 object_id: hit.object_id,
+                source_path: hit.path.clone(),
                 source_name: hit.name.clone(),
             })
             .is_err()
@@ -6617,6 +6801,14 @@ fn execute_action_panel_action(state_ptr: *mut ActionPanelState, action: ActionP
             return;
         }
         post_action_panel_status(state.owner, "正在查找同时间附近的文件…");
+        unsafe {
+            PostMessageW(
+                state.owner,
+                Win::WM_COMMAND,
+                make_wparam(0, FULL_SEARCH_INSPECTOR_ID),
+                0,
+            );
+        }
         return;
     }
     if action == ActionPanelAction::Inspector {
@@ -7047,35 +7239,15 @@ unsafe fn create_inspector_window(module: HMODULE, owner: HWND, tx: SyncSender<W
     if !register_inspector_class(module) {
         return std::ptr::null_mut();
     }
-    let probe = CreateWindowExW(
-        0,
-        wide_utf16("OmniRepereInspector").as_ptr(),
-        wide_utf16("详情").as_ptr(),
-        Win::WS_POPUP,
-        0,
-        0,
-        scaled(INSPECTOR_WIDTH_DP, BASE_DPI),
-        scaled(INSPECTOR_HEIGHT_DP, BASE_DPI),
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-        module,
-        std::ptr::null(),
-    );
-    let dpi = if probe.is_null() {
-        BASE_DPI
-    } else {
-        let value = GetDpiForWindow(probe) as i32;
-        DestroyWindow(probe);
-        value.max(BASE_DPI)
-    };
+    let dpi = (GetDpiForWindow(owner) as i32).max(BASE_DPI);
     let class_name = wide_utf16("OmniRepereInspector");
     let hwnd = CreateWindowExW(
         0,
         class_name.as_ptr(),
         wide_utf16("详情").as_ptr(),
-        Win::WS_OVERLAPPEDWINDOW,
-        Win::CW_USEDEFAULT,
-        Win::CW_USEDEFAULT,
+        Win::WS_CHILD | Win::WS_CLIPSIBLINGS,
+        0,
+        0,
         scaled(INSPECTOR_WIDTH_DP, dpi),
         scaled(INSPECTOR_HEIGHT_DP, dpi),
         owner,
@@ -7390,6 +7562,7 @@ unsafe fn create_inspector_window(module: HMODULE, owner: HWND, tx: SyncSender<W
         hit: None,
         evidence: None,
         related_rows: Vec::new(),
+        context_rows: Vec::new(),
         generation: 0,
         preview_request: None,
         preview_bitmap: None,
@@ -7405,12 +7578,6 @@ unsafe fn create_inspector_window(module: HMODULE, owner: HWND, tx: SyncSender<W
     });
     let state_ptr = Box::into_raw(state);
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
-    apply_rounded_corners(
-        hwnd,
-        scaled(INSPECTOR_WIDTH_DP, dpi),
-        scaled(INSPECTOR_HEIGHT_DP, dpi),
-        dpi,
-    );
     layout_inspector(state_ptr);
     show_inspector_tab(state_ptr, InspectorTab::Preview);
     hwnd
@@ -7481,6 +7648,7 @@ unsafe fn refresh_inspector(
         state.metadata_request = None;
         state.metadata_mutation_in_flight = false;
         state.metadata = InspectorMetadata::default();
+        state.context_rows.clear();
         Win::SendMessageW(state.tag_list, LB_RESETCONTENT, 0, 0);
         Win::SetWindowTextW(state.tag_edit, wide_utf16("").as_ptr());
         Win::SetWindowTextW(state.note_title, wide_utf16("").as_ptr());
@@ -7498,6 +7666,51 @@ unsafe fn refresh_inspector(
     let text = wide_utf16(&format!("详情 · {title}"));
     Win::SetWindowTextW(state.hwnd, text.as_ptr());
     show_inspector_tab(state_ptr, state.active_tab);
+}
+
+fn inspector_context_is_current(
+    state: &InspectorState,
+    generation: u64,
+    center_object_id: u64,
+    center_path: &str,
+) -> bool {
+    context_identity_matches(
+        generation,
+        state.generation,
+        center_object_id,
+        state.hit.as_ref(),
+        center_path,
+    )
+}
+
+fn context_identity_matches(
+    generation: u64,
+    active_generation: u64,
+    center_object_id: u64,
+    hit: Option<&SearchHit>,
+    center_path: &str,
+) -> bool {
+    generation == active_generation
+        && center_object_id != 0
+        && hit.is_some_and(|hit| hit.object_id == center_object_id && hit.path == center_path)
+}
+
+unsafe fn update_inspector_context(
+    state_ptr: *mut InspectorState,
+    generation: u64,
+    kind: ContextLensKind,
+    center_object_id: u64,
+    center_path: &str,
+    hits: &[SearchHit],
+) -> bool {
+    let state = unsafe { &mut *state_ptr };
+    if !inspector_context_is_current(state, generation, center_object_id, center_path) {
+        return false;
+    }
+    let incoming = inspector_context_rows(kind, center_path, hits);
+    state.context_rows = merge_inspector_context_rows(&state.context_rows, &incoming);
+    unsafe { show_inspector_tab(state_ptr, InspectorTab::Related) };
+    true
 }
 
 unsafe fn discard_inspector_preview_image(state_ptr: *mut InspectorState) {
@@ -7543,7 +7756,7 @@ unsafe fn show_inspector_tab(state_ptr: *mut InspectorState, tab: InspectorTab) 
         InspectorTab::Related => state
             .hit
             .as_ref()
-            .map(|_| state.related_rows.clone())
+            .map(|hit| inspector_related_tab_rows(hit, &state.related_rows, &state.context_rows))
             .unwrap_or_else(|| vec!["暂无选中结果".to_owned()]),
     };
     if tab == InspectorTab::Preview {
@@ -7641,48 +7854,6 @@ unsafe fn show_inspector_tab(state_ptr: *mut InspectorState, tab: InspectorTab) 
     }
 }
 
-unsafe fn inspector_position(owner: HWND, dpi: i32) -> (i32, i32, i32, i32) {
-    let mut owner_rect = RECT::default();
-    unsafe { Win::GetWindowRect(owner, &mut owner_rect) };
-    let width = scaled(INSPECTOR_WIDTH_DP, dpi);
-    let height = scaled(INSPECTOR_HEIGHT_DP, dpi);
-    let gap = scaled(8, dpi);
-    let monitor = unsafe { MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST) };
-    let mut info = MONITORINFO {
-        cbSize: u32::try_from(std::mem::size_of::<MONITORINFO>()).unwrap_or(u32::MAX),
-        rcMonitor: RECT::default(),
-        rcWork: RECT::default(),
-        dwFlags: 0,
-    };
-    if unsafe { GetMonitorInfoW(monitor, &mut info) } != 0 {
-        let right_position = owner_rect
-            .right
-            .checked_add(gap)
-            .unwrap_or(info.rcWork.right);
-        let left = if right_position
-            .checked_add(width)
-            .is_some_and(|right| right <= info.rcWork.right)
-        {
-            right_position
-        } else {
-            owner_rect
-                .left
-                .saturating_sub(width + gap)
-                .max(info.rcWork.left)
-        };
-        let top = owner_rect
-            .top
-            .clamp(info.rcWork.top, info.rcWork.bottom.saturating_sub(height));
-        return (left, top, width, height);
-    }
-    (
-        owner_rect.right.saturating_add(gap),
-        owner_rect.top,
-        width,
-        height,
-    )
-}
-
 unsafe fn show_inspector(state: &mut FullSearchState) {
     let Some(hit) = state.hits.get(state.selected).cloned() else {
         set_full_search_status(state, "请先选择搜索结果");
@@ -7703,20 +7874,20 @@ unsafe fn show_inspector(state: &mut FullSearchState) {
         return;
     }
     refresh_inspector(inspector_ptr, hit, evidence, &state.hits, state.generation);
-    let dpi = GetDpiForWindow(state.inspector) as i32;
-    let (left, top, width, height) = inspector_position(state.hwnd, dpi);
-    SetWindowPos(
-        state.inspector,
-        std::ptr::null_mut(),
-        left,
-        top,
-        width,
-        height,
-        SWP_NOZORDER | SWP_NOACTIVATE,
-    );
+    state.inspector_visible = true;
+    unsafe { layout_full_search_state(state) };
     ShowWindow(state.inspector, SW_SHOW);
-    SetForegroundWindow(state.inspector);
+    SetFocus(unsafe { (*inspector_ptr).tab });
     schedule_inspector_preview(state);
+}
+
+unsafe fn hide_inspector(state: &mut FullSearchState) {
+    if state.inspector.is_null() || !state.inspector_visible {
+        return;
+    }
+    state.inspector_visible = false;
+    unsafe { ShowWindow(state.inspector, SW_HIDE) };
+    unsafe { layout_full_search_state(state) };
 }
 
 fn preview_debounce_millis(duration: Duration) -> u32 {
@@ -10436,7 +10607,7 @@ unsafe extern "system" fn full_search_window_proc(
                 ShowWindow(state.action_panel, SW_HIDE);
             }
             if !state.inspector.is_null() {
-                ShowWindow(state.inspector, SW_HIDE);
+                hide_inspector(state);
             }
             if !state.quicklook.is_null() {
                 ShowWindow(state.quicklook, SW_HIDE);
@@ -10635,6 +10806,10 @@ unsafe extern "system" fn full_search_window_proc(
             unsafe { run_full_search_buffer_smoke_step(state, wparam) };
             0
         }
+        APP_SMOKE_CONTEXT => {
+            unsafe { run_full_search_context_smoke_step(state, wparam) };
+            0
+        }
         APP_ACTION_PANEL_STATUS => {
             let payload = lparam as *mut String;
             if !payload.is_null() {
@@ -10694,6 +10869,7 @@ unsafe extern "system" fn full_search_window_proc(
             if !state.inspector.is_null() {
                 DestroyWindow(state.inspector);
                 state.inspector = std::ptr::null_mut();
+                state.inspector_visible = false;
             }
             if !state.quicklook.is_null() {
                 DestroyWindow(state.quicklook);
@@ -10914,75 +11090,64 @@ unsafe fn layout_full_search_state(state: &mut FullSearchState) {
     ] {
         Win::ShowWindow(control, if custom_visible { SW_SHOW } else { SW_HIDE });
     }
+    let inspector_visible = state.inspector_visible && !state.inspector.is_null();
+    let inspector_width = if inspector_visible {
+        scaled(INSPECTOR_WIDTH_DP, dpi)
+    } else {
+        0
+    };
+    let available_width = client.right - margin * 2;
+    let inspector_left = available_width - inspector_width;
+    let content_width = if inspector_visible {
+        (inspector_left - gap).max(scaled(240, dpi))
+    } else {
+        available_width
+    };
     SetWindowPos(
         state.edit,
         std::ptr::null_mut(),
         margin,
         margin,
-        client.right - margin * 2,
+        available_width,
         edit_height,
         SWP_NOZORDER | SWP_NOACTIVATE,
     );
-    SetWindowPos(
+    let content_top = custom_top + custom_height + gap;
+    let content_height = client.bottom
+        - margin * 3
+        - toolbar_height
+        - edit_height
+        - custom_height
+        - gap * 2
+        - status_height;
+    for control in [
         state.list,
-        std::ptr::null_mut(),
-        margin,
-        custom_top + custom_height + gap,
-        client.right - margin * 2,
-        client.bottom
-            - margin * 3
-            - toolbar_height
-            - edit_height
-            - custom_height
-            - gap * 2
-            - status_height,
-        SWP_NOZORDER | SWP_NOACTIVATE,
-    );
-    SetWindowPos(
         state.details_list,
-        std::ptr::null_mut(),
-        margin,
-        custom_top + custom_height + gap,
-        client.right - margin * 2,
-        client.bottom
-            - margin * 3
-            - toolbar_height
-            - edit_height
-            - custom_height
-            - gap * 2
-            - status_height,
-        SWP_NOZORDER | SWP_NOACTIVATE,
-    );
-    SetWindowPos(
         state.gallery_list,
-        std::ptr::null_mut(),
-        margin,
-        custom_top + custom_height + gap,
-        client.right - margin * 2,
-        client.bottom
-            - margin * 3
-            - toolbar_height
-            - edit_height
-            - custom_height
-            - gap * 2
-            - status_height,
-        SWP_NOZORDER | SWP_NOACTIVATE,
-    );
-    SetWindowPos(
         state.timeline_list,
-        std::ptr::null_mut(),
-        margin,
-        custom_top + custom_height + gap,
-        client.right - margin * 2,
-        client.bottom
-            - margin * 3
-            - toolbar_height
-            - edit_height
-            - custom_height
-            - gap * 2
-            - status_height,
-        SWP_NOZORDER | SWP_NOACTIVATE,
-    );
+    ] {
+        SetWindowPos(
+            control,
+            std::ptr::null_mut(),
+            margin,
+            content_top,
+            content_width,
+            content_height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+    if inspector_visible {
+        SetWindowPos(
+            state.inspector,
+            std::ptr::null_mut(),
+            margin + inspector_left,
+            content_top,
+            inspector_width,
+            content_height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        ShowWindow(state.inspector, SW_SHOW);
+    }
     SetWindowPos(
         state.status,
         std::ptr::null_mut(),
@@ -12096,7 +12261,7 @@ fn submit_full_search(state: &mut FullSearchState) {
         unsafe { ShowWindow(state.quicklook, SW_HIDE) };
     }
     if !state.inspector.is_null() {
-        unsafe { ShowWindow(state.inspector, SW_HIDE) };
+        unsafe { hide_inspector(state) };
     }
     unsafe { KillTimer(state.hwnd, INSPECTOR_PREVIEW_TIMER) };
     unsafe { rebuild_full_search_tabs(state) };
@@ -12151,7 +12316,7 @@ fn clear_full_search_results(state: &mut FullSearchState) {
         unsafe { ShowWindow(state.action_panel, SW_HIDE) };
     }
     if !state.inspector.is_null() {
-        unsafe { ShowWindow(state.inspector, SW_HIDE) };
+        unsafe { hide_inspector(state) };
     }
     unsafe { KillTimer(state.hwnd, INSPECTOR_PREVIEW_TIMER) };
     unsafe {
@@ -12327,34 +12492,79 @@ fn handle_full_search_outcome(state: &mut FullSearchState, outcome: SearchOutcom
                 set_full_search_status(state, &message);
             }
         }
-        SearchOutcome::TimeNeighbors {
+        SearchOutcome::Context {
             generation,
+            kind,
+            center_object_id,
+            center_path,
             center_name,
             hits,
         } => {
             if generation != state.generation {
                 return;
             }
-            state.active_generation = generation;
-            let (hits, evidence) = bounded_full_search_results(hits, Vec::new());
-            state.hits = hits;
-            state.evidence = evidence;
-            state.created_meta = vec![None; state.hits.len()];
-            state.relevance_order = (0..state.hits.len()).collect();
-            restore_full_search_selection(state);
-            unsafe { reset_full_search_gallery_previews(state) };
-            refresh_full_search_results(state);
-            request_full_search_created_metadata(state);
-            unsafe {
-                set_full_search_list_selection(state, state.selected);
-                sync_full_search_result_selection(state);
+            let inspector_ptr =
+                unsafe { GetWindowLongPtrW(state.inspector, GWLP_USERDATA) as *mut InspectorState };
+            if inspector_ptr.is_null() || unsafe { IsWindowVisible(state.inspector) } == 0 {
+                return;
             }
-            let status = format!(
-                "时间邻接 · {} · {}",
-                bounded_inspector_row(center_name),
-                full_search_status_text(state.hits.len(), true)
-            );
-            set_full_search_status(state, &status);
+            let applied = unsafe {
+                update_inspector_context(
+                    inspector_ptr,
+                    generation,
+                    kind,
+                    center_object_id,
+                    &center_path,
+                    &hits,
+                )
+            };
+            if applied {
+                if let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) {
+                    smoke_merge(
+                        &path,
+                        "context_kind",
+                        serde_json::Value::from(context_lens_kind_label(kind)),
+                    );
+                    smoke_merge(
+                        &path,
+                        "context_result_count",
+                        serde_json::Value::from(hits.len()),
+                    );
+                    smoke_merge(&path, "context_applied", serde_json::Value::from(true));
+                    smoke_merge(
+                        &path,
+                        "main_hit_count_after_context",
+                        serde_json::Value::from(state.hits.len()),
+                    );
+                    smoke_merge(
+                        &path,
+                        "main_hit_name_after_context",
+                        serde_json::Value::from(state.hits.first().map(|hit| hit.name.as_str())),
+                    );
+                    smoke_merge(
+                        &path,
+                        "inspector_context_row_count",
+                        serde_json::Value::from(unsafe { (*inspector_ptr).context_rows.len() }),
+                    );
+                }
+                let label = context_lens_kind_label(kind);
+                let center = if center_name.is_empty() {
+                    Path::new(&center_path)
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or(center_path.as_str())
+                } else {
+                    center_name.as_str()
+                };
+                set_full_search_status(
+                    state,
+                    &format!(
+                        "{label} · {} · {} 项",
+                        bounded_inspector_row(center.to_owned()),
+                        hits.len()
+                    ),
+                );
+            }
         }
         SearchOutcome::GalleryPreview {
             generation,
@@ -18045,8 +18255,19 @@ unsafe extern "system" fn main_window_proc(
                             (false, None, 0)
                         } else {
                             let inspector = unsafe { (*full_state).inspector };
+                            let inspector_open =
+                                !inspector.is_null() && unsafe { IsWindowVisible(inspector) } != 0;
+                            smoke_merge(
+                                &path,
+                                "inspector_parent_matches",
+                                serde_json::Value::from(
+                                    !inspector.is_null()
+                                        && unsafe { Win::GetParent(inspector) }
+                                            == (*full_state).hwnd,
+                                ),
+                            );
                             (
-                                !inspector.is_null() && unsafe { IsWindowVisible(inspector) } != 0,
+                                inspector_open,
                                 Some(unsafe { (*full_state).selected }),
                                 unsafe { (*full_state).hits.len() },
                             )
@@ -18088,6 +18309,7 @@ unsafe extern "system" fn main_window_proc(
                                 }
                             }
                             3 => unsafe {
+                                show_inspector_tab(inspector_ptr, InspectorTab::Notes);
                                 Win::SendMessageW((*inspector_ptr).tag_list, LB_SETCURSEL, 0, 0);
                                 mutate_inspector_tag_from_state(inspector_ptr, true);
                             },
@@ -18095,6 +18317,12 @@ unsafe extern "system" fn main_window_proc(
                         }
                     }
                 }
+            }
+            0
+        }
+        APP_SMOKE_CONTEXT => {
+            if !state.full_search.is_null() {
+                unsafe { PostMessageW(state.full_search, APP_SMOKE_CONTEXT, wparam, 0) };
             }
             0
         }
@@ -19332,7 +19560,7 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
                     unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
                 }
             }
-            SearchOutcome::TimeNeighbors { .. } => {}
+            SearchOutcome::Context { .. } => {}
             SearchOutcome::CreatedMetadata { .. } => {}
             SearchOutcome::GalleryPreview { .. } => {}
             SearchOutcome::InspectorPreview { .. } => {}
@@ -22086,7 +22314,8 @@ mod full_search_quicklook_tests {
 mod full_search_palette_tests {
     use super::{
         APP_FULL_SEARCH_APPEARANCE_APPLIED, APP_INSPECTOR_NOTES, APP_QUERY_HISTORY_APPLIED,
-        APP_SMOKE_BUFFER, AppearanceMode, DARK_PALETTE, LIGHT_PALETTE, Palette, Win,
+        APP_SMOKE_BUFFER, APP_SMOKE_CONTEXT, APP_SMOKE_CURSOR, AppearanceMode, DARK_PALETTE,
+        LIGHT_PALETTE, Palette, Win,
     };
 
     #[test]
@@ -22106,6 +22335,13 @@ mod full_search_palette_tests {
         assert_ne!(APP_INSPECTOR_NOTES & 0xFFFF, 7);
         assert_ne!(APP_INSPECTOR_NOTES, APP_SMOKE_BUFFER);
         assert_ne!(APP_INSPECTOR_NOTES, APP_QUERY_HISTORY_APPLIED);
+    }
+
+    #[test]
+    fn context_smoke_message_is_unique() {
+        assert_eq!(APP_SMOKE_CONTEXT, Win::WM_APP + 53);
+        assert_ne!(APP_SMOKE_CONTEXT, APP_SMOKE_CURSOR);
+        assert_ne!(APP_SMOKE_CONTEXT, APP_QUERY_HISTORY_APPLIED);
     }
 
     #[test]
@@ -23159,7 +23395,15 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
                         Response::SimilarList { hits, .. }
                         | Response::PhotoSimilarList { hits, .. }
                         | Response::VideoSimilarList { hits, .. },
-                    ) => post_full_search_batch(target, generation, hits, Vec::new(), true),
+                    ) => post_full_search_context(
+                        target,
+                        generation,
+                        ContextLensKind::Similar,
+                        object_id,
+                        path,
+                        String::new(),
+                        hits,
+                    ),
                     Ok(Response::Error { message }) => {
                         post_full_search_error(target, generation, format!("后台错误：{message}"))
                     }
@@ -23180,6 +23424,7 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
                 generation,
                 root_id,
                 object_id,
+                source_path,
                 source_name,
             } => {
                 if connection.is_none() {
@@ -23196,9 +23441,15 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
                     top_k: TOP_K,
                 };
                 match conn.request(request) {
-                    Ok(Response::SimilarList { hits, .. }) => {
-                        post_full_search_time_neighbors(target, generation, source_name, hits)
-                    }
+                    Ok(Response::SimilarList { hits, .. }) => post_full_search_context(
+                        target,
+                        generation,
+                        ContextLensKind::TimeNeighbors,
+                        object_id,
+                        source_path,
+                        source_name,
+                        hits,
+                    ),
                     Ok(Response::Error { message }) => {
                         post_full_search_error(target, generation, format!("后台错误：{message}"))
                     }
@@ -23375,16 +23626,22 @@ fn post_full_search_error<S: Into<String>>(target: UiTarget, generation: u64, me
         }),
     );
 }
-fn post_full_search_time_neighbors(
+fn post_full_search_context(
     target: UiTarget,
     generation: u64,
+    kind: ContextLensKind,
+    center_object_id: u64,
+    center_path: String,
     center_name: String,
     hits: Vec<SearchHit>,
 ) {
     post_event(
         target,
-        UiEvent::FullSearch(SearchOutcome::TimeNeighbors {
+        UiEvent::FullSearch(SearchOutcome::Context {
             generation,
+            kind,
+            center_object_id,
+            center_path,
             center_name,
             hits,
         }),
@@ -26882,6 +27139,109 @@ root_id = 8
             indexed_mtime_ms: None,
         }
     }
+
+    #[test]
+    fn context_lens_rows_exclude_center_and_label_kinds() {
+        let center = search_test_hit(7, "center.txt");
+        let neighbor = search_test_hit(8, "neighbor.txt");
+        let duplicate = search_test_hit(9, "copy.txt");
+        let similar = inspector_context_rows(
+            ContextLensKind::Similar,
+            &center.path,
+            &[center.clone(), neighbor.clone(), duplicate],
+        );
+        assert_eq!(
+            similar,
+            vec![
+                format!("相似内容 · {} · {}", neighbor.name, neighbor.path),
+                "相似内容 · copy.txt · C:\\copy.txt".to_owned(),
+            ]
+        );
+
+        let neighbor = search_test_hit(8, "neighbor.txt");
+        let time = inspector_context_rows(
+            ContextLensKind::TimeNeighbors,
+            &center.path,
+            std::slice::from_ref(&neighbor),
+        );
+        assert_eq!(
+            time,
+            vec![format!("同时间 · {} · {}", neighbor.name, neighbor.path)]
+        );
+
+        assert_eq!(
+            inspector_context_rows(ContextLensKind::Similar, &center.path, &[]),
+            vec!["相似内容 · 暂无结果".to_owned()]
+        );
+    }
+
+    #[test]
+    fn context_lens_rows_merge_deduplicate_and_stay_bounded() {
+        let existing = (0..INSPECTOR_ROW_MAX - 2)
+            .map(|index| format!("existing-{index}"))
+            .collect::<Vec<_>>();
+        let incoming = (INSPECTOR_ROW_MAX - 2..INSPECTOR_ROW_MAX + 3)
+            .map(|index| format!("incoming-{index}"))
+            .collect::<Vec<_>>();
+        let merged = merge_inspector_context_rows(&existing, &incoming);
+        assert_eq!(merged.len(), INSPECTOR_ROW_MAX);
+        assert_eq!(
+            merged[INSPECTOR_ROW_MAX - 3],
+            format!("existing-{}", INSPECTOR_ROW_MAX - 3)
+        );
+        assert_eq!(merged[INSPECTOR_ROW_MAX - 2], "incoming-126".to_owned());
+        assert_eq!(merged[INSPECTOR_ROW_MAX - 1], "incoming-127".to_owned());
+
+        assert_eq!(
+            merge_inspector_context_rows(&["same".to_owned()], &["same".to_owned()]),
+            vec!["same".to_owned()]
+        );
+    }
+
+    #[test]
+    fn context_lens_identity_requires_generation_object_and_path() {
+        let hit = search_test_hit(7, "center.txt");
+        assert!(context_identity_matches(3, 3, 7, Some(&hit), &hit.path));
+        assert!(!context_identity_matches(3, 4, 7, Some(&hit), &hit.path));
+        assert!(!context_identity_matches(3, 3, 0, Some(&hit), &hit.path));
+        assert!(!context_identity_matches(3, 3, 8, Some(&hit), &hit.path));
+        assert!(!context_identity_matches(
+            3,
+            3,
+            7,
+            Some(&hit),
+            "C:\\other.txt"
+        ));
+        assert!(!context_identity_matches(3, 3, 7, None, &hit.path));
+    }
+
+    #[test]
+    fn context_lens_related_tab_keeps_base_rows_and_bounds_output() {
+        let hit = search_test_hit(7, "center.txt");
+        let base = vec!["副本 · old.txt · C:\\old.txt".to_owned()];
+        let context = vec!["同时间 · near.txt · C:\\near.txt".to_owned()];
+        let rows = inspector_related_tab_rows(&hit, &base, &context);
+        assert_eq!(
+            rows,
+            vec![
+                "副本 · old.txt · C:\\old.txt".to_owned(),
+                "上下文 · center.txt 所在位置".to_owned(),
+                "同时间 · near.txt · C:\\near.txt".to_owned(),
+            ]
+        );
+
+        let oversized = (0..INSPECTOR_ROW_MAX + 4)
+            .map(|index| format!("row-{index}"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            inspector_related_tab_rows(&hit, &oversized, &context).len(),
+            INSPECTOR_ROW_MAX
+        );
+        assert_eq!(
+            inspector_related_tab_rows(&hit, &[], &[]),
+            vec!["暂无相关内容".to_owned()]
+        );
+    }
     #[test]
     fn action_panel_actions_are_bounded_and_require_evidence_for_copy_match() {
         let mut hit = search_test_hit(1, "alpha.txt");
@@ -27068,6 +27428,30 @@ root_id = 8
         ));
         assert!(!full_search_path_starts_with_root(r"", r"C:\"));
         assert!(!full_search_path_starts_with_root(r"C:\", ""));
+        assert!(full_search_path_starts_with_root(
+            r"C:\alpha\beta\file.txt",
+            r"C:\alpha\..\alpha"
+        ));
+        assert!(full_search_path_starts_with_root(
+            r"C:\alpha/beta/file.txt",
+            r"C:\alpha\beta"
+        ));
+        assert!(full_search_path_starts_with_root(
+            r"C:\alpha\beta.txt",
+            r"C:\alpha\."
+        ));
+        assert!(!full_search_path_starts_with_root(
+            r"C:\alpha\beta\file.txt",
+            r"C:\alpha\beta2"
+        ));
+        assert!(full_search_path_starts_with_root(
+            r"C:\alpha",
+            r"C:\alpha\.."
+        ));
+        assert!(!full_search_path_starts_with_root(
+            r"C:\alpha",
+            r"C:\..\alpha"
+        ));
     }
 
     #[test]

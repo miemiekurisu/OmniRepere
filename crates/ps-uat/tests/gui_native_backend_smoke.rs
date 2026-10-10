@@ -19,6 +19,7 @@ const APP_SMOKE_QUIT: u32 = 0x8000 + 37;
 const APP_SMOKE_SHELL: u32 = 0x8000 + 38;
 const APP_SMOKE_BUFFER: u32 = 0x8000 + 44;
 const APP_SMOKE_INSPECTOR: u32 = 0x8000 + 48;
+const APP_SMOKE_CONTEXT: u32 = 0x8000 + 53;
 const MAIN_TITLE: &str = "OmniRepere Quick Search";
 const FILE_NAME: &str = "native_real_smoke_7f31c9.txt";
 const GUI_WAIT_BUDGET: Duration = Duration::from_secs(15);
@@ -273,6 +274,11 @@ fn native_process_search_reaches_real_daemon_pair() {
             .get("backend_search_ok")
             .and_then(serde_json::Value::as_bool)
             == Some(true)
+            && value
+                .get("search_hit_count")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or_default()
+                >= 1
     });
     let hit_count = value
         .get("search_hit_count")
@@ -298,6 +304,69 @@ fn native_process_search_reaches_real_daemon_pair() {
             .and_then(serde_json::Value::as_bool)
             == Some(true)
     });
+    let inspector = read_smoke(&status_path).unwrap_or_default();
+    assert_eq!(
+        inspector
+            .get("inspector_parent_matches")
+            .and_then(serde_json::Value::as_bool),
+        Some(true),
+        "Inspector must be embedded in the Full Search window: {inspector}"
+    );
+    assert_ne!(
+        unsafe { PostMessageW(hwnd, APP_SMOKE_CONTEXT, 0, 0) },
+        0,
+        "could not post similar-context smoke message"
+    );
+    let context = wait_status(&status_path, SEARCH_WAIT_BUDGET, |value| {
+        value
+            .get("context_applied")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    });
+    assert_eq!(
+        context
+            .get("context_kind")
+            .and_then(serde_json::Value::as_str),
+        Some("相似内容"),
+        "similar context did not reach Inspector Related: {context}"
+    );
+    assert_eq!(
+        context
+            .get("main_hit_count_after_context")
+            .and_then(serde_json::Value::as_u64),
+        Some(hit_count),
+        "similar context preempted the main search results: {context}"
+    );
+    assert!(
+        context
+            .get("inspector_context_row_count")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or_default()
+            >= 1,
+        "Inspector Related did not receive the bounded context row: {context}"
+    );
+    assert_ne!(
+        unsafe { PostMessageW(hwnd, APP_SMOKE_CONTEXT, 1, 0) },
+        0,
+        "could not post time-neighbor smoke message"
+    );
+    let context = wait_status(&status_path, SEARCH_WAIT_BUDGET, |value| {
+        value
+            .get("context_kind")
+            .and_then(serde_json::Value::as_str)
+            == Some("同时间")
+            && value
+                .get("context_applied")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+    });
+    assert_eq!(
+        context
+            .get("main_hit_count_after_context")
+            .and_then(serde_json::Value::as_u64),
+        Some(hit_count),
+        "time neighbors preempted the main search results: {context}"
+    );
     assert_ne!(
         unsafe { PostMessageW(hwnd, APP_SMOKE_INSPECTOR, 1, 0) },
         0,
