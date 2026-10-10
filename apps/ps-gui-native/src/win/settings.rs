@@ -302,6 +302,7 @@ pub(crate) struct SettingsText {
     pub(crate) semantic: &'static str,
     pub(crate) hidden_files: &'static str,
     pub(crate) duplicate_badge: &'static str,
+    pub(crate) native_context_menu: &'static str,
     pub(crate) performance: &'static str,
     pub(crate) index_mode_auto: &'static str,
     pub(crate) index_mode_quiet: &'static str,
@@ -428,6 +429,11 @@ pub(crate) fn settings_text(language: UiLanguage) -> SettingsText {
             "Show Exact Duplicate badge"
         } else {
             "Exact Duplicate 显示数量 badge"
+        },
+        native_context_menu: if english {
+            "Enable system context menu"
+        } else {
+            "启用系统右键菜单"
         },
         performance: if english {
             "Indexing & Performance"
@@ -696,6 +702,7 @@ pub(crate) struct GuiSettings {
     pub(crate) duplicate_badge: bool,
     pub(crate) terminal: TerminalPreference,
     pub(crate) terminal_command: String,
+    pub(crate) native_file_context_menu: bool,
     pub(crate) query_history_enabled: bool,
     pub(crate) query_history_retention_days: u32,
     pub(crate) startup: bool,
@@ -863,6 +870,7 @@ pub(crate) fn default_gui_settings() -> GuiSettings {
         duplicate_badge: true,
         terminal: TerminalPreference::SystemDefault,
         terminal_command: String::new(),
+        native_file_context_menu: true,
         query_history_enabled: true,
         query_history_retention_days: 30,
         startup: false,
@@ -933,6 +941,10 @@ pub(crate) fn load_gui_settings(path: &Path) -> GuiSettings {
         .and_then(toml::Value::as_str)
         .map(bounded_terminal_command)
         .unwrap_or(default.terminal_command.clone());
+    let native_file_context_menu = table
+        .get("native_file_context_menu")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(default.native_file_context_menu);
     let query_history_enabled = table
         .get("query_history_enabled")
         .and_then(toml::Value::as_bool)
@@ -978,6 +990,7 @@ pub(crate) fn load_gui_settings(path: &Path) -> GuiSettings {
         duplicate_badge,
         terminal,
         terminal_command,
+        native_file_context_menu,
         query_history_enabled,
         query_history_retention_days,
         startup,
@@ -1033,6 +1046,10 @@ pub(crate) fn save_gui_settings(path: &Path, settings: &GuiSettings) -> Result<(
     table.insert(
         "terminal_command".to_owned(),
         toml::Value::String(settings.terminal_command.clone()),
+    );
+    table.insert(
+        "native_file_context_menu".to_owned(),
+        toml::Value::Boolean(settings.native_file_context_menu),
     );
     table.insert(
         "query_history_enabled".to_owned(),
@@ -1235,6 +1252,7 @@ mod tests {
             duplicate_hover_ms: 1500,
             terminal: TerminalPreference::WindowsTerminal,
             terminal_command: String::new(),
+            native_file_context_menu: false,
             fuzzy: false,
             semantic: true,
             startup: true,

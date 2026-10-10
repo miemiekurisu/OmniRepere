@@ -340,9 +340,11 @@ const SETTINGS_LANGUAGE_COMBO: i32 = 246;
 const SETTINGS_HISTORY_CHECK: i32 = 247;
 const SETTINGS_HISTORY_RETENTION_COMBO: i32 = 248;
 const SETTINGS_CLEAR_HISTORY: i32 = 249;
+const SETTINGS_NATIVE_CONTEXT_CHECK: i32 = 250;
 const INDEX_MODES: [IndexMode; 3] = [IndexMode::Auto, IndexMode::Quiet, IndexMode::Fast];
 const APP_HOTKEY_APPLIED: u32 = Win::WM_APP + 14;
 const APP_DUPLICATE_HOVER_APPLIED: u32 = Win::WM_APP + 15;
+const APP_NATIVE_CONTEXT_MENU_APPLIED: u32 = Win::WM_APP + 49;
 const APP_TERMINAL_PREFERENCE_APPLIED: u32 = Win::WM_APP + 19;
 const APP_WELCOME_FINISHED: u32 = Win::WM_APP + 16;
 const APP_WELCOME_DATA: u32 = Win::WM_APP + 17;
@@ -2305,6 +2307,7 @@ struct AppState {
     hotkey: HotkeySpec,
     duplicate_hover_ms: u32,
     duplicate_badge: bool,
+    native_file_context_menu: bool,
     terminal: TerminalPreference,
     terminal_command: String,
     startup: bool,
@@ -2910,6 +2913,7 @@ struct SettingsState {
     scope_label: HWND,
     scope_combo: HWND,
     duplicate_badge_check: HWND,
+    native_context_menu_check: HWND,
     performance_label: HWND,
     index_mode_combo: HWND,
     performance_status: HWND,
@@ -2923,6 +2927,7 @@ struct SettingsState {
     duplicate_hover_ms: u32,
     default_scope: DefaultSearchScope,
     duplicate_badge: bool,
+    native_file_context_menu: bool,
     fuzzy: bool,
     semantic: bool,
     include_hidden: bool,
@@ -4270,6 +4275,7 @@ unsafe fn apply_fixed_duplicate_hover(state: &mut SettingsState, value: u32) {
         appearance: state.appearance_mode,
         density: state.ui_density,
         reduced_motion: state.reduced_motion,
+        native_file_context_menu: state.native_file_context_menu,
         onboarding_completed: state.onboarding_completed,
         ..default_gui_settings()
     }
@@ -4319,6 +4325,7 @@ unsafe fn apply_custom_duplicate_hover(state: &mut SettingsState) {
         appearance: state.appearance_mode,
         density: state.ui_density,
         reduced_motion: state.reduced_motion,
+        native_file_context_menu: state.native_file_context_menu,
         onboarding_completed: state.onboarding_completed,
         ..default_gui_settings()
     }
@@ -4457,6 +4464,7 @@ unsafe fn create_main_window(
         hotkey: settings.hotkey,
         duplicate_hover_ms: settings.duplicate_hover_ms,
         duplicate_badge: settings.duplicate_badge,
+        native_file_context_menu: settings.native_file_context_menu,
         terminal: settings.terminal,
         terminal_command: settings.terminal_command.clone(),
         hover_started: None,
@@ -11701,6 +11709,7 @@ unsafe fn show_settings(state: &mut AppState) {
                     appearance: state.appearance_mode,
                     density: state.ui_density,
                     reduced_motion: state.reduced_motion,
+                    native_file_context_menu: state.native_file_context_menu,
                     onboarding_completed: state.onboarding_completed,
                     ..default_gui_settings()
                 }
@@ -12880,6 +12889,7 @@ unsafe fn create_settings_window(
         scope_label: std::ptr::null_mut(),
         scope_combo: std::ptr::null_mut(),
         duplicate_badge_check: std::ptr::null_mut(),
+        native_context_menu_check: std::ptr::null_mut(),
         performance_label: std::ptr::null_mut(),
         index_mode_combo: std::ptr::null_mut(),
         performance_status: std::ptr::null_mut(),
@@ -12897,6 +12907,7 @@ unsafe fn create_settings_window(
         semantic: settings.semantic,
         default_scope: settings.default_scope,
         duplicate_badge: settings.duplicate_badge,
+        native_file_context_menu: settings.native_file_context_menu,
         include_hidden: false,
         index_paused: false,
         index_mode: IndexMode::default(),
@@ -13624,6 +13635,17 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             state.font,
         )
     };
+    state.native_context_menu_check = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "BUTTON",
+            text.native_context_menu,
+            check_style,
+            SETTINGS_NATIVE_CONTEXT_CHECK,
+            state.font,
+        )
+    };
     state.performance_label = unsafe {
         create_settings_control(
             module,
@@ -13713,6 +13735,12 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             0,
         );
         Win::SendMessageW(state.hidden_check, Win::BM_SETCHECK, 0, 0);
+        Win::SendMessageW(
+            state.native_context_menu_check,
+            Win::BM_SETCHECK,
+            usize::from(state.native_file_context_menu),
+            0,
+        );
     }
     state.status = unsafe {
         create_settings_control(
@@ -14230,8 +14258,15 @@ unsafe fn layout_settings(state_ptr: *mut SettingsState) {
             content_width,
             control_height,
         );
+        move_settings_control(
+            state.native_context_menu_check,
+            margin,
+            search_label_top + scaled(34, dpi) + control_height * 5 + scaled(8, dpi),
+            content_width,
+            control_height,
+        );
         let performance_label_top =
-            search_label_top + scaled(34, dpi) + control_height * 5 + scaled(16, dpi);
+            search_label_top + scaled(34, dpi) + control_height * 6 + scaled(16, dpi);
         let performance_control_top = performance_label_top + scaled(32, dpi);
         move_settings_control(
             state.performance_label,
@@ -14466,6 +14501,7 @@ unsafe fn set_settings_font(state_ptr: *mut SettingsState) {
         state.scope_label,
         state.scope_combo,
         state.duplicate_badge_check,
+        state.native_context_menu_check,
         state.performance_label,
         state.index_mode_combo,
         state.performance_status,
@@ -14877,6 +14913,7 @@ unsafe fn handle_settings_command(
             startup: state.startup,
             query_behavior: state.query_behavior,
             default_open: state.default_open,
+            native_file_context_menu: state.native_file_context_menu,
             onboarding_completed: state.onboarding_completed,
             ..default_gui_settings()
         }
@@ -14903,6 +14940,7 @@ unsafe fn handle_settings_command(
             appearance: state.appearance_mode,
             density: state.ui_density,
             reduced_motion: state.reduced_motion,
+            native_file_context_menu: state.native_file_context_menu,
             onboarding_completed: state.onboarding_completed,
             ..default_gui_settings()
         }
@@ -14960,6 +14998,7 @@ unsafe fn handle_settings_command(
                 appearance: state.appearance_mode,
                 density: state.ui_density,
                 reduced_motion: state.reduced_motion,
+                native_file_context_menu: state.native_file_context_menu,
                 onboarding_completed: state.onboarding_completed,
                 ..default_gui_settings()
             }
@@ -15002,6 +15041,7 @@ unsafe fn handle_settings_command(
             appearance: state.appearance_mode,
             density: state.ui_density,
             reduced_motion: state.reduced_motion,
+            native_file_context_menu: state.native_file_context_menu,
             onboarding_completed: state.onboarding_completed,
             ..default_gui_settings()
         }
@@ -15027,6 +15067,56 @@ unsafe fn handle_settings_command(
                     state.duplicate_badge_check,
                     Win::BM_SETCHECK,
                     usize::from(state.duplicate_badge),
+                    0,
+                )
+            };
+            set_settings_status(state, "设置保存失败");
+        }
+        return 0;
+    }
+    if id == SETTINGS_NATIVE_CONTEXT_CHECK {
+        let enabled = unsafe {
+            Win::SendMessageW(state.native_context_menu_check, Win::BM_GETCHECK, 0, 0) != 0
+        };
+        let next = GuiSettings {
+            hotkey: state.hotkey,
+            duplicate_hover_ms: state.duplicate_hover_ms,
+            terminal: state.terminal,
+            terminal_command: state.terminal_command.clone(),
+            fuzzy: state.fuzzy,
+            semantic: state.semantic,
+            startup: state.startup,
+            query_behavior: state.query_behavior,
+            default_open: state.default_open,
+            appearance: state.appearance_mode,
+            density: state.ui_density,
+            reduced_motion: state.reduced_motion,
+            native_file_context_menu: enabled,
+            onboarding_completed: state.onboarding_completed,
+            ..default_gui_settings()
+        }
+        .with_search_defaults(state.default_scope, state.duplicate_badge)
+        .with_query_history_defaults(
+            state.query_history_enabled,
+            state.query_history_retention_days,
+        );
+        if save_gui_settings(&state.settings_path, &next).is_ok() {
+            state.native_file_context_menu = enabled;
+            set_settings_status(state, "系统右键菜单设置已更新");
+            unsafe {
+                PostMessageW(
+                    state.main,
+                    APP_NATIVE_CONTEXT_MENU_APPLIED,
+                    usize::from(enabled),
+                    0,
+                )
+            };
+        } else {
+            unsafe {
+                Win::SendMessageW(
+                    state.native_context_menu_check,
+                    Win::BM_SETCHECK,
+                    usize::from(state.native_file_context_menu),
                     0,
                 )
             };
@@ -15182,6 +15272,7 @@ unsafe fn handle_settings_command(
                 appearance: state.appearance_mode,
                 density: state.ui_density,
                 reduced_motion: state.reduced_motion,
+                native_file_context_menu: state.native_file_context_menu,
                 onboarding_completed: state.onboarding_completed,
                 ..default_gui_settings()
             }
@@ -15355,6 +15446,7 @@ unsafe fn handle_settings_command(
                 appearance: state.appearance_mode,
                 density: state.ui_density,
                 reduced_motion: state.reduced_motion,
+                native_file_context_menu: state.native_file_context_menu,
                 onboarding_completed: state.onboarding_completed,
                 ..default_gui_settings()
             }
@@ -15404,6 +15496,7 @@ unsafe fn handle_settings_command(
                 appearance: state.appearance_mode,
                 density: state.ui_density,
                 reduced_motion: state.reduced_motion,
+                native_file_context_menu: state.native_file_context_menu,
                 onboarding_completed: state.onboarding_completed,
                 ..default_gui_settings()
             }
@@ -15887,6 +15980,7 @@ unsafe fn apply_settings_language(state: &mut SettingsState, language: UiLanguag
         startup: state.startup,
         query_history_enabled: state.query_history_enabled,
         query_history_retention_days: state.query_history_retention_days,
+        native_file_context_menu: state.native_file_context_menu,
         language,
         query_behavior: state.query_behavior,
         default_open: state.default_open,
@@ -15927,6 +16021,7 @@ unsafe fn apply_settings_language(state: &mut SettingsState, language: UiLanguag
         (state.semantic_check, text.semantic),
         (state.hidden_check, text.hidden_files),
         (state.duplicate_badge_check, text.duplicate_badge),
+        (state.native_context_menu_check, text.native_context_menu),
         (state.performance_label, text.performance),
         (state.performance_status, text.performance_loading),
         (state.diagnostics_label, text.diagnostics),
@@ -16130,6 +16225,7 @@ unsafe fn apply_captured_hotkey(state: &mut SettingsState, next: HotkeySpec) -> 
             appearance: state.appearance_mode,
             density: state.ui_density,
             reduced_motion: state.reduced_motion,
+            native_file_context_menu: state.native_file_context_menu,
             onboarding_completed: state.onboarding_completed,
             ..default_gui_settings()
         }
@@ -16177,6 +16273,7 @@ unsafe fn apply_terminal_preference(state: &mut SettingsState, preference: Termi
         appearance: state.appearance_mode,
         density: state.ui_density,
         reduced_motion: state.reduced_motion,
+        native_file_context_menu: state.native_file_context_menu,
         onboarding_completed: state.onboarding_completed,
         ..default_gui_settings()
     }
@@ -16244,6 +16341,7 @@ unsafe fn apply_terminal_command(state: &mut SettingsState, launch_test: bool) {
             appearance: state.appearance_mode,
             density: state.ui_density,
             reduced_motion: state.reduced_motion,
+            native_file_context_menu: state.native_file_context_menu,
             onboarding_completed: state.onboarding_completed,
             ..default_gui_settings()
         }
@@ -16701,6 +16799,10 @@ unsafe extern "system" fn main_window_proc(
             unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
             0
         }
+        APP_NATIVE_CONTEXT_MENU_APPLIED => {
+            state.native_file_context_menu = wparam & 1 != 0;
+            0
+        }
         APP_QUERY_BEHAVIOR_APPLIED => {
             state.query_behavior = LauncherQueryBehavior::ALL
                 .get(wparam)
@@ -16996,6 +17098,7 @@ unsafe extern "system" fn main_window_proc(
                 appearance: state.appearance_mode,
                 density: state.ui_density,
                 reduced_motion: state.reduced_motion,
+                native_file_context_menu: state.native_file_context_menu,
                 onboarding_completed: true,
                 ..default_gui_settings()
             }
@@ -22665,7 +22768,7 @@ fn show_action_menu(hwnd: HWND, state: &mut AppState) {
     if menu.is_null() {
         return;
     }
-    let items = quick_search_action_menu_items();
+    let items = quick_search_action_menu_items(state.native_file_context_menu);
     for (id, text) in items {
         let wide = wide_utf16(text);
         unsafe { Win::AppendMenuW(menu, Win::MF_STRING, id, wide.as_ptr()) };
@@ -22703,13 +22806,13 @@ fn terminal_shell_action(preference: TerminalPreference, command: &str) -> Shell
     }
 }
 
-fn quick_search_action_menu_items() -> [(usize, &'static str); 4] {
-    [
-        (MENU_OPEN, "打开文件"),
-        (MENU_REVEAL, "在文件管理器中显示"),
-        (MENU_NATIVE, "系统右键菜单"),
-        (MENU_TERMINAL, "在此处打开终端"),
-    ]
+fn quick_search_action_menu_items(native_context_menu: bool) -> Vec<(usize, &'static str)> {
+    let mut items = vec![(MENU_OPEN, "打开文件"), (MENU_REVEAL, "在文件管理器中显示")];
+    if native_context_menu {
+        items.push((MENU_NATIVE, "系统右键菜单"));
+    }
+    items.push((MENU_TERMINAL, "在此处打开终端"));
+    items
 }
 
 fn start_shell_action(state: &mut AppState, action: ShellAction, path: PathBuf) {
@@ -23251,7 +23354,7 @@ mod tests {
 
     #[test]
     fn quick_search_context_menu_has_exactly_authoritative_shell_actions() {
-        let items = quick_search_action_menu_items();
+        let items = quick_search_action_menu_items(true);
         assert_eq!(
             items.iter().map(|(_, label)| *label).collect::<Vec<_>>(),
             [
@@ -23260,6 +23363,17 @@ mod tests {
                 "系统右键菜单",
                 "在此处打开终端"
             ]
+        );
+    }
+
+    #[test]
+    fn quick_search_context_menu_setting_controls_native_action() {
+        assert_eq!(
+            quick_search_action_menu_items(false)
+                .iter()
+                .map(|(_, label)| *label)
+                .collect::<Vec<_>>(),
+            ["打开文件", "在文件管理器中显示", "在此处打开终端"]
         );
     }
 
@@ -23444,6 +23558,7 @@ mod tests {
                 },
                 duplicate_hover_ms: 600,
                 duplicate_badge: true,
+                native_file_context_menu: true,
                 terminal: TerminalPreference::SystemDefault,
                 terminal_command: String::new(),
                 startup: false,
