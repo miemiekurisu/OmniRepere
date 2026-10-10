@@ -129,7 +129,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 const APP_ICON_RESOURCE: &[u16] = &[65, 80, 80, 73, 67, 79, 78, 0];
 
 const WINDOW_CLASS: &[u16] = &[
-    79, 109, 110, 105, 82, 101, 112, 101, 114, 101, 81, 117, 105, 99, 107, 0,
+    79, 109, 110, 105, 82, 101, 112, 101, 114, 101, 81, 117, 105, 99, 107, 83, 101, 97, 114, 99,
+    104, 0,
 ];
 const AUX_CLASS: &[u16] = &[
     79, 109, 110, 105, 82, 101, 112, 101, 114, 101, 65, 117, 120, 0,
@@ -25425,6 +25426,13 @@ root_id = 8
     fn wide_strings_are_nul_terminated() {
         assert!(wide_utf16("ab").ends_with(&[0]));
         assert!(wide(WINDOW_CLASS).ends_with(&[0]));
+    }
+
+    #[test]
+    fn quick_search_class_name_is_not_truncated() {
+        assert!(
+            matches!(String::from_utf16(WINDOW_CLASS), Ok(class_name) if class_name.trim_end_matches('\0') == "OmniRepereQuickSearch")
+        );
     }
 
     #[test]
