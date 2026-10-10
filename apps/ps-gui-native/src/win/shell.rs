@@ -10,8 +10,9 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
 use windows_sys::Win32::UI::Shell::{
-    FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, ILCreateFromPathW,
-    SHFILEOPSTRUCTW, SHFileOperationW, SHOpenFolderAndSelectItems, ShellExecuteW,
+    FO_COPY, FO_DELETE, FO_MOVE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR,
+    FOF_NOERRORUI, FOF_SILENT, ILCreateFromPathW, SHFILEOPSTRUCTW, SHFileOperationW,
+    SHOpenFolderAndSelectItems, ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, SW_SHOWNORMAL};
 
@@ -157,6 +158,8 @@ pub(super) fn shell_batch_status(action: &ShellAction, outcome: &ShellBatchOutco
         ShellAction::Terminal(_) | ShellAction::CustomTerminal(_) => {
             format!("已打开 {} 个终端", outcome.succeeded)
         }
+        ShellAction::CopyTo(_) => format!("已复制 {} 项", outcome.succeeded),
+        ShellAction::MoveTo(_) => format!("已移动 {} 项", outcome.succeeded),
         ShellAction::MoveToTrash => format!("已将 {} 项移到回收站", outcome.succeeded),
     };
     if outcome.failed == 0 {
@@ -185,6 +188,8 @@ pub(super) fn display_shell_action(action: &ShellAction) -> &'static str {
         ShellAction::NativeMenu => "系统右键菜单",
         ShellAction::Terminal(_) => "在此处打开终端",
         ShellAction::CustomTerminal(_) => "打开自定义终端",
+        ShellAction::CopyTo(_) => "复制到…",
+        ShellAction::MoveTo(_) => "移动到…",
         ShellAction::MoveToTrash => "移到回收站…",
     }
 }
@@ -359,6 +364,62 @@ pub(super) fn move_to_trash(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn shell_file_transfer(
+    operation: u32,
+    source_path: &Path,
+    destination_path: &Path,
+    error_label: &str,
+) -> Result<(), String> {
+    if !source_path.exists() {
+        return Err(format!("源文件不存在：{}", source_path.display()));
+    }
+    if !source_path.is_file() {
+        return Err(format!("仅支持复制/移动文件：{}", source_path.display()));
+    }
+    if !destination_path.exists() {
+        return Err(format!("目标目录不存在：{}", destination_path.display()));
+    }
+    if !destination_path.is_dir() {
+        return Err(format!("目标必须是目录：{}", destination_path.display()));
+    }
+    let source = source_path
+        .canonicalize()
+        .map_err(|error| format!("源路径解析失败：{error}"))?;
+    let destination = destination_path
+        .canonicalize()
+        .map_err(|error| format!("目标路径解析失败：{error}"))?;
+    if source.parent() == Some(destination.as_path()) {
+        return Err("目标目录不能是源文件所在目录".to_owned());
+    }
+    let mut from = wide_path(&explorer_shell_path(&source));
+    from.push(0);
+    let mut to = wide_path(&explorer_shell_path(&destination));
+    to.push(0);
+    let mut shell_operation = SHFILEOPSTRUCTW {
+        hwnd: std::ptr::null_mut(),
+        wFunc: operation,
+        pFrom: from.as_ptr(),
+        pTo: to.as_ptr(),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR) as u16,
+        fAnyOperationsAborted: 0,
+        hNameMappings: std::ptr::null_mut(),
+        lpszProgressTitle: std::ptr::null(),
+    };
+    let result = unsafe { SHFileOperationW(&mut shell_operation) };
+    if result != 0 || shell_operation.fAnyOperationsAborted != 0 {
+        return Err(format!("{error_label}失败（{result}）"));
+    }
+    Ok(())
+}
+
+pub(super) fn copy_to_folder(source_path: &Path, destination_path: &Path) -> Result<(), String> {
+    shell_file_transfer(FO_COPY, source_path, destination_path, "复制文件")
+}
+
+pub(super) fn move_to_folder(source_path: &Path, destination_path: &Path) -> Result<(), String> {
+    shell_file_transfer(FO_MOVE, source_path, destination_path, "移动文件")
+}
+
 pub(super) fn reveal_in_explorer(path: &Path) -> Result<(), String> {
     if !path.exists() {
         return Err(format!("路径不存在：{}", path.display()));
@@ -490,6 +551,21 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    fn file_transfer_test_root(test_name: &str) -> PathBuf {
+        let run_id = format!(
+            "{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock is after Unix epoch")
+                .as_nanos()
+        );
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../_tmp/tests/ps-gui-native")
+            .join(test_name)
+            .join(run_id)
+    }
+
     #[test]
     fn native_context_menu_probe_builds_real_shell_menu() {
         let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -533,6 +609,52 @@ mod tests {
         assert!(normalize_terminal_command(&"a".repeat(TERMINAL_COMMAND_MAX_CHARS)).is_ok());
         assert!(normalize_terminal_command(&"a".repeat(TERMINAL_COMMAND_MAX_CHARS + 1)).is_err());
         assert_eq!(bounded_terminal_command("bad\ncommand"), String::new());
+    }
+
+    #[test]
+    fn copy_and_move_transfer_real_files_between_folders() {
+        let root = file_transfer_test_root("shell-copy-move");
+        let source_directory = root.join("source");
+        let destination_directory = root.join("destination");
+        std::fs::create_dir_all(&source_directory).expect("create source directory");
+        std::fs::create_dir_all(&destination_directory).expect("create destination directory");
+
+        let source = source_directory.join("copy.txt");
+        std::fs::write(&source, b"copy").expect("create source file");
+        copy_to_folder(&source, &destination_directory).expect("copy file");
+        assert!(source.is_file());
+        assert_eq!(
+            std::fs::read(destination_directory.join("copy.txt")).expect("read copied file"),
+            b"copy"
+        );
+
+        let second_source = source_directory.join("move.txt");
+        std::fs::write(&second_source, b"move").expect("create second source file");
+        move_to_folder(&second_source, &destination_directory).expect("move file");
+        assert!(!second_source.exists());
+        assert_eq!(
+            std::fs::read(destination_directory.join("move.txt")).expect("read moved file"),
+            b"move"
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn file_transfer_rejects_invalid_sources_and_destinations() {
+        let root = file_transfer_test_root("shell-transfer-validation");
+        let source_directory = root.join("source");
+        std::fs::create_dir_all(&source_directory).expect("create source directory");
+        let source = source_directory.join("file.txt");
+        std::fs::write(&source, b"file").expect("create source file");
+        let missing = root.join("missing");
+
+        assert!(copy_to_folder(&root.join("missing.txt"), &source_directory).is_err());
+        assert!(move_to_folder(&source, &missing).is_err());
+        assert!(copy_to_folder(&source_directory, &source_directory).is_err());
+        assert!(move_to_folder(&source, &source_directory).is_err());
+
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

@@ -15,10 +15,10 @@ use settings::{
     set_login_startup, settings_text,
 };
 use shell::{
-    custom_terminal_launch, display_shell_action, move_to_trash, native_context_menu,
-    normalize_terminal_command, open_terminal_here, reveal_in_explorer, save_text_file_dialog,
-    shell_batch_outcome, shell_batch_status, shell_open, shell_open_with, shell_properties,
-    wide_path,
+    copy_to_folder, custom_terminal_launch, display_shell_action, move_to_folder, move_to_trash,
+    native_context_menu, normalize_terminal_command, open_terminal_here, reveal_in_explorer,
+    save_text_file_dialog, shell_batch_outcome, shell_batch_status, shell_open, shell_open_with,
+    shell_properties, wide_path,
 };
 
 use std::borrow::Cow;
@@ -423,7 +423,7 @@ const FULL_SEARCH_SORT_LABELS: [&str; 5] = ["相关度", "修改时间", "创建
 const FULL_SEARCH_VIEW_LABELS: [&str; 4] = ["列表视图", "详情视图", "图库视图", "时间轴视图"];
 const ACTION_PANEL_WIDTH_DP: i32 = 380;
 const ACTION_PANEL_HEIGHT_DP: i32 = 520;
-const ACTION_PANEL_MAX_ACTIONS: usize = 20;
+const ACTION_PANEL_MAX_ACTIONS: usize = 22;
 const ACTION_PANEL_FILTER_MAX_CHARS: usize = 128;
 const ACTION_PANEL_CLIPBOARD_MAX_CHARS: usize = 4096;
 const FULL_SEARCH_TIME_NEIGHBOR_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
@@ -1324,6 +1324,8 @@ enum ShellAction {
     NativeMenu,
     Terminal(TerminalPreference),
     CustomTerminal(String),
+    CopyTo(PathBuf),
+    MoveTo(PathBuf),
     MoveToTrash,
 }
 
@@ -1351,6 +1353,8 @@ enum ActionPanelAction {
     FindVisuallySimilar,
     OpenUrl,
     CopyUrl,
+    CopyToFolder,
+    MoveToFolder,
     MoveToTrash,
 }
 
@@ -1379,6 +1383,8 @@ impl ActionPanelAction {
             Self::FindVisuallySimilar => "查找视觉相似",
             Self::OpenUrl => "打开 URL",
             Self::CopyUrl => "复制 URL",
+            Self::CopyToFolder => "复制到…",
+            Self::MoveToFolder => "移动到…",
             Self::MoveToTrash => "移到回收站…",
         }
     }
@@ -5340,6 +5346,8 @@ fn available_action_panel_actions(
         ActionPanelAction::Terminal,
         ActionPanelAction::CopyPath,
         ActionPanelAction::CopyName,
+        ActionPanelAction::CopyToFolder,
+        ActionPanelAction::MoveToFolder,
         ActionPanelAction::Favorite,
         ActionPanelAction::AddToCollection,
         ActionPanelAction::AddTag,
@@ -5516,6 +5524,8 @@ fn action_panel_shell_action(action: ActionPanelAction) -> Option<ShellAction> {
         ActionPanelAction::PlayFromHit => Some(ShellAction::Open),
         ActionPanelAction::OpenUrl => Some(ShellAction::Open),
         ActionPanelAction::CopyUrl => None,
+        ActionPanelAction::CopyToFolder => Some(ShellAction::CopyTo(PathBuf::new())),
+        ActionPanelAction::MoveToFolder => Some(ShellAction::MoveTo(PathBuf::new())),
         ActionPanelAction::MoveToTrash => Some(ShellAction::MoveToTrash),
         ActionPanelAction::TimeNeighbors => None,
         ActionPanelAction::SearchFolder | ActionPanelAction::Duplicates => None,
@@ -5549,6 +5559,31 @@ fn confirm_move_to_trash(owner: HWND, path: &str) -> bool {
     };
     let text = wide_utf16(&message);
     let title = wide_utf16("移动到回收站");
+    unsafe {
+        Win::MessageBoxW(
+            owner,
+            text.as_ptr(),
+            title.as_ptr(),
+            Win::MB_YESNO | Win::MB_ICONWARNING | Win::MB_DEFBUTTON2,
+        ) == Win::IDYES
+    }
+}
+
+fn file_transfer_confirmation_message(path: &str, destination: &Path) -> Option<String> {
+    (!path.is_empty() && !destination.as_os_str().is_empty()).then(|| {
+        format!(
+            "确定要处理以下物理路径？\n\n{path}\n\n目标：{}",
+            destination.display()
+        )
+    })
+}
+
+fn confirm_file_transfer(owner: HWND, path: &str, destination: &Path) -> bool {
+    let Some(message) = file_transfer_confirmation_message(path, destination) else {
+        return false;
+    };
+    let text = wide_utf16(&message);
+    let title = wide_utf16("复制或移动文件");
     unsafe {
         Win::MessageBoxW(
             owner,
@@ -5943,6 +5978,26 @@ fn execute_action_panel_action(state_ptr: *mut ActionPanelState, action: ActionP
         return;
     };
     if let Some(shell_action) = action_panel_shell_action(action) {
+        let shell_action = if matches!(
+            shell_action,
+            ShellAction::CopyTo(_) | ShellAction::MoveTo(_)
+        ) {
+            let Some(destination) =
+                (unsafe { browse_for_folder(state.owner, "选择目标文件夹") })
+            else {
+                return;
+            };
+            if !confirm_file_transfer(state.owner, &hit.path, &destination) {
+                return;
+            }
+            match shell_action {
+                ShellAction::CopyTo(_) => ShellAction::CopyTo(destination),
+                ShellAction::MoveTo(_) => ShellAction::MoveTo(destination),
+                _ => shell_action,
+            }
+        } else {
+            shell_action
+        };
         if shell_action == ShellAction::MoveToTrash
             && !confirm_move_to_trash(state.owner, &hit.path)
         {
@@ -14998,8 +15053,8 @@ fn localized_settings_status(message: &str, english: bool) -> Cow<'_, str> {
     Cow::Borrowed(message)
 }
 
-unsafe fn browse_for_folder(owner: HWND) -> Option<PathBuf> {
-    let title = wide_utf16("选择扫描位置");
+unsafe fn browse_for_folder(owner: HWND, title: &str) -> Option<PathBuf> {
+    let title = wide_utf16(title);
     let mut display_name = [0u16; 260];
     let info = BROWSEINFOW {
         hwndOwner: owner,
@@ -15781,7 +15836,7 @@ unsafe fn handle_settings_command(
                 }
             }
             SETTINGS_ROOT_BROWSE => {
-                if let Some(path) = unsafe { browse_for_folder(state.hwnd) } {
+                if let Some(path) = unsafe { browse_for_folder(state.hwnd, "选择扫描位置") } {
                     let text = wide_utf16(&path.to_string_lossy());
                     unsafe { Win::SetWindowTextW(state.root_edit, text.as_ptr()) };
                 }
@@ -22991,6 +23046,8 @@ fn shell_action_smoke_name(action: &ShellAction) -> &'static str {
         ShellAction::Reveal => "reveal",
         ShellAction::NativeMenu => "native_menu",
         ShellAction::Terminal(_) | ShellAction::CustomTerminal(_) => "terminal",
+        ShellAction::CopyTo(_) => "copy_to",
+        ShellAction::MoveTo(_) => "move_to",
         ShellAction::MoveToTrash => "move_to_trash",
     }
 }
@@ -23004,6 +23061,8 @@ fn run_shell_action(action: &ShellAction, path: &Path) -> Result<(), String> {
         ShellAction::NativeMenu => native_context_menu(path),
         ShellAction::Terminal(preference) => open_terminal_here(path, *preference),
         ShellAction::CustomTerminal(command) => custom_terminal_launch(command, path),
+        ShellAction::CopyTo(destination) => copy_to_folder(path, destination),
+        ShellAction::MoveTo(destination) => move_to_folder(path, destination),
         ShellAction::MoveToTrash => move_to_trash(path),
     }
 }
@@ -23173,6 +23232,18 @@ mod tests {
         assert_eq!(
             shell_action_smoke_name(&ShellAction::CustomTerminal("cmd.exe".to_owned())),
             "terminal"
+        );
+        assert_eq!(
+            shell_action_smoke_name(&ShellAction::CopyTo(PathBuf::from(r"D:\archive"))),
+            "copy_to"
+        );
+        assert_eq!(
+            shell_action_smoke_name(&ShellAction::MoveTo(PathBuf::from(r"D:\archive"))),
+            "move_to"
+        );
+        assert_eq!(
+            shell_action_smoke_name(&ShellAction::MoveToTrash),
+            "move_to_trash"
         );
     }
 
@@ -23645,6 +23716,14 @@ mod tests {
         assert_eq!(
             display_shell_action(&ShellAction::CustomTerminal("pwsh.exe".to_owned())),
             "打开自定义终端"
+        );
+        assert_eq!(
+            display_shell_action(&ShellAction::CopyTo(PathBuf::from(r"D:\archive"))),
+            "复制到…"
+        );
+        assert_eq!(
+            display_shell_action(&ShellAction::MoveTo(PathBuf::from(r"D:\archive"))),
+            "移动到…"
         );
         assert_eq!(
             display_shell_action(&ShellAction::MoveToTrash),
@@ -25481,6 +25560,8 @@ mod tests {
                 ActionPanelAction::Terminal,
                 ActionPanelAction::CopyPath,
                 ActionPanelAction::CopyName,
+                ActionPanelAction::CopyToFolder,
+                ActionPanelAction::MoveToFolder,
                 ActionPanelAction::Favorite,
                 ActionPanelAction::AddToCollection,
                 ActionPanelAction::AddTag,
@@ -25499,8 +25580,19 @@ mod tests {
         };
         hit.duplicates = 1;
         let all_actions = available_action_panel_actions(Some(&hit), Some(&evidence), Some(2));
-        assert_eq!(all_actions.len(), 19);
+        assert_eq!(all_actions.len(), 21);
         assert!(all_actions.len() < ACTION_PANEL_MAX_ACTIONS);
+    }
+
+    #[test]
+    fn file_transfer_confirmation_includes_physical_paths() {
+        let message =
+            file_transfer_confirmation_message(r"C:\media\clip.mkv", Path::new(r"D:\archive"))
+                .expect("valid confirmation message");
+        assert!(message.contains(r"C:\media\clip.mkv"));
+        assert!(message.contains(r"D:\archive"));
+        assert!(file_transfer_confirmation_message("", Path::new(r"D:\archive")).is_none());
+        assert!(file_transfer_confirmation_message(r"C:\media\clip.mkv", Path::new(""),).is_none());
     }
 
     #[test]
@@ -26596,7 +26688,7 @@ mod tests {
     fn action_panel_includes_inspector_and_metadata_actions_for_selected_result() {
         let hit = SearchHit::default();
         let actions = available_action_panel_actions(Some(&hit), None, None);
-        assert_eq!(actions.len(), 13);
+        assert_eq!(actions.len(), 15);
         assert!(actions.contains(&ActionPanelAction::Inspector));
         assert!(actions.contains(&ActionPanelAction::Favorite));
         assert!(actions.contains(&ActionPanelAction::AddToCollection));
