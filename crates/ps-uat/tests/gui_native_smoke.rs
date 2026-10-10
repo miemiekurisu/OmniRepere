@@ -4,9 +4,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, IsWindowVisible, PostMessageW, SC_CLOSE, WM_SYSCOMMAND,
+    FindWindowW, GetCursorPos, GetSystemMetrics, IsWindowVisible, PostMessageW, SC_CLOSE,
+    SM_CXSCREEN, SM_CYSCREEN, SetCursorPos, WM_SYSCOMMAND,
 };
 
 const ENV_RUN: &str = "PS_GUI_NATIVE_SMOKE";
@@ -20,6 +21,30 @@ const MAIN_TITLE: &str = "OmniRepere Quick Search";
 const FILTER_TITLE: &str = "更多筛选";
 
 struct ChildGuard(Child);
+
+struct CursorGuard {
+    original: POINT,
+    valid: bool,
+}
+
+impl Drop for CursorGuard {
+    fn drop(&mut self) {
+        if self.valid {
+            unsafe { SetCursorPos(self.original.x, self.original.y) };
+        }
+    }
+}
+
+impl CursorGuard {
+    fn move_to_primary_center() -> Self {
+        let mut original = POINT { x: 0, y: 0 };
+        let valid = unsafe { GetCursorPos(&mut original) } != 0;
+        let x = unsafe { GetSystemMetrics(SM_CXSCREEN) } / 2;
+        let y = unsafe { GetSystemMetrics(SM_CYSCREEN) } / 2;
+        let valid = valid && unsafe { SetCursorPos(x, y) } != 0;
+        Self { original, valid }
+    }
+}
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
@@ -163,6 +188,7 @@ fn native_process_smoke_passes_panels_hotkey_toggle_and_quit() {
     let status_path = root.join("smoke.json");
     let data_dir = root.join("data");
     std::fs::create_dir_all(&data_dir).expect("create smoke data dir");
+    let _cursor_guard = CursorGuard::move_to_primary_center();
     std::fs::write(
         &config,
         format!(
