@@ -178,6 +178,7 @@ const TRAY_SETTINGS: usize = 9003;
 const TRAY_QUIT: usize = 9002;
 const TRAY_INDEX_CONTROL: usize = 9004;
 const TRAY_FULL_SEARCH: usize = 9005;
+const TRAY_SEARCH: usize = 9006;
 const EDIT_ID: isize = 100;
 const LIST_ID: isize = 101;
 const FULL_SEARCH_EDIT_ID: isize = 400;
@@ -3313,37 +3314,15 @@ unsafe fn show_tray_menu(state: &mut AppState) {
     if menu.is_null() {
         return;
     }
-    unsafe {
-        Win::AppendMenuW(
-            menu,
-            Win::MF_STRING,
-            TRAY_SHOW_HIDE,
-            wide_utf16("显示/隐藏搜索框").as_ptr(),
-        );
-        Win::AppendMenuW(
-            menu,
-            Win::MF_STRING,
-            TRAY_SETTINGS,
-            wide_utf16("设置…").as_ptr(),
-        );
-        Win::AppendMenuW(
-            menu,
-            Win::MF_STRING,
-            TRAY_FULL_SEARCH,
-            wide_utf16("Full Search…").as_ptr(),
-        );
-        Win::AppendMenuW(
-            menu,
-            Win::MF_STRING,
-            TRAY_INDEX_CONTROL,
-            wide_utf16(index_control_label(
-                state.index_paused,
-                settings_text(state.language),
-            ))
-            .as_ptr(),
-        );
-        Win::AppendMenuW(menu, Win::MF_SEPARATOR, 0, std::ptr::null());
-        Win::AppendMenuW(menu, Win::MF_STRING, TRAY_QUIT, wide_utf16("退出").as_ptr());
+    for item in tray_menu_items(state.index_paused, state.language) {
+        match item {
+            TrayMenuItem::Action(id, label) => unsafe {
+                Win::AppendMenuW(menu, Win::MF_STRING, id, wide_utf16(&label).as_ptr());
+            },
+            TrayMenuItem::Separator => unsafe {
+                Win::AppendMenuW(menu, Win::MF_SEPARATOR, 0, std::ptr::null());
+            },
+        }
     }
     let mut point = POINT { x: 0, y: 0 };
     unsafe { Win::GetCursorPos(&mut point) };
@@ -3360,6 +3339,55 @@ unsafe fn show_tray_menu(state: &mut AppState) {
         );
     }
     unsafe { Win::DestroyMenu(menu) };
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TrayMenuItem {
+    Action(usize, String),
+    Separator,
+}
+
+fn tray_menu_items(paused: bool, language: UiLanguage) -> Vec<TrayMenuItem> {
+    let text = settings_text(language);
+    vec![
+        TrayMenuItem::Action(TRAY_SEARCH, tray_search_label(language)),
+        TrayMenuItem::Action(
+            TRAY_FULL_SEARCH,
+            if text.english {
+                "Open full search"
+            } else {
+                "打开完整搜索"
+            }
+            .to_owned(),
+        ),
+        TrayMenuItem::Action(
+            TRAY_SETTINGS,
+            if text.english { "Settings" } else { "设置" }.to_owned(),
+        ),
+        TrayMenuItem::Separator,
+        TrayMenuItem::Action(
+            TRAY_INDEX_CONTROL,
+            index_control_label(paused, text).to_owned(),
+        ),
+        TrayMenuItem::Separator,
+        TrayMenuItem::Action(
+            TRAY_QUIT,
+            if text.english {
+                "Quit OmniRepere GUI"
+            } else {
+                "退出 OmniRepere GUI"
+            }
+            .to_owned(),
+        ),
+    ]
+}
+
+fn tray_search_label(language: UiLanguage) -> String {
+    if settings_text(language).english {
+        "Search".to_owned()
+    } else {
+        "搜索".to_owned()
+    }
 }
 
 fn register_hotkey(hwnd: HWND, hotkey: HotkeySpec) -> bool {
@@ -17866,6 +17894,12 @@ fn handle_command(state: &mut AppState, wparam: WPARAM, lparam: LPARAM) -> LRESU
             toggle_main_window(state);
             0
         }
+        TRAY_SEARCH => {
+            if unsafe { IsWindowVisible(state.hwnd) } == 0 {
+                toggle_main_window(state);
+            }
+            0
+        }
         TRAY_QUIT => {
             unsafe { DestroyWindow(state.hwnd) };
             0
@@ -23733,6 +23767,49 @@ mod tests {
                 .unwrap_or_default(),
             "OmniRepere".encode_utf16().count()
         );
+    }
+
+    #[test]
+    fn tray_menu_matches_authority_order_and_state() {
+        let items = tray_menu_items(false, UiLanguage::English);
+        let action = |index: usize| match &items[index] {
+            TrayMenuItem::Action(id, label) => Some((*id, label.as_str())),
+            TrayMenuItem::Separator => None,
+        };
+        assert_eq!(
+            items,
+            [
+                TrayMenuItem::Action(TRAY_SEARCH, "Search".to_owned()),
+                TrayMenuItem::Action(TRAY_FULL_SEARCH, "Open full search".to_owned()),
+                TrayMenuItem::Action(TRAY_SETTINGS, "Settings".to_owned()),
+                TrayMenuItem::Separator,
+                TrayMenuItem::Action(TRAY_INDEX_CONTROL, "Pause".to_owned()),
+                TrayMenuItem::Separator,
+                TrayMenuItem::Action(TRAY_QUIT, "Quit OmniRepere GUI".to_owned()),
+            ]
+        );
+        assert_eq!(action(3), None);
+
+        let paused_items = tray_menu_items(true, UiLanguage::SimplifiedChinese);
+        let labels: Vec<_> = paused_items
+            .iter()
+            .filter_map(|item| match item {
+                TrayMenuItem::Action(_, label) => Some(label.as_str()),
+                TrayMenuItem::Separator => None,
+            })
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "搜索",
+                "打开完整搜索",
+                "设置",
+                "恢复",
+                "退出 OmniRepere GUI"
+            ]
+        );
+        assert!(matches!(paused_items[3], TrayMenuItem::Separator));
+        assert!(matches!(paused_items[5], TrayMenuItem::Separator));
     }
 
     #[test]
