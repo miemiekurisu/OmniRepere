@@ -56,10 +56,10 @@ use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleBitmap,
     CreateCompatibleDC, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DT_CENTER,
     DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW,
-    Ellipse, EndPaint, FillRect, GetMonitorInfoW, GetStockObject, HBITMAP, HBRUSH, HDC, HFONT,
-    HMONITOR, InvalidateRect, LineTo, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
-    MonitorFromRect, MonitorFromWindow, MoveToEx, NULL_BRUSH, OUT_DEFAULT_PRECIS, PS_NULL,
-    PS_SOLID, RoundRect, SRCCOPY, ScreenToClient, SelectObject, SetBkColor, SetBkMode,
+    Ellipse, EndPaint, EnumDisplayMonitors, FillRect, GetMonitorInfoW, GetStockObject, HBITMAP,
+    HBRUSH, HDC, HFONT, HMONITOR, InvalidateRect, LineTo, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromPoint, MonitorFromRect, MonitorFromWindow, MoveToEx, NULL_BRUSH, OUT_DEFAULT_PRECIS,
+    PS_NULL, PS_SOLID, RoundRect, SRCCOPY, ScreenToClient, SelectObject, SetBkColor, SetBkMode,
     SetTextColor, SetWindowRgn, TRANSPARENT,
 };
 use windows_sys::Win32::Graphics::GdiPlus::{
@@ -375,6 +375,7 @@ const APP_SMOKE_HOTKEY: u32 = Win::WM_APP + 40;
 const APP_SMOKE_AUX_CLICK: u32 = Win::WM_APP + 41;
 const APP_SMOKE_BUFFER: u32 = Win::WM_APP + 44;
 const APP_SMOKE_INSPECTOR: u32 = Win::WM_APP + 48;
+const APP_SMOKE_CURSOR: u32 = Win::WM_APP + 52;
 const APP_QUERY_HISTORY_APPLIED: u32 = Win::WM_APP + 45;
 const APP_QUERY_HISTORY_CLEARED: u32 = Win::WM_APP + 46;
 const APP_QUERY_MACROS_APPLIED: u32 = Win::WM_APP + 51;
@@ -2368,10 +2369,12 @@ struct AppState {
     query_macros: Vec<QueryMacro>,
     full_search_continue_query: String,
     saved_search_candidates: Vec<(String, String)>,
+    pinned_scope_candidates: Vec<(String, String)>,
     file_buffer: FileBuffer,
     file_buffer_path: PathBuf,
     height_animation: Option<HeightAnimation>,
     smoke_aux_click: Option<usize>,
+    virtual_cursor: Option<POINT>,
     query_suggestions: Vec<QuerySuggestion>,
     suggestion_index: usize,
 }
@@ -3096,6 +3099,7 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
     let query_history_path_value = query_history_path(&config.data.data_dir);
     let query_macro_path_value = query_macro_path(&config.data.data_dir);
     let open_history_path_value = open_history_path(&config.data.data_dir);
+    let pinned_scope_path_value = pinned_scopes_path(&config.data.data_dir);
     let settings = load_gui_settings(&gui_settings_path_value);
     let query_history_retention_days = settings.query_history_retention_days;
     let query_history_entries =
@@ -3111,6 +3115,8 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
         .into_iter()
         .map(|saved| (saved.name, saved.query))
         .collect::<Vec<_>>();
+    let pinned_scope_candidates =
+        pinned_scope_candidates(&load_pinned_scopes(&pinned_scope_path_value), &[]);
     let file_buffer_path_value = file_buffer_path(&config.data.data_dir);
     let file_buffer = Arc::new(Mutex::new(load_file_buffer(&file_buffer_path_value)));
     let (job_tx, job_rx) = sync_channel::<WorkerJob>(8);
@@ -3139,6 +3145,7 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
             query_history,
             query_macros,
             saved_search_candidates,
+            pinned_scope_candidates,
             file_buffer.clone(),
             file_buffer_path_value.clone(),
         )
@@ -3155,12 +3162,10 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
         if !state_ptr.is_null() {
             unsafe {
                 position_main(&mut *state_ptr);
-                let mut cursor = POINT { x: 0, y: 0 };
-                Win::GetCursorPos(&mut cursor);
                 smoke_merge(
                     path,
                     "startup_window_diagnostics",
-                    smoke_window_diagnostics(hwnd, cursor),
+                    smoke_window_diagnostics(hwnd, virtual_cursor_position(&*state_ptr).point),
                 );
             }
         }
@@ -3512,6 +3517,30 @@ fn query_macro_path(data_dir: &Path) -> PathBuf {
 
 fn pinned_scopes_path(data_dir: &Path) -> PathBuf {
     data_dir.join("pinned-scopes.toml")
+}
+
+fn pinned_scope_candidates(
+    scopes: &[PinnedScope],
+    source_roots: &[(i64, String)],
+) -> Vec<(String, String)> {
+    scopes
+        .iter()
+        .take(PINNED_SCOPE_MAX)
+        .filter_map(|scope| {
+            let path = scope.path_prefix.as_deref().or_else(|| {
+                let root_id = scope.root_id?;
+                source_roots
+                    .iter()
+                    .find(|(candidate, _)| u64::try_from(*candidate).ok() == Some(root_id))
+                    .map(|(_, path)| path.as_str())
+            })?;
+            (!path.is_empty()
+                && !path.contains('\0')
+                && !path.chars().any(char::is_control)
+                && !path.chars().any(char::is_whitespace))
+            .then(|| (scope.label.clone(), format!("path:{path}")))
+        })
+        .collect()
 }
 
 fn open_history_path(data_dir: &Path) -> PathBuf {
@@ -4910,6 +4939,7 @@ unsafe fn create_main_window(
     query_history: Vec<String>,
     query_macros: Vec<QueryMacro>,
     saved_search_candidates: Vec<(String, String)>,
+    pinned_scope_candidates: Vec<(String, String)>,
     file_buffer: FileBuffer,
     file_buffer_storage_path: PathBuf,
 ) -> HWND {
@@ -4965,7 +4995,7 @@ unsafe fn create_main_window(
         .first()
         .map(|session| session.query.clone())
         .unwrap_or_default();
-    let state = Box::new(AppState {
+    let mut state = Box::new(AppState {
         hwnd: std::ptr::null_mut(),
         edit: std::ptr::null_mut(),
         quicklook: std::ptr::null_mut(),
@@ -5029,13 +5059,16 @@ unsafe fn create_main_window(
         query_macros,
         full_search_continue_query,
         saved_search_candidates,
+        pinned_scope_candidates,
         file_buffer,
         file_buffer_path: file_buffer_storage_path,
         height_animation: None,
         smoke_aux_click: None,
+        virtual_cursor: None,
         query_suggestions: Vec::new(),
         suggestion_index: 0,
     });
+    set_virtual_cursor_from_env(&mut state);
     let state_ptr = Box::into_raw(state);
     let title = wide_utf16("OmniRepere Quick Search");
     let hwnd = CreateWindowExW(
@@ -12430,6 +12463,7 @@ fn full_search_row_label(hit: &SearchHit, evidence: Option<&MatchEvidence>) -> S
 
 unsafe fn show_full_search(state: &mut AppState) {
     if state.full_search.is_null() {
+        reload_pinned_scope_candidates(state);
         let module = unsafe { GetModuleHandleW(std::ptr::null()) };
         let channels = FullSearchWindowChannels {
             tx: state.tx.clone(),
@@ -17792,9 +17826,8 @@ unsafe extern "system" fn main_window_proc(
             if let Some(path) = smoke_path.as_deref() {
                 let is_visible = IsWindowVisible(hwnd) != 0;
                 if is_visible {
-                    let mut cursor = POINT { x: 0, y: 0 };
-                    unsafe { Win::GetCursorPos(&mut cursor) };
-                    let diagnostics = smoke_window_diagnostics(hwnd, cursor);
+                    let diagnostics =
+                        smoke_window_diagnostics(hwnd, virtual_cursor_position(state).point);
                     smoke_merge(path, "hotkey_window_diagnostics", diagnostics.clone());
                     if let Some(monitor) = diagnostics.get("monitor_rect") {
                         let key = format!("hotkey_diagnostics_{hotkey_events}_{monitor}");
@@ -17953,8 +17986,6 @@ unsafe extern "system" fn main_window_proc(
             state.state.query = SMOKE_BACKEND_QUERY.to_owned();
             submit_search(state);
             if let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) {
-                let mut cursor = POINT { x: 0, y: 0 };
-                unsafe { Win::GetCursorPos(&mut cursor) };
                 smoke_merge(
                     path.as_path(),
                     "search_requested",
@@ -17963,7 +17994,7 @@ unsafe extern "system" fn main_window_proc(
                 smoke_merge(
                     path.as_path(),
                     "search_window_diagnostics",
-                    smoke_window_diagnostics(state.hwnd, cursor),
+                    smoke_window_diagnostics(state.hwnd, virtual_cursor_position(state).point),
                 );
             }
             0
@@ -18069,6 +18100,17 @@ unsafe extern "system" fn main_window_proc(
         }
         APP_SMOKE_HOTKEY => {
             unsafe { Win::SendMessageW(hwnd, Win::WM_HOTKEY, HOTKEY_ID as usize, 0) };
+            0
+        }
+        APP_SMOKE_CURSOR => {
+            if let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) {
+                let accepted = set_virtual_cursor_monitor(state, wparam);
+                smoke_merge(
+                    &path,
+                    &format!("virtual_cursor_{wparam}_accepted"),
+                    serde_json::Value::from(accepted),
+                );
+            }
             0
         }
         APP_SMOKE_AUX_OPEN => {
@@ -19035,6 +19077,11 @@ fn refresh_query_suggestions(state: &mut AppState) {
             replacement: entry.expansion.as_str(),
         })
         .collect::<Vec<_>>();
+    let scopes = state
+        .pinned_scope_candidates
+        .iter()
+        .map(|(label, replacement)| TextCandidate { label, replacement })
+        .collect::<Vec<_>>();
     let next = if state.state.query.is_empty() {
         let recent: Vec<_> = state
             .open_history_entries
@@ -19072,6 +19119,7 @@ fn refresh_query_suggestions(state: &mut AppState) {
             &state.state.query,
             &state.query_history,
             &saved,
+            &scopes,
             &[],
             &macros,
         )
@@ -19107,6 +19155,17 @@ fn clear_query_suggestions(state: &mut AppState) {
             false,
         )
     };
+}
+
+fn reload_pinned_scope_candidates(state: &mut AppState) {
+    let path = pinned_scopes_path(
+        state
+            .full_search_saves_path
+            .parent()
+            .unwrap_or_else(|| Path::new(".")),
+    );
+    state.pinned_scope_candidates =
+        pinned_scope_candidates(&load_pinned_scopes(&path), &state.source_roots);
 }
 
 fn adopt_query_suggestion(state: &mut AppState, index: usize) {
@@ -19515,6 +19574,8 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
                     .filter(|(_, _, enabled)| *enabled)
                     .map(|(id, path, _)| (*id, path.clone()))
                     .collect::<Vec<_>>();
+                state.source_roots = source_roots.clone();
+                reload_pinned_scope_candidates(state);
                 if !state.full_search.is_null() {
                     unsafe {
                         post_boxed_message(
@@ -20244,6 +20305,67 @@ unsafe fn cursor_position() -> CursorPosition {
     CursorPosition { found, point }
 }
 
+fn monitor_centers() -> Vec<POINT> {
+    let mut centers: Vec<POINT> = Vec::new();
+    unsafe extern "system" fn collect_monitor(
+        monitor: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        data: isize,
+    ) -> i32 {
+        let centers = data as *mut Vec<POINT>;
+        let mut info = MONITORINFO {
+            cbSize: u32::try_from(size_of::<MONITORINFO>()).unwrap_or(u32::MAX),
+            ..MONITORINFO::default()
+        };
+        if unsafe { GetMonitorInfoW(monitor, &mut info) } != 0 && !centers.is_null() {
+            let rect = info.rcMonitor;
+            unsafe {
+                (*centers).push(POINT {
+                    x: rect.left + (rect.right - rect.left) / 2,
+                    y: rect.top + (rect.bottom - rect.top) / 2,
+                });
+            }
+        }
+        1
+    }
+    unsafe {
+        EnumDisplayMonitors(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            Some(collect_monitor),
+            (&mut centers) as *mut Vec<POINT> as isize,
+        );
+    }
+    centers
+}
+
+fn virtual_cursor_position(state: &AppState) -> CursorPosition {
+    state.virtual_cursor.map_or_else(
+        || unsafe { cursor_position() },
+        |point| CursorPosition { found: true, point },
+    )
+}
+
+fn set_virtual_cursor_monitor(state: &mut AppState, monitor_index: usize) -> bool {
+    let centers = monitor_centers();
+    let Some(&center) = centers.get(monitor_index) else {
+        return false;
+    };
+    state.virtual_cursor = Some(center);
+    true
+}
+
+fn set_virtual_cursor_from_env(state: &mut AppState) {
+    if std::env::var_os(SMOKE_ENV).is_some()
+        && let Some(index) = std::env::var("PS_GUI_NATIVE_SMOKE_CURSOR_INDEX")
+            .ok()
+            .and_then(|index| index.parse::<usize>().ok())
+    {
+        set_virtual_cursor_monitor(state, index);
+    }
+}
+
 fn center_welcome_window(hwnd: HWND, width: i32, height: i32) {
     let cursor = unsafe { cursor_position() };
     let monitor = unsafe { monitor_from_position(hwnd, cursor) };
@@ -20338,7 +20460,7 @@ fn hide_active_aux(state: &mut AppState) {
 }
 
 fn position_main(state: &mut AppState) {
-    let cursor = unsafe { cursor_position() };
+    let cursor = virtual_cursor_position(state);
     let monitor = unsafe { monitor_from_position(state.hwnd, cursor) };
     let Some(info) = (unsafe { monitor_work_area(monitor) }) else {
         return;
@@ -24198,6 +24320,52 @@ root_id = 8
     }
 
     #[test]
+    fn pinned_scope_candidates_map_roots_and_reject_unusable_paths() {
+        let source_roots = vec![
+            (7, r"W:\downloads\complete".to_owned()),
+            (-1, r"Z:\Library\invalid".to_owned()),
+            (3, r"Z:\Library\电影\Other\zhcn".to_owned()),
+        ];
+        let scopes = vec![
+            PinnedScope {
+                label: "下载".to_owned(),
+                root_id: Some(7),
+                path_prefix: None,
+            },
+            PinnedScope {
+                label: "电影".to_owned(),
+                root_id: Some(3),
+                path_prefix: None,
+            },
+            PinnedScope {
+                label: "空白".to_owned(),
+                root_id: Some(99),
+                path_prefix: None,
+            },
+            PinnedScope {
+                label: "路径".to_owned(),
+                root_id: None,
+                path_prefix: Some(r"W:\a b".to_owned()),
+            },
+            PinnedScope {
+                label: "控制".to_owned(),
+                root_id: None,
+                path_prefix: Some("W:\\a\u{0}b".to_owned()),
+            },
+        ];
+        assert_eq!(
+            pinned_scope_candidates(&scopes, &source_roots),
+            vec![
+                ("下载".to_owned(), r"path:W:\downloads\complete".to_owned()),
+                (
+                    "电影".to_owned(),
+                    r"path:Z:\Library\电影\Other\zhcn".to_owned()
+                ),
+            ]
+        );
+    }
+
+    #[test]
     fn filter_chips_reject_invalid_tokens_and_values() {
         assert!(parse_filter_chips("").is_empty());
         assert!(parse_filter_chips("keyword ext: tag:").is_empty());
@@ -24914,10 +25082,12 @@ root_id = 8
                 query_macros: Vec::new(),
                 full_search_continue_query: String::new(),
                 saved_search_candidates: Vec::new(),
+                pinned_scope_candidates: Vec::new(),
                 file_buffer: Arc::new(Mutex::new(Vec::new())),
                 file_buffer_path: PathBuf::new(),
                 height_animation: None,
                 smoke_aux_click: None,
+                virtual_cursor: None,
                 query_suggestions: Vec::new(),
                 suggestion_index: 0,
             };

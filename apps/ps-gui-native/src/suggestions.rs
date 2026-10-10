@@ -15,6 +15,7 @@ pub enum QuerySuggestionKind {
     FieldOperator,
     Extension,
     Tag,
+    PinnedScope,
     Macro,
 }
 
@@ -47,6 +48,7 @@ pub fn query_suggestions(
     query: &str,
     history: &[String],
     saved: &[TextCandidate<'_>],
+    scopes: &[TextCandidate<'_>],
     tags: &[String],
     macros: &[TextCandidate<'_>],
 ) -> Vec<QuerySuggestion> {
@@ -76,6 +78,16 @@ pub fn query_suggestions(
             token,
             saved,
             QuerySuggestionKind::SavedSearch,
+        );
+    }
+    for scope in scopes.iter().take(MAX_SAVED_CANDIDATES) {
+        push_text_candidate(
+            &mut suggestions,
+            &mut seen,
+            prefix,
+            token,
+            scope,
+            QuerySuggestionKind::PinnedScope,
         );
     }
     for macro_candidate in macros.iter().take(MAX_MACRO_CANDIDATES) {
@@ -349,9 +361,9 @@ mod tests {
 
     #[test]
     fn empty_and_whitespace_queries_return_no_suggestions() {
-        assert!(query_suggestions("", &[], &[], &[], &[]).is_empty());
-        assert!(query_suggestions(" ", &[], &[], &[], &[]).is_empty());
-        assert!(query_suggestions("\t\n　", &[], &[], &[], &[]).is_empty());
+        assert!(query_suggestions("", &[], &[], &[], &[], &[]).is_empty());
+        assert!(query_suggestions(" ", &[], &[], &[], &[], &[]).is_empty());
+        assert!(query_suggestions("\t\n　", &[], &[], &[], &[], &[]).is_empty());
     }
 
     #[test]
@@ -365,7 +377,7 @@ mod tests {
     #[test]
     fn history_is_recent_first_and_replaces_only_current_token() {
         let history = ["alpha beta".to_owned(), "中文测试".to_owned()];
-        let suggestions = query_suggestions("中", &history, &[], &[], &[]);
+        let suggestions = query_suggestions("中", &history, &[], &[], &[], &[]);
         assert_eq!(suggestions.len(), 1);
         assert_eq!(suggestions[0].replacement, "中文测试");
         assert_eq!(suggestions[0].kind, QuerySuggestionKind::History);
@@ -374,21 +386,34 @@ mod tests {
     #[test]
     fn history_matching_is_case_insensitive() {
         let history = ["Report Final".to_owned()];
-        let suggestions = query_suggestions("report", &history, &[], &[], &[]);
+        let suggestions = query_suggestions("report", &history, &[], &[], &[], &[]);
         assert_eq!(suggestions[0].replacement, "Report Final");
     }
 
     #[test]
     fn saved_search_uses_label_and_query_replacement() {
         let saved = [text_candidate("工作文档", "source:Work kind:note")];
-        let suggestions = query_suggestions("工", &[], &saved, &[], &[]);
+        let suggestions = query_suggestions("工", &[], &saved, &[], &[], &[]);
         assert_eq!(suggestions[0].label, "工作文档");
         assert_eq!(suggestions[0].replacement, "source:Work kind:note");
     }
 
     #[test]
+    fn pinned_scope_suggestions_use_query_replacement() {
+        let scopes = [
+            text_candidate("Downloads", r"path:W:\downloads"),
+            text_candidate("电影", r"path:Z:\Library\电影"),
+        ];
+        let suggestions = query_suggestions("电", &[], &[], &scopes, &[], &[]);
+        assert_eq!(suggestions.len(), 1);
+        assert_eq!(suggestions[0].label, "电影");
+        assert_eq!(suggestions[0].replacement, r"path:Z:\Library\电影");
+        assert_eq!(suggestions[0].kind, QuerySuggestionKind::PinnedScope);
+    }
+
+    #[test]
     fn field_completion_covers_known_operators_only() {
-        let suggestions = query_suggestions("s", &[], &[], &[], &[]);
+        let suggestions = query_suggestions("s", &[], &[], &[], &[], &[]);
         let replacements = suggestions
             .iter()
             .map(|item| item.replacement.as_str())
@@ -404,7 +429,7 @@ mod tests {
 
     #[test]
     fn extension_completion_handles_partial_values() {
-        let suggestions = query_suggestions("report ext:pd", &[], &[], &[], &[]);
+        let suggestions = query_suggestions("report ext:pd", &[], &[], &[], &[], &[]);
         assert_eq!(suggestions.len(), 1, "{suggestions:?}");
         assert_eq!(suggestions[0].replacement, "report ext:pdf");
         assert_eq!(suggestions[0].kind, QuerySuggestionKind::Extension);
@@ -412,21 +437,21 @@ mod tests {
 
     #[test]
     fn kind_completion_is_exact_known_kind() {
-        let suggestions = query_suggestions("kind:no", &[], &[], &[], &[]);
+        let suggestions = query_suggestions("kind:no", &[], &[], &[], &[], &[]);
         assert_eq!(suggestions[0].replacement, "kind:note");
     }
 
     #[test]
     fn unknown_field_does_not_offer_value_completion() {
         let tags = ["important".to_owned()];
-        let suggestions = query_suggestions("unknown:im", &[], &[], &tags, &[]);
+        let suggestions = query_suggestions("unknown:im", &[], &[], &[], &tags, &[]);
         assert!(suggestions.is_empty());
     }
 
     #[test]
     fn tag_completion_accepts_cjk_and_deduplicates() {
         let tags = ["旅行".to_owned(), "旅行".to_owned()];
-        let suggestions = query_suggestions("tag:旅", &[], &[], &tags, &[]);
+        let suggestions = query_suggestions("tag:旅", &[], &[], &[], &tags, &[]);
         assert_eq!(suggestions.len(), 1);
         assert_eq!(suggestions[0].replacement, "tag:旅行");
         assert_eq!(suggestions[0].kind, QuerySuggestionKind::Tag);
@@ -435,14 +460,14 @@ mod tests {
     #[test]
     fn plain_tag_suggestions_include_operator_prefix() {
         let tags = ["旅行".to_owned()];
-        let suggestions = query_suggestions("旅", &[], &[], &tags, &[]);
+        let suggestions = query_suggestions("旅", &[], &[], &[], &tags, &[]);
         assert_eq!(suggestions[0].replacement, "tag:旅行");
     }
 
     #[test]
     fn macro_completion_is_pure_local_expansion() {
         let macros = [text_candidate("work:", "source:Work -path:Archive")];
-        let suggestions = query_suggestions("wo", &[], &[], &[], &macros);
+        let suggestions = query_suggestions("wo", &[], &[], &[], &[], &macros);
         assert_eq!(suggestions[0].replacement, "source:Work -path:Archive");
         assert_eq!(suggestions[0].kind, QuerySuggestionKind::Macro);
     }
@@ -451,14 +476,14 @@ mod tests {
     fn suggestions_are_deduplicated_by_replacement() {
         let history = ["kind:note".to_owned()];
         let saved = [text_candidate("note", "kind:note")];
-        let suggestions = query_suggestions("kind:n", &history, &saved, &[], &[]);
+        let suggestions = query_suggestions("kind:n", &history, &saved, &[], &[], &[]);
         assert_eq!(suggestions.len(), 1);
     }
 
     #[test]
     fn invalid_candidates_are_rejected() {
         let history = ["bad\0".to_owned(), "bad\u{7}".to_owned()];
-        let suggestions = query_suggestions("bad", &history, &[], &[], &[]);
+        let suggestions = query_suggestions("bad", &history, &[], &[], &[], &[]);
         assert!(suggestions.is_empty());
     }
 
@@ -470,7 +495,7 @@ mod tests {
         let saved = (0..MAX_SAVED_CANDIDATES)
             .map(|_index| text_candidate("saved", "saved"))
             .collect::<Vec<_>>();
-        let suggestions = query_suggestions("query", &history, &saved, &[], &[]);
+        let suggestions = query_suggestions("query", &history, &saved, &[], &[], &[]);
         assert_eq!(suggestions.len(), MAX_QUERY_SUGGESTIONS);
         assert_eq!(suggestions[0].replacement, "query-31");
     }
@@ -479,7 +504,7 @@ mod tests {
     fn max_sized_candidates_remain_supported() {
         let text = "中".repeat(MAX_SUGGESTION_TEXT_CHARS);
         let history = [text.clone()];
-        let suggestions = query_suggestions("中", &history, &[], &[], &[]);
+        let suggestions = query_suggestions("中", &history, &[], &[], &[], &[]);
         assert_eq!(suggestions[0].replacement, text);
     }
 
@@ -487,7 +512,7 @@ mod tests {
     fn oversized_candidates_are_rejected() {
         let text = "中".repeat(MAX_SUGGESTION_TEXT_CHARS + 1);
         let history = [text];
-        let suggestions = query_suggestions("中", &history, &[], &[], &[]);
+        let suggestions = query_suggestions("中", &history, &[], &[], &[], &[]);
         assert!(suggestions.is_empty());
     }
 

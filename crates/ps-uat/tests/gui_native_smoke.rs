@@ -10,8 +10,8 @@ use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetCursorPos, GetSystemMetrics, IsWindowVisible, PostMessageW, SC_CLOSE,
-    SM_CXSCREEN, SM_CYSCREEN, SetCursorPos, WM_SYSCOMMAND,
+    FindWindowW, GetSystemMetrics, IsWindowVisible, PostMessageW, SC_CLOSE, SM_CXSCREEN,
+    SM_CYSCREEN, WM_SYSCOMMAND,
 };
 
 const ENV_RUN: &str = "PS_GUI_NATIVE_SMOKE";
@@ -21,40 +21,11 @@ const APP_SMOKE_AUX_OPEN: u32 = 0x8000 + 39;
 const APP_SMOKE_QUIT: u32 = 0x8000 + 37;
 const APP_SMOKE_HOTKEY: u32 = 0x8000 + 40;
 const APP_SMOKE_AUX_CLICK: u32 = 0x8000 + 41;
+const APP_SMOKE_CURSOR: u32 = 0x8000 + 52;
 const MAIN_TITLE: &str = "OmniRepere Quick Search";
 const FILTER_TITLE: &str = "更多筛选";
 
 struct ChildGuard(Child);
-
-struct CursorGuard {
-    original: POINT,
-    valid: bool,
-}
-
-impl Drop for CursorGuard {
-    fn drop(&mut self) {
-        if self.valid {
-            unsafe { SetCursorPos(self.original.x, self.original.y) };
-        }
-    }
-}
-
-impl CursorGuard {
-    fn move_to_monitor_center(point: POINT) -> Self {
-        let mut original = POINT { x: 0, y: 0 };
-        let valid = unsafe { GetCursorPos(&mut original) } != 0;
-        let valid = valid && unsafe { SetCursorPos(point.x, point.y) } != 0;
-        Self { original, valid }
-    }
-}
-
-fn set_cursor_center(point: POINT) {
-    assert_ne!(
-        unsafe { SetCursorPos(point.x, point.y) },
-        0,
-        "could not move test cursor to monitor center"
-    );
-}
 
 fn monitor_center(rect: RECT) -> POINT {
     POINT {
@@ -282,11 +253,6 @@ fn native_process_smoke_passes_panels_hotkey_toggle_and_quit() {
     let monitor_centers = monitor_centers();
     let hotkey_toggle_count = monitor_centers.len().max(1) * 2;
     let mut monitor_center_index = 0_usize;
-    let first_monitor_center = monitor_centers
-        .first()
-        .copied()
-        .unwrap_or(POINT { x: 0, y: 0 });
-    let _cursor_guard = CursorGuard::move_to_monitor_center(first_monitor_center);
     std::fs::write(
         &config,
         format!(
@@ -305,6 +271,7 @@ fn native_process_smoke_passes_panels_hotkey_toggle_and_quit() {
         .arg(&config)
         .env("PS_GUI_NATIVE_SMOKE", &status_path)
         .env("PS_GUI_NATIVE_SMOKE_SETTINGS", &settings)
+        .env("PS_GUI_NATIVE_SMOKE_CURSOR_INDEX", "0")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -397,11 +364,20 @@ fn native_process_smoke_passes_panels_hotkey_toggle_and_quit() {
         } else if hotkey_sent < hotkey_toggle_count
             && (hotkey_sent == 0 || phase_at_least(value, 5))
         {
-            if let Some(point) = monitor_centers.get(monitor_center_index).copied() {
-                set_cursor_center(point);
-                monitor_center_index = (monitor_center_index + 1) % monitor_centers.len();
-            }
             hotkey_sent += 1;
+            assert_ne!(
+                unsafe {
+                    PostMessageW(
+                        find_window(MAIN_TITLE),
+                        APP_SMOKE_CURSOR,
+                        monitor_center_index,
+                        0,
+                    )
+                },
+                0,
+                "could not post virtual cursor message"
+            );
+            monitor_center_index = (monitor_center_index + 1) % monitor_centers.len();
             assert_ne!(
                 unsafe { PostMessageW(find_window(MAIN_TITLE), APP_SMOKE_HOTKEY, 1, 0) },
                 0,

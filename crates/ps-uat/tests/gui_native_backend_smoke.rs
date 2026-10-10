@@ -10,9 +10,7 @@ use windows_sys::Win32::Foundation::{POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetCursorPos, PostMessageW, SetCursorPos,
-};
+use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
 
 const ENV_RUN: &str = "PS_GUI_NATIVE_SMOKE";
 const ENV_GUI_BIN: &str = "PS_GUI_NATIVE_BIN";
@@ -33,19 +31,6 @@ impl Drop for ChildGuard {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
-    }
-}
-
-struct CursorGuard {
-    original: POINT,
-    valid: bool,
-}
-
-impl Drop for CursorGuard {
-    fn drop(&mut self) {
-        if self.valid {
-            unsafe { SetCursorPos(self.original.x, self.original.y) };
-        }
     }
 }
 
@@ -85,21 +70,6 @@ unsafe extern "system" fn enum_monitor_center(
         }
     }
     1
-}
-
-fn set_cursor_center(point: POINT) {
-    assert_ne!(
-        unsafe { SetCursorPos(point.x, point.y) },
-        0,
-        "could not move test cursor to monitor center"
-    );
-    let mut observed = POINT { x: 0, y: 0 };
-    unsafe { GetCursorPos(&mut observed) };
-    assert_eq!(
-        (observed.x, observed.y),
-        (point.x, point.y),
-        "cursor did not reach monitor center"
-    );
 }
 
 fn native_exe() -> PathBuf {
@@ -241,14 +211,10 @@ fn native_process_search_reaches_real_daemon_pair() {
         panic!("direct backend search did not return SearchFound: {preflight:?}");
     };
     let monitor_centers = monitor_centers();
-    let cursor_center = monitor_centers[0];
-    let mut original_cursor = POINT { x: 0, y: 0 };
-    unsafe { GetCursorPos(&mut original_cursor) };
-    let _cursor_guard = CursorGuard {
-        original: original_cursor,
-        valid: true,
-    };
-    set_cursor_center(cursor_center);
+    assert!(
+        !monitor_centers.is_empty(),
+        "no monitors are available for native GUI smoke"
+    );
     assert!(
         hits.iter().any(|hit| hit.name == FILE_NAME),
         "direct backend search missed smoke document: {hits:?}"
@@ -258,6 +224,7 @@ fn native_process_search_reaches_real_daemon_pair() {
         .arg(data_dir.join("uat.toml"))
         .env("PS_GUI_NATIVE_SMOKE", &status_path)
         .env("PS_GUI_NATIVE_SMOKE_SETTINGS", &settings)
+        .env("PS_GUI_NATIVE_SMOKE_CURSOR_INDEX", "0")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
