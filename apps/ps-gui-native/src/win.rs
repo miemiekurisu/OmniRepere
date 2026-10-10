@@ -13,8 +13,8 @@ use settings::{
     QUERY_HISTORY_RETENTION_OPTIONS_DAYS, SettingsText, TerminalPreference, UiDensity, UiLanguage,
     current_hotkey_modifiers, default_gui_settings, default_open_action_label,
     duplicate_hover_ms_is_valid, gui_settings_path, hotkey_capture_label, hotkey_from_captured_key,
-    launcher_query_behavior_label, load_gui_settings, parse_duplicate_hover_ms, save_gui_settings,
-    set_login_startup, settings_text,
+    launcher_query_behavior_label, load_gui_settings, parse_duplicate_hover_ms, parse_hotkey,
+    save_gui_settings, set_login_startup, settings_text,
 };
 use shell::{
     copy_to_folder, custom_terminal_launch, display_shell_action, move_to_folder, move_to_trash,
@@ -382,6 +382,7 @@ const APP_SMOKE_INSPECTOR: u32 = Win::WM_APP + 48;
 const APP_SMOKE_CURSOR: u32 = Win::WM_APP + 52;
 const APP_SMOKE_CONTEXT: u32 = Win::WM_APP + 53;
 const APP_SMOKE_SETTINGS: u32 = Win::WM_APP + 54;
+const APP_SMOKE_HOTKEY_TRANSACTION: u32 = Win::WM_APP + 55;
 const APP_QUERY_HISTORY_APPLIED: u32 = Win::WM_APP + 45;
 const APP_QUERY_HISTORY_CLEARED: u32 = Win::WM_APP + 46;
 const APP_QUERY_MACROS_APPLIED: u32 = Win::WM_APP + 51;
@@ -3377,6 +3378,131 @@ fn smoke_merge(path: &Path, key: &str, value: serde_json::Value) {
         return;
     };
     let _ = std::fs::write(path, raw + "\n");
+}
+
+unsafe fn run_hotkey_transaction_smoke(state: &mut AppState) {
+    let Some(smoke_path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) else {
+        return;
+    };
+    unsafe { show_settings(state) };
+    if state.settings.is_null() {
+        smoke_merge(
+            &smoke_path,
+            "hotkey_settings_visible",
+            serde_json::Value::from(false),
+        );
+        return;
+    }
+    let settings_ptr =
+        unsafe { GetWindowLongPtrW(state.settings, GWLP_USERDATA) } as *mut SettingsState;
+    if settings_ptr.is_null() {
+        smoke_merge(
+            &smoke_path,
+            "hotkey_settings_ready",
+            serde_json::Value::from(false),
+        );
+        return;
+    }
+    let settings = unsafe { &mut *settings_ptr };
+    let original = settings.hotkey;
+    let Ok(next) = parse_hotkey("ctrl+alt+f7") else {
+        return;
+    };
+    let Ok(conflict) = parse_hotkey("ctrl+alt+f24") else {
+        return;
+    };
+    let Ok(persistence_failure) = parse_hotkey("ctrl+alt+f23") else {
+        return;
+    };
+
+    let success = unsafe { apply_captured_hotkey(settings, next) }.is_ok();
+    let saved = load_gui_settings(&settings.settings_path);
+    smoke_merge(
+        &smoke_path,
+        "hotkey_success",
+        serde_json::Value::from(success),
+    );
+    smoke_merge(
+        &smoke_path,
+        "hotkey_success_saved",
+        serde_json::Value::from(saved.hotkey == next),
+    );
+
+    let Some(conflict_guard) = HOTKEY_ID.checked_add(1) else {
+        return;
+    };
+    let conflict_registered = unsafe {
+        RegisterHotKey(
+            state.hwnd,
+            conflict_guard,
+            conflict.modifiers,
+            u32::from(conflict.vk),
+        ) != 0
+    };
+    let conflict_accepted = if conflict_registered {
+        let accepted = unsafe { apply_captured_hotkey(settings, conflict) }.is_ok();
+        unsafe { UnregisterHotKey(state.hwnd, conflict_guard) };
+        accepted
+    } else {
+        false
+    };
+    smoke_merge(
+        &smoke_path,
+        "hotkey_conflict_registered",
+        serde_json::Value::from(conflict_registered),
+    );
+    smoke_merge(
+        &smoke_path,
+        "hotkey_conflict_rejected",
+        serde_json::Value::from(
+            conflict_registered && !conflict_accepted && settings.hotkey == next,
+        ),
+    );
+
+    let blocker = settings
+        .settings_path
+        .parent()
+        .map(|parent| parent.join("hotkey-persistence-blocker"))
+        .unwrap_or_else(|| PathBuf::from("hotkey-persistence-blocker"));
+    let blocker_created = std::fs::write(&blocker, b"blocker").is_ok();
+    let real_settings_path = settings.settings_path.clone();
+    settings.settings_path = blocker.join("gui.toml");
+    let persistence_accepted =
+        unsafe { apply_captured_hotkey(settings, persistence_failure) }.is_ok();
+    settings.settings_path = real_settings_path;
+    if blocker_created {
+        let _ = std::fs::remove_file(&blocker);
+    }
+    let saved = load_gui_settings(&settings.settings_path);
+    smoke_merge(
+        &smoke_path,
+        "hotkey_persistence_blocker",
+        serde_json::Value::from(blocker_created),
+    );
+    smoke_merge(
+        &smoke_path,
+        "hotkey_persistence_rejected",
+        serde_json::Value::from(
+            blocker_created && !persistence_accepted && settings.hotkey == next,
+        ),
+    );
+    smoke_merge(
+        &smoke_path,
+        "hotkey_persistence_saved_unchanged",
+        serde_json::Value::from(saved.hotkey == next),
+    );
+
+    let restored = unsafe { apply_captured_hotkey(settings, original) }.is_ok();
+    smoke_merge(
+        &smoke_path,
+        "hotkey_original_restored",
+        serde_json::Value::from(restored),
+    );
+    smoke_merge(
+        &smoke_path,
+        "hotkey_settings_visible",
+        serde_json::Value::from(true),
+    );
 }
 
 fn smoke_aux_statuses(state: &AppState) -> [(&'static str, bool); 6] {
@@ -18369,6 +18495,10 @@ unsafe extern "system" fn main_window_proc(
                     );
                 }
             }
+            0
+        }
+        APP_SMOKE_HOTKEY_TRANSACTION => {
+            unsafe { run_hotkey_transaction_smoke(state) };
             0
         }
         APP_SMOKE_AUX_OPEN => {
