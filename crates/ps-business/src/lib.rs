@@ -10,11 +10,18 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 /// Current schema version; every incompatible change requires a migration fn.
-pub const SCHEMA_VERSION: i64 = 9;
+pub const SCHEMA_VERSION: i64 = 10;
 
 /// Dynamic collections are query definitions, not result snapshots. The
 /// bound keeps listing O(1) and prevents hostile files from growing tables.
 pub const MAX_SMART_COLLECTIONS: usize = 64;
+
+/// File-favorite and tag stores are bounded so GUI-triggered writes cannot
+/// grow user metadata without a visible failure (authority doc §68).
+pub const MAX_FILE_FAVORITES: usize = 4_096;
+pub const MAX_FILE_TAGS: usize = 4_096;
+pub const MAX_FILE_TAG_BYTES: usize = 128;
+pub const MAX_FILE_METADATA_PATH_BYTES: usize = 32_767;
 
 pub type Result<T> = std::result::Result<T, BusinessError>;
 
@@ -46,6 +53,23 @@ pub struct FileNote {
     pub body: String,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+}
+
+/// A quick-revisit binding for one file (authority doc §25.1/§68). `path`
+/// is UNIQUE; the boolean is implicit in row existence.
+pub struct FileFavorite {
+    pub id: i64,
+    pub path: String,
+    pub created_at_ms: i64,
+}
+
+/// A user-defined searchable attribute attached to one file (authority doc
+/// §68). `(path, tag)` is UNIQUE, so re-adding is idempotent.
+pub struct FileTag {
+    pub id: i64,
+    pub path: String,
+    pub tag: String,
+    pub created_at_ms: i64,
 }
 
 pub struct Bookmark {
@@ -280,6 +304,26 @@ ALTER TABLE smart_collections ADD COLUMN builder TEXT;
 ALTER TABLE smart_collections ADD COLUMN builder_expr TEXT;
 ";
 
+/// doc §65/§68: favorites are one-per-file quick revisit bindings; tags are
+/// searchable user metadata. Unique keys make upsert/delete idempotent.
+const MIGRATE_V9_TO_V10: &str = "
+CREATE TABLE file_favorites (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    path          TEXT NOT NULL UNIQUE,
+    created_at_ms INTEGER NOT NULL
+);
+CREATE INDEX idx_file_favorites_recent ON file_favorites (created_at_ms DESC, path);
+CREATE TABLE file_tags (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    path          TEXT NOT NULL,
+    tag           TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    UNIQUE(path, tag)
+);
+CREATE INDEX idx_file_tags_path ON file_tags (path, tag);
+CREATE INDEX idx_file_tags_tag ON file_tags (tag, path);
+";
+
 /// doc §25.2: lightweight collections hold logical file references only —
 /// no copies. A file may belong to many collections, so the key is the pair
 /// `(collection_id, path)`; the path index answers "which collections is
@@ -353,7 +397,7 @@ impl BusinessStore {
         let mut version = current;
         if version == 0 {
             self.conn.execute_batch(&format!(
-        "BEGIN; {SCHEMA_V2} {MIGRATE_V2_TO_V3} {MIGRATE_V3_TO_V4} {MIGRATE_V4_TO_V5} {MIGRATE_V5_TO_V6} {MIGRATE_V6_TO_V7} {MIGRATE_V7_TO_V8} {MIGRATE_V8_TO_V9} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+        "BEGIN; {SCHEMA_V2} {MIGRATE_V2_TO_V3} {MIGRATE_V3_TO_V4} {MIGRATE_V4_TO_V5} {MIGRATE_V5_TO_V6} {MIGRATE_V6_TO_V7} {MIGRATE_V7_TO_V8} {MIGRATE_V8_TO_V9} {MIGRATE_V9_TO_V10} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
             ))?;
             version = SCHEMA_VERSION;
         }
@@ -404,6 +448,12 @@ impl BusinessStore {
                 "BEGIN; {MIGRATE_V8_TO_V9} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
             ))?;
             version = 9;
+        }
+        if version == 9 {
+            self.conn.execute_batch(&format!(
+                "BEGIN; {MIGRATE_V9_TO_V10} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+            ))?;
+            version = 10;
         }
         if version != SCHEMA_VERSION {
             return Err(BusinessError::Validation(format!(
@@ -648,6 +698,108 @@ impl BusinessStore {
             )
             .optional()?;
         Ok(path)
+    }
+
+    // ---- file favorites and tags (authority doc §25.1/§68) ----
+
+    /// Sets the one-per-file favorite binding. Returns the resulting state;
+    /// inserting a duplicate favorite is idempotent and does not reset age.
+    pub fn set_file_favorite(&self, path: &str, favorite: bool) -> Result<bool> {
+        validate_file_metadata_path(path)?;
+        if favorite {
+            let count: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM file_favorites WHERE path <> ?1",
+                [path],
+                |row| row.get(0),
+            )?;
+            if count >= MAX_FILE_FAVORITES as i64 {
+                return Err(BusinessError::Validation(
+                    "file favorite store is full".into(),
+                ));
+            }
+            let now = Self::now_ms();
+            self.conn.execute(
+                "INSERT OR IGNORE INTO file_favorites (path, created_at_ms) VALUES (?1, ?2)",
+                rusqlite::params![path, now],
+            )?;
+        } else {
+            self.conn
+                .execute("DELETE FROM file_favorites WHERE path = ?1", [path])?;
+        }
+        Ok(favorite)
+    }
+
+    pub fn file_favorite(&self, path: &str) -> Result<bool> {
+        validate_file_metadata_path(path)?;
+        let favorite: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM file_favorites WHERE path = ?1)",
+            [path],
+            |row| row.get(0),
+        )?;
+        Ok(favorite)
+    }
+
+    /// Bounded favorite-path scan for backend filters. Exceeding `limit`
+    /// is a caller-visible error, never a silent truncation.
+    pub fn favorite_paths_limited(&self, limit: usize) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path FROM file_favorites ORDER BY path LIMIT ?1")?;
+        let raw_limit = i64::try_from(limit)
+            .map_err(|_| BusinessError::Validation("favorite path limit overflow".to_owned()))?;
+        let fetch_limit = raw_limit
+            .checked_add(1)
+            .ok_or_else(|| BusinessError::Validation("favorite path limit overflow".to_owned()))?;
+        let rows = stmt.query_map([fetch_limit], |row| row.get(0))?;
+        let paths = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        if paths.len() > limit {
+            return Err(BusinessError::Validation(format!(
+                "favorite relation filter exceeds {limit} paths"
+            )));
+        }
+        Ok(paths)
+    }
+
+    /// Adds one bounded, user-defined tag. Idempotent for the same
+    /// `(path, tag)` pair.
+    pub fn add_file_tag(&self, path: &str, tag: &str) -> Result<bool> {
+        validate_file_metadata_path(path)?;
+        validate_file_tag(tag)?;
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM file_tags WHERE path <> ?1 OR tag <> ?2",
+            rusqlite::params![path, tag],
+            |row| row.get(0),
+        )?;
+        if count >= MAX_FILE_TAGS as i64 {
+            return Err(BusinessError::Validation("file tag store is full".into()));
+        }
+        let now = Self::now_ms();
+        let changed = self.conn.execute(
+            "INSERT OR IGNORE INTO file_tags (path, tag, created_at_ms) VALUES (?1, ?2, ?3)",
+            rusqlite::params![path, tag, now],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn remove_file_tag(&self, path: &str, tag: &str) -> Result<bool> {
+        validate_file_metadata_path(path)?;
+        validate_file_tag(tag)?;
+        let changed = self.conn.execute(
+            "DELETE FROM file_tags WHERE path = ?1 AND tag = ?2",
+            rusqlite::params![path, tag],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Tags for one path in deterministic Unicode-byte order.
+    pub fn file_tags(&self, path: &str) -> Result<Vec<String>> {
+        validate_file_metadata_path(path)?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT tag FROM file_tags WHERE path = ?1 ORDER BY tag")?;
+        let rows = stmt.query_map([path], |row| row.get(0))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(BusinessError::from)
     }
 
     // ---- bookmarks ----
@@ -1459,6 +1611,26 @@ fn validate_non_empty(field: &str, value: &str) -> Result<()> {
     if value.trim().is_empty() {
         return Err(BusinessError::Validation(format!(
             "{field} must not be empty"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_file_metadata_path(path: &str) -> Result<()> {
+    validate_non_empty("file metadata path", path)?;
+    if path.contains('\0') || path.len() > MAX_FILE_METADATA_PATH_BYTES {
+        return Err(BusinessError::Validation(format!(
+            "file metadata path must contain no NUL and be 1..={MAX_FILE_METADATA_PATH_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_file_tag(tag: &str) -> Result<()> {
+    validate_non_empty("file tag", tag)?;
+    if tag.contains('\0') || tag.len() > MAX_FILE_TAG_BYTES {
+        return Err(BusinessError::Validation(format!(
+            "file tag must contain no NUL and be 1..={MAX_FILE_TAG_BYTES} bytes"
         )));
     }
     Ok(())
@@ -2375,6 +2547,70 @@ mod tests {
             vec![r"D:\a.txt".to_owned(), r"D:\b.txt".to_owned()]
         );
         assert!(store.noted_paths_limited(1).is_err());
+    }
+
+    #[test]
+    fn file_favorite_upsert_is_idempotent_and_toggles_off() {
+        let store = BusinessStore::in_memory().unwrap();
+        assert!(!store.file_favorite(r"D:\a.txt").unwrap());
+        assert!(store.set_file_favorite(r"D:\a.txt", true).unwrap());
+        let first = store
+            .conn
+            .query_row(
+                "SELECT created_at_ms FROM file_favorites WHERE path = ?1",
+                [r"D:\a.txt"],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        assert!(store.set_file_favorite(r"D:\a.txt", true).unwrap());
+        let unchanged = store
+            .conn
+            .query_row(
+                "SELECT created_at_ms FROM file_favorites WHERE path = ?1",
+                [r"D:\a.txt"],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        assert_eq!(unchanged, first);
+        assert!(store.favorite_paths_limited(1).unwrap() == [r"D:\a.txt".to_owned()]);
+        assert!(!store.set_file_favorite(r"D:\a.txt", false).unwrap());
+        assert!(!store.file_favorite(r"D:\a.txt").unwrap());
+        assert!(store.favorite_paths_limited(1).unwrap().is_empty());
+    }
+
+    #[test]
+    fn file_metadata_validation_rejects_empty_nul_and_oversized_values() {
+        let store = BusinessStore::in_memory().unwrap();
+        assert!(store.set_file_favorite("", true).is_err());
+        assert!(store.set_file_favorite("D\0x", true).is_err());
+        assert!(
+            store
+                .set_file_favorite("p".repeat(MAX_FILE_METADATA_PATH_BYTES + 1).as_str(), true)
+                .is_err()
+        );
+        assert!(store.add_file_tag(r"D:\a.txt", "").is_err());
+        assert!(store.add_file_tag(r"D:\a.txt", "x\0y").is_err());
+        assert!(
+            store
+                .add_file_tag(r"D:\a.txt", "x".repeat(MAX_FILE_TAG_BYTES + 1).as_str())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn file_tags_round_trip_deterministically_and_are_idempotent() {
+        let store = BusinessStore::in_memory().unwrap();
+        assert!(store.file_tags(r"D:\a.txt").unwrap().is_empty());
+        assert!(store.add_file_tag(r"D:\a.txt", "汽车").unwrap());
+        assert!(!store.add_file_tag(r"D:\a.txt", "汽车").unwrap());
+        assert!(store.add_file_tag(r"D:\a.txt", "AI").unwrap());
+        assert_eq!(
+            store.file_tags(r"D:\a.txt").unwrap(),
+            ["AI".to_owned(), "汽车".to_owned()]
+        );
+        assert!(store.remove_file_tag(r"D:\a.txt", "AI").unwrap());
+        assert!(!store.remove_file_tag(r"D:\a.txt", "AI").unwrap());
+        assert_eq!(store.file_tags(r"D:\a.txt").unwrap(), ["汽车".to_owned()]);
     }
 
     #[test]

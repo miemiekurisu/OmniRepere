@@ -127,6 +127,20 @@ pub const MSG_SEARCH_FILTERED_EXPR: u16 = 87;
 /// Same-time file neighbours around one indexed object; replies use
 /// MSG_SIMILAR_LIST because the row shape and GUI consumption are identical.
 pub const MSG_TIME_NEIGHBORS: u16 = 88;
+/// doc §25.1: set or clear a one-per-file favorite; answers [`Response::Ack`].
+pub const MSG_PUT_FILE_FAVORITE: u16 = 89;
+/// doc §25.1: read whether a path is favorite.
+pub const MSG_GET_FILE_FAVORITE: u16 = 90;
+/// Reply carrying favorite state for [`Request::GetFileFavorite`].
+pub const MSG_FILE_FAVORITE_REPLY: u16 = 91;
+/// doc §68: add one searchable tag to a path; answers [`Response::Ack`].
+pub const MSG_PUT_FILE_TAG: u16 = 92;
+/// doc §68: remove one tag from a path; answers [`Response::Ack`].
+pub const MSG_DELETE_FILE_TAG: u16 = 93;
+/// doc §68: read the deterministic tag list attached to a path.
+pub const MSG_GET_FILE_TAGS: u16 = 94;
+/// Reply carrying the tag list for [`Request::GetFileTags`].
+pub const MSG_FILE_TAGS_REPLY: u16 = 95;
 
 /// Hard cursor ceiling for paged search (§7A.2 bounded queries): deeper
 /// offset pages must be narrowed by filters, not walked blindly.
@@ -677,6 +691,31 @@ pub enum Request {
     DeleteFileNote {
         path: String,
     },
+    /// doc §25.1: set/clear the one-per-file favorite binding. Answers
+    /// [`Response::Ack`].
+    PutFileFavorite {
+        path: String,
+        favorite: bool,
+    },
+    /// doc §25.1: whether `path` is favorite. Answers
+    /// [`Response::FileFavorite`].
+    GetFileFavorite {
+        path: String,
+    },
+    /// doc §68: add one bounded user tag. Answers [`Response::Ack`].
+    PutFileTag {
+        path: String,
+        tag: String,
+    },
+    /// doc §68: remove one exact tag. Answers [`Response::Ack`].
+    DeleteFileTag {
+        path: String,
+        tag: String,
+    },
+    /// doc §68: all tags for one path. Answers [`Response::FileTags`].
+    GetFileTags {
+        path: String,
+    },
     /// doc §25.2: all collections with member counts. Answers
     /// [`Response::CollectionList`].
     ListCollections,
@@ -961,6 +1000,14 @@ pub struct FileNoteView {
     pub updated_at_ms: i64,
 }
 
+/// Bounded tag set attached to one file path. The daemon returns tags in
+/// deterministic lexicographic order so the native GUI cannot flicker.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileTagView {
+    pub path: String,
+    pub tags: Vec<String>,
+}
+
 /// One schedule row as returned over the wire. The list response is
 /// engine-bounded, so a stale/hostile daemon cannot make the GUI allocate
 /// an unbounded history.
@@ -1065,6 +1112,14 @@ pub enum Response {
     /// has no note yet.
     FileNote {
         note: Option<FileNoteView>,
+    },
+    /// Favorite state for [`Request::GetFileFavorite`].
+    FileFavorite {
+        favorite: bool,
+    },
+    /// Tags for [`Request::GetFileTags`].
+    FileTags {
+        tags: FileTagView,
     },
     /// doc §25.2: all collections (or the subset referencing one file).
     CollectionList {
@@ -1199,11 +1254,14 @@ pub enum RequestValidationError {
     InvalidPathPrefixFilter,
     TooManyExcludeRules(usize),
     InvalidExcludeRule,
+    TagTooLarge(usize),
 }
 
 /// Kind strings are fixed vocabulary; the bound only rejects absurd input
 /// before the membership check reports the real problem.
 pub const MAX_FILTER_KIND_LEN: usize = 32;
+/// Tags are deliberately smaller than notes: they are facets, not descriptions.
+pub const MAX_FILE_TAG_LEN: usize = 128;
 
 impl Request {
     /// Bounded-resource validation every gateway must enforce.
@@ -1270,6 +1328,20 @@ impl Request {
                 Ok(())
             }
             Request::GetFileNote { path } | Request::DeleteFileNote { path } => validate_path(path),
+            Request::PutFileFavorite { path, .. } | Request::GetFileFavorite { path } => {
+                validate_path(path)
+            }
+            Request::PutFileTag { path, tag } | Request::DeleteFileTag { path, tag } => {
+                validate_path(path)?;
+                if tag.is_empty() {
+                    return Err(EmptyTitle);
+                }
+                if tag.len() > MAX_FILE_TAG_LEN {
+                    return Err(TagTooLarge(tag.len()));
+                }
+                Ok(())
+            }
+            Request::GetFileTags { path } => validate_path(path),
             Request::ListCollections => Ok(()),
             Request::GetFileCollections { path } => validate_path(path),
             Request::AddFileToCollection {
@@ -1748,6 +1820,11 @@ pub fn message_type_of_request(request: &Request) -> u16 {
         Request::PutFileNote { .. } => MSG_PUT_FILE_NOTE,
         Request::GetFileNote { .. } => MSG_GET_FILE_NOTE,
         Request::DeleteFileNote { .. } => MSG_DELETE_FILE_NOTE,
+        Request::PutFileFavorite { .. } => MSG_PUT_FILE_FAVORITE,
+        Request::GetFileFavorite { .. } => MSG_GET_FILE_FAVORITE,
+        Request::PutFileTag { .. } => MSG_PUT_FILE_TAG,
+        Request::DeleteFileTag { .. } => MSG_DELETE_FILE_TAG,
+        Request::GetFileTags { .. } => MSG_GET_FILE_TAGS,
         Request::ListCollections => MSG_LIST_COLLECTIONS,
         Request::GetFileCollections { .. } => MSG_GET_FILE_COLLECTIONS,
         Request::AddFileToCollection { .. } => MSG_ADD_FILE_TO_COLLECTION,
@@ -1810,6 +1887,8 @@ pub fn message_type_of_response(response: &Response) -> u16 {
         Response::ScanDone { .. } => MSG_SCAN_REPLY,
         Response::NoteStored { .. } => MSG_NOTE_REPLY,
         Response::FileNote { .. } => MSG_FILE_NOTE_REPLY,
+        Response::FileFavorite { .. } => MSG_FILE_FAVORITE_REPLY,
+        Response::FileTags { .. } => MSG_FILE_TAGS_REPLY,
         Response::CollectionList { .. } => MSG_COLLECTION_LIST,
         Response::FileCollections { .. } => MSG_FILE_COLLECTIONS_LIST,
         Response::CollectionStored { .. } => MSG_COLLECTION_STORED,
@@ -1849,6 +1928,11 @@ pub fn expected_response_type(request: &Request) -> u16 {
         Request::PutFileNote { .. } => MSG_NOTE_REPLY,
         Request::GetFileNote { .. } => MSG_FILE_NOTE_REPLY,
         Request::DeleteFileNote { .. } => MSG_ACK,
+        Request::PutFileFavorite { .. } => MSG_ACK,
+        Request::GetFileFavorite { .. } => MSG_FILE_FAVORITE_REPLY,
+        Request::PutFileTag { .. } => MSG_ACK,
+        Request::DeleteFileTag { .. } => MSG_ACK,
+        Request::GetFileTags { .. } => MSG_FILE_TAGS_REPLY,
         Request::ListCollections => MSG_COLLECTION_LIST,
         Request::GetFileCollections { .. } => MSG_FILE_COLLECTIONS_LIST,
         Request::AddFileToCollection { .. } => MSG_ACK,
@@ -2783,6 +2867,129 @@ mod tests {
             }),
             MSG_GET_FILE_NOTE
         );
+    }
+
+    #[test]
+    fn file_favorite_and_tag_wire_and_validation() {
+        assert!(
+            Request::PutFileFavorite {
+                path: r"D:\x".into(),
+                favorite: true
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(matches!(
+            Request::GetFileFavorite {
+                path: String::new()
+            }
+            .validate(),
+            Err(RequestValidationError::EmptyPath)
+        ));
+        let long_path = "p".repeat(MAX_PATH_LEN + 1);
+        assert!(matches!(
+            Request::GetFileFavorite { path: long_path }.validate(),
+            Err(RequestValidationError::PathTooLong(_))
+        ));
+
+        assert!(
+            Request::PutFileTag {
+                path: r"D:\x".into(),
+                tag: "汽车".into()
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(matches!(
+            Request::PutFileTag {
+                path: r"D:\x".into(),
+                tag: String::new()
+            }
+            .validate(),
+            Err(RequestValidationError::EmptyTitle)
+        ));
+        assert!(matches!(
+            Request::DeleteFileTag {
+                path: r"D:\x".into(),
+                tag: "x".repeat(MAX_FILE_TAG_LEN + 1)
+            }
+            .validate(),
+            Err(RequestValidationError::TagTooLarge(too_large)) if too_large == MAX_FILE_TAG_LEN + 1
+        ));
+        assert!(
+            Request::PutFileTag {
+                path: r"D:\x".into(),
+                tag: "x".repeat(MAX_FILE_TAG_LEN)
+            }
+            .validate()
+            .is_ok()
+        );
+
+        for (request, request_type, response_type) in [
+            (
+                Request::PutFileFavorite {
+                    path: r"D:\x".into(),
+                    favorite: false,
+                },
+                MSG_PUT_FILE_FAVORITE,
+                MSG_ACK,
+            ),
+            (
+                Request::GetFileFavorite {
+                    path: r"D:\x".into(),
+                },
+                MSG_GET_FILE_FAVORITE,
+                MSG_FILE_FAVORITE_REPLY,
+            ),
+            (
+                Request::PutFileTag {
+                    path: r"D:\x".into(),
+                    tag: "汽车".into(),
+                },
+                MSG_PUT_FILE_TAG,
+                MSG_ACK,
+            ),
+            (
+                Request::DeleteFileTag {
+                    path: r"D:\x".into(),
+                    tag: "汽车".into(),
+                },
+                MSG_DELETE_FILE_TAG,
+                MSG_ACK,
+            ),
+            (
+                Request::GetFileTags {
+                    path: r"D:\x".into(),
+                },
+                MSG_GET_FILE_TAGS,
+                MSG_FILE_TAGS_REPLY,
+            ),
+        ] {
+            let bytes = postcard::to_allocvec(&request).unwrap();
+            assert_eq!(postcard::from_bytes::<Request>(&bytes).unwrap(), request);
+            assert_eq!(message_type_of_request(&request), request_type);
+            assert_eq!(expected_response_type(&request), response_type);
+        }
+
+        for (response, response_type) in [
+            (
+                Response::FileFavorite { favorite: true },
+                MSG_FILE_FAVORITE_REPLY,
+            ),
+            (
+                Response::FileTags {
+                    tags: FileTagView {
+                        path: r"D:\x".into(),
+                        tags: vec!["AI".into(), "汽车".into()],
+                    },
+                },
+                MSG_FILE_TAGS_REPLY,
+            ),
+        ] {
+            let bytes = postcard::to_allocvec(&response).unwrap();
+            assert_eq!(postcard::from_bytes::<Response>(&bytes).unwrap(), response);
+            assert_eq!(message_type_of_response(&response), response_type);
+        }
     }
 
     #[test]

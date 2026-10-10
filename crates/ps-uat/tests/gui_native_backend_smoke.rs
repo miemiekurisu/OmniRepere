@@ -14,6 +14,7 @@ const APP_SMOKE_SEARCH: u32 = 0x8000 + 36;
 const APP_SMOKE_QUIT: u32 = 0x8000 + 37;
 const APP_SMOKE_SHELL: u32 = 0x8000 + 38;
 const APP_SMOKE_BUFFER: u32 = 0x8000 + 44;
+const APP_SMOKE_INSPECTOR: u32 = 0x8000 + 48;
 const MAIN_TITLE: &str = "OmniRepere Quick Search";
 const FILE_NAME: &str = "native_real_smoke_7f31c9.txt";
 const GUI_WAIT_BUDGET: Duration = Duration::from_secs(15);
@@ -187,6 +188,31 @@ fn native_process_search_reaches_real_daemon_pair() {
             .and_then(serde_json::Value::as_bool)
             == Some(true)
     });
+    let startup = wait_status(&status_path, GUI_WAIT_BUDGET, |value| {
+        value.get("startup_window_diagnostics").is_some()
+    });
+    let startup = startup
+        .get("startup_window_diagnostics")
+        .expect("startup window diagnostics");
+    let monitor = startup.get("monitor_rect").expect("startup monitor rect");
+    let window = startup.get("window_rect").expect("startup window rect");
+    let monitor_center_x = (monitor["left"].as_i64().unwrap_or_default()
+        + monitor["right"].as_i64().unwrap_or_default())
+        / 2;
+    let monitor_center_y = (monitor["top"].as_i64().unwrap_or_default()
+        + monitor["bottom"].as_i64().unwrap_or_default())
+        / 2;
+    let window_center_x = (window["left"].as_i64().unwrap_or_default()
+        + window["right"].as_i64().unwrap_or_default())
+        / 2;
+    let window_center_y = (window["top"].as_i64().unwrap_or_default()
+        + window["bottom"].as_i64().unwrap_or_default())
+        / 2;
+    assert_eq!(
+        (window_center_x, window_center_y),
+        (monitor_center_x, monitor_center_y),
+        "Quick Search is not centered on the cursor monitor: startup={startup}"
+    );
     let hwnd = find_window(MAIN_TITLE);
     assert!(!hwnd.is_null(), "Quick Search window was not found");
     assert_ne!(
@@ -213,6 +239,118 @@ fn native_process_search_reaches_real_daemon_pair() {
         "real backend search returned no result; value={value}"
     );
     assert_eq!(hit_name, FILE_NAME, "unexpected first backend hit");
+    assert_ne!(
+        unsafe { PostMessageW(hwnd, APP_SMOKE_INSPECTOR, 0, 0) },
+        0,
+        "could not post inspector smoke message"
+    );
+    wait_status(&status_path, SEARCH_WAIT_BUDGET, |value| {
+        value
+            .get("inspector_metadata_loaded")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    });
+    assert_ne!(
+        unsafe { PostMessageW(hwnd, APP_SMOKE_INSPECTOR, 1, 0) },
+        0,
+        "could not post favorite smoke message"
+    );
+    let value = wait_status(&status_path, SEARCH_WAIT_BUDGET, |value| {
+        value
+            .get("inspector_favorite_updated")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+            && value
+                .get("inspector_metadata_favorite")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            && value
+                .get("full_search_hit_path")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|path| !path.is_empty())
+    });
+    let hit_path = value
+        .get("full_search_hit_path")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    assert!(!hit_path.is_empty(), "GUI did not report the real hit path");
+    match ps_uat::request(&daemons.query_endpoint, Duration::from_secs(10), || {
+        Request::GetFileFavorite {
+            path: hit_path.to_owned(),
+        }
+    })
+    .expect("get real favorite state")
+    {
+        Response::FileFavorite { favorite } => assert!(favorite),
+        other => panic!("unexpected favorite response: {other:?}"),
+    }
+    assert_ne!(
+        unsafe { PostMessageW(hwnd, APP_SMOKE_INSPECTOR, 2, 0) },
+        0,
+        "could not post tag-add smoke message"
+    );
+    wait_status(&status_path, SEARCH_WAIT_BUDGET, |value| {
+        value
+            .get("inspector_tag_added")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+            && value
+                .get("inspector_metadata_tag_count")
+                .and_then(serde_json::Value::as_u64)
+                == Some(1)
+    });
+    match ps_uat::request(&daemons.query_endpoint, Duration::from_secs(10), || {
+        Request::GetFileTags {
+            path: hit_path.to_owned(),
+        }
+    })
+    .expect("get real tags")
+    {
+        Response::FileTags { tags } => {
+            assert_eq!(tags.tags, ["smoke-tag-7f31c9".to_owned()]);
+        }
+        other => panic!("unexpected tags response: {other:?}"),
+    }
+    assert_ne!(
+        unsafe { PostMessageW(hwnd, APP_SMOKE_INSPECTOR, 3, 0) },
+        0,
+        "could not post tag-remove smoke message"
+    );
+    wait_status(&status_path, SEARCH_WAIT_BUDGET, |value| {
+        value
+            .get("inspector_tag_removed")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+            && value
+                .get("inspector_metadata_tag_count")
+                .and_then(serde_json::Value::as_u64)
+                == Some(0)
+    });
+    assert_ne!(
+        unsafe { PostMessageW(hwnd, APP_SMOKE_INSPECTOR, 4, 0) },
+        0,
+        "could not post favorite-restore smoke message"
+    );
+    wait_status(&status_path, SEARCH_WAIT_BUDGET, |value| {
+        value
+            .get("inspector_favorite_updated")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+            && value
+                .get("inspector_metadata_favorite")
+                .and_then(serde_json::Value::as_bool)
+                == Some(false)
+    });
+    match ps_uat::request(&daemons.query_endpoint, Duration::from_secs(10), || {
+        Request::GetFileFavorite {
+            path: hit_path.to_owned(),
+        }
+    })
+    .expect("get final favorite state")
+    {
+        Response::FileFavorite { favorite } => assert!(!favorite),
+        other => panic!("unexpected final favorite response: {other:?}"),
+    }
     assert_ne!(
         unsafe { PostMessageW(hwnd, APP_SMOKE_BUFFER, 0, 0) },
         0,

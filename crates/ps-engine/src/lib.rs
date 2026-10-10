@@ -5222,6 +5222,49 @@ impl Engine {
             .map_err(|e| e.to_string())
     }
 
+    // ---- file favorites and tags (doc §25.1/§68) ----
+
+    /// Sets or clears a path's authoritative favorite binding. Returns
+    /// whether the visible state changed; repeated writes stay idempotent.
+    fn set_file_favorite(&self, path: &str, favorite: bool) -> Result<bool, String> {
+        let _guard = self.business_guard();
+        let store =
+            ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
+        store
+            .set_file_favorite(path, favorite)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Reads whether `path` is favorite; absence is a normal `false`.
+    fn file_favorite(&self, path: &str) -> Result<bool, String> {
+        let store =
+            ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
+        store.file_favorite(path).map_err(|e| e.to_string())
+    }
+
+    /// Adds one tag to one path. Returns whether a new tag was stored.
+    fn add_file_tag(&self, path: &str, tag: &str) -> Result<bool, String> {
+        let _guard = self.business_guard();
+        let store =
+            ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
+        store.add_file_tag(path, tag).map_err(|e| e.to_string())
+    }
+
+    /// Removes one exact tag. Returns whether it was present.
+    fn remove_file_tag(&self, path: &str, tag: &str) -> Result<bool, String> {
+        let _guard = self.business_guard();
+        let store =
+            ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
+        store.remove_file_tag(path, tag).map_err(|e| e.to_string())
+    }
+
+    /// Returns the deterministic tag list attached to `path`.
+    fn file_tags(&self, path: &str) -> Result<Vec<String>, String> {
+        let store =
+            ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
+        store.file_tags(path).map_err(|e| e.to_string())
+    }
+
     /// The member file paths inside one collection, insertion order
     /// (doc §25.2 collection window member list).
     fn list_collection_files(&self, collection_id: i64) -> Result<Vec<String>, String> {
@@ -6959,6 +7002,45 @@ impl Engine {
                 },
                 Ok(false) => Response::Error {
                     message: format!("no note attached to {path}"),
+                },
+                Err(e) => Response::Error { message: e },
+            },
+            Request::PutFileFavorite { path, favorite } => {
+                match self.set_file_favorite(&path, favorite) {
+                    Ok(true) => Response::Ack {
+                        message: format!("{path} favorite state updated"),
+                    },
+                    Ok(false) => Response::Ack {
+                        message: format!("{path} favorite state unchanged"),
+                    },
+                    Err(e) => Response::Error { message: e },
+                }
+            }
+            Request::GetFileFavorite { path } => match self.file_favorite(&path) {
+                Ok(favorite) => Response::FileFavorite { favorite },
+                Err(e) => Response::Error { message: e },
+            },
+            Request::PutFileTag { path, tag } => match self.add_file_tag(&path, &tag) {
+                Ok(true) => Response::Ack {
+                    message: format!("tag {tag} added to {path}"),
+                },
+                Ok(false) => Response::Ack {
+                    message: format!("tag {tag} already attached to {path}"),
+                },
+                Err(e) => Response::Error { message: e },
+            },
+            Request::DeleteFileTag { path, tag } => match self.remove_file_tag(&path, &tag) {
+                Ok(true) => Response::Ack {
+                    message: format!("tag {tag} removed from {path}"),
+                },
+                Ok(false) => Response::Ack {
+                    message: format!("tag {tag} was not attached to {path}"),
+                },
+                Err(e) => Response::Error { message: e },
+            },
+            Request::GetFileTags { path } => match self.file_tags(&path) {
+                Ok(tags) => Response::FileTags {
+                    tags: ps_ipc::FileTagView { path, tags },
                 },
                 Err(e) => Response::Error { message: e },
             },
@@ -9196,6 +9278,78 @@ mod tests {
             Response::Error { message } => assert!(message.contains("no note")),
             other => panic!("delete of absent note must Error: {other:?}"),
         }
+    }
+
+    #[test]
+    fn file_favorite_and_tag_ipc_flow_is_bounded_and_persistent() {
+        let dir = tmp_dir("ps-engine", "favorite-tag-ipc");
+        let path = r"E:\docs\电影清单.mkv";
+        let engine = Engine::open(&dir).unwrap();
+
+        let response = engine.handle(Request::GetFileFavorite { path: path.into() });
+        assert!(matches!(
+            response,
+            Response::FileFavorite { favorite: false }
+        ));
+
+        for favorite in [true, true] {
+            let response = engine.handle(Request::PutFileFavorite {
+                path: path.into(),
+                favorite,
+            });
+            assert!(matches!(response, Response::Ack { .. }));
+        }
+        let response = engine.handle(Request::GetFileFavorite { path: path.into() });
+        assert!(matches!(
+            response,
+            Response::FileFavorite { favorite: true }
+        ));
+
+        for tag in ["汽车", "汽车", "AI"] {
+            let response = engine.handle(Request::PutFileTag {
+                path: path.into(),
+                tag: tag.into(),
+            });
+            assert!(matches!(response, Response::Ack { .. }));
+        }
+        let response = engine.handle(Request::GetFileTags { path: path.into() });
+        let Response::FileTags { tags } = response else {
+            panic!("tags query must answer FileTags");
+        };
+        assert_eq!(tags.path, path);
+        assert_eq!(tags.tags, ["AI".to_owned(), "汽车".to_owned()]);
+
+        for invalid_tag in ["", "x\0y"] {
+            let response = engine.handle(Request::PutFileTag {
+                path: path.into(),
+                tag: invalid_tag.into(),
+            });
+            assert!(matches!(response, Response::Error { .. }));
+        }
+
+        let response = engine.handle(Request::DeleteFileTag {
+            path: path.into(),
+            tag: "AI".into(),
+        });
+        assert!(matches!(response, Response::Ack { .. }));
+        let response = engine.handle(Request::GetFileTags { path: path.into() });
+        let Response::FileTags { tags } = response else {
+            panic!("tags query must answer FileTags");
+        };
+        assert_eq!(tags.tags, ["汽车".to_owned()]);
+
+        drop(engine);
+        let engine = Engine::open(&dir).unwrap();
+        let response = engine.handle(Request::GetFileFavorite { path: path.into() });
+        assert!(matches!(
+            response,
+            Response::FileFavorite { favorite: true }
+        ));
+        let response = engine.handle(Request::GetFileTags { path: path.into() });
+        let Response::FileTags { tags } = response else {
+            panic!("tags query must answer FileTags");
+        };
+        assert_eq!(tags.tags, ["汽车".to_owned()]);
     }
 
     #[test]

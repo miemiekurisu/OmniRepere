@@ -32,8 +32,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ps_config::Config;
 use ps_ipc::messages::{
-    FileNoteView, GroupSample, MAX_EXTENSION_LEN, MAX_LABEL_LEN, MAX_NOTE_BODY, MAX_PATH_LEN,
-    MAX_QUERY_LEN, MAX_SEARCH_FILTER_EXPR_NODES, MAX_SEARCH_FILTERS, ScheduleEntryView,
+    FileNoteView, GroupSample, MAX_EXTENSION_LEN, MAX_FILE_TAG_LEN, MAX_LABEL_LEN, MAX_NOTE_BODY,
+    MAX_PATH_LEN, MAX_QUERY_LEN, MAX_SEARCH_FILTER_EXPR_NODES, MAX_SEARCH_FILTERS,
+    ScheduleEntryView,
 };
 use ps_ipc::{
     CollectionView, IndexAction, IndexMode, IndexStatus, MatchEvidence, ModelLaneStatus,
@@ -211,6 +212,11 @@ const INSPECTOR_NOTE_BODY_ID: isize = 515;
 const INSPECTOR_NOTE_SAVE_ID: isize = 516;
 const INSPECTOR_NOTE_DELETE_ID: isize = 517;
 const INSPECTOR_NOTE_STATUS_ID: isize = 518;
+const INSPECTOR_FAVORITE_ID: isize = 519;
+const INSPECTOR_TAG_EDIT_ID: isize = 520;
+const INSPECTOR_TAG_ADD_ID: isize = 521;
+const INSPECTOR_TAG_REMOVE_ID: isize = 522;
+const INSPECTOR_TAG_LIST_ID: isize = 523;
 const QUICKLOOK_TITLE_ID: isize = 620;
 const QUICKLOOK_IMAGE_ID: isize = 621;
 const QUICKLOOK_PREVIEW_ID: isize = 622;
@@ -354,6 +360,7 @@ const APP_SMOKE_AUX_OPEN: u32 = Win::WM_APP + 39;
 const APP_SMOKE_HOTKEY: u32 = Win::WM_APP + 40;
 const APP_SMOKE_AUX_CLICK: u32 = Win::WM_APP + 41;
 const APP_SMOKE_BUFFER: u32 = Win::WM_APP + 44;
+const APP_SMOKE_INSPECTOR: u32 = Win::WM_APP + 48;
 const APP_QUERY_HISTORY_APPLIED: u32 = Win::WM_APP + 45;
 const APP_QUERY_HISTORY_CLEARED: u32 = Win::WM_APP + 46;
 const SMOKE_BACKEND_QUERY: &str = "7f31c9";
@@ -1277,6 +1284,29 @@ enum WorkerJob {
         collection_id: i64,
         paths: Vec<String>,
     },
+    InspectorMetadataGet {
+        object_id: u64,
+        path: String,
+        request_id: u64,
+    },
+    InspectorFavoritePut {
+        object_id: u64,
+        path: String,
+        favorite: bool,
+        request_id: u64,
+    },
+    InspectorTagPut {
+        object_id: u64,
+        path: String,
+        tag: String,
+        request_id: u64,
+    },
+    InspectorTagDelete {
+        object_id: u64,
+        path: String,
+        tag: String,
+        request_id: u64,
+    },
     Exit,
 }
 
@@ -2131,6 +2161,29 @@ struct InspectorNoteOutcome {
     result: Result<Option<FileNoteView>, String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct InspectorMetadata {
+    favorite: bool,
+    tags: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InspectorMetadataOperation {
+    Load,
+    Favorite,
+    TagAdd,
+    TagRemove,
+}
+
+#[derive(Debug)]
+struct InspectorMetadataOutcome {
+    operation: InspectorMetadataOperation,
+    request_id: u64,
+    object_id: u64,
+    path: String,
+    result: Result<InspectorMetadata, String>,
+}
+
 #[derive(Debug)]
 enum UiEvent {
     Search(SearchOutcome),
@@ -2145,6 +2198,7 @@ enum UiEvent {
     FullSearchBufferAdd(Box<Result<String, String>>),
     QuickLookNote(Box<QuickLookNote>),
     InspectorNote(Box<InspectorNoteOutcome>),
+    InspectorMetadata(Box<InspectorMetadataOutcome>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2533,6 +2587,11 @@ struct InspectorState {
     note_save: HWND,
     note_delete: HWND,
     note_status_label: HWND,
+    favorite_button: HWND,
+    tag_edit: HWND,
+    tag_add: HWND,
+    tag_remove: HWND,
+    tag_list: HWND,
     font: HFONT,
     title_font: HFONT,
     background: HBRUSH,
@@ -2547,6 +2606,10 @@ struct InspectorState {
     note_request: Option<InspectorPreviewRequest>,
     note: Option<FileNoteView>,
     note_status: String,
+    metadata_request: Option<InspectorPreviewRequest>,
+    metadata_request_id: u64,
+    metadata_mutation_in_flight: bool,
+    metadata: InspectorMetadata,
     tx: SyncSender<WorkerJob>,
 }
 
@@ -2908,6 +2971,7 @@ struct WelcomeState {
 }
 thread_local! { static EDIT_PROC: Cell<isize> = const { Cell::new(0) }; }
 static SHELL_TX: OnceLock<SyncSender<WorkerJob>> = OnceLock::new();
+static SMOKE_JSON_LOCK: Mutex<()> = Mutex::new(());
 thread_local! {
     static FULL_SEARCH_CLASS_REGISTERED: Cell<bool> = const { Cell::new(false) };
     static FULL_SEARCH_EDIT_PROC: Cell<isize> = const { Cell::new(0) };
@@ -3047,6 +3111,9 @@ fn smoke_write<const STATUS_COUNT: usize>(
     phase: u64,
     statuses: [(&str, bool); STATUS_COUNT],
 ) {
+    let Ok(_guard) = SMOKE_JSON_LOCK.lock() else {
+        return;
+    };
     let initial = serde_json::json!({
         "phase": 0_u64,
         "startup": false,
@@ -3090,6 +3157,9 @@ fn smoke_write<const STATUS_COUNT: usize>(
 }
 
 fn smoke_merge(path: &Path, key: &str, value: serde_json::Value) {
+    let Ok(_guard) = SMOKE_JSON_LOCK.lock() else {
+        return;
+    };
     let initial = serde_json::json!({});
     let mut value_doc = match std::fs::read_to_string(path) {
         Ok(raw) => serde_json::from_str::<serde_json::Value>(&raw).unwrap_or(initial.clone()),
@@ -5481,6 +5551,21 @@ fn inspector_note_is_current(
         && !path.is_empty()
 }
 
+fn inspector_metadata_request_is_current(
+    request_id: u64,
+    object_id: u64,
+    path: &str,
+    current_request_id: u64,
+    current_object_id: u64,
+    current_path: &str,
+) -> bool {
+    request_id == current_request_id
+        && object_id == current_object_id
+        && object_id != 0
+        && path == current_path
+        && !path.is_empty()
+}
+
 fn inspector_note_input_error(title: &str, body: &str) -> Option<String> {
     if title.len() > MAX_LABEL_LEN {
         return Some(format!("备注标题最多 {MAX_LABEL_LEN} 字节"));
@@ -5489,6 +5574,47 @@ fn inspector_note_input_error(title: &str, body: &str) -> Option<String> {
         return Some(format!("备注内容最多 {MAX_NOTE_BODY} 字节"));
     }
     None
+}
+
+fn inspector_tag_input_error(tag: &str) -> Option<String> {
+    if tag.is_empty() {
+        return Some("标签不能为空".to_owned());
+    }
+    if tag.len() > MAX_FILE_TAG_LEN {
+        return Some(format!("标签最多 {MAX_FILE_TAG_LEN} 字节"));
+    }
+    None
+}
+
+unsafe fn request_inspector_metadata_from_state(state_ptr: *mut InspectorState) {
+    let state = unsafe { &mut *state_ptr };
+    let Some(hit) = state.hit.clone() else {
+        return;
+    };
+    let Some(request) = inspector_note_request(
+        state.generation,
+        hit.object_id,
+        &hit.path,
+        state.metadata_request.as_ref(),
+    ) else {
+        return;
+    };
+    if state.metadata_mutation_in_flight {
+        return;
+    }
+    let request_id = state.metadata_request_id.wrapping_add(1);
+    if state
+        .tx
+        .try_send(WorkerJob::InspectorMetadataGet {
+            object_id: request.object_id,
+            path: request.path.clone(),
+            request_id,
+        })
+        .is_ok()
+    {
+        state.metadata_request = Some(request);
+        state.metadata_request_id = request_id;
+    }
 }
 
 unsafe fn request_inspector_note_from_state(state_ptr: *mut InspectorState) {
@@ -6364,6 +6490,80 @@ unsafe fn create_inspector_window(module: HMODULE, owner: HWND, tx: SyncSender<W
         module,
         std::ptr::null(),
     );
+    let favorite_button = CreateWindowExW(
+        0,
+        wide_utf16("BUTTON").as_ptr(),
+        wide_utf16("收藏").as_ptr(),
+        button_style,
+        scaled(16, dpi),
+        scaled(INSPECTOR_HEIGHT_DP - 100, dpi),
+        scaled(90, dpi),
+        scaled(30, dpi),
+        hwnd,
+        INSPECTOR_FAVORITE_ID as *mut _,
+        module,
+        std::ptr::null(),
+    );
+    let tag_edit = CreateWindowExW(
+        Win::WS_EX_CLIENTEDGE,
+        wide_utf16("EDIT").as_ptr(),
+        wide_utf16("").as_ptr(),
+        Win::WS_CHILD | Win::WS_TABSTOP | Win::ES_AUTOHSCROLL as u32,
+        scaled(114, dpi),
+        scaled(INSPECTOR_HEIGHT_DP - 100, dpi),
+        scaled(180, dpi),
+        scaled(30, dpi),
+        hwnd,
+        INSPECTOR_TAG_EDIT_ID as *mut _,
+        module,
+        std::ptr::null(),
+    );
+    let tag_add = CreateWindowExW(
+        0,
+        wide_utf16("BUTTON").as_ptr(),
+        wide_utf16("添加").as_ptr(),
+        button_style,
+        scaled(302, dpi),
+        scaled(INSPECTOR_HEIGHT_DP - 100, dpi),
+        scaled(80, dpi),
+        scaled(30, dpi),
+        hwnd,
+        INSPECTOR_TAG_ADD_ID as *mut _,
+        module,
+        std::ptr::null(),
+    );
+    let tag_remove = CreateWindowExW(
+        0,
+        wide_utf16("BUTTON").as_ptr(),
+        wide_utf16("移除").as_ptr(),
+        button_style,
+        scaled(390, dpi),
+        scaled(INSPECTOR_HEIGHT_DP - 100, dpi),
+        scaled(80, dpi),
+        scaled(30, dpi),
+        hwnd,
+        INSPECTOR_TAG_REMOVE_ID as *mut _,
+        module,
+        std::ptr::null(),
+    );
+    let tag_list = CreateWindowExW(
+        Win::WS_EX_CLIENTEDGE,
+        wide_utf16("LISTBOX").as_ptr(),
+        wide_utf16("").as_ptr(),
+        Win::WS_CHILD
+            | Win::WS_TABSTOP
+            | Win::WS_VSCROLL
+            | Win::LBS_NOTIFY as u32
+            | LBS_NOINTEGRALHEIGHT as u32,
+        scaled(16, dpi),
+        scaled(300, dpi),
+        scaled(INSPECTOR_WIDTH_DP - 32, dpi),
+        scaled(INSPECTOR_HEIGHT_DP - 380, dpi),
+        hwnd,
+        INSPECTOR_TAG_LIST_ID as *mut _,
+        module,
+        std::ptr::null(),
+    );
     if title.is_null()
         || tab.is_null()
         || preview.is_null()
@@ -6374,6 +6574,11 @@ unsafe fn create_inspector_window(module: HMODULE, owner: HWND, tx: SyncSender<W
         || note_save.is_null()
         || note_delete.is_null()
         || note_status_label.is_null()
+        || favorite_button.is_null()
+        || tag_edit.is_null()
+        || tag_add.is_null()
+        || tag_remove.is_null()
+        || tag_list.is_null()
     {
         DeleteObject(font);
         DeleteObject(title_font);
@@ -6390,6 +6595,12 @@ unsafe fn create_inspector_window(module: HMODULE, owner: HWND, tx: SyncSender<W
     Win::SendMessageW(note_save, Win::WM_SETFONT, font as WPARAM, 1);
     Win::SendMessageW(note_delete, Win::WM_SETFONT, font as WPARAM, 1);
     Win::SendMessageW(note_status_label, Win::WM_SETFONT, font as WPARAM, 1);
+    Win::SendMessageW(favorite_button, Win::WM_SETFONT, font as WPARAM, 1);
+    Win::SendMessageW(tag_edit, Win::WM_SETFONT, font as WPARAM, 1);
+    Win::SendMessageW(tag_add, Win::WM_SETFONT, font as WPARAM, 1);
+    Win::SendMessageW(tag_remove, Win::WM_SETFONT, font as WPARAM, 1);
+    Win::SendMessageW(tag_list, Win::WM_SETFONT, font as WPARAM, 1);
+    Win::SendMessageW(tag_edit, EM_SETLIMITTEXT, MAX_FILE_TAG_LEN as WPARAM, 0);
     Win::SendMessageW(
         note_title,
         EM_SETLIMITTEXT,
@@ -6417,6 +6628,11 @@ unsafe fn create_inspector_window(module: HMODULE, owner: HWND, tx: SyncSender<W
         note_save,
         note_delete,
         note_status_label,
+        favorite_button,
+        tag_edit,
+        tag_add,
+        tag_remove,
+        tag_list,
         font,
         title_font,
         background: CreateSolidBrush(palette.background),
@@ -6431,6 +6647,10 @@ unsafe fn create_inspector_window(module: HMODULE, owner: HWND, tx: SyncSender<W
         note_request: None,
         note: None,
         note_status: String::new(),
+        metadata_request: None,
+        metadata_request_id: 0,
+        metadata_mutation_in_flight: false,
+        metadata: InspectorMetadata::default(),
         tx,
     });
     let state_ptr = Box::into_raw(state);
@@ -6508,6 +6728,11 @@ unsafe fn refresh_inspector(
         state.note_request = None;
         state.note = None;
         state.note_status.clear();
+        state.metadata_request = None;
+        state.metadata_mutation_in_flight = false;
+        state.metadata = InspectorMetadata::default();
+        Win::SendMessageW(state.tag_list, LB_RESETCONTENT, 0, 0);
+        Win::SetWindowTextW(state.tag_edit, wide_utf16("").as_ptr());
         Win::SetWindowTextW(state.note_title, wide_utf16("").as_ptr());
         Win::SetWindowTextW(state.note_body, wide_utf16("").as_ptr());
     }
@@ -6635,13 +6860,33 @@ unsafe fn show_inspector_tab(state_ptr: *mut InspectorState, tab: InspectorTab) 
         state.note_status_label,
         if notes_tab { SW_SHOW } else { SW_HIDE },
     );
+    ShowWindow(
+        state.favorite_button,
+        if notes_tab { SW_SHOW } else { SW_HIDE },
+    );
+    ShowWindow(state.tag_edit, if notes_tab { SW_SHOW } else { SW_HIDE });
+    ShowWindow(state.tag_add, if notes_tab { SW_SHOW } else { SW_HIDE });
+    ShowWindow(state.tag_remove, if notes_tab { SW_SHOW } else { SW_HIDE });
+    ShowWindow(state.tag_list, if notes_tab { SW_SHOW } else { SW_HIDE });
     if notes_tab {
+        let favorite_text = if state.metadata.favorite {
+            "取消收藏"
+        } else {
+            "收藏"
+        };
+        Win::SetWindowTextW(state.favorite_button, wide_utf16(favorite_text).as_ptr());
+        Win::SendMessageW(state.tag_list, LB_RESETCONTENT, 0, 0);
+        for tag in &state.metadata.tags {
+            let text = wide_utf16(tag);
+            Win::SendMessageW(state.tag_list, LB_ADDSTRING, 0, text.as_ptr() as LPARAM);
+        }
         if let Some(note) = state.note.as_ref() {
             let title = wide_utf16(&note.title);
             let body = wide_utf16(&note.body);
             Win::SetWindowTextW(state.note_title, title.as_ptr());
             Win::SetWindowTextW(state.note_body, body.as_ptr());
         }
+        request_inspector_metadata_from_state(state_ptr);
         unsafe { request_inspector_note_from_state(state_ptr) };
     }
 }
@@ -7728,7 +7973,10 @@ unsafe fn layout_inspector(state_ptr: *mut InspectorState) {
     );
     let button_height = scaled(30, dpi);
     let button_top = (client.bottom - margin - button_height).max(content_top);
-    let note_body_height = (button_top - scaled(134, dpi) - scaled(8, dpi)).max(scaled(80, dpi));
+    let metadata_top = (button_top - scaled(38, dpi)).max(content_top);
+    let tag_list_height = (metadata_top - scaled(308, dpi)).max(scaled(80, dpi));
+    let note_body_height =
+        (scaled(300, dpi) - scaled(134, dpi) - scaled(8, dpi)).max(scaled(80, dpi));
     SetWindowPos(
         state.note_title,
         std::ptr::null_mut(),
@@ -7774,6 +8022,51 @@ unsafe fn layout_inspector(state_ptr: *mut InspectorState) {
         button_height,
         SWP_NOZORDER | SWP_NOACTIVATE,
     );
+    SetWindowPos(
+        state.tag_list,
+        std::ptr::null_mut(),
+        margin,
+        scaled(300, dpi),
+        client.right - margin * 2,
+        tag_list_height,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    SetWindowPos(
+        state.favorite_button,
+        std::ptr::null_mut(),
+        margin,
+        metadata_top,
+        scaled(90, dpi),
+        button_height,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    SetWindowPos(
+        state.tag_edit,
+        std::ptr::null_mut(),
+        margin + scaled(98, dpi),
+        metadata_top,
+        scaled(180, dpi),
+        button_height,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    SetWindowPos(
+        state.tag_add,
+        std::ptr::null_mut(),
+        margin + scaled(286, dpi),
+        metadata_top,
+        scaled(80, dpi),
+        button_height,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    SetWindowPos(
+        state.tag_remove,
+        std::ptr::null_mut(),
+        margin + scaled(374, dpi),
+        metadata_top,
+        scaled(80, dpi),
+        button_height,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
 }
 
 unsafe fn set_inspector_note_status(state_ptr: *mut InspectorState, message: &str) {
@@ -7815,6 +8108,130 @@ unsafe fn save_inspector_note_from_state(state_ptr: *mut InspectorState) {
             state_ptr,
             if sent {
                 "保存中…"
+            } else {
+                "请求队列已满"
+            },
+        )
+    };
+}
+
+unsafe fn toggle_inspector_favorite_from_state(state_ptr: *mut InspectorState) {
+    let state = unsafe { &mut *state_ptr };
+    let Some(hit) = state.hit.clone() else {
+        unsafe { set_inspector_note_status(state_ptr, "请先选择搜索结果") };
+        return;
+    };
+    let request = InspectorPreviewRequest {
+        generation: state.generation,
+        object_id: hit.object_id,
+        path: hit.path.clone(),
+    };
+    let favorite = !state.metadata.favorite;
+    let request_id = state.metadata_request_id.wrapping_add(1);
+    let sent = state
+        .tx
+        .try_send(WorkerJob::InspectorFavoritePut {
+            object_id: request.object_id,
+            path: request.path.clone(),
+            favorite,
+            request_id,
+        })
+        .is_ok();
+    if sent {
+        state.metadata_request = Some(request);
+        state.metadata_request_id = request_id;
+        state.metadata_mutation_in_flight = true;
+    }
+    unsafe {
+        set_inspector_note_status(
+            state_ptr,
+            if sent {
+                "收藏状态更新中…"
+            } else {
+                "请求队列已满"
+            },
+        )
+    };
+}
+
+unsafe fn mutate_inspector_tag_from_state(state_ptr: *mut InspectorState, remove: bool) {
+    let state = unsafe { &mut *state_ptr };
+    let Some(hit) = state.hit.clone() else {
+        unsafe { set_inspector_note_status(state_ptr, "请先选择搜索结果") };
+        return;
+    };
+    if remove {
+        let selected = unsafe { Win::SendMessageW(state.tag_list, LB_GETCURSEL, 0, 0) };
+        if selected < 0 {
+            unsafe { set_inspector_note_status(state_ptr, "请先选择要移除的标签") };
+            return;
+        }
+        let Some(tag) = state.metadata.tags.get(selected as usize).cloned() else {
+            unsafe { set_inspector_note_status(state_ptr, "标签选择已失效") };
+            return;
+        };
+        let request = InspectorPreviewRequest {
+            generation: state.generation,
+            object_id: hit.object_id,
+            path: hit.path.clone(),
+        };
+        let request_id = state.metadata_request_id.wrapping_add(1);
+        let sent = state
+            .tx
+            .try_send(WorkerJob::InspectorTagDelete {
+                object_id: request.object_id,
+                path: request.path.clone(),
+                tag,
+                request_id,
+            })
+            .is_ok();
+        if sent {
+            state.metadata_request = Some(request);
+            state.metadata_request_id = request_id;
+            state.metadata_mutation_in_flight = true;
+        }
+        unsafe {
+            set_inspector_note_status(
+                state_ptr,
+                if sent {
+                    "标签移除中…"
+                } else {
+                    "请求队列已满"
+                },
+            )
+        };
+        return;
+    }
+    let tag = unsafe { read_edit_text(state.tag_edit) };
+    if let Some(error) = inspector_tag_input_error(&tag) {
+        unsafe { set_inspector_note_status(state_ptr, &error) };
+        return;
+    }
+    let request = InspectorPreviewRequest {
+        generation: state.generation,
+        object_id: hit.object_id,
+        path: hit.path.clone(),
+    };
+    let request_id = state.metadata_request_id.wrapping_add(1);
+    let sent = state
+        .tx
+        .try_send(WorkerJob::InspectorTagPut {
+            object_id: request.object_id,
+            path: request.path.clone(),
+            tag,
+            request_id,
+        })
+        .is_ok();
+    if sent {
+        state.metadata_request = Some(request);
+        state.metadata_request_id = request_id;
+        state.metadata_mutation_in_flight = true;
+    }
+    unsafe {
+        set_inspector_note_status(
+            state_ptr,
+            if sent {
+                "标签保存中…"
             } else {
                 "请求队列已满"
             },
@@ -7905,6 +8322,11 @@ unsafe extern "system" fn inspector_window_proc(
                 state.note_save,
                 state.note_delete,
                 state.note_status_label,
+                state.favorite_button,
+                state.tag_edit,
+                state.tag_add,
+                state.tag_remove,
+                state.tag_list,
             ] {
                 Win::SendMessageW(control, Win::WM_SETFONT, state.font as WPARAM, 1);
             }
@@ -7940,12 +8362,21 @@ unsafe extern "system" fn inspector_window_proc(
         }
         Win::WM_COMMAND
             if wparam as isize == INSPECTOR_NOTE_SAVE_ID
-                || wparam as isize == INSPECTOR_NOTE_DELETE_ID =>
+                || wparam as isize == INSPECTOR_NOTE_DELETE_ID
+                || wparam as isize == INSPECTOR_FAVORITE_ID
+                || wparam as isize == INSPECTOR_TAG_ADD_ID
+                || wparam as isize == INSPECTOR_TAG_REMOVE_ID =>
         {
-            if wparam as isize == INSPECTOR_NOTE_SAVE_ID {
-                unsafe { save_inspector_note_from_state(state_ptr) };
-            } else {
-                unsafe { delete_inspector_note_from_state(state_ptr) };
+            match wparam as isize {
+                INSPECTOR_NOTE_SAVE_ID => unsafe { save_inspector_note_from_state(state_ptr) },
+                INSPECTOR_FAVORITE_ID => unsafe { toggle_inspector_favorite_from_state(state_ptr) },
+                INSPECTOR_TAG_ADD_ID => unsafe {
+                    mutate_inspector_tag_from_state(state_ptr, false)
+                },
+                INSPECTOR_TAG_REMOVE_ID => unsafe {
+                    mutate_inspector_tag_from_state(state_ptr, true)
+                },
+                _ => unsafe { delete_inspector_note_from_state(state_ptr) },
             }
             0
         }
@@ -11136,6 +11567,38 @@ unsafe fn show_full_search(state: &mut AppState) {
                 terminal_config,
             )
         };
+        if !state.full_search.is_null() {
+            let full_state = unsafe { GetWindowLongPtrW(state.full_search, GWLP_USERDATA) }
+                as *mut FullSearchState;
+            if !full_state.is_null() {
+                let quick = &state.state;
+                let full = unsafe { &mut *full_state };
+                full.query = quick.query.clone();
+                full.submitted_query = quick.submitted_query.clone();
+                full.generation = quick.generation;
+                full.active_generation = quick.active_generation;
+                full.hits = quick.hits.clone();
+                full.evidence = quick.evidence.clone();
+                full.created_meta = vec![None; quick.hits.len()];
+                full.selected = quick.selected.min(quick.hits.len().saturating_sub(1));
+                full.selected_object_id = quick.hits.get(full.selected).map(|hit| hit.object_id);
+                full.status_text = quick.status.clone();
+                full.relevance_order = (0..quick.hits.len()).collect();
+                let query_text = wide_utf16(&full.query);
+                unsafe { Win::SetWindowTextW(full.edit, query_text.as_ptr()) };
+                refresh_full_search_results(full);
+                if full.hits.is_empty() {
+                    set_full_search_status(full, "输入查询后开始 Full Search");
+                }
+                if let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) {
+                    smoke_merge(
+                        &path,
+                        "full_search_hit_path",
+                        serde_json::Value::from(full.hits.first().map(|hit| hit.path.as_str())),
+                    );
+                }
+            }
+        }
     }
     if state.full_search.is_null() {
         state.state.status = "Full Search 窗口创建失败".to_owned();
@@ -16300,6 +16763,90 @@ unsafe extern "system" fn main_window_proc(
             }
             0
         }
+        APP_SMOKE_INSPECTOR => {
+            if wparam == 0 {
+                unsafe { show_full_search(state) };
+                if !state.full_search.is_null() {
+                    let full_state = unsafe { GetWindowLongPtrW(state.full_search, GWLP_USERDATA) }
+                        as *mut FullSearchState;
+                    if !full_state.is_null() {
+                        unsafe { show_inspector(&mut *full_state) };
+                    }
+                    if !full_state.is_null() && !unsafe { (*full_state).inspector.is_null() } {
+                        let inspector_ptr =
+                            unsafe { GetWindowLongPtrW((*full_state).inspector, GWLP_USERDATA) }
+                                as *mut InspectorState;
+                        if !inspector_ptr.is_null() {
+                            unsafe {
+                                show_inspector_tab(inspector_ptr, InspectorTab::Notes);
+                            }
+                        }
+                    }
+                }
+                if let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) {
+                    let (inspector_open, selected, hit_count) = if state.full_search.is_null() {
+                        (false, None, 0)
+                    } else {
+                        let full_state =
+                            unsafe { GetWindowLongPtrW(state.full_search, GWLP_USERDATA) }
+                                as *mut FullSearchState;
+                        if full_state.is_null() {
+                            (false, None, 0)
+                        } else {
+                            let inspector = unsafe { (*full_state).inspector };
+                            (
+                                !inspector.is_null() && unsafe { IsWindowVisible(inspector) } != 0,
+                                Some(unsafe { (*full_state).selected }),
+                                unsafe { (*full_state).hits.len() },
+                            )
+                        }
+                    };
+                    smoke_merge(
+                        &path,
+                        "inspector_open",
+                        serde_json::Value::from(inspector_open),
+                    );
+                    smoke_merge(
+                        &path,
+                        "inspector_selected",
+                        serde_json::Value::from(selected),
+                    );
+                    smoke_merge(
+                        &path,
+                        "inspector_hit_count",
+                        serde_json::Value::from(hit_count),
+                    );
+                }
+            } else if !state.full_search.is_null() {
+                let full_state = unsafe { GetWindowLongPtrW(state.full_search, GWLP_USERDATA) }
+                    as *mut FullSearchState;
+                if !full_state.is_null() && !unsafe { (*full_state).inspector.is_null() } {
+                    let inspector_ptr =
+                        unsafe { GetWindowLongPtrW((*full_state).inspector, GWLP_USERDATA) }
+                            as *mut InspectorState;
+                    if !inspector_ptr.is_null() {
+                        match wparam {
+                            1 | 4 => unsafe {
+                                toggle_inspector_favorite_from_state(inspector_ptr);
+                            },
+                            2 => {
+                                let tag = wide_utf16("smoke-tag-7f31c9");
+                                unsafe {
+                                    Win::SetWindowTextW((*inspector_ptr).tag_edit, tag.as_ptr());
+                                    mutate_inspector_tag_from_state(inspector_ptr, false);
+                                }
+                            }
+                            3 => unsafe {
+                                Win::SendMessageW((*inspector_ptr).tag_list, LB_SETCURSEL, 0, 0);
+                                mutate_inspector_tag_from_state(inspector_ptr, true);
+                            },
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            0
+        }
         APP_SMOKE_HOTKEY => {
             unsafe { Win::SendMessageW(hwnd, Win::WM_HOTKEY, HOTKEY_ID as usize, 0) };
             0
@@ -17579,7 +18126,96 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
                         }
                         show_inspector_tab(inspector_ptr, (*inspector_ptr).active_tab);
                     }
-                    Err(error) => set_inspector_note_status(inspector_ptr, error),
+                    Err(error) => {
+                        (*inspector_ptr).metadata_request = None;
+                        set_inspector_note_status(inspector_ptr, error);
+                    }
+                }
+            }
+        }
+        UiEvent::InspectorMetadata(outcome) => {
+            if state.full_search.is_null() {
+                return;
+            }
+            let full_state = unsafe { GetWindowLongPtrW(state.full_search, GWLP_USERDATA) }
+                as *mut FullSearchState;
+            if full_state.is_null() || unsafe { (*full_state).inspector.is_null() } {
+                return;
+            }
+            let inspector_ptr = unsafe { GetWindowLongPtrW((*full_state).inspector, GWLP_USERDATA) }
+                as *mut InspectorState;
+            if inspector_ptr.is_null() {
+                return;
+            }
+            let Some(hit) = (unsafe { (*inspector_ptr).hit.as_ref() }) else {
+                return;
+            };
+            let outcome_ok = outcome.result.is_ok();
+            if !inspector_metadata_request_is_current(
+                outcome.request_id,
+                outcome.object_id,
+                &outcome.path,
+                unsafe { (*inspector_ptr).metadata_request_id },
+                hit.object_id,
+                &hit.path,
+            ) {
+                return;
+            }
+            unsafe {
+                match &outcome.result {
+                    Ok(metadata) => {
+                        (*inspector_ptr).metadata = metadata.clone();
+                        (*inspector_ptr).metadata_request = None;
+                        (*inspector_ptr).metadata_mutation_in_flight = false;
+                        match outcome.operation {
+                            InspectorMetadataOperation::Load => {
+                                set_inspector_note_status(inspector_ptr, "")
+                            }
+                            InspectorMetadataOperation::Favorite => {
+                                set_inspector_note_status(inspector_ptr, "收藏状态已更新")
+                            }
+                            InspectorMetadataOperation::TagAdd => {
+                                set_inspector_note_status(inspector_ptr, "标签已添加");
+                                Win::SetWindowTextW(
+                                    (*inspector_ptr).tag_edit,
+                                    wide_utf16("").as_ptr(),
+                                );
+                            }
+                            InspectorMetadataOperation::TagRemove => {
+                                set_inspector_note_status(inspector_ptr, "标签已移除")
+                            }
+                        }
+                        if let Some(path) = std::env::var_os(SMOKE_ENV)
+                            .filter(|_| outcome_ok)
+                            .map(PathBuf::from)
+                        {
+                            let key = match outcome.operation {
+                                InspectorMetadataOperation::Load => "inspector_metadata_loaded",
+                                InspectorMetadataOperation::Favorite => {
+                                    "inspector_favorite_updated"
+                                }
+                                InspectorMetadataOperation::TagAdd => "inspector_tag_added",
+                                InspectorMetadataOperation::TagRemove => "inspector_tag_removed",
+                            };
+                            smoke_merge(&path, key, serde_json::Value::from(true));
+                            smoke_merge(
+                                &path,
+                                "inspector_metadata_favorite",
+                                serde_json::Value::from((*inspector_ptr).metadata.favorite),
+                            );
+                            smoke_merge(
+                                &path,
+                                "inspector_metadata_tag_count",
+                                serde_json::Value::from((*inspector_ptr).metadata.tags.len()),
+                            );
+                        }
+                        show_inspector_tab(inspector_ptr, (*inspector_ptr).active_tab);
+                    }
+                    Err(error) => {
+                        (*inspector_ptr).metadata_request = None;
+                        (*inspector_ptr).metadata_mutation_in_flight = false;
+                        set_inspector_note_status(inspector_ptr, error);
+                    }
                 }
             }
         }
@@ -18292,7 +18928,12 @@ unsafe fn monitor_from_position(hwnd: HWND, cursor: CursorPosition) -> HMONITOR 
     if cursor.found {
         unsafe { MonitorFromPoint(cursor.point, MONITOR_DEFAULTTONEAREST) }
     } else {
-        unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }
+        let foreground = unsafe { Win::GetForegroundWindow() };
+        if !foreground.is_null() {
+            unsafe { MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST) }
+        } else {
+            unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }
+        }
     }
 }
 
@@ -19747,6 +20388,150 @@ fn inspector_preview_worker(receiver: Receiver<WorkerJob>, target: UiTarget, end
                 };
                 post_quicklook_preview(target, generation, object_id, path, outcome);
             }
+            WorkerJob::InspectorMetadataGet {
+                object_id,
+                path,
+                request_id,
+            } => {
+                if connection.is_none() {
+                    connection = ps_ipc::Connection::connect(&endpoint).ok();
+                }
+                let mut reconnect = false;
+                let mut result = Err("后台连接不可用".to_owned());
+                if let Some(conn) = connection.as_mut() {
+                    result = fetch_inspector_metadata(conn, &path);
+                    if result.is_err() && conn.request(Request::Capabilities).is_err() {
+                        reconnect = true;
+                    }
+                }
+                if reconnect {
+                    connection = None;
+                }
+                post_inspector_metadata(
+                    target,
+                    InspectorMetadataOutcome {
+                        operation: InspectorMetadataOperation::Load,
+                        request_id,
+                        object_id,
+                        path,
+                        result,
+                    },
+                );
+            }
+            WorkerJob::InspectorFavoritePut {
+                object_id,
+                path,
+                favorite,
+                request_id,
+            } => {
+                if connection.is_none() {
+                    connection = ps_ipc::Connection::connect(&endpoint).ok();
+                }
+                let mut reconnect = false;
+                let mut result = Err("后台连接不可用".to_owned());
+                if let Some(conn) = connection.as_mut() {
+                    result = match conn.request(Request::PutFileFavorite {
+                        path: path.clone(),
+                        favorite,
+                    }) {
+                        Ok(Response::Ack { .. }) => fetch_inspector_metadata(conn, &path),
+                        Ok(_) => Err("后台返回了不支持的收藏响应".to_owned()),
+                        Err(error) => {
+                            reconnect = true;
+                            Err(error.to_string())
+                        }
+                    };
+                }
+                if reconnect {
+                    connection = None;
+                }
+                post_inspector_metadata(
+                    target,
+                    InspectorMetadataOutcome {
+                        operation: InspectorMetadataOperation::Favorite,
+                        request_id,
+                        object_id,
+                        path,
+                        result,
+                    },
+                );
+            }
+            WorkerJob::InspectorTagPut {
+                object_id,
+                path,
+                tag,
+                request_id,
+            } => {
+                if connection.is_none() {
+                    connection = ps_ipc::Connection::connect(&endpoint).ok();
+                }
+                let mut reconnect = false;
+                let mut result = Err("后台连接不可用".to_owned());
+                if let Some(conn) = connection.as_mut() {
+                    result = match conn.request(Request::PutFileTag {
+                        path: path.clone(),
+                        tag,
+                    }) {
+                        Ok(Response::Ack { .. }) => fetch_inspector_metadata(conn, &path),
+                        Ok(_) => Err("后台返回了不支持的标签响应".to_owned()),
+                        Err(error) => {
+                            reconnect = true;
+                            Err(error.to_string())
+                        }
+                    };
+                }
+                if reconnect {
+                    connection = None;
+                }
+                post_inspector_metadata(
+                    target,
+                    InspectorMetadataOutcome {
+                        operation: InspectorMetadataOperation::TagAdd,
+                        request_id,
+                        object_id,
+                        path,
+                        result,
+                    },
+                );
+            }
+            WorkerJob::InspectorTagDelete {
+                object_id,
+                path,
+                tag,
+                request_id,
+            } => {
+                if connection.is_none() {
+                    connection = ps_ipc::Connection::connect(&endpoint).ok();
+                }
+                let mut reconnect = false;
+                let mut result = Err("后台连接不可用".to_owned());
+                if let Some(conn) = connection.as_mut() {
+                    result = match conn.request(Request::DeleteFileTag {
+                        path: path.clone(),
+                        tag,
+                    }) {
+                        Ok(Response::Ack { .. }) => fetch_inspector_metadata(conn, &path),
+                        Ok(_) => Err("后台返回了不支持的标签响应".to_owned()),
+                        Err(error) => {
+                            reconnect = true;
+                            Err(error.to_string())
+                        }
+                    };
+                }
+                if reconnect {
+                    connection = None;
+                }
+                post_inspector_metadata(
+                    target,
+                    InspectorMetadataOutcome {
+                        operation: InspectorMetadataOperation::TagRemove,
+                        request_id,
+                        object_id,
+                        path,
+                        result,
+                    },
+                );
+            }
             WorkerJob::QuickLookNote {
                 generation,
                 object_id,
@@ -19968,8 +20753,8 @@ mod inspector_preview_tests {
 mod inspector_note_tests {
     use super::{
         InspectorNoteOperation, InspectorPreviewRequest, MAX_LABEL_LEN, MAX_NOTE_BODY,
-        MAX_PATH_LEN, inspector_note_input_error, inspector_note_is_current,
-        inspector_note_request,
+        MAX_PATH_LEN, inspector_metadata_request_is_current, inspector_note_input_error,
+        inspector_note_is_current, inspector_note_request,
     };
 
     #[test]
@@ -20026,6 +20811,43 @@ mod inspector_note_tests {
             request.object_id,
             "其他.pdf"
         ));
+    }
+
+    #[test]
+    fn inspector_metadata_request_identity_overrides_generation() {
+        assert!(inspector_metadata_request_is_current(
+            9,
+            42,
+            "报告.pdf",
+            9,
+            42,
+            "报告.pdf"
+        ));
+        assert!(!inspector_metadata_request_is_current(
+            8,
+            42,
+            "报告.pdf",
+            9,
+            42,
+            "报告.pdf"
+        ));
+        assert!(!inspector_metadata_request_is_current(
+            9,
+            43,
+            "报告.pdf",
+            9,
+            42,
+            "报告.pdf"
+        ));
+        assert!(!inspector_metadata_request_is_current(
+            9,
+            42,
+            "其他.pdf",
+            9,
+            42,
+            "报告.pdf"
+        ));
+        assert!(!inspector_metadata_request_is_current(9, 0, "", 9, 0, ""));
     }
 
     #[test]
@@ -20951,6 +21773,10 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
             WorkerJob::InspectorNoteGet { .. } => {}
             WorkerJob::InspectorNoteSave { .. } => {}
             WorkerJob::InspectorNoteDelete { .. } => {}
+            WorkerJob::InspectorMetadataGet { .. } => {}
+            WorkerJob::InspectorFavoritePut { .. } => {}
+            WorkerJob::InspectorTagPut { .. } => {}
+            WorkerJob::InspectorTagDelete { .. } => {}
             WorkerJob::QuickLookPreview { .. } => {}
             WorkerJob::QuickLookNote { .. } => {}
             _ => {}
@@ -21190,6 +22016,33 @@ fn post_quicklook_note(target: UiTarget, note: QuickLookNote) {
 
 fn post_inspector_note(target: UiTarget, outcome: InspectorNoteOutcome) {
     post_event(target, UiEvent::InspectorNote(Box::new(outcome)));
+}
+
+fn fetch_inspector_metadata(
+    connection: &mut ps_ipc::Connection,
+    path: &str,
+) -> Result<InspectorMetadata, String> {
+    let favorite = match connection.request(Request::GetFileFavorite {
+        path: path.to_owned(),
+    }) {
+        Ok(Response::FileFavorite { favorite }) => favorite,
+        Ok(Response::Error { message }) => return Err(message),
+        Ok(_) => return Err("后台返回了不支持的收藏响应".to_owned()),
+        Err(error) => return Err(error.to_string()),
+    };
+    let tags = match connection.request(Request::GetFileTags {
+        path: path.to_owned(),
+    }) {
+        Ok(Response::FileTags { tags }) => tags.tags,
+        Ok(Response::Error { message }) => return Err(message),
+        Ok(_) => return Err("后台返回了不支持的标签响应".to_owned()),
+        Err(error) => return Err(error.to_string()),
+    };
+    Ok(InspectorMetadata { favorite, tags })
+}
+
+fn post_inspector_metadata(target: UiTarget, outcome: InspectorMetadataOutcome) {
+    post_event(target, UiEvent::InspectorMetadata(Box::new(outcome)));
 }
 
 fn post_event(target: UiTarget, event: UiEvent) {

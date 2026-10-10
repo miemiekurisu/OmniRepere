@@ -417,6 +417,13 @@ mod tests {
             Request::PutNote { .. } => Response::NoteStored { id: 0 },
             Request::PutFileNote { .. } => Response::NoteStored { id: 1 },
             Request::GetFileNote { .. } => Response::FileNote { note: None },
+            Request::GetFileFavorite { .. } => Response::FileFavorite { favorite: false },
+            Request::GetFileTags { .. } => Response::FileTags {
+                tags: crate::messages::FileTagView {
+                    path: String::new(),
+                    tags: Vec::new(),
+                },
+            },
             Request::ListCollections => Response::CollectionList {
                 collections: vec![],
             },
@@ -439,6 +446,9 @@ mod tests {
             Request::UpdateNote { .. }
             | Request::DeleteNote { .. }
             | Request::DeleteFileNote { .. }
+            | Request::PutFileFavorite { .. }
+            | Request::PutFileTag { .. }
+            | Request::DeleteFileTag { .. }
             | Request::AddFileToCollection { .. }
             | Request::RemoveFileFromCollection { .. }
             | Request::PutBookmark { .. }

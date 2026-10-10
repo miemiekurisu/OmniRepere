@@ -165,6 +165,11 @@ fn handler_single(request: Request) -> ps_ipc::Response {
         | Request::PutFileNote { .. }
         | Request::GetFileNote { .. }
         | Request::DeleteFileNote { .. }
+        | Request::PutFileFavorite { .. }
+        | Request::GetFileFavorite { .. }
+        | Request::PutFileTag { .. }
+        | Request::DeleteFileTag { .. }
+        | Request::GetFileTags { .. }
         | Request::ListCollections
         | Request::GetFileCollections { .. }
         | Request::AddFileToCollection { .. }
