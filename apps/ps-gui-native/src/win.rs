@@ -114,13 +114,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging as Win;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CBN_SELCHANGE, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, EN_CHANGE, EN_KILLFOCUS, GWLP_USERDATA, GWLP_WNDPROC, GetClientRect,
-    GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible,
-    KillTimer, LB_ADDSTRING, LB_GETCURSEL, LB_GETSELCOUNT, LB_GETSELITEMS, LB_ITEMFROMPOINT,
-    LB_RESETCONTENT, LB_SETCURSEL, LB_SETSEL, LB_SETTOPINDEX, LBN_DBLCLK, LBN_SELCHANGE,
-    LBS_NOINTEGRALHEIGHT, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE,
-    SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenuEx, TranslateMessage,
-    WM_DPICHANGED, WNDCLASSEXW, WNDPROC,
+    GetMessageW, GetPhysicalCursorPos, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
+    IsWindowVisible, KillTimer, LB_ADDSTRING, LB_GETCURSEL, LB_GETSELCOUNT, LB_GETSELITEMS,
+    LB_ITEMFROMPOINT, LB_RESETCONTENT, LB_SETCURSEL, LB_SETSEL, LB_SETTOPINDEX, LBN_DBLCLK,
+    LBN_SELCHANGE, LBS_NOINTEGRALHEIGHT, LoadCursorW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenuEx,
+    TranslateMessage, WM_DPICHANGED, WNDCLASSEXW, WNDPROC,
 };
 
 const WINDOW_CLASS: &[u16] = &[
@@ -19266,7 +19266,8 @@ unsafe fn monitor_work_area(monitor: HMONITOR) -> Option<MONITORINFO> {
 
 unsafe fn cursor_position() -> CursorPosition {
     let mut point = POINT { x: 0, y: 0 };
-    let found = unsafe { Win::GetCursorPos(&mut point) } != 0;
+    let found = unsafe { GetPhysicalCursorPos(&mut point) } != 0
+        || unsafe { Win::GetCursorPos(&mut point) } != 0;
     CursorPosition { found, point }
 }
 
