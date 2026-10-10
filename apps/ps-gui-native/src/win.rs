@@ -381,6 +381,7 @@ const APP_SMOKE_BUFFER: u32 = Win::WM_APP + 44;
 const APP_SMOKE_INSPECTOR: u32 = Win::WM_APP + 48;
 const APP_SMOKE_CURSOR: u32 = Win::WM_APP + 52;
 const APP_SMOKE_CONTEXT: u32 = Win::WM_APP + 53;
+const APP_SMOKE_SETTINGS: u32 = Win::WM_APP + 54;
 const APP_QUERY_HISTORY_APPLIED: u32 = Win::WM_APP + 45;
 const APP_QUERY_HISTORY_CLEARED: u32 = Win::WM_APP + 46;
 const APP_QUERY_MACROS_APPLIED: u32 = Win::WM_APP + 51;
@@ -12863,7 +12864,15 @@ unsafe fn show_settings(state: &mut AppState) {
         return;
     }
     unsafe {
-        ShowWindow(state.settings, SW_SHOWNORMAL);
+        Win::SetWindowPos(
+            state.settings,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            Win::SWP_NOMOVE | Win::SWP_NOSIZE | Win::SWP_NOZORDER | Win::SWP_SHOWWINDOW,
+        );
         SetForegroundWindow(state.settings);
         PostMessageW(state.settings, APP_SETTINGS_REFRESH, 0, 0);
     }
@@ -18339,6 +18348,26 @@ unsafe extern "system" fn main_window_proc(
                     &format!("virtual_cursor_{wparam}_accepted"),
                     serde_json::Value::from(accepted),
                 );
+            }
+            0
+        }
+        APP_SMOKE_SETTINGS => {
+            unsafe { show_settings(state) };
+            if let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) {
+                let settings_hwnd = state.settings;
+                let visible =
+                    !settings_hwnd.is_null() && unsafe { Win::IsWindowVisible(settings_hwnd) } != 0;
+                smoke_merge(&path, "settings_visible", serde_json::Value::from(visible));
+                if !settings_hwnd.is_null() {
+                    smoke_merge(
+                        &path,
+                        "settings_window_diagnostics",
+                        smoke_window_diagnostics(
+                            settings_hwnd,
+                            virtual_cursor_position(state).point,
+                        ),
+                    );
+                }
             }
             0
         }
