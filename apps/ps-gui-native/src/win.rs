@@ -208,6 +208,8 @@ const FULL_SEARCH_GALLERY_LIST_ID: isize = 419;
 const FULL_SEARCH_TIMELINE_LIST_ID: isize = 420;
 const FULL_SEARCH_BUFFER_ID: isize = 421;
 const FULL_SEARCH_INSPECTOR_ID: usize = 422;
+const FULL_SEARCH_SCOPE_ID: isize = 423;
+const FULL_SEARCH_SCOPE_PIN_ID: isize = 424;
 const INSPECTOR_TAB_ID: isize = 510;
 const INSPECTOR_PREVIEW_ID: isize = 511;
 const INSPECTOR_LIST_ID: isize = 512;
@@ -2378,11 +2380,21 @@ const QUERY_MACRO_MAX: usize = 32;
 const QUERY_MACRO_FILE_MAX_BYTES: usize = 64 * 1024;
 const QUERY_MACRO_NAME_MAX_CHARS: usize = 32;
 const QUERY_MACRO_EXPANSION_MAX_CHARS: usize = 512;
+const PINNED_SCOPE_MAX: usize = 16;
+const PINNED_SCOPE_FILE_MAX_BYTES: usize = 64 * 1024;
+const PINNED_SCOPE_LABEL_MAX_CHARS: usize = 48;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct QueryMacro {
     name: String,
     expansion: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PinnedScope {
+    label: String,
+    root_id: Option<u64>,
+    path_prefix: Option<String>,
 }
 
 struct FullSearchState {
@@ -2406,6 +2418,8 @@ struct FullSearchState {
     relation_combo: HWND,
     content_source_label: HWND,
     content_source_combo: HWND,
+    scope_combo: HWND,
+    scope_pin_button: HWND,
     custom_start_label: HWND,
     custom_start: HWND,
     custom_end_label: HWND,
@@ -2439,6 +2453,8 @@ struct FullSearchState {
     path_prefix_filter: Option<String>,
     relation_filter: FullSearchRelationFilter,
     content_source_filter: FullSearchContentSource,
+    pinned_scopes: Vec<PinnedScope>,
+    pinned_scopes_path: PathBuf,
     custom_start_date: CivilDate,
     custom_end_date: CivilDate,
     sort: FullSearchSort,
@@ -2476,6 +2492,7 @@ struct FullSearchWindowChannels {
 
 struct FullSearchWindowResources {
     saved_searches_path: PathBuf,
+    pinned_scopes_path: PathBuf,
     pinned_sessions_path: PathBuf,
     file_buffer: FileBuffer,
     file_buffer_path: PathBuf,
@@ -3493,6 +3510,10 @@ fn query_macro_path(data_dir: &Path) -> PathBuf {
     data_dir.join("query-macros.toml")
 }
 
+fn pinned_scopes_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("pinned-scopes.toml")
+}
+
 fn open_history_path(data_dir: &Path) -> PathBuf {
     data_dir.join("open-history.toml")
 }
@@ -3601,6 +3622,128 @@ fn save_query_macros(path: &Path, macros: &[QueryMacro]) -> Result<(), &'static 
             .map_err(|_| "无法写入搜索宏")?;
     }
     std::fs::rename(&temporary, path).map_err(|_| "无法提交搜索宏")
+}
+
+fn parse_pinned_scopes(raw: &str) -> Vec<PinnedScope> {
+    toml::from_str::<toml::Table>(raw)
+        .ok()
+        .and_then(|table| table.get("scopes").and_then(toml::Value::as_array).cloned())
+        .map(|items| {
+            items
+                .into_iter()
+                .filter_map(|item| {
+                    let table = item.as_table()?;
+                    let label = table.get("label")?.as_str()?.trim();
+                    let root_id = table
+                        .get("root_id")
+                        .and_then(toml::Value::as_integer)
+                        .and_then(|value| u64::try_from(value).ok());
+                    let path_prefix = table
+                        .get("path_prefix")
+                        .and_then(toml::Value::as_str)
+                        .and_then(full_search_bounded_path_prefix);
+                    if label.is_empty()
+                        || label.chars().count() > PINNED_SCOPE_LABEL_MAX_CHARS
+                        || label.contains('\0')
+                        || (root_id.is_none() && path_prefix.is_none())
+                    {
+                        return None;
+                    }
+                    Some(PinnedScope {
+                        label: label.to_owned(),
+                        root_id,
+                        path_prefix,
+                    })
+                })
+                .fold(Vec::new(), |mut scopes, scope| {
+                    scopes.retain(|existing: &PinnedScope| {
+                        existing.root_id != scope.root_id
+                            || existing.path_prefix != scope.path_prefix
+                    });
+                    scopes.push(scope);
+                    scopes
+                })
+                .into_iter()
+                .rev()
+                .take(PINNED_SCOPE_MAX)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn load_pinned_scopes(path: &Path) -> Vec<PinnedScope> {
+    std::fs::File::open(path)
+        .ok()
+        .and_then(|mut file| {
+            let mut raw = Vec::with_capacity(PINNED_SCOPE_FILE_MAX_BYTES + 1);
+            (&mut file)
+                .take(PINNED_SCOPE_FILE_MAX_BYTES as u64 + 1)
+                .read_to_end(&mut raw)
+                .ok()?;
+            if raw.len() > PINNED_SCOPE_FILE_MAX_BYTES {
+                return None;
+            }
+            String::from_utf8(raw).ok()
+        })
+        .map(|raw| parse_pinned_scopes(&raw))
+        .unwrap_or_default()
+}
+
+fn save_pinned_scopes(path: &Path, scopes: &[PinnedScope]) -> Result<(), &'static str> {
+    if scopes.len() > PINNED_SCOPE_MAX {
+        return Err("固定 Scope 数量超过上限");
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|_| "无法创建固定 Scope 目录")?;
+    }
+    let items = scopes
+        .iter()
+        .filter(|scope| {
+            !scope.label.trim().is_empty()
+                && scope.label.chars().count() <= PINNED_SCOPE_LABEL_MAX_CHARS
+                && !scope.label.contains('\0')
+                && (scope.root_id.is_some() || scope.path_prefix.is_some())
+                && scope
+                    .path_prefix
+                    .as_ref()
+                    .map(|prefix| full_search_bounded_path_prefix(prefix).is_some())
+                    .unwrap_or(true)
+        })
+        .map(|scope| {
+            let mut table = toml::Table::new();
+            table.insert(
+                "label".to_owned(),
+                toml::Value::String(scope.label.trim().to_owned()),
+            );
+            if let Some(root_id) = scope.root_id {
+                table.insert(
+                    "root_id".to_owned(),
+                    toml::Value::Integer(i64::try_from(root_id).unwrap_or(i64::MAX)),
+                );
+            }
+            if let Some(path_prefix) = scope.path_prefix.as_ref() {
+                table.insert(
+                    "path_prefix".to_owned(),
+                    toml::Value::String(path_prefix.clone()),
+                );
+            }
+            toml::Value::Table(table)
+        })
+        .collect::<Vec<_>>();
+    let mut root = toml::Table::new();
+    root.insert("scopes".to_owned(), toml::Value::Array(items));
+    let raw = toml::to_string(&root).map_err(|_| "无法序列化固定 Scope")?;
+    let temporary = path.with_extension("toml.tmp");
+    {
+        let mut file = std::fs::File::create(&temporary).map_err(|_| "无法写入固定 Scope")?;
+        file.write_all(raw.as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|_| "无法写入固定 Scope")?;
+    }
+    std::fs::rename(&temporary, path).map_err(|_| "无法提交固定 Scope")
 }
 
 fn full_search_kind_key(filter: Option<&str>) -> String {
@@ -5320,6 +5463,28 @@ unsafe fn create_full_search_window(
     );
     let content_source_combo =
         create_full_search_combo(module, hwnd, font, FULL_SEARCH_CONTENT_SOURCE_ID, 570, dpi);
+    let scope_combo = create_full_search_combo(
+        module,
+        hwnd,
+        font,
+        FULL_SEARCH_SCOPE_ID,
+        FULL_SEARCH_WIDTH_DP - 396,
+        dpi,
+    );
+    let scope_pin_button = CreateWindowExW(
+        0,
+        button_class.as_ptr(),
+        wide_utf16("Pin").as_ptr(),
+        Win::WS_CHILD | Win::WS_VISIBLE | Win::WS_TABSTOP,
+        scaled(FULL_SEARCH_WIDTH_DP - 216, dpi),
+        scaled(60, dpi),
+        scaled(64, dpi),
+        scaled(34, dpi),
+        hwnd,
+        FULL_SEARCH_SCOPE_PIN_ID as *mut _,
+        module,
+        std::ptr::null(),
+    );
     let button_class = wide_utf16("BUTTON");
     let back_button = CreateWindowExW(
         0,
@@ -5447,6 +5612,8 @@ unsafe fn create_full_search_window(
         || relation_combo.is_null()
         || content_source_label.is_null()
         || content_source_combo.is_null()
+        || scope_combo.is_null()
+        || scope_pin_button.is_null()
         || custom_start_label.is_null()
         || custom_start.is_null()
         || custom_end_label.is_null()
@@ -5502,6 +5669,8 @@ unsafe fn create_full_search_window(
     Win::SendMessageW(relation_combo, Win::WM_SETFONT, font as WPARAM, 1);
     Win::SendMessageW(content_source_label, Win::WM_SETFONT, font as WPARAM, 1);
     Win::SendMessageW(content_source_combo, Win::WM_SETFONT, font as WPARAM, 1);
+    Win::SendMessageW(scope_combo, Win::WM_SETFONT, font as WPARAM, 1);
+    Win::SendMessageW(scope_pin_button, Win::WM_SETFONT, font as WPARAM, 1);
     Win::SendMessageW(custom_start_label, Win::WM_SETFONT, font as WPARAM, 1);
     Win::SendMessageW(custom_start, Win::WM_SETFONT, font as WPARAM, 1);
     Win::SendMessageW(custom_end_label, Win::WM_SETFONT, font as WPARAM, 1);
@@ -5557,6 +5726,8 @@ unsafe fn create_full_search_window(
         relation_combo,
         content_source_label,
         content_source_combo,
+        scope_combo,
+        scope_pin_button,
         custom_start_label,
         custom_start,
         custom_end_label,
@@ -5588,6 +5759,8 @@ unsafe fn create_full_search_window(
         path_prefix_filter: None,
         relation_filter: FullSearchRelationFilter::All,
         content_source_filter: FullSearchContentSource::All,
+        pinned_scopes: Vec::new(),
+        pinned_scopes_path: resources.pinned_scopes_path,
         custom_start_date: default_start,
         custom_end_date: default_end,
         sort: FullSearchSort::Relevance,
@@ -5625,6 +5798,8 @@ unsafe fn create_full_search_window(
     state.saved_searches = load_saved_searches(&state.saved_searches_path);
     let initial_source_roots = state.source_roots.clone();
     unsafe { set_full_search_source_roots(&mut state, initial_source_roots) };
+    state.pinned_scopes = load_pinned_scopes(&state.pinned_scopes_path);
+    unsafe { sync_full_search_scope_combo(&mut state) };
     let pinned_sessions = load_pinned_full_search_sessions(&state.pinned_sessions_path);
     if pinned_sessions.is_empty() {
         state.sessions.push(full_search_session_from_state(&state));
@@ -9638,6 +9813,141 @@ unsafe fn set_full_search_source_roots(state: &mut FullSearchState, roots: Vec<(
     };
 }
 
+fn pinned_scope_label(
+    root_id: Option<u64>,
+    path_prefix: Option<&str>,
+    roots: &[(i64, String)],
+) -> String {
+    if let Some(prefix) = path_prefix {
+        let label = Path::new(prefix)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(prefix);
+        return bounded_saved_search_text(label.to_owned(), PINNED_SCOPE_LABEL_MAX_CHARS);
+    }
+    root_id
+        .and_then(|root_id| i64::try_from(root_id).ok())
+        .and_then(|root_id| roots.iter().find(|(candidate, _)| *candidate == root_id))
+        .and_then(|(_, path)| {
+            Path::new(path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(|name| {
+                    bounded_saved_search_text(name.to_owned(), PINNED_SCOPE_LABEL_MAX_CHARS)
+                })
+        })
+        .unwrap_or_else(|| "来源".to_owned())
+}
+
+fn full_search_scope_index(
+    scopes: &[PinnedScope],
+    root_id: Option<u64>,
+    path_prefix: Option<&str>,
+) -> usize {
+    scopes
+        .iter()
+        .position(|scope| scope.root_id == root_id && scope.path_prefix.as_deref() == path_prefix)
+        .map_or(0, |index| index + 1)
+}
+
+unsafe fn sync_full_search_scope_combo(state: &mut FullSearchState) {
+    unsafe { Win::SendMessageW(state.scope_combo, Win::CB_RESETCONTENT, 0, 0) };
+    let everywhere = wide_utf16("Everywhere");
+    unsafe {
+        Win::SendMessageW(
+            state.scope_combo,
+            Win::CB_ADDSTRING,
+            0,
+            everywhere.as_ptr() as LPARAM,
+        )
+    };
+    for scope in &state.pinned_scopes {
+        let label = wide_utf16(&scope.label);
+        unsafe {
+            Win::SendMessageW(
+                state.scope_combo,
+                Win::CB_ADDSTRING,
+                0,
+                label.as_ptr() as LPARAM,
+            )
+        };
+    }
+    unsafe {
+        Win::SendMessageW(
+            state.scope_combo,
+            Win::CB_SETCURSEL,
+            full_search_scope_index(
+                &state.pinned_scopes,
+                state.source_filter,
+                state.path_prefix_filter.as_deref(),
+            ),
+            0,
+        )
+    };
+}
+
+unsafe fn apply_full_search_scope(state: &mut FullSearchState, selected: isize) {
+    if selected <= 0 {
+        state.source_filter = None;
+        state.path_prefix_filter = None;
+    } else if let Some(scope) = state.pinned_scopes.get(selected.saturating_sub(1) as usize) {
+        state.source_filter = scope.root_id;
+        state.path_prefix_filter = scope.path_prefix.clone();
+    } else {
+        unsafe { sync_full_search_scope_combo(state) };
+        return;
+    }
+    unsafe {
+        Win::SendMessageW(
+            state.source_combo,
+            Win::CB_SETCURSEL,
+            full_search_source_index(&state.source_roots, state.source_filter),
+            0,
+        );
+        sync_full_search_scope_combo(state);
+    };
+    submit_full_search(state);
+}
+
+unsafe fn pin_current_full_search_scope(state: &mut FullSearchState) {
+    let mut path_prefix = state.path_prefix_filter.clone();
+    if path_prefix.is_none()
+        && let Some(hit) = state.hits.get(state.selected)
+        && let Some(parent) = Path::new(&hit.path).parent()
+    {
+        path_prefix = full_search_bounded_path_prefix(&parent.to_string_lossy());
+    }
+    if state.source_filter.is_none() && path_prefix.is_none() {
+        set_full_search_status(state, "请先选择来源或路径 Scope");
+        return;
+    }
+    let label = pinned_scope_label(
+        state.source_filter,
+        path_prefix.as_deref(),
+        &state.source_roots,
+    );
+    let scope = PinnedScope {
+        label,
+        root_id: state.source_filter,
+        path_prefix,
+    };
+    state.pinned_scopes.retain(|existing| {
+        existing.root_id != scope.root_id || existing.path_prefix != scope.path_prefix
+    });
+    if state.pinned_scopes.len() >= PINNED_SCOPE_MAX {
+        set_full_search_status(state, &format!("最多保留 {PINNED_SCOPE_MAX} 个固定 Scope"));
+        return;
+    }
+    state.pinned_scopes.push(scope);
+    match save_pinned_scopes(&state.pinned_scopes_path, &state.pinned_scopes) {
+        Ok(()) => unsafe { sync_full_search_scope_combo(state) },
+        Err(message) => {
+            state.pinned_scopes.pop();
+            set_full_search_status(state, message);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct CivilDate {
     year: i64,
@@ -10506,6 +10816,24 @@ unsafe fn layout_full_search_state(state: &mut FullSearchState) {
         edit_height,
         SWP_NOZORDER | SWP_NOACTIVATE,
     );
+    SetWindowPos(
+        state.scope_combo,
+        std::ptr::null_mut(),
+        margin + scaled(750, dpi),
+        secondary_top,
+        scaled(160, dpi),
+        edit_height,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    SetWindowPos(
+        state.scope_pin_button,
+        std::ptr::null_mut(),
+        margin + scaled(920, dpi),
+        secondary_top,
+        scaled(64, dpi),
+        edit_height,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
     let custom_top = secondary_top + edit_height + gap;
     let custom_visible = state.time_filter == FullSearchTimeRange::Custom;
     let custom_height = if custom_visible { edit_height } else { 0 };
@@ -10684,6 +11012,7 @@ fn handle_full_search_command(
     if lparam == state.source_combo as isize && notification == CBN_SELCHANGE as usize {
         let selected = unsafe { Win::SendMessageW(state.source_combo, Win::CB_GETCURSEL, 0, 0) };
         state.source_filter = full_search_source_filter(selected as usize, &state.source_roots);
+        unsafe { sync_full_search_scope_combo(state) };
         submit_full_search(state);
         return 0;
     }
@@ -10706,6 +11035,11 @@ fn handle_full_search_command(
             unsafe { Win::SendMessageW(state.content_source_combo, Win::CB_GETCURSEL, 0, 0) };
         state.content_source_filter = full_search_content_source(selected as usize);
         submit_full_search(state);
+        return 0;
+    }
+    if lparam == state.scope_combo as isize && notification == CBN_SELCHANGE as usize {
+        let selected = unsafe { Win::SendMessageW(state.scope_combo, Win::CB_GETCURSEL, 0, 0) };
+        unsafe { apply_full_search_scope(state, selected) };
         return 0;
     }
     if lparam == state.tab as isize && notification == TCN_SELCHANGE as usize {
@@ -10840,10 +11174,15 @@ fn handle_full_search_command(
         17 => {
             if state.path_prefix_filter.is_some() {
                 state.path_prefix_filter = None;
+                unsafe { sync_full_search_scope_combo(state) };
                 submit_full_search(state);
             } else {
                 set_full_search_status(state, "没有路径筛选");
             }
+            0
+        }
+        18 => {
+            unsafe { pin_current_full_search_scope(state) };
             0
         }
         _ => 0,
@@ -12104,6 +12443,12 @@ unsafe fn show_full_search(state: &mut AppState) {
         };
         let resources = FullSearchWindowResources {
             saved_searches_path: state.full_search_saves_path.clone(),
+            pinned_scopes_path: pinned_scopes_path(
+                state
+                    .full_search_saves_path
+                    .parent()
+                    .unwrap_or_else(|| Path::new(".")),
+            ),
             pinned_sessions_path: state.full_search_sessions_path.clone(),
             file_buffer: state.file_buffer.clone(),
             file_buffer_path: state.file_buffer_path.clone(),
@@ -23743,6 +24088,113 @@ mod tests {
             Some(SearchFilter::Extension("mp4".to_owned()))
         );
         assert_eq!(filter_chip_filters(query).len(), 6);
+    }
+
+    #[test]
+    fn pinned_scopes_parse_valid_entries_and_reject_invalid_targets() {
+        let raw = r#"
+[[scopes]]
+label = " Downloads "
+root_id = 7
+
+[[scopes]]
+label = "路径"
+path_prefix = "W:\\downloads\\complete"
+
+[[scopes]]
+label = "negative"
+root_id = -1
+
+[[scopes]]
+label = "empty"
+
+[[scopes]]
+label = ""
+root_id = 8
+"#;
+        let scopes = parse_pinned_scopes(raw);
+        assert_eq!(
+            scopes,
+            vec![
+                PinnedScope {
+                    label: "Downloads".to_owned(),
+                    root_id: Some(7),
+                    path_prefix: None,
+                },
+                PinnedScope {
+                    label: "路径".to_owned(),
+                    root_id: None,
+                    path_prefix: Some(r"W:\downloads\complete".to_owned()),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn pinned_scopes_deduplicate_and_keep_newest_entries_within_cap() {
+        let mut raw = String::from("[[scopes]]\nlabel = \"stale\"\nroot_id = 99\n");
+        for index in 0..PINNED_SCOPE_MAX + 3 {
+            raw.push_str(&format!(
+                "\n[[scopes]]\nlabel = \"s{index}\"\nroot_id = {index}\n"
+            ));
+        }
+        let scopes = parse_pinned_scopes(&raw);
+        assert_eq!(scopes.len(), PINNED_SCOPE_MAX);
+        assert_eq!(scopes[0].label, "s3");
+        assert_eq!(scopes[PINNED_SCOPE_MAX - 1].label, "s18");
+        assert!(!scopes.iter().any(|scope| scope.label == "stale"));
+    }
+
+    #[test]
+    fn pinned_scopes_round_trip_and_enforce_save_bounds() {
+        let run_id = std::process::id();
+        let directory = native_test_path(&format!("pinned-scope-{run_id}"), "scopes.toml");
+        let path = directory.clone();
+        let scopes = vec![
+            PinnedScope {
+                label: "电影".to_owned(),
+                root_id: Some(3),
+                path_prefix: None,
+            },
+            PinnedScope {
+                label: "下载".to_owned(),
+                root_id: None,
+                path_prefix: Some(r"W:\downloads\complete\other".to_owned()),
+            },
+        ];
+        assert_eq!(save_pinned_scopes(&path, &scopes), Ok(()));
+        assert_eq!(load_pinned_scopes(&path), scopes);
+        let oversized_label = PinnedScope {
+            label: "x".repeat(PINNED_SCOPE_LABEL_MAX_CHARS + 1),
+            root_id: Some(1),
+            path_prefix: None,
+        };
+        assert_eq!(save_pinned_scopes(&path, &[oversized_label]), Ok(()));
+        assert!(load_pinned_scopes(&path).is_empty());
+        let too_many: Vec<PinnedScope> = (0..=PINNED_SCOPE_MAX)
+            .map(|index| PinnedScope {
+                label: format!("s{index}"),
+                root_id: Some(u64::try_from(index).unwrap_or(u64::MAX)),
+                path_prefix: None,
+            })
+            .collect();
+        assert!(save_pinned_scopes(&path, &too_many).is_err());
+        drop(std::fs::remove_dir_all(
+            directory.parent().unwrap_or(Path::new(".")),
+        ));
+    }
+
+    #[test]
+    fn pinned_scope_loader_rejects_oversized_file() {
+        let run_id = std::process::id();
+        let directory = native_test_path(&format!("pinned-scope-oversize-{run_id}"), "scopes.toml");
+        let path = directory.clone();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, vec![0_u8; PINNED_SCOPE_FILE_MAX_BYTES + 1]).unwrap();
+        assert!(load_pinned_scopes(&path).is_empty());
+        drop(std::fs::remove_dir_all(
+            directory.parent().unwrap_or(Path::new(".")),
+        ));
     }
 
     #[test]
