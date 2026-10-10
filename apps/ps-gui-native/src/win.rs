@@ -18343,7 +18343,36 @@ unsafe extern "system" fn main_window_proc(
             0
         }
         APP_SMOKE_AUX_OPEN => {
-            open_aux(state, aux_kind(wparam));
+            let kind = aux_kind(wparam);
+            let index = aux_index(kind);
+            if lparam == 1 {
+                let hwnd = state.aux[index];
+                if unsafe { Win::IsWindow(hwnd) } != 0 {
+                    let state_ptr =
+                        unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut AuxState;
+                    if !state_ptr.is_null() {
+                        unsafe { close_aux_window(hwnd, &*state_ptr) };
+                    }
+                }
+                if let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) {
+                    smoke_merge(
+                        &path,
+                        &format!("aux_{index}_closed"),
+                        serde_json::Value::from(true),
+                    );
+                }
+            } else {
+                open_aux(state, kind);
+                if let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) {
+                    let visible = !state.aux[index].is_null()
+                        && unsafe { Win::IsWindowVisible(state.aux[index]) } != 0;
+                    smoke_merge(
+                        &path,
+                        &format!("aux_{index}_visible"),
+                        serde_json::Value::from(visible),
+                    );
+                }
+            }
             if let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) {
                 smoke_merge(
                     path.as_path(),
@@ -18393,13 +18422,20 @@ unsafe extern "system" fn main_window_proc(
                 1 => ShellAction::Open,
                 2 => ShellAction::Reveal,
                 3 => ShellAction::NativeMenu,
+                5 => ShellAction::CustomTerminal("cmd.exe /C exit".to_owned()),
                 _ => terminal_shell_action(state.terminal, &state.terminal_command),
             };
             if let Some(path) = smoke_path.as_deref() {
+                let action_name = shell_action_smoke_name(&action);
                 smoke_merge(
                     path,
                     "shell_requested_action",
                     serde_json::Value::from(shell_action_smoke_name(&action)),
+                );
+                smoke_merge(
+                    path,
+                    &format!("shell_{action_name}_requested"),
+                    serde_json::Value::from(true),
                 );
             }
             if matches!(
@@ -18414,8 +18450,12 @@ unsafe extern "system" fn main_window_proc(
                         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
                     start_shell_action(state, action, directory);
                 } else {
-                    state.state.status = "烟测 Shell 动作没有命中结果".to_owned();
-                    unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+                    let directory = smoke_path
+                        .as_ref()
+                        .and_then(|path| path.parent())
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+                    start_shell_action(state, action, directory);
                 }
             } else {
                 let missing = smoke_path
