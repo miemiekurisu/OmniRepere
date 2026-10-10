@@ -346,6 +346,11 @@ const SETTINGS_HISTORY_CHECK: i32 = 247;
 const SETTINGS_HISTORY_RETENTION_COMBO: i32 = 248;
 const SETTINGS_CLEAR_HISTORY: i32 = 249;
 const SETTINGS_NATIVE_CONTEXT_CHECK: i32 = 250;
+const SETTINGS_MACRO_LIST: i32 = 251;
+const SETTINGS_MACRO_NAME_EDIT: i32 = 252;
+const SETTINGS_MACRO_EXPANSION_EDIT: i32 = 253;
+const SETTINGS_MACRO_ADD: i32 = 254;
+const SETTINGS_MACRO_REMOVE: i32 = 255;
 const INDEX_MODES: [IndexMode; 3] = [IndexMode::Auto, IndexMode::Quiet, IndexMode::Fast];
 const APP_HOTKEY_APPLIED: u32 = Win::WM_APP + 14;
 const APP_DUPLICATE_HOVER_APPLIED: u32 = Win::WM_APP + 15;
@@ -370,6 +375,7 @@ const APP_SMOKE_BUFFER: u32 = Win::WM_APP + 44;
 const APP_SMOKE_INSPECTOR: u32 = Win::WM_APP + 48;
 const APP_QUERY_HISTORY_APPLIED: u32 = Win::WM_APP + 45;
 const APP_QUERY_HISTORY_CLEARED: u32 = Win::WM_APP + 46;
+const APP_QUERY_MACROS_APPLIED: u32 = Win::WM_APP + 51;
 const SMOKE_BACKEND_QUERY: &str = "7f31c9";
 const CUSTOM_DUPLICATE_HOVER_INDEX: usize = 5;
 const WELCOME_ROOTS_LIST: i32 = 300;
@@ -2350,12 +2356,14 @@ struct AppState {
     full_search_saves_path: PathBuf,
     full_search_sessions_path: PathBuf,
     query_history_path: PathBuf,
+    query_macro_path: PathBuf,
     open_history_path: PathBuf,
     query_history_entries: Vec<QueryHistoryEntry>,
     open_history_entries: Vec<OpenHistoryEntry>,
     query_history_enabled: bool,
     query_history_retention_days: u32,
     query_history: Vec<String>,
+    query_macros: Vec<QueryMacro>,
     full_search_continue_query: String,
     saved_search_candidates: Vec<(String, String)>,
     file_buffer: FileBuffer,
@@ -2364,6 +2372,17 @@ struct AppState {
     smoke_aux_click: Option<usize>,
     query_suggestions: Vec<QuerySuggestion>,
     suggestion_index: usize,
+}
+
+const QUERY_MACRO_MAX: usize = 32;
+const QUERY_MACRO_FILE_MAX_BYTES: usize = 64 * 1024;
+const QUERY_MACRO_NAME_MAX_CHARS: usize = 32;
+const QUERY_MACRO_EXPANSION_MAX_CHARS: usize = 512;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct QueryMacro {
+    name: String,
+    expansion: String,
 }
 
 struct FullSearchState {
@@ -2936,6 +2955,11 @@ struct SettingsState {
     query_history_retention_combo: HWND,
     query_history_retention_label: HWND,
     clear_history_button: HWND,
+    macro_list: HWND,
+    macro_name_edit: HWND,
+    macro_expansion_edit: HWND,
+    macro_add: HWND,
+    macro_remove: HWND,
     open_label: HWND,
     open_combo: HWND,
     appearance_label: HWND,
@@ -2991,6 +3015,8 @@ struct SettingsState {
     field_brush: HBRUSH,
     settings_path: PathBuf,
     query_history_path: PathBuf,
+    query_macro_path: PathBuf,
+    query_macros: Vec<QueryMacro>,
     font: HFONT,
     title_font: HFONT,
     background: HBRUSH,
@@ -3051,6 +3077,7 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
     let full_search_saves_path_value = full_search_saves_path(&config.data.data_dir);
     let full_search_sessions_path_value = full_search_sessions_path(&config.data.data_dir);
     let query_history_path_value = query_history_path(&config.data.data_dir);
+    let query_macro_path_value = query_macro_path(&config.data.data_dir);
     let open_history_path_value = open_history_path(&config.data.data_dir);
     let settings = load_gui_settings(&gui_settings_path_value);
     let query_history_retention_days = settings.query_history_retention_days;
@@ -3058,6 +3085,7 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
         load_query_history(&query_history_path_value, query_history_retention_days);
     let open_history_entries =
         load_open_history(&open_history_path_value, query_history_retention_days);
+    let query_macros = load_query_macros(&query_macro_path_value);
     let query_history = query_history_entries
         .iter()
         .map(|entry| entry.query.clone())
@@ -3085,12 +3113,14 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
             full_search_saves_path_value.clone(),
             full_search_sessions_path_value.clone(),
             query_history_path_value.clone(),
+            query_macro_path_value.clone(),
             open_history_path_value.clone(),
             query_history_entries,
             open_history_entries,
             settings.query_history_enabled,
             settings.query_history_retention_days,
             query_history,
+            query_macros,
             saved_search_candidates,
             file_buffer.clone(),
             file_buffer_path_value.clone(),
@@ -3459,8 +3489,118 @@ fn query_history_path(data_dir: &Path) -> PathBuf {
     data_dir.join("query-history.toml")
 }
 
+fn query_macro_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("query-macros.toml")
+}
+
 fn open_history_path(data_dir: &Path) -> PathBuf {
     data_dir.join("open-history.toml")
+}
+
+fn parse_query_macros(raw: &str) -> Vec<QueryMacro> {
+    toml::from_str::<toml::Table>(raw)
+        .ok()
+        .and_then(|table| table.get("macros").and_then(toml::Value::as_array).cloned())
+        .map(|items| {
+            items
+                .into_iter()
+                .filter_map(|item| {
+                    let table = item.as_table()?;
+                    let name = query_macro_name(table.get("name")?.as_str()?)?;
+                    let expansion = table.get("expansion")?.as_str()?.trim();
+                    if expansion.is_empty()
+                        || expansion.chars().count() > QUERY_MACRO_EXPANSION_MAX_CHARS
+                        || expansion.contains('\0')
+                    {
+                        return None;
+                    }
+                    Some(QueryMacro {
+                        name: name.to_owned(),
+                        expansion: expansion.to_owned(),
+                    })
+                })
+                .fold(Vec::new(), |mut macros, entry| {
+                    macros.retain(|macro_item: &QueryMacro| macro_item.name != entry.name);
+                    macros.push(entry);
+                    macros
+                })
+                .into_iter()
+                .rev()
+                .take(QUERY_MACRO_MAX)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn query_macro_name(raw: &str) -> Option<&str> {
+    let name = raw.trim();
+    if name.is_empty()
+        || name.chars().count() > QUERY_MACRO_NAME_MAX_CHARS
+        || name.contains('\0')
+        || name.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    Some(name)
+}
+
+fn load_query_macros(path: &Path) -> Vec<QueryMacro> {
+    std::fs::File::open(path)
+        .ok()
+        .and_then(|mut file| {
+            let mut raw = Vec::with_capacity(QUERY_MACRO_FILE_MAX_BYTES + 1);
+            (&mut file)
+                .take(QUERY_MACRO_FILE_MAX_BYTES as u64 + 1)
+                .read_to_end(&mut raw)
+                .ok()?;
+            if raw.len() > QUERY_MACRO_FILE_MAX_BYTES {
+                return None;
+            }
+            String::from_utf8(raw).ok()
+        })
+        .map(|raw| parse_query_macros(&raw))
+        .unwrap_or_default()
+}
+
+fn save_query_macros(path: &Path, macros: &[QueryMacro]) -> Result<(), &'static str> {
+    if macros.len() > QUERY_MACRO_MAX {
+        return Err("搜索宏数量超过上限");
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|_| "无法创建搜索宏目录")?;
+    }
+    let items = macros
+        .iter()
+        .filter(|entry| {
+            query_macro_name(&entry.name).is_some()
+                && !entry.expansion.trim().is_empty()
+                && entry.expansion.chars().count() <= QUERY_MACRO_EXPANSION_MAX_CHARS
+                && !entry.expansion.contains('\0')
+        })
+        .map(|entry| {
+            let mut table = toml::Table::new();
+            table.insert("name".to_owned(), toml::Value::String(entry.name.clone()));
+            table.insert(
+                "expansion".to_owned(),
+                toml::Value::String(entry.expansion.clone()),
+            );
+            toml::Value::Table(table)
+        })
+        .collect::<Vec<_>>();
+    let mut root = toml::Table::new();
+    root.insert("macros".to_owned(), toml::Value::Array(items));
+    let raw = toml::to_string(&root).map_err(|_| "无法序列化搜索宏")?;
+    let temporary = path.with_extension("toml.tmp");
+    {
+        let mut file = std::fs::File::create(&temporary).map_err(|_| "无法写入搜索宏")?;
+        file.write_all(raw.as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|_| "无法写入搜索宏")?;
+    }
+    std::fs::rename(&temporary, path).map_err(|_| "无法提交搜索宏")
 }
 
 fn full_search_kind_key(filter: Option<&str>) -> String {
@@ -4618,12 +4758,14 @@ unsafe fn create_main_window(
     full_search_saves_path: PathBuf,
     full_search_sessions_path: PathBuf,
     query_history_path: PathBuf,
+    query_macro_path: PathBuf,
     open_history_path: PathBuf,
     query_history_entries: Vec<QueryHistoryEntry>,
     open_history_entries: Vec<OpenHistoryEntry>,
     query_history_enabled: bool,
     query_history_retention_days: u32,
     query_history: Vec<String>,
+    query_macros: Vec<QueryMacro>,
     saved_search_candidates: Vec<(String, String)>,
     file_buffer: FileBuffer,
     file_buffer_storage_path: PathBuf,
@@ -4734,12 +4876,14 @@ unsafe fn create_main_window(
         full_search_saves_path,
         full_search_sessions_path,
         query_history_path,
+        query_macro_path,
         open_history_path,
         query_history_entries,
         open_history_entries,
         query_history_enabled,
         query_history_retention_days,
         query_history,
+        query_macros,
         full_search_continue_query,
         saved_search_candidates,
         file_buffer,
@@ -12118,6 +12262,8 @@ unsafe fn show_settings(state: &mut AppState) {
                 ),
                 state.gui_settings_path.clone(),
                 state.query_history_path.clone(),
+                state.query_macro_path.clone(),
+                state.query_macros.clone(),
             )
         };
     }
@@ -13203,6 +13349,7 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
     hwnd
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn create_settings_window(
     module: HMODULE,
     main: HWND,
@@ -13210,6 +13357,8 @@ unsafe fn create_settings_window(
     settings: GuiSettings,
     settings_path: PathBuf,
     query_history_path: PathBuf,
+    query_macro_path: PathBuf,
+    query_macros: Vec<QueryMacro>,
 ) -> HWND {
     let class_name = wide(SETTINGS_CLASS);
     let class = WNDCLASSEXW {
@@ -13276,6 +13425,11 @@ unsafe fn create_settings_window(
         query_history_retention_combo: std::ptr::null_mut(),
         query_history_retention_label: std::ptr::null_mut(),
         clear_history_button: std::ptr::null_mut(),
+        macro_list: std::ptr::null_mut(),
+        macro_name_edit: std::ptr::null_mut(),
+        macro_expansion_edit: std::ptr::null_mut(),
+        macro_add: std::ptr::null_mut(),
+        macro_remove: std::ptr::null_mut(),
         terminal_label: std::ptr::null_mut(),
         terminal_combo: std::ptr::null_mut(),
         terminal_edit: std::ptr::null_mut(),
@@ -13325,6 +13479,8 @@ unsafe fn create_settings_window(
         field_brush,
         settings_path,
         query_history_path,
+        query_macro_path,
+        query_macros,
         font,
         title_font,
         background,
@@ -13332,7 +13488,7 @@ unsafe fn create_settings_window(
     let state_ptr = Box::into_raw(state);
     let title = wide_utf16("设置");
     let width = scaled(680, dpi);
-    let height = scaled(1748, dpi);
+    let height = scaled(1908, dpi);
     let hwnd = CreateWindowExW(
         Win::WS_EX_APPWINDOW,
         class_name.as_ptr(),
@@ -13359,7 +13515,7 @@ unsafe fn create_settings_window(
     }
     let dpi = unsafe { (GetDpiForWindow(hwnd) as i32).max(BASE_DPI) };
     let width = scaled(680, dpi);
-    let height = scaled(1704, dpi);
+    let height = scaled(1864, dpi);
     unsafe {
         SetWindowPos(
             hwnd,
@@ -13685,6 +13841,70 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
             state.font,
         )
     };
+    state.macro_list = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "LISTBOX",
+            "",
+            list_style,
+            SETTINGS_MACRO_LIST,
+            state.font,
+        )
+    };
+    state.macro_name_edit = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "EDIT",
+            "",
+            edit_style,
+            SETTINGS_MACRO_NAME_EDIT,
+            state.font,
+        )
+    };
+    state.macro_expansion_edit = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "EDIT",
+            "",
+            edit_style,
+            SETTINGS_MACRO_EXPANSION_EDIT,
+            state.font,
+        )
+    };
+    state.macro_add = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "BUTTON",
+            if text.english {
+                "Add macro"
+            } else {
+                "添加宏"
+            },
+            button_style,
+            SETTINGS_MACRO_ADD,
+            state.font,
+        )
+    };
+    state.macro_remove = unsafe {
+        create_settings_control(
+            module,
+            state.hwnd,
+            "BUTTON",
+            if text.english {
+                "Remove macro"
+            } else {
+                "删除宏"
+            },
+            button_style,
+            SETTINGS_MACRO_REMOVE,
+            state.font,
+        )
+    };
+    refresh_macro_settings_list(state_ptr);
     state.appearance_label = unsafe {
         create_settings_control(
             module,
@@ -14265,6 +14485,96 @@ unsafe fn move_settings_control(hwnd: HWND, x: i32, y: i32, width: i32, height: 
     }
 }
 
+unsafe fn refresh_macro_settings_list(state_ptr: *mut SettingsState) {
+    let state = unsafe { &mut *state_ptr };
+    if state.macro_list.is_null() {
+        return;
+    }
+    unsafe { Win::SendMessageW(state.macro_list, Win::LB_RESETCONTENT, 0, 0) };
+    for entry in &state.query_macros {
+        let label = if entry.expansion.chars().count() > 80 {
+            let preview = entry
+                .expansion
+                .chars()
+                .take(80)
+                .collect::<String>()
+                .replace('\n', " ");
+            format!("{} → {}…", entry.name, preview)
+        } else {
+            format!("{} → {}", entry.name, entry.expansion.replace('\n', " "))
+        };
+        unsafe {
+            Win::SendMessageW(
+                state.macro_list,
+                Win::LB_ADDSTRING,
+                0,
+                wide_utf16(&label).as_ptr() as LPARAM,
+            )
+        };
+    }
+}
+
+fn apply_query_macros(
+    state: &mut SettingsState,
+    macros: Vec<QueryMacro>,
+    success: &str,
+    failure: &str,
+) {
+    if save_query_macros(&state.query_macro_path, &macros).is_ok() {
+        state.query_macros = macros;
+        unsafe { refresh_macro_settings_list(std::ptr::from_mut(state)) };
+        set_settings_status(state, success);
+        unsafe { PostMessageW(state.main, APP_QUERY_MACROS_APPLIED, 0, 0) };
+    } else {
+        set_settings_status(state, failure);
+    }
+}
+
+unsafe fn add_query_macro(state_ptr: *mut SettingsState) {
+    let state = unsafe { &mut *state_ptr };
+    let raw_name = read_edit_text(state.macro_name_edit);
+    let Some(name) = query_macro_name(&raw_name) else {
+        set_settings_status(state, "宏名称需为 1–32 个无空格字符");
+        return;
+    };
+    let expansion = read_edit_text(state.macro_expansion_edit).trim().to_owned();
+    if expansion.is_empty() || expansion.chars().count() > QUERY_MACRO_EXPANSION_MAX_CHARS {
+        set_settings_status(
+            state,
+            &format!("宏内容需为 1–{QUERY_MACRO_EXPANSION_MAX_CHARS} 字符"),
+        );
+        return;
+    }
+    let mut macros = state.query_macros.clone();
+    macros.retain(|entry| entry.name != name);
+    if macros.len() >= QUERY_MACRO_MAX {
+        set_settings_status(state, &format!("搜索宏最多 {QUERY_MACRO_MAX} 个"));
+        return;
+    }
+    macros.push(QueryMacro {
+        name: name.to_owned(),
+        expansion,
+    });
+    unsafe {
+        Win::SetWindowTextW(state.macro_name_edit, wide_utf16("").as_ptr());
+        Win::SetWindowTextW(state.macro_expansion_edit, wide_utf16("").as_ptr());
+    }
+    apply_query_macros(state, macros, "搜索宏已保存", "搜索宏保存失败");
+}
+
+unsafe fn remove_query_macro(state_ptr: *mut SettingsState) {
+    let state = unsafe { &mut *state_ptr };
+    let selected = unsafe { Win::SendMessageW(state.macro_list, Win::LB_GETCURSEL, 0, 0) };
+    let index = usize::try_from(selected).unwrap_or(usize::MAX);
+    if index >= state.query_macros.len() {
+        set_settings_status(state, "请先选择要删除的宏");
+        return;
+    }
+    let mut macros = state.query_macros.clone();
+    macros.remove(index);
+    apply_query_macros(state, macros, "搜索宏已删除", "搜索宏删除失败");
+}
+
 unsafe fn layout_settings(state_ptr: *mut SettingsState) {
     let state = unsafe { &mut *state_ptr };
     let dpi = unsafe { GetDpiForWindow(state.hwnd) as i32 }.max(BASE_DPI);
@@ -14407,7 +14717,46 @@ unsafe fn layout_settings(state_ptr: *mut SettingsState) {
             content_width,
             control_height,
         );
-        let appearance_label_top = clear_history_top + control_height + scaled(16, dpi);
+        let macro_list_top = clear_history_top + control_height + scaled(16, dpi);
+        let macro_list_height = scaled(96, dpi);
+        move_settings_control(
+            state.macro_list,
+            margin,
+            macro_list_top,
+            content_width,
+            macro_list_height,
+        );
+        let macro_edit_top = macro_list_top + macro_list_height + scaled(8, dpi);
+        let macro_name_width = scaled(180, dpi);
+        move_settings_control(
+            state.macro_name_edit,
+            margin,
+            macro_edit_top,
+            macro_name_width,
+            control_height,
+        );
+        move_settings_control(
+            state.macro_expansion_edit,
+            margin + macro_name_width + scaled(8, dpi),
+            macro_edit_top,
+            content_width - macro_name_width - scaled(224, dpi),
+            control_height,
+        );
+        move_settings_control(
+            state.macro_add,
+            width - margin - scaled(212, dpi),
+            macro_edit_top,
+            scaled(104, dpi),
+            control_height,
+        );
+        move_settings_control(
+            state.macro_remove,
+            width - margin - scaled(104, dpi),
+            macro_edit_top,
+            scaled(104, dpi),
+            control_height,
+        );
+        let appearance_label_top = macro_edit_top + control_height + scaled(16, dpi);
         move_settings_control(
             state.appearance_label,
             margin,
@@ -15651,6 +16000,14 @@ unsafe fn handle_settings_command(
         } else {
             set_settings_status(state, "搜索历史清空失败");
         }
+        return 0;
+    }
+    if id == SETTINGS_MACRO_ADD {
+        unsafe { add_query_macro(std::ptr::from_mut(state)) };
+        return 0;
+    }
+    if id == SETTINGS_MACRO_REMOVE {
+        unsafe { remove_query_macro(std::ptr::from_mut(state)) };
         return 0;
     }
     if id == SETTINGS_STARTUP_CHECK {
@@ -17238,6 +17595,11 @@ unsafe extern "system" fn main_window_proc(
             refresh_query_suggestions(state);
             0
         }
+        APP_QUERY_MACROS_APPLIED => {
+            state.query_macros = load_query_macros(&state.query_macro_path);
+            refresh_query_suggestions(state);
+            0
+        }
         APP_SMOKE_SEARCH => {
             let query = wide_utf16(SMOKE_BACKEND_QUERY);
             position_main(state);
@@ -18320,6 +18682,14 @@ fn refresh_query_suggestions(state: &mut AppState) {
         .iter()
         .map(|(label, replacement)| TextCandidate { label, replacement })
         .collect::<Vec<_>>();
+    let macros = state
+        .query_macros
+        .iter()
+        .map(|entry| TextCandidate {
+            label: entry.name.as_str(),
+            replacement: entry.expansion.as_str(),
+        })
+        .collect::<Vec<_>>();
     let next = if state.state.query.is_empty() {
         let recent: Vec<_> = state
             .open_history_entries
@@ -18353,7 +18723,13 @@ fn refresh_query_suggestions(state: &mut AppState) {
             &saved,
         )
     } else {
-        query_suggestions(&state.state.query, &state.query_history, &saved, &[], &[])
+        query_suggestions(
+            &state.state.query,
+            &state.query_history,
+            &saved,
+            &[],
+            &macros,
+        )
     };
     if next != state.query_suggestions {
         state.query_suggestions = next;
@@ -24082,6 +24458,8 @@ mod tests {
                 query_history_enabled: true,
                 query_history_retention_days: 30,
                 query_history: Vec::new(),
+                query_macro_path: PathBuf::new(),
+                query_macros: Vec::new(),
                 full_search_continue_query: String::new(),
                 saved_search_candidates: Vec::new(),
                 file_buffer: Arc::new(Mutex::new(Vec::new())),
@@ -27052,6 +27430,45 @@ mod tests {
             bottom: 300,
         };
         assert_eq!(launcher_origin(monitor, 800, 500), (100, 50));
+    }
+
+    #[test]
+    fn query_macros_parse_names_and_bounds() {
+        let raw = r#"
+macros = [
+  { name = "work", expansion = "source:Work" },
+  { name = " bad name ", expansion = "source:Bad" },
+  { name = "empty", expansion = " " },
+  { name = "work", expansion = "source:Latest" },
+]
+"#;
+        let macros = parse_query_macros(raw);
+        assert_eq!(macros.len(), 1);
+        assert_eq!(macros[0].name, "work");
+        assert_eq!(macros[0].expansion, "source:Latest");
+    }
+
+    #[test]
+    fn query_macro_file_roundtrip_and_size_guard() {
+        let root = std::env::current_dir()
+            .unwrap()
+            .join("_tmp/tests/ps-gui-native/query-macro-file");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("roundtrip.toml");
+        let macros = vec![QueryMacro {
+            name: "work".to_owned(),
+            expansion: "source:Work kind:file".to_owned(),
+        }];
+        save_query_macros(&path, &macros).unwrap();
+        assert_eq!(load_query_macros(&path), macros);
+
+        let oversized = root.join("oversized.toml");
+        std::fs::write(&oversized, vec![b' '; QUERY_MACRO_FILE_MAX_BYTES + 1]).unwrap();
+        assert!(load_query_macros(&oversized).is_empty());
+        assert!(load_query_macros(&root.join("missing.toml")).is_empty());
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&oversized);
     }
 
     #[test]
