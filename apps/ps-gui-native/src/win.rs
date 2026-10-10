@@ -11934,10 +11934,40 @@ fn open_full_search_selection(state: &mut FullSearchState, action: ShellAction) 
         return 0;
     };
     let path = PathBuf::from(&hit.path);
+    if action == ShellAction::NativeMenu {
+        unsafe { Win::SetForegroundWindow(state.hwnd) };
+        let result = run_shell_action(&action, &path)
+            .map_err(|error| format!("{}失败：{error}", display_shell_action(&action)));
+        record_native_menu_smoke(&result);
+        let status = match &result {
+            Ok(()) => "文件操作完成".to_owned(),
+            Err(error) => format!("操作失败：{error}"),
+        };
+        set_full_search_status(state, &status);
+        return 0;
+    }
     if enqueue_shell_job(WorkerJob::FullSearchShell(action, path)).is_err() {
         set_full_search_status(state, "操作队列已满");
     }
     0
+}
+
+fn record_native_menu_smoke(result: &Result<(), String>) {
+    let Some(smoke_dir) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) else {
+        return;
+    };
+    smoke_merge(
+        smoke_dir.as_path(),
+        "shell_native_menu_ok",
+        serde_json::Value::from(result.is_ok()),
+    );
+    if let Err(error) = result {
+        smoke_merge(
+            smoke_dir.as_path(),
+            "shell_native_menu_error",
+            serde_json::Value::from(error.clone()),
+        );
+    }
 }
 
 unsafe fn show_full_search_action_menu(state: &mut FullSearchState) {
@@ -24758,6 +24788,18 @@ fn quick_search_action_menu_items(native_context_menu: bool) -> Vec<(usize, &'st
 
 fn start_shell_action(state: &mut AppState, action: ShellAction, path: PathBuf) {
     state.state.status = "正在执行文件操作…".to_owned();
+    if action == ShellAction::NativeMenu {
+        unsafe { Win::SetForegroundWindow(state.hwnd) };
+        let result = run_shell_action(&action, &path)
+            .map_err(|error| format!("{}失败：{error}", display_shell_action(&action)));
+        record_native_menu_smoke(&result);
+        state.state.status = match result {
+            Ok(()) => String::new(),
+            Err(error) => format!("操作失败：{error}"),
+        };
+        unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
+        return;
+    }
     if enqueue_shell_job(WorkerJob::Shell(action, path)).is_err() {
         state.state.status = "操作队列已满".to_owned();
     }
