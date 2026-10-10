@@ -159,6 +159,7 @@ const APP_FULL_SEARCH_VIEW_MODE: u32 = Win::WM_APP + 35;
 const APP_FULL_SEARCH_BUFFER_COLLECTIONS: u32 = Win::WM_APP + 42;
 const APP_FULL_SEARCH_BUFFER_ADD: u32 = Win::WM_APP + 43;
 const APP_FULL_SEARCH_APPEARANCE_APPLIED: u32 = Win::WM_APP + 47;
+const APP_INSPECTOR_NOTES: u32 = Win::WM_APP + 50;
 const SMOKE_ENV: &str = "PS_GUI_NATIVE_SMOKE";
 const SMOKE_SETTINGS_ENV: &str = "PS_GUI_NATIVE_SMOKE_SETTINGS";
 const FULL_SEARCH_METADATA_QUEUE_CAPACITY: usize = 4;
@@ -421,7 +422,7 @@ const FULL_SEARCH_SORT_LABELS: [&str; 5] = ["相关度", "修改时间", "创建
 const FULL_SEARCH_VIEW_LABELS: [&str; 4] = ["列表视图", "详情视图", "图库视图", "时间轴视图"];
 const ACTION_PANEL_WIDTH_DP: i32 = 380;
 const ACTION_PANEL_HEIGHT_DP: i32 = 520;
-const ACTION_PANEL_MAX_ACTIONS: usize = 15;
+const ACTION_PANEL_MAX_ACTIONS: usize = 20;
 const ACTION_PANEL_FILTER_MAX_CHARS: usize = 128;
 const ACTION_PANEL_CLIPBOARD_MAX_CHARS: usize = 4096;
 const FULL_SEARCH_TIME_NEIGHBOR_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
@@ -1341,6 +1342,9 @@ enum ActionPanelAction {
     Duplicates,
     Inspector,
     Properties,
+    Favorite,
+    AddToCollection,
+    AddTag,
 }
 
 impl ActionPanelAction {
@@ -1361,6 +1365,9 @@ impl ActionPanelAction {
             Self::Duplicates => "显示重复文件",
             Self::Inspector => "详情",
             Self::Properties => "属性",
+            Self::Favorite => "收藏",
+            Self::AddToCollection => "加入收藏集…",
+            Self::AddTag => "添加标签…",
         }
     }
 }
@@ -5321,6 +5328,9 @@ fn available_action_panel_actions(
         ActionPanelAction::Terminal,
         ActionPanelAction::CopyPath,
         ActionPanelAction::CopyName,
+        ActionPanelAction::Favorite,
+        ActionPanelAction::AddToCollection,
+        ActionPanelAction::AddTag,
     ];
     if hit.kind == "file" {
         actions.push(ActionPanelAction::SearchFolder);
@@ -5479,8 +5489,20 @@ fn action_panel_shell_action(action: ActionPanelAction) -> Option<ShellAction> {
         ActionPanelAction::TimeNeighbors => None,
         ActionPanelAction::SearchFolder | ActionPanelAction::Duplicates => None,
         ActionPanelAction::Inspector => None,
+        ActionPanelAction::Favorite
+        | ActionPanelAction::AddToCollection
+        | ActionPanelAction::AddTag => None,
         ActionPanelAction::Properties => Some(ShellAction::Properties),
     }
+}
+
+fn action_panel_requests_inspector_notes(action: ActionPanelAction) -> bool {
+    matches!(
+        action,
+        ActionPanelAction::Favorite
+            | ActionPanelAction::AddToCollection
+            | ActionPanelAction::AddTag
+    )
 }
 
 fn action_panel_clipboard_text(
@@ -5936,6 +5958,18 @@ fn execute_action_panel_action(state_ptr: *mut ActionPanelState, action: ActionP
                 make_wparam(0, FULL_SEARCH_INSPECTOR_ID),
                 0,
             );
+        }
+        return;
+    }
+    if action_panel_requests_inspector_notes(action) {
+        unsafe {
+            PostMessageW(
+                state.owner,
+                Win::WM_COMMAND,
+                make_wparam(0, FULL_SEARCH_INSPECTOR_ID),
+                0,
+            );
+            PostMessageW(state.owner, APP_INSPECTOR_NOTES, 0, 0);
         }
         return;
     }
@@ -9782,6 +9816,14 @@ unsafe extern "system" fn full_search_window_proc(
                     }
                 }
                 unsafe { update_full_search_buffer_button(state) };
+            }
+            0
+        }
+        APP_INSPECTOR_NOTES => {
+            let inspector_ptr =
+                unsafe { GetWindowLongPtrW(state.inspector, GWLP_USERDATA) } as *mut InspectorState;
+            if !inspector_ptr.is_null() {
+                unsafe { show_inspector_tab(inspector_ptr, InspectorTab::Notes) };
             }
             0
         }
@@ -20831,8 +20873,8 @@ mod full_search_quicklook_tests {
 #[cfg(test)]
 mod full_search_palette_tests {
     use super::{
-        APP_FULL_SEARCH_APPEARANCE_APPLIED, APP_QUERY_HISTORY_APPLIED, APP_SMOKE_BUFFER,
-        AppearanceMode, DARK_PALETTE, LIGHT_PALETTE, Palette, Win,
+        APP_FULL_SEARCH_APPEARANCE_APPLIED, APP_INSPECTOR_NOTES, APP_QUERY_HISTORY_APPLIED,
+        APP_SMOKE_BUFFER, AppearanceMode, DARK_PALETTE, LIGHT_PALETTE, Palette, Win,
     };
 
     #[test]
@@ -20844,6 +20886,14 @@ mod full_search_palette_tests {
             APP_FULL_SEARCH_APPEARANCE_APPLIED,
             APP_QUERY_HISTORY_APPLIED
         );
+    }
+
+    #[test]
+    fn inspector_notes_message_is_unique() {
+        assert_eq!(APP_INSPECTOR_NOTES, Win::WM_APP + 50);
+        assert_ne!(APP_INSPECTOR_NOTES & 0xFFFF, 7);
+        assert_ne!(APP_INSPECTOR_NOTES, APP_SMOKE_BUFFER);
+        assert_ne!(APP_INSPECTOR_NOTES, APP_QUERY_HISTORY_APPLIED);
     }
 
     #[test]
@@ -25364,6 +25414,9 @@ mod tests {
                 ActionPanelAction::Terminal,
                 ActionPanelAction::CopyPath,
                 ActionPanelAction::CopyName,
+                ActionPanelAction::Favorite,
+                ActionPanelAction::AddToCollection,
+                ActionPanelAction::AddTag,
                 ActionPanelAction::SearchFolder,
                 ActionPanelAction::FindSimilar,
                 ActionPanelAction::TimeNeighbors,
@@ -25377,10 +25430,28 @@ mod tests {
             ..MatchEvidence::default()
         };
         hit.duplicates = 1;
-        assert_eq!(
-            available_action_panel_actions(Some(&hit), Some(&evidence), Some(2)).len(),
-            ACTION_PANEL_MAX_ACTIONS
-        );
+        let all_actions = available_action_panel_actions(Some(&hit), Some(&evidence), Some(2));
+        assert_eq!(all_actions.len(), 18);
+        assert!(all_actions.len() < ACTION_PANEL_MAX_ACTIONS);
+    }
+
+    #[test]
+    fn action_panel_metadata_actions_request_inspector_notes() {
+        assert!(action_panel_requests_inspector_notes(
+            ActionPanelAction::Favorite
+        ));
+        assert!(action_panel_requests_inspector_notes(
+            ActionPanelAction::AddToCollection
+        ));
+        assert!(action_panel_requests_inspector_notes(
+            ActionPanelAction::AddTag
+        ));
+        assert!(!action_panel_requests_inspector_notes(
+            ActionPanelAction::Inspector
+        ));
+        assert!(!action_panel_requests_inspector_notes(
+            ActionPanelAction::Properties
+        ));
     }
 
     #[test]
@@ -26392,11 +26463,14 @@ mod tests {
     }
 
     #[test]
-    fn action_panel_includes_inspector_action_for_selected_result() {
+    fn action_panel_includes_inspector_and_metadata_actions_for_selected_result() {
         let hit = SearchHit::default();
         let actions = available_action_panel_actions(Some(&hit), None, None);
-        assert_eq!(actions.len(), 10);
+        assert_eq!(actions.len(), 13);
         assert!(actions.contains(&ActionPanelAction::Inspector));
+        assert!(actions.contains(&ActionPanelAction::Favorite));
+        assert!(actions.contains(&ActionPanelAction::AddToCollection));
+        assert!(actions.contains(&ActionPanelAction::AddTag));
         assert!(available_action_panel_actions(None, None, None).is_empty());
     }
 
