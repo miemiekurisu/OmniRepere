@@ -1712,6 +1712,37 @@ fn snippet_window(text: &str, byte_pos: usize, ctx: usize, max_chars: usize) -> 
 }
 
 type MergedHit = (u64, (f64, String, String, bool, HitEvidence));
+
+/// Loads the two user-controlled backend policies shared by every root.
+/// Missing keys retain their historical defaults; corrupt keys fail startup
+/// so a stale or damaged state row cannot silently alter indexing scope.
+fn load_runtime_policy(
+    state: &dyn ps_engine_state::EngineStateStore,
+) -> Result<(bool, IndexMode), String> {
+    let include_hidden =
+        state::bool_policy_get(state, state::INCLUDE_HIDDEN_KEY, "hidden file indexing")
+            .map_err(|e| e.to_string())?
+            .unwrap_or(false);
+    let mode_tag = state::enum_policy_get(state, state::INDEX_MODE_KEY, "index mode", 2)
+        .map_err(|e| e.to_string())?
+        .unwrap_or(0);
+    let index_mode = match mode_tag {
+        0 => IndexMode::Auto,
+        1 => IndexMode::Quiet,
+        2 => IndexMode::Fast,
+        _ => return Err("index mode policy value out of range".to_owned()),
+    };
+    Ok((include_hidden, index_mode))
+}
+
+fn policy_override_mode(mode: IndexMode) -> Option<ps_exec::governor::GovernorMode> {
+    match mode {
+        IndexMode::Auto => None,
+        IndexMode::Quiet => Some(ps_exec::governor::GovernorMode::Eco),
+        IndexMode::Fast => Some(ps_exec::governor::GovernorMode::Aggressive),
+    }
+}
+
 impl Engine {
     /// Opens (creating as needed) the engine planes under `data_dir`.
     pub fn open(data_dir: &Path) -> Result<Self, String> {
@@ -1817,7 +1848,9 @@ impl Engine {
             heavy_available.then(|| Arc::new(heavy::HeavyQueue::new(HEAVY_QUEUE_CAP)));
         let heavy_router = Arc::new(HeavyRouter::new());
         let heavy_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (include_hidden, index_mode) = load_runtime_policy(state.as_ref())?;
         let policy = Arc::new(ResourcePolicy::new());
+        policy.set_mode_override(policy_override_mode(index_mode));
         let content_groups = Arc::new(ContentGroupCoordinator::new());
         if let Some(queue) = heavy_queue.as_ref() {
             Self::load_heavy_pending(state.as_ref(), queue)?;
@@ -1877,7 +1910,7 @@ impl Engine {
             indexers: Mutex::new(HashMap::new()),
             root_maintenance: Mutex::new(()),
             paused: AtomicBool::new(false),
-            include_hidden: AtomicBool::new(false),
+            include_hidden: AtomicBool::new(include_hidden),
             l2: AtomicBool::new(false),
             l2_clip: AtomicBool::new(false),
             video_frames: AtomicBool::new(true),
@@ -7208,11 +7241,13 @@ impl Engine {
                     Err(e) => Response::Error { message: e },
                 },
                 IndexAction::SetIncludeHidden(include_hidden) => {
-                    let changed = self.set_include_hidden(include_hidden);
-                    Response::Ack {
-                        message: format!(
-                            "hidden file indexing {include_hidden}; roots reconciled: {changed}"
-                        ),
+                    match self.set_include_hidden(include_hidden) {
+                        Ok(changed) => Response::Ack {
+                            message: format!(
+                                "hidden file indexing {include_hidden}; roots reconciled: {changed}"
+                            ),
+                        },
+                        Err(e) => Response::Error { message: e },
                     }
                 }
                 IndexAction::SetExcludeDirs(rules) => {
@@ -7221,17 +7256,12 @@ impl Engine {
                         message: format!("exclude rules applied; roots reconciled: {changed}"),
                     }
                 }
-                IndexAction::SetIndexMode(mode) => {
-                    let override_mode = match mode {
-                        IndexMode::Auto => None,
-                        IndexMode::Quiet => Some(ps_exec::governor::GovernorMode::Eco),
-                        IndexMode::Fast => Some(ps_exec::governor::GovernorMode::Aggressive),
-                    };
-                    self.policy.set_mode_override(override_mode);
-                    Response::Ack {
+                IndexAction::SetIndexMode(mode) => match self.set_index_mode(mode) {
+                    Ok(()) => Response::Ack {
                         message: format!("index mode set to {}", mode.tag()),
-                    }
-                }
+                    },
+                    Err(e) => Response::Error { message: e },
+                },
                 IndexAction::SetAnalysisLanes {
                     l2,
                     l2_clip,
@@ -7432,21 +7462,45 @@ impl Engine {
     /// Applies the backend-owned hidden-file switch to every live root. A
     /// real policy change arms reconcile; enabling adds hidden rows and
     /// disabling lets the next complete scan tombstone previous ones.
-    fn set_include_hidden(&self, include_hidden: bool) -> usize {
+    fn set_include_hidden(&self, include_hidden: bool) -> Result<usize, String> {
+        state::bool_policy_put(
+            self.state.as_ref(),
+            state::INCLUDE_HIDDEN_KEY,
+            include_hidden,
+        )
+        .map_err(|e| e.to_string())?;
         if self.include_hidden.swap(include_hidden, Ordering::SeqCst) == include_hidden {
-            return 0;
+            return Ok(0);
         }
         let registry = self
             .indexers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        registry
+        let changed = registry
             .values()
             .filter(|runtime| runtime.indexer.set_include_hidden(include_hidden))
             .map(|runtime| {
                 runtime.indexer.mark_needs_reconcile();
             })
-            .count()
+            .count();
+        Ok(changed)
+    }
+
+    fn set_index_mode(&self, mode: IndexMode) -> Result<(), String> {
+        state::enum_policy_put(
+            self.state.as_ref(),
+            state::INDEX_MODE_KEY,
+            match mode {
+                IndexMode::Auto => 0,
+                IndexMode::Quiet => 1,
+                IndexMode::Fast => 2,
+            },
+            "index mode",
+            2,
+        )
+        .map_err(|e| e.to_string())?;
+        self.policy.set_mode_override(policy_override_mode(mode));
+        Ok(())
     }
 
     /// Applies runtime analysis-lane policy to every live root. Future files
@@ -12193,6 +12247,54 @@ mod tests {
             assert_eq!(engine.policy.mode_override(), expected);
             assert_eq!(status_mode(&engine), mode);
         }
+    });
+
+    timed_test!(runtime_policies_survive_engine_restart, 60, {
+        let dir = tmp_dir("ps-engine", "runtime-policy-restart");
+        let status = |engine: &Engine| match engine.handle(Request::IndexStatus) {
+            Response::IndexInfo { status } => status,
+            other => panic!("IndexStatus failed: {other:?}"),
+        };
+
+        {
+            let engine = Engine::open(&dir).expect("initial engine opens");
+            assert!(!status(&engine).include_hidden);
+            assert_eq!(status(&engine).index_mode, IndexMode::Auto);
+            assert!(matches!(
+                engine.handle(Request::IndexControl {
+                    action: IndexAction::SetIncludeHidden(true),
+                }),
+                Response::Ack { .. }
+            ));
+            assert!(matches!(
+                engine.handle(Request::IndexControl {
+                    action: IndexAction::SetIndexMode(IndexMode::Fast),
+                }),
+                Response::Ack { .. }
+            ));
+        }
+
+        let engine = Engine::open(&dir).expect("reopened engine");
+        assert!(status(&engine).include_hidden);
+        assert_eq!(status(&engine).index_mode, IndexMode::Fast);
+
+        assert!(matches!(
+            engine.handle(Request::IndexControl {
+                action: IndexAction::SetIncludeHidden(false),
+            }),
+            Response::Ack { .. }
+        ));
+        assert!(matches!(
+            engine.handle(Request::IndexControl {
+                action: IndexAction::SetIndexMode(IndexMode::Quiet),
+            }),
+            Response::Ack { .. }
+        ));
+        drop(engine);
+
+        let engine = Engine::open(&dir).expect("second reopened engine");
+        assert!(!status(&engine).include_hidden);
+        assert_eq!(status(&engine).index_mode, IndexMode::Quiet);
     });
 
     timed_test!(index_status_reports_durable_heavy_backlog_count, 60, {

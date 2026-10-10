@@ -18,6 +18,11 @@ use std::path::{Path, PathBuf};
 use ps_engine_state::{EngineStateStore, Result as StateResult, StateError};
 use ps_fs::usn_journal::CURSOR_LEN as JOURNAL_CURSOR_LEN;
 
+/// Durable backend policy keys. These use unambiguous string keys so they
+/// remain disjoint from the numeric root/file/object state key layouts.
+pub const INCLUDE_HIDDEN_KEY: &[u8] = b"policy/include_hidden";
+pub const INDEX_MODE_KEY: &[u8] = b"policy/index_mode";
+
 /// Cursor-row prefix: `b'c' + u64_be(root_id)` -> 32-byte journal cursor.
 pub const JOURNAL_CURSOR_PREFIX: u8 = b'c';
 pub const JOURNAL_CURSOR_KEY_LEN: usize = 1 + 8;
@@ -59,6 +64,55 @@ pub fn journal_cursor_put(
 /// must never inherit an earlier volume's watch position.
 pub fn journal_cursor_remove(store: &dyn EngineStateStore, root_id: u64) -> StateResult<()> {
     store.remove_batch(&[journal_cursor_key(root_id).to_vec()])
+}
+
+/// Reads a one-byte boolean policy value. Corrupt rows are surfaced instead
+/// of silently selecting a different index policy on restart.
+pub fn bool_policy_get(
+    store: &dyn EngineStateStore,
+    key: &[u8],
+    name: &'static str,
+) -> StateResult<Option<bool>> {
+    match store.get(key)? {
+        None => Ok(None),
+        Some(bytes) if bytes.len() == 1 && bytes[0] == 0 => Ok(Some(false)),
+        Some(bytes) if bytes.len() == 1 && bytes[0] == 1 => Ok(Some(true)),
+        Some(_) => Err(StateError::Corrupt(format!("{name} policy value"))),
+    }
+}
+
+/// Durably writes a one-byte boolean policy value.
+pub fn bool_policy_put(store: &dyn EngineStateStore, key: &[u8], value: bool) -> StateResult<()> {
+    store.put_batch(&[(key.to_vec(), vec![u8::from(value)])])
+}
+
+/// Reads a small enum policy value constrained to `0..=max_tag`. The caller
+/// maps tags to a concrete enum; out-of-range rows are a corruption error.
+pub fn enum_policy_get(
+    store: &dyn EngineStateStore,
+    key: &[u8],
+    name: &'static str,
+    max_tag: u8,
+) -> StateResult<Option<u8>> {
+    match store.get(key)? {
+        None => Ok(None),
+        Some(bytes) if bytes.len() == 1 && bytes[0] <= max_tag => Ok(Some(bytes[0])),
+        Some(_) => Err(StateError::Corrupt(format!("{name} policy value"))),
+    }
+}
+
+/// Durably writes a small enum policy value.
+pub fn enum_policy_put(
+    store: &dyn EngineStateStore,
+    key: &[u8],
+    tag: u8,
+    name: &'static str,
+    max_tag: u8,
+) -> StateResult<()> {
+    if tag > max_tag {
+        return Err(StateError::Corrupt(format!("{name} policy tag")));
+    }
+    store.put_batch(&[(key.to_vec(), vec![tag])])
 }
 
 /// Bump when FileRecord layout meaning changes; old records then re-process
@@ -748,6 +802,63 @@ mod tests {
         heavy_pending_remove(store.as_ref(), 4, 17).unwrap();
         assert!(store.get(&key).unwrap().is_none());
         heavy_pending_remove(store.as_ref(), 4, 17).unwrap();
+    });
+
+    timed_test!(bool_policy_codec_covers_all_byte_boundaries, 30, {
+        let store = open_state_store(StateBackend::Redb, &tmp_dir("bool-policy")).unwrap();
+        let key = INCLUDE_HIDDEN_KEY;
+
+        assert_eq!(
+            bool_policy_get(store.as_ref(), key, "hidden file indexing").unwrap(),
+            None
+        );
+
+        for value in [false, true] {
+            bool_policy_put(store.as_ref(), key, value).unwrap();
+            assert_eq!(
+                bool_policy_get(store.as_ref(), key, "hidden file indexing").unwrap(),
+                Some(value)
+            );
+        }
+
+        for bad in [vec![], vec![2], vec![0, 1], vec![255]] {
+            store.put_batch(&[(key.to_vec(), bad.clone())]).unwrap();
+            assert!(matches!(
+                bool_policy_get(store.as_ref(), key, "hidden file indexing"),
+                Err(StateError::Corrupt(_))
+            ));
+        }
+    });
+
+    timed_test!(enum_policy_codec_covers_tags_and_bounds, 30, {
+        let store = open_state_store(StateBackend::Redb, &tmp_dir("enum-policy")).unwrap();
+        let key = INDEX_MODE_KEY;
+
+        assert_eq!(
+            enum_policy_get(store.as_ref(), key, "index mode", 2).unwrap(),
+            None
+        );
+
+        for tag in 0..=2 {
+            enum_policy_put(store.as_ref(), key, tag, "index mode", 2).unwrap();
+            assert_eq!(
+                enum_policy_get(store.as_ref(), key, "index mode", 2).unwrap(),
+                Some(tag)
+            );
+        }
+
+        assert!(matches!(
+            enum_policy_put(store.as_ref(), key, 3, "index mode", 2),
+            Err(StateError::Corrupt(_))
+        ));
+
+        for bad in [vec![], vec![3], vec![0, 1], vec![255]] {
+            store.put_batch(&[(key.to_vec(), bad.clone())]).unwrap();
+            assert!(matches!(
+                enum_policy_get(store.as_ref(), key, "index mode", 2),
+                Err(StateError::Corrupt(_))
+            ));
+        }
     });
 
     timed_test!(root_state_roundtrip_and_empty_treated_unreconciled, 30, {
