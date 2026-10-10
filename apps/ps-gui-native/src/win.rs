@@ -4445,7 +4445,18 @@ unsafe fn create_main_window(
     if RegisterClassExW(&aux_class) == 0 {
         return std::ptr::null_mut();
     }
-    let dpi = BASE_DPI;
+    let cursor = cursor_position();
+    let monitor = monitor_from_position(std::ptr::null_mut(), cursor);
+    let mut dpi_x = 0_u32;
+    let mut dpi_y = 0_u32;
+    let monitor_dpi_ok =
+        unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) } == 0;
+    let dpi = monitor_dpi(dpi_x, dpi_y, monitor_dpi_ok).unwrap_or(BASE_DPI);
+    let initial_metrics = Metrics::for_dpi_density(dpi, settings.density);
+    let initial_height = initial_metrics.box_height + initial_metrics.edge * 2;
+    let (initial_left, initial_top) = monitor_work_area(monitor)
+        .map(|info| centered_origin(info.rcMonitor, initial_metrics.window_width, initial_height))
+        .unwrap_or((Win::CW_USEDEFAULT, Win::CW_USEDEFAULT));
     let state = Box::new(AppState {
         hwnd: std::ptr::null_mut(),
         edit: std::ptr::null_mut(),
@@ -4457,7 +4468,7 @@ unsafe fn create_main_window(
         welcome_shown: false,
         onboarding_completed: settings.onboarding_completed,
         active_aux: None,
-        metrics: Metrics::for_dpi_density(dpi, settings.density),
+        metrics: initial_metrics,
         dpi,
         fonts: Fonts::new(dpi),
         palette: Palette::resolve(settings.appearance, system_prefers_dark()),
@@ -4519,10 +4530,10 @@ unsafe fn create_main_window(
         class_name.as_ptr(),
         title.as_ptr(),
         Win::WS_POPUP,
-        0,
-        0,
-        100,
-        56,
+        initial_left,
+        initial_top,
+        initial_metrics.window_width,
+        initial_height,
         std::ptr::null_mut(),
         std::ptr::null_mut(),
         module,
