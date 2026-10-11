@@ -12693,7 +12693,6 @@ fn handle_full_search_outcome(state: &mut FullSearchState, outcome: SearchOutcom
                         "context_result_count",
                         serde_json::Value::from(hits.len()),
                     );
-                    smoke_merge(&path, "context_applied", serde_json::Value::from(true));
                     smoke_merge(
                         &path,
                         "main_hit_count_after_context",
@@ -12704,6 +12703,7 @@ fn handle_full_search_outcome(state: &mut FullSearchState, outcome: SearchOutcom
                         "main_hit_name_after_context",
                         serde_json::Value::from(state.hits.first().map(|hit| hit.name.as_str())),
                     );
+                    smoke_merge(&path, "context_applied", serde_json::Value::from(true));
                     smoke_merge(
                         &path,
                         "inspector_context_row_count",
