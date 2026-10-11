@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::UI::Controls::Dialogs::{
-    GetSaveFileNameW, OFN_DONTADDTORECENT, OFN_EXPLORER, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
-    OPENFILENAMEW,
+    GetOpenFileNameW, GetSaveFileNameW, OFN_DONTADDTORECENT, OFN_EXPLORER, OFN_FILEMUSTEXIST,
+    OFN_HIDEREADONLY, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
 use windows_sys::Win32::UI::Shell::{
@@ -259,6 +259,50 @@ pub(super) fn save_text_file_dialog(
         FlagsEx: 0,
     };
     let accepted = unsafe { GetSaveFileNameW(&mut dialog) };
+    if accepted == 0 {
+        return None;
+    }
+    let length = buffer.iter().position(|character| *character == 0)?;
+    if length == 0 {
+        return None;
+    }
+    Some(PathBuf::from(OsString::from_wide(&buffer[..length])))
+}
+
+pub(super) fn open_file_dialog(owner: HWND, title: &str, filter: &str) -> Option<PathBuf> {
+    let mut buffer = vec![0u16; 32_768];
+    let filter: Vec<u16> = filter.encode_utf16().chain(std::iter::once(0)).collect();
+    let title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        hInstance: std::ptr::null_mut(),
+        lpstrFilter: filter.as_ptr(),
+        lpstrCustomFilter: std::ptr::null_mut(),
+        nMaxCustFilter: 0,
+        nFilterIndex: 1,
+        lpstrFile: buffer.as_mut_ptr(),
+        nMaxFile: buffer.len() as u32,
+        lpstrFileTitle: std::ptr::null_mut(),
+        nMaxFileTitle: 0,
+        lpstrInitialDir: std::ptr::null(),
+        lpstrTitle: title.as_ptr(),
+        Flags: OFN_EXPLORER
+            | OFN_FILEMUSTEXIST
+            | OFN_PATHMUSTEXIST
+            | OFN_HIDEREADONLY
+            | OFN_DONTADDTORECENT,
+        nFileOffset: 0,
+        nFileExtension: 0,
+        lpstrDefExt: std::ptr::null(),
+        lCustData: 0,
+        lpfnHook: None,
+        lpTemplateName: std::ptr::null(),
+        pvReserved: std::ptr::null_mut(),
+        dwReserved: 0,
+        FlagsEx: 0,
+    };
+    let accepted = unsafe { GetOpenFileNameW(&mut dialog) };
     if accepted == 0 {
         return None;
     }

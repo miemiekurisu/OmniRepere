@@ -18,9 +18,9 @@ use settings::{
 };
 use shell::{
     copy_to_folder, custom_terminal_launch, display_shell_action, move_to_folder, move_to_trash,
-    native_context_menu, normalize_terminal_command, open_terminal_here, reveal_in_explorer,
-    save_text_file_dialog, shell_batch_outcome, shell_batch_status, shell_open, shell_open_with,
-    shell_properties, wide_path,
+    native_context_menu, normalize_terminal_command, open_file_dialog, open_terminal_here,
+    reveal_in_explorer, save_text_file_dialog, shell_batch_outcome, shell_batch_status, shell_open,
+    shell_open_with, shell_properties, wide_path,
 };
 
 use std::borrow::Cow;
@@ -363,6 +363,8 @@ const SETTINGS_MACRO_NAME_EDIT: i32 = 252;
 const SETTINGS_MACRO_EXPANSION_EDIT: i32 = 253;
 const SETTINGS_MACRO_ADD: i32 = 254;
 const SETTINGS_MACRO_REMOVE: i32 = 255;
+const SETTINGS_BUSINESS_BACKUP: i32 = 256;
+const SETTINGS_BUSINESS_RESTORE: i32 = 257;
 const INDEX_MODES: [IndexMode; 3] = [IndexMode::Auto, IndexMode::Quiet, IndexMode::Fast];
 const APP_HOTKEY_APPLIED: u32 = Win::WM_APP + 14;
 const APP_DUPLICATE_HOVER_APPLIED: u32 = Win::WM_APP + 15;
@@ -1211,6 +1213,36 @@ impl PrivacyAction {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsBusinessAction {
+    Backup,
+    Restore,
+}
+
+impl SettingsBusinessAction {
+    fn request(self, path: PathBuf) -> Request {
+        let path = path.to_string_lossy().into_owned();
+        match self {
+            Self::Backup => Request::BackupBusiness { path },
+            Self::Restore => Request::RestoreBusiness { path },
+        }
+    }
+
+    fn success_label(self) -> &'static str {
+        match self {
+            Self::Backup => "业务数据备份完成",
+            Self::Restore => "业务数据恢复完成",
+        }
+    }
+
+    fn action_label(self) -> &'static str {
+        match self {
+            Self::Backup => "业务数据备份",
+            Self::Restore => "业务数据恢复",
+        }
+    }
+}
+
 #[derive(Debug)]
 enum WorkerJob {
     FullSearchCreatedMetadata {
@@ -1294,6 +1326,7 @@ enum WorkerJob {
     SettingsRemoveRoot(i64),
     SettingsControl(IndexAction),
     SettingsPrivacy(PrivacyAction),
+    SettingsBusiness(SettingsBusinessAction, PathBuf),
     SettingsShell(ShellAction, PathBuf),
     Shell(ShellAction, PathBuf),
     FullSearchShell(ShellAction, PathBuf),
@@ -15579,6 +15612,14 @@ unsafe fn build_settings_controls(module: HMODULE, state_ptr: *mut SettingsState
         (SETTINGS_DIAGNOSTICS_REBUILD, text.rebuild_index),
         (SETTINGS_DIAGNOSTICS_EXPORT, text.export_diagnostics),
         (SETTINGS_DIAGNOSTICS_OPEN_LOG, text.open_logs),
+        (
+            SETTINGS_BUSINESS_BACKUP,
+            if text.english { "Backup" } else { "备份" },
+        ),
+        (
+            SETTINGS_BUSINESS_RESTORE,
+            if text.english { "Restore" } else { "恢复" },
+        ),
     ];
     for (id, text) in buttons {
         unsafe {
@@ -15843,7 +15884,21 @@ unsafe fn layout_settings(state_ptr: *mut SettingsState) {
                 control_height,
             );
         }
-        let history_check_top = privacy_button_top + control_height + scaled(8, dpi);
+        let business_button_top = privacy_button_top + control_height + scaled(8, dpi);
+        for (index, id) in [SETTINGS_BUSINESS_BACKUP, SETTINGS_BUSINESS_RESTORE]
+            .into_iter()
+            .enumerate()
+        {
+            let x = margin + index as i32 * (privacy_button_width + scaled(8, dpi));
+            move_settings_control(
+                Win::GetDlgItem(state.hwnd, id),
+                x,
+                business_button_top,
+                privacy_button_width,
+                control_height,
+            );
+        }
+        let history_check_top = business_button_top + control_height + scaled(8, dpi);
         move_settings_control(
             state.query_history_check,
             margin,
@@ -16545,6 +16600,8 @@ unsafe fn set_settings_font(state_ptr: *mut SettingsState) {
         SETTINGS_CLEAR_BOOKMARKS,
         SETTINGS_CLEAR_PREVIEW_CACHE,
         SETTINGS_CLEAR_HISTORY,
+        SETTINGS_BUSINESS_BACKUP,
+        SETTINGS_BUSINESS_RESTORE,
     ] {
         let hwnd = unsafe { Win::GetDlgItem(state.hwnd, id) };
         unsafe { Win::SendMessageW(hwnd, Win::WM_SETFONT, state.font as WPARAM, 1) };
@@ -16639,6 +16696,38 @@ fn validate_exclude_rule(value: &str) -> Result<&str, &'static str> {
     Ok(value)
 }
 
+fn business_backup_supported(capabilities: &[String]) -> bool {
+    capabilities
+        .iter()
+        .any(|capability| capability == "business-backup")
+}
+
+fn validate_business_backup_path(path: PathBuf) -> Option<PathBuf> {
+    validate_business_path(&path).ok()?;
+    Some(path)
+}
+
+fn validate_business_restore_path(path: PathBuf) -> Option<PathBuf> {
+    validate_business_path(&path).ok()?;
+    path.is_file().then_some(path)
+}
+
+fn validate_business_path(path: &Path) -> Result<(), &'static str> {
+    if path.as_os_str().is_empty() {
+        return Err("业务数据备份路径不能为空");
+    }
+    let Some(path_text) = path.to_str() else {
+        return Err("业务数据备份路径包含无效 Unicode");
+    };
+    if path_text.chars().count() > ps_ipc::messages::MAX_PATH_LEN || path_text.contains('\0') {
+        return Err("业务数据备份路径过长");
+    }
+    if !path.is_absolute() {
+        return Err("业务数据备份路径必须是绝对路径");
+    }
+    Ok(())
+}
+
 unsafe fn set_settings_items(state: &mut SettingsState, outcome: &SettingsOutcome) {
     state.index_paused = outcome.status.paused;
     state.index_mode = outcome.status.index_mode;
@@ -16657,12 +16746,18 @@ unsafe fn set_settings_items(state: &mut SettingsState, outcome: &SettingsOutcom
         .cloned()
         .collect();
     state.models = outcome.models.clone();
-    state.capabilities = outcome
-        .capabilities
-        .iter()
-        .take(DIAGNOSTICS_MAX_CAPABILITIES)
-        .cloned()
-        .collect();
+    state.capabilities = outcome.capabilities.clone();
+    let business_backup_available = business_backup_supported(&state.capabilities);
+    unsafe {
+        EnableWindow(
+            Win::GetDlgItem(state.hwnd, SETTINGS_BUSINESS_BACKUP),
+            business_backup_available as i32,
+        );
+        EnableWindow(
+            Win::GetDlgItem(state.hwnd, SETTINGS_BUSINESS_RESTORE),
+            business_backup_available as i32,
+        );
+    }
     unsafe { Win::SendMessageW(state.roots_list, LB_RESETCONTENT, 0, 0) };
     unsafe { Win::SendMessageW(state.excludes_list, LB_RESETCONTENT, 0, 0) };
     let text = settings_text(state.language);
@@ -17743,6 +17838,49 @@ unsafe fn handle_settings_command(
                     set_settings_status(state, "正在清理隐私数据…");
                 }
             }
+            SETTINGS_BUSINESS_BACKUP | SETTINGS_BUSINESS_RESTORE => {
+                let action = if id == SETTINGS_BUSINESS_BACKUP {
+                    SettingsBusinessAction::Backup
+                } else {
+                    SettingsBusinessAction::Restore
+                };
+                if !business_backup_supported(&state.capabilities) {
+                    set_settings_status(
+                        state,
+                        if action == SettingsBusinessAction::Backup {
+                            "后台未连接或不支持业务数据备份"
+                        } else {
+                            "后台未连接或不支持业务数据恢复"
+                        },
+                    );
+                    return 0;
+                }
+                let selected_path = if action == SettingsBusinessAction::Backup {
+                    save_text_file_dialog(
+                        state.hwnd,
+                        "选择业务数据备份位置",
+                        "personal-search-business.bak",
+                    )
+                    .and_then(validate_business_backup_path)
+                } else {
+                    open_file_dialog(state.hwnd, "选择业务数据备份文件", "所有文件\0*.*\0\0")
+                        .and_then(validate_business_restore_path)
+                };
+                let Some(path) = selected_path else {
+                    return 0;
+                };
+                if state
+                    .tx
+                    .try_send(WorkerJob::SettingsBusiness(action, path))
+                    .is_err()
+                {
+                    set_settings_status(state, "操作队列已满");
+                } else if action == SettingsBusinessAction::Backup {
+                    set_settings_status(state, "正在备份业务数据…");
+                } else {
+                    set_settings_status(state, "正在恢复业务数据…");
+                }
+            }
             SETTINGS_TERMINAL_TEST => {
                 unsafe { apply_terminal_command(state, true) };
             }
@@ -17798,6 +17936,8 @@ fn diagnostics_rows(
     capabilities: &[String],
     text: &SettingsText,
 ) -> Vec<String> {
+    let capability_count = capabilities.len().min(DIAGNOSTICS_MAX_CAPABILITIES);
+    let display_capabilities = &capabilities[..capability_count];
     let mut rows = vec![
         text.diagnostics_log_details.to_owned(),
         format!(
@@ -17837,17 +17977,17 @@ fn diagnostics_rows(
             model_lane_label(&models.asr, text)
         ),
     ];
-    if capabilities.is_empty() {
+    if display_capabilities.is_empty() {
         rows.push(text.platform_capabilities_missing.to_owned());
     } else {
         rows.push(format!(
             "{}{}{}{}{}{}",
             text.platform_capabilities_prefix,
             text.left_paren,
-            capabilities.len(),
+            capability_count,
             text.right_paren,
             text.label_separator,
-            bounded_text(&capabilities.join("、"), DIAGNOSTICS_MAX_TEXT)
+            bounded_text(&display_capabilities.join("、"), DIAGNOSTICS_MAX_TEXT)
         ));
     }
     rows
@@ -18039,6 +18179,14 @@ unsafe fn apply_settings_language(state: &mut SettingsState, language: UiLanguag
             (SETTINGS_DIAGNOSTICS_REBUILD, text.rebuild_index),
             (SETTINGS_DIAGNOSTICS_EXPORT, text.export_diagnostics),
             (SETTINGS_DIAGNOSTICS_OPEN_LOG, text.open_logs),
+            (
+                SETTINGS_BUSINESS_BACKUP,
+                if text.english { "Backup" } else { "备份" },
+            ),
+            (
+                SETTINGS_BUSINESS_RESTORE,
+                if text.english { "Restore" } else { "恢复" },
+            ),
         ] {
             Win::SetWindowTextW(Win::GetDlgItem(state.hwnd, id), wide_utf16(label).as_ptr());
         }
@@ -24021,6 +24169,49 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
                 }
                 post_settings(target, outcome);
             }
+            WorkerJob::SettingsBusiness(action, path) => {
+                if connection.is_none() {
+                    connection = ps_ipc::Connection::connect(&endpoint).ok();
+                }
+                let request = action.request(path);
+                let response = connection.as_mut().map(|conn| conn.request(request));
+                if response.as_ref().is_some_and(|response| response.is_err()) {
+                    connection = None;
+                }
+                let outcome = match response {
+                    Some(Ok(Response::Ack { message })) => {
+                        if let Some(conn) = connection.as_mut() {
+                            let mut outcome = load_settings(conn);
+                            let notice = format!("{}: {message}", action.success_label());
+                            if let Some(refresh_error) = outcome.error.take() {
+                                outcome.notice =
+                                    Some(format!("{notice}；设置刷新失败：{refresh_error}"));
+                            } else {
+                                outcome.notice = Some(notice);
+                            }
+                            outcome
+                        } else {
+                            SettingsOutcome {
+                                error: Some("后台连接不可用".to_owned()),
+                                ..SettingsOutcome::default()
+                            }
+                        }
+                    }
+                    Some(Ok(Response::Error { message })) => SettingsOutcome {
+                        error: Some(format!("{}失败：{message}", action.action_label())),
+                        ..SettingsOutcome::default()
+                    },
+                    Some(Ok(_)) => SettingsOutcome {
+                        error: Some(format!("{}失败：后台响应异常", action.action_label())),
+                        ..SettingsOutcome::default()
+                    },
+                    Some(Err(_)) | None => SettingsOutcome {
+                        error: Some(format!("{}失败：后台连接异常", action.action_label())),
+                        ..SettingsOutcome::default()
+                    },
+                };
+                post_settings(target, outcome);
+            }
             WorkerJob::FullSearchSimilar {
                 generation,
                 root_id,
@@ -24163,10 +24354,7 @@ fn load_settings(connection: &mut ps_ipc::Connection) -> SettingsOutcome {
     }
     match connection.request(Request::Capabilities) {
         Ok(Response::CapabilitiesList { capabilities }) => {
-            outcome.capabilities = capabilities
-                .into_iter()
-                .take(DIAGNOSTICS_MAX_CAPABILITIES)
-                .collect();
+            outcome.capabilities = capabilities;
         }
         Ok(Response::Error { message }) => {
             outcome.error = Some(format!("平台能力：{message}"));
@@ -29375,5 +29563,57 @@ macros = [
             )),
             Some((2, 2, true))
         );
+    }
+
+    #[test]
+    fn business_backup_capability_matches_exact_protocol_feature() {
+        assert!(business_backup_supported(&["business-backup".to_owned()]));
+        assert!(!business_backup_supported(&["business".to_owned()]));
+        assert!(!business_backup_supported(&[]));
+    }
+
+    #[test]
+    fn business_backup_actions_map_to_ipc_requests() {
+        let path = PathBuf::from(r"C:\backup\business.bak");
+        assert_eq!(
+            SettingsBusinessAction::Backup.request(path.clone()),
+            Request::BackupBusiness {
+                path: path.to_string_lossy().into_owned()
+            }
+        );
+        assert_eq!(
+            SettingsBusinessAction::Restore.request(path.clone()),
+            Request::RestoreBusiness {
+                path: path.to_string_lossy().into_owned()
+            }
+        );
+        assert_eq!(
+            SettingsBusinessAction::Backup.action_label(),
+            "业务数据备份"
+        );
+        assert_eq!(
+            SettingsBusinessAction::Restore.success_label(),
+            "业务数据恢复完成"
+        );
+    }
+
+    #[test]
+    fn business_backup_paths_are_validated_before_ipc() {
+        let valid = native_test_path("business-backup", "business.bak");
+        let parent = valid.parent().expect("test path parent");
+        std::fs::create_dir_all(parent).expect("create test directory");
+        std::fs::write(&valid, []).expect("create backup fixture");
+        assert_eq!(validate_business_backup_path(valid.clone()), Some(valid));
+        assert_eq!(
+            validate_business_restore_path(native_test_path("business-backup", "missing.bak")),
+            None
+        );
+        assert_eq!(validate_business_backup_path(PathBuf::new()), None);
+        assert_eq!(
+            validate_business_backup_path(PathBuf::from("relative.bak")),
+            None
+        );
+        let long = PathBuf::from("C:\\").join("a".repeat(ps_ipc::messages::MAX_PATH_LEN + 1));
+        assert_eq!(validate_business_backup_path(long), None);
     }
 }
