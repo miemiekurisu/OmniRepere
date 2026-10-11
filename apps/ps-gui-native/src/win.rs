@@ -58,10 +58,10 @@ use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DT_CENTER,
     DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW,
     Ellipse, EndPaint, EnumDisplayMonitors, FillRect, GetMonitorInfoW, GetStockObject, HBITMAP,
-    HBRUSH, HDC, HFONT, HMONITOR, InvalidateRect, LineTo, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromPoint, MonitorFromRect, MonitorFromWindow, MoveToEx, NULL_BRUSH, OUT_DEFAULT_PRECIS,
-    PS_NULL, PS_SOLID, RoundRect, SRCCOPY, ScreenToClient, SelectObject, SetBkColor, SetBkMode,
-    SetTextColor, SetWindowRgn, TRANSPARENT,
+    HBRUSH, HDC, HFONT, HGDIOBJ, HMONITOR, InvalidateRect, LineTo, MONITOR_DEFAULTTONEAREST,
+    MONITORINFO, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, MoveToEx, NULL_BRUSH,
+    OUT_DEFAULT_PRECIS, PS_NULL, PS_SOLID, RoundRect, SRCCOPY, ScreenToClient, SelectObject,
+    SetBkColor, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
 };
 use windows_sys::Win32::Graphics::GdiPlus::{
     GdipCreateBitmapFromFile, GdipCreateBitmapFromScan0, GdipCreateHBITMAPFromBitmap,
@@ -2466,6 +2466,8 @@ fn run_stream_job(
                 break;
             }
         };
+        let batch = stream_response_batch(&response);
+        let terminal = batch.as_ref().is_some_and(|(_, _, terminal)| *terminal);
         match &response {
             Response::Error { message } => {
                 post_stream_error(
@@ -2476,13 +2478,12 @@ fn run_stream_job(
                 );
             }
             _ => {
-                if let Some((hits, evidence, terminal)) = stream_response_batch(&response) {
+                if let Some((hits, evidence, _)) = batch {
                     post_stream_batch(target, generation, hits, evidence, terminal, full_search);
                 }
             }
         }
-        let terminal = stream_response_batch(&response).is_some_and(|(_, _, terminal)| terminal)
-            || matches!(response, Response::Error { .. });
+        let terminal = terminal || matches!(response, Response::Error { .. });
         if terminal || frames >= ps_ipc::MAX_STREAM_FRAMES {
             break;
         }
@@ -2729,6 +2730,53 @@ enum VisibleItem {
     Row(usize),
     Duplicate(usize, usize),
 }
+#[derive(Debug)]
+struct PaintBuffer {
+    memory_dc: HDC,
+    bitmap: HBITMAP,
+    old_bitmap: HGDIOBJ,
+    width: i32,
+    height: i32,
+}
+
+impl Default for PaintBuffer {
+    fn default() -> Self {
+        Self {
+            memory_dc: std::ptr::null_mut(),
+            bitmap: std::ptr::null_mut(),
+            old_bitmap: std::ptr::null_mut(),
+            width: 0,
+            height: 0,
+        }
+    }
+}
+
+impl PaintBuffer {
+    fn matches(&self, width: i32, height: i32) -> bool {
+        !self.memory_dc.is_null()
+            && !self.bitmap.is_null()
+            && self.width == width
+            && self.height == height
+    }
+
+    unsafe fn release(&mut self) {
+        if !self.memory_dc.is_null() {
+            if !self.old_bitmap.is_null() {
+                unsafe { SelectObject(self.memory_dc, self.old_bitmap) };
+            } else if !self.bitmap.is_null() {
+                unsafe { SelectObject(self.memory_dc, GetStockObject(NULL_BRUSH)) };
+            }
+        }
+        if !self.bitmap.is_null() {
+            unsafe { DeleteObject(self.bitmap) };
+        }
+        if !self.memory_dc.is_null() {
+            unsafe { DeleteDC(self.memory_dc) };
+        }
+        *self = Self::default();
+    }
+}
+
 struct AppState {
     hwnd: HWND,
     edit: HWND,
@@ -2774,6 +2822,7 @@ struct AppState {
     default_open: DefaultOpenAction,
     default_scope: DefaultSearchScope,
     hover_started: Option<Instant>,
+    paint_buffer: PaintBuffer,
     gui_settings_path: PathBuf,
     full_search_saves_path: PathBuf,
     full_search_sessions_path: PathBuf,
@@ -5648,6 +5697,7 @@ unsafe fn create_main_window(
         terminal: settings.terminal,
         terminal_command: settings.terminal_command.clone(),
         hover_started: None,
+        paint_buffer: PaintBuffer::default(),
         gui_settings_path,
         full_search_saves_path,
         full_search_sessions_path,
@@ -19749,6 +19799,7 @@ unsafe extern "system" fn main_window_proc(
                 }
                 state.fonts.delete_mut();
                 DeleteObject(state.field_brush);
+                state.paint_buffer.release();
                 PostQuitMessage(0);
             }
             let _ = unsafe { Box::from_raw(state_ptr) };
@@ -22336,9 +22387,36 @@ unsafe fn paint_main(hwnd: HWND, state: &mut AppState) {
     unsafe { GetClientRect(hwnd, &mut client) };
     let width = (client.right - client.left).max(1);
     let height = (client.bottom - client.top).max(1);
-    let memory = unsafe { CreateCompatibleDC(hdc) };
-    let bitmap = unsafe { CreateCompatibleBitmap(hdc, width, height) };
-    let old_bitmap = unsafe { SelectObject(memory, bitmap) };
+    if !state.paint_buffer.matches(width, height) {
+        state.paint_buffer.release();
+        let memory = unsafe { CreateCompatibleDC(hdc) };
+        let bitmap = if memory.is_null() {
+            std::ptr::null_mut()
+        } else {
+            unsafe { CreateCompatibleBitmap(hdc, width, height) }
+        };
+        if memory.is_null() || bitmap.is_null() {
+            state.paint_buffer = PaintBuffer {
+                memory_dc: memory,
+                bitmap,
+                old_bitmap: std::ptr::null_mut(),
+                width,
+                height,
+            };
+            state.paint_buffer.release();
+            unsafe { EndPaint(hwnd, &paint) };
+            return;
+        }
+        let old_bitmap = unsafe { SelectObject(memory, bitmap) };
+        state.paint_buffer = PaintBuffer {
+            memory_dc: memory,
+            bitmap,
+            old_bitmap,
+            width,
+            height,
+        };
+    }
+    let memory = state.paint_buffer.memory_dc;
     let background = unsafe { CreateSolidBrush(state.palette.background) };
     unsafe {
         FillRect(memory, &client, background);
@@ -22346,11 +22424,6 @@ unsafe fn paint_main(hwnd: HWND, state: &mut AppState) {
     };
     unsafe { draw_quick_search(memory, state, client) };
     unsafe { BitBlt(hdc, 0, 0, width, height, memory, 0, 0, SRCCOPY) };
-    unsafe {
-        SelectObject(memory, old_bitmap);
-        DeleteObject(bitmap);
-        DeleteDC(memory)
-    };
     unsafe { EndPaint(hwnd, &paint) };
 }
 
@@ -27042,6 +27115,7 @@ root_id = 8
                 terminal: TerminalPreference::SystemDefault,
                 terminal_command: String::new(),
                 startup: false,
+                paint_buffer: PaintBuffer::default(),
                 language: UiLanguage::System,
                 query_behavior: LauncherQueryBehavior::SelectAll,
                 default_open: DefaultOpenAction::Open,
