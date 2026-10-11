@@ -3191,7 +3191,22 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-    let config = Config::load(config_path.as_deref()).unwrap_or_default();
+    let config = match load_gui_config(config_path.as_deref()) {
+        Ok(config) => config,
+        Err(error) => {
+            let message = wide_utf16(&error);
+            let title = wide_utf16("OmniRepere");
+            unsafe {
+                Win::MessageBoxW(
+                    std::ptr::null_mut(),
+                    message.as_ptr(),
+                    title.as_ptr(),
+                    Win::MB_ICONERROR | Win::MB_TOPMOST,
+                );
+            }
+            return;
+        }
+    };
     let endpoint = config.ipc.endpoint_name.clone();
     let gui_settings_path_value = smoke_path
         .as_ref()
@@ -3309,6 +3324,19 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
     let _ = metadata_tx.try_send(WorkerJob::Exit);
     let _ = preview_tx.try_send(WorkerJob::Exit);
     let _ = shell_tx.try_send(WorkerJob::Exit);
+}
+
+fn load_gui_config(config_path: Option<&Path>) -> Result<Config, String> {
+    let Some(path) = config_path else {
+        return Ok(Config::load(None).unwrap_or_default());
+    };
+    if !path.try_exists().unwrap_or(false) {
+        return Err(format!(
+            "配置文件不存在：{}\n后台将无法连接到同一个 IPC 端点和索引目录。",
+            path.display()
+        ));
+    }
+    Config::load(Some(path)).map_err(|error| format!("加载配置失败：{error}"))
 }
 
 fn smoke_write<const STATUS_COUNT: usize>(
@@ -25856,6 +25884,58 @@ root_id = 8
     fn wide_strings_are_nul_terminated() {
         assert!(wide_utf16("ab").ends_with(&[0]));
         assert!(wide(WINDOW_CLASS).ends_with(&[0]));
+    }
+
+    #[test]
+    fn explicit_missing_config_is_fail_closed() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../_tmp/tests/ps-gui-native")
+            .join(format!(
+                "missing-config-{}",
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+        let path = root.join("missing.toml");
+        assert!(load_gui_config(Some(&path)).is_err());
+    }
+
+    #[test]
+    fn explicit_invalid_config_is_fail_closed() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../_tmp/tests/ps-gui-native")
+            .join(format!(
+                "invalid-config-{}",
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("invalid.toml");
+        std::fs::write(&path, "[unknown]\n").unwrap();
+        assert!(load_gui_config(Some(&path)).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn explicit_valid_config_is_loaded() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../_tmp/tests/ps-gui-native")
+            .join(format!(
+                "valid-config-{}",
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("valid.toml");
+        std::fs::write(&path, "[ipc]\nendpoint_name = \"gui-config-test\"\n").unwrap();
+        let config = load_gui_config(Some(&path)).unwrap();
+        assert_eq!(config.ipc.endpoint_name, "gui-config-test");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
