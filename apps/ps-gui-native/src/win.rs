@@ -172,6 +172,7 @@ const APP_FULL_SEARCH_BUFFER_COLLECTIONS: u32 = Win::WM_APP + 42;
 const APP_FULL_SEARCH_BUFFER_ADD: u32 = Win::WM_APP + 43;
 const APP_FULL_SEARCH_APPEARANCE_APPLIED: u32 = Win::WM_APP + 47;
 const APP_INSPECTOR_NOTES: u32 = Win::WM_APP + 50;
+const APP_AUX_COLLECTION_COMMAND: u32 = Win::WM_APP + 56;
 const SMOKE_ENV: &str = "PS_GUI_NATIVE_SMOKE";
 const SMOKE_SETTINGS_ENV: &str = "PS_GUI_NATIVE_SMOKE_SETTINGS";
 const FULL_SEARCH_METADATA_QUEUE_CAPACITY: usize = 4;
@@ -272,6 +273,13 @@ const AUX_SCHEDULE_END_EDIT_ID: isize = 617;
 const AUX_SCHEDULE_NOTE_EDIT_ID: isize = 618;
 const AUX_SCHEDULE_ADD_ID: usize = 619;
 const AUX_SCHEDULE_DELETE_ID: usize = 620;
+const AUX_COLLECTION_MEMBER_LIST_ID: isize = 630;
+const AUX_COLLECTION_TITLE_EDIT_ID: isize = 631;
+const AUX_COLLECTION_DESCRIPTION_EDIT_ID: isize = 632;
+const AUX_COLLECTION_CREATE_ID: usize = 633;
+const AUX_COLLECTION_DELETE_ID: usize = 634;
+const AUX_COLLECTION_REMOVE_FILE_ID: usize = 635;
+const AUX_COLLECTION_FILES_MARKER_ID: usize = 636;
 const SCHEDULE_ROW_MAX_CHARS: usize = 160;
 const AUX_WIDTH_DP: i32 = 360;
 const AUX_HEIGHT_DP: i32 = 640;
@@ -1319,6 +1327,20 @@ enum WorkerJob {
     },
     AuxScheduleDelete {
         id: i64,
+    },
+    AuxCollectionCreate {
+        title: String,
+        description: String,
+    },
+    AuxCollectionDelete {
+        id: i64,
+    },
+    AuxCollectionFiles {
+        id: i64,
+    },
+    AuxCollectionRemoveFile {
+        id: i64,
+        path: String,
     },
     SettingsLoad,
     SettingsAddRoot(String),
@@ -2546,7 +2568,11 @@ enum SearchOutcome {
 #[derive(Debug)]
 enum AuxOutcome {
     Schedule(Vec<ScheduleEntryView>),
-    Collections(Vec<String>),
+    CollectionSnapshot {
+        collections: Vec<CollectionView>,
+        selected_id: Option<i64>,
+        files: Vec<String>,
+    },
     Sources(Vec<(i64, String, bool)>),
     Builder(Vec<SmartCollectionView>),
     Filters(Vec<String>),
@@ -3328,6 +3354,16 @@ struct AuxState {
     selected_schedule: Option<usize>,
     smart_collections: Vec<SmartCollectionView>,
     selected_smart: Option<usize>,
+    collections: Vec<CollectionView>,
+    selected_collection: Option<usize>,
+    collection_member_list: HWND,
+    collection_files: Vec<String>,
+    selected_collection_file: Option<usize>,
+    collection_title_edit: HWND,
+    collection_description_edit: HWND,
+    collection_create: HWND,
+    collection_delete: HWND,
+    collection_remove_file: HWND,
     font: HFONT,
     white_brush: HBRUSH,
 }
@@ -14026,6 +14062,8 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
         width - margin * 2,
         if kind == AuxKind::Builder {
             scaled(140, dpi)
+        } else if kind == AuxKind::Collections {
+            scaled(120, dpi)
         } else if kind == AuxKind::Schedule {
             scaled(150, dpi)
         } else {
@@ -14079,6 +14117,12 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
     let mut schedule_note_edit = std::ptr::null_mut();
     let mut schedule_add = std::ptr::null_mut();
     let mut schedule_delete = std::ptr::null_mut();
+    let mut collection_member_list = std::ptr::null_mut();
+    let mut collection_title_edit = std::ptr::null_mut();
+    let mut collection_description_edit = std::ptr::null_mut();
+    let mut collection_create = std::ptr::null_mut();
+    let mut collection_delete = std::ptr::null_mut();
+    let mut collection_remove_file = std::ptr::null_mut();
     let mut builder_expr_edit = std::ptr::null_mut();
     let mut field_combo = std::ptr::null_mut();
     let mut operator_combo = std::ptr::null_mut();
@@ -14492,6 +14536,150 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
         EnableWindow(schedule_add, 0);
         EnableWindow(schedule_delete, 0);
     }
+    if kind == AuxKind::Collections {
+        let edit_class = wide_utf16("EDIT");
+        let button_class = wide_utf16("BUTTON");
+        let edit_style = Win::WS_CHILD
+            | Win::WS_VISIBLE
+            | Win::WS_TABSTOP
+            | Win::ES_AUTOHSCROLL as u32
+            | Win::ES_LEFT as u32;
+        let button_style =
+            Win::WS_CHILD | Win::WS_VISIBLE | Win::WS_TABSTOP | Win::BS_PUSHBUTTON as u32;
+        let margin_scaled = scaled(12, dpi);
+        let content_width = width - margin_scaled * 2;
+        let input_height = scaled(34, dpi);
+        let member_height = scaled(108, dpi);
+        let controls_top =
+            margin_scaled + scaled(AUX_HEADER_DP, dpi) + scaled(120, dpi) + scaled(8, dpi);
+        collection_member_list = CreateWindowExW(
+            0,
+            list_class.as_ptr(),
+            wide_utf16("").as_ptr(),
+            Win::WS_CHILD
+                | Win::WS_VISIBLE
+                | Win::WS_VSCROLL
+                | Win::LBS_NOTIFY as u32
+                | Win::LBS_NOINTEGRALHEIGHT as u32,
+            margin_scaled,
+            controls_top,
+            content_width,
+            member_height,
+            hwnd,
+            AUX_COLLECTION_MEMBER_LIST_ID as *mut _,
+            module,
+            std::ptr::null(),
+        );
+        collection_title_edit = CreateWindowExW(
+            0,
+            edit_class.as_ptr(),
+            wide_utf16("").as_ptr(),
+            edit_style,
+            margin_scaled,
+            controls_top + member_height + scaled(8, dpi),
+            content_width,
+            input_height,
+            hwnd,
+            AUX_COLLECTION_TITLE_EDIT_ID as *mut _,
+            module,
+            std::ptr::null(),
+        );
+        collection_description_edit = CreateWindowExW(
+            0,
+            edit_class.as_ptr(),
+            wide_utf16("").as_ptr(),
+            edit_style,
+            margin_scaled,
+            controls_top + member_height + input_height + scaled(16, dpi),
+            content_width,
+            input_height,
+            hwnd,
+            AUX_COLLECTION_DESCRIPTION_EDIT_ID as *mut _,
+            module,
+            std::ptr::null(),
+        );
+        let button_width = (content_width - scaled(16, dpi)) / 3;
+        let buttons_top = height - margin_scaled - input_height;
+        collection_create = CreateWindowExW(
+            0,
+            button_class.as_ptr(),
+            wide_utf16("创建").as_ptr(),
+            button_style,
+            margin_scaled,
+            buttons_top,
+            button_width,
+            input_height,
+            hwnd,
+            AUX_COLLECTION_CREATE_ID as *mut _,
+            module,
+            std::ptr::null(),
+        );
+        collection_delete = CreateWindowExW(
+            0,
+            button_class.as_ptr(),
+            wide_utf16("删除收藏").as_ptr(),
+            button_style,
+            margin_scaled + button_width + scaled(8, dpi),
+            buttons_top,
+            button_width,
+            input_height,
+            hwnd,
+            AUX_COLLECTION_DELETE_ID as *mut _,
+            module,
+            std::ptr::null(),
+        );
+        collection_remove_file = CreateWindowExW(
+            0,
+            button_class.as_ptr(),
+            wide_utf16("移除文件").as_ptr(),
+            button_style,
+            margin_scaled + (button_width + scaled(8, dpi)) * 2,
+            buttons_top,
+            button_width,
+            input_height,
+            hwnd,
+            AUX_COLLECTION_REMOVE_FILE_ID as *mut _,
+            module,
+            std::ptr::null(),
+        );
+        if collection_member_list.is_null()
+            || collection_title_edit.is_null()
+            || collection_description_edit.is_null()
+            || collection_create.is_null()
+            || collection_delete.is_null()
+            || collection_remove_file.is_null()
+        {
+            DeleteObject(font);
+            unsafe { DestroyWindow(hwnd) };
+            return std::ptr::null_mut();
+        }
+        for control in [
+            collection_member_list,
+            collection_title_edit,
+            collection_description_edit,
+            collection_create,
+            collection_delete,
+            collection_remove_file,
+        ] {
+            unsafe { Win::SendMessageW(control, Win::WM_SETFONT, font as WPARAM, 1) };
+        }
+        unsafe {
+            Win::SendMessageW(
+                collection_title_edit,
+                EM_SETLIMITTEXT,
+                MAX_LABEL_LEN as WPARAM,
+                0,
+            );
+            Win::SendMessageW(
+                collection_description_edit,
+                EM_SETLIMITTEXT,
+                MAX_QUERY_LEN as WPARAM,
+                0,
+            );
+        }
+        EnableWindow(collection_delete, 0);
+        EnableWindow(collection_remove_file, 0);
+    }
     let white_brush = CreateSolidBrush(0x00FFFFFF);
     if white_brush.is_null() {
         unsafe {
@@ -14529,6 +14717,16 @@ unsafe fn create_aux_window(module: HMODULE, main: HWND, kind: AuxKind) -> HWND 
         selected_schedule: None,
         smart_collections: Vec::new(),
         selected_smart: None,
+        collections: Vec::new(),
+        selected_collection: None,
+        collection_member_list,
+        collection_files: Vec::new(),
+        selected_collection_file: None,
+        collection_title_edit,
+        collection_description_edit,
+        collection_create,
+        collection_delete,
+        collection_remove_file,
         font,
         white_brush,
     });
@@ -19422,6 +19620,41 @@ unsafe extern "system" fn main_window_proc(
             }
             _ => 0,
         },
+        APP_AUX_COLLECTION_COMMAND => match wparam {
+            AUX_COLLECTION_CREATE_ID => {
+                let payload = lparam as *mut (String, String);
+                if !payload.is_null() {
+                    let (title, description) = *unsafe { Box::from_raw(payload) };
+                    let _ = state
+                        .tx
+                        .try_send(WorkerJob::AuxCollectionCreate { title, description });
+                }
+                0
+            }
+            AUX_COLLECTION_DELETE_ID => {
+                let _ = state
+                    .tx
+                    .try_send(WorkerJob::AuxCollectionDelete { id: lparam as i64 });
+                0
+            }
+            AUX_COLLECTION_REMOVE_FILE_ID => {
+                let payload = lparam as *mut (i64, String);
+                if !payload.is_null() {
+                    let (id, path) = *unsafe { Box::from_raw(payload) };
+                    let _ = state
+                        .tx
+                        .try_send(WorkerJob::AuxCollectionRemoveFile { id, path });
+                }
+                0
+            }
+            AUX_COLLECTION_FILES_MARKER_ID => {
+                let _ = state
+                    .tx
+                    .try_send(WorkerJob::AuxCollectionFiles { id: lparam as i64 });
+                0
+            }
+            _ => 0,
+        },
         APP_FILTER_TAB => {
             state.state.filter = FilterKind::from_index(wparam);
             submit_search(state);
@@ -19655,7 +19888,77 @@ unsafe extern "system" fn aux_window_proc(
                     }
                 }
             } else {
-                if state.kind == AuxKind::Schedule {
+                if state.kind == AuxKind::Collections {
+                    let input_height = scaled(34, dpi);
+                    let button_height = scaled(34, dpi);
+                    let gap = scaled(8, dpi);
+                    let collection_list_height = scaled(120, dpi);
+                    let member_height = scaled(108, dpi);
+                    let content_width = client.right - client.left - margin * 2;
+                    let member_top = content_top + collection_list_height + gap;
+                    let title_top = member_top + member_height + gap;
+                    let description_top = title_top + input_height + gap;
+                    let buttons_top = client.bottom - client.top - button_height - margin;
+                    let button_width = (content_width - gap * 2) / 3;
+                    unsafe {
+                        SetWindowPos(
+                            state.collection_member_list,
+                            std::ptr::null_mut(),
+                            margin,
+                            member_top,
+                            content_width,
+                            member_height,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                        SetWindowPos(
+                            state.collection_title_edit,
+                            std::ptr::null_mut(),
+                            margin,
+                            title_top,
+                            content_width,
+                            input_height,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                        SetWindowPos(
+                            state.collection_description_edit,
+                            std::ptr::null_mut(),
+                            margin,
+                            description_top,
+                            content_width,
+                            input_height,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                        SetWindowPos(
+                            state.collection_create,
+                            std::ptr::null_mut(),
+                            margin,
+                            buttons_top,
+                            button_width,
+                            button_height,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                        SetWindowPos(
+                            state.collection_delete,
+                            std::ptr::null_mut(),
+                            margin + button_width + gap,
+                            buttons_top,
+                            button_width,
+                            button_height,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                        SetWindowPos(
+                            state.collection_remove_file,
+                            std::ptr::null_mut(),
+                            margin + (button_width + gap) * 2,
+                            buttons_top,
+                            button_width,
+                            button_height,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                    list_top = content_top;
+                    list_height = collection_list_height;
+                } else if state.kind == AuxKind::Schedule {
                     let label_height = scaled(18, dpi);
                     let input_height = scaled(34, dpi);
                     let gap = scaled(8, dpi);
@@ -19887,6 +20190,24 @@ unsafe extern "system" fn aux_window_proc(
                     }
                     return 0;
                 }
+                if state.kind == AuxKind::Collections {
+                    let index = selected as usize;
+                    if let Some(collection) = state.collections.get(index) {
+                        state.selected_collection = Some(index);
+                        state.selected_collection_file = None;
+                        EnableWindow(state.collection_delete, 1);
+                        EnableWindow(state.collection_remove_file, 0);
+                        unsafe {
+                            PostMessageW(
+                                state.main,
+                                APP_AUX_COLLECTION_COMMAND,
+                                AUX_COLLECTION_FILES_MARKER_ID,
+                                collection.id as LPARAM,
+                            );
+                        }
+                    }
+                    return 0;
+                }
                 unsafe {
                     PostMessageW(
                         state.main,
@@ -19895,6 +20216,75 @@ unsafe extern "system" fn aux_window_proc(
                         selected as LPARAM,
                     )
                 };
+            }
+            0
+        }
+        Win::WM_COMMAND
+            if lparam == state.collection_member_list as isize
+                && (wparam >> 16) & 0xFFFF == LBN_SELCHANGE as WPARAM =>
+        {
+            let selected =
+                unsafe { Win::SendMessageW(state.collection_member_list, LB_GETCURSEL, 0, 0) };
+            if selected >= 0 {
+                state.selected_collection_file = Some(selected as usize);
+                EnableWindow(state.collection_remove_file, 1);
+            }
+            0
+        }
+        Win::WM_COMMAND if wparam & 0xFFFF == AUX_COLLECTION_CREATE_ID => {
+            let title = unsafe { read_edit_text(state.collection_title_edit) };
+            let description = unsafe { read_edit_text(state.collection_description_edit) };
+            if let Some(error) = collection_input_error(&title, &description) {
+                let text = wide_utf16(&error);
+                let caption = wide_utf16("收藏无效");
+                unsafe {
+                    Win::MessageBoxW(
+                        hwnd,
+                        text.as_ptr(),
+                        caption.as_ptr(),
+                        Win::MB_OK | Win::MB_ICONWARNING,
+                    );
+                }
+                return 0;
+            }
+            unsafe {
+                post_boxed_message(
+                    state.main,
+                    APP_AUX_COLLECTION_COMMAND,
+                    AUX_COLLECTION_CREATE_ID,
+                    Box::new((title, description)),
+                );
+            }
+            0
+        }
+        Win::WM_COMMAND if wparam & 0xFFFF == AUX_COLLECTION_DELETE_ID => {
+            if let Some(id) = selected_collection_id(&state.collections, state.selected_collection)
+            {
+                unsafe {
+                    PostMessageW(
+                        state.main,
+                        APP_AUX_COLLECTION_COMMAND,
+                        AUX_COLLECTION_DELETE_ID,
+                        id as LPARAM,
+                    );
+                }
+            }
+            0
+        }
+        Win::WM_COMMAND if wparam & 0xFFFF == AUX_COLLECTION_REMOVE_FILE_ID => {
+            if let Some(id) = selected_collection_id(&state.collections, state.selected_collection)
+                && let Some(path) = state
+                    .collection_files
+                    .get(state.selected_collection_file.unwrap_or(usize::MAX))
+            {
+                unsafe {
+                    post_boxed_message(
+                        state.main,
+                        APP_AUX_COLLECTION_COMMAND,
+                        AUX_COLLECTION_REMOVE_FILE_ID,
+                        Box::new((id, path.clone())),
+                    );
+                }
             }
             0
         }
@@ -20067,6 +20457,12 @@ fn aux_font_controls(state: &AuxState) -> Vec<HWND> {
         state.schedule_note_edit,
         state.schedule_add,
         state.schedule_delete,
+        state.collection_member_list,
+        state.collection_title_edit,
+        state.collection_description_edit,
+        state.collection_create,
+        state.collection_delete,
+        state.collection_remove_file,
     ]
     .into_iter()
     .collect()
@@ -22525,6 +22921,56 @@ fn selected_schedule_entry_id(
     entries.get(selected?).map(|entry| entry.id)
 }
 
+fn selected_collection_id(collections: &[CollectionView], selected: Option<usize>) -> Option<i64> {
+    collections.get(selected?).map(|collection| collection.id)
+}
+
+fn collection_input_error(title: &str, description: &str) -> Option<String> {
+    if title.trim().is_empty() {
+        return Some("收藏标题不能为空".to_owned());
+    }
+    if title.len() > MAX_LABEL_LEN {
+        return Some(format!("收藏标题最多 {MAX_LABEL_LEN} 字节"));
+    }
+    if description.len() > MAX_QUERY_LEN {
+        return Some(format!("收藏描述最多 {MAX_QUERY_LEN} 字节"));
+    }
+    if title.contains('\0') || description.contains('\0') {
+        return Some("收藏字段包含非法字符".to_owned());
+    }
+    None
+}
+
+fn collection_snapshot(
+    connection: &mut ps_ipc::Connection,
+    selected_id: Option<i64>,
+) -> AuxOutcome {
+    let collections = match connection.request(Request::ListCollections) {
+        Ok(Response::CollectionList { collections }) => collections,
+        Ok(Response::Error { message }) => {
+            return AuxOutcome::Error(format!("读取收藏失败：{message}"));
+        }
+        Ok(_) | Err(_) => return AuxOutcome::Error("读取收藏失败".to_owned()),
+    };
+    let files = match selected_id {
+        None => Vec::new(),
+        Some(collection_id) => {
+            match connection.request(Request::ListCollectionFiles { collection_id }) {
+                Ok(Response::CollectionFilesList { files }) => files,
+                Ok(Response::Error { message }) => {
+                    return AuxOutcome::Error(format!("读取收藏文件失败：{message}"));
+                }
+                Ok(_) | Err(_) => return AuxOutcome::Error("读取收藏文件失败".to_owned()),
+            }
+        }
+    };
+    AuxOutcome::CollectionSnapshot {
+        collections,
+        selected_id,
+        files,
+    }
+}
+
 fn set_aux_items(state: &mut AuxState, outcome: &AuxOutcome) {
     unsafe { Win::SendMessageW(state.list, LB_RESETCONTENT, 0, 0) };
     if state.kind == AuxKind::Builder {
@@ -22552,7 +22998,56 @@ fn set_aux_items(state: &mut AuxState, outcome: &AuxOutcome) {
                 items.iter().map(format_schedule_entry).collect::<Vec<_>>()
             }
         }
-        AuxOutcome::Collections(items) => items.clone(),
+        AuxOutcome::CollectionSnapshot {
+            collections,
+            selected_id,
+            files,
+        } => {
+            state.collections = collections.clone();
+            state.collection_files = files.clone();
+            state.selected_collection = selected_id.and_then(|id| {
+                collections
+                    .iter()
+                    .position(|collection| collection.id == id)
+            });
+            state.selected_collection_file = None;
+            unsafe { Win::SendMessageW(state.collection_member_list, LB_RESETCONTENT, 0, 0) };
+            if files.is_empty() {
+                let placeholder = wide_utf16("暂无收藏文件");
+                unsafe {
+                    Win::SendMessageW(
+                        state.collection_member_list,
+                        LB_ADDSTRING,
+                        0,
+                        placeholder.as_ptr() as LPARAM,
+                    )
+                };
+            } else {
+                for path in files.iter().take(1000) {
+                    let wide = wide_utf16(path);
+                    unsafe {
+                        Win::SendMessageW(
+                            state.collection_member_list,
+                            LB_ADDSTRING,
+                            0,
+                            wide.as_ptr() as LPARAM,
+                        )
+                    };
+                }
+            }
+            unsafe { Win::SendMessageW(state.collection_member_list, LB_SETCURSEL, 0, 0) };
+            unsafe {
+                EnableWindow(state.collection_remove_file, 0);
+                EnableWindow(
+                    state.collection_delete,
+                    i32::from(state.selected_collection.is_some()),
+                );
+            }
+            collections
+                .iter()
+                .map(|collection| format!("{}（{}）", collection.title, collection.member_count))
+                .collect()
+        }
         AuxOutcome::Sources(items) => {
             let mut rows = vec!["全部来源".to_owned()];
             rows.extend(items.iter().map(|(id, path, enabled)| {
@@ -22579,6 +23074,11 @@ fn set_aux_items(state: &mut AuxState, outcome: &AuxOutcome) {
     for item in items.iter().take(1000) {
         let wide = wide_utf16(item);
         unsafe { Win::SendMessageW(state.list, LB_ADDSTRING, 0, wide.as_ptr() as LPARAM) };
+    }
+    if state.kind == AuxKind::Collections
+        && let Some(selected) = state.selected_collection
+    {
+        unsafe { Win::SendMessageW(state.list, LB_SETCURSEL, selected as WPARAM, 0) };
     }
 }
 
@@ -23840,42 +24340,112 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
                     }
                     match connection.as_mut() {
                         None => AuxOutcome::Error("后台连接不可用".to_owned()),
-                        Some(connection) => {
-                            let request = match kind {
-                                AuxKind::Schedule => Request::ListSchedule,
-                                AuxKind::Collections => Request::ListCollections,
-                                AuxKind::Sources => Request::ListRoots,
-                                AuxKind::Builder => Request::ListSmartCollections,
-                                _ => unreachable!("non-filter aux kinds are handled above"),
-                            };
-                            match connection.request(request) {
+                        Some(connection) => match kind {
+                            AuxKind::Schedule => match connection.request(Request::ListSchedule) {
                                 Ok(Response::ScheduleList { entries }) => {
                                     AuxOutcome::Schedule(entries)
                                 }
-                                Ok(Response::CollectionList { collections }) => {
-                                    AuxOutcome::Collections(
-                                        collections
-                                            .into_iter()
-                                            .map(|collection| {
-                                                format!(
-                                                    "{}（{}）",
-                                                    collection.title, collection.member_count
-                                                )
-                                            })
-                                            .collect(),
-                                    )
+                                Ok(Response::Error { message }) => {
+                                    AuxOutcome::Error(format!("读取日程失败：{message}"))
                                 }
+                                Ok(_) | Err(_) => AuxOutcome::Error("读取日程失败".to_owned()),
+                            },
+                            AuxKind::Collections => collection_snapshot(connection, None),
+                            AuxKind::Sources => match connection.request(Request::ListRoots) {
                                 Ok(Response::RootList { roots }) => AuxOutcome::Sources(
                                     roots
                                         .into_iter()
                                         .map(|root| (root.id, root.path, root.enabled))
                                         .collect(),
                                 ),
-                                Ok(Response::SmartCollectionList { collections }) => {
-                                    AuxOutcome::Builder(collections)
+                                Ok(Response::Error { message }) => {
+                                    AuxOutcome::Error(format!("读取来源失败：{message}"))
                                 }
-                                Ok(_) | Err(_) => AuxOutcome::Error("暂无数据".to_owned()),
+                                Ok(_) | Err(_) => AuxOutcome::Error("读取来源失败".to_owned()),
+                            },
+                            AuxKind::Builder => {
+                                match connection.request(Request::ListSmartCollections) {
+                                    Ok(Response::SmartCollectionList { collections }) => {
+                                        AuxOutcome::Builder(collections)
+                                    }
+                                    Ok(Response::Error { message }) => AuxOutcome::Error(format!(
+                                        "读取 Smart Collection 失败：{message}"
+                                    )),
+                                    Ok(_) | Err(_) => {
+                                        AuxOutcome::Error("读取 Smart Collection 失败".to_owned())
+                                    }
+                                }
                             }
+                            _ => AuxOutcome::Error("不支持的收藏面板".to_owned()),
+                        },
+                    }
+                };
+                post_aux(target, outcome);
+            }
+            WorkerJob::AuxCollectionCreate { title, description } => {
+                if connection.is_none() {
+                    connection = ps_ipc::Connection::connect(&endpoint).ok();
+                }
+                let outcome = match connection.as_mut() {
+                    None => AuxOutcome::Error("后台连接不可用".to_owned()),
+                    Some(connection) => {
+                        match connection.request(Request::CreateCollection { title, description }) {
+                            Ok(Response::CollectionStored { .. }) => {
+                                collection_snapshot(connection, None)
+                            }
+                            Ok(Response::Error { message }) => {
+                                AuxOutcome::Error(format!("创建收藏失败：{message}"))
+                            }
+                            Ok(_) | Err(_) => AuxOutcome::Error("创建收藏失败".to_owned()),
+                        }
+                    }
+                };
+                post_aux(target, outcome);
+            }
+            WorkerJob::AuxCollectionDelete { id } => {
+                if connection.is_none() {
+                    connection = ps_ipc::Connection::connect(&endpoint).ok();
+                }
+                let outcome = match connection.as_mut() {
+                    None => AuxOutcome::Error("后台连接不可用".to_owned()),
+                    Some(connection) => {
+                        match connection.request(Request::DeleteCollection { id }) {
+                            Ok(Response::Ack { .. }) => collection_snapshot(connection, None),
+                            Ok(Response::Error { message }) => {
+                                AuxOutcome::Error(format!("删除收藏失败：{message}"))
+                            }
+                            Ok(_) | Err(_) => AuxOutcome::Error("删除收藏失败".to_owned()),
+                        }
+                    }
+                };
+                post_aux(target, outcome);
+            }
+            WorkerJob::AuxCollectionFiles { id } => {
+                if connection.is_none() {
+                    connection = ps_ipc::Connection::connect(&endpoint).ok();
+                }
+                let outcome = match connection.as_mut() {
+                    None => AuxOutcome::Error("后台连接不可用".to_owned()),
+                    Some(connection) => collection_snapshot(connection, Some(id)),
+                };
+                post_aux(target, outcome);
+            }
+            WorkerJob::AuxCollectionRemoveFile { id, path } => {
+                if connection.is_none() {
+                    connection = ps_ipc::Connection::connect(&endpoint).ok();
+                }
+                let outcome = match connection.as_mut() {
+                    None => AuxOutcome::Error("后台连接不可用".to_owned()),
+                    Some(connection) => {
+                        match connection.request(Request::RemoveFileFromCollection {
+                            collection_id: id,
+                            path,
+                        }) {
+                            Ok(Response::Ack { .. }) => collection_snapshot(connection, Some(id)),
+                            Ok(Response::Error { message }) => {
+                                AuxOutcome::Error(format!("移除文件失败：{message}"))
+                            }
+                            Ok(_) | Err(_) => AuxOutcome::Error("移除文件失败".to_owned()),
                         }
                     }
                 };
@@ -29174,6 +29744,45 @@ root_id = 8
             selected_smart_collection_id(&collections, Some(usize::MAX)),
             None
         );
+    }
+
+    #[test]
+    fn selected_collection_maps_index_to_id_and_ignores_out_of_bounds() {
+        let collections = [
+            CollectionView {
+                id: 11,
+                title: "图片".to_owned(),
+                description: String::new(),
+                member_count: 3,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            },
+            CollectionView {
+                id: 22,
+                title: "电影".to_owned(),
+                description: String::new(),
+                member_count: 0,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            },
+        ];
+        assert_eq!(selected_collection_id(&collections, None), None);
+        assert_eq!(selected_collection_id(&collections, Some(0)), Some(11));
+        assert_eq!(selected_collection_id(&collections, Some(1)), Some(22));
+        assert_eq!(selected_collection_id(&collections, Some(2)), None);
+        assert_eq!(selected_collection_id(&collections, Some(usize::MAX)), None);
+    }
+
+    #[test]
+    fn collection_input_covers_empty_and_byte_boundaries() {
+        assert!(collection_input_error("", "").is_some());
+        assert!(collection_input_error("  ", "说明").is_some());
+        assert!(collection_input_error("标题\0", "说明").is_some());
+        assert!(collection_input_error("标题", "说明\0").is_some());
+        assert!(collection_input_error(&"t".repeat(MAX_LABEL_LEN), "").is_none());
+        assert!(collection_input_error(&"t".repeat(MAX_LABEL_LEN + 1), "").is_some());
+        assert!(collection_input_error("标题", &"n".repeat(MAX_QUERY_LEN)).is_none());
+        assert!(collection_input_error("标题", &"n".repeat(MAX_QUERY_LEN + 1)).is_some());
     }
 
     #[test]
