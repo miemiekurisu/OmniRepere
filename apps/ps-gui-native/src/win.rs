@@ -29,6 +29,7 @@ use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -42,7 +43,7 @@ use ps_ipc::messages::{
 use ps_ipc::{
     CollectionView, IndexAction, IndexMode, IndexStatus, MatchEvidence, ModelLaneStatus,
     ModelStatus, Request, Response, RootInfo, SceneView, SearchFilter, SearchFilterExpr, SearchHit,
-    SearchOptions, SmartCollectionView,
+    SearchOptions, SmartCollectionView, StreamPhase,
 };
 
 use windows_sys::Win32::Foundation::{
@@ -175,6 +176,7 @@ const SMOKE_ENV: &str = "PS_GUI_NATIVE_SMOKE";
 const SMOKE_SETTINGS_ENV: &str = "PS_GUI_NATIVE_SMOKE_SETTINGS";
 const FULL_SEARCH_METADATA_QUEUE_CAPACITY: usize = 4;
 const INSPECTOR_PREVIEW_QUEUE_CAPACITY: usize = 2;
+const SEARCH_STREAM_QUEUE_CAPACITY: usize = 4;
 const GALLERY_THUMBNAIL_SIDE: i32 = 128;
 const APP_AUX_DATA: u32 = Win::WM_APP + 2;
 const APP_AUX_TOGGLE: u32 = Win::WM_APP + 3;
@@ -1211,19 +1213,6 @@ impl PrivacyAction {
 
 #[derive(Debug)]
 enum WorkerJob {
-    Search {
-        query: String,
-        generation: u64,
-        filters: Vec<SearchFilter>,
-        options: SearchOptions,
-    },
-    FullSearchSearch {
-        query: String,
-        generation: u64,
-        filters: Vec<SearchFilter>,
-        filter_expr: Option<SearchFilterExpr>,
-        options: SearchOptions,
-    },
     FullSearchCreatedMetadata {
         generation: u64,
         paths: Vec<PathBuf>,
@@ -1309,6 +1298,9 @@ enum WorkerJob {
     Shell(ShellAction, PathBuf),
     FullSearchShell(ShellAction, PathBuf),
     FullSearchShellBatch(ShellAction, Vec<PathBuf>),
+    CancelSearch {
+        request_id: u64,
+    },
     FullSearchBufferCollections,
     FullSearchBufferAddToCollection {
         collection_id: i64,
@@ -1338,6 +1330,24 @@ enum WorkerJob {
         request_id: u64,
     },
     Exit,
+}
+
+#[derive(Clone, Debug)]
+enum SearchStreamJob {
+    Exit,
+    Quick {
+        query: String,
+        generation: u64,
+        filters: Vec<SearchFilter>,
+        options: SearchOptions,
+    },
+    Full {
+        query: String,
+        generation: u64,
+        filters: Vec<SearchFilter>,
+        filter_expr: Option<SearchFilterExpr>,
+        options: SearchOptions,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2209,6 +2219,254 @@ unsafe fn show_full_search_buffer_collection_menu(state: &mut FullSearchState) {
     }
 }
 
+fn stream_search_eligible(
+    filters: &[SearchFilter],
+    filter_expr: Option<&SearchFilterExpr>,
+    options: &SearchOptions,
+) -> bool {
+    filters.is_empty() && filter_expr.is_none() && *options == SearchOptions::default()
+}
+
+fn stream_response_batch(
+    response: &Response,
+) -> Option<(Vec<SearchHit>, Vec<Option<MatchEvidence>>, bool)> {
+    match response {
+        Response::StreamBatch {
+            phase,
+            hits,
+            evidence,
+            ..
+        } if matches!(phase, StreamPhase::Lexical | StreamPhase::Fused) => {
+            Some((hits.clone(), evidence.clone(), *phase == StreamPhase::Fused))
+        }
+        _ => None,
+    }
+}
+
+fn stream_worker(receiver: Receiver<SearchStreamJob>, target: UiTarget, endpoint: String) {
+    let mut connection = None;
+    while let Ok(job) = receiver.recv() {
+        match job {
+            SearchStreamJob::Exit => break,
+            SearchStreamJob::Quick {
+                query,
+                generation,
+                filters,
+                options,
+            } => {
+                let eligible = stream_search_eligible(&filters, None, &options);
+                let stream_query = query.clone();
+                let stream_options = options;
+                let fallback = Request::SearchFilteredOptions {
+                    query,
+                    top_k: TOP_K,
+                    filters,
+                    options,
+                };
+                run_stream_job(
+                    target,
+                    &endpoint,
+                    &mut connection,
+                    Request::StreamSearchOptions {
+                        query: stream_query,
+                        top_k: TOP_K,
+                        options: stream_options,
+                    },
+                    Some(fallback),
+                    generation,
+                    false,
+                    eligible,
+                );
+            }
+            SearchStreamJob::Full {
+                query,
+                generation,
+                filters,
+                filter_expr,
+                options,
+            } => {
+                let eligible = stream_search_eligible(&filters, filter_expr.as_ref(), &options);
+                let stream_query = query.clone();
+                let stream_options = options;
+                let fallback = Request::SearchFilteredExpr {
+                    query,
+                    top_k: TOP_K,
+                    filters,
+                    filter_expr,
+                    options,
+                };
+                run_stream_job(
+                    target,
+                    &endpoint,
+                    &mut connection,
+                    Request::StreamSearchOptions {
+                        query: stream_query,
+                        top_k: TOP_K,
+                        options: stream_options,
+                    },
+                    Some(fallback),
+                    generation,
+                    true,
+                    eligible,
+                );
+            }
+        }
+    }
+    ACTIVE_STREAM_REQUEST_ID.store(0, Ordering::SeqCst);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_stream_job(
+    target: UiTarget,
+    endpoint: &str,
+    connection: &mut Option<ps_ipc::Connection>,
+    request: Request,
+    fallback_request: Option<Request>,
+    generation: u64,
+    full_search: bool,
+    eligible: bool,
+) {
+    if !eligible {
+        let Some(request) = fallback_request else {
+            post_stream_error(target, generation, full_search, "内部搜索请求不匹配");
+            return;
+        };
+        if connection.is_none() {
+            *connection = ps_ipc::Connection::connect(endpoint).ok();
+        }
+        let Some(conn) = connection.as_mut() else {
+            post_stream_error(target, generation, full_search, "后台搜索连接不可用");
+            return;
+        };
+        match conn.request(request) {
+            Ok(Response::SearchFound { hits, evidence, .. }) => {
+                post_stream_batch(target, generation, hits, evidence, true, full_search);
+            }
+            Ok(Response::Error { message }) => {
+                post_stream_error(
+                    target,
+                    generation,
+                    full_search,
+                    format!("后台错误：{message}"),
+                );
+            }
+            Ok(_) => post_stream_error(
+                target,
+                generation,
+                full_search,
+                "后台返回了不支持的搜索响应",
+            ),
+            Err(error) => {
+                *connection = None;
+                post_stream_error(
+                    target,
+                    generation,
+                    full_search,
+                    format!("后台搜索连接不可用（{error}）"),
+                );
+            }
+        }
+        return;
+    }
+
+    if connection.is_none() {
+        *connection = ps_ipc::Connection::connect(endpoint).ok();
+    }
+    let Some(conn) = connection.as_mut() else {
+        post_stream_error(target, generation, full_search, "后台搜索连接不可用");
+        return;
+    };
+    let request_id = match conn.begin_stream(request) {
+        Ok(request_id) => request_id,
+        Err(error) => {
+            *connection = None;
+            post_stream_error(
+                target,
+                generation,
+                full_search,
+                format!("后台搜索连接不可用（{error}）"),
+            );
+            return;
+        }
+    };
+    ACTIVE_STREAM_REQUEST_ID.store(request_id, Ordering::SeqCst);
+    let mut frames = 0usize;
+    let mut reusable = true;
+    loop {
+        frames += 1;
+        let response = match conn.read_stream_batch(request_id) {
+            Ok(Some(response)) => response,
+            Ok(None) => {
+                reusable = false;
+                post_stream_error(target, generation, full_search, "后台搜索流已断开");
+                break;
+            }
+            Err(error) => {
+                reusable = false;
+                post_stream_error(
+                    target,
+                    generation,
+                    full_search,
+                    format!("后台搜索连接不可用（{error}）"),
+                );
+                break;
+            }
+        };
+        match &response {
+            Response::Error { message } => {
+                post_stream_error(
+                    target,
+                    generation,
+                    full_search,
+                    format!("后台错误：{message}"),
+                );
+            }
+            _ => {
+                if let Some((hits, evidence, terminal)) = stream_response_batch(&response) {
+                    post_stream_batch(target, generation, hits, evidence, terminal, full_search);
+                }
+            }
+        }
+        let terminal = stream_response_batch(&response).is_some_and(|(_, _, terminal)| terminal)
+            || matches!(response, Response::Error { .. });
+        if terminal || frames >= ps_ipc::MAX_STREAM_FRAMES {
+            break;
+        }
+    }
+    ACTIVE_STREAM_REQUEST_ID.store(0, Ordering::SeqCst);
+    if !reusable {
+        *connection = None;
+    }
+}
+
+fn post_stream_batch(
+    target: UiTarget,
+    generation: u64,
+    hits: Vec<SearchHit>,
+    evidence: Vec<Option<MatchEvidence>>,
+    terminal: bool,
+    full_search: bool,
+) {
+    if full_search {
+        post_full_search_batch(target, generation, hits, evidence, terminal);
+    } else {
+        post_search_batch(target, generation, hits, evidence, terminal);
+    }
+}
+
+fn post_stream_error<S: Into<String>>(
+    target: UiTarget,
+    generation: u64,
+    full_search: bool,
+    message: S,
+) {
+    if full_search {
+        post_full_search_error(target, generation, message);
+    } else {
+        post_search_error(target, generation, message);
+    }
+}
+
 #[derive(Debug)]
 enum SearchOutcome {
     Batch {
@@ -2433,6 +2691,7 @@ struct AppState {
     reduced_motion: bool,
     field_brush: HBRUSH,
     tx: SyncSender<WorkerJob>,
+    stream_tx: SyncSender<SearchStreamJob>,
     metadata_tx: SyncSender<WorkerJob>,
     preview_tx: SyncSender<WorkerJob>,
     state: SearchState,
@@ -2503,6 +2762,7 @@ struct PinnedScope {
 struct FullSearchState {
     hwnd: HWND,
     tx: SyncSender<WorkerJob>,
+    stream_tx: SyncSender<SearchStreamJob>,
     metadata_tx: SyncSender<WorkerJob>,
     preview_tx: SyncSender<WorkerJob>,
     edit: HWND,
@@ -2590,6 +2850,7 @@ struct FullSearchState {
 
 struct FullSearchWindowChannels {
     tx: SyncSender<WorkerJob>,
+    stream_tx: SyncSender<SearchStreamJob>,
     metadata_tx: SyncSender<WorkerJob>,
     preview_tx: SyncSender<WorkerJob>,
 }
@@ -3166,6 +3427,7 @@ struct WelcomeState {
 thread_local! { static EDIT_PROC: Cell<isize> = const { Cell::new(0) }; }
 static SHELL_TX: OnceLock<SyncSender<WorkerJob>> = OnceLock::new();
 static SMOKE_JSON_LOCK: Mutex<()> = Mutex::new(());
+static ACTIVE_STREAM_REQUEST_ID: AtomicU64 = AtomicU64::new(0);
 thread_local! {
     static FULL_SEARCH_CLASS_REGISTERED: Cell<bool> = const { Cell::new(false) };
     static FULL_SEARCH_EDIT_PROC: Cell<isize> = const { Cell::new(0) };
@@ -3238,6 +3500,7 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
     let file_buffer_path_value = file_buffer_path(&config.data.data_dir);
     let file_buffer = Arc::new(Mutex::new(load_file_buffer(&file_buffer_path_value)));
     let (job_tx, job_rx) = sync_channel::<WorkerJob>(8);
+    let (stream_tx, stream_rx) = sync_channel::<SearchStreamJob>(SEARCH_STREAM_QUEUE_CAPACITY);
     let (metadata_tx, metadata_rx) = sync_channel::<WorkerJob>(FULL_SEARCH_METADATA_QUEUE_CAPACITY);
     let (preview_tx, preview_rx) = sync_channel::<WorkerJob>(INSPECTOR_PREVIEW_QUEUE_CAPACITY);
     let (shell_tx, shell_rx) = sync_channel::<WorkerJob>(8);
@@ -3247,6 +3510,7 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
         create_main_window(
             module,
             job_tx.clone(),
+            stream_tx.clone(),
             metadata_tx.clone(),
             preview_tx.clone(),
             settings.clone(),
@@ -3293,6 +3557,8 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
     let target = UiTarget(hwnd);
     let ipc_endpoint = endpoint.clone();
     std::thread::spawn(move || ipc_worker(job_rx, target, ipc_endpoint));
+    let stream_endpoint = endpoint.clone();
+    std::thread::spawn(move || stream_worker(stream_rx, target, stream_endpoint));
     std::thread::spawn(move || shell_worker(shell_rx, target));
     let metadata_endpoint = endpoint.clone();
     let preview_endpoint = endpoint.clone();
@@ -3321,6 +3587,7 @@ pub fn run(config_path: Option<std::path::PathBuf>) {
         smoke_write(path, 8, [("exit_requested", true)]);
     }
     let _ = job_tx.try_send(WorkerJob::Exit);
+    let _ = stream_tx.try_send(SearchStreamJob::Exit);
     let _ = metadata_tx.try_send(WorkerJob::Exit);
     let _ = preview_tx.try_send(WorkerJob::Exit);
     let _ = shell_tx.try_send(WorkerJob::Exit);
@@ -5194,6 +5461,7 @@ fn search_scope_filter(scope: DefaultSearchScope) -> FilterKind {
 unsafe fn create_main_window(
     module: HMODULE,
     tx: SyncSender<WorkerJob>,
+    stream_tx: SyncSender<SearchStreamJob>,
     metadata_tx: SyncSender<WorkerJob>,
     preview_tx: SyncSender<WorkerJob>,
     settings: GuiSettings,
@@ -5288,6 +5556,7 @@ unsafe fn create_main_window(
             Palette::resolve(settings.appearance, system_prefers_dark()).field,
         ),
         tx,
+        stream_tx,
         metadata_tx,
         preview_tx,
         state: SearchState {
@@ -5434,6 +5703,7 @@ unsafe fn create_full_search_window(
 ) -> HWND {
     let FullSearchWindowChannels {
         tx,
+        stream_tx,
         metadata_tx,
         preview_tx,
     } = channels;
@@ -6010,6 +6280,7 @@ unsafe fn create_full_search_window(
     let mut state = Box::new(FullSearchState {
         hwnd,
         tx,
+        stream_tx,
         metadata_tx,
         preview_tx,
         edit,
@@ -12479,9 +12750,15 @@ fn submit_full_search(state: &mut FullSearchState) {
     } else {
         None
     };
+    let active_request_id = ACTIVE_STREAM_REQUEST_ID.load(Ordering::SeqCst);
+    if active_request_id != 0 {
+        let _ = state.tx.try_send(WorkerJob::CancelSearch {
+            request_id: active_request_id,
+        });
+    }
     if state
-        .tx
-        .try_send(WorkerJob::FullSearchSearch {
+        .stream_tx
+        .try_send(SearchStreamJob::Full {
             query: state.query.clone(),
             generation: state.generation,
             filters,
@@ -12868,6 +13145,7 @@ unsafe fn show_full_search(state: &mut AppState) {
         let module = unsafe { GetModuleHandleW(std::ptr::null()) };
         let channels = FullSearchWindowChannels {
             tx: state.tx.clone(),
+            stream_tx: state.stream_tx.clone(),
             metadata_tx: state.metadata_tx.clone(),
             preview_tx: state.preview_tx.clone(),
         };
@@ -20417,9 +20695,15 @@ fn submit_search(state: &mut AppState) {
         return;
     }
     filters.extend(chip_filters);
+    let active_request_id = ACTIVE_STREAM_REQUEST_ID.load(Ordering::SeqCst);
+    if active_request_id != 0 {
+        let _ = state.tx.try_send(WorkerJob::CancelSearch {
+            request_id: active_request_id,
+        });
+    }
     if state
-        .tx
-        .try_send(WorkerJob::Search {
+        .stream_tx
+        .try_send(SearchStreamJob::Quick {
             query: state.state.query.clone(),
             generation: state.state.generation,
             filters,
@@ -23383,43 +23667,15 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
     while let Ok(job) = receiver.recv() {
         match job {
             WorkerJob::Exit => break,
-            WorkerJob::Search {
-                query,
-                generation,
-                filters,
-                options,
-            } => {
+            WorkerJob::CancelSearch { request_id } => {
                 if connection.is_none() {
                     connection = ps_ipc::Connection::connect(&endpoint).ok();
                 }
                 let Some(conn) = connection.as_mut() else {
-                    post_search_error(target, generation, "后台搜索连接不可用");
                     continue;
                 };
-                let request = Request::SearchFilteredOptions {
-                    query,
-                    top_k: TOP_K,
-                    filters,
-                    options,
-                };
-                match conn.request(request) {
-                    Ok(Response::SearchFound { hits, evidence, .. }) => {
-                        post_search_batch(target, generation, hits, evidence, true);
-                    }
-                    Ok(Response::Error { message }) => {
-                        post_search_error(target, generation, format!("后台错误：{message}"));
-                    }
-                    Ok(_) => {
-                        post_search_error(target, generation, "后台返回了不支持的搜索响应");
-                    }
-                    Err(error) => {
-                        connection = None;
-                        post_search_error(
-                            target,
-                            generation,
-                            format!("后台搜索连接不可用（{error}）"),
-                        );
-                    }
+                if conn.request(Request::CancelSearch { request_id }).is_err() {
+                    connection = None;
                 }
             }
             WorkerJob::Aux(kind) => {
@@ -23764,47 +24020,6 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
                     outcome.notice = Some(action.success_message().to_owned());
                 }
                 post_settings(target, outcome);
-            }
-            WorkerJob::FullSearchSearch {
-                query,
-                generation,
-                filters,
-                filter_expr,
-                options,
-            } => {
-                if connection.is_none() {
-                    connection = ps_ipc::Connection::connect(&endpoint).ok();
-                }
-                let Some(conn) = connection.as_mut() else {
-                    post_full_search_error(target, generation, "后台搜索连接不可用");
-                    continue;
-                };
-                let request = Request::SearchFilteredExpr {
-                    query,
-                    top_k: TOP_K,
-                    filters,
-                    filter_expr,
-                    options,
-                };
-                match conn.request(request) {
-                    Ok(Response::SearchFound { hits, evidence, .. }) => {
-                        post_full_search_batch(target, generation, hits, evidence, true)
-                    }
-                    Ok(Response::Error { message }) => {
-                        post_full_search_error(target, generation, format!("后台错误：{message}"))
-                    }
-                    Ok(_) => {
-                        post_full_search_error(target, generation, "后台返回了不支持的搜索响应")
-                    }
-                    Err(error) => {
-                        connection = None;
-                        post_full_search_error(
-                            target,
-                            generation,
-                            format!("后台搜索连接不可用（{error}）"),
-                        );
-                    }
-                }
             }
             WorkerJob::FullSearchSimilar {
                 generation,
@@ -25735,6 +25950,7 @@ root_id = 8
     fn quick_search_hit_regions_match_layout_at_all_densities() {
         for dpi in [96, 144, 192] {
             let (tx, _rx) = std::sync::mpsc::sync_channel::<WorkerJob>(1);
+            let (stream_tx, _stream_rx) = std::sync::mpsc::sync_channel::<SearchStreamJob>(1);
             let (metadata_tx, _rx) = std::sync::mpsc::sync_channel::<WorkerJob>(1);
             let (preview_tx, _rx) = std::sync::mpsc::sync_channel::<WorkerJob>(1);
             let fonts = Fonts::new(dpi);
@@ -25759,6 +25975,7 @@ root_id = 8
                 reduced_motion: false,
                 field_brush: std::ptr::null_mut(),
                 tx,
+                stream_tx,
                 metadata_tx,
                 preview_tx,
                 state: SearchState::default(),
@@ -29087,5 +29304,76 @@ macros = [
         assert_eq!(selected_schedule_entry_id(&entries, Some(0)), Some(11));
         assert_eq!(selected_schedule_entry_id(&entries, Some(1)), None);
         assert_eq!(selected_schedule_entry_id(&[], Some(0)), None);
+    }
+
+    #[test]
+    fn stream_search_is_reserved_for_unfiltered_default_queries() {
+        assert!(stream_search_eligible(&[], None, &SearchOptions::default()));
+        assert!(!stream_search_eligible(
+            &[SearchFilter::RootId(1)],
+            None,
+            &SearchOptions::default()
+        ));
+        assert!(!stream_search_eligible(
+            &[],
+            Some(&SearchFilterExpr::All(Vec::new())),
+            &SearchOptions::default()
+        ));
+        assert!(!stream_search_eligible(
+            &[],
+            None,
+            &SearchOptions {
+                fuzzy: true,
+                semantic: false,
+            }
+        ));
+    }
+
+    #[test]
+    fn stream_batches_skip_start_and_map_lexical_then_fused() {
+        let start = Response::StreamBatch {
+            seq: 0,
+            phase: StreamPhase::Start,
+            generation: 1,
+            hits: Vec::new(),
+            evidence: Vec::new(),
+        };
+        let lexical = Response::StreamBatch {
+            seq: 1,
+            phase: StreamPhase::Lexical,
+            generation: 1,
+            hits: vec![SearchHit::default()],
+            evidence: vec![None],
+        };
+        let fused = Response::StreamBatch {
+            seq: 2,
+            phase: StreamPhase::Fused,
+            generation: 1,
+            hits: vec![SearchHit::default(), SearchHit::default()],
+            evidence: vec![None, None],
+        };
+        assert!(stream_response_batch(&start).is_none());
+        assert!(
+            stream_response_batch(&Response::Ack {
+                message: "ack".to_owned()
+            })
+            .is_none()
+        );
+        assert_eq!(
+            stream_response_batch(&lexical).map(|(hits, evidence, terminal)| (
+                hits.len(),
+                evidence.len(),
+                terminal
+            )),
+            Some((1, 1, false))
+        );
+        assert_eq!(
+            stream_response_batch(&fused).map(|(hits, evidence, terminal)| (
+                hits.len(),
+                evidence.len(),
+                terminal
+            )),
+            Some((2, 2, true))
+        );
     }
 }
