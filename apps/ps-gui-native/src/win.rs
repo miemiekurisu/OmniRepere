@@ -23064,7 +23064,27 @@ fn set_aux_items(state: &mut AuxState, outcome: &AuxOutcome) {
             rows
         }
         AuxOutcome::Filters(items) => items.clone(),
-        AuxOutcome::Error(message) => vec![message.clone()],
+        AuxOutcome::Error(message) => {
+            if state.kind == AuxKind::Collections {
+                state.collections.clear();
+                state.collection_files.clear();
+                state.selected_collection = None;
+                state.selected_collection_file = None;
+                unsafe {
+                    Win::SendMessageW(state.collection_member_list, LB_RESETCONTENT, 0, 0);
+                    let placeholder = wide_utf16("收藏数据不可用");
+                    Win::SendMessageW(
+                        state.collection_member_list,
+                        LB_ADDSTRING,
+                        0,
+                        placeholder.as_ptr() as LPARAM,
+                    );
+                    EnableWindow(state.collection_delete, 0);
+                    EnableWindow(state.collection_remove_file, 0);
+                }
+            }
+            vec![message.clone()]
+        }
     };
     let items = if state.kind == AuxKind::Builder && items.is_empty() {
         vec!["暂无 Smart Collection".to_owned()]
