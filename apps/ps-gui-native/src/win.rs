@@ -192,7 +192,6 @@ const TRAY_SHOW_HIDE: usize = 9001;
 const TRAY_SETTINGS: usize = 9003;
 const TRAY_QUIT: usize = 9002;
 const TRAY_INDEX_CONTROL: usize = 9004;
-const TRAY_FULL_SEARCH: usize = 9005;
 const TRAY_SEARCH: usize = 9006;
 const EDIT_ID: isize = 100;
 const LIST_ID: isize = 101;
@@ -2756,6 +2755,8 @@ struct AppState {
     state: SearchState,
     extra_filters: Vec<SearchFilter>,
     time_preset: Option<FullSearchTimeRange>,
+    smart_filter_query: String,
+    smart_filter_expr: Option<SearchFilterExpr>,
     selected_root: Option<i64>,
     source_root_ids: Vec<i64>,
     source_roots: Vec<(i64, String)>,
@@ -4054,15 +4055,6 @@ fn tray_menu_items(paused: bool, language: UiLanguage) -> Vec<TrayMenuItem> {
     let text = settings_text(language);
     vec![
         TrayMenuItem::Action(TRAY_SEARCH, tray_search_label(language)),
-        TrayMenuItem::Action(
-            TRAY_FULL_SEARCH,
-            if text.english {
-                "Open full search"
-            } else {
-                "打开完整搜索"
-            }
-            .to_owned(),
-        ),
         TrayMenuItem::Action(
             TRAY_SETTINGS,
             if text.english { "Settings" } else { "设置" }.to_owned(),
@@ -5634,6 +5626,8 @@ unsafe fn create_main_window(
         },
         extra_filters: Vec::new(),
         time_preset: None,
+        smart_filter_query: String::new(),
+        smart_filter_expr: None,
         selected_root: None,
         source_root_ids: Vec::new(),
         source_roots: Vec::new(),
@@ -8206,6 +8200,22 @@ unsafe fn update_inspector_context(
 ) -> bool {
     let state = unsafe { &mut *state_ptr };
     if !inspector_context_is_current(state, generation, center_object_id, center_path) {
+        if let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) {
+            smoke_merge(
+                &path,
+                "context_rejected",
+                serde_json::json!({
+                    "reason": "identity-mismatch",
+                    "kind": context_lens_kind_label(kind),
+                    "event_generation": generation,
+                    "inspector_generation": state.generation,
+                    "event_object_id": center_object_id,
+                    "inspector_object_id": state.hit.as_ref().map(|hit| hit.object_id),
+                    "event_path": center_path,
+                    "inspector_path": state.hit.as_ref().map(|hit| hit.path.clone()),
+                }),
+            );
+        }
         return false;
     }
     let incoming = inspector_context_rows(kind, center_path, hits);
@@ -12777,6 +12787,17 @@ unsafe fn install_full_search_gallery_preview(
 }
 
 fn submit_full_search(state: &mut FullSearchState) {
+    if let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) {
+        smoke_merge(
+            &path,
+            "inspector_hidden_by_submit",
+            serde_json::json!({
+                "query": state.query.clone(),
+                "generation": state.generation,
+                "inspector_flag": state.inspector_visible,
+            }),
+        );
+    }
     if state.query.is_empty() {
         clear_full_search_results(state);
         return;
@@ -12795,6 +12816,7 @@ fn submit_full_search(state: &mut FullSearchState) {
         unsafe { hide_inspector(state) };
     }
     unsafe { KillTimer(state.hwnd, INSPECTOR_PREVIEW_TIMER) };
+    unsafe { KillTimer(state.hwnd, FULL_SEARCH_TIMER) };
     unsafe { rebuild_full_search_tabs(state) };
     let Some(mut filters) = full_search_filters(
         state.kind_filter,
@@ -13043,6 +13065,19 @@ fn handle_full_search_outcome(state: &mut FullSearchState, outcome: SearchOutcom
             let inspector_ptr =
                 unsafe { GetWindowLongPtrW(state.inspector, GWLP_USERDATA) as *mut InspectorState };
             if inspector_ptr.is_null() || unsafe { IsWindowVisible(state.inspector) } == 0 {
+                if let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) {
+                    smoke_merge(
+                        &path,
+                        "context_rejected",
+                        serde_json::json!({
+                            "reason": if inspector_ptr.is_null() { "inspector-null" } else { "inspector-hidden" },
+                            "kind": context_lens_kind_label(kind),
+                            "inspector_flag": state.inspector_visible,
+                            "full_search_visible": unsafe { IsWindowVisible(state.hwnd) } != 0,
+                            "inspector_window_visible": unsafe { IsWindowVisible(state.inspector) } != 0,
+                        }),
+                    );
+                }
                 return;
             }
             let applied = unsafe {
@@ -13263,6 +13298,7 @@ unsafe fn show_full_search(state: &mut AppState) {
                 full.relevance_order = (0..quick.hits.len()).collect();
                 let query_text = wide_utf16(&full.query);
                 unsafe { Win::SetWindowTextW(full.edit, query_text.as_ptr()) };
+                unsafe { KillTimer(full.hwnd, FULL_SEARCH_TIMER) };
                 refresh_full_search_results(full);
                 if full.hits.is_empty() {
                     set_full_search_status(full, "输入查询后开始 Full Search");
@@ -18826,6 +18862,10 @@ unsafe extern "system" fn edit_window_proc(
                 PostMessageW(Win::GetParent(hwnd), APP_FILTER_TAB, wparam - 0x31, 0);
                 return 0;
             }
+            0xBF if (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 => {
+                PostMessageW(Win::GetParent(hwnd), Win::WM_COMMAND, make_wparam(0, 22), 0);
+                return 0;
+            }
             0x4C if (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 => {
                 let parent = Win::GetParent(hwnd);
                 SetFocus(hwnd);
@@ -19625,6 +19665,13 @@ unsafe extern "system" fn main_window_proc(
                 let payload = lparam as *mut (String, String);
                 if !payload.is_null() {
                     let (title, description) = *unsafe { Box::from_raw(payload) };
+                    if let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) {
+                        smoke_merge(
+                            &path,
+                            "aux_collection_create_requested",
+                            serde_json::Value::from(true),
+                        );
+                    }
                     let _ = state
                         .tx
                         .try_send(WorkerJob::AuxCollectionCreate { title, description });
@@ -19724,7 +19771,42 @@ unsafe extern "system" fn aux_window_proc(
         return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
     }
     let state = unsafe { &mut *state_ptr };
+    if message == Win::WM_COMMAND
+        && let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from)
+    {
+        smoke_merge(
+            &path,
+            "aux_last_command",
+            serde_json::json!({
+                "wparam": wparam,
+                "lparam": lparam,
+            }),
+        );
+    }
     match message {
+        Win::WM_COMMAND
+            if (lparam == state.collection_title_edit as isize
+                || lparam == state.collection_description_edit as isize)
+                && (wparam >> 16) & 0xFFFF == EN_CHANGE as WPARAM =>
+        {
+            if let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) {
+                smoke_merge(
+                    &path,
+                    "aux_collection_change",
+                    serde_json::json!({
+                        "is_title": lparam == state.collection_title_edit as isize,
+                        "length": unsafe {
+                            GetWindowTextLengthW(if lparam == state.collection_title_edit as isize {
+                                state.collection_title_edit
+                            } else {
+                                state.collection_description_edit
+                            })
+                        },
+                    }),
+                );
+            }
+            0
+        }
         Win::WM_DPICHANGED => {
             let suggested = lparam as *const RECT;
             if !suggested.is_null() {
@@ -20146,7 +20228,10 @@ unsafe extern "system" fn aux_window_proc(
             }
             0
         }
-        Win::WM_COMMAND if (wparam >> 16) & 0xFFFF == LBN_SELCHANGE as WPARAM => {
+        Win::WM_COMMAND
+            if lparam == state.list as isize
+                && (wparam >> 16) & 0xFFFF == LBN_SELCHANGE as WPARAM =>
+        {
             let selected = unsafe { Win::SendMessageW(state.list, LB_GETCURSEL, 0, 0) };
             if selected >= 0 {
                 if state.kind == AuxKind::Builder {
@@ -20234,6 +20319,55 @@ unsafe extern "system" fn aux_window_proc(
         Win::WM_COMMAND if wparam & 0xFFFF == AUX_COLLECTION_CREATE_ID => {
             let title = unsafe { read_edit_text(state.collection_title_edit) };
             let description = unsafe { read_edit_text(state.collection_description_edit) };
+            if let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) {
+                let raw_title_length = unsafe {
+                    Win::SendMessageW(state.collection_title_edit, Win::WM_GETTEXTLENGTH, 0, 0)
+                };
+                let raw_description_length = unsafe {
+                    Win::SendMessageW(
+                        state.collection_description_edit,
+                        Win::WM_GETTEXTLENGTH,
+                        0,
+                        0,
+                    )
+                };
+                let state_title_match = unsafe {
+                    Win::GetDlgItem(
+                        hwnd,
+                        i32::try_from(AUX_COLLECTION_TITLE_EDIT_ID).unwrap_or(0),
+                    )
+                } == state.collection_title_edit;
+                let state_description_match = unsafe {
+                    Win::GetDlgItem(
+                        hwnd,
+                        i32::try_from(AUX_COLLECTION_DESCRIPTION_EDIT_ID).unwrap_or(0),
+                    )
+                } == state.collection_description_edit;
+                let state_create_match = lparam == state.collection_create as isize;
+                let uat_title_edit =
+                    unsafe { Win::GetDlgItem(hwnd, AUX_COLLECTION_TITLE_EDIT_ID as i32) };
+                let uat_description_edit =
+                    unsafe { Win::GetDlgItem(hwnd, AUX_COLLECTION_DESCRIPTION_EDIT_ID as i32) };
+                smoke_merge(
+                    &path,
+                    "aux_collection_input",
+                    serde_json::json!({
+                        "state_title_match": state_title_match,
+                        "state_description_match": state_description_match,
+                        "state_create_match": state_create_match,
+                        "state_title_edit": state.collection_title_edit as isize,
+                        "state_description_edit": state.collection_description_edit as isize,
+                        "state_create_button": state.collection_create as isize,
+                        "hwnd_title_edit": uat_title_edit as isize,
+                        "hwnd_description_edit": uat_description_edit as isize,
+                        "raw_title_length": raw_title_length,
+                        "raw_description_length": raw_description_length,
+                        "title_len": title.len(),
+                        "description_len": description.len(),
+                        "error": collection_input_error(&title, &description),
+                    }),
+                );
+            }
             if let Some(error) = collection_input_error(&title, &description) {
                 let text = wide_utf16(&error);
                 let caption = wide_utf16("收藏无效");
@@ -20254,6 +20388,13 @@ unsafe extern "system" fn aux_window_proc(
                     AUX_COLLECTION_CREATE_ID,
                     Box::new((title, description)),
                 );
+                if let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) {
+                    smoke_merge(
+                        &path,
+                        "aux_collection_posted",
+                        serde_json::Value::from(true),
+                    );
+                }
             }
             0
         }
@@ -20272,17 +20413,21 @@ unsafe extern "system" fn aux_window_proc(
             0
         }
         Win::WM_COMMAND if wparam & 0xFFFF == AUX_COLLECTION_REMOVE_FILE_ID => {
-            if let Some(id) = selected_collection_id(&state.collections, state.selected_collection)
-                && let Some(path) = state
-                    .collection_files
-                    .get(state.selected_collection_file.unwrap_or(usize::MAX))
+            let collection_id =
+                selected_collection_id(&state.collections, state.selected_collection);
+            let selected_file = state
+                .collection_files
+                .get(state.selected_collection_file.unwrap_or(usize::MAX))
+                .cloned();
+            if let Some(id) = collection_id
+                && let Some(path) = selected_file
             {
                 unsafe {
                     post_boxed_message(
                         state.main,
                         APP_AUX_COLLECTION_COMMAND,
                         AUX_COLLECTION_REMOVE_FILE_ID,
-                        Box::new((id, path.clone())),
+                        Box::new((id, path)),
                     );
                 }
             }
@@ -20405,6 +20550,15 @@ unsafe extern "system" fn aux_window_proc(
             let outcome = lparam as *mut AuxOutcome;
             if !outcome.is_null() {
                 let outcome = unsafe { Box::from_raw(outcome) };
+                if let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from)
+                    && let AuxOutcome::Error(message) = &*outcome
+                {
+                    smoke_merge(
+                        &path,
+                        "aux_last_error",
+                        serde_json::Value::from(message.as_str()),
+                    );
+                }
                 set_aux_items(state, &outcome);
             }
             0
@@ -20509,10 +20663,6 @@ fn handle_command(state: &mut AppState, wparam: WPARAM, lparam: LPARAM) -> LRESU
             unsafe { show_settings(state) };
             0
         }
-        TRAY_FULL_SEARCH => {
-            unsafe { show_full_search(state) };
-            0
-        }
         TRAY_INDEX_CONTROL => {
             request_index_control(state, !state.index_paused);
             0
@@ -20537,6 +20687,10 @@ fn handle_command(state: &mut AppState, wparam: WPARAM, lparam: LPARAM) -> LRESU
             } else {
                 clear_query_suggestions(state);
             }
+            0
+        }
+        22 => {
+            open_aux(state, AuxKind::Filters);
             0
         }
         _ => 0,
@@ -21140,14 +21294,25 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
                 unsafe { post_boxed_message(window, APP_FULL_SEARCH_DATA, 0, Box::new(outcome)) };
             }
         }
-        UiEvent::SmartRun(collection) => {
-            unsafe { show_full_search(state) };
-            if !state.full_search.is_null() {
+        UiEvent::SmartRun(collection) => match smart_collection_search_input(&collection) {
+            Ok(input) => {
+                let query = wide_utf16(&input.query);
                 unsafe {
-                    post_boxed_message(state.full_search, APP_FULL_SEARCH_SMART_RUN, 0, collection)
-                };
+                    position_main(state);
+                    ShowWindow(state.hwnd, SW_SHOW);
+                    SetForegroundWindow(state.hwnd);
+                    Win::SetWindowTextW(state.edit, query.as_ptr());
+                }
+                state.state.query = input.query.clone();
+                state.smart_filter_query = input.query;
+                state.smart_filter_expr = input.filter_expr;
+                submit_search(state);
             }
-        }
+            Err(error) => {
+                state.state.status = error.to_owned();
+                unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
+            }
+        },
         UiEvent::FullSearchShell(action, path, result) => {
             let window = state.full_search;
             let succeeded = result.is_ok();
@@ -21239,22 +21404,34 @@ fn submit_search(state: &mut AppState) {
         return;
     }
     filters.extend(chip_filters);
+    let smart_filter_expr = if state.smart_filter_query == state.state.query {
+        state.smart_filter_expr.clone()
+    } else {
+        None
+    };
     let active_request_id = ACTIVE_STREAM_REQUEST_ID.load(Ordering::SeqCst);
     if active_request_id != 0 {
         let _ = state.tx.try_send(WorkerJob::CancelSearch {
             request_id: active_request_id,
         });
     }
-    if state
-        .stream_tx
-        .try_send(SearchStreamJob::Quick {
+    let search_job = if smart_filter_expr.is_some() {
+        SearchStreamJob::Full {
+            query: state.state.query.clone(),
+            generation: state.state.generation,
+            filters,
+            filter_expr: smart_filter_expr,
+            options: state.search_options,
+        }
+    } else {
+        SearchStreamJob::Quick {
             query: state.state.query.clone(),
             generation: state.state.generation,
             filters,
             options: state.search_options,
-        })
-        .is_err()
-    {
+        }
+    };
+    if state.stream_tx.try_send(search_job).is_err() {
         state.state.status = "搜索请求队列已满".to_owned();
     } else {
         record_query_history(state, &state.state.query.clone());
@@ -22925,6 +23102,21 @@ fn selected_collection_id(collections: &[CollectionView], selected: Option<usize
     collections.get(selected?).map(|collection| collection.id)
 }
 
+fn restored_collection_selection(
+    previous_collections: &[CollectionView],
+    previous_selection: Option<usize>,
+    snapshot_selected_id: Option<i64>,
+    snapshot_collections: &[CollectionView],
+) -> Option<usize> {
+    let selected_id = snapshot_selected_id
+        .or_else(|| selected_collection_id(previous_collections, previous_selection));
+    selected_id.and_then(|id| {
+        snapshot_collections
+            .iter()
+            .position(|collection| collection.id == id)
+    })
+}
+
 fn collection_input_error(title: &str, description: &str) -> Option<String> {
     if title.trim().is_empty() {
         return Some("收藏标题不能为空".to_owned());
@@ -22973,6 +23165,17 @@ fn collection_snapshot(
 
 fn set_aux_items(state: &mut AuxState, outcome: &AuxOutcome) {
     unsafe { Win::SendMessageW(state.list, LB_RESETCONTENT, 0, 0) };
+    if let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) {
+        smoke_merge(
+            &path,
+            "aux_snapshot_applied",
+            serde_json::json!({
+                "kind": format!("{:?}", state.kind),
+                "collection_title_len": unsafe { GetWindowTextLengthW(state.collection_title_edit) },
+                "collection_description_len": unsafe { GetWindowTextLengthW(state.collection_description_edit) },
+            }),
+        );
+    }
     if state.kind == AuxKind::Builder {
         state.smart_collections.clear();
         state.selected_smart = None;
@@ -23005,13 +23208,25 @@ fn set_aux_items(state: &mut AuxState, outcome: &AuxOutcome) {
         } => {
             state.collections = collections.clone();
             state.collection_files = files.clone();
-            state.selected_collection = selected_id.and_then(|id| {
-                collections
-                    .iter()
-                    .position(|collection| collection.id == id)
-            });
+            state.selected_collection = restored_collection_selection(
+                &state.collections,
+                state.selected_collection,
+                *selected_id,
+                collections,
+            );
             state.selected_collection_file = None;
             unsafe { Win::SendMessageW(state.collection_member_list, LB_RESETCONTENT, 0, 0) };
+            if let Some(smoke_path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) {
+                smoke_merge(
+                    &smoke_path,
+                    "aux_collection_files_applied",
+                    serde_json::json!({
+                        "selected_id": selected_id,
+                        "files": files,
+                        "collection_count": collections.len(),
+                    }),
+                );
+            }
             if files.is_empty() {
                 let placeholder = wide_utf16("暂无收藏文件");
                 unsafe {
@@ -23099,6 +23314,15 @@ fn set_aux_items(state: &mut AuxState, outcome: &AuxOutcome) {
         && let Some(selected) = state.selected_collection
     {
         unsafe { Win::SendMessageW(state.list, LB_SETCURSEL, selected as WPARAM, 0) };
+    }
+    if state.kind == AuxKind::Collections
+        && let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from)
+    {
+        smoke_merge(
+            &path,
+            "aux_1_collection_loaded",
+            serde_json::Value::Bool(true),
+        );
     }
 }
 
@@ -24469,6 +24693,20 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
                         }
                     }
                 };
+                if let Some(smoke_path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) {
+                    let (success, message) = match &outcome {
+                        AuxOutcome::Error(message) => (false, Some(message.clone())),
+                        _ => (true, None),
+                    };
+                    smoke_merge(
+                        &smoke_path,
+                        "aux_collection_remove_result",
+                        serde_json::json!({
+                            "success": success,
+                            "message": message,
+                        }),
+                    );
+                }
                 post_aux(target, outcome);
             }
             WorkerJob::AuxSmartCreate {
@@ -24866,6 +25104,13 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
                     window_ms: FULL_SEARCH_TIME_NEIGHBOR_WINDOW_MS,
                     top_k: TOP_K,
                 };
+                if let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) {
+                    smoke_merge(
+                        path.as_path(),
+                        "context_1_request_sent",
+                        serde_json::Value::Bool(true),
+                    );
+                }
                 match conn.request(request) {
                     Ok(Response::SimilarList { hits, .. }) => post_full_search_context(
                         target,
@@ -24877,13 +25122,34 @@ fn ipc_worker(receiver: Receiver<WorkerJob>, target: UiTarget, endpoint: String)
                         hits,
                     ),
                     Ok(Response::Error { message }) => {
+                        if let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) {
+                            smoke_merge(
+                                path.as_path(),
+                                "context_1_backend_error",
+                                serde_json::Value::from(message.clone()),
+                            );
+                        }
                         post_full_search_error(target, generation, format!("后台错误：{message}"))
                     }
                     Ok(_) => {
+                        if let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) {
+                            smoke_merge(
+                                path.as_path(),
+                                "context_1_unsupported_response",
+                                serde_json::Value::Bool(true),
+                            );
+                        }
                         post_full_search_error(target, generation, "后台返回了不支持的时间邻接响应")
                     }
                     Err(error) => {
                         connection = None;
+                        if let Some(path) = std::env::var_os(SMOKE_ENV).map(PathBuf::from) {
+                            smoke_merge(
+                                path.as_path(),
+                                "context_1_transport_error",
+                                serde_json::Value::from(error.to_string()),
+                            );
+                        }
                         post_full_search_error(
                             target,
                             generation,
@@ -26759,6 +27025,8 @@ root_id = 8
                 state: SearchState::default(),
                 extra_filters: Vec::new(),
                 time_preset: None,
+                smart_filter_query: String::new(),
+                smart_filter_expr: None,
                 selected_root: None,
                 source_root_ids: Vec::new(),
                 source_roots: Vec::new(),
@@ -27008,7 +27276,7 @@ root_id = 8
     }
 
     #[test]
-    fn tray_menu_matches_authority_order_and_state() {
+    fn tray_menu_has_no_independent_full_search_entry() {
         let items = tray_menu_items(false, UiLanguage::English);
         let action = |index: usize| match &items[index] {
             TrayMenuItem::Action(id, label) => Some((*id, label.as_str())),
@@ -27018,7 +27286,6 @@ root_id = 8
             items,
             [
                 TrayMenuItem::Action(TRAY_SEARCH, "Search".to_owned()),
-                TrayMenuItem::Action(TRAY_FULL_SEARCH, "Open full search".to_owned()),
                 TrayMenuItem::Action(TRAY_SETTINGS, "Settings".to_owned()),
                 TrayMenuItem::Separator,
                 TrayMenuItem::Action(TRAY_INDEX_CONTROL, "Pause".to_owned()),
@@ -27026,7 +27293,7 @@ root_id = 8
                 TrayMenuItem::Action(TRAY_QUIT, "Quit OmniRepere GUI".to_owned()),
             ]
         );
-        assert_eq!(action(3), None);
+        assert_eq!(action(2), None);
 
         let paused_items = tray_menu_items(true, UiLanguage::SimplifiedChinese);
         let labels: Vec<_> = paused_items
@@ -27036,18 +27303,9 @@ root_id = 8
                 TrayMenuItem::Separator => None,
             })
             .collect();
-        assert_eq!(
-            labels,
-            [
-                "搜索",
-                "打开完整搜索",
-                "设置",
-                "恢复",
-                "退出 OmniRepere GUI"
-            ]
-        );
-        assert!(matches!(paused_items[3], TrayMenuItem::Separator));
-        assert!(matches!(paused_items[5], TrayMenuItem::Separator));
+        assert_eq!(labels, ["搜索", "设置", "恢复", "退出 OmniRepere GUI"]);
+        assert!(matches!(paused_items[2], TrayMenuItem::Separator));
+        assert!(matches!(paused_items[4], TrayMenuItem::Separator));
     }
 
     #[test]
@@ -29766,6 +30024,17 @@ root_id = 8
         );
     }
 
+    fn collection_view(id: i64) -> CollectionView {
+        CollectionView {
+            id,
+            title: format!("collection-{id}"),
+            description: String::new(),
+            member_count: 0,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        }
+    }
+
     #[test]
     fn selected_collection_maps_index_to_id_and_ignores_out_of_bounds() {
         let collections = [
@@ -29791,6 +30060,32 @@ root_id = 8
         assert_eq!(selected_collection_id(&collections, Some(1)), Some(22));
         assert_eq!(selected_collection_id(&collections, Some(2)), None);
         assert_eq!(selected_collection_id(&collections, Some(usize::MAX)), None);
+    }
+
+    #[test]
+    fn restored_collection_selection_keeps_selection_across_snapshot_race() {
+        let old = [collection_view(11), collection_view(22)];
+        let next = [collection_view(22), collection_view(33)];
+        assert_eq!(
+            restored_collection_selection(&old, Some(1), None, &next),
+            Some(0)
+        );
+        assert_eq!(
+            restored_collection_selection(&old, Some(0), Some(33), &next),
+            Some(1)
+        );
+        assert_eq!(
+            restored_collection_selection(&[], None, Some(11), &next),
+            None
+        );
+        assert_eq!(
+            restored_collection_selection(&old, Some(usize::MAX), None, &next),
+            None
+        );
+        assert_eq!(
+            restored_collection_selection(&old, Some(0), None, &[]),
+            None
+        );
     }
 
     #[test]

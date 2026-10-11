@@ -9,6 +9,8 @@
 
 > **v1.3 核心修订：** 本版严格以 v1.2 为底稿做最小变更，仅修正前端渲染/资源模型：OmniRepere GUI 冻结为 **GPU-free application frontend**，应用自身不创建或持有 GPU 图形上下文、Device、Surface、VRAM 资源，也不以 OpenGL / Direct3D / Vulkan / Metal / WebGPU 等 GPU API 作为 GUI 运行前提。操作系统桌面合成器是否使用硬件加速属于系统行为，不计入 OmniRepere 前端依赖。除与该约束直接冲突的术语和验收项外，v1.2 的功能、布局、交互、跨平台动作、快捷键、托盘、重复聚合、Settings 与 Full Search 设计全部保持不变。
 
+> **2026-10-11 架构修正（当前实现权威）：** 产品不再提供独立 Full Search OS 窗口作为第二个搜索入口。Quick Search 是唯一用户入口；深度/高级检索能力归入 Quick Search 的可热键唤起高级模式或附属面板。本文后文将 Full Search 描述为独立窗口的历史段落，凡与本修正冲突时，以本修正为准。
+
 ---
 
 ## 0. 文档地位与规范词

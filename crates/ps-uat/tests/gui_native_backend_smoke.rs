@@ -4,13 +4,17 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use ps_ipc::{Request, Response};
+use ps_ipc::{CollectionView, Request, Response};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::Foundation::{POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    BN_CLICKED, FindWindowExW, FindWindowW, GetDlgItem, GetWindowThreadProcessId, IsWindowVisible,
+    LB_FINDSTRING, LB_SETCURSEL, LBN_SELCHANGE, PostMessageW, SendMessageW, WM_COMMAND,
+    WM_GETTEXTLENGTH, WM_SETTEXT,
+};
 
 const ENV_RUN: &str = "PS_GUI_NATIVE_SMOKE";
 const ENV_GUI_BIN: &str = "PS_GUI_NATIVE_BIN";
@@ -20,8 +24,16 @@ const APP_SMOKE_SHELL: u32 = 0x8000 + 38;
 const APP_SMOKE_BUFFER: u32 = 0x8000 + 44;
 const APP_SMOKE_INSPECTOR: u32 = 0x8000 + 48;
 const APP_SMOKE_CONTEXT: u32 = 0x8000 + 53;
+const APP_SMOKE_AUX_OPEN: u32 = 0x8000 + 39;
 const MAIN_TITLE: &str = "OmniRepere Quick Search";
 const FILE_NAME: &str = "native_real_smoke_7f31c9.txt";
+const AUX_LIST_ID: i32 = 101;
+const AUX_COLLECTION_MEMBER_LIST_ID: i32 = 630;
+const AUX_COLLECTION_TITLE_EDIT_ID: i32 = 631;
+const AUX_COLLECTION_DESCRIPTION_EDIT_ID: i32 = 632;
+const AUX_COLLECTION_CREATE_ID: i32 = 633;
+const AUX_COLLECTION_DELETE_ID: i32 = 634;
+const AUX_COLLECTION_REMOVE_FILE_ID: i32 = 635;
 const GUI_WAIT_BUDGET: Duration = Duration::from_secs(15);
 const INDEX_WAIT_BUDGET: Duration = Duration::from_secs(60);
 const SEARCH_WAIT_BUDGET: Duration = Duration::from_secs(20);
@@ -109,6 +121,131 @@ fn read_smoke(path: &std::path::Path) -> Option<serde_json::Value> {
 fn find_window(title: &str) -> HWND {
     let encoded: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe { FindWindowW(std::ptr::null(), encoded.as_ptr()) }
+}
+
+fn find_aux_window(title: &str) -> HWND {
+    let class: Vec<u16> = "OmniRepereAux"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        FindWindowExW(
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            class.as_ptr(),
+            title.as_ptr(),
+        )
+    }
+}
+
+fn wide_utf16(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn list_collections(endpoint: &str) -> Vec<CollectionView> {
+    match ps_uat::request(endpoint, Duration::from_secs(10), || {
+        Request::ListCollections
+    }) {
+        Ok(Response::CollectionList { collections }) => collections,
+        _ => Vec::new(),
+    }
+}
+
+unsafe fn list_item_index(aux: HWND, list_id: i32, text: &str) -> Option<usize> {
+    let list = unsafe { GetDlgItem(aux, list_id) };
+    if list.is_null() {
+        return None;
+    }
+    let encoded = wide_utf16(text);
+    let index = unsafe { SendMessageW(list, LB_FINDSTRING, usize::MAX, encoded.as_ptr() as isize) };
+    usize::try_from(index).ok()
+}
+
+unsafe fn select_list_item(aux: HWND, list_id: i32, index: usize) -> bool {
+    let list = unsafe { GetDlgItem(aux, list_id) };
+    if list.is_null() {
+        return false;
+    }
+    if unsafe { SendMessageW(list, LB_SETCURSEL, index, 0) } < 0 {
+        return false;
+    }
+    let wparam = ((LBN_SELCHANGE as usize) << 16) | list_id as usize;
+    unsafe { PostMessageW(aux, WM_COMMAND, wparam, list as isize) != 0 }
+}
+
+unsafe fn click_child_button(parent: HWND, button_id: i32) -> bool {
+    let button = unsafe { GetDlgItem(parent, button_id) };
+    if button.is_null() {
+        return false;
+    }
+    let wparam = ((BN_CLICKED as usize) << 16) | button_id as usize;
+    unsafe { PostMessageW(parent, WM_COMMAND, wparam, button as isize) != 0 }
+}
+
+unsafe fn window_process_id(window: HWND) -> u32 {
+    let mut process_id = 0;
+    unsafe { GetWindowThreadProcessId(window, &mut process_id) };
+    process_id
+}
+
+fn wait_for_list_item(aux: HWND, list_id: i32, text: &str, budget: Duration) -> usize {
+    let started = Instant::now();
+    let mut observed = None;
+    while started.elapsed() < budget {
+        let index = unsafe { list_item_index(aux, list_id, text) };
+        if let Some(index) = index {
+            return index;
+        }
+        observed = Some(index);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("list did not contain {text:?} within {budget:?}; last={observed:?}");
+}
+
+fn wait_for_collection(endpoint: &str, title: &str, budget: Duration) -> CollectionView {
+    let started = Instant::now();
+    let mut observed = Vec::new();
+    while started.elapsed() < budget {
+        observed = list_collections(endpoint);
+        if let Some(collection) = observed.iter().find(|item| item.title == title) {
+            return collection.clone();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("collection {title:?} was not created within {budget:?}; last={observed:?}");
+}
+
+fn collection_membership(endpoint: &str, collection_id: i64, path: &str) -> bool {
+    matches!(
+        ps_uat::request(endpoint, Duration::from_secs(10), || {
+            Request::GetFileCollections {
+                path: path.to_owned(),
+            }
+        })
+        .ok(),
+        Some(Response::FileCollections { collections })
+            if collections.iter().any(|item| item.id == collection_id)
+    )
+}
+
+fn wait_for_collection_membership(
+    endpoint: &str,
+    collection_id: i64,
+    path: &str,
+    expected: bool,
+    budget: Duration,
+) {
+    let started = Instant::now();
+    let mut observed = collection_membership(endpoint, collection_id, path);
+    while started.elapsed() < budget && observed != expected {
+        std::thread::sleep(Duration::from_millis(100));
+        observed = collection_membership(endpoint, collection_id, path);
+    }
+    assert_eq!(
+        observed, expected,
+        "collection {collection_id} membership did not become {expected} within {budget:?}"
+    );
 }
 
 fn wait_status(
@@ -230,6 +367,7 @@ fn native_process_search_reaches_real_daemon_pair() {
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn native GUI backend smoke process");
+    let gui_process_id = child.id();
     let mut child = ChildGuard(child);
     wait_status(&status_path, GUI_WAIT_BUDGET, |value| {
         value
@@ -298,13 +436,16 @@ fn native_process_search_reaches_real_daemon_pair() {
         0,
         "could not post inspector smoke message"
     );
-    wait_status(&status_path, SEARCH_WAIT_BUDGET, |value| {
+    let inspector = wait_status(&status_path, SEARCH_WAIT_BUDGET, |value| {
         value
             .get("inspector_metadata_loaded")
             .and_then(serde_json::Value::as_bool)
             == Some(true)
+            && value
+                .get("inspector_parent_matches")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
     });
-    let inspector = read_smoke(&status_path).unwrap_or_default();
     assert_eq!(
         inspector
             .get("inspector_parent_matches")
@@ -322,6 +463,11 @@ fn native_process_search_reaches_real_daemon_pair() {
             .get("context_applied")
             .and_then(serde_json::Value::as_bool)
             == Some(true)
+            && value
+                .get("inspector_context_row_count")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or_default()
+                >= 1
     });
     assert_eq!(
         context
@@ -572,6 +718,139 @@ fn native_process_search_reaches_real_daemon_pair() {
             "shell action did not reach its real Win32 validation path: {error}"
         );
     }
+
+    assert_ne!(
+        unsafe { PostMessageW(hwnd, APP_SMOKE_AUX_OPEN, 1, 0) },
+        0,
+        "could not open the real Collections panel"
+    );
+    wait_status(&status_path, GUI_WAIT_BUDGET, |value| {
+        value
+            .get("aux_1_visible")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    });
+    wait_status(&status_path, GUI_WAIT_BUDGET, |value| {
+        value
+            .get("aux_1_collection_loaded")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    });
+    let aux = find_aux_window("收藏");
+    assert!(
+        !aux.is_null(),
+        "real Collections panel window was not found"
+    );
+    assert_eq!(
+        unsafe { window_process_id(aux) },
+        gui_process_id,
+        "Collections panel belongs to another process"
+    );
+
+    let ui_title = "Native Smoke UI Created";
+    let ui_description = "Created through the native Collections panel";
+    unsafe {
+        let title_edit = GetDlgItem(aux, AUX_COLLECTION_TITLE_EDIT_ID);
+        let description_edit = GetDlgItem(aux, AUX_COLLECTION_DESCRIPTION_EDIT_ID);
+        assert!(!title_edit.is_null() && !description_edit.is_null());
+        let title = wide_utf16(ui_title);
+        let description = wide_utf16(ui_description);
+        assert_ne!(
+            SendMessageW(title_edit, WM_SETTEXT, 0, title.as_ptr() as isize),
+            0,
+            "collection title edit rejected WM_SETTEXT"
+        );
+        assert_ne!(
+            SendMessageW(
+                description_edit,
+                WM_SETTEXT,
+                0,
+                description.as_ptr() as isize
+            ),
+            0,
+            "collection description edit rejected WM_SETTEXT"
+        );
+        let title_length = SendMessageW(title_edit, WM_GETTEXTLENGTH, 0, 0) as i32;
+        let description_length = SendMessageW(description_edit, WM_GETTEXTLENGTH, 0, 0) as i32;
+        let button = GetDlgItem(aux, AUX_COLLECTION_CREATE_ID);
+        println!(
+            "UAT aux handles aux={aux:?} title_edit={title_edit:?} description_edit={description_edit:?} create_button={button:?}"
+        );
+        assert_eq!(
+            title_length,
+            ui_title.encode_utf16().count() as i32,
+            "collection title edit was not populated"
+        );
+        assert_eq!(
+            description_length,
+            ui_description.encode_utf16().count() as i32,
+            "collection description edit was not populated"
+        );
+        assert!(!button.is_null());
+        assert_ne!(
+            IsWindowVisible(button),
+            0,
+            "collection create button is not visible"
+        );
+        assert!(
+            click_child_button(aux, AUX_COLLECTION_CREATE_ID),
+            "native collection create button did not accept a BM_CLICK event"
+        );
+    }
+    let ui_collection = wait_for_collection(&daemons.query_endpoint, ui_title, SEARCH_WAIT_BUDGET);
+    assert_eq!(ui_collection.description, ui_description);
+
+    let existing_index =
+        wait_for_list_item(aux, AUX_LIST_ID, "Native Smoke Buffer", SEARCH_WAIT_BUDGET);
+    assert!(
+        unsafe { select_list_item(aux, AUX_LIST_ID, existing_index) },
+        "could not select the real smoke collection in the UI"
+    );
+    let member_index = wait_for_list_item(
+        aux,
+        AUX_COLLECTION_MEMBER_LIST_ID,
+        hit_path,
+        SEARCH_WAIT_BUDGET,
+    );
+    assert!(
+        unsafe { select_list_item(aux, AUX_COLLECTION_MEMBER_LIST_ID, member_index) },
+        "could not select the collection member before removal"
+    );
+    assert!(
+        unsafe { click_child_button(aux, AUX_COLLECTION_REMOVE_FILE_ID) },
+        "could not click native remove-file button"
+    );
+    wait_for_collection_membership(
+        &daemons.query_endpoint,
+        collection_id,
+        hit_path,
+        false,
+        SEARCH_WAIT_BUDGET,
+    );
+
+    let ui_index = wait_for_list_item(aux, AUX_LIST_ID, ui_title, SEARCH_WAIT_BUDGET);
+    assert!(
+        unsafe { select_list_item(aux, AUX_LIST_ID, ui_index) },
+        "could not select the UI-created collection"
+    );
+    assert!(
+        unsafe { click_child_button(aux, AUX_COLLECTION_DELETE_ID) },
+        "could not click native delete collection button"
+    );
+    let started = Instant::now();
+    while started.elapsed() < SEARCH_WAIT_BUDGET
+        && list_collections(&daemons.query_endpoint)
+            .iter()
+            .any(|collection| collection.title == ui_title)
+    {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        !list_collections(&daemons.query_endpoint)
+            .iter()
+            .any(|collection| collection.title == ui_title),
+        "UI-created collection was not deleted"
+    );
     assert_ne!(
         unsafe { PostMessageW(hwnd, APP_SMOKE_QUIT, 0, 0) },
         0,
