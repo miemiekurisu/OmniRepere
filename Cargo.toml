@@ -22,13 +22,11 @@ members = [
     "apps/ps-queryd",
     "apps/ps-indexd",
     "apps/ps-cli",
-    "apps/ps-gui",
-    "apps/ps-gui-native",
     "apps/ps-bench",
     "crates/ps-uat",
     "xtask",
 ]
-exclude = ["fuzz"]
+exclude = ["fuzz", "legacy"]
 
 [workspace.package]
 version = "0.1.0"
@@ -47,10 +45,6 @@ widestring = "1.2.1"
 interprocess = "2"
 libc = "0.2"
 tantivy = "0.26"
-egui = { version = "0.36", default-features = false, features = ["bytemuck", "default_fonts"] }
-egui-winit = { version = "0.36", default-features = false, features = ["clipboard"] }
-winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
-softbuffer = "0.4"
 toml = "0.9"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

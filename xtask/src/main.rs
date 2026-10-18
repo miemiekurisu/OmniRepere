@@ -95,8 +95,6 @@ fn test_args(scope: &str) -> Option<&'static [&'static str]> {
             "--workspace",
             "--exclude",
             "ps-uat",
-            "--exclude",
-            "ps-gui",
             "--lib",
             "--bins",
             "--",
@@ -108,8 +106,6 @@ fn test_args(scope: &str) -> Option<&'static [&'static str]> {
             "--workspace",
             "--exclude",
             "ps-uat",
-            "--exclude",
-            "ps-gui",
             "--tests",
             "--",
             "--test-threads=1",
@@ -120,8 +116,6 @@ fn test_args(scope: &str) -> Option<&'static [&'static str]> {
             "--workspace",
             "--exclude",
             "ps-uat",
-            "--exclude",
-            "ps-gui",
             "--",
             "--test-threads=1",
         ]),
@@ -375,8 +369,6 @@ fn main() {
             "--workspace",
             "--exclude",
             "ps-uat",
-            "--exclude",
-            "ps-gui",
             "--profile",
             "default",
         ]),
@@ -404,8 +396,6 @@ fn main() {
                     "--workspace",
                     "--exclude",
                     "ps-uat",
-                    "--exclude",
-                    "ps-gui",
                     "--profile",
                     "default",
                 ]);
@@ -509,10 +499,9 @@ mod tests {
         for scope in ["unit", "integration", "all"] {
             let args = test_args(scope).unwrap_or_else(|| panic!("missing scope {scope}"));
             assert!(args.contains(&"cargo"));
-            for excluded in ["ps-uat", "ps-gui"] {
-                assert!(args.contains(&excluded));
-                assert_eq!(args.iter().filter(|arg| **arg == excluded).count(), 1);
-            }
+            let excluded = "ps-uat";
+            assert!(args.contains(&excluded));
+            assert_eq!(args.iter().filter(|arg| **arg == excluded).count(), 1);
             assert!(
                 args.ends_with(["--", "--test-threads=1"].as_slice()),
                 "test scopes must keep process-spawning tests deterministic: {args:?}"
@@ -527,7 +516,6 @@ mod tests {
         let excluded = "ps-uat";
         assert!(args.contains(&excluded));
         assert_eq!(args.iter().filter(|arg| **arg == excluded).count(), 1);
-        assert!(!args.contains(&"ps-gui"));
         assert!(args.contains(&"72"));
         assert!(args.contains(&"--fail-under-lines"));
         assert!(args.contains(&"_tmp/coverage/lcov.info"));

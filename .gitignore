@@ -3,8 +3,16 @@
 /fuzz/target/
 /fuzz/artifacts/
 /fuzz/corpus/
+/.vs/
+*.user
+*.suo
+*.aps
+*.VC.db
+*.VC.opendb
+*.log
 /.codegraph/
 **/_tmp/
 /data/
+/log/
 /testfile_but_nocommit/
 /third_party/*/target/

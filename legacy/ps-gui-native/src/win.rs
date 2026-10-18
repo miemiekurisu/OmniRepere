@@ -105,14 +105,14 @@ use windows_sys::Win32::UI::HiDpi::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetKeyState, RegisterHotKey, ReleaseCapture, SetFocus, TME_LEAVE,
     TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F2,
-    VK_K, VK_LEFT, VK_MENU, VK_P, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+    VK_K, VK_LEFT, VK_MENU, VK_P, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{
     BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, FOLDERID_Desktop, FOLDERID_Documents,
     FOLDERID_Downloads, FOLDERID_Pictures, FOLDERID_Videos, NIF_ICON, NIF_MESSAGE, NIF_TIP,
-    NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, SHBrowseForFolderW, SHCreateItemFromParsingName,
-    SHGetKnownFolderPath, SHGetPathFromIDListW, SIIGBF_BIGGERSIZEOK, SIIGBF_RESIZETOFIT,
-    Shell_NotifyIconW,
+    NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, SHBrowseForFolderW,
+    SHCreateItemFromParsingName, SHGetKnownFolderPath, SHGetPathFromIDListW, SIIGBF_BIGGERSIZEOK,
+    SIIGBF_RESIZETOFIT, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging as Win;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -517,6 +517,7 @@ impl Metrics {
         let edge = scaled(8, dpi);
         let compact = density == UiDensity::Compact;
         let box_height = scaled(if compact { 48 } else { 56 }, dpi);
+        let edit_height = scaled(24, dpi);
         Self {
             window_width: scaled(740, dpi),
             box_height,
@@ -526,9 +527,9 @@ impl Metrics {
             status_height: scaled(if compact { 28 } else { 32 }, dpi),
             edge,
             edit_left: edge + scaled(52, dpi),
-            edit_right: edge + scaled(12, dpi),
-            edit_top: edge,
-            edit_height: box_height - edge * 2,
+            edit_right: edge + scaled(50, dpi),
+            edit_height,
+            edit_top: edge + (box_height - edit_height) / 2,
         }
     }
 }
@@ -640,6 +641,23 @@ fn field_rect(metrics: Metrics) -> RECT {
         right: metrics.window_width - metrics.edge,
         bottom: metrics.edge + metrics.box_height,
     }
+}
+
+fn clear_button_rect(metrics: Metrics, dpi: i32) -> RECT {
+    const CLEAR_TARGET_DP: i32 = 36;
+    const CLEAR_INSET_DP: i32 = 6;
+    let target = scaled(CLEAR_TARGET_DP, dpi);
+    let field = field_rect(metrics);
+    RECT {
+        left: field.right - scaled(CLEAR_INSET_DP, dpi) - target,
+        top: field.top + (field.bottom - field.top - target) / 2,
+        right: field.right - scaled(CLEAR_INSET_DP, dpi),
+        bottom: field.top + (field.bottom - field.top - target) / 2 + target,
+    }
+}
+
+fn rect_contains(rect: RECT, point: POINT) -> bool {
+    point.x >= rect.left && point.x < rect.right && point.y >= rect.top && point.y < rect.bottom
 }
 
 fn filter_chip_band_height_for_chips(chips: &[FilterChip], dpi: i32) -> i32 {
@@ -814,6 +832,19 @@ fn aux_button_rects(state: &AppState, client: RECT) -> [RECT; 5] {
     rects
 }
 
+fn full_search_button_rect(state: &AppState, client: RECT) -> RECT {
+    let footer = footer_rect(state.metrics, client.bottom);
+    let buttons = aux_button_rects(state, client);
+    let gap = scaled(4, state.dpi);
+    let width = scaled(88, state.dpi);
+    RECT {
+        left: buttons[0].left - gap - width,
+        top: footer.top + scaled(4, state.dpi),
+        right: buttons[0].left - gap,
+        bottom: footer.bottom - scaled(4, state.dpi),
+    }
+}
+
 fn tab_at(state: &AppState, _client: RECT, point: POINT) -> Option<usize> {
     let chip_band = filter_chip_band_height(&state.state.query, state.dpi)
         + suggestions_band_height(state, state.dpi);
@@ -959,6 +990,14 @@ fn footer_button_at(state: &AppState, client: RECT, point: POINT) -> Option<usiz
     aux_button_rects(state, client).iter().position(|rect| {
         point.x >= rect.left && point.x < rect.right && point.y >= rect.top && point.y < rect.bottom
     })
+}
+
+fn full_search_button_at(state: &AppState, client: RECT, point: POINT) -> bool {
+    rect_contains(full_search_button_rect(state, client), point)
+}
+
+fn quick_search_footer_hint() -> &'static str {
+    "↑↓ 选择 · Enter 打开 · Ctrl+Enter 显示位置 · Ctrl+P 预览 · Ctrl+K 操作 · Esc 隐藏"
 }
 
 unsafe fn apply_rounded_corners(hwnd: HWND, width: i32, height: i32, dpi: i32) {
@@ -1351,6 +1390,7 @@ enum WorkerJob {
     SettingsShell(ShellAction, PathBuf),
     Shell(ShellAction, PathBuf),
     FullSearchShell(ShellAction, PathBuf),
+    QuickSearchShell(ShellAction, PathBuf),
     FullSearchShellBatch(ShellAction, Vec<PathBuf>),
     CancelSearch {
         request_id: u64,
@@ -2652,6 +2692,7 @@ enum UiEvent {
     Shell(ShellAction, PathBuf, Result<(), String>),
     SettingsShell(ShellAction, Result<(), String>),
     FullSearchShell(ShellAction, PathBuf, Result<(), String>),
+    QuickSearchShell(ShellAction, PathBuf, Result<(), String>),
     FullSearchBufferCollections(Box<Result<Vec<CollectionView>, String>>),
     FullSearchBufferAdd(Box<Result<String, String>>),
     QuickLookNote(Box<QuickLookNote>),
@@ -2785,6 +2826,7 @@ struct AppState {
     settings: HWND,
     welcome: HWND,
     full_search: HWND,
+    action_panel: HWND,
     welcome_shown: bool,
     onboarding_completed: bool,
     active_aux: Option<AuxKind>,
@@ -2809,6 +2851,8 @@ struct AppState {
     source_root_ids: Vec<i64>,
     source_roots: Vec<(i64, String)>,
     index_paused: bool,
+    backend_connected: bool,
+    hover_clear: bool,
     search_options: SearchOptions,
     hotkey: HotkeySpec,
     duplicate_hover_ms: u32,
@@ -3072,6 +3116,7 @@ struct ActionPanelState {
     hit: Option<SearchHit>,
     evidence: Option<MatchEvidence>,
     root_id: Option<u64>,
+    is_quick: bool,
     generation: u64,
     actions: Vec<ActionPanelAction>,
     filtered_actions: Vec<ActionPanelAction>,
@@ -4067,10 +4112,18 @@ unsafe fn show_tray_menu(state: &mut AppState) {
     if menu.is_null() {
         return;
     }
-    for item in tray_menu_items(state.index_paused, state.language) {
+    for item in tray_menu_items(state.index_paused, state.backend_connected, state.language) {
         match item {
             TrayMenuItem::Action(id, label) => unsafe {
                 Win::AppendMenuW(menu, Win::MF_STRING, id, wide_utf16(&label).as_ptr());
+            },
+            TrayMenuItem::Status(label) => unsafe {
+                Win::AppendMenuW(
+                    menu,
+                    Win::MF_STRING | Win::MF_DISABLED,
+                    0,
+                    wide_utf16(&label).as_ptr(),
+                );
             },
             TrayMenuItem::Separator => unsafe {
                 Win::AppendMenuW(menu, Win::MF_SEPARATOR, 0, std::ptr::null());
@@ -4097,12 +4150,23 @@ unsafe fn show_tray_menu(state: &mut AppState) {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TrayMenuItem {
     Action(usize, String),
+    Status(String),
     Separator,
 }
 
-fn tray_menu_items(paused: bool, language: UiLanguage) -> Vec<TrayMenuItem> {
+fn tray_menu_items(
+    paused: bool,
+    backend_connected: bool,
+    language: UiLanguage,
+) -> Vec<TrayMenuItem> {
     let text = settings_text(language);
     vec![
+        TrayMenuItem::Status(if backend_connected {
+            "● 后台已连接".to_owned()
+        } else {
+            "○ 后台未连接".to_owned()
+        }),
+        TrayMenuItem::Separator,
         TrayMenuItem::Action(TRAY_SEARCH, tray_search_label(language)),
         TrayMenuItem::Action(
             TRAY_SETTINGS,
@@ -4124,6 +4188,63 @@ fn tray_menu_items(paused: bool, language: UiLanguage) -> Vec<TrayMenuItem> {
             .to_owned(),
         ),
     ]
+}
+
+fn update_tray_backend_state(state: &mut AppState, connected: bool) {
+    if state.backend_connected == connected {
+        return;
+    }
+    state.backend_connected = connected;
+    let mut data = NOTIFYICONDATAW {
+        cbSize: u32::try_from(std::mem::size_of::<NOTIFYICONDATAW>()).unwrap_or(u32::MAX),
+        hWnd: state.hwnd,
+        uID: TRAY_ID,
+        uFlags: NIF_TIP,
+        ..NOTIFYICONDATAW::default()
+    };
+    set_tray_tip(
+        &mut data,
+        if connected {
+            "OmniRepere Personal Search — 后台已连接"
+        } else {
+            "OmniRepere Personal Search — 后台未连接"
+        },
+    );
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+}
+
+fn cycle_search_filter(state: &mut AppState, reverse: bool) {
+    let current = FilterKind::ALL
+        .iter()
+        .position(|filter| *filter == state.state.filter)
+        .unwrap_or(0);
+    state.state.filter = FilterKind::from_index(next_filter_index(current, reverse));
+    submit_search(state);
+}
+
+fn next_filter_index(current: usize, reverse: bool) -> usize {
+    if reverse {
+        current.checked_sub(1).unwrap_or(FilterKind::ALL.len() - 1)
+    } else {
+        (current + 1) % FilterKind::ALL.len()
+    }
+}
+
+fn clear_search_query(state: &mut AppState) {
+    unsafe { KillTimer(state.hwnd, SEARCH_TIMER) };
+    cancel_duplicate_hover(state);
+    state.hover_clear = false;
+    state.state.selected = 0;
+    state.state.scroll = 0;
+    state.state.submitted_query.clear();
+    state.state.visible_order_locked = false;
+    state.state.expanded_duplicate = None;
+    clear_query_suggestions(state);
+    let empty = wide_utf16("");
+    unsafe { Win::SetWindowTextW(state.edit, empty.as_ptr()) };
+    state.state.query.clear();
+    refresh_query_suggestions(state);
+    submit_search(state);
 }
 
 fn tray_search_label(language: UiLanguage) -> String {
@@ -5652,6 +5773,7 @@ unsafe fn create_main_window(
         settings: std::ptr::null_mut(),
         welcome: std::ptr::null_mut(),
         full_search: std::ptr::null_mut(),
+        action_panel: std::ptr::null_mut(),
         welcome_shown: false,
         onboarding_completed: settings.onboarding_completed,
         active_aux: None,
@@ -5681,6 +5803,8 @@ unsafe fn create_main_window(
         source_root_ids: Vec::new(),
         source_roots: Vec::new(),
         index_paused: false,
+        backend_connected: false,
+        hover_clear: false,
         search_options: SearchOptions {
             fuzzy: settings.fuzzy,
             semantic: settings.semantic,
@@ -7276,12 +7400,12 @@ fn execute_action_panel_action(state_ptr: *mut ActionPanelState, action: ActionP
         {
             return;
         }
-        if enqueue_shell_job(WorkerJob::FullSearchShell(
-            shell_action,
-            PathBuf::from(&hit.path),
-        ))
-        .is_err()
-        {
+        let shell_job = if state.is_quick {
+            WorkerJob::QuickSearchShell(shell_action, PathBuf::from(&hit.path))
+        } else {
+            WorkerJob::FullSearchShell(shell_action, PathBuf::from(&hit.path))
+        };
+        if enqueue_shell_job(shell_job).is_err() {
             post_action_panel_status(state.owner, "操作队列已满");
         }
         return;
@@ -7380,8 +7504,10 @@ fn execute_action_panel_action(state_ptr: *mut ActionPanelState, action: ActionP
         return;
     }
     if action == ActionPanelAction::QuickLook {
-        unsafe {
-            PostMessageW(state.owner, APP_FULL_SEARCH_QUICKLOOK, 0, 0);
+        if state.is_quick {
+            unsafe { PostMessageW(state.owner, Win::WM_COMMAND, make_wparam(0, 7), 0) };
+        } else {
+            unsafe { PostMessageW(state.owner, APP_FULL_SEARCH_QUICKLOOK, 0, 0) };
         }
         return;
     }
@@ -7461,6 +7587,7 @@ unsafe fn create_action_panel_window(
     module: HMODULE,
     owner: HWND,
     tx: SyncSender<WorkerJob>,
+    is_quick: bool,
 ) -> HWND {
     if !register_action_panel_class(module) {
         return std::ptr::null_mut();
@@ -7583,6 +7710,7 @@ unsafe fn create_action_panel_window(
         hit: None,
         evidence: None,
         root_id: None,
+        is_quick,
         generation: 0,
         actions: Vec::new(),
         filtered_actions: Vec::new(),
@@ -8135,7 +8263,8 @@ unsafe fn show_action_panel(state: &mut FullSearchState) {
     let evidence = state.evidence.get(state.selected).cloned().flatten();
     if state.action_panel.is_null() {
         let module = GetModuleHandleW(std::ptr::null());
-        state.action_panel = create_action_panel_window(module, state.hwnd, state.tx.clone());
+        state.action_panel =
+            create_action_panel_window(module, state.hwnd, state.tx.clone(), false);
     }
     if state.action_panel.is_null() {
         set_full_search_status(state, "无法创建操作面板");
@@ -8166,6 +8295,77 @@ unsafe fn show_action_panel(state: &mut FullSearchState) {
     ShowWindow(state.action_panel, SW_SHOW);
     SetForegroundWindow(state.action_panel);
     SetFocus((*panel_ptr).edit);
+}
+
+fn action_panel_quick_allowed(action: ActionPanelAction) -> bool {
+    !matches!(
+        action,
+        ActionPanelAction::Favorite
+            | ActionPanelAction::AddToCollection
+            | ActionPanelAction::AddTag
+            | ActionPanelAction::FindSimilar
+            | ActionPanelAction::FindVisuallySimilar
+            | ActionPanelAction::TimeNeighbors
+            | ActionPanelAction::Inspector
+    )
+}
+
+unsafe fn show_quick_action_panel(state: &mut AppState) {
+    let Some(hit) = state.state.hits.get(state.state.selected).cloned() else {
+        return;
+    };
+    let evidence = state
+        .state
+        .evidence
+        .get(state.state.selected)
+        .cloned()
+        .flatten();
+    if state.action_panel.is_null() {
+        let module = unsafe { GetModuleHandleW(std::ptr::null()) };
+        state.action_panel =
+            unsafe { create_action_panel_window(module, state.hwnd, state.tx.clone(), true) };
+    }
+    if state.action_panel.is_null() {
+        state.state.status = "无法创建操作面板".to_owned();
+        unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
+        return;
+    }
+    let panel_ptr =
+        unsafe { GetWindowLongPtrW(state.action_panel, GWLP_USERDATA) } as *mut ActionPanelState;
+    if panel_ptr.is_null() {
+        state.state.status = "操作面板状态不可用".to_owned();
+        unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
+        return;
+    }
+    unsafe {
+        refresh_action_panel(
+            panel_ptr,
+            hit,
+            evidence,
+            state.selected_root.and_then(|id| u64::try_from(id).ok()),
+            state.state.generation,
+        )
+    };
+    (*panel_ptr)
+        .actions
+        .retain(|action| action_panel_quick_allowed(*action));
+    unsafe { action_panel_apply_filter(panel_ptr) };
+    let dpi = unsafe { GetDpiForWindow(state.action_panel) } as i32;
+    let (left, top, width, height) = action_panel_position(state.hwnd, dpi);
+    unsafe {
+        SetWindowPos(
+            state.action_panel,
+            std::ptr::null_mut(),
+            left,
+            top,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        ShowWindow(state.action_panel, SW_SHOW);
+        SetForegroundWindow(state.action_panel);
+        SetFocus((*panel_ptr).edit);
+    }
 }
 
 unsafe fn refresh_inspector(
@@ -18859,6 +19059,10 @@ unsafe extern "system" fn edit_window_proc(
                 PostMessageW(Win::GetParent(hwnd), Win::WM_COMMAND, make_wparam(0, 7), 0);
                 return 0;
             }
+            VK_K if (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 => {
+                PostMessageW(Win::GetParent(hwnd), Win::WM_COMMAND, make_wparam(0, 8), 0);
+                return 0;
+            }
             VK_DOWN | VK_UP => {
                 let delta = if wparam as u16 == VK_DOWN { 1 } else { -1 };
                 PostMessageW(
@@ -19757,6 +19961,46 @@ unsafe extern "system" fn main_window_proc(
             submit_search(state);
             0
         }
+        APP_ACTION_PANEL_STATUS => {
+            let payload = lparam as *mut String;
+            if !payload.is_null() {
+                let message = unsafe { Box::from_raw(payload) };
+                state.state.status = *message;
+                unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
+            }
+            0
+        }
+        APP_ACTION_PANEL_NAVIGATION => {
+            if lparam != 0 {
+                let payload = lparam as *mut FullSearchNavigation;
+                let navigation = unsafe { *Box::from_raw(payload) };
+                match navigation {
+                    FullSearchNavigation::Folder(prefix) => {
+                        match full_search_bounded_path_prefix(&prefix) {
+                            Some(prefix) => {
+                                state.extra_filters.retain(|filter| {
+                                    !matches!(filter, SearchFilter::PathPrefix(_))
+                                });
+                                state.extra_filters.push(SearchFilter::PathPrefix(prefix));
+                                submit_search(state);
+                            }
+                            None => {
+                                state.state.status = "无法确定所在文件夹".to_owned();
+                                unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
+                            }
+                        }
+                    }
+                    FullSearchNavigation::Duplicates => {
+                        state
+                            .extra_filters
+                            .retain(|filter| !matches!(filter, SearchFilter::HasDuplicates));
+                        state.extra_filters.push(SearchFilter::HasDuplicates);
+                        submit_search(state);
+                    }
+                }
+            }
+            0
+        }
         APP_DUPLICATE_CAN_TOGGLE => {
             let Some(hit) = state.state.hits.get(state.state.selected) else {
                 return 0;
@@ -19782,6 +20026,10 @@ unsafe extern "system" fn main_window_proc(
                 UnregisterHotKey(hwnd, HOTKEY_ID);
                 if !state.quicklook.is_null() {
                     DestroyWindow(state.quicklook);
+                }
+                if !state.action_panel.is_null() {
+                    DestroyWindow(state.action_panel);
+                    state.action_panel = std::ptr::null_mut();
                 }
                 for aux_window in state.aux {
                     if !aux_window.is_null() {
@@ -20728,8 +20976,13 @@ fn handle_command(state: &mut AppState, wparam: WPARAM, lparam: LPARAM) -> LRESU
             toggle_quicklook(state);
             0
         }
+        8 => {
+            unsafe { show_quick_action_panel(state) };
+            0
+        }
         20 => {
-            adopt_query_suggestion(state, state.suggestion_index);
+            let reverse = (unsafe { GetKeyState(VK_SHIFT as i32) } as u16 & 0x8000) != 0;
+            cycle_search_filter(state, reverse);
             0
         }
         21 => {
@@ -20951,6 +21204,7 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
             } => {
                 if generation == state.state.generation {
                     state.state.active_generation = generation;
+                    update_tray_backend_state(state, true);
                     let hit_count = hits.len();
                     let first_hit_name =
                         hits.first().map(|hit| hit.name.clone()).unwrap_or_default();
@@ -21014,6 +21268,7 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
             } => {
                 if generation == state.state.generation {
                     state.state.status = message.clone();
+                    update_tray_backend_state(state, false);
                     unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
                 }
             }
@@ -21254,6 +21509,7 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
             };
             if let AuxOutcome::Sources(items) = &outcome {
                 state.source_root_ids = items.iter().map(|(id, _, _)| *id).collect();
+                update_tray_backend_state(state, true);
                 let source_roots = items
                     .iter()
                     .filter(|(_, _, enabled)| *enabled)
@@ -21338,6 +21594,19 @@ fn handle_ui_event(state: &mut AppState, event: UiEvent) {
                     set_settings_status(settings, message);
                 }
             }
+        }
+        UiEvent::QuickSearchShell(action, path, result) => {
+            state.state.status = match &result {
+                Ok(()) => String::new(),
+                Err(error) => format!("操作失败：{error}"),
+            };
+            if result.is_ok() && action == ShellAction::Open {
+                record_open_history(state, &path);
+            }
+            if result.is_ok() && shell_success_hides_launcher(&action) {
+                hide_launcher(state);
+            }
+            unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
         }
         UiEvent::FullSearch(outcome) => {
             let window = state.full_search;
@@ -21595,22 +21864,44 @@ fn update_hover(state: &mut AppState, point: POINT) {
         bottom: 0,
     };
     unsafe { GetClientRect(state.hwnd, &mut client) };
+    let hover_clear = !state.state.query.is_empty()
+        && rect_contains(clear_button_rect(state.metrics, state.dpi), point);
+    if hover_clear != state.hover_clear {
+        state.hover_clear = hover_clear;
+        unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
+        if hover_clear {
+            unsafe {
+                let mut event = TRACKMOUSEEVENT {
+                    cbSize: u32::try_from(std::mem::size_of::<TRACKMOUSEEVENT>())
+                        .unwrap_or(u32::MAX),
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: state.hwnd,
+                    dwHoverTime: 0,
+                };
+                TrackMouseEvent(&mut event);
+            }
+        }
+    }
     if suggestion_at(state, client, point).is_some() {
         if state.state.hover_item.is_some() || state.state.hover_button.is_some() {
             state.state.hover_item = None;
             state.state.hover_button = None;
+            state.hover_clear = false;
             unsafe { InvalidateRect(state.hwnd, std::ptr::null(), 0) };
         }
         return;
     }
     let item = visible_item_at(state, client, point);
     let button = footer_button_at(state, client, point);
+    let hover_full_search =
+        !state.state.query.is_empty() && full_search_button_at(state, client, point);
+    let next_button = if hover_full_search { Some(5) } else { button };
     if item.is_some() {
         state.state.visible_order_locked = true;
     }
-    if item != state.state.hover_item || button != state.state.hover_button {
+    if item != state.state.hover_item || next_button != state.state.hover_button {
         state.state.hover_item = item;
-        state.state.hover_button = button;
+        state.state.hover_button = next_button;
         start_duplicate_hover_timer(state);
         unsafe {
             InvalidateRect(state.hwnd, std::ptr::null(), 0);
@@ -21633,6 +21924,12 @@ fn handle_click(state: &mut AppState, point: POINT) {
         bottom: 0,
     };
     unsafe { GetClientRect(state.hwnd, &mut client) };
+    if !state.state.query.is_empty()
+        && rect_contains(clear_button_rect(state.metrics, state.dpi), point)
+    {
+        clear_search_query(state);
+        return;
+    }
     if let Some(index) = suggestion_at(state, client, point) {
         state.suggestion_index = index;
         adopt_query_suggestion(state, index);
@@ -21661,6 +21958,10 @@ fn handle_click(state: &mut AppState, point: POINT) {
     }
     if let Some(index) = footer_button_at(state, client, point) {
         open_aux(state, aux_kind(index));
+        return;
+    }
+    if !state.state.query.is_empty() && full_search_button_at(state, client, point) {
+        unsafe { show_full_search(state) };
         return;
     }
     if let Some(index) = tab_at(state, client, point) {
@@ -22161,6 +22462,9 @@ fn hide_launcher(state: &mut AppState) -> i32 {
     }
     state.height_animation = None;
     hide_active_aux(state);
+    if !state.action_panel.is_null() {
+        unsafe { ShowWindow(state.action_panel, SW_HIDE) };
+    }
     if !state.quicklook.is_null() {
         unsafe { ShowWindow(state.quicklook, SW_HIDE) };
     }
@@ -22282,10 +22586,16 @@ fn desired_height(state: &AppState) -> i32 {
     let suggestion_band = suggestions_band_height(state, state.dpi);
     let chip_band = filter_chip_band_height(&state.state.query, state.dpi) + suggestion_band;
     if state.state.hits.is_empty() {
-        if state.state.query.is_empty() && state.state.status.is_empty() {
+        if state.state.query.is_empty() && state.state.filter == FilterKind::All {
             return metrics.box_height + metrics.edge * 2;
         }
-        return metrics.box_height + metrics.edge * 2 + chip_band.max(metrics.status_height);
+        if state.state.status.is_empty() {
+            return tabs_rect(metrics, state.dpi, chip_band).bottom
+                + metrics.footer_height
+                + metrics.edge;
+        }
+        let status_top = tabs_rect(metrics, state.dpi, chip_band).bottom + scaled(4, state.dpi);
+        return status_top + metrics.status_height + metrics.footer_height + metrics.edge;
     }
     let tabs_bottom = tabs_rect(metrics, state.dpi, chip_band).bottom;
     let rows = state
@@ -22440,6 +22750,9 @@ unsafe fn draw_quick_search(hdc: HDC, state: &mut AppState, client: RECT) {
         )
     };
     unsafe { draw_magnifier(hdc, state, field) };
+    if !state.state.query.is_empty() {
+        unsafe { draw_clear_button(hdc, state, clear_button_rect(metrics, state.dpi)) };
+    }
     if state.state.query.is_empty() {
         let mut text_rect = field;
         text_rect.left = metrics.edit_left;
@@ -22524,13 +22837,48 @@ unsafe fn draw_quick_search(hdc: HDC, state: &mut AppState, client: RECT) {
             draw_text_centered(hdc, "×", close_rect, state.palette.muted, state.fonts.small)
         };
     }
+    let tabs = if state.state.query.is_empty() && state.state.filter == FilterKind::All {
+        None
+    } else {
+        let tabs = tab_rects(metrics, state.dpi, chip_band);
+        for (index, kind) in FilterKind::ALL.iter().enumerate() {
+            let selected = state.state.filter == *kind;
+            if selected {
+                unsafe {
+                    fill_round_rect(
+                        hdc,
+                        tabs[index],
+                        state.palette.tab_active,
+                        scaled(8, state.dpi),
+                    )
+                };
+            }
+            unsafe {
+                draw_text_centered(
+                    hdc,
+                    kind.label(),
+                    tabs[index],
+                    if selected {
+                        state.palette.text
+                    } else {
+                        state.palette.muted
+                    },
+                    state.fonts.body,
+                )
+            };
+        }
+        Some(tabs)
+    };
     if state.state.hits.is_empty() {
         if !state.state.status.is_empty() {
+            let status_top = tabs
+                .map(|tab_bands| tab_bands[0].bottom + scaled(4, state.dpi))
+                .unwrap_or_else(|| field.bottom + chip_band + scaled(4, state.dpi));
             let status_rect = RECT {
                 left: metrics.edit_left,
-                top: field.bottom + chip_band + scaled(4, state.dpi),
+                top: status_top,
                 right: field.right,
-                bottom: field.bottom + chip_band + metrics.status_height,
+                bottom: status_top + metrics.status_height,
             };
             unsafe {
                 draw_text(
@@ -22542,35 +22890,8 @@ unsafe fn draw_quick_search(hdc: HDC, state: &mut AppState, client: RECT) {
                 )
             };
         }
+        unsafe { draw_quick_search_footer(hdc, state, client) };
         return;
-    }
-    let chip_band = filter_chip_band_height(&state.state.query, state.dpi);
-    let tabs = tab_rects(metrics, state.dpi, chip_band);
-    for (index, kind) in FilterKind::ALL.iter().enumerate() {
-        let selected = state.state.filter == *kind;
-        if selected {
-            unsafe {
-                fill_round_rect(
-                    hdc,
-                    tabs[index],
-                    state.palette.tab_active,
-                    scaled(8, state.dpi),
-                )
-            };
-        }
-        unsafe {
-            draw_text_centered(
-                hdc,
-                kind.label(),
-                tabs[index],
-                if selected {
-                    state.palette.text
-                } else {
-                    state.palette.muted
-                },
-                state.fonts.body,
-            )
-        };
     }
     for index in 0..MAX_VISIBLE_ROWS {
         let absolute = state.state.scroll + index;
@@ -22579,6 +22900,11 @@ unsafe fn draw_quick_search(hdc: HDC, state: &mut AppState, client: RECT) {
         }
         unsafe { draw_result_row(hdc, state, absolute, row_rect(state, client, index)) };
     }
+    unsafe { draw_quick_search_footer(hdc, state, client) };
+}
+
+unsafe fn draw_quick_search_footer(hdc: HDC, state: &mut AppState, client: RECT) {
+    let metrics = current_metrics(state);
     let footer = footer_rect(metrics, client.bottom);
     let separator = RECT {
         left: 0,
@@ -22592,11 +22918,12 @@ unsafe fn draw_quick_search(hdc: HDC, state: &mut AppState, client: RECT) {
         DeleteObject(separator_brush)
     };
     let buttons = aux_button_rects(state, client);
+    let full_search_button = full_search_button_rect(state, client);
     if !state.state.status.is_empty() {
         let status_rect = RECT {
             left: metrics.edge,
             top: footer.top,
-            right: buttons[0].left - scaled(4, state.dpi),
+            right: full_search_button.left - scaled(4, state.dpi),
             bottom: footer.bottom,
         };
         unsafe {
@@ -22608,7 +22935,47 @@ unsafe fn draw_quick_search(hdc: HDC, state: &mut AppState, client: RECT) {
                 state.fonts.small,
             )
         };
+    } else {
+        let hint_rect = RECT {
+            left: metrics.edge,
+            top: footer.top,
+            right: full_search_button.left - scaled(4, state.dpi),
+            bottom: footer.bottom,
+        };
+        unsafe {
+            draw_text(
+                hdc,
+                quick_search_footer_hint(),
+                hint_rect,
+                state.palette.muted,
+                state.fonts.small,
+            )
+        };
     }
+    let full_search_hover = state.state.hover_button == Some(5) && !state.state.query.is_empty();
+    if full_search_hover {
+        unsafe {
+            fill_round_rect(
+                hdc,
+                full_search_button,
+                state.palette.soft_fill,
+                scaled(8, state.dpi),
+            )
+        };
+    }
+    unsafe {
+        draw_text_centered(
+            hdc,
+            "Full Search",
+            full_search_button,
+            if full_search_hover {
+                state.palette.accent
+            } else {
+                state.palette.muted
+            },
+            state.fonts.small,
+        )
+    };
     for (index, rect) in buttons.iter().enumerate() {
         let active = state.active_aux == Some(aux_kind(index));
         let hovered = state.state.hover_button == Some(index);
@@ -22969,6 +23336,51 @@ unsafe fn draw_magnifier(hdc: HDC, state: &AppState, field: RECT) {
     };
     unsafe {
         SelectObject(hdc, old_brush);
+        SelectObject(hdc, old_pen);
+        DeleteObject(pen)
+    };
+}
+
+unsafe fn draw_clear_button(hdc: HDC, state: &AppState, rect: RECT) {
+    let center_x = rect.left + (rect.right - rect.left) / 2;
+    let center_y = rect.top + (rect.bottom - rect.top) / 2;
+    let radius = scaled(13, state.dpi);
+    let mark = scaled(8, state.dpi);
+    let color = if state.hover_clear {
+        state.palette.text
+    } else {
+        state.palette.muted
+    };
+    if state.hover_clear {
+        let brush = unsafe { CreateSolidBrush(state.palette.soft_fill) };
+        let old_brush = unsafe { SelectObject(hdc, brush) };
+        let clear_pen = unsafe { CreatePen(PS_NULL, 0, 0) };
+        let old_pen = unsafe { SelectObject(hdc, clear_pen) };
+        unsafe {
+            Ellipse(
+                hdc,
+                center_x - radius,
+                center_y - radius,
+                center_x + radius,
+                center_y + radius,
+            )
+        };
+        unsafe {
+            SelectObject(hdc, old_brush);
+            SelectObject(hdc, old_pen);
+            DeleteObject(brush);
+            DeleteObject(clear_pen)
+        };
+    }
+    let pen = unsafe { CreatePen(PS_SOLID, scaled(2, state.dpi).max(1), color) };
+    let old_pen = unsafe { SelectObject(hdc, pen) };
+    unsafe {
+        MoveToEx(hdc, center_x - mark, center_y - mark, std::ptr::null_mut());
+        LineTo(hdc, center_x + mark, center_y + mark);
+        MoveToEx(hdc, center_x - mark, center_y + mark, std::ptr::null_mut());
+        LineTo(hdc, center_x + mark, center_y - mark);
+    };
+    unsafe {
         SelectObject(hdc, old_pen);
         DeleteObject(pen)
     };
@@ -24611,6 +25023,10 @@ fn shell_worker(receiver: Receiver<WorkerJob>, target: UiTarget) {
             WorkerJob::FullSearchShell(action, path) => {
                 let result = run_shell_action(&action, &path);
                 post_full_search_shell(target, action, PathBuf::new(), result);
+            }
+            WorkerJob::QuickSearchShell(action, path) => {
+                let result = run_shell_action(&action, &path);
+                post_event(target, UiEvent::QuickSearchShell(action, path, result));
             }
             WorkerJob::FullSearchShellBatch(action, paths) => {
                 let outcome =
@@ -27080,6 +27496,7 @@ root_id = 8
                 settings: std::ptr::null_mut(),
                 welcome: std::ptr::null_mut(),
                 full_search: std::ptr::null_mut(),
+                action_panel: std::ptr::null_mut(),
                 welcome_shown: false,
                 onboarding_completed: true,
                 active_aux: None,
@@ -27104,6 +27521,8 @@ root_id = 8
                 source_root_ids: Vec::new(),
                 source_roots: Vec::new(),
                 index_paused: false,
+                backend_connected: false,
+                hover_clear: false,
                 search_options: SearchOptions::default(),
                 hotkey: HotkeySpec {
                     vk: 49,
@@ -27144,7 +27563,103 @@ root_id = 8
                 query_suggestions: Vec::new(),
                 suggestion_index: 0,
             };
+            assert_eq!(
+                metrics.edit_top,
+                metrics.edge + (metrics.box_height - metrics.edit_height) / 2
+            );
+            let clear = clear_button_rect(metrics, dpi);
+            let clear_point = POINT {
+                x: clear.left + (clear.right - clear.left) / 2,
+                y: clear.top + (clear.bottom - clear.top) / 2,
+            };
+            assert!(clear.left >= metrics.edit_right);
+            assert!(rect_contains(clear, clear_point));
+            assert!(!rect_contains(
+                clear,
+                POINT {
+                    x: clear.left - 1,
+                    y: clear_point.y
+                }
+            ));
+            state.state.query = "layout".to_owned();
+            let no_hits_height = desired_height(&state);
+            let typed_client = RECT {
+                left: 0,
+                top: 0,
+                right: metrics.window_width,
+                bottom: no_hits_height,
+            };
+            for (index, rect) in aux_button_rects(&state, typed_client).iter().enumerate() {
+                let point = center_of_rect(*rect);
+                assert_eq!(footer_button_at(&state, typed_client, point), Some(index));
+            }
+            let full_search = full_search_button_rect(&state, typed_client);
+            let full_search_point = center_of_rect(full_search);
+            assert!(
+                full_search.right <= full_search.left
+                    || full_search_button_at(&state, typed_client, full_search_point)
+            );
+            assert!(!full_search_button_at(
+                &state,
+                typed_client,
+                POINT {
+                    x: full_search.left - 1,
+                    y: full_search_point.y,
+                }
+            ));
+            assert!(!quick_search_footer_hint().is_empty());
             state.state.hits.push(search_test_hit(1, "layout"));
+            state.state.generation = 1;
+            state.state.hits.push(search_test_hit(1, "layout"));
+            clear_search_query(&mut state);
+            assert!(state.state.query.is_empty());
+            assert!(state.state.hits.is_empty());
+            assert_eq!(state.state.generation, 2);
+            state.state.query = "layout".to_owned();
+            let typed_height = desired_height(&state);
+            assert!(typed_height > metrics.box_height + metrics.edge * 2);
+            state.query_suggestions.push(QuerySuggestion {
+                label: "layout suggestion".to_owned(),
+                replacement: "layout".to_owned(),
+                kind: QuerySuggestionKind::History,
+            });
+            let suggested_client = RECT {
+                left: 0,
+                top: 0,
+                right: metrics.window_width,
+                bottom: typed_height,
+            };
+            for (index, tab) in tab_rects(metrics, dpi, suggestions_band_height(&state, dpi))
+                .iter()
+                .enumerate()
+            {
+                let point = POINT {
+                    x: tab.left + (tab.right - tab.left) / 2,
+                    y: tab.top + (tab.bottom - tab.top) / 2,
+                };
+                assert_eq!(tab_at(&state, suggested_client, point), Some(index));
+            }
+            state.query_suggestions.clear();
+            state.state.query.clear();
+            state.state.hits.push(search_test_hit(1, "layout"));
+
+            state.state.filter = FilterKind::Documents;
+            let filtered_empty_height = desired_height(&state);
+            let filtered_client = RECT {
+                left: 0,
+                top: 0,
+                right: metrics.window_width,
+                bottom: filtered_empty_height,
+            };
+            assert!(filtered_empty_height > metrics.box_height + metrics.edge * 2);
+            for (index, tab) in tab_rects(metrics, dpi, 0).iter().enumerate() {
+                let point = POINT {
+                    x: tab.left + (tab.right - tab.left) / 2,
+                    y: tab.top + (tab.bottom - tab.top) / 2,
+                };
+                assert_eq!(tab_at(&state, filtered_client, point), Some(index));
+            }
+            state.state.filter = FilterKind::All;
 
             let client = RECT {
                 left: 0,
@@ -27351,14 +27866,17 @@ root_id = 8
 
     #[test]
     fn tray_menu_has_no_independent_full_search_entry() {
-        let items = tray_menu_items(false, UiLanguage::English);
+        let items = tray_menu_items(false, true, UiLanguage::English);
         let action = |index: usize| match &items[index] {
             TrayMenuItem::Action(id, label) => Some((*id, label.as_str())),
+            TrayMenuItem::Status(label) => Some((0_usize, label.as_str())),
             TrayMenuItem::Separator => None,
         };
         assert_eq!(
             items,
             [
+                TrayMenuItem::Status("● 后台已连接".to_owned()),
+                TrayMenuItem::Separator,
                 TrayMenuItem::Action(TRAY_SEARCH, "Search".to_owned()),
                 TrayMenuItem::Action(TRAY_SETTINGS, "Settings".to_owned()),
                 TrayMenuItem::Separator,
@@ -27367,19 +27885,40 @@ root_id = 8
                 TrayMenuItem::Action(TRAY_QUIT, "Quit OmniRepere GUI".to_owned()),
             ]
         );
-        assert_eq!(action(2), None);
+        assert_eq!(action(4), None);
 
-        let paused_items = tray_menu_items(true, UiLanguage::SimplifiedChinese);
+        let paused_items = tray_menu_items(true, false, UiLanguage::SimplifiedChinese);
         let labels: Vec<_> = paused_items
             .iter()
             .filter_map(|item| match item {
                 TrayMenuItem::Action(_, label) => Some(label.as_str()),
+                TrayMenuItem::Status(label) => Some(label.as_str()),
                 TrayMenuItem::Separator => None,
             })
             .collect();
-        assert_eq!(labels, ["搜索", "设置", "恢复", "退出 OmniRepere GUI"]);
-        assert!(matches!(paused_items[2], TrayMenuItem::Separator));
-        assert!(matches!(paused_items[4], TrayMenuItem::Separator));
+        assert_eq!(
+            labels,
+            [
+                "○ 后台未连接",
+                "搜索",
+                "设置",
+                "恢复",
+                "退出 OmniRepere GUI"
+            ]
+        );
+        assert!(matches!(paused_items[1], TrayMenuItem::Separator));
+        assert!(matches!(paused_items[6], TrayMenuItem::Separator));
+    }
+
+    #[test]
+    fn tab_cycles_search_filter_forward_and_reverse_with_wrap() {
+        assert_eq!(next_filter_index(0, false), 1);
+        assert_eq!(next_filter_index(FilterKind::ALL.len() - 1, false), 0);
+        assert_eq!(next_filter_index(0, true), FilterKind::ALL.len() - 1);
+        assert_eq!(
+            next_filter_index(FilterKind::ALL.len() - 1, true),
+            FilterKind::ALL.len() - 2
+        );
     }
 
     #[test]
@@ -29123,6 +29662,28 @@ root_id = 8
         let all_actions = available_action_panel_actions(Some(&hit), Some(&evidence), Some(2));
         assert_eq!(all_actions.len(), 21);
         assert!(all_actions.len() < ACTION_PANEL_MAX_ACTIONS);
+    }
+
+    #[test]
+    fn quick_action_panel_excludes_full_search_only_actions() {
+        let hit = search_test_hit(2, "alpha.txt");
+        let evidence = MatchEvidence {
+            snippet: "alpha".to_owned(),
+            ..MatchEvidence::default()
+        };
+        let actions: Vec<_> = available_action_panel_actions(Some(&hit), Some(&evidence), Some(2))
+            .into_iter()
+            .filter(|action| action_panel_quick_allowed(*action))
+            .collect();
+        assert!(!actions.contains(&ActionPanelAction::Favorite));
+        assert!(!actions.contains(&ActionPanelAction::AddToCollection));
+        assert!(!actions.contains(&ActionPanelAction::AddTag));
+        assert!(!actions.contains(&ActionPanelAction::FindSimilar));
+        assert!(!actions.contains(&ActionPanelAction::TimeNeighbors));
+        assert!(!actions.contains(&ActionPanelAction::Inspector));
+        for action in actions {
+            assert!(action_panel_quick_allowed(action));
+        }
     }
 
     #[test]

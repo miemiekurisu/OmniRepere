@@ -8,6 +8,8 @@
 **主要实现语言：Rust**  
 **主要开发环境：Linux 无桌面开发环境（Backend Engine / daemon / CLI / Benchmark）+ Windows 桌面环境（GUI / 系统集成）；正式产品在 Windows / macOS / Linux 均提供 GUI**
 
+> **2026-10-12 ADR-GUI-001 修正：** Windows 前端已由 `documents/ADR-GUI-001-Windows-Native-Frontend.md` 冻结为 WinUI 3 / Windows App SDK。本文中保留的 `egui/eframe` 段落是历史候选与测试思路，不再是 Windows 生产 GUI 基线；Rust UI crate 与 Windows GDI/自绘实验均已废弃。macOS/Linux 前端待独立 ADR。
+
 ---
 
 ## 0. 文档定位
@@ -389,9 +391,9 @@ Lexical 与 Vector 在 QueryCoordinator 下并行执行，再进行 bounded Top-
 ┌──────────────────────────────────────────────────────────────────────┐
 │                           Frontend Clients                           │
 │                                                                      │
-│   ps-gui                  ps-cli                 browser bridge      │
-│   Win/macOS/Linux         all platforms          short-lived         │
-│   lightweight Rust GUI    terminal/API           native messaging    │
+│   Desktop GUI             ps-cli                 browser bridge      │
+│   per-platform native     all platforms          short-lived         │
+│   C++/WinRT / WinUI       terminal/API           native messaging    │
 └──────────────┬─────────────────┬────────────────────┬────────────────┘
                │                 │                    │
                └─────────────────┴────────────────────┘
@@ -481,7 +483,7 @@ macOS
 Linux
 ```
 
-均提供同一个 `ps-gui`。
+均提供桌面 GUI；Windows 使用 WinUI 3，macOS/Linux 后续由独立 ADR 决定。
 
 GUI 与 Backend 只通过协议耦合。
 
@@ -587,7 +589,7 @@ TUI
 ```text
 personal-indexd   生产常驻：扫描/变化感知/索引/后台维护/EngineState
 personal-queryd   生产常驻：搜索/读取/镜像 SearchBackend/QueryGovernor
-ps-gui / ps-cli   按需启动：搜索/CLI/管理
+Desktop GUI / ps-cli   按需启动：搜索/CLI/管理
 legacy ps-daemon  = compatibility/deprecation only（B5 launcher 收口已完成，
                    仅监督 split 进程；无业务执行路径）
 ```
@@ -629,7 +631,7 @@ helper 的统一命名与职责边界（NTFS MFT 枚举、USN Journal、卷元�
 
 ### Linux Desktop / 正式产品
 
-Linux 是正式桌面平台，与 Windows/macOS 同样提供 `ps-gui`。
+Linux 是正式桌面平台，与 Windows/macOS 同样提供桌面 GUI。
 
 daemon 优先由：
 
@@ -648,7 +650,7 @@ XDG autostart / manual daemon
 GUI：
 
 ```text
-ps-gui
+Linux native GUI (ADR pending)
 → Wayland/X11
 → local IPC
 → personal-queryd
@@ -676,7 +678,7 @@ ps benchmark ...
 
 它与 Linux Desktop 使用完全相同的 Backend Engine、数据库和协议。
 
-## 5.2 `ps-gui`
+## 5.2 Desktop GUI
 
 按需启动。
 
@@ -748,7 +750,7 @@ personal-search/
 ├── apps/
 │   ├── ps-daemon/
 │   ├── ps-cli/
-│   ├── ps-gui/
+│   ├── native UI clients (per-platform; WinUI 3 for Windows)
 │   ├── ps-native-bridge/
 │   └── ps-fs-helper/         # Windows optional
 │
@@ -772,44 +774,25 @@ wayland-portal
 deep-index
 ```
 
-Backend-only build 必须能够完全排除 GUI、windowing、font、Wayland/X11/Win32 desktop UI 依赖；Linux Desktop release 则正常编译同一 `ps-gui`。
+Backend-only build 必须能够完全排除 GUI、windowing、font、Wayland/X11/Win32 desktop UI 依赖；平台 GUI 客户端不属于 Backend crate graph。
 
 ---
 
-# 7. GUI 唯一基线
+# 7. GUI 基线
 
-## 7.1 选择
+## 7.1 Windows
 
-**egui + eframe + glow**
+**WinUI 3 / Windows App SDK**，实现语言为 C++/WinRT；`.NET` 排除在前端候选之外。选型依据、边界、废弃范围与验收 gate 见 `ADR-GUI-001-Windows-Native-Frontend.md`。
 
-许可：
+全局热键走 Win32 `RegisterHotKey` / `WM_HOTKEY`；托盘走 Shell notification area interop。Windows 前端不得实现业务搜索逻辑。
 
-```text
-MIT OR Apache-2.0
-```
+## 7.2 macOS / Linux
 
-参考：[S08][S09]。
+尚未选型。不用 WinUI 作为跨平台方案；后续平台分别通过 ADR 决定。
 
-## 7.2 构建要求
+## 7.3 共同要求
 
-默认关闭：
-
-```text
-wgpu
-default_fonts
-unused web features
-inspection
-```
-
-开启：
-
-```text
-glow
-x11      # Linux X11 package
-wayland  # Linux Wayland package
-```
-
-`eframe` 官方文档明确支持 `glow` renderer，并指出相较默认 wgpu 可以明显降低 binary size；本项目最终仍以自己的启动/RSS Benchmark 决定 release feature 集合。[S09]
+GUI 与 Rust daemon 进程分离；前端只消费 IPC。搜索框、结果列表、过滤器、Preview、Settings、托盘、热键、IME、DPI 和无障碍必须满足 `documents/audit/documents/OmniRepere_GUI_唯一权威设计文档_v1.4.md` 与对应平台 ADR。静止 GUI 禁止固定帧率 repaint。
 
 ## 7.3 字体
 
@@ -3819,9 +3802,7 @@ update rank/score
 
 ## 38D.3 Virtual list
 
-egui 当前 `ScrollArea::show_rows` 支持只渲染可见 rows。
-
-搜索结果列表必须使用 virtual rows。
+搜索结果列表必须使用框架原生的 virtualized rows 或平台等价能力。
 
 即使：
 
@@ -3835,14 +3816,7 @@ egui 当前 `ScrollArea::show_rows` 支持只渲染可见 rows。
 
 ## 38D.4 Event-driven repaint
 
-egui支持：
-
-```text
-request_repaint
-request_repaint_after
-```
-
-并可从 UI 外线程唤醒 eframe event loop。
+平台框架必须支持事件驱动 UI 更新：外部 IPC 线程可安全唤醒 UI 线程，或通过 bounded queue + dispatcher 将搜索批次投递到 UI。
 
 正式 GUI：
 
@@ -5431,37 +5405,15 @@ benchmark
 
 ## Batch 1G — Cross-platform GUI
 
-GUI：
+GUI 按 ADR 分平台选型：
 
 ```text
-Windows
-Linux
-macOS
+Windows: WinUI 3 / Windows App SDK
+Linux:   ADR pending
+macOS:   ADR pending
 ```
 
-首选：
-
-```text
-egui/eframe
-```
-
-原因：
-
-- Rust 原生主栈；
-- 当前持续维护；
-- Win/macOS/Linux；
-- 可事件驱动 repaint；
-- `show_rows` 可虚拟化大结果列表；
-- MIT/Apache-2.0，与GPLv3兼容。
-
-Slint 进入 GUI challenger：
-
-```text
-GPLv3 compatible
-retained/declarative
-```
-
-但其 software renderer 当前文档对 western text 有限制，中文桌面产品需要其它 renderer；正式替换必须通过 GUI benchmark。
+不再要求共享同一 Rust UI crate；三平台共享同一 IPC 协议、结果模型、Action 模型和设置语义。
 
 ### GUI Gate
 
@@ -6802,14 +6754,14 @@ Windows 是 GUI / integration 主要环境。
          long path（>260 / UNC / verbatim）与 portable scanner（FindFirstFileExW）
          双进程 generation publication（IndexGenerationPublished）
 
-进行中/后置：egui launcher + RegisterHotKey、Shell open/reveal（SHOpenFolderAndSelectItems）、
+进行中/后置：Windows WinUI 3 launcher + RegisterHotKey、Shell open/reveal（SHOpenFolderAndSelectItems）、
               file icon/thumbnail（IShellItemImageFactory）、Task Scheduler/logon autostart
 ```
 
 原优先列表（保留为 roadmap）：
 
 ```text
-egui launcher
+Windows WinUI 3 launcher
 RegisterHotKey
 Named Pipe
 NTFS FileId
@@ -6842,13 +6794,15 @@ ps-bench
 Backend crate graph 不得依赖：
 
 ```text
-egui
-eframe
 winit
 X11
 Wayland GUI
 desktop fonts
 windowing APIs
+WinUI
+Windows App SDK
+WPF
+WinForms
 ```
 
 核心验证：
@@ -6868,11 +6822,7 @@ IPC protocol
 
 ### Linux Desktop 正式产品
 
-正式 release 额外提供：
-
-```text
-ps-gui
-```
+正式 release 的 GUI 客户端由独立 ADR 决定。Linux 后端/系统集成仍支持：
 
 并支持：
 
@@ -6886,7 +6836,7 @@ system fonts
 desktop autostart
 ```
 
-Linux GUI 与 Windows/macOS GUI 共享同一前端 crate 和 Backend protocol。
+Linux GUI 与 Windows/macOS GUI 共享同一 Backend protocol。
 
 ---
 
@@ -6898,7 +6848,7 @@ Linux GUI 与 Windows/macOS GUI 共享同一前端 crate 和 Backend protocol。
 FSEvents
 APFS identity
 LaunchAgent
-egui
+native frontend ADR
 global hotkey
 Finder reveal/open
 system font
@@ -7014,7 +6964,7 @@ ANN
 | Backend Core | `ps-engine`, completely GUI-independent |
 | Daemon | thin persistent per-user `personal-searchd` |
 | Frontend | separate client via local IPC |
-| Desktop GUI | egui/eframe primary candidate; Win/macOS/Linux |
+| Desktop GUI | Windows: WinUI 3 / Windows App SDK; Linux/macOS: ADR pending |
 | Backend-only development | fully supported on Linux without display server |
 | Business persistence | **SQLite/rusqlite only for notes/bookmarks/collections/schedule/settings/business data** |
 | Engine State API | `EngineStateStore` |
@@ -7136,7 +7086,7 @@ ADR-STATE-001     EngineState implementation
 ADR-SEARCH-001    production lexical SearchBackend
 ADR-QUERY-001     query parallelism / SearchThreadBudget
 ADR-IPC-WIRE-001  IPC wire format（endian / payload codec / golden wire vectors）
-ADR-GUI-001       final GUI runtime profile/toolkit
+ADR-GUI-001       Windows native GUI runtime profile/toolkit
 ADR-VECTOR-001    production VectorIndex
 ADR-RUNTIME-001   generic model runtime
 ```
@@ -7505,11 +7455,20 @@ https://btrfs.readthedocs.io/en/stable/Reflink.html
 
 ### GUI / IPC
 
-**[S08] egui license/repository**  
-https://github.com/emilk/egui
+**[S08] WinUI 3 — Microsoft Learn**
+https://learn.microsoft.com/en-us/windows/apps/winui/winui3/
 
-**[S09] eframe feature flags**  
-https://docs.rs/eframe/latest/eframe/
+**[S09] Windows App SDK — Microsoft Learn**
+https://learn.microsoft.com/en-us/windows/apps/windows-app-sdk/
+
+**[S09A] Windows App SDK deployment guide for self-contained apps**
+https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/self-contained-deploy/deploy-self-contained-apps
+
+**[S09B] Distribute an unpackaged WinUI 3 app**
+https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/unpackage-winui-app
+
+**[S09C] RegisterHotKey function — Microsoft Learn**
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-registerhotkey
 
 **[S10] XDG GlobalShortcuts Portal**  
 https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.GlobalShortcuts.html
@@ -7730,14 +7689,14 @@ https://man7.org/linux/man-pages/man7/inotify.7.html
 
 ### GUI
 
-**[S85] egui — ScrollArea::show_rows virtualized rows**  
-https://docs.rs/egui/latest/egui/containers/scroll_area/struct.ScrollArea.html
+**[S85] Windows app design — Microsoft Learn**
+https://learn.microsoft.com/en-us/windows/apps/design/
 
-**[S86] egui — request_repaint / event wake-up**  
-https://docs.rs/egui/latest/egui/struct.Ui.html
+**[S86] Windows app silhouettes — Microsoft Learn**
+https://learn.microsoft.com/en-us/windows/apps/design/layout/page-layout
 
-**[S87] eframe**  
-https://docs.rs/eframe/latest/eframe/
+**[S87] Segoe Fluent Icons font — Microsoft Learn**
+https://learn.microsoft.com/en-us/windows/apps/design/style/segoe-fluent-icons-font
 
 ### 证据解释
 
