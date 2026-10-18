@@ -4,3 +4,10 @@
 # runs with core.autocrlf=true, which does convert on checkout). Pin the
 # fixtures to no EOL translation; every other path keeps the repo default.
 crates/ps-ipc/tests/fixtures/wire/*.txt -text
+
+# Frozen GUI design references. SHA256SUMS.txt hashes these files byte for byte,
+# so a checkout-time newline conversion breaks the integrity check on a fresh
+# clone the same way it would break the wire golden fixtures above.
+documents/GUI指南/*.md -text
+documents/GUI指南/*.txt -text
+documents/GUI指南/*.jpg -text

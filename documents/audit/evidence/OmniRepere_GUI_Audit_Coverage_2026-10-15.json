@@ -1,0 +1,463 @@
+{
+  "source_archive": "OmniRepere-GUI-audit-source-20261015.zip",
+  "source_archive_sha256": "84805a3076a7263e314081b328803d1fd692ced7b9d69a63dca3b44d8937d434",
+  "source_code_interface_xaml_files": 57,
+  "source_code_interface_xaml_lines": 34353,
+  "all_zip_entry_count": 72,
+  "all_extracted_text_lines": 38294,
+  "static_check_names": [
+    "CATCH_ALL",
+    "RAW_THIS_ASYNC",
+    "ASYNC_IO",
+    "UI_THREAD_BLOCK",
+    "QUEUE_ACCESS",
+    "PROCESS_LAUNCH",
+    "FILE_MUTATION",
+    "WIRE_LENGTH",
+    "UI_WINDOW",
+    "BINARY_PACKAGING"
+  ],
+  "static_matches": {
+    "UI_WINDOW": 191,
+    "WIRE_LENGTH": 151,
+    "CATCH_ALL": 21,
+    "QUEUE_ACCESS": 56,
+    "UI_THREAD_BLOCK": 9,
+    "RAW_THIS_ASYNC": 34,
+    "PROCESS_LAUNCH": 15,
+    "ASYNC_IO": 8,
+    "FILE_MUTATION": 8
+  },
+  "xml_parse": {
+    "App.xaml": "PASS",
+    "FullSearchWindow.xaml": "PASS",
+    "MainWindow.xaml": "PASS",
+    "Package.appxmanifest": "PASS",
+    "SettingsWindow.xaml": "PASS",
+    "app.manifest": "PASS",
+    "ps-gui-native.vcxproj": "PASS"
+  },
+  "signature_assertions": {
+    "P0_shell_perform_missing": true,
+    "P0_full_queue_front_unsafe": true,
+    "P0_pipe_cancel_without_drain": true,
+    "P1_settings_single_pending_slot": true,
+    "DOC_full_independent_window": true,
+    "CONFIG_unpackaged": true
+  },
+  "document_v13_sha256": "e492774c39b6f08ee55c8af955e8867e347f0a1084a6e7f714e937543272d4ed",
+  "files": [
+    {
+      "path": "apps/ps-gui-native/App.cpp",
+      "lines": 70,
+      "sha256": "6ae61716467cf1d8da8beac7bfaf5dc0af1f5a26bea65fb0a6185c59398634c7",
+      "rule_matches": {
+        "UI_WINDOW": 1
+      }
+    },
+    {
+      "path": "apps/ps-gui-native/App.h",
+      "lines": 13,
+      "sha256": "e4bcc3735fe0a28c99c0556cd9b7d8515592b5394766049a3ae08835ac5534a7",
+      "rule_matches": {}
+    },
+    {
+      "path": "apps/ps-gui-native/App.xaml",
+      "lines": 13,
+      "sha256": "963312c361e7f465dcc1982857a1de11b3292ebd9a4f205931a1387a1e64078b",
+      "rule_matches": {}
+    },
+    {
+      "path": "apps/ps-gui-native/FullSearchWindow.cpp",
+      "lines": 7242,
+      "sha256": "128345e333c6c68b7729f73832317bf05f439014e4c8f031c82aa02ad2e46f8d",
+      "rule_matches": {
+        "UI_WINDOW": 165,
+        "WIRE_LENGTH": 4,
+        "CATCH_ALL": 11,
+        "QUEUE_ACCESS": 18,
+        "UI_THREAD_BLOCK": 2,
+        "RAW_THIS_ASYNC": 6
+      }
+    },
+    {
+      "path": "apps/ps-gui-native/FullSearchWindow.h",
+      "lines": 242,
+      "sha256": "eb323b873934bfa575c7d6e44fd129fdf7e4f94c124872c9f87dcf53097ec92b",
+      "rule_matches": {
+        "UI_WINDOW": 5
+      }
+    },
+    {
+      "path": "apps/ps-gui-native/FullSearchWindow.idl",
+      "lines": 8,
+      "sha256": "34e4edf5e5edd40c104cd70d19fc8b79d5de0e702dcbfc69e7755a0ca53b2719",
+      "rule_matches": {
+        "UI_WINDOW": 2
+      }
+    },
+    {
+      "path": "apps/ps-gui-native/FullSearchWindow.xaml",
+      "lines": 711,
+      "sha256": "6f2cd6dd453ccfaee29f538b5108a0170abd7dc90117136715446329408c6784",
+      "rule_matches": {
+        "UI_WINDOW": 1
+      }
+    },
+    {
+      "path": "apps/ps-gui-native/MainWindow.cpp",
+      "lines": 3900,
+      "sha256": "5157f430b980e454bf238c0614e76f64c59b63d8974939ab4c75a4bb5e04dc9a",
+      "rule_matches": {
+        "WIRE_LENGTH": 13,
+        "UI_THREAD_BLOCK": 3,
+        "PROCESS_LAUNCH": 11,
+        "RAW_THIS_ASYNC": 26,
+        "UI_WINDOW": 14,
+        "CATCH_ALL": 9,
+        "QUEUE_ACCESS": 3
+      }
+    },
+    {
+      "path": "apps/ps-gui-native/MainWindow.h",
+      "lines": 138,
+      "sha256": "e72d05f7615ef1fa10cbf11c03f876392545726de9cd9c9a317c15bccf5e7259",
+      "rule_matches": {}
+    },
+    {
+      "path": "apps/ps-gui-native/MainWindow.idl",
+      "lines": 8,
+      "sha256": "06d0cc607e2e606b41e3b21db2e869dbf9f136ec45e88c7bc40f4c45e594e89f",
+      "rule_matches": {}
+    },
+    {
+      "path": "apps/ps-gui-native/MainWindow.xaml",
+      "lines": 407,
+      "sha256": "1ded2984e79c0db219fb174309434ca41f6a5ca27cda81c8f88090392316c0a6",
+      "rule_matches": {}
+    },
+    {
+      "path": "apps/ps-gui-native/ResultItem.cpp",
+      "lines": 303,
+      "sha256": "58ae5f41c27d72b35a3408fa09472993c03bf818780b5377fb1895ebdc249d87",
+      "rule_matches": {}
+    },
+    {
+      "path": "apps/ps-gui-native/ResultItem.h",
+      "lines": 190,
+      "sha256": "a1163b96a186a4d939f685409e62884cdb61f9a455166498327c10f1ade94e4b",
+      "rule_matches": {}
+    },
+    {
+      "path": "apps/ps-gui-native/ResultItem.idl",
+      "lines": 66,
+      "sha256": "5d3f7b98ee299614baf92ee662198ec0ec827bdeebed24cbc66338d0783675b4",
+      "rule_matches": {}
+    },
+    {
+      "path": "apps/ps-gui-native/RootSettingsItem.cpp",
+      "lines": 3,
+      "sha256": "f710a6325987fa33399a887dfafbcc2d0051696b49e447a95da6714ba07a48f4",
+      "rule_matches": {}
+    },
+    {
+      "path": "apps/ps-gui-native/RootSettingsItem.h",
+      "lines": 44,
+      "sha256": "10ecd5d7b125b2e28ff36717ba326caff8a34776ec6c7cb609f615213fd66a23",
+      "rule_matches": {}
+    },
+    {
+      "path": "apps/ps-gui-native/RootSettingsItem.idl",
+      "lines": 13,
+      "sha256": "d07b7ddc4846a67f7de0b240fc6d2ced6f61f39a8105721e6807f8863cb09cc9",
+      "rule_matches": {}
+    },
+    {
+      "path": "apps/ps-gui-native/SettingsWindow.cpp",
+      "lines": 2039,
+      "sha256": "4346a5bd6eec3d28dc1271643dcf8ceb9c49cdd3c9163bc5228b2add3e070feb",
+      "rule_matches": {
+        "UI_WINDOW": 2,
+        "WIRE_LENGTH": 3,
+        "PROCESS_LAUNCH": 2,
+        "UI_THREAD_BLOCK": 1,
+        "RAW_THIS_ASYNC": 2,
+        "QUEUE_ACCESS": 19,
+        "CATCH_ALL": 1
+      }
+    },
+    {
+      "path": "apps/ps-gui-native/SettingsWindow.h",
+      "lines": 84,
+      "sha256": "198fde0875d6ce08110729e2566e8a9cc74a3a7a096ea2e47fc9e3c9a5517681",
+      "rule_matches": {}
+    },
+    {
+      "path": "apps/ps-gui-native/SettingsWindow.idl",
+      "lines": 10,
+      "sha256": "6665df36121376fe33f4ab8e1c5fb3b324cea6dbc56da661295ee026e2156bcf",
+      "rule_matches": {}
+    },
+    {
+      "path": "apps/ps-gui-native/SettingsWindow.xaml",
+      "lines": 304,
+      "sha256": "33d113aea55fb2b47c2877585c20589f2769ae44ee34d0ebe7e0c2f908822be1",
+      "rule_matches": {}
+    },
+    {
+      "path": "apps/ps-gui-native/XamlMetaDataProvider.cpp",
+      "lines": 4,
+      "sha256": "4aaf0c1230882b92c0ec5c734843d45a3f5e3cd56e070fd79ed2bfed52f16e51",
+      "rule_matches": {}
+    },
+    {
+      "path": "apps/ps-gui-native/XamlMetaDataProvider.idl",
+      "lines": 9,
+      "sha256": "cf692f141a3f1c985ad6a92fc7d2dc0845c7f6467593d12a60168cba13783e6f",
+      "rule_matches": {}
+    },
+    {
+      "path": "apps/ps-gui-native/insights/Actions.cpp",
+      "lines": 514,
+      "sha256": "af881b409cddbc1ea8a62214c88b9afe584d349f21c3c4d3ea2461e74c3a051e",
+      "rule_matches": {}
+    },
+    {
+      "path": "apps/ps-gui-native/insights/Actions.h",
+      "lines": 213,
+      "sha256": "a818df07bb7f37252d256c220249c0bd59e949f1d5ad87b8959065a911714907",
+      "rule_matches": {}
+    },
+    {
+      "path": "apps/ps-gui-native/insights/Appearance.cpp",
+      "lines": 202,
+      "sha256": "b6b6f984ef96c721894ca38298f2adaa2c238ef8bc65e1766abb04cd349c7b1e",
+      "rule_matches": {
+        "WIRE_LENGTH": 1
+      }
+    },
+    {
+      "path": "apps/ps-gui-native/insights/Appearance.h",
+      "lines": 89,
+      "sha256": "1f7dd47232856e8c7675bfad024e8d37750d7d3cc3f501e1b529a5046e2412dc",
+      "rule_matches": {}
+    },
+    {
+      "path": "apps/ps-gui-native/insights/FileOperations.cpp",
+      "lines": 605,
+      "sha256": "2d997d8c913fc2e643674f8329ed701617c9a9c380a4ca07083a50935262542f",
+      "rule_matches": {
+        "WIRE_LENGTH": 3
+      }
+    },
+    {
+      "path": "apps/ps-gui-native/insights/FileOperations.h",
+      "lines": 183,
+      "sha256": "ef0ec01f53a7530c9e840a113232647c15596f7f5859958d7c493d9c4abb860e",
+      "rule_matches": {}
+    },
+    {
+      "path": "apps/ps-gui-native/insights/History.cpp",
+      "lines": 965,
+      "sha256": "09f8971bbca339d87245ac03d59381fb107bd44a5373bb129037718a76684053",
+      "rule_matches": {
+        "WIRE_LENGTH": 2,
+        "QUEUE_ACCESS": 1
+      }
+    },
+    {
+      "path": "apps/ps-gui-native/insights/History.h",
+      "lines": 231,
+      "sha256": "f2112cb7719a38c25b05d97109eaab071c180454bb6691bcb33a598de0f641a0",
+      "rule_matches": {}
+    },
+    {
+      "path": "apps/ps-gui-native/insights/Hotkey.h",
+      "lines": 175,
+      "sha256": "f3ca22afa2c81d8b58938001fc0e4003b83b847c6fb25e66244ec02399f4569a",
+      "rule_matches": {
+        "WIRE_LENGTH": 1
+      }
+    },
+    {
+      "path": "apps/ps-gui-native/insights/Insights.cpp",
+      "lines": 888,
+      "sha256": "e103d80d38b892f77e83f45d42e5ef37b58e0c2c567d0b8946657c40b795ecd6",
+      "rule_matches": {
+        "QUEUE_ACCESS": 1,
+        "WIRE_LENGTH": 2
+      }
+    },
+    {
+      "path": "apps/ps-gui-native/insights/Insights.h",
+      "lines": 250,
+      "sha256": "e09e1d96d0add57d64092484147f00e88c9d5f4b57d14b9c1a64eccad70c875a",
+      "rule_matches": {}
+    },
+    {
+      "path": "apps/ps-gui-native/insights/KindGlyph.cpp",
+      "lines": 57,
+      "sha256": "226b418bbd5590f153ef17b09b8adb24adc46fe75f2d45ae35cb860be82ba921",
+      "rule_matches": {}
+    },
+    {
+      "path": "apps/ps-gui-native/insights/KindGlyph.h",
+      "lines": 19,
+      "sha256": "209b38a8cbf20701f9553913e180cb5b2ade7bc96820f52b815e8b355d030ff9",
+      "rule_matches": {}
+    },
+    {
+      "path": "apps/ps-gui-native/insights/Onboarding.cpp",
+      "lines": 2,
+      "sha256": "395b5efccfd942cf8aff9a9c9b21e6ef02bf09558c23ee452271ec684faae9de",
+      "rule_matches": {}
+    },
+    {
+      "path": "apps/ps-gui-native/insights/Onboarding.h",
+      "lines": 66,
+      "sha256": "ed13bbd20d0a84417fc16d97297a3796f7b085024ec102b636c3eddf153cfae9",
+      "rule_matches": {}
+    },
+    {
+      "path": "apps/ps-gui-native/insights/Preferences.h",
+      "lines": 129,
+      "sha256": "44de2ae27411899182e43c194eb2aa0e9c95c7b7842980636831a83c1a33524c",
+      "rule_matches": {
+        "WIRE_LENGTH": 1
+      }
+    },
+    {
+      "path": "apps/ps-gui-native/insights/TypeFilter.h",
+      "lines": 149,
+      "sha256": "4f9c0535bd82d8021de3e1ef3b63aadd3d3c752f840fddf23d2b9f353c892424",
+      "rule_matches": {
+        "WIRE_LENGTH": 2
+      }
+    },
+    {
+      "path": "apps/ps-gui-native/insights/Workspace.cpp",
+      "lines": 2176,
+      "sha256": "d1ea00aec8360c34972c865603fbe2862d44e90dc096a6891a59b492cada204a",
+      "rule_matches": {
+        "WIRE_LENGTH": 5
+      }
+    },
+    {
+      "path": "apps/ps-gui-native/insights/Workspace.h",
+      "lines": 647,
+      "sha256": "0132a723287f523aeca8d936246a8c305d536af8476b3f505b26e95a86a61c2f",
+      "rule_matches": {}
+    },
+    {
+      "path": "apps/ps-gui-native/ipc/Diagnostics.cpp",
+      "lines": 310,
+      "sha256": "94a5319d39f9313afc469d000ee11fa3985bed4189ef1628c88d47ab57a1a723",
+      "rule_matches": {
+        "QUEUE_ACCESS": 2
+      }
+    },
+    {
+      "path": "apps/ps-gui-native/ipc/Diagnostics.h",
+      "lines": 84,
+      "sha256": "845c150eb8166327c3be5418d095f8cb16478e0ca91b97546779eba9520adbbd",
+      "rule_matches": {}
+    },
+    {
+      "path": "apps/ps-gui-native/ipc/SearchCancellation.h",
+      "lines": 18,
+      "sha256": "0a1cb47aafb4c5f5037f4ef95e6b077822fa2a9c71ac1c02a819ffe640062fee",
+      "rule_matches": {}
+    },
+    {
+      "path": "apps/ps-gui-native/ipc/SearchClient.cpp",
+      "lines": 2220,
+      "sha256": "f50ea089060b4ec00775df66b0fd48f8b17dfe8336a03f2fcb6cc87cfd7e398c",
+      "rule_matches": {
+        "WIRE_LENGTH": 89,
+        "ASYNC_IO": 8,
+        "UI_THREAD_BLOCK": 2
+      }
+    },
+    {
+      "path": "apps/ps-gui-native/ipc/SearchClient.h",
+      "lines": 321,
+      "sha256": "c8911057f7acc35ba5a49ee998a6399ed25ea5735044cff0d1b0140adcbd91cd",
+      "rule_matches": {}
+    },
+    {
+      "path": "apps/ps-gui-native/ipc/WireFormat.h",
+      "lines": 230,
+      "sha256": "9a0b3786711464ef08b89b161e336f20f2d7dd48a6f044133b71ff945f5da40c",
+      "rule_matches": {
+        "WIRE_LENGTH": 3
+      }
+    },
+    {
+      "path": "apps/ps-gui-native/pch.cpp",
+      "lines": 1,
+      "sha256": "b7cb2190d8f04fa432c3b0af4288f41d8f20a178325887619ebf61d2961228e7",
+      "rule_matches": {}
+    },
+    {
+      "path": "apps/ps-gui-native/pch.h",
+      "lines": 33,
+      "sha256": "941c8f383f73d0ec2ea78fdb096baa5f7649d3171cd01bed56aab6fd4d252728",
+      "rule_matches": {
+        "UI_WINDOW": 1
+      }
+    },
+    {
+      "path": "apps/ps-gui-native/platform/ShellCapabilities.cpp",
+      "lines": 1163,
+      "sha256": "e8054b08168bab32d8c8acbac2a765eda85594690a3616d9d9a192d7e0a90de0",
+      "rule_matches": {
+        "FILE_MUTATION": 8,
+        "WIRE_LENGTH": 3,
+        "PROCESS_LAUNCH": 2,
+        "QUEUE_ACCESS": 1
+      }
+    },
+    {
+      "path": "apps/ps-gui-native/platform/ShellCapabilities.h",
+      "lines": 186,
+      "sha256": "3c6be006f25f0113a416e27b185095494f89f44f8764b2fd9fe67a5fd1cb2a35",
+      "rule_matches": {}
+    },
+    {
+      "path": "apps/ps-gui-native/resource.h",
+      "lines": 5,
+      "sha256": "ce306812c34a1a417aa7dd07fce469baef251c246c7b8a297ec3400c9f2ad54a",
+      "rule_matches": {}
+    },
+    {
+      "path": "apps/ps-gui-native/tests/LogicProbe.cpp",
+      "lines": 5869,
+      "sha256": "a6668a2fcbcaab7e2f9bd30c3b6128509eaae764206dab3d2eaf259a262a6805",
+      "rule_matches": {
+        "QUEUE_ACCESS": 11,
+        "WIRE_LENGTH": 19
+      }
+    },
+    {
+      "path": "apps/ps-gui-native/tests/LogicProbe.h",
+      "lines": 11,
+      "sha256": "2cd4d0c7552520c0d98590ee1864df174e3deff30a6bd25590a65980f429ae14",
+      "rule_matches": {}
+    },
+    {
+      "path": "apps/ps-gui-native/tests/ShellProbe.cpp",
+      "lines": 510,
+      "sha256": "5ad0da3ae654a0512b0c7b6a714f4a5612f4a834c9b59fbc2f52fe73b68a6d47",
+      "rule_matches": {
+        "UI_THREAD_BLOCK": 1
+      }
+    },
+    {
+      "path": "apps/ps-gui-native/tests/ShellProbe.h",
+      "lines": 11,
+      "sha256": "f4b6b3c8b96bacb6690bda91a3076a297055c27758e2ab1ff68f003b030969c1",
+      "rule_matches": {}
+    }
+  ],
+  "execution_note": "Linux container only: no MSVC / Windows App SDK native compile, LogicProbe or ShellProbe runtime test."
+}
