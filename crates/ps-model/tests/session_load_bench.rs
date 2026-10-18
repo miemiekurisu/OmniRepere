@@ -2,7 +2,8 @@
 //! how long each session takes to open and how much RSS it adds — the
 //! numbers that decide standby-vs-batch for the ModelPlane.
 //!
-//! Gated on `_tmp/downloads` artifacts (AGENTS §40); skips when absent.
+//! Gated per artifact on `_tmp/downloads` (AGENTS §40): a missing model skips
+//! its section instead of failing the suite, so a deleted `_tmp` stays green.
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -10,6 +11,12 @@ use std::time::Instant;
 fn downloads() -> Option<PathBuf> {
     std::fs::canonicalize(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../_tmp/downloads"))
         .ok()
+}
+
+/// True when every artifact exists: a partially populated `_tmp/downloads` then
+/// skips the affected section instead of failing the suite (AGENTS §15).
+fn all_present(paths: &[PathBuf]) -> bool {
+    paths.iter().all(|path| path.is_file())
 }
 
 fn rss_mib() -> u64 {
@@ -43,78 +50,98 @@ fn model_session_load_costs() {
     eprintln!("baseline rss: {}MiB", rss_mib());
 
     // BGE (quantized) — file-body + query embedding
-    let t = Instant::now();
-    let rss = rss_mib();
-    let bge = ps_model::BgeSmallZh::open(
-        &dl.join("bge-small-zh-v1.5/onnx_model_quantized.onnx"),
-        &dl.join("bge-small-zh-v1.5/tokenizer.json"),
-        1,
-    )
-    .expect("bge opens");
-    report("BGE-small-zh quant", t, rss);
-    drop(bge);
+    let bge = dl.join("bge-small-zh-v1.5");
+    let bge_model = bge.join("onnx_model_quantized.onnx");
+    let bge_tokenizer = bge.join("tokenizer.json");
+    if all_present(&[bge_model.clone(), bge_tokenizer.clone()]) {
+        let t = Instant::now();
+        let rss = rss_mib();
+        let session = ps_model::BgeSmallZh::open(&bge_model, &bge_tokenizer, 1).expect("bge opens");
+        report("BGE-small-zh quant", t, rss);
+        drop(session);
+    } else {
+        eprintln!("skip: bge-small-zh-v1.5 artifacts absent");
+    }
 
     // PP-OCRv4 det/cls/rec (three sessions)
     let pp = dl.join("ppocrv4");
-    let t = Instant::now();
-    let rss = rss_mib();
-    let det = ps_model::ocr::PaddleOcrDet::open(&pp.join("ch_PP-OCRv4_det_infer.onnx"), 1)
-        .expect("det opens");
-    report("OCR det", t, rss);
-    let t = Instant::now();
-    let rss = rss_mib();
-    let cls = ps_model::ocr::PaddleOcrCls::open(&pp.join("ch_ppocr_mobile_v2.0_cls.onnx"), 1)
-        .expect("cls opens");
-    report("OCR cls", t, rss);
-    let t = Instant::now();
-    let rss = rss_mib();
-    let rec = ps_model::ocr::PaddleOcrRec::open(
-        &pp.join("ch_PP-OCRv4_rec_infer.onnx"),
-        &pp.join("ppocr_keys_v1.txt"),
-        1,
-    )
-    .expect("rec opens");
-    report("OCR rec", t, rss);
-    drop((det, cls, rec));
+    let det_model = pp.join("ch_PP-OCRv4_det_infer.onnx");
+    let cls_model = pp.join("ch_ppocr_mobile_v2.0_cls.onnx");
+    let rec_model = pp.join("ch_PP-OCRv4_rec_infer.onnx");
+    let rec_keys = pp.join("ppocr_keys_v1.txt");
+    if all_present(&[
+        det_model.clone(),
+        cls_model.clone(),
+        rec_model.clone(),
+        rec_keys.clone(),
+    ]) {
+        let t = Instant::now();
+        let rss = rss_mib();
+        let det = ps_model::ocr::PaddleOcrDet::open(&det_model, 1).expect("det opens");
+        report("OCR det", t, rss);
+        let t = Instant::now();
+        let rss = rss_mib();
+        let cls = ps_model::ocr::PaddleOcrCls::open(&cls_model, 1).expect("cls opens");
+        report("OCR cls", t, rss);
+        let t = Instant::now();
+        let rss = rss_mib();
+        let rec = ps_model::ocr::PaddleOcrRec::open(&rec_model, &rec_keys, 1).expect("rec opens");
+        report("OCR rec", t, rss);
+        drop((det, cls, rec));
+    } else {
+        eprintln!("skip: ppocrv4 artifacts absent");
+    }
 
     // CLIP text + vision towers — artifact-gated so benches on machines
     // without the 351MB vision ONNX still cover the rest.
     let clip = dl.join("chinese-clip-vit-base-patch16");
-    if clip.join("tokenizer.json").is_file() {
+    let clip_text = clip.join("text_tower.onnx");
+    let clip_tokenizer = clip.join("tokenizer.json");
+    let clip_vision = clip.join("vision_tower.onnx");
+    if all_present(&[clip_text.clone(), clip_tokenizer.clone()]) {
         let t = Instant::now();
         let rss = rss_mib();
-        let text = ps_model::clip::ClipTextTower::open(
-            &clip.join("text_tower.onnx"),
-            &clip.join("tokenizer.json"),
-            1,
-        )
-        .expect("clip text opens");
+        let text = ps_model::clip::ClipTextTower::open(&clip_text, &clip_tokenizer, 1)
+            .expect("clip text opens");
         report("CLIP text tower", t, rss);
-        let t = Instant::now();
-        let rss = rss_mib();
-        let vision = ps_model::clip::ClipImageTower::open(&clip.join("vision_tower.onnx"), 1)
-            .expect("clip vision opens");
-        report("CLIP vision tower (351MB onnx)", t, rss);
-        drop((text, vision));
+        if clip_vision.is_file() {
+            let t = Instant::now();
+            let rss = rss_mib();
+            let vision =
+                ps_model::clip::ClipImageTower::open(&clip_vision, 1).expect("clip vision opens");
+            report("CLIP vision tower (351MB onnx)", t, rss);
+            drop((text, vision));
+        } else {
+            eprintln!("skip: clip vision tower absent");
+            drop(text);
+        }
     } else {
         eprintln!("skip: chinese-clip artifacts absent");
     }
 
     // PicoDet L1
-    let t = Instant::now();
-    let rss = rss_mib();
-    let pico = ps_model::det::PicoDet::open(&dl.join("det-bench/picodet_s_416.onnx"), 1)
-        .expect("picodet opens");
-    report("PicoDet s 416", t, rss);
-    drop(pico);
+    let pico_model = dl.join("det-bench/picodet_s_416.onnx");
+    if pico_model.is_file() {
+        let t = Instant::now();
+        let rss = rss_mib();
+        let pico = ps_model::det::PicoDet::open(&pico_model, 1).expect("picodet opens");
+        report("PicoDet s 416", t, rss);
+        drop(pico);
+    } else {
+        eprintln!("skip: picodet artifact absent");
+    }
 
     // Silero VAD
-    let t = Instant::now();
-    let rss = rss_mib();
-    let vad = ps_model::vad::SileroVad::open(&dl.join("silero-vad/onnx_model.onnx"), 1)
-        .expect("vad opens");
-    report("Silero VAD", t, rss);
-    drop(vad);
+    let vad_model = dl.join("silero-vad/onnx_model.onnx");
+    if vad_model.is_file() {
+        let t = Instant::now();
+        let rss = rss_mib();
+        let vad = ps_model::vad::SileroVad::open(&vad_model, 1).expect("vad opens");
+        report("Silero VAD", t, rss);
+        drop(vad);
+    } else {
+        eprintln!("skip: silero-vad artifact absent");
+    }
 
     eprintln!("final rss: {}MiB", rss_mib());
 }
