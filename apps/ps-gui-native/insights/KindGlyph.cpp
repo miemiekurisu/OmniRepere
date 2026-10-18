@@ -62,8 +62,7 @@ namespace omni::insights
                 return Family::Collection;
             }
             const std::filesystem::path filePath{ path };
-            if (HasExtension(filePath, { L".png", L".jpg", L".jpeg", L".webp", L".bmp", L".gif",
-                    L".svg", L".heic", L".tif", L".tiff" })) {
+            if (HasImageExtension(path)) {
                 return Family::Image;
             }
             if (HasExtension(filePath, { L".mp4", L".mkv", L".mov", L".avi", L".webm", L".wmv" })) {
@@ -105,6 +104,15 @@ namespace omni::insights
             }
             return Family::Other;
         }
+    }
+
+    bool HasImageExtension(std::wstring const& path)
+    {
+        // The set the ingest pipeline is willing to render a preview from.  It is deliberately wider
+        // than any single codec: a picture the decoder refuses simply falls back to the evidence
+        // text, while a picture this table misses would never even be asked for.
+        return HasExtension(std::filesystem::path{ path }, { L".png", L".jpg", L".jpeg", L".webp",
+            L".bmp", L".gif", L".svg", L".heic", L".tif", L".tiff" });
     }
 
     wchar_t const* ResultGlyph(std::wstring const& kind, std::wstring const& path)

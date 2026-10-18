@@ -60,6 +60,15 @@ namespace omni::insights::launcher
     inline constexpr int kPreviewColumnMinDp = 320;
     // Guide 3.1 "about 20-25 percent down from the top of the work area".
     inline constexpr int kAnchorOffsetPercent = 22;
+    // Guide 6.1 fixes the order of the inspector column and leaves the preview box as the only
+    // region of it with slack, so the box has a floor below which it stops being worth opening and
+    // a ceiling past which it stops being a preview and becomes a document viewer.  The card -- not
+    // the box -- is what gives when the two disagree: 03_results_preview_on.png shows the snippet
+    // and 文件信息 in one card, which is only true once the card is tall enough to hold both.
+    // The ceiling is mock 03's proportion rather than 260 chosen for its own sake: there the box is
+    // about 30 percent of the card width, which is close to 340 dp of a 1120 dp surface.
+    inline constexpr int kPreviewBoxMinDp = 120;
+    inline constexpr int kPreviewBoxMaxDp = 340;
     // Guide 7.1/7.2 and 05_exact_duplicates_expanded.png: an expanded copy is a row of its own, so
     // the indent is measured on the mock rather than invented.  At a row pitch of 71 px for a 60 dp
     // row (1.183 px/dp) the child icon starts 50 px right of the parent icon -- exactly one icon
@@ -158,6 +167,55 @@ namespace omni::insights::launcher
         const long long height = static_cast<long long>(kPillHeightDp) + kSlitDp
             + kCardPaddingTopDp + kTabRowHeightDp
             + VisibleRowsFor(expanded) * row + kCardPaddingBottomDp;
+        if (height >= kMaxSurfaceHeightDp) {
+            return kMaxSurfaceHeightDp;
+        }
+        return static_cast<int>(height);
+    }
+
+    // How much card body the inspector column asks for so its preview box can be as tall as the
+    // content it holds.  The caller passes the body the result rows already pay for: an answer that
+    // fills the visible rows is already taller than the inspector needs, so the answer is zero and
+    // opening the preview costs nothing.  A demand is only returned when it exceeds that, because a
+    // demand the list already covers must not grow the card by a single pixel.
+    //
+    // previewBoxWantedDp is the height the box would need to show its content unclipped; zero or
+    // less means the content stretches into whatever it is given -- an image preview -- so there is
+    // nothing to ask for.  The wanted height is clamped into the design band before the panel chrome
+    // is added, so neither an empty snippet nor a whole manual can drive the window size.
+    inline int PreviewBodyDemandDp(int listBodyDp, int panelChromeDp, int previewBoxWantedDp)
+    {
+        if (previewBoxWantedDp <= 0) {
+            return 0;
+        }
+        const long long chrome = panelChromeDp > 0 ? panelChromeDp : 0;
+        long long wanted = previewBoxWantedDp;
+        if (wanted < kPreviewBoxMinDp) {
+            wanted = kPreviewBoxMinDp;
+        }
+        if (wanted > kPreviewBoxMaxDp) {
+            wanted = kPreviewBoxMaxDp;
+        }
+        const long long body = chrome + wanted;
+        if (body <= (listBodyDp > 0 ? listBodyDp : 0)) {
+            return 0;
+        }
+        if (body >= kMaxSurfaceHeightDp) {
+            return kMaxSurfaceHeightDp;
+        }
+        return static_cast<int>(body);
+    }
+
+    // The same bounding box SurfaceHeightCeilingDp describes, sized for an inspector demand instead
+    // of for rows, so the two demands are comparable and one work-area clamp covers both.  Zero is
+    // the answer for "there is no inspector demand".
+    inline int PreviewSurfaceCeilingDp(int bodyDemandDp)
+    {
+        if (bodyDemandDp <= 0) {
+            return 0;
+        }
+        const long long height = static_cast<long long>(kPillHeightDp) + kSlitDp
+            + kCardPaddingTopDp + kTabRowHeightDp + bodyDemandDp + kCardPaddingBottomDp;
         if (height >= kMaxSurfaceHeightDp) {
             return kMaxSurfaceHeightDp;
         }

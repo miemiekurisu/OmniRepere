@@ -12,6 +12,7 @@
 #include "insights/LauncherGeometry.h"
 #include "insights/LauncherLayout.h"
 #include "insights/Preferences.h"
+#include "insights/RenderPacing.h"
 #include "insights/TypeFilter.h"
 #include "insights/Workspace.h"
 #include "ipc/ProtocolContract.h"
@@ -867,6 +868,69 @@ namespace
         Check(layout::SurfaceHeightCeilingDp(false, std::numeric_limits<int>::max())
             == layout::kMaxSurfaceHeightDp, L"layout.ceiling_compact_int_max_row_saturates");
 
+        // Guide 6.1 with the preview open: the inspector column asks for a card body, and the ask is
+        // only real when it exceeds what the result rows already pay for.
+        Check(layout::kPreviewBoxMinDp < layout::kPreviewBoxMaxDp,
+            L"layout.preview_band_has_a_floor_and_a_ceiling");
+        Check(layout::PreviewBodyDemandDp(420, 300, 0) == 0,
+            L"layout.preview_demand_no_content_asks_for_nothing");
+        Check(layout::PreviewBodyDemandDp(420, 300, -1) == 0,
+            L"layout.preview_demand_negative_content_asks_for_nothing");
+        Check(layout::PreviewBodyDemandDp(420, 300, -600) == 0,
+            L"layout.preview_demand_large_negative_content_asks_for_nothing");
+        // The rows already bought this much body, so opening the preview must not add a pixel.
+        Check(layout::PreviewBodyDemandDp(600, 300, 300) == 0,
+            L"layout.preview_demand_exactly_covered_by_rows_is_zero");
+        Check(layout::PreviewBodyDemandDp(601, 300, 300) == 0,
+            L"layout.preview_demand_one_over_covered_by_rows_is_zero");
+        Check(layout::PreviewBodyDemandDp(599, 300, 300) == 600,
+            L"layout.preview_demand_just_past_the_rows_is_the_body");
+        // The wanted height is clamped into the band before the chrome is added, so neither an empty
+        // snippet nor a whole manual drives the window.
+        Check(layout::PreviewBodyDemandDp(0, 300, layout::kPreviewBoxMinDp)
+            == 300 + layout::kPreviewBoxMinDp, L"layout.preview_demand_at_the_floor_is_golden");
+        Check(layout::PreviewBodyDemandDp(0, 300, layout::kPreviewBoxMaxDp)
+            == 300 + layout::kPreviewBoxMaxDp, L"layout.preview_demand_at_the_ceiling_is_golden");
+        Check(layout::PreviewBodyDemandDp(0, 300, layout::kPreviewBoxMinDp - 1)
+            == 300 + layout::kPreviewBoxMinDp, L"layout.preview_demand_below_the_floor_clamps_up");
+        Check(layout::PreviewBodyDemandDp(0, 300, layout::kPreviewBoxMaxDp + 1)
+            == 300 + layout::kPreviewBoxMaxDp, L"layout.preview_demand_above_the_ceiling_clamps_down");
+        Check(layout::PreviewBodyDemandDp(0, 300, 1) == 300 + layout::kPreviewBoxMinDp,
+            L"layout.preview_demand_one_pixel_clamps_to_the_floor");
+        Check(layout::PreviewBodyDemandDp(0, 0, layout::kPreviewBoxMaxDp) == layout::kPreviewBoxMaxDp,
+            L"layout.preview_demand_without_chrome_is_the_box");
+        // A measurement that has not happened yet is zero, not a negative number the surface owes.
+        Check(layout::PreviewBodyDemandDp(0, -50, 200) == 200,
+            L"layout.preview_demand_negative_chrome_is_free");
+        Check(layout::PreviewBodyDemandDp(-10, 0, layout::kPreviewBoxMinDp) == layout::kPreviewBoxMinDp,
+            L"layout.preview_demand_negative_list_body_is_no_cover");
+        Check(layout::PreviewBodyDemandDp(0, 0, std::numeric_limits<int>::max())
+            == layout::kPreviewBoxMaxDp, L"layout.preview_demand_int_max_wanted_clamps");
+        Check(layout::PreviewBodyDemandDp(0, std::numeric_limits<int>::max(), layout::kPreviewBoxMaxDp)
+            == layout::kMaxSurfaceHeightDp, L"layout.preview_demand_int_max_chrome_saturates");
+        Check(layout::PreviewBodyDemandDp(std::numeric_limits<int>::max(), 300,
+            layout::kPreviewBoxMaxDp) == 0, L"layout.preview_demand_int_max_list_body_is_covered");
+
+        // The same bounding box the rows are measured in, so the two demands are comparable and one
+        // work-area clamp covers both.
+        Check(layout::PreviewSurfaceCeilingDp(0) == 0, L"layout.preview_ceiling_no_demand_is_no_box");
+        Check(layout::PreviewSurfaceCeilingDp(-1) == 0,
+            L"layout.preview_ceiling_negative_demand_is_no_box");
+        Check(layout::PreviewSurfaceCeilingDp(200) == layout::kPillHeightDp + layout::kSlitDp
+            + layout::kCardPaddingTopDp + layout::kTabRowHeightDp + 200 + layout::kCardPaddingBottomDp,
+            L"layout.preview_ceiling_is_golden");
+        // An inspector asking for exactly one screen of rows has to produce exactly the card the rows
+        // would have produced, or the two halves of the geometry pass are measuring different boxes.
+        Check(layout::PreviewSurfaceCeilingDp(layout::kVisibleRows * layout::kResultRowHeightDp)
+            == layout::SurfaceHeightCeilingDp(false, layout::kResultRowHeightDp),
+            L"layout.preview_ceiling_matches_the_rows_it_replaces");
+        Check(layout::PreviewSurfaceCeilingDp(201) > layout::PreviewSurfaceCeilingDp(200),
+            L"layout.preview_ceiling_grows_with_the_demand");
+        Check(layout::PreviewSurfaceCeilingDp(4096) == layout::kMaxSurfaceHeightDp,
+            L"layout.preview_ceiling_at_the_limit_saturates");
+        Check(layout::PreviewSurfaceCeilingDp(std::numeric_limits<int>::max())
+            == layout::kMaxSurfaceHeightDp, L"layout.preview_ceiling_int_max_saturates");
+
         // Guide 3.1: a short work area shortens what is visible under the anchor; it never moves the
         // surface up, and an unanswered monitor query is not a limit.
         Check(layout::ClampHeightToWorkAreaDp(compactStandard, 0, 0) == compactStandard,
@@ -1614,13 +1678,36 @@ namespace
         // 19: the bitmap the right-hand preview renders has to come from a URI that a hostile
         // file name cannot forge.
 
-        // The one predicate that decides whether an IPC round-trip is worth issuing.
-        Check(KindWantsPreviewImage(L"image"), L"quicklook_overlay.image_kind_wants_preview");
-        Check(KindWantsPreviewImage(L"photo"), L"quicklook_overlay.photo_kind_wants_preview");
-        Check(!KindWantsPreviewImage(L"video"), L"quicklook_overlay.video_never_decoded");
-        Check(!KindWantsPreviewImage(L"audio"), L"quicklook_overlay.audio_never_decoded");
-        Check(!KindWantsPreviewImage(L"document"), L"quicklook_overlay.document_has_no_bitmap");
-        Check(!KindWantsPreviewImage(std::wstring{}), L"quicklook_overlay.blank_kind_has_no_bitmap");
+        // The one predicate that decides whether an IPC round-trip is worth issuing.  The backend
+        // reports most pictures with the generic `file` kind -- the photo plane is a separate index --
+        // so the extension is what actually wires the bitmap, and it has to agree with the glyph the
+        // row already shows.
+        Check(KindWantsPreviewImage(L"image", L"C:\\a.png"),
+            L"quicklook_overlay.image_kind_wants_preview");
+        Check(KindWantsPreviewImage(L"photo", L"C:\\a.jpg"),
+            L"quicklook_overlay.photo_kind_wants_preview");
+        Check(!KindWantsPreviewImage(L"video", L"C:\\a.mp4"),
+            L"quicklook_overlay.video_never_decoded");
+        Check(!KindWantsPreviewImage(L"audio", L"C:\\a.mp3"),
+            L"quicklook_overlay.audio_never_decoded");
+        Check(!KindWantsPreviewImage(L"document", L"C:\\a.pdf"),
+            L"quicklook_overlay.document_has_no_bitmap");
+        Check(!KindWantsPreviewImage(std::wstring{}, std::wstring{}),
+            L"quicklook_overlay.blank_kind_has_no_bitmap");
+        Check(KindWantsPreviewImage(L"file", L"E:\\Pictures\\\x7ae.png"),
+            L"quicklook_overlay.file_kind_png_wants_preview");
+        Check(KindWantsPreviewImage(L"file", L"E:\\Pictures\\DSC00893.JPG"),
+            L"quicklook_overlay.picture_extension_is_case_insensitive");
+        Check(KindWantsPreviewImage(L"file", L"E:/Pictures/a.jpeg"),
+            L"quicklook_overlay.forward_slash_picture_wants_preview");
+        Check(!KindWantsPreviewImage(L"file", L"C:\\Media\\a.mp4"),
+            L"quicklook_overlay.file_kind_video_still_never_decoded");
+        Check(!KindWantsPreviewImage(L"file", L"C:\\Notes\\a.png.txt"),
+            L"quicklook_overlay.document_ending_in_txt_has_no_bitmap");
+        Check(!KindWantsPreviewImage(L"file", L"C:\\Data\\no_extension"),
+            L"quicklook_overlay.no_extension_has_no_bitmap");
+        Check(!KindWantsPreviewImage(L"file", L"C:\\Pictures\\a.png\\nested"),
+            L"quicklook_overlay.nested_path_after_picture_extension_has_no_bitmap");
 
         CheckEq(LocalFileUri(L"C:\\Data\\report.md").value_or(L""), L"file:///C:/Data/report.md",
             L"quicklook_overlay.uri_drive_path");
@@ -1639,6 +1726,27 @@ namespace
             L"quicklook_overlay.uri_astral_pair_encoded");
         CheckEq(LocalFileUri(L"\\\\a\\b\\c.txt").value_or(L""),
             L"file://a/b/c.txt", L"quicklook_overlay.uri_single_character_host_accepted");
+        // The daemon hands back preview paths built from its data directory, which may be rooted
+        // with forward slashes; the anchor has to accept what Windows accepts.
+        CheckEq(LocalFileUri(L"D:/data/previews/2ccf2125589c2770.jpg").value_or(L""),
+            L"file:///D:/data/previews/2ccf2125589c2770.jpg",
+            L"quicklook_overlay.uri_forward_slash_drive_accepted");
+        CheckEq(LocalFileUri(L"d:/data/a.jpg").value_or(L""), L"file:///D:/data/a.jpg",
+            L"quicklook_overlay.uri_forward_slash_drive_letter_uppercased");
+        CheckEq(LocalFileUri(L"C:/Data\\mixed/a.jpg").value_or(L""), L"file:///C:/Data/mixed/a.jpg",
+            L"quicklook_overlay.uri_mixed_separators_folded");
+        CheckEq(LocalFileUri(L"//nas/share/a b.md").value_or(L""), L"file://nas/share/a%20b.md",
+            L"quicklook_overlay.uri_forward_slash_unc_accepted");
+        CheckEq(LocalFileUri(L"D:/").value_or(L""), L"file:///D:/",
+            L"quicklook_overlay.uri_forward_slash_drive_root_boundary");
+        Check(!LocalFileUri(L"D:previews/a.jpg").has_value(),
+            L"quicklook_overlay.uri_forward_slash_drive_relative_still_rejected");
+        Check(!LocalFileUri(L"//nas").has_value(),
+            L"quicklook_overlay.uri_forward_slash_host_without_share_rejected");
+        Check(!LocalFileUri(L"//?/C:/Data/a.md").has_value(),
+            L"quicklook_overlay.uri_forward_slash_widened_namespace_rejected");
+        Check(!LocalFileUri(L"/data/a.jpg").has_value(),
+            L"quicklook_overlay.uri_single_forward_slash_rejected");
         Check(!LocalFileUri(L"\\\\\\b\\c").has_value(),
             L"quicklook_overlay.uri_empty_host_rejected");
         Check(!LocalFileUri(std::wstring{}).has_value(), L"quicklook_overlay.uri_empty_rejected");
@@ -1657,6 +1765,22 @@ namespace
         auto const maximal = LocalFileUri(L"C:\\" + std::wstring(3000u, L'a'));
         Check(maximal.has_value() && maximal->size() <= 8192u,
             L"quicklook_overlay.uri_long_input_still_bounded");
+
+        // The bitmap the box renders is chosen by BuildQuickLook, not by the caller, so the same
+        // picture decision has to hold on the way in: a `file` hit with a cached preview shows the
+        // preview, and one without a cached preview says so instead of going blank.
+        auto const png = MakeHit(L"file", L"\x7ae.png", L"E:\\Pictures\\\x7ae.png");
+        CheckEq(BuildQuickLook(png, L"D:/data/previews/be9dbc9343cfaf76.jpg", true).imagePath,
+            L"D:/data/previews/be9dbc9343cfaf76.jpg",
+            L"quicklook_overlay.file_kind_picture_uses_cached_bitmap");
+        Check(BuildQuickLook(png, std::wstring{}, false).imagePath.empty(),
+            L"quicklook_overlay.file_kind_picture_without_cache_has_no_bitmap");
+        CheckEq(BuildQuickLook(png, std::wstring{}, false).body,
+            L"\x8fd9\x5f20\x56fe\x7247\x8fd8\x6ca1\x6709\x53ef\x7528\x7684\x7f13\x5b58\x9884\x89c8"
+            L"\x3002", L"quicklook_overlay.file_kind_picture_explains_missing_cache");
+        Check(BuildQuickLook(MakeHit(L"file", L"a.mp4", L"C:\\Media\\a.mp4"),
+            L"D:/data/previews/a.jpg", true).imagePath.empty(),
+            L"quicklook_overlay.video_hit_never_uses_bitmap");
     }
 
     void RunWorkspace()
@@ -8151,6 +8275,89 @@ namespace omni::diagnostics
         SetEnvironmentVariableW(protocol::EndpointVariable, nullptr);
     }
 
+    // Render pacing: how long a paint waits when a streamed answer sends more than one frame.
+    //
+    // The launcher buys coalescing with keyboard latency, and it has already paid for the wrong side
+    // of that trade once -- a parked frame re-armed the whole spacing window from the moment it was
+    // parked, so the last frame of a keystroke waited up to two windows.  What is pinned here is the
+    // arithmetic that replaced it, at every bound and off-by-one, plus the two properties the fix
+    // exists for: a re-armed timer always lands past the window that is already open, and the wait
+    // runs out that window rather than opening a new one.
+    void RunRenderPacing()
+    {
+        auto const expect = [](long long since, int window, int expected, wchar_t const* label)
+        {
+            const int actual = insights::RemainingPacingDelayMs(since, window);
+            Check(actual == expected, label, L"since=" + std::to_wstring(since)
+                + L" window=" + std::to_wstring(window) + L" actual="
+                + std::to_wstring(actual) + L" expected=" + std::to_wstring(expected));
+        };
+
+        const int window = 33;
+        // The whole window is still ahead at the moment the previous render ran, and the extra
+        // millisecond is the rounding guard: arming a timer for exactly when a window closes gets it
+        // told to wait again instead of painted.
+        expect(0, window, 34, L"renderpacing.window_start_waits_the_window_plus_one");
+        expect(1, window, 33, L"renderpacing.one_millisecond_in");
+        expect(32, window, 2, L"renderpacing.just_before_the_window_closes");
+        // Boundary: the instant the window closes there is nothing left to wait for.
+        expect(33, window, 0, L"renderpacing.at_the_window_boundary_paints");
+        expect(34, window, 0, L"renderpacing.past_the_window_paints");
+        // A clock that reads backwards is answered like a window that already closed, because the
+        // only safe reaction to a jumped clock is to paint.
+        expect(-1, window, 0, L"renderpacing.clock_backwards_paints");
+        expect(std::numeric_limits<long long>::min(), window, 0, L"renderpacing.clock_minimum_paints");
+        expect(std::numeric_limits<long long>::max(), window, 0, L"renderpacing.clock_maximum_paints");
+        // A disabled pacer never holds a frame, whatever the clock says.
+        expect(0, 0, 0, L"renderpacing.zero_window_paints");
+        expect(5, 0, 0, L"renderpacing.zero_window_past_paints");
+        expect(0, -5, 0, L"renderpacing.negative_window_paints");
+        // The narrowest window that still exists parks, and only because of the rounding guard.
+        expect(0, 1, 2, L"renderpacing.one_millisecond_window_parks");
+        expect(1, 1, 0, L"renderpacing.one_millisecond_window_boundary_paints");
+        // Saturation: a wide window must not wrap into a negative interval, which a dispatcher timer
+        // would take for a scheduling error rather than a wait.
+        expect(0, std::numeric_limits<int>::max(), std::numeric_limits<int>::max(),
+            L"renderpacing.widest_window_saturates");
+        expect(std::numeric_limits<int>::max() - 1, std::numeric_limits<int>::max(), 2,
+            L"renderpacing.widest_window_just_before_close");
+
+        // Swept, because a fixed delay that happens to be right at 33 is not the property: across
+        // every window and every elapsed reading the wait is never negative, never longer than a
+        // window, zero exactly when the window has closed, and always long enough that arming it
+        // lands past the close -- which is the second window this replaced.
+        unsigned int negative = 0;
+        unsigned int overlong = 0;
+        unsigned int premature = 0;
+        unsigned int landedInside = 0;
+        for (int size = 1; size <= 64; ++size) {
+            for (long long since = 0; since <= size * 2; ++since) {
+                const int delay = insights::RemainingPacingDelayMs(since, size);
+                if (delay < 0) { ++negative; }
+                if (delay > size + 1) { ++overlong; }
+                if ((delay == 0) != (since >= size)) { ++premature; }
+                if (delay > 0 && since + delay <= size) { ++landedInside; }
+            }
+        }
+        Check(negative == 0u, L"renderpacing.sweep_never_negative",
+            L"violations=" + std::to_wstring(negative));
+        Check(overlong == 0u, L"renderpacing.sweep_never_longer_than_a_window",
+            L"violations=" + std::to_wstring(overlong));
+        Check(premature == 0u, L"renderpacing.sweep_paints_only_once_the_window_closes",
+            L"violations=" + std::to_wstring(premature));
+        Check(landedInside == 0u, L"renderpacing.sweep_armed_timer_lands_past_the_window",
+            L"violations=" + std::to_wstring(landedInside));
+        // The total from the last render to the parked one is one window, not one plus however long
+        // the frame was late: parking later must not push the paint any further out.
+        unsigned int drifting = 0;
+        for (long long since = 0; since <= window; ++since) {
+            const int delay = insights::RemainingPacingDelayMs(since, window);
+            if (delay > 0 && since + delay != static_cast<long long>(window) + 1) { ++drifting; }
+        }
+        Check(drifting == 0u, L"renderpacing.parking_never_extends_the_window",
+            L"violations=" + std::to_wstring(drifting));
+    }
+
     int RunLogicProbe()
     {
         const ProbeArguments arguments = ParseArguments();
@@ -8199,6 +8406,7 @@ namespace omni::diagnostics
         matched = run(L"history", RunHistory) || matched;
         matched = run(L"hotkey", TestHotkeyLogic) || matched;
         matched = run(L"protocol", RunProtocolContract) || matched;
+        matched = run(L"renderpacing", RunRenderPacing) || matched;
         if (arguments.caseName == L"all") {
             RunBreadcrumb();
             TestSearchCancellationLogic();
@@ -8232,6 +8440,7 @@ namespace omni::diagnostics
             RunHistory();
             TestHotkeyLogic();
             RunProtocolContract();
+            RunRenderPacing();
             matched = true;
         }
         if (!matched) {

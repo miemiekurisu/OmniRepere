@@ -121,6 +121,19 @@ namespace winrt::OmniRepere::implementation
         // dropped when the window is gone rather than running against a destroyed owner.  Bodies
         // still read as ordinary member calls because they only execute via the resolved window.
         void PostToUi(std::function<void()> action);
+        // The rendering counterpart of PostToUi.  A batch of results is painted as a whole, so a
+        // frame that has already been overtaken by a newer one is worth dropping rather than
+        // painting: the daemon answers a keystroke with a streaming frame and a final frame, and
+        // painting both back to back spends a second full pass over the rows on an answer nobody
+        // sees.  Coalescing keeps the newest frame and enforces a minimum spacing between passes.
+        // `paintNow` is for the frame that ends an answer: spacing exists to skip frames a later one
+        // supersedes, and a final frame is never superseded, so making it wait buys nothing and costs
+        // the one delay that reads as the box lagging behind the keyboard.
+        void PostRender(std::function<void()> action, bool paintNow = false);
+        // UI-thread half of the render coalescer: take the newest pending frame, and either paint it
+        // or park it until RenderCoalesceMs has elapsed since the last pass.  A frame that ends an
+        // answer is painted without waiting, because there is no next frame to coalesce it with.
+        void ScheduleRender();
         void SetStatusPanelVisible(bool visible);
         void ShowBusy(bool busy);
         void ShowDelayedBusy();
@@ -172,6 +185,17 @@ namespace winrt::OmniRepere::implementation
         // (guide 3.1).  Insights LauncherLayout owns the arithmetic; this only resolves dpi and
         // monitor, which is why it lives on the window rather than in the pure table.
         int MaxSurfaceHeightDp();
+        // How much card body the inspector column is asking for, measured off the panel that is on
+        // screen (the chrome it always costs plus the height the preview box wants).  Zero whenever
+        // the preview is closed, not yet laid out, or already inside what the rows pay for.  Feeds
+        // MaxSurfaceHeightDp and the geometry pass, which is what lets the card grow for the preview
+        // instead of scrolling the preview inside a box the card could have afforded.
+        void UpdatePreviewBodyDp();
+        // The inspector column's fixed part, measured off the column on screen.  See the definition.
+        int PreviewPanelChromeDp();
+        // Ask for one more reading of the inspector column's demand, after the layout pass that the
+        // content this window just wrote actually needs.  See the definition.
+        void RequestPreviewMeasurement();
         // The idle pill has no body, so this is the single place that takes the Tab row, the status
         // row and the result surface off screen.  SetLauncherChrome and the geometry pass both call
         // it, which is what keeps a stale Tab row from painting across a 49 dp window.
@@ -194,6 +218,7 @@ namespace winrt::OmniRepere::implementation
         // Name the realized rows from the containers that show them, once the list has been laid
         // out.  Owed by SyncRowSlots and by the container-changing event.
         void SyncRowNames();
+
         void ApplyExpansionState();
         void SetRowExpanded(winrt::OmniRepere::ResultItem const& item, bool expand, bool pinned);
         void HandleChevronToggle(winrt::OmniRepere::ResultItem const& item);

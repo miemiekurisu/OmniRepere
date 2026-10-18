@@ -32,4 +32,11 @@ namespace omni::insights
     // extension wins over the generic fallback, and every input yields a non-empty name so the
     // inspector can never render a bare " .docx".  Static literal, valid for the process.
     wchar_t const* ResultTypeName(std::wstring const& kind, std::wstring const& path);
+
+    // True when the path names a picture by extension, whatever business kind the backend reported.
+    // The photo plane is a separate index and reports most pictures as the generic `file`, so a
+    // decision that read only the kind would never ask for a bitmap for exactly the rows the list
+    // already draws with a picture glyph.  The glyph, the type name and the preview read this one
+    // table, so the three cannot disagree about what a file is.
+    bool HasImageExtension(std::wstring const& path);
 }

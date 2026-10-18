@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "insights/Insights.h"
+#include "insights/KindGlyph.h"
 
 #include <algorithm>
 #include <cmath>
@@ -56,6 +57,15 @@ namespace omni::insights
         bool IsImageKind(std::wstring const& kind)
         {
             return kind == L"image" || kind == L"photo";
+        }
+
+        // Whether a hit is to be shown as a picture.  The business kind only says a hit landed in the
+        // photo plane; the extension says what the file is, which is the question the preview asks.
+        // One table with the row glyph and the inspector type name, so the list can never advertise a
+        // picture the column then refuses to render.
+        bool PresentsAsImage(std::wstring const& kind, std::wstring const& path)
+        {
+            return IsImageKind(kind) || HasImageExtension(path);
         }
 
         bool IsMediaKind(std::wstring const& kind)
@@ -509,7 +519,8 @@ namespace omni::insights
         content.headline = Clamp(hit.name.empty() ? hit.path : hit.name, 512u);
         content.playable = IsMediaKind(hit.kind);
 
-        if (IsImageKind(hit.kind) && cachedPreviewExists) {
+        const bool picture = PresentsAsImage(hit.kind, hit.path);
+        if (picture && cachedPreviewExists) {
             content.imagePath = std::move(cachedPreviewPath);
             content.footnote = L"缓存预览图";
         }
@@ -535,7 +546,7 @@ namespace omni::insights
             AppendLimited(content.body, Clamp(hit.evidenceSnippet, MaxSnippetChars), BodyLimit);
         }
         if (content.body.empty() && content.imagePath.empty()) {
-            content.body = IsImageKind(hit.kind)
+            content.body = picture
                 ? std::wstring{ L"这张图片还没有可用的缓存预览。" }
                 : std::wstring{ L"这个项目没有可显示的预览内容。" };
         }
@@ -548,9 +559,9 @@ namespace omni::insights
         return content;
     }
 
-    bool KindWantsPreviewImage(std::wstring const& kind)
+    bool KindWantsPreviewImage(std::wstring const& kind, std::wstring const& path)
     {
-        return IsImageKind(kind);
+        return PresentsAsImage(kind, path);
     }
 
     std::optional<std::wstring> LocalFileUri(std::wstring_view const path)
@@ -562,14 +573,24 @@ namespace omni::insights
         if (path.empty() || path.size() > MaxInputUnits) {
             return std::nullopt;
         }
-        const bool drive = path.size() >= 3u && path[1] == L':' && path[2] == L'\\'
+        // Windows path syntax takes either separator, and a path that arrives over the wire carries
+        // whichever one its sender was configured with: the daemon builds preview paths by joining
+        // onto a data directory, and that directory is allowed to be rooted with forward slashes.
+        // The body of this function already folds both separators into '/', so an anchor that read
+        // only one of them declined to render a file that exists and is readable -- which is
+        // exactly how the photo preview stayed invisible for every hit on this machine.
+        const bool rooted = path.size() >= 2u
+            && (path[0] == L'\\' || path[0] == L'/') && path[0] == path[1];
+        const bool drive = path.size() >= 3u && path[1] == L':'
+            && (path[2] == L'\\' || path[2] == L'/')
             && ((path[0] >= L'A' && path[0] <= L'Z') || (path[0] >= L'a' && path[0] <= L'z'));
         // \\?\ and \\.\ are kernel and device namespaces rather than URI namespaces, an
         // empty or bare host has nothing to address, and a one-character host name such as
         // "\\a\b" stays a legal UNC root, so the third character decides
-        const bool unc = path.size() > 4u && path[0] == L'\\' && path[1] == L'\\'
-            && path[2] != L'?' && path[2] != L'.' && path[2] != L'\\'
-            && path.find(L'\\', 2u) != std::wstring_view::npos;
+        const bool unc = rooted && path.size() > 4u
+            && path[2] != L'?' && path[2] != L'.' && path[2] != L'\\' && path[2] != L'/'
+            && (path.find(L'\\', 2u) != std::wstring_view::npos
+                || path.find(L'/', 2u) != std::wstring_view::npos);
         if (!drive && !unc) {
             return std::nullopt;
         }

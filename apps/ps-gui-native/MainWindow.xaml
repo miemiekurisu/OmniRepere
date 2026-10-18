@@ -408,7 +408,18 @@
                 PointerPressed="OnResultPointerPressed"
                 PointerReleased="OnResultPointerReleased"
                 PointerWheelChanged="OnResultPointerWheelChanged"
-                PointerExited="OnResultPointerExited">
+                PointerExited="OnResultPointerExited"
+                VerticalAlignment="Top">
+                <!-- A streamed batch moves the tail of the list, and every InsertAt used to run the
+                     stock AddDelete/Entrance stagger on the rows it touched: three batches per
+                     keystroke meant three animation passes over the visible stretch, all of them on
+                     the UI thread and all of them competing with the next keystroke.  Everything the
+                     launcher does with rows is a replace, not an insertion the eye has to follow, so
+                     the container transitions are switched off and the row change is instant, which is
+                     what Everything itself does. -->
+                <ListView.ItemContainerTransitions>
+                    <TransitionCollection />
+                </ListView.ItemContainerTransitions>
                 <!-- The eight brushes the stock ListViewItem template names are overridden from
                      the card's theme dictionaries rather than from ListView.Resources, so a theme
                      switch repaints them.  mock 02 shows a solid pale-blue plate with no accent
@@ -736,13 +747,18 @@
                             <!-- Guide 6.1: the preview half of the inspector.  A text hit shows
                                  its evidence, an image hit shows the cached bitmap; the box never
                                  moves and never becomes a surface of its own. -->
+                            <!-- The two band numbers are the launcher design table, not two numbers
+                                 to taste: MainWindow sets them from launcher::kPreviewBoxMinDp and
+                                 launcher::kPreviewBoxMaxDp so the height arithmetic that decides how
+                                 tall the card has to be reads the same pair. -->
                             <Border
+                                x:Name="PreviewBox"
+                                AutomationProperties.AutomationId="PreviewBox"
                                 Grid.Row="1"
-                                MinHeight="120"
-                                MaxHeight="260"
                                 CornerRadius="8"
                                 Padding="12"
                                 HorizontalAlignment="Stretch"
+                                VerticalAlignment="Stretch"
                                 Background="{ThemeResource LauncherPreviewFillBrush}">
                                 <Grid>
                                     <ScrollViewer

@@ -139,6 +139,21 @@ namespace winrt::OmniRepere::implementation
 
     private:
         void Raise(winrt::param::hstring const& name);
+        // Every presentation setter compares before it writes.  The render pass writes the whole
+        // set of row values on every batch it receives -- including the batch that changed nothing
+        // about this row -- and the row template carries one classic binding per value, so an
+        // unchanged write used to cost one layout invalidation per value per row per keystroke.
+        // Returns whether the value actually moved, which is what lets the setter skip the
+        // notification; a value that is its own opposite (NaN) simply always notifies.
+        template <typename T>
+        bool Assign(T& field, T const& value)
+        {
+            if (field == value) {
+                return false;
+            }
+            field = value;
+            return true;
+        }
 
         std::int64_t objectId{};
         winrt::hstring glyph{ L"\uE8A5" };

@@ -420,3 +420,83 @@ r14 的一次性清理脚本 `_tmp/scripts/purge_scripts.ps1` 用扩展名黑名
 - `MainWindow.cpp` 265 KB、`tests/LogicProbe.cpp` 465 KB，单文件规模是本树最大结构债。
 - §17.2 其余项不变：内存 Gate、MSIX packaged、Win10 实机、macOS/Linux 原生前端、
   探针 floor 偏松、C++ 层不在 `cargo llvm-cov` 口径。
+
+---
+
+## 19. 预览接线与卡片高度策略（r17–r25 · 2026-10-19）
+
+### 19.1 本轮闭环
+
+| 项 | 症状 | 根因 | 修法 | 证据 |
+|---|---|---|---|---|
+| 图片预览从未显示 | 选中 `.png` 右栏只有文本，从不出现位图 | daemon 对多数图片返回 `kind=file`，预览判据 `IsImageKind(kind)` 永不成立；列表图标却按**扩展名**分类，两套判据打架 | `KindGlyph::HasImageExtension` 成为唯一扩展名表，`Classify`/类型行/预览三处共用；`KindWantsPreviewImage(kind, path)` 取并集 | `insights/KindGlyph.cpp:109`、`insights/Insights.cpp:66`、`:522`、`:562`、`MainWindow.cpp:3836` |
+| 缓存位图取不到 | 判据修好后仍不显示 | 预览 API 返回 `D:/data/previews/<hash>.jpg` 正斜杠路径，`LocalFileUri` 只认反斜杠，静默退回文本 | `LocalFileUri` 接受正斜杠与 UNC，保留百分号编码 | `MainWindow.cpp:3878`、`tests/LogicProbe.cpp:1730` |
+| 关闭预览不回缩 | 关掉预览后卡片一直停在 717 dp | 折叠量 25 dp 落在一行高的 `GeometryRefitSlackDp=60` 里，而 `DecideLauncherHeight` 在 `finalBatch` **之前**先判 slack | `RestoreFlag` + `releasingPreviewBody`：仅「用户撤回预览需求」这一类以 slack=0 重排，普通快照长度变化仍受 slack 抑制 | `MainWindow.cpp:827`、`:1038`、`:4490`、`:5435` |
+| 预览打开时列表被拉伸 | 位图/文本被卡片高度反向挤压 | 卡片高度只按行数算（指南 §2.4.5 公式），未纳入右栏需求 | `bodyHeightDp = max(listHeightDp, previewBodyDp)`：卡片由右栏需求驱动，**左栏列表下方留白**，`ResultList.MaxHeight` 保持 `listHeightDp` | `MainWindow.cpp:UpdateResultGeometry`、`insights/LauncherLayout.h:186` |
+
+### 19.2 预览驱动高度的实现口径（对指南 §2.4.5 公式的扩展）
+
+```text
+listBodyDp    = tab + listRows * rowHeight                      # 指南 §2.4.5 原式
+previewBodyDp = panelChromeDp + clamp(previewBoxWanted, 120, 340)   # 预览关闭时为 0
+bodyHeightDp  = max(listBodyDp, previewBodyDp)
+windowHeight  = searchPill + gap + bodyHeightDp  ->  ClampHeightToWorkAreaDp
+```
+
+- `previewBodyDp` 是**需求**不是承诺：工作区高度拥有最终裁剪权（`PreviewSurfaceCeilingDp`/`ClampHeightToWorkAreaDp`）。
+- 位图取 band 顶（`kPreviewBoxMaxDp=340`），文本按 `ScrollViewer.ExtentHeight` 精确请求，因此位图不会把预览框撑出屏幕，文本不会虚占高度。
+- `PreviewPanelChromeDp` 只依赖右栏内容，不依赖卡片当前高度——这是消除多级台阶的前提。
+- 实测：卡片 472→497→717 dp **两步到位**，`boxDp=338`、`imageDp=314`、左下留白 251 dp、子元素最低点 = 窗口底缘（无内容悬垂）；关闭预览约 200 ms 回到 472 dp。
+
+### 19.3 待裁决：是否升格指南正文
+
+指南 §6.1 只规定右栏**内容顺序**，§2.4.5 的高度公式**未包含右栏需求项**，也未规定「预览高于列表时左栏留白」。本节 19.2 是实现口径的**扩展**而非违背，但 `SHA256SUMS.txt` 有意冻结 v1.4.2 正文，因此未擅自改动指南。建议：下一版把 19.2 的公式、band 120–340 dp、撤回预览立即回缩、左栏允许留白四条写入 §6.1 并 bump 到 v1.4.3 + 重新计算校验和；待用户批准。
+
+### 19.4 本轮实测数据
+
+- `build.ps1`：warning C = 0，error = 0。
+- `LogicProbe`：`cases=33 failing=0`，`all=3180`，`quicklook_overlay=46`（floor 已同步）。
+- `pres_preview_uat.ps1`：12/12 PASS（P03/P04/P08 本轮首次真正生效并通过；P09–P11 打字 burst 无 pill 塌陷、行不清空、收尾保持高位）。
+- `pres_uat.ps1`：41/41 PASS（Tab 循环顺序、预览增宽/还原、焦点进出右栏、无匹配单行、Esc 折叠/隐藏、扩展态）。
+- `pres_dup.ps1`：FAILS 0（折叠/展开/溢出行/键盘遍历/还原，行距 75 px 稳定）。
+- `perf_uia_type.ps1`（`after-preview-refit` vs `base2`）：`submitToRenderMs` p50 28.8 / p95 85.0 / max 148.5 ms（基线 13.2 / 92.4 / 102.0）；`renderMs` p50 0.8 / p95 23.3 / max 57.7 ms（基线 0.2 / 39.5 / 68.5）；后端 `submitToFinalMs` p50 13.2 / p95 26.5 ms。渲染尾部改善，唯一 148.5 ms 样本是 0→13 行增长与窗口重排同帧落地。
+- 注：`pres_uat.ps1`/`pres_dup.ps1` 增加 `-Alias`，改用无 IFEO 页堆的 exe 副本，否则每次运行被页堆拖慢一个数量级且计时失真。
+
+## 20. 打字延迟与绘制节奏（r30–r33 · 2026-10-19）
+
+### 20.1 症状与根因
+
+用户反馈「quick search 搜索很卡」。按 `_tmp/gui-latency/diag_*.log` 的 `search` 终止行分解（同词同窗口：`search` 前 6 键，每键都有命中，n=12）：
+
+| 指标 | 改前 | 改后 | 含义 |
+| --- | --- | --- | --- |
+| `submitToFinalMs` p50 | 13.1 | 11.4 | 后端答案到达时刻（未动，证明劣化在 GUI 侧） |
+| `submitToRenderMs` p50 | 46.1 | **16.2** | 答案到达到真正画上列表 |
+| `frameToRenderMs` p50 | 39.1 | **11.2** | 首帧到达到渲染开始 |
+| `renderMs` p50 / p95 | 1.7 / 10.0 | 1.5 / 12.0 | 渲染本体很便宜 |
+
+两个根因，都不是后端：
+
+1. **park 重开整个窗口**：`ScheduleRender()` 在合并时把定时器又设成 `RenderCoalesceMs`（33 ms），于是一帧最多等两个窗口。改为跑完已经打开的那个窗口，纯算术抽到 `insights/RenderPacing.h::RemainingPacingDelayMs`。
+2. **终止帧被节奏窗口拖住**（主因）：合并器存在的意义是丢掉「会被下一帧取代」的那一帧。但一个 generation 的**终止帧没有下一帧**，让它等 33 ms 什么都没省下，只把唯一该画的那一帧推后。现在终止帧走 `PostRender(..., paintNow=true)`，到即画。
+
+### 20.2 实现口径
+
+- 窗口从上一次渲染**开始**计时；`RemainingPacingDelayMs(since, window)` 返回 0 表示立刻画，返回 `>0` 表示定时器一定落在窗口关闭之后（`+1` 是 `DispatcherQueueTimer` 的舍入保护，否则会被要求再等一次 = 第二个窗口）。
+- 节奏只作用于**流式（provision）帧**：连打时它把同窗口内的多帧合成一次 pass，避免重量级 realize 叠加。
+- **结束一个答案的帧**（`RenderResults(..., final=true)`，含 `daemon is unavailable` 错误帧）不受窗口约束。
+- `pendingRenderNow` 与槽内动作是同一对状态：一起写、一起消费、一起回滚。
+- 每 keystroke 的绘制次数不变（3 帧情形改前改后同为 2 次 pass），改善的只是落地时刻。
+
+### 20.3 明确否决的方案
+
+把 `keepListedRows` 的判据从 `!visibleOrder.empty()` 改成 `!hits.empty()`（让换代时的空白首帧不再清空列表）能把延迟再降一档，但**是错的**：`visibleOrder` 在换代时被重置，正因为如此它才保证保留下来的行属于当前 generation；改用 `hits` 会让「无结果的新查询」一直显示上一个查询的旧行。列表清空语义保持原样。
+
+### 20.4 本轮实测数据
+
+- `build.ps1`：warning C = 0，error = 0。
+- `LogicProbe`：`cases=34 failing=0`，`all=3200`，新增 `renderpacing=20`（floor 已同步）。
+- `pres_preview_uat.ps1 -BurstMs 40`：12/12 PASS（`pillDips=0`、`minRows=6`、收尾保持高位），节奏改动未引入高度抖动。
+- `pres_uat.ps1`：41/41 PASS；`pres_dup.ps1`：FAILS 0。
+- 逐行审计：`_tmp/audit/gui-render/20261019-041235-render-pacing.md`。
+- 遗留：连打时 provision 帧最多被 park 一个窗口，会推迟「首屏可用结果」指标最多 34 ms（有意取舍）。

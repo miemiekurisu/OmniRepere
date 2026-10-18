@@ -15,6 +15,7 @@
 #include "insights/LauncherLayout.h"
 #include "insights/FileMeta.h"
 #include "insights/Preferences.h"
+#include "insights/RenderPacing.h"
 #include "SettingsWindow.h"
 #include "platform/ShellCapabilities.h"
 #include "platform/MonitorDpi.h"
@@ -165,6 +166,19 @@ namespace winrt::OmniRepere::implementation
         // The pause a card waits out before it folds to a smaller answer.  Streaming batches and
         // keystrokes arrive faster than this, so the fold happens once, after the motion.
         constexpr int GeometrySettleDelayMs = 300;
+        // The shortest gap two render passes may sit at.  The daemon answers a keystroke with a
+        // streaming frame and a final frame, and at about 5 ms a row both of them land inside one
+        // frame used to be laid out, measured and painted twice -- which is what read as typing lag.
+        constexpr int RenderCoalesceMs = 33;
+        // How long the inspector column waits after its content changed before it is allowed to say
+        // how tall it needs to be.  None of the callers that change what the column holds has a
+        // finished layout to measure with: the snippet has only just been replaced, the bitmap has
+        // only just become visible on the way back from a decoder, the column has only just been
+        // given its width.  A reading taken before that pass is the stale one, so the ask is for one
+        // more reading shortly after it -- and repeated asks collapse into one, because the newest
+        // reading is the only one that can be right.
+        constexpr int PreviewMeasureDelayMs = 50;
+
         // Fed to the policy as the hysteresis band: a fold smaller than one row is the status row
         // appearing or one dp of batch arithmetic, not a change of size.
         constexpr int GeometryRefitSlackDp = ResultRowHeightDp;
@@ -808,6 +822,26 @@ namespace winrt::OmniRepere::implementation
             return ordered;
         }
 
+        // Puts a flag back the way it was found on scope exit.  The geometry pass has exactly one mode
+        // that is meant to last one decision, and a fold that never reached the policy -- or a layout
+        // read that threw on the way there -- must not leave it stuck there.
+        struct RestoreFlag
+        {
+            explicit RestoreFlag(bool& flag) : target(flag), value(flag)
+            {
+            }
+            RestoreFlag(RestoreFlag const&) = delete;
+            RestoreFlag& operator=(RestoreFlag const&) = delete;
+            ~RestoreFlag()
+            {
+                target = value;
+            }
+
+        private:
+            bool& target;
+            bool value;
+        };
+
     }
 
     struct MainWindow::Implementation
@@ -850,6 +884,14 @@ namespace winrt::OmniRepere::implementation
         bool rowNamesDirty = false;
         bool rowNamesAttached = false;
         winrt::event_token rowNamesToken{};
+        // The render coalescer: one slot for the newest frame that has not been painted, whether its
+        // trip to the UI thread is still queued, and when the last pass actually ran.  Under `mutex`
+        // because the search worker fills the slot and the UI thread drains it.
+        std::function<void()> pendingRender;
+        // Whether the frame holding the slot ends an answer, and so is not subject to the spacing.
+        bool pendingRenderNow = false;
+        bool renderPumpQueued = false;
+        std::chrono::steady_clock::time_point lastRenderAt{};
         HWND windowHandle = nullptr;
         HWND hotkeyWindow = nullptr;
         NOTIFYICONDATAW trayIcon{};
@@ -983,6 +1025,20 @@ namespace winrt::OmniRepere::implementation
         Microsoft::UI::Dispatching::DispatcherQueueTimer announceTimer{ nullptr };
         Microsoft::UI::Dispatching::DispatcherQueueTimer revealTimer{ nullptr };
         Microsoft::UI::Dispatching::DispatcherQueueTimer refitTimer{ nullptr };
+        // Re-arms the render coalescer when a frame arrives inside RenderCoalesceMs of the last pass.
+        Microsoft::UI::Dispatching::DispatcherQueueTimer renderTimer{ nullptr };
+        // One deferred re-read of the inspector column's demand, re-armed by every change to what the
+        // column holds.  Non-repeating and stopped before it fires by the next change.
+        Microsoft::UI::Dispatching::DispatcherQueueTimer previewMeasureTimer{ nullptr };
+        // Guide 6.1: the card body the inspector column is asking for, in dp; 0 with the preview
+        // closed.  UI-thread-only -- it is measured off the panel on screen and spent by the geometry
+        // pass, and nothing off the UI thread has any use for it.
+        int previewBodyDp = 0;
+        bool measuringPreviewBody = false;
+        // One-shot: the next height decision folds with no slack band.  Only the release of a preview
+        // demand sets it, because that fold is the user withdrawing the demand rather than the batch
+        // arithmetic the band exists to ignore.
+        bool releasingPreviewBody = false;
         // Worker-thread queues: bounded, drained by the status worker.
         std::deque<std::uint64_t> pendingCancels;
         std::deque<std::uint32_t> pendingControls;
@@ -1058,6 +1114,7 @@ namespace winrt::OmniRepere::implementation
             refitTimer = nullptr;
             refineTimer = nullptr;
             previewTimer = nullptr;
+            previewMeasureTimer = nullptr;
 
         }
     };
@@ -1081,7 +1138,7 @@ namespace winrt::OmniRepere::implementation
                 L"NoMatchPanel", L"NoMatchText", L"StatusText",
                 L"BusyText", L"LiveRegion", L"AllFilter", L"DocumentFilter",
                 L"ImageFilter", L"VideoFilter", L"AudioFilter", L"OtherFilter",
-                 L"SearchBox", L"PillHost", L"PreviewToggle"
+                 L"SearchBox", L"PillHost", L"PreviewToggle", L"PreviewBox"
             });
             for (const auto* name : controlNames) {
                 if (auto element = content.FindName(name)) {
@@ -1132,6 +1189,32 @@ namespace winrt::OmniRepere::implementation
         implementation->revealTimer = CreateTimer(RevealTickMs, true, [this] { AdvanceReveal(); });
         implementation->refitTimer = CreateTimer(GeometrySettleDelayMs, false,
             [this] { RefitLauncherHeight(); });
+        implementation->renderTimer = CreateTimer(RenderCoalesceMs, false,
+            [this] { ScheduleRender(); });
+        implementation->previewMeasureTimer = CreateTimer(PreviewMeasureDelayMs, false,
+            [this] { UpdatePreviewBodyDp(); });
+        // The preview box band belongs to the launcher design table, because the height arithmetic
+        // that decides how tall the card has to be reads the same two numbers.
+        if (auto box = PreviewBox()) {
+            box.MinHeight(launcher::kPreviewBoxMinDp);
+            box.MaxHeight(launcher::kPreviewBoxMaxDp);
+        }
+        // The inspector measures its own demand, so the two moments that can change it -- the
+        // snippet reflowing and the panel being laid out at a new height -- both ask for a fresh
+        // reading.  Attached in code because the generated accessors a XAML-declared handler needs
+        // are not compiled by this project.
+        if (auto scroll = DetailsPreviewScroll()) {
+            scroll.ViewChanged([this](IInspectable const&, ScrollViewerViewChangedEventArgs const&)
+            {
+                UpdatePreviewBodyDp();
+            });
+        }
+        if (auto panel = DetailsPanel()) {
+            panel.SizeChanged([this](IInspectable const&, SizeChangedEventArgs const&)
+            {
+                UpdatePreviewBodyDp();
+            });
+        }
 
         const HWND windowHandle = winrt::Microsoft::UI::GetWindowFromWindowId(AppWindow().Id());
         implementation->windowHandle = windowHandle;
@@ -1290,6 +1373,89 @@ namespace winrt::OmniRepere::implementation
                 action();
             }
         });
+    }
+
+    // One slot, not a queue: a render action describes the whole batch, so a newer one makes an
+    // older one worthless rather than next in line.  Dropping it is the point -- the daemon answers a
+    // keystroke with a streaming frame and a final frame, and painting the superseded frame is work
+    // spent on an answer nobody ever sees.  The flag travels with the frame it belongs to, because it
+    // is the frame that wins the slot that decides whether a spacing window still applies.
+    void MainWindow::PostRender(std::function<void()> action, bool paintNow)
+    {
+        if (!implementation || !action) {
+            return;
+        }
+        bool enqueue = false;
+        {
+            std::lock_guard lock{ implementation->mutex };
+            implementation->pendingRender = std::move(action);
+            implementation->pendingRenderNow = paintNow;
+            if (!implementation->renderPumpQueued) {
+                implementation->renderPumpQueued = true;
+                enqueue = true;
+            }
+        }
+        if (!enqueue) {
+            return;
+        }
+        if (!implementation->dispatcher.TryEnqueue([weak = get_weak()]
+            {
+                if (const auto window = weak.get()) {
+                    window->ScheduleRender();
+                }
+            })) {
+            std::lock_guard lock{ implementation->mutex };
+            implementation->renderPumpQueued = false;
+            implementation->pendingRender = nullptr;
+            // The urgency belongs to the frame, and the frame is gone, so the two are cleared as one.
+            implementation->pendingRenderNow = false;
+        }
+    }
+
+    // The UI-thread half.  A frame that lands inside RenderCoalesceMs of the pass before it is parked
+    // and re-armed rather than painted, so two frames arriving in the same breath become one pass;
+    // the timer is not repeating, so every park has to re-arm it or the frame is lost.  The re-arm
+    // runs out the window that is already open rather than opening a fresh one, which is what keeps a
+    // parked frame one window away from the keyboard instead of two.
+    void MainWindow::ScheduleRender()
+    {
+        if (!implementation) {
+            return;
+        }
+        std::function<void()> action;
+        bool paintNow = false;
+        {
+            std::lock_guard lock{ implementation->mutex };
+            implementation->renderPumpQueued = false;
+            action = std::move(implementation->pendingRender);
+            implementation->pendingRender = nullptr;
+            paintNow = implementation->pendingRenderNow;
+            implementation->pendingRenderNow = false;
+            if (!action) {
+                return;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            // Spacing exists to skip a pass the next frame would have superseded.  A frame that ends
+            // an answer has no next frame, so parking it saves nothing and spends the one delay a
+            // person actually feels: the list going still while the keyboard keeps typing.
+            if (!paintNow
+                && implementation->lastRenderAt != std::chrono::steady_clock::time_point{}
+                && implementation->renderTimer) {
+                const auto sinceRenderMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    now - implementation->lastRenderAt).count();
+                const int waitMs = omni::insights::RemainingPacingDelayMs(sinceRenderMs,
+                    RenderCoalesceMs);
+                if (waitMs > 0) {
+                    implementation->pendingRender = std::move(action);
+                    implementation->renderTimer.Interval(std::chrono::milliseconds{ waitMs });
+                    implementation->renderTimer.Start();
+                    return;
+                }
+            }
+            implementation->lastRenderAt = now;
+        }
+        // Outside the lock: a render pass reads the rows, and reads the same mutex to do it.
+        action();
     }
 
     void MainWindow::ApplyPreferences()
@@ -2433,7 +2599,12 @@ namespace winrt::OmniRepere::implementation
         // a hole the size of a list it does not have.
         const bool surfaceShown = ResultsHost().Visibility() == Visibility::Visible;
         implementation->lastBatchFinal = false;
-        ResetRendered();
+        // The rows from the previous keystroke deliberately stay on the card.  Clearing them here
+        // folded the surface onto the search box and grew it back on every character, which is the
+        // blink the filter row and the list used to have between keystrokes; SyncRowSlots diffs the
+        // batch against what is on screen and moves only the stretch that differs, so the replace is
+        // a mutation and not a rebuild.  The paths that genuinely have no answer -- an error, a
+        // cleared query -- still clear, and they are the only other callers of ResetRendered.
         // Guide 6.1: a new generation replaces the list, so the preview describing the old
         // Active Result has to go before the new batch can land.
         ClearPreview();
@@ -2543,7 +2714,7 @@ namespace winrt::OmniRepere::implementation
                     }
                 }
                 if (current && !keepListedRows) {
-                    PostToUi([this, generation, traceId, error = std::move(error),
+                    PostRender([this, generation, traceId, error = std::move(error),
                         hits = std::move(hits)]
                     {
                         RenderResults(generation, error, std::move(hits), false, traceId);
@@ -2575,11 +2746,11 @@ namespace winrt::OmniRepere::implementation
             if (current) {
                 omni::diag::LatencyLog::Instance().FinalFrame(traceId,
                     static_cast<std::uint32_t>(hits.size()));
-                PostToUi([this, generation, traceId,
+                PostRender([this, generation, traceId,
                     error = std::move(reply.error), hits = std::move(hits)]
                 {
                     RenderResults(generation, error, std::move(hits), true, traceId);
-                });
+                }, true);
             }
         }
     }
@@ -2723,11 +2894,15 @@ namespace winrt::OmniRepere::implementation
         ResultsHost().Visibility(implementation->listedHits.empty() && !showNoMatch
             ? Visibility::Collapsed
             : Visibility::Visible);
-        UpdateResultGeometry(true);
         UpdateDetailsPanel();
         // Semantic refine keeps the generation and enriches the same list, so the preview has to
         // follow the refreshed hits instead of describing a stale row.
         UpdatePreview();
+        // The inspector has its content now, so this is the moment to ask it how tall it needs, and
+        // the geometry pass spends that answer.  Asking after the geometry pass is what made the
+        // preview clip inside a card the preview could have afforded.
+        UpdatePreviewBodyDp();
+        UpdateResultGeometry(true);
         omni::diag::LatencyLog::Instance().RenderDone(traceId,
             static_cast<std::uint32_t>(implementation->listedHits.size()), final);
         if (!final) {
@@ -3157,6 +3332,11 @@ namespace winrt::OmniRepere::implementation
         if (!implementation) {
             return;
         }
+        // Whatever this writes changes the column's chrome, its snippet, or both, and none of it is
+        // measurable until the layout pass that follows has run.  Asking once at the top covers every
+        // exit -- including the two that collapse the column, which is exactly where a collapsed
+        // panel raises no size change to notice that its height has been given back.
+        RequestPreviewMeasurement();
         // Guide 6.1: with the switch off the right column is not built at all, so no selection,
         // batch or metadata arrival may bring it back on its own.
         if (!implementation->previewEnabled) {
@@ -3308,6 +3488,9 @@ namespace winrt::OmniRepere::implementation
             return;
         }
         implementation->rowNamesDirty = false;
+        // Bounded by the render cap rather than by the batch, because this is the list's own item
+        // count: a position the virtualizing panel has not realized answers with no container, and
+        // asking it costs nothing beyond that.  WireItemContainer is a no-op for exactly those.
         const std::int32_t count = static_cast<std::int32_t>(ResultList().Items().Size());
         for (std::int32_t index = 0; index < count; ++index) {
             if (auto container = ResultList().ContainerFromIndex(index).try_as<ListViewItem>()) {
@@ -3593,6 +3776,8 @@ namespace winrt::OmniRepere::implementation
         // opened, dismissed, or left behind describing an object the list no longer holds.
         if (!implementation->previewEnabled) {
             ClearPreview();
+            // The column is released, so whatever card height it was owed is released with it.
+            RequestPreviewMeasurement();
             return;
         }
         std::uint64_t generation = 0;
@@ -3667,7 +3852,11 @@ namespace winrt::OmniRepere::implementation
                 implementation->previewPath = implementation->previewHit.path;
                 implementation->previewContent = omni::insights::BuildQuickLook(
                     implementation->previewHit, std::wstring{}, false);
-                wantsImage = omni::insights::KindWantsPreviewImage(implementation->previewHit.kind)
+                // The backend reports most pictures with the generic `file` kind, so the extension is
+                // part of the question: without it the rows the list already draws as pictures never
+                // get a bitmap request at all and the column is text for ever.
+                wantsImage = omni::insights::KindWantsPreviewImage(implementation->previewHit.kind,
+                    implementation->previewHit.path)
                     && !implementation->previewPath.empty();
             }
         }
@@ -3733,6 +3922,10 @@ namespace winrt::OmniRepere::implementation
         if (auto text = DetailsPreviewScroll()) {
             text.Visibility(showImage ? Visibility::Collapsed : Visibility::Visible);
         }
+        // A bitmap and a snippet ask for different bands, and this is the first moment the column
+        // knows which of the two it holds: the decode finished on a worker, so no earlier reader
+        // could have told.  Without this the image half of the box never grows past its floor.
+        RequestPreviewMeasurement();
     }
 
     void MainWindow::RequestPreviewImage(std::uint64_t generation, std::wstring const& path)
@@ -4199,14 +4392,132 @@ namespace winrt::OmniRepere::implementation
                 anchorOffsetDp = MulDiv(offset, 96, dpi);
             }
         }
-        const int boxCeilingDp = launcher::ClampHeightToWorkAreaDp(
-            launcher::SurfaceHeightCeilingDp(implementation->expandedBrowse, rowHeightDp),
-            workHeightDp, anchorOffsetDp);
+        // Two demands on the same card: the rows the design table allows, and -- with the preview
+        // open -- the inspector column's own need to show what it holds.  The taller of the two
+        // sets the design ceiling and the work area keeps the last word, so a demand that does not
+        // fit degrades into a preview that scrolls rather than a card hanging off the screen.
+        int designHeightDp = launcher::SurfaceHeightCeilingDp(implementation->expandedBrowse, rowHeightDp);
+        designHeightDp = std::max(designHeightDp,
+            launcher::PreviewSurfaceCeilingDp(implementation->previewBodyDp));
+        const int boxCeilingDp = launcher::ClampHeightToWorkAreaDp(designHeightDp, workHeightDp, anchorOffsetDp);
         // LauncherClientPixelSize adds the slit back when it turns a committed content height into a
         // window height, so the ceiling every caller here compares against is the box minus that
         // slit -- counted once, in this one place, which is also what makes the compact ceiling
         // (526 dp of content in a 532 dp box) agree with the rectangle it produces.
         return std::max(LauncherIdleHeightDp, boxCeilingDp - LauncherCardInsetYDp);
+    }
+
+    // The part of the inspector column that is not the preview box: its padding, the rows above and
+    // below the box, and the gap on either side of it.  It has to be added up from the siblings
+    // rather than subtracted from the panel, because the panel is however tall the card happens to
+    // be while the box is clamped inside its band -- taking the difference of those two reads the
+    // clamp and the card's slack as chrome, which makes the card grow in several visible steps
+    // instead of one.
+    int MainWindow::PreviewPanelChromeDp()
+    {
+        const auto panel = DetailsPanel();
+        if (!panel) {
+            return 0;
+        }
+        const auto inner = panel.Child().try_as<Grid>();
+        if (!inner) {
+            return 0;
+        }
+        const auto padding = panel.Padding();
+        double chrome = padding.Top + padding.Bottom;
+        const int rows = static_cast<int>(inner.RowDefinitions().Size());
+        chrome += inner.RowSpacing() * (rows > 1 ? rows - 1 : 0);
+        // Without the box there is no sibling to leave out, so the sum would silently become the
+        // whole panel -- a chrome that grows with the card is precisely the feedback this function
+        // exists to avoid.  An unconnected box therefore means "no measurement", not a wrong one.
+        const auto box = PreviewBox();
+        if (!box) {
+            return 0;
+        }
+        const auto children = inner.Children();
+        for (std::uint32_t index = 0; index < children.Size(); ++index) {
+            const auto child = children.GetAt(index);
+            // The one sibling with slack is the box itself; everything else sizes to its content,
+            // which is what makes a collapsed row contribute nothing here without special casing.
+            if (child == box) {
+                continue;
+            }
+            if (const auto element = child.try_as<FrameworkElement>()) {
+                chrome += element.ActualHeight();
+            }
+        }
+        return chrome > 0.0 ? static_cast<int>(chrome + 0.5) : 0;
+    }
+
+    // Guide 6.1 with the preview open: the card commits to whatever the inspector column needs, even
+    // when the rows need less, and the list is what leaves the space.  That is the trade -- showing
+    // the preview whole outranks packing the list -- and the column's demand already goes through
+    // MaxSurfaceHeightDp, so the work area decides what actually survives.
+    // The one hook every change to the inspector column's content uses.  The demand is a measurement
+    // and a measurement needs the layout pass that its own content requires, which no caller here
+    // has yet run -- so the ask is for a reading a layout later, and the newest ask wins.  Nothing is
+    // lost when the timer is missing: the panel's own SizeChanged and the render pass both still read
+    // the column, so the worst case is a demand that settles one pass later, never a demand that
+    // never arrives.
+    void MainWindow::RequestPreviewMeasurement()
+    {
+        if (!implementation || !implementation->previewMeasureTimer) {
+            return;
+        }
+        implementation->previewMeasureTimer.Stop();
+        implementation->previewMeasureTimer.Start();
+    }
+
+    void MainWindow::UpdatePreviewBodyDp()
+    {
+        if (!implementation || implementation->measuringPreviewBody) {
+            return;
+        }
+        // Every part the measurement reads is looked up by name, so a window whose connect step did
+        // not run hands back null rather than a value.  That is a reason to measure nothing, not a
+        // reason to throw on the way there, and it has to be settled before anything is marked as
+        // being measured -- otherwise a failed read would leave the reentry guard stuck down.
+        const auto panel = DetailsPanel();
+        const auto box = PreviewBox();
+        const auto image = DetailsPreviewImage();
+        const auto scroll = DetailsPreviewScroll();
+        const auto list = ResultList();
+        if (!panel || !box || !image || !scroll || !list) {
+            return;
+        }
+        implementation->measuringPreviewBody = true;
+        int demandDp = 0;
+        const bool open = implementation->previewEnabled
+            && panel.Visibility() == Visibility::Visible;
+        if (open && panel.ActualHeight() > 0.0) {
+            int wantedDp = 0;
+            if (image.Visibility() == Visibility::Visible) {
+                // A bitmap spreads into whatever it is given, so there is nothing to measure.  The box
+                // asks for the top of its band and the work area decides what it gets.
+                wantedDp = launcher::kPreviewBoxMaxDp;
+            } else if (const double extent = scroll.ExtentHeight(); extent > 0.0) {
+                // The scroll extent is the snippet laid out at the width it has, so it moves with the
+                // column width and never with the card height.  The box's own 12 dp padding, both
+                // faces, is what turns a text height into a box height.
+                wantedDp = static_cast<int>(extent + 24.0 + 0.5);
+            }
+            demandDp = launcher::PreviewBodyDemandDp(
+                static_cast<int>(std::max(0.0, list.MaxHeight())),
+                PreviewPanelChromeDp(), wantedDp);
+        }
+        implementation->measuringPreviewBody = false;
+        if (demandDp == implementation->previewBodyDp) {
+            return;
+        }
+        const RestoreFlag restore{ implementation->releasingPreviewBody };
+        // Releasing a demand the user withdrew -- switch off, selection gone, column collapsed -- is a
+        // change of shape, so the card hands the height straight back instead of keeping it because
+        // the fold happens to be smaller than a row.  A demand that merely changed size, the same box
+        // holding a shorter snippet, still goes through the slack band, which is what keeps the card
+        // from twitching on every keystroke.
+        implementation->releasingPreviewBody = implementation->previewBodyDp > 0 && demandDp == 0;
+        implementation->previewBodyDp = demandDp;
+        UpdateResultGeometry(false);
     }
 
     void MainWindow::UpdateResultGeometry(bool animate)
@@ -4256,10 +4567,18 @@ namespace winrt::OmniRepere::implementation
         // box that holds no query is what let a launcher sitting in the tray grow into an empty
         // card, and what made the Tab row blink in and out between keystrokes, so the resting
         // pill height is a shape decision here rather than a number the callers have to remember.
+        // The preview's claim on the body, spent against the same ceiling the rows were clamped to.
+        // The list keeps its own smaller MaxHeight, so it still lays out only its rows and the rest
+        // of the card is the whitespace the preview bought.
+        int bodyHeightDp = listHeightDp;
+        if (!implementation->rows.empty() && !implementation->noMatchVisible
+            && implementation->previewBodyDp > bodyHeightDp) {
+            bodyHeightDp = std::min(implementation->previewBodyDp, maxHeightDp);
+        }
         const int totalHeightDp = idleShape
             ? LauncherIdleHeightDp
             : SearchBoxHeightDp + ResultChromeHeightDp + statusChromeDp + headerDp
-                + (implementation->noMatchVisible ? NoMatchHeightDp : listHeightDp);
+                + (implementation->noMatchVisible ? NoMatchHeightDp : bodyHeightDp);
         ApplyLauncherHeight(totalHeightDp, animate);
         if (idleShape) {
             CollapseLauncherSurfacePanels();
@@ -4383,6 +4702,10 @@ namespace winrt::OmniRepere::implementation
             panel.Width(static_cast<double>(insights::launcher::PreviewColumnDp(
                 implementation->surfaceWidthDp)));
         }
+        // Either way the column's demand has just moved: on, because a different column width
+        // re-flows the snippet and a re-flowed snippet is a different height; off, because a column
+        // that is not on screen is owed no height at all.
+        RequestPreviewMeasurement();
         // Off hides the column immediately.  On hands it back to the one authority that knows
         // whether there is an Active Result to put in it, so the switch cannot invent an empty
         // right column.
@@ -5127,8 +5450,11 @@ namespace winrt::OmniRepere::implementation
         if (!implementation) {
             return;
         }
+        // The slack band is what stops a status row or a dp of batch arithmetic from resizing the card.
+        // A released preview column is neither of those: on a text snippet the fold it asks for is
+        // smaller than one row, so without this the card would keep the height the column was owed.
         const insights::LauncherHeightPolicy policy{ LauncherIdleHeightDp, MaxSurfaceHeightDp(),
-            GeometryRefitSlackDp };
+            implementation->releasingPreviewBody ? 0 : GeometryRefitSlackDp };
         // The committed height is the one the window already asked for, which AdjustWindowBounds
         // is the only writer of, so the policy can never be reasoning about a height that drifted
         // away from the rectangle on screen.
@@ -5498,6 +5824,9 @@ namespace winrt::OmniRepere::implementation
         }
         else if (name == L"DetailsShellIcon") {
             DetailsShellIcon(target.as<Microsoft::UI::Xaml::Controls::Image>());
+        }
+        else if (name == L"PreviewBox") {
+            PreviewBox(target.as<Microsoft::UI::Xaml::Controls::Border>());
         }
         else if (name == L"DetailsPreviewScroll") {
             DetailsPreviewScroll(target.as<Microsoft::UI::Xaml::Controls::ScrollViewer>());

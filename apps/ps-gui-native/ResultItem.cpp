@@ -7,13 +7,17 @@ namespace winrt::OmniRepere::implementation
 {
     void ResultItem::Glyph(winrt::hstring const& value)
     {
-        glyph = value;
+        if (!Assign(glyph, value)) {
+            return;
+        }
         Raise(L"Glyph");
     }
 
     void ResultItem::Title(winrt::hstring const& value)
     {
-        title = value;
+        if (!Assign(title, value)) {
+            return;
+        }
         Raise(L"Title");
         Raise(L"AutomationName");
     }
@@ -44,176 +48,234 @@ namespace winrt::OmniRepere::implementation
 
     void ResultItem::Evidence(winrt::hstring const& value)
     {
-        evidence = value;
+        if (!Assign(evidence, value)) {
+            return;
+        }
         Raise(L"Evidence");
     }
 
     void ResultItem::Location(winrt::hstring const& value)
     {
-        location = value;
+        if (!Assign(location, value)) {
+            return;
+        }
         Raise(L"Location");
         Raise(L"AutomationName");
     }
 
     void ResultItem::Metadata(winrt::hstring const& value)
     {
-        metadata = value;
+        if (!Assign(metadata, value)) {
+            return;
+        }
         Raise(L"Metadata");
     }
 
     void ResultItem::Path(winrt::hstring const& value)
     {
-        path = value;
+        if (!Assign(path, value)) {
+            return;
+        }
         Raise(L"Path");
     }
 
     void ResultItem::Expanded(bool value)
     {
-        expanded = value;
+        if (!Assign(expanded, value)) {
+            return;
+        }
         Raise(L"Expanded");
     }
 
     void ResultItem::PinnedExpanded(bool value)
     {
-        pinnedExpanded = value;
+        if (!Assign(pinnedExpanded, value)) {
+            return;
+        }
         Raise(L"PinnedExpanded");
     }
 
     void ResultItem::DuplicateBadge(winrt::hstring const& value)
     {
-        duplicateBadge = value;
+        if (!Assign(duplicateBadge, value)) {
+            return;
+        }
         Raise(L"DuplicateBadge");
     }
 
     void ResultItem::ChevronGlyph(winrt::hstring const& value)
     {
-        chevronGlyph = value;
+        if (!Assign(chevronGlyph, value)) {
+            return;
+        }
         Raise(L"ChevronGlyph");
     }
 
     void ResultItem::MediaHint(winrt::hstring const& value)
     {
-        mediaHint = value;
+        if (!Assign(mediaHint, value)) {
+            return;
+        }
         Raise(L"MediaHint");
     }
 
     void ResultItem::KindText(winrt::hstring const& value)
     {
-        kindText = value;
+        if (!Assign(kindText, value)) {
+            return;
+        }
         Raise(L"KindText");
     }
 
     void ResultItem::ModifiedText(winrt::hstring const& value)
     {
-        modifiedText = value;
+        if (!Assign(modifiedText, value)) {
+            return;
+        }
         Raise(L"ModifiedText");
     }
 
     void ResultItem::SizeText(winrt::hstring const& value)
     {
-        sizeText = value;
+        if (!Assign(sizeText, value)) {
+            return;
+        }
         Raise(L"SizeText");
     }
 
     void ResultItem::SourceText(winrt::hstring const& value)
     {
-        sourceText = value;
+        if (!Assign(sourceText, value)) {
+            return;
+        }
         Raise(L"SourceText");
     }
 
     void ResultItem::PathText(winrt::hstring const& value)
     {
-        pathText = value;
+        if (!Assign(pathText, value)) {
+            return;
+        }
         Raise(L"PathText");
     }
 
     void ResultItem::NameColumnWidth(double value)
     {
-        nameColumnWidth = value;
+        if (!Assign(nameColumnWidth, value)) {
+            return;
+        }
         Raise(L"NameColumnWidth");
     }
 
     void ResultItem::KindColumnIndex(std::int32_t value)
     {
-        kindColumnIndex = value;
+        if (!Assign(kindColumnIndex, value)) {
+            return;
+        }
         Raise(L"KindColumnIndex");
     }
 
     void ResultItem::KindColumnWidth(double value)
     {
-        kindColumnWidth = value;
+        if (!Assign(kindColumnWidth, value)) {
+            return;
+        }
         Raise(L"KindColumnWidth");
     }
 
     void ResultItem::PathColumnIndex(std::int32_t value)
     {
-        pathColumnIndex = value;
+        if (!Assign(pathColumnIndex, value)) {
+            return;
+        }
         Raise(L"PathColumnIndex");
     }
 
     void ResultItem::PathColumnWidth(double value)
     {
-        pathColumnWidth = value;
+        if (!Assign(pathColumnWidth, value)) {
+            return;
+        }
         Raise(L"PathColumnWidth");
     }
 
     void ResultItem::ModifiedColumnIndex(std::int32_t value)
     {
-        modifiedColumnIndex = value;
+        if (!Assign(modifiedColumnIndex, value)) {
+            return;
+        }
         Raise(L"ModifiedColumnIndex");
     }
 
     void ResultItem::ModifiedColumnWidth(double value)
     {
-        modifiedColumnWidth = value;
+        if (!Assign(modifiedColumnWidth, value)) {
+            return;
+        }
         Raise(L"ModifiedColumnWidth");
     }
 
     void ResultItem::SizeColumnIndex(std::int32_t value)
     {
-        sizeColumnIndex = value;
+        if (!Assign(sizeColumnIndex, value)) {
+            return;
+        }
         Raise(L"SizeColumnIndex");
     }
 
     void ResultItem::SizeColumnWidth(double value)
     {
-        sizeColumnWidth = value;
+        if (!Assign(sizeColumnWidth, value)) {
+            return;
+        }
         Raise(L"SizeColumnWidth");
     }
 
     void ResultItem::SourceColumnIndex(std::int32_t value)
     {
-        sourceColumnIndex = value;
+        if (!Assign(sourceColumnIndex, value)) {
+            return;
+        }
         Raise(L"SourceColumnIndex");
     }
 
     void ResultItem::SourceColumnWidth(double value)
     {
-        sourceColumnWidth = value;
+        if (!Assign(sourceColumnWidth, value)) {
+            return;
+        }
         Raise(L"SourceColumnWidth");
     }
 
     void ResultItem::DuplicateColumnIndex(std::int32_t value)
     {
-        duplicateColumnIndex = value;
+        if (!Assign(duplicateColumnIndex, value)) {
+            return;
+        }
         Raise(L"DuplicateColumnIndex");
     }
 
     void ResultItem::DuplicateColumnWidth(double value)
     {
-        duplicateColumnWidth = value;
+        if (!Assign(duplicateColumnWidth, value)) {
+            return;
+        }
         Raise(L"DuplicateColumnWidth");
     }
 
     void ResultItem::RowListVisibility(Microsoft::UI::Xaml::Visibility value)
     {
-        rowListVisibility = value;
+        if (!Assign(rowListVisibility, value)) {
+            return;
+        }
         Raise(L"RowListVisibility");
     }
 
     void ResultItem::RowDetailsVisibility(Microsoft::UI::Xaml::Visibility value)
     {
-        rowDetailsVisibility = value;
+        if (!Assign(rowDetailsVisibility, value)) {
+            return;
+        }
         Raise(L"RowDetailsVisibility");
     }
 
@@ -237,86 +299,114 @@ namespace winrt::OmniRepere::implementation
 
     void ResultItem::GroupLabel(winrt::hstring const& value)
     {
-        groupLabel = value;
+        if (!Assign(groupLabel, value)) {
+            return;
+        }
         Raise(L"GroupLabel");
     }
 
     void ResultItem::GroupToken(winrt::hstring const& value)
     {
-        groupToken = value;
+        if (!Assign(groupToken, value)) {
+            return;
+        }
         Raise(L"GroupToken");
     }
 
     void ResultItem::GroupChevronGlyph(winrt::hstring const& value)
     {
-        groupChevronGlyph = value;
+        if (!Assign(groupChevronGlyph, value)) {
+            return;
+        }
         Raise(L"GroupChevronGlyph");
     }
 
     void ResultItem::GroupHeaderVisibility(Microsoft::UI::Xaml::Visibility value)
     {
-        groupHeaderVisibility = value;
+        if (!Assign(groupHeaderVisibility, value)) {
+            return;
+        }
         Raise(L"GroupHeaderVisibility");
     }
 
     void ResultItem::DuplicateCount(std::uint32_t value)
     {
-        duplicateCount = value;
+        if (!Assign(duplicateCount, value)) {
+            return;
+        }
         Raise(L"DuplicateCount");
         Raise(L"AutomationName");
     }
 
     void ResultItem::DuplicateVisibility(Microsoft::UI::Xaml::Visibility value)
     {
-        duplicateVisibility = value;
+        if (!Assign(duplicateVisibility, value)) {
+            return;
+        }
         Raise(L"DuplicateVisibility");
     }
 
     void ResultItem::MediaHintVisibility(Microsoft::UI::Xaml::Visibility value)
     {
-        mediaHintVisibility = value;
+        if (!Assign(mediaHintVisibility, value)) {
+            return;
+        }
         Raise(L"MediaHintVisibility");
     }
 
     void ResultItem::OfflineVisibility(Microsoft::UI::Xaml::Visibility value)
     {
-        offlineVisibility = value;
+        if (!Assign(offlineVisibility, value)) {
+            return;
+        }
         Raise(L"OfflineVisibility");
     }
 
     void ResultItem::Tint(Microsoft::UI::Xaml::Media::SolidColorBrush const& value)
     {
-        tint = value;
+        if (!Assign(tint, value)) {
+            return;
+        }
         Raise(L"Tint");
     }
 
     void ResultItem::Icon(Microsoft::UI::Xaml::Media::ImageSource const& value)
     {
-        icon = value;
+        if (!Assign(icon, value)) {
+            return;
+        }
         Raise(L"Icon");
     }
 
     void ResultItem::ShellIconVisibility(Microsoft::UI::Xaml::Visibility value)
     {
-        shellIconVisibility = value;
+        if (!Assign(shellIconVisibility, value)) {
+            return;
+        }
         Raise(L"ShellIconVisibility");
     }
 
     void ResultItem::ChipVisibility(Microsoft::UI::Xaml::Visibility value)
     {
-        chipVisibility = value;
+        if (!Assign(chipVisibility, value)) {
+            return;
+        }
         Raise(L"ChipVisibility");
     }
 
     void ResultItem::RowDividerVisibility(Microsoft::UI::Xaml::Visibility value)
     {
-        rowDividerVisibility = value;
+        if (!Assign(rowDividerVisibility, value)) {
+            return;
+        }
         Raise(L"RowDividerVisibility");
     }
 
     void ResultItem::TreeConnectorVisibility(Microsoft::UI::Xaml::Visibility value)
     {
-        treeConnectorVisibility = value;
+        if (!Assign(treeConnectorVisibility, value)) {
+            return;
+        }
         Raise(L"TreeConnectorVisibility");
     }
 
@@ -328,19 +418,25 @@ namespace winrt::OmniRepere::implementation
 
     void ResultItem::OfflineBadge(winrt::hstring const& value)
     {
-        offlineBadge = value;
+        if (!Assign(offlineBadge, value)) {
+            return;
+        }
         Raise(L"OfflineBadge");
     }
 
     void ResultItem::EvidenceVisibility(Microsoft::UI::Xaml::Visibility value)
     {
-        evidenceVisibility = value;
+        if (!Assign(evidenceVisibility, value)) {
+            return;
+        }
         Raise(L"EvidenceVisibility");
     }
 
     void ResultItem::MetadataVisibility(Microsoft::UI::Xaml::Visibility value)
     {
-        metadataVisibility = value;
+        if (!Assign(metadataVisibility, value)) {
+            return;
+        }
         Raise(L"MetadataVisibility");
     }
 

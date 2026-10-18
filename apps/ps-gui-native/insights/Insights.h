@@ -171,10 +171,12 @@ namespace omni::insights
         std::wstring cachedPreviewPath,
         bool cachedPreviewExists);
 
-    // Doc 19: whether Quick Look has to ask the daemon for a cached bitmap for this
-    // kind.  Video and audio are deliberately excluded: the launcher renders their
+    // Doc 19: whether Quick Look has to ask the daemon for a cached bitmap for this hit.  A picture
+    // is a picture whether the backend named it one or only gave it a picture extension, because the
+    // photo plane is a separate index and reaches the launcher as the generic `file` kind for most
+    // pictures.  Video and audio are deliberately excluded: the launcher renders their
     // scene/transcript text and never decodes them (doc 22, doc 90.1 item 14).
-    bool KindWantsPreviewImage(std::wstring const& kind);
+    bool KindWantsPreviewImage(std::wstring const& kind, std::wstring const& path);
 
     // Doc 19: file URI for a physical path, because Image.Source takes a URI and the
     // launcher only ever holds a path.  Drive paths and UNC shares are accepted; relative
