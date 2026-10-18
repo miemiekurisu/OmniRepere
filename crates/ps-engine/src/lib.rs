@@ -4858,6 +4858,65 @@ impl Engine {
         });
     }
 
+    /// Streaming query with structured hard filters. Filters are enforced on
+    /// the lexical plane; semantic recall is disabled so a vector row can
+    /// never bypass a type constraint. The Fused frame is the terminal and
+    /// supersedes the Lexical frame under stable `object_id` keys.
+    fn stream_filtered_burst_with_cancel_emit(
+        &self,
+        query: &str,
+        top_k: usize,
+        filters: &[SearchFilter],
+        cancel: Option<&Arc<AtomicBool>>,
+        options: ps_ipc::SearchOptions,
+        emit: &mut dyn FnMut(Response) -> bool,
+    ) {
+        let _fg = enter_foreground_query(&self.policy);
+        if !emit(Response::StreamBatch {
+            seq: 0,
+            phase: ps_ipc::StreamPhase::Start,
+            generation: 0,
+            hits: Vec::new(),
+            evidence: Vec::new(),
+        }) {
+            return;
+        }
+        let bounded_options = ps_ipc::SearchOptions {
+            fuzzy: options.fuzzy,
+            semantic: false,
+        };
+        match self.search_filtered_with_cancel(query, top_k, filters, None, cancel, bounded_options)
+        {
+            Ok((generation, mut hits)) => {
+                let evidence = Self::take_evidence(&mut hits);
+                let frames = [
+                    Response::StreamBatch {
+                        seq: 1,
+                        phase: ps_ipc::StreamPhase::Lexical,
+                        generation,
+                        hits: hits.clone(),
+                        evidence: evidence.clone(),
+                    },
+                    Response::StreamBatch {
+                        seq: 2,
+                        phase: ps_ipc::StreamPhase::Fused,
+                        generation,
+                        hits,
+                        evidence,
+                    },
+                ];
+                for frame in frames {
+                    if !emit(frame) {
+                        return;
+                    }
+                }
+            }
+            Err(error) => {
+                emit(Response::Error { message: error });
+            }
+        }
+    }
+
     /// Poison-tolerant business-plane serialization guard.
     fn business_guard(&self) -> std::sync::MutexGuard<'_, ()> {
         self.business_lock
@@ -5383,6 +5442,13 @@ impl Engine {
         )?;
         self.embed_object(setting_object_id(setting_id), &format!("{key}\n{value}"));
         Ok(setting_id)
+    }
+
+    fn get_setting(&self, key: &str) -> Result<Option<String>, String> {
+        let _guard = self.business_guard();
+        let store =
+            ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
+        store.get_setting(key).map_err(|e| e.to_string())
     }
 
     fn delete_setting(&self, key: &str) -> Result<bool, String> {
@@ -6696,6 +6762,26 @@ impl Engine {
                 self.stream_burst_with_cancel_emit(&query, top_k, Some(&token), options, emit);
                 self.end_search_token(request_id, &token);
             }
+            Request::StreamSearchFilteredOptions {
+                query,
+                top_k,
+                filters,
+                options,
+            } => {
+                let Some(token) = self.begin_search_token(request_id) else {
+                    emit(Self::quota_error());
+                    return;
+                };
+                self.stream_filtered_burst_with_cancel_emit(
+                    &query,
+                    top_k,
+                    &filters,
+                    Some(&token),
+                    options,
+                    emit,
+                );
+                self.end_search_token(request_id, &token);
+            }
             Request::Search { ref query, top_k } => {
                 let Some(token) = self.begin_search_token(request_id) else {
                     emit(Self::quota_error());
@@ -6983,7 +7069,9 @@ impl Engine {
                     message: "preview cache is unavailable".to_owned(),
                 },
             },
-            Request::StreamSearch { .. } | Request::StreamSearchOptions { .. } => Response::Error {
+            Request::StreamSearch { .. }
+            | Request::StreamSearchOptions { .. }
+            | Request::StreamSearchFilteredOptions { .. } => Response::Error {
                 message: "StreamSearch is a streaming family: serve it via handle_stream"
                     .to_owned(),
             },
@@ -7408,6 +7496,10 @@ impl Engine {
                 Ok(id) => Response::Ack {
                     message: format!("setting {key} stored (id {id})"),
                 },
+                Err(e) => Response::Error { message: e },
+            },
+            Request::GetSetting { key } => match self.get_setting(&key) {
+                Ok(value) => Response::Setting { key, value },
                 Err(e) => Response::Error { message: e },
             },
             Request::DeleteSetting { key } => match self.delete_setting(&key) {
@@ -8313,6 +8405,42 @@ mod tests {
         assert_eq!(
             query_status.content_generation, ingest_status.content_generation,
             "query plane must read the ingest-published content generation"
+        );
+    }
+
+    #[test]
+    fn query_plane_follows_ingest_commit_after_open() {
+        let dir = tmp_dir("ps-engine", "qp-follows-commit");
+        let ingest = Engine::open(&dir).expect("ingest engine opens");
+        let query = Engine::open_query_plane_with_wait(&dir, std::time::Duration::from_secs(5))
+            .expect("query plane opens after ingest initializes mirrors");
+        let (before_generation, before_hits) = query
+            .search("queryrefreshunique", 10)
+            .expect("initial query mirror search");
+        assert!(
+            before_hits
+                .iter()
+                .all(|hit| hit.object_id != note_object_id(1)),
+            "unique query must start empty: {before_hits:?}"
+        );
+        match ingest.handle(Request::PutNote {
+            title: "queryrefreshunique".into(),
+            body: "cross-process refresh body".into(),
+        }) {
+            Response::NoteStored { id } => assert_eq!(id, 1),
+            other => panic!("PutNote must store: {other:?}"),
+        }
+        let (after_generation, hits) = query
+            .search("queryrefreshunique", 10)
+            .expect("post-commit query mirror search");
+        assert!(
+            after_generation > before_generation,
+            "generation must advance"
+        );
+        assert!(
+            hits.iter()
+                .any(|hit| hit.kind == "note" && hit.object_id == note_object_id(1)),
+            "query mirror must observe the ingest commit without restart: {hits:?}"
         );
     }
 
@@ -12018,6 +12146,24 @@ mod tests {
                 value: "dark".into(),
             }))
             .contains("setting theme stored")
+        );
+        assert_eq!(
+            engine.handle(Request::GetSetting {
+                key: "theme".into()
+            }),
+            Response::Setting {
+                key: "theme".into(),
+                value: Some("dark".into())
+            }
+        );
+        assert_eq!(
+            engine.handle(Request::GetSetting {
+                key: "missing".into()
+            }),
+            Response::Setting {
+                key: "missing".into(),
+                value: None
+            }
         );
 
         let hits = expect_hits(engine.handle(Request::Search {

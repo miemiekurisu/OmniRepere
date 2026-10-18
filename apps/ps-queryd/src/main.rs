@@ -5,7 +5,7 @@ use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 use ps_engine::{Engine, indexd_endpoint};
-use ps_ipc::{Request, Response, ServerShutdown, serve_until};
+use ps_ipc::{Handler, IpcError, Request, Response, ServerShutdown, serve_until};
 
 fn init_tracing(config: &ps_config::Config) {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
@@ -68,41 +68,12 @@ fn main() -> anyhow::Result<()> {
         "personal-queryd starting (query/process split per ADR-EXEC-002)"
     );
     let shutdown = Arc::new(ServerShutdown::for_endpoint(&config.ipc.endpoint_name));
-    let engine_for_handler = Arc::clone(&engine);
-    let shutdown_for_handler = Arc::clone(&shutdown);
-    let result = serve_until(
-        &config.ipc.endpoint_name,
-        move |request, request_id| {
-            match &request {
-                // Read family served from the local mirror (unconditional
-                // query priority, ADR-EXEC-002 §3). StreamSearch replies
-                // with its Start→Lexical→Fused burst (§7A.3/§38D.1).
-                //
-                // Identity-plane reads (Similar/PhotoSimilar/PhotoDupes/
-                // VideoSimilar/PhotoMetadataSearch) are deliberately NOT
-                // local: the query mirror's state plane is empty
-                // (ADR-EXEC-002 §2), so those requests must reach the
-                // ingest process that owns the identity rows. They fall
-                // through to `forward` below like every other
-                // single-writer-domain request.
-                request if should_serve_locally(request) => {
-                    engine_for_handler.handle_with_request_id(request.clone(), request_id)
-                }
-                Request::Shutdown => {
-                    // forward then stop: the ingest process tears down too
-                    trust_forward_then_stop(&Request::Shutdown);
-                    info!("shutdown request accepted; draining ipc server");
-                    shutdown_for_handler.stop();
-                    vec![Response::Bye]
-                }
-                // Everything else is the ingest process's single-writer
-                // domain (roots, notes CRUD + their index/vector
-                // projection, identity states, control actions).
-                request => vec![forward(request.clone())],
-            }
-        },
-        &shutdown,
-    );
+    let handler = QueryPlaneHandler {
+        engine: Arc::clone(&engine),
+        shutdown: Arc::clone(&shutdown),
+        ingest_endpoint: indexd_endpoint(),
+    };
+    let result = serve_until(&config.ipc.endpoint_name, handler, &shutdown);
     match result {
         Ok(()) => {
             info!("personal-queryd stopped");
@@ -112,30 +83,157 @@ fn main() -> anyhow::Result<()> {
     }
 }
 
-fn should_serve_locally(request: &Request) -> bool {
-    matches!(
-        request,
-        Request::Ping { .. }
-            | Request::Status
-            | Request::Capabilities
-            | Request::ListRoots
-            | Request::Search { .. }
-            | Request::SearchFiltered { .. }
-            | Request::SearchFilteredOptions { .. }
-            | Request::SearchFilteredExpr { .. }
-            | Request::SearchPage { .. }
-            | Request::CancelSearch { .. }
-            | Request::StreamSearch { .. }
-            | Request::StreamSearchOptions { .. }
-            | Request::ContentGroup { .. }
-            | Request::Duplicates { .. }
-            | Request::PhotoPreview { .. }
-            | Request::HierarchyDirs { .. }
-    )
+/// Query-plane IPC handler (ADR-EXEC-002 sec 3; frame contract sec 8.3/8.5).
+///
+/// Implements the frame-emitting `Handler` contract rather than the
+/// request-to-Vec shape on purpose: a streaming burst must leave frame by
+/// frame so the lexical batch reaches the UI before semantic fusion finishes
+/// (doc sec 4 first-batch budget). `Engine::handle_with_request_id` collects
+/// the whole burst instead, which answers the same frames late, and
+/// `ps_ipc::Handler` documents a buffered burst as a budget failure.
+struct QueryPlaneHandler {
+    engine: Arc<Engine>,
+    shutdown: Arc<ServerShutdown>,
+    /// Ingest plane endpoint. A field rather than a direct `indexd_endpoint()`
+    /// call so the forwarding arms stay testable against an absent plane.
+    ingest_endpoint: String,
 }
 
-fn trust_forward_then_stop(request: &Request) {
-    trust_forward_then_stop_to(&indexd_endpoint(), request)
+impl Handler for QueryPlaneHandler {
+    fn handle(
+        &self,
+        request: Request,
+        request_id: u64,
+        emit: &mut dyn FnMut(Response) -> Result<(), IpcError>,
+    ) -> Result<(), IpcError> {
+        if should_serve_locally(&request) {
+            // Local mirror. A streaming family reaches `emit` as the phase
+            // that produced each frame finishes; the first write failure stops
+            // producing (fail-closed, so a half-delivered burst never leaves
+            // this connection in a state a later request would reuse).
+            let mut failure: Option<IpcError> = None;
+            self.engine
+                .handle_with_request_id_emit(request, request_id, &mut |response| {
+                    if failure.is_some() {
+                        return false;
+                    }
+                    match emit(response) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            failure = Some(e);
+                            false
+                        }
+                    }
+                });
+            return match failure {
+                None => Ok(()),
+                Some(e) => Err(e),
+            };
+        }
+        if matches!(request, Request::Shutdown) {
+            // forward then stop: the ingest process tears down too
+            trust_forward_then_stop_to(&self.ingest_endpoint, &request);
+            info!("shutdown request accepted; draining ipc server");
+            self.shutdown.stop();
+            return emit(Response::Bye);
+        }
+        // Everything else is the ingest process single-writer domain (roots,
+        // notes CRUD and their index/vector projection, business reads,
+        // identity states, control actions).
+        emit(forward_to(&self.ingest_endpoint, request))
+    }
+}
+
+/// Query-plane routing table: does the local mirror answer this request?
+///
+/// Deliberately EXHAUSTIVE, with no wildcard fallback. A defaulted answer
+/// quietly sends a whole request family to the wrong plane, and that is
+/// exactly what happened here: StreamSearchFilteredOptions (the request the
+/// WinUI launcher sends) was absent, so it fell through to the ingest forward,
+/// which reads one reply frame and therefore stranded the client after the
+/// Start frame. A new Request variant must now be classified here at compile
+/// time.
+fn should_serve_locally(request: &Request) -> bool {
+    match request {
+        // Query plane: answered from the local read-only mirror with
+        // unconditional query priority (ADR-EXEC-002 sec 3). The streaming
+        // family belongs here as a whole because a forwarded burst cannot be
+        // relayed at all (see forward_to).
+        Request::Ping { .. }
+        | Request::Status
+        | Request::Capabilities
+        | Request::ListRoots
+        | Request::Search { .. }
+        | Request::SearchFiltered { .. }
+        | Request::SearchFilteredOptions { .. }
+        | Request::SearchFilteredExpr { .. }
+        | Request::SearchPage { .. }
+        | Request::CancelSearch { .. }
+        | Request::StreamSearch { .. }
+        | Request::StreamSearchOptions { .. }
+        | Request::StreamSearchFilteredOptions { .. }
+        | Request::ContentGroup { .. }
+        | Request::Duplicates { .. }
+        | Request::PhotoPreview { .. }
+        | Request::HierarchyDirs { .. } => true,
+        // Ingest plane: the single-writer business domain and the destructive
+        // controls. Two processes must not write the same state.
+        Request::Shutdown
+        | Request::ScanRoot { .. }
+        | Request::PutNote { .. }
+        | Request::UpdateNote { .. }
+        | Request::DeleteNote { .. }
+        | Request::PutFileNote { .. }
+        | Request::DeleteFileNote { .. }
+        | Request::PutFileFavorite { .. }
+        | Request::PutFileTag { .. }
+        | Request::DeleteFileTag { .. }
+        | Request::AddFileToCollection { .. }
+        | Request::RemoveFileFromCollection { .. }
+        | Request::CreateCollection { .. }
+        | Request::PutCollection { .. }
+        | Request::DeleteCollection { .. }
+        | Request::PutSmartCollection { .. }
+        | Request::DeleteSmartCollection { .. }
+        | Request::PutBookmark { .. }
+        | Request::DeleteBookmark { .. }
+        | Request::AddRoot { .. }
+        | Request::RemoveRoot { .. }
+        | Request::SetRoot { .. }
+        | Request::IndexControl { .. }
+        | Request::PutSchedule { .. }
+        | Request::DeleteSchedule { .. }
+        | Request::PutSetting { .. }
+        | Request::DeleteSetting { .. }
+        | Request::BackupBusiness { .. }
+        | Request::RestoreBusiness { .. }
+        | Request::ClearPreviewCache
+        | Request::ClearNotes
+        | Request::ClearBookmarks => false,
+        // Ingest plane: business-store reads. The mirror state plane is empty
+        // (ADR-EXEC-002 sec 2), so only the process that owns the SQLite truth
+        // can answer these; GUI preferences keep their backend authority here.
+        Request::GetFileNote { .. }
+        | Request::GetFileFavorite { .. }
+        | Request::GetFileTags { .. }
+        | Request::ListCollections
+        | Request::GetFileCollections { .. }
+        | Request::ListCollectionFiles { .. }
+        | Request::ListSmartCollections
+        | Request::ListSchedule
+        | Request::GetSetting { .. }
+        | Request::ModelStatus => false,
+        // Ingest plane: identity-plane and index-diagnostics reads, same
+        // empty-mirror reason. These own identity rows the mirror does not
+        // have, so forwarding them is a correctness requirement, not a default.
+        Request::IndexStatus
+        | Request::TimeNeighbors { .. }
+        | Request::SimilarTo { .. }
+        | Request::PhotoSimilar { .. }
+        | Request::PhotoDupes { .. }
+        | Request::VideoSimilar { .. }
+        | Request::PhotoMetadataSearch { .. } => false,
+    }
 }
 
 fn trust_forward_then_stop_to(endpoint: &str, request: &Request) {
@@ -144,13 +242,22 @@ fn trust_forward_then_stop_to(endpoint: &str, request: &Request) {
     }
 }
 
-/// One bounded cross-process hop per forwarded call (mutations are rare;
-/// no connection pooling = no stale-handle semantics to design for).
-fn forward(request: Request) -> Response {
-    forward_to(&indexd_endpoint(), request)
-}
-
 fn forward_to(endpoint: &str, request: Request) -> Response {
+    use ps_ipc::messages::{MSG_STREAM_BATCH, expected_response_type, message_type_of_request};
+    // A forward hop reads exactly one reply frame, so it structurally cannot
+    // relay a Start-Lexical-Fused burst: the client would get the lone Start
+    // frame and then block forever on a connection that has already been
+    // dropped with the rest of the burst. The routing table keeps the
+    // streaming family local; this guard keeps any future routing change loud
+    // instead of silently truncating a burst.
+    if expected_response_type(&request) == MSG_STREAM_BATCH {
+        return Response::Error {
+            message: format!(
+                "streaming request (message type {}) must be served by the query plane",
+                message_type_of_request(&request)
+            ),
+        };
+    }
     match ps_ipc::Connection::connect(endpoint) {
         Ok(mut conn) => match conn.request(request) {
             Ok(response) => response,
@@ -166,7 +273,10 @@ fn forward_to(endpoint: &str, request: Request) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::{forward_to, load_config_from, should_serve_locally, trust_forward_then_stop_to};
+    use super::{
+        QueryPlaneHandler, forward_to, load_config_from, should_serve_locally,
+        trust_forward_then_stop_to,
+    };
     use ps_ipc::{IndexAction, Request, Response};
 
     fn tmp_dir(name: &str) -> std::path::PathBuf {
@@ -266,6 +376,12 @@ mod tests {
                 top_k: 1,
                 options: ps_ipc::SearchOptions::default(),
             },
+            Request::StreamSearchFilteredOptions {
+                query: "query".into(),
+                top_k: 1,
+                filters: Vec::new(),
+                options: ps_ipc::SearchOptions::default(),
+            },
             Request::ContentGroup {
                 token: [0; 32],
                 top_k: 1,
@@ -287,7 +403,7 @@ mod tests {
     }
 
     #[test]
-    fn writes_and_control_actions_forward_to_the_ingest_plane() {
+    fn every_non_local_request_family_forwards_to_the_ingest_plane() {
         let requests = [
             Request::Shutdown,
             Request::ScanRoot {
@@ -409,7 +525,47 @@ mod tests {
             Request::ClearPreviewCache,
             Request::ClearNotes,
             Request::ClearBookmarks,
+            Request::PutFileFavorite {
+                path: r"D:\docs\a.txt".into(),
+                favorite: true,
+            },
+            Request::GetFileFavorite {
+                path: r"D:\docs\a.txt".into(),
+            },
+            Request::PutFileTag {
+                path: r"D:\docs\a.txt".into(),
+                tag: "tag".into(),
+            },
+            Request::DeleteFileTag {
+                path: r"D:\docs\a.txt".into(),
+                tag: "tag".into(),
+            },
+            Request::GetFileTags {
+                path: r"D:\docs\a.txt".into(),
+            },
+            Request::PutSmartCollection {
+                title: "smart".into(),
+                query: "query".into(),
+                filter: None,
+                view: None,
+                type_filter: None,
+                builder: None,
+                builder_expr: None,
+            },
+            Request::ListSmartCollections,
+            Request::DeleteSmartCollection { id: 1 },
+            Request::GetSetting { key: "key".into() },
+            Request::ModelStatus,
+            Request::TimeNeighbors {
+                root_id: 1,
+                object_id: 2,
+                window_ms: 1_000,
+                top_k: 1,
+            },
         ];
+        // Together with the local family above this is every `Request` variant:
+        // `should_serve_locally` is an exhaustive match, so a new variant
+        // cannot default its way into the wrong plane.
         assert!(!requests.iter().any(should_serve_locally));
     }
 
@@ -446,5 +602,243 @@ mod tests {
     #[test]
     fn trust_forward_then_stop_tolerates_absent_ingest_endpoint() {
         trust_forward_then_stop_to(&missing_endpoint("trust-stop"), &Request::Shutdown);
+    }
+
+    /// The whole streaming family: the burst the GUI launcher depends on.
+    fn stream_requests() -> [Request; 3] {
+        [
+            Request::StreamSearch {
+                query: "query".into(),
+                top_k: 1,
+            },
+            Request::StreamSearchOptions {
+                query: "query".into(),
+                top_k: 1,
+                options: ps_ipc::SearchOptions::default(),
+            },
+            Request::StreamSearchFilteredOptions {
+                query: "query".into(),
+                top_k: 1,
+                filters: Vec::new(),
+                options: ps_ipc::SearchOptions::default(),
+            },
+        ]
+    }
+
+    #[test]
+    fn streaming_family_is_served_by_the_query_plane() {
+        // Regression (UAT blocker): MSG 96 was missing from the routing table,
+        // so the WinUI launcher streamed through the ingest hop, which reads
+        // exactly one reply frame. The client got Start and then waited
+        // forever for batches that were dropped with the forward connection.
+        for request in stream_requests() {
+            assert!(
+                should_serve_locally(&request),
+                "stream family must stay on the query plane: {request:?}"
+            );
+            assert_eq!(
+                ps_ipc::messages::expected_response_type(&request),
+                ps_ipc::messages::MSG_STREAM_BATCH,
+                "the burst reply family is the guard predicate: {request:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn forwarding_a_stream_burst_is_rejected_before_the_hop() {
+        // The endpoint is absent on purpose: the guard must fire on the request
+        // shape alone. A silent truncation reported as a healthy forward is
+        // the failure mode this test exists to prevent.
+        for request in stream_requests() {
+            let response = forward_to(&missing_endpoint("burst"), request.clone());
+            match response {
+                Response::Error { message } => {
+                    assert!(
+                        message.contains("must be served by the query plane"),
+                        "truncating forward must be rejected by shape: {message}"
+                    );
+                }
+                other => panic!("a truncated burst is worse than a typed error: {other:?}"),
+            }
+        }
+    }
+
+    use ps_ipc::{Handler as _, ServerShutdown};
+    use std::sync::Arc;
+
+    /// Real query mirror on a cold data dir (zero wait budget skips the mirror
+    /// wait), opened once for the handler tests. Frames therefore come from
+    /// the production engine path, not a stand-in (section 11: real components).
+    fn query_plane_handler() -> &'static QueryPlaneHandler {
+        static HANDLER: std::sync::OnceLock<QueryPlaneHandler> = std::sync::OnceLock::new();
+        HANDLER.get_or_init(|| QueryPlaneHandler {
+            engine: Arc::new(
+                ps_engine::Engine::open_query_plane_with_wait(
+                    &tmp_dir("handler"),
+                    std::time::Duration::ZERO,
+                )
+                .expect("open cold query plane"),
+            ),
+            shutdown: Arc::new(ServerShutdown::for_endpoint(
+                "personal-search-queryd-handler-tests-unused",
+            )),
+            ingest_endpoint: missing_endpoint("handler-ingest"),
+        })
+    }
+
+    #[test]
+    fn query_plane_handler_emits_the_burst_in_order() {
+        let handler = query_plane_handler();
+        for request in stream_requests() {
+            let mut frames = Vec::new();
+            handler
+                .handle(request.clone(), 4242, &mut |response| {
+                    frames.push(response);
+                    Ok(())
+                })
+                .expect("emit every frame");
+            let batches: Vec<(u8, ps_ipc::StreamPhase)> = frames
+                .iter()
+                .map(|response| match response {
+                    Response::StreamBatch { seq, phase, .. } => (*seq, *phase),
+                    other => {
+                        panic!("stream family must reply with StreamBatch: {other:?}")
+                    }
+                })
+                .collect();
+            assert_eq!(
+                batches,
+                vec![
+                    (0, ps_ipc::StreamPhase::Start),
+                    (1, ps_ipc::StreamPhase::Lexical),
+                    (2, ps_ipc::StreamPhase::Fused),
+                ],
+                "{request:?} must produce the ordered Start-Lexical-Fused burst"
+            );
+            // Start carries nothing: a handler that buffered the burst until
+            // the last phase could not produce this shape either.
+            match &frames[0] {
+                Response::StreamBatch { hits, evidence, .. } => assert!(
+                    hits.is_empty() && evidence.is_empty(),
+                    "the Start frame announces the burst and carries no rows"
+                ),
+                other => panic!("expected a Start batch: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn query_plane_handler_stops_producing_when_the_peer_is_gone() {
+        let handler = query_plane_handler();
+        let mut emitted = 0usize;
+        let error = handler
+            .handle(stream_requests()[2].clone(), 4243, &mut |response| {
+                emitted += 1;
+                let _ = response;
+                Err(ps_ipc::IpcError::ConnectionClosed)
+            })
+            .expect_err("a dead peer is reported, not swallowed");
+        assert!(matches!(error, ps_ipc::IpcError::ConnectionClosed));
+        assert_eq!(emitted, 1, "producing stops at the first write failure");
+    }
+
+    #[test]
+    fn query_plane_handler_answers_local_reads_from_the_mirror() {
+        let handler = query_plane_handler();
+        let mut frames = Vec::new();
+        handler
+            .handle(
+                Request::Ping {
+                    client_version: "test".into(),
+                },
+                4244,
+                &mut |response| {
+                    frames.push(response);
+                    Ok(())
+                },
+            )
+            .expect("a local read emits its frame");
+        assert_eq!(frames.len(), 1, "a single-frame family emits one frame");
+        assert!(
+            matches!(frames[0], Response::Pong { .. }),
+            "the local mirror answers the read family: {frames:?}"
+        );
+    }
+
+    #[test]
+    fn query_plane_handler_forwards_business_writes_to_the_ingest_plane() {
+        let handler = query_plane_handler();
+        let mut frames = Vec::new();
+        handler
+            .handle(
+                Request::PutNote {
+                    title: "note".into(),
+                    body: "body".into(),
+                },
+                4245,
+                &mut |response| {
+                    frames.push(response);
+                    Ok(())
+                },
+            )
+            .expect("a failed forward is still a typed frame");
+        assert_eq!(frames.len(), 1, "a forward emits exactly one frame");
+        match &frames[0] {
+            Response::Error { message } => assert!(
+                message.contains("ingest process not running"),
+                "an absent ingest plane is typed: {message}"
+            ),
+            other => panic!("forward failure must be typed as Error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn query_plane_handler_shutdown_forwards_then_stops() {
+        let handler = query_plane_handler();
+        let mut frames = Vec::new();
+        handler
+            .handle(Request::Shutdown, 4246, &mut |response| {
+                frames.push(response);
+                Ok(())
+            })
+            .expect("shutdown replies");
+        assert!(
+            matches!(frames[0], Response::Bye),
+            "shutdown answers Bye to the client: {frames:?}"
+        );
+        assert!(
+            handler.shutdown.is_stopped(),
+            "shutdown also drains the query ipc server"
+        );
+    }
+
+    #[test]
+    fn forward_reports_ingest_process_unavailable_when_the_peer_dies() {
+        // The wedged/crashing ingest process, reproduced without a second
+        // daemon: the request lands in the listen backlog, the accepted
+        // stream is closed on the spot, and the read side must turn that into
+        // a typed error instead of hanging or inventing a reply. There is no
+        // readiness probe on purpose: the connect is what releases the accept.
+        let endpoint = missing_endpoint("dying-peer");
+        let listener = ps_ipc::server::bind_checked(&endpoint).expect("bind test listener");
+        let peer = std::thread::spawn(move || {
+            if let Ok(stream) = ps_ipc::server::accept_one(&listener) {
+                drop(stream);
+            }
+        });
+        let response = forward_to(
+            &endpoint,
+            Request::Ping {
+                client_version: "test".into(),
+            },
+        );
+        peer.join().expect("peer thread");
+        match response {
+            Response::Error { message } => assert!(
+                message.contains("ingest process unavailable"),
+                "a peer that dies mid-request is typed as unavailable: {message}"
+            ),
+            other => panic!("forwarded failure must be typed as Error: {other:?}"),
+        }
     }
 }

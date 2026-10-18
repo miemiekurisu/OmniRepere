@@ -390,7 +390,9 @@ mod tests {
 
     fn handle_request_single(request: Request) -> Response {
         match request {
-            Request::StreamSearch { .. } | Request::StreamSearchOptions { .. } => Response::Error {
+            Request::StreamSearch { .. }
+            | Request::StreamSearchOptions { .. }
+            | Request::StreamSearchFilteredOptions { .. } => Response::Error {
                 message: "mock stream server uses handle_stream_request".into(),
             },
             Request::CancelSearch { request_id } => Response::Ack {
@@ -442,6 +444,7 @@ mod tests {
                 message: format!("mock deleted smart collection {id}"),
             },
             Request::ListSchedule => Response::ScheduleList { entries: vec![] },
+            Request::GetSetting { key } => Response::Setting { key, value: None },
             Request::Shutdown => Response::Bye,
             Request::UpdateNote { .. }
             | Request::DeleteNote { .. }
@@ -569,7 +572,12 @@ mod tests {
     /// Streaming server stub (contract test, §7A.3/§38D.1): one request →
     /// Start(empty)+Lexical(1 hit)+Fused(2 hits) burst, ids shared.
     fn handle_stream_request(request: Request, _request_id: u64) -> Vec<Response> {
-        if let Request::StreamSearch { .. } | Request::StreamSearchOptions { .. } = request {
+        if matches!(
+            request,
+            Request::StreamSearch { .. }
+                | Request::StreamSearchOptions { .. }
+                | Request::StreamSearchFilteredOptions { .. }
+        ) {
             let hit = |id: u64, score: f64| crate::messages::SearchHit {
                 object_id: id,
                 score,
@@ -617,7 +625,9 @@ mod tests {
     fn error_terminating_handler(request: Request, _request_id: u64) -> Vec<Response> {
         if matches!(
             request,
-            Request::StreamSearch { .. } | Request::StreamSearchOptions { .. }
+            Request::StreamSearch { .. }
+                | Request::StreamSearchOptions { .. }
+                | Request::StreamSearchFilteredOptions { .. }
         ) {
             return vec![
                 Response::StreamBatch {
@@ -640,7 +650,9 @@ mod tests {
     fn runaway_handler(request: Request, _request_id: u64) -> Vec<Response> {
         if matches!(
             request,
-            Request::StreamSearch { .. } | Request::StreamSearchOptions { .. }
+            Request::StreamSearch { .. }
+                | Request::StreamSearchOptions { .. }
+                | Request::StreamSearchFilteredOptions { .. }
         ) {
             return (0..(MAX_STREAM_FRAMES as u8) + 2)
                 .map(|seq| Response::StreamBatch {
@@ -878,6 +890,18 @@ mod tests {
                 Request::StreamSearchOptions {
                     query: "q".into(),
                     top_k: 1,
+                    options: crate::messages::SearchOptions {
+                        fuzzy: false,
+                        semantic: true,
+                    },
+                },
+                MSG_STREAM_BATCH,
+            ),
+            (
+                Request::StreamSearchFilteredOptions {
+                    query: "q".into(),
+                    top_k: 1,
+                    filters: vec![crate::messages::SearchFilter::Extension("pdf".into())],
                     options: crate::messages::SearchOptions {
                         fuzzy: false,
                         semantic: true,

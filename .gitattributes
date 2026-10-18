@@ -1,0 +1,6 @@
+# Byte-exact protocol golden fixtures. crates/ps-ipc/tests/wire_golden.rs
+# compares the whole file with String == against LF-joined generated text, so
+# a checkout-time CRLF conversion breaks the test on a fresh clone (this repo
+# runs with core.autocrlf=true, which does convert on checkout). Pin the
+# fixtures to no EOL translation; every other path keeps the repo default.
+crates/ps-ipc/tests/fixtures/wire/*.txt -text

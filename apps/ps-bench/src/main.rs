@@ -138,9 +138,11 @@ fn handler(request: Request, _request_id: u64) -> Vec<ps_ipc::Response> {
 
 fn handler_single(request: Request) -> ps_ipc::Response {
     match request {
-        Request::StreamSearch { .. } => ps_ipc::Response::Error {
-            message: String::from("unsupported for bench"),
-        },
+        Request::StreamSearch { .. } | Request::StreamSearchFilteredOptions { .. } => {
+            ps_ipc::Response::Error {
+                message: String::from("unsupported for bench"),
+            }
+        }
         Request::Ping { client_version } => ps_ipc::Response::Pong {
             server_version: format!("bench::{client_version}"),
             protocol_major: ps_ipc::PROTOCOL_MAJOR,
@@ -187,6 +189,7 @@ fn handler_single(request: Request) -> ps_ipc::Response {
         | Request::ListSchedule
         | Request::DeleteSchedule { .. }
         | Request::PutSetting { .. }
+        | Request::GetSetting { .. }
         | Request::DeleteSetting { .. }
         | Request::AddRoot { .. }
         | Request::ListRoots

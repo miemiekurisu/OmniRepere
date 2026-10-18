@@ -133,6 +133,13 @@ pub const MSG_PUT_FILE_FAVORITE: u16 = 89;
 pub const MSG_GET_FILE_FAVORITE: u16 = 90;
 /// Reply carrying favorite state for [`Request::GetFileFavorite`].
 pub const MSG_FILE_FAVORITE_REPLY: u16 = 91;
+/// Streaming request carrying structured hard filters; replies use
+/// MSG_STREAM_BATCH.
+pub const MSG_STREAM_SEARCH_FILTERED_OPTIONS: u16 = 96;
+/// GUI preference read request; replies use MSG_SETTING.
+pub const MSG_GET_SETTING: u16 = 97;
+/// GUI preference value reply (value is `None` when not persisted).
+pub const MSG_SETTING: u16 = 98;
 /// doc §68: add one searchable tag to a path; answers [`Response::Ack`].
 pub const MSG_PUT_FILE_TAG: u16 = 92;
 /// doc §68: remove one tag from a path; answers [`Response::Ack`].
@@ -973,6 +980,20 @@ pub enum Request {
     ClearBookmarks,
     /// Read-only model lane status for Settings diagnostics.
     ModelStatus,
+    /// Streaming query with structured hard filters. A separate wire variant
+    /// preserves every existing request frame shape. Replies use the same
+    /// bounded Start→Lexical→Fused burst as `StreamSearchOptions`.
+    StreamSearchFilteredOptions {
+        query: String,
+        top_k: usize,
+        filters: Vec<SearchFilter>,
+        options: SearchOptions,
+    },
+    /// Read one bounded user preference without exposing the whole settings
+    /// table. GUI preferences remain backend authority through this API.
+    GetSetting {
+        key: String,
+    },
 }
 
 /// One directory row of [`Response::HierarchyDirList`]: the strongest child
@@ -1213,6 +1234,11 @@ pub enum Response {
     /// Model lane availability for [`Request::ModelStatus`].
     ModelStatus {
         status: ModelStatus,
+    },
+    /// Bounded GUI preference value for [`Request::GetSetting`].
+    Setting {
+        key: String,
+        value: Option<String>,
     },
 }
 
@@ -1505,6 +1531,7 @@ impl Request {
                 validate_business_text(value)?;
                 Ok(())
             }
+            Request::GetSetting { key } => validate_key(key),
             Request::DeleteSetting { key } => validate_key(key),
             Request::PhotoPreview { path } => validate_path(path),
             Request::PhotoMetadataSearch {
@@ -1589,6 +1616,26 @@ impl Request {
                 validate_search_filters(filters)
             }
             Request::SearchFilteredOptions {
+                query,
+                top_k,
+                filters,
+                ..
+            } => {
+                if query.is_empty() {
+                    return Err(EmptyQuery);
+                }
+                if query.len() > MAX_QUERY_LEN {
+                    return Err(QueryTooLong(query.len()));
+                }
+                if *top_k == 0 || *top_k > MAX_TOP_K {
+                    return Err(TopKTooLarge(*top_k));
+                }
+                if filters.len() > MAX_SEARCH_FILTERS {
+                    return Err(TooManySearchFilters(filters.len()));
+                }
+                validate_search_filters(filters)
+            }
+            Request::StreamSearchFilteredOptions {
                 query,
                 top_k,
                 filters,
@@ -1857,11 +1904,13 @@ pub fn message_type_of_request(request: &Request) -> u16 {
         Request::DeleteSchedule { .. } => MSG_DELETE_SCHEDULE,
         Request::PutSetting { .. } => MSG_PUT_SETTING,
         Request::DeleteSetting { .. } => MSG_DELETE_SETTING,
+        Request::GetSetting { .. } => MSG_GET_SETTING,
         Request::PhotoPreview { .. } => MSG_PHOTO_PREVIEW,
         Request::PhotoMetadataSearch { .. } => MSG_PHOTO_METADATA_SEARCH,
         Request::SearchFiltered { .. } => MSG_SEARCH_FILTERED,
         Request::SearchFilteredOptions { .. } => MSG_SEARCH_FILTERED_OPTIONS,
         Request::SearchFilteredExpr { .. } => MSG_SEARCH_FILTERED_EXPR,
+        Request::StreamSearchFilteredOptions { .. } => MSG_STREAM_SEARCH_FILTERED_OPTIONS,
         Request::TimeNeighbors { .. } => MSG_TIME_NEIGHBORS,
         Request::BackupBusiness { .. } => MSG_BUSINESS_BACKUP,
         Request::RestoreBusiness { .. } => MSG_BUSINESS_RESTORE,
@@ -1910,6 +1959,7 @@ pub fn message_type_of_response(response: &Response) -> u16 {
         Response::ContentGroupList { .. } => MSG_CONTENT_GROUP_LIST,
         Response::HierarchyDirList { .. } => MSG_HIERARCHY_DIR_LIST,
         Response::ModelStatus { .. } => MSG_MODEL_STATUS_REPLY,
+        Response::Setting { .. } => MSG_SETTING,
     }
 }
 
@@ -1921,6 +1971,7 @@ pub fn expected_response_type(request: &Request) -> u16 {
         Request::Search { .. } => MSG_SEARCH_REPLY,
         Request::StreamSearch { .. } => MSG_STREAM_BATCH,
         Request::StreamSearchOptions { .. } => MSG_STREAM_BATCH,
+        Request::StreamSearchFilteredOptions { .. } => MSG_STREAM_BATCH,
         Request::ScanRoot { .. } => MSG_SCAN_REPLY,
         Request::PutNote { .. } => MSG_NOTE_REPLY,
         Request::UpdateNote { .. } => MSG_ACK,
@@ -1979,6 +2030,7 @@ pub fn expected_response_type(request: &Request) -> u16 {
         | Request::DeleteSetting { .. }
         | Request::BackupBusiness { .. }
         | Request::RestoreBusiness { .. } => MSG_ACK,
+        Request::GetSetting { .. } => MSG_SETTING,
     }
 }
 
@@ -3996,6 +4048,9 @@ mod tests {
             Request::DeleteSetting {
                 key: "theme".into(),
             },
+            Request::GetSetting {
+                key: "theme".into(),
+            },
         ];
         let expected_types = [
             MSG_PUT_COLLECTION,
@@ -4004,6 +4059,7 @@ mod tests {
             MSG_DELETE_SCHEDULE,
             MSG_PUT_SETTING,
             MSG_DELETE_SETTING,
+            MSG_GET_SETTING,
         ];
         assert_eq!(MSG_STREAM_BATCH + 1, MSG_PUT_COLLECTION);
         assert_eq!(MSG_PUT_COLLECTION + 1, MSG_DELETE_COLLECTION);
@@ -4013,7 +4069,14 @@ mod tests {
         assert_eq!(MSG_PUT_SETTING + 1, MSG_DELETE_SETTING);
         for (request, msg_type) in requests.iter().zip(expected_types) {
             assert_eq!(message_type_of_request(request), msg_type);
-            assert_eq!(expected_response_type(request), MSG_ACK);
+            assert_eq!(
+                expected_response_type(request),
+                if matches!(request, Request::GetSetting { .. }) {
+                    MSG_SETTING
+                } else {
+                    MSG_ACK
+                }
+            );
             let bytes = postcard::to_allocvec(request).unwrap();
             assert_eq!(postcard::from_bytes::<Request>(&bytes).unwrap(), *request);
             assert!(request.validate().is_ok(), "{request:?}");
@@ -4023,6 +4086,21 @@ mod tests {
         {
             assert_ne!(left, right);
         }
+        let get_setting = Request::GetSetting {
+            key: "theme".into(),
+        };
+        assert_eq!(message_type_of_request(&get_setting), MSG_GET_SETTING);
+        assert_eq!(expected_response_type(&get_setting), MSG_SETTING);
+        let setting = Response::Setting {
+            key: "theme".into(),
+            value: Some("dark".into()),
+        };
+        assert_eq!(message_type_of_response(&setting), MSG_SETTING);
+        let setting_bytes = postcard::to_allocvec(&setting).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<Response>(&setting_bytes).unwrap(),
+            setting
+        );
 
         let max_label = "a".repeat(MAX_LABEL_LEN);
         let max_text = "x".repeat(MAX_BUSINESS_TEXT_LEN);
