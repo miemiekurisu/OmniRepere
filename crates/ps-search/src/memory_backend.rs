@@ -190,6 +190,13 @@ impl MemoryBackend {
             return None;
         }
         let query_tokens = tokenize(&query_lower);
+        if query_tokens.is_empty() {
+            // Spaces and punctuation tokenize to zero terms, which is the same
+            // "nothing to match" case as the empty query.  The phrase and
+            // single-term arms below read `query_tokens[0]`, so they must never
+            // be reached with an empty token list.
+            return None;
+        }
         let mut total = 0.0f64;
         let mut matched = Vec::new();
         for field in [
@@ -574,6 +581,60 @@ mod tests {
     fn has_non_ascii_detects_cjk() {
         assert!(has_non_ascii(&["hello".into(), "北".into()]));
         assert!(!has_non_ascii(&["hello".into()]));
+    }
+
+    #[test]
+    fn whitespace_and_punctuation_only_query_matches_nothing() {
+        for query in [
+            " ",
+            "   ",
+            "\t\n",
+            "\u{00A0}",
+            "\u{3000}",
+            "，。！",
+            " - - ",
+        ] {
+            assert!(
+                MemoryBackend::matches(&doc(LexicalField::Name, "report notes.txt"), &req(query))
+                    .is_none(),
+                "term-free query {query:?} must match nothing"
+            );
+        }
+    }
+
+    #[test]
+    fn and_terms_requires_every_space_separated_term() {
+        let request = LexicalRequest {
+            query: "report notes".into(),
+            and_terms: true,
+            ..req("")
+        };
+        assert!(MemoryBackend::matches(&doc(LexicalField::Name, "report.txt"), &request).is_none());
+        assert!(
+            MemoryBackend::matches(&doc(LexicalField::Name, "report notes.txt"), &request)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn contiguous_and_terms_phrase_outranks_scattered_terms() {
+        let request = LexicalRequest {
+            query: "report notes".into(),
+            and_terms: true,
+            ..req("")
+        };
+        let phrase =
+            MemoryBackend::matches(&doc(LexicalField::Name, "report notes draft.txt"), &request)
+                .expect("contiguous terms must hit");
+        let scattered =
+            MemoryBackend::matches(&doc(LexicalField::Name, "report of notes.txt"), &request)
+                .expect("scattered terms must hit");
+        assert!(
+            phrase.0 > scattered.0,
+            "phrase {} must beat scattered {}",
+            phrase.0,
+            scattered.0
+        );
     }
 
     fn req(query: &str) -> LexicalRequest {

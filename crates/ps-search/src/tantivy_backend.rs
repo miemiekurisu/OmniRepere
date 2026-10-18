@@ -1280,6 +1280,15 @@ impl TantivyBackend {
         Ok(hits)
     }
 
+    fn reload_reader(&self) -> LexicalResult<()> {
+        self.reader.reload().map_err(engine_error)?;
+        if !self.dir.as_os_str().is_empty() {
+            let published = read_generation_marker(&self.dir)?;
+            self.generation.fetch_max(published, Ordering::AcqRel);
+        }
+        Ok(())
+    }
+
     /// RAM-backed variant for tests/probes and failure isolation: identical
     /// query/index logic, RAM directory can't hit AV file locks.
     pub fn open_in_memory() -> LexicalResult<Self> {
@@ -1575,7 +1584,7 @@ impl SearchBackend for TantivyBackend {
                 hits: empty,
             });
         }
-        self.reader.reload().map_err(engine_error)?;
+        self.reload_reader()?;
         let searcher = self.reader.searcher();
         let Some(root) = root_query(&self.schema, request, &tokens)? else {
             return Ok(LexicalTopK {
@@ -1608,7 +1617,7 @@ impl SearchBackend for TantivyBackend {
         if tokens.is_empty() {
             return Ok(empty(self));
         }
-        self.reader.reload().map_err(engine_error)?;
+        self.reload_reader()?;
         let searcher = self.reader.searcher();
         let Some(root) = root_query_fuzzy(&self.schema, request, &tokens)? else {
             return Ok(empty(self));
@@ -1621,7 +1630,7 @@ impl SearchBackend for TantivyBackend {
     }
 
     fn get(&self, object_id: ObjectId) -> LexicalResult<Option<SearchDoc>> {
-        self.reader.reload().map_err(engine_error)?;
+        self.reload_reader()?;
         let searcher = self.reader.searcher();
         let term = Term::from_field_u64(self.schema.object_id, object_id.0);
         let query = TermQuery::new(term, IndexRecordOption::Basic);
@@ -1667,8 +1676,7 @@ impl SearchBackend for TantivyBackend {
     }
 
     fn reload(&self) -> LexicalResult<()> {
-        self.reader.reload().map_err(engine_error)?;
-        Ok(())
+        self.reload_reader()
     }
 
     fn compact(&self, budget: CompactBudget) -> LexicalResult<()> {
@@ -1745,7 +1753,7 @@ impl SearchBackend for TantivyBackend {
     }
 
     fn stats(&self) -> LexicalResult<SearchStats> {
-        self.reader.reload().map_err(engine_error)?;
+        self.reload_reader()?;
         let searcher = self.reader.searcher();
         let counters = self
             .merge_meter
@@ -2825,6 +2833,20 @@ mod generation_publication_tests {
         assert_eq!(ingest.published_generation().unwrap(), 4);
         let mirror = TantivyBackend::open_read_only(&dir).unwrap();
         assert_eq!(mirror.published_generation().unwrap(), 4);
+    }
+
+    #[test]
+    fn live_read_only_mirror_advances_generation_on_reload() {
+        let dir = scratch("mirror-live-generation");
+        let ingest = TantivyBackend::open(&dir).unwrap();
+        ingest.apply_batch(&[doc(1)]).unwrap();
+        let mirror = TantivyBackend::open_read_only(&dir).unwrap();
+        assert_eq!(mirror.generation.load(Ordering::Relaxed), 2);
+
+        ingest.apply_batch(&[doc(2)]).unwrap();
+        mirror.reload().unwrap();
+        assert_eq!(mirror.generation.load(Ordering::Relaxed), 3);
+        assert_eq!(mirror.published_generation().unwrap(), 3);
     }
 
     #[test]
