@@ -1,0 +1,862 @@
+#include "pch.h"
+#include "insights/Insights.h"
+
+#include <algorithm>
+#include <cmath>
+#include <ctime>
+
+namespace omni::insights
+{
+    namespace
+    {
+        wchar_t const* const Dash = L"—";
+
+        bool IsSeparator(wchar_t value)
+        {
+            return value == L'\\' || value == L'/';
+        }
+
+        std::wstring FileExtension(std::wstring const& name)
+        {
+            const std::size_t dot = name.find_last_of(L'.');
+            if (dot == std::wstring::npos || dot == 0 || dot + 1 >= name.size()) {
+                return std::wstring{};
+            }
+            // A name without any separator yields npos here, and npos is greater than
+            // every real index: comparing blindly made the common case ("report.md")
+            // look like a dotted directory segment and dropped the extension row.
+            const std::size_t separator = name.find_last_of(L"\\/");
+            if (separator != std::wstring::npos && separator > dot) {
+                return std::wstring{};
+            }
+            std::wstring extension = name.substr(dot + 1);
+            if (extension.size() > 16) {
+                return std::wstring{};
+            }
+            std::transform(extension.begin(), extension.end(), extension.begin(),
+                [](wchar_t value) { return (value >= L'A' && value <= L'Z')
+                    ? static_cast<wchar_t>(value + 32) : value; });
+            return extension;
+        }
+
+        wchar_t const* KindLabel(std::wstring const& kind)
+        {
+            if (kind == L"file") return L"文件";
+            if (kind == L"document") return L"文档";
+            if (kind == L"image" || kind == L"photo") return L"图片";
+            if (kind == L"video") return L"视频";
+            if (kind == L"audio") return L"音频";
+            if (kind == L"note") return L"笔记";
+            if (kind == L"bookmark") return L"网址";
+            if (kind == L"collection") return L"集合";
+            if (kind == L"schedule") return L"日程";
+            return L"项目";
+        }
+
+        bool IsImageKind(std::wstring const& kind)
+        {
+            return kind == L"image" || kind == L"photo";
+        }
+
+        bool IsMediaKind(std::wstring const& kind)
+        {
+            return kind == L"video" || kind == L"audio";
+        }
+
+        std::wstring DecimalString(std::uint64_t value)
+        {
+            return std::to_wstring(value);
+        }
+
+        void AppendLimited(std::wstring& target, std::wstring const& addition, std::size_t limit)
+        {
+            if (target.size() >= limit) {
+                return;
+            }
+            target += addition.substr(0, limit - target.size());
+        }
+
+
+        bool EqualsInsensitive(std::wstring const& left, std::wstring const& right)
+        {
+            if (left.size() != right.size()) {
+                return false;
+            }
+            for (std::size_t index = 0; index < left.size(); ++index) {
+                wchar_t a = left[index];
+                wchar_t b = right[index];
+                if (a >= L'A' && a <= L'Z') {
+                    a = static_cast<wchar_t>(a + 32);
+                }
+                if (b >= L'A' && b <= L'Z') {
+                    b = static_cast<wchar_t>(b + 32);
+                }
+                if (a != b) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        bool StartsWithInsensitive(std::wstring const& path, std::wstring const& prefix)
+        {
+            if (path.size() < prefix.size()) {
+                return false;
+            }
+            return EqualsInsensitive(path.substr(0, prefix.size()), prefix);
+        }
+
+        std::wstring TrimTrailingSeparators(std::wstring value)
+        {
+            while (!value.empty() && IsSeparator(value.back())) {
+                value.pop_back();
+            }
+            return value;
+        }
+    }
+
+    std::wstring Clamp(std::wstring const& text, std::size_t limit)
+    {
+        if (text.size() <= limit) {
+            return text;
+        }
+        if (limit == 0u) {
+            return std::wstring{};
+        }
+        // The ellipsis is part of the budget: callers declare a hard cap, so the rendered value
+        // must never come back one character longer than it.
+        std::size_t cut = limit - 1u;
+        if (cut > 0 && text[cut - 1] >= 0xD800 && text[cut - 1] <= 0xDBFF) {
+            --cut;
+        }
+        std::wstring trimmed = text.substr(0, cut);
+        trimmed += L"…";
+        return trimmed;
+    }
+
+    std::wstring ParentDirectory(std::wstring const& path)
+    {
+        std::size_t index = path.size();
+        while (index > 0 && !IsSeparator(path[index - 1])) {
+            --index;
+        }
+        if (index == 0) {
+            return std::wstring{};
+        }
+        std::wstring parent = path.substr(0, index - 1);
+        while (!parent.empty() && IsSeparator(parent.back())) {
+            parent.pop_back();
+        }
+        return parent;
+    }
+
+    std::wstring FormatSeconds(std::uint32_t seconds)
+    {
+        const std::uint32_t hours = seconds / 3600u;
+        const std::uint32_t minutes = (seconds % 3600u) / 60u;
+        const std::uint32_t rest = seconds % 60u;
+        auto Pair = [](std::uint32_t value) {
+            std::wstring text = std::to_wstring(value);
+            return text.size() < 2u ? std::wstring{ L"0" } + text : text;
+        };
+        if (hours == 0u) {
+            return Pair(minutes) + L":" + Pair(rest);
+        }
+        return std::to_wstring(hours) + L":" + Pair(minutes) + L":" + Pair(rest);
+    }
+
+    std::vector<BreadcrumbSegment> Breadcrumb(std::wstring const& path)
+    {
+        std::vector<BreadcrumbSegment> segments;
+        if (path.empty()) {
+            return segments;
+        }
+
+        struct Component
+        {
+            std::wstring label;
+            std::wstring path;
+        };
+        std::vector<Component> components;
+        // A component list is derived at most from a bounded path length; the daemon
+        // caps stored paths well below this, so the loop can never spin unboundedly.
+        std::size_t index = 0;
+        std::size_t consumed = 0;
+        const std::size_t uncOffset = path.starts_with(L"\\\\") ? 2u : 0u;
+        while (index < path.size() && consumed < 4096u) {
+            std::size_t start = index;
+            if (index == 0 && path.size() > 1 && path[1] == L':') {
+                index = std::min<std::size_t>(2, path.size());
+            }
+            while (index < path.size() && !IsSeparator(path[index])) {
+                ++index;
+            }
+            if (index > start) {
+                std::wstring const label = path.substr(start, index - start);
+                std::wstring built = path.substr(0, index);
+                if (uncOffset == 2u && components.empty() && index >= 2u) {
+                    // "\\server" alone is not addressable; merge server and share into
+                    // one root segment so every rendered path stays openable.
+                    std::size_t const next = path.find_first_of(L"\\/", index + 1u);
+                    if (next != std::wstring::npos) {
+                        built = path.substr(0, next);
+                        index = next;
+                    }
+                }
+                components.push_back(Component{ label, TrimTrailingSeparators(built) });
+                ++consumed;
+            }
+            while (index < path.size() && IsSeparator(path[index])) {
+                ++index;
+            }
+        }
+
+        // The file itself is not a location; the Inspector shows it as the headline.
+        if (components.size() > 1u) {
+            components.pop_back();
+        }
+        else if (components.size() == 1u && !path.ends_with(L"\\") && !path.ends_with(L"/")) {
+            const bool driveOnly = components[0].label.size() == 2u && components[0].label[1] == L':';
+            if (!driveOnly) {
+                components.clear();
+            }
+        }
+
+        if (components.size() > MaxBreadcrumbSegments) {
+            std::vector<Component> shortened;
+            shortened.push_back(components.front());
+            shortened.push_back(Component{ L"…", std::wstring{} });
+            const std::size_t tail = MaxBreadcrumbSegments - 2u;
+            for (std::size_t skip = components.size() - tail; skip < components.size(); ++skip) {
+                shortened.push_back(components[skip]);
+            }
+            components.swap(shortened);
+        }
+
+        segments.reserve(components.size());
+        for (auto const& component : components) {
+            segments.push_back(BreadcrumbSegment{ Clamp(component.label, 256u), component.path });
+        }
+        return segments;
+    }
+
+    std::vector<MatchEntry> BuildMatches(omni::ipc::SearchResult const& hit)
+    {
+        std::vector<MatchEntry> entries;
+        if (!hit.evidenceSnippet.empty()) {
+            MatchEntry entry;
+            entry.source = hit.evidenceLabel.empty() ? std::wstring{ L"内容" } : hit.evidenceLabel;
+            if (hit.page.has_value()) {
+                entry.locator = L"第 " + std::to_wstring(*hit.page) + L" 页";
+            }
+            else if (hit.bestTimestampSeconds.has_value()) {
+                entry.locator = FormatSeconds(*hit.bestTimestampSeconds);
+            }
+            entry.snippet = Clamp(hit.evidenceSnippet, MaxSnippetChars);
+            entries.push_back(std::move(entry));
+        }
+
+        std::size_t scenes = 0;
+        for (auto const& scene : hit.scenes) {
+            if (entries.size() >= MaxMatchEntries || scenes >= MaxScenesRendered) {
+                break;
+            }
+            ++scenes;
+            if (scene.text.empty()) {
+                continue;
+            }
+            MatchEntry entry;
+            entry.source = scene.label.empty() ? std::wstring{ L"片段" } : Clamp(scene.label, 64u);
+            entry.locator = FormatSeconds(scene.startSeconds);
+            entry.snippet = Clamp(scene.text, MaxSnippetChars);
+            entries.push_back(std::move(entry));
+        }
+
+        if (hit.extraMatches > 0u && entries.size() < MaxMatchEntries) {
+            MatchEntry entry;
+            entry.source = L"更多";
+            entry.locator = std::to_wstring(hit.extraMatches);
+            entry.snippet = L"另有 " + std::to_wstring(hit.extraMatches) + L" 处匹配";
+            entries.push_back(std::move(entry));
+        }
+
+        if (entries.empty()) {
+            MatchEntry entry;
+            entry.snippet = hit.evidenceLabel.empty()
+                ? std::wstring{ L"这个结果没有可展示的正文命中。" }
+                : hit.evidenceLabel + L"命中，没有保存正文片段。";
+            entries.push_back(std::move(entry));
+        }
+        return entries;
+    }
+
+    std::vector<InfoRow> BuildInfo(omni::ipc::SearchResult const& hit)
+    {
+        std::vector<InfoRow> rows;
+        auto Push = [&rows](wchar_t const* label, std::wstring value,
+            FilterAction action, std::wstring actionValue) {
+            if (value.empty() || rows.size() >= MaxInfoRows) {
+                return;
+            }
+            rows.push_back(InfoRow{ label, Clamp(value, 512u), action, std::move(actionValue) });
+        };
+
+        Push(L"类型", KindLabel(hit.kind), FilterAction::Kind, hit.kind);
+        std::wstring const parent = ParentDirectory(hit.path);
+        if (!parent.empty()) {
+            Push(L"位置", Clamp(parent, 512u), FilterAction::Folder, parent);
+        }
+        std::wstring const extension = FileExtension(hit.name.empty() ? hit.path : hit.name);
+        if (!extension.empty()) {
+            Push(L"扩展名", extension, FilterAction::Extension, extension);
+        }
+        Push(L"大小", FormatByteSize(hit.indexedSize), FilterAction::None, std::wstring{});
+        // Doc 59.3: the modification-time row is the entry point for the same-day
+        // filter, so it carries the raw epoch milliseconds as its action payload.
+        Push(L"修改时间", FormatEpochMs(hit.indexedMtimeMs),
+            FilterAction::SameDay,
+            hit.indexedMtimeMs.has_value() ? DecimalString(*hit.indexedMtimeMs) : std::wstring{});
+        if (hit.duplicates > 0u) {
+            Push(L"相同内容", L"另有 " + std::to_wstring(hit.duplicates) + L" 份",
+                FilterAction::None, std::wstring{});
+        }
+        if (hit.indexedSize.has_value() || hit.indexedMtimeMs.has_value()) {
+            Push(L"元数据来源", L"索引记录", FilterAction::None, std::wstring{});
+        }
+        return rows;
+    }
+
+    std::vector<InfoRow> BuildPersonalRows(bool favorite, std::vector<std::wstring> const& tags,
+        bool hasNote)
+    {
+        std::vector<InfoRow> rows;
+        if (favorite && rows.size() < MaxInfoRows) {
+            rows.push_back(InfoRow{ L"收藏", L"已收藏", FilterAction::None, std::wstring{} });
+        }
+        std::wstring joined;
+        for (auto const& tag : tags) {
+            if (rows.size() >= MaxInfoRows || joined.size() >= 256u) {
+                break;
+            }
+            if (!joined.empty()) {
+                joined += L"、";
+            }
+            AppendLimited(joined, Clamp(tag, 64u), 256u);
+        }
+        if (!joined.empty()) {
+            rows.push_back(InfoRow{ L"标签", std::move(joined), FilterAction::None, std::wstring{} });
+        }
+        if (hasNote && rows.size() < MaxInfoRows) {
+            rows.push_back(InfoRow{ L"笔记", L"已有笔记", FilterAction::None, std::wstring{} });
+        }
+        return rows;
+    }
+
+    bool NoteFitsEditor(std::wstring const& body)
+    {
+        return body.size() <= MaxNoteEditorChars;
+    }
+
+    bool NoteDraftIsBlank(std::wstring const& draft)
+    {
+        for (wchar_t const character : draft) {
+            if (character > L' ') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    wchar_t const* FavoriteActionLabel(bool favorite)
+    {
+        return favorite ? L"取消固定" : L"固定这个结果";
+    }
+
+    std::wstring NoteTitleFor(std::wstring const& storedTitle, std::wstring const& name,
+        std::wstring const& path)
+    {
+        if (!storedTitle.empty()) {
+            return storedTitle;
+        }
+        if (!name.empty()) {
+            return name;
+        }
+        std::size_t end = path.size();
+        while (end > 0 && (path[end - 1] == L'\\' || path[end - 1] == L'/')) {
+            --end;
+        }
+        if (end == 0) {
+            return {};
+        }
+        // Only the part before the trimmed tail counts, so a path that is nothing but
+        // separators yields an empty title rather than a stray separator.
+        const std::size_t separator = path.find_last_of(L"\\/", end - 1);
+        if (separator == std::wstring::npos) {
+            return path.substr(0, end);
+        }
+        return path.substr(separator + 1, end - separator - 1);
+    }
+
+    std::vector<RelatedSection> BuildRelated(
+        omni::ipc::SearchResult const& origin,
+        std::vector<omni::ipc::SearchResult> const& duplicates,
+        std::vector<omni::ipc::SearchResult> const& similar,
+        std::vector<omni::ipc::SearchResult> const& timeNeighbors,
+        std::vector<std::wstring> const& tags,
+        bool favorite,
+        bool hasNote,
+        std::wstring const& unavailableReason)
+    {
+        std::vector<RelatedSection> sections;
+        std::vector<std::uint64_t> seen{ origin.objectId };
+
+        auto Fill = [&](wchar_t const* title, std::vector<omni::ipc::SearchResult> const& source,
+            std::wstring const& emptyReason, bool withDistance) {
+            if (sections.size() >= MaxRelatedSections) {
+                return;
+            }
+            RelatedSection section;
+            section.title = title;
+            for (auto const& hit : source) {
+                if (section.items.size() >= MaxRelatedItems) {
+                    break;
+                }
+                if (std::find(seen.begin(), seen.end(), hit.objectId) != seen.end()) {
+                    continue;
+                }
+                if (hit.path.empty()) {
+                    continue;
+                }
+                seen.push_back(hit.objectId);
+                RelatedItem item;
+                item.objectId = hit.objectId;
+                item.name = Clamp(hit.name.empty() ? hit.path : hit.name, 256u);
+                item.path = hit.path;
+                if (withDistance) {
+                    // Doc 63 forbids mixing similarity notions into one percentage, so the
+                    // number is rendered as the distance it actually is.
+                    long double const distance = static_cast<long double>(hit.score);
+                    if (std::isfinite(distance) && distance >= 0.0L && distance <= 64.0L) {
+                        item.detail = L"距离 " + std::to_wstring(
+                            static_cast<std::uint32_t>(distance < 0.5L ? 0.0L : distance + 0.5L));
+                    }
+                }
+                section.items.push_back(std::move(item));
+            }
+            if (section.items.empty()) {
+                section.emptyReason = emptyReason.empty() ? unavailableReason : emptyReason;
+                if (!withDistance && !tags.empty() && section.emptyReason.empty()) {
+                    return;
+                }
+                if (section.emptyReason.empty()) {
+                    return;
+                }
+            }
+            sections.push_back(std::move(section));
+        };
+
+        std::wstring duplicatesReason = unavailableReason;
+        if (duplicatesReason.empty() && origin.duplicates > 0u) {
+            duplicatesReason = L"后端尚未返回这份内容的其他副本。";
+        }
+        else if (duplicatesReason.empty()) {
+            duplicatesReason = L"没有其他副本。";
+        }
+        Fill(L"相同内容", duplicates, duplicatesReason, false);
+        Fill(L"相似内容", similar,
+            unavailableReason.empty() ? std::wstring{ L"没有找到相似内容。" } : unavailableReason,
+            true);
+        Fill(L"同时间附近", timeNeighbors,
+            unavailableReason.empty() ? std::wstring{ L"附近时间没有其它已索引文件。" } : unavailableReason,
+            false);
+
+        if (sections.size() < MaxRelatedSections && (favorite || hasNote || !tags.empty())) {
+            RelatedSection section;
+            section.title = L"标记";
+            std::wstring detail;
+            if (favorite) {
+                detail += L"已收藏";
+            }
+            for (auto const& tag : tags) {
+                if (detail.size() > 128u) {
+                    break;
+                }
+                if (!detail.empty()) {
+                    detail += L" · ";
+                }
+                AppendLimited(detail, Clamp(tag, 64u), 160u);
+            }
+            if (hasNote) {
+                if (!detail.empty()) {
+                    detail += L" · ";
+                }
+                detail += L"有笔记";
+            }
+            section.items.push_back(RelatedItem{ origin.objectId, Clamp(origin.name, 256u),
+                origin.path, std::move(detail) });
+            sections.push_back(std::move(section));
+        }
+        return sections;
+    }
+
+    QuickLookContent BuildQuickLook(
+        omni::ipc::SearchResult const& hit,
+        std::wstring cachedPreviewPath,
+        bool cachedPreviewExists)
+    {
+        constexpr std::size_t BodyLimit = 4000u;
+        QuickLookContent content;
+        content.headline = Clamp(hit.name.empty() ? hit.path : hit.name, 512u);
+        content.playable = IsMediaKind(hit.kind);
+
+        if (IsImageKind(hit.kind) && cachedPreviewExists) {
+            content.imagePath = std::move(cachedPreviewPath);
+            content.footnote = L"缓存预览图";
+        }
+
+        if (!hit.scenes.empty()) {
+            std::size_t rendered = 0;
+            for (auto const& scene : hit.scenes) {
+                if (rendered >= MaxScenesRendered) {
+                    break;
+                }
+                ++rendered;
+                if (scene.text.empty()) {
+                    continue;
+                }
+                AppendLimited(content.body, FormatSeconds(scene.startSeconds) + L"  ", BodyLimit);
+                AppendLimited(content.body, Clamp(scene.text, 200u) + L"\n", BodyLimit);
+            }
+            if (hit.bestTimestampSeconds.has_value()) {
+                content.footnote = L"命中位置 " + FormatSeconds(*hit.bestTimestampSeconds);
+            }
+        }
+        if (content.body.empty() && !hit.evidenceSnippet.empty()) {
+            AppendLimited(content.body, Clamp(hit.evidenceSnippet, MaxSnippetChars), BodyLimit);
+        }
+        if (content.body.empty() && content.imagePath.empty()) {
+            content.body = IsImageKind(hit.kind)
+                ? std::wstring{ L"这张图片还没有可用的缓存预览。" }
+                : std::wstring{ L"这个项目没有可显示的预览内容。" };
+        }
+        if (content.footnote.empty()) {
+            std::wstring const parent = ParentDirectory(hit.path);
+            if (!parent.empty()) {
+                content.footnote = Clamp(parent, 256u);
+            }
+        }
+        return content;
+    }
+
+    bool KindWantsPreviewImage(std::wstring const& kind)
+    {
+        return IsImageKind(kind);
+    }
+
+    std::optional<std::wstring> LocalFileUri(std::wstring_view const path)
+    {
+        // Hard input and output bounds: no allocation follows the length of a hostile
+        // path, and an absurd one simply declines to render.
+        constexpr std::size_t MaxInputUnits = 4096u;
+        constexpr std::size_t MaxUriChars = 8192u;
+        if (path.empty() || path.size() > MaxInputUnits) {
+            return std::nullopt;
+        }
+        const bool drive = path.size() >= 3u && path[1] == L':' && path[2] == L'\\'
+            && ((path[0] >= L'A' && path[0] <= L'Z') || (path[0] >= L'a' && path[0] <= L'z'));
+        // \\?\ and \\.\ are kernel and device namespaces rather than URI namespaces, an
+        // empty or bare host has nothing to address, and a one-character host name such as
+        // "\\a\b" stays a legal UNC root, so the third character decides
+        const bool unc = path.size() > 4u && path[0] == L'\\' && path[1] == L'\\'
+            && path[2] != L'?' && path[2] != L'.' && path[2] != L'\\'
+            && path.find(L'\\', 2u) != std::wstring_view::npos;
+        if (!drive && !unc) {
+            return std::nullopt;
+        }
+
+        std::wstring uri;
+        uri.reserve(path.size() + 16u);
+        if (drive) {
+            uri += L"file:///";
+            const wchar_t letter = path[0] >= L'a' && path[0] <= L'z'
+                ? static_cast<wchar_t>(path[0] - 32) : path[0];
+            uri += letter;
+            uri += L":/";
+        }
+        else {
+            uri += L"file://";
+        }
+
+        for (std::size_t cursor = drive ? 3u : 2u; cursor < path.size(); ++cursor) {
+            unsigned code = static_cast<unsigned>(path[cursor]);
+            if (code == 0u) {
+                return std::nullopt;
+            }
+            if (code >= 0xD800u && code <= 0xDBFFu) {
+                if (cursor + 1u >= path.size()) {
+                    return std::nullopt;
+                }
+                const unsigned low = static_cast<unsigned>(path[cursor + 1u]);
+                if (low < 0xDC00u || low > 0xDFFFu) {
+                    return std::nullopt;
+                }
+                code = 0x10000u + ((code - 0xD800u) << 10) + (low - 0xDC00u);
+                ++cursor;
+            }
+            else if (code >= 0xDC00u && code <= 0xDFFFu) {
+                return std::nullopt;
+            }
+            if (code == L'\\' || code == L'/') {
+                uri += L'/';
+            }
+            else if ((code >= L'A' && code <= L'Z') || (code >= L'a' && code <= L'z')
+                || (code >= L'0' && code <= L'9') || code == L'-' || code == L'.'
+                || code == L'_' || code == L'~') {
+                uri += static_cast<wchar_t>(code);
+            }
+            else {
+                // Manual UTF-8 keeps this module free of platform encoders and keeps the
+                // URI pure ASCII; a surrogate pair already became one scalar above.
+                unsigned char bytes[4] = { 0u, 0u, 0u, 0u };
+                std::size_t count = 1u;
+                if (code < 0x80u) {
+                    bytes[0] = static_cast<unsigned char>(code);
+                }
+                else if (code < 0x800u) {
+                    bytes[0] = static_cast<unsigned char>(0xC0u | (code >> 6));
+                    bytes[1] = static_cast<unsigned char>(0x80u | (code & 0x3Fu));
+                    count = 2u;
+                }
+                else if (code < 0x10000u) {
+                    bytes[0] = static_cast<unsigned char>(0xE0u | (code >> 12));
+                    bytes[1] = static_cast<unsigned char>(0x80u | ((code >> 6) & 0x3Fu));
+                    bytes[2] = static_cast<unsigned char>(0x80u | (code & 0x3Fu));
+                    count = 3u;
+                }
+                else {
+                    bytes[0] = static_cast<unsigned char>(0xF0u | (code >> 18));
+                    bytes[1] = static_cast<unsigned char>(0x80u | ((code >> 12) & 0x3Fu));
+                    bytes[2] = static_cast<unsigned char>(0x80u | ((code >> 6) & 0x3Fu));
+                    bytes[3] = static_cast<unsigned char>(0x80u | (code & 0x3Fu));
+                    count = 4u;
+                }
+                static constexpr wchar_t const* Digits = L"0123456789ABCDEF";
+                for (std::size_t index = 0; index < count; ++index) {
+                    uri += L'%';
+                    uri += Digits[(bytes[index] >> 4) & 0x0Fu];
+                    uri += Digits[bytes[index] & 0x0Fu];
+                }
+            }
+            if (uri.size() > MaxUriChars) {
+                return std::nullopt;
+            }
+        }
+        return uri;
+    }
+
+    std::int64_t NeighborWindowMs(std::uint32_t scopeIndex)
+    {
+        switch (scopeIndex) {
+        case 1u: return 3600LL * 1000LL;
+        case 2u: return 24LL * 3600LL * 1000LL;
+        case 3u: return 7LL * 24LL * 3600LL * 1000LL;
+        default: return 0LL;
+        }
+    }
+
+    wchar_t const* NeighborScopeLabel(std::uint32_t scopeIndex)
+    {
+        switch (scopeIndex) {
+        case 1u: return L"±1 小时";
+        case 2u: return L"当天";
+        case 3u: return L"本周";
+        default: return L"关闭";
+        }
+    }
+
+    bool IsBlankQuery(std::wstring_view const query)
+    {
+        // White_Space, expressed over UTF-16 units.  Every member of the set lives in
+        // the BMP, so a surrogate pair can never be mistaken for a space and always
+        // reports as "not blank", which is what a user typing an emoji expects.
+        for (wchar_t const unit : query) {
+            const unsigned code = static_cast<unsigned>(unit);
+            const bool space = (code >= 0x0009u && code <= 0x000Du)
+                || code == 0x0020u || code == 0x0085u || code == 0x00A0u || code == 0x1680u
+                || (code >= 0x2000u && code <= 0x200Au)
+                || code == 0x2028u || code == 0x2029u || code == 0x202Fu || code == 0x205Fu
+                || code == 0x3000u;
+            if (!space) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    std::optional<std::size_t> Utf8Length(std::wstring_view const query)
+    {
+        // Length only: no allocation, so the gate is safe on every keystroke.  The
+        // count cannot overflow because the input itself occupies at least one
+        // UTF-16 unit per byte it can produce.
+        std::size_t bytes = 0;
+        for (std::size_t index = 0; index < query.size(); ++index) {
+            const unsigned code = static_cast<unsigned>(query[index]);
+            if (code < 0x0080u) {
+                bytes += 1u;
+            }
+            else if (code < 0x0800u) {
+                bytes += 2u;
+            }
+            else if (code >= 0xD800u && code <= 0xDBFFu) {
+                if (index + 1u >= query.size()) {
+                    return std::nullopt;
+                }
+                const unsigned trail = static_cast<unsigned>(query[index + 1u]);
+                if (trail < 0xDC00u || trail > 0xDFFFu) {
+                    return std::nullopt;
+                }
+                bytes += 4u;
+                ++index;
+            }
+            else if (code >= 0xDC00u && code <= 0xDFFFu) {
+                return std::nullopt;
+            }
+            else {
+                bytes += 3u;
+            }
+        }
+        return bytes;
+    }
+
+    std::int64_t ResolveRootId(
+        std::wstring const& path,
+        std::vector<omni::ipc::RootInfo> const& roots)
+    {
+        if (path.empty()) {
+            return 0;
+        }
+        std::int64_t best = 0;
+        std::size_t bestLength = 0;
+        const std::size_t limit = std::min<std::size_t>(roots.size(), 64u);
+        for (std::size_t index = 0; index < limit; ++index) {
+            auto const& root = roots[index];
+            if (!root.enabled || root.id <= 0 || root.path.empty()) {
+                continue;
+            }
+            std::wstring const trimmed = TrimTrailingSeparators(root.path);
+            if (trimmed.empty() || !StartsWithInsensitive(path, trimmed)) {
+                continue;
+            }
+            if (path.size() > trimmed.size() && !IsSeparator(path[trimmed.size()])) {
+                continue;
+            }
+            if (trimmed.size() > bestLength) {
+                bestLength = trimmed.size();
+                best = root.id;
+            }
+        }
+        return best;
+    }
+
+    std::wstring FormatByteSize(std::optional<std::uint64_t> bytes)
+    {
+        if (!bytes.has_value()) {
+            return std::wstring{ Dash };
+        }
+        long double value = static_cast<long double>(*bytes);
+        wchar_t const* units[] = { L"B", L"KB", L"MB", L"GB", L"TB" };
+        std::size_t unit = 0;
+        while (value >= 1024.0L && unit + 1u < std::size(units)) {
+            value /= 1024.0L;
+            ++unit;
+        }
+        if (unit == 0u) {
+            return std::to_wstring(*bytes) + L" B";
+        }
+        // One decimal, rendered without the C locale dependency of std::format/wsprintf.
+        unsigned long long const scaled = static_cast<unsigned long long>(value * 10.0L + 0.5L);
+        std::wstring text = std::to_wstring(scaled / 10ull) + L"."
+            + std::to_wstring(scaled % 10ull) + L" " + units[unit];
+        return text;
+    }
+
+    std::wstring FormatEpochMs(std::optional<std::uint64_t> milliseconds)
+    {
+        if (!milliseconds.has_value()) {
+            return std::wstring{};
+        }
+        // 9999-12-31T23:59:59Z; anything above this is corrupt metadata, not a date.
+        constexpr std::uint64_t MaxEpochMs = 253402300799000ull;
+        if (*milliseconds > MaxEpochMs) {
+            return std::wstring{ L"时间超出范围" };
+        }
+        auto seconds = static_cast<std::time_t>(*milliseconds / 1000ull);
+        std::tm local{};
+        if (localtime_s(&local, &seconds) != 0) {
+            return std::wstring{ L"时间超出范围" };
+        }
+        auto Pad = [](int value) {
+            std::wstring text = std::to_wstring(static_cast<unsigned int>(value));
+            return text.size() < 2u ? std::wstring{ L"0" } + text : text;
+        };
+        std::wstring year = std::to_wstring(static_cast<unsigned int>(local.tm_year + 1900));
+        if (year.size() < 4u) {
+            year = std::wstring(4u - year.size(), L'0') + year;
+        }
+        return year + L"-" + Pad(local.tm_mon + 1) + L"-" + Pad(local.tm_mday)
+            + L" " + Pad(local.tm_hour) + L":" + Pad(local.tm_min);
+    }
+
+    bool FileBuffer::Add(std::uint64_t objectId)
+    {
+        if (Contains(objectId) || ids.size() >= MaxBufferItems) {
+            return false;
+        }
+        ids.push_back(objectId);
+        return true;
+    }
+
+    bool FileBuffer::Remove(std::uint64_t objectId)
+    {
+        auto const found = std::find(ids.begin(), ids.end(), objectId);
+        if (found == ids.end()) {
+            return false;
+        }
+        ids.erase(found);
+        return true;
+    }
+
+    bool FileBuffer::Toggle(std::uint64_t objectId)
+    {
+        if (Contains(objectId)) {
+            Remove(objectId);
+            return false;
+        }
+        return Add(objectId);
+    }
+
+    bool FileBuffer::Contains(std::uint64_t objectId) const
+    {
+        return std::find(ids.begin(), ids.end(), objectId) != ids.end();
+    }
+
+    void FileBuffer::Clear()
+    {
+        ids.clear();
+    }
+
+    std::size_t FileBuffer::Size() const
+    {
+        return ids.size();
+    }
+
+    bool FileBuffer::Full() const
+    {
+        return ids.size() >= MaxBufferItems;
+    }
+
+    std::vector<std::uint64_t> FileBuffer::Snapshot() const
+    {
+        return ids;
+    }
+}

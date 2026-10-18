@@ -1,0 +1,100 @@
+#pragma once
+// Guide 5.1 / 7.1: what one result row is allowed to claim about a content group.
+//
+// The wire and the screen count the same group from two different ends.  SearchHit.duplicates is the
+// number of *additional* known copies beyond the one the row itself names -- 0 therefore means "this
+// content has exactly one location", which is not something a person needs a badge or an arrow for.
+// What guide 5.1 asks the row to carry is `xN` where N is the number of *physical locations*, so the
+// wire number and the badge differ by the row's own location, and printing the wire number produced
+// the absurd "x1 = one copy, click to expand".
+//
+// The wire is also lossy by contract: the engine stores at most 64 members per group and sets an
+// overflow flag, so 64 additional copies means "at least 64" (crates/ps-ipc/src/messages.rs).  A
+// badge that printed that number bare would state an exact count the backend never claimed, so a
+// saturated group reads as open-ended instead.
+//
+// Same contract as the other insights modules: no XAML, no window, no daemon, everything total, and
+// the two strings it returns are bounded by construction.
+#include <cstdint>
+#include <limits>
+#include <string>
+
+namespace omni::insights::duplicates
+{
+    // The value the engine answers with when a group is bigger than it stores.  At or above it the
+    // count is a floor rather than a census.
+    inline constexpr std::uint32_t kSaturatedAdditionalLocations = 64;
+
+    // The separator guide 5.1 draws between the multiplication sign and the count.
+    inline constexpr wchar_t kMultiplicitySign = L'\xD7';
+
+    // The longest badge this can produce: the sign, ten digits and a plus, for the absurd input a
+    // hostile or buggy frame could carry.
+    inline constexpr std::size_t kMaxBadgeChars = 24;
+
+    struct Presentation
+    {
+        // More than one physical location, which is what makes a row an aggregate.  The badge, the
+        // arrow and the expansion all key off this and never off the raw wire number.
+        bool aggregate = false;
+        // False when the count is a floor ("at least"), true when the backend counted them all.
+        bool exact = true;
+        // Physical locations, the row's own included.  A single copy is 1.
+        std::uint32_t locations = 1;
+        // Empty for a single copy, otherwise "×2" ... "×64+" -- never wider than kMaxBadgeChars.
+        std::wstring badge;
+        // Empty for a single copy, otherwise "2 个位置" / "至少 65 个位置".
+        std::wstring summary;
+    };
+
+    // The words for a number of physical locations.  Shared by the tooltip, the automation name and
+    // the truncated expansion, so a group is described the same way wherever it appears.
+    inline std::wstring SummarizeLocations(std::uint32_t locations)
+    {
+        if (locations <= 1) {
+            return std::wstring{};
+        }
+        const bool floor = locations - 1 >= kSaturatedAdditionalLocations;
+        return (floor ? std::wstring{ L"至少 " } : std::wstring{})
+            + std::to_wstring(locations) + L" 个位置";
+    }
+
+    // The trailing row of an expanded group: guide 7.1 asks the expansion to list every physical
+    // location, but the wire only ever carries kSaturatedAdditionalLocations samples, so a group
+    // larger than that has locations the expansion cannot name.  Rather than silently dropping them
+    // the row says how many are unnamed.  Empty when the expansion already lists them all, which is
+    // the common case and why the row is opt-in rather than always drawn.
+    inline std::wstring SummarizeHiddenLocations(std::uint32_t locations, std::uint32_t listed)
+    {
+        if (listed >= locations) {
+            return std::wstring{};
+        }
+        const std::uint32_t hidden = locations - listed;
+        // Same floor test as SummarizeLocations: a group at the storage ceiling is a count the
+        // engine stopped at, not a census, so the hidden remainder inherits that hedge.
+        const bool floor = locations - 1u >= kSaturatedAdditionalLocations;
+        return std::wstring{ floor ? L"至少另有 " : L"另有 " }
+            + std::to_wstring(hidden) + L" 个位置";
+    }
+
+    // Describe a group from the wire's additional-copy count.  Total for every value the u16 wire can
+    // carry; anything wider saturates into the open-ended branch instead of wrapping into a count
+    // that looks exact.
+    inline Presentation Describe(std::uint32_t additionalLocations)
+    {
+        Presentation presentation;
+        if (additionalLocations == 0) {
+            return presentation;
+        }
+        presentation.aggregate = true;
+        presentation.exact = additionalLocations < kSaturatedAdditionalLocations;
+        presentation.locations = additionalLocations == std::numeric_limits<std::uint32_t>::max()
+            ? std::numeric_limits<std::uint32_t>::max()
+            : additionalLocations + 1u;
+        presentation.badge = std::wstring(1, kMultiplicitySign)
+            + std::to_wstring(presentation.locations)
+            + (presentation.exact ? std::wstring{} : std::wstring(1, L'+'));
+        presentation.summary = SummarizeLocations(presentation.locations);
+        return presentation;
+    }
+}

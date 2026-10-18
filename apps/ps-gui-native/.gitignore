@@ -1,0 +1,16 @@
+bin/
+obj/
+x64/
+Debug/
+Release/
+ARM/
+ARM64/
+**/obj/
+**/x64/
+**/Debug/
+**/Release/
+**/ARM/
+**/ARM64/
+packages/
+.vs/
+Generated Files/

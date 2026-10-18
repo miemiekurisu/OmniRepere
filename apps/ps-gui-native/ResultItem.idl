@@ -1,0 +1,94 @@
+namespace OmniRepere
+{
+    [bindable]
+    [default_interface]
+    runtimeclass ResultItem : Microsoft.UI.Xaml.Data.INotifyPropertyChanged
+    {
+        Int64 ObjectId;
+        String Glyph;
+        String Title;
+        // Screen-reader text for the row as a whole.  It is derived, not stored, and it is
+        // bound by the container style instead of being written onto the container by the
+        // window: a container is recycled between items, so a name the window pushed onto one
+        // can outlive the row it described and land on a neighbour.
+        String AutomationName { get; };
+        String Evidence;
+        String Location;
+        String Metadata;
+        String Path;
+        String DuplicateBadge;
+        String ChevronGlyph;
+        String MediaHint;
+        String OfflineBadge;
+        // Doc 57.2 Details/Table.  The five cells the list row has no slot for, plus the slot and
+        // the width each reorderable column renders at.  Empty text and a zero width are what a
+        // hidden column looks like, so a row the window never laid out renders nothing here.
+        String KindText;
+        String PathText;
+        String ModifiedText;
+        String SizeText;
+        String SourceText;
+        Double NameColumnWidth;
+        Int32 KindColumnIndex;
+        Double KindColumnWidth;
+        Int32 PathColumnIndex;
+        Double PathColumnWidth;
+        Int32 ModifiedColumnIndex;
+        Double ModifiedColumnWidth;
+        Int32 SizeColumnIndex;
+        Double SizeColumnWidth;
+        Int32 SourceColumnIndex;
+        Double SourceColumnWidth;
+        Int32 DuplicateColumnIndex;
+        Double DuplicateColumnWidth;
+        UInt32 DuplicateCount;
+        Boolean Expanded;
+        Boolean PinnedExpanded;
+        Microsoft.UI.Xaml.Visibility EvidenceVisibility;
+        Microsoft.UI.Xaml.Visibility MetadataVisibility;
+        Microsoft.UI.Xaml.Visibility DuplicateVisibility;
+        Microsoft.UI.Xaml.Visibility MediaHintVisibility;
+        Microsoft.UI.Xaml.Visibility OfflineVisibility;
+        // The approved mockups paint the leading icon on a coloured rounded chip per file
+        // family (documents\<mockups>).  A brush is not expressible as a string, so the chip colour
+        // travels as a brush and the row template binds it straight into Border.Background.
+        // NOTE: this file stays 7-bit ASCII - midlrt reads it in the system codepage.
+        Microsoft.UI.Xaml.Media.SolidColorBrush Tint;
+        // Doc 57.3: the row leads with the real shell file-type icon.  The frame cannot be decided
+        // until a worker has asked the shell, so the row starts on the coloured chip and swaps only
+        // when a frame exists -- and keeps the chip for every family the shell has no icon for.
+        // The two visibilities are what let one template carry both states.
+        Microsoft.UI.Xaml.Media.ImageSource Icon;
+        Microsoft.UI.Xaml.Visibility ShellIconVisibility;
+        Microsoft.UI.Xaml.Visibility ChipVisibility;
+        // Mockup 02 rules the list with a hairline between consecutive rows only: the first row of
+        // a batch has nothing above it to divide from, and the last row has no line under it.  The
+        // row carries the flag because the divider has to survive container virtualization, which
+        // the list cannot do for a row that has been recycled into a different position.
+        Microsoft.UI.Xaml.Visibility RowDividerVisibility;
+        // Guide 7.1/7.2 and 05_exact_duplicates_expanded.png: an expanded copy group draws a tree
+        // connector - one vertical stem with one tick per copy - in the icon column of every child
+        // row.  The child rows are real rows of the same virtualized list, so the flag travels with
+        // the item exactly like the row divider does, and the stem margin is per-row because the
+        // stem's extent depends on the row below it -- it runs to the bottom of its box, or to
+        // the centre of its box for the last copy.
+        Microsoft.UI.Xaml.Visibility TreeConnectorVisibility;
+        Microsoft.UI.Xaml.Thickness TreeStemMargin;
+        // Doc 57.2: exactly one of these two row bodies is visible at a time, which is how the
+        // Details/Table view reuses one ItemTemplate instead of swapping templates under a
+        // virtualized list.
+        Microsoft.UI.Xaml.Visibility RowListVisibility;
+        Microsoft.UI.Xaml.Visibility RowDetailsVisibility;
+        Microsoft.UI.Xaml.Thickness GroupPadding;
+        Microsoft.UI.Xaml.Thickness RowListPadding;
+        Microsoft.UI.Xaml.Thickness RowDetailsPadding;
+        // Doc 58: a group header is one more item in the same virtualized list, and exactly one
+        // of the three bodies on an item is visible.  `GroupToken` is what a click hands back to
+        // the window: it is the collapse identity, not a display string, so renaming a header
+        // cannot collapse a different group.
+        String GroupLabel;
+        String GroupToken;
+        String GroupChevronGlyph;
+        Microsoft.UI.Xaml.Visibility GroupHeaderVisibility;
+    }
+}

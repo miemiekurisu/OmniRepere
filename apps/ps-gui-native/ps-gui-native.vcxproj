@@ -1,0 +1,224 @@
+<?xml version="1.0" encoding="utf-8"?>
+
+<Project ToolsVersion="15.0" DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+
+  <PropertyGroup Label="Globals">
+
+    <CppWinRTOptimized>true</CppWinRTOptimized>
+
+    <CppWinRTRootNamespaceAutoMerge>true</CppWinRTRootNamespaceAutoMerge>
+
+    <MinimalCoreWin>true</MinimalCoreWin>
+
+    <ProjectGuid>{28D3473B-2B76-47A5-B6C4-BB8B4A0D91D5}</ProjectGuid>
+
+    <ProjectName>ps-gui-native</ProjectName>
+
+    <RootNamespace>OmniRepere</RootNamespace>
+
+    <TargetName>$(RootNamespace)</TargetName>
+
+    <DefaultLanguage>zh-CN</DefaultLanguage>
+
+    <MinimumVisualStudioVersion>16.0</MinimumVisualStudioVersion>
+
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+
+    <WindowsTargetPlatformMinVersion>10.0.19041.0</WindowsTargetPlatformMinVersion>
+
+    <WindowsPackageType>None</WindowsPackageType>
+
+    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+
+    <UseWinUI>true</UseWinUI>
+
+    <XamlCompilerPropsAndTargetsDirectory>$(USERPROFILE)\.nuget\packages\microsoft.windowsappsdk.winui\2.3.9\build\</XamlCompilerPropsAndTargetsDirectory>
+
+  </PropertyGroup>
+
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+
+  <ItemGroup Label="ProjectConfigurations">
+
+    <ProjectConfiguration Include="Debug|x64"><Configuration>Debug</Configuration><Platform>x64</Platform></ProjectConfiguration>
+
+    <ProjectConfiguration Include="Release|x64"><Configuration>Release</Configuration><Platform>x64</Platform></ProjectConfiguration>
+
+  </ItemGroup>
+
+  <PropertyGroup Label="Configuration">
+
+    <ConfigurationType>Application</ConfigurationType>
+
+    <PlatformToolset Condition="'$(VisualStudioVersion)' >= '18.0'">v145</PlatformToolset>
+
+    <PlatformToolset Condition="'$(VisualStudioVersion)' &lt; '18.0'">v143</PlatformToolset>
+
+    <CharacterSet>Unicode</CharacterSet>
+
+    <DesktopCompatible>true</DesktopCompatible>
+
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(Configuration)'=='Debug'" Label="Configuration">
+
+    <UseDebugLibraries>true</UseDebugLibraries><LinkIncremental>true</LinkIncremental>
+
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(Configuration)'=='Release'" Label="Configuration">
+
+    <UseDebugLibraries>false</UseDebugLibraries><WholeProgramOptimization>true</WholeProgramOptimization><LinkIncremental>false</LinkIncremental>
+
+  </PropertyGroup>
+
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+
+  <ImportGroup Label="PropertySheets" />
+
+  <ItemDefinitionGroup>
+
+    <ClCompile>
+
+      <PrecompiledHeader>Use</PrecompiledHeader>
+
+      <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
+
+      <WarningLevel>Level4</WarningLevel>
+
+      <LanguageStandard>stdcpp20</LanguageStandard>
+
+      <AdditionalOptions>%(AdditionalOptions) /bigobj /utf-8 /wd4002</AdditionalOptions>
+
+      <AdditionalIncludeDirectories>$(ProjectDir);$(IntDir);$(XamlGeneratedOutputPath);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+
+      <SDLCheck>true</SDLCheck>
+
+    </ClCompile>
+
+    <Link><SubSystem>Windows</SubSystem><AdditionalDependencies>%(AdditionalDependencies);Comctl32.lib;Dwmapi.lib;Gdi32.lib;Imm32.lib;Shcore.lib;Shell32.lib;Shlwapi.lib;ole32.lib</AdditionalDependencies></Link>
+
+  </ItemDefinitionGroup>
+
+  <ItemDefinitionGroup Condition="'$(Configuration)'=='Debug'"><ClCompile><PreprocessorDefinitions>_DEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile></ItemDefinitionGroup>
+
+  <ItemDefinitionGroup Condition="'$(Configuration)'=='Release'">
+
+    <ClCompile><PreprocessorDefinitions>NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
+
+    <Link><EnableCOMDATFolding>true</EnableCOMDATFolding><OptimizeReferences>true</OptimizeReferences></Link>
+
+  </ItemDefinitionGroup>
+
+  <ItemGroup><Manifest Include="app.manifest" /></ItemGroup>
+
+  <ItemGroup>
+
+    <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.5.1" />
+
+    <PackageReference Include="Microsoft.Windows.CppWinRT" Version="3.0.260818.1" />
+
+    <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.28000.2705" />
+
+    <PackageReference Include="Microsoft.Windows.ImplementationLibrary" Version="1.0.260126.7" />
+
+  </ItemGroup>
+
+  <ItemGroup>
+
+    <ClCompile Include="pch.cpp"><PrecompiledHeader>Create</PrecompiledHeader></ClCompile>
+
+    <ClCompile Include="App.cpp" />
+
+    <ClCompile Include="MainWindow.cpp" />
+
+    <ClCompile Include="ResultItem.cpp" />
+
+    <ClCompile Include="RootSettingsItem.cpp" />
+
+
+    <ClCompile Include="SettingsWindow.cpp" />
+
+    <ClCompile Include="$(GeneratedFilesDir)module.g.cpp" />
+
+    <ClCompile Include="ipc\SearchClient.cpp" />
+
+    <ClCompile Include="ipc\Diagnostics.cpp" />
+
+    <ClCompile Include="platform\ShellCapabilities.cpp" />
+
+    <ClCompile Include="platform\MonitorDpi.cpp" /><ClCompile Include="platform\ShellIcons.cpp" />
+
+    <ClCompile Include="tests\ShellProbe.cpp" />
+
+    <ClCompile Include="insights\Insights.cpp" />
+
+    <ClCompile Include="insights\Workspace.cpp" />
+
+    <ClCompile Include="insights\Actions.cpp" />
+
+    <ClCompile Include="insights\FileOperations.cpp" />
+    <ClCompile Include="insights\KindGlyph.cpp" />
+    <ClCompile Include="insights\FileMeta.cpp" />
+    <ClCompile Include="insights\History.cpp" />
+    <ClCompile Include="insights\Appearance.cpp" />
+
+    <ClCompile Include="tests\LogicProbe.cpp" />
+
+    <ClCompile Include="$(IntDir)XamlTypeInfo.g.cpp" />
+
+    <ClCompile Include="$(IntDir)XamlTypeInfo.Impl.g.cpp" />
+
+    <ClCompile Include="$(IntDir)XamlLibMetadataProvider.g.cpp" />
+
+  </ItemGroup>
+
+  <ItemGroup><ClInclude Include="pch.h" /><ClInclude Include="App.h" /><ClInclude Include="MainWindow.h" /><ClInclude Include="ResultItem.h" /><ClInclude Include="RootSettingsItem.h" /><ClInclude Include="SettingsWindow.h" /><ClInclude Include="ipc\SearchClient.h" /><ClInclude Include="ipc\SearchCancellation.h" /><ClInclude Include="ipc\WireFormat.h" /><ClInclude Include="ipc\ProtocolContract.h" /><ClInclude Include="ipc\Diagnostics.h" /><ClInclude Include="platform\ShellCapabilities.h" /><ClInclude Include="platform\MonitorDpi.h" /><ClInclude Include="platform\ShellIcons.h" /><ClInclude Include="tests\ShellProbe.h" /><ClInclude Include="insights\Insights.h" /><ClInclude Include="insights\History.h" /><ClInclude Include="insights\Workspace.h" /><ClInclude Include="insights\Actions.h" /><ClInclude Include="insights\FileOperations.h" /><ClInclude Include="insights\KindGlyph.h" /><ClInclude Include="insights\FileMeta.h" /><ClInclude Include="insights\TypeFilter.h" /><ClInclude Include="insights\KeyState.h" /><ClInclude Include="insights\LauncherGeometry.h" /><ClInclude Include="insights\DuplicatePresentation.h" /><ClInclude Include="insights\Preferences.h" /><ClInclude Include="insights\Appearance.h" /><ClInclude Include="tests\LogicProbe.h" /></ItemGroup>
+
+  <ItemGroup>
+
+    <Midl Include="MainWindow.idl" />
+
+    <Midl Include="ResultItem.idl" />
+
+    <Midl Include="RootSettingsItem.idl" />
+
+
+    <Midl Include="SettingsWindow.idl" />
+
+    <ApplicationDefinition Include="App.xaml"><SubType>Designer</SubType></ApplicationDefinition>
+
+    <Page Include="MainWindow.xaml"><SubType>Designer</SubType></Page>
+
+
+    <Page Include="SettingsWindow.xaml"><SubType>Designer</SubType></Page>
+
+  </ItemGroup>
+
+  <ItemGroup><Image Include="Assets\StoreLogo.png" /><Image Include="Assets\Square44x44Logo.scale-200.png" /><Image Include="Assets\Square150x150Logo.scale-200.png" /><Image Include="Assets\Wide310x150Logo.scale-200.png" /><Image Include="Assets\SplashScreen.scale-200.png" /><Image Include="Assets\LockScreenLogo.scale-200.png" /></ItemGroup>
+
+  <ItemGroup><ResourceCompile Include="app.rc" /></ItemGroup>
+
+  <PropertyGroup>
+
+    <BeforeClCompileTargets>MarkupCompilePass1;XamlMarkupCompilePass2Early;$(BeforeClCompileTargets)</BeforeClCompileTargets>
+
+    <AfterBuildCompileTargets>$(AfterBuildCompileTargets)</AfterBuildCompileTargets>
+
+  </PropertyGroup>
+
+  <!-- XamlMarkupCompilePass2Early: the vendored WinUI targets schedule MarkupCompilePass2
+       after Link, so a clean tree never has $(IntDir)XamlTypeInfo.g.cpp when ClCompile reads
+       its source list (C1083).  Pass2 needs WinMDReferenceToCompile, which ComputeReferenceCLInput
+       only fills inside $(ComputeCompileInputsTargets) - after $(BeforeClCompileTargets) - hence the
+       explicit DependsOnTargets that pulls that input computation forward instead of reordering it.
+       Pass2 consumes the winmd produced by MIDL + winmdmerge, both of which already run before
+       ClCompile, so the metadata it sees is current. -->
+  <Target Name="XamlMarkupCompilePass2Early" DependsOnTargets="ComputeReferenceCLInput;MarkupCompilePass2" />
+
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+
+  <ImportGroup Label="ExtensionTargets" />
+
+</Project>
+

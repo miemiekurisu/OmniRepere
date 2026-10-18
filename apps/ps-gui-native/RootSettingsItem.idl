@@ -1,0 +1,13 @@
+namespace OmniRepere
+{
+    [bindable]
+    [default_interface]
+    runtimeclass RootSettingsItem
+    {
+        Int64 RootId;
+        String Label;
+        String Path;
+        String Status;
+        Boolean Enabled;
+    }
+}

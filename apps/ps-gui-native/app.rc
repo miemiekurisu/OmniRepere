@@ -1,0 +1,7 @@
+#include <winres.h>
+#include "resource.h"
+
+// One ICON resource so Explorer, the taskbar, the window chrome and the tray icon all
+// resolve the same first-party glyph for this executable.
+
+IDI_APPICON ICON "Assets\\app.ico"

@@ -1,0 +1,331 @@
+#pragma once
+#include <cstdint>
+#include <array>
+#include <functional>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace omni::ipc
+{
+    // ipc/WireFormat.h owns the definition; SearchClient.h may not include it (the
+    // dependency runs the other way), so the encoder entry point forward declares it.
+    namespace wire
+    {
+        class ByteWriter;
+    }
+
+    // One matched media scene over the wire (messages.rs SceneView, capped by
+    // SCENES_PER_EVIDENCE_MAX = 16 on the engine side).
+    struct SceneHit
+    {
+        std::uint32_t startSeconds{};
+        std::wstring label;
+        std::wstring text;
+    };
+
+    // messages.rs GroupSample: one known copy of a ContentIdentity group.  The wire
+    // order is object_id, name, path, and name is the leaf while path is the full
+    // location, so the pair stays two fields rather than one string a caller guesses at.
+    struct GroupSample
+    {
+        std::uint64_t objectId{};
+        std::wstring name;
+        std::wstring path;
+    };
+
+    struct SearchResult
+    {
+        std::uint64_t objectId{};
+        double score{};
+        std::wstring kind;
+        std::wstring name;
+        std::wstring path;
+        std::uint16_t duplicates{};
+        std::optional<std::array<std::uint8_t, 32>> groupToken;
+        std::vector<GroupSample> duplicateSamples;
+        std::optional<std::uint64_t> indexedSize;
+        std::optional<std::uint64_t> indexedMtimeMs;
+        std::wstring evidenceLabel;
+        std::wstring evidenceSnippet;
+        std::uint16_t extraMatches{};
+        std::optional<std::uint32_t> bestTimestampSeconds;
+        std::optional<std::uint32_t> page;
+        // Bounded matched-scene list; a wire peer that declares more than the
+        // engine's hard cap is rejected by the decoder.
+        std::vector<SceneHit> scenes;
+    };
+
+    struct SearchFilters
+    {
+        std::vector<std::wstring> extensions;
+        std::vector<std::wstring> kinds;
+        // SearchFilter::MTimeStart (inclusive, epoch milliseconds). Zero means
+        // "no time restriction"; the §34 "放宽时间" action resets it.
+        std::uint64_t modifiedAfterMs{};
+        // SearchFilter::MTimeEnd (inclusive, epoch milliseconds).  nullopt means "no upper
+        // bound"; a window whose end precedes its start keeps only the start, because the
+        // daemon rejects a reversed range (MtimeRangeReversed) instead of answering.
+        std::optional<std::uint64_t> modifiedBeforeMs;
+        // SearchFilter::RootId.  nullopt or 0 means "any root"; the daemon rejects id 0.
+        std::optional<std::uint64_t> rootId;
+        // SearchFilter::PathPrefix (doc 17.1 position-within): every hit path has to live
+        // under this directory.  Empty means "anywhere".
+        std::wstring pathPrefix;
+    };
+
+    // The wire carries a Vec<SearchFilter> whose length precedes the items, so the count and
+    // the items must come from one normalized plan (ADR-IPC-WIRE-002).
+    // PlanSearchFilters is the only place that decides which filters exist: it drops picks
+    // the daemon would reject (kinds outside the fixed vocabulary, blank or malformed
+    // extensions, id 0, a reversed time window) and throws when the request would exceed
+    // MAX_SEARCH_FILTERS.  WriteSearchFilters is the only writer, so a lying length cannot
+    // be produced by editing one of the two request encoders alone.
+    enum class SearchFilterTokenKind : std::uint8_t
+    {
+        Extension,
+        RootId,
+        Kind,
+        MTimeStart,
+        MTimeEnd,
+        PathPrefix,
+    };
+    struct SearchFilterToken
+    {
+        SearchFilterTokenKind kind{ SearchFilterTokenKind::Extension };
+        std::wstring text;
+        std::uint64_t number{};
+    };
+    // messages.rs MAX_SEARCH_FILTERS.
+    inline constexpr std::size_t MaxSearchFilters = 16;
+    // messages.rs MAX_EXTENSION_LEN.
+    inline constexpr std::size_t MaxExtensionFilterLen = 64;
+    // A directory prefix longer than this is not a path the GUI produced.
+    inline constexpr std::size_t MaxPathPrefixFilterChars = 4096;
+    // Largest value the i64 wire field can carry.
+    inline constexpr std::uint64_t MaxFilterEpochMs = 9223372036854775807ull;
+    std::vector<SearchFilterToken> PlanSearchFilters(SearchFilters const& filters);
+    void WriteSearchFilters(wire::ByteWriter& writer, SearchFilters const& filters);
+
+    struct SearchOptions
+    {
+        bool fuzzy{ true };
+        bool semantic{ true };
+    };
+
+    struct RootInfo
+    {
+        std::int64_t id{};
+        std::wstring path;
+        std::wstring label;
+        bool enabled{};
+    };
+
+    struct IndexRootStatus
+    {
+        std::int64_t id{};
+        std::wstring path;
+        bool enabled{};
+        bool needsReconcile{};
+        std::uint64_t indexedFiles{};
+        bool watcherAlive{};
+        std::uint64_t permissionDeniedSkipped{};
+        bool offline{};
+    };
+
+    struct IndexStatus
+    {
+        std::vector<IndexRootStatus> roots;
+        std::uint64_t objectDocs{};
+        std::uint64_t contentDocs{};
+        std::uint64_t pendingChanges{};
+        bool paused{};
+        std::uint64_t heavyPending{};
+        std::vector<std::wstring> excludeDirs;
+        bool includeHidden{};
+        std::wstring indexMode;
+    };
+
+    struct SearchRequest
+    {
+        std::wstring query;
+        std::size_t topK{ 50 };
+        SearchFilters filters;
+        SearchOptions options;
+    };
+
+    struct SearchReply
+    {
+        std::uint64_t requestId{};
+        std::uint64_t generation{};
+        std::vector<SearchResult> hits;
+        std::wstring error;
+    };
+
+    // Personal plane (doc 25.3, rendered by the Inspector Info tab).
+    struct FileNote
+    {
+        std::int64_t id{};
+        std::wstring path;
+        std::wstring title;
+        std::wstring body;
+        std::int64_t createdMs{};
+        std::int64_t updatedMs{};
+    };
+
+    // One persisted query definition (doc 56 Smart Collection, shown as the
+    // 已存搜索 facet).  `title` is the daemon's upsert key, so it names one row
+    // uniquely and is what the facet hands back when a saved search is replayed.  The
+    // wire also carries the id and three optional snapshots the REFINE column does not
+    // render; the id is kept because deleting a definition has to name its row, and the
+    // snapshots are consumed and dropped so the trailing-byte check still holds.
+    struct SavedSearch
+    {
+        // The daemon row identity.  The REFINE column keys on the title, but a delete
+        // cannot: Request::DeleteSmartCollection takes the id.
+        std::int64_t id{};
+        std::wstring title;
+        std::wstring query;
+        // insights::EncodeSavedFilters snapshot of the facets and scope a replay has to
+        // restore (doc 56).  Empty means the definition carries no filter at all.
+        std::wstring filter;
+        // The persisted view token (doc 57): list, details, gallery or timeline.
+        std::wstring view;
+    };
+
+    // Doc 25.2: a Collection is a lightweight logical reference set -- it never copies the
+    // file it points at.  `memberCount` only exists on the panel view (CollectionList);
+    // the per-file answer (FileCollections) carries no count, so it stays 0 rather than
+    // becoming a guess the Action Panel could render as a fact.
+    struct CollectionInfo
+    {
+        std::int64_t id{};
+        std::wstring title;
+        std::wstring description;
+        std::int64_t memberCount{};
+    };
+
+    // Directory aggregate row (hierarchical view; display projection only).
+    struct HierarchyRow
+    {
+        std::wstring path;
+        double score{};
+        std::uint32_t hits{};
+    };
+
+    // One model lane reported by the daemon (bge/ocr/det/clip/vlm/asr).
+    struct ModelLane
+    {
+        std::wstring name;
+        bool ready{};
+        std::wstring detail;
+    };
+
+    class SearchClient
+    {
+    public:
+        SearchClient();
+        ~SearchClient();
+        SearchClient(SearchClient const&) = delete;
+        SearchClient& operator=(SearchClient const&) = delete;
+        SearchClient(SearchClient&&) = delete;
+        SearchClient& operator=(SearchClient&&) = delete;
+
+        SearchReply SearchFiltered(SearchRequest const& request);
+        SearchReply StreamSearchFiltered(
+            SearchRequest const& request,
+            std::function<void(SearchReply const&)> const& onBatch);
+
+        std::vector<RootInfo> ListRoots();
+    IndexStatus GetIndexStatus();
+    std::vector<std::wstring> GetExcludeDirs();
+        std::wstring GetSetting(std::wstring const& key);
+        std::wstring PutSetting(std::wstring const& key, std::wstring const& value);
+        std::wstring DeleteSetting(std::wstring const& key);
+        std::wstring AddRoot(std::wstring const& root, std::wstring const& label);
+        std::wstring RemoveRoot(std::int64_t rootId);
+        std::wstring SetRoot(std::int64_t rootId, bool enabled);
+        std::wstring PauseIndexing();
+        std::wstring ResumeIndexing();
+        std::wstring ReconcileRoot(std::int64_t rootId);
+        std::wstring RescanRoot(std::int64_t rootId);
+        std::wstring SetIncludeHidden(bool includeHidden);
+        std::wstring SetIndexMode(std::wstring const& mode);
+        std::wstring SetExcludeDirs(std::vector<std::wstring> const& directories);
+        void CancelSearch(std::uint64_t requestId);
+        std::vector<std::wstring> Capabilities();
+        std::wstring ClearPreviewCache();
+
+        // Inspector and Quick Look on-demand planes (doc 17, 18, 59, 60, 62, 63).
+        //
+        // These never throw: an unavailable plane is reported through `error` so the
+        // Inspector can render the reason (doc 59.4) instead of losing the tab.  Every
+        // decoded collection is hard-bounded, and `topK` is clamped before it reaches
+        // the wire, so a peer cannot drive an unbounded allocation from the GUI.
+        std::optional<FileNote> GetFileNote(std::wstring const& path, std::wstring& error);
+        std::optional<bool> GetFileFavorite(std::wstring const& path, std::wstring& error);
+        std::vector<std::wstring> GetFileTags(std::wstring const& path, std::wstring& error);
+        // Saved-search plane (doc 56).  PutSmartCollection upserts by title, so saving
+        // the same name twice replaces the definition instead of duplicating it.  The
+        // byte bounds are the daemon's own and are checked before anything is written
+        // to the pipe, so an over-long query is never put on the wire.
+        bool PutSmartCollection(SavedSearch const& search, std::wstring& error);
+        // Newest update first, hard-bounded by wire::MaxSavedSearches.
+        std::vector<SavedSearch> ListSmartCollections(std::wstring& error);
+        // Deletes one definition.  The title is the upsert key but not the delete key:
+        // Request::DeleteSmartCollection names the row by id, so a delete is only ever offered
+        // for a row whose id the list actually carried.  An id the daemon would reject is
+        // refused here, before anything reaches the pipe; a row that vanished in between comes
+        // back through `error`, because the daemon answers Error rather than Ack.
+        bool DeleteSmartCollection(std::int64_t id, std::wstring& error);
+        // Personal-plane writes (doc 25.1 one-click favourite, doc 25.3 note editing).
+        //
+        // Every one of them checks the daemon's own byte bounds before the pipe is opened, so
+        // a draft that could never be accepted never costs a round trip, and the message the
+        // person reads does not depend on whether a daemon was reachable.  An Ack from the
+        // daemon is not proof that anything changed -- PutFileFavorite answers Ack for both
+        // "updated" and "unchanged" -- so callers re-read the state instead of believing the
+        // acknowledgement.  None of them throw across the boundary.
+        bool PutFileFavorite(std::wstring const& path, bool favorite, std::wstring& error);
+        bool PutFileNote(std::wstring const& path, std::wstring const& title,
+            std::wstring const& body, std::wstring& error);
+        bool DeleteFileNote(std::wstring const& path, std::wstring& error);
+        // Tag and collection plane (doc 68, doc 25.2).  Same contract as the two writes above:
+        // the daemon's byte bounds are checked before the pipe is opened, nothing throws across
+        // the boundary, and an Ack is only proof that the request was accepted -- callers re-read.
+        bool PutFileTag(std::wstring const& path, std::wstring const& tag, std::wstring& error);
+        bool DeleteFileTag(std::wstring const& path, std::wstring const& tag,
+            std::wstring& error);
+        std::vector<CollectionInfo> ListCollections(std::wstring& error);
+        std::vector<CollectionInfo> GetFileCollections(std::wstring const& path,
+            std::wstring& error);
+        bool AddFileToCollection(std::int64_t collectionId, std::wstring const& path,
+            std::wstring& error);
+        bool RemoveFileFromCollection(std::int64_t collectionId, std::wstring const& path,
+            std::wstring& error);
+        // The daemon does not deduplicate collection titles (ps-business add_collection), so
+        // creating one is only ever an explicit user choice and the new id comes back: the
+        // caller has to add the file to exactly the collection it just made, never to a row
+        // that happens to share the title (doc 25.2).
+        std::optional<std::int64_t> CreateCollection(std::wstring const& title,
+            std::wstring& error);
+        std::vector<SearchResult> FindDuplicates(std::uint64_t rootId, std::uint64_t objectId,
+            std::size_t topK, std::wstring& error);
+        std::vector<SearchResult> FindSimilar(std::uint64_t rootId, std::uint64_t objectId,
+            std::size_t topK, std::wstring& error);
+        std::vector<SearchResult> FindPhotoSimilar(std::uint64_t rootId, std::uint64_t objectId,
+            std::size_t topK, std::wstring& error);
+        std::vector<SearchResult> FindVideoSimilar(std::uint64_t rootId, std::uint64_t objectId,
+            std::size_t topK, std::wstring& error);
+        std::vector<SearchResult> FindTimeNeighbors(std::uint64_t rootId, std::uint64_t objectId,
+            std::int64_t windowMs, std::size_t topK, std::wstring& error);
+        std::vector<SearchResult> ExpandContentGroup(std::array<std::uint8_t, 32> const& token,
+            std::size_t topK, std::wstring& error);
+        std::vector<HierarchyRow> HierarchyDirs(std::wstring const& query, std::size_t topK,
+            std::wstring& error);
+        std::wstring RequestPhotoPreview(std::wstring const& path, std::wstring& error);
+        std::vector<ModelLane> QueryModelStatus(std::wstring& error);
+
+    };
+}

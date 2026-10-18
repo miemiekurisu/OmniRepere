@@ -1,0 +1,10 @@
+namespace OmniRepere
+{
+    [default_interface]
+    runtimeclass SettingsWindow : Microsoft.UI.Xaml.Window
+    {
+        SettingsWindow();
+
+        event Windows.Foundation.EventHandler<Object> PreferencesChanged;
+    }
+}

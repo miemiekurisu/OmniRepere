@@ -1,0 +1,8244 @@
+#include "pch.h"
+#include "tests/LogicProbe.h"
+#include "insights/Actions.h"
+#include "insights/Appearance.h"
+#include "insights/BoundedActionQueue.h"
+#include "insights/DuplicatePresentation.h"
+#include "insights/FileOperations.h"
+#include "insights/History.h"
+#include "insights/Hotkey.h"
+#include "insights/Insights.h"
+#include "insights/KeyState.h"
+#include "insights/LauncherGeometry.h"
+#include "insights/LauncherLayout.h"
+#include "insights/Preferences.h"
+#include "insights/TypeFilter.h"
+#include "insights/Workspace.h"
+#include "ipc/ProtocolContract.h"
+#include "ipc/SearchClient.h"
+#include "ipc/SearchCancellation.h"
+#include "ipc/WireFormat.h"
+#include "platform/MonitorDpi.h"
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <cmath>
+#include <chrono>
+#include <deque>
+#include <stdexcept>
+#include <cstdint>
+#include <fstream>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <limits>
+#include <set>
+#include <span>
+#include <vector>
+
+// ASCII-only labels: the result file is parsed by a harness, not read by a person.
+namespace
+{
+    using namespace omni::insights;
+    namespace insights = omni::insights;
+    using omni::ipc::GroupSample;
+    using omni::ipc::RootInfo;
+    using omni::ipc::SceneHit;
+    using omni::ipc::SearchResult;
+    using omni::ipc::wire::ByteReader;
+    using omni::ipc::wire::ByteWriter;
+    using omni::ipc::wire::DecodeEvidence;
+    using omni::ipc::wire::DecodeHitListPayload;
+    using omni::ipc::wire::MaxWireStringBytes;
+
+    std::wstring g_out;
+    unsigned int g_passed = 0;
+    unsigned int g_failed = 0;
+
+    void Check(bool condition, wchar_t const* label,
+        std::wstring const& detail = std::wstring{});
+
+    void CheckCount(std::size_t actual, std::size_t expected, wchar_t const* label);
+
+    std::string ToUtf8(std::wstring const& text)
+    {
+        if (text.empty()) {
+            return std::string{};
+        }
+        const int needed = WideCharToMultiByte(CP_UTF8, 0, text.c_str(),
+            static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
+        if (needed <= 0) {
+            return std::string{};
+        }
+        std::vector<char> buffer(static_cast<size_t>(needed), 0);
+        WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()),
+            buffer.data(), needed, nullptr, nullptr);
+        return std::string{ buffer.data(), static_cast<size_t>(needed) };
+    }
+
+    void TestSearchCancellationLogic()
+    {
+        constexpr std::size_t maxPendingCancels = 3u;
+        std::deque<std::uint64_t> cancels;
+        Check(!omni::ipc::QueueSupersededSearchCancel(cancels, false, 7u, maxPendingCancels),
+            L"searchcancel.inactive_request_is_not_queued");
+        Check(cancels.empty(), L"searchcancel.inactive_request_leaves_queue_empty");
+        Check(!omni::ipc::QueueSupersededSearchCancel(cancels, true, 0u, maxPendingCancels),
+            L"searchcancel.zero_request_id_is_not_queued");
+        Check(cancels.empty(), L"searchcancel.zero_request_id_leaves_queue_empty");
+        Check(omni::ipc::QueueSupersededSearchCancel(cancels, true, 7u, maxPendingCancels),
+            L"searchcancel.first_request_is_queued");
+        Check(omni::ipc::QueueSupersededSearchCancel(cancels, true, 8u, maxPendingCancels),
+            L"searchcancel.second_request_is_queued");
+        Check(omni::ipc::QueueSupersededSearchCancel(cancels, true, 9u, maxPendingCancels),
+            L"searchcancel.third_request_is_queued");
+        Check(cancels.size() == maxPendingCancels && cancels.front() == 7u && cancels.back() == 9u,
+            L"searchcancel.queue_preserves_order_at_cap");
+        Check(!omni::ipc::QueueSupersededSearchCancel(cancels, true, 10u, maxPendingCancels),
+            L"searchcancel.request_above_cap_is_refused");
+        Check(cancels.size() == maxPendingCancels, L"searchcancel.cap_prevents_queue_growth");
+        cancels.clear();
+        Check(!omni::ipc::QueueSupersededSearchCancel(cancels, true, 11u, 0u),
+            L"searchcancel.zero_cap_refuses_request");
+        Check(cancels.empty(), L"searchcancel.zero_cap_leaves_queue_empty");
+    }
+
+    void TestPreferencesLogic()
+    {
+        CheckCount(insights::DefaultHoverDelayMs, 1000u, L"preferences.hover_delay_default");
+        CheckCount(insights::MinimumHoverDelayMs, 500u, L"preferences.hover_delay_minimum");
+        CheckCount(insights::MaximumHoverDelayMs, 3000u, L"preferences.hover_delay_maximum");
+        CheckCount(insights::HoverDelayOptions.size(), 5u, L"preferences.hover_delay_option_count");
+        Check(insights::HoverDelayOptions.front() == insights::MinimumHoverDelayMs
+            && insights::HoverDelayOptions.back() == insights::MaximumHoverDelayMs,
+            L"preferences.hover_delay_option_bounds");
+
+        CheckCount(insights::HoverDelayFromSetting(L"", L""), 1000u,
+            L"preferences.hover_delay_unset_falls_back");
+        CheckCount(insights::HoverDelayFromSetting(L"", L"1"), 1000u,
+            L"preferences.hover_delay_legacy_on_falls_back");
+        CheckCount(insights::HoverDelayFromSetting(L"", L"0"), 0u,
+            L"preferences.hover_delay_legacy_off_is_disabled");
+        CheckCount(insights::HoverDelayFromSetting(L"   ", L""), 1000u,
+            L"preferences.hover_delay_whitespace_falls_back");
+        CheckCount(insights::HoverDelayFromSetting(L"   ", L"1"), 1000u,
+            L"preferences.hover_delay_whitespace_legacy_on_falls_back");
+        CheckCount(insights::HoverDelayFromSetting(L"0", L""), 0u,
+            L"preferences.hover_delay_zero_is_disabled");
+        CheckCount(insights::HoverDelayFromSetting(L"499", L""), 500u,
+            L"preferences.hover_delay_below_minimum_clamps");
+        CheckCount(insights::HoverDelayFromSetting(L"500", L""), 500u,
+            L"preferences.hover_delay_minimum_is_exact");
+        CheckCount(insights::HoverDelayFromSetting(L"3000", L""), 3000u,
+            L"preferences.hover_delay_maximum_is_exact");
+        CheckCount(insights::HoverDelayFromSetting(L"3001", L""), 3000u,
+            L"preferences.hover_delay_above_maximum_clamps");
+        CheckCount(insights::HoverDelayFromSetting(
+            std::wstring(insights::MaxPreferenceSettingChars, L'9'), L""),
+            insights::MaximumHoverDelayMs, L"preferences.hover_delay_maximum_length_is_bounded");
+        CheckCount(insights::HoverDelayFromSetting(
+            std::wstring(insights::MaxPreferenceSettingChars + 1u, L'9'), L""),
+            insights::DefaultHoverDelayMs, L"preferences.hover_delay_too_long_falls_back");
+        CheckCount(insights::HoverDelayFromSetting(L"  OFF  ", L""), 0u,
+            L"preferences.hover_delay_disabled_text_is_normalized");
+        CheckCount(insights::HoverDelayFromSetting(L"1000ms", L""), 1000u,
+            L"preferences.hover_delay_invalid_suffix_falls_back");
+
+        Check(insights::HoverDelayOptionIndex(499u) == 0u,
+            L"preferences.hover_delay_index_below_minimum_maps_to_first");
+        Check(insights::HoverDelayOptionIndex(500u) == 0u,
+            L"preferences.hover_delay_index_minimum_maps_to_first");
+        Check(insights::HoverDelayOptionIndex(1500u) == 2u,
+            L"preferences.hover_delay_index_boundary_maps_to_option");
+        Check(insights::HoverDelayOptionIndex(3000u) == 4u,
+            L"preferences.hover_delay_index_maximum_maps_to_last");
+        Check(insights::HoverDelayOptionValue(0u) == 500u,
+            L"preferences.hover_delay_value_minimum_is_menu_value");
+        Check(insights::HoverDelayOptionValue(4u) == 3000u,
+            L"preferences.hover_delay_value_maximum_is_menu_value");
+        Check(insights::HoverDelayOptionValue(5u) == 1000u,
+            L"preferences.hover_delay_value_after_boundary_falls_back");
+        Check(insights::HoverDelayOptionValue(std::numeric_limits<std::uint32_t>::max()) == 1000u,
+            L"preferences.hover_delay_value_index_max_falls_back");
+
+        Check(insights::ReducedMotionFromPreference(L"") == false,
+            L"preferences.reduced_motion_unset_is_off");
+        Check(insights::ReducedMotionFromPreference(L"1") == true,
+            L"preferences.reduced_motion_on_is_explicit");
+        Check(insights::ReducedMotionFromPreference(L"0") == false,
+            L"preferences.reduced_motion_off_is_explicit");
+        Check(insights::SearchFuzzyFromPreference(L"") == true,
+            L"preferences.fuzzy_unset_falls_back");
+        Check(insights::SearchFuzzyFromPreference(L"0") == false,
+            L"preferences.fuzzy_off_is_explicit");
+        Check(insights::SearchSemanticFromPreference(L"0") == false,
+            L"preferences.semantic_off_is_explicit");
+        Check(insights::SearchSemanticFromPreference(L"2") == true,
+            L"preferences.semantic_invalid_falls_back");
+        Check(insights::ToggleFromSetting(std::wstring(insights::MaxPreferenceSettingChars, L'1'), false) == false,
+            L"preferences.toggle_maximum_length_is_bounded");
+        Check(insights::ToggleFromSetting(std::wstring(insights::MaxPreferenceSettingChars + 1u, L'1'), true) == true,
+            L"preferences.toggle_too_long_falls_back");
+        Check(insights::ToggleSettingValue(true) == L"1", L"preferences.toggle_value_on");
+        Check(insights::ToggleSettingValue(false) == L"0", L"preferences.toggle_value_off");
+
+        // Guide 10.4 preview hover delay.  Its "off" value is a first-class choice rather than a
+        // legacy fallback, so the whole ladder -- unset, every off-word, zero, the floor, the
+        // ceiling, past the ceiling, junk, and the length bound -- is pinned on both sides.
+        CheckCount(insights::DefaultPreviewHoverDelayMs, 300u, L"preferences.preview_hover_default");
+        CheckCount(insights::MinimumPreviewHoverDelayMs, 100u, L"preferences.preview_hover_minimum");
+        CheckCount(insights::MaximumPreviewHoverDelayMs, 5000u, L"preferences.preview_hover_maximum");
+        CheckCount(insights::PreviewHoverDelayOptions.size(), 3u,
+            L"preferences.preview_hover_option_count");
+        Check(insights::PreviewHoverDelayOptions.front() == insights::DefaultPreviewHoverDelayMs,
+            L"preferences.preview_hover_first_option_is_the_default");
+        Check(insights::PreviewHoverDelayOptions.back() <= insights::MaximumPreviewHoverDelayMs,
+            L"preferences.preview_hover_options_fit_the_ceiling");
+        Check(insights::PreviewHoverDelayFromSetting(L"")
+            == insights::DefaultPreviewHoverDelayMs, L"preferences.preview_hover_unset_falls_back");
+        Check(insights::PreviewHoverDelayFromSetting(L"   ")
+            == insights::DefaultPreviewHoverDelayMs, L"preferences.preview_hover_blank_falls_back");
+        Check(insights::PreviewHoverDelayFromSetting(L"off") == 0u,
+            L"preferences.preview_hover_off_is_disabled");
+        Check(insights::PreviewHoverDelayFromSetting(L"OFF") == 0u,
+            L"preferences.preview_hover_off_is_case_insensitive");
+        Check(insights::PreviewHoverDelayFromSetting(L" off ") == 0u,
+            L"preferences.preview_hover_off_ignores_spaces");
+        Check(insights::PreviewHoverDelayFromSetting(L"none") == 0u,
+            L"preferences.preview_hover_none_is_disabled");
+        Check(insights::PreviewHoverDelayFromSetting(L"no") == 0u,
+            L"preferences.preview_hover_no_is_disabled");
+        Check(insights::PreviewHoverDelayFromSetting(L"false") == 0u,
+            L"preferences.preview_hover_false_is_disabled");
+        Check(insights::PreviewHoverDelayFromSetting(L"0") == 0u,
+            L"preferences.preview_hover_zero_is_disabled");
+        Check(insights::PreviewHoverDelayFromSetting(L"99") == insights::MinimumPreviewHoverDelayMs,
+            L"preferences.preview_hover_below_floor_clamps");
+        Check(insights::PreviewHoverDelayFromSetting(L"100") == 100u,
+            L"preferences.preview_hover_floor_is_exact");
+        Check(insights::PreviewHoverDelayFromSetting(L"101") == 101u,
+            L"preferences.preview_hover_above_floor_is_exact");
+        Check(insights::PreviewHoverDelayFromSetting(L"5000") == 5000u,
+            L"preferences.preview_hover_ceiling_is_exact");
+        Check(insights::PreviewHoverDelayFromSetting(L"5001") == 5000u,
+            L"preferences.preview_hover_above_ceiling_clamps");
+        Check(insights::PreviewHoverDelayFromSetting(L"99999999999999999999") == 5000u,
+            L"preferences.preview_hover_saturates_instead_of_wrapping");
+        Check(insights::PreviewHoverDelayFromSetting(
+            std::wstring(insights::MaxPreferenceSettingChars, L'9')) == 5000u,
+            L"preferences.preview_hover_maximum_length_parses");
+        Check(insights::PreviewHoverDelayFromSetting(
+            std::wstring(insights::MaxPreferenceSettingChars + 1u, L'9'))
+            == insights::DefaultPreviewHoverDelayMs,
+            L"preferences.preview_hover_too_long_falls_back");
+        Check(insights::PreviewHoverDelayFromSetting(L"300ms")
+            == insights::DefaultPreviewHoverDelayMs, L"preferences.preview_hover_suffix_falls_back");
+        Check(insights::PreviewHoverDelayFromSetting(L"-1")
+            == insights::DefaultPreviewHoverDelayMs, L"preferences.preview_hover_negative_falls_back");
+        Check(insights::PreviewHoverDelayFromSetting(L" 3 0 0 ") == 300u,
+            L"preferences.preview_hover_ignores_inner_spaces");
+        // Picker index 0 is "off", so the ladder is one longer than the option table.
+        CheckCount(insights::PreviewHoverDelayOptionValue(0u), 0u,
+            L"preferences.preview_hover_option_zero_is_off");
+        CheckCount(insights::PreviewHoverDelayOptionValue(1u), 300u,
+            L"preferences.preview_hover_option_one_is_the_default");
+        CheckCount(insights::PreviewHoverDelayOptionValue(2u), 500u,
+            L"preferences.preview_hover_option_two_is_exact");
+        CheckCount(insights::PreviewHoverDelayOptionValue(3u), 1000u,
+            L"preferences.preview_hover_option_last_is_exact");
+        CheckCount(insights::PreviewHoverDelayOptionValue(4u),
+            insights::DefaultPreviewHoverDelayMs, L"preferences.preview_hover_option_past_last_falls_back");
+        CheckCount(insights::PreviewHoverDelayOptionValue(std::numeric_limits<std::uint32_t>::max()),
+            insights::DefaultPreviewHoverDelayMs, L"preferences.preview_hover_option_huge_falls_back");
+        // The reverse map rounds up: a shorter hover delay than the user asked for is the failure
+        // mode guide 12 actually cares about.
+        CheckCount(insights::PreviewHoverDelayOptionIndex(0u), 0u,
+            L"preferences.preview_hover_index_zero_stays_off");
+        CheckCount(insights::PreviewHoverDelayOptionIndex(1u), 1u,
+            L"preferences.preview_hover_index_smallest_rounds_up");
+        CheckCount(insights::PreviewHoverDelayOptionIndex(299u), 1u,
+            L"preferences.preview_hover_index_below_option_rounds_up");
+        CheckCount(insights::PreviewHoverDelayOptionIndex(300u), 1u,
+            L"preferences.preview_hover_index_at_option_is_exact");
+        CheckCount(insights::PreviewHoverDelayOptionIndex(301u), 2u,
+            L"preferences.preview_hover_index_above_option_rounds_up");
+        CheckCount(insights::PreviewHoverDelayOptionIndex(1000u), 3u,
+            L"preferences.preview_hover_index_last_option");
+        CheckCount(insights::PreviewHoverDelayOptionIndex(5000u), 3u,
+            L"preferences.preview_hover_index_past_options_clamps");
+        CheckCount(insights::PreviewHoverDelayOptionIndex(std::numeric_limits<std::uint32_t>::max()), 3u,
+            L"preferences.preview_hover_index_huge_clamps");
+        Check(insights::PreviewHoverDelaySettingValue(0) == L"off",
+            L"preferences.preview_hover_setting_zero_is_off_text");
+        Check(insights::PreviewHoverDelaySettingValue(300) == L"300",
+            L"preferences.preview_hover_setting_number_is_plain");
+        // The round trip the settings panel actually performs.
+        for (std::uint32_t index = 0; index <= insights::PreviewHoverDelayOptions.size(); ++index) {
+            const std::uint32_t delay = insights::PreviewHoverDelayOptionValue(index);
+            const std::uint32_t stored = insights::PreviewHoverDelayFromSetting(
+                insights::PreviewHoverDelaySettingValue(delay));
+            Check(stored == delay && insights::PreviewHoverDelayOptionIndex(stored) == index,
+                (std::wstring{ L"preferences.preview_hover_round_trip_" }
+                    + std::to_wstring(index)).c_str());
+        }
+    }
+
+    void Line(std::wstring const& text)
+    {
+        if (g_out.empty()) {
+            return;
+        }
+        std::ofstream stream{ g_out, std::ios::app | std::ios::binary };
+        if (stream) {
+            stream << ToUtf8(text) << "\r\n";
+        }
+    }
+
+    void Check(bool condition, wchar_t const* label, std::wstring const& detail)
+    {
+        if (condition) {
+            ++g_passed;
+            Line(std::wstring{ L"ok " } + label + (detail.empty() ? std::wstring{} : L" " + detail));
+        }
+        else {
+            ++g_failed;
+            Line(std::wstring{ L"FAIL " } + label + (detail.empty() ? std::wstring{} : L" " + detail));
+        }
+    }
+
+    void CheckEq(std::wstring const& actual, wchar_t const* expected, wchar_t const* label)
+    {
+        Check(actual == expected, label, L"actual=" + actual);
+    }
+
+    void CheckEq(std::wstring const& actual, std::wstring const& expected, wchar_t const* label)
+    {
+        Check(actual == expected, label, L"actual=" + actual + L" expected=" + expected);
+    }
+
+    void CheckCount(std::size_t actual, std::size_t expected, wchar_t const* label)
+    {
+        Check(actual == expected, label,
+            L"actual=" + std::to_wstring(actual) + L" expected=" + std::to_wstring(expected));
+    }
+
+    SearchResult MakeHit(std::wstring kind, std::wstring name, std::wstring path)
+    {
+        SearchResult hit;
+        hit.kind = std::move(kind);
+        hit.name = std::move(name);
+        hit.path = std::move(path);
+        return hit;
+    }
+
+    void TestAppearanceLogic()
+    {
+        Check(ThemeFromSetting(L"") == GuiTheme::System,
+            L"appearance.theme_unset_follows_system");
+        Check(ThemeFromSetting(L"   ") == GuiTheme::System,
+            L"appearance.theme_blank_follows_system");
+        Check(ThemeFromSetting(L" SYSTEM ") == GuiTheme::System,
+            L"appearance.theme_system_is_normalized");
+        Check(ThemeFromSetting(L"Light") == GuiTheme::Light,
+            L"appearance.theme_light_is_exact");
+        Check(ThemeFromSetting(L"DARK") == GuiTheme::Dark,
+            L"appearance.theme_dark_is_normalized");
+        Check(ThemeFromSetting(L"neither") == GuiTheme::System,
+            L"appearance.theme_unknown_follows_system");
+        Check(ThemeFromSetting(std::wstring(MaxAppearanceSettingChars, L's')) == GuiTheme::System,
+            L"appearance.theme_maximum_length_is_bounded");
+        Check(ThemeFromSetting(std::wstring(MaxAppearanceSettingChars + 1u, L's')) == GuiTheme::System,
+            L"appearance.theme_over_maximum_falls_back");
+
+        Check(DensityFromSetting(L"") == GuiDensity::Standard,
+            L"appearance.density_unset_is_standard");
+        Check(DensityFromSetting(L"  ") == GuiDensity::Standard,
+            L"appearance.density_blank_is_standard");
+        Check(DensityFromSetting(L"STANDARD") == GuiDensity::Standard,
+            L"appearance.density_standard_is_normalized");
+        Check(DensityFromSetting(L"compact") == GuiDensity::Compact,
+            L"appearance.density_compact_is_exact");
+        Check(DensityFromSetting(L"tight") == GuiDensity::Standard,
+            L"appearance.density_unknown_is_standard");
+        Check(DensityFromSetting(std::wstring(MaxAppearanceSettingChars, L'c')) == GuiDensity::Standard,
+            L"appearance.density_maximum_length_is_bounded");
+        Check(DensityFromSetting(std::wstring(MaxAppearanceSettingChars + 1u, L'c')) == GuiDensity::Standard,
+            L"appearance.density_over_maximum_falls_back");
+
+        Check(!ReducedMotionFromSetting(L""), L"appearance.motion_unset_is_enabled");
+        Check(!ReducedMotionFromSetting(L"  1 "), L"appearance.motion_surroundings_are_not_ignored");
+        Check(!ReducedMotionFromSetting(L"0"), L"appearance.motion_zero_is_enabled");
+        Check(ReducedMotionFromSetting(L"1"), L"appearance.motion_one_is_reduced");
+        Check(!ReducedMotionFromSetting(std::wstring(MaxAppearanceSettingChars, L'1')),
+            L"appearance.motion_long_value_is_enabled");
+
+        CheckEq(ThemeSettingValue(GuiTheme::System), ThemeSystemValue,
+            L"appearance.system_writes_system");
+        CheckEq(ThemeSettingValue(GuiTheme::Light), ThemeLightValue,
+            L"appearance.light_writes_light");
+        CheckEq(ThemeSettingValue(GuiTheme::Dark), ThemeDarkValue,
+            L"appearance.dark_writes_dark");
+        CheckEq(DensitySettingValue(GuiDensity::Standard), DensityStandardValue,
+            L"appearance.standard_writes_standard");
+        CheckEq(DensitySettingValue(GuiDensity::Compact), DensityCompactValue,
+            L"appearance.compact_writes_compact");
+
+        CheckEq(ThemeDisplayText(GuiTheme::System), L"跟随系统",
+            L"appearance.system_display_is_authoritative");
+        CheckEq(ThemeDisplayText(GuiTheme::Light), L"浅色",
+            L"appearance.light_display_is_authoritative");
+        CheckEq(ThemeDisplayText(GuiTheme::Dark), L"深色",
+            L"appearance.dark_display_is_authoritative");
+        CheckEq(DensityDisplayText(GuiDensity::Standard), L"标准",
+            L"appearance.standard_display_is_authoritative");
+        CheckEq(DensityDisplayText(GuiDensity::Compact), L"紧凑",
+            L"appearance.compact_display_is_authoritative");
+
+        Check(!ThemeFromIndex(-1).has_value(), L"appearance.theme_index_before_range_is_absent");
+        Check(ThemeFromIndex(0) == GuiTheme::System, L"appearance.theme_index_minimum_is_system");
+        Check(ThemeFromIndex(1) == GuiTheme::Light, L"appearance.theme_index_middle_is_light");
+        Check(ThemeFromIndex(2) == GuiTheme::Dark, L"appearance.theme_index_maximum_is_dark");
+        Check(!ThemeFromIndex(3).has_value(), L"appearance.theme_index_after_range_is_absent");
+        Check(ThemeIndexOf(GuiTheme::System) == 0, L"appearance.system_index_is_zero");
+        Check(ThemeIndexOf(GuiTheme::Light) == 1, L"appearance.light_index_is_one");
+        Check(ThemeIndexOf(GuiTheme::Dark) == 2, L"appearance.dark_index_is_two");
+
+        Check(!DensityFromIndex(-1).has_value(), L"appearance.density_index_before_range_is_absent");
+        Check(DensityFromIndex(0) == GuiDensity::Standard,
+            L"appearance.density_index_minimum_is_standard");
+        Check(DensityFromIndex(1) == GuiDensity::Compact,
+            L"appearance.density_index_maximum_is_compact");
+        Check(!DensityFromIndex(2).has_value(), L"appearance.density_index_after_range_is_absent");
+        Check(DensityIndexOf(GuiDensity::Standard) == 0, L"appearance.standard_index_is_zero");
+        Check(DensityIndexOf(GuiDensity::Compact) == 1, L"appearance.compact_index_is_one");
+
+        Check(RowPaddingVerticalFor(GuiDensity::Standard) == StandardRowPaddingVertical,
+            L"appearance.standard_row_padding_is_declared");
+        Check(RowPaddingVerticalFor(GuiDensity::Compact) == CompactRowPaddingVertical,
+            L"appearance.compact_row_padding_is_declared");
+        Check(GroupPaddingVerticalFor(GuiDensity::Standard) == StandardGroupPaddingVertical,
+            L"appearance.standard_group_padding_is_declared");
+        Check(GroupPaddingVerticalFor(GuiDensity::Compact) == CompactGroupPaddingVertical,
+            L"appearance.compact_group_padding_is_declared");
+        Check(DetailsPaddingVerticalFor(GuiDensity::Standard) == StandardDetailsPaddingVertical,
+            L"appearance.standard_details_padding_is_declared");
+        Check(DetailsPaddingVerticalFor(GuiDensity::Compact) == CompactDetailsPaddingVertical,
+            L"appearance.compact_details_padding_is_declared");
+    }
+
+    // The launcher height policy: grow now, hold, or fold later.  Every rule and every bound in
+    // insights/DecideLauncherHeight is driven here, including the three ways a caller can hand over
+    // a policy that has to be repaired rather than trusted.
+    void TestMonitorDpiLogic()
+    {
+        using namespace omni::platform::dpi;
+
+        // A monitor query that could not be answered reports 0, and 0 must never reach the MulDiv
+        // that sizes the window: it would ask for a zero-height launcher.
+        Check(ClampDpi(0) == FallbackDpi, L"dpi.clamp_zero_becomes_fallback");
+        Check(ClampDpi(MinimumDpi - 1) == FallbackDpi, L"dpi.clamp_below_minimum_becomes_fallback");
+        Check(ClampDpi(MinimumDpi) == MinimumDpi, L"dpi.clamp_minimum_is_identity");
+        Check(ClampDpi(MinimumDpi + 1) == MinimumDpi + 1, L"dpi.clamp_above_minimum_is_identity");
+        Check(ClampDpi(120) == 120, L"dpi.clamp_125_percent_is_identity");
+        Check(ClampDpi(MaximumDpi) == MaximumDpi, L"dpi.clamp_maximum_is_identity");
+        Check(ClampDpi(MaximumDpi + 1) == MaximumDpi, L"dpi.clamp_above_maximum_is_clamped");
+        Check(ClampDpi(std::numeric_limits<unsigned int>::max()) == MaximumDpi,
+            L"dpi.clamp_unsigned_max_is_clamped");
+
+        // The monitor wins because it is the scale the window is about to be drawn at; the window
+        // reading is only the fallback, and it is the one that is stale for a hidden window.
+        Check(ChooseMonitorDpi(120, 96) == 120, L"dpi.monitor_wins_over_window");
+        Check(ChooseMonitorDpi(192, 120) == 192, L"dpi.monitor_wins_over_stale_window");
+        Check(ChooseMonitorDpi(0, 120) == 120, L"dpi.window_is_fallback_when_monitor_query_fails");
+        Check(ChooseMonitorDpi(0, 0) == FallbackDpi, L"dpi.nothing_known_is_fallback");
+        Check(ChooseMonitorDpi(48, 120) == MinimumDpi, L"dpi.nonsense_monitor_reading_is_clamped");
+        Check(ChooseMonitorDpi(0, 600) == MaximumDpi, L"dpi.nonsense_window_reading_is_clamped");
+
+        // The guards that keep a handle we do not have out of shcore and out of user32.
+        Check(QueryMonitorDpi(nullptr) == 0, L"dpi.null_monitor_reports_failure");
+        Check(DpiForPlacement(nullptr, nullptr) == FallbackDpi, L"dpi.nothing_to_ask_falls_back");
+
+        // What the fix buys, expressed as the ratio MulDiv consumes rather than as a design constant
+        // that lives inside MainWindow.cpp: at 125 % every dp becomes 1.25 device pixels, so a pill
+        // sized for 96 on that panel is a quarter short in both axes.
+        Check(MulDiv(100, static_cast<int>(ChooseMonitorDpi(120, 96)), 96) == 125,
+            L"dpi.sizing_at_125_percent_grows_by_a_quarter");
+        Check(MulDiv(100, static_cast<int>(ChooseMonitorDpi(0, 96)), 96) == 100,
+            L"dpi.sizing_at_100_percent_is_identity");
+    }
+
+    // Guide 5.1/7.1 owns one sentence: the badge counts physical locations, the wire counts
+    // additional copies, and a group the backend could not finish counting is a floor.  Every branch
+    // of that translation runs here, including the boundary the wire saturates on.
+    void TestDuplicatePresentationLogic()
+    {
+        namespace dup = omni::insights::duplicates;
+
+        // Zero additional copies is one location, which is not an aggregate: no badge, no arrow,
+        // nothing to expand.  This is the case that used to print "×1".
+        const dup::Presentation single = dup::Describe(0);
+        Check(!single.aggregate, L"duplicate.single_is_not_an_aggregate");
+        Check(single.exact, L"duplicate.single_is_exact");
+        Check(single.locations == 1, L"duplicate.single_has_one_location");
+        Check(single.badge.empty(), L"duplicate.single_has_no_badge");
+        Check(single.summary.empty(), L"duplicate.single_has_no_summary");
+
+        // The smallest aggregate: the row plus one more place.
+        const dup::Presentation pair = dup::Describe(1);
+        Check(pair.aggregate, L"duplicate.pair_is_an_aggregate");
+        Check(pair.exact, L"duplicate.pair_is_exact");
+        Check(pair.locations == 2, L"duplicate.pair_counts_the_row_too");
+        Check(pair.badge == L"\xD7""2", L"duplicate.pair_badge_is_two_locations");
+        Check(pair.summary == L"2 个位置", L"duplicate.pair_summary_names_locations");
+
+        // Ordinary middle of the range.
+        Check(dup::Describe(3).locations == 4, L"duplicate.four_locations");
+        Check(dup::Describe(3).badge == L"\xD7""4", L"duplicate.four_badge");
+
+        // The saturation boundary the wire documents: 63 additional copies is still a census, 64 is
+        // the engine saying "at least", so the badge has to stop claiming exactness.
+        const dup::Presentation before = dup::Describe(63);
+        Check(before.exact && before.locations == 64, L"duplicate.just_below_the_floor_is_exact");
+        Check(before.badge == L"\xD7""64", L"duplicate.just_below_the_floor_has_no_plus");
+        Check(before.summary == L"64 个位置", L"duplicate.just_below_the_floor_is_counted");
+        const dup::Presentation floor = dup::Describe(64);
+        Check(floor.aggregate && !floor.exact, L"duplicate.the_floor_is_a_floor");
+        Check(floor.locations == 65, L"duplicate.the_floor_counts_the_row_too");
+        Check(floor.badge == L"\xD7""65+", L"duplicate.the_floor_admits_being_open_ended");
+        Check(floor.summary == L"至少 65 个位置", L"duplicate.the_floor_says_at_least");
+        Check(!dup::Describe(65535).exact, L"duplicate.the_wire_maximum_is_still_a_floor");
+
+        // Absurd input, which a hostile frame can carry: checked arithmetic saturates into the
+        // open-ended branch instead of wrapping into a count that looks plausible.
+        const dup::Presentation absurd = dup::Describe((std::numeric_limits<std::uint32_t>::max)());
+        Check(!absurd.exact, L"duplicate/u32_max_is_a_floor");
+        Check(absurd.locations == (std::numeric_limits<std::uint32_t>::max)(),
+            L"duplicate/u32_max_does_not_wrap");
+        Check(absurd.badge.size() <= dup::kMaxBadgeChars, L"duplicate/badge_stays_bounded");
+        Check(absurd.summary.size() <= dup::kMaxBadgeChars + 8,
+            L"duplicate/summary_stays_bounded");
+
+        // The wording a group gets wherever it is shown, and its own edges.
+        Check(dup::SummarizeLocations(0).empty(), L"duplicate/no_locations_says_nothing");
+        Check(dup::SummarizeLocations(1).empty(), L"duplicate/one_location_says_nothing");
+        Check(dup::SummarizeLocations(2) == L"2 个位置", L"duplicate/two_locations_is_plain");
+        Check(dup::SummarizeLocations(64) == L"64 个位置", L"duplicate/sixty_four_is_plain");
+        Check(dup::SummarizeLocations(65) == L"至少 65 个位置", L"duplicate/sixty_five_is_a_floor");
+
+        // The trailing row of an expansion, which says how many locations the wire could not name.
+        // The open-ended branch has to be inherited: a group that stopped at the storage ceiling is
+        // a count the engine halted at, so the remainder it hides is not a census either.
+        Check(dup::SummarizeHiddenLocations(0, 0).empty(), L"duplicate/nothing_hidden_says_nothing");
+        Check(dup::SummarizeHiddenLocations(1, 1).empty(), L"duplicate/one_location_hides_nothing");
+        Check(dup::SummarizeHiddenLocations(3, 3).empty(), L"duplicate/a_full_expansion_says_nothing");
+        Check(dup::SummarizeHiddenLocations(3, 4).empty(),
+            L"duplicate/more_listed_than_present_says_nothing");
+        Check(dup::SummarizeHiddenLocations(1, 0) == L"另有 1 个位置",
+            L"duplicate/a_hidden_location_is_named");
+        Check(dup::SummarizeHiddenLocations(7, 4) == L"另有 3 个位置",
+            L"duplicate/the_trailing_row_counts_the_remainder");
+        Check(dup::SummarizeHiddenLocations(64, 1) == L"另有 63 个位置",
+            L"duplicate/one_below_the_ceiling_stays_exact");
+        Check(dup::SummarizeHiddenLocations(65, 1) == L"至少另有 64 个位置",
+            L"duplicate/the_floor_hedges_the_remainder_too");
+        const std::wstring hiddenAtTheCeiling = dup::SummarizeHiddenLocations(
+            (std::numeric_limits<std::uint32_t>::max)(), 1);
+        Check(hiddenAtTheCeiling.find(L"4294967294") != std::wstring::npos,
+            L"duplicate/the_hidden_count_does_not_wrap");
+        for (std::uint32_t locations = 1; locations <= 70; ++locations) {
+            Check(dup::SummarizeHiddenLocations(locations, locations).empty(),
+                L"duplicate/a_complete_expansion_never_adds_a_row");
+        }
+
+        // The badge and the affordance agree, and the count they agree on is monotonic in the input.
+        std::uint32_t previous = 0;
+        for (std::uint32_t additional = 1; additional <= 70; ++additional) {
+            const dup::Presentation step = dup::Describe(additional);
+            Check(step.aggregate && !step.badge.empty() && !step.summary.empty(),
+                L"duplicate/every_aggregate_wears_a_badge");
+            Check(step.locations == additional + 1 && step.locations > previous,
+                L"duplicate/locations_grow_with_the_group");
+            previous = step.locations;
+        }
+    }
+
+
+    // LauncherLayout.h is the size authority for the launcher bounding box, so every rule in it runs
+    // here -- including the ones this dev box's single 2560x1440 monitor at 96 dpi never reaches.
+    // Guide v1.4.2 3.2 owns the bands, 3.1 owns the anchor, and 3.3 owns the slit.
+    void TestLauncherLayoutLogic()
+    {
+        namespace layout = omni::insights::launcher;
+
+        // The design numbers stay inside the bands guide 3.2 states.  A constant retuned to fit a
+        // mockup therefore fails here rather than quietly moving the launcher out of the spec.
+        Check(layout::kPillHeightDp >= 54 && layout::kPillHeightDp <= 58,
+            L"layout.pill_height_is_in_the_guide_band");
+        Check(layout::kPillRadiusDp * 2 == layout::kPillHeightDp, L"layout.pill_is_a_stadium");
+        Check(layout::kCompactWidthDp >= 720 && layout::kCompactWidthDp <= 760,
+            L"layout.compact_width_is_in_the_guide_band");
+        Check(layout::kPreviewWidthDp >= 1050 && layout::kPreviewWidthDp <= 1180,
+            L"layout.preview_width_is_in_the_guide_band");
+        Check(layout::kTabRowHeightDp >= 30 && layout::kTabRowHeightDp <= 40,
+            L"layout.tab_row_is_in_the_guide_band");
+        Check(layout::kResultRowHeightDp >= 58 && layout::kResultRowHeightDp <= 62,
+            L"layout.result_row_is_in_the_guide_band");
+        Check(layout::kVisibleRows >= 7 && layout::kVisibleRows <= 8,
+            L"layout.visible_rows_are_in_the_guide_band");
+        Check(layout::kPreviewColumnMinDp >= 300 && layout::kPreviewColumnMinDp <= 340,
+            L"layout.preview_minimum_is_in_the_guide_band");
+        Check(layout::kAnchorOffsetPercent >= 20 && layout::kAnchorOffsetPercent <= 25,
+            L"layout.anchor_offset_is_in_the_guide_band");
+        Check(layout::kEmptyRowHeightDp > 0 && layout::kEmptyRowHeightDp < layout::kResultRowHeightDp,
+            L"layout.empty_row_is_a_row_and_not_a_card");
+
+        // The copy-group stem is measured against the row box, which is what the row height commits
+        // to: it runs to the bottom edge while the group continues below and stops at the centre of
+        // the last copy, and the extent never leaves the box (MainWindow.cpp SyncRowSlots).
+        Check(layout::TreeStemBottomDp(layout::kResultRowHeightDp, true) == 0.0,
+            L"layout/the_stem_runs_to_the_bottom_of_its_box");
+        Check(layout::TreeStemBottomDp(layout::kResultRowHeightDp, false)
+            == layout::kResultRowHeightDp / 2.0, L"layout/the_last_stem_stops_at_the_centre");
+        Check(layout::TreeStemBottomDp(layout::kCompactRowHeightDp, false)
+            == layout::kCompactRowHeightDp / 2.0, L"layout/the_stem_follows_the_row_height");
+        Check(layout::TreeStemBottomDp(0, false) == layout::kResultRowHeightDp / 2.0,
+            L"layout/an_unusable_row_height_falls_back");
+        Check(layout::TreeStemBottomDp(-8, true) == 0.0,
+            L"layout/a_negative_row_height_cannot_invert_the_stem");
+        Check(layout::kDuplicateTreeStemXDp > 0
+            && layout::kDuplicateTreeStemXDp < layout::kDuplicateTreeGutterDp,
+            L"layout/the_stem_lands_inside_the_gutter");
+        Check(layout::kDuplicateTreeTickLengthDp > 0
+            && layout::kDuplicateTreeStemXDp + layout::kDuplicateTreeTickLengthDp
+                <= layout::kDuplicateTreeGutterDp,
+            L"layout/the_tick_fits_inside_the_gutter");
+
+        // Shape relationships: the pill is the roundest and tallest thing, the card is softer, the
+        // compact row is the short one, and the slit is a slit rather than a second inset.
+        Check(layout::kSlitDp > 0 && layout::kSlitDp < layout::kPillHeightDp, L"layout.slit_is_a_slit");
+        Check(layout::kCardRadiusDp > 0 && layout::kCardRadiusDp < layout::kPillRadiusDp,
+            L"layout.card_is_less_round_than_the_pill");
+        Check(layout::kCompactRowHeightDp > 0
+            && layout::kCompactRowHeightDp < layout::kResultRowHeightDp,
+            L"layout.compact_row_is_shorter_than_the_standard_row");
+        Check(layout::kMinWidthDp > 0 && layout::kMinWidthDp < layout::kCompactWidthDp
+            && layout::kCompactWidthDp < layout::kPreviewWidthDp,
+            L"layout.widths_are_ordered_minimum_compact_preview");
+        Check(layout::kCardPaddingXDp >= 0 && layout::kCardPaddingTopDp > 0
+            && layout::kCardPaddingBottomDp > 0, L"layout.card_padding_is_positive");
+
+        // Width: the floor, identity above the floor, and a ceiling only when a work area is known.
+        Check(layout::ClampWidthDp(0, 1920) == layout::kMinWidthDp, L"layout.width_zero_clamps_up");
+        Check(layout::ClampWidthDp(-1, 1920) == layout::kMinWidthDp,
+            L"layout.width_negative_clamps_up");
+        Check(layout::ClampWidthDp(layout::kMinWidthDp - 1, 1920) == layout::kMinWidthDp,
+            L"layout.width_below_floor_clamps_up");
+        Check(layout::ClampWidthDp(layout::kMinWidthDp, 1920) == layout::kMinWidthDp,
+            L"layout.width_at_floor_is_identity");
+        Check(layout::ClampWidthDp(layout::kMinWidthDp + 1, 1920) == layout::kMinWidthDp + 1,
+            L"layout.width_above_floor_is_identity");
+        Check(layout::ClampWidthDp(layout::kCompactWidthDp, 1920) == layout::kCompactWidthDp,
+            L"layout.width_compact_fits_a_normal_monitor");
+        Check(layout::ClampWidthDp(layout::kPreviewWidthDp, 1920) == layout::kPreviewWidthDp,
+            L"layout.width_preview_fits_a_normal_monitor");
+
+        // A monitor query that could not be answered reports 0, and 0 must not be read as "a work
+        // area zero dp wide": that would drop the launcher to the floor on every DPI race.
+        Check(layout::ClampWidthDp(layout::kPreviewWidthDp, 0) == layout::kPreviewWidthDp,
+            L"layout.width_unknown_work_area_does_not_cap");
+        Check(layout::ClampWidthDp(layout::kCompactWidthDp, -1) == layout::kCompactWidthDp,
+            L"layout.width_negative_work_area_does_not_cap");
+        Check(layout::ClampWidthDp(layout::kPreviewWidthDp, 1000) == 1000,
+            L"layout.width_narrow_work_area_caps");
+        Check(layout::ClampWidthDp(layout::kPreviewWidthDp, layout::kPreviewWidthDp)
+            == layout::kPreviewWidthDp, L"layout.width_work_area_boundary_is_identity");
+        Check(layout::ClampWidthDp(layout::kPreviewWidthDp, layout::kPreviewWidthDp + 1)
+            == layout::kPreviewWidthDp, L"layout.width_work_area_above_is_identity");
+        // The work area wins even below the floor: a floor the monitor cannot show is not a floor.
+        Check(layout::ClampWidthDp(layout::kCompactWidthDp, layout::kMinWidthDp - 1)
+            == layout::kMinWidthDp - 1, L"layout.width_work_area_below_floor_still_wins");
+        Check(layout::ClampWidthDp(std::numeric_limits<int>::max(),
+            std::numeric_limits<int>::max()) == std::numeric_limits<int>::max(),
+            L"layout.width_int_max_is_not_overflowed");
+
+        // CapWidthToRightEdgeDp is the rule that keeps the pill still while the right column grows:
+        // guide 3.1 lets the surface extend rightwards only as far as the work area allows, and the
+        // compact width is the point past which there is nothing left to give up.
+        Check(layout::CapWidthToRightEdgeDp(layout::kPreviewWidthDp, 1920) == layout::kPreviewWidthDp,
+            L"layout.cap_room_fits_is_identity");
+        Check(layout::CapWidthToRightEdgeDp(layout::kPreviewWidthDp, 946) == 946,
+            L"layout.cap_narrow_room_is_the_room");
+        Check(layout::CapWidthToRightEdgeDp(layout::kPreviewWidthDp, layout::kPreviewWidthDp)
+            == layout::kPreviewWidthDp, L"layout.cap_room_boundary_is_identity");
+        Check(layout::CapWidthToRightEdgeDp(layout::kPreviewWidthDp, layout::kPreviewWidthDp + 1)
+            == layout::kPreviewWidthDp, L"layout.cap_room_above_is_identity");
+        Check(layout::CapWidthToRightEdgeDp(layout::kPreviewWidthDp, layout::kPreviewWidthDp - 1)
+            == layout::kPreviewWidthDp - 1, L"layout.cap_room_below_caps");
+        // The compact width is the boundary: at it the cap still applies, one dp below the rule gives
+        // up because the pill itself would have to shrink and move.
+        Check(layout::CapWidthToRightEdgeDp(layout::kPreviewWidthDp, layout::kCompactWidthDp)
+            == layout::kCompactWidthDp, L"layout.cap_at_compact_width_caps");
+        Check(layout::CapWidthToRightEdgeDp(layout::kPreviewWidthDp, layout::kCompactWidthDp - 1)
+            == layout::kPreviewWidthDp, L"layout.cap_below_compact_width_yields");
+        // An unanswered room query must not narrow anything -- same discipline as ClampWidthDp.
+        Check(layout::CapWidthToRightEdgeDp(layout::kPreviewWidthDp, 0) == layout::kPreviewWidthDp,
+            L"layout.cap_unknown_room_does_not_cap");
+        Check(layout::CapWidthToRightEdgeDp(layout::kPreviewWidthDp, -1) == layout::kPreviewWidthDp,
+            L"layout.cap_negative_room_does_not_cap");
+        // The compact surface is never the one that shrinks: whatever the room, it stays put, which
+        // is exactly the "search box does not move" guarantee guide 3.1 is protecting.
+        int compactMoveViolations = 0;
+        for (int const room : { -1, 0, 1, 419, 420, 739, 740, 946, 1120, 1920,
+            std::numeric_limits<int>::max() }) {
+            if (layout::CapWidthToRightEdgeDp(layout::kCompactWidthDp, room)
+                != layout::kCompactWidthDp) {
+                ++compactMoveViolations;
+            }
+        }
+        Check(compactMoveViolations == 0, L"layout.cap_never_moves_the_pill",
+            L"violations=" + std::to_wstring(compactMoveViolations));
+        Check(layout::CapWidthToRightEdgeDp(std::numeric_limits<int>::max(),
+            std::numeric_limits<int>::max()) == std::numeric_limits<int>::max(),
+            L"layout.cap_int_max_is_not_overflowed");
+        Check(layout::CapWidthToRightEdgeDp(std::numeric_limits<int>::max(), 1920) == 1920,
+            L"layout.cap_int_max_into_known_room");
+        // A narrowed surface must still carry a usable preview column -- the reason the cap is the
+        // preferred response to a narrow right edge rather than repositioning the surface.
+        Check(layout::PreviewColumnDp(946) >= layout::kPreviewColumnMinDp,
+            L"layout.cap_narrow_room_still_fits_a_preview_column",
+            L"column=" + std::to_wstring(layout::PreviewColumnDp(946)));
+        int capViolations = 0;
+        for (int const desired : { 419, 420, 740, 1120, std::numeric_limits<int>::max() }) {
+            for (int const room : { -1, 0, 1, 739, 740, 946, 1120, 1920 }) {
+                const int capped = layout::CapWidthToRightEdgeDp(desired, room);
+                const bool identity = capped == desired;
+                const bool tookRoom = capped == room;
+                const int smaller = desired < room ? desired : room;
+                if ((!identity && !tookRoom) || capped < smaller) {
+                    ++capViolations;
+                }
+                if (tookRoom && !identity && room < layout::kCompactWidthDp) {
+                    ++capViolations;
+                }
+            }
+        }
+        Check(capViolations == 0, L"layout.cap_is_desired_or_the_room",
+            L"violations=" + std::to_wstring(capViolations));
+
+        int widthViolations = 0;
+        for (int const desired : { -5, 0, 1, 419, 420, 421, 740, 1120, 5000 }) {
+            for (int const work : { -1, 0, 1, 300, 419, 420, 1024, 1920 }) {
+                const int width = layout::ClampWidthDp(desired, work);
+                // The exact model: lift to the floor, then let a known work area take over.  The
+                // cap is the last word, so a monitor narrower than the floor wins -- which is the
+                // one behaviour a "width is between floor and work area" phrasing would get wrong.
+                const int minimum = desired >= layout::kMinWidthDp ? desired
+                    : layout::kMinWidthDp;
+                const int expected = work > 0 && minimum > work ? work : minimum;
+                if (width != expected || width <= 0) {
+                    ++widthViolations;
+                }
+            }
+        }
+        Check(widthViolations == 0, L"layout.width_is_the_floor_then_the_work_area",
+            L"violations=" + std::to_wstring(widthViolations));
+
+        // Preview column, golden: guide 3.2 asks for 35-45 percent on the right lifted to a minimum
+        // usable width, and an even split once the surface cannot hold both.  kPreviewColumnMinDp is
+        // 320, so the branch boundary sits at 640 and the point where 40 percent reaches the minimum
+        // sits at 800; both are tested on either side.
+        struct PreviewRow
+        {
+            int widthDp;
+            int columnDp;
+            wchar_t const* label;
+        };
+        constexpr PreviewRow previewRows[] {
+            { -1, 0, L"layout.preview_negative_width_is_zero" },
+            { 0, 0, L"layout.preview_zero_width_is_zero" },
+            { 1, 0, L"layout.preview_one_dp_splits_to_nothing" },
+            { 419, 209, L"layout.preview_floor_width_splits_in_half" },
+            { 420, 210, L"layout.preview_at_floor_splits_in_half" },
+            { 639, 319, L"layout.preview_just_below_split_boundary_splits_in_half" },
+            { 640, 320, L"layout.preview_at_split_boundary_lifts_to_minimum" },
+            { 740, 320, L"layout.preview_compact_width_lifts_to_minimum" },
+            { 799, 320, L"layout.preview_just_below_forty_percent_lifts_to_minimum" },
+            { 800, 320, L"layout.preview_at_forty_percent_equals_minimum" },
+            { 801, 320, L"layout.preview_just_above_forty_percent_is_still_minimum" },
+            { 805, 322, L"layout.preview_above_forty_percent_takes_the_ratio" },
+            { 1024, 409, L"layout.preview_common_laptop_width_takes_forty_percent" },
+            { 1120, 448, L"layout.preview_design_width_takes_forty_percent" },
+            { 1920, 768, L"layout.preview_wide_monitor_takes_forty_percent" },
+        };
+        for (PreviewRow const& row : previewRows) {
+            const int column = layout::PreviewColumnDp(row.widthDp);
+            Check(column == row.columnDp, row.label, L"width=" + std::to_wstring(row.widthDp)
+                + L" actual=" + std::to_wstring(column) + L" expected="
+                + std::to_wstring(row.columnDp));
+        }
+        // The two branches meet without a hole: the column never decreases as the surface widens.
+        int monotoneViolations = 0;
+        int previousColumn = -1;
+        for (int width = 1; width <= 2048; width += 3) {
+            const int column = layout::PreviewColumnDp(width);
+            if (column < previousColumn || column > width || column < 0) {
+                ++monotoneViolations;
+            }
+            previousColumn = column;
+        }
+        Check(monotoneViolations == 0, L"layout.preview_column_is_monotone_and_fits",
+            L"violations=" + std::to_wstring(monotoneViolations));
+        Check(layout::PreviewColumnDp(std::numeric_limits<int>::max()) > 0,
+            L"layout.preview_int_max_does_not_overflow");
+        // What the ratio buys on the width the launcher actually uses with the preview on: the list
+        // keeps the majority of the surface, which is what keeps the rows readable.
+        const int previewColumn = layout::PreviewColumnDp(layout::kPreviewWidthDp);
+        const int listColumn = layout::kPreviewWidthDp - previewColumn;
+        Check(previewColumn >= layout::kPreviewColumnMinDp, L"layout.preview_column_is_usable");
+        Check(listColumn > previewColumn, L"layout.list_column_keeps_the_majority");
+        Check(previewColumn * 100 <= layout::kPreviewWidthDp * 45,
+            L"layout.preview_column_is_within_the_guide_ceiling");
+
+        // Visible rows: the viewport before the list scrolls, negative and huge included.
+        Check(layout::VisibleRowCount(std::numeric_limits<int>::min()) == 0,
+            L"layout.rows_negative_is_empty");
+        Check(layout::VisibleRowCount(-1) == 0, L"layout.rows_minus_one_is_empty");
+        Check(layout::VisibleRowCount(0) == 0, L"layout.rows_zero_is_empty");
+        Check(layout::VisibleRowCount(1) == 1, L"layout.rows_one_is_one");
+        Check(layout::VisibleRowCount(layout::kVisibleRows - 1) == layout::kVisibleRows - 1,
+            L"layout.rows_below_cap_is_identity");
+        Check(layout::VisibleRowCount(layout::kVisibleRows) == layout::kVisibleRows,
+            L"layout.rows_at_cap_is_identity");
+        Check(layout::VisibleRowCount(layout::kVisibleRows + 1) == layout::kVisibleRows,
+            L"layout.rows_above_cap_clamps");
+        Check(layout::VisibleRowCount(std::numeric_limits<int>::max()) == layout::kVisibleRows,
+            L"layout.rows_int_max_clamps");
+
+        // Guide 2.6 S4: expanded browsing is the same surface with more rows, so the difference
+        // between the two modes is a row count and nothing else.
+        Check(layout::kExpandedVisibleRows > layout::kVisibleRows,
+            L"layout.expanded_shows_more_rows");
+        Check(layout::VisibleRowsFor(false) == layout::kVisibleRows,
+            L"layout.rows_for_compact_is_the_guide_band");
+        Check(layout::VisibleRowsFor(true) == layout::kExpandedVisibleRows,
+            L"layout.rows_for_expanded_is_the_s4_capacity");
+
+        // The bounding-box ceiling, restated from the constants so a retuned constant is caught.
+        const int compactStandard = layout::kPillHeightDp + layout::kSlitDp + layout::kCardPaddingTopDp
+            + layout::kTabRowHeightDp + layout::kVisibleRows * layout::kResultRowHeightDp
+            + layout::kCardPaddingBottomDp;
+        Check(layout::SurfaceHeightCeilingDp(false, layout::kResultRowHeightDp) == compactStandard,
+            L"layout.ceiling_compact_standard_is_golden");
+        const int compactDense = layout::kPillHeightDp + layout::kSlitDp + layout::kCardPaddingTopDp
+            + layout::kTabRowHeightDp + layout::kVisibleRows * layout::kCompactRowHeightDp
+            + layout::kCardPaddingBottomDp;
+        Check(layout::SurfaceHeightCeilingDp(false, layout::kCompactRowHeightDp) == compactDense,
+            L"layout.ceiling_compact_dense_is_golden");
+        const int expandedStandard = layout::kPillHeightDp + layout::kSlitDp + layout::kCardPaddingTopDp
+            + layout::kTabRowHeightDp + layout::kExpandedVisibleRows * layout::kResultRowHeightDp
+            + layout::kCardPaddingBottomDp;
+        Check(layout::SurfaceHeightCeilingDp(true, layout::kResultRowHeightDp) == expandedStandard,
+            L"layout.ceiling_expanded_standard_is_golden");
+        Check(layout::SurfaceHeightCeilingDp(true, layout::kCompactRowHeightDp)
+            > layout::SurfaceHeightCeilingDp(false, layout::kCompactRowHeightDp),
+            L"layout.ceiling_expanded_is_taller");
+        // A row height that cannot be used is not an error the window host can act on: it falls
+        // back to the standard row rather than collapsing the surface.
+        Check(layout::SurfaceHeightCeilingDp(false, 0) == compactStandard,
+            L"layout.ceiling_zero_row_falls_back");
+        Check(layout::SurfaceHeightCeilingDp(false, -60) == compactStandard,
+            L"layout.ceiling_negative_row_falls_back");
+        Check(layout::SurfaceHeightCeilingDp(false, std::numeric_limits<int>::min()) == compactStandard,
+            L"layout.ceiling_int_min_row_falls_back");
+        // Widened multiply plus saturation: the exact row height where the product reaches the
+        // ceiling, and one either side of it.
+        const int saturatingRow = (layout::kMaxSurfaceHeightDp - layout::kPillHeightDp
+            - layout::kSlitDp - layout::kCardPaddingTopDp - layout::kTabRowHeightDp
+            - layout::kCardPaddingBottomDp) / layout::kExpandedVisibleRows;
+        Check(layout::SurfaceHeightCeilingDp(true, saturatingRow - 1) < layout::kMaxSurfaceHeightDp,
+            L"layout.ceiling_just_below_saturation_is_exact");
+        Check(layout::SurfaceHeightCeilingDp(true, saturatingRow) == layout::kMaxSurfaceHeightDp,
+            L"layout.ceiling_at_saturation");
+        Check(layout::SurfaceHeightCeilingDp(true, saturatingRow + 1) == layout::kMaxSurfaceHeightDp,
+            L"layout.ceiling_above_saturation_saturates");
+        Check(layout::SurfaceHeightCeilingDp(true, std::numeric_limits<int>::max())
+            == layout::kMaxSurfaceHeightDp, L"layout.ceiling_int_max_row_saturates");
+        Check(layout::SurfaceHeightCeilingDp(false, std::numeric_limits<int>::max())
+            == layout::kMaxSurfaceHeightDp, L"layout.ceiling_compact_int_max_row_saturates");
+
+        // Guide 3.1: a short work area shortens what is visible under the anchor; it never moves the
+        // surface up, and an unanswered monitor query is not a limit.
+        Check(layout::ClampHeightToWorkAreaDp(compactStandard, 0, 0) == compactStandard,
+            L"layout.height_unknown_work_area_does_not_cap");
+        Check(layout::ClampHeightToWorkAreaDp(compactStandard, -1, 0) == compactStandard,
+            L"layout.height_negative_work_area_does_not_cap");
+        Check(layout::ClampHeightToWorkAreaDp(compactStandard, 4000, 0) == compactStandard,
+            L"layout.height_tall_work_area_keeps_the_ceiling");
+        Check(layout::ClampHeightToWorkAreaDp(compactStandard, 400, 0) == 400,
+            L"layout.height_short_work_area_caps");
+        Check(layout::ClampHeightToWorkAreaDp(compactStandard, 400, 100) == 300,
+            L"layout.height_anchor_offset_is_subtracted");
+        Check(layout::ClampHeightToWorkAreaDp(compactStandard, 400, -10) == 400,
+            L"layout.height_negative_anchor_offset_is_free");
+        Check(layout::ClampHeightToWorkAreaDp(compactStandard, 1000, -10) == compactStandard,
+            L"layout.height_negative_offset_cannot_exceed_the_ceiling");
+        // The pill is the floor: an anchor at or below the work-area bottom still shows the search
+        // box rather than a zero-height surface.
+        Check(layout::ClampHeightToWorkAreaDp(compactStandard, 400, 400) == layout::kPillHeightDp,
+            L"layout.height_anchor_at_bottom_keeps_the_pill");
+        Check(layout::ClampHeightToWorkAreaDp(compactStandard, 400, 500) == layout::kPillHeightDp,
+            L"layout.height_anchor_below_bottom_keeps_the_pill");
+        Check(layout::ClampHeightToWorkAreaDp(0, 4000, 0) == layout::kPillHeightDp,
+            L"layout.height_zero_ceiling_clamps_to_the_pill");
+        Check(layout::ClampHeightToWorkAreaDp(-1, 4000, 0) == layout::kPillHeightDp,
+            L"layout.height_negative_ceiling_clamps_to_the_pill");
+        Check(layout::ClampHeightToWorkAreaDp(layout::kPillHeightDp - 1, 4000, 0)
+            == layout::kPillHeightDp, L"layout.height_ceiling_below_pill_clamps");
+        Check(layout::ClampHeightToWorkAreaDp(layout::kPillHeightDp, 4000, 0) == layout::kPillHeightDp,
+            L"layout.height_pill_ceiling_is_identity");
+        // Boundary: the anchor offset that leaves exactly the ceiling, and one dp either side.
+        const int exactOffset = 4000 - compactStandard;
+        Check(layout::ClampHeightToWorkAreaDp(compactStandard, 4000, exactOffset - 1)
+            == compactStandard, L"layout.height_offset_just_below_leaves_the_ceiling");
+        Check(layout::ClampHeightToWorkAreaDp(compactStandard, 4000, exactOffset) == compactStandard,
+            L"layout.height_offset_at_boundary_is_the_ceiling");
+        Check(layout::ClampHeightToWorkAreaDp(compactStandard, 4000, exactOffset + 1)
+            == compactStandard - 1, L"layout.height_offset_past_boundary_loses_one_dp");
+        // A 32-bit work area height must not overflow the subtraction.
+        Check(layout::ClampHeightToWorkAreaDp(compactStandard,
+            std::numeric_limits<int>::max(), 0) == compactStandard,
+            L"layout.height_int_max_work_area_does_not_overflow");
+        Check(layout::ClampHeightToWorkAreaDp(std::numeric_limits<int>::max(), 1000, 0) == 1000,
+            L"layout.height_int_max_ceiling_is_capped");
+    }
+
+    void TestLauncherGeometryLogic()
+    {
+        using namespace omni::insights;
+        constexpr int idle = 49;
+        constexpr int ceiling = 550;
+        constexpr int slack = 32;
+        const LauncherHeightPolicy policy{ idle, ceiling, slack };
+
+        // Empty box: the pill, whatever number produced it.
+        const LauncherHeightDecision below = DecideLauncherHeight(policy, 10, 400, true);
+        Check(below.action == LauncherHeightAction::ApplyIdle, L"geometry.below_idle_folds");
+        Check(below.heightDp == idle, L"geometry.below_idle_height_is_idle");
+        
+        const LauncherHeightDecision atIdle = DecideLauncherHeight(policy, idle, 400, true);
+        Check(atIdle.action == LauncherHeightAction::ApplyIdle, L"geometry.at_idle_folds");
+
+        // First card of a session establishes the floor, from a session that never opened one and
+        // from a session that opened the pill.
+        const LauncherHeightDecision first = DecideLauncherHeight(policy, 300, 0, true);
+        Check(first.action == LauncherHeightAction::Apply, L"geometry.first_request_applies");
+        Check(first.heightDp == 300, L"geometry.first_request_height");
+        
+        const LauncherHeightDecision fromPill = DecideLauncherHeight(policy, idle + 1, idle, false);
+        Check(fromPill.action == LauncherHeightAction::Apply, L"geometry.pill_to_card_applies");
+        Check(fromPill.heightDp == idle + 1, L"geometry.pill_to_card_is_not_deferred");
+
+        // Clamping is the policy's job, not the caller's.
+        const LauncherHeightDecision over = DecideLauncherHeight(policy, ceiling + 4000, idle, true);
+        Check(over.heightDp == ceiling, L"geometry.above_ceiling_clamps");
+        
+        Check(over.action == LauncherHeightAction::Apply, L"geometry.above_ceiling_applies");
+
+        // Growth is immediate, and equal is growth enough to re-assert the floor.
+        const LauncherHeightDecision grew = DecideLauncherHeight(policy, 400, 300, false);
+        Check(grew.action == LauncherHeightAction::Apply, L"geometry.growth_applies");
+        
+        const LauncherHeightDecision equal = DecideLauncherHeight(policy, 300, 300, false);
+        Check(equal.action == LauncherHeightAction::Apply, L"geometry.equal_applies");
+        Check(equal.heightDp == 300, L"geometry.equal_height");
+        
+
+        // The hysteresis band is inclusive at its edge and one dp past it.
+        const LauncherHeightDecision atSlack = DecideLauncherHeight(policy, 300 - slack, 300, true);
+        Check(atSlack.action == LauncherHeightAction::None, L"geometry.slack_edge_is_ignored");
+        Check(atSlack.heightDp == 300, L"geometry.slack_edge_keeps_committed");
+        
+        const LauncherHeightDecision underSlack = DecideLauncherHeight(policy, 300 - slack + 1, 300, true);
+        Check(underSlack.action == LauncherHeightAction::None, L"geometry.inside_slack_is_ignored");
+        const LauncherHeightDecision pastSlack = DecideLauncherHeight(policy, 300 - slack - 1, 300, true);
+        Check(pastSlack.action == LauncherHeightAction::Defer, L"geometry.past_slack_defers");
+        Check(pastSlack.heightDp == 300 - slack - 1, L"geometry.past_slack_height");
+        
+
+        // A fold is not allowed while a generation is still streaming, however big the difference.
+        const LauncherHeightDecision streaming = DecideLauncherHeight(policy, 140, 550, false);
+        Check(streaming.action == LauncherHeightAction::None, L"geometry.streaming_never_folds");
+        Check(streaming.heightDp == 550, L"geometry.streaming_keeps_committed");
+        const LauncherHeightDecision settled = DecideLauncherHeight(policy, 140, 550, true);
+        Check(settled.action == LauncherHeightAction::Defer, L"geometry.final_folds_after_pause");
+
+        // Repaired policies: a non-positive idle would make the pill vanish, a ceiling under the
+        // idle height would make every growth a fold, and a negative slack would disable the band.
+        const LauncherHeightDecision pillCommitted = DecideLauncherHeight(policy, 400, 0, true);
+        Check(pillCommitted.action == LauncherHeightAction::Apply, L"geometry.no_card_commits_apply");
+        const LauncherHeightPolicy noIdle{ 0, ceiling, slack };
+        const LauncherHeightDecision repairedIdle = DecideLauncherHeight(noIdle, 0, 400, true);
+        Check(repairedIdle.action == LauncherHeightAction::ApplyIdle, L"geometry.zero_idle_still_folds");
+        Check(repairedIdle.heightDp == 1, L"geometry.zero_idle_folds_to_one");
+        const LauncherHeightPolicy tinyCeiling{ idle, idle - 9, slack };
+        const LauncherHeightDecision repairedCeiling = DecideLauncherHeight(tinyCeiling, 100, 400, true);
+        Check(repairedCeiling.action == LauncherHeightAction::ApplyIdle, L"geometry.ceiling_below_idle_is_repaired");
+        const LauncherHeightPolicy noSlack{ idle, ceiling, -5 };
+        const LauncherHeightDecision repairedSlack = DecideLauncherHeight(noSlack, 299, 300, true);
+        Check(repairedSlack.action == LauncherHeightAction::Defer, L"geometry.negative_slack_is_repaired");
+    }
+
+    void TestTypeFilterLogic()
+    {
+        CheckEq(std::wstring{ DefaultHotkey }, L"alt+2", L"hotkey.default");
+        for (std::uint32_t index = 0u; index < TypeFilterCount; ++index) {
+            Check(NormalizeTypeFilterIndex(index) == index,
+                L"typefilter.valid_index_is_preserved");
+        }
+        Check(NormalizeTypeFilterIndex(TypeFilterCount) == 0u,
+            L"typefilter.boundary_after_wraps");
+        {
+            const std::uint32_t maximum = std::numeric_limits<std::uint32_t>::max();
+            Check(maximum == 4294967295u, L"typefilter.maximum_input_is_u32_max");
+            CheckCount(NormalizeTypeFilterIndex(maximum), 3u,
+                L"typefilter.maximum_index_normalizes");
+        }
+        Check(StepTypeFilterIndex(0u, true) == 1u,
+            L"typefilter.forward_from_all_selects_document");
+        Check(StepTypeFilterIndex(4u, true) == 5u,
+            L"typefilter.forward_from_audio_selects_other");
+        Check(StepTypeFilterIndex(5u, true) == 0u,
+            L"typefilter.forward_from_other_wraps_to_all");
+        Check(StepTypeFilterIndex(0u, false) == 5u,
+            L"typefilter.backward_from_all_wraps_to_other");
+        Check(StepTypeFilterIndex(5u, false) == 4u,
+            L"typefilter.backward_from_other_selects_audio");
+        Check(StepTypeFilterIndex(4u, false) == 3u,
+            L"typefilter.backward_from_audio_selects_video");
+        Check(StepTypeFilterIndex(TypeFilterCount + 2u, true) == 3u,
+            L"typefilter.forward_normalizes_before_step");
+        Check(StepTypeFilterIndex(std::numeric_limits<std::uint32_t>::max(), false) == 2u,
+            L"typefilter.backward_maximum_normalizes_before_step");
+        // The whole cycle a person sees when they hold Tab, spelled out in the order the mock lists
+        // the tabs, so a reversed or skipping step fails here before it reaches a window.
+        {
+            std::wstring forward;
+            std::uint32_t index = TypeFilterAll;
+            for (std::uint32_t step = 0u; step < TypeFilterCount; ++step) {
+                forward += TypeFilterName(index);
+                index = StepTypeFilterIndex(index, true);
+            }
+            CheckEq(forward, L"全部文档图片视频音频其他", L"typefilter.forward_cycle_matches_the_mock_order");
+            std::wstring backward;
+            index = TypeFilterAll;
+            for (std::uint32_t step = 0u; step < TypeFilterCount; ++step) {
+                backward += TypeFilterName(index);
+                index = StepTypeFilterIndex(index, false);
+            }
+            CheckEq(backward, L"全部其他音频视频图片文档", L"typefilter.backward_cycle_is_the_reverse_order");
+        }
+        // Which way the cycle runs is decided by the Shift bit, so the mask is part of the same
+        // contract: the held bit alone counts.  0x0001 is what an idle Shift measures on a
+        // Chinese-IME desktop (Shift is the 中/文 toggle), and the launcher measured the projected
+        // per-thread key state reporting Shift as held with nothing pressed; both reversed every
+        // step above, which is why the direction now comes from the hardware state instead.
+        Check(!IsAsyncKeyStateHeld(0x0000u), L"keystate.idle_is_not_held");
+        Check(!IsAsyncKeyStateHeld(0x0001u), L"keystate.toggle_bit_is_not_held");
+        Check(!IsAsyncKeyStateHeld(0x7FFFu), L"keystate.largest_value_without_the_held_bit_is_not_held");
+        Check(IsAsyncKeyStateHeld(0x8000u), L"keystate.held_bit_is_held");
+        Check(IsAsyncKeyStateHeld(0xFFFFu), L"keystate.sign_extended_short_is_held");
+        Check(TypeFilterName(0u) == L"全部", L"typefilter.all_has_authoritative_label");
+        Check(TypeFilterName(1u) == L"文档", L"typefilter.document_has_authoritative_label");
+        Check(TypeFilterName(2u) == L"图片", L"typefilter.image_has_authoritative_label");
+        Check(TypeFilterName(3u) == L"视频", L"typefilter.video_has_authoritative_label");
+        Check(TypeFilterName(4u) == L"音频", L"typefilter.audio_has_authoritative_label");
+        Check(TypeFilterName(5u) == L"其他", L"typefilter.other_has_authoritative_label");
+        // The tabs are a projection now, so the extension sets are the whole classification and
+        // the two derived tabs own none: 全部 takes every row, 其他 is whatever the named sets do
+        // not claim.  Nothing here feeds a request any more.
+        Check(TypeFilterExtensions(TypeFilterAll).empty(), L"typefilter.all_owns_no_extension");
+        Check(TypeFilterExtensions(TypeFilterOther).empty(), L"typefilter.other_owns_no_extension");
+        CheckCount(TypeFilterExtensions(1u).size(), 10u, L"typefilter.document_extension_count");
+        CheckEq(TypeFilterExtensions(1u)[0], L"pdf", L"typefilter.document_first_extension");
+        CheckCount(TypeFilterExtensions(2u).size(), 10u, L"typefilter.image_extension_count");
+        CheckEq(TypeFilterExtensions(2u)[0], L"png", L"typefilter.image_first_extension");
+        CheckCount(TypeFilterExtensions(3u).size(), 6u, L"typefilter.video_extension_count");
+        CheckEq(TypeFilterExtensions(3u)[0], L"mp4", L"typefilter.video_first_extension");
+        CheckCount(TypeFilterExtensions(4u).size(), 6u, L"typefilter.audio_extension_count");
+        CheckEq(TypeFilterExtensions(4u)[0], L"mp3", L"typefilter.audio_first_extension");
+        // A stale index normalises instead of running off the end of the table.
+        Check(TypeFilterExtensions(TypeFilterCount).empty(),
+            L"typefilter.extension_index_wraps_to_all");
+        CheckCount(TypeFilterExtensions(TypeFilterCount + 1u).size(), 10u,
+            L"typefilter.extension_index_wraps_to_document");
+        // 4294967295 % 6 == 3, so the largest index a caller can hand over names the video set
+        // rather than running off the end of the table.
+        CheckCount(TypeFilterExtensions(std::numeric_limits<std::uint32_t>::max()).size(), 6u,
+            L"typefilter.extension_maximum_index_wraps");
+        Check(TypeFilterIndexForHit(L"note", L"note.md") == 5u,
+            L"typefilter.note_hit_is_other");
+        Check(TypeFilterIndexForHit(L"file", L"report.pdf") == 1u,
+            L"typefilter.pdf_is_document");
+        Check(TypeFilterIndexForHit(L"file", L"PHOTO.JPG") == 2u,
+            L"typefilter.image_extension_case_folds");
+        Check(TypeFilterIndexForHit(L"file", L"clip.mkv") == 3u,
+            L"typefilter.mkv_is_video");
+        Check(TypeFilterIndexForHit(L"file", L"song.flac") == 4u,
+            L"typefilter.flac_is_audio");
+        Check(TypeFilterIndexForHit(L"file", L"archive.zst") == 5u,
+            L"typefilter.unknown_extension_is_other");
+        Check(TypeFilterIndexForHit(L"file", L"folder.d/file") == 5u,
+            L"typefilter.dot_before_separator_is_other");
+        Check(TypeFilterIndexForHit(L"file", L"archive") == 5u,
+            L"typefilter.file_without_extension_is_other");
+        // A dot in a directory name is not an extension: the last separator bounds the search.
+        Check(TypeFilterIndexForHit(L"file", L"C:\\dir.v8\\notes") == 5u,
+            L"typefilter.directory_dot_does_not_become_extension");
+        Check(TypeFilterIndexForHit(L"file", L"C:\\dir.v8\\notes.tar") == 5u,
+            L"typefilter.unknown_extension_after_directory_dot_is_other");
+        Check(TypeFilterIndexForHit(L"file", L"photo.jpeg") == 2u,
+            L"typefilter.jpeg_is_image");
+        Check(TypeFilterIndexForHit(L"file", L"photo.jpg.exe") == 5u,
+            L"typefilter.double_extension_is_other");
+        Check(TypeFilterIndexForHit(L"file", L"\\\\nas\\share\\a.mp3") == 4u,
+            L"typefilter.unc_path_extension_still_reads");
+        Check(TypeFilterIndexForHit(L"file", L"archive.") == 5u,
+            L"typefilter.empty_extension_is_other");
+        Check(TypeFilterIndexForHit(L"file",
+            std::wstring(L"a.") + std::wstring(MaxTypeFilterExtensionChars, L'a')) == 5u,
+            L"typefilter.maximum_unknown_extension_is_other");
+        Check(TypeFilterIndexForHit(L"file",
+            std::wstring(L"a.") + std::wstring(MaxTypeFilterExtensionChars + 1u, L'a')) == 5u,
+            L"typefilter.overlong_extension_is_rejected");
+        // Which rows are on screen under a selected tab.  全部 keeps everything, which is what lets
+        // the counts describe the batch the person is actually reading.
+        Check(MatchesTypeFilter(TypeFilterAll, L"note", L"note.md"),
+            L"typefilter.all_keeps_business_rows");
+        Check(MatchesTypeFilter(TypeFilterAll, L"file", L"archive.zst"),
+            L"typefilter.all_keeps_unknown_rows");
+        Check(MatchesTypeFilter(1u, L"file", L"report.pdf"), L"typefilter.document_tab_keeps_pdf");
+        Check(!MatchesTypeFilter(1u, L"file", L"clip.mkv"), L"typefilter.document_tab_drops_video");
+        Check(!MatchesTypeFilter(1u, L"note", L"note.md"), L"typefilter.document_tab_drops_note");
+        Check(MatchesTypeFilter(TypeFilterOther, L"note", L"note.md"),
+            L"typefilter.other_tab_keeps_note");
+        Check(MatchesTypeFilter(TypeFilterOther, L"file", L"archive.zst"),
+            L"typefilter.other_tab_keeps_unknown");
+        Check(!MatchesTypeFilter(TypeFilterOther, L"file", L"report.pdf"),
+            L"typefilter.other_tab_drops_pdf");
+        // A stale selection normalises rather than matching nothing: 6 is 全部 again, and the
+        // largest u32 is 其他 -- the one tab a pdf never reaches.
+        Check(MatchesTypeFilter(TypeFilterCount, L"file", L"archive.zst"),
+            L"typefilter.match_index_wraps_to_all");
+        Check(!MatchesTypeFilter(std::numeric_limits<std::uint32_t>::max(), L"file", L"report.pdf"),
+            L"typefilter.match_maximum_index_wraps_to_other");
+
+        // A row is never its own 全部, so a stray all-index is counted once, in the catch-all.
+        CheckCount(NormalizeTypeFilterHitIndex(TypeFilterAll), 5u,
+            L"typefilter.hit_index_all_becomes_other");
+        CheckCount(NormalizeTypeFilterHitIndex(TypeFilterCount), 5u,
+            L"typefilter.hit_index_wrapped_all_becomes_other");
+        CheckCount(NormalizeTypeFilterHitIndex(2u), 2u, L"typefilter.hit_index_named_is_kept");
+        CheckCount(NormalizeTypeFilterHitIndex(std::numeric_limits<std::uint32_t>::max()), 5u,
+            L"typefilter.hit_index_maximum_normalizes");
+
+        // The histogram is the mock's arithmetic: the first number is the whole batch and the five
+        // named tabs partition it.
+        {
+            const std::array<std::size_t, TypeFilterCount> nothing
+                = TypeFilterHistogram(std::span<const std::uint32_t>{});
+            for (std::size_t index = 0u; index < TypeFilterCount; index += 1) {
+                CheckCount(nothing[index], 0u, L"typefilter.histogram_of_nothing_is_zero");
+            }
+
+            // 图片 (4) on screen, and 2 + 4 + 1 + 0 + 2 = 全部 (9).
+            const std::array<std::uint32_t, 9> batch{ 1u, 1u, 2u, 2u, 2u, 2u, 3u, 5u, 5u };
+            const std::array<std::size_t, TypeFilterCount> counts
+                = TypeFilterHistogram(batch);
+            CheckCount(counts[0], 9u, L"typefilter.histogram_all_counts_the_batch");
+            CheckCount(counts[1], 2u, L"typefilter.histogram_document_count");
+            CheckCount(counts[2], 4u, L"typefilter.histogram_image_count");
+            CheckCount(counts[3], 1u, L"typefilter.histogram_video_count");
+            CheckCount(counts[4], 0u, L"typefilter.histogram_audio_is_empty");
+            CheckCount(counts[5], 2u, L"typefilter.histogram_other_count");
+            std::size_t named = 0u;
+            for (std::size_t index = 1u; index < TypeFilterCount; index += 1) {
+                named += counts[index];
+            }
+            CheckCount(counts[0], named, L"typefilter.histogram_named_tabs_partition_the_batch");
+
+            // One row is the smallest batch that can say anything.
+            const std::array<std::uint32_t, 1> single{ 4u };
+            const std::array<std::size_t, TypeFilterCount> one = TypeFilterHistogram(single);
+            CheckCount(one[0], 1u, L"typefilter.histogram_single_row_total");
+            CheckCount(one[4], 1u, L"typefilter.histogram_single_row_audio");
+
+            // A stray 全部 and an out-of-range index cannot break the partition identity, and the
+            // largest input the render path can hand over still adds up.
+            const std::array<std::uint32_t, 3> stray{ TypeFilterAll,
+                std::numeric_limits<std::uint32_t>::max(), 1u };
+            const std::array<std::size_t, TypeFilterCount> folded = TypeFilterHistogram(stray);
+            CheckCount(folded[0], 3u, L"typefilter.histogram_stray_total");
+            CheckCount(folded[5], 2u, L"typefilter.histogram_stray_lands_in_other");
+            CheckCount(folded[1], 1u, L"typefilter.histogram_stray_keeps_document");
+
+            std::vector<std::uint32_t> large;
+            large.reserve(4096u);
+            for (std::uint32_t index = 0u; index < 4096u; index += 1) {
+                large.push_back(1u + index % 5u);
+            }
+            const std::array<std::size_t, TypeFilterCount> big = TypeFilterHistogram(large);
+            CheckCount(big[0], 4096u, L"typefilter.histogram_large_batch_total");
+            std::size_t bigNamed = 0u;
+            for (std::size_t index = 1u; index < TypeFilterCount; index += 1) {
+                bigNamed += big[index];
+            }
+            CheckCount(big[0], bigNamed, L"typefilter.histogram_large_batch_partitions");
+            CheckCount(big[1], 820u, L"typefilter.histogram_large_batch_document");
+            CheckCount(big[4], 819u, L"typefilter.histogram_large_batch_audio");
+        }
+
+        // "图片 (4)" -- exact, because a rounded count would break the sum above.
+        CheckEq(TypeFilterTabLabel(2u, 4u), L"\u56fe\u7247 (4)", L"typefilter.label_matches_the_mock");
+        CheckEq(TypeFilterTabLabel(4u, 0u), L"\u97f3\u9891 (0)", L"typefilter.label_zero_is_exact");
+        CheckEq(TypeFilterTabLabel(0u, 12u), L"\u5168\u90e8 (12)", L"typefilter.label_all_counts_the_batch");
+        CheckEq(TypeFilterTabLabel(1u, 9u), L"\u6587\u6863 (9)", L"typefilter.label_below_ten");
+        CheckEq(TypeFilterTabLabel(1u, 10u), L"\u6587\u6863 (10)", L"typefilter.label_boundary_at_ten");
+        CheckEq(TypeFilterTabLabel(1u, 99u), L"\u6587\u6863 (99)", L"typefilter.label_below_hundred");
+        CheckEq(TypeFilterTabLabel(1u, 100u), L"\u6587\u6863 (100)", L"typefilter.label_at_hundred");
+        CheckEq(TypeFilterTabLabel(1u, 1000u), L"\u6587\u6863 (1000)", L"typefilter.label_above_hundred");
+        CheckEq(TypeFilterTabLabel(TypeFilterCount, 1u), L"\u5168\u90e8 (1)", L"typefilter.label_index_wraps");
+        // The same wrap as the extensions above: 4294967295 % 6 == 3 is the video tab.
+        CheckEq(TypeFilterTabLabel(std::numeric_limits<std::uint32_t>::max(), 2u),
+            L"\u89c6\u9891 (2)", L"typefilter.label_maximum_index_wraps");
+        CheckEq(TypeFilterTabLabel(3u, std::numeric_limits<std::size_t>::max()),
+            L"\u89c6\u9891 (" + std::to_wstring(std::numeric_limits<std::size_t>::max()) + L")",
+            L"typefilter.label_size_max_is_exact");
+    }
+
+    SceneHit MakeScene(std::uint32_t startSeconds, std::wstring label, std::wstring text)
+    {
+        SceneHit scene;
+        scene.startSeconds = startSeconds;
+        scene.label = std::move(label);
+        scene.text = std::move(text);
+        return scene;
+    }
+
+    const InfoRow* FindRow(std::vector<InfoRow> const& rows, wchar_t const* label)
+    {
+        for (auto const& row : rows) {
+            if (row.label == label) {
+                return &row;
+            }
+        }
+        return nullptr;
+    }
+
+    const RelatedSection* FindSection(
+        std::vector<RelatedSection> const& sections, wchar_t const* title)
+    {
+        for (auto const& section : sections) {
+            if (section.title == title) {
+                return &section;
+            }
+        }
+        return nullptr;
+    }
+
+    void RunBreadcrumb()
+    {
+        Check(Breadcrumb(L"").empty(), L"breadcrumb.empty_is_empty");
+        Check(Breadcrumb(L"report.txt").empty(), L"breadcrumb.bare_name_has_no_location");
+
+        auto const driveOnly = Breadcrumb(L"C:\\report.txt");
+        CheckCount(driveOnly.size(), 1u, L"breadcrumb.drive_root_count");
+        Check(driveOnly.size() == 1u && driveOnly[0].label == L"C:" && driveOnly[0].path == L"C:",
+            L"breadcrumb.drive_root_value");
+
+        auto const nested = Breadcrumb(L"C:\\Work\\Notes\\report.md");
+        CheckCount(nested.size(), 3u, L"breadcrumb.nested_count");
+        Check(nested.size() == 3u && nested[0].path == L"C:" && nested[1].path == L"C:\\Work"
+            && nested[2].path == L"C:\\Work\\Notes", L"breadcrumb.nested_prefixes_are_addressable");
+        Check(nested.size() == 3u && nested[2].label == L"Notes", L"breadcrumb.file_is_not_a_segment");
+
+        auto const forward = Breadcrumb(L"C:/Work/Notes/report.md");
+        CheckCount(forward.size(), 3u, L"breadcrumb.forward_slash_count");
+
+        std::wstring doubled = L"C:\\\\Work\\\\\\\\Notes\\\\report.md";
+        CheckCount(Breadcrumb(doubled).size(), 3u, L"breadcrumb.repeated_separators_collapse");
+
+        auto const unc = Breadcrumb(L"\\\\fs01\\media\\movies\\a.mkv");
+        CheckCount(unc.size(), 2u, L"breadcrumb.unc_count");
+        Check(unc.size() == 2u && unc[0].label == L"fs01" && unc[0].path == L"\\\\fs01\\media",
+            L"breadcrumb.unc_root_merges_server_and_share");
+        Check(unc.size() == 2u && unc[1].path == L"\\\\fs01\\media\\movies",
+            L"breadcrumb.unc_nested_path");
+
+        std::wstring deep = L"C:";
+        for (std::size_t index = 0; index < 40u; ++index) {
+            deep += L"\\d" + std::to_wstring(index);
+        }
+        deep += L"\\leaf.txt";
+        auto const capped = Breadcrumb(deep);
+        CheckCount(capped.size(), MaxBreadcrumbSegments, L"breadcrumb.deep_path_capped");
+        Check(capped.size() == MaxBreadcrumbSegments && capped[1].label == L"\x2026",
+            L"breadcrumb.deep_path_has_collapse_marker");
+        Check(!capped.empty() && capped.back().label == L"d39", L"breadcrumb.deep_path_keeps_tail");
+
+        std::wstring pathological = L"C:";
+        for (std::size_t index = 0; index < 5000u; ++index) {
+            pathological += L"\\x";
+        }
+        Check(Breadcrumb(pathological).size() <= MaxBreadcrumbSegments,
+            L"breadcrumb.pathological_input_stays_bounded");
+        for (auto const& segment : Breadcrumb(pathological)) {
+            if (segment.label.size() > 256u) {
+                Check(false, L"breadcrumb.segment_label_unbounded");
+                return;
+            }
+        }
+        Check(true, L"breadcrumb.segment_labels_bounded");
+
+        std::wstring longName = L"C:\\Work\\" + std::wstring(4000u, L'n');
+        auto const longSegment = Breadcrumb(longName);
+        Check(longSegment.size() <= MaxBreadcrumbSegments, L"breadcrumb.long_name_bounded");
+        Check(std::all_of(longSegment.begin(), longSegment.end(),
+            [](BreadcrumbSegment const& segment) { return segment.label.size() <= 256u; }),
+            L"breadcrumb.long_name_clamped");
+    }
+
+    void RunMatches()
+    {
+        auto const plain = MakeHit(L"file", L"a.txt", L"C:\\a.txt");
+        auto const empty = BuildMatches(plain);
+        CheckCount(empty.size(), 1u, L"matches.no_evidence_yields_one_row");
+        Check(!empty.empty() && !empty[0].snippet.empty() && empty[0].source.empty(),
+            L"matches.no_evidence_explains_itself");
+
+        auto paged = MakeHit(L"document", L"book.pdf", L"C:\\book.pdf");
+        paged.evidenceLabel = L"\x6b63\x6587";
+        paged.evidenceSnippet = L"a matched sentence";
+        paged.page = 7u;
+        auto const pagedEntries = BuildMatches(paged);
+        Check(!pagedEntries.empty() && pagedEntries[0].source == L"\x6b63\x6587"
+            && pagedEntries[0].locator.find(L"7") != std::wstring::npos,
+            L"matches.page_locator");
+        CheckEq(pagedEntries.empty() ? std::wstring{} : pagedEntries[0].snippet,
+            L"a matched sentence", L"matches.snippet_verbatim");
+
+        auto timed = MakeHit(L"video", L"clip.mkv", L"C:\\clip.mkv");
+        timed.evidenceLabel = L"OCR";
+        timed.evidenceSnippet = L"frame text";
+        timed.bestTimestampSeconds = 65u;
+        auto const timedEntries = BuildMatches(timed);
+        Check(!timedEntries.empty() && !timedEntries[0].locator.empty()
+            && timedEntries[0].locator.find(L":") != std::wstring::npos,
+            L"matches.timestamp_locator");
+
+        auto scenesHit = MakeHit(L"video", L"clip.mkv", L"C:\\clip.mkv");
+        for (std::uint32_t index = 0; index < 12u; ++index) {
+            scenesHit.scenes.push_back(MakeScene(index * 10u, L"scene-" + std::to_wstring(index),
+                L"dialogue " + std::to_wstring(index)));
+        }
+        auto const sceneEntries = BuildMatches(scenesHit);
+        CheckCount(sceneEntries.size(), 12u, L"matches.one_entry_per_scene");
+        Check(sceneEntries.size() == 12u && sceneEntries[0].source == L"scene-0",
+            L"matches.scene_label_is_the_source");
+
+        auto quiet = MakeHit(L"video", L"clip.mkv", L"C:\\clip.mkv");
+        for (std::uint32_t index = 0; index < 5u; ++index) {
+            quiet.scenes.push_back(MakeScene(index, L"", L""));
+        }
+        auto const quietEntries = BuildMatches(quiet);
+        CheckCount(quietEntries.size(), 1u, L"matches.empty_scene_text_is_skipped");
+
+        auto flooded = MakeHit(L"video", L"clip.mkv", L"C:\\clip.mkv");
+        for (std::uint32_t index = 0; index < 200u; ++index) {
+            flooded.scenes.push_back(MakeScene(index, L"s", L"body"));
+        }
+        Check(BuildMatches(flooded).size() <= MaxMatchEntries, L"matches.scene_flood_capped");
+
+        auto extra = MakeHit(L"document", L"book.pdf", L"C:\\book.pdf");
+        extra.evidenceSnippet = L"first hit";
+        extra.extraMatches = 3u;
+        auto const extraEntries = BuildMatches(extra);
+        Check(extraEntries.size() == 2u && extraEntries.back().snippet.find(L"3") != std::wstring::npos,
+            L"matches.extra_match_summary_appended");
+
+        auto huge = MakeHit(L"document", L"book.pdf", L"C:\\book.pdf");
+        huge.evidenceSnippet = std::wstring(5000u, L'x');
+        Check(BuildMatches(huge).front().snippet.size() <= MaxSnippetChars,
+            L"matches.snippet_clamped");
+    }
+
+    void RunInfo()
+    {
+        auto hit = MakeHit(L"file", L"report.md", L"C:\\Work\\report.md");
+        hit.indexedSize = 2048ull;
+        hit.indexedMtimeMs = 1700000000000ull;
+        hit.duplicates = 2u;
+        auto const rows = BuildInfo(hit);
+        Check(FindRow(rows, L"\x7c7b\x578b") != nullptr, L"info.kind_row_present");
+        auto const* kind = FindRow(rows, L"\x7c7b\x578b");
+        Check(kind != nullptr && kind->action == FilterAction::Kind && kind->actionValue == L"file",
+            L"info.kind_row_offers_kind_filter");
+        auto const* folder = FindRow(rows, L"\x4f4d\x7f6e");
+        Check(folder != nullptr && folder->action == FilterAction::Folder
+            && folder->actionValue == L"C:\\Work", L"info.location_row_offers_folder_filter");
+        auto const* extension = FindRow(rows, L"\x6269\x5c55\x540d");
+        Check(extension != nullptr && extension->action == FilterAction::Extension
+            && extension->actionValue == L"md", L"info.extension_row_offers_extension_filter");
+        CheckEq(FindRow(rows, L"\x5927\x5c0f") == nullptr ? std::wstring{}
+            : FindRow(rows, L"\x5927\x5c0f")->value, L"2.0 KB", L"info.size_rendered");
+        auto const* modified = FindRow(rows, L"\x4fee\x6539\x65f6\x95f4");
+        Check(modified != nullptr && modified->action == FilterAction::SameDay
+            && modified->actionValue == L"1700000000000",
+            L"info.modified_row_offers_same_day_filter");
+        Check(FindRow(rows, L"\x76f8\x540c\x5185\x5bb9") != nullptr, L"info.duplicate_count_row");
+        Check(FindRow(rows, L"\x5143\x6570\x636e\x6765\x6e90") != nullptr,
+            L"info.provenance_row_when_indexed");
+
+        auto bare = MakeHit(L"folder", L"Work", L"C:\\Work");
+        auto const bareRows = BuildInfo(bare);
+        Check(FindRow(bareRows, L"\x4fee\x6539\x65f6\x95f4") == nullptr,
+            L"info.missing_mtime_row_absent");
+        Check(FindRow(bareRows, L"\x5143\x6570\x636e\x6765\x6e90") == nullptr,
+            L"info.no_provenance_row_without_index_metadata");
+        CheckEq(FindRow(bareRows, L"\x5927\x5c0f") == nullptr ? std::wstring{}
+            : FindRow(bareRows, L"\x5927\x5c0f")->value, L"\x2014", L"info.missing_size_marker");
+        Check(FindRow(bareRows, L"\x6269\x5c55\x540d") == nullptr, L"info.no_extension_row_for_bare_name");
+
+        auto longPath = MakeHit(L"file", L"a.bin", L"C:\\" + std::wstring(3000u, L'd') + L"\\a.bin");
+        auto const longRows = BuildInfo(longPath);
+        Check(longRows.size() <= MaxInfoRows, L"info.row_count_capped");
+        auto const* longFolder = FindRow(longRows, L"\x4f4d\x7f6e");
+        Check(longFolder != nullptr && longFolder->value.size() <= 512u, L"info.value_clamped");
+
+        Check(BuildPersonalRows(false, {}, false).empty(), L"personal.no_state_no_rows");
+        std::vector<std::wstring> tags{ L"work", L"reading" };
+        auto const personal = BuildPersonalRows(true, tags, true);
+        CheckCount(personal.size(), 3u, L"personal.three_rows_for_full_state");
+        CheckEq(personal.empty() ? std::wstring{} : personal[1].value, L"work\x3001reading",
+            L"personal.tags_joined");
+        std::vector<std::wstring> many;
+        for (std::size_t index = 0; index < 500u; ++index) {
+            many.push_back(std::wstring(100u, L't'));
+        }
+        auto const flooded = BuildPersonalRows(false, many, false);
+        Check(flooded.size() <= MaxInfoRows, L"personal.tag_flood_row_capped");
+        Check(!flooded.empty() && flooded.front().value.size() <= 256u, L"personal.tag_flood_clamped");
+    }
+
+    void RunRelated()
+    {
+        auto origin = MakeHit(L"video", L"a.mkv", L"C:\\Media\\a.mkv");
+        origin.objectId = 1u;
+        origin.duplicates = 2u;
+
+        auto second = MakeHit(L"video", L"b.mkv", L"C:\\Media\\b.mkv");
+        second.objectId = 2u;
+        auto third = MakeHit(L"video", L"c.mkv", L"C:\\Media\\c.mkv");
+        third.objectId = 3u;
+        third.score = 7.4;
+        auto fourth = MakeHit(L"video", L"d.mkv", L"C:\\Media\\d.mkv");
+        fourth.objectId = 4u;
+        fourth.score = 7.4;
+
+        std::vector<SearchResult> duplicates{ second, third };
+        std::vector<SearchResult> similar{ third, fourth };
+        std::vector<SearchResult> neighbours{ fourth };
+        auto const sections = BuildRelated(origin, duplicates, similar, neighbours,
+            {}, false, false, std::wstring{});
+        CheckCount(sections.size(), 3u, L"related.three_sections_without_personal_state");
+        auto const* duplicateSection = FindSection(sections, L"\x76f8\x540c\x5185\x5bb9");
+        auto const* similarSection = FindSection(sections, L"\x76f8\x4f3c\x5185\x5bb9");
+        auto const* timeSection = FindSection(sections, L"\x540c\x65f6\x95f4\x9644\x8fd1");
+        CheckCount(duplicateSection == nullptr ? 0u : duplicateSection->items.size(), 2u,
+            L"related.duplicate_items");
+        CheckCount(similarSection == nullptr ? 0u : similarSection->items.size(), 1u,
+            L"related.overlap_deduplicated");
+        Check(similarSection != nullptr && similarSection->items.size() == 1u
+            && similarSection->items[0].objectId == 4u, L"related.dedupe_keeps_unseen_object");
+        Check(similarSection != nullptr && similarSection->items.size() == 1u
+            && similarSection->items[0].detail == L"\x8ddd\x79bb 7",
+            L"related.distance_rendered_as_distance");
+        CheckCount(timeSection == nullptr ? 0u : timeSection->items.size(), 0u,
+            L"related.time_neighbours_all_seen");
+        Check(timeSection != nullptr && !timeSection->emptyReason.empty(),
+            L"related.empty_section_explains_itself");
+
+        auto const empty = BuildRelated(origin, {}, {}, {}, {}, false, false, std::wstring{});
+        CheckCount(empty.size(), 3u, L"related.empty_still_reports_sections");
+        bool allReasoned = empty.size() == 3u;
+        for (auto const& section : empty) {
+            if (section.items.empty() && section.emptyReason.empty()) {
+                allReasoned = false;
+            }
+        }
+        Check(allReasoned, L"related.every_empty_section_has_a_reason");
+        auto const* emptyDuplicates = FindSection(empty, L"\x76f8\x540c\x5185\x5bb9");
+        Check(emptyDuplicates != nullptr && !emptyDuplicates->emptyReason.empty()
+            && emptyDuplicates->items.empty(), L"related.counted_duplicates_explain_pending_list");
+
+        auto const blocked = BuildRelated(origin, {}, {}, {}, {}, false, false,
+            std::wstring{ L"blocked" });
+        bool blockedPropagated = blocked.size() == 3u;
+        for (auto const& section : blocked) {
+            if (section.emptyReason != L"blocked") {
+                blockedPropagated = false;
+            }
+        }
+        Check(blockedPropagated, L"related.unavailable_reason_propagates");
+
+        std::vector<SearchResult> many;
+        for (std::uint64_t id = 10u; id < 60u; ++id) {
+            SearchResult hit = MakeHit(L"video", L"x.mkv", L"C:\\Media\\x.mkv");
+            hit.objectId = id;
+            many.push_back(std::move(hit));
+        }
+        auto const flooded = BuildRelated(origin, many, many, many, {}, false, false,
+            std::wstring{});
+        Check(flooded.size() <= MaxRelatedSections, L"related.section_count_capped");
+        auto const* floodedFirst = flooded.empty() ? nullptr : &flooded.front();
+        Check(floodedFirst != nullptr && floodedFirst->items.size() == MaxRelatedItems,
+            L"related.section_items_capped");
+        std::size_t total = 0;
+        for (auto const& section : flooded) {
+            total += section.items.size();
+        }
+        Check(total <= MaxRelatedSections * MaxRelatedItems, L"related.total_items_bounded");
+
+        auto weird = MakeHit(L"video", L"e.mkv", L"C:\\Media\\e.mkv");
+        weird.objectId = 5u;
+        weird.score = std::numeric_limits<double>::quiet_NaN();
+        auto const nanSections = BuildRelated(origin, {}, { weird }, {}, {}, false, false,
+            std::wstring{});
+        auto const* nanSection = FindSection(nanSections, L"\x76f8\x4f3c\x5185\x5bb9");
+        Check(nanSection != nullptr && nanSection->items.size() == 1u
+            && nanSection->items[0].detail.empty(), L"related.nan_score_renders_no_distance");
+
+        auto faraway = weird;
+        faraway.objectId = 6u;
+        faraway.score = 999.0;
+        auto const farSections = BuildRelated(origin, {}, { faraway }, {}, {}, false, false,
+            std::wstring{});
+        auto const* farSection = FindSection(farSections, L"\x76f8\x4f3c\x5185\x5bb9");
+        Check(farSection != nullptr && farSection->items.size() == 1u
+            && farSection->items[0].detail.empty(), L"related.out_of_range_score_renders_no_distance");
+
+        auto const marked = BuildRelated(origin, {}, {}, {}, { L"trip" }, true, true,
+            std::wstring{});
+        auto const* markSection = FindSection(marked, L"\x6807\x8bb0");
+        Check(markSection != nullptr && markSection->items.size() == 1u
+            && markSection->items[0].detail.find(L"\x5df2\x6536\x85cf") != std::wstring::npos,
+            L"related.marker_section_reports_favourite");
+        Check(markSection != nullptr && markSection->items.size() == 1u
+            && markSection->items[0].detail.find(L"trip") != std::wstring::npos
+            && markSection->items[0].detail.find(L"\x6709\x7b14\x8bb0") != std::wstring::npos,
+            L"related.marker_section_reports_tags_and_note");
+
+        std::vector<std::wstring> floodTags;
+        for (std::size_t index = 0; index < 400u; ++index) {
+            floodTags.push_back(std::wstring(80u, L't'));
+        }
+        auto const floodedMarks = BuildRelated(origin, {}, {}, {}, floodTags, true, true,
+            std::wstring{});
+        auto const* floodedMark = FindSection(floodedMarks, L"\x6807\x8bb0");
+        Check(floodedMark != nullptr && floodedMark->items.size() == 1u
+            && floodedMark->items[0].detail.size() <= 200u, L"related.marker_detail_bounded");
+
+        auto orphan = MakeHit(L"file", L"z", L"");
+        orphan.objectId = 9u;
+        auto const blank = BuildRelated(origin, { orphan }, {}, {}, {}, false, false,
+            std::wstring{ L"blocked" });
+        auto const* blankSection = FindSection(blank, L"\x76f8\x540c\x5185\x5bb9");
+        Check(blankSection != nullptr && blankSection->items.empty(),
+            L"related.pathless_hit_is_dropped");
+    }
+
+    void RunQuickLook()
+    {
+        auto image = MakeHit(L"image", L"photo.jpg", L"C:\\Pictures\\photo.jpg");
+        auto const previewed = BuildQuickLook(image, L"_tmp\\preview.jpg", true);
+        Check(previewed.imagePath == L"_tmp\\preview.jpg", L"quicklook.image_uses_cached_preview");
+        CheckEq(previewed.footnote, L"\x7f13\x5b58\x9884\x89c8\x56fe", L"quicklook.image_footnote");
+        Check(!previewed.playable, L"quicklook.image_not_playable");
+
+        auto const unpresent = BuildQuickLook(image, L"_tmp\\missing.jpg", false);
+        Check(unpresent.imagePath.empty(), L"quicklook.missing_preview_file_not_referenced");
+        CheckEq(unpresent.body,
+            L"\x8fd9\x5f20\x56fe\x7247\x8fd8\x6ca1\x6709\x53ef\x7528\x7684\x7f13\x5b58\x9884\x89c8"
+            L"\x3002", L"quicklook.image_without_cache_explains");
+
+        auto video = MakeHit(L"video", L"clip.mkv", L"C:\\Media\\clip.mkv");
+        video.scenes.push_back(MakeScene(65u, L"scene-1", L"motorcycle chase"));
+        video.scenes.push_back(MakeScene(400u, L"scene-2", L"robot cartoon"));
+        video.bestTimestampSeconds = 65u;
+        auto const played = BuildQuickLook(video, std::wstring{}, false);
+        Check(played.playable, L"quicklook.video_playable");
+        Check(played.body.find(L"motorcycle chase") != std::wstring::npos
+            && played.body.find(L"robot cartoon") != std::wstring::npos,
+            L"quicklook.video_lists_scenes");
+        Check(played.footnote.rfind(L"\x547d\x4e2d\x4f4d\x7f6e", 0u) == 0u,
+            L"quicklook.video_footnote_is_hit_position");
+
+        auto flooded = video;
+        for (std::uint32_t index = 0; index < 400u; ++index) {
+            flooded.scenes.push_back(MakeScene(index, L"s", std::wstring(300u, L'x')));
+        }
+        Check(BuildQuickLook(flooded, std::wstring{}, false).body.size() <= 4000u,
+            L"quicklook.scene_flood_body_capped");
+
+        auto text = MakeHit(L"document", L"note.txt", L"C:\\Notes\\note.txt");
+        text.evidenceSnippet = std::wstring(5000u, L'y');
+        Check(BuildQuickLook(text, std::wstring{}, false).body.size() <= MaxSnippetChars,
+            L"quicklook.text_body_clamped_to_snippet");
+
+        auto const silent = BuildQuickLook(MakeHit(L"file", L"a.bin", L"C:\\Data\\a.bin"),
+            std::wstring{}, false);
+        CheckEq(silent.body,
+            L"\x8fd9\x4e2a\x9879\x76ee\x6ca1\x6709\x53ef\x663e\x793a\x7684\x9884\x89c8\x5185\x5bb9"
+            L"\x3002", L"quicklook.no_content_explains_itself");
+        CheckEq(silent.footnote, L"C:\\Data", L"quicklook.footnote_falls_back_to_folder");
+
+        auto deep = MakeHit(L"file", L"a.bin", L"C:\\" + std::wstring(3000u, L'd') + L"\\a.bin");
+        Check(BuildQuickLook(deep, std::wstring{}, false).footnote.size() <= 256u,
+            L"quicklook.footnote_clamped");
+        Check(BuildQuickLook(MakeHit(L"file", std::wstring(3000u, L'n'), L"C:\\a.bin"),
+            std::wstring{}, false).headline.size() <= 512u, L"quicklook.headline_clamped");
+    }
+
+    void RunQuickLookOverlay()
+    {
+        // 19: the bitmap the right-hand preview renders has to come from a URI that a hostile
+        // file name cannot forge.
+
+        // The one predicate that decides whether an IPC round-trip is worth issuing.
+        Check(KindWantsPreviewImage(L"image"), L"quicklook_overlay.image_kind_wants_preview");
+        Check(KindWantsPreviewImage(L"photo"), L"quicklook_overlay.photo_kind_wants_preview");
+        Check(!KindWantsPreviewImage(L"video"), L"quicklook_overlay.video_never_decoded");
+        Check(!KindWantsPreviewImage(L"audio"), L"quicklook_overlay.audio_never_decoded");
+        Check(!KindWantsPreviewImage(L"document"), L"quicklook_overlay.document_has_no_bitmap");
+        Check(!KindWantsPreviewImage(std::wstring{}), L"quicklook_overlay.blank_kind_has_no_bitmap");
+
+        CheckEq(LocalFileUri(L"C:\\Data\\report.md").value_or(L""), L"file:///C:/Data/report.md",
+            L"quicklook_overlay.uri_drive_path");
+        CheckEq(LocalFileUri(L"c:\\data\\report.md").value_or(L""), L"file:///C:/data/report.md",
+            L"quicklook_overlay.uri_drive_letter_uppercased");
+        CheckEq(LocalFileUri(L"C:\\Data\\sub\\").value_or(L""), L"file:///C:/Data/sub/",
+            L"quicklook_overlay.uri_trailing_separator_kept");
+        CheckEq(LocalFileUri(L"\\\\nas\\share\\a b.md").value_or(L""), L"file://nas/share/a%20b.md",
+            L"quicklook_overlay.uri_unc_space_escaped");
+        CheckEq(LocalFileUri(L"C:\\Temp\\v#1?x%y").value_or(L""), L"file:///C:/Temp/v%231%3Fx%25y",
+            L"quicklook_overlay.uri_scheme_parts_escaped");
+        CheckEq(LocalFileUri(L"C:\\报告\\季度 报告.md").value_or(L""),
+            L"file:///C:/%E6%8A%A5%E5%91%8A/%E5%AD%A3%E5%BA%A6%20%E6%8A%A5%E5%91%8A.md",
+            L"quicklook_overlay.uri_cjk_percent_encoded");
+        CheckEq(LocalFileUri(L"C:\\Data\\😀.png").value_or(L""), L"file:///C:/Data/%F0%9F%98%80.png",
+            L"quicklook_overlay.uri_astral_pair_encoded");
+        CheckEq(LocalFileUri(L"\\\\a\\b\\c.txt").value_or(L""),
+            L"file://a/b/c.txt", L"quicklook_overlay.uri_single_character_host_accepted");
+        Check(!LocalFileUri(L"\\\\\\b\\c").has_value(),
+            L"quicklook_overlay.uri_empty_host_rejected");
+        Check(!LocalFileUri(std::wstring{}).has_value(), L"quicklook_overlay.uri_empty_rejected");
+        Check(!LocalFileUri(L"report.md").has_value(), L"quicklook_overlay.uri_relative_rejected");
+        Check(!LocalFileUri(L"C:report.md").has_value(), L"quicklook_overlay.uri_drive_relative_rejected");
+        Check(!LocalFileUri(L"1:\\Data\\a.md").has_value(), L"quicklook_overlay.uri_non_letter_drive_rejected");
+        Check(!LocalFileUri(L"\\\\?\\C:\\Data\\a.md").has_value(), L"quicklook_overlay.uri_widened_namespace_rejected");
+        Check(!LocalFileUri(L"\\\\.\\pipe\\x").has_value(), L"quicklook_overlay.uri_device_namespace_rejected");
+        Check(!LocalFileUri(L"\\\\nas").has_value(), L"quicklook_overlay.uri_host_without_share_rejected");
+        Check(!LocalFileUri(std::wstring(L"C:\\a") + static_cast<wchar_t>(0xD800)).has_value(),
+            L"quicklook_overlay.uri_lone_high_surrogate_rejected");
+        Check(!LocalFileUri(std::wstring(L"C:\\a") + static_cast<wchar_t>(0xDC00)).has_value(),
+            L"quicklook_overlay.uri_lone_low_surrogate_rejected");
+        Check(!LocalFileUri(L"C:\\" + std::wstring(5000u, L'a')).has_value(),
+            L"quicklook_overlay.uri_oversized_input_rejected");
+        auto const maximal = LocalFileUri(L"C:\\" + std::wstring(3000u, L'a'));
+        Check(maximal.has_value() && maximal->size() <= 8192u,
+            L"quicklook_overlay.uri_long_input_still_bounded");
+    }
+
+    void RunWorkspace()
+    {
+        // The presentation rules behind the Full Search window (doc 14, 57, 59, 62, 63, 75).
+        auto eq = [](wchar_t const* actual, wchar_t const* expected, wchar_t const* name)
+        {
+            CheckEq(std::wstring{ actual }, expected, name);
+        };
+        auto row = [](std::uint64_t id, double score, wchar_t const* name,
+            std::optional<std::uint64_t> size, std::optional<std::uint64_t> modified)
+        {
+            SearchResult hit = MakeHit(L"document", name, L"C:\\Work\\x.txt");
+            hit.objectId = id;
+            hit.score = score;
+            hit.indexedSize = size;
+            hit.indexedMtimeMs = modified;
+            return hit;
+        };
+        auto facetHit = [](std::uint64_t id, wchar_t const* kind, wchar_t const* name,
+            wchar_t const* path, std::optional<std::uint64_t> modified)
+        {
+            SearchResult hit = MakeHit(kind, name, path);
+            hit.objectId = id;
+            hit.indexedMtimeMs = modified;
+            return hit;
+        };
+        auto ids = [](std::vector<SearchResult> const& hits)
+        {
+            std::wstring line;
+            for (SearchResult const& hit : hits) {
+                if (!line.empty()) {
+                    line += L",";
+                }
+                line += std::to_wstring(hit.objectId);
+            }
+            return line;
+        };
+        auto findItem = [](FacetGroup const& group, wchar_t const* label) -> const FacetItem*
+        {
+            for (FacetItem const& item : group.items) {
+                if (item.label == label) {
+                    return &item;
+                }
+            }
+            return nullptr;
+        };
+        auto selectedCount = [](FacetGroup const& group)
+        {
+            std::size_t selected{};
+            for (FacetItem const& item : group.items) {
+                if (item.selected) {
+                    ++selected;
+                }
+            }
+            return selected;
+        };
+
+        // The four views, the four sorts, the four Inspector tabs.
+        eq(ViewModeLabel(ViewMode::List), L"\u5217\u8868", L"workspace.view_list");
+        eq(ViewModeLabel(ViewMode::Details), L"\u8be6\u60c5\u8868", L"workspace.view_details");
+        eq(ViewModeLabel(ViewMode::Gallery), L"\u753b\u5eca", L"workspace.view_gallery");
+        eq(ViewModeLabel(ViewMode::Timeline), L"\u65f6\u95f4\u7ebf", L"workspace.view_timeline");
+        eq(SortModeLabel(SortMode::Relevance), L"\u76f8\u5173\u5ea6", L"workspace.sort_relevance");
+        eq(SortModeLabel(SortMode::Name), L"\u540d\u79f0", L"workspace.sort_name");
+        eq(SortModeLabel(SortMode::Size), L"\u5927\u5c0f", L"workspace.sort_size");
+        eq(SortModeLabel(SortMode::Modified), L"\u4fee\u6539\u65f6\u95f4", L"workspace.sort_modified");
+        eq(InspectorTabLabel(InspectorTab::Preview), L"\u9884\u89c8", L"workspace.tab_preview");
+        eq(InspectorTabLabel(InspectorTab::Matches), L"\u5339\u914d", L"workspace.tab_matches");
+        eq(InspectorTabLabel(InspectorTab::Info), L"\u4fe1\u606f", L"workspace.tab_info");
+        eq(InspectorTabLabel(InspectorTab::Related), L"\u76f8\u5173", L"workspace.tab_related");
+
+        // A lens always names itself, and "Find Similar" always names its dimension (doc 63).
+        eq(LensKindLabel(LensKind::None), L"\u641c\u7d22", L"workspace.lens_none_is_search");
+        eq(LensKindLabel(LensKind::Location), L"\u540c\u4e00\u4f4d\u7f6e", L"workspace.lens_location");
+        eq(LensKindLabel(LensKind::Time), L"\u540c\u4e00\u65f6\u95f4", L"workspace.lens_time");
+        eq(LensKindLabel(LensKind::Versions), L"\u7248\u672c\u4e0e\u526f\u672c", L"workspace.lens_versions");
+        eq(LensKindLabel(LensKind::Similar), L"\u76f8\u4f3c", L"workspace.lens_similar");
+        eq(LensKindLabel(LensKind::Usage), L"\u540c\u4e00\u4f7f\u7528", L"workspace.lens_usage");
+        eq(SimilarDimensionLabel(SimilarDimension::Content), L"\u76f8\u4f3c\u5185\u5bb9\uff08\u5bf9\u8c61\u8bed\u4e49\u5411\u91cf\uff09",
+            L"workspace.dimension_content");
+        eq(SimilarDimensionLabel(SimilarDimension::Picture), L"\u76f8\u4f3c\u753b\u9762\uff08CLIP \u56fe\u50cf\u5411\u91cf\uff09",
+            L"workspace.dimension_picture");
+        eq(SimilarDimensionLabel(SimilarDimension::Text), L"\u76f8\u4f3c\u6587\u672c\uff08\u6b63\u6587\u8bed\u4e49\u5411\u91cf\uff09",
+            L"workspace.dimension_text");
+        eq(SimilarDimensionLabel(SimilarDimension::NearDuplicate), L"\u8fd1\u4f3c\u91cd\u590d\uff08simhash \u6307\u7eb9\uff09",
+            L"workspace.dimension_duplicate");
+        eq(DateBucketLabel(DateBucketAny), L"\u4e0d\u9650\u65f6\u95f4", L"workspace.bucket_any");
+        eq(DateBucketLabel(DateBucketDay), L"\u6700\u8fd1 24 \u5c0f\u65f6", L"workspace.bucket_day");
+        eq(DateBucketLabel(DateBucketWeek), L"\u6700\u8fd1 7 \u5929", L"workspace.bucket_week");
+        eq(DateBucketLabel(DateBucketMonth), L"\u6700\u8fd1 30 \u5929", L"workspace.bucket_month");
+        eq(DateBucketLabel(DateBucketEarlier), L"\u66f4\u65e9", L"workspace.bucket_earlier");
+        eq(DateBucketLabel(DateBucketCount), L"\u4e0d\u9650\u65f6\u95f4", L"workspace.bucket_unknown_degrades");
+        // A ComboBox index is external input; anything undefined falls back to the default.
+        Check(ViewModeFromIndex(0u) == ViewMode::List, L"workspace.view_index_zero");
+        Check(ViewModeFromIndex(2u) == ViewMode::Gallery, L"workspace.view_index_gallery");
+        Check(ViewModeFromIndex(3u) == ViewMode::Timeline, L"workspace.view_index_timeline");
+        Check(ViewModeFromIndex(4u) == ViewMode::List, L"workspace.view_index_past_end_degrades");
+        Check(ViewModeFromIndex(std::numeric_limits<std::uint32_t>::max()) == ViewMode::List,
+            L"workspace.view_index_u32_max_degrades");
+        Check(SortModeFromIndex(3u) == SortMode::Modified, L"workspace.sort_index_modified");
+        Check(SortModeFromIndex(4u) == SortMode::Relevance, L"workspace.sort_index_past_end");
+        Check(SortModeFromIndex(std::numeric_limits<std::uint32_t>::max()) == SortMode::Relevance,
+            L"workspace.sort_index_u32_max");
+        Check(InspectorTabFromIndex(3u) == InspectorTab::Related, L"workspace.tab_index_related");
+        Check(InspectorTabFromIndex(4u) == InspectorTab::Preview, L"workspace.tab_index_past_end");
+        Check(InspectorTabFromIndex(std::numeric_limits<std::uint32_t>::max())
+            == InspectorTab::Preview, L"workspace.tab_index_u32_max");
+
+        // The Gallery only promises thumbnails for kinds that can have one (doc 57).
+        Check(KindIsVisual(L"image"), L"workspace.visual_image");
+        Check(KindIsVisual(L"PHOTO"), L"workspace.visual_case_insensitive");
+        Check(KindIsVisual(L"Video"), L"workspace.visual_video");
+        Check(!KindIsVisual(L""), L"workspace.visual_empty");
+        Check(!KindIsVisual(L"pdf"), L"workspace.visual_pdf");
+        Check(!KindIsVisual(L"images"), L"workspace.visual_prefix_is_not_a_match");
+        Check(!KindIsVisual(L"vi"), L"workspace.visual_shorter_is_not_a_match");
+        Check(!KindIsVisual(L"document"), L"workspace.visual_document");
+
+        // Deterministic total order, including the rows the index knows nothing about.
+        std::vector<SearchResult> sortable;
+        sortable.push_back(row(1, 0.5, L"beta", 10ull, 100ull));
+        sortable.push_back(row(2, 0.9, L"Alpha", std::nullopt, std::nullopt));
+        sortable.push_back(row(3, std::numeric_limits<double>::quiet_NaN(), L"alpha", 40ull, 50ull));
+        std::vector<SearchResult> byRelevance = sortable;
+        SortHits(byRelevance, SortMode::Relevance);
+        CheckEq(ids(byRelevance), L"2,1,3", L"workspace.sort_relevance_nan_is_neutral");
+        std::vector<SearchResult> byName = sortable;
+        SortHits(byName, SortMode::Name);
+        CheckEq(ids(byName), L"2,3,1", L"workspace.sort_name_is_ascii_case_insensitive");
+        std::vector<SearchResult> bySize = sortable;
+        SortHits(bySize, SortMode::Size);
+        CheckEq(ids(bySize), L"3,1,2", L"workspace.sort_size_unknown_goes_last");
+        std::vector<SearchResult> byModified = sortable;
+        SortHits(byModified, SortMode::Modified);
+        CheckEq(ids(byModified), L"1,3,2", L"workspace.sort_modified_unknown_goes_last");
+
+        std::vector<SearchResult> empty;
+        SortHits(empty, SortMode::Name);
+        Check(empty.empty(), L"workspace.sort_empty_is_safe");
+        std::vector<SearchResult> single;
+        single.push_back(row(7, 0.1, L"only", std::nullopt, std::nullopt));
+        SortHits(single, SortMode::Modified);
+        CheckEq(ids(single), L"7", L"workspace.sort_single_row_survives");
+        std::vector<SearchResult> tied;
+        tied.push_back(row(5, 0.3, L"same", 1ull, 1ull));
+        tied.push_back(row(4, 0.3, L"same", 1ull, 1ull));
+        SortHits(tied, SortMode::Size);
+        CheckEq(ids(tied), L"4,5", L"workspace.sort_ties_break_on_object_id");
+
+        // Doc 75: an incomplete page is reported as incomplete, never as an exact total.
+        CheckEq(ResultCountLabel(0u, false), L"0 \u6761\u7ed3\u679c", L"workspace.count_zero");
+        CheckEq(ResultCountLabel(1u, false), L"1 \u6761\u7ed3\u679c", L"workspace.count_one");
+        CheckEq(ResultCountLabel(28u, true), L"28+ \u6761\u7ed3\u679c", L"workspace.count_more_results");
+        std::wstring const hugeCount = ResultCountLabel(SIZE_MAX, true);
+        Check(hugeCount.size() < 40u && hugeCount.find(L" \u6761\u7ed3\u679c") != std::wstring::npos,
+            L"workspace.count_size_max_is_bounded", L"actual=" + hugeCount);
+
+        // The single status line (doc 75).
+        StatusInput full;
+        full.bufferCount = 3u;
+        full.resultCount = 28u;
+        full.moreResults = true;
+        full.semanticRefined = true;
+        full.indexReady = true;
+        full.elapsedMs = 42ull;
+        CheckEq(StatusLine(full), L"\u7f13\u51b2\u533a 3 \u00b7 28+ \u6761\u7ed3\u679c \u00b7 \u5df2\u8bed\u4e49\u7cbe\u70bc \u00b7 \u7d22\u5f15\u5c31\u7eea \u00b7 42 ms",
+            L"workspace.status_full");
+        StatusInput cold;
+        CheckEq(StatusLine(cold), L"\u7f13\u51b2\u533a 0 \u00b7 0 \u6761\u7ed3\u679c \u00b7 \u4ec5\u8bcd\u6cd5\u5339\u914d \u00b7 \u7d22\u5f15\u5efa\u7acb\u4e2d",
+            L"workspace.status_cold_without_elapsed");
+        StatusInput lexical;
+        lexical.bufferCount = 1u;
+        lexical.resultCount = 5u;
+        lexical.semanticRefined = true;
+        lexical.elapsedMs = 0ull;
+        CheckEq(StatusLine(lexical), L"\u7f13\u51b2\u533a 1 \u00b7 5 \u6761\u7ed3\u679c \u00b7 \u5df2\u8bed\u4e49\u7cbe\u70bc \u00b7 \u7d22\u5f15\u5efa\u7acb\u4e2d \u00b7 0 ms",
+            L"workspace.status_index_not_ready");
+        StatusInput extreme;
+        extreme.bufferCount = SIZE_MAX;
+        extreme.resultCount = SIZE_MAX;
+        extreme.moreResults = true;
+        extreme.semanticRefined = true;
+        extreme.indexReady = true;
+        extreme.elapsedMs = std::numeric_limits<std::uint64_t>::max();
+        Check(StatusLine(extreme).size() <= MaxStatusChars, L"workspace.status_bounded");
+        // Doc 62: a lens is a derived temporary search and the window has to say so.
+        std::wstring const explanation{ LensExplanation() };
+        Check(explanation.find(L"\u4e34\u65f6\u641c\u7d22") != std::wstring::npos,
+            L"workspace.lens_explains_temporary");
+        Check(explanation.find(L"\u4fdd\u5b58") != std::wstring::npos,
+            L"workspace.lens_explains_saving");
+
+        std::vector<LensEntry> stack;
+        Check(!PushLens(stack, LensEntry{ LensKind::None, L"x" }), L"workspace.lens_none_rejected");
+        Check(stack.empty(), L"workspace.lens_none_changes_nothing");
+        Check(!PopLens(stack), L"workspace.lens_pop_empty_is_false");
+        Check(PushLens(stack, LensEntry{ LensKind::Similar, L"photo.jpg" }),
+            L"workspace.lens_push_similar");
+        CheckCount(stack.size(), 1u, L"workspace.lens_depth_after_one");
+        Check(!PushLens(stack, LensEntry{ LensKind::Similar, L"photo.jpg" }),
+            L"workspace.lens_duplicate_of_top_rejected");
+        CheckCount(stack.size(), 1u, L"workspace.lens_duplicate_changes_nothing");
+        Check(PushLens(stack, LensEntry{ LensKind::Location, L"C:\\Work" }),
+            L"workspace.lens_push_location");
+        CheckEq(LensBreadcrumb(L"\u62a5\u544a", stack),
+            L"\u641c\u7d22\uff1a\u62a5\u544a > \u76f8\u4f3c\u4e8e\u201cphoto.jpg\u201d > \u540c\u4e00\u4f4d\u7f6e\u201cC:\\Work\u201d", L"workspace.lens_breadcrumb");
+        Check(LensSegment(LensEntry{ LensKind::None, L"x" }).empty(),
+            L"workspace.lens_segment_none_is_empty");
+        CheckEq(LensSegment(LensEntry{ LensKind::Time, L"" }), L"\u540c\u4e00\u65f6\u95f4",
+            L"workspace.lens_segment_without_argument");
+        Check(PopLens(stack), L"workspace.lens_pop_reports_success");
+        CheckCount(stack.size(), 1u, L"workspace.lens_depth_after_pop");
+        CheckEq(LensBreadcrumb(L"\u62a5\u544a", stack), L"\u641c\u7d22\uff1a\u62a5\u544a > \u76f8\u4f3c\u4e8e\u201cphoto.jpg\u201d",
+            L"workspace.lens_breadcrumb_after_pop");
+        Check(PopLens(stack), L"workspace.lens_pop_last");
+        Check(stack.empty(), L"workspace.lens_pop_empties_stack");
+        CheckEq(LensBreadcrumb(L"\u62a5\u544a", stack), L"\u641c\u7d22\uff1a\u62a5\u544a", L"workspace.lens_breadcrumb_root_only");
+        CheckEq(LensBreadcrumb(L"", stack), L"\u641c\u7d22\uff1a", L"workspace.lens_breadcrumb_empty_query");
+
+        std::vector<LensEntry> deep;
+        for (std::uint32_t index = 0u; index < MaxLensDepth; ++index) {
+            PushLens(deep, LensEntry{ LensKind::Location, L"p" + std::to_wstring(index) });
+        }
+        CheckCount(deep.size(), MaxLensDepth, L"workspace.lens_depth_reaches_cap");
+        Check(!PushLens(deep, LensEntry{ LensKind::Time, L"overflow" }),
+            L"workspace.lens_depth_cap_rejects");
+        CheckCount(deep.size(), MaxLensDepth, L"workspace.lens_depth_cap_is_stable");
+
+        std::vector<LensEntry> clamped;
+        Check(PushLens(clamped, LensEntry{ LensKind::Similar, std::wstring(200u, L'x') }),
+            L"workspace.lens_long_argument_still_pushes");
+        CheckCount(clamped.size(), 1u, L"workspace.lens_long_argument_depth");
+        CheckCount(clamped[0].argument.size(), MaxLensArgumentChars,
+            L"workspace.lens_argument_clamped");
+        Check(!clamped[0].argument.empty() && clamped[0].argument.back() == L'\u2026',
+            L"workspace.lens_argument_clamp_marks_truncation");
+        std::wstring const clampedSegment = LensSegment(clamped[0]);
+        Check(clampedSegment.size() <= MaxLensArgumentChars + 16u
+            && clampedSegment.find(L'\u2026') != std::wstring::npos,
+            L"workspace.lens_segment_clamped");
+
+        std::vector<LensEntry> wide;
+        PushLens(wide, LensEntry{ LensKind::Location, std::wstring(200u, L'a') });
+        PushLens(wide, LensEntry{ LensKind::Time, std::wstring(200u, L'b') });
+        PushLens(wide, LensEntry{ LensKind::Usage, std::wstring(200u, L'c') });
+        std::wstring const wideCrumb = LensBreadcrumb(std::wstring(300u, L'q'), wide);
+        CheckCount(wideCrumb.size(), MaxCrumbChars, L"workspace.lens_breadcrumb_clamped");
+        Check(wideCrumb.rfind(L"\u641c\u7d22\uff1a", 0u) == 0u, L"workspace.lens_breadcrumb_keeps_query_prefix");
+        Check(wideCrumb.find(L" > ") != std::wstring::npos, L"workspace.lens_breadcrumb_keeps_separators");
+        // Doc 14/75: the REFINE column, from the rows that are actually on screen.
+        const std::uint64_t now = 1760000000000ull;
+        const std::uint64_t day = MillisecondsPerDay;
+        std::vector<RootInfo> roots;
+        roots.push_back(RootInfo{ 1, L"C:\\Work", L"\u5de5\u4f5c\u76d8", true });
+        roots.push_back(RootInfo{ 2, L"D:\\\u6750\u6599", L"\u8d44\u6599\u76d8", true });
+        roots.push_back(RootInfo{ 3, L"E:\\off", L"\u79bb\u7ebf\u76d8", false });
+        std::vector<SearchResult> hits;
+        hits.push_back(facetHit(11, L"image", L"a.png", L"C:\\Work\\a.png", now));
+        hits.push_back(facetHit(12, L"pdf", L"b.pdf", L"D:\\\u6750\u6599\\b.pdf", now - 3ull * day));
+        hits.push_back(facetHit(13, L"pdf", L"c.pdf", L"D:\\\u6750\u6599\\c.pdf", std::nullopt));
+        hits.push_back(facetHit(14, L"", L"d.txt", L"\\\\server\\share\\d.txt", now - 400ull * day));
+        hits.push_back(facetHit(15, L"pdf", L"e.pdf", L"C:\\Work\\e.pdf", now - 20ull * day));
+        hits.push_back(facetHit(16, L"image", L"f.png", L"C:\\Work", now + 5000ull));
+
+        std::vector<FacetGroup> const facets = BuildFacets(hits, roots, now, FacetSelection{}, {});
+        CheckCount(facets.size(), MaxFacetGroups, L"workspace.facet_group_count");
+        Check(facets.size() == MaxFacetGroups, L"workspace.facet_groups_available");
+        if (facets.size() == MaxFacetGroups) {
+            CheckEq(facets[0].title, L"\u7c7b\u578b", L"workspace.facet_title_type");
+            CheckEq(facets[1].title, L"\u65f6\u95f4", L"workspace.facet_title_time");
+            CheckEq(facets[2].title, L"\u6765\u6e90", L"workspace.facet_title_source");
+            CheckEq(facets[3].title, L"\u5df2\u5b58\u641c\u7d22", L"workspace.facet_title_saved");
+
+            CheckCount(facets[0].items.size(), 2u, L"workspace.facet_type_items");
+            const FacetItem* pdf = findItem(facets[0], L"pdf");
+            const FacetItem* image = findItem(facets[0], L"image");
+            Check(pdf != nullptr && pdf->count == 3u, L"workspace.facet_type_pdf_count");
+            Check(image != nullptr && image->count == 2u, L"workspace.facet_type_image_count");
+            Check(pdf != nullptr && pdf->value == pdf->label, L"workspace.facet_type_value_is_label");
+            CheckCount(selectedCount(facets[0]), 0u, L"workspace.facet_type_no_selection");
+
+            CheckCount(facets[1].items.size(), 4u, L"workspace.facet_time_items");
+            const FacetItem* today = findItem(facets[1], L"\u6700\u8fd1 24 \u5c0f\u65f6");
+            const FacetItem* week = findItem(facets[1], L"\u6700\u8fd1 7 \u5929");
+            const FacetItem* month = findItem(facets[1], L"\u6700\u8fd1 30 \u5929");
+            const FacetItem* earlier = findItem(facets[1], L"\u66f4\u65e9");
+            // The future-dated row clamps to age zero instead of underflowing the counter.
+            Check(today != nullptr && today->count == 2u, L"workspace.facet_time_day_counts_future");
+            CheckEq(today != nullptr ? today->value : L"?", L"1", L"workspace.facet_time_day_value");
+            Check(week != nullptr && week->count == 1u, L"workspace.facet_time_week");
+            CheckEq(week != nullptr ? week->value : L"?", L"2", L"workspace.facet_time_week_value");
+            Check(month != nullptr && month->count == 1u, L"workspace.facet_time_month");
+            Check(earlier != nullptr && earlier->count == 1u, L"workspace.facet_time_earlier");
+            CheckEq(earlier != nullptr ? earlier->value : L"?", L"4",
+                L"workspace.facet_time_earlier_value");
+
+            CheckCount(facets[2].items.size(), 2u, L"workspace.facet_source_items");
+            const FacetItem* work = findItem(facets[2], L"\u5de5\u4f5c\u76d8");
+            const FacetItem* material = findItem(facets[2], L"\u8d44\u6599\u76d8");
+            Check(work != nullptr && work->count == 3u, L"workspace.facet_source_work_count");
+            Check(material != nullptr && material->count == 2u, L"workspace.facet_source_material_count");
+            Check(findItem(facets[2], L"\u79bb\u7ebf\u76d8") == nullptr, L"workspace.facet_disabled_root_ignored");
+
+            Check(facets[3].items.empty(), L"workspace.facet_saved_has_no_items");
+            CheckEq(facets[3].emptyReason, L"\u8fd8\u6ca1\u6709\u4fdd\u5b58\u7684\u641c\u7d22\u3002\u586b\u597d\u5173\u952e\u8bcd\u540e\u6309\u300c\u4fdd\u5b58\u641c\u7d22\u300d\uff0c\u4e4b\u540e\u53ef\u4ee5\u5728\u8fd9\u91cc\u4e00\u952e\u91cd\u653e\u3002",
+                L"workspace.facet_saved_explains_itself");
+        }
+
+        FacetSelection picked;
+        picked.kind = L"pdf";
+        picked.rootLabel = L"\u8d44\u6599\u76d8";
+        picked.dateBucket = DateBucketWeek;
+        std::vector<FacetGroup> const shown = BuildFacets(hits, roots, now, picked, {});
+        if (shown.size() == MaxFacetGroups) {
+            const FacetItem* pdf = findItem(shown[0], L"pdf");
+            const FacetItem* image = findItem(shown[0], L"image");
+            Check(pdf != nullptr && pdf->selected, L"workspace.facet_selection_type_on");
+            Check(image != nullptr && !image->selected, L"workspace.facet_selection_type_off");
+            CheckCount(selectedCount(shown[0]), 1u, L"workspace.facet_selection_type_single");
+            CheckCount(selectedCount(shown[1]), 1u, L"workspace.facet_selection_time_single");
+            const FacetItem* week = findItem(shown[1], L"\u6700\u8fd1 7 \u5929");
+            Check(week != nullptr && week->selected, L"workspace.facet_selection_time_on");
+            CheckCount(selectedCount(shown[2]), 1u, L"workspace.facet_selection_source_single");
+            const FacetItem* material = findItem(shown[2], L"\u8d44\u6599\u76d8");
+            Check(material != nullptr && material->selected, L"workspace.facet_selection_source_on");
+        }
+
+        FacetSelection stale;
+        stale.kind = L"ppt";
+        std::vector<FacetGroup> const unshaded = BuildFacets(hits, roots, now, stale, {});
+        Check(unshaded.size() == MaxFacetGroups && selectedCount(unshaded[0]) == 0u,
+            L"workspace.facet_stale_selection_shows_nothing_on");
+
+        std::vector<FacetGroup> const nothing = BuildFacets({}, roots, now, FacetSelection{}, {});
+        CheckCount(nothing.size(), MaxFacetGroups, L"workspace.facet_empty_group_count");
+        if (nothing.size() == MaxFacetGroups) {
+            CheckEq(nothing[0].emptyReason, L"\u8fd9\u6279\u7ed3\u679c\u6ca1\u6709\u53ef\u7528\u7684\u7c7b\u578b\u4fe1\u606f\u3002",
+                L"workspace.facet_empty_type_explains");
+            CheckEq(nothing[1].emptyReason, L"\u8fd9\u6279\u7ed3\u679c\u6ca1\u6709\u53ef\u7528\u7684\u4fee\u6539\u65f6\u95f4\u3002",
+                L"workspace.facet_empty_time_explains");
+            CheckEq(nothing[2].emptyReason, L"\u8fd9\u6279\u7ed3\u679c\u90fd\u4e0d\u5728\u5df2\u542f\u7528\u7684\u626b\u63cf\u4f4d\u7f6e\u5185\u3002",
+                L"workspace.facet_empty_source_explains");
+            Check(!nothing[3].emptyReason.empty(), L"workspace.facet_empty_saved_explains");
+        }
+
+        std::vector<FacetGroup> const noRoots = BuildFacets(hits, {}, now, FacetSelection{}, {});
+        Check(noRoots.size() == MaxFacetGroups && noRoots[2].items.empty()
+            && !noRoots[2].emptyReason.empty(), L"workspace.facet_without_roots_source_explains");
+        Check(noRoots.size() == MaxFacetGroups && noRoots[0].items.size() == 2u,
+            L"workspace.facet_without_roots_type_survives");
+
+        std::vector<SearchResult> many;
+        for (std::uint32_t index = 0u; index < 14u; ++index) {
+            many.push_back(facetHit(index, (L"kind" + std::to_wstring(index)).c_str(), L"f", L"",
+                std::nullopt));
+        }
+        std::vector<FacetGroup> const capped = BuildFacets(many, {}, now, FacetSelection{}, {});
+        if (capped.size() == MaxFacetGroups) {
+            CheckCount(capped[0].items.size(), MaxFacetItems + 1u, L"workspace.facet_cap_with_remainder");
+            CheckEq(capped[0].items.front().label, L"kind0", L"workspace.facet_cap_first_label");
+            CheckEq(capped[0].items[MaxFacetItems - 1u].label, L"kind7",
+                L"workspace.facet_cap_last_ranked_label");
+            const FacetItem* other = findItem(capped[0], L"\u5176\u4ed6\u7c7b\u578b");
+            Check(other != nullptr && other->count == 2u, L"workspace.facet_remainder_count");
+            Check(other != nullptr && other->value.empty(), L"workspace.facet_remainder_is_not_a_value");
+        }
+
+        // The key table is bounded, and the rows it cannot name still have to be counted.
+        std::vector<SearchResult> flood;
+        for (std::uint32_t index = 0u; index < 70u; ++index) {
+            flood.push_back(facetHit(index, (L"k" + std::to_wstring(index)).c_str(), L"f", L"",
+                std::nullopt));
+        }
+        std::vector<FacetGroup> const flooded = BuildFacets(flood, {}, now, FacetSelection{}, {});
+        if (flooded.size() == MaxFacetGroups) {
+            CheckCount(flooded[0].items.size(), MaxFacetItems + 1u, L"workspace.facet_flood_cap");
+            std::uint64_t accounted{};
+            for (FacetItem const& item : flooded[0].items) {
+                accounted += item.count;
+            }
+            Check(accounted == 70ull, L"workspace.facet_flood_counts_every_row",
+                L"actual=" + std::to_wstring(accounted));
+            const FacetItem* other = findItem(flooded[0], L"\u5176\u4ed6\u7c7b\u578b");
+            Check(other != nullptr && other->count == 58u, L"workspace.facet_flood_remainder_count",
+                other == nullptr ? L"missing" : L"actual=" + std::to_wstring(other->count));
+        }
+
+        std::vector<SearchResult> oversizedKind;
+        oversizedKind.push_back(facetHit(1, std::wstring(100u, L'k').c_str(), L"f", L"", std::nullopt));
+        std::vector<FacetGroup> const clampedFacet = BuildFacets(
+            oversizedKind, {}, now, FacetSelection{}, {});
+        if (clampedFacet.size() == MaxFacetGroups) {
+            CheckCount(clampedFacet[0].items.size(), 1u, L"workspace.facet_long_kind_one_item");
+            const FacetItem* item = clampedFacet[0].items.empty() ? nullptr : &clampedFacet[0].items[0];
+            Check(item != nullptr && item->label.size() == MaxFacetLabelChars,
+                L"workspace.facet_long_kind_label_clamped");
+            Check(item != nullptr && item->value == item->label, L"workspace.facet_long_kind_value_clamped");
+        }
+
+        std::vector<SearchResult> offlineOnly;
+        offlineOnly.push_back(facetHit(1, L"pdf", L"x.txt", L"E:\\off\\x.txt", std::nullopt));
+        std::vector<FacetGroup> const offline = BuildFacets(
+            offlineOnly, roots, now, FacetSelection{}, {});
+        Check(offline.size() == MaxFacetGroups && offline[2].items.empty()
+            && !offline[2].emptyReason.empty(), L"workspace.facet_offline_root_not_offered");
+
+        // The saved-search group (doc 56): one button per persisted definition, and unlike
+        // the other three groups its rows do not come from the page on screen.
+        std::vector<omni::ipc::SavedSearch> savedRows;
+        for (std::uint32_t index = 0u; index < 2u; ++index) {
+            omni::ipc::SavedSearch usable;
+            usable.id = static_cast<std::int64_t>(index) + 1;
+            usable.title = L"saved" + std::to_wstring(index);
+            usable.query = usable.title;
+            savedRows.push_back(usable);
+        }
+        omni::ipc::SavedSearch untitled;
+        untitled.id = 3;
+        untitled.query = L"no title";
+        savedRows.push_back(untitled);
+        omni::ipc::SavedSearch headless;
+        headless.id = 4;
+        headless.title = L"no query";
+        savedRows.push_back(headless);
+        std::vector<FacetGroup> const withSaved = BuildFacets(
+            hits, roots, now, FacetSelection{}, savedRows);
+        Check(withSaved.size() == MaxFacetGroups && withSaved[3].items.size() == 2u,
+            L"workspace.facet_saved_skips_unusable_rows");
+        Check(withSaved.size() == MaxFacetGroups && !withSaved[3].items.empty()
+            && withSaved[3].items[0].label == L"saved0"
+            && withSaved[3].items[0].value == L"saved0",
+            L"workspace.facet_saved_button_names_the_definition");
+        Check(withSaved.size() == MaxFacetGroups && selectedCount(withSaved[3]) == 0u,
+            L"workspace.facet_saved_none_selected_by_default");
+        Check(withSaved.size() == MaxFacetGroups
+            && std::all_of(withSaved[3].items.begin(), withSaved[3].items.end(),
+                [](FacetItem const& item) { return item.count == 0u; }),
+            L"workspace.facet_saved_rows_carry_no_page_count");
+
+        FacetSelection savedPick;
+        savedPick.savedTitle = L"saved1";
+        std::vector<FacetGroup> const replayed = BuildFacets(hits, roots, now, savedPick, savedRows);
+        Check(replayed.size() == MaxFacetGroups && selectedCount(replayed[3]) == 1u,
+            L"workspace.facet_saved_selection_marks_exactly_one_row");
+
+        std::vector<omni::ipc::SavedSearch> crowded;
+        for (std::uint32_t index = 0u; index < 20u; ++index) {
+            omni::ipc::SavedSearch crowdedRow;
+            crowdedRow.id = static_cast<std::int64_t>(index) + 1;
+            crowdedRow.title = L"s" + std::to_wstring(index);
+            crowdedRow.query = crowdedRow.title;
+            crowded.push_back(std::move(crowdedRow));
+        }
+        std::vector<FacetGroup> const crowdedSaved = BuildFacets(
+            {}, {}, now, FacetSelection{}, crowded);
+        Check(crowdedSaved.size() == MaxFacetGroups
+            && crowdedSaved[3].items.size() == MaxFacetItems,
+            L"workspace.facet_saved_group_capped");
+
+        omni::ipc::SavedSearch verbose;
+        verbose.id = 1;
+        verbose.title = std::wstring(200u, L't');
+        verbose.query = verbose.title;
+        std::vector<FacetGroup> const longSaved = BuildFacets(
+            {}, {}, now, FacetSelection{}, { verbose });
+        Check(longSaved.size() == MaxFacetGroups && !longSaved[3].items.empty()
+            && longSaved[3].items[0].label.size() == MaxFacetLabelChars,
+            L"workspace.facet_saved_long_title_clamped");
+    }
+
+    void RunFormat()
+    {
+        CheckEq(FormatByteSize(std::nullopt), L"\x2014", L"format.size_absent_is_dash");
+        CheckEq(FormatByteSize(0ull), L"0 B", L"format.size_zero");
+        CheckEq(FormatByteSize(1ull), L"1 B", L"format.size_one_byte");
+        CheckEq(FormatByteSize(1023ull), L"1023 B", L"format.size_below_kib_boundary");
+        CheckEq(FormatByteSize(1024ull), L"1.0 KB", L"format.size_at_kib_boundary");
+        CheckEq(FormatByteSize(1025ull), L"1.0 KB", L"format.size_above_kib_boundary");
+        CheckEq(FormatByteSize(1024ull * 1024ull), L"1.0 MB", L"format.size_mebib");
+        CheckEq(FormatByteSize(1024ull * 1024ull * 1024ull), L"1.0 GB", L"format.size_gibibyte");
+        CheckEq(FormatByteSize(1024ull * 1024ull * 1024ull * 1024ull), L"1.0 TB",
+            L"format.size_tebibyte");
+        CheckEq(FormatByteSize(std::numeric_limits<std::uint64_t>::max()), L"16777216.0 TB",
+            L"format.size_u64_max_does_not_overflow");
+
+        CheckEq(FormatEpochMs(std::nullopt), L"", L"format.time_absent_is_empty");
+        Check(FormatEpochMs(0ull).find(L"1970-01-01") != std::wstring::npos,
+            L"format.time_zero_renders_the_unix_epoch");
+        Check(FormatEpochMs(1700000000000ull).find(L"2023") != std::wstring::npos,
+            L"format.time_known_epoch");
+        Check(FormatEpochMs(1700000000000ull).size() == 16u, L"format.time_layout_length");
+        CheckEq(FormatEpochMs(253402300799001ull), L"\x65f6\x95f4\x8d85\x51fa\x8303\x56f4",
+            L"format.time_past_ceiling_marker");
+        CheckEq(FormatEpochMs(std::numeric_limits<std::uint64_t>::max()),
+            L"\x65f6\x95f4\x8d85\x51fa\x8303\x56f4", L"format.time_u64_max_marker");
+        Check(FormatEpochMs(1ull).size() == 16u, L"format.time_one_millisecond_renders");
+    }
+
+    void RunRoots()
+    {
+        RootInfo work{ 1, L"C:\\Work", L"Work", true };
+        RootInfo notes{ 2, L"C:\\Work\\Notes", L"Notes", true };
+        RootInfo disabled{ 3, L"C:\\Other", L"Other", false };
+        RootInfo trailing{ 4, L"C:\\Trailing\\", L"Trailing", true };
+        RootInfo zero{ 0, L"C:\\Zero", L"Zero", true };
+        std::vector<RootInfo> roots{ work, notes, disabled, trailing, zero };
+
+        Check(ResolveRootId(L"C:\\Work\\Notes\\a.md", roots) == 2, L"roots.longest_prefix_wins");
+        Check(ResolveRootId(L"C:\\Work\\a.md", roots) == 1, L"roots.shallower_root_when_not_nested");
+        Check(ResolveRootId(L"C:\\Work", roots) == 1, L"roots.exact_root_match");
+        Check(ResolveRootId(L"c:\\work\\a.md", roots) == 1, L"roots.match_is_case_insensitive");
+        Check(ResolveRootId(L"C:\\Other\\a.md", roots) == 0, L"roots.disabled_root_never_matches");
+        Check(ResolveRootId(L"C:\\Zero\\a.md", roots) == 0, L"roots.non_positive_id_never_matches");
+        Check(ResolveRootId(L"C:\\Trailing\\a.md", roots) == 4, L"roots.trailing_separator_root");
+        Check(ResolveRootId(L"C:\\Workplace\\a.md", roots) == 0,
+            L"roots.textual_prefix_without_separator_rejected");
+        Check(ResolveRootId(L"D:\\a.md", roots) == 0, L"roots.unrelated_volume_resolves_zero");
+        Check(ResolveRootId(L"", roots) == 0, L"roots.empty_path_resolves_zero");
+        Check(ResolveRootId(L"C:\\Work\\a.md", {}) == 0, L"roots.no_roots_resolves_zero");
+
+        std::vector<RootInfo> crowded;
+        for (std::int64_t id = 1; id <= 100; ++id) {
+            crowded.push_back(RootInfo{ id, L"C:\\R" + std::to_wstring(id), L"", true });
+        }
+        crowded.push_back(RootInfo{ 101, L"C:\\Deep", L"", true });
+        Check(ResolveRootId(L"C:\\Deep\\a.md", crowded) == 0,
+            L"roots.scan_is_bounded_to_the_first_64_roots");
+    }
+
+    void RunBuffer()
+    {
+        FileBuffer buffer;
+        Check(buffer.Size() == 0u, L"buffer.starts_empty");
+        Check(!buffer.Contains(1u), L"buffer.empty_does_not_contain");
+        Check(buffer.Add(1u), L"buffer.first_add_accepted");
+        Check(!buffer.Add(1u), L"buffer.duplicate_add_rejected");
+        CheckCount(buffer.Size(), 1u, L"buffer.duplicate_does_not_grow");
+        Check(buffer.Contains(1u), L"buffer.contains_after_add");
+        Check(buffer.Remove(1u), L"buffer.remove_reports_removal");
+        Check(!buffer.Remove(1u), L"buffer.remove_missing_reports_false");
+        Check(buffer.Toggle(1u), L"buffer.toggle_of_absent_id_adds");
+        buffer.Toggle(1u);
+        CheckCount(buffer.Size(), 0u, L"buffer.toggle_of_present_id_removes");
+
+        for (std::uint64_t id = 1; id <= 63u; ++id) {
+            Check(buffer.Add(id) || id == 1u, L"buffer.fill_until_one_below_cap");
+        }
+        CheckCount(buffer.Size(), 63u, L"buffer.size_one_below_cap");
+        Check(!buffer.Full(), L"buffer.not_full_one_below_cap");
+        Check(buffer.Add(64u), L"buffer.add_at_cap");
+        CheckCount(buffer.Size(), MaxBufferItems, L"buffer.size_at_cap");
+        Check(buffer.Full(), L"buffer.full_at_cap");
+        Check(!buffer.Add(65u), L"buffer.add_above_cap_rejected");
+        CheckCount(buffer.Size(), MaxBufferItems, L"buffer.rejection_does_not_grow");
+        auto const snapshot = buffer.Snapshot();
+        CheckCount(snapshot.size(), MaxBufferItems, L"buffer.snapshot_matches_size");
+        bool ordered = snapshot.size() == MaxBufferItems;
+        for (std::size_t index = 0; index < snapshot.size(); ++index) {
+            if (snapshot[index] != index + 1u) {
+                ordered = false;
+            }
+        }
+        Check(ordered, L"buffer.snapshot_is_insertion_ordered");
+        Check(buffer.Remove(32u), L"buffer.remove_middle");
+        Check(!buffer.Full(), L"buffer.not_full_after_removal");
+        Check(buffer.Add(65u), L"buffer.add_after_removal");
+        buffer.Clear();
+        CheckCount(buffer.Size(), 0u, L"buffer.clear_empties");
+        Check(!buffer.Full(), L"buffer.clear_releases_full");
+        Check(buffer.Snapshot().empty(), L"buffer.snapshot_empty_after_clear");
+
+        FileBuffer zero;
+        Check(!zero.Add(0u) || zero.Contains(0u), L"buffer.zero_id_is_not_special_cased");
+
+        // P1-01: the settings FIFO is bounded, per-kind coalescing, order preserving.
+        struct QueueAction
+        {
+            int kind = 0;
+            int value = 0;
+        };
+        BoundedActionQueue<QueueAction, int> actionQueue{ 3u };
+        Check(actionQueue.Empty(), L"buffer.action_queue_starts_empty");
+        QueueAction popped;
+        Check(!actionQueue.Pop(popped), L"buffer.action_queue_empty_pop_rejected");
+        Check(actionQueue.Push(1, QueueAction{ 1, 10 }), L"buffer.action_queue_first_push_accepted");
+        Check(actionQueue.Push(2, QueueAction{ 2, 20 }), L"buffer.action_queue_second_push_accepted");
+        CheckCount(actionQueue.Size(), 2u, L"buffer.action_queue_size_two");
+        Check(actionQueue.Push(1, QueueAction{ 1, 11 }), L"buffer.action_queue_same_kind_coalesced");
+        CheckCount(actionQueue.Size(), 2u, L"buffer.action_queue_coalesce_keeps_size");
+        Check(actionQueue.Push(3, QueueAction{ 3, 30 }), L"buffer.action_queue_fill_to_cap");
+        Check(!actionQueue.Push(4, QueueAction{ 4, 40 }), L"buffer.action_queue_above_cap_rejected");
+        CheckCount(actionQueue.Size(), 3u, L"buffer.action_queue_rejection_keeps_size");
+        Check(actionQueue.Push(2, QueueAction{ 2, 21 }), L"buffer.action_queue_middle_kind_coalesced");
+        bool queueOrderOk = actionQueue.Pop(popped) && popped.kind == 1 && popped.value == 11;
+        queueOrderOk = queueOrderOk && actionQueue.Pop(popped) && popped.kind == 2 && popped.value == 21;
+        queueOrderOk = queueOrderOk && actionQueue.Pop(popped) && popped.kind == 3 && popped.value == 30;
+        Check(queueOrderOk, L"buffer.action_queue_fifo_order_preserved");
+        Check(actionQueue.Empty(), L"buffer.action_queue_drained");
+    }
+
+    void RunNeighbourScopes()
+    {
+        Check(NeighborWindowMs(0u) == 0, L"scope.off_is_zero_window");
+        Check(NeighborWindowMs(1u) == 3600000, L"scope.hour_window");
+        Check(NeighborWindowMs(2u) == 86400000, L"scope.day_window");
+        Check(NeighborWindowMs(3u) == 604800000, L"scope.week_window");
+        Check(NeighborWindowMs(4u) == 0, L"scope.above_max_degrades_to_off");
+        Check(NeighborWindowMs(std::numeric_limits<std::uint32_t>::max()) == 0,
+            L"scope.max_u32_degrades_to_off");
+        bool labelsOk = true;
+        for (std::uint32_t index = 0; index < 8u; ++index) {
+            wchar_t const* label = NeighborScopeLabel(index);
+            if (label == nullptr || *label == 0) {
+                labelsOk = false;
+            }
+        }
+        Check(labelsOk, L"scope.every_index_has_a_label");
+    }
+
+    // ---------------------------------------------------------------- wire (ADR-IPC-WIRE-002)
+
+    template <typename Action>
+    bool Throws(Action action)
+    {
+        try {
+            action();
+        }
+        catch (std::exception const&) {
+            return true;
+        }
+        return false;
+    }
+
+    std::vector<std::uint8_t> DoubleBytes(double value)
+    {
+        std::vector<std::uint8_t> bytes(sizeof(value), 0u);
+        std::memcpy(bytes.data(), &value, sizeof(value));
+        return bytes;
+    }
+
+    // Mirrors DecodeHit exactly; the point is that a hand-built frame and a daemon
+    // frame are indistinguishable to the decoder.
+    void WriteSyntheticHit(ByteWriter& writer, std::uint64_t objectId, std::wstring const& name,
+        std::wstring const& path)
+    {
+        writer.Varint(objectId);
+        const std::vector<std::uint8_t> score = DoubleBytes(1.5);
+        writer.Raw(score.data(), score.size());
+        writer.String(L"file");
+        writer.String(name);
+        writer.String(path);
+        writer.Varint(0u);              // duplicates
+        writer.Varint(0u);              // group token: None
+        writer.Varint(0u);              // duplicate samples
+        writer.Varint(0u);              // indexedSize: None
+        writer.Varint(0u);              // indexedMtimeMs: None
+    }
+
+    std::vector<std::uint8_t> SyntheticHitList(std::uint64_t variant, std::size_t hits)
+    {
+        ByteWriter writer;
+        writer.Varint(variant);
+        writer.Varint(7u);              // generation
+        writer.Varint(hits);
+        for (std::size_t index = 0; index < hits; ++index) {
+            WriteSyntheticHit(writer, index + 1u, L"report-" + std::to_wstring(index) + L".md",
+                L"C:\\notes\\report-" + std::to_wstring(index) + L".md");
+        }
+        return writer.Bytes();
+    }
+
+    void RunWireCodec()
+    {
+        // Varint round trip, including the two encode-length boundaries.
+        std::size_t varintOk = 0;
+        for (std::uint64_t value : { 0ull, 1ull, 127ull, 128ull, 300ull, 16383ull, 16384ull,
+                0xFFFFFFFFull, 1ull << 32, std::numeric_limits<std::uint64_t>::max() }) {
+            ByteWriter writer;
+            writer.Varint(value);
+            ByteReader reader{ writer.Bytes() };
+            if (reader.Varint() == value && reader.Offset() == writer.Bytes().size()) {
+                ++varintOk;
+            }
+        }
+        Check(varintOk == 10u, L"wire.varint_round_trip", std::to_wstring(varintOk));
+
+        std::size_t signedOk = 0;
+        for (std::int64_t value : { 0LL, 1LL, -1LL, 2LL, -2LL, 123456789LL,
+                std::numeric_limits<std::int64_t>::min(),
+                std::numeric_limits<std::int64_t>::max() }) {
+            ByteWriter writer;
+            writer.SignedVarint(value);
+            ByteReader reader{ writer.Bytes() };
+            if (reader.SignedVarint() == value) {
+                ++signedOk;
+            }
+        }
+        Check(signedOk == 8u, L"wire.zigzag_round_trip_including_i64_extremes",
+            std::to_wstring(signedOk));
+
+        ByteWriter strings;
+        strings.String(L"");
+        strings.String(L"report notes");
+        strings.String(L"季度 报告");
+        strings.String(L"\U0001F4C1 报告");
+        ByteReader stringReader{ strings.Bytes() };
+        Check(stringReader.String().empty(), L"wire.empty_string_round_trip");
+        Check(stringReader.String() == L"report notes", L"wire.ascii_string_round_trip");
+        Check(stringReader.String() == L"季度 报告", L"wire.cjk_string_round_trip");
+        Check(stringReader.String() == L"\U0001F4C1 报告", L"wire.astral_string_round_trip");
+        Check(stringReader.Offset() == strings.Bytes().size(), L"wire.strings_consume_payload");
+
+        Check(Throws([&strings]() {
+            ByteWriter oversized;
+            oversized.Varint(static_cast<std::uint64_t>(MaxWireStringBytes) + 1ull);
+            ByteReader reader{ oversized.Bytes() };
+            reader.String();
+        }), L"wire.string_length_above_cap_is_rejected");
+
+        // A varint whose final byte still carries the continuation bit is truncated.
+        // The reader must ask for the byte that is not there rather than return 5,
+        // which is what a naive "write a value and read it back" test hides.
+        Check(Throws([]() {
+            const std::vector<std::uint8_t> truncated{ 0x80u };
+            ByteReader reader{ truncated };
+            reader.Varint();
+        }), L"wire.truncated_varint_throws");
+
+        Check(Throws([]() {
+            const std::vector<std::uint8_t> truncated{ 0x80u, 0x80u };
+            ByteReader reader{ truncated };
+            reader.String();
+        }), L"wire.truncated_string_length_throws");
+
+        Check(Throws([]() {
+            std::vector<std::uint8_t> bytes(10u, 0xFFu);
+            ByteReader reader{ bytes };
+            reader.Varint();
+        }), L"wire.varint_continuation_overrun_throws");
+
+        // The payload is one varint byte, so a raw request larger than it has to be
+        // refused before the pointer is handed out (Bytes(1) is legitimately served).
+        Check(Throws([]() {
+            ByteWriter writer;
+            writer.Varint(3u);
+            ByteReader reader{ writer.Bytes() };
+            reader.Bytes(2);
+        }), L"wire.raw_request_beyond_payload_throws");
+
+        Check(Throws([]() {
+            ByteWriter writer;
+            writer.Varint(3u);
+            ByteReader reader{ writer.Bytes() };
+            reader.Float();
+        }), L"wire.float_beyond_payload_throws");
+
+        const std::vector<std::uint8_t> single = SyntheticHitList(21u, 1u);
+        const std::vector<SearchResult> hits = DecodeHitListPayload(single, 21u, 64u, L"duplicate");
+        CheckCount(hits.size(), 1u, L"wire.single_hit_decodes");
+        if (!hits.empty()) {
+            Check(hits[0].objectId == 1u, L"wire.hit_object_id");
+            Check(hits[0].score == 1.5, L"wire.hit_score");
+            Check(hits[0].kind == L"file", L"wire.hit_kind");
+            Check(hits[0].name == L"report-0.md", L"wire.hit_name");
+            Check(hits[0].path == L"C:\\notes\\report-0.md", L"wire.hit_path");
+            Check(!hits[0].groupToken.has_value(), L"wire.hit_without_group_token");
+            Check(hits[0].duplicateSamples.empty(), L"wire.hit_without_samples");
+            Check(!hits[0].indexedSize.has_value(), L"wire.hit_without_size");
+            Check(hits[0].scenes.empty(), L"wire.hit_has_no_invented_scenes");
+        }
+
+        Check(Throws([single]() {
+            DecodeHitListPayload(single, 22u, 64u, L"duplicate");
+        }), L"wire.wrong_variant_index_throws");
+
+        Check(Throws([single]() {
+            DecodeHitListPayload(single, 21u, 0u, L"duplicate");
+        }), L"wire.zero_max_hits_rejects_one_row");
+
+        const std::vector<std::uint8_t> pair = SyntheticHitList(22u, 2u);
+        CheckCount(DecodeHitListPayload(pair, 22u, 2u, L"similar").size(), 2u,
+            L"wire.hit_count_at_max_is_accepted");
+        Check(Throws([pair]() {
+            DecodeHitListPayload(pair, 22u, 1u, L"similar");
+        }), L"wire.hit_count_above_max_is_rejected");
+
+        std::vector<std::uint8_t> trailing = pair;
+        trailing.push_back(0u);
+        Check(Throws([trailing]() {
+            DecodeHitListPayload(trailing, 22u, 64u, L"similar");
+        }), L"wire.trailing_bytes_are_rejected");
+
+        std::vector<std::uint8_t> truncated(pair.begin(), pair.end() - 3);
+        Check(Throws([truncated]() {
+            DecodeHitListPayload(truncated, 22u, 64u, L"similar");
+        }), L"wire.truncated_hit_is_rejected");
+
+        Check(Throws([]() {
+            const std::vector<std::uint8_t> empty;
+            DecodeHitListPayload(empty, 21u, 64u, L"duplicate");
+        }), L"wire.empty_payload_is_rejected");
+
+        Check(Throws([single]() {
+            std::vector<std::uint8_t> lying = single;
+            lying[2] = 200u;       // hit count varint rewritten to exceed maxHits
+            DecodeHitListPayload(lying, 21u, 64u, L"duplicate");
+        }), L"wire.lying_row_count_is_rejected_before_allocation");
+
+        auto const sampleProbe = [](std::uint64_t sampleCount, bool includeSamples)
+        {
+            ByteWriter writer;
+            writer.Varint(29u);
+            writer.Varint(7u);
+            writer.Varint(1u);
+            writer.Varint(1u);
+            const std::vector<std::uint8_t> score = DoubleBytes(1.5);
+            writer.Raw(score.data(), score.size());
+            writer.String(L"file");
+            writer.String(L"a.txt");
+            writer.String(L"C:\\a.txt");
+            writer.Varint(0u);
+            writer.Varint(0u);
+            writer.Varint(sampleCount);
+            if (includeSamples) {
+                for (std::uint64_t index = 0; index < sampleCount; ++index) {
+                    writer.Varint(index + 1u);
+                    writer.String(L"s-" + std::to_wstring(index));
+                    writer.String(L"C:\\s-" + std::to_wstring(index));
+                }
+            }
+            writer.Varint(0u);
+            writer.Varint(0u);
+            return writer.Bytes();
+        };
+        const std::vector<SearchResult> samplesAtMax =
+            DecodeHitListPayload(sampleProbe(3u, true), 29u, 64u, L"content group");
+        CheckCount(samplesAtMax[0].duplicateSamples.size(), 3u,
+            L"wire.duplicate_sample_count_at_max_is_accepted");
+        // The wire order is object_id, name, path.  A decoder that drops the id and reads
+        // the leaf into the slot callers use as a location still yields three entries and
+        // three lengths, so only the field-by-field read-out catches the misalignment.
+        if (samplesAtMax[0].duplicateSamples.size() == 3u) {
+            Check(samplesAtMax[0].duplicateSamples[0].objectId == 1u
+                && samplesAtMax[0].duplicateSamples[2].objectId == 3u,
+                L"wire.duplicate_sample_object_ids");
+            Check(samplesAtMax[0].duplicateSamples[2].name == L"s-2",
+                L"wire.duplicate_sample_name_is_the_leaf");
+            Check(samplesAtMax[0].duplicateSamples[2].path == L"C:\\s-2",
+                L"wire.duplicate_sample_path_is_the_location");
+        }
+        Check(Throws([sampleProbe]() {
+            DecodeHitListPayload(sampleProbe(4u, false), 29u, 64u, L"content group");
+        }), L"wire.duplicate_sample_count_above_max_is_rejected");
+
+        auto const sceneProbe = [](std::uint64_t sceneCount)
+        {
+            ByteWriter writer;
+            writer.Byte(1u);
+            writer.String(L"body");
+            writer.String(L"matched text");
+            writer.Varint(0u);
+            writer.Byte(0u);
+            writer.Varint(sceneCount);
+            for (std::uint64_t index = 0; index < sceneCount; ++index) {
+                writer.Varint(index + 1u);
+                writer.String(L"scene-" + std::to_wstring(index));
+                writer.String(L"text");
+            }
+            writer.Byte(0u);
+            return writer.Bytes();
+        };
+        // Named locals, not temporaries: ByteReader borrows the buffer, so a payload that dies at
+        // the end of the statement would leave the reader over freed memory.
+        const std::vector<std::uint8_t> tooManyScenes = sceneProbe(17u);
+        const std::vector<std::uint8_t> maxScenes = sceneProbe(16u);
+        Check(Throws([sceneProbe, &tooManyScenes]() {
+            ByteReader reader{ tooManyScenes };
+            SearchResult result;
+            DecodeEvidence(reader, result);
+        }), L"wire.scene_count_above_max_is_rejected");
+        Check(!Throws([sceneProbe, &maxScenes]() {
+            ByteReader reader{ maxScenes };
+            SearchResult result;
+            DecodeEvidence(reader, result);
+        }), L"wire.scene_count_at_max_is_accepted");
+
+        ByteWriter grouped;
+        grouped.Varint(29u);
+        grouped.Varint(3u);
+        grouped.Varint(1u);
+        grouped.Varint(9u);
+        const std::vector<std::uint8_t> score = DoubleBytes(2.0);
+        grouped.Raw(score.data(), score.size());
+        grouped.String(L"file");
+        grouped.String(L"a.txt");
+        grouped.String(L"C:\\a.txt");
+        grouped.Varint(2u);
+        grouped.Varint(1u);
+        std::vector<std::uint8_t> token(32u, 0u);
+        token.front() = 0xABu;
+        token.back() = 0xCDu;
+        grouped.Raw(token.data(), token.size());
+        grouped.Varint(1u);
+        grouped.Varint(11u);
+        grouped.String(L"sibling.txt");
+        grouped.String(L"C:\\sibling.txt");
+        grouped.Varint(1u);
+        grouped.Varint(4096u);
+        grouped.Varint(1u);
+        grouped.Varint(1700000000000ull);
+        const std::vector<SearchResult> groupedHits =
+            DecodeHitListPayload(grouped.Bytes(), 29u, 64u, L"content group");
+        CheckCount(groupedHits.size(), 1u, L"wire.grouped_hit_decodes");
+        if (!groupedHits.empty()) {
+            Check(groupedHits[0].duplicates == 2u, L"wire.grouped_hit_duplicate_count");
+            Check(groupedHits[0].groupToken.has_value()
+                && groupedHits[0].groupToken->front() == 0xABu
+                && groupedHits[0].groupToken->back() == 0xCDu, L"wire.group_token_survives");
+            CheckCount(groupedHits[0].duplicateSamples.size(), 1u, L"wire.sample_list_decodes");
+            if (groupedHits[0].duplicateSamples.size() == 1u) {
+                const GroupSample& sibling = groupedHits[0].duplicateSamples[0];
+                Check(sibling.objectId == 11u, L"wire.sample_object_id_decodes");
+                Check(sibling.name == L"sibling.txt", L"wire.sample_name_decodes");
+                Check(sibling.path == L"C:\\sibling.txt", L"wire.sample_path_decodes");
+            }
+            Check(groupedHits[0].indexedSize.value_or(0u) == 4096u, L"wire.indexed_size_decodes");
+            Check(groupedHits[0].indexedMtimeMs.value_or(0u) == 1700000000000ull,
+                L"wire.indexed_mtime_decodes");
+        }
+    }
+
+    // ---------------------------------------------------------------- query policy
+
+    void RunQueryPolicy()
+    {
+        Check(IsBlankQuery(L""), L"query.empty_is_blank");
+        Check(IsBlankQuery(L" "), L"query.single_space_is_blank");
+        Check(IsBlankQuery(L"   "), L"query.spaces_only_is_blank");
+        Check(IsBlankQuery(L" \t\r\n\v\f "), L"query.control_whitespace_is_blank");
+        Check(IsBlankQuery(L"\u00A0"), L"query.nbsp_is_blank");
+        Check(IsBlankQuery(L"\u3000"), L"query.ideographic_space_is_blank");
+        Check(IsBlankQuery(L"\u2000\u205F\u2028"), L"query.separator_run_is_blank");
+        Check(!IsBlankQuery(L"a"), L"query.one_ascii_char_is_not_blank");
+        Check(!IsBlankQuery(L" a "), L"query.padded_char_is_not_blank");
+        Check(!IsBlankQuery(L"报告"), L"query.cjk_is_not_blank");
+        Check(!IsBlankQuery(L"\U0001F4C1"), L"query.astral_char_is_not_blank");
+        Check(!IsBlankQuery(L"\u200B"), L"query.zero_width_space_is_not_whitespace");
+        // The documented default query shape is space-separated terms, so neither
+        // gate may mistake a multi-term query for the zero-query state, and the byte
+        // budget has to count every separator because the tokenizer splits on them
+        // rather than receiving a pre-collapsed string.
+        Check(!IsBlankQuery(L"report notes"), L"query.two_ascii_terms_are_not_blank");
+        Check(!IsBlankQuery(L"报告 项目"), L"query.two_cjk_terms_are_not_blank");
+        Check(!IsBlankQuery(L"report   notes"), L"query.repeated_separator_is_not_blank");
+
+        CheckCount(Utf8Length(L"").value_or(999u), 0u, L"query.empty_is_zero_bytes");
+        CheckCount(Utf8Length(L"report notes").value_or(0u), 12u, L"query.ascii_byte_length");
+        CheckCount(Utf8Length(L"\u007F").value_or(0u), 1u, L"query.one_byte_boundary");
+        CheckCount(Utf8Length(L"\u0080").value_or(0u), 2u, L"query.two_byte_floor");
+        CheckCount(Utf8Length(L"\u07FF").value_or(0u), 2u, L"query.two_byte_ceiling");
+        CheckCount(Utf8Length(L"\u0800").value_or(0u), 3u, L"query.three_byte_floor");
+        CheckCount(Utf8Length(L"\uFFFF").value_or(0u), 3u, L"query.three_byte_ceiling");
+        CheckCount(Utf8Length(L"季度 报告").value_or(0u), 13u, L"query.cjk_space_byte_length");
+        CheckCount(Utf8Length(L"\U0001F4C1").value_or(0u), 4u, L"query.astral_is_four_bytes");
+        CheckCount(Utf8Length(L"季度 报告 项目").value_or(0u), 20u,
+            L"query.multi_term_length_counts_separators");
+        CheckCount(Utf8Length(L"report   notes").value_or(0u), 14u,
+            L"query.repeated_separators_are_not_collapsed");
+
+        const std::wstring loneHigh{ static_cast<wchar_t>(0xD83D) };
+        Check(!Utf8Length(loneHigh).has_value(), L"query.lone_high_surrogate_is_unencodable");
+        const std::wstring loneLow{ static_cast<wchar_t>(0xDE00) };
+        Check(!Utf8Length(loneLow).has_value(), L"query.lone_low_surrogate_is_unencodable");
+        const std::wstring brokenPair{ static_cast<wchar_t>(0xD83D), L'A' };
+        Check(!Utf8Length(brokenPair).has_value(), L"query.surrogate_pair_must_be_valid");
+
+        // The defect this gate exists for: 1366 CJK characters are 4098 UTF-8 bytes,
+        // so counting UTF-16 units let an over-long query through to the daemon.
+        const std::wstring cjk(1366u, L'\u62A5');
+        Check(cjk.size() <= 4096u, L"query.utf16_units_understate_the_query");
+        CheckCount(Utf8Length(cjk).value_or(0u), 4098u, L"query.cjk_byte_length_is_measured");
+        Check(Utf8Length(cjk).value_or(0u) > 4096u, L"query.over_long_cjk_is_over_budget");
+        CheckCount(Utf8Length(std::wstring(4096u, L'a')).value_or(0u), 4096u,
+            L"query.budget_boundary");
+        CheckCount(Utf8Length(std::wstring(4097u, L'a')).value_or(0u), 4097u,
+            L"query.just_over_budget");
+    }
+
+    void RunSavedSearch()
+    {
+        // The saved-search plane (doc 56): the persisted list off the wire, the filter
+        // snapshot that travels with a definition, the generated title, the view token.
+        auto eq = [](wchar_t const* actual, wchar_t const* expected, wchar_t const* name)
+        {
+            CheckEq(std::wstring{ actual }, expected, name);
+        };
+        // Response::SmartCollectionList, byte for byte: variant, count, then one row per
+        // definition.  Building the frame by hand is the point -- the probe has no daemon.
+        auto const listPayload = [](std::uint64_t const variant, std::uint64_t const declared,
+            std::size_t const rows, std::int64_t const firstId, std::wstring const& view)
+        {
+            ByteWriter writer;
+            writer.Varint(variant);
+            writer.Varint(declared);
+            for (std::size_t index = 0; index < rows; ++index) {
+                writer.SignedVarint(index == 0u ? firstId : static_cast<std::int64_t>(index + 1u));
+                writer.String(L"saved" + std::to_wstring(index));
+                writer.String(L"quarterly report " + std::to_wstring(index));
+                // postcard Option<String>: presence byte, then the value.  Row zero carries
+                // Some, every later row None, so both arms are read on a happy-path decode.
+                writer.Varint(index == 0u ? 1u : 0u);
+                if (index == 0u) {
+                    writer.String(L"{\"root\":7}");
+                }
+                writer.Varint(index == 0u ? 1u : 0u);
+                if (index == 0u) {
+                    writer.String(view);
+                }
+                writer.Varint(0u);   // type_filter: the GUI has no saved type expression
+                writer.Varint(0u);   // builder
+                writer.Varint(0u);   // builder_expr
+                writer.SignedVarint(1700000000000ll);
+                writer.SignedVarint(1700000001000ll);
+            }
+            return writer.Bytes();
+        };
+        auto const refused = [](std::vector<std::uint8_t> const& payload)
+        {
+            try {
+                omni::ipc::wire::DecodeSavedSearches(payload);
+            }
+            catch (std::exception const&) {
+                return true;
+            }
+            return false;
+        };
+        auto const refusedText = [](std::wstring const& text)
+        {
+            omni::ipc::SearchFilters kept;
+            kept.kinds.push_back(L"document");
+            kept.rootId = 9ull;
+            kept.modifiedAfterMs = 11ull;
+            kept.modifiedBeforeMs = 12ull;
+            omni::ipc::SearchFilters candidate = kept;
+            if (DecodeSavedFilters(text, candidate)) {
+                return false;
+            }
+            // A refused snapshot must leave the running scope exactly as it was: a decoder
+            // that half-applied a corrupt definition would answer a different question.
+            return candidate.kinds == kept.kinds && candidate.rootId == kept.rootId
+                && candidate.modifiedAfterMs == kept.modifiedAfterMs
+                && candidate.modifiedBeforeMs == kept.modifiedBeforeMs;
+        };
+
+        // --- the persisted list ---------------------------------------------------------
+        const std::vector<std::uint8_t> single = listPayload(14ull, 1ull, 1u, 7ll, L"gallery");
+        const std::vector<omni::ipc::SavedSearch> saved =
+            omni::ipc::wire::DecodeSavedSearches(single);
+        CheckCount(saved.size(), 1u, L"saved.list_decodes_one_row");
+        Check(!saved.empty() && saved[0].id == 7ll, L"saved.row_keeps_the_delete_key");
+        Check(!saved.empty() && saved[0].title == L"saved0", L"saved.row_title");
+        Check(!saved.empty() && saved[0].query == L"quarterly report 0", L"saved.row_query");
+        Check(!saved.empty() && saved[0].filter == L"{\"root\":7}", L"saved.some_option_decodes");
+        Check(!saved.empty() && saved[0].view == L"gallery", L"saved.some_view_decodes");
+
+        const std::vector<omni::ipc::SavedSearch> pair =
+            omni::ipc::wire::DecodeSavedSearches(listPayload(14ull, 2ull, 2u, 1ll, L"list"));
+        CheckCount(pair.size(), 2u, L"saved.list_decodes_every_row");
+        Check(pair.size() == 2u && pair[1].filter.empty() && pair[1].view.empty(),
+            L"saved.none_option_decodes_empty");
+        Check(pair.size() == 2u && pair[1].id == 2ll, L"saved.rows_keep_their_own_identity");
+
+        CheckCount(omni::ipc::wire::DecodeSavedSearches(
+            listPayload(14ull, 0ull, 0u, 1ll, L"list")).size(), 0u, L"saved.empty_list_is_legal");
+        CheckCount(omni::ipc::wire::DecodeSavedSearches(
+            listPayload(14ull, 63ull, 63u, 1ll, L"list")).size(), 63u, L"saved.count_below_cap");
+        CheckCount(omni::ipc::wire::DecodeSavedSearches(
+            listPayload(14ull, 64ull, 64u, 1ll, L"list")).size(), 64u, L"saved.count_at_cap");
+        Check(refused(listPayload(14ull, 65ull, 0u, 1ll, L"list")),
+            L"saved.count_above_cap_refused_before_allocating");
+        Check(refused(listPayload(14ull, 65ull, 65u, 1ll, L"list")),
+            L"saved.count_above_cap_refused_with_rows");
+        Check(refused(listPayload(13ull, 1ull, 1u, 1ll, L"list")), L"saved.wrong_variant_refused");
+        Check(refused(listPayload(14ull, 64ull, 63u, 1ll, L"list")), L"saved.missing_rows_refused");
+        Check(refused(listPayload(14ull, 1ull, 1u, 1ll, std::wstring(40u, L'v'))),
+            L"saved.over_long_view_refused");
+        CheckCount(omni::ipc::wire::DecodeSavedSearches(
+            listPayload(14ull, 1ull, 1u, 1ll, std::wstring(32u, L'v'))).size(), 1u,
+            L"saved.view_at_bound_decodes");
+        const std::vector<omni::ipc::SavedSearch> wideId = omni::ipc::wire::DecodeSavedSearches(
+            listPayload(14ull, 1ull, 1u, 4294967296ll, L"list"));
+        Check(wideId.size() == 1u && wideId[0].id == 4294967296ll,
+            L"saved.id_keeps_its_width");
+
+        std::vector<std::uint8_t> trailing = single;
+        trailing.push_back(0);
+        Check(refused(trailing), L"saved.trailing_byte_refused");
+        std::vector<std::uint8_t> clipped = single;
+        clipped.pop_back();
+        Check(refused(clipped), L"saved.truncated_frame_refused");
+        Check(refused(std::vector<std::uint8_t>{}), L"saved.empty_payload_refused");
+
+        // --- the filter snapshot --------------------------------------------------------
+        omni::ipc::SearchFilters const nothing;
+        Check(EncodeSavedFilters(nothing).empty(), L"saved.nothing_to_persist_is_empty");
+
+        omni::ipc::SearchFilters kinded;
+        kinded.kinds.push_back(L"document");
+        CheckEq(EncodeSavedFilters(kinded), L"{\"kind\":[\"document\"]}", L"saved.snapshot_one_kind");
+
+        omni::ipc::SearchFilters scoped;
+        scoped.kinds.push_back(L"document");
+        scoped.kinds.push_back(L"image");
+        scoped.rootId = 7ull;
+        scoped.modifiedAfterMs = 5ull;
+        scoped.modifiedBeforeMs = 9ull;
+        CheckEq(EncodeSavedFilters(scoped),
+            L"{\"kind\":[\"document\",\"image\"],\"root\":7,\"after\":5,\"before\":9}",
+            L"saved.snapshot_writes_every_field");
+        omni::ipc::SearchFilters scopedBack;
+        Check(DecodeSavedFilters(EncodeSavedFilters(scoped), scopedBack),
+            L"saved.snapshot_round_trips");
+        Check(scopedBack.kinds.size() == 2u && scopedBack.kinds[1] == L"image"
+            && scopedBack.rootId.value_or(0ull) == 7ull && scopedBack.modifiedAfterMs == 5ull
+            && scopedBack.modifiedBeforeMs.value_or(1ull) == 9ull,
+            L"saved.snapshot_round_trip_restores_every_field");
+
+        omni::ipc::SearchFilters zeroRoot;
+        zeroRoot.rootId = 0ull;
+        Check(EncodeSavedFilters(zeroRoot).empty(), L"saved.root_zero_is_not_persisted");
+        omni::ipc::SearchFilters zeroBefore;
+        zeroBefore.modifiedBeforeMs = 0ull;
+        CheckEq(EncodeSavedFilters(zeroBefore), L"{\"before\":0}", L"saved.before_zero_is_a_value");
+        omni::ipc::SearchFilters zeroBack;
+        Check(DecodeSavedFilters(L"{\"before\":0}", zeroBack)
+            && zeroBack.modifiedBeforeMs.has_value() && zeroBack.modifiedBeforeMs.value() == 0ull,
+            L"saved.before_zero_round_trips");
+        omni::ipc::SearchFilters afterBack;
+        Check(DecodeSavedFilters(L"{\"after\":5}", afterBack)
+            && afterBack.modifiedAfterMs == 5ull && !afterBack.modifiedBeforeMs.has_value(),
+            L"saved.after_is_not_a_before");
+        omni::ipc::SearchFilters dupKindBack;
+        Check(DecodeSavedFilters(L"{\"kind\":[\"a\",\"a\"]}", dupKindBack)
+            && dupKindBack.kinds.size() == 2u,
+            L"saved.repeated_kind_values_are_data_not_keys");
+
+        omni::ipc::SearchFilters junkKinded;
+        junkKinded.kinds.push_back(L"not a token");
+        junkKinded.kinds.push_back(std::wstring(33u, L'k'));
+        junkKinded.kinds.push_back(std::wstring(1u, L'\u62A5'));
+        junkKinded.kinds.push_back(L"");
+        Check(EncodeSavedFilters(junkKinded).empty(), L"saved.unsafe_kind_tokens_are_not_persisted");
+
+        omni::ipc::SearchFilters eightKinds;
+        for (std::uint32_t index = 0u; index < static_cast<std::uint32_t>(MaxSavedFilterKinds);
+            ++index) {
+            eightKinds.kinds.push_back(L"k" + std::to_wstring(index));
+        }
+        omni::ipc::SearchFilters eightBack;
+        const std::wstring eightText = EncodeSavedFilters(eightKinds);
+        Check(!eightText.empty() && DecodeSavedFilters(eightText, eightBack)
+            && eightBack.kinds.size() == MaxSavedFilterKinds,
+            L"saved.kind_count_at_cap_round_trips");
+        omni::ipc::SearchFilters nineKinds = eightKinds;
+        nineKinds.kinds.push_back(L"k8");
+        Check(EncodeSavedFilters(nineKinds).empty(), L"saved.kind_count_above_cap_is_not_written");
+
+        omni::ipc::SearchFilters wideKinds;
+        for (std::uint32_t index = 0u; index < static_cast<std::uint32_t>(MaxSavedFilterKinds);
+            ++index) {
+            wideKinds.kinds.push_back(std::wstring(32u, L'k'));
+        }
+        Check(EncodeSavedFilters(wideKinds).empty(), L"saved.over_long_snapshot_is_refused");
+
+        std::vector<std::wstring> broken;
+        broken.push_back(L"");
+        broken.push_back(L"{");
+        broken.push_back(L"{}");
+        broken.push_back(L"{\"kind\":[]}");
+        broken.push_back(L"{\"root\":0}");
+        broken.push_back(L"{\"after\":0}");
+        broken.push_back(L"{\"bogus\":1}");
+        broken.push_back(L"{\"root\":1,\"root\":2}");
+        broken.push_back(L"{\"after\":5,\"after\":6}");
+        broken.push_back(L"{\"before\":5,\"before\":6}");
+        broken.push_back(L"{\"kind\":[\"a\"],\"kind\":[\"b\"]}");
+        broken.push_back(L"{\"kind\":[\"\u62A5\"]}");
+        broken.push_back(L"{\"kind\":[\"\"]}");
+        broken.push_back(L"{\"kind\":[\"k\"3]}");
+        broken.push_back(L"{\"kind\":[\"k\"]");
+        broken.push_back(L"{\"kind\":[\"" + std::wstring(33u, L'k') + L"\"]}");
+        broken.push_back(L"{\"root\":}");
+        broken.push_back(L"{\"root\"}");
+        broken.push_back(L"{root:1}");
+        broken.push_back(L"{\"root\":1]}");
+        broken.push_back(L"{\"root\":1}}");
+        broken.push_back(L"{\"root\":1,");
+        broken.push_back(L"{\"root\":18446744073709551616}");
+        std::wstring nineInline{ L"{\"kind\":[" };
+        for (std::uint32_t index = 0u; index <= static_cast<std::uint32_t>(MaxSavedFilterKinds);
+            ++index) {
+            if (index != 0u) {
+                nineInline += L",";
+            }
+            nineInline += L"\"k" + std::to_wstring(index) + L"\"";
+        }
+        nineInline += L"]}";
+        broken.push_back(nineInline);
+        broken.push_back(L"{" + std::wstring(300u, L'a'));
+        bool allBrokenRefused = true;
+        for (std::wstring const& text : broken) {
+            if (!refusedText(text)) {
+                allBrokenRefused = false;
+                break;
+            }
+        }
+        Check(allBrokenRefused, L"saved.malformed_snapshots_refused_without_side_effects",
+            L"variants=" + std::to_wstring(broken.size()));
+
+        omni::ipc::SearchFilters replacing;
+        replacing.kinds.push_back(L"document");
+        replacing.rootId = 9ull;
+        replacing.modifiedAfterMs = 11ull;
+        replacing.modifiedBeforeMs = 12ull;
+        Check(DecodeSavedFilters(L"{\"kind\":[\"image\"]}", replacing),
+            L"saved.narrow_snapshot_decodes");
+        Check(replacing.kinds.size() == 1u && replacing.kinds[0] == L"image"
+            && !replacing.rootId.has_value() && replacing.modifiedAfterMs == 0ull
+            && !replacing.modifiedBeforeMs.has_value(),
+            L"saved.snapshot_replaces_the_scope_instead_of_merging");
+
+        // Whatever the writer accepts, the reader must hand back unchanged (repo rules 7).
+        bool propertyHolds = true;
+        std::uint32_t state = 12345u;
+        for (std::uint32_t iteration = 0u; iteration < 300u && propertyHolds; ++iteration) {
+            // Wrapping multiply is the generator, not a quantity (repo rules 4/Integer).
+            state = state * 1664525u + 1013904223u;
+            omni::ipc::SearchFilters source;
+            const std::uint32_t kindCount = state % 10u;
+            for (std::uint32_t index = 0u; index < kindCount; ++index) {
+                source.kinds.push_back(L"k" + std::to_wstring((state >> (index % 8u)) % 64u) + L"x");
+            }
+            if ((state & 0x80000000u) != 0u) {
+                source.rootId = 1ull + (state % 4096ull);
+            }
+            if ((state & 0x40000000u) != 0u) {
+                source.modifiedAfterMs = 1ull + (state % 1000000ull);
+            }
+            if ((state & 0x20000000u) != 0u) {
+                source.modifiedBeforeMs = state % 1000000ull;
+            }
+            const std::wstring text = EncodeSavedFilters(source);
+            if (text.empty()) {
+                const bool nothingToPersist = kindCount == 0u && !source.rootId.has_value()
+                    && source.modifiedAfterMs == 0ull && !source.modifiedBeforeMs.has_value();
+                if (!nothingToPersist
+                    && kindCount <= static_cast<std::uint32_t>(MaxSavedFilterKinds)) {
+                    propertyHolds = false;
+                }
+                continue;
+            }
+            omni::ipc::SearchFilters restored;
+            propertyHolds = DecodeSavedFilters(text, restored)
+                && restored.kinds == source.kinds && restored.rootId == source.rootId
+                && restored.modifiedAfterMs == source.modifiedAfterMs
+                && restored.modifiedBeforeMs == source.modifiedBeforeMs;
+        }
+        Check(propertyHolds, L"saved.snapshot_round_trips_on_random_scopes");
+
+        // --- the generated title --------------------------------------------------------
+        CheckEq(SavedSearchTitle(L"quarterly report"), L"quarterly report",
+            L"saved.title_short_definition_is_verbatim");
+        Check(SavedSearchTitle(L"").empty(), L"saved.title_empty_query_has_no_title");
+        Check(SavedSearchTitle(L"", L"{\"root\":7}").empty(),
+            L"saved.title_empty_query_stays_nameless_with_a_scope");
+        const std::wstring atBound(MaxFacetLabelChars, L'n');
+        CheckEq(SavedSearchTitle(atBound), atBound.c_str(), L"saved.title_at_label_bound_is_verbatim");
+        const std::wstring over = SavedSearchTitle(std::wstring(MaxFacetLabelChars + 1u, L'n'));
+        CheckCount(over.size(), MaxFacetLabelChars + 7u, L"saved.title_over_long_gets_a_checksum");
+        // ClampText spends one unit of the budget on its ellipsis, so the verbatim head is
+        // one character shorter than the cap.
+        Check(over.rfind(atBound.substr(0, MaxFacetLabelChars - 1u), 0) == 0u,
+            L"saved.title_over_long_keeps_the_prefix");
+        Check(over.find(L"\u2026") == MaxFacetLabelChars - 1u,
+            L"saved.title_over_long_marks_the_cut");
+        CheckEq(SavedSearchTitle(std::wstring(MaxFacetLabelChars + 1u, L'n')), over.c_str(),
+            L"saved.title_is_deterministic");
+        const std::wstring twinA(70u, L'a');
+        std::wstring twinB(69u, L'a');
+        twinB += L'b';
+        Check(SavedSearchTitle(twinA) != SavedSearchTitle(twinB),
+            L"saved.title_separates_definitions_with_a_common_prefix");
+        Check(SavedSearchTitle(L"abc", L"{\"root\":7}") != SavedSearchTitle(L"abc", L"{\"root\":8}"),
+            L"saved.title_is_scope_sensitive");
+        Check(SavedSearchTitle(L"abc", L"{\"root\":7}") != L"abc",
+            L"saved.title_scoped_definition_is_marked");
+        Check(SavedSearchTitle(L"abc", L"{\"root\":7}") == SavedSearchTitle(L"abc", L"{\"root\":7}"),
+            L"saved.title_same_definition_same_name");
+        const std::wstring cjkTitle = SavedSearchTitle(std::wstring(70u, L'\u62A5'));
+        CheckCount(cjkTitle.size(), MaxFacetLabelChars + 7u, L"saved.title_cjk_length_in_units");
+        // 64 CJK characters are 192 UTF-8 bytes; the checksum marker adds 8.  The daemon
+        // refuses a title over MAX_LABEL_LEN (256 bytes), so the bound is measured in bytes.
+        CheckCount(Utf8Length(cjkTitle).value_or(0u), 200u, L"saved.title_cjk_fits_the_label_bound");
+        std::wstring astral = L"a";
+        for (std::uint32_t index = 0u; index < 40u; ++index) {
+            astral += static_cast<wchar_t>(0xD83D);
+            astral += static_cast<wchar_t>(0xDE00);
+        }
+        const std::wstring pairTitle = SavedSearchTitle(astral);
+        Check(Utf8Length(pairTitle).has_value(), L"saved.title_never_splits_a_surrogate_pair");
+        CheckCount(pairTitle.size(), MaxFacetLabelChars + 7u,
+            L"saved.title_astral_definition_stays_encodable");
+
+        // --- the view token a definition carries ----------------------------------------
+        eq(ViewModeToken(ViewMode::List), L"list", L"saved.view_token_list");
+        eq(ViewModeToken(ViewMode::Details), L"details", L"saved.view_token_details");
+        eq(ViewModeToken(ViewMode::Gallery), L"gallery", L"saved.view_token_gallery");
+        eq(ViewModeToken(ViewMode::Timeline), L"timeline", L"saved.view_token_timeline");
+        Check(ViewModeFromToken(L"list") == ViewMode::List
+            && ViewModeFromToken(L"details") == ViewMode::Details
+            && ViewModeFromToken(L"gallery") == ViewMode::Gallery
+            && ViewModeFromToken(L"timeline") == ViewMode::Timeline,
+            L"saved.view_token_round_trips");
+        Check(ViewModeFromToken(L"") == ViewMode::List, L"saved.view_token_empty_degrades");
+        Check(ViewModeFromToken(L"bogus") == ViewMode::List, L"saved.view_token_unknown_degrades");
+        Check(ViewModeFromToken(L"LIST") == ViewMode::List, L"saved.view_token_is_case_sensitive");
+        CheckCount(ViewModeIndex(ViewMode::List), 0u, L"saved.view_index_list");
+        CheckCount(ViewModeIndex(ViewMode::Details), 1u, L"saved.view_index_details");
+        CheckCount(ViewModeIndex(ViewMode::Gallery), 2u, L"saved.view_index_gallery");
+        CheckCount(ViewModeIndex(ViewMode::Timeline), 3u, L"saved.view_index_timeline");
+        bool indexRoundTrip = true;
+        bool tokensFit = true;
+        ViewMode const modes[] = { ViewMode::List, ViewMode::Details, ViewMode::Gallery,
+            ViewMode::Timeline };
+        for (std::uint32_t index = 0u; index < 4u; ++index) {
+            if (ViewModeFromIndex(ViewModeIndex(modes[index])) != ViewModeFromIndex(index)) {
+                indexRoundTrip = false;
+            }
+            // The token is written into a field the daemon caps at 32 bytes.
+            const std::size_t bytes = Utf8Length(ViewModeToken(modes[index])).value_or(0u);
+            if (bytes == 0u || bytes > 32u) {
+                tokensFit = false;
+            }
+        }
+        Check(indexRoundTrip, L"saved.view_index_round_trips");
+        Check(tokensFit, L"saved.view_tokens_fit_the_wire_bound");
+        // --- giving a definition back ---------------------------------------------------
+        //
+        // DeleteSmartCollection is the one destructive write the REFINE column can make,
+        // so its frame is pinned byte for byte against the Rust contract: postcard variant
+        // 23 first, then the row id as a zigzag varint, and nothing else
+        // (crates/ps-ipc/src/messages.rs:124,1883; server.rs:311 refuses a frame whose
+        // message type disagrees with that variant).  None of this reaches a pipe, which is
+        // what lets it run with no daemon and no window (repo rules 6.6, 11).
+        auto const encode = [](std::int64_t id)
+        {
+            return omni::ipc::wire::EncodeDeleteSmartCollection(id);
+        };
+        auto const bytesOf = [](std::initializer_list<std::uint8_t> values)
+        {
+            return std::vector<std::uint8_t>{ values };
+        };
+        Check(encode(1) == bytesOf({ 23u, 0x02u }), L"saved.delete_id_one_is_variant_then_zigzag_two");
+        Check(encode(2) == bytesOf({ 23u, 0x04u }), L"saved.delete_id_two_doubles_on_the_wire");
+        Check(encode(63) == bytesOf({ 23u, 0x7Eu }), L"saved.delete_id_63_is_the_last_one_byte_zigzag");
+        Check(encode(64) == bytesOf({ 23u, 0x80u, 0x01u }),
+            L"saved.delete_id_64_crosses_the_varint_boundary");
+        Check(encode(-1) == bytesOf({ 23u, 0x01u }), L"saved.delete_negative_id_uses_the_odd_zigzag");
+        Check(encode(0) == bytesOf({ 23u, 0x00u }),
+            L"saved.delete_encoder_frames_rather_than_policing_the_id");
+        CheckCount(encode(1).size(), 2u, L"saved.delete_small_id_frame_has_no_padding");
+
+        // The whole id domain rather than a sample: a variant byte that drifted would be
+        // refused by the daemon instead of deleting the wrong row, so "first byte is 23 and
+        // the reader lands exactly on the end" has to hold for 1 and for i64::MAX alike.
+        bool variantFirst = true;
+        bool roundTrip = true;
+        std::size_t framed = 0;
+        for (std::int64_t id : { 1LL, 2LL, 63LL, 64LL, 4096LL, 1LL << 31, 1LL << 32,
+                std::numeric_limits<std::int64_t>::min(),
+                std::numeric_limits<std::int64_t>::max() }) {
+            std::vector<std::uint8_t> frame = encode(id);
+            ++framed;
+            if (frame.empty() || frame.front() != 23u) {
+                variantFirst = false;
+                continue;
+            }
+            ByteReader frameReader{ frame };
+            if (frameReader.Varint() != 23u || frameReader.SignedVarint() != id
+                || frameReader.Offset() != frame.size()) {
+                roundTrip = false;
+            }
+        }
+        CheckCount(framed, 9u, L"saved.delete_every_probe_id_was_framed");
+        Check(variantFirst, L"saved.delete_variant_leads_the_frame_over_the_id_domain");
+        Check(roundTrip, L"saved.delete_frame_round_trips_over_the_id_domain");
+
+        // Corruption has to be refused, never read as a smaller id.
+        std::vector<std::uint8_t> const idlessFrame{ 23u };
+        Check(Throws([&idlessFrame]() {
+            ByteReader reader{ idlessFrame };
+            reader.Varint();
+            reader.SignedVarint();
+        }), L"saved.delete_frame_without_the_id_throws");
+        std::vector<std::uint8_t> const emptyFrame;
+        Check(Throws([&emptyFrame]() {
+            ByteReader reader{ emptyFrame };
+            reader.Varint();
+        }), L"saved.delete_empty_frame_throws");
+        std::vector<std::uint8_t> const runaway(10u, 0x80u);
+        Check(Throws([&runaway]() {
+            ByteReader reader{ runaway };
+            reader.Varint();
+        }), L"saved.delete_runaway_varint_throws");
+
+        // The encoder is why the round trip above may insist on an exact offset: append one
+        // junk byte and the reader stops short of the end, which is how a decoder calls a
+        // peer malformed instead of guessing.
+        std::vector<std::uint8_t> padded{ encode(2) };
+        padded.push_back(0x2Au);
+        ByteReader paddedReader{ padded };
+        paddedReader.Varint();
+        paddedReader.SignedVarint();
+        Check(paddedReader.Offset() + 1u == padded.size(),
+            L"saved.delete_trailing_byte_survives_as_an_unconsumed_tail");
+
+        // Which row a title names.  The column keys on the title, the daemon keys on the id,
+        // and this helper is the only bridge between the two -- so the invariant that matters
+        // is the boring one: every "no" also leaves id at zero, because a caller that forgot
+        // to read the answer would otherwise delete a row it never saw.
+        auto const savedRow = [](std::int64_t rowId, std::wstring const& title)
+        {
+            omni::ipc::SavedSearch entry;
+            entry.id = rowId;
+            entry.title = title;
+            entry.query = L"report notes";
+            return entry;
+        };
+        auto const resolve = [](std::vector<omni::ipc::SavedSearch> const& savedList,
+            std::wstring const& title, std::int64_t seed, std::int64_t& out)
+        {
+            out = seed;
+            return SavedSearchDeleteTarget(savedList, title, out);
+        };
+        std::vector<omni::ipc::SavedSearch> const twoRows{
+            savedRow(7, L"quarterly report"), savedRow(9, L"notes report") };
+        std::vector<omni::ipc::SavedSearch> const noRows;
+        std::int64_t id = 0;
+        Check(!resolve(noRows, L"quarterly report", 99, id) && id == 0,
+            L"saved.delete_target_empty_list_is_absent_and_zeroed");
+        Check(!resolve(twoRows, L"", 99, id) && id == 0,
+            L"saved.delete_target_empty_title_is_absent_and_zeroed");
+        Check(!resolve(twoRows, L"gone report", 99, id) && id == 0,
+            L"saved.delete_target_unknown_title_is_absent_and_zeroed");
+        Check(resolve(twoRows, L"quarterly report", 0, id) && id == 7,
+            L"saved.delete_target_resolves_the_named_row");
+        Check(resolve(twoRows, L"notes report", 0, id) && id == 9,
+            L"saved.delete_target_resolves_the_second_row");
+        std::vector<omni::ipc::SavedSearch> const zeroIdRows{ savedRow(0, L"stale row") };
+        Check(!resolve(zeroIdRows, L"stale row", 99, id) && id == 0,
+            L"saved.delete_target_row_without_an_id_is_absent");
+        std::vector<omni::ipc::SavedSearch> const negativeIdRows{ savedRow(-4, L"negative row") };
+        Check(!resolve(negativeIdRows, L"negative row", 99, id) && id == 0,
+            L"saved.delete_target_row_with_a_negative_id_is_absent");
+        std::vector<omni::ipc::SavedSearch> const duplicateRows{
+            savedRow(5, L"same name"), savedRow(9, L"same name") };
+        Check(resolve(duplicateRows, L"same name", 0, id) && id == 5,
+            L"saved.delete_target_duplicate_title_takes_the_first_row");
+        std::vector<omni::ipc::SavedSearch> fullList;
+        for (std::size_t index = 0; index < 64u; ++index) {
+            fullList.push_back(savedRow(static_cast<std::int64_t>(index) + 1,
+                L"saved " + std::to_wstring(index)));
+        }
+        Check(resolve(fullList, L"saved 63", 0, id) && id == 64,
+            L"saved.delete_target_finds_the_last_row_of_a_full_list");
+        Check(!resolve(fullList, L"saved 64", 99, id) && id == 0,
+            L"saved.delete_target_one_past_the_full_list_is_absent");
+        std::vector<omni::ipc::SavedSearch> const extremeRows{
+            savedRow(std::numeric_limits<std::int64_t>::max(), L"largest id") };
+        Check(resolve(extremeRows, L"largest id", 0, id)
+            && id == std::numeric_limits<std::int64_t>::max(),
+            L"saved.delete_target_carries_the_largest_legal_id");
+        // A space-separated definition is matched verbatim.  The column shows the title as
+        // the daemon stored it, so neither a padded copy of it nor one of its terms alone
+        // may address a delete -- that is the difference between removing the two-word
+        // search the person made and removing something they never asked about.
+        std::vector<omni::ipc::SavedSearch> const cjkRows{ savedRow(11, L"\u5B63\u5EA6 \u62A5\u544A") };
+        Check(resolve(cjkRows, L"\u5B63\u5EA6 \u62A5\u544A", 0, id) && id == 11,
+            L"saved.delete_target_space_separated_title_is_matched_verbatim");
+        Check(!resolve(cjkRows, L" \u5B63\u5EA6 \u62A5\u544A ", 99, id) && id == 0,
+            L"saved.delete_target_title_match_does_not_trim");
+        Check(!resolve(cjkRows, L"\u5B63\u5EA6", 99, id) && id == 0,
+            L"saved.delete_target_one_term_is_not_the_two_term_definition");
+
+        // The client refuses what the daemon would refuse, before anything is written.  A
+        // positive id is deliberately never sent from here: without a daemon it would fail
+        // for the wrong reason, and with one it would delete a definition the person owns.
+        omni::ipc::SearchClient client;
+        std::wstring failure;
+        Check(!client.DeleteSmartCollection(0, failure)
+            && failure == L"saved search id is invalid",
+            L"saved.delete_client_refuses_zero_before_touching_the_pipe");
+        failure.clear();
+        Check(!client.DeleteSmartCollection(-1, failure)
+            && failure == L"saved search id is invalid",
+            L"saved.delete_client_refuses_a_negative_id_before_touching_the_pipe");
+    }
+
+    void RunPersonalPlane()
+    {
+        // The Inspector write surface: favourite (doc 25.1) and note (doc 25.3).  Nothing here
+        // sends a writable payload down a pipe -- a live daemon owns real user data, so every
+        // client case below is a refusal that happens before the pipe is opened, and the wire
+        // itself is checked by framing a request here and reading it back here.
+        auto const frame = [](std::vector<std::uint8_t> const& bytes, std::size_t index)
+        {
+            return index < bytes.size() ? static_cast<std::size_t>(bytes[index]) : 0u;
+        };
+        const std::wstring path = L"C:\\notes\\report.md";
+        const std::vector<std::uint8_t> pinned
+            = omni::ipc::wire::EncodePutFileFavorite(path, true);
+        const std::vector<std::uint8_t> unpinned
+            = omni::ipc::wire::EncodePutFileFavorite(path, false);
+        const std::vector<std::uint8_t> stored
+            = omni::ipc::wire::EncodePutFileNote(path, L"report", L"read me first");
+        const std::vector<std::uint8_t> dropped
+            = omni::ipc::wire::EncodeDeleteFileNote(path);
+
+        // --- the favourite frame --------------------------------------------------------
+        CheckCount(frame(pinned, 0u), 11u, L"personal.favorite_variant_is_the_request_tag");
+        {
+            ByteReader reader{ pinned };
+            Check(reader.Varint() == 11u, L"personal.favorite_reader_follows_the_variant");
+            Check(reader.String() == path, L"personal.favorite_path_round_trips");
+            Check(reader.Varint() == 1u, L"personal.favorite_true_is_one_byte_one");
+            Check(reader.Offset() == pinned.size(), L"personal.favorite_frame_has_no_tail");
+        }
+        {
+            ByteReader reader{ unpinned };
+            reader.Varint();
+            reader.String();
+            Check(reader.Varint() == 0u, L"personal.favorite_false_is_one_byte_zero");
+        }
+        // postcard writes a bool as one byte, so the two frames may differ in exactly one place.
+        Check(pinned.size() == unpinned.size() && !pinned.empty()
+            && pinned.back() != unpinned.back()
+            && std::equal(pinned.begin(), pinned.end() - 1, unpinned.begin()),
+            L"personal.favorite_frames_differ_only_in_the_flag_byte");
+        Check(frame(pinned, 0u) == 11u && frame(stored, 0u) == 8u
+            && frame(dropped, 0u) == 10u,
+            L"personal.three_writes_use_three_distinct_request_tags");
+
+        // --- the note frame -------------------------------------------------------------
+        CheckCount(frame(stored, 0u), 8u, L"personal.note_variant_is_the_request_tag");
+        {
+            ByteReader reader{ stored };
+            Check(reader.Varint() == 8u, L"personal.note_reader_follows_the_variant");
+            Check(reader.String() == path, L"personal.note_path_round_trips");
+            Check(reader.String() == L"report", L"personal.note_title_round_trips");
+            Check(reader.String() == L"read me first", L"personal.note_body_round_trips");
+            Check(reader.Offset() == stored.size(), L"personal.note_frame_has_no_tail");
+        }
+        {
+            // The GUI has no description field, so the create_collection golden frames an
+            // empty one and cannot pin where that field sits.  Encoding a non-empty pair
+            // here keeps Request::CreateCollection's field order -- variant, title,
+            // description -- under test on this side of the wire.
+            const std::vector<std::uint8_t> collection =
+                omni::ipc::wire::EncodeCreateCollection(L"\u6536\u85CF", L"kept for the audit");
+            ByteReader collectionReader{ collection };
+            Check(collectionReader.Varint() == omni::ipc::wire::RequestCreateCollection,
+                L"personal.collection_frame_variant_is_pinned");
+            Check(collectionReader.String() == L"\u6536\u85CF",
+                L"personal.collection_title_round_trips");
+            Check(collectionReader.String() == L"kept for the audit",
+                L"personal.collection_description_round_trips");
+            Check(collectionReader.Offset() == collection.size(),
+                L"personal.collection_frame_has_no_tail");
+        }
+        {
+            // CJK and astral text are the ordinary case for this user, and the daemon decodes
+            // UTF-8: a surrogate pair split by the encoder would corrupt a note body silently.
+            const std::wstring widePath = L"D:\\\u6587\u4EF6\\\u62A5\u544A.txt";
+            const std::vector<std::uint8_t> wide = omni::ipc::wire::EncodePutFileNote(
+                widePath, L"\u5B63\u5EA6\u8BFB\u4E66", L"\u4E00\u672C\u4E66 \U0001F4DA");
+            ByteReader reader{ wide };
+            reader.Varint();
+            Check(reader.String() == widePath, L"personal.note_cjk_path_round_trips");
+            Check(reader.String() == L"\u5B63\u5EA6\u8BFB\u4E66",
+                L"personal.note_cjk_title_round_trips");
+            Check(reader.String() == L"\u4E00\u672C\u4E66 \U0001F4DA",
+                L"personal.note_astral_body_round_trips");
+            Check(reader.Offset() == wide.size(), L"personal.note_wide_frame_has_no_tail");
+        }
+        {
+            // An empty body is what "note with a title and no text yet" looks like on the wire.
+            const std::vector<std::uint8_t> emptyBody
+                = omni::ipc::wire::EncodePutFileNote(path, L"report", std::wstring{});
+            ByteReader reader{ emptyBody };
+            reader.Varint();
+            reader.String();
+            reader.String();
+            Check(reader.String().empty() && reader.Offset() == emptyBody.size(),
+                L"personal.note_empty_body_is_a_legal_frame");
+        }
+        std::vector<std::uint8_t> clipped{ stored };
+        clipped.pop_back();
+        Check(Throws([&clipped]() {
+            ByteReader reader{ clipped };
+            reader.Varint();
+            reader.String();
+            reader.String();
+            reader.String();
+        }), L"personal.note_truncated_frame_throws_instead_of_guessing");
+        std::vector<std::uint8_t> padded{ stored };
+        padded.push_back(0x2Au);
+        {
+            ByteReader reader{ padded };
+            reader.Varint();
+            reader.String();
+            reader.String();
+            reader.String();
+            Check(reader.Offset() + 1u == padded.size(),
+                L"personal.note_trailing_byte_stays_an_unconsumed_tail");
+        }
+
+        // --- the delete frame -----------------------------------------------------------
+        CheckCount(frame(dropped, 0u), 10u, L"personal.delete_variant_is_the_request_tag");
+        {
+            ByteReader reader{ dropped };
+            reader.Varint();
+            Check(reader.String() == path, L"personal.delete_path_round_trips");
+            Check(reader.Offset() == dropped.size(), L"personal.delete_frame_has_no_tail");
+        }
+
+        // --- the title a note save has to send ------------------------------------------
+        CheckEq(NoteTitleFor(L"stored title", L"name.txt", path), L"stored title",
+            L"personal.title_an_existing_note_keeps_its_title");
+        CheckEq(NoteTitleFor(std::wstring{}, L"name.txt", path), L"name.txt",
+            L"personal.title_a_first_note_is_titled_by_the_result");
+        CheckEq(NoteTitleFor(std::wstring{}, std::wstring{}, L"D:\\dir\\leaf.md"), L"leaf.md",
+            L"personal.title_falls_back_to_the_path_leaf");
+        CheckEq(NoteTitleFor(std::wstring{}, std::wstring{}, L"D:\\dir\\leaf.md\\"), L"leaf.md",
+            L"personal.title_trailing_separators_are_trimmed");
+        CheckEq(NoteTitleFor(std::wstring{}, std::wstring{}, L"D:/dir/leaf.md"), L"leaf.md",
+            L"personal.title_forward_slashes_are_leaves_too");
+        Check(NoteTitleFor(std::wstring{}, std::wstring{}, L"\\\\\\").empty(),
+            L"personal.title_a_separator_only_path_has_no_title");
+        Check(NoteTitleFor(std::wstring{}, std::wstring{}, std::wstring{}).empty(),
+            L"personal.title_nothing_to_name_yields_no_title");
+
+        // --- the editor bound -----------------------------------------------------------
+        Check(NoteFitsEditor(std::wstring(MaxNoteEditorChars - 1u, L'a')),
+            L"personal.editor_one_below_the_bound_fits");
+        Check(NoteFitsEditor(std::wstring(MaxNoteEditorChars, L'a')),
+            L"personal.editor_at_the_bound_fits");
+        Check(!NoteFitsEditor(std::wstring(MaxNoteEditorChars + 1u, L'a')),
+            L"personal.editor_one_above_the_bound_does_not_fit");
+        Check(NoteFitsEditor(std::wstring{}), L"personal.editor_an_empty_note_fits");
+
+        // --- an empty draft is not a delete ---------------------------------------------
+        Check(NoteDraftIsBlank(std::wstring{}), L"personal.blank_an_empty_draft_is_blank");
+        Check(NoteDraftIsBlank(L" \t\r\n  "), L"personal.blank_a_whitespace_draft_is_blank");
+        Check(!NoteDraftIsBlank(L"a"), L"personal.blank_one_letter_is_not_blank");
+        // U+3000 is content, not filler: treating it as blank would delete data the person typed.
+        Check(!NoteDraftIsBlank(L"\u3000"),
+            L"personal.blank_an_ideographic_space_is_content_not_blank");
+        Check(!NoteDraftIsBlank(std::wstring(1u, L'\u62A5')),
+            L"personal.blank_one_cjk_character_is_not_blank");
+
+        // --- the button says which way it goes ------------------------------------------
+        Check(FavoriteActionLabel(true) != FavoriteActionLabel(false),
+            L"personal.label_fixing_and_unfixing_read_differently");
+        Check(FavoriteActionLabel(true)[0] != L'\0' && FavoriteActionLabel(false)[0] != L'\0',
+            L"personal.label_is_never_blank");
+
+        // --- what the client refuses before the pipe ------------------------------------
+        // A valid path with a valid payload is deliberately never sent from here: without a
+        // daemon it would fail for the wrong reason, and with one it would write into a note the
+        // person owns.  The at-limit positive halves of these bounds are exercised against a
+        // daemon, not by this probe.
+        omni::ipc::SearchClient client;
+        std::wstring failure;
+        const std::wstring longPath(32768u, L'a');
+        const std::wstring fatBody(256u * 1024u + 1u, L'x');
+        Check(!client.PutFileFavorite(std::wstring{}, true, failure)
+            && failure == L"file path is empty",
+            L"personal.favorite_client_refuses_an_empty_path");
+        failure.clear();
+        Check(!client.PutFileFavorite(longPath, false, failure)
+            && failure == L"file path is too long",
+            L"personal.favorite_client_refuses_an_over_long_path");
+        failure.clear();
+        Check(!client.PutFileNote(std::wstring{}, L"t", L"b", failure)
+            && failure == L"file path is empty",
+            L"personal.note_client_refuses_an_empty_path");
+        failure.clear();
+        Check(!client.PutFileNote(path, std::wstring{}, L"b", failure)
+            && failure == L"note title is invalid",
+            L"personal.note_client_refuses_an_empty_title");
+        failure.clear();
+        Check(!client.PutFileNote(path, std::wstring(32768u, L't'), L"b", failure)
+            && failure == L"note title is invalid",
+            L"personal.note_client_refuses_an_over_long_title");
+        failure.clear();
+        Check(!client.PutFileNote(path, L"t", fatBody, failure)
+            && failure == L"note body is too large",
+            L"personal.note_client_refuses_an_over_long_body");
+        failure.clear();
+        Check(!client.PutFileNote(longPath, L"t", L"b", failure)
+            && failure == L"file path is too long",
+            L"personal.note_client_refuses_an_over_long_path");
+        failure.clear();
+        Check(!client.DeleteFileNote(std::wstring{}, failure)
+            && failure == L"file path is empty",
+            L"personal.delete_client_refuses_an_empty_path");
+        failure.clear();
+        Check(!client.DeleteFileNote(longPath, failure)
+            && failure == L"file path is too long",
+            L"personal.delete_client_refuses_an_over_long_path");
+    }
+
+    omni::ipc::CollectionInfo MakeCollection(std::int64_t id, wchar_t const* title,
+        std::int64_t members)
+    {
+        omni::ipc::CollectionInfo info;
+        info.id = id;
+        info.title = title == nullptr ? std::wstring{} : std::wstring{ title };
+        info.memberCount = members;
+        return info;
+    }
+
+    ActionSubject MakeActionSubject()
+    {
+        ActionSubject subject;
+        subject.kind = L"document";
+        subject.name = L"报告.docx";
+        subject.path = L"C:\\notes\\报告.docx";
+        subject.canOpen = true;
+        subject.canOpenWith = true;
+        subject.canProperties = true;
+        subject.canReveal = true;
+        subject.canSystemMenu = true;
+        return subject;
+    }
+
+    std::size_t CountAction(std::vector<ActionRow> const& rows, PanelAction action)
+    {
+        std::size_t found = 0;
+        for (ActionRow const& row : rows) {
+            if (row.action == action) {
+                ++found;
+            }
+        }
+        return found;
+    }
+
+    const ActionRow* FindActionRow(std::vector<ActionRow> const& rows, PanelAction action)
+    {
+        for (ActionRow const& row : rows) {
+            if (row.action == action) {
+                return &row;
+            }
+        }
+        return nullptr;
+    }
+
+    std::size_t CountChoiceId(std::vector<CollectionChoice> const& choices, std::int64_t id)
+    {
+        std::size_t found = 0;
+        for (CollectionChoice const& choice : choices) {
+            if (choice.id == id) {
+                ++found;
+            }
+        }
+        return found;
+    }
+
+    // Doc 76 draws four bands separated by a rule, so the list has to come back monotonic in band
+    // order, otherwise the view draws the same separator twice inside one panel.
+    bool BandsAreOrdered(std::vector<ActionRow> const& rows)
+    {
+        std::uint8_t previous = 0;
+        bool first = true;
+        for (ActionRow const& row : rows) {
+            const std::uint8_t current = static_cast<std::uint8_t>(row.group);
+            if (!first && current < previous) {
+                return false;
+            }
+            previous = current;
+            first = false;
+        }
+        return true;
+    }
+
+    void RunActionPanel()
+    {
+        // Doc 65 / 76: one panel for every object action, derived from the object plus the
+        // capabilities the platform reports, bounded, and narrowed by space-separated words the
+        // same way the query box is.
+        ActionSubject const full = MakeActionSubject();
+        std::vector<ActionRow> const rows = BuildActionRows(full);
+        CheckCount(rows.size(), 13u, L"actions.a_rich_file_offers_every_available_row");
+        Check(BandsAreOrdered(rows), L"actions.rows_come_back_in_band_order");
+        Check(FindActionRow(rows, PanelAction::Open) != nullptr
+            && FindActionRow(rows, PanelAction::Open)->group == ActionGroup::Open,
+            L"actions.the_open_band_comes_first");
+        Check(FindActionRow(rows, PanelAction::SystemMenu) != nullptr
+            && FindActionRow(rows, PanelAction::SystemMenu)->group == ActionGroup::System,
+            L"actions.the_system_band_comes_last");
+        Check(FindActionRow(rows, PanelAction::PlayFromHit) == nullptr,
+            L"actions.a_document_gets_no_play_from_hit_row");
+        Check(CountAction(rows, PanelAction::ShowDuplicates) == 0u,
+            L"actions.zero_duplicates_gets_no_duplicate_row");
+        Check(FindActionRow(rows, PanelAction::SearchSameDate) == nullptr,
+            L"actions.a_hit_without_a_date_gets_no_same_date_row");
+        Check(FindActionRow(rows, PanelAction::CopyMatch) == nullptr,
+            L"actions.copy_match_needs_match_evidence");
+
+        ActionSubject const emptySubject;
+        Check(BuildActionRows(emptySubject).empty(),
+            L"actions.a_subject_without_a_path_or_capability_has_no_rows");
+
+        // A capability the platform did not confirm removes the row instead of faking it (76).
+        ActionSubject noOpen = MakeActionSubject();
+        noOpen.canOpen = false;
+        std::vector<ActionRow> const withoutOpen = BuildActionRows(noOpen);
+        Check(FindActionRow(withoutOpen, PanelAction::Open) == nullptr,
+            L"actions.a_missing_open_capability_hides_the_open_row");
+        Check(FindActionRow(withoutOpen, PanelAction::QuickLook) != nullptr,
+            L"actions.quick_look_does_not_need_the_open_capability");
+        noOpen.kind = L"video";
+        noOpen.timestampSeconds = static_cast<std::uint32_t>(45u);
+        std::vector<ActionRow> const unopenedMedia = BuildActionRows(noOpen);
+        Check(FindActionRow(unopenedMedia, PanelAction::PlayFromHit) == nullptr,
+            L"actions.play_from_hit_needs_the_open_capability");
+
+        ActionSubject noOpenWith = MakeActionSubject();
+        noOpenWith.canOpenWith = false;
+        std::vector<ActionRow> const openWithRows = BuildActionRows(noOpenWith);
+        Check(FindActionRow(openWithRows, PanelAction::OpenWith) == nullptr,
+            L"actions.a_missing_open_with_capability_hides_that_row");
+        ActionSubject noProperties = MakeActionSubject();
+        noProperties.canProperties = false;
+        std::vector<ActionRow> const propertiesRows = BuildActionRows(noProperties);
+        Check(FindActionRow(propertiesRows, PanelAction::Properties) == nullptr,
+            L"actions.a_missing_properties_capability_hides_that_row");
+        ActionSubject noReveal = MakeActionSubject();
+        noReveal.canReveal = false;
+        std::vector<ActionRow> const revealRows = BuildActionRows(noReveal);
+        Check(FindActionRow(revealRows, PanelAction::Reveal) == nullptr,
+            L"actions.a_missing_reveal_capability_hides_that_row");
+        ActionSubject noMenu = MakeActionSubject();
+        noMenu.canSystemMenu = false;
+        std::vector<ActionRow> const menuRows = BuildActionRows(noMenu);
+        Check(FindActionRow(menuRows, PanelAction::SystemMenu) == nullptr,
+            L"actions.a_missing_shell_menu_capability_hides_that_row");
+
+        // Doc 35 / 66: an offline source keeps locating, copying and the personal plane, and loses
+        // every action that would have to read the file.
+        ActionSubject offline = MakeActionSubject();
+        offline.offline = true;
+        offline.kind = L"video";
+        offline.timestampSeconds = static_cast<std::uint32_t>(45u);
+        std::vector<ActionRow> const offscreen = BuildActionRows(offline);
+        CheckCount(offscreen.size(), 9u, L"actions.an_offline_source_keeps_the_safe_rows");
+        Check(FindActionRow(offscreen, PanelAction::Open) == nullptr,
+            L"actions.an_offline_source_hides_the_open_row");
+        Check(FindActionRow(offscreen, PanelAction::QuickLook) == nullptr,
+            L"actions.an_offline_source_hides_quick_look");
+        Check(FindActionRow(offscreen, PanelAction::PlayFromHit) == nullptr,
+            L"actions.an_offline_source_cannot_play_from_the_hit");
+        Check(FindActionRow(offscreen, PanelAction::OpenWith) == nullptr,
+            L"actions.an_offline_source_hides_open_with");
+        Check(FindActionRow(offscreen, PanelAction::Properties) == nullptr,
+            L"actions.an_offline_source_hides_properties");
+        Check(FindActionRow(offscreen, PanelAction::Reveal) != nullptr,
+            L"actions.an_offline_source_still_reveals_the_file");
+        Check(FindActionRow(offscreen, PanelAction::SystemMenu) != nullptr,
+            L"actions.an_offline_source_still_offers_the_shell_menu");
+        Check(FindActionRow(offscreen, PanelAction::Favorite) != nullptr,
+            L"actions.an_offline_source_still_edits_the_personal_plane");
+        Check(CountAction(offscreen, PanelAction::CopyPath) == 1u
+            && CountAction(offscreen, PanelAction::CopyName) == 1u,
+            L"actions.an_offline_source_still_copies_path_and_name");
+        Check(ActionOfflineHint()[0] != L'\0',
+            L"actions.the_offline_hint_explains_the_missing_rows");
+        // 40.3: a media hit with a matched position offers to resume there, and the row says when.
+        ActionSubject media = MakeActionSubject();
+        media.kind = L"video";
+        media.timestampSeconds = static_cast<std::uint32_t>(125u);
+        std::vector<ActionRow> const mediaRows = BuildActionRows(media);
+        const ActionRow* play = FindActionRow(mediaRows, PanelAction::PlayFromHit);
+        Check(play != nullptr, L"actions.a_video_hit_with_a_time_can_start_at_the_hit");
+        Check(play != nullptr && play->detail == FormatSeconds(static_cast<std::uint32_t>(125u)),
+            L"actions.the_play_row_shows_the_matched_time");
+        media.kind = L"audio";
+        std::vector<ActionRow> const audioRows = BuildActionRows(media);
+        Check(FindActionRow(audioRows, PanelAction::PlayFromHit) != nullptr,
+            L"actions.an_audio_hit_can_start_at_the_hit");
+        media.timestampSeconds.reset();
+        std::vector<ActionRow> const timelessRows = BuildActionRows(media);
+        Check(FindActionRow(timelessRows, PanelAction::PlayFromHit) == nullptr,
+            L"actions.a_media_hit_without_a_time_cannot_start_at_the_hit");
+
+        // Doc 17 / 62: the folder row is a scoped search, so the target is the payload.
+        const ActionRow* folder = FindActionRow(rows, PanelAction::SearchFolder);
+        CheckEq(folder == nullptr ? std::wstring{} : folder->label, L"搜索这个文件夹",
+            L"actions.a_file_offers_to_search_the_folder_holding_it");
+        CheckEq(folder == nullptr ? std::wstring{} : folder->argument, L"C:\\notes",
+            L"actions.a_file_row_scopes_the_search_to_its_parent");
+        ActionSubject directory = MakeActionSubject();
+        directory.directory = true;
+        std::vector<ActionRow> const insideRows = BuildActionRows(directory);
+        const ActionRow* within = FindActionRow(insideRows, PanelAction::SearchFolder);
+        CheckEq(within == nullptr ? std::wstring{} : within->label, L"在这个文件夹内搜索",
+            L"actions.a_directory_offers_to_search_inside_itself");
+        CheckEq(within == nullptr ? std::wstring{} : within->argument, directory.path.c_str(),
+            L"actions.a_directory_row_scopes_the_search_to_itself");
+        ActionSubject nameless = MakeActionSubject();
+        nameless.path = L"报告.docx";
+        std::vector<ActionRow> const bareRows = BuildActionRows(nameless);
+        Check(FindActionRow(bareRows, PanelAction::SearchFolder) == nullptr,
+            L"actions.a_name_without_a_folder_gets_no_folder_row");
+
+        ActionSubject noName = MakeActionSubject();
+        noName.name.clear();
+        std::vector<ActionRow> const headless = BuildActionRows(noName);
+        Check(FindActionRow(headless, PanelAction::CopyName) == nullptr
+            && CountAction(headless, PanelAction::CopyPath) == 1u,
+            L"actions.an_empty_name_loses_only_the_copy_name_row");
+        ActionSubject evidence = MakeActionSubject();
+        evidence.hasMatchEvidence = true;
+        evidence.hasDate = true;
+        std::vector<ActionRow> const evidenced = BuildActionRows(evidence);
+        Check(FindActionRow(evidenced, PanelAction::CopyMatch) != nullptr,
+            L"actions.match_evidence_adds_the_copy_snippet_row");
+        Check(FindActionRow(evidenced, PanelAction::SearchSameDate) != nullptr,
+            L"actions.an_indexed_date_adds_the_same_date_row");
+        ActionSubject duplicates = MakeActionSubject();
+        duplicates.duplicates = 3;
+        std::vector<ActionRow> const dupeRows = BuildActionRows(duplicates);
+        const ActionRow* dupe = FindActionRow(dupeRows, PanelAction::ShowDuplicates);
+        CheckEq(dupe == nullptr ? std::wstring{} : dupe->label, L"查看重复项 (3)",
+            L"actions.the_duplicate_row_shows_the_count");
+
+        Check(FindActionRow(rows, PanelAction::Favorite) != nullptr
+            && FindActionRow(rows, PanelAction::Favorite)->label == FavoriteActionLabel(false),
+            L"actions.an_unpinned_file_offers_to_pin");
+        ActionSubject pinned = MakeActionSubject();
+        pinned.favorite = true;
+        std::vector<ActionRow> const pinnedRows = BuildActionRows(pinned);
+        Check(FindActionRow(pinnedRows, PanelAction::Favorite) != nullptr
+            && FindActionRow(pinnedRows, PanelAction::Favorite)->label
+                == FavoriteActionLabel(true),
+            L"actions.a_pinned_file_offers_to_unpin");
+
+        // 25 / 68: one row per existing tag, and the cap is what bounds a heavily tagged file.
+        ActionSubject tagged = MakeActionSubject();
+        tagged.tags = { L"alpha", L"beta", L"gamma" };
+        std::vector<ActionRow> const taggedRows = BuildActionRows(tagged);
+        CheckCount(CountAction(taggedRows, PanelAction::RemoveTag), 3u,
+            L"actions.each_existing_tag_gets_a_removal_row");
+        const ActionRow* untag = FindActionRow(taggedRows, PanelAction::RemoveTag);
+        CheckEq(untag == nullptr ? std::wstring{} : untag->label, L"取消标签「alpha」",
+            L"actions.the_removal_row_names_the_tag");
+        CheckEq(untag == nullptr ? std::wstring{} : untag->argument, L"alpha",
+            L"actions.the_removal_row_carries_the_tag_as_payload");
+        ActionSubject blankTag = MakeActionSubject();
+        blankTag.tags = { L"alpha", L"", L"beta" };
+        std::vector<ActionRow> const blankRows = BuildActionRows(blankTag);
+        CheckCount(CountAction(blankRows, PanelAction::RemoveTag), 1u,
+            L"actions.an_empty_tag_ends_the_tag_rows");
+        ActionSubject flooded = MakeActionSubject();
+        for (unsigned int index = 0; index < 100u; ++index) {
+            flooded.tags.push_back(L"t" + std::to_wstring(index));
+        }
+        std::vector<ActionRow> const floodedRows = BuildActionRows(flooded);
+        CheckCount(floodedRows.size(), MaxActionRows, L"actions.a_tag_flood_stops_at_the_row_cap");
+        Check(FindActionRow(floodedRows, PanelAction::SystemMenu) == nullptr,
+            L"actions.a_full_panel_drops_the_rows_that_do_not_fit");
+        ActionSubject longTag = MakeActionSubject();
+        longTag.tags = { std::wstring(300u, L't') };
+        std::vector<ActionRow> const stretchedRows = BuildActionRows(longTag);
+        const ActionRow* stretched = FindActionRow(stretchedRows, PanelAction::RemoveTag);
+        Check(stretched != nullptr && stretched->argument.size() == 300u
+            && stretched->label.size() <= MaxActionLabelChars,
+            L"actions.an_over_long_tag_is_clamped_in_display_only");
+        // Doc 65: the filter is whitespace separated and every token has to match, so "copy path"
+        // narrows the panel instead of widening it like an OR search would.
+        CheckCount(FilterActionRows(rows, std::wstring{}).size(), rows.size(),
+            L"actions.a_blank_filter_keeps_every_row");
+        CheckCount(FilterActionRows(rows, L" 　 ").size(), rows.size(),
+            L"actions.a_whitespace_only_filter_keeps_every_row");
+        std::vector<ActionRow> const narrowed = FilterActionRows(rows, L"copy path");
+        CheckCount(narrowed.size(), 1u, L"actions.space_separated_words_narrow_the_list");
+        Check(!narrowed.empty() && narrowed[0].action == PanelAction::CopyPath,
+            L"actions.every_word_has_to_match_the_same_row");
+        CheckCount(FilterActionRows(rows, L"COPY PATH").size(), 1u,
+            L"actions.the_filter_ignores_case");
+        CheckCount(FilterActionRows(rows, L"复制路径").size(), 1u,
+            L"actions.a_chinese_word_matches_the_chinese_label");
+        Check(FilterActionRows(rows, L"copy nothing").empty(),
+            L"actions.a_filter_that_matches_nothing_returns_nothing");
+        Check(FilterActionRows(rows, L"copy").size() <= rows.size(),
+            L"actions.filtering_never_grows_the_list");
+        std::vector<ActionRow> many;
+        for (unsigned int index = 0; index < 40u; ++index) {
+            many.push_back(rows[0]);
+        }
+        CheckCount(FilterActionRows(many, L"open").size(), MaxActionRows,
+            L"actions.the_filtered_list_stays_inside_the_cap");
+        std::wstring const overLong = L"open" + std::wstring(60u, L' ') + std::wstring(40u, L'z');
+        CheckCount(FilterActionRows(rows, overLong).size(),
+            FilterActionRows(rows, L"open").size(),
+            L"actions.an_over_long_filter_is_truncated_not_refused");
+
+        // Doc 76 header: the panel always says which object it belongs to, inside the crumb budget.
+        CheckEq(ActionPanelHeader(L"报告.docx"), L"“报告.docx” 的可用动作",
+            L"actions.the_header_names_the_object");
+        Check(ActionPanelHeader(std::wstring(400u, L'n')).size() <= MaxCrumbChars,
+            L"actions.the_header_stays_inside_the_crumb_budget");
+        CheckEq(ActionPanelHeader(std::wstring{}), L"\u201c\u201d \u7684\u53ef\u7528\u52a8\u4f5c",
+            L"actions.an_empty_name_still_renders_a_header");
+
+        // 66 / wire: the daemon stores what it is sent, so a draft is trimmed and byte-bounded
+        // before it becomes a request (messages.rs MAX_FILE_TAG_LEN).
+        std::wstring normalized;
+        Check(NormalizeTagDraft(L"  报告  ", normalized) == TagDraftState::Ok
+            && normalized == L"报告", L"actions.a_tag_draft_is_trimmed_before_it_is_sent");
+        Check(NormalizeTagDraft(L"　", normalized) == TagDraftState::Blank,
+            L"actions.a_full_width_space_is_not_a_tag");
+        Check(NormalizeTagDraft(std::wstring{}, normalized) == TagDraftState::Blank,
+            L"actions.an_empty_tag_draft_is_refused");
+        Check(NormalizeTagDraft(std::wstring(128u, L'a'), normalized) == TagDraftState::Ok,
+            L"actions.a_tag_at_the_byte_limit_is_accepted");
+        Check(NormalizeTagDraft(std::wstring(129u, L'a'), normalized) == TagDraftState::TooLong,
+            L"actions.a_tag_one_byte_over_the_limit_is_refused");
+        Check(NormalizeTagDraft(std::wstring(42u, L'报'), normalized) == TagDraftState::Ok,
+            L"actions.a_wide_tag_at_the_byte_limit_is_accepted");
+        Check(NormalizeTagDraft(std::wstring(43u, L'报'), normalized) == TagDraftState::TooLong,
+            L"actions.a_wide_tag_counts_bytes_not_characters");
+        std::wstring pair;
+        pair += static_cast<wchar_t>(0xD83D);
+        pair += static_cast<wchar_t>(0xDE00);
+        std::wstring emoji32;
+        for (unsigned int index = 0; index < 32u; ++index) {
+            emoji32 += pair;
+        }
+        Check(NormalizeTagDraft(emoji32, normalized) == TagDraftState::Ok,
+            L"actions.an_emoji_counts_as_four_bytes");
+        Check(NormalizeTagDraft(emoji32 + pair, normalized) == TagDraftState::TooLong,
+            L"actions.a_tag_over_the_limit_because_of_an_emoji_is_refused");
+        std::wstring highSurrogate;
+        highSurrogate += static_cast<wchar_t>(0xD800);
+        Check(NormalizeTagDraft(L"ab" + highSurrogate, normalized)
+            == TagDraftState::InvalidUnicode, L"actions.an_unpaired_high_surrogate_is_refused");
+        std::wstring lowSurrogate;
+        lowSurrogate += static_cast<wchar_t>(0xDC00);
+        Check(NormalizeTagDraft(lowSurrogate, normalized) == TagDraftState::InvalidUnicode,
+            L"actions.an_unpaired_low_surrogate_is_refused");
+        // 25.2 / 68: a Collection title is keyed by the daemon, so the same trim-and-bound rule
+        // applies, against MAX_LABEL_LEN bytes.
+        Check(NormalizeCollectionTitle(std::wstring(256u, L'a'), normalized),
+            L"actions.a_title_at_the_byte_limit_is_usable");
+        Check(!NormalizeCollectionTitle(std::wstring(257u, L'a'), normalized),
+            L"actions.a_title_one_byte_over_the_limit_is_refused");
+        Check(!NormalizeCollectionTitle(L"   ", normalized),
+            L"actions.an_empty_title_is_refused");
+        Check(NormalizeCollectionTitle(L"  项目 ", normalized) && normalized == L"项目",
+            L"actions.a_title_draft_is_trimmed_before_it_is_sent");
+        Check(CollectionTitleIsUsable(L"项目") && !CollectionTitleIsUsable(L"　"),
+            L"actions.usability_agrees_with_the_normaliser");
+
+        // The choice row says what pressing Enter would do: add, or remove.
+        CheckEq(CollectionChoiceLabel(std::wstring{}, 0, false), L"未命名集合",
+            L"actions.an_untitled_collection_still_gets_a_label");
+        CheckEq(CollectionChoiceLabel(L"项目", 0, true), L"项目 · 已加入",
+            L"actions.a_joined_collection_says_so");
+        CheckEq(CollectionChoiceLabel(L"项目", 3, false), L"项目 · 3 项",
+            L"actions.a_collection_with_members_shows_the_count");
+        CheckEq(CollectionChoiceLabel(L"项目", 3, true), L"项目 · 已加入",
+            L"actions.membership_wins_over_the_count");
+        std::wstring const stretchedLabel = CollectionChoiceLabel(std::wstring(100u, L'n'), 0,
+            false);
+        CheckCount(stretchedLabel.size(), MaxActionLabelChars,
+            L"actions.a_long_title_is_clamped_to_the_label_budget");
+        Check(!stretchedLabel.empty() && stretchedLabel.back() == L'…',
+            L"actions.a_clamped_collection_label_keeps_the_ellipsis");
+
+        // The two daemon answers come from separate queries, so the union is what makes a
+        // Collection reachable -- and what keeps the user able to leave one.
+        std::vector<omni::ipc::CollectionInfo> every;
+        every.push_back(MakeCollection(1, L"项目", 3));
+        every.push_back(MakeCollection(2, L"报告", 0));
+        every.push_back(MakeCollection(3, L"", 5));
+        std::vector<omni::ipc::CollectionInfo> joined;
+        joined.push_back(MakeCollection(1, L"项目", 0));
+        joined.push_back(MakeCollection(9, L"私有", 0));
+        joined.push_back(MakeCollection(0, L"幽灵", 0));
+        std::vector<CollectionChoice> const choices = BuildCollectionChoices(every, joined,
+            std::wstring{});
+        CheckCount(choices.size(), 3u, L"actions.choices_are_the_union_of_both_answers");
+        Check(!choices.empty() && choices[0].id == 1 && choices[0].member,
+            L"actions.a_collection_the_file_is_in_is_marked");
+        Check(choices.size() < 2 ? false : (!choices[1].member && choices[1].id == 2),
+            L"actions.a_collection_the_file_is_not_in_is_offered_plain");
+        Check(!choices.empty() && choices.back().id == 9 && choices.back().member,
+            L"actions.a_member_the_view_does_not_list_is_still_offered");
+        CheckEq(choices.size() == 3 ? choices[2].label : std::wstring{}, L"私有 · 已加入",
+            L"actions.the_extra_member_says_it_is_already_joined");
+        Check(CountChoiceId(choices, 3) == 0u, L"actions.an_untitled_collection_is_dropped");
+        Check(CountChoiceId(choices, 0) == 0u, L"actions.a_zero_id_is_never_offered");
+        Check(CountChoiceId(choices, 1) == 1u, L"actions.a_collection_is_never_listed_twice");
+        std::vector<omni::ipc::CollectionInfo> hundreds;
+        for (std::int64_t id = 1; id <= 100; ++id) {
+            hundreds.push_back(MakeCollection(id, L"c", 0));
+        }
+        CheckCount(BuildCollectionChoices(hundreds, std::vector<omni::ipc::CollectionInfo>{},
+            std::wstring{}).size(), MaxActionChoices - 1u,
+            L"actions.the_choice_list_leaves_room_for_the_new_row");
+        CheckCount(BuildCollectionChoices(every, joined, L"项目").size(), 1u,
+            L"actions.the_choice_list_honours_the_filter");
+
+        CheckEq(CreateCollectionLabel(std::wstring{}), L"新建集合并加入…",
+            L"actions.an_empty_draft_still_explains_the_row");
+        CheckEq(CreateCollectionLabel(L" 项目 "), L"新建集合「项目」并加入",
+            L"actions.a_typed_draft_becomes_the_row_label");
+    }
+}
+
+namespace omni::diagnostics
+{
+    namespace
+    {
+        struct ProbeArguments
+        {
+            std::wstring caseName{ L"all" };
+            std::wstring outPath;
+        };
+
+        ProbeArguments ParseArguments()
+        {
+            ProbeArguments arguments;
+            int count = 0;
+            LPWSTR* raw = CommandLineToArgvW(GetCommandLineW(), &count);
+            if (raw == nullptr) {
+                return arguments;
+            }
+            for (int index = 1; index < count; ++index) {
+                if (index + 1 >= count) {
+                    break;
+                }
+                const std::wstring argument{ raw[index] };
+                if (argument == L"--case") { arguments.caseName = raw[++index]; }
+                else if (argument == L"--out") { arguments.outPath = raw[++index]; }
+            }
+            LocalFree(raw);
+            return arguments;
+        }
+    }
+
+    bool LogicProbeRequested()
+    {
+        int count = 0;
+        LPWSTR* raw = CommandLineToArgvW(GetCommandLineW(), &count);
+        if (raw == nullptr) {
+            return false;
+        }
+        bool requested = false;
+        for (int index = 1; index < count; ++index) {
+            if (std::wstring{ raw[index] } == L"--logic-probe") {
+                requested = true;
+                break;
+            }
+        }
+        LocalFree(raw);
+        return requested;
+    }
+
+    void RunSessionPanel()
+    {
+        // The Session bar (doc 54): the tab label, the status readout, the ceiling on how many
+        // threads of thought the window keeps, and the codec behind the one session that survives
+        // a restart.  None of it needs a desktop, which is what makes it testable here.
+        auto const lone = [](std::wstring const& text)
+        {
+            for (std::size_t index = 0; index < text.size(); ++index) {
+                const unsigned code = static_cast<unsigned>(text[index]);
+                if (code >= 0xD800u && code <= 0xDBFFu) {
+                    if (index + 1u >= text.size()) {
+                        return true;
+                    }
+                    const unsigned trail = static_cast<unsigned>(text[index + 1u]);
+                    if (trail < 0xDC00u || trail > 0xDFFFu) {
+                        return true;
+                    }
+                    ++index;
+                }
+                else if (code >= 0xDC00u && code <= 0xDFFFu) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        auto const list = [](std::size_t const count)
+        {
+            std::vector<SessionState> sessions;
+            for (std::size_t index = 0; index < count; ++index) {
+                SessionState session;
+                session.query = L"q" + std::to_wstring(index);
+                sessions.push_back(std::move(session));
+            }
+            return sessions;
+        };
+        auto const named = [](std::wstring const& query)
+        {
+            SessionState session;
+            session.query = query;
+            return session;
+        };
+        // A pinned value is only worth writing if the reader takes it back unchanged, so the happy
+        // path is Encode -> Decode -> Encode compared byte for byte, plus every field the tab has
+        // to put back on screen.  ASCII-only is part of the contract: the value rides a text
+        // setting and nothing downstream may have to guess an encoding.
+        auto const roundTrip = [](SessionState const& source, SessionState& back)
+        {
+            back = SessionState{};
+            std::wstring const encoded = EncodeSession(source);
+            if (encoded.empty() || encoded.size() > MaxSessionEncodedChars) {
+                return false;
+            }
+            for (wchar_t const symbol : encoded) {
+                const unsigned code = static_cast<unsigned>(symbol);
+                if (code <= 0x1Fu || code >= 0x7Fu) {
+                    return false;
+                }
+            }
+            return DecodeSession(encoded, back) && back.query == source.query
+                && back.sort == source.sort && back.view == source.view
+                && back.selectedId == source.selectedId && back.pinned == source.pinned
+                && back.selection.savedTitle == source.selection.savedTitle
+                && EncodeSession(back) == encoded;
+        };
+        // Every refusal also has to leave the caller's session alone: half a restored tab is the
+        // failure this codec exists to prevent, so a rejected value must not even partially apply.
+        auto const refused = [](wchar_t const* text)
+        {
+            SessionState keep;
+            keep.query = L"keep me";
+            keep.selectedId = 42;
+            keep.view = ViewMode::Gallery;
+            keep.sort = SortMode::Size;
+            keep.pinned = true;
+            keep.selection.savedTitle = L"keep title";
+            std::wstring const value{ text };
+            if (DecodeSession(value, keep)) {
+                return false;
+            }
+            return keep.query == L"keep me" && keep.selectedId == 42
+                && keep.view == ViewMode::Gallery && keep.sort == SortMode::Size
+                && keep.pinned && keep.selection.savedTitle == L"keep title"
+                && keep.steps.empty();
+        };
+
+        // The two numbers doc 54 puts a bound on, stated where a change has to be noticed.
+        CheckCount(MaxSearchSessions, 12u, L"sessions.bound.count");
+        CheckCount(MaxSessionSteps, MaxLensDepth + 1u, L"sessions.bound.steps");
+        CheckCount(MaxSessionQueryChars, 2048u, L"sessions.bound.query");
+        CheckCount(MaxSessionEncodedChars, 4096u, L"sessions.bound.encoded");
+        CheckCount(MaxSessionLabelChars, 48u, L"sessions.bound.label");
+
+        // The tab label.  A tab is named by its query, blanks collapse because the bar is one line
+        // tall, and a query that is only blanks is an untitled session rather than a blank tab.
+        CheckEq(SessionLabel(named(L"")), L"未命名搜索", L"sessions.label.blank");
+        CheckEq(SessionLabel(named(L"   \t  \n ")), L"未命名搜索", L"sessions.label.blankish");
+        CheckEq(SessionLabel(named(L"摩托车  飙车   电影")), L"摩托车 飙车 电影",
+            L"sessions.label.split");
+        CheckEq(SessionLabel(named(L"  合同   ")), L"合同", L"sessions.label.trim");
+        CheckEq(SessionLabel(named(L"a\tb\nc")), L"a b c", L"sessions.label.control");
+        std::wstring const exact(48u, L'a');
+        Check(SessionLabel(named(exact)) == exact, L"sessions.label.exact48");
+        std::wstring const over(49u, L'a');
+        std::wstring const overLabel = SessionLabel(named(over));
+        CheckCount(overLabel.size(), 48u, L"sessions.label.over48");
+        Check(overLabel.back() == L'…', L"sessions.label.ellipsis");
+        // A clamp that split a surrogate pair would put a character the query does not have on the
+        // tab, so the boundary is placed in the middle of a pair on purpose.
+        std::wstring pair;
+        pair.append(46u, L'a');
+        pair += L"\U0001F600";
+        pair += L"b";
+        std::wstring const pairLabel = SessionLabel(named(pair));
+        Check(!lone(pairLabel), L"sessions.label.pairkept");
+        CheckCount(pairLabel.size(), 47u, L"sessions.label.pairclamp");
+
+        // The readout beside the bar.
+        CheckEq(SessionBarLabel(0u, 0u, false), L"没有搜索会话", L"sessions.bar.none");
+        CheckEq(SessionBarLabel(3u, 1u, false), L"Session 2 / 3", L"sessions.bar.count");
+        CheckEq(SessionBarLabel(3u, 7u, false), L"Session 3 / 3", L"sessions.bar.stale");
+        CheckEq(SessionBarLabel(1u, 0u, true), L"Session 1 / 1 · 已固定", L"sessions.bar.pinned");
+        // Ctrl+T.  A new tab goes next to the one on screen, and the ceiling is reported rather
+        // than paid for by dropping an older session the person never closed.
+        {
+            std::vector<SessionState> sessions = list(3u);
+            std::size_t active = 1u;
+            Check(NewSession(sessions, active), L"sessions.new.insert");
+            CheckCount(sessions.size(), 4u, L"sessions.new.size");
+            CheckCount(active, 2u, L"sessions.new.active");
+            Check(sessions[1u].query == L"q1" && sessions[3u].query == L"q2",
+                L"sessions.new.position");
+            CheckEq(SessionLabel(sessions[2u]), L"未命名搜索", L"sessions.new.blank");
+        }
+        {
+            std::vector<SessionState> sessions = list(MaxSearchSessions);
+            std::size_t active = 5u;
+            Check(!NewSession(sessions, active), L"sessions.new.refuse");
+            CheckCount(sessions.size(), MaxSearchSessions, L"sessions.new.refusesize");
+            CheckCount(active, 5u, L"sessions.new.refuseactive");
+        }
+        {
+            std::vector<SessionState> sessions;
+            std::size_t active = 0u;
+            Check(NewSession(sessions, active), L"sessions.new.empty");
+            CheckCount(sessions.size(), 1u, L"sessions.new.emptysize");
+            CheckCount(active, 0u, L"sessions.new.emptyactive");
+        }
+        {
+            // An index the bar no longer has is treated as the last slot rather than used: it is
+            // what a tab that closed during a write leaves behind.
+            std::vector<SessionState> sessions = list(3u);
+            std::size_t active = 9u;
+            Check(NewSession(sessions, active), L"sessions.new.staleinsert");
+            CheckCount(active, 3u, L"sessions.new.stale");
+        }
+
+        // Ctrl+W.  Closing shifts every later tab one slot left, so the bar has to land on the
+        // session the person was actually reading.
+        {
+            std::vector<SessionState> sessions = list(2u);
+            std::size_t active = 0u;
+            bool closes = false;
+            Check(!CloseSession(sessions, 5u, active, closes), L"sessions.close.range");
+            CheckCount(sessions.size(), 2u, L"sessions.close.rangesize");
+            Check(!closes, L"sessions.close.rangewindow");
+        }
+        {
+            std::vector<SessionState> sessions = list(3u);
+            std::size_t active = 2u;
+            bool closes = false;
+            Check(CloseSession(sessions, 0u, active, closes), L"sessions.close.left");
+            CheckCount(sessions.size(), 2u, L"sessions.close.leftsize");
+            CheckCount(active, 1u, L"sessions.close.leftactive");
+            Check(sessions[active].query == L"q2", L"sessions.close.leftnames");
+            Check(!closes, L"sessions.close.leftwindow");
+        }
+        {
+            std::vector<SessionState> sessions = list(3u);
+            std::size_t active = 1u;
+            bool closes = false;
+            Check(CloseSession(sessions, 1u, active, closes), L"sessions.close.self");
+            Check(sessions[active].query == L"q2", L"sessions.close.selfnames");
+        }
+        {
+            std::vector<SessionState> sessions = list(3u);
+            std::size_t active = 2u;
+            bool closes = false;
+            Check(CloseSession(sessions, 2u, active, closes), L"sessions.close.last");
+            CheckCount(active, 1u, L"sessions.close.lastactive");
+            Check(sessions[active].query == L"q1", L"sessions.close.lastnames");
+        }
+        {
+            // The last tab is the window: with no session left there is nothing to show, and the
+            // caller is the only one who can close it.
+            std::vector<SessionState> sessions = list(1u);
+            std::size_t active = 0u;
+            bool closes = false;
+            Check(CloseSession(sessions, 0u, active, closes), L"sessions.close.only");
+            Check(closes, L"sessions.close.onlywindow");
+            CheckCount(active, 0u, L"sessions.close.onlyactive");
+            Check(sessions.empty(), L"sessions.close.onlyempty");
+        }
+
+        // The pinned session: the one piece of session state that outlives the window.
+        {
+            SessionState back;
+            SessionState const blank;
+            Check(roundTrip(blank, back), L"sessions.codec.blank");
+            Check(back.steps.empty(), L"sessions.codec.nosteps");
+            Check(back.view == ViewMode::List && back.sort == SortMode::Relevance,
+                L"sessions.codec.defaults");
+
+            SessionState split = named(L"摩托车 飙车 电影");
+            split.view = ViewMode::Gallery;
+            split.sort = SortMode::Modified;
+            split.selectedId = 777;
+            Check(roundTrip(split, back), L"sessions.codec.splitwords");
+            CheckEq(back.query, L"摩托车 飙车 电影", L"sessions.codec.splitwordstext");
+
+            SessionState marks = named(L"a|b^c|d");
+            Check(roundTrip(marks, back), L"sessions.codec.separators");
+            CheckEq(back.query, L"a|b^c|d", L"sessions.codec.separatorstext");
+
+            std::wstring odd{ L"a\tb\nc|" };
+            odd.push_back(L'\0');
+            odd += L"^z";
+            SessionState control = named(odd);
+            Check(roundTrip(control, back), L"sessions.codec.control");
+            CheckCount(back.query.size(), odd.size(), L"sessions.codec.controllen");
+
+            SessionState emoji = named(L"海报 \U0001F3DE");
+            Check(roundTrip(emoji, back), L"sessions.codec.emoji");
+            Check(!lone(back.query), L"sessions.codec.emojiwellformed");
+
+            SessionState negative;
+            negative.selectedId = -1;
+            Check(roundTrip(negative, back), L"sessions.codec.negativeid");
+            Check(back.selectedId == -1, L"sessions.codec.negativekept");
+
+            SessionState smallest;
+            smallest.selectedId = (std::numeric_limits<std::int64_t>::min)();
+            Check(roundTrip(smallest, back), L"sessions.codec.minid");
+            SessionState largest;
+            largest.selectedId = (std::numeric_limits<std::int64_t>::max)();
+            Check(roundTrip(largest, back), L"sessions.codec.maxid");
+
+            bool enums = true;
+            for (std::uint32_t view = 0u; view < 4u; ++view) {
+                for (std::uint32_t sort = 0u; sort < 4u; ++sort) {
+                    SessionState candidate;
+                    candidate.query = L"合同";
+                    candidate.view = ViewModeFromIndex(view);
+                    candidate.sort = SortModeFromIndex(sort);
+                    enums = roundTrip(candidate, back) && enums;
+                }
+            }
+            Check(enums, L"sessions.codec.enums");
+
+            SessionState pinned = named(L"合同");
+            pinned.pinned = true;
+            pinned.selection.savedTitle = L"合同 · 最近 30 天";
+            Check(roundTrip(pinned, back), L"sessions.codec.pinned");
+            Check(back.pinned, L"sessions.codec.pinnedflag");
+            CheckEq(back.selection.savedTitle, L"合同 · 最近 30 天", L"sessions.codec.title");
+
+            omni::ipc::SearchFilters scope;
+            scope.kinds.push_back(L"document");
+            scope.kinds.push_back(L"image");
+            scope.rootId = 7ull;
+            scope.modifiedAfterMs = 111ull;
+            scope.modifiedBeforeMs = 222ull;
+            SessionState scoped = named(L"摩托车 飙车 电影");
+            scoped.steps.push_back(SessionStep{});
+            SessionStep applied;
+            applied.filters = scope;
+            scoped.steps.push_back(applied);
+            SessionState scopedBack;
+            Check(roundTrip(scoped, scopedBack), L"sessions.codec.scoped");
+            CheckCount(scopedBack.steps.size(), 1u, L"sessions.codec.scopedsteps");
+            Check(scopedBack.steps[0].filters.kinds == scope.kinds
+                && scopedBack.steps[0].filters.rootId == scope.rootId
+                && scopedBack.steps[0].filters.modifiedAfterMs == scope.modifiedAfterMs
+                && scopedBack.steps[0].filters.modifiedBeforeMs == scope.modifiedBeforeMs,
+                L"sessions.codec.scopekept");
+        }
+
+        // Encode is total: what it will not fit it refuses outright instead of truncating, so no
+        // value this window wrote can ever be one the reader fails to open.
+        {
+            SessionState maxFit;
+            maxFit.query = std::wstring(MaxSessionQueryChars, L'a');
+            std::wstring const text = EncodeSession(maxFit);
+            Check(!text.empty(), L"sessions.encode.querymax");
+            SessionState back;
+            Check(DecodeSession(text, back) && back.query == maxFit.query,
+                L"sessions.encode.querymaxread");
+            SessionState longer;
+            longer.query = std::wstring(MaxSessionQueryChars + 1u, L'a');
+            Check(EncodeSession(longer).empty(), L"sessions.encode.queryover");
+            SessionState titled;
+            titled.selection.savedTitle = std::wstring(MaxSessionSavedTitleChars + 1u, L't');
+            Check(EncodeSession(titled).empty(), L"sessions.encode.titleover");
+            SessionState wide;
+            wide.query = std::wstring(1000u, L'图');
+            Check(EncodeSession(wide).empty(), L"sessions.encode.toobig");
+        }
+
+        // The reader accepts only what the writer produces.  Each line below is a value another
+        // writer, a hand edit, or a truncated setting could plausibly have produced, and each one
+        // has to be refused whole with the caller's session left exactly as it was.
+        Check(refused(L""), L"sessions.decode.empty");
+        Check(refused(std::wstring(MaxSessionEncodedChars + 1u, L'a').c_str()),
+            L"sessions.decode.over");
+        Check(refused(L"v2|a||0|0|0|0|"), L"sessions.decode.magic");
+        Check(refused(L"v1|a||0|0|0|0"), L"sessions.decode.shortfields");
+        Check(refused(L"v1|a||0|0|0|0||"), L"sessions.decode.longfields");
+        Check(refused((L"v1|a||0|0|0|0|" + std::wstring(200u, L'|')).c_str()),
+            L"sessions.decode.manysplits");
+        Check(refused(L"v1|^41||0|0|0|0|"), L"sessions.decode.shorthex");
+        Check(refused(L"v1|^ZZZZ||0|0|0|0|"), L"sessions.decode.badhex");
+        Check(refused(L"v1|^4||0|0|0|0|"), L"sessions.decode.truncescape");
+        Check(refused(L"v1|a||4|0|0|0|"), L"sessions.decode.viewenum");
+        Check(refused(L"v1|a||x|0|0|0|"), L"sessions.decode.viewtext");
+        Check(refused(L"v1|a||0|4|0|0|"), L"sessions.decode.sortenum");
+        Check(refused(L"v1|a||0|0|0|2|"), L"sessions.decode.pin");
+        Check(refused(L"v1|a||0|0|abc|0|"), L"sessions.decode.idtext");
+        Check(refused(L"v1|a||0|0|-|0|"), L"sessions.decode.iddash");
+        Check(refused(L"v1|a||0|0|+5|0|"), L"sessions.decode.idplus");
+        Check(refused(L"v1|a||0|0|99999999999999999999|0|"), L"sessions.decode.idhuge");
+        Check(refused(L"v1|a||0|0|9223372036854775808|0|"), L"sessions.decode.idabove");
+        Check(refused(L"v1|a|nonsense|0|0|0|0|"), L"sessions.decode.filterstext");
+        Check(refused(
+            (std::wstring(L"v1|") + std::wstring(2100u, L'a') + L"||0|0|0|0|").c_str()),
+            L"sessions.decode.queryover");
+        Check(refused((std::wstring(L"v1|a||0|0|0|0|") + std::wstring(70u, L't')).c_str()),
+            L"sessions.decode.titleover");
+        // A lone surrogate would survive the settings round trip and only fail at the UTF-8 gate,
+        // which is a tab with a keyword it cannot search for.  Pairs are ordinary text.
+        Check(refused(L"v1|^D800||0|0|0|0|"), L"sessions.decode.surrogate");
+        Check(refused(L"v1|^DC00||0|0|0|0|"), L"sessions.decode.lowlone");
+        Check(refused(L"v1|a^D800b||0|0|0|0|"), L"sessions.decode.midlone");
+
+        {
+            SessionState back;
+            Check(DecodeSession(L"v1|^D83D^DE00||0|0|0|0|", back), L"sessions.decode.pair");
+            CheckEq(back.query, L"\U0001F600", L"sessions.decode.pairtext");
+            Check(DecodeSession(L"v1|^00e6||0|0|0|0|", back) && back.query == L"\u00e6",
+                L"sessions.decode.lowerhex");
+            Check(DecodeSession(L"v1|a||0|0|-9223372036854775808|0|", back)
+                && back.selectedId == (std::numeric_limits<std::int64_t>::min)(),
+                L"sessions.decode.minid");
+            Check(DecodeSession(L"v1|q||0|0|0|0|", back) && back.steps.empty()
+                && back.query == L"q", L"sessions.decode.blankfilter");
+            Check(DecodeSession(L"v1|||0|0|0|0|", back) && back.query.empty()
+                && !back.pinned, L"sessions.decode.minimal");
+        }
+    }
+
+    // doc 57.2: the details table model.  Seven bounded columns, a remembered layout codec, the
+    // three edits the columns menu makes, and the packed Tag every menu row carries.  All of it is
+    // pure presentation-side logic, so every bound the doc states gets an assertion here instead of
+    // being inferred from a window (AGENTS.md 6, 25, 43).
+    void RunDetails()
+    {
+        auto slotOf = [](std::vector<DetailsColumnView> const& layout, DetailsColumn const column)
+            -> std::size_t
+        {
+            const auto slot = DetailsColumnSlot(layout, column);
+            return slot ? static_cast<std::size_t>(*slot) : static_cast<std::size_t>(-1);
+        };
+        auto widthOf = [](std::vector<DetailsColumnView> const& layout, DetailsColumn const column)
+            -> std::size_t
+        {
+            for (DetailsColumnView const& entry : layout) {
+                if (entry.column == column) {
+                    return static_cast<std::size_t>(entry.width);
+                }
+            }
+            return static_cast<std::size_t>(-1);
+        };
+        auto visibleCount = [](std::vector<DetailsColumnView> const& layout) -> std::size_t
+        {
+            std::size_t count = 0;
+            for (DetailsColumnView const& entry : layout) {
+                if (entry.visible) {
+                    ++count;
+                }
+            }
+            return count;
+        };
+        // A whole layout as one line, so a round trip reports the first difference in the log rather
+        // than passing on one label out of a seven-entry loop.
+        auto signature = [](std::vector<DetailsColumnView> const& layout) -> std::wstring
+        {
+            std::wstring text;
+            for (DetailsColumnView const& entry : layout) {
+                text += std::to_wstring(static_cast<std::uint32_t>(entry.column));
+                text += L":";
+                text += std::to_wstring(entry.width);
+                text += entry.visible ? L"1" : L"0";
+                text += L";";
+            }
+            return text;
+        };
+        auto setWidth = [](std::vector<DetailsColumnView>& layout, DetailsColumn const column,
+            std::uint32_t const width)
+        {
+            for (DetailsColumnView& entry : layout) {
+                if (entry.column == column) {
+                    // Assignment rather than ResizeDetailsColumn: these cases need a width the menu
+                    // cannot produce, which is how a value from another build arrives.
+                    entry.width = width;
+                }
+            }
+        };
+        // Enum order, which is deliberately not the order the table starts in.
+        const DetailsColumn every[MaxDetailsColumns] = {
+            DetailsColumn::Name, DetailsColumn::Kind, DetailsColumn::Path, DetailsColumn::Modified,
+            DetailsColumn::Size, DetailsColumn::Source, DetailsColumn::Duplicates };
+        const std::uint32_t defaultWidths[MaxDetailsColumns] = {
+            260u, 88u, 360u, 140u, 96u, 148u, 72u };
+        wchar_t const* const columnLabels[MaxDetailsColumns] = {
+            L"\u540d\u79f0", L"\u7c7b\u578b", L"\u8def\u5f84", L"\u4fee\u6539\u65f6\u95f4", L"\u5927\u5c0f", L"\u6765\u6e90", L"\u91cd\u590d" };
+        // Only Name, Modified and Size have an order the GUI computes over a batch.
+        const bool sortable[MaxDetailsColumns] = { true, false, false, true, true, false, false };
+        const std::uint32_t sortTargets[MaxDetailsColumns] = {
+            static_cast<std::uint32_t>(SortMode::Name), 0u, 0u,
+            static_cast<std::uint32_t>(SortMode::Modified),
+            static_cast<std::uint32_t>(SortMode::Size), 0u, 0u };
+        const auto fresh = [] { return DefaultDetailsLayout(); };
+        // A layout with one column, for the edits that must refuse a column they do not contain.
+        std::vector<DetailsColumnView> lonely{ DetailsColumnView{ DetailsColumn::Kind, 88u, true } };
+
+        // ---- the bounds themselves ---------------------------------------------------
+        CheckCount(MaxDetailsColumns, 7u, L"details.columns");
+        CheckCount(MaxDetailsColumnCommands, 7u, L"details.commands");
+        CheckCount(MinDetailsColumnWidth, 48u, L"details.minwidth");
+        CheckCount(MaxDetailsColumnWidth, 640u, L"details.maxwidth");
+        CheckCount(MaxDetailsLayoutChars, 256u, L"details.layoutchars");
+        // One click is five pixels, which is also exactly what holding a menu row repeats: the step
+        // belongs to the model, the repeat belongs to whoever holds the mouse.
+        CheckCount(DetailsColumnWidthStep, 5u, L"details.step");
+        // Narrowing subtracts a step only after proving the width is above the floor, which is safe
+        // for exactly as long as the floor is larger than one step.
+        Check(MinDetailsColumnWidth > DetailsColumnWidthStep, L"details.stepfitsfloor");
+
+        // ---- one pass over the seven columns -----------------------------------------
+        for (std::size_t index = 0; index < MaxDetailsColumns; ++index) {
+            const std::wstring tag = std::to_wstring(index);
+            const DetailsColumn column = every[index];
+            DetailsColumn mapped = DetailsColumn::Source;
+            Check(DetailsColumnFromIndex(static_cast<std::uint32_t>(index), mapped)
+                && mapped == column, (L"details.index" + tag).c_str());
+            Check(DetailsColumnIsIdentity(column) == (index == 0u),
+                (L"details.identity" + tag).c_str());
+            CheckEq(DetailsColumnLabel(column), columnLabels[index],
+                (L"details.label" + tag).c_str());
+            CheckCount(DetailsColumnDefaultWidth(column), defaultWidths[index],
+                (L"details.defaultwidth" + tag).c_str());
+            const auto sort = DetailsColumnSort(column);
+            Check(sort.has_value() == sortable[index], (L"details.sortable" + tag).c_str());
+            Check(!sort.has_value() || static_cast<std::uint32_t>(*sort) == sortTargets[index],
+                (L"details.sortmode" + tag).c_str());
+        }
+        { // the index a menu Tag or a saved layout carries stops at the seventh column
+            DetailsColumn column = DetailsColumn::Name;
+            Check(!DetailsColumnFromIndex(7u, column), L"details.index.firstabove");
+            Check(!DetailsColumnFromIndex(8u, column), L"details.index.secondabove");
+            Check(!DetailsColumnFromIndex(0xFFFFFFFFu, column), L"details.index.worst");
+        }
+
+        // ---- the layout the table starts in ------------------------------------------
+        const std::vector<DetailsColumnView> start = fresh();
+        const DetailsColumn order[MaxDetailsColumns] = { DetailsColumn::Name, DetailsColumn::Kind,
+            DetailsColumn::Size, DetailsColumn::Modified, DetailsColumn::Source, DetailsColumn::Path,
+            DetailsColumn::Duplicates };
+        const bool orderVisible[MaxDetailsColumns] = { true, true, true, true, true, false, false };
+        CheckCount(start.size(), 7u, L"details.default.size");
+        for (std::size_t index = 0; index < MaxDetailsColumns; ++index) {
+            const std::wstring tag = std::to_wstring(index);
+            CheckCount(static_cast<std::uint32_t>(start[index].column),
+                static_cast<std::uint32_t>(order[index]),
+                (L"details.default.order" + tag).c_str());
+            Check(start[index].visible == orderVisible[index],
+                (L"details.default.visible" + tag).c_str());
+            CheckCount(slotOf(start, order[index]), index, (L"details.default.slot" + tag).c_str());
+            CheckCount(widthOf(start, order[index]),
+                defaultWidths[static_cast<std::size_t>(order[index])],
+                (L"details.default.width" + tag).c_str());
+        }
+        // The path is already under the title and a duplicate count of zero says nothing, so the
+        // table opens at five columns and the other two wait to be turned on.
+        CheckCount(visibleCount(start), 5u, L"details.default.visiblecount");
+        Check(!DetailsColumnSlot(lonely, DetailsColumn::Name).has_value(), L"details.slot.absent");
+        CheckCount(slotOf(lonely, DetailsColumn::Kind), 0u, L"details.slot.present");
+
+        // ---- resize: one five pixel step per call, refused at both bounds ------------
+        {
+            std::vector<DetailsColumnView> layout = fresh();
+            Check(ResizeDetailsColumn(layout, DetailsColumn::Name, true), L"details.widen");
+            CheckCount(widthOf(layout, DetailsColumn::Name), 265u, L"details.widen.width");
+            Check(ResizeDetailsColumn(layout, DetailsColumn::Name, false), L"details.narrow");
+            CheckCount(widthOf(layout, DetailsColumn::Name), 260u, L"details.narrow.width");
+        }
+        { // the identity column resizes like any other, even though it never moves or hides
+            std::vector<DetailsColumnView> layout = fresh();
+            Check(ResizeDetailsColumn(layout, DetailsColumn::Name, false), L"details.narrow.identity");
+            CheckCount(widthOf(layout, DetailsColumn::Name), 255u, L"details.narrow.identitywidth");
+        }
+        { // the floor
+            std::vector<DetailsColumnView> layout = fresh();
+            setWidth(layout, DetailsColumn::Kind, 48u);
+            Check(!ResizeDetailsColumn(layout, DetailsColumn::Kind, false), L"details.narrow.floor");
+            CheckCount(widthOf(layout, DetailsColumn::Kind), 48u, L"details.narrow.floorwidth");
+            Check(ResizeDetailsColumn(layout, DetailsColumn::Kind, true), L"details.widen.fromfloor");
+            CheckCount(widthOf(layout, DetailsColumn::Kind), 53u, L"details.widen.fromfloorwidth");
+        }
+        { // the ceiling, and the last step that clamps exactly onto it instead of past it
+            std::vector<DetailsColumnView> layout = fresh();
+            setWidth(layout, DetailsColumn::Kind, 640u);
+            Check(!ResizeDetailsColumn(layout, DetailsColumn::Kind, true), L"details.widen.ceiling");
+            CheckCount(widthOf(layout, DetailsColumn::Kind), 640u, L"details.widen.ceilingwidth");
+            Check(ResizeDetailsColumn(layout, DetailsColumn::Kind, false),
+                L"details.narrow.fromceiling");
+            CheckCount(widthOf(layout, DetailsColumn::Kind), 635u, L"details.narrow.fromceilingw");
+            setWidth(layout, DetailsColumn::Kind, 638u);
+            Check(ResizeDetailsColumn(layout, DetailsColumn::Kind, true), L"details.widen.clip");
+            CheckCount(widthOf(layout, DetailsColumn::Kind), 640u, L"details.widen.clipwidth");
+        }
+        { // a step that would undershoot the floor lands on it instead of below it
+            std::vector<DetailsColumnView> layout = fresh();
+            setWidth(layout, DetailsColumn::Kind, 49u);
+            Check(ResizeDetailsColumn(layout, DetailsColumn::Kind, false), L"details.narrow.belowone");
+            CheckCount(widthOf(layout, DetailsColumn::Kind), 48u, L"details.narrow.belowonewidth");
+            setWidth(layout, DetailsColumn::Size, 52u);
+            Check(ResizeDetailsColumn(layout, DetailsColumn::Size, false), L"details.narrow.undershoot");
+            CheckCount(widthOf(layout, DetailsColumn::Size), 48u, L"details.narrow.undershootwidth");
+            setWidth(layout, DetailsColumn::Source, 53u);
+            Check(ResizeDetailsColumn(layout, DetailsColumn::Source, false), L"details.narrow.exact");
+            CheckCount(widthOf(layout, DetailsColumn::Source), 48u, L"details.narrow.exactwidth");
+        }
+        { // a width under the floor came from somewhere else, and the first nudge in either
+          // direction repairs it rather than leaving a column nobody can read
+            std::vector<DetailsColumnView> layout = fresh();
+            setWidth(layout, DetailsColumn::Kind, 47u);
+            Check(ResizeDetailsColumn(layout, DetailsColumn::Kind, false), L"details.repair.below");
+            CheckCount(widthOf(layout, DetailsColumn::Kind), 48u, L"details.repair.belowwidth");
+            setWidth(layout, DetailsColumn::Size, 1u);
+            Check(ResizeDetailsColumn(layout, DetailsColumn::Size, true), L"details.repair.one");
+            CheckCount(widthOf(layout, DetailsColumn::Size), 48u, L"details.repair.onewidth");
+            setWidth(layout, DetailsColumn::Source, 0u);
+            Check(ResizeDetailsColumn(layout, DetailsColumn::Source, true), L"details.repair.zero");
+            CheckCount(widthOf(layout, DetailsColumn::Source), 48u, L"details.repair.zerowidth");
+        }
+        { // a hidden column has no width a person can see, so nudging it changes nothing
+            std::vector<DetailsColumnView> layout = fresh();
+            Check(!ResizeDetailsColumn(layout, DetailsColumn::Path, true), L"details.resize.hidden");
+            Check(!ResizeDetailsColumn(layout, DetailsColumn::Path, false),
+                L"details.resize.hiddennarrow");
+            CheckCount(widthOf(layout, DetailsColumn::Path), 360u, L"details.resize.hiddenwidth");
+            Check(SetDetailsColumnVisible(layout, DetailsColumn::Path, true),
+                L"details.show.forresize");
+            Check(ResizeDetailsColumn(layout, DetailsColumn::Path, true), L"details.resize.shown");
+            CheckCount(widthOf(layout, DetailsColumn::Path), 365u, L"details.resize.shownwidth");
+        }
+        { Check(!ResizeDetailsColumn(lonely, DetailsColumn::Name, true), L"details.resize.absent"); }
+        { // widening from the default to the ceiling takes exactly (640-260)/5 calls, which is what
+          // makes a hold feel linear; the loop is capped so a regression cannot spin here
+            std::vector<DetailsColumnView> layout = fresh();
+            std::uint32_t calls = 0u;
+            while (calls < 200u && ResizeDetailsColumn(layout, DetailsColumn::Name, true)) {
+                ++calls;
+            }
+            CheckCount(calls, 76u, L"details.widen.calls");
+            CheckCount(widthOf(layout, DetailsColumn::Name), 640u, L"details.widen.saturation");
+        }
+        { // narrowing counts down onto the floor too, including the final step that clamps
+            std::vector<DetailsColumnView> layout = fresh();
+            std::uint32_t calls = 0u;
+            while (calls < 200u && ResizeDetailsColumn(layout, DetailsColumn::Name, false)) {
+                ++calls;
+            }
+            CheckCount(calls, 43u, L"details.narrow.calls");
+            CheckCount(widthOf(layout, DetailsColumn::Name), 48u, L"details.narrow.saturation");
+        }
+
+        // ---- move: the identity slot is a wall at both ends --------------------------
+        {
+            std::vector<DetailsColumnView> layout = fresh();
+            Check(!MoveDetailsColumn(layout, DetailsColumn::Name, true), L"details.move.identityright");
+            Check(!MoveDetailsColumn(layout, DetailsColumn::Name, false), L"details.move.identityleft");
+            CheckCount(slotOf(layout, DetailsColumn::Name), 0u, L"details.move.identityslot");
+        }
+        { // a neighbour cannot take slot 0: the identity column would end up unfirst, and the next
+          // start would quietly repair it, so the edit is refused where it happens
+            std::vector<DetailsColumnView> layout = fresh();
+            Check(!MoveDetailsColumn(layout, DetailsColumn::Kind, false), L"details.move.intoidentity");
+            CheckCount(slotOf(layout, DetailsColumn::Kind), 1u, L"details.move.intoidentitykind");
+            CheckCount(slotOf(layout, DetailsColumn::Size), 2u, L"details.move.intoidentitysize");
+        }
+        { // the same wall seen from the other side: one step left, then the floor
+            std::vector<DetailsColumnView> layout = fresh();
+            Check(MoveDetailsColumn(layout, DetailsColumn::Size, false), L"details.move.left");
+            CheckCount(slotOf(layout, DetailsColumn::Size), 1u, L"details.move.leftslot");
+            CheckCount(slotOf(layout, DetailsColumn::Kind), 2u, L"details.move.leftswap");
+            Check(!MoveDetailsColumn(layout, DetailsColumn::Size, false), L"details.move.leftfloor");
+            CheckCount(slotOf(layout, DetailsColumn::Size), 1u, L"details.move.leftfloorslot");
+        }
+        { // right, and back again
+            std::vector<DetailsColumnView> layout = fresh();
+            Check(MoveDetailsColumn(layout, DetailsColumn::Size, true), L"details.move.right");
+            CheckCount(slotOf(layout, DetailsColumn::Size), 3u, L"details.move.rightslot");
+            CheckCount(slotOf(layout, DetailsColumn::Modified), 2u, L"details.move.rightswap");
+            Check(MoveDetailsColumn(layout, DetailsColumn::Size, false), L"details.move.back");
+            CheckCount(slotOf(layout, DetailsColumn::Size), 2u, L"details.move.backslot");
+        }
+        { // the last slot has nothing after it
+            std::vector<DetailsColumnView> layout = fresh();
+            Check(!MoveDetailsColumn(layout, DetailsColumn::Duplicates, true),
+                L"details.move.rightedge");
+            Check(MoveDetailsColumn(layout, DetailsColumn::Path, true), L"details.move.toplast");
+            CheckCount(slotOf(layout, DetailsColumn::Path), 6u, L"details.move.toplastslot");
+            CheckCount(slotOf(layout, DetailsColumn::Duplicates), 5u, L"details.move.toplastswap");
+        }
+        { // hiding changes what renders, not what the person ordered, so a hidden column still moves
+            std::vector<DetailsColumnView> layout = fresh();
+            Check(SetDetailsColumnVisible(layout, DetailsColumn::Kind, false), L"details.move.hidefirst");
+            Check(MoveDetailsColumn(layout, DetailsColumn::Kind, true), L"details.move.hidden");
+            CheckCount(slotOf(layout, DetailsColumn::Kind), 2u, L"details.move.hiddenslot");
+        }
+        { Check(!MoveDetailsColumn(lonely, DetailsColumn::Name, true), L"details.move.absent"); }
+
+        // ---- show and hide -----------------------------------------------------------
+        { // the identity column stays on screen in both directions
+            std::vector<DetailsColumnView> layout = fresh();
+            Check(!SetDetailsColumnVisible(layout, DetailsColumn::Name, false),
+                L"details.hide.identity");
+            Check(!SetDetailsColumnVisible(layout, DetailsColumn::Name, true),
+                L"details.show.identity");
+            Check(slotOf(layout, DetailsColumn::Name) == 0u && layout[0].visible,
+                L"details.hide.identitystill");
+        }
+        { // asking for the state a column already has is not an edit, so the window persists nothing
+            std::vector<DetailsColumnView> layout = fresh();
+            Check(!SetDetailsColumnVisible(layout, DetailsColumn::Path, false),
+                L"details.hide.unchanged");
+            Check(SetDetailsColumnVisible(layout, DetailsColumn::Path, true), L"details.show.path");
+            Check(slotOf(layout, DetailsColumn::Path) == 5u && layout[5].visible,
+                L"details.show.pathflag");
+            Check(SetDetailsColumnVisible(layout, DetailsColumn::Path, false), L"details.hide.path");
+            // Hiding keeps the slot the person ordered, so showing it again returns it to place.
+            CheckCount(slotOf(layout, DetailsColumn::Path), 5u, L"details.hide.keepsslot");
+            // Back to the five columns the table opens with: hiding returns the layout to the state
+            // it had, so the count says as much.
+            CheckCount(visibleCount(layout), 5u, L"details.hide.visiblecount");
+        }
+        {
+            Check(!SetDetailsColumnVisible(lonely, DetailsColumn::Modified, true),
+                L"details.show.absent");
+        }
+
+        // ---- the remembered layout: what Encode writes, Decode reads back unchanged ---
+        const std::wstring defaultText = EncodeDetailsLayout(start);
+        Check(!defaultText.empty(), L"details.encode.default");
+        Check(defaultText.rfind(L"d1:", 0u) == 0u, L"details.encode.magic");
+        // Seven columns of "id:width:flag" never come near the settings bound, so a longer value
+        // came from somewhere else and is refused rather than stored.
+        Check(defaultText.size() <= MaxDetailsLayoutChars, L"details.encode.bound");
+        {
+            std::vector<DetailsColumnView> back;
+            Check(DecodeDetailsLayout(defaultText, back), L"details.decode.default");
+            CheckCount(back.size(), 7u, L"details.decode.defaultsize");
+            CheckEq(signature(back), signature(start).c_str(), L"details.roundtrip.default");
+        }
+        { // every edit the columns menu makes survives a save and a restart
+            std::vector<DetailsColumnView> layout = fresh();
+            Check(SetDetailsColumnVisible(layout, DetailsColumn::Path, true), L"details.edit.show");
+            Check(ResizeDetailsColumn(layout, DetailsColumn::Path, true), L"details.edit.widen");
+            Check(ResizeDetailsColumn(layout, DetailsColumn::Path, true), L"details.edit.widen2");
+            Check(MoveDetailsColumn(layout, DetailsColumn::Size, false), L"details.edit.move");
+            std::wstring const text = EncodeDetailsLayout(layout);
+            Check(!text.empty(), L"details.encode.edited");
+            Check(text != defaultText, L"details.encode.changed");
+            std::vector<DetailsColumnView> back;
+            Check(DecodeDetailsLayout(text, back), L"details.decode.edited");
+            CheckEq(signature(back), signature(layout).c_str(), L"details.roundtrip.edited");
+            CheckCount(widthOf(back, DetailsColumn::Path), 370u, L"details.roundtrip.pathwidth");
+            CheckCount(slotOf(back, DetailsColumn::Size), 1u, L"details.roundtrip.movedslot");
+        }
+        { // Encode writes nothing at all for a layout the model cannot hand back, so a settings value
+          // can never describe a table its own reader would refuse
+            std::vector<DetailsColumnView> six = fresh();
+            six.pop_back();
+            Check(EncodeDetailsLayout(six).empty(), L"details.encode.sixcolumns");
+            std::vector<DetailsColumnView> eight = fresh();
+            eight.push_back(eight[0]);
+            Check(EncodeDetailsLayout(eight).empty(), L"details.encode.eightcolumns");
+            std::vector<DetailsColumnView> duplicate = fresh();
+            duplicate[1].column = DetailsColumn::Name;
+            Check(EncodeDetailsLayout(duplicate).empty(), L"details.encode.duplicate");
+            std::vector<DetailsColumnView> unknown = fresh();
+            unknown[1].column = static_cast<DetailsColumn>(7);
+            Check(EncodeDetailsLayout(unknown).empty(), L"details.encode.unknownid");
+            std::vector<DetailsColumnView> low = fresh();
+            setWidth(low, DetailsColumn::Name, MinDetailsColumnWidth - 1u);
+            Check(EncodeDetailsLayout(low).empty(), L"details.encode.belowfloor");
+            std::vector<DetailsColumnView> high = fresh();
+            setWidth(high, DetailsColumn::Name, MaxDetailsColumnWidth + 1u);
+            Check(EncodeDetailsLayout(high).empty(), L"details.encode.aboveceiling");
+        }
+        // Decode refuses what Encode could not have written, and leaves the caller's layout exactly
+        // as it found it when it does (repo rules 6.6, 20).
+        auto refused = [&signature](wchar_t const* const text)
+        {
+            std::vector<DetailsColumnView> const before = DefaultDetailsLayout();
+            std::vector<DetailsColumnView> layout = before;
+            return !DecodeDetailsLayout(text, layout) && signature(layout) == signature(before);
+        };
+        Check(refused(L""), L"details.reject.empty");
+        Check(refused(L"d1:"), L"details.reject.noentries");
+        Check(refused(L"d2:0:260:1"), L"details.reject.magic");
+        Check(refused(L"D1:0:260:1"), L"details.reject.casemagic");
+        Check(refused(L"0:260:1"), L"details.reject.nomagic");
+        Check(refused(L"d1:7:260:1"), L"details.reject.idabove");
+        Check(refused(L"d1:255:260:1"), L"details.reject.idworst");
+        Check(refused(L"d1::260:1"), L"details.reject.idempty");
+        Check(refused(L"d1:-1:260:1"), L"details.reject.idnegative");
+        Check(refused(L"d1:x:260:1"), L"details.reject.idtext");
+        Check(refused(L"d1:00:260:1"), L"details.reject.idleadingzero");
+        Check(refused(L"d1:0:0260:1"), L"details.reject.widthleadingzero");
+        Check(refused(L"d1:0: 260:1"), L"details.reject.widthspace");
+        Check(refused(L"d1:0:641:1"), L"details.reject.widthabove");
+        Check(refused(L"d1:0:99999999999:1"), L"details.reject.widthlong");
+        Check(refused(L"d1:0:260:2"), L"details.reject.flag");
+        Check(refused(L"d1:0:260"), L"details.reject.flagmissing");
+        Check(refused(L"d1:0:260:1;"), L"details.reject.trailing");
+        Check(refused(L"d1:0:260:1,1:88:1"), L"details.reject.wrongseparator");
+        Check(refused(L"d1:0:260:1;0:88:1"), L"details.reject.duplicate");
+        Check(refused(L"d1:0:260:1;1:88:1;2:360:1;3:140:1;4:96:1;5:148:1;6:72:1;0:100:1"),
+            L"details.reject.eighth");
+        { // a value naming one column gets the other six back hidden, in canonical order
+            std::vector<DetailsColumnView> layout;
+            Check(DecodeDetailsLayout(L"d1:0:300:1", layout), L"details.accept.short");
+            CheckCount(layout.size(), 7u, L"details.accept.shortsize");
+            CheckCount(widthOf(layout, DetailsColumn::Name), 300u, L"details.accept.shortwidth");
+            CheckCount(slotOf(layout, DetailsColumn::Duplicates), 6u, L"details.accept.shorttail");
+            CheckCount(visibleCount(layout), 1u, L"details.accept.shortvisible");
+        }
+        { // a value that hid the identity column carries an order the person set, so the reader
+          // repairs what renders instead of throwing that order away
+            std::vector<DetailsColumnView> layout;
+            Check(DecodeDetailsLayout(L"d1:0:260:0", layout), L"details.accept.hiddenidentity");
+            Check(slotOf(layout, DetailsColumn::Name) == 0u && layout[0].visible,
+                L"details.accept.hiddenidentityshown");
+            CheckCount(visibleCount(layout), 1u, L"details.accept.hiddenidentitycount");
+        }
+        { // a value with the identity column out of slot 0 moves it back and leaves the neighbour
+          // holding the slot it was given
+            std::vector<DetailsColumnView> layout;
+            Check(DecodeDetailsLayout(L"d1:1:88:1;0:260:1", layout), L"details.accept.swap");
+            CheckCount(slotOf(layout, DetailsColumn::Name), 0u, L"details.accept.swapslot");
+            CheckCount(slotOf(layout, DetailsColumn::Kind), 1u, L"details.accept.swapkind");
+            CheckCount(widthOf(layout, DetailsColumn::Kind), 88u, L"details.accept.swapkindwidth");
+            CheckCount(visibleCount(layout), 2u, L"details.accept.swapvisible");
+        }
+        { // a width under the floor still decodes: the intent is readable and the first resize mends
+          // it, while Encode refuses the same width -- so a repaired column is only written back once
+          // it is inside the bounds again
+            std::vector<DetailsColumnView> layout;
+            Check(DecodeDetailsLayout(L"d1:0:20:1", layout), L"details.accept.lowwidth");
+            CheckCount(widthOf(layout, DetailsColumn::Name), 20u, L"details.accept.lowwidthvalue");
+            Check(EncodeDetailsLayout(layout).empty(), L"details.accept.lowwidthencode");
+            Check(ResizeDetailsColumn(layout, DetailsColumn::Name, true),
+                L"details.accept.lowwidthrepair");
+            CheckCount(widthOf(layout, DetailsColumn::Name), 48u, L"details.accept.lowwidthrepaired");
+            Check(!EncodeDetailsLayout(layout).empty(), L"details.accept.lowwidthencodable");
+            std::vector<DetailsColumnView> zero;
+            Check(DecodeDetailsLayout(L"d1:0:0:1", zero), L"details.accept.zerowidth");
+            CheckCount(widthOf(zero, DetailsColumn::Name), 0u, L"details.accept.zerowidthvalue");
+        }
+        { // the ceiling itself is legal on both sides of the codec
+            std::vector<DetailsColumnView> layout;
+            Check(DecodeDetailsLayout(L"d1:0:640:1;1:88:1", layout), L"details.accept.ceiling");
+            CheckCount(widthOf(layout, DetailsColumn::Name), 640u, L"details.accept.ceilingwidth");
+            std::wstring const text = EncodeDetailsLayout(layout);
+            Check(!text.empty(), L"details.accept.ceilingencode");
+            std::vector<DetailsColumnView> back;
+            Check(DecodeDetailsLayout(text, back), L"details.accept.ceilingroundtrip");
+            CheckEq(signature(back), signature(layout).c_str(), L"details.accept.ceilingsame");
+        }
+
+        // ---- the packed Tag one menu row carries -------------------------------------
+        const DetailsColumnCommand ops[MaxDetailsColumnCommands] = {
+            DetailsColumnCommand::Sort, DetailsColumnCommand::MoveLeft,
+            DetailsColumnCommand::MoveRight, DetailsColumnCommand::Widen,
+            DetailsColumnCommand::Narrow, DetailsColumnCommand::Show, DetailsColumnCommand::Hide };
+        CheckCount(PackDetailsColumnCommand(DetailsColumn::Name, DetailsColumnCommand::Sort), 0u,
+            L"details.pack.first");
+        CheckCount(PackDetailsColumnCommand(DetailsColumn::Kind, DetailsColumnCommand::Hide),
+            1u | (6u << 8), L"details.pack.formula");
+        for (std::size_t columnIndex = 0; columnIndex < MaxDetailsColumns; ++columnIndex) {
+            for (std::size_t opIndex = 0; opIndex < MaxDetailsColumnCommands; ++opIndex) {
+                const std::wstring tag = std::to_wstring(columnIndex) + L"-" + std::to_wstring(opIndex);
+                const DetailsColumn fromColumn = every[columnIndex];
+                const DetailsColumnCommand fromOp = ops[opIndex];
+                DetailsColumn column = DetailsColumn::Source;
+                DetailsColumnCommand command = DetailsColumnCommand::Sort;
+                Check(UnpackDetailsColumnCommand(
+                        PackDetailsColumnCommand(fromColumn, fromOp), column, command)
+                    && column == fromColumn && command == fromOp,
+                    (L"details.roundtriptag" + tag).c_str());
+            }
+        }
+        { // everything Pack could not have written is refused, so a Tag left over from another build
+          // cannot reach the menu handler as a column or an edit that does not exist
+            DetailsColumn column = DetailsColumn::Name;
+            DetailsColumnCommand command = DetailsColumnCommand::Sort;
+            Check(!UnpackDetailsColumnCommand(7u | (7u << 8), column, command), L"details.reject.tagid");
+            Check(!UnpackDetailsColumnCommand(0u | (7u << 8), column, command), L"details.reject.tagop");
+            Check(!UnpackDetailsColumnCommand(0xFFu, column, command), L"details.reject.tagidworst");
+            Check(!UnpackDetailsColumnCommand(0xFFu << 8, column, command), L"details.reject.tagopworst");
+            Check(!UnpackDetailsColumnCommand(0x00010000u, column, command), L"details.reject.taghigh");
+            Check(!UnpackDetailsColumnCommand(0xFFFFFFFFu, column, command), L"details.reject.tagworst");
+            DetailsColumn edge = DetailsColumn::Source;
+            DetailsColumnCommand edgeOp = DetailsColumnCommand::Sort;
+            Check(UnpackDetailsColumnCommand(
+                    PackDetailsColumnCommand(DetailsColumn::Duplicates, DetailsColumnCommand::Hide),
+                    edge, edgeOp)
+                && edge == DetailsColumn::Duplicates && edgeOp == DetailsColumnCommand::Hide,
+                L"details.pack.last");
+        }
+
+        // ---- the Source cell: the same root reading the REFINE facet uses ------------
+        std::vector<RootInfo> roots;
+        roots.push_back(RootInfo{ 1, L"C:\\Work", L"Work", true });
+        roots.push_back(RootInfo{ 2, L"C:\\Work\\Repo", L"Repo", true });
+        roots.push_back(RootInfo{ 3, L"C:\\Other", L"Other", false });
+        roots.push_back(RootInfo{ 0, L"C:\\Zero", L"Zero", true });
+        roots.push_back(RootInfo{ 4, L"C:\\Plain", L"", true });
+        roots.push_back(RootInfo{ 5, L"C:\\Trim\\", L"Trim", true });
+        CheckEq(DetailsSourceLabel(L"C:\\Work\\a.txt", roots), L"Work", L"details.source.work");
+        CheckEq(DetailsSourceLabel(L"C:\\Work", roots), L"Work", L"details.source.exact");
+        CheckEq(DetailsSourceLabel(L"C:\\Work\\Repo\\a.txt", roots), L"Repo",
+            L"details.source.longest");
+        CheckEq(DetailsSourceLabel(L"c:\\work\\A.TXT", roots), L"Work", L"details.source.case");
+        CheckEq(DetailsSourceLabel(L"C:\\WorkX\\a.txt", roots), L"", L"details.source.prefix");
+        CheckEq(DetailsSourceLabel(L"C:\\Other\\a.txt", roots), L"", L"details.source.disabled");
+        CheckEq(DetailsSourceLabel(L"C:\\Zero\\a.txt", roots), L"", L"details.source.zeroid");
+        CheckEq(DetailsSourceLabel(L"", roots), L"", L"details.source.emptypath");
+        CheckEq(DetailsSourceLabel(L"C:\\Elsewhere\\a.txt", roots), L"", L"details.source.outside");
+        CheckEq(DetailsSourceLabel(L"C:\\Plain\\a.txt", roots), L"C:\\Plain",
+            L"details.source.nolabel");
+        CheckEq(DetailsSourceLabel(L"C:\\Trim\\a.txt", roots), L"Trim", L"details.source.trailing");
+        { // a row outside every root answers empty rather than failing, and so does no roots at all
+            std::vector<RootInfo> const none;
+            CheckEq(DetailsSourceLabel(L"C:\\Work\\a.txt", none), L"", L"details.source.noroots");
+        }
+        { // the scan is capped at 64 roots and the first longest match wins, so a deeper root sitting
+          // past the cap cannot change what the column says
+            std::vector<RootInfo> many;
+            for (std::uint32_t index = 0u; index < 65u; ++index) {
+                many.push_back(RootInfo{ static_cast<std::int64_t>(index) + 1, L"C:\\Work",
+                    L"W" + std::to_wstring(index), true });
+            }
+            many.push_back(RootInfo{ 200, L"C:\\Work\\Repo", L"Repo", true });
+            CheckEq(DetailsSourceLabel(L"C:\\Work\\Repo\\a.txt", many), L"W0",
+                L"details.source.rootcap");
+        }
+        { // a label longer than the facet budget is clamped inside it, ellipsis included, so the
+          // column can never outgrow the facet it is supposed to agree with
+            std::vector<RootInfo> longRoot;
+            longRoot.push_back(RootInfo{ 9, L"C:\\Long", std::wstring(120u, L'R'), true });
+            std::wstring const label = DetailsSourceLabel(L"C:\\Long\\a.txt", longRoot);
+            CheckCount(label.size(), MaxFacetLabelChars, L"details.source.clamplength");
+            Check(!label.empty() && label[label.size() - 1u] == L'\u2026', L"details.source.ellipsis");
+            CheckEq(label, (std::wstring(63u, L'R') + L'\u2026').c_str(),
+                L"details.source.clamptext");
+        }
+    }
+
+    void RunNoMatch()
+    {
+        // Doc 34: an empty answer has to say why.  The panel has exactly one trigger -- a final,
+        // successful batch that carried no row for a query with something to search -- so every
+        // other field of the rule gets its own hiding case, and a hidden view must switch both
+        // affordances off so no button survives from the search before it.
+        using omni::ipc::SearchFilters;
+
+        // The one input shape that shows the panel: answered, idle, nothing matched, real query.
+        auto const emptyAnswer = []()
+        {
+            NoMatchInput input;
+            input.answered = true;
+            input.queryHasToken = true;
+            return input;
+        };
+        {
+            NoMatchView const idle = EvaluateNoMatch(NoMatchInput{});
+            Check(!idle.visible, L"nomatch.idle_is_hidden");
+            Check(idle.hint == NoMatchHint::None, L"nomatch.idle_hint_is_none");
+            Check(!idle.clearFiltersEnabled && !idle.relaxTimeEnabled,
+                L"nomatch.idle_affordances_are_off");
+        }
+        {
+            NoMatchView const view = EvaluateNoMatch(emptyAnswer());
+            Check(view.visible, L"nomatch.empty_answer_shows_panel");
+            Check(view.hint == NoMatchHint::NoMatch, L"nomatch.ready_index_says_no_match");
+            Check(!view.clearFiltersEnabled && !view.relaxTimeEnabled,
+                L"nomatch.no_active_filter_offers_nothing");
+        }
+        { // one hide reason at a time, then every reason at once
+            NoMatchInput input{ emptyAnswer() };
+            input.answered = false;
+            Check(!EvaluateNoMatch(input).visible, L"nomatch.unanswered_is_hidden");
+            input = emptyAnswer();
+            input.busy = true;
+            Check(!EvaluateNoMatch(input).visible, L"nomatch.busy_is_hidden");
+            input = emptyAnswer();
+            input.matchedCount = 1u;
+            Check(!EvaluateNoMatch(input).visible, L"nomatch.single_match_is_hidden");
+            input = emptyAnswer();
+            input.matchedCount = (std::numeric_limits<std::size_t>::max)();
+            Check(!EvaluateNoMatch(input).visible, L"nomatch.largest_count_is_hidden");
+            input = emptyAnswer();
+            input.queryHasToken = false;
+            Check(!EvaluateNoMatch(input).visible, L"nomatch.blank_query_is_hidden");
+            NoMatchInput every;
+            every.matchedCount = 1u;
+            every.queryHasToken = false;
+            every.filtersActive = true;
+            every.timeFilterActive = true;
+            every.indexReady = false;
+            NoMatchView const view = EvaluateNoMatch(every);
+            Check(!view.visible, L"nomatch.every_hide_reason_together");
+            Check(view.hint == NoMatchHint::None, L"nomatch.hidden_hint_is_none");
+            Check(!view.clearFiltersEnabled && !view.relaxTimeEnabled,
+                L"nomatch.hidden_never_keeps_enabled_affordances");
+        }
+        { // the hint splits on the one fact the user cannot see from the outside -- whether the
+          // index has finished answering -- and the affordances ride along with either sentence
+            NoMatchInput input{ emptyAnswer() };
+            input.indexReady = false;
+            NoMatchView const partial = EvaluateNoMatch(input);
+            Check(partial.visible, L"nomatch.partial_index_shows_panel");
+            Check(partial.hint == NoMatchHint::IndexIncomplete,
+                L"nomatch.partial_index_explains_the_gap");
+
+            input = emptyAnswer();
+            input.filtersActive = true;
+            NoMatchView const filtersOnly = EvaluateNoMatch(input);
+            Check(filtersOnly.clearFiltersEnabled, L"nomatch.filters_enable_clearing");
+            Check(!filtersOnly.relaxTimeEnabled, L"nomatch.filters_alone_leave_time_disabled");
+
+            input = emptyAnswer();
+            input.timeFilterActive = true;
+            NoMatchView const timeOnly = EvaluateNoMatch(input);
+            Check(!timeOnly.clearFiltersEnabled, L"nomatch.time_alone_leaves_clearing_disabled");
+            Check(timeOnly.relaxTimeEnabled, L"nomatch.time_enables_relaxing");
+
+            input = emptyAnswer();
+            input.filtersActive = true;
+            input.timeFilterActive = true;
+            input.indexReady = false;
+            NoMatchView const both = EvaluateNoMatch(input);
+            Check(both.visible && both.clearFiltersEnabled && both.relaxTimeEnabled,
+                L"nomatch.both_affordances_are_offered_together");
+            Check(both.hint == NoMatchHint::IndexIncomplete,
+                L"nomatch.affordances_do_not_change_the_hint");
+        }
+        { // the documented strings; a hint the model does not name renders no second line
+            CheckEq(std::wstring{ NoMatchTitle() }, L"\u6ca1\u6709\u627e\u5230\u5339\u914d\u5185\u5bb9", L"nomatch.title_text");
+            CheckEq(std::wstring{ NoMatchHintLabel(NoMatchHint::NoMatch) }, L"\u53ef\u4ee5\u5c1d\u8bd5\u6e05\u9664\u7b5b\u9009\u6216\u653e\u5bbd\u65f6\u95f4\u8303\u56f4",
+                L"nomatch.hint_no_match_text");
+            CheckEq(std::wstring{ NoMatchHintLabel(NoMatchHint::IndexIncomplete) }, L"\u5f53\u524d\u7d22\u5f15\u4ecd\u5728\u5b8c\u5584\uff0c\u6587\u6863\u5185\u5bb9/\u56fe\u7247\u7406\u89e3\u5c1a\u672a\u5168\u90e8\u5b8c\u6210",
+                L"nomatch.hint_index_text");
+            CheckEq(std::wstring{ NoMatchHintLabel(NoMatchHint::None) }, L"",
+                L"nomatch.hint_none_is_empty");
+            CheckEq(std::wstring{ NoMatchHintLabel(static_cast<NoMatchHint>(7u)) }, L"",
+                L"nomatch.hint_unknown_value_is_empty");
+        }
+        { // TimeFilterIsActive: 0 on the lower end means "no bound", while an engaged upper end is
+          // a bound even at 0 and at the largest timestamp the wire carries
+            SearchFilters const open;
+            Check(!TimeFilterIsActive(open), L"nomatch.time.open_range_is_inactive");
+            SearchFilters zeroAfter{ open };
+            zeroAfter.modifiedAfterMs = 0ull;
+            Check(!TimeFilterIsActive(zeroAfter), L"nomatch.time.zero_after_is_inactive");
+            SearchFilters oneAfter{ open };
+            oneAfter.modifiedAfterMs = 1ull;
+            Check(TimeFilterIsActive(oneAfter), L"nomatch.time.one_after_is_active");
+            SearchFilters maxAfter{ open };
+            maxAfter.modifiedAfterMs = (std::numeric_limits<std::uint64_t>::max)();
+            Check(TimeFilterIsActive(maxAfter), L"nomatch.time.max_after_is_active");
+            SearchFilters noBefore{ open };
+            noBefore.modifiedBeforeMs = std::nullopt;
+            Check(!TimeFilterIsActive(noBefore), L"nomatch.time.disengaged_before_is_inactive");
+            SearchFilters zeroBefore{ open };
+            zeroBefore.modifiedBeforeMs = 0ull;
+            Check(TimeFilterIsActive(zeroBefore), L"nomatch.time.zero_before_is_active");
+            SearchFilters maxBefore{ open };
+            maxBefore.modifiedBeforeMs = (std::numeric_limits<std::uint64_t>::max)();
+            Check(TimeFilterIsActive(maxBefore), L"nomatch.time.max_before_is_active");
+            SearchFilters closed{ open };
+            closed.modifiedAfterMs = 1ull;
+            closed.modifiedBeforeMs = 2ull;
+            Check(TimeFilterIsActive(closed), L"nomatch.time.closed_window_is_active");
+        }
+        { // FiltersAreActive: root id 0 is "any root" and narrows nothing; every other field
+          // narrows the answer on its own, including one end of a time window
+            SearchFilters const unused;
+            Check(!FiltersAreActive(unused), L"nomatch.filters.no_field_is_inactive");
+            SearchFilters extension{ unused };
+            extension.extensions.push_back(L"md");
+            Check(FiltersAreActive(extension), L"nomatch.filters.extension_is_active");
+            Check(!TimeFilterIsActive(extension), L"nomatch.filters.extension_is_not_time");
+            SearchFilters kind{ unused };
+            kind.kinds.push_back(L"document");
+            Check(FiltersAreActive(kind), L"nomatch.filters.kind_is_active");
+            SearchFilters noRoot{ unused };
+            noRoot.rootId = std::nullopt;
+            Check(!FiltersAreActive(noRoot), L"nomatch.filters.disengaged_root_is_inactive");
+            SearchFilters anyRoot{ unused };
+            anyRoot.rootId = 0ull;
+            Check(!FiltersAreActive(anyRoot), L"nomatch.filters.zero_root_is_inactive");
+            SearchFilters oneRoot{ unused };
+            oneRoot.rootId = 1ull;
+            Check(FiltersAreActive(oneRoot), L"nomatch.filters.first_root_is_active");
+            SearchFilters emptyPrefix{ unused };
+            emptyPrefix.pathPrefix = L"";
+            Check(!FiltersAreActive(emptyPrefix), L"nomatch.filters.empty_prefix_is_inactive");
+            SearchFilters prefix{ unused };
+            prefix.pathPrefix = L"C:\\Work";
+            Check(FiltersAreActive(prefix), L"nomatch.filters.prefix_is_active");
+            SearchFilters timeOnlyFilter{ unused };
+            timeOnlyFilter.modifiedAfterMs = 1ull;
+            Check(FiltersAreActive(timeOnlyFilter), L"nomatch.filters.time_makes_the_set_active");
+            SearchFilters everything;
+            everything.extensions.push_back(L"md");
+            everything.kinds.push_back(L"image");
+            everything.rootId = 7ull;
+            everything.pathPrefix = L"C:\\Work";
+            everything.modifiedAfterMs = 1ull;
+            everything.modifiedBeforeMs = 2ull;
+            Check(FiltersAreActive(everything), L"nomatch.filters.every_field_is_active");
+            Check(TimeFilterIsActive(everything), L"nomatch.filters.every_field_is_time_too");
+        }
+        { // what the window actually hands the rule: a kind filter can be cleared and has no time
+          // window to relax, while a time window is a filter too -- clearing everything clears it
+            SearchFilters kindOnly;
+            kindOnly.kinds.push_back(L"document");
+            NoMatchInput input{ emptyAnswer() };
+            input.filtersActive = FiltersAreActive(kindOnly);
+            input.timeFilterActive = TimeFilterIsActive(kindOnly);
+            NoMatchView const kindView = EvaluateNoMatch(input);
+            Check(kindView.clearFiltersEnabled && !kindView.relaxTimeEnabled,
+                L"nomatch.kind_filter_clears_only");
+
+            SearchFilters windowOnly;
+            windowOnly.modifiedBeforeMs = 1ull;
+            input = emptyAnswer();
+            input.filtersActive = FiltersAreActive(windowOnly);
+            input.timeFilterActive = TimeFilterIsActive(windowOnly);
+            NoMatchView const windowView = EvaluateNoMatch(input);
+            Check(windowView.clearFiltersEnabled && windowView.relaxTimeEnabled,
+                L"nomatch.time_window_relaxes_and_counts_as_a_filter");
+        }
+        { // queryHasToken is `!IsBlankQuery(query)`, and the documented query shape is
+          // space-separated terms: a multi-word query is never the zero-query state, and input
+          // that is only whitespace never gets told it found nothing
+            wchar_t const* const multiword[] = { L"report notes", L"report   notes",
+                L"  report notes  ", L"\u5b63\u5ea6 \u62a5\u544a", L"\U0001f4c1 \u62a5\u544a" };
+            for (wchar_t const* query : multiword) {
+                Check(!IsBlankQuery(query), L"nomatch.multiword_query_has_a_token");
+                NoMatchInput input{ emptyAnswer() };
+                input.queryHasToken = !IsBlankQuery(query);
+                Check(EvaluateNoMatch(input).visible, L"nomatch.multiword_empty_answer_shows_panel");
+            }
+            Check(IsBlankQuery(L"   "), L"nomatch.spaces_only_has_no_token");
+            NoMatchInput blank{ emptyAnswer() };
+            blank.queryHasToken = !IsBlankQuery(L"   ");
+            Check(!EvaluateNoMatch(blank).visible, L"nomatch.spaces_only_stays_silent");
+        }
+    }
+
+    void RunGrouping()
+    {
+        // Doc 58: grouping is a presentation of the rows the query already returned.  The model has
+        // to be exact about four things: which bucket a row belongs to, what a header is allowed to
+        // claim (the count it can see, never a total it refused to ask for), how a collapsed group
+        // hides rows without dropping them, and that the slot index the list shows translates back
+        // to the row it renders.
+        const std::int32_t shanghai = 480;
+
+        // Local noon of a local calendar day: the day starts offset minutes west of UTC.
+        auto const localNoon = [](std::int64_t const localDay, std::int32_t const offset)
+        {
+            return static_cast<std::uint64_t>(
+                (localDay * 86400ll - offset * 60ll) * 1000ll + 43200000ll);
+        };
+
+        // Wednesday 2026-10-14 at 12:00 in Asia/Shanghai is local day 20740, and the Monday that
+        // starts its week is local day 20738.  Every calendar expectation below is arithmetic on
+        // those two numbers, so a wrong day-to-date conversion cannot pass.
+        GroupContext clock;
+        clock.nowMs = localNoon(20740, shanghai);
+        clock.offsetMinutes = shanghai;
+        auto const bucketOn = [&clock, &localNoon](std::int64_t const localDay)
+        {
+            return DateGroupBucket(localNoon(localDay, clock.offsetMinutes), clock);
+        };
+
+        {
+            CheckEq(std::wstring(GroupModeLabel(GroupMode::None)),
+                L"\u4e0d\u5206\u7ec4", L"grouping.none_mode_is_labelled");
+            CheckEq(std::wstring(GroupModeLabel(GroupMode::Kind)),
+                L"\u7c7b\u578b", L"grouping.kind_mode_is_labelled");
+            CheckEq(std::wstring(GroupModeLabel(GroupMode::Date)),
+                L"\u65f6\u95f4", L"grouping.date_mode_is_labelled");
+            CheckEq(std::wstring(GroupModeLabel(GroupMode::Source)),
+                L"\u6765\u6e90", L"grouping.source_mode_is_labelled");
+            CheckEq(std::wstring(GroupModeLabel(GroupMode::ParentFolder)),
+                L"\u4e0a\u7ea7\u6587\u4ef6\u5939", L"grouping.folder_mode_is_labelled");
+            CheckEq(std::wstring(GroupModeLabel(GroupMode::ContentIdentity)),
+                L"\u7248\u672c\u5bb6\u65cf", L"grouping.identity_mode_is_labelled");
+            CheckEq(std::wstring(GroupModeLabel(GroupMode::Tag)),
+                L"\u6807\u7b7e", L"grouping.tag_mode_is_labelled");
+            CheckEq(std::wstring(GroupModeLabel(static_cast<GroupMode>(200u))),
+                L"\u4e0d\u5206\u7ec4", L"grouping.undefined_mode_does_not_group");
+        }
+        {
+            bool roundTrips = true;
+            bool slotsMatch = true;
+            bool tokensDiffer = true;
+            for (std::uint32_t index = 0; index < GroupModeCount; ++index) {
+                GroupMode const mode = GroupModeFromIndex(index);
+                if (GroupModeIndex(mode) != index) {
+                    slotsMatch = false;
+                }
+                if (GroupModeFromToken(GroupModeToken(mode)) != mode) {
+                    roundTrips = false;
+                }
+                for (std::uint32_t other = 0; other < index; ++other) {
+                    if (std::wstring(GroupModeToken(mode))
+                        == GroupModeToken(GroupModeFromIndex(other))) {
+                        tokensDiffer = false;
+                    }
+                }
+            }
+            Check(roundTrips, L"grouping.persisted_tokens_round_trip");
+            Check(slotsMatch, L"grouping.combo_box_slots_round_trip");
+            Check(tokensDiffer, L"grouping.tokens_are_distinct");
+            Check(GroupModeCount == 7u, L"grouping.one_mode_per_documented_dimension_plus_none");
+            Check(GroupModeFromToken(L"") == GroupMode::None,
+                L"grouping.empty_token_does_not_group");
+            Check(GroupModeFromToken(L"kindly") == GroupMode::None,
+                L"grouping.unknown_token_does_not_group");
+            Check(GroupModeFromIndex(GroupModeCount) == GroupMode::None,
+                L"grouping.index_past_the_end_does_not_group");
+            Check(GroupModeFromIndex(std::numeric_limits<std::uint32_t>::max())
+                == GroupMode::None, L"grouping.largest_index_does_not_group");
+        }
+        {
+            CheckEq(std::wstring(GroupDateBucketLabel(GroupDateToday)),
+                L"\u4eca\u5929", L"grouping.today_bucket_is_labelled");
+            CheckEq(std::wstring(GroupDateBucketLabel(GroupDateWeek)),
+                L"\u672c\u5468", L"grouping.week_bucket_is_labelled");
+            CheckEq(std::wstring(GroupDateBucketLabel(GroupDateMonth)),
+                L"\u672c\u6708", L"grouping.month_bucket_is_labelled");
+            CheckEq(std::wstring(GroupDateBucketLabel(GroupDateYear)),
+                L"\u672c\u5e74", L"grouping.year_bucket_is_labelled");
+            CheckEq(std::wstring(GroupDateBucketLabel(GroupDateEarlier)),
+                L"\u66f4\u65e9", L"grouping.earlier_bucket_is_labelled");
+            CheckEq(std::wstring(GroupDateBucketLabel(GroupDateUnknown)),
+                L"\u65f6\u95f4\u672a\u77e5", L"grouping.unknown_bucket_is_labelled");
+            Check(std::wstring(GroupDateBucketLabel(GroupDateCount)).empty(),
+                L"grouping.undefined_bucket_has_no_label");
+        }
+        {
+            Check(bucketOn(20740) == GroupDateToday, L"grouping.same_calendar_day_is_today");
+            Check(bucketOn(20741) == GroupDateToday, L"grouping.skewed_clock_joins_today");
+            Check(bucketOn(20739) == GroupDateWeek, L"grouping.yesterday_is_in_the_week");
+            Check(bucketOn(20738) == GroupDateWeek, L"grouping.monday_starts_the_week");
+            Check(bucketOn(20737) == GroupDateMonth, L"grouping.sunday_has_left_the_week");
+            Check(bucketOn(20731) == GroupDateMonth, L"grouping.earlier_this_month_is_this_month");
+            Check(bucketOn(20726) == GroupDateYear, L"grouping.last_month_falls_to_this_year");
+            Check(bucketOn(20454) == GroupDateYear, L"grouping.january_is_in_this_year");
+            Check(bucketOn(20453) == GroupDateEarlier, L"grouping.new_years_eve_is_earlier");
+            // A leap day a week before a March clock only lands in the right bucket if the
+            // day-to-date arithmetic counts February 29 at all.
+            GroupContext leap;
+            leap.nowMs = localNoon(19783, shanghai);
+            leap.offsetMinutes = shanghai;
+            Check(DateGroupBucket(localNoon(19778, shanghai), leap) == GroupDateYear,
+                L"grouping.leap_day_is_in_this_year");
+            Check(DateGroupBucket(localNoon(19782, shanghai), leap) == GroupDateWeek,
+                L"grouping.leap_february_sits_in_the_week");
+        }
+        {
+            Check(DateGroupBucket(std::nullopt, clock) == GroupDateUnknown,
+                L"grouping.missing_timestamp_is_unknown");
+            Check(DateGroupBucket(4107456000001ull, clock) == GroupDateUnknown,
+                L"grouping.timestamp_past_the_ceiling_is_unknown");
+            GroupContext brokenClock;
+            brokenClock.nowMs = 4107456000001ull;
+            brokenClock.offsetMinutes = shanghai;
+            Check(DateGroupBucket(clock.nowMs, brokenClock) == GroupDateUnknown,
+                L"grouping.an_unusable_clock_claims_no_calendar");
+            // Both endpoints of a zone shift move together, so a bogus offset can only matter at a
+            // day boundary: these two instants are 310 minutes apart and cross the boundary only if
+            // the offset is clamped to a real zone instead of moving the calendar by 69 days.
+            GroupContext bogus;
+            bogus.nowMs = 1791906000000ull;
+            bogus.offsetMinutes = 100000;
+            Check(DateGroupBucket(1791887400000ull, bogus) == GroupDateToday,
+                L"grouping.a_bogus_offset_is_clamped_to_a_real_zone");
+            GroupContext clamped;
+            clamped.nowMs = bogus.nowMs;
+            clamped.offsetMinutes = 840;
+            Check(DateGroupBucket(1791887400000ull, clamped) == GroupDateToday,
+                L"grouping.the_clamped_zone_itself_is_consistent");
+            GroupContext west;
+            west.nowMs = 0ull;
+            west.offsetMinutes = -100000;
+            Check(DateGroupBucket(0ull, west) == GroupDateToday,
+                L"grouping.a_bogus_west_offset_never_invents_a_bucket");
+        }
+        {
+            GroupContext context;
+            context.nowMs = clock.nowMs;
+            context.offsetMinutes = clock.offsetMinutes;
+            Check(!GroupKeyFor(MakeHit(L"file", L"a", L"C:\\a"), GroupMode::None, context).has_value(),
+                L"grouping.no_mode_names_no_group");
+            Check(!GroupKeyFor(MakeHit(L"file", L"a", L"C:\\a"),
+                static_cast<GroupMode>(200u), context).has_value(),
+                L"grouping.an_undefined_mode_names_no_group");
+
+            auto dated = MakeHit(L"file", L"a.md", L"C:\\Work\\a.md");
+            dated.indexedMtimeMs = clock.nowMs;
+            auto const datedKey = GroupKeyFor(dated, GroupMode::Date, clock);
+            Check(datedKey.has_value(), L"grouping.date_key_exists");
+            CheckEq(datedKey->label, L"\u4eca\u5929", L"grouping.date_key_uses_the_calendar_bucket");
+            CheckEq(datedKey->token, L"date:0", L"grouping.date_token_is_the_bucket_number");
+            auto const undatedKey = GroupKeyFor(
+                MakeHit(L"file", L"b.md", L"C:\\Work\\b.md"), GroupMode::Date, clock);
+            CheckEq(undatedKey->label, L"\u65f6\u95f4\u672a\u77e5",
+                L"grouping.date_key_without_a_timestamp_says_so");
+            Check(undatedKey->token != datedKey->token,
+                L"grouping.an_unknown_date_is_its_own_group");
+
+            auto report = MakeHit(L"document", L"a.pdf", L"C:\\Work\\a.pdf");
+            auto const sameKind = GroupKeyFor(
+                MakeHit(L"document", L"b.pdf", L"C:\\Work\\b.pdf"), GroupMode::Kind, context);
+            auto const imageKind = GroupKeyFor(
+                MakeHit(L"image", L"c.png", L"C:\\c.png"), GroupMode::Kind, context);
+            auto const blankKind = GroupKeyFor(MakeHit(L"", L"d", L"D:\\d"), GroupMode::Kind, context);
+            Check(sameKind->token == GroupKeyFor(report, GroupMode::Kind, context)->token,
+                L"grouping.the_same_kind_is_one_group");
+            Check(imageKind->token != sameKind->token,
+                L"grouping.a_different_kind_is_another_group");
+            CheckEq(blankKind->label, L"\u672a\u77e5\u7c7b\u578b",
+                L"grouping.a_row_without_a_kind_is_named");
+            Check(blankKind->token != sameKind->token,
+                L"grouping.an_unknown_kind_is_not_merged_with_a_real_one");
+            auto const longA = GroupKeyFor(
+                MakeHit(std::wstring(90u, L'a') + L"x", L"a", L"D:\\a"), GroupMode::Kind, context);
+            auto const longB = GroupKeyFor(
+                MakeHit(std::wstring(90u, L'a') + L"y", L"b", L"D:\\b"), GroupMode::Kind, context);
+            Check(longA->label == longB->label,
+                L"grouping.two_long_kinds_render_the_same_header");
+            Check(longA->token != longB->token,
+                L"grouping.two_long_kinds_are_not_merged_by_their_prefix");
+            Check(longA->label.size() <= MaxFacetLabelChars,
+                L"grouping.a_kind_header_respects_the_display_cap");
+        }
+        {
+            std::vector<RootInfo> roots;
+            roots.push_back(RootInfo{ 1, L"C:\\Work", L"Work", true });
+            roots.push_back(RootInfo{ 2, L"C:\\Work\\Notes", L"Notes", true });
+            roots.push_back(RootInfo{ 7, L"\\\\nas\\share", L"Work", true });
+            GroupContext context;
+            context.roots = roots;
+            auto const notesKey = GroupKeyFor(
+                MakeHit(L"file", L"a.md", L"C:\\Work\\Notes\\a.md"), GroupMode::Source, context);
+            auto const workKey = GroupKeyFor(
+                MakeHit(L"file", L"b.md", L"C:\\Work\\b.md"), GroupMode::Source, context);
+            auto const outsideKey = GroupKeyFor(
+                MakeHit(L"file", L"c.md", L"D:\\Else\\c.md"), GroupMode::Source, context);
+            auto const nasKey = GroupKeyFor(
+                MakeHit(L"file", L"d.md", L"\\\\nas\\share\\d.md"), GroupMode::Source, context);
+            CheckEq(notesKey->label, L"Notes", L"grouping.source_header_is_the_root_label");
+            CheckEq(notesKey->token, L"source:2", L"grouping.source_token_is_the_root_id");
+            Check(notesKey->token != workKey->token,
+                L"grouping.a_nested_root_is_its_own_group");
+            CheckEq(outsideKey->label, L"\u672a\u77e5\u6765\u6e90",
+                L"grouping.a_row_outside_every_root_is_named");
+            CheckEq(outsideKey->token, L"source:0", L"grouping.an_unknown_root_has_one_token");
+            Check(nasKey->label == workKey->label, L"grouping.two_roots_can_share_a_label");
+            Check(nasKey->token != workKey->token,
+                L"grouping.two_roots_with_one_label_stay_two_groups");
+        }
+        {
+            GroupContext context;
+            auto const parentOf = [&context](std::wstring const& path)
+            {
+                auto const key = GroupKeyFor(
+                    MakeHit(L"file", L"x", path), GroupMode::ParentFolder, context);
+                return key ? key->label : std::wstring{};
+            };
+            CheckEq(parentOf(L"C:\\Work\\Notes\\a.md"), L"C:\\Work\\Notes",
+                L"grouping.parent_is_the_containing_directory");
+            CheckEq(parentOf(L"C:\\b.md"), L"C:\\",
+                L"grouping.a_drive_root_keeps_its_separator");
+            CheckEq(parentOf(L"/c.md"), L"/", L"grouping.a_posix_root_keeps_its_separator");
+            CheckEq(parentOf(L"d.md"), L"\u672a\u77e5\u4f4d\u7f6e",
+                L"grouping.a_relative_name_has_no_parent");
+            CheckEq(parentOf(L"C:\\Work\\\\e.md"), L"C:\\Work",
+                L"grouping.repeated_separators_fold_into_one_boundary");
+            CheckEq(parentOf(L"\\\\nas\\share\\f.md"), L"\\\\nas\\share",
+                L"grouping.an_unc_parent_is_the_share");
+            CheckEq(parentOf(L"\\\\g.md"), L"\\\\",
+                L"grouping.a_leading_separator_run_is_a_parent");
+            CheckEq(parentOf(L"\\\\"), L"\u672a\u77e5\u4f4d\u7f6e",
+                L"grouping.a_path_of_nothing_but_separators_is_not_a_parent");
+            auto const deepKey = GroupKeyFor(MakeHit(L"file", L"h.md",
+                L"C:\\" + std::wstring(200u, L'd') + L"\\h.md"), GroupMode::ParentFolder, context);
+            Check(deepKey->label.size() <= MaxFacetLabelChars,
+                L"grouping.a_long_folder_header_is_clamped");
+            Check(deepKey->token.size() > MaxFacetLabelChars,
+                L"grouping.a_long_folder_token_keeps_the_whole_path");
+        }
+        {
+            auto family = MakeHit(L"document", L"a.pdf", L"C:\\Work\\a.pdf");
+            std::array<std::uint8_t, 32> token{};
+            token[0] = 0xde;
+            token[31] = 0x07;
+            family.groupToken = token;
+            auto twin = family;
+            twin.name = L"b.pdf";
+            twin.objectId = 9u;
+            auto loneA = MakeHit(L"document", L"c.pdf", L"C:\\Work\\c.pdf");
+            loneA.objectId = 11u;
+            auto loneB = MakeHit(L"document", L"d.pdf", L"C:\\Work\\d.pdf");
+            loneB.objectId = 12u;
+            GroupContext context;
+            auto const familyKey = GroupKeyFor(family, GroupMode::ContentIdentity, context);
+            auto const twinKey = GroupKeyFor(twin, GroupMode::ContentIdentity, context);
+            auto const loneAKey = GroupKeyFor(loneA, GroupMode::ContentIdentity, context);
+            auto const loneBKey = GroupKeyFor(loneB, GroupMode::ContentIdentity, context);
+            Check(familyKey->token == twinKey->token,
+                L"grouping.a_version_family_shares_one_token");
+            CheckEq(familyKey->label, L"\u7248\u672c\u5bb6\u65cf",
+                L"grouping.a_version_family_is_labelled");
+            Check(familyKey->token.size() == 73u,
+                L"grouping.a_family_token_carries_the_whole_digest");
+            Check(familyKey->token.rfind(L"identity:de00", 0) == 0u,
+                L"grouping.a_family_token_is_hex");
+            CheckEq(loneAKey->label, L"\u72ec\u7acb\u6587\u4ef6",
+                L"grouping.a_row_without_a_family_is_its_own");
+            Check(loneAKey->token != loneBKey->token,
+                L"grouping.unrelated_rows_are_not_merged_into_one_family");
+        }
+        {
+            GroupContext context;
+            auto hit = MakeHit(L"file", L"a.md", L"C:\\Work\\a.md");
+            auto const unreadKey = GroupKeyFor(hit, GroupMode::Tag, context);
+            CheckEq(unreadKey->label, L"\u6807\u7b7e\u672a\u8bfb\u53d6",
+                L"grouping.a_tag_that_was_never_read_says_so");
+            CheckEq(unreadKey->token, L"tag:unread", L"grouping.an_unread_tag_has_one_token");
+            Check(!RecordGroupTag(context, L"", L"x"), L"grouping.an_empty_path_is_refused");
+            Check(RecordGroupTag(context, hit.path, L""), L"grouping.a_tag_reading_is_recorded");
+            auto const bareKey = GroupKeyFor(hit, GroupMode::Tag, context);
+            CheckEq(bareKey->label, L"\u672a\u6807\u8bb0",
+                L"grouping.asked_and_untagged_is_not_the_same_as_never_asked");
+            CheckEq(bareKey->token, L"tag:none", L"grouping.an_untagged_row_has_one_token");
+            Check(bareKey->token != unreadKey->token,
+                L"grouping.untagged_and_unread_are_two_groups");
+            Check(RecordGroupTag(context, hit.path, L"\u5de5\u4f5c"),
+                L"grouping.a_later_reading_replaces_the_earlier_one");
+            CheckCount(context.tags.size(), 1u,
+                L"grouping.a_repeated_path_replaces_rather_than_duplicates");
+            auto const taggedKey = GroupKeyFor(hit, GroupMode::Tag, context);
+            CheckEq(taggedKey->label, L"\u5de5\u4f5c", L"grouping.the_tag_itself_is_the_header");
+            Check(taggedKey->token != bareKey->token,
+                L"grouping.a_tagged_row_leaves_the_untagged_group");
+            for (std::uint32_t index = 0; index < MaxGroupTagEntries; ++index) {
+                RecordGroupTag(context,
+                    L"C:\\Work\\extra" + std::to_wstring(index) + L".md", L"x");
+            }
+            CheckCount(context.tags.size(), MaxGroupTagEntries,
+                L"grouping.the_tag_table_is_bounded");
+            Check(!RecordGroupTag(context, L"C:\\Work\\one_more.md", L"y"),
+                L"grouping.a_full_tag_table_refuses_another_entry");
+        }
+        {
+            CheckEq(GroupCountLabel(0u, false), L"0", L"grouping.an_empty_group_counts_zero");
+            CheckEq(GroupCountLabel(1u, false), L"1", L"grouping.one_row_counts_exactly");
+            CheckEq(GroupCountLabel(19u, false), L"19",
+                L"grouping.the_last_exact_count_is_exact");
+            CheckEq(GroupCountLabel(19u, true), L"19+",
+                L"grouping.a_cut_page_marks_an_exact_count_open");
+            CheckEq(GroupCountLabel(20u, false), L"20+",
+                L"grouping.twenty_rows_is_an_open_count");
+            CheckEq(GroupCountLabel(99u, false), L"20+",
+                L"grouping.a_page_before_the_next_step_is_still_open");
+            CheckEq(GroupCountLabel(100u, false), L"100+",
+                L"grouping.a_hundred_rows_is_the_larger_open_count");
+            CheckEq(GroupCountLabel(std::numeric_limits<std::size_t>::max(), false), L"100+",
+                L"grouping.the_largest_count_never_overflows_the_label");
+        }
+        {
+            std::vector<std::wstring> collapsed;
+            Check(!ToggleGroupCollapsed(collapsed, L""),
+                L"grouping.an_empty_token_cannot_be_collapsed");
+            Check(collapsed.empty(), L"grouping.a_refused_collapse_changes_nothing");
+            Check(!GroupIsCollapsed(collapsed, L""), L"grouping.an_empty_token_is_never_collapsed");
+            Check(ToggleGroupCollapsed(collapsed, L"kind:a"), L"grouping.a_header_can_be_collapsed");
+            Check(GroupIsCollapsed(collapsed, L"kind:a"), L"grouping.the_collapse_is_read_back");
+            Check(!GroupIsCollapsed(collapsed, L"kind:b"), L"grouping.another_group_stays_open");
+            Check(ToggleGroupCollapsed(collapsed, L"kind:a"),
+                L"grouping.the_same_header_opens_again");
+            Check(collapsed.empty(), L"grouping.opening_a_group_forgets_the_token");
+            for (std::uint32_t index = 0; index <= MaxCollapsedGroups; ++index) {
+                ToggleGroupCollapsed(collapsed, L"t" + std::to_wstring(index));
+            }
+            CheckCount(collapsed.size(), MaxCollapsedGroups,
+                L"grouping.the_collapse_state_is_bounded");
+            Check(!GroupIsCollapsed(collapsed, L"t0"),
+                L"grouping.a_full_collapse_state_forgets_the_oldest");
+            Check(GroupIsCollapsed(collapsed, L"t" + std::to_wstring(MaxCollapsedGroups)),
+                L"grouping.a_full_collapse_state_keeps_the_newest");
+        }
+        {
+            GroupContext context;
+            std::vector<std::wstring> empty;
+            std::vector<SearchResult> none;
+            auto const offEmpty = BuildGroupPlan(none, GroupMode::None, empty, context, false);
+            CheckCount(offEmpty.slots.size(), 0u, L"grouping.no_grouping_and_no_rows_is_empty");
+            std::vector<SearchResult> three{
+                MakeHit(L"a", L"1", L"C:\\1"),
+                MakeHit(L"b", L"2", L"C:\\2"),
+                MakeHit(L"a", L"3", L"C:\\3"),
+            };
+            auto const flat = BuildGroupPlan(three, GroupMode::None, empty, context, false);
+            CheckCount(flat.slots.size(), 3u, L"grouping.no_grouping_gives_one_slot_per_row");
+            CheckCount(flat.hiddenRows.size(), 0u, L"grouping.no_grouping_hides_nothing");
+            bool straight = true;
+            for (std::size_t index = 0; index < flat.slots.size(); ++index) {
+                if (flat.slots[index].header || flat.slots[index].row != index) {
+                    straight = false;
+                }
+            }
+            Check(straight, L"grouping.the_default_list_maps_slots_straight_to_rows");
+
+            auto const plan = BuildGroupPlan(three, GroupMode::Kind, empty, context, false);
+            CheckCount(plan.slots.size(), 5u, L"grouping.grouping_adds_one_header_per_group");
+            Check(plan.slots[0].header && plan.slots[0].row == GroupHeaderSlotRow,
+                L"grouping.a_header_names_no_row");
+            CheckEq(plan.slots[0].label, L"a",
+                L"grouping.the_first_header_is_the_first_rows_group");
+            CheckEq(plan.slots[0].count, L"2", L"grouping.a_header_counts_the_rows_on_screen");
+            Check(plan.slots[1].row == 0u && plan.slots[2].row == 2u,
+                L"grouping.a_groups_rows_are_adjacent");
+            CheckEq(plan.slots[3].label, L"b", L"grouping.the_second_header_follows_its_rows");
+            Check(plan.slots[4].row == 1u, L"grouping.the_second_group_holds_its_own_row");
+            CheckCount(plan.hiddenRows.size(), 0u, L"grouping.nothing_is_hidden_without_a_collapse");
+
+            std::vector<SearchResult> interleaved{
+                MakeHit(L"b", L"1", L"C:\\1"),
+                MakeHit(L"a", L"2", L"C:\\2"),
+                MakeHit(L"b", L"3", L"C:\\3"),
+                MakeHit(L"a", L"4", L"C:\\4"),
+            };
+            auto const mixed = BuildGroupPlan(interleaved, GroupMode::Kind, empty, context, false);
+            CheckEq(mixed.slots[0].label, L"b",
+                L"grouping.groups_follow_the_answer_not_the_alphabet");
+            CheckCount(mixed.slots.size(), 6u, L"grouping.every_row_keeps_a_slot");
+
+            std::vector<std::wstring> folded;
+            ToggleGroupCollapsed(folded, plan.slots[3].token);
+            auto const hidden = BuildGroupPlan(three, GroupMode::Kind, folded, context, false);
+            CheckCount(hidden.slots.size(), 4u,
+                L"grouping.a_collapsed_group_gives_its_rows_no_slot");
+            Check(hidden.slots[3].collapsed && hidden.slots[3].token == plan.slots[3].token,
+                L"grouping.a_header_reports_its_own_collapse");
+            CheckCount(hidden.hiddenRows.size(), 1u,
+                L"grouping.a_collapsed_row_is_recorded_not_dropped");
+            Check(hidden.hiddenRows[0] == 1u, L"grouping.the_hidden_row_is_the_right_row");
+
+            auto const paged = BuildGroupPlan(three, GroupMode::Kind, empty, context, true);
+            CheckEq(paged.slots[3].count, L"1+",
+                L"grouping.a_cut_page_says_so_on_a_one_row_group");
+
+            std::vector<SearchResult> many;
+            for (std::uint32_t index = 0; index <= MaxGroupHeaders; ++index) {
+                many.push_back(MakeHit(L"k" + std::to_wstring(index), L"n",
+                    L"C:\\n" + std::to_wstring(index)));
+            }
+            auto const spilled = BuildGroupPlan(many, GroupMode::Kind, empty, context, false);
+            CheckCount(spilled.slots.size(), MaxGroupHeaders * 2u + 2u,
+                L"grouping.groups_past_the_cap_fold_instead_of_growing");
+            Check(!spilled.slots.back().header
+                && spilled.slots.back().row == many.size() - 1u,
+                L"grouping.the_fold_still_gives_its_rows_a_slot");
+            CheckEq(spilled.slots[spilled.slots.size() - 2u].label,
+                L"\u5176\u4ed6\u5206\u7ec4", L"grouping.the_fold_is_named");
+            CheckEq(spilled.slots[spilled.slots.size() - 2u].count, L"1",
+                L"grouping.the_fold_counts_its_rows");
+
+            auto const lost = BuildGroupPlan(
+                three, static_cast<GroupMode>(200u), empty, context, false);
+            CheckCount(lost.slots.size(), 4u, L"grouping.an_undefined_mode_keeps_every_row");
+            CheckEq(lost.slots[0].label, L"\u5176\u4ed6\u5206\u7ec4",
+                L"grouping.an_undefined_mode_folds_once");
+
+            std::vector<SearchResult> twenty;
+            for (std::uint32_t index = 0; index < 20u; ++index) {
+                twenty.push_back(MakeHit(L"same", L"n", L"C:\\n" + std::to_wstring(index)));
+            }
+            auto const crowded = BuildGroupPlan(twenty, GroupMode::Kind, empty, context, false);
+            CheckEq(crowded.slots[0].count, L"20+",
+                L"grouping.a_full_group_reports_an_open_count");
+            std::size_t bodies = 0;
+            bool everyBodyIsARow = true;
+            for (GroupSlot const& slot : crowded.slots) {
+                if (!slot.header) {
+                    ++bodies;
+                    if (slot.row >= twenty.size()) {
+                        everyBodyIsARow = false;
+                    }
+                }
+            }
+            Check(everyBodyIsARow, L"grouping.every_body_slot_points_at_a_real_row");
+            CheckCount(bodies + crowded.hiddenRows.size(), twenty.size(),
+                L"grouping.slots_and_hidden_rows_are_the_whole_page");
+        }
+        {
+            // The list indexes slots and the rest of the window indexes rows, so these four
+            // lookups are the only translation between the two.  A header has to answer "no row"
+            // and a collapsed row has to answer "no slot", or the Inspector would follow whichever
+            // row happened to slide into the place the user last looked at.
+            GroupContext context;
+            context.nowMs = localNoon(20740, shanghai);
+            context.offsetMinutes = shanghai;
+            std::vector<std::wstring> empty;
+            std::vector<SearchResult> pages;
+            pages.push_back(MakeHit(L"report", L"one", L"C:\\one.txt"));
+            pages.push_back(MakeHit(L"picture", L"two", L"C:\\two.png"));
+            pages.push_back(MakeHit(L"report", L"three", L"C:\\three.txt"));
+            auto const flat = BuildGroupPlan(pages, GroupMode::None, empty, context, false);
+            auto const rowOf = [](std::optional<std::size_t> const& value)
+            {
+                return value.has_value() ? *value : static_cast<std::size_t>(-1);
+            };
+            Check(rowOf(GroupSlotRow(flat, 2u)) == 2u,
+                L"grouping.grouping_off_reads_a_slot_as_its_own_row");
+            Check(!GroupSlotRow(flat, 3u).has_value(),
+                L"grouping.a_slot_past_the_page_names_no_row");
+            Check(rowOf(FirstGroupBodySlot(flat)) == 0u,
+                L"grouping.an_ungrouped_page_starts_at_its_first_slot");
+            Check(rowOf(GroupSlotForRow(flat, 1u)) == 1u,
+                L"grouping.an_ungrouped_page_finds_its_row_where_it_stands");
+
+            // Group order is first appearance, so the slots read: header report, row 0, row 2,
+            // header picture, row 1.
+            auto const grouped = BuildGroupPlan(pages, GroupMode::Kind, empty, context, false);
+            Check(!GroupSlotRow(grouped, 0u).has_value(), L"grouping.a_header_names_no_row");
+            Check(rowOf(GroupSlotRow(grouped, 1u)) == 0u,
+                L"grouping.the_first_slot_below_a_header_is_the_first_row");
+            Check(rowOf(GroupSlotRow(grouped, 4u)) == 1u,
+                L"grouping.a_body_slot_answers_the_row_it_renders");
+            Check(!GroupSlotRow(grouped, 5u).has_value(),
+                L"grouping.a_slot_past_the_grouped_page_names_no_row");
+            Check(rowOf(FirstGroupBodySlot(grouped)) == 1u,
+                L"grouping.a_grouped_page_starts_below_its_first_header");
+            Check(rowOf(GroupSlotForRow(grouped, 1u)) == 4u,
+                L"grouping.a_row_is_found_where_the_groups_put_it");
+            Check(!GroupSlotForRow(grouped, 9u).has_value(),
+                L"grouping.a_row_that_is_not_on_the_page_has_no_slot");
+
+            std::vector<std::wstring> folded;
+            folded.push_back(grouped.slots[0].token);
+            auto const hiddenPlan = BuildGroupPlan(pages, GroupMode::Kind, folded, context, false);
+            Check(!GroupSlotForRow(hiddenPlan, 0u).has_value(),
+                L"grouping.a_collapsed_row_has_no_slot_to_jump_to");
+            Check(rowOf(FirstGroupBodySlot(hiddenPlan)) == 2u,
+                L"grouping.a_collapsed_header_does_not_open_the_page");
+
+            Check(rowOf(GroupStepOffHeader(grouped, 0u, GroupHeaderSlotRow)) == 1u,
+                L"grouping.a_header_with_no_history_steps_down");
+            Check(rowOf(GroupStepOffHeader(grouped, 3u, 2u)) == 4u,
+                L"grouping.a_header_walked_into_from_above_steps_on_down");
+            Check(rowOf(GroupStepOffHeader(grouped, 3u, 4u)) == 2u,
+                L"grouping.a_header_walked_into_from_below_steps_back_up");
+            Check(!GroupStepOffHeader(grouped, 0u, 1u).has_value(),
+                L"grouping.walking_up_past_the_first_header_leaves_the_selection_alone");
+
+            std::vector<std::wstring> allFolded;
+            allFolded.push_back(grouped.slots[0].token);
+            allFolded.push_back(grouped.slots[3].token);
+            auto const sealed = BuildGroupPlan(pages, GroupMode::Kind, allFolded, context, false);
+            Check(!FirstGroupBodySlot(sealed).has_value(),
+                L"grouping.a_fully_collapsed_page_offers_no_row");
+            Check(!GroupStepOffHeader(sealed, 0u, GroupHeaderSlotRow).has_value(),
+                L"grouping.a_header_with_no_row_nearby_leaves_the_selection_alone");
+            Check(!GroupStepOffHeader(sealed, 9u, 0u).has_value(),
+                L"grouping.a_slot_past_a_collapsed_page_steps_nowhere");
+        }
+    }
+
+    // Doc 66: the file-operation safety model.  Nothing but this probe executes those rules until
+    // a person does the same thing in a window, so every refusal the model can produce appears
+    // here, and the destructive paths are checked line by line: what the dialog would say, how
+    // many objects it would name, and what still has to be typed before anything runs.
+    void RunFileOperations()
+    {
+        auto const makeTarget = [](std::wstring name, std::wstring path, bool directory)
+        {
+            FileOperationTarget value;
+            value.name = std::move(name);
+            value.path = std::move(path);
+            value.directory = directory;
+            return value;
+        };
+        // 季度报告
+        wchar_t const* const reportCjk = L"\x5b63\x5ea6\x62a5\x544a";
+
+        // ---- what a name may be ------------------------------------------------------
+        CheckCount(FileNameStemLength(L"notes.txt", false), 5u, L"fileops.stem_drops_the_extension");
+        CheckCount(FileNameStemLength(L"report.final.docx", false), 12u,
+            L"fileops.stem_keeps_an_inner_dot");
+        CheckCount(FileNameStemLength(L"notes", false), 5u, L"fileops.stem_without_a_dot_is_whole");
+        CheckCount(FileNameStemLength(L".gitignore", false), 10u,
+            L"fileops.stem_keeps_a_leading_dot");
+        CheckCount(FileNameStemLength(L"Work.v2", true), 7u, L"fileops.stem_keeps_a_directory_whole");
+
+        std::vector<std::wstring> const siblings{ L"report.md", L"Notes.md",
+            std::wstring{ reportCjk } + L".docx" };
+        auto const reject = [&](std::wstring const& candidate, NameRejection expected,
+            wchar_t const* label)
+        {
+            NameCheck const check = CheckFileName(candidate, L"report.md", siblings,
+                L"report.md", NameRuleSet::Windows);
+            Check(check.rejection == expected, label,
+                L"rejection=" + std::to_wstring(static_cast<unsigned int>(check.rejection)));
+            Check(!check.name.empty() == (expected == NameRejection::None),
+                L"fileops.a_rejected_name_is_not_handed_back");
+            Check(check.message.empty() == (expected == NameRejection::None),
+                L"fileops.a_rejection_carries_a_sentence");
+        };
+        reject(L"  ", NameRejection::Empty, L"fileops.a_blank_name_is_empty");
+        reject(std::wstring(300u, L'a'), NameRejection::TooLong, L"fileops.a_name_over_the_cap");
+        reject(L"a/b.txt", NameRejection::PathSeparator, L"fileops.a_name_rejects_a_slash");
+        reject(L"a\\b.txt", NameRejection::PathSeparator, L"fileops.a_name_rejects_a_back_slash");
+        reject(L"a*b.txt", NameRejection::IllegalCharacter, L"fileops.a_name_rejects_a_wildcard");
+        reject(std::wstring{ L"a" } + static_cast<wchar_t>(1) + L"b.txt",
+            NameRejection::IllegalCharacter, L"fileops.a_name_rejects_a_control_character");
+        reject(L"report.", NameRejection::TrailingDot, L"fileops.a_name_rejects_a_trailing_dot");
+        reject(L"con", NameRejection::ReservedDevice, L"fileops.a_name_rejects_a_device_name");
+        reject(L"CON.txt", NameRejection::ReservedDevice,
+            L"fileops.a_name_rejects_a_device_with_an_extension");
+        reject(L"report.md", NameRejection::Unchanged, L"fileops.a_name_that_changes_nothing");
+        reject(L"notes.md", NameRejection::Collides, L"fileops.a_collision_ignores_case");
+        reject(L"cone.txt", NameRejection::None, L"fileops.a_device_prefix_is_an_ordinary_name");
+
+        {
+            NameCheck const caseFix = CheckFileName(L"Report.md", L"report.md", siblings,
+                L"report.md", NameRuleSet::Windows);
+            Check(caseFix.Accepted(), L"fileops.a_case_fix_is_not_a_collision");
+            CheckEq(caseFix.name, L"Report.md", L"fileops.a_typed_case_is_kept");
+        }
+        {
+            NameCheck const cjk = CheckFileName(std::wstring{ L"  " } + reportCjk + L" v2  ",
+                L"report.md", siblings, L"report.md", NameRuleSet::Windows);
+            Check(cjk.Accepted(), L"fileops.a_chinese_name_survives_the_check");
+            Check(cjk.name == std::wstring{ reportCjk } + L" v2",
+                L"fileops.a_name_is_trimmed_not_folded");
+        }
+        {
+            // POSIX: the two characters that never appear, and nothing else of the Windows list.
+            Check(CheckFileName(L"nul", L"report.md", {}, L"", NameRuleSet::Posix).Accepted(),
+                L"fileops.posix_allows_a_windows_device_name");
+            Check(CheckFileName(L"back\\slash.txt", L"report.md", {}, L"",
+                NameRuleSet::Posix).Accepted(), L"fileops.posix_allows_a_back_slash");
+            Check(CheckFileName(L"trailing.", L"report.md", {}, L"",
+                NameRuleSet::Posix).Accepted(), L"fileops.posix_allows_a_trailing_dot");
+            Check(CheckFileName(L"a/b", L"report.md", {}, L"", NameRuleSet::Posix).rejection
+                == NameRejection::PathSeparator, L"fileops.posix_still_rejects_a_slash");
+            Check(CheckFileName(L"notes.md", L"report.md", { L"Notes.md" }, L"",
+                NameRuleSet::Posix).Accepted(), L"fileops.posix_names_are_case_sensitive");
+        }
+        {
+            std::vector<std::wstring> many;
+            many.reserve(MaxSiblingNames + 1u);
+            for (std::size_t index = 0; index < MaxSiblingNames; ++index) {
+                many.push_back(L"file-" + std::to_wstring(index));
+            }
+            many.push_back(L"Taken.md");
+            Check(CheckFileName(L"taken.md", L"report.md", many, L"", NameRuleSet::Windows)
+                .Accepted(), L"fileops.a_collision_past_the_sibling_cap_goes_unnoticed");
+            many.erase(many.begin());
+            Check(CheckFileName(L"taken.md", L"report.md", many, L"", NameRuleSet::Windows)
+                .rejection == NameRejection::Collides,
+                L"fileops.a_collision_inside_the_sibling_cap_is_caught");
+        }
+
+        // ---- an operation with nothing to act on -------------------------------------
+        {
+            FileOperationRequest const nothing;
+            FileOperationPlan const plan = PlanFileOperation(nothing);
+            Check(!plan.allowed && !plan.refusal.empty(),
+                L"fileops.an_empty_selection_is_refused_with_a_sentence");
+            CheckCount(plan.targetCount, 0u, L"fileops.a_refusal_counts_no_objects");
+            Check(!PlanIsExecutable(plan), L"fileops.a_refusal_is_never_executable");
+        }
+        {
+            FileOperationRequest flood;
+            flood.operation = FileOperation::Recycle;
+            for (std::size_t index = 0; index < MaxOperationTargets + 1u; ++index) {
+                flood.targets.push_back(makeTarget(L"f.txt",
+                    L"C:\\f" + std::to_wstring(index) + L".txt", false));
+            }
+            Check(!PlanFileOperation(flood).allowed, L"fileops.a_batch_over_the_cap_is_refused");
+        }
+        {
+            FileOperationRequest nameless;
+            nameless.targets.push_back(makeTarget(L"f.txt", L"", false));
+            FileOperationPlan const plan = PlanFileOperation(nameless);
+            Check(!plan.allowed && !plan.refusal.empty(),
+                L"fileops.a_target_without_a_path_cannot_be_confirmed");
+        }
+
+        // ---- rename ------------------------------------------------------------------
+        FileOperationRequest rename;
+        rename.operation = FileOperation::Rename;
+        rename.targets.push_back(makeTarget(L"report.md", L"C:\\notes\\report.md", false));
+        rename.siblingNames = siblings;
+        rename.siblingToKeep = L"report.md";
+        rename.newName = std::wstring{ reportCjk } + L".md";
+        {
+            FileOperationPlan const plan = PlanFileOperation(rename);
+            Check(plan.allowed && PlanIsExecutable(plan), L"fileops.a_rename_is_executable");
+            Check(!plan.destructive && !plan.needsConfirmation,
+                L"fileops.a_rename_does_not_need_a_dialog");
+            CheckCount(plan.lines.size(), 2u, L"fileops.a_rename_shows_the_path_and_the_new_name");
+            Check(plan.lines[0].find(L"C:\\notes\\report.md") != std::wstring::npos,
+                L"fileops.a_rename_names_the_physical_path");
+            Check(plan.lines[1].find(reportCjk) != std::wstring::npos,
+                L"fileops.a_rename_shows_the_name_it_will_write");
+            Check(plan.primaryLabel == plan.title, L"fileops.a_rename_label_carries_no_count");
+        }
+        {
+            FileOperationRequest pair = rename;
+            pair.targets.push_back(makeTarget(L"other.md", L"C:\\notes\\other.md", false));
+            Check(!PlanFileOperation(pair).allowed, L"fileops.a_rename_touches_one_object");
+            FileOperationRequest offline = rename;
+            offline.sourceOffline = true;
+            Check(!PlanFileOperation(offline).allowed, L"fileops.an_offline_source_cannot_rename");
+            FileOperationRequest readOnly = rename;
+            readOnly.sourceReadOnly = true;
+            Check(!PlanFileOperation(readOnly).allowed, L"fileops.a_read_only_source_cannot_rename");
+            FileOperationRequest illegal = rename;
+            illegal.newName = L"a*b.md";
+            FileOperationPlan const plan = PlanFileOperation(illegal);
+            Check(!plan.allowed && !plan.refusal.empty(), L"fileops.a_bad_name_refuses_the_rename");
+            Check(plan.refusal == CheckFileName(illegal.newName, L"report.md", siblings,
+                L"report.md", NameRuleSet::Windows).message,
+                L"fileops.a_rename_repeats_the_name_rule_it_refused");
+        }
+
+        // ---- copy --------------------------------------------------------------------
+        FileOperationRequest copy;
+        copy.operation = FileOperation::Copy;
+        copy.targets.push_back(makeTarget(L"a.txt", L"C:\\src\\a.txt", false));
+        {
+            FileOperationPlan const plan = PlanFileOperation(copy);
+            Check(plan.needsDestination && !plan.allowed && plan.refusal.empty(),
+                L"fileops.a_copy_asks_for_a_folder_instead_of_refusing");
+        }
+        copy.destination = L"C:\\dst";
+        {
+            FileOperationPlan const plan = PlanFileOperation(copy);
+            Check(plan.allowed && PlanIsExecutable(plan), L"fileops.a_copy_is_executable");
+            Check(!plan.destructive && !plan.needsConfirmation,
+                L"fileops.a_copy_destroys_nothing_so_it_does_not_confirm");
+            CheckCount(plan.lines.size(), 2u, L"fileops.a_copy_lists_objects_and_folder");
+            Check(plan.lines[1].find(L"C:\\dst") != std::wstring::npos,
+                L"fileops.a_copy_names_the_destination");
+            Check(plan.lines[0].find(L"a.txt") != std::wstring::npos,
+                L"fileops.a_copy_names_the_object");
+        }
+        {
+            FileOperationRequest offline = copy;
+            offline.sourceOffline = true;
+            Check(!PlanFileOperation(offline).allowed, L"fileops.an_offline_source_cannot_be_read");
+            FileOperationRequest readOnlyTarget = copy;
+            readOnlyTarget.destinationReadOnly = true;
+            Check(!PlanFileOperation(readOnlyTarget).allowed,
+                L"fileops.a_read_only_folder_cannot_be_copied_into");
+            FileOperationRequest readOnlySource = copy;
+            readOnlySource.sourceReadOnly = true;
+            Check(PlanFileOperation(readOnlySource).allowed,
+                L"fileops.a_read_only_source_still_copies");
+        }
+        {
+            FileOperationRequest inside = copy;
+            inside.targets.push_back(makeTarget(L"sub", L"C:\\src\\sub", true));
+            inside.destination = L"C:\\src\\sub\\deep";
+            Check(!PlanFileOperation(inside).allowed, L"fileops.a_folder_cannot_hold_itself");
+        }
+
+        // ---- move --------------------------------------------------------------------
+        FileOperationRequest moveTo = copy;
+        moveTo.operation = FileOperation::Move;
+        {
+            FileOperationPlan const plan = PlanFileOperation(moveTo);
+            Check(plan.allowed && plan.needsConfirmation && !plan.destructive,
+                L"fileops.a_move_is_confirmed_without_being_a_delete");
+        }
+        {
+            FileOperationRequest sameFolder = moveTo;
+            sameFolder.destination = L"C:\\src";
+            Check(!PlanFileOperation(sameFolder).allowed,
+                L"fileops.a_move_that_would_change_nothing_is_refused");
+        }
+        {
+            FileOperationRequest mixed = moveTo;
+            mixed.targets.push_back(makeTarget(L"b.txt", L"C:\\elsewhere\\b.txt", false));
+            Check(PlanFileOperation(mixed).allowed,
+                L"fileops.a_move_is_allowed_when_something_changes_folder");
+            FileOperationRequest readOnlySource = mixed;
+            readOnlySource.sourceReadOnly = true;
+            Check(!PlanFileOperation(readOnlySource).allowed,
+                L"fileops.a_read_only_source_cannot_be_moved_away");
+        }
+        {
+            FileOperationRequest offline = moveTo;
+            offline.sourceOffline = true;
+            Check(!PlanFileOperation(offline).allowed, L"fileops.an_offline_source_cannot_move");
+        }
+
+        // ---- shortcut ----------------------------------------------------------------
+        FileOperationRequest shortcut;
+        shortcut.operation = FileOperation::Shortcut;
+        shortcut.targets.push_back(makeTarget(L"a.txt", L"\\\\nas\\share\\a.txt", false));
+        {
+            Check(PlanFileOperation(shortcut).needsDestination,
+                L"fileops.a_shortcut_asks_for_a_folder");
+            shortcut.destination = L"C:\\Desktop";
+            FileOperationRequest offline = shortcut;
+            offline.sourceOffline = true;
+            Check(PlanFileOperation(offline).allowed,
+                L"fileops.an_offline_source_still_gets_a_shortcut");
+            FileOperationPlan const plan = PlanFileOperation(shortcut);
+            Check(plan.allowed && !plan.needsConfirmation,
+                L"fileops.a_shortcut_needs_no_confirmation");
+            FileOperationRequest readOnlyTarget = shortcut;
+            readOnlyTarget.destinationReadOnly = true;
+            Check(!PlanFileOperation(readOnlyTarget).allowed,
+                L"fileops.a_read_only_folder_cannot_hold_a_shortcut");
+        }
+        {
+            FileOperationRequest pair = shortcut;
+            pair.targets.push_back(makeTarget(L"b.txt", L"C:\\b.txt", false));
+            FileOperationPlan const plan = PlanFileOperation(pair);
+            CheckCount(plan.targetCount, 2u, L"fileops.a_shortcut_batch_counts_its_objects");
+            Check(plan.primaryLabel != plan.title, L"fileops.a_batch_label_carries_the_count");
+        }
+
+        // ---- delete ------------------------------------------------------------------
+        {
+            // A POSIX backslash belongs to the name, so two paths that differ only there are two
+            // objects; on Windows the same two spellings are one object reaching the delete twice.
+            FileOperationRequest pair;
+            pair.operation = FileOperation::Recycle;
+            pair.nameRules = NameRuleSet::Posix;
+            pair.targets.push_back(makeTarget(L"c", L"/a/b\\c", false));
+            pair.targets.push_back(makeTarget(L"c", L"/a/b/c", false));
+            CheckCount(PlanFileOperation(pair).targetCount, 2u,
+                L"fileops.posix_keeps_a_back_slash_out_of_the_path_folding");
+            FileOperationRequest doubled = pair;
+            doubled.nameRules = NameRuleSet::Windows;
+            CheckCount(PlanFileOperation(doubled).targetCount, 1u,
+                L"fileops.windows_folds_both_separators_onto_one_object");
+        }
+        {
+            FileOperationRequest group;
+            group.operation = FileOperation::Recycle;
+            group.targets.push_back(makeTarget(L"a.pdf", L"C:\\one\\a.pdf", false));
+            group.targets.push_back(makeTarget(L"a.pdf", L"C:\\two\\a.pdf", false));
+            group.targets.push_back(makeTarget(L"a.pdf", L"C:\\ONE\\a.pdf", false));
+            FileOperationPlan const plan = PlanFileOperation(group);
+            CheckCount(plan.targetCount, 2u,
+                L"fileops.a_duplicate_group_counts_a_physical_object_once");
+            Check(plan.destructive && plan.needsConfirmation,
+                L"fileops.a_delete_always_asks_first");
+            CheckCount(plan.lines.size(), 3u,
+                L"fileops.a_delete_names_every_object_then_says_what_happens");
+            Check(plan.lines[0].find(L"C:\\one\\a.pdf") != std::wstring::npos
+                && plan.lines[1].find(L"C:\\two\\a.pdf") != std::wstring::npos,
+                L"fileops.a_delete_names_physical_paths");
+            Check(PlanIsExecutable(plan), L"fileops.a_recycle_needs_nothing_typed");
+            FileOperationRequest offline = group;
+            offline.sourceOffline = true;
+            Check(!PlanFileOperation(offline).allowed, L"fileops.an_offline_object_cannot_be_deleted");
+            FileOperationRequest readOnly = group;
+            readOnly.sourceReadOnly = true;
+            Check(!PlanFileOperation(readOnly).allowed, L"fileops.a_read_only_object_cannot_be_deleted");
+        }
+        {
+            FileOperationRequest flood;
+            flood.operation = FileOperation::Recycle;
+            for (std::size_t index = 0; index < MaxOperationLines + 1u; ++index) {
+                flood.targets.push_back(makeTarget(L"f.txt",
+                    L"C:\\f" + std::to_wstring(index) + L".txt", false));
+            }
+            FileOperationPlan const plan = PlanFileOperation(flood);
+            Check(plan.truncated, L"fileops.an_over_long_list_is_cut_short");
+            CheckCount(plan.lines.size(), MaxOperationLines + 2u,
+                L"fileops.the_cut_says_how_many_are_missing");
+            // 其余
+            Check(plan.lines[MaxOperationLines].find(L"\x5176\x4f59") != std::wstring::npos
+                && plan.lines[MaxOperationLines].find(L" 1 ") != std::wstring::npos,
+                L"fileops.the_missing_line_is_the_count_sentence");
+            // 回收站
+            Check(plan.lines.back().find(L"\x56de\x6536\x7ad9") != std::wstring::npos,
+                L"fileops.the_footer_says_where_the_objects_go");
+        }
+        {
+            FileOperationRequest permanent;
+            permanent.operation = FileOperation::Recycle;
+            permanent.targets.push_back(makeTarget(L"a.pdf", L"C:\\one\\a.pdf", false));
+            permanent.permanent = true;
+            FileOperationPlan const blocked = PlanFileOperation(permanent);
+            Check(blocked.allowed && blocked.requiresTypedPhrase,
+                L"fileops.a_permanent_delete_demands_a_phrase");
+            Check(!blocked.phraseSatisfied && !PlanIsExecutable(blocked),
+                L"fileops.a_permanent_delete_is_never_the_default");
+            permanent.typedPhrase = L"delete";
+            Check(!PlanIsExecutable(PlanFileOperation(permanent)),
+                L"fileops.the_wrong_phrase_keeps_the_delete_blocked");
+            permanent.typedPhrase = std::wstring{ L"  " } + PermanentDeletePhrase() + L"  ";
+            FileOperationPlan const opened = PlanFileOperation(permanent);
+            Check(PlanIsExecutable(opened), L"fileops.the_right_phrase_opens_the_permanent_delete");
+            CheckCount(opened.lines.size(), 2u,
+                L"fileops.a_permanent_delete_still_names_the_object");
+        }
+
+        // ---- labels ------------------------------------------------------------------
+        Check(!FileOperationTitle(FileOperation::Rename).empty(), L"fileops.rename_has_a_title");
+        Check(!FileOperationTitle(FileOperation::Copy).empty(), L"fileops.copy_has_a_title");
+        Check(!FileOperationTitle(FileOperation::Move).empty(), L"fileops.move_has_a_title");
+        Check(!FileOperationTitle(FileOperation::Recycle).empty(), L"fileops.recycle_has_a_title");
+        Check(!FileOperationTitle(FileOperation::Shortcut).empty(), L"fileops.shortcut_has_a_title");
+        Check(FileOperationKeywords(FileOperation::Rename).find(L"rename") != std::wstring::npos,
+            L"fileops.rename_is_findable_by_an_english_word");
+        Check(FileOperationKeywords(FileOperation::Copy).find(L"copy") != std::wstring::npos,
+            L"fileops.copy_is_findable_by_an_english_word");
+        Check(FileOperationKeywords(FileOperation::Move).find(L"move") != std::wstring::npos,
+            L"fileops.move_is_findable_by_an_english_word");
+        Check(FileOperationKeywords(FileOperation::Recycle).find(L"trash") != std::wstring::npos,
+            L"fileops.delete_is_findable_by_an_english_word");
+        Check(FileOperationKeywords(FileOperation::Shortcut).find(L"link") != std::wstring::npos,
+            L"fileops.shortcut_is_findable_by_an_english_word");
+        Check(FileOperationLabel(FileOperation::Recycle, 1u)
+            == FileOperationTitle(FileOperation::Recycle),
+            L"fileops.a_single_delete_label_carries_no_count");
+        Check(FileOperationLabel(FileOperation::Recycle, 3u).find(L'3') != std::wstring::npos,
+            L"fileops.a_batch_delete_label_says_how_many");
+        Check(FileOperationLabel(FileOperation::Copy, 3u)
+            == FileOperationTitle(FileOperation::Copy),
+            L"fileops.a_copy_label_defers_to_its_folder");
+        // 永久删除
+        CheckEq(std::wstring{ PermanentDeletePhrase() }, L"\x6c38\x4e45\x5220\x9664",
+            L"fileops.the_permanent_phrase_is_named");
+    }
+
+    void RunHistory()
+    {
+        // The shapes real data takes: space-separated multi-word keywords and a Chinese path.
+        wchar_t const* const twoTerms = L"\u5b63\u5ea6 \u62a5\u544a";
+        wchar_t const* const reportLeaf = L"\u5b63\u5ea6\u62a5\u544a.docx";
+        std::wstring const reportPath = L"C:\\work\\docs\\";
+        std::wstring const reportFull = reportPath + reportLeaf;
+        std::wstring const notesFull = L"C:\\work\\notes.md";
+        std::uint64_t const now = 1760000000000ull;
+
+        // ---- event kinds ---------------------------------------------------------------
+        HistoryKind parsed = HistoryKind::Open;
+        Check(HistoryKindFromCode(L'q', parsed) && parsed == HistoryKind::Query,
+            L"history.a_query_code_round_trips");
+        Check(HistoryKindFromCode(L'o', parsed) && parsed == HistoryKind::Open,
+            L"history.an_open_code_round_trips");
+        Check(HistoryKindFromCode(L'f', parsed) && parsed == HistoryKind::Favorite,
+            L"history.a_favorite_code_round_trips");
+        Check(HistoryKindFromCode(L'c', parsed) && parsed == HistoryKind::ResultChosen,
+            L"history.a_chosen_code_round_trips");
+        Check(HistoryKindFromCode(L'r', parsed) && parsed == HistoryKind::ReQuery,
+            L"history.a_requery_code_round_trips");
+        Check(!HistoryKindFromCode(L'z', parsed), L"history.an_unknown_code_is_refused");
+        Check(HistoryKindCode(HistoryKind::ReQuery) == L'r' && !HistoryKindIsStorable(HistoryKind::ReQuery),
+            L"history.a_requery_event_is_never_a_stored_record");
+        Check(HistoryKindIsStorable(HistoryKind::Favorite), L"history.a_favorite_is_stored");
+
+        // ---- what a record may hold ----------------------------------------------------
+        Check(HistoryTextIsUsable(twoTerms), L"history.space_separated_keywords_are_usable");
+        Check(HistoryTextIsUsable(reportFull), L"history.a_path_is_usable");
+        Check(!HistoryTextIsUsable(std::wstring{}), L"history.empty_text_is_not_a_record");
+        Check(!HistoryTextIsUsable(L"   "), L"history.spaces_are_the_zero_query_state");
+        Check(!HistoryTextIsUsable(L"\u00a0\u3000"), L"history.unicode_blanks_are_no_record");
+        Check(!HistoryTextIsUsable(L"report\u0009notes"), L"history.a_tab_is_refused");
+        Check(!HistoryTextIsUsable(L"report\nnotes"), L"history.a_newline_is_refused");
+        Check(!HistoryTextIsUsable(L"report\u007f"), L"history.a_delete_character_is_refused");
+        Check(HistoryTextIsUsable(std::wstring(MaxHistoryTextChars, L'a')),
+            L"history.the_maximum_text_is_usable");
+        Check(!HistoryTextIsUsable(std::wstring(MaxHistoryTextChars + 1u, L'a')),
+            L"history.one_character_more_than_the_maximum_is_refused");
+        Check(!HistoryTextIsUsable(std::wstring(1, static_cast<wchar_t>(0xd83d))),
+            L"history.an_unpaired_surrogate_is_refused");
+        Check(HistoryTextIsUsable(std::wstring(L"a|b")), L"history.a_pipe_survives_in_keywords");
+
+        auto const makeOne = [&](HistoryKind kind, std::wstring const& text,
+            std::optional<std::uint64_t> modified = std::nullopt)
+        {
+            return MakeHistoryEntry(kind, text, now, modified);
+        };
+        std::optional<HistoryEntry> kept = makeOne(HistoryKind::Query, L"  report   notes  ");
+        Check(static_cast<bool>(kept), L"history.a_padded_query_is_kept");
+        Check(kept && kept->text == L"report   notes", L"history.padding_leaves_and_the_middle_stays");
+        Check(kept && kept->uses == 1u && !kept->pinned, L"history.a_first_record_is_used_once");
+        Check(!makeOne(HistoryKind::Query, L"   "), L"history.a_blank_query_is_dropped");
+        std::optional<HistoryEntry> favorite = makeOne(HistoryKind::Favorite, reportFull);
+        Check(favorite && favorite->pinned, L"history.a_favorite_starts_pinned");
+        Check(!makeOne(HistoryKind::ReQuery, twoTerms), L"history.a_requery_is_not_constructed_directly");
+
+        // ---- the two settings the feature owns ------------------------------------------
+        Check(HistoryEnabledFromSetting(L""), L"history.an_unset_history_switch_is_on");
+        Check(HistoryEnabledFromSetting(L"1"), L"history.an_explicit_switch_keeps_history_on");
+        Check(!HistoryEnabledFromSetting(L"0"), L"history.the_switch_can_turn_history_off");
+        Check(ParseHistoryRetentionDays(L"") == DefaultHistoryRetentionDays,
+            L"history.an_unset_retention_uses_the_default");
+        Check(ParseHistoryRetentionDays(L"ninety") == DefaultHistoryRetentionDays,
+            L"history.a_words_retention_uses_the_default");
+        Check(ParseHistoryRetentionDays(L"-5") == DefaultHistoryRetentionDays,
+            L"history.a_negative_retention_falls_back_to_the_default");
+        Check(ParseHistoryRetentionDays(L"0") == MinHistoryRetentionDays,
+            L"history.a_zero_retention_clamps_to_the_floor");
+        Check(ParseHistoryRetentionDays(L"1") == MinHistoryRetentionDays,
+            L"history.the_smallest_retention_is_legal");
+        Check(ParseHistoryRetentionDays(L"3650") == MaxHistoryRetentionDays,
+            L"history.the_largest_retention_is_legal");
+        Check(ParseHistoryRetentionDays(L"3651") == MaxHistoryRetentionDays,
+            L"history.a_longer_retention_clamps_to_the_ceiling");
+        Check(ParseHistoryRetentionDays(L"99999999999999999999999") == DefaultHistoryRetentionDays,
+            L"history.an_unparseable_length_falls_back_instead_of_wrapping");
+
+        // ---- how long ago that was ------------------------------------------------------
+        // \u521a\u521a
+        CheckEq(FormatHistoryAge(std::nullopt, now), L"\u65f6\u95f4\u672a\u77e5",
+            L"history.no_timestamp_says_so");
+        // \u521a\u521a
+        CheckEq(FormatHistoryAge(now + HistoryDayMs, now), L"\u521a\u521a",
+            L"history.a_future_timestamp_is_not_a_negative_age");
+        CheckEq(FormatHistoryAge(now - 59000ull, now), L"\u521a\u521a",
+            L"history.just_under_a_minute_is_just_now");
+        // 1 \u5206\u949f\u524d
+        CheckEq(FormatHistoryAge(now - HistoryMinuteMs, now), L"1 \u5206\u949f\u524d",
+            L"history.one_minute_is_the_first_step");
+        CheckEq(FormatHistoryAge(now - HistoryHourMs, now), L"1 \u5c0f\u65f6\u524d",
+            L"history.one_hour_is_the_next_step");
+        CheckEq(FormatHistoryAge(now - HistoryDayMs, now), L"1 \u5929\u524d",
+            L"history.one_day_is_the_next_step");
+        CheckEq(FormatHistoryAge(now - 30ull * HistoryDayMs, now), L"1 \u4e2a\u6708\u524d",
+            L"history.thirty_days_become_a_month");
+        CheckEq(FormatHistoryAge(now - 359ull * HistoryDayMs, now), L"11 \u4e2a\u6708\u524d",
+            L"history.eleven_months_is_named");
+        // 1 \u5e74\u4ee5\u4e0a
+        CheckEq(FormatHistoryAge(now - 400ull * HistoryDayMs, now), L"1 \u5e74\u4ee5\u4e0a",
+            L"history.anything_older_is_one_year_plus");
+        CheckEq(FormatHistoryAge(0ull, std::numeric_limits<std::uint64_t>::max()),
+            L"1 \u5e74\u4ee5\u4e0a", L"history.the_widest_interval_still_renders");
+
+        // ---- what a row is called -------------------------------------------------------
+        CheckEq(HistoryLabelFor(HistoryKind::Query, twoTerms), std::wstring{ twoTerms },
+            L"history.a_query_row_shows_the_keywords");
+        CheckEq(HistoryLabelFor(HistoryKind::Open, reportFull), std::wstring{ reportLeaf },
+            L"history.a_path_row_shows_the_leaf");
+        // \u62a5\u544a
+        wchar_t const* const reportName = L"\u5b63\u5ea6\u62a5\u544a";
+        CheckEq(HistoryLabelFor(HistoryKind::Open, std::wstring{ reportName }),
+            std::wstring{ reportName }, L"history.a_directory_without_extension_keeps_its_name");
+        CheckEq(HistoryLabelFor(HistoryKind::Open, std::wstring{ reportName } + L"\\"),
+            std::wstring{ reportName }, L"history.a_trailing_separator_is_stripped_first");
+        Check(HistoryLabelFor(HistoryKind::Open, L"\\").size() == 1u,
+            L"history.a_root_renders_as_itself_not_as_nothing");
+        std::wstring const deepLeaf = L"C:\\x\\" + std::wstring(300u, L'n');
+        CheckCount(HistoryLabelFor(HistoryKind::Open, deepLeaf).size(), MaxHistoryLabelChars,
+            L"history.an_over_long_leaf_is_clamped");
+        Check(HistoryLabelFor(HistoryKind::Query, std::wstring{}).empty(),
+            L"history.no_text_renders_as_no_label");
+
+        // ---- the store ------------------------------------------------------------------
+        {
+            HistoryStore store;
+            Check(store.Enabled() && store.Size() == 0u, L"history.a_fresh_store_is_on_and_empty");
+            Check(store.Record(HistoryKind::Open, reportFull, now, now - HistoryDayMs),
+                L"history.an_open_is_recorded");
+            Check(store.Record(HistoryKind::Open, reportFull, now + 1000ull),
+                L"history.seeing_it_again_is_accepted");
+            CheckCount(store.Size(), 1u, L"history.the_same_object_is_remembered_once");
+            CheckCount(store.Entries()[0].uses, 2u, L"history.seeing_it_again_counts_twice");
+            Check(store.Entries()[0].lastUsedMs == now + 1000ull,
+                L"history.the_freshest_use_wins");
+            Check(static_cast<bool>(store.Entries()[0].modifiedMs),
+                L"history.a_known_mtime_is_kept");
+            Check(store.Record(HistoryKind::Open, reportFull, now + 2000ull),
+                L"history.an_open_without_a_mtime_is_still_an_event");
+            Check(store.Entries()[0].modifiedMs && *store.Entries()[0].modifiedMs == now - HistoryDayMs,
+                L"history.a_missing_mtime_does_not_erase_the_known_one");
+            Check(store.Record(HistoryKind::Open, reportFull, now + 3000ull, now - HistoryMinuteMs)
+                && *store.Entries()[0].modifiedMs == now - HistoryMinuteMs,
+                L"history.a_fresher_mtime_replaces_the_old_one");
+            Check(store.Record(HistoryKind::ResultChosen, reportFull, now + 4000ull)
+                && store.Size() == 2u,
+                L"history.a_chosen_result_is_a_separate_observation");
+            Check(store.Record(HistoryKind::Query, twoTerms, now + 5000ull),
+                L"history.a_query_is_recorded");
+            CheckCount(store.Size(), 3u, L"history.three_observations_are_three_records");
+            Check(store.Record(HistoryKind::ReQuery, twoTerms, now + 6000ull)
+                && store.Size() == 3u,
+                L"history.a_requery_adds_no_record");
+            bool querySeen{};
+            for (HistoryEntry const& entry : store.Entries()) {
+                if (entry.kind == HistoryKind::Query && entry.text == twoTerms) {
+                    querySeen = entry.uses == 2u && entry.lastUsedMs == now + 6000ull;
+                }
+            }
+            Check(querySeen, L"history.a_requery_counts_on_the_query_it_re_ran");
+            Check(store.Record(HistoryKind::ReQuery, L"\u6570\u636e", now + 7000ull)
+                && store.Size() == 4u,
+                L"history.a_requery_of_an_unknown_query_becomes_one");
+            Check(!store.Record(HistoryKind::Query, L"   ", now),
+                L"history.a_blank_query_records_nothing");
+            Check(!store.Record(HistoryKind::Query, std::wstring(MaxHistoryTextChars + 1u, L'q'), now),
+                L"history.an_over_long_query_records_nothing");
+            Check(store.Size() == 4u, L"history.refused_events_leave_the_store_alone");
+        }
+        {
+            HistoryStore store;
+            store.Record(HistoryKind::Query, twoTerms, now);
+            store.SetEnabled(false);
+            CheckCount(store.Size(), 0u, L"history.turning_history_off_forgets_everything");
+            Check(!store.Record(HistoryKind::Query, twoTerms, now + 1000ull),
+                L"history.a_disabled_store_records_nothing");
+            Check(store.Encode() == std::wstring{ L"OREH1\nd90\n" },
+                L"history.a_disabled_store_encodes_as_empty");
+            store.SetEnabled(true);
+            CheckCount(store.Size(), 0u, L"history.turning_history_back_on_does_not_resurrect_it");
+        }
+        {
+            HistoryStore store;
+            bool pinned = true;
+            Check(!store.TogglePin(reportFull, pinned), L"history.an_unknown_object_cannot_be_pinned");
+            Check(pinned, L"history.a_refused_pin_does_not_claim_a_state");
+            Check(!store.TogglePin(L"  ", pinned), L"history.a_blank_object_cannot_be_pinned");
+            store.Record(HistoryKind::Open, reportFull, now);
+            store.Record(HistoryKind::ResultChosen, reportFull, now);
+            Check(store.TogglePin(reportFull, pinned) && pinned, L"history.an_object_can_be_pinned");
+            Check(pinned && store.IsPinned(reportFull), L"history.a_pinned_object_reports_pinned");
+            std::size_t flagged{};
+            for (HistoryEntry const& entry : store.Entries()) {
+                if (entry.text == reportFull && entry.pinned) {
+                    ++flagged;
+                }
+            }
+            CheckCount(flagged, 2u, L"history.every_record_of_an_object_pins_together");
+            Check(store.TogglePin(reportFull, pinned) && !pinned && !store.IsPinned(reportFull),
+                L"history.a_pin_can_be_taken_back");
+            store.Record(HistoryKind::Favorite, notesFull, now);
+            Check(store.IsPinned(notesFull), L"history.a_favorite_is_pinned_from_the_start");
+        }
+
+        // ---- the record ceiling ---------------------------------------------------------
+        {
+            HistoryStore store;
+            for (std::size_t index = 0; index < MaxHistoryRecords; ++index) {
+                store.Record(HistoryKind::Open, L"C:\\p\\" + std::to_wstring(index) + L".txt",
+                    now + static_cast<std::uint64_t>(index));
+            }
+            CheckCount(store.Size(), MaxHistoryRecords, L"history.the_record_cap_holds");
+            std::wstring const oldest = store.Entries().back().text;
+            bool flag = false;
+            Check(store.TogglePin(oldest, flag) && flag, L"history.the_oldest_record_can_be_pinned");
+            for (std::size_t index = 0; index < MaxHistoryRecords; ++index) {
+                store.Record(HistoryKind::Open, L"C:\\q\\" + std::to_wstring(index) + L".txt",
+                    now + 1000000ull + static_cast<std::uint64_t>(index));
+            }
+            CheckCount(store.Size(), MaxHistoryRecords, L"history.the_cap_holds_under_pressure");
+            Check(store.IsPinned(oldest), L"history.a_pinned_record_survives_the_cap");
+            Check(store.Entries().front().text.find(L"127") != std::wstring::npos,
+                L"history.the_newest_record_is_the_one_kept");
+        }
+
+        // ---- the retention window -------------------------------------------------------
+        {
+            HistoryStore store;
+            store.SetRetentionDays(0u);
+            CheckCount(store.RetentionDays(), MinHistoryRetentionDays,
+                L"history.a_zero_window_clamps_to_the_floor");
+            store.SetRetentionDays(MaxHistoryRetentionDays + 1u);
+            CheckCount(store.RetentionDays(), MaxHistoryRetentionDays,
+                L"history.a_long_window_clamps_to_the_ceiling");
+            store.SetRetentionDays(1u);
+            store.Record(HistoryKind::Query, L"fresh", now);
+            store.Record(HistoryKind::Query, L"boundary", now - HistoryDayMs);
+            store.Record(HistoryKind::Query, L"stale", now - HistoryDayMs - 1ull);
+            store.Record(HistoryKind::Query, L"future", now + HistoryDayMs);
+            store.Record(HistoryKind::Query, L"keptpinned", now - 100ull * HistoryDayMs);
+            bool flag = false;
+            store.TogglePin(L"keptpinned", flag);
+            store.Prune(now);
+            CheckCount(store.Size(), 4u, L"history.retention_sweeps_exactly_the_stale_record");
+            Check(store.IsPinned(L"keptpinned"), L"history.a_pinned_record_outlives_the_sweep");
+            store.SetRetentionDays(MaxHistoryRetentionDays);
+            store.Prune(now + 4000ull * HistoryDayMs);
+            CheckCount(store.Size(), 1u, L"history.a_long_sweep_leaves_only_what_was_pinned");
+            store.Clear();
+            CheckCount(store.Size(), 0u, L"history.clearing_forgets_everything");
+        }
+
+        // ---- what goes to the settings plane and back ------------------------------------
+        {
+            HistoryStore store;
+            Check(!store.Decode(std::wstring{}), L"history.no_payload_is_no_history");
+            store.SetRetentionDays(7u);
+            store.Record(HistoryKind::Query, twoTerms, now);
+            store.Record(HistoryKind::Open, reportFull, now - HistoryDayMs, now - 2ull * HistoryDayMs);
+            store.Record(HistoryKind::Favorite, notesFull, now - 3ull * HistoryDayMs);
+            store.Record(HistoryKind::Query, twoTerms, now + HistoryMinuteMs);
+            std::wstring const payload = store.Encode();
+            HistoryStore restored;
+            Check(restored.Decode(payload), L"history.a_written_store_reads_back");
+            CheckCount(restored.Size(), store.Size(), L"history.the_record_count_survives");
+            CheckCount(restored.RetentionDays(), 7u, L"history.the_window_survives_the_round_trip");
+            Check(restored.Encode() == payload, L"history.the_round_trip_is_stable",
+                L"before=[" + payload + L"] after=[" + restored.Encode() + L"]");
+            bool countsKept = store.Size() == restored.Size();
+            for (std::size_t index = 0; index < store.Size() && index < restored.Size(); ++index) {
+                countsKept = countsKept
+                    && restored.Entries()[index].uses == store.Entries()[index].uses
+                    && restored.Entries()[index].lastUsedMs == store.Entries()[index].lastUsedMs
+                    && restored.Entries()[index].modifiedMs == store.Entries()[index].modifiedMs;
+            }
+            Check(countsKept, L"history.the_counts_and_the_stamps_survive_the_round_trip");
+            Check(restored.IsPinned(notesFull), L"history.a_pin_survives_the_round_trip");
+            Check(restored.Record(HistoryKind::Query, twoTerms, now + 1ull),
+                L"history.a_restored_store_keeps_recording");
+            CheckCount(restored.Size(), store.Size(), L"history.a_restored_store_does_not_duplicate");
+            {
+                HistoryStore pipes;
+                pipes.Record(HistoryKind::Query, L"a|b|c", now);
+                std::wstring const pipePayload = pipes.Encode();
+                HistoryStore back;
+                Check(back.Decode(pipePayload) && back.Entries().front().text == L"a|b|c",
+                    L"history.a_pipe_in_the_keywords_survives");
+            }
+            HistoryStore broken;
+            Check(!broken.Decode(std::wstring{ L"NOTMINE\nd90\n" }), L"history.a_foreign_payload_is_refused");
+            Check(!broken.Decode(payload.substr(0, payload.size() - 1ull)),
+                L"history.a_truncated_payload_is_refused");
+            Check(!broken.Decode(std::wstring{ L"OREH1\nd90\nr|z|1|0|1|0|x\n" }),
+                L"history.an_unknown_kind_code_is_refused");
+            Check(!broken.Decode(std::wstring{ L"OREH1\nd90\nr|r|1|0|1|0|x\n" }),
+                L"history.a_stored_requery_is_refused");
+            Check(!broken.Decode(std::wstring{ L"OREH1\nd90\nr|q|0|0|1|0|x\n" }),
+                L"history.a_use_count_of_zero_is_refused");
+            Check(!broken.Decode(std::wstring{ L"OREH1\nd90\nr|q|4294967296|0|1|0|x\n" }),
+                L"history.a_use_count_beyond_the_field_is_refused");
+            Check(!broken.Decode(std::wstring{ L"OREH1\nd90\nr|q|1|2|1|0|x\n" }),
+                L"history.an_ambiguous_pin_flag_is_refused");
+            Check(!broken.Decode(std::wstring{ L"OREH1\nd90\nr|q|1|0|1|0|   \n" }),
+                L"history.a_blank_keyword_in_a_payload_is_refused");
+            Check(!broken.Decode(std::wstring{ L"OREH1\nd90\nr|q|1|0|1|0|x\nr|q|1|0|1|0|x\n" }),
+                L"history.a_duplicated_record_is_refused");
+            Check(!broken.Decode(std::wstring{ L"OREH1\nd90\nr|q|1|0|1|0|x" }),
+                L"history.a_record_without_a_terminator_is_refused");
+            Check(!broken.Decode(std::wstring{ L"OREH1\nd90\nr|q|1|0\n" }),
+                L"history.a_short_record_is_refused");
+            Check(!broken.Decode(std::wstring{ L"OREH1\n" }), L"history.a_header_without_a_window_is_refused");
+            Check(!broken.Decode(std::wstring{ L"OREH1\nd90\nr|q|1|0|1|0|" }
+                + std::wstring(MaxHistoryPayloadBytes, L'a')),
+                L"history.an_over_budget_payload_is_refused");
+            CheckCount(broken.Size(), 0u, L"history.a_refused_payload_leaves_nothing_behind");
+            HistoryStore lenient;
+            Check(lenient.Decode(std::wstring{ L"OREH1\ndninety\nr|q|1|0|1|0|x\n" }),
+                L"history.an_unreadable_window_does_not_lose_the_records");
+            CheckCount(lenient.RetentionDays(), DefaultHistoryRetentionDays,
+                L"history.an_unreadable_window_falls_back_to_the_default");
+            Check(lenient.Decode(std::wstring{ L"OREH1\nd0\nr|q|1|0|1|0|x\n" })
+                && lenient.RetentionDays() == MinHistoryRetentionDays,
+                L"history.a_tiny_window_is_clamped_not_trusted");
+            Check(lenient.Decode(std::wstring{ L"OREH1\nd99999\nr|q|1|0|1|0|x\n" })
+                && lenient.RetentionDays() == MaxHistoryRetentionDays,
+                L"history.a_huge_window_is_clamped_not_trusted");
+        }
+        {
+            // A store full of maximum-length paths cannot fit the budget; what has to hold is the
+            // budget itself and the rule that the oldest records are the ones that drop off.
+            HistoryStore store;
+            std::wstring const longLeaf(MaxHistoryTextChars - 16u, L'p');
+            for (std::size_t index = 0; index < MaxHistoryRecords; ++index) {
+                store.Record(HistoryKind::Open,
+                    L"C:\\" + std::to_wstring(index) + L"\\" + longLeaf, now + static_cast<std::uint64_t>(index));
+            }
+            CheckCount(store.Size(), MaxHistoryRecords, L"history.a_full_store_of_long_paths_is_held");
+            std::wstring const payload = store.Encode();
+            std::optional<std::size_t> const bytes = Utf8Length(payload);
+            Check(bytes && *bytes <= MaxHistoryPayloadBytes, L"history.the_payload_respects_its_budget");
+            HistoryStore restored;
+            Check(restored.Decode(payload), L"history.a_tight_budget_still_reads_back");
+            Check(restored.Size() < store.Size(), L"history.a_tight_budget_drops_the_oldest");
+            Check(!restored.Entries().empty()
+                && restored.Entries().front().text == store.Entries().front().text,
+                L"history.a_tight_budget_keeps_the_newest");
+        }
+
+        // ---- the revisit projection --------------------------------------------------------
+        {
+            std::wstring const openTitle = L"\u6700\u8fd1\u6253\u5f00";
+            std::wstring const modifiedTitle = L"\u6700\u8fd1\u4fee\u6539";
+            std::wstring const hotTitle = L"\u5e38\u7528";
+            std::wstring const pinnedTitle = L"\u5df2\u56fa\u5b9a";
+            std::wstring const queryTitle = L"\u6700\u8fd1\u641c\u7d22";
+            std::wstring const usedOnce = L"\u7528\u8fc7 4 \u6b21";
+            std::vector<ContinueCandidate> const noResume;
+            std::vector<HistoryEntry> const noEntries;
+            auto const sectionAt = [](RevisitModel const& model,
+                std::wstring const& title) -> RevisitSection const*
+            {
+                for (RevisitSection const& section : model.sections) {
+                    if (section.title == title) {
+                        return &section;
+                    }
+                }
+                return nullptr;
+            };
+            auto const rowAt = [](RevisitSection const* section, std::size_t index) -> std::wstring
+            {
+                if (!section || index >= section->items.size()) {
+                    return std::wstring{ L"<missing>" };
+                }
+                return section->items[index].text;
+            };
+
+            std::wstring const firstPath = L"C:\\work\\docs\\first.docx";
+            std::wstring const secondPath = L"C:\\work\\second.xlsx";
+            std::wstring const thirdPath = L"C:\\third.pdf";
+            HistoryStore store;
+            bool pinnedOut = false;
+            store.Record(HistoryKind::Open, firstPath, now - 30ull * HistoryMinuteMs);
+            store.Record(HistoryKind::Open, firstPath, now - 20ull * HistoryMinuteMs);
+            store.Record(HistoryKind::Open, firstPath, now - 10ull * HistoryMinuteMs,
+                now - 5ull * HistoryDayMs);
+            store.Record(HistoryKind::ResultChosen, firstPath, now - 9ull * HistoryMinuteMs);
+            store.Record(HistoryKind::Open, secondPath, now - HistoryHourMs,
+                now - 3ull * HistoryDayMs);
+            store.TogglePin(secondPath, pinnedOut);
+            store.Record(HistoryKind::Favorite, thirdPath, now - 2ull * HistoryHourMs);
+            store.Record(HistoryKind::Query, twoTerms, now - 5ull * HistoryMinuteMs);
+            store.Record(HistoryKind::ReQuery, twoTerms, now - HistoryMinuteMs);
+            store.Record(HistoryKind::Query, L"report notes", now - 3ull * HistoryMinuteMs);
+
+            RevisitModel const model = BuildRevisit(store.Entries(), noResume, now, true);
+            Check(!model.disabled, L"history.an_enabled_history_builds_a_revisit_surface");
+            CheckCount(model.sections.size(), 5u, L"history.the_revisit_sections_are_five");
+            bool ordered = model.sections.size() == 5u
+                && model.sections[0].title == openTitle
+                && model.sections[1].title == modifiedTitle
+                && model.sections[2].title == hotTitle
+                && model.sections[3].title == pinnedTitle
+                && model.sections[4].title == queryTitle;
+            Check(ordered, L"history.the_sections_arrive_in_the_documented_order");
+
+            RevisitSection const* opened = sectionAt(model, openTitle);
+            CheckCount(opened ? opened->items.size() : 0u, 3u, L"history.one_row_per_document");
+            Check(rowAt(opened, 0) == firstPath && rowAt(opened, 1) == secondPath
+                && rowAt(opened, 2) == thirdPath,
+                L"history.the_recent_rows_follow_the_last_use");
+            Check(opened && opened->items[0].label == std::wstring{ L"first.docx" }
+                && opened->items[0].action == RevisitAction::Open,
+                L"history.a_file_row_offers_to_open_the_file");
+            Check(opened && opened->items[0].uses == 4u
+                && opened->items[0].detail.find(usedOnce) != std::wstring::npos,
+                L"history.an_open_and_a_chosen_result_add_up");
+            Check(opened && opened->items[2].kind == HistoryKind::Favorite,
+                L"history.a_favorite_keeps_its_own_kind");
+            Check(opened && opened->items[1].pinned,
+                L"history.a_pinned_document_is_pinned_wherever_it_shows_up");
+
+            RevisitSection const* modified = sectionAt(model, modifiedTitle);
+            CheckCount(modified ? modified->items.size() : 0u, 2u,
+                L"history.only_a_known_mtime_makes_a_recently_modified_row");
+            Check(rowAt(modified, 0) == secondPath && rowAt(modified, 1) == firstPath,
+                L"history.the_modified_rows_follow_the_files_own_clock");
+
+            RevisitSection const* hot = sectionAt(model, hotTitle);
+            CheckCount(hot ? hot->items.size() : 0u, 1u, L"history.frequent_holds_the_repeated_document");
+            Check(rowAt(hot, 0) == firstPath, L"history.frequent_holds_the_one_used_most");
+
+            RevisitSection const* pinned = sectionAt(model, pinnedTitle);
+            CheckCount(pinned ? pinned->items.size() : 0u, 2u, L"history.pinned_holds_the_pinned_rows");
+            Check(rowAt(pinned, 0) == secondPath && rowAt(pinned, 1) == thirdPath,
+                L"history.the_pinned_rows_follow_recency");
+            Check(pinned && pinned->items[0].detail.find(pinnedTitle) != std::wstring::npos,
+                L"history.a_pinned_row_says_so");
+
+            RevisitSection const* queries = sectionAt(model, queryTitle);
+            CheckCount(queries ? queries->items.size() : 0u, 2u,
+                L"history.the_keywords_keep_their_own_section");
+            Check(rowAt(queries, 0) == twoTerms && rowAt(queries, 1) == L"report notes",
+                L"history.the_keywords_follow_recency");
+            Check(queries && queries->items[0].action == RevisitAction::Query
+                && queries->items[0].uses == 2u,
+                L"history.a_keyword_row_offers_to_run_the_search_again");
+            CheckCount(model.totalItems, 10u, L"history.the_total_is_the_uncapped_row_count");
+
+            bool queryPinOut = false;
+            Check(store.TogglePin(twoTerms, queryPinOut) && queryPinOut,
+                L"history.a_keyword_search_can_be_pinned");
+            RevisitModel const afterPin = BuildRevisit(store.Entries(), noResume, now, true);
+            RevisitSection const* pinnedAgain = sectionAt(afterPin, pinnedTitle);
+            RevisitSection const* queriesAgain = sectionAt(afterPin, queryTitle);
+            CheckCount(pinnedAgain ? pinnedAgain->items.size() : 0u, 3u,
+                L"history.a_pinned_search_joins_the_pinned_rows");
+            Check(rowAt(pinnedAgain, 2) == twoTerms
+                && pinnedAgain->items[2].action == RevisitAction::Query,
+                L"history.a_pinned_search_offers_to_run_it_again");
+            CheckCount(queriesAgain ? queriesAgain->items.size() : 0u, 1u,
+                L"history.a_pinned_search_leaves_the_keyword_list");
+            bool listedOnce = true;
+            for (RevisitSection const& section : afterPin.sections) {
+                for (RevisitItem const& item : section.items) {
+                    if (item.text == twoTerms && section.title == queryTitle) {
+                        listedOnce = false;
+                    }
+                }
+            }
+            Check(listedOnce, L"history.a_pinned_search_is_not_listed_twice");
+
+            RevisitModel const off = BuildRevisit(store.Entries(), noResume, now, false);
+            Check(off.disabled && off.sections.empty() && off.totalItems == 0u,
+                L"history.a_disabled_history_shows_no_revisit_sections");
+            RevisitModel const blank = BuildRevisit(noEntries, noResume, now, true);
+            Check(!blank.disabled && blank.sections.empty() && blank.totalItems == 0u,
+                L"history.an_empty_history_shows_no_headings");
+            RevisitModel const noResumeButResumeOnly = BuildRevisit(noEntries, noResume, now, false);
+            Check(noResumeButResumeOnly.disabled && noResumeButResumeOnly.sections.empty(),
+                L"history.a_disabled_history_does_not_even_offer_to_continue");
+        }
+
+        // ---- continuing and the ceilings ---------------------------------------------------
+        {
+            std::wstring const continueTitle = L"\u7ee7\u7eed";
+            std::wstring const openTitle = L"\u6700\u8fd1\u6253\u5f00";
+            std::wstring const twoMinutesAgo = L"2 \u5206\u949f\u524d";
+            std::vector<HistoryEntry> const noEntries;
+            std::vector<ContinueCandidate> const noResume;
+            auto const pickSection = [](RevisitModel const& model) -> RevisitSection const*
+            {
+                return model.sections.empty() ? nullptr : &model.sections[0];
+            };
+            auto const pickRow = [](RevisitSection const* section, std::size_t index) -> std::wstring
+            {
+                if (!section || index >= section->items.size()) {
+                    return std::wstring{ L"<missing>" };
+                }
+                return section->items[index].text;
+            };
+
+            std::vector<ContinueCandidate> resume;
+            ContinueCandidate older;
+            older.handle = L"saved:12";
+            older.title = L"\u6d77\u62a5 \u7167\u7247";
+            older.lastUsedMs = now - 4ull * HistoryMinuteMs;
+            ContinueCandidate newer;
+            newer.handle = L"session:3";
+            newer.title = std::wstring{ twoTerms };
+            newer.detail = std::wstring(400u, L'd');
+            newer.lastUsedMs = now - 2ull * HistoryMinuteMs;
+            ContinueCandidate blankHandle;
+            blankHandle.handle = L"   ";
+            blankHandle.title = L"ignored";
+            blankHandle.lastUsedMs = now;
+            ContinueCandidate noTitle;
+            noTitle.handle = L"session:9";
+            noTitle.lastUsedMs = now;
+            resume.push_back(older);
+            resume.push_back(newer);
+            resume.push_back(blankHandle);
+            resume.push_back(noTitle);
+            RevisitModel const continued = BuildRevisit(noEntries, resume, now, true);
+            CheckCount(continued.sections.size(), 1u, L"history.an_unfinished_search_offers_to_continue");
+            RevisitSection const* first = pickSection(continued);
+            Check(first && first->title == continueTitle, L"history.the_section_is_called_continue");
+            CheckCount(first ? first->items.size() : 0u, 2u,
+                L"history.a_row_without_a_handle_or_title_is_dropped");
+            Check(pickRow(first, 0) == L"session:3",
+                L"history.the_newest_unfinished_search_comes_first");
+            Check(first && first->items[0].action == RevisitAction::Resume
+                && first->items[0].label == std::wstring{ twoTerms },
+                L"history.a_continue_row_hands_the_handle_back_untouched");
+            Check(first && first->items[0].detail.size() == MaxHistoryDetailChars
+                && first->items[0].detail.rfind(twoMinutesAgo, 0) == 0,
+                L"history.a_long_continue_description_is_clamped");
+            CheckCount(continued.totalItems, 2u, L"history.the_continue_count_counts_the_real_rows");
+
+            std::vector<ContinueCandidate> crowd;
+            for (std::uint32_t index = 0; index < 12u; ++index) {
+                ContinueCandidate candidate;
+                const std::uint32_t ordinal = 11u - index;
+                candidate.handle = L"session:" + std::to_wstring(ordinal);
+                candidate.title = L"keyword " + std::to_wstring(ordinal);
+                candidate.lastUsedMs = now - static_cast<std::uint64_t>(ordinal) * HistoryMinuteMs;
+                crowd.push_back(std::move(candidate));
+            }
+            RevisitModel const packed = BuildRevisit(noEntries, crowd, now, true);
+            RevisitSection const* packedSection = pickSection(packed);
+            CheckCount(packedSection ? packedSection->items.size() : 0u, MaxContinueCandidates,
+                L"history.the_continue_list_stops_at_its_ceiling");
+            Check(pickRow(packedSection, 0) == L"session:0",
+                L"history.the_newest_survive_whatever_the_input_order",
+                L"first=" + pickRow(packedSection, 0));
+            Check(pickRow(packedSection, MaxContinueCandidates - 1u) == L"session:7",
+                L"history.the_oldest_are_the_ones_that_drop_off",
+                L"last=" + pickRow(packedSection, MaxContinueCandidates - 1u));
+
+            std::vector<HistoryEntry> many;
+            for (std::uint32_t index = 0; index < 40u; ++index) {
+                HistoryEntry entry;
+                entry.kind = HistoryKind::Open;
+                entry.text = L"C:\\bulk\\" + std::to_wstring(index) + L".docx";
+                entry.lastUsedMs = now - static_cast<std::uint64_t>(index) * HistoryMinuteMs;
+                entry.uses = 1u;
+                entry.modifiedMs = now - static_cast<std::uint64_t>(index) * HistoryHourMs;
+                many.push_back(std::move(entry));
+            }
+            RevisitModel const bulk = BuildRevisit(many, noResume, now, true);
+            CheckCount(bulk.sections.size(), 2u, L"history.a_bulk_history_fills_two_sections");
+            CheckCount(bulk.sections[0].items.size(), MaxRevisitItems, L"history.a_long_list_is_cut_at_the_cap");
+            Check(pickRow(&bulk.sections[0], 0) == L"C:\\bulk\\0.docx",
+                L"history.a_capped_list_keeps_the_newest_rows");
+            CheckCount(bulk.totalItems, 80u, L"history.the_total_admits_what_the_cap_hid");
+
+            std::vector<HistoryEntry> hostile;
+            for (std::uint32_t index = 0; index < 3000u; ++index) {
+                HistoryEntry entry;
+                if (index % 2u == 0u) {
+                    entry.kind = HistoryKind::Query;
+                    entry.text = L"term " + std::to_wstring(index);
+                } else {
+                    entry.kind = HistoryKind::Open;
+                    entry.text = L"C:\\hostile\\" + std::to_wstring(index) + L".docx";
+                    entry.modifiedMs = now - static_cast<std::uint64_t>(index) * HistoryMinuteMs;
+                }
+                entry.lastUsedMs = now - static_cast<std::uint64_t>(index);
+                entry.uses = index % 7u + 1u;
+                entry.pinned = index % 3u == 0u;
+                hostile.push_back(std::move(entry));
+            }
+            hostile.push_back(HistoryEntry{});
+            std::vector<ContinueCandidate> crowded;
+            for (std::uint32_t index = 0; index < 500u; ++index) {
+                ContinueCandidate candidate;
+                candidate.handle = L"session:" + std::to_wstring(index);
+                candidate.title = L"keyword " + std::to_wstring(index);
+                candidate.detail = std::wstring(2000u, L'x');
+                candidate.lastUsedMs = now - static_cast<std::uint64_t>(index);
+                crowded.push_back(std::move(candidate));
+            }
+            RevisitModel const flooded = BuildRevisit(hostile, crowded, now, true);
+            bool bounded = flooded.sections.size() <= MaxRevisitSections;
+            for (RevisitSection const& section : flooded.sections) {
+                bounded = bounded && !section.items.empty() && section.items.size() <= MaxRevisitItems;
+                for (RevisitItem const& item : section.items) {
+                    bounded = bounded && !item.text.empty()
+                        && item.label.size() <= MaxHistoryLabelChars
+                        && item.detail.size() <= MaxHistoryDetailChars;
+                }
+            }
+            Check(bounded, L"history.a_flooded_entry_list_stays_inside_every_cap");
+            RevisitSection const* floodedOpen = nullptr;
+            for (RevisitSection const& section : flooded.sections) {
+                if (section.title == L"\u6700\u8fd1\u6253\u5f00") {
+                    floodedOpen = &section;
+                }
+            }
+            Check(floodedOpen && floodedOpen->items.size() == MaxRevisitItems,
+                L"history.a_flooded_file_list_is_cut_at_the_cap");
+
+            std::vector<HistoryEntry> deep;
+            HistoryEntry entry;
+            entry.kind = HistoryKind::Open;
+            entry.text = L"C:\\deep\\" + std::wstring(400u, L'l');
+            entry.lastUsedMs = now - HistoryDayMs;
+            entry.uses = 9u;
+            entry.pinned = true;
+            entry.modifiedMs = now - 2ull * HistoryDayMs;
+            deep.push_back(std::move(entry));
+            RevisitModel const narrow = BuildRevisit(deep, noResume, now, true);
+            CheckCount(narrow.sections.size(), 4u, L"history.an_active_pinned_document_qualifies_four_times");
+            bool rendered = true;
+            for (RevisitSection const& section : narrow.sections) {
+                for (RevisitItem const& item : section.items) {
+                    rendered = rendered && item.label.size() == MaxHistoryLabelChars
+                        && item.detail.size() <= MaxHistoryDetailChars;
+                }
+            }
+            Check(rendered, L"history.an_over_long_leaf_is_clamped_in_every_section");
+        }
+
+        // ---- the handle a revisit row hands back ------------------------------------------
+        // An argument that is not a number, a plane that is not the one asked for, and a title that
+        // smuggles a control character all have to name nothing rather than the wrong thing, because
+        // "that row is gone" and "continue row seven" must never be confusable.
+        {
+            std::size_t position = 0;
+            Check(MakeSessionContinueHandle(0u) == std::wstring{ L"session:0" },
+                L"history.the_first_position_has_a_plain_handle");
+            Check(SessionContinuePosition(MakeSessionContinueHandle(0u), position)
+                && position == 0u, L"history.the_first_position_reads_back");
+            const std::size_t widestPosition = std::numeric_limits<std::size_t>::max();
+            position = 7u;
+            Check(SessionContinuePosition(MakeSessionContinueHandle(widestPosition), position)
+                && position == widestPosition, L"history.the_widest_position_reads_back");
+            position = 7u;
+            Check(!SessionContinuePosition(L"session:1x", position),
+                L"history.a_position_with_a_letter_is_refused");
+            CheckCount(position, 7u, L"history.a_refused_position_leaves_the_answer_alone");
+            Check(!SessionContinuePosition(L"session:", position),
+                L"history.a_position_without_a_number_is_refused");
+            Check(!SessionContinuePosition(L"session", position),
+                L"history.a_plane_without_a_colon_is_refused");
+            Check(!SessionContinuePosition(L"session: 1", position),
+                L"history.a_padded_position_is_refused");
+            Check(!SessionContinuePosition(L"saved:1", position),
+                L"history.the_other_plane_is_not_a_position");
+            Check(!SessionContinuePosition(L"Session:1", position),
+                L"history.a_plane_is_matched_exactly");
+            Check(!SessionContinuePosition(L"session:" + std::wstring(40u, L'9'), position),
+                L"history.a_position_that_would_wrap_is_refused");
+            Check(!SessionContinuePosition(
+                L"session:" + std::wstring(MaxContinueHandleChars, L'1'), position),
+                L"history.an_over_long_handle_is_refused");
+            Check(SessionContinuePosition(L"session:007", position) && position == 7u,
+                L"history.a_padded_number_still_reads_as_its_number");
+        }
+        {
+            std::wstring title;
+            CheckEq(MakeSavedContinueHandle(twoTerms), std::wstring{ L"saved:" } + twoTerms,
+                L"history.a_saved_row_is_named_by_its_title");
+            Check(SavedContinueTitle(MakeSavedContinueHandle(twoTerms), title) && title == twoTerms,
+                L"history.a_saved_title_reads_back");
+            const std::wstring colonTitle = L"a:b";
+            Check(SavedContinueTitle(MakeSavedContinueHandle(colonTitle), title)
+                && title == colonTitle, L"history.a_title_keeps_its_own_colon");
+            const std::wstring pipeTitle = L"a|b";
+            Check(SavedContinueTitle(MakeSavedContinueHandle(pipeTitle), title)
+                && title == pipeTitle, L"history.a_title_keeps_its_own_separator");
+            Check(MakeSavedContinueHandle(std::wstring{}).empty(),
+                L"history.no_title_makes_no_handle");
+            Check(MakeSavedContinueHandle(L"   ").empty(),
+                L"history.a_blank_title_makes_no_handle");
+            const std::wstring longest = std::wstring(MaxContinueHandleChars - 6u, L't');
+            CheckCount(MakeSavedContinueHandle(longest).size(), MaxContinueHandleChars,
+                L"history.the_longest_title_that_still_fits");
+            Check(SavedContinueTitle(MakeSavedContinueHandle(longest), title) && title == longest,
+                L"history.the_longest_title_reads_back");
+            Check(MakeSavedContinueHandle(std::wstring(MaxContinueHandleChars - 5u, L't')).empty(),
+                L"history.a_title_one_character_too_long_makes_no_handle");
+            Check(MakeSavedContinueHandle(std::wstring(MaxHistoryTextChars, L't')).empty(),
+                L"history.a_title_at_the_text_cap_makes_no_handle");
+            Check(MakeSavedContinueHandle(L"report\nnotes").empty(),
+                L"history.a_title_with_a_newline_makes_no_handle");
+            Check(MakeSavedContinueHandle(std::wstring(1, static_cast<wchar_t>(0xd83d))).empty(),
+                L"history.a_title_with_a_lone_surrogate_makes_no_handle");
+            Check(!SavedContinueTitle(L"session:3", title),
+                L"history.a_position_handle_is_not_a_saved_title");
+            Check(!SavedContinueTitle(L"saved:", title),
+                L"history.a_saved_row_without_a_title_is_refused");
+            Check(!SavedContinueTitle(std::wstring{ L"saved:" } + L"\t", title),
+                L"history.a_smuggled_control_character_is_refused");
+            Check(!SavedContinueTitle(
+                std::wstring{ L"saved:" } + std::wstring(1, static_cast<wchar_t>(0xd83d)), title),
+                L"history.a_smuggled_lone_surrogate_is_refused");
+            Check(!SavedContinueTitle(L"   ", title),
+                L"history.a_string_that_is_not_a_handle_is_refused");
+        }
+
+        // ---- how a hand-edited settings value reads ---------------------------------------
+        // The panel writes exactly "0" and exactly a bare number, so anything looser is corruption
+        // and has to take the documented default rather than be interpreted generously.
+        Check(!HistoryEnabledFromSetting(L"0"), L"history.only_an_exact_zero_turns_history_off");
+        Check(HistoryEnabledFromSetting(L" 0"),
+            L"history.a_padded_zero_does_not_turn_history_off");
+        Check(ParseHistoryRetentionDays(L"090") == 90u,
+            L"history.a_padded_retention_still_reads_as_its_number");
+        Check(ParseHistoryRetentionDays(L" 90") == DefaultHistoryRetentionDays,
+            L"history.a_retention_with_a_leading_space_uses_the_default");
+        Check(ParseHistoryRetentionDays(std::wstring{ L"90 " }) == DefaultHistoryRetentionDays,
+            L"history.a_retention_with_a_trailing_space_uses_the_default");
+
+        // ---- the last grammar corners of a payload ----------------------------------------
+        {
+            HistoryStore broken;
+            Check(!broken.Decode(std::wstring{ L"OREH1\nd90\n\n" }),
+                L"history.an_empty_line_in_a_payload_is_refused");
+            Check(!broken.Decode(std::wstring{ L"OREH1\nd90\nr|q|1|0|1|00|x\n" }),
+                L"history_a_zero_mtime_written_as_two_digits_is_refused");
+            Check(!broken.Decode(std::wstring{ L"OREH1\nd90\nr|q|1|0|99999999999999999999999|0|x\n" }),
+                L"history.a_timestamp_that_cannot_fit_is_refused");
+            Check(!broken.Decode(std::wstring{ L"OREH1\nd90\nr|q|18446744073709551616|0|1|0|x\n" }),
+                L"history.a_use_count_that_cannot_fit_is_refused");
+            CheckCount(broken.Size(), 0u, L"history.a_refused_grammar_leaves_nothing_behind");
+            HistoryStore handEdited;
+            Check(handEdited.Decode(std::wstring{ L"OREH1\nd\nr|q|1|0|1|0|x\n" }),
+                L"history.a_window_with_no_digits_still_reads_the_records");
+            CheckCount(handEdited.RetentionDays(), DefaultHistoryRetentionDays,
+                L"history.a_window_with_no_digits_falls_back_to_the_default");
+            HistoryStore widest;
+            const std::wstring longText(MaxHistoryTextChars, L'w');
+            Check(widest.Decode(std::wstring{ L"OREH1\nd90\nr|q|1|0|1|0|" } + longText + L"\n"),
+                L"history.the_longest_record_text_reads_back");
+            CheckCount(widest.Size(), 1u, L"history.the_longest_record_text_is_kept");
+            Check(!widest.Entries().empty() && widest.Entries()[0].text == longText,
+                L"history.the_longest_record_text_is_untouched");
+        }
+        {
+            // More records than the store may hold was not written by Encode, and one blank line in
+            // the middle of an otherwise valid payload is the same kind of lie.
+            std::wstring flood{ L"OREH1\nd90\n" };
+            for (std::uint32_t index = 0; index <= MaxHistoryRecords; ++index) {
+                flood += L"r|q|1|0|1|0|C:\\f\\" + std::to_wstring(index) + L".txt\n";
+            }
+            HistoryStore broken;
+            Check(!broken.Decode(flood), L"history.more_records_than_the_cap_are_refused");
+            CheckCount(broken.Size(), 0u, L"history.a_refused_flood_leaves_nothing_behind");
+            HistoryStore punctured;
+            Check(!punctured.Decode(flood.substr(0, 10u) + L"\n" + flood.substr(10u)),
+                L"history.a_blank_line_after_the_header_is_refused");
+            CheckCount(punctured.Size(), 0u, L"history.a_punctured_payload_leaves_nothing_behind");
+        }
+    }
+
+    void TestHotkeyLogic()
+    {
+        HotkeyChord chord{};
+        Check(ParseHotkeyChord(DefaultHotkey, chord) && chord.alt
+            && chord.virtualKey == static_cast<std::uint32_t>(L'2'),
+            L"hotkey.default_alt_plus_two_parses");
+        Check(FormatHotkeyChord(chord) == DefaultHotkey,
+            L"hotkey.default_chord_formats_without_modifiers_reordering");
+
+        chord = HotkeyChord{};
+        Check(ParseHotkeyChord(L"Ctrl + Shift + A", chord) && chord.control && chord.shift
+            && chord.virtualKey == static_cast<std::uint32_t>(L'A'),
+            L"hotkey.spaces_and_case_are_normalized");
+        Check(FormatHotkeyChord(chord) == L"ctrl+shift+a",
+            L"hotkey.canonical_modifier_order_is_stable");
+
+        chord = HotkeyChord{};
+        Check(!ParseHotkeyChord(L"space", chord) && chord.virtualKey == 0,
+            L"hotkey.unmodified_key_is_refused");
+        Check(ParseHotkeyChord(L"win+f24", chord) && chord.windows
+            && chord.virtualKey == VK_F24,
+            L"hotkey.maximum_function_key_is_allowed");
+        Check(ParseHotkeyChord(L"win+f1", chord) && chord.windows
+            && chord.virtualKey == VK_F1,
+            L"hotkey.minimum_function_key_is_allowed");
+
+        chord = HotkeyChord{};
+        Check(!ParseHotkeyChord(L"", chord) && chord.virtualKey == 0,
+            L"hotkey.empty_text_is_refused");
+        Check(!ParseHotkeyChord(L"alt+", chord), L"hotkey.trailing_separator_is_refused");
+        Check(!ParseHotkeyChord(L"alt++2", chord), L"hotkey.empty_part_is_refused");
+        Check(!ParseHotkeyChord(L"alt+ctrl+alt+2", chord),
+            L"hotkey.duplicate_modifier_is_refused");
+        Check(!ParseHotkeyChord(L"alt+f1x", chord),
+            L"hotkey.function_key_trailing_garbage_is_refused");
+        Check(!ParseHotkeyChord(L"alt+f0", chord),
+            L"hotkey.function_key_below_minimum_is_refused");
+        Check(!ParseHotkeyChord(L"alt+f25", chord),
+            L"hotkey.function_key_above_maximum_is_refused");
+        Check(!ParseHotkeyChord(L"alt+f001", chord),
+            L"hotkey.function_key_leading_zero_is_refused");
+        Check(!ParseHotkeyChord(L"alt+ctrl", chord),
+            L"hotkey.modifier_as_final_key_is_refused");
+
+        std::wstring oversized(MaxHotkeyTextLength + 1, L'a');
+        Check(!ParseHotkeyChord(oversized, chord),
+            L"hotkey.text_above_hard_cap_is_refused");
+        std::wstring bounded(MaxHotkeyTextLength, L'a');
+        Check(!ParseHotkeyChord(bounded, chord),
+            L"hotkey.text_at_hard_cap_is_parsed_then_refused_by_key");
+        Check(FormatHotkeyText(L" ALT + 2 ") == DefaultHotkey,
+            L"hotkey.text_formatter_returns_canonical_chord");
+        Check(FormatHotkeyText(L"not-a-key").empty(),
+            L"hotkey.text_formatter_refuses_invalid_chord");
+    }
+    // ==================== P1-09: the two-sided protocol contract ====================
+    //
+    // crates/ps-ipc/tests/wire_golden.rs turns the backend source itself into two
+    // goldens: constants.txt (every protocol constant, including the declaration-order
+    // postcard discriminants of Request/Response/IndexAction/SearchFilter) and
+    // requests.txt (one byte-exact request frame per request this GUI sends, produced by
+    // the real write_frame and the real postcard serializer, with the request id column
+    // zeroed because that field belongs to the client).
+    //
+    // Case `protocol` reads both files and checks the GUI twice:
+    //
+    //   1. every number in ipc/ProtocolContract.h against the backend table, so a
+    //      message type or variant index that drifts on one side fails a test instead of
+    //      a live query (audit P1-09: the constants used to be unverifiable here);
+    //   2. the bytes the production SearchClient methods actually put on a named pipe
+    //      against the golden frames. Comparing the whole frame, not just the payload,
+    //      is what proves the wiring method -> routing type -> variant -> field order;
+    //      a payload-only comparison would still pass when a method picked the wrong
+    //      MSG_* constant.
+    //
+    // Each row drives one public method against an in-process pipe peer that answers with
+    // Response::Error, so the same pass proves the failure path too: every method has to
+    // surface the daemon's own message through its documented error channel (return
+    // string, out parameter, SearchReply.error, or a throw the caller can catch).
+    namespace protocol
+    {
+        namespace wire = omni::ipc::wire;
+
+        constexpr wchar_t const* ConstantsName = L"constants.txt";
+        constexpr wchar_t const* RequestsName = L"requests.txt";
+        constexpr wchar_t const* EndpointPrefix = L"\\\\.\\pipe\\omnirepere-contract-";
+        constexpr wchar_t const* EndpointVariable = L"PS_GUI_ENDPOINT";
+        constexpr wchar_t const* FixtureDirectoryVariable = L"PS_GUI_FIXTURE_DIR";
+        constexpr wchar_t const* DaemonMessage = L"contract probe refuses the request";
+        constexpr wchar_t const* RelativeRoot = L"\\crates\\ps-ipc\\tests\\fixtures\\wire";
+        constexpr std::size_t MaxFixtureBytes = 4u * 1024u * 1024u;
+        constexpr std::uint32_t MaxProbePayloadBytes = 1024u * 1024u;
+        constexpr DWORD ConnectWaitMs = 8000;
+        constexpr DWORD IoWaitMs = 5000;
+        constexpr unsigned MaxDirectoryHops = 8;
+        constexpr std::size_t MaxDetailHexBytes = 48;
+
+        std::wstring Wide(std::string const& text)
+        {
+            if (text.empty()) {
+                return std::wstring{};
+            }
+            const int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(),
+                static_cast<int>(text.size()), nullptr, 0);
+            if (count <= 0) {
+                throw std::invalid_argument{ "fixture text is not valid UTF-8" };
+            }
+            std::wstring wide(static_cast<std::size_t>(count), L'\0');
+            if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(),
+                static_cast<int>(text.size()), wide.data(), count) != count) {
+                throw std::invalid_argument{ "fixture text could not be converted" };
+            }
+            return wide;
+        }
+
+        bool PathExists(std::wstring const& path)
+        {
+            return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+        }
+
+        // Bounded by MaxFixtureBytes: a fixture that grew past the cap is refused rather
+        // than read, so a runaway generator cannot drive the probe's allocation.
+        std::optional<std::wstring> ReadTextFile(std::wstring const& path)
+        {
+            std::ifstream stream{ path, std::ios::binary | std::ios::ate };
+            if (!stream) {
+                return std::nullopt;
+            }
+            const std::streamoff declared = stream.tellg();
+            if (declared < 0 || static_cast<std::uint64_t>(declared) > MaxFixtureBytes) {
+                return std::nullopt;
+            }
+            stream.seekg(0);
+            std::string bytes(static_cast<std::size_t>(declared), '\0');
+            stream.read(bytes.data(), static_cast<std::streamsize>(declared));
+            if (!stream) {
+                return std::nullopt;
+            }
+            if (bytes.size() >= 3u && static_cast<std::uint8_t>(bytes[0]) == 0xEF
+                && static_cast<std::uint8_t>(bytes[1]) == 0xBB
+                && static_cast<std::uint8_t>(bytes[2]) == 0xBF) {
+                bytes.erase(0, 3);
+            }
+            try {
+                return Wide(bytes);
+            }
+            catch (std::exception const&) {
+                return std::nullopt;
+            }
+        }
+
+        // The probe runs out of apps/ps-gui-native/x64/<config>, so the repository root is
+        // a handful of directories up.  PS_GUI_FIXTURE_DIR overrides that for a harness.
+        std::wstring FixturesRoot()
+        {
+            wchar_t buffer[4096] = {};
+            const DWORD declared = GetEnvironmentVariableW(FixtureDirectoryVariable, buffer,
+                static_cast<DWORD>(std::size(buffer) - 1u));
+            if (declared > 0 && declared < std::size(buffer) - 1u) {
+                std::wstring const override{ buffer, declared };
+                if (PathExists(override + L"\\" + ConstantsName)) {
+                    return override;
+                }
+            }
+            std::wstring module(4096, L'\0');
+            const DWORD written = GetModuleFileNameW(nullptr, module.data(),
+                static_cast<DWORD>(module.size()));
+            if (written == 0 || written >= module.size()) {
+                return std::wstring{};
+            }
+            module.resize(written);
+            const std::size_t separator = module.find_last_of(L"\\/");
+            if (separator == std::wstring::npos) {
+                return std::wstring{};
+            }
+            std::wstring directory = module.substr(0, separator);
+            for (unsigned hop = 0; hop < MaxDirectoryHops && !directory.empty(); ++hop) {
+                std::wstring const candidate = directory + RelativeRoot;
+                if (PathExists(candidate + L"\\" + ConstantsName)) {
+                    return candidate;
+                }
+                const std::size_t parent = directory.find_last_of(L"\\/");
+                if (parent == std::wstring::npos) {
+                    break;
+                }
+                directory = directory.substr(0, parent);
+            }
+            return std::wstring{};
+        }
+
+        std::wstring Trim(std::wstring const& text)
+        {
+            std::size_t begin = 0;
+            std::size_t end = text.size();
+            while (begin < end && (text[begin] == L' ' || text[begin] == L'\t'
+                || text[begin] == L'\r')) {
+                ++begin;
+            }
+            while (end > begin && (text[end - 1] == L' ' || text[end - 1] == L'\t'
+                || text[end - 1] == L'\r')) {
+                --end;
+            }
+            return text.substr(begin, end - begin);
+        }
+
+        std::vector<std::wstring> SplitLines(std::wstring const& text)
+        {
+            std::vector<std::wstring> lines;
+            std::size_t start = 0;
+            while (true) {
+                const std::size_t next = text.find(L'\n', start);
+                const std::size_t stop = next == std::wstring::npos ? text.size() : next;
+                lines.push_back(text.substr(start, stop - start));
+                if (next == std::wstring::npos) {
+                    break;
+                }
+                start = next + 1;
+            }
+            return lines;
+        }
+
+        std::vector<std::wstring> Split(std::wstring const& text, wchar_t separator)
+        {
+            std::vector<std::wstring> parts;
+            std::size_t start = 0;
+            while (true) {
+                const std::size_t next = text.find(separator, start);
+                const std::size_t stop = next == std::wstring::npos ? text.size() : next;
+                parts.push_back(text.substr(start, stop - start));
+                if (next == std::wstring::npos) {
+                    break;
+                }
+                start = next + 1;
+            }
+            return parts;
+        }
+
+        // Decimal only, and it refuses instead of wrapping: a fixture constant the probe
+        // cannot represent is a broken contract, not a number to guess at.
+        std::optional<std::uint64_t> Decimal(std::wstring const& text)
+        {
+            if (text.empty() || text.size() > 20u) {
+                return std::nullopt;
+            }
+            std::uint64_t value = 0;
+            for (wchar_t const character : text) {
+                if (character < L'0' || character > L'9') {
+                    return std::nullopt;
+                }
+                const std::uint64_t digit = static_cast<std::uint64_t>(character - L'0');
+                if (value > (std::numeric_limits<std::uint64_t>::max() - digit) / 10ull) {
+                    return std::nullopt;
+                }
+                value = value * 10ull + digit;
+            }
+            return value;
+        }
+
+        int HexDigit(wchar_t character)
+        {
+            if (character >= L'0' && character <= L'9') {
+                return static_cast<int>(character - L'0');
+            }
+            if (character >= L'a' && character <= L'f') {
+                return static_cast<int>(character - L'a') + 10;
+            }
+            if (character >= L'A' && character <= L'F') {
+                return static_cast<int>(character - L'A') + 10;
+            }
+            return -1;
+        }
+
+        std::optional<std::vector<std::uint8_t>> HexBytes(std::wstring const& text)
+        {
+            if (text.empty() || text.size() % 2u != 0u || text.size() > MaxFixtureBytes) {
+                return std::nullopt;
+            }
+            std::vector<std::uint8_t> bytes;
+            bytes.reserve(text.size() / 2u);
+            for (std::size_t index = 0; index < text.size(); index += 2u) {
+                const int high = HexDigit(text[index]);
+                const int low = HexDigit(text[index + 1]);
+                if (high < 0 || low < 0) {
+                    return std::nullopt;
+                }
+                bytes.push_back(static_cast<std::uint8_t>((high << 4) | low));
+            }
+            return bytes;
+        }
+
+        std::wstring ToHex(std::vector<std::uint8_t> const& bytes)
+        {
+            static wchar_t const digits[] = L"0123456789abcdef";
+            std::wstring hex;
+            hex.reserve(bytes.size() * 2u);
+            for (std::uint8_t const byte : bytes) {
+                hex.push_back(digits[(byte >> 4) & 0x0Fu]);
+                hex.push_back(digits[byte & 0x0Fu]);
+            }
+            return hex;
+        }
+
+        std::wstring LimitedHex(std::vector<std::uint8_t> const& bytes)
+        {
+            if (bytes.size() <= MaxDetailHexBytes) {
+                return ToHex(bytes);
+            }
+            std::vector<std::uint8_t> const head{ bytes.begin(),
+                bytes.begin() + static_cast<std::ptrdiff_t>(MaxDetailHexBytes) };
+            return ToHex(head) + L"...(" + std::to_wstring(bytes.size()) + L" bytes)";
+        }
+
+        struct Arg
+        {
+            std::wstring key;
+            std::wstring value;
+        };
+
+        struct Row
+        {
+            std::wstring name;
+            std::uint64_t messageType{};
+            std::vector<Arg> args;
+            std::wstring rawArgs;
+            std::vector<std::uint8_t> payload;
+            std::vector<std::uint8_t> frame;
+            bool valid{};
+        };
+        struct Fixture
+        {
+            std::wstring root;
+            std::map<std::wstring, std::uint64_t> numbers;
+            std::map<std::wstring, std::wstring> text;
+            std::vector<Row> rows;
+            unsigned malformed{};
+        };
+
+        std::vector<Arg> ParseArgs(std::wstring const& text)
+        {
+            std::vector<Arg> args;
+            if (text.empty()) {
+                return args;
+            }
+            for (std::wstring const& item : Split(text, L',')) {
+                const std::size_t equals = item.find(L'=');
+                if (equals == std::wstring::npos) {
+                    continue;
+                }
+                args.push_back(Arg{ item.substr(0, equals), item.substr(equals + 1) });
+            }
+            return args;
+        }
+
+        // Re-serialising the arguments is what turns "a value contained a comma" from a
+        // silent mis-parse into a failed check: the fixture grammar is key=value comma
+        // separated, so a round trip that does not reproduce the column means the row is
+        // not expressible in that grammar and must not be driven by a guessed split.
+        std::wstring JoinArgs(std::vector<Arg> const& args)
+        {
+            std::wstring text;
+            for (std::size_t index = 0; index < args.size(); ++index) {
+                if (index != 0u) {
+                    text.push_back(L',');
+                }
+                text += args[index].key + L"=" + args[index].value;
+            }
+            return text;
+        }
+
+        void ParseConstants(std::wstring const& body, Fixture& fixture)
+        {
+            for (std::wstring const& raw : SplitLines(body)) {
+                std::wstring const line = Trim(raw);
+                if (line.empty() || line[0] == L'#') {
+                    continue;
+                }
+                const std::size_t equals = line.find(L'=');
+                const std::wstring key = equals == std::wstring::npos
+                    ? std::wstring{} : Trim(line.substr(0, equals));
+                const std::wstring value = equals == std::wstring::npos
+                    ? std::wstring{} : Trim(line.substr(equals + 1));
+                if (key.empty() || value.empty()) {
+                    ++fixture.malformed;
+                    continue;
+                }
+                if (auto const number = Decimal(value)) {
+                    fixture.numbers[key] = *number;
+                }
+                else {
+                    fixture.text[key] = value;
+                }
+            }
+        }
+
+        void ParseRows(std::wstring const& body, Fixture& fixture)
+        {
+            for (std::wstring const& raw : SplitLines(body)) {
+                std::wstring const line = Trim(raw);
+                if (line.empty() || line[0] == L'#') {
+                    continue;
+                }
+                Row row;
+                std::vector<std::wstring> const columns = Split(line, L'|');
+                if (columns.size() == 5u) {
+                    row.name = Trim(columns[0]);
+                    row.rawArgs = Trim(columns[2]);
+                    row.args = ParseArgs(row.rawArgs);
+                    auto const messageType = Decimal(Trim(columns[1]));
+                    std::wstring const payloadHex = Trim(columns[3]);
+                    std::wstring const frameHex = Trim(columns[4]);
+                    auto payload = payloadHex.empty()
+                        ? std::optional<std::vector<std::uint8_t>>{ std::vector<std::uint8_t>{} }
+                        : HexBytes(payloadHex);
+                    auto frame = frameHex.empty()
+                        ? std::optional<std::vector<std::uint8_t>>{ std::vector<std::uint8_t>{} }
+                        : HexBytes(frameHex);
+                    if (messageType && payload && frame && !row.name.empty()) {
+                        row.messageType = *messageType;
+                        row.payload = std::move(*payload);
+                        row.frame = std::move(*frame);
+                        row.valid = true;
+                    }
+                }
+                if (!row.valid) {
+                    ++fixture.malformed;
+                }
+                fixture.rows.push_back(std::move(row));
+            }
+        }
+
+        std::wstring ArgValue(std::vector<Arg> const& args, wchar_t const* key)
+        {
+            for (Arg const& arg : args) {
+                if (arg.key == key) {
+                    return arg.value;
+                }
+            }
+            return std::wstring{};
+        }
+
+        std::vector<std::wstring> ArgValues(std::vector<Arg> const& args, wchar_t const* key)
+        {
+            std::vector<std::wstring> values;
+            for (Arg const& arg : args) {
+                if (arg.key == key) {
+                    values.push_back(arg.value);
+                }
+            }
+            return values;
+        }
+
+        std::uint64_t ArgNumber(std::vector<Arg> const& args, wchar_t const* key)
+        {
+            if (auto const value = Decimal(ArgValue(args, key))) {
+                return *value;
+            }
+            return 0;
+        }
+
+        std::int64_t ArgSigned(std::vector<Arg> const& args, wchar_t const* key)
+        {
+            std::wstring const text = ArgValue(args, key);
+            if (text.empty()) {
+                return 0;
+            }
+            try {
+                return std::stoll(ToUtf8(text));
+            }
+            catch (std::exception const&) {
+                return 0;
+            }
+        }
+
+        std::size_t ArgSize(std::vector<Arg> const& args, wchar_t const* key)
+        {
+            return static_cast<std::size_t>(ArgNumber(args, key));
+        }
+
+        bool ArgFlag(std::vector<Arg> const& args, wchar_t const* key)
+        {
+            return ArgNumber(args, key) != 0;
+        }
+
+        void CheckConstant(Fixture const& fixture, wchar_t const* key, std::uint64_t actual,
+            std::set<std::wstring>& consumed, std::set<std::uint64_t>& messageTypes)
+        {
+            auto const found = fixture.numbers.find(key);
+            std::wstring const detail = std::wstring{ L"key=" } + key
+                + L" gui=" + std::to_wstring(actual)
+                + (found == fixture.numbers.end() ? L" backend=<absent>"
+                    : L" backend=" + std::to_wstring(found->second));
+            if (found == fixture.numbers.end()) {
+                Check(false, L"protocol.constant_is_absent_from_the_backend", detail);
+                return;
+            }
+            consumed.insert(key);
+            if (std::wstring{ key }.rfind(L"MSG_", 0) == 0) {
+                messageTypes.insert(found->second);
+            }
+            Check(found->second == actual, L"protocol.constant_matches_the_backend", detail);
+        }
+
+        // The probe writes the reply frame itself, with its own copy of the header layout.
+        // That duplication is deliberate: reusing the code under test to answer it would
+        // hide a broken encoder behind a broken decoder.
+        std::vector<std::uint8_t> BuildProbeFrame(std::uint16_t messageType,
+            std::uint64_t requestId, std::vector<std::uint8_t> const& payload)
+        {
+            std::vector<std::uint8_t> frame{ { 'P', 'S', 'I', 'P' } };
+            frame.push_back(static_cast<std::uint8_t>(wire::ProtocolMajor & 0xFFu));
+            frame.push_back(static_cast<std::uint8_t>((wire::ProtocolMajor >> 8) & 0xFFu));
+            frame.push_back(static_cast<std::uint8_t>(wire::ProtocolMinor & 0xFFu));
+            frame.push_back(static_cast<std::uint8_t>((wire::ProtocolMinor >> 8) & 0xFFu));
+            frame.push_back(static_cast<std::uint8_t>(messageType & 0xFFu));
+            frame.push_back(static_cast<std::uint8_t>((messageType >> 8) & 0xFFu));
+            for (unsigned index = 0; index < 8u; ++index) {
+                frame.push_back(static_cast<std::uint8_t>((requestId >> (8u * index)) & 0xFFu));
+            }
+            const std::uint32_t length = static_cast<std::uint32_t>(payload.size());
+            frame.push_back(static_cast<std::uint8_t>(length & 0xFFu));
+            frame.push_back(static_cast<std::uint8_t>((length >> 8) & 0xFFu));
+            frame.push_back(static_cast<std::uint8_t>((length >> 16) & 0xFFu));
+            frame.push_back(static_cast<std::uint8_t>((length >> 24) & 0xFFu));
+            frame.insert(frame.end(), payload.begin(), payload.end());
+            return frame;
+        }
+
+        // One connection, one request frame, one Response::Error.  Its own pipe name per
+        // row keeps a stuck peer from poisoning the next row, and every wait is bounded so
+        // a method that never reaches the pipe fails the check instead of hanging the probe.
+        class ErrorPeer
+        {
+        public:
+            explicit ErrorPeer(std::wstring const& endpoint)
+                : pipe_{ CreateNamedPipeW(endpoint.c_str(), PIPE_ACCESS_DUPLEX,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 65536, 65536, 0,
+                    nullptr) }
+            {
+            }
+
+            ErrorPeer(ErrorPeer const&) = delete;
+            ErrorPeer& operator=(ErrorPeer const&) = delete;
+
+            ~ErrorPeer()
+            {
+                if (worker_.joinable()) {
+                    worker_.join();
+                }
+                if (pipe_ != INVALID_HANDLE_VALUE) {
+                    CloseHandle(pipe_);
+                }
+            }
+
+            bool Available() const noexcept
+            {
+                return pipe_ != INVALID_HANDLE_VALUE;
+            }
+
+            void Start()
+            {
+                worker_ = std::thread{ [this] { Serve(); } };
+            }
+
+            bool Wait(DWORD timeoutMs)
+            {
+                std::unique_lock<std::mutex> guard{ mutex_ };
+                return ready_.wait_for(guard, std::chrono::milliseconds{ timeoutMs },
+                    [this] { return done_; });
+            }
+
+            std::vector<std::uint8_t> const& Frame() const noexcept
+            {
+                return frame_;
+            }
+
+            bool Replied() const noexcept
+            {
+                return replied_;
+            }
+
+        private:
+            bool Transfer(bool reading, std::uint8_t* data, std::size_t count)
+            {
+                std::size_t offset = 0;
+                while (offset < count) {
+                    OVERLAPPED overlapped{};
+                    overlapped.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                    if (overlapped.hEvent == nullptr) {
+                        return false;
+                    }
+                    DWORD moved = 0;
+                    const DWORD chunk = static_cast<DWORD>(
+                        std::min<std::size_t>(count - offset, 64u * 1024u));
+                    const BOOL started = reading
+                        ? ReadFile(pipe_, data + offset, chunk, nullptr, &overlapped)
+                        : WriteFile(pipe_, data + offset, chunk, nullptr, &overlapped);
+                    bool succeeded = false;
+                    if (started || GetLastError() == ERROR_IO_PENDING) {
+                        if (WaitForSingleObject(overlapped.hEvent, IoWaitMs) == WAIT_OBJECT_0
+                            && GetOverlappedResult(pipe_, &overlapped, &moved, FALSE)
+                            && moved > 0) {
+                            offset += moved;
+                            succeeded = true;
+                        }
+                        if (!succeeded) {
+                            CancelIoEx(pipe_, &overlapped);
+                            // Cancellation is asynchronous: retire the OVERLAPPED before its
+                            // event goes away, or the kernel writes into freed memory.
+                            GetOverlappedResult(pipe_, &overlapped, &moved, TRUE);
+                        }
+                    }
+                    CloseHandle(overlapped.hEvent);
+                    if (!succeeded) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+
+            void Serve()
+            {
+                OVERLAPPED connect{};
+                connect.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                if (connect.hEvent == nullptr) {
+                    Finish();
+                    return;
+                }
+                bool connected = false;
+                if (ConnectNamedPipe(pipe_, &connect)) {
+                    connected = true;
+                }
+                else {
+                    const DWORD error = GetLastError();
+                    if (error == ERROR_PIPE_CONNECTED) {
+                        connected = true;
+                    }
+                    else if (error == ERROR_IO_PENDING) {
+                        if (WaitForSingleObject(connect.hEvent, ConnectWaitMs) == WAIT_OBJECT_0) {
+                            DWORD ignored = 0;
+                            connected = GetOverlappedResult(pipe_, &connect, &ignored, FALSE)
+                                != FALSE;
+                        }
+                        if (!connected) {
+                            CancelIoEx(pipe_, &connect);
+                            DWORD ignored = 0;
+                            GetOverlappedResult(pipe_, &connect, &ignored, TRUE);
+                        }
+                    }
+                }
+                CloseHandle(connect.hEvent);
+                if (!connected) {
+                    Finish();
+                    return;
+                }
+
+                std::array<std::uint8_t, wire::HeaderLength> header{};
+                if (!Transfer(true, header.data(), header.size())) {
+                    Finish();
+                    return;
+                }
+                const std::uint32_t payloadLength = static_cast<std::uint32_t>(header[18])
+                    | static_cast<std::uint32_t>(header[19]) << 8
+                    | static_cast<std::uint32_t>(header[20]) << 16
+                    | static_cast<std::uint32_t>(header[21]) << 24;
+                if (payloadLength > MaxProbePayloadBytes) {
+                    Finish();
+                    return;
+                }
+                frame_.assign(header.begin(), header.end());
+                frame_.resize(header.size() + payloadLength);
+                if (payloadLength > 0u
+                    && !Transfer(true, frame_.data() + header.size(), payloadLength)) {
+                    frame_.clear();
+                    Finish();
+                    return;
+                }
+
+                std::uint64_t requestId = 0;
+                for (unsigned index = 0; index < 8u; ++index) {
+                    requestId |= static_cast<std::uint64_t>(header[10u + index])
+                        << (8u * index);
+                }
+                ByteWriter payload;
+                payload.Varint(wire::ResponseError);
+                payload.String(DaemonMessage);
+                std::vector<std::uint8_t> reply = BuildProbeFrame(wire::ErrorMessageType, requestId,
+                    payload.Bytes());
+                replied_ = Transfer(false, reply.data(), reply.size());
+                Finish();
+            }
+
+            void Finish()
+            {
+                std::lock_guard<std::mutex> guard{ mutex_ };
+                done_ = true;
+                ready_.notify_all();
+            }
+
+            HANDLE pipe_ = INVALID_HANDLE_VALUE;
+            std::thread worker_;
+            std::mutex mutex_;
+            std::condition_variable ready_;
+            bool done_ = false;
+            bool replied_ = false;
+            std::vector<std::uint8_t> frame_;
+        };
+        struct Outcome
+        {
+            std::vector<std::uint8_t> frame;
+            std::wstring reported;
+            bool pipeBuilt{};
+            bool answered{};
+            bool replied{};
+        };
+
+        using RowCall = std::function<void(std::vector<Arg> const&, std::wstring&)>;
+
+        unsigned g_endpointSequence = 0;
+
+        // Runs one production call against the peer and reports both the frame the GUI
+        // actually wrote and the message the method handed back to its caller.
+        Outcome Drive(RowCall const& call, std::vector<Arg> const& args)
+        {
+            Outcome outcome;
+            std::wstring const endpoint = std::wstring{ EndpointPrefix }
+                + std::to_wstring(GetCurrentProcessId()) + L"-"
+                + std::to_wstring(++g_endpointSequence);
+            ErrorPeer peer{ endpoint };
+            outcome.pipeBuilt = peer.Available();
+            if (!outcome.pipeBuilt) {
+                return outcome;
+            }
+            peer.Start();
+            SetEnvironmentVariableW(EndpointVariable, endpoint.c_str());
+            std::wstring reported;
+            try {
+                call(args, reported);
+            }
+            catch (std::exception const& error) {
+                if (reported.empty()) {
+                    try {
+                        reported = Wide(error.what());
+                    }
+                    catch (std::exception const&) {
+                        reported = L"unreadable IPC failure";
+                    }
+                }
+            }
+            catch (...) {
+                if (reported.empty()) {
+                    reported = L"unknown IPC failure";
+                }
+            }
+            outcome.reported = reported;
+            outcome.answered = peer.Wait(ConnectWaitMs + 2u * IoWaitMs + 2000u);
+            if (outcome.answered) {
+                outcome.replied = peer.Replied();
+                outcome.frame = peer.Frame();
+            }
+            return outcome;
+        }
+
+        omni::ipc::SearchRequest BuildSearchRequest(std::vector<Arg> const& args)
+        {
+            omni::ipc::SearchRequest request;
+            request.query = ArgValue(args, L"query");
+            request.topK = ArgSize(args, L"top_k");
+            for (std::wstring const& filter : ArgValues(args, L"filter")) {
+                const std::size_t colon = filter.find(L':');
+                if (colon == std::wstring::npos) {
+                    continue;
+                }
+                std::wstring const kind = filter.substr(0, colon);
+                std::wstring const value = filter.substr(colon + 1);
+                if (kind == L"Extension") {
+                    request.filters.extensions.push_back(value);
+                }
+                else if (kind == L"Kind") {
+                    request.filters.kinds.push_back(value);
+                }
+                else if (kind == L"RootId") {
+                    if (auto const number = Decimal(value)) {
+                        request.filters.rootId = *number;
+                    }
+                }
+                else if (kind == L"MTimeStart") {
+                    if (auto const number = Decimal(value)) {
+                        request.filters.modifiedAfterMs = *number;
+                    }
+                }
+                else if (kind == L"MTimeEnd") {
+                    if (auto const number = Decimal(value)) {
+                        request.filters.modifiedBeforeMs = *number;
+                    }
+                }
+                else if (kind == L"PathPrefix") {
+                    request.filters.pathPrefix = value;
+                }
+            }
+            if (auto const fuzzy = Decimal(ArgValue(args, L"fuzzy"))) {
+                request.options.fuzzy = *fuzzy != 0u;
+            }
+            if (auto const semantic = Decimal(ArgValue(args, L"semantic"))) {
+                request.options.semantic = *semantic != 0u;
+            }
+            return request;
+        }
+
+        std::array<std::uint8_t, 32> ContentToken(std::vector<Arg> const& args)
+        {
+            std::array<std::uint8_t, 32> token{};
+            if (auto const bytes = HexBytes(ArgValue(args, L"token"))) {
+                if (bytes->size() == token.size()) {
+                    std::copy(bytes->begin(), bytes->end(), token.begin());
+                }
+            }
+            return token;
+        }
+
+        // One entry per fixture row.  The handler calls the public method the GUI uses for
+        // that request and, where the method has an error channel, passes `reported`
+        // straight into it, so the check that follows is about the real reporting path.
+        std::map<std::wstring, RowCall> RowHandlers()
+        {
+            using omni::ipc::SearchClient;
+            return std::map<std::wstring, RowCall>{
+            { L"list_roots", [](std::vector<Arg> const&, std::wstring&) {
+                SearchClient client; client.ListRoots();
+            } },
+            { L"index_status", [](std::vector<Arg> const&, std::wstring&) {
+                SearchClient client; client.GetIndexStatus();
+            } },
+            { L"get_setting", [](std::vector<Arg> const& args, std::wstring&) {
+                SearchClient client; client.GetSetting(ArgValue(args, L"key"));
+            } },
+            { L"put_setting", [](std::vector<Arg> const& args, std::wstring&) {
+                SearchClient client; client.PutSetting(ArgValue(args, L"key"),
+                    ArgValue(args, L"value"));
+            } },
+            { L"delete_setting", [](std::vector<Arg> const& args, std::wstring&) {
+                SearchClient client; client.DeleteSetting(ArgValue(args, L"key"));
+            } },
+            { L"add_root", [](std::vector<Arg> const& args, std::wstring&) {
+                SearchClient client; client.AddRoot(ArgValue(args, L"root"),
+                    ArgValue(args, L"label"));
+            } },
+            { L"remove_root", [](std::vector<Arg> const& args, std::wstring&) {
+                SearchClient client; client.RemoveRoot(static_cast<std::int64_t>(
+                    ArgNumber(args, L"id")));
+            } },
+            { L"set_root_enabled", [](std::vector<Arg> const& args, std::wstring&) {
+                SearchClient client; client.SetRoot(static_cast<std::int64_t>(
+                    ArgNumber(args, L"id")), true);
+            } },
+            { L"set_root_disabled", [](std::vector<Arg> const& args, std::wstring&) {
+                SearchClient client; client.SetRoot(static_cast<std::int64_t>(
+                    ArgNumber(args, L"id")), false);
+            } },
+            { L"index_pause", [](std::vector<Arg> const&, std::wstring&) {
+                SearchClient client; client.PauseIndexing();
+            } },
+            { L"index_resume", [](std::vector<Arg> const&, std::wstring&) {
+                SearchClient client; client.ResumeIndexing();
+            } },
+            { L"index_rescan_root", [](std::vector<Arg> const& args, std::wstring&) {
+                SearchClient client; client.RescanRoot(static_cast<std::int64_t>(
+                    ArgNumber(args, L"root_id")));
+            } },
+            { L"index_reconcile_root", [](std::vector<Arg> const& args, std::wstring&) {
+                SearchClient client; client.ReconcileRoot(static_cast<std::int64_t>(
+                    ArgNumber(args, L"root_id")));
+            } },
+            { L"index_include_hidden", [](std::vector<Arg> const& args, std::wstring&) {
+                SearchClient client; client.SetIncludeHidden(ArgFlag(args, L"value"));
+            } },
+            { L"index_exclude_dirs", [](std::vector<Arg> const& args, std::wstring&) {
+                SearchClient client; client.SetExcludeDirs(Split(ArgValue(args, L"dirs"),
+                    L';'));
+            } },
+            { L"index_mode_quiet", [](std::vector<Arg> const& args, std::wstring&) {
+                SearchClient client; client.SetIndexMode(ArgValue(args, L"mode"));
+            } },
+            { L"index_mode_auto", [](std::vector<Arg> const& args, std::wstring&) {
+                SearchClient client; client.SetIndexMode(ArgValue(args, L"mode"));
+            } },
+            { L"cancel_search", [](std::vector<Arg> const& args, std::wstring&) {
+                SearchClient client; client.CancelSearch(ArgNumber(args, L"request_id"));
+            } },
+            { L"capabilities", [](std::vector<Arg> const&, std::wstring&) {
+                SearchClient client; client.Capabilities();
+            } },
+            { L"clear_preview_cache", [](std::vector<Arg> const&, std::wstring&) {
+                SearchClient client; client.ClearPreviewCache();
+            } },
+            { L"put_file_note", [](std::vector<Arg> const& args, std::wstring& reported) {
+                SearchClient client; client.PutFileNote(ArgValue(args, L"path"),
+                    ArgValue(args, L"title"), ArgValue(args, L"body"), reported);
+            } },
+            { L"get_file_note", [](std::vector<Arg> const& args, std::wstring& reported) {
+                SearchClient client; client.GetFileNote(ArgValue(args, L"path"), reported);
+            } },
+            { L"delete_file_note", [](std::vector<Arg> const& args, std::wstring& reported) {
+                SearchClient client; client.DeleteFileNote(ArgValue(args, L"path"), reported);
+            } },
+            { L"put_file_favorite", [](std::vector<Arg> const& args, std::wstring& reported) {
+                SearchClient client; client.PutFileFavorite(ArgValue(args, L"path"),
+                    ArgFlag(args, L"favorite"), reported);
+            } },
+            { L"clear_file_favorite", [](std::vector<Arg> const& args, std::wstring& reported) {
+                SearchClient client; client.PutFileFavorite(ArgValue(args, L"path"),
+                    ArgFlag(args, L"favorite"), reported);
+            } },
+            { L"get_file_favorite", [](std::vector<Arg> const& args, std::wstring& reported) {
+                SearchClient client; client.GetFileFavorite(ArgValue(args, L"path"), reported);
+            } },
+            { L"put_file_tag", [](std::vector<Arg> const& args, std::wstring& reported) {
+                SearchClient client; client.PutFileTag(ArgValue(args, L"path"),
+                    ArgValue(args, L"tag"), reported);
+            } },
+            { L"delete_file_tag", [](std::vector<Arg> const& args, std::wstring& reported) {
+                SearchClient client; client.DeleteFileTag(ArgValue(args, L"path"),
+                    ArgValue(args, L"tag"), reported);
+            } },
+            { L"get_file_tags", [](std::vector<Arg> const& args, std::wstring& reported) {
+                SearchClient client; client.GetFileTags(ArgValue(args, L"path"), reported);
+            } },
+            { L"list_collections", [](std::vector<Arg> const&, std::wstring& reported) {
+                SearchClient client; client.ListCollections(reported);
+            } },
+            { L"get_file_collections", [](std::vector<Arg> const& args, std::wstring& reported) {
+                SearchClient client; client.GetFileCollections(ArgValue(args, L"path"),
+                    reported);
+            } },
+            { L"add_file_to_collection", [](std::vector<Arg> const& args,
+                    std::wstring& reported) {
+                SearchClient client; client.AddFileToCollection(static_cast<std::int64_t>(
+                    ArgNumber(args, L"collection_id")), ArgValue(args, L"path"), reported);
+            } },
+            { L"remove_file_from_collection", [](std::vector<Arg> const& args,
+                    std::wstring& reported) {
+                SearchClient client; client.RemoveFileFromCollection(static_cast<std::int64_t>(
+                    ArgNumber(args, L"collection_id")), ArgValue(args, L"path"), reported);
+            } },
+            { L"create_collection", [](std::vector<Arg> const& args, std::wstring& reported) {
+                SearchClient client; client.CreateCollection(ArgValue(args, L"title"),
+                    reported);
+            } },
+            { L"list_smart_collections", [](std::vector<Arg> const&, std::wstring& reported) {
+                SearchClient client; client.ListSmartCollections(reported);
+            } },
+            { L"put_smart_collection", [](std::vector<Arg> const& args,
+                    std::wstring& reported) {
+                omni::ipc::SavedSearch search;
+                search.title = ArgValue(args, L"title");
+                search.query = ArgValue(args, L"query");
+                search.filter = ArgValue(args, L"filter");
+                search.view = ArgValue(args, L"view");
+                SearchClient client; client.PutSmartCollection(search, reported);
+            } },
+            { L"put_smart_collection_bare", [](std::vector<Arg> const& args,
+                    std::wstring& reported) {
+                omni::ipc::SavedSearch search;
+                search.title = ArgValue(args, L"title");
+                search.query = ArgValue(args, L"query");
+                SearchClient client; client.PutSmartCollection(search, reported);
+            } },
+            { L"delete_smart_collection", [](std::vector<Arg> const& args,
+                    std::wstring& reported) {
+                SearchClient client; client.DeleteSmartCollection(static_cast<std::int64_t>(
+                    ArgNumber(args, L"id")), reported);
+            } },
+            { L"duplicates", [](std::vector<Arg> const& args, std::wstring& reported) {
+                SearchClient client; client.FindDuplicates(ArgNumber(args, L"root_id"),
+                    ArgNumber(args, L"object_id"), ArgSize(args, L"top_k"), reported);
+            } },
+            { L"similar_to", [](std::vector<Arg> const& args, std::wstring& reported) {
+                SearchClient client; client.FindSimilar(ArgNumber(args, L"root_id"),
+                    ArgNumber(args, L"object_id"), ArgSize(args, L"top_k"), reported);
+            } },
+            { L"photo_similar", [](std::vector<Arg> const& args, std::wstring& reported) {
+                SearchClient client; client.FindPhotoSimilar(ArgNumber(args, L"root_id"),
+                    ArgNumber(args, L"object_id"), ArgSize(args, L"top_k"), reported);
+            } },
+            { L"video_similar", [](std::vector<Arg> const& args, std::wstring& reported) {
+                SearchClient client; client.FindVideoSimilar(ArgNumber(args, L"root_id"),
+                    ArgNumber(args, L"object_id"), ArgSize(args, L"top_k"), reported);
+            } },
+            { L"time_neighbors", [](std::vector<Arg> const& args, std::wstring& reported) {
+                SearchClient client; client.FindTimeNeighbors(ArgNumber(args, L"root_id"),
+                    ArgNumber(args, L"object_id"), ArgSigned(args, L"window_ms"),
+                    ArgSize(args, L"top_k"), reported);
+            } },
+            { L"content_group", [](std::vector<Arg> const& args, std::wstring& reported) {
+                SearchClient client; client.ExpandContentGroup(ContentToken(args),
+                    ArgSize(args, L"top_k"), reported);
+            } },
+            { L"hierarchy_dirs", [](std::vector<Arg> const& args, std::wstring& reported) {
+                SearchClient client; client.HierarchyDirs(ArgValue(args, L"query"),
+                    ArgSize(args, L"top_k"), reported);
+            } },
+            { L"photo_preview", [](std::vector<Arg> const& args, std::wstring& reported) {
+                SearchClient client; client.RequestPhotoPreview(ArgValue(args, L"path"),
+                    reported);
+            } },
+            { L"model_status", [](std::vector<Arg> const&, std::wstring& reported) {
+                SearchClient client; client.QueryModelStatus(reported);
+            } },
+            { L"search_filtered", [](std::vector<Arg> const& args, std::wstring& reported) {
+                SearchClient client; reported = client.SearchFiltered(
+                    BuildSearchRequest(args)).error;
+            } },
+            { L"stream_search_filtered", [](std::vector<Arg> const& args,
+                    std::wstring& reported) {
+                SearchClient client;
+                reported = client.StreamSearchFiltered(BuildSearchRequest(args),
+                    [](omni::ipc::SearchReply const&) {}).error;
+            } },
+            };
+        }
+        void ZeroRequestId(std::vector<std::uint8_t>& frame)
+        {
+            if (frame.size() < wire::HeaderLength) {
+                return;
+            }
+            for (unsigned index = 0; index < 8u; ++index) {
+                frame[10u + index] = 0u;
+            }
+        }
+
+        // The golden keeps the request-id column zero because that field belongs to the
+        // client, so the comparison masks it -- and separately insists the GUI filled it in,
+        // otherwise masking would be hiding a client that never assigns an id.
+        bool RequestIdIsOwned(std::vector<std::uint8_t> const& frame)
+        {
+            if (frame.size() < wire::HeaderLength) {
+                return false;
+            }
+            for (unsigned index = 0; index < 8u; ++index) {
+                if (frame[10u + index] != 0u) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        std::size_t FirstDifference(std::vector<std::uint8_t> const& actual,
+            std::vector<std::uint8_t> const& expected)
+        {
+            const std::size_t shared = std::min(actual.size(), expected.size());
+            for (std::size_t index = 0; index < shared; ++index) {
+                if (actual[index] != expected[index]) {
+                    return index;
+                }
+            }
+            return actual.size() == expected.size() ? std::numeric_limits<std::size_t>::max()
+                : shared;
+        }
+
+        std::uint64_t LittleEndian16(std::vector<std::uint8_t> const& frame, std::size_t offset)
+        {
+            if (frame.size() < offset + 2u) {
+                return 0;
+            }
+            return static_cast<std::uint64_t>(frame[offset])
+                | (static_cast<std::uint64_t>(frame[offset + 1u]) << 8);
+        }
+
+        bool IsAscii(std::wstring const& text)
+        {
+            for (wchar_t const character : text) {
+                if (character < 32 || character > 126) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        void CheckRow(bool condition, wchar_t const* what, std::wstring const& row,
+            std::wstring const& detail = std::wstring{})
+        {
+            Check(condition, (std::wstring{ what } + L"_" + row).c_str(), detail);
+        }
+
+        void PairVariant(Fixture const& fixture, wchar_t const* prefix,
+            std::wstring const& name, std::uint64_t actual, std::set<std::wstring>& consumed,
+            std::set<std::uint64_t>& messageTypes)
+        {
+            CheckConstant(fixture, (std::wstring{ prefix } + name).c_str(), actual, consumed,
+                messageTypes);
+        }
+
+        void CheckConstants(Fixture const& fixture, std::set<std::wstring>& consumed,
+            std::set<std::uint64_t>& messageTypes)
+        {
+            auto const& c = fixture;
+            CheckConstant(c, L"HEADER_LEN", wire::HeaderLength, consumed, messageTypes);
+            CheckConstant(c, L"MAX_PAYLOAD_LEN", wire::MaxPayloadLength, consumed, messageTypes);
+            CheckConstant(c, L"SEARCH_HIT_DUPLICATE_SAMPLE_MAX",
+                wire::MaxDuplicateSamplesPerHit, consumed, messageTypes);
+            CheckConstant(c, L"PROTOCOL_MAJOR", wire::ProtocolMajor, consumed, messageTypes);
+            CheckConstant(c, L"PROTOCOL_MINOR", wire::ProtocolMinor, consumed, messageTypes);
+            CheckConstant(c, L"MAX_STREAM_FRAMES", wire::MaxStreamFrames, consumed, messageTypes);
+
+            // Query-path bounds the GUI enforces before it builds a frame.  Two GUI names
+            // can share one daemon bound (the saved-search query and the live query are the
+            // same MAX_QUERY_LEN), which is exactly why the pairing is spelled out.
+            CheckConstant(c, L"MAX_QUERY_LEN", wire::MaxQueryLength, consumed, messageTypes);
+            CheckConstant(c, L"MAX_QUERY_LEN", wire::MaxSavedQueryBytes, consumed, messageTypes);
+            CheckConstant(c, L"MAX_TOP_K", wire::MaxTopK, consumed, messageTypes);
+            CheckConstant(c, L"MAX_ROOTS", wire::MaxRoots, consumed, messageTypes);
+            CheckConstant(c, L"MAX_EXCLUDE_RULES", wire::MaxExcludeRules, consumed, messageTypes);
+            CheckConstant(c, L"MAX_PATH_LEN", wire::MaxRequestPathBytes, consumed, messageTypes);
+            CheckConstant(c, L"MAX_PATH_LEN", wire::MaxRequestTitleBytes, consumed, messageTypes);
+            CheckConstant(c, L"MAX_NOTE_BODY", wire::MaxNoteWriteBytes, consumed, messageTypes);
+            CheckConstant(c, L"MAX_LABEL_LEN", wire::MaxSavedTitleBytes, consumed, messageTypes);
+            CheckConstant(c, L"MAX_LABEL_LEN", wire::MaxCollectionTitleBytes, consumed,
+                messageTypes);
+            CheckConstant(c, L"MAX_FILE_TAG_LEN", wire::MaxRequestTagBytes, consumed,
+                messageTypes);
+            CheckConstant(c, L"MAX_SMART_VIEW_LEN", wire::MaxSavedViewBytes, consumed,
+                messageTypes);
+            CheckConstant(c, L"MAX_SEARCH_FILTERS", omni::ipc::MaxSearchFilters, consumed,
+                messageTypes);
+            CheckConstant(c, L"MAX_EXTENSION_LEN", omni::ipc::MaxExtensionFilterLen, consumed,
+                messageTypes);
+            // The decoder bound on a collection list is the GUI's own, so the honest check
+            // is that it stays bounded rather than that it equals something upstream.
+            Check(wire::MaxCollections > 0u && wire::MaxCollections <= wire::MaxTopK,
+                L"protocol.gui_only_collection_bound_is_still_bounded",
+                L"gui=" + std::to_wstring(wire::MaxCollections));
+
+            CheckConstant(c, L"MSG_ACK", wire::AckMessageType, consumed, messageTypes);
+            CheckConstant(c, L"MSG_ADD_FILE_TO_COLLECTION",
+                wire::AddFileToCollectionRequestMessageType, consumed, messageTypes);
+            CheckConstant(c, L"MSG_ADD_ROOT", wire::AddRootRequestMessageType, consumed,
+                messageTypes);
+            CheckConstant(c, L"MSG_CANCEL_SEARCH", wire::CancelSearchRequestMessageType,
+                consumed, messageTypes);
+            CheckConstant(c, L"MSG_CAPABILITIES", wire::CapabilitiesRequestMessageType,
+                consumed, messageTypes);
+            CheckConstant(c, L"MSG_CAPABILITIES_LIST", wire::CapabilitiesListMessageType,
+                consumed, messageTypes);
+            CheckConstant(c, L"MSG_CLEAR_PREVIEW_CACHE",
+                wire::ClearPreviewCacheRequestMessageType, consumed, messageTypes);
+            CheckConstant(c, L"MSG_COLLECTION_LIST", wire::CollectionListMessageType, consumed,
+                messageTypes);
+            CheckConstant(c, L"MSG_COLLECTION_STORED", wire::CollectionStoredMessageType,
+                consumed, messageTypes);
+            CheckConstant(c, L"MSG_CONTENT_GROUP", wire::ContentGroupRequestMessageType,
+                consumed, messageTypes);
+            CheckConstant(c, L"MSG_CONTENT_GROUP_LIST", wire::ContentGroupListMessageType,
+                consumed, messageTypes);
+            CheckConstant(c, L"MSG_CREATE_COLLECTION", wire::CreateCollectionRequestMessageType,
+                consumed, messageTypes);
+            CheckConstant(c, L"MSG_DELETE_FILE_NOTE", wire::DeleteFileNoteRequestMessageType,
+                consumed, messageTypes);
+            CheckConstant(c, L"MSG_DELETE_FILE_TAG", wire::DeleteFileTagRequestMessageType,
+                consumed, messageTypes);
+            CheckConstant(c, L"MSG_DELETE_SETTING", wire::DeleteSettingRequestMessageType,
+                consumed, messageTypes);
+            CheckConstant(c, L"MSG_DELETE_SMART_COLLECTION",
+                wire::DeleteSmartCollectionRequestMessageType, consumed, messageTypes);
+            CheckConstant(c, L"MSG_DUPLICATES", wire::DuplicatesRequestMessageType, consumed,
+                messageTypes);
+            CheckConstant(c, L"MSG_DUPLICATE_LIST", wire::DuplicateListMessageType, consumed,
+                messageTypes);
+            CheckConstant(c, L"MSG_ERROR", wire::ErrorMessageType, consumed, messageTypes);
+            CheckConstant(c, L"MSG_FILE_COLLECTIONS_LIST",
+                wire::FileCollectionsListMessageType, consumed, messageTypes);
+            CheckConstant(c, L"MSG_FILE_FAVORITE_REPLY", wire::FileFavoriteReplyMessageType,
+                consumed, messageTypes);
+            CheckConstant(c, L"MSG_FILE_NOTE_REPLY", wire::FileNoteReplyMessageType, consumed,
+                messageTypes);
+            CheckConstant(c, L"MSG_FILE_TAGS_REPLY", wire::FileTagsReplyMessageType, consumed,
+                messageTypes);
+            CheckConstant(c, L"MSG_GET_FILE_COLLECTIONS",
+                wire::GetFileCollectionsRequestMessageType, consumed, messageTypes);
+            CheckConstant(c, L"MSG_GET_FILE_FAVORITE", wire::GetFileFavoriteRequestMessageType,
+                consumed, messageTypes);
+            CheckConstant(c, L"MSG_GET_FILE_NOTE", wire::GetFileNoteRequestMessageType,
+                consumed, messageTypes);
+            CheckConstant(c, L"MSG_GET_FILE_TAGS", wire::GetFileTagsRequestMessageType,
+                consumed, messageTypes);
+            CheckConstant(c, L"MSG_GET_SETTING", wire::GetSettingRequestMessageType, consumed,
+                messageTypes);
+            CheckConstant(c, L"MSG_HIERARCHY_DIRS", wire::HierarchyDirsRequestMessageType,
+                consumed, messageTypes);
+            CheckConstant(c, L"MSG_HIERARCHY_DIR_LIST", wire::HierarchyDirListMessageType,
+                consumed, messageTypes);
+            CheckConstant(c, L"MSG_INDEX_CONTROL", wire::IndexControlRequestMessageType,
+                consumed, messageTypes);
+            CheckConstant(c, L"MSG_INDEX_STATUS", wire::IndexStatusRequestMessageType, consumed,
+                messageTypes);
+            CheckConstant(c, L"MSG_INDEX_STATUS", wire::IndexInfoMessageType, consumed,
+                messageTypes);
+            CheckConstant(c, L"MSG_LIST_COLLECTIONS", wire::ListCollectionsRequestMessageType,
+                consumed, messageTypes);
+            CheckConstant(c, L"MSG_LIST_ROOTS", wire::ListRootsRequestMessageType, consumed,
+                messageTypes);
+            CheckConstant(c, L"MSG_LIST_SMART_COLLECTIONS",
+                wire::ListSmartCollectionsRequestMessageType, consumed, messageTypes);
+            CheckConstant(c, L"MSG_MODEL_STATUS", wire::ModelStatusRequestMessageType, consumed,
+                messageTypes);
+            CheckConstant(c, L"MSG_MODEL_STATUS_REPLY", wire::ModelStatusReplyMessageType,
+                consumed, messageTypes);
+            CheckConstant(c, L"MSG_NOTE_REPLY", wire::NoteReplyMessageType, consumed,
+                messageTypes);
+            CheckConstant(c, L"MSG_PHOTO_PREVIEW", wire::PhotoPreviewRequestMessageType,
+                consumed, messageTypes);
+            CheckConstant(c, L"MSG_PHOTO_PREVIEW_PATH", wire::PreviewPathMessageType, consumed,
+                messageTypes);
+            CheckConstant(c, L"MSG_PHOTO_SIMILAR", wire::PhotoSimilarRequestMessageType,
+                consumed, messageTypes);
+            CheckConstant(c, L"MSG_PHOTO_SIMILAR_LIST", wire::PhotoSimilarListMessageType,
+                consumed, messageTypes);
+            CheckConstant(c, L"MSG_PUT_FILE_FAVORITE", wire::PutFileFavoriteRequestMessageType,
+                consumed, messageTypes);
+            CheckConstant(c, L"MSG_PUT_FILE_NOTE", wire::PutFileNoteRequestMessageType,
+                consumed, messageTypes);
+            CheckConstant(c, L"MSG_PUT_FILE_TAG", wire::PutFileTagRequestMessageType, consumed,
+                messageTypes);
+            CheckConstant(c, L"MSG_PUT_SETTING", wire::PutSettingRequestMessageType, consumed,
+                messageTypes);
+            CheckConstant(c, L"MSG_PUT_SMART_COLLECTION",
+                wire::PutSmartCollectionRequestMessageType, consumed, messageTypes);
+            CheckConstant(c, L"MSG_REMOVE_FILE_FROM_COLLECTION",
+                wire::RemoveFileFromCollectionRequestMessageType, consumed, messageTypes);
+            CheckConstant(c, L"MSG_REMOVE_ROOT", wire::RemoveRootRequestMessageType, consumed,
+                messageTypes);
+            CheckConstant(c, L"MSG_ROOT_LIST", wire::RootListMessageType, consumed, messageTypes);
+            CheckConstant(c, L"MSG_SEARCH_FILTERED", wire::SearchFilteredMessageType, consumed,
+                messageTypes);
+            CheckConstant(c, L"MSG_SEARCH_REPLY", wire::SearchReplyMessageType, consumed,
+                messageTypes);
+            CheckConstant(c, L"MSG_SET_ROOT", wire::SetRootRequestMessageType, consumed,
+                messageTypes);
+            CheckConstant(c, L"MSG_SETTING", wire::SettingMessageType, consumed, messageTypes);
+            CheckConstant(c, L"MSG_SIMILAR_LIST", wire::SimilarListMessageType, consumed,
+                messageTypes);
+            CheckConstant(c, L"MSG_SIMILAR_TO", wire::SimilarToRequestMessageType, consumed,
+                messageTypes);
+            CheckConstant(c, L"MSG_SMART_COLLECTION_LIST", wire::SmartCollectionListMessageType,
+                consumed, messageTypes);
+            CheckConstant(c, L"MSG_STREAM_BATCH", wire::StreamBatchMessageType, consumed,
+                messageTypes);
+            CheckConstant(c, L"MSG_STREAM_SEARCH_FILTERED_OPTIONS",
+                wire::StreamSearchFilteredMessageType, consumed, messageTypes);
+            CheckConstant(c, L"MSG_TIME_NEIGHBORS", wire::TimeNeighborsRequestMessageType,
+                consumed, messageTypes);
+            CheckConstant(c, L"MSG_VIDEO_SIMILAR", wire::VideoSimilarRequestMessageType,
+                consumed, messageTypes);
+            CheckConstant(c, L"MSG_VIDEO_SIMILAR_LIST", wire::VideoSimilarListMessageType,
+                consumed, messageTypes);
+        }
+        // The variant index is the first varint of every payload, and postcard assigns it
+        // from declaration order -- so adding or reordering a Request/Response arm in Rust
+        // silently renumbers everything after it.  Pairing each index the GUI encodes with
+        // the backend's own table is the only way to notice that from this side.
+        void CheckVariants(Fixture const& fixture, std::set<std::wstring>& consumed,
+            std::set<std::uint64_t>& messageTypes)
+        {
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"AddFileToCollection",
+                wire::RequestAddFileToCollection, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"AddRoot",
+                wire::RequestAddRoot, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"CancelSearch",
+                wire::RequestCancelSearch, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"Capabilities",
+                wire::RequestCapabilities, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"ClearPreviewCache",
+                wire::RequestClearPreviewCache, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"ContentGroup",
+                wire::RequestContentGroup, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"CreateCollection",
+                wire::RequestCreateCollection, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"DeleteFileNote",
+                wire::RequestDeleteFileNote, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"DeleteFileTag",
+                wire::RequestDeleteFileTag, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"DeleteSetting",
+                wire::RequestDeleteSetting, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"DeleteSmartCollection",
+                wire::RequestDeleteSmartCollection, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"Duplicates",
+                wire::RequestDuplicates, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"GetFileCollections",
+                wire::RequestGetFileCollections, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"GetFileFavorite",
+                wire::RequestGetFileFavorite, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"GetFileNote",
+                wire::RequestGetFileNote, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"GetFileTags",
+                wire::RequestGetFileTags, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"GetSetting",
+                wire::RequestGetSetting, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"HierarchyDirs",
+                wire::RequestHierarchyDirs, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"IndexControl",
+                wire::RequestIndexControl, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"IndexStatus",
+                wire::RequestIndexStatus, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"ListCollections",
+                wire::RequestListCollections, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"ListRoots",
+                wire::RequestListRoots, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"ListSmartCollections",
+                wire::RequestListSmartCollections, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"ModelStatus",
+                wire::RequestModelStatus, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"PhotoPreview",
+                wire::RequestPhotoPreview, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"PhotoSimilar",
+                wire::RequestPhotoSimilar, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"PutFileFavorite",
+                wire::RequestPutFileFavorite, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"PutFileNote",
+                wire::RequestPutFileNote, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"PutFileTag",
+                wire::RequestPutFileTag, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"PutSetting",
+                wire::RequestPutSetting, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"PutSmartCollection",
+                wire::RequestPutSmartCollection, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"RemoveFileFromCollection",
+                wire::RequestRemoveFileFromCollection, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"RemoveRoot",
+                wire::RequestRemoveRoot, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"SearchFiltered",
+                wire::RequestSearchFiltered, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"SetRoot",
+                wire::RequestSetRoot, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"SimilarTo",
+                wire::RequestSimilarTo, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"StreamSearchFilteredOptions",
+                wire::RequestStreamSearchFilteredOptions, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"TimeNeighbors",
+                wire::RequestTimeNeighbors, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"VideoSimilar",
+                wire::RequestVideoSimilar, consumed, messageTypes);
+
+            PairVariant(fixture, L"RESPONSE_VARIANT_", L"Ack",
+                wire::ResponseAck, consumed, messageTypes);
+            PairVariant(fixture, L"RESPONSE_VARIANT_", L"CapabilitiesList",
+                wire::ResponseCapabilitiesList, consumed, messageTypes);
+            PairVariant(fixture, L"RESPONSE_VARIANT_", L"CollectionList",
+                wire::ResponseCollectionList, consumed, messageTypes);
+            PairVariant(fixture, L"RESPONSE_VARIANT_", L"CollectionStored",
+                wire::ResponseCollectionStored, consumed, messageTypes);
+            PairVariant(fixture, L"RESPONSE_VARIANT_", L"ContentGroupList",
+                wire::ResponseContentGroupList, consumed, messageTypes);
+            PairVariant(fixture, L"RESPONSE_VARIANT_", L"DuplicateList",
+                wire::ResponseDuplicateList, consumed, messageTypes);
+            PairVariant(fixture, L"RESPONSE_VARIANT_", L"Error",
+                wire::ResponseError, consumed, messageTypes);
+            PairVariant(fixture, L"RESPONSE_VARIANT_", L"FileCollections",
+                wire::ResponseFileCollections, consumed, messageTypes);
+            PairVariant(fixture, L"RESPONSE_VARIANT_", L"FileFavorite",
+                wire::ResponseFileFavorite, consumed, messageTypes);
+            PairVariant(fixture, L"RESPONSE_VARIANT_", L"FileNote",
+                wire::ResponseFileNote, consumed, messageTypes);
+            PairVariant(fixture, L"RESPONSE_VARIANT_", L"FileTags",
+                wire::ResponseFileTags, consumed, messageTypes);
+            PairVariant(fixture, L"RESPONSE_VARIANT_", L"HierarchyDirList",
+                wire::ResponseHierarchyDirList, consumed, messageTypes);
+            PairVariant(fixture, L"RESPONSE_VARIANT_", L"IndexInfo",
+                wire::ResponseIndexInfo, consumed, messageTypes);
+            PairVariant(fixture, L"RESPONSE_VARIANT_", L"ModelStatus",
+                wire::ResponseModelStatus, consumed, messageTypes);
+            PairVariant(fixture, L"RESPONSE_VARIANT_", L"NoteStored",
+                wire::ResponseNoteStored, consumed, messageTypes);
+            PairVariant(fixture, L"RESPONSE_VARIANT_", L"PhotoSimilarList",
+                wire::ResponsePhotoSimilarList, consumed, messageTypes);
+            PairVariant(fixture, L"RESPONSE_VARIANT_", L"PreviewPath",
+                wire::ResponsePreviewPath, consumed, messageTypes);
+            PairVariant(fixture, L"RESPONSE_VARIANT_", L"RootList",
+                wire::ResponseRootList, consumed, messageTypes);
+            PairVariant(fixture, L"RESPONSE_VARIANT_", L"SearchFound",
+                wire::ResponseSearchFound, consumed, messageTypes);
+            PairVariant(fixture, L"RESPONSE_VARIANT_", L"Setting",
+                wire::ResponseSetting, consumed, messageTypes);
+            PairVariant(fixture, L"RESPONSE_VARIANT_", L"SimilarList",
+                wire::ResponseSimilarList, consumed, messageTypes);
+            PairVariant(fixture, L"RESPONSE_VARIANT_", L"SmartCollectionList",
+                wire::ResponseSmartCollectionList, consumed, messageTypes);
+            PairVariant(fixture, L"RESPONSE_VARIANT_", L"VideoSimilarList",
+                wire::ResponseVideoSimilarList, consumed, messageTypes);
+            // IndexControl carries a discriminant of its own inside the payload, and the
+            // filter kinds are written as SearchFilter discriminants.  Both are enums the
+            // GUI mirrors by hand.  INDEX_ACTION_RescanAll and INDEX_ACTION_
+            // SetAnalysisLanes stay unpaired on purpose: the GUI has no call for them, so
+            // asserting a number for an unused action would be a constant nobody exercises.
+            CheckConstant(fixture, L"INDEX_ACTION_Pause", wire::IndexActionPause, consumed,
+                messageTypes);
+            CheckConstant(fixture, L"INDEX_ACTION_Resume", wire::IndexActionResume, consumed,
+                messageTypes);
+            CheckConstant(fixture, L"INDEX_ACTION_RescanRoot", wire::IndexActionRescanRoot,
+                consumed, messageTypes);
+            CheckConstant(fixture, L"INDEX_ACTION_ReconcileRoot", wire::IndexActionReconcileRoot,
+                consumed, messageTypes);
+            CheckConstant(fixture, L"INDEX_ACTION_SetIncludeHidden",
+                wire::IndexActionSetIncludeHidden, consumed, messageTypes);
+            CheckConstant(fixture, L"INDEX_ACTION_SetExcludeDirs", wire::IndexActionSetExcludeDirs,
+                consumed, messageTypes);
+            CheckConstant(fixture, L"INDEX_ACTION_SetIndexMode", wire::IndexActionSetIndexMode,
+                consumed, messageTypes);
+
+            CheckConstant(fixture, L"SEARCH_FILTER_Extension", wire::SearchFilterExtension,
+                consumed, messageTypes);
+            CheckConstant(fixture, L"SEARCH_FILTER_RootId", wire::SearchFilterRootId, consumed,
+                messageTypes);
+            CheckConstant(fixture, L"SEARCH_FILTER_Kind", wire::SearchFilterKind, consumed,
+                messageTypes);
+            CheckConstant(fixture, L"SEARCH_FILTER_MTimeStart", wire::SearchFilterMTimeStart,
+                consumed, messageTypes);
+            CheckConstant(fixture, L"SEARCH_FILTER_MTimeEnd", wire::SearchFilterMTimeEnd,
+                consumed, messageTypes);
+            CheckConstant(fixture, L"SEARCH_FILTER_PathPrefix", wire::SearchFilterPathPrefix,
+                consumed, messageTypes);
+        }
+    }
+
+    // Case `protocol`: the GUI's view of the wire, checked against the backend's own truth.
+    void RunProtocolContract()
+    {
+        std::wstring const root = protocol::FixturesRoot();
+        Check(!root.empty(), L"protocol.fixture_directory_was_found", L"hops=8");
+        if (root.empty()) {
+            return;
+        }
+        auto const constants = protocol::ReadTextFile(root + L"\\" + protocol::ConstantsName);
+        auto const requests = protocol::ReadTextFile(root + L"\\" + protocol::RequestsName);
+        Check(constants.has_value(), L"protocol.constants_fixture_is_readable",
+            L"path=" + root + L"\\" + protocol::ConstantsName);
+        Check(requests.has_value(), L"protocol.requests_fixture_is_readable",
+            L"path=" + root + L"\\" + protocol::RequestsName);
+        if (!constants || !requests) {
+            return;
+        }
+
+        protocol::Fixture fixture;
+        fixture.root = root;
+        bool parsed = true;
+        try {
+            protocol::ParseConstants(*constants, fixture);
+            protocol::ParseRows(*requests, fixture);
+        }
+        catch (std::exception const&) {
+            parsed = false;
+        }
+        Check(parsed, L"protocol.fixtures_parse_without_throwing");
+        if (!parsed) {
+            return;
+        }
+        Check(fixture.malformed == 0u, L"protocol.requests_fixture_is_well_formed",
+            L"malformed=" + std::to_wstring(fixture.malformed));
+        Check(fixture.numbers.size() >= 100u, L"protocol.constants_fixture_is_substantial",
+            L"keys=" + std::to_wstring(fixture.numbers.size()));
+        Check(fixture.text.count(L"MAGIC") != 0u
+            && fixture.text.at(L"MAGIC") == L"PSIP", L"protocol.magic_matches_the_backend",
+            L"backend=" + (fixture.text.count(L"MAGIC") == 0u
+                ? std::wstring{ L"<absent>" } : fixture.text.at(L"MAGIC")));
+
+        std::set<std::wstring> consumed;
+        std::set<std::uint64_t> messageTypes;
+        protocol::CheckConstants(fixture, consumed, messageTypes);
+        protocol::CheckVariants(fixture, consumed, messageTypes);
+        Check(consumed.size() >= 140u, L"protocol.constant_table_is_comprehensive",
+            L"checked=" + std::to_wstring(consumed.size()) + L" of="
+            + std::to_wstring(fixture.numbers.size()));
+        Check(messageTypes.size() >= 60u, L"protocol.message_types_are_pinned",
+            L"types=" + std::to_wstring(messageTypes.size()));
+
+        auto const handlers = protocol::RowHandlers();
+        std::set<std::wstring> driven;
+        std::size_t validRows = 0;
+        for (protocol::Row const& row : fixture.rows) {
+            if (!row.valid) {
+                continue;
+            }
+            ++validRows;
+            protocol::CheckRow(protocol::IsAscii(row.name), L"row_name_is_ascii", row.name,
+                L"name=" + row.name);
+            protocol::CheckRow(protocol::JoinArgs(row.args) == row.rawArgs, L"args_round_trip",
+                row.name, L"args=" + row.rawArgs);
+            std::wstring const shape = L"payload=" + std::to_wstring(row.payload.size())
+                + L" frame=" + std::to_wstring(row.frame.size());
+            protocol::CheckRow(row.frame.size() == protocol::wire::HeaderLength + row.payload.size()
+                && std::equal(row.payload.begin(), row.payload.end(),
+                    row.frame.begin() + static_cast<std::ptrdiff_t>(protocol::wire::HeaderLength)),
+                L"fixture_is_self_consistent", row.name, shape);
+            protocol::CheckRow(row.frame.size() >= 4u && row.frame[0] == 'P' && row.frame[1] == 'S'
+                && row.frame[2] == 'I' && row.frame[3] == 'P', L"fixture_frame_has_the_magic",
+                row.name, protocol::LimitedHex(row.frame));
+            protocol::CheckRow(protocol::LittleEndian16(row.frame, 4u) == protocol::wire::ProtocolMajor
+                && row.frame.size() >= 8u
+                && row.frame[6u] == static_cast<std::uint8_t>(protocol::wire::ProtocolMinor)
+                && row.frame[7u] == 0u, L"fixture_frame_has_the_protocol_version", row.name,
+                protocol::LimitedHex(row.frame));
+            protocol::CheckRow(protocol::LittleEndian16(row.frame, 8u) == row.messageType,
+                L"fixture_frame_carries_the_message_type", row.name,
+                L"type=" + std::to_wstring(row.messageType));
+
+            auto const handler = handlers.find(row.name);
+            protocol::CheckRow(handler != handlers.end(), L"row_has_a_driver", row.name);
+            if (handler == handlers.end()) {
+                continue;
+            }
+            driven.insert(row.name);
+            auto const outcome = protocol::Drive(handler->second, row.args);
+            protocol::CheckRow(outcome.pipeBuilt && outcome.answered && !outcome.frame.empty(),
+                L"pipe_received_the_request", row.name,
+                L"built=" + std::to_wstring(outcome.pipeBuilt)
+                + L" answered=" + std::to_wstring(outcome.answered)
+                + L" replied=" + std::to_wstring(outcome.replied)
+                + L" bytes=" + std::to_wstring(outcome.frame.size()));
+            protocol::CheckRow(messageTypes.count(row.messageType) != 0u,
+                L"message_type_is_pinned_by_a_constant", row.name,
+                L"type=" + std::to_wstring(row.messageType));
+            protocol::CheckRow(protocol::RequestIdIsOwned(outcome.frame),
+                L"request_id_is_owned_by_the_client", row.name,
+                L"frame=" + protocol::LimitedHex(outcome.frame));
+
+            std::vector<std::uint8_t> actual = outcome.frame;
+            std::vector<std::uint8_t> expected = row.frame;
+            protocol::ZeroRequestId(actual);
+            protocol::ZeroRequestId(expected);
+            const std::size_t difference = protocol::FirstDifference(actual, expected);
+            protocol::CheckRow(difference == std::numeric_limits<std::size_t>::max(),
+                L"frame_matches_the_backend_golden", row.name,
+                L"expected=" + protocol::LimitedHex(expected)
+                + L" actual=" + protocol::LimitedHex(actual)
+                + L" first_diff=" + (difference == std::numeric_limits<std::size_t>::max()
+                    ? std::wstring{ L"none" } : std::to_wstring(difference)));
+            protocol::CheckRow(outcome.reported == protocol::DaemonMessage,
+                L"daemon_error_reaches_the_caller", row.name, L"reported=" + outcome.reported);
+        }
+
+        // Negative control: without this, a comparison that always returned "equal" (a
+        // masked byte range, a truncated read) would look like a passing contract.
+        for (protocol::Row const& row : fixture.rows) {
+            if (!row.valid || row.payload.empty()) {
+                continue;
+            }
+            std::vector<std::uint8_t> tampered = row.frame;
+            tampered[protocol::wire::HeaderLength] = static_cast<std::uint8_t>(
+                tampered[protocol::wire::HeaderLength] ^ 0xFFu);
+            Check(protocol::FirstDifference(tampered, row.frame)
+                == protocol::wire::HeaderLength, L"protocol.mismatch_is_detected",
+                L"row=" + row.name);
+            break;
+        }
+
+        Check(validRows == handlers.size(), L"protocol.every_row_has_a_driver",
+            L"rows=" + std::to_wstring(validRows) + L" drivers="
+            + std::to_wstring(handlers.size()));
+        Check(driven.size() == handlers.size(), L"protocol.every_driver_has_a_row",
+            L"driven=" + std::to_wstring(driven.size()) + L" drivers="
+            + std::to_wstring(handlers.size()));
+        SetEnvironmentVariableW(protocol::EndpointVariable, nullptr);
+    }
+
+    int RunLogicProbe()
+    {
+        const ProbeArguments arguments = ParseArguments();
+        if (arguments.outPath.empty()) {
+            return 2;
+        }
+        g_out = arguments.outPath;
+        Line(L"LOGICPROBE case=" + arguments.caseName);
+        auto const run = [&](wchar_t const* name, void (*body)())
+        {
+            if (arguments.caseName == name) {
+                body();
+                return true;
+            }
+            return false;
+        };
+        bool matched = run(L"breadcrumb", RunBreadcrumb);
+        matched = run(L"searchcancel", TestSearchCancellationLogic) || matched;
+        matched = run(L"typefilter", TestTypeFilterLogic) || matched;
+        matched = run(L"geometry", TestLauncherGeometryLogic) || matched;
+        matched = run(L"launcherlayout", TestLauncherLayoutLogic) || matched;
+        matched = run(L"duplicate", TestDuplicatePresentationLogic) || matched;
+        matched = run(L"dpi", TestMonitorDpiLogic) || matched;
+        matched = run(L"appearance", TestAppearanceLogic) || matched;
+        matched = run(L"preferences", TestPreferencesLogic) || matched;
+        matched = run(L"matches", RunMatches) || matched;
+        matched = run(L"info", RunInfo) || matched;
+        matched = run(L"related", RunRelated) || matched;
+        matched = run(L"quicklook", RunQuickLook) || matched;
+        matched = run(L"quicklook_overlay", RunQuickLookOverlay) || matched;
+        matched = run(L"format", RunFormat) || matched;
+        matched = run(L"roots", RunRoots) || matched;
+        matched = run(L"buffer", RunBuffer) || matched;
+        matched = run(L"scope", RunNeighbourScopes) || matched;
+        matched = run(L"wire", RunWireCodec) || matched;
+        matched = run(L"query", RunQueryPolicy) || matched;
+        matched = run(L"workspace", RunWorkspace) || matched;
+        matched = run(L"saved", RunSavedSearch) || matched;
+        matched = run(L"personal", RunPersonalPlane) || matched;
+        matched = run(L"actions", RunActionPanel) || matched;
+        matched = run(L"sessions", RunSessionPanel) || matched;
+        matched = run(L"details", RunDetails) || matched;
+        matched = run(L"nomatch", RunNoMatch) || matched;
+        matched = run(L"grouping", RunGrouping) || matched;
+        matched = run(L"fileops", RunFileOperations) || matched;
+        matched = run(L"history", RunHistory) || matched;
+        matched = run(L"hotkey", TestHotkeyLogic) || matched;
+        matched = run(L"protocol", RunProtocolContract) || matched;
+        if (arguments.caseName == L"all") {
+            RunBreadcrumb();
+            TestSearchCancellationLogic();
+            TestTypeFilterLogic();
+            TestLauncherGeometryLogic();
+            TestLauncherLayoutLogic();
+            TestDuplicatePresentationLogic();
+            TestMonitorDpiLogic();
+            TestAppearanceLogic();
+            TestPreferencesLogic();
+            RunMatches();
+            RunInfo();
+            RunRelated();
+            RunQuickLook();
+            RunQuickLookOverlay();
+            RunFormat();
+            RunRoots();
+            RunBuffer();
+            RunNeighbourScopes();
+            RunWireCodec();
+            RunQueryPolicy();
+            RunWorkspace();
+            RunSavedSearch();
+            RunPersonalPlane();
+            RunActionPanel();
+            RunSessionPanel();
+            RunDetails();
+            RunNoMatch();
+            RunGrouping();
+            RunFileOperations();
+            RunHistory();
+            TestHotkeyLogic();
+            RunProtocolContract();
+            matched = true;
+        }
+        if (!matched) {
+            Check(false, L"case.unknown", L"case=" + arguments.caseName);
+        }
+        Line(L"LOGICPROBE_RESULT case=" + arguments.caseName + L" passed="
+            + std::to_wstring(g_passed) + L" failed=" + std::to_wstring(g_failed));
+        return g_failed == 0u ? 0 : 1;
+    }
+}
