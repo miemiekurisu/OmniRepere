@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use anyhow::Context;
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use ps_engine::{Engine, indexd_endpoint};
@@ -48,6 +48,19 @@ where
 fn main() -> anyhow::Result<()> {
     let config = load_config()?;
     init_tracing(&config);
+    // The query plane answers a person who is typing, so it pins the OS
+    // default instead of trusting what it inherited: a launcher, a
+    // service host or a shell at a lower class would hand that class
+    // to the process serving keystrokes, and to every child it spawns.
+    // Not fatal -- a plane stuck at its inherited class still answers.
+    if let Err(error) = ps_exec::priority::apply(ps_exec::priority::ProcessPriority::Normal) {
+        warn!(error = %error, "keeping the inherited scheduling class");
+    } else {
+        info!(
+            in_force = ?ps_exec::priority::current().map(|force| force.token()),
+            "query scheduling class pinned"
+        );
+    }
     // Query mirror: opens read-only tantivy mirrors + the query-side BGE
     // session. Ingest process absent? Dirty-read semantics (ADR-EXEC-002
     // §2): whatever the last commit produced is queryable.

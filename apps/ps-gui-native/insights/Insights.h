@@ -178,14 +178,6 @@ namespace omni::insights
     // scene/transcript text and never decodes them (doc 22, doc 90.1 item 14).
     bool KindWantsPreviewImage(std::wstring const& kind, std::wstring const& path);
 
-    // Doc 19: file URI for a physical path, because Image.Source takes a URI and the
-    // launcher only ever holds a path.  Drive paths and UNC shares are accepted; relative
-    // paths, device namespaces and a widened \\?\ prefix are rejected.  Everything that is
-    // not unreserved becomes percent-escaped UTF-8, so a file name containing "#", "?",
-    // "%" or a space can never forge a fragment, a query or another scheme.
-    // std::nullopt means "do not attempt to render this image".
-    std::optional<std::wstring> LocalFileUri(std::wstring_view path);
-
     // Doc 17.3: the half-window in milliseconds for the three documented time scopes.
     // 0 means "no scope", the other three are the only values the backend may be asked
     // for, so an unknown scope degrades to no scope instead of a full index scan.

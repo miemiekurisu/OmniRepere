@@ -12,7 +12,9 @@ use std::sync::{Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-use ps_fs::{ChangeSource, Exclusions, UsnCursor, WatchEventKind as FsWatchEventKind, WatchMode};
+use ps_fs::{
+    ChangeSource, CloudGuard, Exclusions, UsnCursor, WatchEventKind as FsWatchEventKind, WatchMode,
+};
 
 use ps_ipc::{
     HierarchyDir, IndexAction, IndexMode, IndexStatus, ModelLaneStatus, ModelStatus,
@@ -20,7 +22,10 @@ use ps_ipc::{
     SearchFilterExpr, SearchHit,
 };
 use ps_model::TextEmbedder as _;
-use ps_search::backend::{FieldFilter, FilterExpr, MAX_BATCH_OPS};
+use ps_search::backend::{
+    CompactBudget, FieldFilter, FilterExpr, MAX_BATCH_OPS, MAX_FILTER_EXPR_NODES,
+    normalize_raw_path,
+};
 use ps_search::{
     ContentId, FileTextStore, IndexOp, LexicalField, LexicalRequest, LexicalTopK, ObjectId,
     QueryCoordinator, QueryGovernor, SearchBackend, SearchDoc, TantivyBackend, TextStore,
@@ -31,6 +36,7 @@ pub mod content_group;
 mod decoded_meta;
 pub mod dupplane;
 pub mod ebook;
+mod embed_cache;
 pub mod heavy;
 pub mod hierarchy;
 mod timeline;
@@ -55,6 +61,7 @@ pub mod office;
 pub mod pdf;
 pub mod preview;
 mod query_cache;
+pub(crate) mod query_trace;
 pub mod rerank;
 pub mod service;
 pub mod state;
@@ -121,6 +128,16 @@ const SETTING_ID_PREFIX: u64 = 0x5365_7474_0000_0000; // "Sett"
 const MAX_NOTE_SEGMENTS: usize = 512;
 const NOTE_CHUNK_CHARS: usize = 1_200;
 
+/// Lane-filtered semantic recall asks both ANN planes for this many extra
+/// rows: candidates that fail the lane still occupy a slot in the fused
+/// window until `lanes_admit` cuts them, so a deep filtered answer needs a
+/// deeper head. Bounded by design -- the flat planes scan the whole store
+/// per query anyway, so a wider Top-K costs no extra ANN work.
+/// Point lookups go to the backend in bounded chunks (doc §25); the chunk
+/// stays under `ps_search::backend::MAX_POINT_GET` so a deep page can never
+/// turn the discipline into a rejected query.
+const LANE_LOOKUP_CHUNK: usize = 512;
+const LANE_RECALL_WINDOW: usize = 256;
 /// Vector-plane (Batch 3B/3C ADR-MODEL-001/ADR-VECTOR-001):
 /// BGE query side carries the retrieval instruction prefix; document side
 /// is embedded raw. This asymmetry is the model card's trained convention.
@@ -883,6 +900,39 @@ const fn kind_of(object_id: u64) -> &'static str {
     }
 }
 
+/// Logs the guard's own view of this machine so the operator can see, in the
+/// daemon log, which locations this process will refuse.
+fn log_guard(roots: &[PathBuf]) {
+    if roots.is_empty() {
+        tracing::info!("cloud-sync guard: no sync root visible to this process");
+    } else {
+        let listed = roots
+            .iter()
+            .map(|root| root.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        tracing::info!(
+            roots = %listed,
+            "cloud-sync guard active: these locations are never scanned, opened or previewed"
+        );
+    }
+}
+
+fn detect_cloud_guard() -> Arc<CloudGuard> {
+    let guard = Arc::new(CloudGuard::detect());
+    log_guard(&guard.roots());
+    guard
+}
+
+/// Live exclude policy = user rules + the pinned cloud-sync guard. One place
+/// builds it so no caller can forget the guard.
+fn cloud_policy(rules: &[String], cloud: &CloudGuard) -> Arc<Exclusions> {
+    Arc::new(Exclusions::with_pinned(
+        rules.iter().map(String::as_str),
+        cloud.roots(),
+        cfg!(windows),
+    ))
+}
 pub struct Engine {
     started: Instant,
     data_dir: PathBuf,
@@ -912,6 +962,9 @@ pub struct Engine {
     concept_lane: AtomicBool,
     /// Backend-owned exclude policy shared by all roots. The inner `Arc` is
     /// swapped atomically so scans and pumps never clone the rule set.
+    /// Pinned cloud-sync guard (see `cloud_policy`): locations this process
+    /// must never scan, open or preview, independent of user settings.
+    cloud: Arc<CloudGuard>,
     exclusions: Arc<RwLock<Arc<Exclusions>>>,
     /// Vector plane (Batch 3B). Present only when model artifacts load;
     /// absent keeps the engine lexical-only with zero behavior drift.
@@ -966,6 +1019,11 @@ pub struct Engine {
     /// Bounded LRU query-result cache (doc 附录 A.3.1), invalidated by the
     /// plane signature so a hit can never be stale.
     query_cache: query_cache::QueryCache,
+    /// Bounded LRU cache for the semantic lanes' query embeddings (AGENTS
+    /// section 37). A vector depends only on (lane, model, text), so unlike a
+    /// cached result set it needs no plane signature and stays valid across
+    /// commits.
+    embed_cache: Arc<embed_cache::EmbedCache>,
 }
 
 /// Hard cap on concurrently cancelable in-flight searches (bounded map, §6).
@@ -1168,6 +1226,10 @@ pub struct ResourcePolicy {
     cpu_state: std::sync::Mutex<Option<(u64, u64)>>,
     /// Latest signal snapshot; only the tick refresh writes it.
     cached: std::sync::Mutex<ps_exec::governor::Signals>,
+    /// Last governor tier written to the log (0 = nothing logged yet):
+    /// the refresh tick runs every 30 s, so the log needs a transition
+    /// ledger rather than a per-tick flood.
+    logged_mode: AtomicU8,
 }
 
 impl Default for ResourcePolicy {
@@ -1184,21 +1246,14 @@ impl ResourcePolicy {
             foreground_queries: AtomicUsize::new(0),
             cpu_state: std::sync::Mutex::new(None),
             cached: std::sync::Mutex::new(ps_exec::governor::Signals::idle()),
+            logged_mode: AtomicU8::new(0),
         }
     }
 
     /// User override (§49.2: Aggressive is reachable ONLY through this);
     /// `None` returns the tier to signal-driven auto.
     pub fn set_mode_override(&self, mode: Option<ps_exec::governor::GovernorMode>) {
-        let code = match mode {
-            None => 0,
-            Some(m) => match m {
-                ps_exec::governor::GovernorMode::Paused => 1,
-                ps_exec::governor::GovernorMode::Eco => 2,
-                ps_exec::governor::GovernorMode::Balanced => 3,
-                ps_exec::governor::GovernorMode::Aggressive => 4,
-            },
-        };
+        let code = mode.map_or(0, Self::mode_code);
         self.override_mode.store(code, Ordering::SeqCst);
     }
 
@@ -1225,6 +1280,7 @@ impl ResourcePolicy {
             foreground_queries: self.foreground_queries.load(Ordering::SeqCst),
         };
         *self.cached.lock().expect("signals") = next;
+        self.log_governor_state(&next);
     }
 
     /// Current snapshot with the live foreground count.
@@ -1245,6 +1301,41 @@ impl ResourcePolicy {
     #[must_use]
     pub fn decide(&self, pool: ps_exec::governor::Pool) -> ps_exec::governor::Decision {
         ps_exec::governor::decide(self.current_mode(), &self.signals(), pool)
+    }
+
+    /// Tier code for the log ledger; 1..=4 mirrors `override_mode` so the
+    /// two share one numbering.
+    const fn mode_code(mode: ps_exec::governor::GovernorMode) -> u8 {
+        match mode {
+            ps_exec::governor::GovernorMode::Paused => 1,
+            ps_exec::governor::GovernorMode::Eco => 2,
+            ps_exec::governor::GovernorMode::Balanced => 3,
+            ps_exec::governor::GovernorMode::Aggressive => 4,
+        }
+    }
+
+    /// Section 49 audit trail: one log line per tier transition, carrying
+    /// every signal that produced it plus the model-lane verdict. Without
+    /// it a parked heavy queue is invisible -- measured, 134 heavy jobs sat
+    /// in the queue for hours and nothing in the daemon log said why.
+    fn log_governor_state(&self, signals: &ps_exec::governor::Signals) {
+        let mode = ps_exec::governor::effective_mode(self.decode_override(), signals);
+        let model = ps_exec::governor::decide(mode, signals, ps_exec::governor::Pool::Model);
+        let code = Self::mode_code(mode);
+        if self.logged_mode.swap(code, Ordering::SeqCst) == code {
+            return;
+        }
+        tracing::info!(
+            mode = %mode,
+            override_mode = ?self.decode_override(),
+            cpu_busy = ?signals.cpu_busy,
+            on_battery = ?signals.on_battery,
+            mem_available = ?signals.mem_available,
+            user_uninterruptible = ?signals.user_uninterruptible,
+            foreground_queries = signals.foreground_queries,
+            model_lane = ?model,
+            "resource governor"
+        );
     }
 
     fn decode_override(&self) -> Option<ps_exec::governor::GovernorMode> {
@@ -1893,6 +1984,9 @@ impl Engine {
         let dup_seed = dupplane::load_current(data_dir)
             .map_or(0, |snapshot| snapshot.revision())
             .saturating_add(1);
+        // Cloud-sync guard: detected once per engine, pinned into every
+        // exclude policy this engine builds afterwards.
+        let cloud = detect_cloud_guard();
         let engine = Self {
             started: Instant::now(),
             data_dir: data_dir.to_path_buf(),
@@ -1916,7 +2010,8 @@ impl Engine {
             video_frames: AtomicBool::new(true),
             video_asr_seconds: AtomicU64::new(ps_media::track::TRACK_MAX_SECONDS_DEFAULT),
             concept_lane: AtomicBool::new(true),
-            exclusions: Arc::new(RwLock::new(Arc::new(Exclusions::default()))),
+            cloud: Arc::clone(&cloud),
+            exclusions: Arc::new(RwLock::new(cloud_policy(&[], &cloud))),
             vectors,
             embedder,
             models,
@@ -1932,6 +2027,7 @@ impl Engine {
             content_groups,
             cancel_tokens: Mutex::new(HashMap::new()),
             query_cache: query_cache::QueryCache::new(),
+            embed_cache: Arc::new(embed_cache::EmbedCache::new()),
         };
         engine.reload_notes()?;
         Ok(engine)
@@ -2147,12 +2243,13 @@ impl Engine {
         };
         let models = match (embedder.as_ref(), vectors.as_ref()) {
             (Some(bge), Some(vectors)) => {
-                // Query mirror opens the CLIP text tower + read-only image
-                // store; the ingest-side vision tower stays out (351MB).
-                let clip = Self::open_clip(data_dir, false).map(|mut plane| {
-                    plane.image_vectors = vectors.clone();
-                    plane
-                });
+                // Query mirror opens the CLIP text tower + the read-only
+                // IMAGE store; the ingest-side vision tower stays out (351MB).
+                // The image store stays the plane's own `image-vectors.bin`:
+                // the BGE store above is a different vector space, and both
+                // are 512-dim, so pointing CLIP recall at it produced silent
+                // garbage instead of an error.
+                let clip = Self::open_clip(data_dir, false);
                 Some(Arc::new(ModelPlane {
                     ocr: None,
                     bge: Arc::clone(bge),
@@ -2165,6 +2262,9 @@ impl Engine {
             }
             _ => None,
         };
+        // Cloud-sync guard: detected once per engine, pinned into every
+        // exclude policy this engine builds afterwards.
+        let cloud = detect_cloud_guard();
         let engine = Self {
             started: Instant::now(),
             data_dir: data_dir.to_path_buf(),
@@ -2209,7 +2309,8 @@ impl Engine {
             video_frames: AtomicBool::new(true),
             video_asr_seconds: AtomicU64::new(ps_media::track::TRACK_MAX_SECONDS_DEFAULT),
             concept_lane: AtomicBool::new(true),
-            exclusions: Arc::new(RwLock::new(Arc::new(Exclusions::default()))),
+            cloud: Arc::clone(&cloud),
+            exclusions: Arc::new(RwLock::new(cloud_policy(&[], &cloud))),
             vectors,
             embedder,
             models,
@@ -2236,6 +2337,7 @@ impl Engine {
             // Query mirror: no cache — its generation cannot observe
             // cross-process commits, so a hit could be stale (doc 附录 A.3.1).
             query_cache: query_cache::QueryCache::disabled(),
+            embed_cache: Arc::new(embed_cache::EmbedCache::new()),
         };
         Ok(engine)
     }
@@ -2537,6 +2639,9 @@ impl Engine {
     /// the lexical planes only, never to a broken daemon. Second vector
     /// store opens beside the BGE one (`image-vectors.bin`, same dim, a
     /// different space — file separation is the ONLY sharing boundary).
+    /// `with_vision` is the role switch: `true` = ingest/heavy plane (vision
+    /// tower + writable store owner), `false` = query mirror (text tower +
+    /// read-only store; a missing store means no image recall yet).
     fn open_clip(data_dir: &Path, with_vision: bool) -> Option<ClipPlane> {
         if std::env::var_os(L2_CLIP_GATE_ENV).is_some_and(|v| v == "0") {
             return None;
@@ -2580,10 +2685,21 @@ impl Engine {
         } else {
             None
         };
-        match ps_vectors::FlatStore::open(
-            &data_dir.join("image-vectors.bin"),
-            ps_model::clip::CLIP_EMBED_DIM,
-        ) {
+        // The ingest plane owns the file (create + append). A query mirror
+        // must not open it writable: `FlatStore::open` cuts a torn tail, which
+        // would truncate the ingest owner's in-flight append row.
+        let image_store = if with_vision {
+            ps_vectors::FlatStore::open(
+                &data_dir.join("image-vectors.bin"),
+                ps_model::clip::CLIP_EMBED_DIM,
+            )
+        } else {
+            ps_vectors::FlatStore::open_read_only(
+                &data_dir.join("image-vectors.bin"),
+                ps_model::clip::CLIP_EMBED_DIM,
+            )
+        };
+        match image_store {
             Ok(image_vectors) => Some(ClipPlane {
                 text: std::sync::Mutex::new(text),
                 image,
@@ -2670,18 +2786,52 @@ impl Engine {
         let text = truncate_utf8(query, ps_model::MAX_EMBED_TEXT_BYTES / 2).to_owned();
         let top_k = top_k.min(ps_vectors::MAX_TOP_K);
         let clip_min_similarity = self.ranking.clip_min_similarity;
+        // The text tower is the whole cost of this lane; the store scan behind
+        // it is sub-millisecond. A type-filter switch, a backspaced prefix or
+        // the settle refine all ask the SAME text again, and each of those
+        // used to pay for a fresh 515 MB forward pass (bounded cache, AGENTS
+        // section 37 -- see `embed_cache`).
+        let embed_cache = Arc::clone(&self.embed_cache);
+        let cached = embed_cache.get(embed_cache::Lane::Image, &text);
+        if query_trace::enabled() {
+            query_trace::mark("clip_embed", if cached.is_some() { "hit" } else { "miss" });
+        }
+        let cache_text = text.clone();
         let task = move || -> Result<Vec<ps_vectors::VectorHit>, String> {
-            let mut text_tower = clip
-                .text
-                .lock()
-                .map_err(|_| "clip text tower poisoned".to_owned())?;
-            let embedded = text_tower
-                .embed(std::slice::from_ref(&text.as_str()))
-                .map_err(|e| format!("clip text embed: {e}"))?;
+            // The query process opens the image store once, so rows embedded
+            // by the ingest process AFTER that open are invisible unless the
+            // mirror catches up (rate-gated + byte-bounded inside; a failure
+            // only delays visibility, the stale map still answers).
+            if let Err(error) = clip.image_vectors.refresh_tail(
+                ps_vectors::MIRROR_REFRESH_INTERVAL,
+                ps_vectors::MAX_REFRESH_BYTES,
+            ) {
+                eprintln!("warn: image vector mirror refresh skipped: {error}");
+            }
+            let query_vector: Arc<[f32]> = match cached {
+                Some(vector) => vector,
+                None => {
+                    let mut text_tower = clip
+                        .text
+                        .lock()
+                        .map_err(|_| "clip text tower poisoned".to_owned())?;
+                    let rows = text_tower
+                        .embed(std::slice::from_ref(&text.as_str()))
+                        .map_err(|e| format!("clip text embed: {e}"))?;
+                    let row = rows
+                        .into_iter()
+                        .next()
+                        .filter(|row| !row.is_empty())
+                        .ok_or_else(|| "clip text embed: no vector".to_owned())?;
+                    let vector: Arc<[f32]> = Arc::from(row);
+                    embed_cache.put(embed_cache::Lane::Image, &cache_text, &vector);
+                    vector
+                }
+            };
             // L2-normalized query → image store search is a clean dot.
             let mut hits = clip
                 .image_vectors
-                .search(&embedded[0], top_k)
+                .search(&query_vector, top_k)
                 .map_err(|e| format!("image vector scan: {e}"))?;
             // admission floor is NOT the calibrated gate (ADR §1a): the
             // real thresholds land after the dedicated calibration slice.
@@ -2720,20 +2870,50 @@ impl Engine {
         );
         let top_k = top_k.min(ps_vectors::MAX_TOP_K);
         let vector_min_similarity = self.ranking.vector_min_similarity;
+        // Same discipline as the CLIP lane: the encoder is the cost, the scan
+        // is not, so a repeated query reuses its normalized vector.
+        let embed_cache = Arc::clone(&self.embed_cache);
+        let cached = embed_cache.get(embed_cache::Lane::Text, &text);
+        if query_trace::enabled() {
+            query_trace::mark("bge_embed", if cached.is_some() { "hit" } else { "miss" });
+        }
+        let cache_text = text.clone();
         let task = move || -> Result<Vec<ps_vectors::VectorHit>, String> {
             // §38.2: the vector channel draws the same SearchThreadBudget
             // token as the lexical channels; it runs after the lexical
             // batch shipped (§7A.3), so the acquire is normally free.
             let _token = ps_search::thread_budget::global_budget().acquire();
-            let mut bge = embedder
-                .lock()
-                .map_err(|_| "embedder poisoned".to_owned())?;
-            let embedded = bge
-                .embed(&[text.as_str()])
-                .map_err(|e| format!("embed: {e}"))?;
+            // Same catch-up contract as the image plane: file-text and
+            // business-object embeddings written by the ingest process become
+            // searchable here without restarting the query process.
+            if let Err(error) = vectors.refresh_tail(
+                ps_vectors::MIRROR_REFRESH_INTERVAL,
+                ps_vectors::MAX_REFRESH_BYTES,
+            ) {
+                eprintln!("warn: vector mirror refresh skipped: {error}");
+            }
+            let query_vector: Arc<[f32]> = match cached {
+                Some(vector) => vector,
+                None => {
+                    let mut bge = embedder
+                        .lock()
+                        .map_err(|_| "embedder poisoned".to_owned())?;
+                    let rows = bge
+                        .embed(&[text.as_str()])
+                        .map_err(|e| format!("embed: {e}"))?;
+                    let row = rows
+                        .into_iter()
+                        .next()
+                        .filter(|row| !row.is_empty())
+                        .ok_or_else(|| "embed: no vector".to_owned())?;
+                    let vector: Arc<[f32]> = Arc::from(row);
+                    embed_cache.put(embed_cache::Lane::Text, &cache_text, &vector);
+                    vector
+                }
+            };
             // L2-normalized query → FlatStore search is a clean dot.
             let mut hits = vectors
-                .search(&embedded[0], top_k)
+                .search(&query_vector, top_k)
                 .map_err(|e| format!("vector scan: {e}"))?;
             // admission floor: low-similarity rows are model noise
             hits.retain(|hit| hit.similarity >= vector_min_similarity);
@@ -3424,24 +3604,39 @@ impl Engine {
         // to a cancelled channel, and the post-join check_cancel discards the
         // whole result set per §8.3.1.
         let channel =
-            |coordinator: &Arc<QueryCoordinator<TantivyBackend>>,
+            |label: &'static str,
+             coordinator: &Arc<QueryCoordinator<TantivyBackend>>,
              request: LexicalRequest,
              fuzzy: bool|
              -> Box<dyn FnOnce() -> ps_search::LexicalResult<LexicalTopK> + Send> {
                 let coordinator = Arc::clone(coordinator);
                 let channel_cancel = cancel_for_plane.clone();
+                let stage = query_trace::capture();
                 Box::new(move || {
+                    let _stage = query_trace::bind(stage);
                     let _token = match ps_search::thread_budget::global_budget()
                         .acquire_cancellable(channel_cancel.as_ref().map(|arc| arc.as_ref()))
                     {
                         Some(token) => token,
                         None => return Err(ps_search::backend::LexicalError::Cancelled),
                     };
-                    if fuzzy {
+                    let plane_started = Instant::now();
+                    let outcome = if fuzzy {
                         coordinator.execute_fuzzy(&request)
                     } else {
                         coordinator.execute(&request)
+                    };
+                    if query_trace::enabled() {
+                        query_trace::mark(
+                            "plane",
+                            &format!(
+                                "{label} ms={} rows={}",
+                                plane_started.elapsed().as_millis(),
+                                outcome.as_ref().map_or(0, |top| top.hits.len()),
+                            ),
+                        );
                     }
+                    outcome
                 })
             };
         // §38.1 Level 1: ObjectIndex + ContentIndex run in parallel under a
@@ -3452,8 +3647,8 @@ impl Engine {
             ps_search::deadline::QUERY_DEADLINE_MS,
             cancel_for_plane.clone(),
             vec![
-                channel(&self.object, object_request, fuzzy),
-                channel(&self.content, content_request, fuzzy),
+                channel("object", &self.object, object_request, fuzzy),
+                channel("content", &self.content, content_request, fuzzy),
             ],
         );
         let mut results = results.into_iter();
@@ -3583,6 +3778,58 @@ impl Engine {
         Ok((merged, generation))
     }
 
+    /// Lane discipline for vector-plane recall. The BGE and M-CLIP planes
+    /// embed every object, so a candidate that never entered the lane-narrowed
+    /// lexical head can still arrive through ANN recall: it must satisfy at
+    /// least one lane, exactly like the rows `fetch_lanes` fetched per lane.
+    /// One bounded bulk probe per chunk of candidates (the window is capped by
+    /// the caller's Top-K), evaluated on the same object-plane fields the
+    /// backend filters on -- so a hard filter can narrow the fused answer but can
+    /// never widen it, and an unresolvable row is dropped instead of waved
+    /// through. The projection carries Name/Path/Extension (Body is
+    /// index-only and never round-trips through a point lookup), which is
+    /// exactly the vocabulary of the extension and directory-prefix lanes;
+    /// the existence tags (OCR / ASR / image-semantic) are filter-only index
+    /// terms this read path cannot see, so such a lane denies a vector row
+    /// instead of guessing: a hard filter narrows, it never widens.
+    #[must_use]
+    fn lanes_admit(&self, candidates: &[u64], lanes: &[FieldFilter]) -> HashSet<u64> {
+        if lanes.is_empty() {
+            return candidates.iter().copied().collect();
+        }
+        let mut admitted = HashSet::new();
+        for chunk in candidates.chunks(LANE_LOOKUP_CHUNK) {
+            let ids: Vec<ObjectId> = chunk.iter().copied().map(ObjectId).collect();
+            // One bounded union probe per chunk replaces one query per id:
+            // this is the query hot path (doc §33). A failed probe cannot
+            // wave rows through, so the whole chunk is denied.
+            let Ok(docs) = self.object.backend().get_many(&ids) else {
+                continue;
+            };
+            for doc in docs {
+                let id = doc.object_id.0;
+                for lane in lanes {
+                    let matched = if lane.prefix {
+                        let mut prefix = normalize_raw_path(&lane.value);
+                        prefix.push(std::path::MAIN_SEPARATOR);
+                        doc.fields
+                            .get(&LexicalField::Path)
+                            .is_some_and(|path| normalize_raw_path(path).starts_with(&prefix))
+                    } else {
+                        doc.fields
+                            .get(&lane.field)
+                            .is_some_and(|value| value == &lane.value)
+                    };
+                    if matched != lane.negated {
+                        admitted.insert(id);
+                        break;
+                    }
+                }
+            }
+        }
+        admitted
+    }
+
     /// Semantic plane (search steps 5-8): BGE and M-CLIP recall fold in
     /// under the same RRF rule as the lexical planes (doc 附录 A.5.2) —
     /// rank-based contributions, scale-free, no anchor/VECTOR_FUSE
@@ -3591,20 +3838,42 @@ impl Engine {
     /// shipped (§7A.3: the semantic merge updates scores on stable keys,
     /// never rebuilds the lexical tail). Cancellation-aware semantic
     /// merge; `Err` means cancelled and the caller discards the whole
-    /// result set (§8.3.1 semantics).
+    /// result set (§8.3.1 semantics). `lanes` carries the backend field
+    /// filters that narrowed the lexical head (empty = unfiltered search):
+    /// ANN recall does not know about them, so the fused rows they added are
+    /// re-checked before the window is cut (see `lanes_admit`).
     fn semantic_fusion_with_cancel(
         &self,
         mut merged: Vec<MergedHit>,
         query: &str,
         top_k: usize,
         cancel: Option<&Arc<AtomicBool>>,
+        lanes: &[FieldFilter],
     ) -> Result<Vec<MergedHit>, String> {
+        // A lane-filtered query pays at the window edge, so both ANN planes
+        // get a deeper head; the window shrinks back to the requested Top-K
+        // only after the lane re-check. Unfiltered search keeps window ==
+        // top_k, i.e. byte-for-byte the previous behavior.
+        let window = if lanes.is_empty() {
+            top_k
+        } else {
+            top_k
+                .saturating_add(LANE_RECALL_WINDOW)
+                .min(ps_ipc::MAX_TOP_K)
+        };
         // Vector plane fusion (Batch 3B/3C): semantic hits join under the
         // RRF rule so a top semantic hit cannot outshine equal-rank
         // lexical evidence (scale-free by construction).
         // Failure/deadline here degrades to lexical-only (warn + continue).
         self.check_cancel(cancel)?;
-        if let Some(vector_hits) = self.vector_search(query, top_k) {
+        let vector_hits = self.vector_search(query, window);
+        if query_trace::enabled() {
+            query_trace::mark(
+                "bge",
+                &format!("hits={}", vector_hits.as_ref().map_or(0, Vec::len)),
+            );
+        }
+        if let Some(vector_hits) = vector_hits {
             for (rank, hit) in vector_hits.iter().enumerate() {
                 let contrib = rrf_contribution(self.ranking.rrf_k, rank + 1);
                 match merged.iter_mut().find(|(id, _)| *id == hit.object_id) {
@@ -3633,13 +3902,20 @@ impl Engine {
                     .unwrap_or(std::cmp::Ordering::Equal)
                     .then_with(|| a.0.cmp(&b.0))
             });
-            merged.truncate(top_k);
+            merged.truncate(window);
         }
         // L2-CLIP image fusion (elected M-CLIP, ADR §1a): image hits fold
         // in under the SAME RRF rule — recall widening by rank, order
         // discipline kept (VECTOR_MIN_SIMILARITY still admits rows).
         self.check_cancel(cancel)?;
-        if let Some(image_hits) = self.clip_image_search(query, top_k) {
+        let image_hits = self.clip_image_search(query, window);
+        if query_trace::enabled() {
+            query_trace::mark(
+                "clip",
+                &format!("hits={}", image_hits.as_ref().map_or(0, Vec::len)),
+            );
+        }
+        if let Some(image_hits) = image_hits {
             for (rank, hit) in image_hits.iter().enumerate() {
                 let contrib = rrf_contribution(self.ranking.rrf_k, rank + 1);
                 match merged.iter_mut().find(|(id, _)| *id == hit.object_id) {
@@ -3666,6 +3942,28 @@ impl Engine {
                     .unwrap_or(std::cmp::Ordering::Equal)
                     .then_with(|| a.0.cmp(&b.0))
             });
+            merged.truncate(window);
+        }
+        // Lane discipline: the vector planes embed every object, so a
+        // vector-only row can only ever be a RECALL widening, never a way to
+        // escape a hard filter. Rows the lexical lanes already accepted carry
+        // their own proof and stay untouched; every row the fusion added is
+        // re-checked against the lanes here -- before the name/path backfill,
+        // so a row about to be dropped never pays for a point lookup.
+        if !lanes.is_empty() {
+            let widened: Vec<u64> = merged
+                .iter()
+                .filter(|hit| hit.1.3)
+                .map(|(id, _)| *id)
+                .collect();
+            let admitted = self.lanes_admit(&widened, lanes);
+            if query_trace::enabled() {
+                query_trace::mark(
+                    "lanes_admit",
+                    &format!("widened={} admitted={}", widened.len(), admitted.len()),
+                );
+            }
+            merged.retain(|(id, fused)| !fused.3 || admitted.contains(id));
             merged.truncate(top_k);
         }
         // §8.3.1: the backfill does one point lookup per row, so it gets its
@@ -3674,6 +3972,9 @@ impl Engine {
         // vector-only names/paths backfill from business truth
         let needs_backfill = merged.iter().any(|(_, (_, name, _, _, _))| name.is_empty());
         if needs_backfill {
+            if query_trace::enabled() {
+                query_trace::mark("backfill", &format!("rows={}", merged.len()));
+            }
             if let Ok(store) = ps_business::BusinessStore::open(&self.business_path) {
                 let notes = store.list_notes().unwrap_or_default();
                 let bookmarks = store.list_bookmarks().unwrap_or_default();
@@ -3702,34 +4003,58 @@ impl Engine {
                     }
                 }
             }
-            // file rows: one bounded point lookup per unknown id; the
-            // object plane stores name/path for every indexed file
-            for (id, (_, name, path, _, _)) in merged.iter_mut() {
-                // Bounded per-row checkpoint: one atomic load per row, and the
-                // object-plane point lookup below is the expensive part.
+            if query_trace::enabled() {
+                query_trace::mark("backfill_business", "");
+            }
+            // file rows: one bounded bulk probe per chunk of unknown ids; the
+            // object plane stores name/path for every indexed file. The per-id
+            // read path reloads the reader on every call, so on a plane that
+            // commits every second one lookup per row cost more than the rest
+            // of the query combined (doc §33 hot path).
+            let missing: Vec<ObjectId> = merged
+                .iter()
+                .filter(|(_, (_, name, _, _, _))| name.is_empty())
+                .map(|(id, _)| ObjectId(*id))
+                .filter(|id| {
+                    id.0 & NOTE_ID_PREFIX != NOTE_ID_PREFIX
+                        && id.0 & BOOKMARK_ID_PREFIX != BOOKMARK_ID_PREFIX
+                })
+                .collect();
+            let mut resolved: HashMap<u64, (String, String)> = HashMap::new();
+            for chunk in missing.chunks(LANE_LOOKUP_CHUNK) {
+                // Bounded checkpoint: one atomic load per bulk probe.
                 self.check_cancel(cancel)?;
-                if !name.is_empty() {
+                // A failed probe cannot wave rows through, so the whole chunk
+                // stays unresolved and the ghost policy below drops it.
+                let Ok(docs) = self.object.backend().get_many(chunk) else {
                     continue;
-                }
-                let id = *id;
-                if id & NOTE_ID_PREFIX == NOTE_ID_PREFIX
-                    || id & BOOKMARK_ID_PREFIX == BOOKMARK_ID_PREFIX
-                {
-                    continue;
-                }
-                if let Ok(Some(doc)) = self.object.backend().get(ObjectId(id)) {
-                    *name = doc
+                };
+                for doc in docs {
+                    let name = doc
                         .fields
                         .get(&LexicalField::Name)
                         .cloned()
                         .filter(|n| !n.is_empty())
                         .unwrap_or_else(|| "(undisplayable)".to_string());
-                    *path = doc
+                    let path = doc
                         .fields
                         .get(&LexicalField::Path)
                         .cloned()
                         .unwrap_or_default();
+                    resolved.insert(doc.object_id.0, (name, path));
                 }
+            }
+            for (id, (_, name, path, _, _)) in merged.iter_mut() {
+                if !name.is_empty() {
+                    continue;
+                }
+                if let Some((backfilled_name, backfilled_path)) = resolved.remove(&*id) {
+                    *name = backfilled_name;
+                    *path = backfilled_path;
+                }
+            }
+            if query_trace::enabled() {
+                query_trace::mark("backfill_objects", "");
             }
             // Ghost policy: a vector-only id that resolves to NOTHING
             // (no business truth, no object doc) is a stale row from a
@@ -3745,6 +4070,9 @@ impl Engine {
         // Last checkpoint before the deterministic rerank: past this point the
         // answer is already shaped, so cancelling would only waste the batch.
         self.check_cancel(cancel)?;
+        if query_trace::enabled() {
+            query_trace::mark("rerank", &format!("rows={}", merged.len()));
+        }
         let merged = rerank::rerank_merged(merged, query);
         Ok(merged)
     }
@@ -4012,7 +4340,7 @@ impl Engine {
                 return Ok((fuzzy.1, hits));
             }
         }
-        let merged = self.semantic_fusion_with_cancel(merged, query, fetch, cancel)?;
+        let merged = self.semantic_fusion_with_cancel(merged, query, fetch, cancel, &[])?;
         let hits = self.fold_content_hits(self.hits_from_merged(merged.into_iter(), query), top_k);
         // Cache only when no plane mutated across the query, so the stored
         // result is consistent with `sig`.
@@ -4024,15 +4352,26 @@ impl Engine {
         Ok((generation, hits))
     }
 
-    /// Cheap plane signature for the query cache: the object + content
-    /// lexical generations and the vector-plane write epoch. Any index
-    /// mutation changes at least one component (doc 附录 A.3.1).
+    /// Cheap plane signature for the query cache: the object + content lexical
+    /// generations and the two vector-plane write epochs. Any index mutation
+    /// changes at least one component (doc 附录 A.3.1).
+    ///
+    /// The IMAGE epoch is its own component because the heavy lane commits
+    /// photo vectors AFTER the lexical pass: folding only the BGE epoch let a
+    /// cached answer keep hiding freshly embedded photos until some unrelated
+    /// lexical commit bumped a generation.
     fn plane_signature(&self) -> query_cache::Signature {
         let vector_epoch = self.vectors.as_ref().map_or(0, |v| v.epoch());
+        let image_epoch = self
+            .models
+            .as_ref()
+            .and_then(|models| models.clip.as_ref())
+            .map_or(0, |clip| clip.image_vectors.epoch());
         (
             self.object.generation(),
             self.content.generation(),
             vector_epoch,
+            image_epoch,
         )
     }
 
@@ -4109,7 +4448,10 @@ impl Engine {
                     self.lexical_stage(query, fetch, top_k, cancel, options.fuzzy)?;
                 return Ok((generation, hits));
             }
-            // Extension-only path: no post-filter, no escalation needed.
+            // Extension-only path: no post-filter and no escalation round,
+            // because every candidate -- the backend-fetched lexical rows AND
+            // the rows semantic fusion widens the window with -- is lane
+            // checked before it reaches this point.
             let fetch = self.fold_fetch_k(top_k);
             let (generation, merged) = self.fetch_lanes(
                 FetchLaneRequest {
@@ -4120,13 +4462,19 @@ impl Engine {
                     filter_expr: filter_expr.as_ref(),
                     options: ps_ipc::SearchOptions {
                         fuzzy: options.fuzzy,
-                        semantic: false,
+                        semantic: options.semantic,
                     },
                 },
                 cancel,
             )?;
+            if query_trace::enabled() {
+                query_trace::mark("lanes", &format!("rows={}", merged.len()));
+            }
             let hits =
                 self.fold_content_hits(self.hits_from_merged(merged.into_iter(), query), top_k);
+            if query_trace::enabled() {
+                query_trace::mark("fold", &format!("rows={}", hits.len()));
+            }
             return Ok((generation, hits));
         };
         // Metadata filters present: fetch deep, prune against state truth,
@@ -4219,6 +4567,7 @@ impl Engine {
                     query,
                     request.fetch_depth.max(request.top_k),
                     cancel,
+                    lanes,
                 )?
             } else {
                 fused
@@ -4267,26 +4616,57 @@ impl Engine {
             }
             return Ok((generation, lane));
         }
-        for filter in lanes {
+        // Lanes are an OR: a row qualifies when it satisfies AT LEAST ONE of
+        // them, which is the same discipline `lanes_admit` re-applies to the
+        // rows the vector planes add. The backend has expressed that OR
+        // natively ever since the filter-list algebra landed, so the whole lane
+        // set is now ONE two-plane probe instead of one probe per lane. The
+        // launcher's image tab is eleven extensions: eleven sequential probes
+        // measured 33 ms per fetch round (40 probes across the two stream
+        // phases, 37-111 ms per tabbed query) against the 30 ms first-batch
+        // budget, while the unfiltered query for the same text cost 10 ms.
+        // `FilterExpr::Any` keeps each leaf's own semantics -- a directory
+        // prefix stays a range query, an exact lane stays a term, a negated
+        // lane stays an exclusion -- and the shared node ceiling bounds the
+        // tree, so a lane set too wide for one expression still takes the
+        // bounded per-lane loop below.
+        let bulk = if lanes.len() < MAX_FILTER_EXPR_NODES {
+            Some(FilterExpr::Any(
+                lanes.iter().cloned().map(FilterExpr::Leaf).collect(),
+            ))
+        } else {
+            None
+        };
+        if let Some(expression) = bulk.as_ref() {
             self.check_cancel(cancel)?;
             let (lane, lane_generation) = self.lexical_core_filtered(
                 query,
                 request.fetch_depth,
-                std::slice::from_ref(filter),
-                None,
+                &[],
+                Some(expression),
                 cancel,
                 false,
             )?;
             generation = generation.max(lane_generation);
-            for hit in lane {
-                match merged.iter_mut().find(|(id, _)| *id == hit.0) {
-                    Some(existing) if hit.1.0 > existing.1.0 => *existing = hit,
-                    Some(_) => {}
-                    None => merged.push(hit),
-                }
+            merged = lane;
+            // §37.3 fuzzy fallback on the whole lane set's emptiness, exactly
+            // once. The loop this replaces re-ran every lane with
+            // `options.fuzzy`, which for a fuzzy-off request meant a second
+            // identical -- and still empty -- fetch per lane.
+            if merged.is_empty() && options.fuzzy {
+                self.check_cancel(cancel)?;
+                let (fuzzy, fuzzy_generation) = self.lexical_core_filtered(
+                    query,
+                    request.fetch_depth,
+                    &[],
+                    Some(expression),
+                    cancel,
+                    true,
+                )?;
+                generation = generation.max(fuzzy_generation);
+                merged = fuzzy;
             }
-        }
-        if merged.is_empty() && !lanes.is_empty() {
+        } else {
             for filter in lanes {
                 self.check_cancel(cancel)?;
                 let (lane, lane_generation) = self.lexical_core_filtered(
@@ -4295,7 +4675,7 @@ impl Engine {
                     std::slice::from_ref(filter),
                     None,
                     cancel,
-                    options.fuzzy,
+                    false,
                 )?;
                 generation = generation.max(lane_generation);
                 for hit in lane {
@@ -4306,6 +4686,27 @@ impl Engine {
                     }
                 }
             }
+            if merged.is_empty() && !lanes.is_empty() {
+                for filter in lanes {
+                    self.check_cancel(cancel)?;
+                    let (lane, lane_generation) = self.lexical_core_filtered(
+                        query,
+                        request.fetch_depth,
+                        std::slice::from_ref(filter),
+                        None,
+                        cancel,
+                        options.fuzzy,
+                    )?;
+                    generation = generation.max(lane_generation);
+                    for hit in lane {
+                        match merged.iter_mut().find(|(id, _)| *id == hit.0) {
+                            Some(existing) if hit.1.0 > existing.1.0 => *existing = hit,
+                            Some(_) => {}
+                            None => merged.push(hit),
+                        }
+                    }
+                }
+            }
         }
         merged.sort_by(|a, b| {
             b.1.0
@@ -4313,7 +4714,23 @@ impl Engine {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.0.cmp(&b.0))
         });
-        merged.truncate(request.fetch_depth.max(request.top_k));
+        let cap = request.fetch_depth.max(request.top_k);
+        merged.truncate(cap);
+        // The lanes narrow the LEXICAL universe; they are not a licence to
+        // switch semantic recall off. The launcher's type tabs arrive here as
+        // extension lanes, and a natural-language photo query must still reach
+        // the CLIP lane -- `semantic_fusion_with_cancel` re-applies the lanes
+        // to every row the vector planes add, so widening cannot escape the
+        // filter.
+        if query_trace::enabled() {
+            query_trace::mark("lexical", &format!("rows={}", merged.len()));
+        }
+        if options.semantic {
+            return Ok((
+                generation,
+                self.semantic_fusion_with_cancel(merged, query, cap, cancel, lanes)?,
+            ));
+        }
         Ok((generation, merged))
     }
 
@@ -4781,7 +5198,7 @@ impl Engine {
         enable_semantic: bool,
     ) -> Result<Vec<SearchHit>, String> {
         let fused = if enable_semantic {
-            self.semantic_fusion_with_cancel(merged, query, fetch, cancel)?
+            self.semantic_fusion_with_cancel(merged, query, fetch, cancel, &[])?
         } else {
             merged
         };
@@ -4858,10 +5275,22 @@ impl Engine {
         });
     }
 
-    /// Streaming query with structured hard filters. Filters are enforced on
-    /// the lexical plane; semantic recall is disabled so a vector row can
-    /// never bypass a type constraint. The Fused frame is the terminal and
-    /// supersedes the Lexical frame under stable `object_id` keys.
+    /// Streaming query with structured hard filters. Both batches are gated by
+    /// the SAME file-filter truth (the backend lanes plus
+    /// `hit_passes_file_filters` on every row of every round), so the caller's
+    /// `semantic` flag widens recall without ever letting a vector row bypass a
+    /// hard type/root/time constraint -- the discipline
+    /// `search_filtered_with_cancel` already holds for the non-stream contract.
+    /// Phase 1 ships the filter-abiding lexical batch; phase 2 re-runs the same
+    /// plan with the caller's flag and supersedes the batch under stable
+    /// `object_id` keys (doc 7A.3). Both data frames report the generation
+    /// phase 1 read, so one burst never straddles two snapshots. Extension-only
+    /// filters keep semantic recall suppressed inside phase 2 as well: that lane
+    /// has no post-filter round left to prune a vector row with. Empty filters
+    /// delegate to the unfiltered burst -- that IS the contract
+    /// `search_filtered_with_cancel` falls back to, and the burst derives both
+    /// frames from ONE lexical computation instead of querying the planes twice.
+    /// Exactly three frames leave either way (`MAX_STREAM_FRAMES`).
     fn stream_filtered_burst_with_cancel_emit(
         &self,
         query: &str,
@@ -4871,7 +5300,12 @@ impl Engine {
         options: ps_ipc::SearchOptions,
         emit: &mut dyn FnMut(Response) -> bool,
     ) {
+        // §49: the whole stream runs foreground, including the semantic phase.
         let _fg = enter_foreground_query(&self.policy);
+        if filters.is_empty() {
+            self.stream_burst_with_cancel_emit(query, top_k, cancel, options, emit);
+            return;
+        }
         if !emit(Response::StreamBatch {
             seq: 0,
             phase: ps_ipc::StreamPhase::Start,
@@ -4881,33 +5315,74 @@ impl Engine {
         }) {
             return;
         }
-        let bounded_options = ps_ipc::SearchOptions {
+        // Phase 1 is lexical-only by contract: the first batch must never wait
+        // for an ANN leg (doc 8.5), and the flag belongs to phase 2.
+        let lexical_options = ps_ipc::SearchOptions {
             fuzzy: options.fuzzy,
             semantic: false,
         };
-        match self.search_filtered_with_cancel(query, top_k, filters, None, cancel, bounded_options)
+        match self.search_filtered_with_cancel(query, top_k, filters, None, cancel, lexical_options)
         {
             Ok((generation, mut hits)) => {
+                if query_trace::enabled() {
+                    query_trace::mark(
+                        "lexical",
+                        &format!("filters={} rows={}", filters.len(), hits.len()),
+                    );
+                }
                 let evidence = Self::take_evidence(&mut hits);
-                let frames = [
-                    Response::StreamBatch {
-                        seq: 1,
-                        phase: ps_ipc::StreamPhase::Lexical,
-                        generation,
-                        hits: hits.clone(),
-                        evidence: evidence.clone(),
-                    },
-                    Response::StreamBatch {
+                if !emit(Response::StreamBatch {
+                    seq: 1,
+                    phase: ps_ipc::StreamPhase::Lexical,
+                    generation,
+                    hits: hits.clone(),
+                    evidence: evidence.clone(),
+                }) {
+                    return;
+                }
+                if !options.semantic {
+                    // Nothing to fuse: the terminal frame IS the batch the
+                    // client just received.
+                    emit(Response::StreamBatch {
                         seq: 2,
                         phase: ps_ipc::StreamPhase::Fused,
                         generation,
                         hits,
                         evidence,
-                    },
-                ];
-                for frame in frames {
-                    if !emit(frame) {
-                        return;
+                    });
+                    return;
+                }
+                // Phase 2: the lexical batch is already on the wire, so the ANN
+                // legs may cost what they cost, and a superseded query (cancel)
+                // stops here instead of paying for a refine nobody reads.
+                match self.search_filtered_with_cancel(query, top_k, filters, None, cancel, options)
+                {
+                    Ok((_fused_generation, mut fused)) => {
+                        if query_trace::enabled() {
+                            query_trace::mark("fused", &format!("rows={}", fused.len()));
+                        }
+                        let fused_evidence = Self::take_evidence(&mut fused);
+                        emit(Response::StreamBatch {
+                            seq: 2,
+                            phase: ps_ipc::StreamPhase::Fused,
+                            generation,
+                            hits: fused,
+                            evidence: fused_evidence,
+                        });
+                    }
+                    Err(error) => {
+                        // Doc 8.5 degrade: the client is blocked waiting for a
+                        // terminal frame, and the honest best answer is the
+                        // batch it already holds. Warn-and-continue, exactly
+                        // like the fusion leg above.
+                        eprintln!("warn: filtered stream semantic phase: {error}");
+                        emit(Response::StreamBatch {
+                            seq: 2,
+                            phase: ps_ipc::StreamPhase::Fused,
+                            generation,
+                            hits,
+                            evidence,
+                        });
                     }
                 }
             }
@@ -5467,9 +5942,36 @@ impl Engine {
         Ok(deleted.is_some())
     }
 
+    /// Last-line gate for a path a client names directly.
+    ///
+    /// Root registration and every scan already prune the cloud-sync roots, so
+    /// a protected path that reaches the daemon arrived out of band (CLI
+    /// argument, hand-built RPC, stale client). The operations that follow such
+    /// a request - `canonicalize`, `metadata`, decode - are exactly the ones
+    /// that would hydrate an online-only placeholder, so the check runs before
+    /// any of them and never after.
+    fn refuse_cloud_path(&self, path: &Path, action: &str) -> Result<(), String> {
+        if let Some(protected) = self.cloud.violation(path) {
+            tracing::warn!(
+                path = %path.display(),
+                action = %action,
+                protected = %protected.display(),
+                "request refused: cloud-sync location is never opened"
+            );
+            return Err(format!(
+                "cloud-sync location is protected and never {action}: {} \
+                 (protected root: {})",
+                path.display(),
+                protected.display()
+            ));
+        }
+        Ok(())
+    }
+
     /// Consistent business snapshot (Batch 0B gate): SQLite `VACUUM INTO`
     /// provides the read-locked consistent copy; the target must not exist.
     fn backup_business(&self, target: &Path) -> Result<u64, String> {
+        self.refuse_cloud_path(target, "written")?;
         let _guard = self.business_guard();
         let store =
             ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
@@ -5484,6 +5986,8 @@ impl Engine {
     /// copy→rename swap, then the boot projector rebuilds search/vector
     /// views. Any failure before the rename leaves the live DB untouched.
     fn restore_business(&self, source: &Path) -> Result<String, String> {
+        // Runs before `canonicalize`, which opens the file on Windows.
+        self.refuse_cloud_path(source, "read")?;
         let _guard = self.business_guard();
         let source_abs = source
             .canonicalize()
@@ -5572,6 +6076,13 @@ impl Engine {
     }
 
     fn add_root(&self, root: &str, label: &str) -> Result<i64, String> {
+        // Standing ruling (2026-10-20): no process in this project may read a
+        // cloud-sync folder. This is the single entry point every plane uses
+        // (CLI `roots add`, GUI, RPC, ingest-side auto-register), so refusing
+        // here keeps a protected path from ever becoming a durable root - no
+        // lane can open it later. Re-checked on every call because a sync
+        // client can adopt an already-registered folder afterwards.
+        self.refuse_cloud_path(Path::new(root), "indexed")?;
         let _guard = self.business_guard();
         let store =
             ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
@@ -5662,6 +6173,38 @@ impl Engine {
                 Err(e)
             }
         }
+    }
+
+    /// Background lexical segment governance for both planes (doc §38C):
+    /// drains at most [`COMPACT_ROUNDS_PER_PASS`] merges per plane per call.
+    /// The ingest plane owns the only writer, so the query mirror reports
+    /// `None` and never merges; a foreground query in this process defers the
+    /// whole pass (§49 query top priority) and the caller re-arms next tick.
+    /// Segment fan-out is a latency defect, not a correctness one, so every
+    /// failure path here degrades to "same layout, try again later".
+    pub fn compact_planes(&self) -> Result<Option<(PlaneCompact, PlaneCompact)>, String> {
+        if !self.ingest_plane {
+            return Ok(None);
+        }
+        if self.policy.foreground_queries.load(Ordering::SeqCst) > 0 {
+            return Ok(None);
+        }
+        let budget = CompactBudget {
+            max_merge_bytes: COMPACT_MAX_MERGE_BYTES,
+            max_cpu_ms: None,
+        };
+        let object = compact_plane(self.object.backend(), budget, &self.paused)?;
+        let content = compact_plane(self.content.backend(), budget, &self.paused)?;
+        if object.merges > 0 || content.merges > 0 {
+            tracing::info!(
+                object_segments = object.segments,
+                object_merges = object.merges,
+                content_segments = content.segments,
+                content_merges = content.merges,
+                "lexical segment governance merged"
+            );
+        }
+        Ok(Some((object, content)))
     }
 
     #[must_use]
@@ -5997,13 +6540,15 @@ impl Engine {
     /// data dir. Ingest plane may generate; the query mirror only observes
     /// cache entries already produced by the ingest plane.
     pub fn preview_path(&self, path: &Path) -> Result<PathBuf, String> {
+        self.refuse_cloud_path(path, "read")?;
         let cache = self
             .preview
             .as_ref()
             .ok_or_else(|| "preview cache unavailable".to_owned())?;
-        cache
-            .ensure(path_object_id(path), path)
-            .map_err(|e| e.to_string())
+        query_trace::begin(0, "preview");
+        let outcome = cache.ensure(path_object_id(path), path);
+        query_trace::end(&format!("ok={}", outcome.is_ok()));
+        outcome.map_err(|e| e.to_string())
     }
 
     /// Project-internal PDQ duplicate admission threshold (256-bit Hamming).
@@ -6719,6 +7264,7 @@ impl Engine {
         request_id: u64,
         emit: &mut dyn FnMut(Response) -> bool,
     ) {
+        query_trace::begin(request_id, "dispatch");
         if let Err(validation) = request.validate() {
             emit(Response::Error {
                 message: format!("invalid request: {validation:?}"),
@@ -7544,6 +8090,48 @@ fn stale_note_segment_deletes(note_obj: u64) -> Vec<IndexOp> {
         .collect()
 }
 
+/// Estimated-output-size ceiling handed to `SearchBackend::compact` (doc
+/// §38C): the caller's hard bound on how much ONE merge may write. The
+/// backend schedules merges by live-doc tier, so this is the engine-side
+/// ceiling that keeps one governance merge from rewriting a whole layer.
+const COMPACT_MAX_MERGE_BYTES: u64 = 64 * 1024 * 1024;
+/// Hard per-plane merge ceiling for one governance pass. One `compact()`
+/// call drains at most one bounded merge candidate, so this is also the hard
+/// count of merges one maintenance tick can start per plane: a fresh ingest
+/// backlog converges over ticks instead of turning into a rewrite storm.
+const COMPACT_ROUNDS_PER_PASS: usize = 3;
+
+/// Post-pass report for one lexical plane: searchable segments now visible
+/// plus the merges this pass actually completed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlaneCompact {
+    pub segments: u64,
+    pub merges: u64,
+}
+
+/// Drains one plane: `compact()` up to [`COMPACT_ROUNDS_PER_PASS`] times,
+/// stopping early when indexing got paused, then reports the post-pass
+/// segment count and the merges that completed (the backend merge-run
+/// counter is cumulative, so the diff is exactly this pass).
+fn compact_plane(
+    backend: &TantivyBackend,
+    budget: CompactBudget,
+    paused: &AtomicBool,
+) -> Result<PlaneCompact, String> {
+    let runs_before = backend.stats().map_err(|e| e.to_string())?.merge_runs;
+    for _ in 0..COMPACT_ROUNDS_PER_PASS {
+        backend.compact(budget).map_err(|e| e.to_string())?;
+        if paused.load(Ordering::SeqCst) {
+            break;
+        }
+    }
+    let stats = backend.stats().map_err(|e| e.to_string())?;
+    Ok(PlaneCompact {
+        segments: stats.segment_count,
+        merges: stats.merge_runs.saturating_sub(runs_before),
+    })
+}
+
 impl Engine {
     /// True while indexing is paused (IndexControl::Pause).
     #[must_use]
@@ -7597,7 +8185,14 @@ impl Engine {
 
     /// Applies runtime analysis-lane policy to every live root. Future files
     /// immediately honor it; existing rows stay stable until a rescan.
-    fn set_analysis_lanes(
+    ///
+    /// These atomics are the single lane authority: `register_root` always
+    /// takes the per-root policy from here, so a host that mapped config
+    /// flags into `IndexerConfig` MUST seed them through this call before the
+    /// first root attaches (see `IndexService::start_with`). Otherwise a
+    /// `[index].l2_clip = true` config is silently discarded and the photo
+    /// semantic lanes never run.
+    pub fn set_analysis_lanes(
         &self,
         l2: bool,
         l2_clip: bool,
@@ -7631,11 +8226,12 @@ impl Engine {
     /// Applies the backend-owned exclude policy to every live root. A real
     /// policy change arms reconcile; newly excluded rows are tombstoned by
     /// the next complete scan, and newly allowed rows are re-indexed there.
+    ///
+    /// The pinned cloud-sync guard is folded in here rather than stored as
+    /// settings, so saving a shorter exclude list can never unprotect a
+    /// cloud-sync folder (standing ruling 2026-10-20).
     fn set_exclusions(&self, rules: &[String]) -> usize {
-        let next = Arc::new(Exclusions::new(
-            rules.iter().map(String::as_str),
-            cfg!(windows),
-        ));
+        let next = cloud_policy(rules, &self.cloud);
         let mut current = self
             .exclusions
             .write()
@@ -8590,6 +9186,113 @@ mod tests {
         let dir = tmp_dir("ps-engine", name);
         Engine::open(&dir).expect("engine opens")
     }
+
+    // ---- lexical segment governance (doc §38C): compact() is a maintenance
+    // contract the daemon must actually run, bounded and pause-aware --------
+
+    fn object_backlog(engine: &Engine, docs: u64) {
+        for slot in 0..docs {
+            let mut fields = HashMap::new();
+            fields.insert(LexicalField::Name, format!("governance-{slot}.txt"));
+            fields.insert(LexicalField::Path, format!("/gov/governance-{slot}.txt"));
+            apply_chunked(
+                engine.object.backend(),
+                &[IndexOp::Upsert(SearchDoc {
+                    object_id: ObjectId(0x9000 + slot),
+                    parent_object_id: None,
+                    fields,
+                })],
+                "governance doc",
+            )
+            .expect("object upsert");
+        }
+    }
+
+    timed_test!(compact_planes_merges_backlog_without_losing_docs, 60, {
+        let engine = make_engine("compact-planes");
+        object_backlog(&engine, 8);
+        let before = engine
+            .object
+            .backend()
+            .stats()
+            .expect("object stats")
+            .segment_count;
+        assert!(before >= 4, "one commit per batch: {before} segments");
+        let (object, content) = engine
+            .compact_planes()
+            .expect("governance pass")
+            .expect("ingest plane owns a writer");
+        assert!(object.merges >= 1, "one candidate merge: {object:?}");
+        assert!(object.segments < before, "{object:?} vs {before} segments");
+        assert_eq!(content.segments, 0, "an empty plane stays empty");
+        let survivor = engine
+            .object
+            .backend()
+            .get(ObjectId(0x9007))
+            .expect("point get")
+            .expect("doc survives the merge");
+        assert_eq!(
+            survivor.fields.get(&LexicalField::Name).map(String::as_str),
+            Some("governance-7.txt"),
+            "merge must preserve the stored projection"
+        );
+        let again = engine
+            .compact_planes()
+            .expect("converged pass")
+            .expect("ingest plane owns a writer");
+        assert_eq!(again.0.merges, 0, "a converged plane stops merging");
+        assert_eq!(again.0.segments, object.segments);
+    });
+
+    timed_test!(
+        compact_planes_defers_foreground_query_and_query_mirror,
+        30,
+        {
+            let engine = make_engine("compact-foreground");
+            object_backlog(&engine, 6);
+            {
+                let _guard = enter_foreground_query(&engine.policy);
+                assert!(
+                    engine.compact_planes().expect("foreground pass").is_none(),
+                    "a live foreground query defers the whole pass"
+                );
+            }
+            assert!(
+                engine
+                    .object
+                    .backend()
+                    .stats()
+                    .expect("object stats")
+                    .segment_count
+                    >= 4,
+                "a deferred pass merged nothing"
+            );
+            let mirror_dir = tmp_dir("ps-engine", "compact-mirror");
+            Engine::open(&mirror_dir).expect("ingest engine opens");
+            let mirror = Engine::open_query_plane(&mirror_dir).expect("query plane opens");
+            assert!(
+                mirror.compact_planes().expect("mirror pass").is_none(),
+                "the query mirror holds no writer and never merges"
+            );
+        }
+    );
+
+    timed_test!(compact_planes_stops_at_the_pause_signal, 30, {
+        let engine = make_engine("compact-pause");
+        object_backlog(&engine, 16);
+        let _ = engine.handle(Request::IndexControl {
+            action: ps_ipc::IndexAction::Pause,
+        });
+        assert!(engine.is_paused(), "pause signal reached the engine");
+        let (object, _) = engine
+            .compact_planes()
+            .expect("paused pass")
+            .expect("ingest plane owns a writer");
+        assert_eq!(
+            object.merges, 1,
+            "pause stops the pass after one merge: {object:?}"
+        );
+    });
 
     #[test]
     fn time_neighbors_scan_state_orders_distance_and_excludes_window() {
@@ -9933,6 +10636,184 @@ mod tests {
         }
     }
 
+    /// Object-plane identity of the indexed file whose name contains `token`,
+    /// found through the real lexical plane instead of guessing id schemes.
+    fn object_id_named(engine: &Engine, token: &str) -> u64 {
+        expect_hits(engine.handle(Request::Search {
+            query: token.into(),
+            top_k: 10,
+        }))
+        .into_iter()
+        .find(|hit| hit.kind == "file" && hit.name.contains(token))
+        .unwrap_or_else(|| panic!("{token} must be searchable in the object plane"))
+        .object_id
+    }
+    // Regression (2026-10-20): `lanes_admit` is the discipline that keeps a
+    // type filter honest once semantic recall widens the window -- recall may
+    // add rows, a hard filter may only remove them.
+    timed_test!(lanes_admit_admits_only_candidates_in_a_lane, 60, {
+        let engine = make_engine("lanes-admit");
+        let corpus = tmp_dir("ps-engine", "lanes-admit-corpus");
+        std::fs::write(corpus.join("bird_photo.JPG"), b"wings").expect("write photo");
+        std::fs::write(corpus.join("meeting_notes.txt"), b"agenda").expect("write text");
+        let scan = engine.handle(Request::ScanRoot {
+            root: corpus.to_string_lossy().into_owned(),
+        });
+        assert!(
+            matches!(scan, Response::ScanDone { files: 2, .. }),
+            "{scan:?}"
+        );
+        let photo = object_id_named(&engine, "bird");
+        let text = object_id_named(&engine, "meeting");
+        // Extension lane: the filter value is ASCII-lowercased like the
+        // indexer, so a DSLR `.JPG` row still matches `jpg`.
+        let jpg = Engine::extension_filters(&[SearchFilter::Extension("JPG".into())]);
+        let admitted = engine.lanes_admit(&[photo, text], &jpg);
+        assert!(admitted.contains(&photo), "jpg row must pass: {admitted:?}");
+        assert!(
+            !admitted.contains(&text),
+            "txt row must not pass a jpg lane: {admitted:?}"
+        );
+        // No lanes = the unfiltered fast path: nothing to re-check.
+        assert_eq!(engine.lanes_admit(&[photo, text], &[]).len(), 2);
+        // An id with no object doc is dropped, never waved through.
+        assert!(
+            !engine.lanes_admit(&[u64::MAX], &jpg).contains(&u64::MAX),
+            "a ghost id must not pass a lane"
+        );
+        // An existence-tag lane (OCR/ASR/image-semantic): the tags are
+        // filter-only index terms the point projection does not carry, so
+        // the lane denies instead of guessing -- it can cost semantic recall
+        // (known limitation) but it can never smuggle a row past the filter.
+        let ocr = Engine::extension_filters(&[SearchFilter::HasOcr]);
+        assert!(
+            engine.lanes_admit(&[photo, text], &ocr).is_empty(),
+            "HasOcr must not admit rows without OCR truth"
+        );
+    });
+
+    timed_test!(lanes_admit_directory_prefix_keeps_the_boundary, 60, {
+        let engine = make_engine("lanes-admit-prefix");
+        let corpus = tmp_dir("ps-engine", "lanes-admit-prefix-corpus");
+        let nested = corpus.join("sub");
+        std::fs::create_dir_all(&nested).expect("nested dir");
+        std::fs::write(corpus.join("alpha.txt"), b"one").expect("write alpha");
+        std::fs::write(nested.join("beta.txt"), b"two").expect("write beta");
+        let scan = engine.handle(Request::ScanRoot {
+            root: corpus.to_string_lossy().into_owned(),
+        });
+        assert!(
+            matches!(scan, Response::ScanDone { files: 2, .. }),
+            "{scan:?}"
+        );
+        let alpha = object_id_named(&engine, "alpha");
+        let beta = object_id_named(&engine, "beta");
+        let inside = Engine::extension_filters(&[SearchFilter::PathPrefix(
+            corpus.to_string_lossy().into_owned(),
+        )]);
+        assert_eq!(engine.lanes_admit(&[alpha, beta], &inside).len(), 2);
+        // Directory boundary: `sub` claims `sub\beta` only, never its sibling.
+        let sub = Engine::extension_filters(&[SearchFilter::PathPrefix(
+            nested.to_string_lossy().into_owned(),
+        )]);
+        let admitted = engine.lanes_admit(&[alpha, beta], &sub);
+        assert!(
+            admitted.contains(&beta) && !admitted.contains(&alpha),
+            "{admitted:?}"
+        );
+        let outside = Engine::extension_filters(&[SearchFilter::NotPathPrefix(
+            nested.to_string_lossy().into_owned(),
+        )]);
+        let admitted = engine.lanes_admit(&[alpha, beta], &outside);
+        assert!(
+            admitted.contains(&alpha) && !admitted.contains(&beta),
+            "{admitted:?}"
+        );
+    });
+
+    // Regression (2026-10-20): the type tabs send an Extension filter, and the
+    // extension lanes used to run WITHOUT any semantic fusion at all (`--ext jpg`
+    // on the photo library opened an empty card while the same natural-language
+    // query without a filter returned the photos). A lane may narrow the fused
+    // answer; it may no longer annihilate the semantic lane.
+    timed_test!(extension_filter_keeps_semantic_rows, 240, {
+        let Some(_dir) = model_artifacts() else {
+            eprintln!("skip: BGE model artifacts missing");
+            return;
+        };
+        let engine = make_engine("ext-semantic");
+        let corpus = tmp_dir("ps-engine", "ext-semantic-corpus");
+        std::fs::write(corpus.join("DSC00946.JPG"), b"bird photo bytes").expect("write jpg");
+        std::fs::write(corpus.join("DSC00947.png"), b"bird photo bytes").expect("write png");
+        let scan = engine.handle(Request::ScanRoot {
+            root: corpus.to_string_lossy().into_owned(),
+        });
+        assert!(
+            matches!(scan, Response::ScanDone { files: 2, .. }),
+            "{scan:?}"
+        );
+        let jpg = object_id_named(&engine, "DSC00946");
+        let png = object_id_named(&engine, "DSC00947");
+        let query = "鸟站在树枝上唱歌";
+        // The answer lives ONLY in the vector plane, and the stored embedding
+        // IS the query embedding, so the ANN hit is deterministic (similarity
+        // 1.0) and the assertion never depends on model quality.
+        let embedder = engine.embedder.clone().expect("embedder loaded");
+        let vector = {
+            let mut bge = embedder.lock().expect("embedder lock");
+            let text = format!("{VECTOR_QUERY_PREFIX}{query}");
+            bge.embed(&[text.as_str()]).expect("embed query").remove(0)
+        };
+        let vectors = engine.vectors.clone().expect("vector plane open");
+        for id in [jpg, png] {
+            vectors.upsert(id, &vector).expect("upsert vector");
+        }
+        let hits = expect_hits(engine.handle(Request::SearchFiltered {
+            query: query.into(),
+            top_k: 10,
+            filters: vec![SearchFilter::Extension("jpg".into())],
+        }));
+        assert!(
+            hits.iter().any(|hit| hit.object_id == jpg),
+            "a vector-only jpg row must survive the jpg lane: {hits:?}"
+        );
+        assert!(
+            !hits.iter().any(|hit| hit.object_id == png),
+            "the png row must not escape the jpg lane: {hits:?}"
+        );
+        // The lane selects, it does not decide: the same recall answers for
+        // the other extension.
+        let hits = expect_hits(engine.handle(Request::SearchFiltered {
+            query: query.into(),
+            top_k: 10,
+            filters: vec![SearchFilter::Extension("png".into())],
+        }));
+        assert!(
+            hits.iter().any(|hit| hit.object_id == png)
+                && !hits.iter().any(|hit| hit.object_id == jpg),
+            "the lane must follow the filter: {hits:?}"
+        );
+        // The flag still owns the widening: semantic off keeps the burst
+        // lexical-only, so the lane result stays an honest empty answer.
+        let frames = engine.handle_stream(Request::StreamSearchFilteredOptions {
+            query: query.into(),
+            top_k: 10,
+            filters: vec![SearchFilter::Extension("jpg".into())],
+            options: ps_ipc::SearchOptions {
+                fuzzy: false,
+                semantic: false,
+            },
+        });
+        for frame in &frames[1..] {
+            let Response::StreamBatch { hits, .. } = frame else {
+                panic!("stream frame expected: {frame:?}");
+            };
+            assert!(
+                !hits.iter().any(|hit| hit.object_id == jpg),
+                "semantic off must keep the vector row out: {hits:?}"
+            );
+        }
+    });
     timed_test!(search_reaches_object_and_content_planes, 60, {
         let engine = make_engine("search-fanout");
         let corpus = tmp_dir("ps-engine", "search-fanout-corpus");
@@ -11794,6 +12675,150 @@ mod tests {
         );
     });
 
+    // Regression (2026-10-20): `StreamSearchFilteredOptions` is the ONLY
+    // request shape the WinUI launcher sends, and its phase 2 used to hard-code
+    // `semantic: false` -- so the launcher could never surface a
+    // natural-language hit (`海滩` on the photo library opened an empty card
+    // while `ps search` returned five rows). Both filtered-stream shapes must
+    // deliver a vector-only row the lexical plane cannot find, and the flag is
+    // what widens the recall.
+    timed_test!(
+        filtered_stream_semantic_phase_delivers_vector_only_rows,
+        240,
+        {
+            let Some(_dir) = model_artifacts() else {
+                eprintln!("skip: BGE model artifacts missing");
+                return;
+            };
+            let engine = make_engine("filtered-stream-semantic");
+            let note_id = match engine.handle(Request::PutNote {
+                title: "少年冒险记".into(),
+                body: "主角历经磨难击败了魔王，拯救了村庄。".into(),
+            }) {
+                Response::NoteStored { id } => id,
+                other => panic!("put_note failed: {other:?}"),
+            };
+            let object_id = note_object_id(note_id);
+            // No shared token with the note: the answer lives ONLY in the vectors.
+            let query = "我要找一本讲打败恶魔的故事";
+            let frames = engine.handle_stream(Request::StreamSearchFilteredOptions {
+                query: query.into(),
+                top_k: 10,
+                filters: vec![],
+                options: ps_ipc::SearchOptions {
+                    fuzzy: true,
+                    semantic: true,
+                },
+            });
+            assert_eq!(frames.len(), 3, "Start + Lexical + Fused: {frames:?}");
+            let Response::StreamBatch {
+                phase: lexical_phase,
+                hits: lexical,
+                ..
+            } = &frames[1]
+            else {
+                panic!("lexical frame expected: {:?}", frames[1]);
+            };
+            assert!(matches!(lexical_phase, ps_ipc::StreamPhase::Lexical));
+            assert!(
+                lexical.is_empty(),
+                "the corpus must have no lexical answer: {lexical:?}"
+            );
+            let Response::StreamBatch {
+                phase: fused_phase,
+                hits: fused,
+                ..
+            } = &frames[2]
+            else {
+                panic!("fused frame expected: {:?}", frames[2]);
+            };
+            assert!(matches!(fused_phase, ps_ipc::StreamPhase::Fused));
+            assert!(
+                fused.iter().any(|hit| hit.object_id == object_id),
+                "semantic row must reach the unfiltered-shape stream: {fused:?}"
+            );
+
+            // Same contract with a metadata filter: the plan gates rows, it does
+            // not switch recall off.
+            let frames = engine.handle_stream(Request::StreamSearchFilteredOptions {
+                query: query.into(),
+                top_k: 10,
+                filters: vec![SearchFilter::Kind("note".into())],
+                options: ps_ipc::SearchOptions {
+                    fuzzy: true,
+                    semantic: true,
+                },
+            });
+            let Response::StreamBatch { hits: fused, .. } = &frames[2] else {
+                panic!("fused frame expected: {:?}", frames[2]);
+            };
+            assert!(
+                fused
+                    .iter()
+                    .any(|hit| hit.object_id == object_id && hit.kind == "note"),
+                "semantic row must survive the kind plan: {fused:?}"
+            );
+
+            // The flag owns the widening: off, the burst stays the lexical batch.
+            let frames = engine.handle_stream(Request::StreamSearchFilteredOptions {
+                query: query.into(),
+                top_k: 10,
+                filters: vec![SearchFilter::Kind("note".into())],
+                options: ps_ipc::SearchOptions {
+                    fuzzy: true,
+                    semantic: false,
+                },
+            });
+            let Response::StreamBatch { hits: fused, .. } = &frames[2] else {
+                panic!("fused frame expected: {:?}", frames[2]);
+            };
+            assert!(
+                !fused.iter().any(|hit| hit.object_id == object_id),
+                "semantic off must keep the burst lexical-only: {fused:?}"
+            );
+        }
+    );
+
+    // Widened recall may not escape a hard filter: a vector row for a `note`
+    // must never satisfy `kind = file`, in the terminal frame or anywhere else.
+    timed_test!(
+        filtered_stream_semantic_phase_cannot_bypass_a_kind_filter,
+        240,
+        {
+            let Some(_dir) = model_artifacts() else {
+                eprintln!("skip: BGE model artifacts missing");
+                return;
+            };
+            let engine = make_engine("filtered-stream-semantic-prune");
+            let note_id = match engine.handle(Request::PutNote {
+                title: "少年冒险记".into(),
+                body: "主角历经磨难击败了魔王，拯救了村庄。".into(),
+            }) {
+                Response::NoteStored { id } => id,
+                other => panic!("put_note failed: {other:?}"),
+            };
+            let object_id = note_object_id(note_id);
+            let frames = engine.handle_stream(Request::StreamSearchFilteredOptions {
+                query: "我要找一本讲打败恶魔的故事".into(),
+                top_k: 10,
+                filters: vec![SearchFilter::Kind("file".into())],
+                options: ps_ipc::SearchOptions {
+                    fuzzy: true,
+                    semantic: true,
+                },
+            });
+            assert_eq!(frames.len(), 3, "Start + Lexical + Fused: {frames:?}");
+            for frame in &frames[1..] {
+                let Response::StreamBatch { hits, .. } = frame else {
+                    panic!("stream frame expected: {frame:?}");
+                };
+                assert!(
+                    !hits.iter().any(|hit| hit.object_id == object_id),
+                    "a note vector row must not pass kind=file: {hits:?}"
+                );
+            }
+        }
+    );
     // Single-frame misuse guard: `Engine::handle` never serves the
     // streaming family; daemons must route StreamSearch through
     // `handle_stream` (typed rejection, not silent wrong-shape reply).
@@ -13841,4 +14866,185 @@ mod tests {
         }));
         assert!(hits.iter().any(|hit| hit.kind == "note"), "{hits:?}");
     });
+
+    // ---- cloud-sync guard (standing ruling 2026-10-20): registration refuses
+    // a sync root and no settings edit can lift the protection -------------
+
+    #[test]
+    fn cloud_policy_pins_the_guard_alongside_user_rules() {
+        let guard = CloudGuard::from_paths([PathBuf::from("Q:/OneDrive")]);
+        let policy = cloud_policy(&["Q:/Work/target".to_owned()], &guard);
+        assert!(policy.is_excluded(Path::new("Q:/Work/target/debug/a.exe")));
+        assert!(policy.is_excluded(Path::new("Q:/OneDrive/Pictures/a.jpg")));
+        assert!(!policy.is_excluded(Path::new("Q:/Other/a.txt")));
+        // Settings keeps seeing only its own list.
+        assert_eq!(policy.rules().len(), 1);
+        assert_eq!(policy.pinned_rules().len(), 1);
+    }
+
+    #[test]
+    fn log_guard_reports_both_detected_and_empty_states() {
+        // Both arms are exercised so the startup line is covered for a machine
+        // with and without a visible sync client.
+        log_guard(&[]);
+        log_guard(&[PathBuf::from("Q:/OneDrive")]);
+    }
+
+    #[test]
+    fn add_root_refuses_a_cloud_sync_location_and_keeps_the_rest_usable() {
+        let data_dir = tmp_dir("ps-engine", "cloud-guard-data");
+        let base = tmp_dir("ps-engine", "cloud-guard-corpus");
+        let cloud = base.join("OneDrive");
+        std::fs::create_dir_all(&cloud).expect("create sync root");
+        let local = base.join("Pictures");
+        std::fs::create_dir_all(&local).expect("create local");
+        let mut engine = Engine::open(&data_dir).expect("engine opens");
+        // Replace the environment-derived guard with a fixture: the behaviour
+        // under test is the gate, not this machine's environment.
+        engine.cloud = Arc::new(CloudGuard::from_paths([cloud.clone()]));
+        let refused = engine.add_root(&cloud.to_string_lossy(), "cloud");
+        let error = match refused {
+            Ok(root_id) => panic!("a sync root must never become a root: id {root_id}"),
+            Err(error) => error,
+        };
+        assert!(
+            error.contains("cloud-sync location is protected"),
+            "{error}"
+        );
+        assert!(error.contains("protected root"), "{error}");
+        // The refused call must not have reached the business plane.
+        assert!(engine.list_roots().expect("roots").is_empty());
+        // One folder away, registration still works.
+        let allowed = engine
+            .add_root(&local.to_string_lossy(), "local")
+            .expect("a normal folder must still register");
+        assert!(allowed > 0);
+    }
+
+    #[test]
+    fn saving_an_empty_exclude_list_cannot_lift_the_guard() {
+        let data_dir = tmp_dir("ps-engine", "cloud-guard-policy");
+        let base = tmp_dir("ps-engine", "cloud-guard-policy-corpus");
+        let cloud = base.join("OneDrive");
+        std::fs::create_dir_all(&cloud).expect("create sync root");
+        let mut engine = Engine::open(&data_dir).expect("engine opens");
+        engine.cloud = Arc::new(CloudGuard::from_paths([cloud.clone()]));
+        let user_rule = base.join("node_modules").to_string_lossy().into_owned();
+        engine.set_exclusions(&[user_rule]);
+        let live = || {
+            engine
+                .exclusions
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        };
+        assert!(live().is_excluded(&cloud.join("a.jpg")));
+        // Saving an empty list removes the user rule and keeps the protection.
+        engine.set_exclusions(&[]);
+        let after = live();
+        assert!(
+            after.rules().is_empty(),
+            "user rule must still be droppable"
+        );
+        assert!(
+            after.is_excluded(&cloud.join("a.jpg")),
+            "the guard must survive the save"
+        );
+    }
+
+    #[test]
+    fn client_named_reads_refuse_a_cloud_sync_path_before_opening_it() {
+        let data_dir = tmp_dir("ps-engine", "cloud-guard-io");
+        let base = tmp_dir("ps-engine", "cloud-guard-io-corpus");
+        let cloud = base.join("OneDrive");
+        std::fs::create_dir_all(&cloud).expect("create sync root");
+        let local = base.join("Pictures");
+        std::fs::create_dir_all(&local).expect("create local");
+        let mut engine = Engine::open(&data_dir).expect("engine opens");
+        engine.cloud = Arc::new(CloudGuard::from_paths([cloud.clone()]));
+
+        // Ordering proof first: a protected path that does not even exist must
+        // be refused by the guard rather than by the filesystem, because the
+        // only difference observable from outside is which layer answered -
+        // `metadata`/`canonicalize` would already have opened the file.
+        let absent = cloud.join("absent.jpg");
+        for message in [
+            message_of(engine.handle(Request::PhotoPreview {
+                path: absent.to_string_lossy().into_owned(),
+            })),
+            message_of(engine.handle(Request::BackupBusiness {
+                path: cloud.join("business.db").to_string_lossy().into_owned(),
+            })),
+            message_of(engine.handle(Request::RestoreBusiness {
+                path: absent.to_string_lossy().into_owned(),
+            })),
+        ] {
+            assert!(
+                message.contains("cloud-sync location is protected"),
+                "{message}"
+            );
+            assert!(message.contains("protected root"), "{message}");
+        }
+        // A refused backup creates nothing, and the live business plane is
+        // untouched by all three refusals.
+        assert!(!cloud.join("business.db").exists());
+        assert!(engine.list_roots().expect("roots").is_empty());
+
+        // The gate is a location rule, not a blanket preview refusal: the same
+        // bytes one folder away still generate a preview.
+        let photo = local.join("bird.jpg");
+        std::fs::write(&photo, ps_media::photo::test_photo_jpeg_bytes(16, 20)).expect("photo");
+        let generated = engine.handle(Request::PhotoPreview {
+            path: photo.to_string_lossy().into_owned(),
+        });
+        assert!(
+            matches!(generated, Response::PreviewPath { .. }),
+            "{generated:?}"
+        );
+        let protected_photo = cloud.join("bird.jpg");
+        std::fs::write(
+            &protected_photo,
+            ps_media::photo::test_photo_jpeg_bytes(16, 20),
+        )
+        .expect("cloud photo");
+        assert!(
+            message_of(engine.handle(Request::PhotoPreview {
+                path: protected_photo.to_string_lossy().into_owned(),
+            }))
+            .contains("cloud-sync location is protected"),
+            "a real file below the root is refused too"
+        );
+    }
+
+    #[test]
+    fn governor_log_ledger_tracks_tier_transitions_only() {
+        // The refresh tick runs every 30 s, so the log must stay a
+        // transition trail rather than a flood, and every tier must be
+        // distinguishable in it.
+        let policy = ResourcePolicy::new();
+        assert_eq!(policy.logged_mode.load(Ordering::SeqCst), 0);
+        policy.refresh();
+        let first = policy.logged_mode.load(Ordering::SeqCst);
+        assert!((1..=4).contains(&first), "refresh must log a tier");
+        policy.refresh();
+        assert_eq!(policy.logged_mode.load(Ordering::SeqCst), first);
+        let mut seen = Vec::new();
+        for mode in [
+            ps_exec::governor::GovernorMode::Paused,
+            ps_exec::governor::GovernorMode::Eco,
+            ps_exec::governor::GovernorMode::Balanced,
+            ps_exec::governor::GovernorMode::Aggressive,
+        ] {
+            policy.set_mode_override(Some(mode));
+            policy.refresh();
+            let code = policy.logged_mode.load(Ordering::SeqCst);
+            assert_ne!(code, 0);
+            assert!(!seen.contains(&code), "each tier needs its own code");
+            seen.push(code);
+            assert_eq!(policy.current_mode(), mode);
+        }
+        assert_eq!(seen.len(), 4);
+        policy.set_mode_override(None);
+        policy.refresh();
+    }
 }

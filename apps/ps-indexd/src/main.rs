@@ -110,6 +110,23 @@ fn l2_clip_enabled_with(config_flag: bool, env: Option<String>) -> bool {
 fn main() -> anyhow::Result<()> {
     let config = engine_config()?;
     init_tracing(&config);
+    // Adopt the ingest scheduling class before any worker, watcher or
+    // model lane exists: the process class is inherited by every thread
+    // spawned afterwards and, on Windows, a thread's I/O priority is
+    // derived from it, so one call yields both the core and the disk
+    // queue (AGENTS 1/35). A plane that cannot reclass itself is still a
+    // working plane, so a refusal is logged, never fatal.
+    match ps_exec::priority::apply_token(
+        config.index.priority,
+        ps_exec::priority::ProcessPriority::BelowNormal,
+    ) {
+        Ok(class) => info!(
+            priority = class.token(),
+            in_force = ?ps_exec::priority::current().map(|force| force.token()),
+            "ingest scheduling class adopted"
+        ),
+        Err(error) => warn!(error = %error, "keeping the inherited scheduling class"),
+    }
     // Full writer engine: tantivy writers, EngineState single-writer,
     // model planes for the ingest lanes (ADR-EXEC-002).
     let engine = std::sync::Arc::new(
@@ -180,6 +197,7 @@ mod tests {
             video_frames: false,
             video_asr_seconds: 11,
             concepts: false,
+            priority: "above_normal",
         };
 
         let mapped = index_service_config(&config);
@@ -206,6 +224,7 @@ mod tests {
         assert!(!mapped.indexer.video_frames);
         assert_eq!(mapped.indexer.video_asr_seconds, 11);
         assert!(!mapped.indexer.concepts);
+        assert_eq!(config.priority, "above_normal");
     }
 
     #[test]

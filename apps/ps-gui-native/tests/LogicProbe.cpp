@@ -9,9 +9,12 @@
 #include "insights/Hotkey.h"
 #include "insights/Insights.h"
 #include "insights/KeyState.h"
+#include "insights/LaunchStatus.h"
 #include "insights/LauncherGeometry.h"
 #include "insights/LauncherLayout.h"
 #include "insights/Preferences.h"
+#include "insights/PreviewCache.h"
+#include "insights/PreviewDecode.h"
 #include "insights/RenderPacing.h"
 #include "insights/TypeFilter.h"
 #include "insights/Workspace.h"
@@ -33,6 +36,8 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <atomic>
+#include <thread>
 #include <limits>
 #include <set>
 #include <span>
@@ -187,10 +192,10 @@ namespace
         // Guide 10.4 preview hover delay.  Its "off" value is a first-class choice rather than a
         // legacy fallback, so the whole ladder -- unset, every off-word, zero, the floor, the
         // ceiling, past the ceiling, junk, and the length bound -- is pinned on both sides.
-        CheckCount(insights::DefaultPreviewHoverDelayMs, 300u, L"preferences.preview_hover_default");
+        CheckCount(insights::DefaultPreviewHoverDelayMs, 150u, L"preferences.preview_hover_default");
         CheckCount(insights::MinimumPreviewHoverDelayMs, 100u, L"preferences.preview_hover_minimum");
         CheckCount(insights::MaximumPreviewHoverDelayMs, 5000u, L"preferences.preview_hover_maximum");
-        CheckCount(insights::PreviewHoverDelayOptions.size(), 3u,
+        CheckCount(insights::PreviewHoverDelayOptions.size(), 4u,
             L"preferences.preview_hover_option_count");
         Check(insights::PreviewHoverDelayOptions.front() == insights::DefaultPreviewHoverDelayMs,
             L"preferences.preview_hover_first_option_is_the_default");
@@ -242,13 +247,15 @@ namespace
         // Picker index 0 is "off", so the ladder is one longer than the option table.
         CheckCount(insights::PreviewHoverDelayOptionValue(0u), 0u,
             L"preferences.preview_hover_option_zero_is_off");
-        CheckCount(insights::PreviewHoverDelayOptionValue(1u), 300u,
+        CheckCount(insights::PreviewHoverDelayOptionValue(1u), 150u,
             L"preferences.preview_hover_option_one_is_the_default");
-        CheckCount(insights::PreviewHoverDelayOptionValue(2u), 500u,
+        CheckCount(insights::PreviewHoverDelayOptionValue(2u), 300u,
             L"preferences.preview_hover_option_two_is_exact");
-        CheckCount(insights::PreviewHoverDelayOptionValue(3u), 1000u,
+        CheckCount(insights::PreviewHoverDelayOptionValue(3u), 500u,
+            L"preferences.preview_hover_option_three_is_exact");
+        CheckCount(insights::PreviewHoverDelayOptionValue(4u), 1000u,
             L"preferences.preview_hover_option_last_is_exact");
-        CheckCount(insights::PreviewHoverDelayOptionValue(4u),
+        CheckCount(insights::PreviewHoverDelayOptionValue(5u),
             insights::DefaultPreviewHoverDelayMs, L"preferences.preview_hover_option_past_last_falls_back");
         CheckCount(insights::PreviewHoverDelayOptionValue(std::numeric_limits<std::uint32_t>::max()),
             insights::DefaultPreviewHoverDelayMs, L"preferences.preview_hover_option_huge_falls_back");
@@ -258,17 +265,17 @@ namespace
             L"preferences.preview_hover_index_zero_stays_off");
         CheckCount(insights::PreviewHoverDelayOptionIndex(1u), 1u,
             L"preferences.preview_hover_index_smallest_rounds_up");
-        CheckCount(insights::PreviewHoverDelayOptionIndex(299u), 1u,
+        CheckCount(insights::PreviewHoverDelayOptionIndex(149u), 1u,
             L"preferences.preview_hover_index_below_option_rounds_up");
-        CheckCount(insights::PreviewHoverDelayOptionIndex(300u), 1u,
+        CheckCount(insights::PreviewHoverDelayOptionIndex(150u), 1u,
             L"preferences.preview_hover_index_at_option_is_exact");
-        CheckCount(insights::PreviewHoverDelayOptionIndex(301u), 2u,
+        CheckCount(insights::PreviewHoverDelayOptionIndex(151u), 2u,
             L"preferences.preview_hover_index_above_option_rounds_up");
-        CheckCount(insights::PreviewHoverDelayOptionIndex(1000u), 3u,
+        CheckCount(insights::PreviewHoverDelayOptionIndex(1000u), 4u,
             L"preferences.preview_hover_index_last_option");
-        CheckCount(insights::PreviewHoverDelayOptionIndex(5000u), 3u,
+        CheckCount(insights::PreviewHoverDelayOptionIndex(5000u), 4u,
             L"preferences.preview_hover_index_past_options_clamps");
-        CheckCount(insights::PreviewHoverDelayOptionIndex(std::numeric_limits<std::uint32_t>::max()), 3u,
+        CheckCount(insights::PreviewHoverDelayOptionIndex(std::numeric_limits<std::uint32_t>::max()), 4u,
             L"preferences.preview_hover_index_huge_clamps");
         Check(insights::PreviewHoverDelaySettingValue(0) == L"off",
             L"preferences.preview_hover_setting_zero_is_off_text");
@@ -1053,6 +1060,222 @@ namespace
         Check(repairedSlack.action == LauncherHeightAction::Defer, L"geometry.negative_slack_is_repaired");
     }
 
+    // The silhouette box list: the shape it cuts, the merge that keeps it short, and every refusal.
+    // The oracle here is the textbook definition -- a rounded rectangle is the inner rectangle
+    // inflated by a disc of radius r, so a pixel centre is inside when its distance to the inner
+    // rectangle is at most r -- which shares no arithmetic with the incremental edge expression the
+    // header uses.  Agreement between the two is therefore evidence rather than tautology.
+    void TestLauncherSpanLogic()
+    {
+        using omni::insights::AppendRoundedLauncherSpans;
+        using omni::insights::LauncherSpan;
+        using omni::insights::MaxLauncherSpanEdgePx;
+        using omni::insights::MaxLauncherSpans;
+
+        // One box per kept pixel row, straight off the definition, with no offset applied.
+        auto referenceRows = [](int width, int height, int radius)
+        {
+            std::vector<LauncherSpan> rows;
+            int r = radius > 0 ? radius : 0;
+            const int cap = (width < height ? width : height) / 2;
+            if (r > cap) {
+                r = cap;
+            }
+            const double radiusD = static_cast<double>(r);
+            const double squared = radiusD * radiusD;
+            const double innerRight = static_cast<double>(width) - radiusD;
+            const double innerBottom = static_cast<double>(height) - radiusD;
+            for (int y = 0; y < height; ++y) {
+                const double cy = static_cast<double>(y) + 0.5;
+                const double dy = cy < radiusD ? radiusD - cy
+                    : (cy > innerBottom ? cy - innerBottom : 0.0);
+                int left = width;
+                int right = 0;
+                for (int x = 0; x < width; ++x) {
+                    const double cx = static_cast<double>(x) + 0.5;
+                    const double dx = cx < radiusD ? radiusD - cx
+                        : (cx > innerRight ? cx - innerRight : 0.0);
+                    if (dx * dx + dy * dy > squared) {
+                        continue;
+                    }
+                    if (x < left) {
+                        left = x;
+                    }
+                    right = x + 1;
+                }
+                if (right > left) {
+                    rows.push_back(LauncherSpan{ left, y, right, y + 1 });
+                }
+            }
+            return rows;
+        };
+
+        // Paint a span list into a grid so two lists can be compared as pixel sets.
+        auto rasterize = [](std::vector<LauncherSpan> const& spans, int width, int height,
+            int offsetX, int offsetY)
+        {
+            std::vector<unsigned char> grid(static_cast<std::size_t>(width) * static_cast<std::size_t>(height), 0);
+            for (LauncherSpan const& span : spans) {
+                for (int y = span.top; y < span.bottom; ++y) {
+                    for (int x = span.left; x < span.right; ++x) {
+                        const int gx = x - offsetX;
+                        const int gy = y - offsetY;
+                        if (gx < 0 || gy < 0 || gx >= width || gy >= height) {
+                            continue;
+                        }
+                        grid[static_cast<std::size_t>(gy) * static_cast<std::size_t>(width)
+                            + static_cast<std::size_t>(gx)] = 1;
+                    }
+                }
+            }
+            return grid;
+        };
+
+        // The silhouette itself, at the sizes this launcher really cuts.
+        struct SpanShapeCase
+        {
+            int width;
+            int height;
+            int radius;
+            int offsetX;
+            int offsetY;
+            wchar_t const* name;
+        };
+        const SpanShapeCase shapes[] = {
+            { 34, 34, 17, 0, 0, L"spans.shape_capsule_no_offset" },
+            { 66, 66, 33, 1, 1, L"spans.shape_pill_at_one_fifty" },
+            { 40, 24, 8, 3, 7, L"spans.shape_card_small_offset" },
+            { 41, 25, 12, 2, 2, L"spans.shape_odd_edges" },
+            { 20, 20, 1, 0, 0, L"spans.shape_radius_one" },
+            { 20, 20, 999, 0, 0, L"spans.shape_radius_clamped_to_half" },
+            { 1, 1, 0, 0, 0, L"spans.shape_single_pixel" },
+            { 1, 1, 4, 0, 0, L"spans.shape_single_pixel_radius_clamped" },
+            { 3, 3, 1, 1, 1, L"spans.shape_three_across" },
+            { 5, 9, 2, 0, 4, L"spans.shape_tall_narrow" },
+            { 12, 4, 0, 0, 0, L"spans.shape_sharp_corner" },
+        };
+        for (SpanShapeCase const& shape : shapes) {
+            std::vector<LauncherSpan> reference =
+                referenceRows(shape.width, shape.height, shape.radius);
+            std::vector<LauncherSpan> spans;
+            AppendRoundedLauncherSpans(shape.width, shape.height, shape.radius,
+                shape.offsetX, shape.offsetY, spans);
+            const std::vector<unsigned char> wanted =
+                rasterize(reference, shape.width, shape.height, 0, 0);
+            const std::vector<unsigned char> got =
+                rasterize(spans, shape.width, shape.height, shape.offsetX, shape.offsetY);
+            Check(wanted == got, shape.name);
+
+            // Merging may only fold whole rows: the number of boxes is the number of distinct runs
+            // of consecutive rows that share both edges, and never anything else.
+            std::size_t runs = 0;
+            for (std::size_t index = 0; index < reference.size(); ++index) {
+                if (index == 0
+                    || reference[index].left != reference[index - 1].left
+                    || reference[index].right != reference[index - 1].right
+                    || reference[index].top != reference[index - 1].bottom) {
+                    ++runs;
+                }
+            }
+            Check(spans.size() == runs, shape.name);
+        }
+
+        // Every box is real and inside the rectangle that was asked for.
+        bool inBounds = true;
+        bool ordered = true;
+        for (SpanShapeCase const& shape : shapes) {
+            std::vector<LauncherSpan> spans;
+            AppendRoundedLauncherSpans(shape.width, shape.height, shape.radius,
+                shape.offsetX, shape.offsetY, spans);
+            for (std::size_t index = 0; index < spans.size(); ++index) {
+                LauncherSpan const& span = spans[index];
+                if (span.right <= span.left || span.bottom <= span.top
+                    || span.left < shape.offsetX || span.top < shape.offsetY
+                    || span.right > shape.offsetX + shape.width
+                    || span.bottom > shape.offsetY + shape.height) {
+                    inBounds = false;
+                }
+                if (index > 0 && (span.top < spans[index - 1].bottom
+                    || span.top == spans[index - 1].top)) {
+                    ordered = false;
+                }
+            }
+        }
+        Check(inBounds, L"spans.boxes_are_inside_the_requested_rectangle");
+        Check(ordered, L"spans.boxes_are_ordered_and_disjoint");
+
+        // The regression the merge exists to fix: comparing the stored (offset) box against the raw
+        // row edges can never match, so every row became its own box.  Offsetting must not change
+        // how many boxes a shape costs, only where they sit.
+        {
+            std::vector<LauncherSpan> flat;
+            std::vector<LauncherSpan> shifted;
+            AppendRoundedLauncherSpans(520, 700, 18, 0, 0, flat);
+            AppendRoundedLauncherSpans(520, 700, 18, 1, 2, shifted);
+            Check(flat.size() == shifted.size(), L"spans.offset_does_not_change_the_box_count");
+            bool sameShape = !flat.empty() && shifted.size() == flat.size();
+            for (std::size_t index = 0; sameShape && index < flat.size(); ++index) {
+                sameShape = shifted[index].left == flat[index].left + 1
+                    && shifted[index].right == flat[index].right + 1
+                    && shifted[index].top == flat[index].top + 2
+                    && shifted[index].bottom == flat[index].bottom + 2;
+            }
+            Check(sameShape, L"spans.offset_shifts_every_box_and_nothing_else");
+
+            // Straight-body rows are one box, so a card of this size costs its two caps plus a
+            // handful, not one box per row.  700 rows is the ceiling this guard is about.
+            Check(flat.size() < 100, L"spans.card_merges_into_the_two_caps");
+            Check(flat.size() >= 18, L"spans.card_still_carries_both_caps");
+        }
+
+        // Refusals append nothing at all: a shape the window manager would reject is not worth a
+        // partially described silhouette.
+        auto refuses = [](int width, int height, int radius, int offsetX, int offsetY)
+        {
+            std::vector<LauncherSpan> spans;
+            AppendRoundedLauncherSpans(width, height, radius, offsetX, offsetY, spans);
+            return spans.empty();
+        };
+        Check(refuses(0, 10, 4, 0, 0), L"spans.refuses_zero_width");
+        Check(refuses(-1, 10, 4, 0, 0), L"spans.refuses_negative_width");
+        Check(refuses(10, 0, 4, 0, 0), L"spans.refuses_zero_height");
+        Check(refuses(10, -1, 4, 0, 0), L"spans.refuses_negative_height");
+        Check(refuses(0, 0, 0, 0, 0), L"spans.refuses_degenerate_everywhere");
+        Check(refuses(MaxLauncherSpanEdgePx + 1, 10, 4, 0, 0), L"spans.refuses_edge_above_maximum");
+        Check(refuses(10, MaxLauncherSpanEdgePx + 1, 4, 0, 0), L"spans.refuses_height_above_maximum");
+        Check(!refuses(MaxLauncherSpanEdgePx, 10, 0, 0, 0), L"spans.accepts_edge_at_maximum");
+        Check(refuses(10, 10, 4, -1, 0), L"spans.refuses_negative_offset_x");
+        Check(refuses(10, 10, 4, 0, -1), L"spans.refuses_negative_offset_y");
+
+        // A buffer that is already at the hard bound is left exactly as it was.
+        {
+            std::vector<LauncherSpan> full(MaxLauncherSpans, LauncherSpan{ 0, 0, 1, 1 });
+            AppendRoundedLauncherSpans(40, 40, 8, 0, 0, full);
+            Check(full.size() == MaxLauncherSpans, L"spans.full_buffer_gains_nothing");
+            Check(full.back().right == 1, L"spans.full_buffer_keeps_its_last_box");
+            std::vector<LauncherSpan> almost(MaxLauncherSpans - 1, LauncherSpan{ 0, 0, 1, 1 });
+            AppendRoundedLauncherSpans(40, 40, 0, 0, 0, almost);
+            Check(almost.size() == MaxLauncherSpans, L"spans.one_slot_left_is_used");
+        }
+
+        // The bound holds for a shape far bigger than any window, and it holds from whatever the
+        // buffer already held: a call that would overrun stops at the cap instead of growing, so a
+        // caller can never be talked into an unbounded box list.  (No rounded rectangle actually
+        // needs this many boxes -- a 9000 px capsule merges down to a few thousand runs -- which is
+        // why the bound is exercised from a partly full buffer rather than from a shape.)
+        {
+            std::vector<LauncherSpan> capped(MaxLauncherSpans / 2, LauncherSpan{ 0, 0, 1, 1 });
+            const std::size_t before = capped.size();
+            AppendRoundedLauncherSpans(9000, 9000, 4500, 0, 0, capped);
+            Check(capped.size() == MaxLauncherSpans, L"spans.count_stops_at_the_hard_bound");
+            Check(before < MaxLauncherSpans, L"spans.bound_test_starts_below_the_bound");
+            std::vector<LauncherSpan> alone;
+            AppendRoundedLauncherSpans(9000, 9000, 4500, 0, 0, alone);
+            Check(!alone.empty() && alone.size() < MaxLauncherSpans,
+                L"spans.a_real_capsule_stays_well_below_the_bound");
+        }
+    }
+
     void TestTypeFilterLogic()
     {
         CheckEq(std::wstring{ DefaultHotkey }, L"alt+2", L"hotkey.default");
@@ -1118,9 +1341,9 @@ namespace
         Check(TypeFilterName(3u) == L"视频", L"typefilter.video_has_authoritative_label");
         Check(TypeFilterName(4u) == L"音频", L"typefilter.audio_has_authoritative_label");
         Check(TypeFilterName(5u) == L"其他", L"typefilter.other_has_authoritative_label");
-        // The tabs are a projection now, so the extension sets are the whole classification and
-        // the two derived tabs own none: 全部 takes every row, 其他 is whatever the named sets do
-        // not claim.  Nothing here feeds a request any more.
+        // Tabs 1..4 are also the request the launcher sends now, so those extension sets are the
+        // whole classification and the two derived tabs own none: the all tab takes every row, the
+        // catch-all is whatever the named sets do not claim.
         Check(TypeFilterExtensions(TypeFilterAll).empty(), L"typefilter.all_owns_no_extension");
         Check(TypeFilterExtensions(TypeFilterOther).empty(), L"typefilter.other_owns_no_extension");
         CheckCount(TypeFilterExtensions(1u).size(), 10u, L"typefilter.document_extension_count");
@@ -1278,6 +1501,66 @@ namespace
         CheckEq(TypeFilterTabLabel(3u, std::numeric_limits<std::size_t>::max()),
             L"\u89c6\u9891 (" + std::to_wstring(std::numeric_limits<std::size_t>::max()) + L")",
             L"typefilter.label_size_max_is_exact");
+        // A tab name without a count: what the strip shows while the histogram belongs to another
+        // query, so no digit may survive into it.
+        CheckEq(TypeFilterTabName(2u), L"\u56fe\u7247", L"typefilter.name_only_label_has_no_count");
+        CheckEq(TypeFilterTabName(TypeFilterAll), L"\u5168\u90e8", L"typefilter.name_only_all");
+        CheckEq(TypeFilterTabName(std::numeric_limits<std::uint32_t>::max()), L"\u89c6\u9891",
+            L"typefilter.name_only_index_wraps");
+        // Tabs 1..4 are the request the launcher sends: one extension set per tab.  The sets have to
+        // stay disjoint, inside the wire cap, bare and lowercase, or the daemon answer and the
+        // client classification would disagree about which tab a row belongs to.
+        for (std::uint32_t first = 1u; first < TypeFilterOther; first += 1u) {
+            const std::span<wchar_t const* const> extensions = TypeFilterExtensions(first);
+            Check(!extensions.empty(), L"typefilter.requested_tab_owns_extensions");
+            Check(extensions.size() <= omni::ipc::MaxSearchFilters,
+                L"typefilter.requested_tab_fits_the_wire_cap");
+            for (wchar_t const* const extension : extensions) {
+                const std::wstring_view value{ extension };
+                Check(!value.empty() && value.find(L".") == std::wstring_view::npos,
+                    L"typefilter.requested_extension_is_bare");
+                Check(TypeFilterIndexForHit(L"file", std::wstring{ L"x." } + std::wstring{ value })
+                    == first, L"typefilter.requested_extension_classifies_to_its_own_tab");
+                for (std::uint32_t second = first + 1u; second < TypeFilterOther; second += 1u) {
+                    bool shared = false;
+                    for (wchar_t const* const other : TypeFilterExtensions(second)) {
+                        shared = shared || value == std::wstring_view{ other };
+                    }
+                    Check(!shared, L"typefilter.extension_sets_are_disjoint");
+                }
+            }
+        }
+        // The two derived tabs send nothing, which is what keeps the catch-all expressible.
+        Check(TypeFilterExtensions(TypeFilterAll).empty(),
+            L"typefilter.all_tab_sends_no_extension_filter");
+        Check(TypeFilterExtensions(TypeFilterOther).empty(),
+            L"typefilter.other_tab_sends_no_extension_filter");
+        // The tab reaches the wire: one Extension token per extension, lowercased, inside the cap.
+        {
+            omni::ipc::SearchFilters tabFilters;
+            for (wchar_t const* const extension : TypeFilterExtensions(2u)) {
+                tabFilters.extensions.emplace_back(extension);
+            }
+            const std::vector<omni::ipc::SearchFilterToken> plan
+                = omni::ipc::PlanSearchFilters(tabFilters);
+            CheckCount(plan.size(), TypeFilterExtensions(2u).size(),
+                L"typefilter.image_tab_plans_one_token_per_extension");
+            bool everyTokenIsAnExtension = true;
+            for (omni::ipc::SearchFilterToken const& token : plan) {
+                everyTokenIsAnExtension = everyTokenIsAnExtension
+                    && token.kind == omni::ipc::SearchFilterTokenKind::Extension
+                    && !token.text.empty();
+            }
+            Check(everyTokenIsAnExtension, L"typefilter.image_tab_plan_is_extension_only");
+            omni::ipc::SearchFilters upper;
+            upper.extensions.push_back(L"JPG");
+            CheckEq(omni::ipc::PlanSearchFilters(upper).at(0).text, L"jpg",
+                L"typefilter.extension_filter_is_lowercased");
+            // A tab set on its own is inside the cap; two sets at once would not be, and the encoder
+            // is the thing that refuses rather than the daemon.
+            Check(TypeFilterExtensions(1u).size() <= omni::ipc::MaxSearchFilters,
+                L"typefilter.document_tab_fits_the_wire_cap");
+        }
     }
 
     SceneHit MakeScene(std::uint32_t startSeconds, std::wstring label, std::wstring text)
@@ -1709,62 +1992,6 @@ namespace
         Check(!KindWantsPreviewImage(L"file", L"C:\\Pictures\\a.png\\nested"),
             L"quicklook_overlay.nested_path_after_picture_extension_has_no_bitmap");
 
-        CheckEq(LocalFileUri(L"C:\\Data\\report.md").value_or(L""), L"file:///C:/Data/report.md",
-            L"quicklook_overlay.uri_drive_path");
-        CheckEq(LocalFileUri(L"c:\\data\\report.md").value_or(L""), L"file:///C:/data/report.md",
-            L"quicklook_overlay.uri_drive_letter_uppercased");
-        CheckEq(LocalFileUri(L"C:\\Data\\sub\\").value_or(L""), L"file:///C:/Data/sub/",
-            L"quicklook_overlay.uri_trailing_separator_kept");
-        CheckEq(LocalFileUri(L"\\\\nas\\share\\a b.md").value_or(L""), L"file://nas/share/a%20b.md",
-            L"quicklook_overlay.uri_unc_space_escaped");
-        CheckEq(LocalFileUri(L"C:\\Temp\\v#1?x%y").value_or(L""), L"file:///C:/Temp/v%231%3Fx%25y",
-            L"quicklook_overlay.uri_scheme_parts_escaped");
-        CheckEq(LocalFileUri(L"C:\\报告\\季度 报告.md").value_or(L""),
-            L"file:///C:/%E6%8A%A5%E5%91%8A/%E5%AD%A3%E5%BA%A6%20%E6%8A%A5%E5%91%8A.md",
-            L"quicklook_overlay.uri_cjk_percent_encoded");
-        CheckEq(LocalFileUri(L"C:\\Data\\😀.png").value_or(L""), L"file:///C:/Data/%F0%9F%98%80.png",
-            L"quicklook_overlay.uri_astral_pair_encoded");
-        CheckEq(LocalFileUri(L"\\\\a\\b\\c.txt").value_or(L""),
-            L"file://a/b/c.txt", L"quicklook_overlay.uri_single_character_host_accepted");
-        // The daemon hands back preview paths built from its data directory, which may be rooted
-        // with forward slashes; the anchor has to accept what Windows accepts.
-        CheckEq(LocalFileUri(L"D:/data/previews/2ccf2125589c2770.jpg").value_or(L""),
-            L"file:///D:/data/previews/2ccf2125589c2770.jpg",
-            L"quicklook_overlay.uri_forward_slash_drive_accepted");
-        CheckEq(LocalFileUri(L"d:/data/a.jpg").value_or(L""), L"file:///D:/data/a.jpg",
-            L"quicklook_overlay.uri_forward_slash_drive_letter_uppercased");
-        CheckEq(LocalFileUri(L"C:/Data\\mixed/a.jpg").value_or(L""), L"file:///C:/Data/mixed/a.jpg",
-            L"quicklook_overlay.uri_mixed_separators_folded");
-        CheckEq(LocalFileUri(L"//nas/share/a b.md").value_or(L""), L"file://nas/share/a%20b.md",
-            L"quicklook_overlay.uri_forward_slash_unc_accepted");
-        CheckEq(LocalFileUri(L"D:/").value_or(L""), L"file:///D:/",
-            L"quicklook_overlay.uri_forward_slash_drive_root_boundary");
-        Check(!LocalFileUri(L"D:previews/a.jpg").has_value(),
-            L"quicklook_overlay.uri_forward_slash_drive_relative_still_rejected");
-        Check(!LocalFileUri(L"//nas").has_value(),
-            L"quicklook_overlay.uri_forward_slash_host_without_share_rejected");
-        Check(!LocalFileUri(L"//?/C:/Data/a.md").has_value(),
-            L"quicklook_overlay.uri_forward_slash_widened_namespace_rejected");
-        Check(!LocalFileUri(L"/data/a.jpg").has_value(),
-            L"quicklook_overlay.uri_single_forward_slash_rejected");
-        Check(!LocalFileUri(L"\\\\\\b\\c").has_value(),
-            L"quicklook_overlay.uri_empty_host_rejected");
-        Check(!LocalFileUri(std::wstring{}).has_value(), L"quicklook_overlay.uri_empty_rejected");
-        Check(!LocalFileUri(L"report.md").has_value(), L"quicklook_overlay.uri_relative_rejected");
-        Check(!LocalFileUri(L"C:report.md").has_value(), L"quicklook_overlay.uri_drive_relative_rejected");
-        Check(!LocalFileUri(L"1:\\Data\\a.md").has_value(), L"quicklook_overlay.uri_non_letter_drive_rejected");
-        Check(!LocalFileUri(L"\\\\?\\C:\\Data\\a.md").has_value(), L"quicklook_overlay.uri_widened_namespace_rejected");
-        Check(!LocalFileUri(L"\\\\.\\pipe\\x").has_value(), L"quicklook_overlay.uri_device_namespace_rejected");
-        Check(!LocalFileUri(L"\\\\nas").has_value(), L"quicklook_overlay.uri_host_without_share_rejected");
-        Check(!LocalFileUri(std::wstring(L"C:\\a") + static_cast<wchar_t>(0xD800)).has_value(),
-            L"quicklook_overlay.uri_lone_high_surrogate_rejected");
-        Check(!LocalFileUri(std::wstring(L"C:\\a") + static_cast<wchar_t>(0xDC00)).has_value(),
-            L"quicklook_overlay.uri_lone_low_surrogate_rejected");
-        Check(!LocalFileUri(L"C:\\" + std::wstring(5000u, L'a')).has_value(),
-            L"quicklook_overlay.uri_oversized_input_rejected");
-        auto const maximal = LocalFileUri(L"C:\\" + std::wstring(3000u, L'a'));
-        Check(maximal.has_value() && maximal->size() <= 8192u,
-            L"quicklook_overlay.uri_long_input_still_bounded");
 
         // The bitmap the box renders is chosen by BuildQuickLook, not by the caller, so the same
         // picture decision has to hold on the way in: a `file` hit with a cached preview shows the
@@ -6807,6 +7034,10 @@ namespace omni::diagnostics
         constexpr std::size_t MaxFixtureBytes = 4u * 1024u * 1024u;
         constexpr std::uint32_t MaxProbePayloadBytes = 1024u * 1024u;
         constexpr DWORD ConnectWaitMs = 8000;
+        // The client side of a row gets its own bound. A legitimate call answers in milliseconds
+        // and the worst honest failure is one Pipe::Read deadline, so this still leaves headroom
+        // while making sure a call that never comes back costs one failed row, not the probe.
+        constexpr DWORD ClientWaitMs = 12000;
         constexpr DWORD IoWaitMs = 5000;
         constexpr unsigned MaxDirectoryHops = 8;
         constexpr std::size_t MaxDetailHexBytes = 48;
@@ -7427,6 +7658,7 @@ namespace omni::diagnostics
             bool pipeBuilt{};
             bool answered{};
             bool replied{};
+            bool callReturned{};
         };
 
         using RowCall = std::function<void(std::vector<Arg> const&, std::wstring&)>;
@@ -7448,27 +7680,60 @@ namespace omni::diagnostics
             }
             peer.Start();
             SetEnvironmentVariableW(EndpointVariable, endpoint.c_str());
-            std::wstring reported;
-            try {
-                call(args, reported);
-            }
-            catch (std::exception const& error) {
-                if (reported.empty()) {
-                    try {
-                        reported = Wide(error.what());
-                    }
-                    catch (std::exception const&) {
-                        reported = L"unreadable IPC failure";
+            // The production call runs on a thread of its own, for two reasons.
+            //
+            // PooledPipe caches one connection per calling thread, so running every row on
+            // the probe thread makes row two and beyond talk down the endpoint that row one
+            // opened - a peer that was destroyed when that row finished. Each row gets its
+            // own thread, therefore its own connection, therefore the endpoint named for it.
+            //
+            // The join is bounded as well, which is what keeps a method that never returns a
+            // failed row instead of a hung probe. The worker only ever touches state owned by
+            // the shared context, never by this frame, so abandoning it on a timeout cannot
+            // leave it pointing at memory that has gone away.
+            struct Attempt
+            {
+                std::wstring reported;
+                std::atomic<bool> done{ false };
+            };
+            auto const attempt = std::make_shared<Attempt>();
+            std::thread worker{ [attempt, call, args] {
+                try {
+                    call(args, attempt->reported);
+                }
+                catch (std::exception const& error) {
+                    if (attempt->reported.empty()) {
+                        try {
+                            attempt->reported = Wide(error.what());
+                        }
+                        catch (std::exception const&) {
+                            attempt->reported = L"unreadable IPC failure";
+                        }
                     }
                 }
-            }
-            catch (...) {
-                if (reported.empty()) {
-                    reported = L"unknown IPC failure";
+                catch (...) {
+                    if (attempt->reported.empty()) {
+                        attempt->reported = L"unknown IPC failure";
+                    }
                 }
+                attempt->done.store(true, std::memory_order_release);
+            } };
+            for (DWORD waited = 0; waited < ClientWaitMs
+                && !attempt->done.load(std::memory_order_acquire); waited += 25u) {
+                Sleep(25u);
             }
-            outcome.reported = reported;
-            outcome.answered = peer.Wait(ConnectWaitMs + 2u * IoWaitMs + 2000u);
+            const bool returned = attempt->done.load(std::memory_order_acquire);
+            outcome.callReturned = returned;
+            if (returned) {
+                worker.join();
+                outcome.reported = attempt->reported;
+            }
+            else {
+                outcome.reported = L"the client call did not return";
+            }
+            // A call that never came back cannot answer, and waiting the full peer window
+            // for it would only slow the probe down without changing the verdict.
+            outcome.answered = returned && peer.Wait(ConnectWaitMs + 2u * IoWaitMs + 2000u);
             if (outcome.answered) {
                 outcome.replied = peer.Replied();
                 outcome.frame = peer.Frame();
@@ -8223,6 +8488,8 @@ namespace omni::diagnostics
             }
             driven.insert(row.name);
             auto const outcome = protocol::Drive(handler->second, row.args);
+            protocol::CheckRow(outcome.callReturned, L"client_call_returned", row.name,
+                L"within=" + std::to_wstring(protocol::ClientWaitMs) + L"ms");
             protocol::CheckRow(outcome.pipeBuilt && outcome.answered && !outcome.frame.empty(),
                 L"pipe_received_the_request", row.name,
                 L"built=" + std::to_wstring(outcome.pipeBuilt)
@@ -8275,6 +8542,295 @@ namespace omni::diagnostics
         SetEnvironmentVariableW(protocol::EndpointVariable, nullptr);
     }
 
+    // Preview fast path: the surface copy and the cache ledger, the two halves that can be proven
+    // without a window, a file or WIC.
+    //
+    // The copy is the only place the UI thread touches decoded pixels, so "refuse rather than clip"
+    // has to hold one byte either side of every bound -- a backbuffer one byte short would otherwise
+    // be an overrun inside someone else's allocation.  The size arithmetic is pinned because what gets
+    // allocated is derived from it: a decoder that reports an absurd geometry must be declined rather
+    // than believed.
+    void RunPreviewSurface()
+    {
+        auto const make = [](std::uint32_t width, std::uint32_t height, std::size_t pixels)
+        {
+            insights::PreviewSurface surface;
+            surface.width = width;
+            surface.height = height;
+            surface.pixels.assign(pixels, 0u);
+            return surface;
+        };
+        auto const filled = [&make](std::uint32_t width, std::uint32_t height)
+        {
+            insights::PreviewSurface surface = make(width, height,
+                static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4ull);
+            for (std::size_t index = 0; index < surface.pixels.size(); ++index) {
+                surface.pixels[index] = static_cast<std::uint8_t>(0x10u + index);
+            }
+            return surface;
+        };
+
+        {
+            insights::PreviewSurface const surface = filled(2, 2);
+            std::vector<std::uint8_t> destination(16, 0);
+            Check(insights::CopyPreviewSurfaceTo(surface, destination.data(), destination.size()),
+                L"preview_surface.exact_fit_is_copied");
+            bool inRowOrder = true;
+            for (std::size_t index = 0; index < destination.size(); ++index) {
+                inRowOrder = inRowOrder
+                    && destination[index] == static_cast<std::uint8_t>(0x10u + index);
+            }
+            Check(inRowOrder, L"preview_surface.bytes_land_in_row_order");
+        }
+        {
+            insights::PreviewSurface const surface = filled(2, 2);
+            std::vector<std::uint8_t> shortBuffer(15, 0);
+            Check(!insights::CopyPreviewSurfaceTo(surface, shortBuffer.data(), shortBuffer.size()),
+                L"preview_surface.one_byte_short_is_refused");
+            Check(shortBuffer.front() == 0 && shortBuffer.back() == 0,
+                L"preview_surface.refusal_writes_nothing");
+            std::vector<std::uint8_t> longBuffer(17, 0);
+            Check(!insights::CopyPreviewSurfaceTo(surface, longBuffer.data(), longBuffer.size()),
+                L"preview_surface.oversized_destination_is_refused");
+            Check(!insights::CopyPreviewSurfaceTo(surface, nullptr, 16),
+                L"preview_surface.null_destination_is_refused");
+        }
+        {
+            insights::PreviewSurface const shortPixels = make(2, 2, 15);
+            std::vector<std::uint8_t> destination(16, 0);
+            Check(!insights::CopyPreviewSurfaceTo(shortPixels, destination.data(),
+                destination.size()), L"preview_surface.stride_below_width_is_refused");
+            Check(destination.front() == 0, L"preview_surface.short_pixel_refusal_writes_nothing");
+            insights::PreviewSurface const declared = make(8192, 8192, 0);
+            std::vector<std::uint8_t> tiny(4, 0);
+            Check(!insights::CopyPreviewSurfaceTo(declared, tiny.data(), tiny.size()),
+                L"preview_surface.absurd_geometry_is_refused");
+            Check(!insights::CopyPreviewSurfaceTo(make(0, 2, 8), tiny.data(), tiny.size()),
+                L"preview_surface.zero_width_is_refused");
+            Check(!insights::CopyPreviewSurfaceTo(make(2, 0, 8), tiny.data(), tiny.size()),
+                L"preview_surface.zero_height_is_refused");
+            Check(!insights::CopyPreviewSurfaceTo(make(2, 2, 0), tiny.data(), tiny.size()),
+                L"preview_surface.empty_pixels_are_refused");
+        }
+
+        auto const scaled = [](std::uint32_t sourceWidth, std::uint32_t sourceHeight,
+            std::uint32_t maxEdge, std::uint32_t expectedWidth, std::uint32_t expectedHeight,
+            wchar_t const* label)
+        {
+            std::uint32_t width = 1;
+            std::uint32_t height = 1;
+            insights::PreviewScaledSize(sourceWidth, sourceHeight, maxEdge, width, height);
+            Check(width == expectedWidth && height == expectedHeight, label,
+                L"actual=" + std::to_wstring(width) + L"x" + std::to_wstring(height)
+                + L" expected=" + std::to_wstring(expectedWidth) + L"x"
+                + std::to_wstring(expectedHeight));
+        };
+
+        scaled(0, 100, 256, 0, 0, L"preview_surface.zero_source_width_declines");
+        scaled(100, 0, 256, 0, 0, L"preview_surface.zero_source_height_declines");
+        scaled(100, 100, 0, 0, 0, L"preview_surface.zero_max_edge_declines");
+        scaled(120, 90, 256, 120, 90, L"preview_surface.small_source_is_not_upscaled");
+        scaled(256, 256, 256, 256, 256, L"preview_surface.source_at_cap_is_exact");
+        scaled(256, 257, 256, 256, 256, L"preview_surface.source_one_over_cap_maps_to_cap");
+        scaled(1000, 3, 256, 256, 1, L"preview_surface.thin_source_rounds_up_not_to_zero");
+        scaled(4000, 3000, 256, 256, 192, L"preview_surface.landscape_long_edge_is_capped");
+        scaled(3000, 4000, 256, 192, 256, L"preview_surface.portrait_long_edge_is_capped");
+        scaled(100000, 1, 256, 256, 1, L"preview_surface.panorama_keeps_one_row");
+        scaled(1, 100000, 256, 1, 256, L"preview_surface.tall_strip_keeps_one_column");
+        scaled(100000, 99999, 256, 256, 256, L"preview_surface.near_square_rounds_up_to_cap");
+    }
+
+    // Preview cache ledger: the reason a reopened row does not pay for a decode a second time.  A
+    // budget is only a budget if the arithmetic behind it is exact, so every acceptance, charge,
+    // refund, re-charge and eviction is pinned here -- including the one deliberate asymmetry: the
+    // entry the person is looking at is never the entry that gets dropped.
+    void RunPreviewCache()
+    {
+        using Ledger = insights::PreviewCache<int>;
+        using Entry = Ledger::Entry;
+        auto const key = [](wchar_t const* path, std::uint64_t stamp, std::uint32_t width)
+        {
+            insights::PreviewCacheKey result;
+            result.path = path;
+            result.stamp = stamp;
+            result.decodeWidth = width;
+            return result;
+        };
+
+        // Charge arithmetic, checked before any allocation decision could be made from it.
+        CheckCount(insights::PreviewDecodedBytes(0, 0), 0u,
+            L"preview_cache.zero_dimension_charges_nothing");
+        CheckCount(insights::PreviewDecodedBytes(1, 1), 4u,
+            L"preview_cache.one_pixel_charges_four_bytes");
+        CheckCount(insights::PreviewDecodedBytes(256, 256), 262144u,
+            L"preview_cache.charge_is_four_bytes_a_pixel");
+        CheckCount(insights::PreviewDecodedBytes(insights::MaxPreviewSurfaceEdge,
+            insights::MaxPreviewSurfaceEdge), insights::MaxPreviewSurfaceBytes,
+            L"preview_cache.max_edge_charges_exactly_the_ceiling");
+        Check(insights::PreviewDecodedBytes(8192, 8192) > insights::MaxPreviewSurfaceBytes,
+            L"preview_cache.edge_above_the_ceiling_exceeds_the_budget");
+        CheckCount(insights::PreviewDecodedBytes(
+            (std::numeric_limits<std::uint32_t>::max)(),
+            (std::numeric_limits<std::uint32_t>::max)()), 0u,
+            L"preview_cache.overflowing_charge_is_reported_as_zero");
+
+        // The key is an identity, not a display string.
+        Check(insights::PreviewCachePathKey(L"\\\\?\\E:\\Pictures\\Bird.JPG")
+            == L"e:\\pictures\\bird.jpg",
+            L"preview_cache.extended_prefix_and_ascii_case_are_folded");
+        Check(insights::PreviewCachePathKey(L"\\??\\E:\\A.JPG") == L"e:\\a.jpg",
+            L"preview_cache.nt_prefix_is_folded");
+        Check(insights::PreviewCachePathKey(L"E:\\Pictures\\Bird") == L"e:\\pictures\\bird",
+            L"preview_cache.plain_path_keeps_its_shape");
+        Check(insights::PreviewCachePathKey(std::wstring(L"\\\\?\\E:\\")
+            + std::wstring(1, 0x56fe) + L"\\A.JPG") == std::wstring(L"e:\\")
+            + std::wstring(1, 0x56fe) + L"\\a.jpg",
+            L"preview_cache.non_ascii_segments_are_left_alone");
+        {
+            const std::uint64_t base = insights::PreviewCacheStamp(10, 20, 30);
+            Check(base == insights::PreviewCacheStamp(10, 20, 30),
+                L"preview_cache.stamp_is_deterministic");
+            Check(base != insights::PreviewCacheStamp(11, 20, 30),
+                L"preview_cache.size_change_changes_the_stamp");
+            Check(base != insights::PreviewCacheStamp(10, 21, 30),
+                L"preview_cache.modified_low_change_changes_the_stamp");
+            Check(base != insights::PreviewCacheStamp(10, 20, 31),
+                L"preview_cache.modified_high_change_changes_the_stamp");
+        }
+        // Acceptance: an entry that cannot fit the declared budget is declined, not squeezed in.  The
+        // caller still shows the bitmap -- it just cannot promise to remember it.
+        {
+            Ledger cache(1000, 8);
+            std::vector<Entry> evicted;
+            Check(!cache.Insert(key(L"a", 1, 256), 0, 1, evicted),
+                L"preview_cache.zero_charge_is_declined");
+            Check(!cache.Insert(key(L"a", 1, 256), 1001, 1, evicted),
+                L"preview_cache.entry_above_budget_is_declined");
+            Check(cache.Count() == 0 && cache.Bytes() == 0 && evicted.empty(),
+                L"preview_cache.declines_leave_the_ledger_empty");
+            Check(cache.Insert(key(L"a", 1, 256), 1000, 7, evicted),
+                L"preview_cache.entry_at_budget_is_accepted");
+            CheckCount(cache.Bytes(), 1000u, L"preview_cache.accepted_entry_is_charged");
+            CheckCount(cache.MaxBytes(), 1000u, L"preview_cache.max_bytes_is_reported");
+            CheckCount(cache.MaxEntries(), 8u, L"preview_cache.max_entries_is_reported");
+        }
+        {
+            Ledger cache(1000, 0);
+            std::vector<Entry> evicted;
+            Check(!cache.Insert(key(L"a", 1, 256), 10, 1, evicted),
+                L"preview_cache.zero_entry_cap_declines_every_insert");
+            CheckCount(cache.Count(), 0u, L"preview_cache.zero_entry_cap_leaves_the_cache_empty");
+        }
+
+        // Lookup identity: the stamp and the decode width are part of the key, so a rewritten file or a
+        // different decode width can never be answered from the old surface.
+        {
+            Ledger cache(10000, 8);
+            std::vector<Entry> evicted;
+            cache.Insert(key(L"a", 1, 256), 100, 11, evicted);
+            cache.Insert(key(L"b", 1, 256), 100, 22, evicted);
+            Entry* const hit = cache.Find(key(L"a", 1, 256));
+            Check(hit != nullptr && hit->value == 11, L"preview_cache.find_returns_the_stored_value");
+            Check(cache.Entries().front().key.path == L"a", L"preview_cache.find_promotes_to_the_front");
+            Check(cache.Find(key(L"a", 2, 256)) == nullptr, L"preview_cache.stamp_change_is_a_miss");
+            Check(cache.Find(key(L"a", 1, 128)) == nullptr, L"preview_cache.decode_width_change_is_a_miss");
+            Check(!cache.Contains(key(L"a", 2, 256)), L"preview_cache.contains_follows_the_stamp");
+            Check(cache.Contains(key(L"b", 1, 256)), L"preview_cache.contains_sees_the_other_entry");
+        }
+
+        // Eviction: over budget drops the back, and a single slot keeps the newest rather than the
+        // oldest -- the row that just arrived is the row the person is looking at.
+        {
+            Ledger cache(150, 8);
+            std::vector<Entry> evicted;
+            cache.Insert(key(L"a", 1, 256), 100, 1, evicted);
+            cache.Insert(key(L"b", 1, 256), 100, 2, evicted);
+            CheckCount(evicted.size(), 1u, L"preview_cache.over_budget_insert_evicts_one");
+            Check(!evicted.empty() && evicted.front().key.path == L"a",
+                L"preview_cache.eviction_takes_the_back");
+            Check(cache.Entries().front().key.path == L"b",
+                L"preview_cache.visible_front_is_never_evicted");
+            CheckCount(cache.Bytes(), 100u, L"preview_cache.eviction_refunds_the_charge");
+        }
+        {
+            Ledger cache(1000, 1);
+            std::vector<Entry> evicted;
+            cache.Insert(key(L"a", 1, 256), 600, 1, evicted);
+            cache.Insert(key(L"b", 1, 256), 600, 2, evicted);
+            CheckCount(cache.Count(), 1u, L"preview_cache.single_slot_holds_one_entry");
+            Check(cache.Entries().front().key.path == L"b",
+                L"preview_cache.single_slot_keeps_the_newest");
+        }
+        {
+            Ledger cache(100000, 2);
+            std::vector<Entry> evicted;
+            cache.Insert(key(L"a", 1, 256), 10, 1, evicted);
+            cache.Insert(key(L"b", 1, 256), 10, 2, evicted);
+            cache.Insert(key(L"c", 1, 256), 10, 3, evicted);
+            CheckCount(cache.Count(), 2u, L"preview_cache.entry_cap_is_enforced");
+            Check(!cache.Contains(key(L"a", 1, 256)) && cache.Contains(key(L"c", 1, 256)),
+                L"preview_cache.entry_cap_drops_the_oldest");
+        }
+        {
+            Ledger cache(10000, 8);
+            std::vector<Entry> evicted;
+            cache.Insert(key(L"a", 1, 256), 100, 1, evicted);
+            cache.Insert(key(L"a", 1, 256), 300, 2, evicted);
+            CheckCount(cache.Count(), 1u, L"preview_cache.reinsert_replaces_instead_of_duplicating");
+            CheckCount(cache.Bytes(), 300u, L"preview_cache.reinsert_replaces_the_charge");
+            Entry* const hit = cache.Find(key(L"a", 1, 256));
+            Check(hit != nullptr && hit->value == 2, L"preview_cache.reinsert_replaces_the_value");
+        }
+        // Reconcile: a decode in flight is charged a reservation because its real dimensions are not
+        // known yet.  The ledger has to follow the truth in both directions, ignore a value that cannot
+        // answer yet, and still refuse to blank the visible row when the truth arrives.
+        {
+            constexpr std::size_t budget = 10ull * 1024ull * 1024ull;
+            Ledger cache(budget, 8);
+            std::vector<Entry> evicted;
+            cache.Insert(key(L"a", 1, 256), insights::PreviewCacheReservationBytes, 1, evicted);
+            cache.Insert(key(L"b", 1, 256), insights::PreviewCacheReservationBytes, 2, evicted);
+            CheckCount(cache.Bytes(), 2ull * insights::PreviewCacheReservationBytes,
+                L"preview_cache.reservations_are_charged");
+            cache.Reconcile([](Entry& entry)
+            {
+                return entry.key.path == L"a" ? static_cast<std::size_t>(100) : entry.bytes;
+            }, evicted);
+            CheckCount(cache.Bytes(), insights::PreviewCacheReservationBytes + 100u,
+                L"preview_cache.reconcile_refunds_the_difference");
+            CheckCount(cache.Count(), 2u, L"preview_cache.reconcile_within_budget_keeps_both");
+            std::vector<Entry> ignored;
+            cache.Reconcile([](Entry&) { return static_cast<std::size_t>(0); }, ignored);
+            CheckCount(cache.Bytes(), insights::PreviewCacheReservationBytes + 100u,
+                L"preview_cache.reconcile_ignores_an_unanswerable_size");
+            std::vector<Entry> overBudget;
+            cache.Reconcile([](Entry&) { return 10ull * 1024ull * 1024ull; }, overBudget);
+            CheckCount(cache.Bytes(), budget, L"preview_cache.reconcile_over_budget_evicts_the_back");
+            Check(cache.Count() == 1 && cache.Entries().front().key.path == L"b",
+                L"preview_cache.reconcile_keeps_the_visible_front");
+            CheckCount(overBudget.size(), 1u, L"preview_cache.reconcile_hands_back_what_it_evicted");
+        }
+
+        // Erase and Clear: an entry cached under an identity that no longer describes the file is
+        // dropped and its charge refunded, so the ledger never drifts upward over a long session.
+        {
+            Ledger cache(10000, 8);
+            std::vector<Entry> evicted;
+            cache.Insert(key(L"a", 1, 256), 100, 1, evicted);
+            Check(!cache.Erase(key(L"a", 2, 256)), L"preview_cache.erase_with_the_wrong_stamp_misses");
+            CheckCount(cache.Bytes(), 100u, L"preview_cache.a_missed_erase_refunds_nothing");
+            Check(cache.Erase(key(L"a", 1, 256)), L"preview_cache.erase_removes_the_entry");
+            CheckCount(cache.Bytes(), 0u, L"preview_cache.erase_refunds_the_charge");
+            Check(!cache.Erase(key(L"a", 1, 256)), L"preview_cache.erase_twice_reports_nothing");
+            cache.Insert(key(L"a", 1, 256), 100, 1, evicted);
+            cache.Insert(key(L"b", 1, 256), 200, 2, evicted);
+            cache.Clear();
+            CheckCount(cache.Count(), 0u, L"preview_cache.clear_empties_the_ledger");
+            CheckCount(cache.Bytes(), 0u, L"preview_cache.clear_refunds_every_charge");
+            Check(cache.Find(key(L"a", 1, 256)) == nullptr,
+                L"preview_cache.clear_invalidates_every_lookup");
+        }
+    }
     // Render pacing: how long a paint waits when a streamed answer sends more than one frame.
     //
     // The launcher buys coalescing with keyboard latency, and it has already paid for the wrong side
@@ -8358,6 +8914,152 @@ namespace omni::diagnostics
             L"violations=" + std::to_wstring(drifting));
     }
 
+    void RunLaunchStatus()
+    {
+        auto const caughtUp = []
+        {
+            insights::LaunchStatusInput input;
+            input.objectDocs = 12;
+            input.contentDocs = 12;
+            return input;
+        };
+
+        // A healthy index is silent: the row above the results belongs to the search, not to a
+        // state board.  This is the case the rule exists for and the regression it was written
+        // after -- the ready sentence used to sit there on every refresh.
+        CheckEq(insights::LaunchStatusLine(caughtUp()), std::wstring{},
+            L"launchstatus.healthy_index_is_silent");
+
+        // Every state that changes the meaning of the rows on screen still says so, in the wording
+        // and with the counters the launcher has always used.
+        insights::LaunchStatusInput paused = caughtUp();
+        paused.paused = true;
+        paused.contentDocs = 9;
+        CheckEq(insights::LaunchStatusLine(paused), L"索引已暂停 \xB7 文件 12 \xB7 内容 9",
+            L"launchstatus.paused_keeps_counters");
+
+        insights::LaunchStatusInput pending = caughtUp();
+        pending.pendingWork = true;
+        pending.contentDocs = 9;
+        CheckEq(insights::LaunchStatusLine(pending), L"正在后台索引 \xB7 文件 12 \xB7 内容 9",
+            L"launchstatus.pending_work_reports_progress");
+
+        insights::LaunchStatusInput incomplete = caughtUp();
+        incomplete.contentIncomplete = true;
+        incomplete.contentDocs = 9;
+        CheckEq(insights::LaunchStatusLine(incomplete),
+            L"当前索引仍在完善，文档内容/图片理解尚未全部完成 \xB7 文件 12 \xB7 内容 9",
+            L"launchstatus.incomplete_content_is_admitted");
+
+        // A daemon that never answered is not a healthy index either: the row says what is being
+        // done about it instead of guessing at counts that were never received.
+        insights::LaunchStatusInput dark = caughtUp();
+        dark.daemonUnavailable = true;
+        CheckEq(insights::LaunchStatusLine(dark), L"正在重新连接索引服务\x2026",
+            L"launchstatus.daemon_loss_carries_no_counters");
+
+        insights::LaunchStatusInput unconfigured = caughtUp();
+        unconfigured.noRoots = true;
+        CheckEq(insights::LaunchStatusLine(unconfigured), L"尚未配置扫描位置，请在设置中添加",
+            L"launchstatus.no_roots_points_at_settings");
+
+        // Precedence, because one row tells one story: a pause outranks queued work and queued
+        // work outranks a content tail, while a lost daemon or an unconfigured machine outranks
+        // both -- neither of them can honestly report progress.
+        insights::LaunchStatusInput stacked = caughtUp();
+        stacked.paused = true;
+        stacked.pendingWork = true;
+        stacked.contentIncomplete = true;
+        CheckEq(insights::LaunchStatusLine(stacked), L"索引已暂停 \xB7 文件 12 \xB7 内容 12",
+            L"launchstatus.paused_outranks_the_rest");
+
+        insights::LaunchStatusInput queued = caughtUp();
+        queued.pendingWork = true;
+        queued.contentIncomplete = true;
+        CheckEq(insights::LaunchStatusLine(queued), L"正在后台索引 \xB7 文件 12 \xB7 内容 12",
+            L"launchstatus.pending_outranks_incomplete_content");
+
+        insights::LaunchStatusInput darkPaused = paused;
+        darkPaused.daemonUnavailable = true;
+        CheckEq(insights::LaunchStatusLine(darkPaused), L"正在重新连接索引服务\x2026",
+            L"launchstatus.daemon_loss_outranks_paused");
+
+        insights::LaunchStatusInput unconfiguredPaused = paused;
+        unconfiguredPaused.noRoots = true;
+        CheckEq(insights::LaunchStatusLine(unconfiguredPaused), L"尚未配置扫描位置，请在设置中添加",
+            L"launchstatus.no_roots_outranks_paused");
+
+        // Notices survive a silent index, and a line that opens on a notice does not open on the
+        // separator -- the shape the old code could never produce, because it always had a leading
+        // sentence.
+        insights::LaunchStatusInput leaf = caughtUp();
+        leaf.offlineCount = 1;
+        leaf.offlineLeaf = L"photos";
+        CheckEq(insights::LaunchStatusLine(leaf),
+            L"\x201C" L"photos" L"\x201D 当前离线，已有结果仍可用",
+            L"launchstatus.offline_leaf_alone_leads_the_line");
+
+        insights::LaunchStatusInput several = caughtUp();
+        several.offlineCount = 3;
+        CheckEq(insights::LaunchStatusLine(several), L"3 个源当前离线，已有结果仍可用",
+            L"launchstatus.offline_count_without_a_leaf");
+
+        insights::LaunchStatusInput hotkey = caughtUp();
+        hotkey.hotkeyNotice = L"全局热键配置无效";
+        CheckEq(insights::LaunchStatusLine(hotkey), L"全局热键配置无效",
+            L"launchstatus.hotkey_notice_survives_a_healthy_index");
+
+        insights::LaunchStatusInput joined = paused;
+        joined.offlineCount = 2;
+        joined.hotkeyNotice = L"全局热键配置无效";
+        CheckEq(insights::LaunchStatusLine(joined),
+            L"索引已暂停 \xB7 文件 12 \xB7 内容 9 \xB7 2 个源当前离线，已有结果仍可用 \xB7 全局热键配置无效",
+            L"launchstatus.state_and_notices_join_in_order");
+
+        // The joiner itself: an empty segment is a no-op, the first segment never pays for a
+        // separator, and both rules hold together.
+        std::wstring line;
+        insights::AppendStatusSegment(line, L"");
+        CheckEq(line, std::wstring{}, L"launchstatus.empty_segment_is_a_no_op");
+        insights::AppendStatusSegment(line, L"a");
+        insights::AppendStatusSegment(line, L"");
+        insights::AppendStatusSegment(line, L"b");
+        CheckEq(line, L"a \xB7 b", L"launchstatus.segments_join_around_empties");
+
+        // Counter formatting is bounded only by what the daemon can report, so both ends of the
+        // range are pinned: zero is a real count, and the widest value must not wrap shorter.
+        CheckEq(insights::WithIndexCounters(L"s", 0, 0), L"s \xB7 文件 0 \xB7 内容 0",
+            L"launchstatus.counters_at_zero");
+        const std::wstring widest = insights::WithIndexCounters(L"s",
+            std::numeric_limits<std::uint64_t>::max(), std::numeric_limits<std::uint64_t>::max());
+        Check(widest.find(L"18446744073709551615") != std::wstring::npos,
+            L"launchstatus.counters_cover_the_whole_u64_range", widest);
+
+        // Swept: whatever combination of signals arrives, the row speaks exactly when there is a
+        // reason to, and it never opens, closes or doubles a separator.
+        unsigned int badSilence = 0;
+        unsigned int badShape = 0;
+        for (unsigned int mask = 0; mask < 32u; ++mask) {
+            insights::LaunchStatusInput input;
+            input.daemonUnavailable = (mask & 1u) != 0;
+            input.noRoots = (mask & 2u) != 0;
+            input.paused = (mask & 4u) != 0;
+            input.pendingWork = (mask & 8u) != 0;
+            input.contentIncomplete = (mask & 16u) != 0;
+            const std::wstring spoken = insights::LaunchStatusLine(input);
+            const bool reason = input.daemonUnavailable || input.noRoots || input.paused
+                || input.pendingWork || input.contentIncomplete;
+            if (spoken.empty() == reason) { ++badSilence; }
+            if (!spoken.empty() && (spoken.front() == 32 || spoken.back() == 32
+                || spoken.rfind(L"\xB7 ", 0) == 0
+                || spoken.find(L"  \xB7 ") != std::wstring::npos)) { ++badShape; }
+        }
+        Check(badSilence == 0u, L"launchstatus.speaks_exactly_when_there_is_a_reason",
+            L"violations=" + std::to_wstring(badSilence));
+        Check(badShape == 0u, L"launchstatus.never_leads_or_doubles_a_separator",
+            L"violations=" + std::to_wstring(badShape));
+    }
+
     int RunLogicProbe()
     {
         const ProbeArguments arguments = ParseArguments();
@@ -8379,6 +9081,7 @@ namespace omni::diagnostics
         matched = run(L"typefilter", TestTypeFilterLogic) || matched;
         matched = run(L"geometry", TestLauncherGeometryLogic) || matched;
         matched = run(L"launcherlayout", TestLauncherLayoutLogic) || matched;
+        matched = run(L"spans", TestLauncherSpanLogic) || matched;
         matched = run(L"duplicate", TestDuplicatePresentationLogic) || matched;
         matched = run(L"dpi", TestMonitorDpiLogic) || matched;
         matched = run(L"appearance", TestAppearanceLogic) || matched;
@@ -8407,12 +9110,16 @@ namespace omni::diagnostics
         matched = run(L"hotkey", TestHotkeyLogic) || matched;
         matched = run(L"protocol", RunProtocolContract) || matched;
         matched = run(L"renderpacing", RunRenderPacing) || matched;
+        matched = run(L"launchstatus", RunLaunchStatus) || matched;
+        matched = run(L"previewsurface", RunPreviewSurface) || matched;
+        matched = run(L"previewcache", RunPreviewCache) || matched;
         if (arguments.caseName == L"all") {
             RunBreadcrumb();
             TestSearchCancellationLogic();
             TestTypeFilterLogic();
             TestLauncherGeometryLogic();
             TestLauncherLayoutLogic();
+            TestLauncherSpanLogic();
             TestDuplicatePresentationLogic();
             TestMonitorDpiLogic();
             TestAppearanceLogic();
@@ -8441,6 +9148,9 @@ namespace omni::diagnostics
             TestHotkeyLogic();
             RunProtocolContract();
             RunRenderPacing();
+            RunLaunchStatus();
+            RunPreviewSurface();
+            RunPreviewCache();
             matched = true;
         }
         if (!matched) {

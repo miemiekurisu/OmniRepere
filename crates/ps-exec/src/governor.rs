@@ -115,9 +115,11 @@ pub const MEM_PRESSURE_MIN_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Suggests the effective mode from signals. `user_override` wins over
 /// everything; `Aggressive` is only ever reachable through it. The auto
-/// tier starts at Balanced and downgrades to Eco on: discharging battery,
-/// CPU ≥ `CPU_BUSY_ECO_FLOOR`, or available memory under
-/// `MEM_PRESSURE_MIN_BYTES`. Unknown signals never downgrade.
+/// tier starts at Balanced and downgrades to Eco on: a user who cannot be
+/// interrupted (busy / presentation / fullscreen), discharging battery, CPU
+/// at or over `CPU_BUSY_ECO_FLOOR`, or available memory under
+/// `MEM_PRESSURE_MIN_BYTES`. An absent user and unknown signals never
+/// downgrade.
 #[must_use]
 pub fn effective_mode(user_override: Option<GovernorMode>, signals: &Signals) -> GovernorMode {
     if let Some(mode) = user_override {
@@ -523,7 +525,7 @@ pub use imp::{lower_thread_priority, read_mem_available, read_on_battery};
 #[cfg(target_os = "windows")]
 mod fullscreen_imp {
     use windows_sys::Win32::UI::Shell::{
-        QUERY_USER_NOTIFICATION_STATE, QUNS_BUSY, QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE,
+        QUERY_USER_NOTIFICATION_STATE, QUNS_BUSY, QUNS_PRESENTATION_MODE,
         QUNS_RUNNING_D3D_FULL_SCREEN,
     };
 
@@ -541,44 +543,44 @@ mod fullscreen_imp {
             && window.bottom == monitor.bottom
     }
 
+    /// True only when a person is demonstrably busy at the console.
+    ///
+    /// `QUNS_NOT_PRESENT` is deliberately absent: it means no user session is
+    /// present, which is the best window for background model lanes (section
+    /// 49.2 semantic when idle), not a disturbance to avoid.
     pub(super) const fn state_is_uninterruptible(state: QUERY_USER_NOTIFICATION_STATE) -> bool {
         matches!(
             state,
-            QUNS_NOT_PRESENT | QUNS_BUSY | QUNS_PRESENTATION_MODE | QUNS_RUNNING_D3D_FULL_SCREEN
+            QUNS_BUSY | QUNS_PRESENTATION_MODE | QUNS_RUNNING_D3D_FULL_SCREEN
         )
     }
 
-    /// Shell truth plus a geometry fallback for borderless fullscreen apps.
-    /// `None` deliberately leaves the signal unknown.
+    /// Geometry-only probe: does the foreground window cover a monitor with
+    /// no caption and no resize frame? `None` means the window could not be
+    /// measured. Asked only when the Shell has no answer.
     #[must_use]
-    pub fn read_user_uninterruptible() -> Option<bool> {
+    pub(super) fn borderless_fullscreen_foreground() -> Option<bool> {
         use windows_sys::Win32::Foundation::{HWND, RECT};
         use windows_sys::Win32::Graphics::Gdi::{
             GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
         };
-        use windows_sys::Win32::UI::Shell::{
-            QUNS_ACCEPTS_NOTIFICATIONS, SHQueryUserNotificationState,
-        };
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GWL_STYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
+            GWL_STYLE, GetForegroundWindow, GetShellWindow, GetWindowLongPtrW, GetWindowRect,
         };
 
-        let mut state: QUERY_USER_NOTIFICATION_STATE = QUNS_ACCEPTS_NOTIFICATIONS;
-        // SAFETY: `state` is a valid stack allocation and remains valid for
-        // the synchronous Shell call; the API writes exactly one enum value.
-        let shell_uninterruptible = if unsafe { SHQueryUserNotificationState(&mut state) } == 0 {
-            Some(state_is_uninterruptible(state))
-        } else {
-            None
-        };
-
-        // SAFETY: all handles come from the calling desktop and every output
-        // pointer is a valid stack allocation for the synchronous User32/Gdi
-        // calls below. No handle ownership is transferred.
+        // SAFETY: every call below is a synchronous User32/Gdi32 call against
+        // the desktop of the calling thread; each output pointer is a live
+        // stack allocation for the duration of its own call; no handle is
+        // acquired, stored or released here.
         unsafe {
             let hwnd: HWND = GetForegroundWindow();
             if hwnd.is_null() {
-                return shell_uninterruptible;
+                return None;
+            }
+            if hwnd == GetShellWindow() {
+                // The foreground window is the desktop itself: nothing is
+                // covering the screen, so nobody is busy.
+                return Some(false);
             }
             let mut window_rect = RECT {
                 left: 0,
@@ -587,7 +589,7 @@ mod fullscreen_imp {
                 bottom: 0,
             };
             if GetWindowRect(hwnd, &mut window_rect) == 0 {
-                return shell_uninterruptible;
+                return None;
             }
             let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
             let mut monitor_info = MONITORINFO {
@@ -607,14 +609,44 @@ mod fullscreen_imp {
                 dwFlags: 0,
             };
             if GetMonitorInfoW(monitor, &mut monitor_info) == 0 {
-                return shell_uninterruptible;
+                return None;
             }
             let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-            Some(
-                borderless_fullscreen(window_rect, monitor_info.rcMonitor, style)
-                    || shell_uninterruptible.unwrap_or(false),
-            )
+            Some(borderless_fullscreen(
+                window_rect,
+                monitor_info.rcMonitor,
+                style,
+            ))
         }
+    }
+
+    /// What the Shell itself reports about the console user. `None` means
+    /// the Shell call failed and the state is genuinely unknown.
+    #[must_use]
+    pub(super) fn shell_uninterruptible() -> Option<bool> {
+        use windows_sys::Win32::UI::Shell::{
+            QUERY_USER_NOTIFICATION_STATE, QUNS_ACCEPTS_NOTIFICATIONS, SHQueryUserNotificationState,
+        };
+
+        let mut state: QUERY_USER_NOTIFICATION_STATE = QUNS_ACCEPTS_NOTIFICATIONS;
+        // SAFETY: `state` is a valid stack allocation that outlives the
+        // synchronous call, which writes exactly one enum value into it.
+        if unsafe { SHQueryUserNotificationState(&mut state) } != 0 {
+            return None;
+        }
+        Some(state_is_uninterruptible(state))
+    }
+
+    /// Shell truth first; the geometry probe only fills in a silent Shell.
+    /// `None` deliberately leaves the signal unknown.
+    #[must_use]
+    pub fn read_user_uninterruptible() -> Option<bool> {
+        // Passing the probe as a closure keeps User32 off the common path:
+        // it runs only when the Shell had no answer.
+        super::uninterruptible_from_signals(
+            shell_uninterruptible(),
+            borderless_fullscreen_foreground,
+        )
     }
 }
 
@@ -625,6 +657,35 @@ mod fullscreen_imp {
     #[must_use]
     pub const fn read_user_uninterruptible() -> Option<bool> {
         None
+    }
+}
+
+/// Combines the two sources for the question: can the user be interrupted?
+///
+/// The Shell answer (`SHQueryUserNotificationState`) is the documented
+/// authority and wins in both directions. The window-geometry probe is a
+/// fallback for a Shell that declines to answer, so it is evaluated only
+/// when `shell` is `None`.
+///
+/// Measured reason for this order: the Windows 10 lock screen owns an
+/// undecorated window that exactly covers the monitor, so geometry alone
+/// reported a busy console while the Shell reported
+/// `QUNS_ACCEPTS_NOTIFICATIONS`. The wrong answer parked every model lane
+/// and the heavy queue indefinitely on a machine nobody was using.
+///
+/// Accepted trade-off: a borderless-fullscreen app that never touches the
+/// Shell notification state is detected only while the Shell also stays
+/// silent. A loud app is either CPU-heavy (caught by
+/// `CPU_BUSY_ECO_FLOOR`) or foreground-interactive (protected by the
+/// foreground-query deferral inside [`decide`]).
+#[must_use]
+pub fn uninterruptible_from_signals(
+    shell: Option<bool>,
+    geometry: impl FnOnce() -> Option<bool>,
+) -> Option<bool> {
+    match shell {
+        Some(answer) => Some(answer),
+        None => geometry(),
     }
 }
 
@@ -755,13 +816,139 @@ mod tests {
             QUNS_PRESENTATION_MODE, QUNS_QUIET_TIME, QUNS_RUNNING_D3D_FULL_SCREEN,
         };
 
-        assert!(state_is_uninterruptible(QUNS_NOT_PRESENT));
+        // An absent user is nothing to interrupt: absence must NOT downgrade
+        // the tier, or the semantic index starves on an unattended machine.
+        assert!(!state_is_uninterruptible(QUNS_NOT_PRESENT));
         assert!(state_is_uninterruptible(QUNS_BUSY));
         assert!(state_is_uninterruptible(QUNS_PRESENTATION_MODE));
         assert!(state_is_uninterruptible(QUNS_RUNNING_D3D_FULL_SCREEN));
         assert!(!state_is_uninterruptible(QUNS_ACCEPTS_NOTIFICATIONS));
         assert!(!state_is_uninterruptible(QUNS_QUIET_TIME));
         assert!(!state_is_uninterruptible(QUNS_APP));
+    }
+
+    #[test]
+    fn shell_answer_is_never_vetoed_by_geometry() {
+        // The Shell is the documented authority in BOTH directions; geometry
+        // only fills in a Shell that declines to answer. Regression: the
+        // Windows 10 lock screen is an undecorated full-monitor window, so
+        // geometry said busy while the Shell said available, and the heavy
+        // model queue parked forever on an unattended machine.
+        assert_eq!(
+            uninterruptible_from_signals(Some(false), || Some(true)),
+            Some(false)
+        );
+        assert_eq!(
+            uninterruptible_from_signals(Some(true), || Some(false)),
+            Some(true)
+        );
+        assert_eq!(
+            uninterruptible_from_signals(Some(true), || Some(true)),
+            Some(true)
+        );
+        assert_eq!(
+            uninterruptible_from_signals(Some(false), || Some(false)),
+            Some(false)
+        );
+        // A silent Shell defers to geometry, in either direction.
+        assert_eq!(
+            uninterruptible_from_signals(None, || Some(true)),
+            Some(true)
+        );
+        assert_eq!(
+            uninterruptible_from_signals(None, || Some(false)),
+            Some(false)
+        );
+        // Two silent sources stay unknown rather than guessing.
+        assert_eq!(uninterruptible_from_signals(None, || None), None);
+        // The fallback must not even run when the Shell answered.
+        let mut asked = false;
+        let answer = uninterruptible_from_signals(Some(false), || {
+            asked = true;
+            Some(true)
+        });
+        assert_eq!(answer, Some(false));
+        assert!(
+            !asked,
+            "geometry must not be probed when the Shell answered"
+        );
+    }
+
+    #[test]
+    fn available_user_leaves_model_lanes_runnable_end_to_end() {
+        // The combiner feeding a real snapshot, then the real tier and the
+        // real pool decision.
+        let signals = Signals {
+            cpu_busy: Some(0.20),
+            on_battery: Some(false),
+            mem_available: Some(16 * 1024 * 1024 * 1024),
+            user_uninterruptible: uninterruptible_from_signals(Some(false), || Some(true)),
+            foreground_queries: 0,
+        };
+        assert_eq!(effective_mode(None, &signals), GovernorMode::Balanced);
+        assert_eq!(
+            decide(GovernorMode::Balanced, &signals, Pool::Model),
+            Decision::Run
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn live_shell_answer_survives_the_geometry_probe() {
+        // Real Shell plus the real desktop (section 11: real components).
+        // Whenever the Shell answers, the combined signal must equal it,
+        // whatever the foreground window looks like right now.
+        let shell = fullscreen_imp::shell_uninterruptible();
+        if let Some(answer) = shell {
+            assert_eq!(
+                read_user_uninterruptible(),
+                Some(answer),
+                "geometry overrode the Shell answer"
+            );
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn geometry_probe_is_deterministic_on_the_real_desktop() {
+        // Fallback-path coverage against the real window manager: the answer
+        // depends on whatever the interactive user has focused, so the
+        // contract tested here is that it measures rather than guesses, and
+        // measures the same way twice.
+        let first = fullscreen_imp::borderless_fullscreen_foreground();
+        let second = fullscreen_imp::borderless_fullscreen_foreground();
+        assert_eq!(first, second, "the geometry probe must be deterministic");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn absent_user_keeps_model_lanes_running() {
+        // Regression: QUNS_NOT_PRESENT once read as uninterruptible, dropping
+        // the auto tier to Eco where Pool::Model is Skip, so the heavy queue
+        // parked forever (measured: heavy=175 unchanged over 45 s while the
+        // shell reported state 1, AC power, 16 pct cpu, 22 GB free).
+        let unattended = Signals {
+            cpu_busy: Some(0.16),
+            on_battery: Some(false),
+            mem_available: Some(22 * 1024 * 1024 * 1024),
+            user_uninterruptible: Some(false),
+            foreground_queries: 0,
+        };
+        assert_eq!(effective_mode(None, &unattended), GovernorMode::Balanced);
+        assert_eq!(
+            decide(GovernorMode::Balanced, &unattended, Pool::Model),
+            Decision::Run
+        );
+        // A demonstrably busy person still gates the model pool end to end.
+        let busy_user = Signals {
+            user_uninterruptible: Some(true),
+            ..unattended
+        };
+        assert_eq!(effective_mode(None, &busy_user), GovernorMode::Eco);
+        assert_eq!(
+            decide(GovernorMode::Eco, &busy_user, Pool::Model),
+            Decision::Skip
+        );
     }
 
     #[cfg(not(target_os = "windows"))]

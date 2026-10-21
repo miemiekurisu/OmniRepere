@@ -96,7 +96,7 @@
 
     </ClCompile>
 
-    <Link><SubSystem>Windows</SubSystem><AdditionalDependencies>%(AdditionalDependencies);Comctl32.lib;Dwmapi.lib;Gdi32.lib;Imm32.lib;Shcore.lib;Shell32.lib;Shlwapi.lib;ole32.lib</AdditionalDependencies></Link>
+    <Link><SubSystem>Windows</SubSystem><AdditionalDependencies>%(AdditionalDependencies);Comctl32.lib;Dwmapi.lib;Gdi32.lib;Imm32.lib;Shcore.lib;Shell32.lib;Shlwapi.lib;ole32.lib;windowscodecs.lib</AdditionalDependencies></Link>
 
   </ItemDefinitionGroup>
 
@@ -160,6 +160,7 @@
     <ClCompile Include="insights\FileOperations.cpp" />
     <ClCompile Include="insights\KindGlyph.cpp" />
     <ClCompile Include="insights\FileMeta.cpp" />
+    <ClCompile Include="insights\PreviewDecode.cpp" />
     <ClCompile Include="insights\History.cpp" />
     <ClCompile Include="insights\Appearance.cpp" />
 
@@ -173,7 +174,7 @@
 
   </ItemGroup>
 
-  <ItemGroup><ClInclude Include="pch.h" /><ClInclude Include="App.h" /><ClInclude Include="MainWindow.h" /><ClInclude Include="ResultItem.h" /><ClInclude Include="RootSettingsItem.h" /><ClInclude Include="SettingsWindow.h" /><ClInclude Include="ipc\SearchClient.h" /><ClInclude Include="ipc\SearchCancellation.h" /><ClInclude Include="ipc\WireFormat.h" /><ClInclude Include="ipc\ProtocolContract.h" /><ClInclude Include="ipc\Diagnostics.h" /><ClInclude Include="platform\ShellCapabilities.h" /><ClInclude Include="platform\MonitorDpi.h" /><ClInclude Include="platform\ShellIcons.h" /><ClInclude Include="tests\ShellProbe.h" /><ClInclude Include="insights\Insights.h" /><ClInclude Include="insights\History.h" /><ClInclude Include="insights\Workspace.h" /><ClInclude Include="insights\Actions.h" /><ClInclude Include="insights\FileOperations.h" /><ClInclude Include="insights\KindGlyph.h" /><ClInclude Include="insights\FileMeta.h" /><ClInclude Include="insights\TypeFilter.h" /><ClInclude Include="insights\KeyState.h" /><ClInclude Include="insights\LauncherGeometry.h" /><ClInclude Include="insights\LauncherLayout.h" /><ClInclude Include="insights\DuplicatePresentation.h" /><ClInclude Include="insights\Preferences.h" /><ClInclude Include="insights\RenderPacing.h" /><ClInclude Include="insights\Appearance.h" /><ClInclude Include="tests\LogicProbe.h" /></ItemGroup>
+  <ItemGroup><ClInclude Include="pch.h" /><ClInclude Include="App.h" /><ClInclude Include="MainWindow.h" /><ClInclude Include="ResultItem.h" /><ClInclude Include="RootSettingsItem.h" /><ClInclude Include="SettingsWindow.h" /><ClInclude Include="ipc\SearchClient.h" /><ClInclude Include="ipc\SearchCancellation.h" /><ClInclude Include="ipc\WireFormat.h" /><ClInclude Include="ipc\ProtocolContract.h" /><ClInclude Include="ipc\Diagnostics.h" /><ClInclude Include="platform\ShellCapabilities.h" /><ClInclude Include="platform\MonitorDpi.h" /><ClInclude Include="platform\ShellIcons.h" /><ClInclude Include="tests\ShellProbe.h" /><ClInclude Include="insights\Insights.h" /><ClInclude Include="insights\History.h" /><ClInclude Include="insights\Workspace.h" /><ClInclude Include="insights\Actions.h" /><ClInclude Include="insights\FileOperations.h" /><ClInclude Include="insights\KindGlyph.h" /><ClInclude Include="insights\FileMeta.h" /><ClInclude Include="insights\TypeFilter.h" /><ClInclude Include="insights\KeyState.h" /><ClInclude Include="insights\LauncherGeometry.h" /><ClInclude Include="insights\LauncherLayout.h" /><ClInclude Include="insights\DuplicatePresentation.h" /><ClInclude Include="insights\Preferences.h" /><ClInclude Include="insights\RenderPacing.h" /><ClInclude Include="insights\LaunchStatus.h" /><ClInclude Include="insights\IndexStats.h" /><ClInclude Include="insights\PreviewCache.h" /><ClInclude Include="insights\PreviewDecode.h" /><ClInclude Include="insights\Appearance.h" /><ClInclude Include="tests\LogicProbe.h" /></ItemGroup>
 
   <ItemGroup>
 

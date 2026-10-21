@@ -21,9 +21,17 @@ use std::path::{Component, Path, PathBuf};
 pub const MAX_RULES: usize = 64;
 
 /// An immutable, canonicalized, bounded set of exclude rules.
+///
+/// Two layers, deliberately unequal. `rules` is the user's own "excluded
+/// locations" list from settings; `pinned` is held by the backend for
+/// protections a settings edit must not be able to lift (the cloud-sync guard,
+/// [`crate::CloudGuard`]). The user-facing views - [`Exclusions::rules`] and
+/// [`Exclusions::matching`] - only see the user layer, so Settings keeps showing
+/// exactly what the user typed while [`Exclusions::is_excluded`] honours both.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Exclusions {
     rules: Vec<Rule>,
+    pinned: Vec<Rule>,
     case_insensitive: bool,
 }
 
@@ -37,6 +45,39 @@ impl Exclusions {
     /// Builds the matcher from raw settings strings. Relative or blank rules
     /// are dropped; anything past [`MAX_RULES`] is ignored (bounded input).
     pub fn new<I, S>(raw: I, case_insensitive: bool) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<Path>,
+    {
+        Self {
+            rules: Self::collect_rules(raw, case_insensitive),
+            pinned: Vec::new(),
+            case_insensitive,
+        }
+    }
+
+    /// Builds the matcher from user rules plus a pinned layer that settings
+    /// edits can never remove - the cloud-sync guard ([`crate::CloudGuard`])
+    /// lives there. Pinned rules do not consume the user cap, so a long
+    /// exclude list cannot open a protected location by crowding it out.
+    pub fn with_pinned<U, P, S, T>(user: U, pinned: P, case_insensitive: bool) -> Self
+    where
+        U: IntoIterator<Item = S>,
+        P: IntoIterator<Item = T>,
+        S: AsRef<Path>,
+        T: AsRef<Path>,
+    {
+        Self {
+            rules: Self::collect_rules(user, case_insensitive),
+            pinned: Self::collect_rules(pinned, case_insensitive),
+            case_insensitive,
+        }
+    }
+
+    /// One canonicalization pass for a rule list: absolute-only, deduplicated,
+    /// capped at [`MAX_RULES`]. Shared by both rule layers so the two thin
+    /// generic wrappers above cannot drift apart.
+    fn collect_rules<I, S>(raw: I, case_insensitive: bool) -> Vec<Rule>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<Path>,
@@ -62,15 +103,13 @@ impl Exclusions {
                 rules.push(Rule { display, parts });
             }
         }
-        Self {
-            rules,
-            case_insensitive,
-        }
+        rules
     }
-
     /// True when there is nothing to filter (fast path for the hot query loop).
+    /// A pinned protection means there *is* something to filter, so the user
+    /// list alone must not decide.
     pub fn is_empty(&self) -> bool {
-        self.rules.is_empty()
+        self.rules.is_empty() && self.pinned.is_empty()
     }
 
     /// Canonical rule paths, in settings order (for the Settings list).
@@ -91,13 +130,75 @@ impl Exclusions {
     /// Rules are canonicalized once at construction. Scan/watcher paths are
     /// real enumerated paths; textual verbatim stripping is sufficient and
     /// keeps matching allocation- and I/O-bounded.
+    ///
+    /// The one textual job this cannot skip is collapsing `.` and `..`: a path
+    /// a client names itself would otherwise keep a `..` and compare as a
+    /// different subtree from the canonicalized rule (see [`parts_of`]).
     fn matching_parts(&self, path: &Path) -> Vec<Vec<u16>> {
         parts_of(&strip_verbatim(path), self.case_insensitive)
     }
 
-    /// Whether a result path must be hidden.
+    /// Whether a path must be hidden from a scan, a watcher event or a result
+    /// list. Both layers count: a user rule or a pinned system protection.
+    /// Component keys are built once so the two-layer check stays one pass.
     pub fn is_excluded(&self, path: &Path) -> bool {
-        self.matching(path).is_some()
+        let parts = self.matching_parts(path);
+        self.rules.iter().any(|rule| is_prefix(&rule.parts, &parts))
+            || self
+                .pinned
+                .iter()
+                .any(|rule| is_prefix(&rule.parts, &parts))
+    }
+
+    /// True when a pinned (system-held) rule covers `path`, regardless of the
+    /// user list. Cold path: root registration and the guard pre-check call it,
+    /// never the per-entry scan loop, which uses [`Exclusions::is_excluded`].
+    #[must_use]
+    pub fn is_pinned(&self, path: &Path) -> bool {
+        let parts = self.matching_parts(path);
+        self.pinned
+            .iter()
+            .any(|rule| is_prefix(&rule.parts, &parts))
+    }
+
+    /// The canonical path of the first pinned rule covering `path`.
+    ///
+    /// Same coverage as [`Exclusions::is_pinned`], but it names the owning rule,
+    /// which is what turns a silent "no results" into an explainable refusal.
+    /// Deliberately I/O-free (see [`Exclusions::matching_parts`]): the cloud-sync
+    /// guard runs this first so that refusing a protected path never even
+    /// resolves it - a metadata query against a sync root is already a visit.
+    #[must_use]
+    pub fn pinned_covering(&self, path: &Path) -> Option<PathBuf> {
+        let parts = self.matching_parts(path);
+        self.pinned
+            .iter()
+            .find(|rule| is_prefix(&rule.parts, &parts))
+            .map(|rule| rule.display.clone())
+    }
+
+    /// Coverage after asking the filesystem to resolve `path`, which is how an
+    /// alias (a symlink or junction pointing into a protected tree) gets
+    /// caught. Costs one bounded ancestor walk, so a caller runs it only when
+    /// [`Exclusions::pinned_covering`] found nothing: a path that is already
+    /// protected by text must never be resolved first.
+    #[must_use]
+    pub fn pinned_covering_after_resolve(&self, path: &Path) -> Option<PathBuf> {
+        let parts = parts_of(&canonical(path), self.case_insensitive);
+        self.pinned
+            .iter()
+            .find(|rule| is_prefix(&rule.parts, &parts))
+            .map(|rule| rule.display.clone())
+    }
+
+    /// Canonical pinned rule paths. Read-only by construction: no settings API
+    /// writes this layer, so the UI can display it without offering a delete.
+    #[must_use]
+    pub fn pinned_rules(&self) -> Vec<PathBuf> {
+        self.pinned
+            .iter()
+            .map(|rule| rule.display.clone())
+            .collect()
     }
 
     /// True when `rule` lives inside (or at) `root` - S26 "排除目录可显示命中
@@ -110,13 +211,67 @@ impl Exclusions {
 }
 
 /// Resolves a path for comparison: canonicalize when possible (removes `.\`,
-/// `..`, symlinks and the Windows `\\?\` verbatim prefix), else make it
-/// absolute textually. Non-existent rules stay usable.
+/// `..`, symlinks and the Windows `\\?\` verbatim prefix), else collapse the
+/// path textually and still canonicalize the deepest ancestor that does
+/// exist. Non-existent rules stay usable.
+///
+/// The filesystem keeps the last word on the part of the path that exists:
+/// `D:\link\missing` must resolve below whatever `D:\link` really is, or a
+/// rule keyed on the real location would stop seeing the path.
 pub fn canonical(path: &Path) -> PathBuf {
-    match std::fs::canonicalize(path) {
-        Ok(resolved) => strip_verbatim(&resolved),
-        Err(_) => std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()),
+    if let Ok(resolved) = std::fs::canonicalize(path) {
+        return strip_verbatim(&resolved);
     }
+    let requested = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let lexical = strip_verbatim(&collapse(&requested));
+    let Some((base, consumed)) = deepest_existing(&lexical) else {
+        return lexical;
+    };
+    let mut resolved = base;
+    for component in lexical.components().skip(consumed) {
+        resolved.push(component.as_os_str());
+    }
+    resolved
+}
+
+/// Textual `.`/`..` collapse for a path the filesystem cannot resolve. `..`
+/// pops one trailing component and can never pop the drive or UNC root, which
+/// is what the OS does for a path that does exist. Work is bounded by the
+/// component count of the input and never touches the filesystem.
+fn collapse(path: &Path) -> PathBuf {
+    let mut head = std::ffi::OsString::new();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                tail.pop();
+            }
+            Component::Prefix(prefix) => head.push(prefix.as_os_str()),
+            Component::RootDir => head.push(component.as_os_str()),
+            Component::Normal(name) => tail.push(name.to_os_string()),
+        }
+    }
+    let mut out = PathBuf::from(head);
+    for name in tail {
+        out.push(name);
+    }
+    out
+}
+
+/// The deepest ancestor of `path` the filesystem can resolve, plus the leading
+/// components it consumed. Cold path only, bounded by the depth of `path`.
+fn deepest_existing(path: &Path) -> Option<(PathBuf, usize)> {
+    let mut ancestors = path.ancestors();
+    // The path itself is the one that just failed to resolve; start a level up.
+    ancestors.next()?;
+    for ancestor in ancestors {
+        if let Ok(resolved) = std::fs::canonicalize(ancestor) {
+            let consumed = ancestor.components().count();
+            return Some((strip_verbatim(&resolved), consumed));
+        }
+    }
+    None
 }
 
 /// Drops the Windows verbatim prefix so `\\?\C:\Work` compares equal to
@@ -174,12 +329,40 @@ fn fold_ascii_lower(unit: u16) -> u16 {
 }
 
 /// Component-wise comparison keys (separator-normalised, case-folded when the
-/// platform asks for it). Drive/root components keep their trailing separator,
-/// which is fine because both sides go through the same canonicalizer.
+/// platform asks for it), with `.` and `..` collapsed. Drive/root components
+/// keep their trailing separator, which is fine because both sides agree on
+/// the shape below.
+///
+/// Rules arrive canonicalized and therefore never carry a `.` or a `..`. Paths
+/// being *tested* skip the filesystem on purpose ([`Exclusions::matching_parts`]),
+/// so the collapse has to happen here or a client that can name a path gets a
+/// bypass for free: `D:\Pictures\..\Sync\a.jpg` must compare as living inside
+/// `Sync`, exactly like it would after one `canonicalize()`. A `..` pops one
+/// component and is clamped at the drive or UNC root instead of escaping it,
+/// which keeps a collapsed path component-for-component identical to the
+/// canonical form of the same path.
 pub fn parts_of(path: &Path, case_insensitive: bool) -> Vec<Vec<u16>> {
-    path.components()
-        .map(|component| component_key(component, case_insensitive))
-        .collect()
+    let mut kept: Vec<Vec<u16>> = Vec::new();
+    // Components a `..` can never pop: the drive/UNC prefix and the root.
+    let mut floor = 0usize;
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if kept.len() > floor {
+                    kept.pop();
+                }
+            }
+            other => {
+                let anchors = matches!(other, Component::Prefix(_) | Component::RootDir);
+                kept.push(component_key(other, case_insensitive));
+                if anchors {
+                    floor = kept.len();
+                }
+            }
+        }
+    }
+    kept
 }
 
 fn component_key(component: Component<'_>, case_insensitive: bool) -> Vec<u16> {
@@ -294,6 +477,97 @@ mod tests {
             text(&once)
         );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_named_parent_component_cannot_dodge_a_rule() {
+        // The bypass this closes is the one a client can type: name a path
+        // that walks out of one folder and back into an excluded one.
+        let base = tmp_path("collapse-bypass");
+        let _ = fs::remove_dir_all(&base);
+        let photos = base.join("Pictures");
+        let sync = base.join("Sync");
+        fs::create_dir_all(&photos).unwrap();
+        fs::create_dir_all(&sync).unwrap();
+        let rules = Exclusions::new([sync.as_path()], cfg!(windows));
+        let sneak = photos.join("..").join("Sync").join("private.jpg");
+        assert!(
+            rules.is_excluded(&sneak),
+            "a `..` in a named path must not dodge the rule: {}",
+            text(&sneak)
+        );
+        assert_eq!(rules.matching(&sneak), Some(0));
+        assert!(!rules.is_excluded(&photos.join("keep.jpg")));
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn canonical_resolves_the_existing_prefix_of_a_missing_leaf() {
+        // A missing tail must not degrade the whole path into pure text: the
+        // part that does exist still goes through the filesystem.
+        let base = tmp_path("canonical-partial");
+        let _ = fs::remove_dir_all(&base);
+        let real = base.join("Real");
+        fs::create_dir_all(&real).unwrap();
+        let anchored = canonical(&real);
+        let missing = real.join("Ghost").join("a.jpg");
+        assert_eq!(canonical(&missing), anchored.join("Ghost").join("a.jpg"));
+        // The same file reached through `..` has to canonicalize identically.
+        let detour = real.join("..").join("Real").join("Ghost").join("b.jpg");
+        assert_eq!(
+            canonical(&detour),
+            canonical(&real.join("Ghost").join("b.jpg"))
+        );
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn collapse_clamps_parent_components_at_the_root() {
+        assert_eq!(collapse(Path::new("/a/b")), PathBuf::from("/a/b"));
+        assert_eq!(collapse(Path::new("/a/./b")), PathBuf::from("/a/b"));
+        assert_eq!(collapse(Path::new("/a/x/../b")), PathBuf::from("/a/b"));
+        assert_eq!(collapse(Path::new("/a/../../b")), PathBuf::from("/b"));
+        assert_eq!(collapse(Path::new("/a/..")), PathBuf::from("/"));
+        assert_eq!(collapse(Path::new("")), PathBuf::from(""));
+        assert_eq!(
+            collapse(&collapse(Path::new("/a/b"))),
+            PathBuf::from("/a/b")
+        );
+    }
+
+    #[test]
+    fn comparison_keys_collapse_the_same_way_as_the_canonicalizer() {
+        let keys = |input: &str| parts_of(Path::new(input), true);
+        assert_eq!(keys("/a/b"), keys("/a/x/../b"));
+        assert_eq!(keys("/a/b"), keys("/./a/b/."));
+        assert_eq!(keys("/b"), keys("/a/../../b"), "clamped at the root");
+        assert_eq!(keys("/"), keys("/a/../"), "popping stops at the root");
+        assert_eq!(keys("/a/b").len(), 3, "root plus two components");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drive_and_unc_roots_anchor_the_collapse() {
+        assert_eq!(collapse(Path::new(r"C:\a\..\b")), PathBuf::from(r"C:\b"));
+        assert_eq!(collapse(Path::new(r"C:\..\..\b")), PathBuf::from(r"C:\b"));
+        assert_eq!(collapse(Path::new(r"C:\a\..")), PathBuf::from(r"C:\"));
+        assert_eq!(
+            collapse(Path::new(r"\\server\share\a\..\b")),
+            PathBuf::from(r"\\server\share\b")
+        );
+        assert_eq!(
+            collapse(Path::new(r"\\server\share\..\..")),
+            PathBuf::from(r"\\server\share\")
+        );
+        let keys = |input: &str| parts_of(Path::new(input), true);
+        assert_eq!(keys(r"C:\b"), keys(r"C:\a\..\b"));
+        assert_eq!(keys(r"C:\b"), keys(r"C:\..\b"));
+        assert_eq!(keys(r"C:\"), keys(r"C:\a\.."));
+        assert_ne!(
+            keys(r"C:\b"),
+            keys(r"D:\b"),
+            "another drive never collapses"
+        );
     }
 
     #[cfg(windows)]
@@ -441,5 +715,69 @@ mod tests {
         assert_eq!(fold_ascii_lower(u16::from(b'a')), u16::from(b'a'));
         assert_eq!(fold_ascii_lower(u16::from(b'0')), u16::from(b'0'));
         assert_eq!(fold_ascii_lower(0x4e2d), 0x4e2d);
+    }
+    #[test]
+    fn a_pinned_rule_hides_paths_without_joining_the_user_list() {
+        let base = tmp_path("exclude-pinned");
+        let _ = fs::remove_dir_all(&base);
+        let user = base.join("user");
+        let cloud = base.join("cloud");
+        fs::create_dir_all(&user).unwrap();
+        fs::create_dir_all(&cloud).unwrap();
+        let set = Exclusions::with_pinned([user.as_path()], [cloud.as_path()], cfg!(windows));
+        // Both layers hide.
+        assert!(set.is_excluded(&user.join("a.txt")));
+        assert!(set.is_excluded(&cloud.join("Photo.jpg")));
+        // Only the user layer is user-visible: Settings must not offer to
+        // delete what it cannot remove, and `matching` keeps its documented
+        // contract of returning an index into the *settings* list.
+        assert_eq!(set.rules(), vec![canonical(user.as_path())]);
+        assert_eq!(set.pinned_rules(), vec![canonical(cloud.as_path())]);
+        assert_eq!(set.matching(&user.join("a.txt")), Some(0));
+        assert_eq!(set.matching(&cloud.join("Photo.jpg")), None);
+        assert!(set.is_pinned(&cloud.join("deep").join("Photo.jpg")));
+        assert!(!set.is_pinned(&user.join("a.txt")));
+        // A sibling of the protected root stays visible.
+        assert!(!set.is_excluded(&base.join("cloudx").join("a.txt")));
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_pinned_only_policy_is_not_empty_and_has_no_user_rules() {
+        // A rule for a folder that does not exist (no account on this machine)
+        // still has to count as a filter, or the hot path would skip matching.
+        let ghost = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("no-such-sync-root");
+        let set = Exclusions::with_pinned(Vec::<String>::new(), [ghost.as_path()], cfg!(windows));
+        assert!(set.rules().is_empty());
+        assert!(!set.is_empty(), "a protection is something to filter");
+        assert_eq!(set.pinned_rules().len(), 1);
+        assert!(set.is_excluded(&ghost.join("a.jpg")));
+    }
+
+    #[test]
+    fn pinned_rules_ignore_blank_relative_and_over_cap_input() {
+        let base = tmp_path("exclude-pinned-cap");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        // Pinned input goes through the same validation as user input.
+        let loose =
+            Exclusions::with_pinned(Vec::<String>::new(), ["", "relative", "."], cfg!(windows));
+        assert!(loose.pinned_rules().is_empty());
+        assert!(loose.is_empty());
+        // The pinned layer is bounded by the same cap: a hostile candidate
+        // list cannot grow the matcher without limit (AGENTS 1).
+        let many: Vec<PathBuf> = (0..=MAX_RULES)
+            .map(|i| base.join(format!("r{i}")))
+            .collect();
+        let capped = Exclusions::with_pinned(Vec::<String>::new(), many.iter(), cfg!(windows));
+        assert_eq!(capped.pinned_rules().len(), MAX_RULES);
+        // Pinned rules never consume the user cap.
+        let user: Vec<PathBuf> = (0..=MAX_RULES)
+            .map(|i| base.join(format!("u{i}")))
+            .collect();
+        let both = Exclusions::with_pinned(user.iter(), [base.join("r0")], cfg!(windows));
+        assert_eq!(both.rules().len(), MAX_RULES);
+        assert_eq!(both.pinned_rules().len(), 1);
+        fs::remove_dir_all(&base).unwrap();
     }
 }

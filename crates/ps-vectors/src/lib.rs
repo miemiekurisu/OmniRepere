@@ -9,7 +9,8 @@
 //!
 //! Storage layout (little-endian):
 //! ```text
-//! header: magic "PSVEC01\0" 8B | dim u32 | reserved u32 (=0)
+//! header: magic "PSVEC01\0" 8B | dim u32 | generation u32 (bumped by
+//!        vacuum/truncate: the rewrites that MOVE row offsets)
 //! row:    id u64 | f32 * dim        (id=0 forbidden: tombstone sentinel)
 //! ```
 //! While-open map: id -> latest row byte offset (RAM ~24B/unique id).
@@ -20,6 +21,7 @@ use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
+use std::time::Duration;
 
 use thiserror::Error;
 
@@ -37,6 +39,18 @@ pub const MAX_RESIDENT_BYTES: usize = 256 * 1024 * 1024;
 
 const MAGIC: [u8; 8] = *b"PSVEC01\0";
 const HEADER_LEN: u64 = 16u64;
+/// Byte offset of the rewrite generation inside the header.
+const GEN_OFFSET: usize = 12;
+
+/// Hard cap on how much file one read-only-mirror catch-up may read
+/// ([`FlatStore::refresh_tail`]): the mirror converges on a large ingest over
+/// several queries instead of blocking one query on an unbounded scan.
+pub const MAX_REFRESH_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Suggested catch-up cadence for a long-lived query mirror: at most one
+/// refresh per interval across all concurrent queries; the losers answer from
+/// the map they already hold.
+pub const MIRROR_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Error)]
 pub enum VectorError {
@@ -82,8 +96,31 @@ pub struct FlatStore {
     /// Hard byte budget for `resident`; 0 disables the cache entirely.
     resident_budget: usize,
     /// Monotonic write counter (query-cache invalidation signal, doc 附录
-    /// A.3.1): bumped on every upsert/remove/vacuum/truncate.
+    /// A.3.1): bumped on every upsert/remove/vacuum/truncate, and on every
+    /// mirror catch-up that consumed rows.
     epoch: AtomicU64,
+    /// True only for the cross-process read mirror ([`FlatStore::open_read_only`]):
+    /// only a mirror runs `refresh_tail`; the writable owner IS the map
+    /// authority and must never re-read its own file.
+    mirror: bool,
+    /// Header generation that the current map was built against. A different
+    /// value means the owner rewrote the file (vacuum/truncate), so every
+    /// recorded offset is meaningless and the map must be rebuilt whole.
+    generation: AtomicU64,
+    /// Row-aligned byte end the map was built from; the mirror scans
+    /// everything past it on catch-up.
+    scanned_upto: AtomicU64,
+    /// Last catch-up attempt in unix ms: rate gate + single-flight.
+    last_refresh_ms: AtomicU64,
+}
+
+/// Wall-clock milliseconds since the epoch; 0 when the clock is unusable
+/// (0 also reads as "never refreshed", which is the safe direction).
+fn unix_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
 }
 
 /// Normalizes in place; zero-length rows are rejected upstream (write path).
@@ -158,6 +195,7 @@ impl FlatStore {
                 "dim {dim} outside 1..={MAX_DIM}"
             )));
         }
+        let mut generation = 0u64;
         let fresh = !path.exists();
         let file = OpenOptions::new()
             .read(true)
@@ -197,12 +235,16 @@ impl FlatStore {
                     "dim mismatch: file {stored_dim}, requested {dim}"
                 )));
             }
-            // reserved u32 ignored
+            // Bytes 12..16: rewrite generation (legacy files carry 0).
+            generation =
+                u64::from(u32::from_le_bytes(rest[4..8].try_into().map_err(|_| {
+                    VectorError::Corrupt("generation bytes".to_owned())
+                })?));
         }
         drop(file);
 
         // Build offset map; cut torn tail.
-        let map = Self::scan_map(path, dim)?;
+        let (map, scanned_upto) = Self::scan_map(path, dim)?;
         Ok(Self {
             path: path.to_path_buf(),
             dim,
@@ -211,12 +253,70 @@ impl FlatStore {
             resident: RwLock::new(None),
             resident_budget,
             epoch: AtomicU64::new(0),
+            mirror: false,
+            generation: AtomicU64::new(generation),
+            scanned_upto: AtomicU64::new(scanned_upto),
+            last_refresh_ms: AtomicU64::new(0),
         })
+    }
+
+    /// Generation for the next full rewrite. `u32` saturates on purpose: a
+    /// store that vacuumed 4 billion times is not a real workload, and any
+    /// change at all is enough to make a mirror rebuild.
+    fn next_generation(&self) -> u32 {
+        let current = self.generation.load(Ordering::Relaxed);
+        u32::try_from(current.saturating_add(1)).unwrap_or(u32::MAX)
+    }
+
+    /// Validates header magic/dim and returns `(generation, file_len)`. One
+    /// 16-byte read + one stat: cheap enough to run on a query-path timer.
+    fn read_header(path: &Path, dim: usize) -> VectorResult<(u64, u64)> {
+        let mut file = File::open(path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                VectorError::NotFound(path.display().to_string())
+            } else {
+                VectorError::Io(e)
+            }
+        })?;
+        let mut header = [0u8; HEADER_LEN as usize];
+        let mut read = 0usize;
+        while read < header.len() {
+            match file.read(&mut header[read..]) {
+                Ok(0) => break,
+                Ok(n) => read += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(VectorError::Io(e)),
+            }
+        }
+        if read < 8 || header[..8] != MAGIC {
+            return Err(VectorError::Corrupt("magic mismatch".to_owned()));
+        }
+        if read < HEADER_LEN as usize {
+            return Err(VectorError::Corrupt("short header".to_owned()));
+        }
+        let stored_dim = u64::from(u32::from_le_bytes(
+            header[8..12]
+                .try_into()
+                .map_err(|_| VectorError::Corrupt("dim bytes".to_owned()))?,
+        ));
+        if stored_dim != dim as u64 {
+            return Err(VectorError::Corrupt(format!(
+                "dim mismatch: file {stored_dim}, requested {dim}"
+            )));
+        }
+        let generation = u64::from(u32::from_le_bytes(
+            header[GEN_OFFSET..GEN_OFFSET + 4]
+                .try_into()
+                .map_err(|_| VectorError::Corrupt("generation bytes".to_owned()))?,
+        ));
+        let len = file.metadata()?.len();
+        Ok((generation, len))
     }
 
     /// Sequential scan building `id -> offset` for complete rows; on a
     /// partial trailing row, truncates the file to the last good end.
-    fn scan_map(path: &Path, dim: usize) -> VectorResult<HashMap<u64, u64>> {
+    /// Returns the map plus the row-aligned byte end.
+    fn scan_map(path: &Path, dim: usize) -> VectorResult<(HashMap<u64, u64>, u64)> {
         let row_len = (8 + 4 * dim) as u64;
         let mut file = File::open(path)?;
         let len = file.metadata()?.len();
@@ -244,7 +344,7 @@ impl FlatStore {
                 }
             }
         }
-        Ok(map)
+        Ok((map, offset))
     }
 
     pub fn dim(&self) -> usize {
@@ -267,36 +367,8 @@ impl FlatStore {
                 "dim {dim} outside 1..={MAX_DIM}"
             )));
         }
-        let mut header = [0u8; 8];
-        let mut rest = [0u8; 8];
-        {
-            let mut file = File::open(path).map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    VectorError::NotFound(path.display().to_string())
-                } else {
-                    VectorError::Io(e)
-                }
-            })?;
-            file.read_exact(&mut header)
-                .map_err(|e| VectorError::Corrupt(format!("short header: {e}")))?;
-            file.read_exact(&mut rest)
-                .map_err(|e| VectorError::Corrupt(format!("short header: {e}")))?;
-        }
-        if header != MAGIC {
-            return Err(VectorError::Corrupt("magic mismatch".to_owned()));
-        }
-        let stored_dim = usize::try_from(u32::from_le_bytes(
-            rest[..4]
-                .try_into()
-                .map_err(|_| VectorError::Corrupt("dim bytes".to_owned()))?,
-        ))
-        .unwrap_or(0);
-        if stored_dim != dim {
-            return Err(VectorError::Corrupt(format!(
-                "dim mismatch: file {stored_dim}, requested {dim}"
-            )));
-        }
-        let map = Self::scan_map_read_only(path, dim)?;
+        let (generation, _) = Self::read_header(path, dim)?;
+        let (map, scanned_upto) = Self::scan_map_read_only(path, dim)?;
         Ok(Self {
             path: path.to_path_buf(),
             dim,
@@ -305,12 +377,17 @@ impl FlatStore {
             resident: RwLock::new(None),
             resident_budget: MAX_RESIDENT_BYTES,
             epoch: AtomicU64::new(0),
+            mirror: true,
+            generation: AtomicU64::new(generation),
+            scanned_upto: AtomicU64::new(scanned_upto),
+            last_refresh_ms: AtomicU64::new(0),
         })
     }
 
     /// Map over fully-readable rows; a torn (mid-append) tail is skipped
-    /// silently — the owner's next commit makes it visible.
-    fn scan_map_read_only(path: &Path, dim: usize) -> VectorResult<HashMap<u64, u64>> {
+    /// silently — the owner's next commit makes it visible. Returns the map
+    /// plus the row-aligned byte end so a later catch-up starts here.
+    fn scan_map_read_only(path: &Path, dim: usize) -> VectorResult<(HashMap<u64, u64>, u64)> {
         let row_len = (8 + 4 * dim) as u64;
         let mut file = File::open(path)?;
         file.seek(SeekFrom::Start(HEADER_LEN))?;
@@ -325,7 +402,152 @@ impl FlatStore {
             }
             offset += row_len;
         }
-        Ok(map)
+        Ok((map, offset))
+    }
+
+    /// Range tail of [`FlatStore::scan_map_read_only`]: inserts the ids of the
+    /// complete rows in `[from, to)` into `map` (newest offset wins, matching
+    /// the append-only semantics of the full scan). A short read ends the scan
+    /// at the last whole row actually read, and that offset is returned so the
+    /// caller never records a row it has not seen.
+    fn scan_map_range(
+        path: &Path,
+        dim: usize,
+        from: u64,
+        to: u64,
+        map: &mut HashMap<u64, u64>,
+    ) -> VectorResult<u64> {
+        let row_len = (8 + 4 * dim) as u64;
+        if to <= from {
+            return Ok(from);
+        }
+        // A window shorter than one row yields `rows == 0`, which the loop
+        // bound below consumes as "nothing to do".
+        let rows = (to - from) / row_len;
+        let mut file = File::open(path)?;
+        file.seek(SeekFrom::Start(from))?;
+        // Fixed 64 KiB window: the scratch buffer stays bounded no matter how
+        // many rows the caller asks to catch up on.
+        let chunk_rows = ((64 * 1024) / row_len).max(1);
+        let mut buf = vec![0u8; chunk_rows as usize * row_len as usize];
+        let mut done = 0u64;
+        while done < rows {
+            let want = (rows - done).min(chunk_rows) as usize;
+            let need = want * row_len as usize;
+            let mut filled = 0usize;
+            while filled < need {
+                match file.read(&mut buf[filled..need]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(VectorError::Io(e)),
+                }
+            }
+            let got = filled / row_len as usize;
+            if got == 0 {
+                break;
+            }
+            for (i, row) in buf[..got * row_len as usize]
+                .chunks_exact(row_len as usize)
+                .enumerate()
+            {
+                let id = u64::from_le_bytes(row[..8].try_into().expect("row id slice"));
+                if id != 0 {
+                    map.insert(id, from + (done + i as u64) * row_len);
+                }
+            }
+            done += got as u64;
+        }
+        Ok(from + done * row_len)
+    }
+
+    /// Read-only mirror catch-up (ADR-EXEC-002 tail): picks up the rows the
+    /// ingest owner appended, superseded or rewrote AFTER this handle was
+    /// opened, so a long-lived query mirror follows the live index instead of
+    /// answering from a snapshot frozen at process start. Without this the
+    /// only way to see newly embedded photos/text was to restart the query
+    /// process.
+    ///
+    /// Bounded three ways: at most one refresh per `min_interval` across all
+    /// concurrent callers (losers return immediately), at most `max_bytes` of
+    /// file read per call (a huge ingest converges over several queries), and
+    /// the incremental cost is O(new rows) — never a full rescan — unless the
+    /// owner rewrote the file (header generation moved or the file shrank),
+    /// which forces one whole-file rebuild.
+    ///
+    /// Cost when nothing changed: one 16-byte header read + one stat. A torn
+    /// in-flight row is skipped and picked up next time. `Ok(n)` counts newly
+    /// discovered ids; the row cache and epoch only move when rows were read.
+    ///
+    /// Removal semantics match the file: the owner tombstones in RAM, so ids
+    /// it deleted disappear from a mirror only once the owner vacuumed the file
+    /// (which bumps the generation and forces the rebuild).
+    ///
+    /// No-op (`Ok(0)`) on a writable handle: the owner's map is authority and
+    /// re-reading its own file could only lose rows.
+    pub fn refresh_tail(&self, min_interval: Duration, max_bytes: u64) -> VectorResult<usize> {
+        if !self.mirror {
+            return Ok(0);
+        }
+        // Rate gate + single-flight: one caller per interval does the work,
+        // the rest answer from the map they already hold. `now < last` is a
+        // clock rewind and is treated as "refresh now".
+        let now = unix_millis();
+        let last = self.last_refresh_ms.load(Ordering::Relaxed);
+        let interval = u64::try_from(min_interval.as_millis()).unwrap_or(u64::MAX);
+        if last != 0 && now >= last && now - last < interval {
+            return Ok(0);
+        }
+        if self
+            .last_refresh_ms
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return Ok(0);
+        }
+        let row_len = (8 + 4 * self.dim) as u64;
+        let (generation, len) = Self::read_header(&self.path, self.dim)?;
+        let scanned = self.scanned_upto.load(Ordering::Relaxed);
+        let rewound = generation != self.generation.load(Ordering::Relaxed) || len < scanned;
+        if rewound {
+            // The owner vacuumed/truncated (or the file got shorter): recorded
+            // offsets moved, so an incremental tail would map ids to the wrong
+            // rows. Rebuild the whole map from the current file.
+            let (map, end) = Self::scan_map_read_only(&self.path, self.dim)?;
+            let added = {
+                let mut guard = self.map.write().expect("map lock");
+                let before = guard.len();
+                *guard = map;
+                guard.len().saturating_sub(before)
+            };
+            self.generation.store(generation, Ordering::Relaxed);
+            self.scanned_upto.store(end, Ordering::Relaxed);
+            *self.resident.write().expect("resident lock") = None;
+            self.epoch.fetch_add(1, Ordering::SeqCst);
+            return Ok(added);
+        }
+        // Row-aligned tail end: a partially-written row stays invisible until
+        // the owner finishes writing it.
+        let tail = HEADER_LEN + ((len.saturating_sub(HEADER_LEN)) / row_len) * row_len;
+        if tail <= scanned {
+            return Ok(0);
+        }
+        let cap = max_bytes.max(row_len);
+        let to = tail.min(scanned.saturating_add(cap));
+        let mut guard = self.map.write().expect("map lock");
+        let before = guard.len();
+        let consumed = Self::scan_map_range(&self.path, self.dim, scanned, to, &mut guard)?;
+        let added = guard.len().saturating_sub(before);
+        drop(guard);
+        self.scanned_upto.store(consumed, Ordering::Relaxed);
+        if consumed > scanned {
+            // Even with no new ids an id may now live at a newer offset, so the
+            // resident snapshot has to go; the epoch re-validates the query
+            // cache for the same reason.
+            *self.resident.write().expect("resident lock") = None;
+            self.epoch.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(added)
     }
 
     pub fn len(&self) -> usize {
@@ -403,8 +625,13 @@ impl FlatStore {
 
     /// Rewrites the file keeping only live rows. Call obliges amortized
     /// cost; engine calls it on tombstone-watermark, not per-op.
+    ///
+    /// Because the rewrite MOVES row offsets, it bumps the header generation:
+    /// that is the signal a read-only mirror uses to tell "the owner appended"
+    /// (incremental tail) from "every offset I hold is wrong" (rebuild).
     pub fn vacuum(&self) -> VectorResult<usize> {
         let _guard = self.write_lock.lock().expect("write lock");
+        let generation = self.next_generation();
         let map = self.map.read().expect("map lock").clone();
         let row_len = (8 + 4 * self.dim) as u64;
         let mut src = File::open(&self.path)?;
@@ -420,7 +647,7 @@ impl FlatStore {
                 .open(&tmp)?;
             dst.write_all(&MAGIC)?;
             dst.write_all(&(self.dim as u32).to_le_bytes())?;
-            dst.write_all(&0u32.to_le_bytes())?;
+            dst.write_all(&generation.to_le_bytes())?;
             let mut scratch = vec![0u8; row_len as usize];
             let mut offset = HEADER_LEN;
             let mut kept = 0usize;
@@ -445,6 +672,8 @@ impl FlatStore {
             dst.flush()?;
         }
         std::fs::rename(&tmp, &self.path)?;
+        self.generation
+            .store(u64::from(generation), Ordering::Relaxed);
         *self.resident.write().expect("resident lock") = None;
         self.epoch.fetch_add(1, Ordering::SeqCst);
         let removed_rows = ((len - HEADER_LEN) / row_len) as usize;
@@ -453,9 +682,11 @@ impl FlatStore {
 
     /// Full rebuild lever (`rescan_all`): discards every row in one
     /// header-only rewrite. Bounded: 16-byte tmp file + rename, no scan.
-    /// The caller re-embeds everything it wants afterwards.
+    /// The caller re-embeds everything it wants afterwards. Like `vacuum` this
+    /// bumps the generation so mirrors rebuild instead of trusting offsets.
     pub fn truncate_all(&self) -> VectorResult<usize> {
         let _guard = self.write_lock.lock().expect("write lock");
+        let generation = self.next_generation();
         let removed = self.len();
         let tmp = self.path.with_extension("bin.tmp");
         {
@@ -466,10 +697,12 @@ impl FlatStore {
                 .open(&tmp)?;
             dst.write_all(&MAGIC)?;
             dst.write_all(&(self.dim as u32).to_le_bytes())?;
-            dst.write_all(&0u32.to_le_bytes())?;
+            dst.write_all(&generation.to_le_bytes())?;
             dst.flush()?;
         }
         std::fs::rename(&tmp, &self.path)?;
+        self.generation
+            .store(u64::from(generation), Ordering::Relaxed);
         self.map.write().expect("map lock").clear();
         *self.resident.write().expect("resident lock") = None;
         self.epoch.fetch_add(1, Ordering::SeqCst);
@@ -1089,5 +1322,524 @@ mod tests {
         assert!(e4 > e3, "vacuum bumps epoch");
         store.truncate_all().expect("truncate");
         assert!(store.epoch() > e4, "truncate bumps epoch");
+    }
+
+    // ---- read-only mirror catch-up (`refresh_tail`) -----------------------
+
+    fn row_bytes(dim: usize) -> u64 {
+        (8 + 4 * dim) as u64
+    }
+
+    /// One-hot row bytes for id `id` (lane `lane`), matching what `upsert`
+    /// would append. Lets a test forge an out-of-band / torn write.
+    fn encoded_row(id: u64, dim: usize, lane: usize) -> Vec<u8> {
+        let mut row = id.to_le_bytes().to_vec();
+        for i in 0..dim {
+            let v = if i == lane { 1.0f32 } else { 0.0f32 };
+            row.extend_from_slice(&v.to_le_bytes());
+        }
+        row
+    }
+
+    fn append_raw(path: &Path, bytes: &[u8]) {
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(path)
+            .expect("append raw");
+        file.write_all(bytes).expect("write raw");
+        file.flush().expect("flush raw");
+    }
+
+    fn unit(dim: usize, lane: usize) -> Vec<f32> {
+        (0..dim)
+            .map(|i| if i == lane { 1.0 } else { 0.0 })
+            .collect()
+    }
+
+    /// The whole point of the feature: a query mirror that outlived an ingest
+    /// sees the new rows without a process restart, and its epoch moves so the
+    /// engine query cache stops serving the pre-ingest answer.
+    #[test]
+    fn refresh_tail_picks_up_rows_the_owner_appended() {
+        let dir = tmp_dir("refresh-append");
+        let path = dir.join("vectors.bin");
+        let owner = FlatStore::open(&path, 4).expect("owner");
+        owner.upsert(1, &unit(4, 0)).expect("row 1");
+        let mirror = FlatStore::open_read_only(&path, 4).expect("mirror");
+        assert_eq!(mirror.len(), 1);
+        // Warms the resident snapshot so the invalidation path is the one under
+        // test, not a cold map read.
+        mirror.search(&unit(4, 0), 4).expect("warm search");
+
+        owner.upsert(2, &unit(4, 1)).expect("row 2");
+        let epoch_before = mirror.epoch();
+        assert_eq!(
+            mirror
+                .refresh_tail(Duration::ZERO, MAX_REFRESH_BYTES)
+                .expect("refresh"),
+            1
+        );
+        assert_eq!(mirror.len(), 2);
+        assert!(
+            mirror.epoch() > epoch_before,
+            "catch-up must re-validate the query cache"
+        );
+        let hits = mirror.search(&unit(4, 1), 4).expect("cold search");
+        assert_eq!(hits.first().map(|h| h.object_id), Some(2));
+    }
+
+    /// Nothing new: one header read, no epoch churn, no cache invalidation (a
+    /// refresh per query must not thrash the resident snapshot).
+    #[test]
+    fn refresh_tail_without_new_rows_is_free_and_keeps_the_epoch() {
+        let dir = tmp_dir("refresh-quiet");
+        let path = dir.join("vectors.bin");
+        let owner = FlatStore::open(&path, 4).expect("owner");
+        owner.upsert(1, &unit(4, 0)).expect("row");
+        let mirror = FlatStore::open_read_only(&path, 4).expect("mirror");
+        mirror.search(&unit(4, 0), 4).expect("warm search");
+        let epoch_before = mirror.epoch();
+        for _ in 0..3 {
+            assert_eq!(
+                mirror
+                    .refresh_tail(Duration::ZERO, MAX_REFRESH_BYTES)
+                    .expect("refresh"),
+                0
+            );
+        }
+        assert_eq!(mirror.epoch(), epoch_before);
+        assert_eq!(mirror.len(), 1);
+    }
+
+    /// Rate gate: the interval is a budget, not a suggestion. Inside it callers
+    /// answer from the map they already hold (stale by design, bounded).
+    #[test]
+    fn refresh_tail_rate_gate_answers_from_the_snapshot_it_has() {
+        let dir = tmp_dir("refresh-rate");
+        let path = dir.join("vectors.bin");
+        let owner = FlatStore::open(&path, 4).expect("owner");
+        let mirror = FlatStore::open_read_only(&path, 4).expect("mirror");
+        assert_eq!(
+            mirror
+                .refresh_tail(Duration::from_secs(3600), MAX_REFRESH_BYTES)
+                .expect("first refresh claims the slot"),
+            0
+        );
+        owner.upsert(1, &unit(4, 0)).expect("row");
+        assert_eq!(
+            mirror
+                .refresh_tail(Duration::from_secs(3600), MAX_REFRESH_BYTES)
+                .expect("inside the interval"),
+            0
+        );
+        assert_eq!(mirror.len(), 0, "must still be the gated snapshot");
+        assert_eq!(
+            mirror
+                .refresh_tail(Duration::ZERO, MAX_REFRESH_BYTES)
+                .expect("interval 0 always runs"),
+            1
+        );
+        assert_eq!(mirror.len(), 1);
+    }
+
+    /// Concurrent callers: exactly one does the work, the rest return 0 without
+    /// touching the file (single-flight CAS).
+    #[test]
+    fn refresh_tail_single_flight_lets_one_caller_through() {
+        let dir = tmp_dir("refresh-single");
+        let path = dir.join("vectors.bin");
+        let owner = FlatStore::open(&path, 4).expect("owner");
+        // The mirror opens empty, so all 64 rows are still to be discovered.
+        let mirror = std::sync::Arc::new(FlatStore::open_read_only(&path, 4).expect("mirror"));
+        assert_eq!(mirror.len(), 0);
+        for id in 1..=64u64 {
+            owner.upsert(id, &unit(4, (id as usize) % 4)).expect("row");
+        }
+        let mut threads = Vec::new();
+        for _ in 0..8 {
+            let mirror = std::sync::Arc::clone(&mirror);
+            threads.push(std::thread::spawn(move || {
+                let mut total = 0usize;
+                for _ in 0..16 {
+                    total += mirror
+                        .refresh_tail(Duration::from_millis(5), MAX_REFRESH_BYTES)
+                        .expect("refresh");
+                }
+                total
+            }));
+        }
+        let discovered: usize = threads.into_iter().map(|t| t.join().expect("join")).sum();
+        // Every row is discovered exactly once across the losers/winners, and
+        // the mirror ends up complete.
+        assert_eq!(discovered, 64);
+        assert_eq!(mirror.len(), 64);
+    }
+
+    /// Dirty read (ADR-EXEC-002): a row caught mid-append stays invisible and,
+    /// crucially, does NOT advance the scan watermark — completing the row
+    /// later must still surface it.
+    #[test]
+    fn refresh_tail_skips_a_torn_row_then_picks_it_up_when_completed() {
+        let dir = tmp_dir("refresh-torn");
+        let path = dir.join("vectors.bin");
+        {
+            let owner = FlatStore::open(&path, 4).expect("owner");
+            owner.upsert(1, &unit(4, 0)).expect("row");
+        }
+        let mirror = FlatStore::open_read_only(&path, 4).expect("mirror");
+        let partial = encoded_row(7, 4, 2);
+        let split = row_bytes(4) as usize / 2;
+        append_raw(&path, &partial[..split]);
+        assert_eq!(
+            mirror
+                .refresh_tail(Duration::ZERO, MAX_REFRESH_BYTES)
+                .expect("refresh"),
+            0
+        );
+        assert_eq!(mirror.len(), 1, "torn row stays invisible");
+        append_raw(&path, &partial[split..]);
+        assert_eq!(
+            mirror
+                .refresh_tail(Duration::ZERO, MAX_REFRESH_BYTES)
+                .expect("refresh"),
+            1,
+            "the completed row must be found from the old watermark"
+        );
+        assert_eq!(mirror.len(), 2);
+    }
+
+    /// Supersede in place: the owner re-embeds an id, the mirror must follow
+    /// the NEW row (older offset dropped) — the resident snapshot cannot keep
+    /// answering with the old vector.
+    #[test]
+    fn refresh_tail_follows_a_superseded_row_to_the_newer_offset() {
+        let dir = tmp_dir("refresh-supersede");
+        let path = dir.join("vectors.bin");
+        let owner = FlatStore::open(&path, 4).expect("owner");
+        owner.upsert(5, &unit(4, 0)).expect("old row");
+        let mirror = FlatStore::open_read_only(&path, 4).expect("mirror");
+        assert_eq!(
+            mirror.search(&unit(4, 1), 1).expect("before")[0].object_id,
+            5
+        );
+        owner.upsert(5, &unit(4, 1)).expect("new row");
+        assert_eq!(
+            mirror
+                .refresh_tail(Duration::ZERO, MAX_REFRESH_BYTES)
+                .expect("refresh"),
+            0,
+            "same id: no new ids, but the live offset moved"
+        );
+        let hits = mirror.search(&unit(4, 1), 1).expect("after");
+        assert!(
+            approx(hits[0].similarity, 1.0),
+            "must rank the NEW row, got {hits:?}"
+        );
+    }
+
+    /// vacuum MOVES every row offset, so the incremental tail is meaningless:
+    /// the header generation is the signal that forces a whole-map rebuild,
+    /// which is also how a tombstoned id disappears from a mirror.
+    #[test]
+    fn refresh_tail_rebuilds_after_the_owner_vacuums() {
+        let dir = tmp_dir("refresh-vacuum");
+        let path = dir.join("vectors.bin");
+        let owner = FlatStore::open(&path, 4).expect("owner");
+        for id in 1..=3u64 {
+            owner.upsert(id, &unit(4, (id as usize) % 4)).expect("row");
+        }
+        let mirror = FlatStore::open_read_only(&path, 4).expect("mirror");
+        assert_eq!(mirror.len(), 3);
+        let (gen_before, _) = FlatStore::read_header(&path, 4).expect("header");
+        assert_eq!(owner.vacuum().expect("vacuum"), 0);
+        let (gen_after, _) = FlatStore::read_header(&path, 4).expect("header");
+        assert!(gen_after > gen_before, "rewrite must bump the generation");
+
+        owner.remove(2).expect("tombstone");
+        owner.vacuum().expect("vacuum 2");
+        assert_eq!(
+            mirror
+                .refresh_tail(Duration::ZERO, MAX_REFRESH_BYTES)
+                .expect("refresh"),
+            0
+        );
+        assert_eq!(mirror.len(), 2, "the tombstoned id is gone after rebuild");
+        let ids: Vec<u64> = mirror
+            .search(&unit(4, 2), 4)
+            .expect("search")
+            .into_iter()
+            .map(|h| h.object_id)
+            .collect();
+        assert!(!ids.contains(&2), "tombstoned id must not survive: {ids:?}");
+    }
+
+    /// The other rewrite lever: truncate_all (rescan_all) empties the file.
+    #[test]
+    fn refresh_tail_rebuilds_after_the_owner_truncates() {
+        let dir = tmp_dir("refresh-truncate");
+        let path = dir.join("vectors.bin");
+        let owner = FlatStore::open(&path, 4).expect("owner");
+        owner.upsert(1, &unit(4, 0)).expect("row");
+        owner.upsert(2, &unit(4, 1)).expect("row");
+        let mirror = FlatStore::open_read_only(&path, 4).expect("mirror");
+        assert_eq!(mirror.len(), 2);
+        assert_eq!(owner.truncate_all().expect("truncate"), 2);
+        assert_eq!(
+            mirror
+                .refresh_tail(Duration::ZERO, MAX_REFRESH_BYTES)
+                .expect("refresh"),
+            0
+        );
+        assert_eq!(mirror.len(), 0);
+        assert!(mirror.search(&unit(4, 0), 4).expect("search").is_empty());
+    }
+
+    /// The writable handle is authority: re-reading its own file could only
+    /// lose rows it appended in RAM, so catch-up is a documented no-op.
+    #[test]
+    fn refresh_tail_on_a_writable_handle_is_a_noop() {
+        let dir = tmp_dir("refresh-owner");
+        let path = dir.join("vectors.bin");
+        let writer = FlatStore::open(&path, 4).expect("writer");
+        let other_writer = FlatStore::open(&path, 4).expect("second writer");
+        writer.upsert(1, &unit(4, 0)).expect("row");
+        assert_eq!(
+            other_writer
+                .refresh_tail(Duration::ZERO, MAX_REFRESH_BYTES)
+                .expect("no-op"),
+            0
+        );
+        assert_eq!(other_writer.len(), 0);
+    }
+
+    /// Byte cap: a big ingest converges over several queries instead of
+    /// blocking one. Boundary trio around one row (0, 1 row, 3 rows).
+    #[test]
+    fn refresh_tail_byte_cap_spreads_catch_up_over_calls() {
+        let dir = tmp_dir("refresh-cap");
+        let path = dir.join("vectors.bin");
+        let owner = FlatStore::open(&path, 1).expect("owner");
+        let tight = FlatStore::open_read_only(&path, 1).expect("mirror");
+        let roomy = FlatStore::open_read_only(&path, 1).expect("mirror 2");
+        for id in 1..=10u64 {
+            owner.upsert(id, &unit(1, 0)).expect("row");
+        }
+        // max_bytes 0 clamps up to one row per call.
+        let mut steps = 0;
+        while tight.len() < 10 {
+            steps += 1;
+            assert!(steps <= 11, "must converge, stuck at {}", tight.len());
+            tight.refresh_tail(Duration::ZERO, 0).expect("refresh");
+        }
+        assert_eq!(steps, 10);
+        // 24 bytes = 2 rows per call.
+        let mut steps = 0;
+        while roomy.len() < 10 {
+            steps += 1;
+            assert!(steps <= 6, "must converge, stuck at {}", roomy.len());
+            roomy
+                .refresh_tail(Duration::ZERO, 2 * row_bytes(1))
+                .expect("refresh");
+        }
+        assert_eq!(steps, 5);
+        assert_eq!(roomy.len(), 10);
+    }
+
+    /// Owner vanished (volume ejected / file deleted): surface the error, keep
+    /// the rows already mapped (the query path decides what to do).
+    #[test]
+    fn refresh_tail_reports_not_found_when_the_file_is_gone() {
+        let dir = tmp_dir("refresh-gone");
+        let path = dir.join("vectors.bin");
+        {
+            let owner = FlatStore::open(&path, 4).expect("owner");
+            owner.upsert(1, &unit(4, 0)).expect("row");
+        }
+        let mirror = FlatStore::open_read_only(&path, 4).expect("mirror");
+        std::fs::remove_file(&path).expect("remove");
+        assert!(matches!(
+            mirror.refresh_tail(Duration::ZERO, MAX_REFRESH_BYTES),
+            Err(VectorError::NotFound(_))
+        ));
+        assert_eq!(mirror.len(), 1, "stale-but-usable beats empty");
+    }
+
+    #[test]
+    fn refresh_tail_rejects_a_replaced_file_with_another_dim() {
+        let dir = tmp_dir("refresh-dim");
+        let path = dir.join("vectors.bin");
+        {
+            let owner = FlatStore::open(&path, 4).expect("owner");
+            owner.upsert(1, &unit(4, 0)).expect("row");
+        }
+        let mirror = FlatStore::open_read_only(&path, 4).expect("mirror");
+        std::fs::remove_file(&path).expect("remove");
+        {
+            let swapped = FlatStore::open(&path, 8).expect("other dim");
+            swapped.upsert(1, &unit(8, 0)).expect("row");
+        }
+        assert!(matches!(
+            mirror.refresh_tail(Duration::ZERO, MAX_REFRESH_BYTES),
+            Err(VectorError::Corrupt(_))
+        ));
+    }
+
+    /// Header validation matrix for the shared read_header (one validator now
+    /// backs open(), open_read_only() and every refresh).
+    #[test]
+    fn read_header_matrix_short_magic_and_dim() {
+        let dir = tmp_dir("header-matrix");
+        let short = dir.join("short.bin");
+        std::fs::write(&short, b"PSV").expect("write");
+        assert!(matches!(
+            FlatStore::read_header(&short, 4),
+            Err(VectorError::Corrupt(_))
+        ));
+
+        let truncated = dir.join("truncated.bin");
+        let mut bytes = MAGIC.to_vec();
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 3]);
+        std::fs::write(&truncated, &bytes).expect("write");
+        assert!(matches!(
+            FlatStore::read_header(&truncated, 4),
+            Err(VectorError::Corrupt(_))
+        ));
+
+        let wrong_dim = dir.join("wrong-dim.bin");
+        assert!(matches!(
+            FlatStore::open_read_only(
+                &{
+                    let owner = FlatStore::open(&wrong_dim, 4).expect("owner");
+                    owner.upsert(1, &unit(4, 0)).expect("row");
+                    drop(owner);
+                    wrong_dim
+                },
+                8
+            ),
+            Err(VectorError::Corrupt(_))
+        ));
+
+        let ok = dir.join("ok.bin");
+        let owner = FlatStore::open(&ok, 4).expect("owner");
+        owner.upsert(1, &unit(4, 0)).expect("row");
+        let (generation, len) = FlatStore::read_header(&ok, 4).expect("header");
+        assert_eq!(generation, 0, "fresh file carries generation 0");
+        assert_eq!(len, HEADER_LEN + row_bytes(4));
+    }
+
+    /// Legacy files (reserved u32 = 0) stay readable, and generation 0 is a
+    /// legal baseline for the first refresh — persistence-format back-compat.
+    #[test]
+    fn legacy_zero_generation_header_still_opens_and_refreshes() {
+        let dir = tmp_dir("legacy-header");
+        let path = dir.join("vectors.bin");
+        {
+            let owner = FlatStore::open(&path, 4).expect("owner");
+            owner.upsert(1, &unit(4, 0)).expect("row");
+        }
+        // Force the legacy bytes even if the writer starts stamping by default.
+        let mut bytes = std::fs::read(&path).expect("read");
+        bytes[GEN_OFFSET..GEN_OFFSET + 4].copy_from_slice(&0u32.to_le_bytes());
+        std::fs::write(&path, &bytes).expect("rewrite");
+        let mirror = FlatStore::open_read_only(&path, 4).expect("mirror");
+        assert_eq!(mirror.len(), 1);
+        append_raw(&path, &encoded_row(2, 4, 1));
+        assert_eq!(
+            mirror
+                .refresh_tail(Duration::ZERO, MAX_REFRESH_BYTES)
+                .expect("refresh"),
+            1
+        );
+    }
+
+    /// Boundary + saturation for the u32 generation field.
+    #[test]
+    fn generation_bumps_then_saturates_at_u32_max() {
+        let dir = tmp_dir("generation");
+        let path = dir.join("vectors.bin");
+        let store = FlatStore::open(&path, 4).expect("owner");
+        store.upsert(1, &unit(4, 0)).expect("row");
+        store.vacuum().expect("vacuum");
+        assert_eq!(FlatStore::read_header(&path, 4).expect("header").0, 1);
+        store.vacuum().expect("vacuum 2");
+        assert_eq!(FlatStore::read_header(&path, 4).expect("header").0, 2);
+        store.generation.store(u64::MAX, Ordering::Relaxed);
+        store.vacuum().expect("vacuum at the ceiling");
+        assert_eq!(
+            FlatStore::read_header(&path, 4).expect("header").0,
+            u64::from(u32::MAX),
+            "saturate, never wrap back to a generation a mirror already saw"
+        );
+    }
+
+    /// Defensive window guards: empty window and sub-row window consume
+    /// nothing and report the original offset.
+    #[test]
+    fn scan_map_range_ignores_windows_shorter_than_a_row() {
+        let dir = tmp_dir("range-window");
+        let path = dir.join("vectors.bin");
+        {
+            let owner = FlatStore::open(&path, 4).expect("owner");
+            owner.upsert(9, &unit(4, 0)).expect("row");
+        }
+        let mut map = HashMap::new();
+        assert_eq!(
+            FlatStore::scan_map_range(&path, 4, HEADER_LEN, HEADER_LEN, &mut map).expect("empty"),
+            HEADER_LEN
+        );
+        assert_eq!(
+            FlatStore::scan_map_range(&path, 4, HEADER_LEN, HEADER_LEN + 1, &mut map)
+                .expect("sub-row"),
+            HEADER_LEN
+        );
+        assert!(map.is_empty());
+    }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+
+        /// Convergence: whatever the batch sizes and whatever the per-call byte
+        /// cap, the mirror always reaches the owner's row set (and never
+        /// invents ids). Guards the watermark arithmetic against the torn-tail,
+        /// cap-clamp and supersede interactions at once.
+        #[test]
+        fn refresh_tail_always_converges_on_the_owners_rows(
+            batches in proptest::collection::vec(1usize..8, 1..12),
+            cap_rows in 1usize..5usize,
+        ) {
+            let dir = tmp_dir("refresh-property");
+            let path = dir.join("vectors.bin");
+            let owner = FlatStore::open(&path, 1).expect("owner");
+            let mirror = FlatStore::open_read_only(&path, 1).expect("mirror");
+            let mut expected = 0usize;
+            for batch in &batches {
+                for _ in 0..*batch {
+                    expected += 1;
+                    owner.upsert(expected as u64, &unit(1, 0)).expect("row");
+                }
+                let cap = cap_rows as u64 * row_bytes(1);
+                // Bounded catch-up loop: `batches.len()` caps the backlog.
+                let budget = expected + 2;
+                for _ in 0..budget {
+                    let added = mirror
+                        .refresh_tail(Duration::ZERO, cap)
+                        .expect("refresh");
+                    let _ = added;
+                    if mirror.len() == expected {
+                        break;
+                    }
+                }
+                prop_assert_eq!(mirror.len(), expected);
+            }
+            // Top-K is honoured and every returned id exists in the owner.
+            let hits = mirror.search(&unit(1, 0), 4096).expect("search");
+            prop_assert_eq!(hits.len(), expected.min(MAX_TOP_K));
+            for hit in &hits {
+                prop_assert!(hit.object_id >= 1 && hit.object_id as usize <= expected);
+            }
+        }
     }
 }

@@ -1,9 +1,11 @@
 #pragma once
 #include "ipc/SearchClient.h"
 #include "insights/FileMeta.h"
+#include "insights/PreviewDecode.h"
 #include "platform/ShellIcons.h"
 #include "MainWindow.g.h"
 #include <functional>
+#include <winrt/Microsoft.UI.Xaml.Media.Imaging.h>
 
 namespace winrt::OmniRepere::implementation
 {
@@ -69,14 +71,25 @@ namespace winrt::OmniRepere::implementation
         // Tab / Shift+Tab: move the type tab by one.  Answers false when the tabs are not on screen,
         // in which case the key keeps its native focus meaning.
         bool StepTypeFilter(bool forward);
-        void UpdateTypeFilterCounts(std::vector<omni::ipc::SearchResult> const& hits);
+        void NoteTypeFilterCounts(std::vector<omni::ipc::SearchResult> const& hits,
+            std::wstring const& query);
+        void RefreshTypeFilterLabels(std::wstring const& query);
+        // Whether the tab underlined already has its whole answer on screen, in which case the daemon
+        // must not be asked at all -- see the guard in ApplyTypeFilter for what counts as whole.
+        bool TypeFilterAnswerIsLocal(std::wstring const& query);
+        // Paints the selected tab out of the batch already held, ahead of any answer for it.  Answers
+        // whether anything was painted, which is how ApplyTypeFilter avoids a blank frame.
+        bool PaintTypeFilterProjection(std::wstring const& query, std::uint64_t traceId);
         void DispatchSearch(std::wstring const& query);
         void DispatchSearch(std::wstring const& query, omni::ipc::SearchOptions const& options,
             bool newGeneration);
         void RequestSemanticRefine();
         void SearchWorker();
+        // refineFollows says that this batch finished with nothing and a semantic refine for the same
+        // generation is already on its way, which makes the empty answer pending rather than confirmed.
         void RenderResults(std::uint64_t generation, std::wstring const& error,
-            std::vector<omni::ipc::SearchResult> hits, bool final, std::uint64_t traceId);
+            std::vector<omni::ipc::SearchResult> hits, bool final, std::uint64_t traceId,
+            bool refineFollows = false);
         void AttachPaintProbe(std::uint64_t traceId);
         void DetachPaintProbe();
         // Guide 11: the arrows move the Active Result and leave accessible focus where it was.  Claimed
@@ -112,7 +125,48 @@ namespace winrt::OmniRepere::implementation
         void PreparePreview(std::uint64_t generation, bool fromHover);
         void ApplyPreview(std::uint64_t generation);
         void RequestPreviewImage(std::uint64_t generation, std::wstring const& path);
-        void PreviewWorker();
+        // The rows around the Active Result are the pictures the person reaches for next, so the
+        // daemon is asked for them while the current row is still being answered.  The window is a
+        // hard bound, and a row the cache already holds is never asked for twice.
+        void RequestPreviewNeighborhood(std::uint64_t generation, int slotIndex,
+            bool includeActive = false);
+        // Queues the preview pictures for the named slots, in the order the caller offers them, on
+        // the speculative lane.  Rows the cache holds and rows already queued are skipped, and the
+        // queue itself is the bound, so the caller may name more slots than fit in it.
+        void RequestPreviewSlots(std::uint64_t generation, std::vector<int> const& slots);
+        // Warms the pictures for every row the viewport can show, nearest the Active Result first.
+        // Called where the answer has settled and where a scroll has stopped, never mid-motion.
+        void WarmPreviewViewport();
+        void PreviewWorker(bool speculative);
+        // Paints a decoded surface onto bitmap storage the visual tree can adopt, on the UI thread,
+        // from a byte block the worker already produced.  Returns null when the surface is unusable,
+        // which the caller treats as "no picture" rather than as a failure.
+        Microsoft::UI::Xaml::Media::ImageSource PaintPreviewSurface(
+            omni::insights::PreviewSurface const& surface);
+        // Adopts a surface the worker decoded: cache it, key it, and -- unless it arrived for a row
+        // nobody is looking at -- show it and let the column size itself against it.  Runs on the UI
+        // thread with the generation and the path the request was made for, so a late answer for a
+        // row the person has already left cannot repaint the box.
+        void PresentPreview(std::uint64_t generation, std::wstring const& path,
+            omni::ipc::SearchResult const& hit, std::wstring const& source,
+            omni::insights::PreviewSurface const& surface, bool neighbor);
+        // Guide 73: closing the inspector used to release the decoded bitmap, so reopening it on the
+        // row the person is still looking at paid for the file again -- daemon round trip, WIC decode,
+        // and a card that grew a second time.  These four are the only readers and writers of the
+        // bounded cache in Implementation, and all of them run on the UI thread.
+        // Replays the cached surface for the armed preview, answering whether it did; called before
+        // the settle pause is armed, because a reopened preview should already be there.
+        bool ReuseCachedPreview(std::uint64_t generation);
+        // The invalidation stamp for a hit, or 0 when nothing on hand proves the identity.
+        std::uint64_t PreviewStampFor(omni::ipc::SearchResult const& hit);
+        // The cached surface for this hit and decode width, or nullptr when there is none.
+        Microsoft::UI::Xaml::Media::ImageSource CachedPreviewBitmap(
+            omni::ipc::SearchResult const& hit, std::wstring const& source);
+        // Records the surface the inspector just adopted, charging its real decoded size against the
+        // declared budget.  The bytes are a parameter rather than a field because the caller knows
+        // them at the moment it paints, and an entry charged from a guess is a ledger that lies.
+        void RememberPreview(omni::ipc::SearchResult const& hit, std::wstring const& source,
+            Microsoft::UI::Xaml::Media::ImageSource const& bitmap, std::size_t bytes);
 
         Microsoft::UI::Dispatching::DispatcherQueueTimer CreateTimer(int intervalMs, bool repeating,
             std::function<void()> action);
@@ -139,6 +193,10 @@ namespace winrt::OmniRepere::implementation
         void ShowDelayedBusy();
         void SetNoMatchVisible(bool visible);
         void ResetRendered();
+        void WarmResultRows();
+        // Hands back the geometry and the placeholder rows a warm-up slice borrowed.
+        void ReleaseWarmRowsGeometry();
+        void FinishWarmRows();
         // Clears the frozen visible order for a new generation; callers hold the mutex.
         void ResetVisibleOrderLocked();
         void UpdateResultGeometry(bool animate);
@@ -146,9 +204,12 @@ namespace winrt::OmniRepere::implementation
         // insights::DecideLauncherHeight: grow now, hold, or fold after the settle pause.
         void ApplyLauncherHeight(int naturalHeightDp, bool animate);
         // The fold parked by LauncherHeightAction::Defer, once the pause has passed.
+        void RecordUiBeat();
         void RefitLauncherHeight();
+        void FlushParkedLauncherHeight();
         void ApplyDensity();
         void ApplyWindowHeight(int heightDp);
+        void CommitLauncherBounds(int heightDp, bool animate);
         // The preview switch is the only owner of the surface width (guide 3.2): it resolves the
         // requested width against the work area, sizes the right column from the width that
         // survives, and hides the column when the switch is off.  It never touches the height.
@@ -202,17 +263,19 @@ namespace winrt::OmniRepere::implementation
         void CollapseLauncherSurfacePanels();
         // Presentation-only 修改时间/大小.  RequestFileMeta queues at most
         // MaxMetaRequestsQueued paths for the bounded stat worker, FileMetaWorker drains them off
-        // the UI thread, and ApplyFileMeta fills only cells that are still empty.
+        // the UI thread, and ApplyFileMetas fills only cells that are still empty -- once, for
+        // every stat that arrived while the dispatcher was busy.
         void RequestFileMeta(std::wstring const& path);
         void FileMetaWorker();
-        void ApplyFileMeta(std::wstring const& path, omni::insights::FileMeta const& meta);
+        void ApplyFileMetas();
         // Doc 57.3 leading file-type icon.  RequestShellIcon queues at most
         // MaxShellIconRequestsQueued extension keys -- never paths, because an icon is a property of
         // the family rather than of the file -- ShellIconWorker resolves them off the UI thread, and
-        // ApplyShellIcon paints one surface per family and hands it to every row of that family.
+        // ApplyShellIcons paints one surface per family and hands it to every row of that family
+        // -- one sweep for every family that resolved while the dispatcher was busy.
         void RequestShellIcon(std::wstring const& key);
         void ShellIconWorker();
-        void ApplyShellIcon(std::wstring const& key, omni::platform::ShellIconFrame const& frame);
+        void ApplyShellIcons();
         void WireItemContainer(Microsoft::UI::Xaml::Controls::ListViewItem const& container,
             winrt::OmniRepere::ResultItem const& item);
         // Name the realized rows from the containers that show them, once the list has been laid

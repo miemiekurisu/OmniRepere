@@ -292,10 +292,17 @@ fn last_error() -> windows_sys::Win32::Foundation::WIN32_ERROR {
 }
 
 /// Maps one find-data record into a [`PortableEntry`], skipping `.`/`..`
-/// (which are always the first two records of a Find* enumeration).
+/// (which are always the first two records of a Find* enumeration) and
+/// online-only cloud placeholders: their bytes are not resident here, and the
+/// content lanes would make the cloud provider download them. Placeholder
+/// *directories* still become entries — a cloud folder's directory record is
+/// local, and pruning it would hide a whole subtree instead of one file.
 fn entry_from_data(parent: &Path, data: &WIN32_FIND_DATAW) -> Option<PortableEntry> {
     let name = wide_name(&data.cFileName)?;
     let attrs = data.dwFileAttributes;
+    if attrs & FILE_ATTRIBUTE_DIRECTORY == 0 && crate::is_online_only_attributes(attrs) {
+        return None;
+    }
     // Child path built in the verbatim namespace, then stripped: the
     // OS-call form is long-path safe, the stored form stays user-facing.
     let path = strip_verbatim(&parent.join(name.as_os_str()));
@@ -308,7 +315,6 @@ fn entry_from_data(parent: &Path, data: &WIN32_FIND_DATAW) -> Option<PortableEnt
         modified: filetime_to_system(data.ftLastWriteTime),
     })
 }
-
 /// NUL-terminated UTF-16 component name; `.`/`..` are the traversal
 /// records the enumeration always yields and are never real children.
 fn wide_name(units: &[u16]) -> Option<OsString> {
@@ -430,6 +436,30 @@ mod tests {
         assert!(reparse.is_symlink);
     }
 
+    #[test]
+    fn entry_from_data_skips_online_only_cloud_placeholder() {
+        let parent = Path::new("C:\\Users\\me\\Cloud\\Pictures");
+        for attrs in [
+            crate::FILE_ATTRIBUTE_OFFLINE,
+            crate::FILE_ATTRIBUTE_RECALL_ON_OPEN,
+            crate::FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+            crate::FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_HIDDEN,
+        ] {
+            assert!(
+                entry_from_data(parent, &find_data("cloud.jpg", attrs, 0, 0)).is_none(),
+                "online-only attribute {attrs:#x} must keep the file unindexed"
+            );
+        }
+        // A placeholder directory keeps its local record: pruning it would
+        // hide an entire subtree instead of one non-resident file.
+        let dir = find_data(
+            "clouddir",
+            FILE_ATTRIBUTE_DIRECTORY | crate::FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+            0,
+            0,
+        );
+        assert!(entry_from_data(parent, &dir).is_some());
+    }
     #[test]
     fn entry_from_data_skips_dot_and_dotdot() {
         let parent = Path::new("C:\\");

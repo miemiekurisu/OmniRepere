@@ -193,9 +193,13 @@ pub struct LexicalRequest {
     pub top_k: usize,
     /// Field boost map; unlisted fields default to boost 1.0.
     pub boosts: HashMap<LexicalField, f64>,
-    /// Boolean filter expression for Advanced Builder. `filters` remains flat
-    /// AND-compatible path; when both are present they are ANDed.
+    /// Boolean filter expression for Advanced Builder. `filters` remains the flat
+    /// path; when both are present they are ANDed.
     pub filter_expr: Option<FilterExpr>,
+    /// Flat filter list. Algebra (identical in every backend, contract-tested):
+    /// exact predicates that share a field OR -- that is a type filter, "jpg OR
+    /// png OR webp" -- while predicates on different fields AND, and each
+    /// directory-prefix predicate (negated ones included) has to hold on its own.
     pub filters: Vec<FieldFilter>,
     /// A.5.3 (doc 附录 A.5.3): for all-ASCII multi-token queries, turn each
     /// field clause into AND-of-terms (every token must match) plus a

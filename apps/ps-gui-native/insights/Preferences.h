@@ -97,12 +97,16 @@ namespace omni::insights
     // Unlike the duplicate-expansion delay its "off" value is a first-class choice rather than a
     // legacy fallback: guide 12 forbids hover from starting a full media decode, so a tunable delay
     // -- or none at all -- is the guard, while the keyboard path keeps its own fixed enrich delay.
-    inline constexpr std::uint32_t DefaultPreviewHoverDelayMs = 300;
+    inline constexpr std::uint32_t DefaultPreviewHoverDelayMs = 150;
     inline constexpr std::uint32_t MinimumPreviewHoverDelayMs = 100;
     inline constexpr std::uint32_t MaximumPreviewHoverDelayMs = 5000;
-    // The picker offers 关闭 plus three bounded delays, so index 0 means "off" and the rest are the
-    // table below.  A stored value outside the table still works; only the picker is limited.
-    inline constexpr std::array<std::uint32_t, 3> PreviewHoverDelayOptions{ 300, 500, 1000 };
+    // The picker offers 关闭 plus four bounded delays, so index 0 means "off" and the rest are the
+    // table below.  A stored value outside the table still works; only the picker is limited.  The
+    // shortest rung exists because a cached 256 px thumbnail costs one pipe round trip and one
+    // decode, which is less time than a person spends deciding to hover: a longer wait only makes
+    // the right column look broken, and guide 12 forbids hover from starting a full media decode
+    // -- which the cache, not the delay, is what actually guarantees.
+    inline constexpr std::array<std::uint32_t, 4> PreviewHoverDelayOptions{ 150, 300, 500, 1000 };
 
     inline std::uint32_t PreviewHoverDelayOptionValue(std::uint32_t index)
     {

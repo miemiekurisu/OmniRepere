@@ -328,4 +328,10 @@ namespace omni::ipc
         std::vector<ModelLane> QueryModelStatus(std::wstring& error);
 
     };
+
+    /// True when `message` is one of the texts the named-pipe transport produces
+    /// (endpoint gone, peer hung up, read/write failed or timed out) rather than a
+    /// daemon-side error or a decode refusal.  The launcher renders the first group
+    /// as "reconnecting", the second as a real failure.
+    bool IsDaemonTransportFailure(std::wstring const& message);
 }

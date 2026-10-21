@@ -17,6 +17,17 @@ pub const MAX_FIELD_BOOST: f64 = 100.0;
 pub const MIN_FOLD_FETCH_MULTIPLIER: usize = 1;
 pub const MAX_FOLD_FETCH_MULTIPLIER: usize = 8;
 
+/// Process scheduling classes `[index].priority` accepts, in ascending
+/// urgency. This is the same list `ps_exec::priority` acts on, and that
+/// crate carries a test asserting the two lists stay identical: a token
+/// must never load here and mean something else at the OS boundary.
+pub const PROCESS_PRIORITY_TOKENS: [&str; 4] =
+    ["background", "below_normal", "normal", "above_normal"];
+/// Ingest-plane default. Indexing has no interactive deadline, and at the
+/// OS default its backlog starves the launcher UI thread (measured: 47 ms
+/// median posted-work wait on a host that was 75 % idle).
+pub const DEFAULT_INDEX_PRIORITY: &str = "below_normal";
+
 /// Index-plane bounds (single source of truth; daemon/CLI map onto these).
 pub const MIN_QUEUE_CAP: usize = 64;
 pub const MAX_QUEUE_CAP: usize = 1_048_576;
@@ -119,6 +130,11 @@ pub struct IndexConfig {
     /// default: the store records photo concept hits; the query-side
     /// boost lever is separately off until calibration.
     pub concepts: bool,
+    /// Scheduling class for the ingest process; see
+    /// [`PROCESS_PRIORITY_TOKENS`]. `parse_index` rejects every other
+    /// spelling, so the value is always one of that static table and can
+    /// be borrowed rather than owned (keeps `IndexConfig` `Copy`).
+    pub priority: &'static str,
 }
 
 /// Query ranking policy (authority doc appendix B.2). The defaults are the
@@ -178,6 +194,7 @@ impl Default for IndexConfig {
             video_frames: true,
             video_asr_seconds: 600,
             concepts: true,
+            priority: DEFAULT_INDEX_PRIORITY,
         }
     }
 }
@@ -256,6 +273,8 @@ struct FileIndex {
     video_asr_seconds: Option<u64>,
     /// 70A §5.1 concept store ledger writes on/off.
     concepts: Option<bool>,
+    /// Ingest process scheduling class (one of PROCESS_PRIORITY_TOKENS).
+    priority: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -374,7 +393,9 @@ impl Config {
     /// Parse + clamp the [index] section. Values outside bounds are clamped
     /// (never rejected): a hot-swap of daily-use configs should degrade to
     /// bounded behavior, not refuse to boot; unknown extremes are config
-    /// mistakes, not user data errors.
+    /// mistakes, not user data errors. The two enum-valued keys (`watch`,
+    /// `priority`) are the exception: clamping a misspelled class to a
+    /// neighbouring one would silently change which process yields.
     fn parse_index(file: FileIndex) -> Result<IndexConfig, ConfigError> {
         let mut cfg = IndexConfig::default();
         if let Some(watch) = &file.watch {
@@ -389,6 +410,17 @@ impl Config {
                     )));
                 }
             };
+        }
+        if let Some(priority) = &file.priority {
+            cfg.priority = PROCESS_PRIORITY_TOKENS
+                .into_iter()
+                .find(|token| *token == priority.as_str())
+                .ok_or_else(|| {
+                    ConfigError::Validation(format!(
+                        "index.priority must be one of {}, got '{priority}'",
+                        PROCESS_PRIORITY_TOKENS.join("|"),
+                    ))
+                })?;
         }
         let interval = file
             .poll_interval_secs
@@ -689,6 +721,31 @@ mod tests {
         assert_eq!(cfg.debounce_quiet_ms, 1_000);
         assert_eq!(cfg.debounce_max_ms, 5_000);
         assert_eq!(cfg.reconcile_cadence_secs, 7_200);
+    }
+
+    #[test]
+    fn index_priority_accepts_the_whole_vocabulary() {
+        for token in PROCESS_PRIORITY_TOKENS {
+            let raw = format!("[index]\npriority = \"{token}\"\n");
+            assert_eq!(Config::parse(&raw).unwrap().index.priority, token);
+        }
+    }
+
+    #[test]
+    fn index_priority_defaults_below_normal() {
+        assert_eq!(IndexConfig::default().priority, DEFAULT_INDEX_PRIORITY);
+        assert_eq!(DEFAULT_INDEX_PRIORITY, "below_normal");
+    }
+
+    #[test]
+    fn index_priority_rejects_a_class_outside_the_vocabulary() {
+        for token in ["", "high", "below-normal", "Background", "realtime"] {
+            let raw = format!("[index]\npriority = \"{token}\"\n");
+            assert!(
+                matches!(Config::parse(&raw), Err(ConfigError::Validation(_))),
+                "{token:?} must be rejected"
+            );
+        }
     }
 
     #[test]

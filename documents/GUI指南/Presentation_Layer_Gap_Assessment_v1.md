@@ -500,3 +500,90 @@ windowHeight  = searchPill + gap + bodyHeightDp  ->  ClampHeightToWorkAreaDp
 - `pres_uat.ps1`：41/41 PASS；`pres_dup.ps1`：FAILS 0。
 - 逐行审计：`_tmp/audit/gui-render/20261019-041235-render-pacing.md`。
 - 遗留：连打时 provision 帧最多被 park 一个窗口，会推迟「首屏可用结果」指标最多 34 ms（有意取舍）。
+
+
+## 21. 悬停预览的视口级预取（r36–r38 · 2026-10-21）
+
+### 21.1 归因：`ui.beat` 是上报下限，不是 UI 停顿
+
+- `MainWindow.cpp` 的 `RecordUiBeat` 记的是**相邻两次心跳的间隔**，不是回调耗时；上报阈值 `UiBeatReportMs = 32` 使 p50 恒等于 ~36 ms，看起来像「UI 线程每帧卡 36 ms」，实际只是 floor。
+- 按 detail 位拆分（bit0 前台、bit1 可见）：`detail=0`（后台不可见）n=14 max 90 ms；`detail=3`（前台可见）n=43 p50 36 ms、p95 94 ms、max 432 ms。
+- 同类误读还有 `ui.pump / ui.timer / ui.run / win.msg`：它们是 `ScopedSlowPhase`，只在超过 `SlowCallbackUs = 2000` 时才落盘，统计的是「慢回调」而非全量；`list.layout` 的 38–65 ms 来自诊断专用的 `UpdateLayout()`，被 `LatencyLog::Enabled()` 门控，不在产品路径。
+- 结论：预览慢不在 UI 线程，后续排查不必再进这一层。
+
+### 21.2 链路本身已是 Listary 级，缺的只是覆盖面
+
+| 环节 | 现状 | 证据 |
+|---|---|---|
+| GUI 内存缓存 | 以 path + 写戳为键的有界 LRU，字节上限按位图表面计算，命中即时重放 | `MainWindow.cpp` `CachedPreviewBitmap` / `RememberPreview` / `PreviewSurfaceBytes` / `ReuseCachedPreview` |
+| 磁盘缓存 | 256 px、JPEG q75，worker 线程外生成 | `crates/ps-engine/src/preview.rs`；`_tmp/gui-smoke/data/previews` 实测 4095 条 |
+| 请求车道 | active 行走前台道，邻域行走 speculative 道，队列有硬上限 | `RequestPreviewSlots` 的 `MaxPreviewNeighborhood` 上限 |
+| 守护侧 | 查询到首帧 7.5 ms，`toFirstFrameMs` 不是瓶颈 | `documents/audit/reports/OmniRepere_E2E_Search_Perf_Audit_2026-10-20.md` |
+
+真因是**覆盖面**：预取窗口只有 active 行 ±5，视口里其余行第一次被指到时要付一次完整的 daemon 往返，冷路径实测 max 302.7 ms。
+
+### 21.3 实现口径（外观零改动）
+
+- `MaxPreviewNeighborhood` 11 → 24，新增 `MaxPreviewViewportRows = 24`；邻域偏移上限仍为 5。
+- `RequestPreviewNeighborhood` 重构为委托，实际入队逻辑集中到新的 `RequestPreviewSlots`（跳过已缓存与已入队、锁内校验 `previewActive` 与 generation、队列上限不变）——原行为逐字等价。
+- 新增 `WarmPreviewViewport()`：锁内取 `previewGeneration`；按距 active 行由近及远排序；**active 行故意排除**，避免与前台道重复解码；视口行数由 `FindListScrollViewer` 的 `ExtentHeight / items` 反推行高（`ListView::ContainerFromIndex` 在本工程恒返回 null，不能用于取容器）。
+- 触发点三处，全部是「答案稳定」或「列表现形」时刻：`RenderResults` 的 `if (!final) return;` 之后（连打过程中不产生 churn）、`SetListScrolling(false)` 的 150 ms 滚动停止定时器、`SetPreviewEnabled(true)`。
+- 新诊断相位 `preview.warmvp`，`detail` = 本次入队数。
+- 缓存五要素（用途 / 键 / 上限 / 淘汰 / 失效）按 AGENTS §37 写在函数注释内：队列上限 24、按 generation 失效、命中不重复入队。
+
+### 21.4 实测（词 = 骆驼，14 步，后台窗口）
+
+| 指标 | 改前 | 改后 |
+|---|---|---|
+| `preview.ipc` n / p50 / p95 / max | 22 / 798 µs / 31.7 ms / **302.7 ms** | 34 / 584 µs / **19.7 ms** / **52.4 ms** |
+| `preview.paint` p50 | 105 µs | 28 µs |
+| `preview.surface` p50 | 727 µs | 561 µs |
+| `ui.beat` max | 432 ms | 320 ms |
+| `ui.queue` p50 | 17.4 ms | 24.4 ms（略劣，未归因） |
+| indexd CPU | 7.73 core-s | 7.66 core-s |
+
+- 环境差异必须一并声明：两次采样的机器空闲率不同（52→26 vs 62→57），max 302→52 ms 里有一部分属于环境；但请求数变多的同时 p95 反而下降，方向是可信的。
+- `preview.warmvp` 先后出现 `detail=24` 与 `detail=8`，说明预取按上限工作且确有界；改前日志无此相位，证明新码生效。
+
+### 21.5 遗留
+
+- `preview.ipc` 残余 max 52 ms 未归因。下一步：起守护前设 `PS_QUERY_TRACE=<绝对路径>`（`crates/ps-engine/src/query_trace.rs`，由 searchd 继承给 indexd/queryd，输出需按 pid 过滤），看 `cache.ensure` 的 `preview_hit` / `preview_generate` 与服务端真实耗时。
+- `ui.queue` p50 变差 7 ms，怀疑是预取带来的 dispatcher 投递增加，未证实。
+
+## 22. 逻辑探针必挂的根因与加固（r38 · 2026-10-21）
+
+- 症状：`--logic-probe --case all` 每次都在协议契约段第 2 行（`index_status`）永久停住，CPU 停在 0.5 s 不再增长，两次运行停在同一字节偏移。输出是每条检查单独 open/append/close，因此**尾部行号是可信的**。
+- 根因：`PooledPipe` 按线程缓存连接（生产语义正确：端点名不变、每线程独占），而 `Drive` 把生产调用直接跑在探针线程上。第 1 行结束后它的 `ErrorPeer` 已析构，第 2 行起的调用于是写到一条没有服务端的旧管道上；同时 `Drive` 对这个调用本身**没有任何超时**——文件里「every wait is bounded」的注释只对服务端成立，客户端一侧是无限等待。具体卡在哪个 API 未归因（本机无 cdb/procdump），但因果链由两处代码事实闭合。
+- 修复：`Drive` 把调用放进一次性工作线程并做 12 s 有界 join；线程本地池因此每行拿到一条新连接，天然对上本行的端点。调用上下文由 `shared_ptr` 持有，超时后 `detach` 不会指向已释放内存；新增 `client_call_returned` 检查，把「不返回」变成一行 FAIL 而不是挂起整个探针。
+- 结果：`LOGICPROBE_RESULT case=all passed=3502 failed=0`，exit=0（`_tmp/probe/logic-all.txt`）。对照 §20.4 的 `all=3200`，中间新增的是协议契约段与本轮检查，**0 失败**说明视口预取改动未触碰任何协议/几何/筛选行为。
+
+## 23. 开窗延迟归因：预览不在开窗路径上（2026-10-21 实测）
+
+问题：quick search 打开变慢，怀疑被预览拖累。
+
+测量口径：进程内 `TraceKind::Show` 记录 `shownMs`（热键→IsWindowVisible）与
+`paintedMs`（热键→首帧），环境变量 `OMNIREPERE_GUI_DIAG=<绝对路径>` 打开；
+外部只负责 PostMessage 触发热键与轮询可见位，UI 线程零干扰。
+
+| 配置 | 周期 | shownMs p50/p95/max | paintedMs p50/p95/max |
+| --- | --- | --- | --- |
+| `gui.preview_default=0` | 8 | 15.3 / 28.2 / 37.0 | 19.4 / 35.5 / 141.1 |
+| `gui.preview_default=1` | 8 | 17.5 / 23.8 / 94.7 | 23.8 / 27.8 / 128.6 |
+
+结论：
+
+- 预览开与关，开窗耗时差 4ms 以内，处于噪声区间——预览不在开窗路径上。
+- 预览相关 UI 线程阶段全部是微秒级：`preview.warmvp` 0µs（只投递）、
+  `preview.measure` 0.4µs、`preview.paint` 170µs、`preview.surface` 1.4ms；
+  `preview.ipc` p50 1.1ms / p95 24ms 在 preview worker 线程，不占 UI 线程。
+- 两组的唯一离群点都是**进程内第一次 show**（paintedMs 129-141ms，开机首帧另计 308ms），
+  即首次 XAML 合成，与预览无关。
+- 真正会压到 UI 线程的两处，都不在预览里：
+  1. 启动期一次性 `rows.warm` 预热切片，单片实测 337-430ms（诊断口径），
+     切片之间只有 24ms 调度间隔；热键若落在切片内就得等它——验收脚本
+     `hotkeyToVisible` 的 414/255ms 尖刺与之同量级。稳态（预热完成后）开窗 p50 15-18ms。
+  2. `rows.mutate` 在结果从 50 行涨到 100 行时 58.6ms（50 行 4.8ms），
+     属于列表容器批量替换，是「列表出现慢」的主嫌，同样与预览无关。
+
+遗留（下一轮候选）：预热切片按帧预算收缩（每片限时而非限行），
+以及 `rows.mutate` 的 100 行差异合并成本归因。

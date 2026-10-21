@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::fs::{self, FileTimes};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -9,8 +10,19 @@ use ps_media::photo::{PhotoError, PhotoFrame, frame_jpeg_bounded, is_photo_ext};
 pub const PREVIEW_DIR_NAME: &str = "previews";
 pub const PREVIEW_MAX_SIDE: u32 = 256;
 pub const PREVIEW_QUALITY: u8 = 75;
-pub const PREVIEW_CACHE_BYTES: u64 = 64 * 1024 * 1024;
-pub const PREVIEW_MAX_ENTRIES: usize = 4096;
+// Declared per AGENTS 37 --
+//   purpose    : answer a preview request without decoding the source photo;
+//   key        : object id, one `<16 hex>.jpg` file per object;
+//   max bytes  : PREVIEW_CACHE_BYTES for the directory, PREVIEW_MAX_ENTRY_BYTES
+//                for a single entry;
+//   max entries: PREVIEW_MAX_ENTRIES;
+//   eviction   : LRU, kept in memory (see `CacheState::order`) so admitting one
+//                entry never re-reads the cache directory.
+// The budget is sized to outlive the corpus it serves: a 256 px q75 JPEG costs a
+// few tens of kilobytes, so the cap holds tens of thousands of photos and a
+// browsing pass through the library stops evicting anything at all.
+pub const PREVIEW_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+pub const PREVIEW_MAX_ENTRIES: usize = 32_768;
 pub const PREVIEW_MAX_ENTRY_BYTES: u64 = 512 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,11 +67,17 @@ impl From<PhotoError> for PreviewError {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct CacheState {
     initialized: bool,
     entries: usize,
     bytes: u64,
+    /// LRU order, oldest first: `(object id, bytes charged)`.  Declared per
+    /// AGENTS 37 -- purpose (evict without re-reading the directory), key
+    /// (object id, at most one record per entry), max size (`PREVIEW_MAX_ENTRIES`
+    /// records, half a megabyte at the cap), eviction (the oldest end, drained
+    /// by `prune_locked`).
+    order: VecDeque<(u64, u64)>,
 }
 
 #[derive(Debug)]
@@ -123,6 +141,7 @@ impl PreviewCache {
         state.bytes = files.iter().try_fold(0u64, |total, file| {
             total.checked_add(file.bytes).ok_or(PreviewError::Limit)
         })?;
+        state.order.clear();
 
         for file in files {
             let file_bytes = file.bytes;
@@ -142,7 +161,15 @@ impl PreviewCache {
         let entry = self.entry_path(object_id);
         match self.validate_entry(&entry) {
             Ok(()) => {
-                self.touch(&entry);
+                crate::query_trace::mark("preview_hit", "");
+                // A replayed preview must cost one stat and nothing else: the
+                // recency bookkeeping lives in memory, so there is no
+                // SetFileTime and no second handle on the hot path.
+                if self.mode == PreviewMode::Generate {
+                    let mut state = self.lock_state();
+                    self.init_state_locked(&mut state)?;
+                    Self::lru_touch_locked(&mut state, object_id);
+                }
                 return Ok(entry);
             }
             Err(PreviewError::NotFound | PreviewError::EntryTooLarge)
@@ -165,19 +192,19 @@ impl PreviewCache {
             }
             Err(e) => return Err(PreviewError::Io(e.to_string())),
         }
+        let started = std::time::Instant::now();
         let bytes = self.generate(source)?;
+        crate::query_trace::mark(
+            "preview_generate",
+            &format!("ms={} bytes={}", started.elapsed().as_millis(), bytes.len()),
+        );
         let bytes_len = u64::try_from(bytes.len()).map_err(|_| PreviewError::EntryTooLarge)?;
         if bytes_len > PREVIEW_MAX_ENTRY_BYTES {
             return Err(PreviewError::EntryTooLarge);
         }
 
         let mut state = self.lock_state();
-        if !state.initialized {
-            let (entries, cache_bytes) = self.scan_totals()?;
-            state.initialized = true;
-            state.entries = entries;
-            state.bytes = cache_bytes;
-        }
+        self.init_state_locked(&mut state)?;
         self.delete_entry_locked(&mut state, object_id)?;
         self.prune_locked(&mut state, bytes_len)?;
         self.write_entry_locked(&mut state, object_id, &bytes, bytes_len)?;
@@ -208,20 +235,14 @@ impl PreviewCache {
         }
         let entry = self.entry_path(object_id);
         let mut state = self.lock_state();
-        if !state.initialized {
-            let (entries, cache_bytes) = self.scan_totals()?;
-            state.initialized = true;
-            state.entries = entries;
-            state.bytes = cache_bytes;
-        }
+        self.init_state_locked(&mut state)?;
         // Skip a byte-identical rewrite (UAT 2026-09-20 write amplification):
         // repeated processing re-encodes the same frame; don't
         // delete+prune+write when the stored preview already matches.
         if self.validate_entry(&entry).is_ok()
             && fs::read(&entry).is_ok_and(|existing| existing == bytes)
         {
-            drop(state);
-            self.touch(&entry);
+            Self::lru_touch_locked(&mut state, object_id);
             return Ok(entry);
         }
         self.delete_entry_locked(&mut state, object_id)?;
@@ -246,23 +267,61 @@ impl PreviewCache {
         }
     }
 
-    fn touch(&self, entry: &Path) {
-        if self.mode != PreviewMode::Generate {
+    /// Seeds the ledger and the LRU order from the directory, once per process.
+    /// mtime is the cold-start order: an entry is written when it is generated,
+    /// so the newest writes are the newest knowledge the cache holds until this
+    /// process starts recording hits itself.
+    fn init_state_locked(&self, state: &mut CacheState) -> Result<(), PreviewError> {
+        if state.initialized {
+            return Ok(());
+        }
+        let files = self.collect_files()?;
+        state.entries = files.len();
+        state.bytes = files.iter().map(|file| file.bytes).sum();
+        // An oversized directory is still counted in full, so the first prune
+        // knows it has work to do; only the tracked tail is kept, because that
+        // is the whole capacity the LRU can ever hold.
+        let forget = files.len().saturating_sub(PREVIEW_MAX_ENTRIES);
+        state.order.clear();
+        state.order.extend(
+            files
+                .iter()
+                .skip(forget)
+                .filter_map(|file| Some((entry_object_id(&file.path)?, file.bytes))),
+        );
+        state.initialized = true;
+        Ok(())
+    }
+
+    /// Moves a tracked entry to the newest end.  An untracked id is nobody: a
+    /// foreign file in the directory, or one the cold start could not name.
+    fn lru_touch_locked(state: &mut CacheState, object_id: u64) {
+        let Some(index) = state
+            .order
+            .iter()
+            .position(|(tracked, _)| *tracked == object_id)
+        else {
+            return;
+        };
+        if index + 1 == state.order.len() {
             return;
         }
-        // Windows requires FILE_WRITE_ATTRIBUTES (a write-mode handle) for
-        // SetFileTime; a read-open handle fails os error 5 and must not
-        // silently degrade LRU ordering.
-        if let Ok(file) = std::fs::OpenOptions::new().write(true).open(entry) {
-            let _ = file.set_times(FileTimes::new().set_modified(SystemTime::now()));
+        if let Some(record) = state.order.remove(index) {
+            state.order.push_back(record);
         }
     }
 
-    fn scan_totals(&self) -> Result<(usize, u64), PreviewError> {
-        let files = self.collect_files()?;
-        let entries = files.len();
-        let bytes = files.iter().map(|file| file.bytes).sum();
-        Ok((entries, bytes))
+    /// Records a written entry as the newest, dropping any older record for the
+    /// same id so one entry is exactly one ledger record.
+    fn lru_record_locked(state: &mut CacheState, object_id: u64, bytes: u64) {
+        if let Some(index) = state
+            .order
+            .iter()
+            .position(|(tracked, _)| *tracked == object_id)
+        {
+            state.order.remove(index);
+        }
+        state.order.push_back((object_id, bytes));
     }
 
     fn collect_files(&self) -> Result<Vec<CacheFile>, PreviewError> {
@@ -272,12 +331,18 @@ impl PreviewCache {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(files),
             Err(e) => return Err(PreviewError::Io(e.to_string())),
         };
+        // One clock read for the whole directory: the clamp below is about the
+        // present moment, and asking the clock per file would make the clamp
+        // depend on how long the scan itself took.
+        let now = SystemTime::now();
         for entry in reader.flatten() {
             let path = entry.path();
             if !is_preview_entry(&path) {
                 continue;
             }
-            let Ok(meta) = fs::metadata(&path) else {
+            // DirEntry::metadata is the find-data the iteration already
+            // carried; fs::metadata would stat every entry a second time.
+            let Ok(meta) = entry.metadata() else {
                 continue;
             };
             if !meta.is_file() {
@@ -289,7 +354,7 @@ impl PreviewCache {
             }
             files.push(CacheFile {
                 bytes: meta.len(),
-                modified: meta.modified().unwrap_or(UNIX_EPOCH).min(SystemTime::now()),
+                modified: meta.modified().unwrap_or(UNIX_EPOCH).min(now),
                 path,
             });
         }
@@ -309,6 +374,7 @@ impl PreviewCache {
                 fs::remove_file(&path)?;
                 state.entries = state.entries.saturating_sub(1);
                 state.bytes = state.bytes.saturating_sub(bytes);
+                state.order.retain(|(tracked, _)| *tracked != object_id);
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(PreviewError::Io(e.to_string())),
@@ -317,37 +383,79 @@ impl PreviewCache {
     }
 
     fn prune_locked(&self, state: &mut CacheState, reserve: u64) -> Result<(), PreviewError> {
-        while state.entries.saturating_add(1) > PREVIEW_MAX_ENTRIES
-            || state.bytes.saturating_add(reserve) > PREVIEW_CACHE_BYTES
-        {
-            let files = self.collect_files()?;
-            if files.is_empty() {
-                state.entries = 0;
-                state.bytes = 0;
+        while Self::over_limits(state, reserve) {
+            if let Some((object_id, bytes)) = state.order.pop_front() {
+                if self.remove_file(CacheFile {
+                    path: self.entry_path(object_id),
+                    bytes,
+                    modified: UNIX_EPOCH,
+                })? {
+                    state.entries = state.entries.saturating_sub(1);
+                    state.bytes = state.bytes.saturating_sub(bytes);
+                }
+                continue;
+            }
+            // Nothing left to trust in memory: the directory was written by
+            // another process, or the caps came down since.  The scan is the
+            // authority and it runs at most once per admission, not per victim.
+            if !self.prune_by_scan_locked(state, reserve)? {
                 if reserve > PREVIEW_CACHE_BYTES || PREVIEW_MAX_ENTRIES == 0 {
                     return Err(PreviewError::Limit);
                 }
                 return Ok(());
             }
-            let mut removed_any = false;
-            for file in files {
-                let file_bytes = file.bytes;
+        }
+        Ok(())
+    }
+
+    const fn over_limits(state: &CacheState, reserve: u64) -> bool {
+        state.entries.saturating_add(1) > PREVIEW_MAX_ENTRIES
+            || state.bytes.saturating_add(reserve) > PREVIEW_CACHE_BYTES
+    }
+
+    /// Drops the oldest entries on disk until the ledger fits and re-seeds the
+    /// LRU order from the same scan.  Answers whether it removed anything; an
+    /// empty directory zeroes the ledger, because counters describing no files
+    /// are wrong rather than full.
+    fn prune_by_scan_locked(
+        &self,
+        state: &mut CacheState,
+        reserve: u64,
+    ) -> Result<bool, PreviewError> {
+        let scan_started = std::time::Instant::now();
+        let files = self.collect_files()?;
+        crate::query_trace::mark(
+            "preview_prune_scan",
+            &format!(
+                "ms={} files={}",
+                scan_started.elapsed().as_millis(),
+                files.len()
+            ),
+        );
+        if files.is_empty() {
+            state.order.clear();
+            state.entries = 0;
+            state.bytes = 0;
+            return Ok(false);
+        }
+        let mut removed_any = false;
+        state.order.clear();
+        for file in files {
+            let file_bytes = file.bytes;
+            let object_id = entry_object_id(&file.path);
+            if Self::over_limits(state, reserve) {
                 if self.remove_file(file)? {
                     state.entries = state.entries.saturating_sub(1);
                     state.bytes = state.bytes.saturating_sub(file_bytes);
                     removed_any = true;
                 }
-                if state.entries.saturating_add(1) <= PREVIEW_MAX_ENTRIES
-                    && state.bytes.saturating_add(reserve) <= PREVIEW_CACHE_BYTES
-                {
-                    break;
-                }
+                continue;
             }
-            if !removed_any {
-                return Err(PreviewError::Limit);
+            if let Some(object_id) = object_id {
+                state.order.push_back((object_id, file_bytes));
             }
         }
-        Ok(())
+        Ok(removed_any)
     }
 
     fn remove_file(&self, file: CacheFile) -> Result<bool, PreviewError> {
@@ -383,6 +491,7 @@ impl PreviewCache {
             Ok(()) => {
                 state.entries = state.entries.saturating_add(1);
                 state.bytes = state.bytes.saturating_add(bytes_len);
+                Self::lru_record_locked(state, object_id, bytes_len);
                 Ok(())
             }
             Err(e) => {
@@ -391,6 +500,17 @@ impl PreviewCache {
             }
         }
     }
+}
+
+/// The object id an entry name encodes.  Only the canonical spelling counts:
+/// a file that merely ends in `.jpg` is someone else's, and is never tracked,
+/// replayed, or evicted by name.
+fn entry_object_id(path: &Path) -> Option<u64> {
+    let stem = path.file_name()?.to_str()?.strip_suffix(".jpg")?;
+    if stem.len() != 16 {
+        return None;
+    }
+    u64::from_str_radix(stem, 16).ok()
 }
 
 fn is_preview_entry(path: &Path) -> bool {
@@ -751,6 +871,186 @@ mod tests {
         assert!(new.exists());
         assert_eq!(state.entries, PREVIEW_MAX_ENTRIES - 1);
         assert_eq!(state.bytes, fs::metadata(&new).unwrap().len());
+    }
+
+    fn cache_entry_in_no_dir(name: &str) -> PathBuf {
+        PathBuf::from(name)
+    }
+
+    fn tracked_ids(cache: &PreviewCache) -> Vec<u64> {
+        cache
+            .lock_state()
+            .order
+            .iter()
+            .map(|(object_id, _)| *object_id)
+            .collect()
+    }
+
+    fn seed_file(path: &Path, bytes: &[u8], mtime_secs: u64) {
+        fs::write(path, bytes).expect("seed file");
+        let handle = fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open seeded file");
+        handle
+            .set_times(
+                FileTimes::new()
+                    .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(mtime_secs)),
+            )
+            .expect("seed mtime");
+    }
+
+    fn seed_entry(cache: &PreviewCache, object_id: u64, bytes: &[u8], mtime_secs: u64) {
+        seed_file(&cache.entry_path(object_id), bytes, mtime_secs);
+    }
+
+    #[test]
+    fn replayed_preview_reorders_the_lru_without_writing() {
+        let root = tmp_dir("lru-hit");
+        let source = root.join("source.png");
+        write_photo(&source, 8, 30);
+        let cache = PreviewCache::open_generate(&root).expect("generate cache");
+        cache.ensure(1, &source).expect("first preview");
+        cache.ensure(2, &source).expect("second preview");
+        assert_eq!(tracked_ids(&cache), vec![1, 2]);
+
+        let entry = cache.entry_path(1);
+        let before = fs::metadata(&entry)
+            .expect("entry metadata")
+            .modified()
+            .expect("entry mtime");
+        cache.ensure(1, &source).expect("replayed preview");
+        assert_eq!(
+            fs::metadata(&entry)
+                .expect("entry metadata")
+                .modified()
+                .expect("entry mtime"),
+            before,
+            "a replayed preview must not write to disk"
+        );
+        assert_eq!(tracked_ids(&cache), vec![2, 1]);
+
+        // Replaying the newest row is the already-newest arm: same order,
+        // still no write.
+        cache.ensure(1, &source).expect("replay the newest");
+        assert_eq!(tracked_ids(&cache), vec![2, 1]);
+        assert_eq!(
+            fs::metadata(&entry)
+                .expect("entry metadata")
+                .modified()
+                .expect("entry mtime"),
+            before
+        );
+    }
+
+    #[test]
+    fn cold_start_seeds_the_lru_order_oldest_file_first() {
+        let root = tmp_dir("lru-seed");
+        let cache = PreviewCache::open_generate(&root).expect("generate cache");
+        seed_entry(&cache, 3, b"three", 300);
+        seed_entry(&cache, 1, b"one", 100);
+        seed_entry(&cache, 2, b"two", 200);
+        let source = root.join("source.png");
+        write_photo(&source, 8, 30);
+
+        cache.ensure(9, &source).expect("admit a new preview");
+
+        assert_eq!(tracked_ids(&cache), vec![1, 2, 3, 9]);
+        let preview_bytes = fs::metadata(cache.entry_path(9))
+            .expect("preview metadata")
+            .len();
+        let state = cache.lock_state();
+        assert_eq!(state.entries, 4);
+        assert_eq!(state.bytes, 5 + 3 + 3 + preview_bytes);
+    }
+
+    #[test]
+    fn prune_evicts_the_least_recently_used_tracked_entry() {
+        let root = tmp_dir("lru-evict");
+        let source = root.join("source.png");
+        write_photo(&source, 8, 30);
+        let cache = PreviewCache::open_generate(&root).expect("generate cache");
+        cache.ensure(1, &source).expect("first preview");
+        cache.ensure(2, &source).expect("second preview");
+        cache.ensure(3, &source).expect("third preview");
+        cache.ensure(1, &source).expect("replay the first row");
+
+        let mut state = cache.lock_state();
+        state.entries = PREVIEW_MAX_ENTRIES;
+        state.bytes = 0;
+        cache
+            .prune_locked(&mut state, 1)
+            .expect("room for one more entry");
+
+        assert!(!cache.entry_path(2).exists(), "the oldest entry goes first");
+        assert!(cache.entry_path(1).exists(), "the replayed entry stays");
+        assert!(cache.entry_path(3).exists(), "the middle entry stays");
+        assert_eq!(state.entries, PREVIEW_MAX_ENTRIES - 1);
+    }
+
+    #[test]
+    fn scan_fallback_reseeds_the_order_and_skips_foreign_names() {
+        let root = tmp_dir("lru-rescan");
+        let cache = PreviewCache::open_generate(&root).expect("generate cache");
+        let foreign = cache.dir().join("00.jpg");
+        seed_file(&foreign, b"foreign", 0);
+        seed_entry(&cache, 7, b"tracked", 4_000);
+
+        let mut state = cache.lock_state();
+        state.initialized = true;
+        state.entries = PREVIEW_MAX_ENTRIES;
+        state.bytes = 0;
+        cache
+            .prune_locked(&mut state, 1)
+            .expect("the directory answers when the ledger cannot");
+
+        assert!(!foreign.exists(), "the oldest entry is the foreign name");
+        assert!(cache.entry_path(7).exists());
+        assert_eq!(
+            state.order.iter().map(|(id, _)| *id).collect::<Vec<u64>>(),
+            vec![7],
+            "the rescan drops the foreign name from the order"
+        );
+        assert_eq!(state.entries, PREVIEW_MAX_ENTRIES - 1);
+    }
+
+    #[test]
+    fn entry_object_id_accepts_only_the_canonical_entry_name() {
+        assert_eq!(
+            entry_object_id(Path::new("00000000000000ff.jpg")),
+            Some(255)
+        );
+        assert_eq!(entry_object_id(Path::new("12.jpg")), None);
+        assert_eq!(entry_object_id(Path::new("00000000000000ff.jpeg")), None);
+        assert_eq!(
+            entry_object_id(Path::new("ffffffffffffffff.jpg")),
+            Some(u64::MAX)
+        );
+        assert_eq!(entry_object_id(Path::new("gggggggggggggggg.jpg")), None);
+        assert_eq!(entry_object_id(Path::new("")), None);
+        assert_eq!(
+            entry_object_id(&cache_entry_in_no_dir("0000000000000001.jpg")),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn foreign_entry_names_are_counted_but_never_tracked() {
+        let root = tmp_dir("lru-foreign");
+        let cache = PreviewCache::open_generate(&root).expect("generate cache");
+        let foreign = cache.dir().join("00.jpg");
+        fs::write(&foreign, b"foreign").expect("write foreign entry");
+        let source = root.join("source.png");
+        write_photo(&source, 8, 30);
+
+        cache.ensure(4, &source).expect("admit a preview");
+
+        assert_eq!(tracked_ids(&cache), vec![4]);
+        assert_eq!(cache.lock_state().entries, 2);
+        assert!(
+            foreign.exists(),
+            "an untracked file is not evicted by the LRU"
+        );
     }
 
     #[test]

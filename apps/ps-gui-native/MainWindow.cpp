@@ -11,10 +11,12 @@
 #include "insights/DuplicatePresentation.h"
 #include "insights/KindGlyph.h"
 #include "insights/KeyState.h"
+#include "insights/LaunchStatus.h"
 #include "insights/LauncherGeometry.h"
 #include "insights/LauncherLayout.h"
 #include "insights/FileMeta.h"
 #include "insights/Preferences.h"
+#include "insights/PreviewCache.h"
 #include "insights/RenderPacing.h"
 #include "SettingsWindow.h"
 #include "platform/ShellCapabilities.h"
@@ -39,6 +41,7 @@
 #include <chrono>
 #include <ctime>
 #include <deque>
+#include <limits>
 #include <functional>
 #include <cstdio>
 #include <optional>
@@ -153,7 +156,17 @@ namespace winrt::OmniRepere::implementation
         // 8.5: input faster than this is coalesced, and the semantic refine waits for
         // the settle pause so the lexical batch is never delayed by the ANN leg.
         constexpr int CoalesceInputDelayMs = 24;
-        constexpr int QuerySettleDelayMs = 260;
+        // The settle pause gates the semantic ANN leg only, and the daemon answers a lexical batch
+        // in about eight milliseconds, so this is a number a person waits through rather than works
+        // through.  It was 140 ms from when the first answer was genuinely slow; against today's
+        // queryd it is most of the wait for a semantic hit.  70 ms still coalesces input faster
+        // than fourteen characters a second, which is what the pause is actually for.
+        constexpr int QuerySettleDelayMs = 70;
+        // The one part of a keystroke this plane could not name: the recorder showed 110 ms between
+        // two phases with no phase running, which leaves only a window message or a dispatcher
+        // callback.  Both watches report only past the threshold, so a healthy frame writes nothing.
+        constexpr std::uint32_t SlowWindowMessageUs = 2000;
+        constexpr std::uint32_t SlowCallbackUs = 2000;
         constexpr int AnnounceDelayMs = 300;
         constexpr int RevealDurationMs = 120;
         // 9.2: a later streaming batch may still reorder the visible list during this
@@ -166,6 +179,59 @@ namespace winrt::OmniRepere::implementation
         // The pause a card waits out before it folds to a smaller answer.  Streaming batches and
         // keystrokes arrive faster than this, so the fold happens once, after the motion.
         constexpr int GeometrySettleDelayMs = 300;
+        // Guide 2.4.6 prefers that a burst of keystrokes or filter switches moves the content and
+        // leaves the native window alone: a fold that is not a shape change is parked here instead of
+        // going straight into SetWindowPos, and one commit follows the burst.  This is the pause that
+        // decides "after".  Folds only -- a card must never be held short of the rows it already has.
+        constexpr int GeometryHoldMs = 80;
+        // The heartbeat period and the smallest gap worth a line.  One missed interval is scheduling
+        // jitter; two is the stall the queue-wait number was pointing at.
+        constexpr int UiBeatIntervalMs = 16;
+        constexpr int UiBeatReportMs = 32;
+        // The ceiling on that park.  Someone who never stops typing must not be left holding a card
+        // that is too tall for the answer it now carries, so past this age the parked fold goes
+        // through however much else is arriving.
+        constexpr int GeometryHoldMaxMs = 320;
+        // Guide 2.4.6 allows a permitted geometry target to be merged for 16-32 ms, and 2.4.6 point 1
+        // prefers "move the content, then change the outer size once it has settled".  Growth used to
+        // be committed per render pass, so a card that opened while its batches, its preview column
+        // and its preview body arrived in sequence paid one SetWindowPos + silhouette each: the
+        // recorder counted four commits in 75 ms, 10-12 ms apiece, and every one of them pushed the
+        // preview present further down the UI thread.  Merging growth for one frame costs a card at
+        // most 32 ms of the height it is about to be given anyway.  Never merged: a change of shape,
+        // a withdrawn preview demand, and any growth while a reveal owns the ramp.
+        constexpr int GeometryMergeMs = 32;
+        // The first populated render of a session costs several times what every later render costs
+        // with the same rows on screen, and the difference is not the rows: it is the XAML types
+        // behind a row -- the ListViewItem template, its presenter, the row's brushes and its glyph
+        // font -- being loaded.  Realising a bounded handful of rows while nobody is looking moves
+        // that cost out of the first keystroke, which is the only place it was ever felt.
+        constexpr std::int32_t WarmRowCount = 12;
+        // The warm-up runs in slices rather than in one call.  Twelve containers plus their
+        // layout measured 58 ms on the UI thread, which is a pause anybody can see when the
+        // hotkey lands in the middle of it; four containers cost about a quarter of that, and
+        // the message queue gets worked in between.
+        constexpr std::int32_t WarmRowSlice = 4;
+        // How far apart the slices run.  One frame is enough for the pending input and render
+        // callbacks to be taken, which is the only thing slicing buys, and it still leaves the
+        // whole warm-up finished well inside a tenth of a second.
+        constexpr int WarmSliceDelayMs = 24;
+        // Long enough that the warm-up never competes with the startup path it follows, short
+        // enough that it has normally finished before the hotkey that opens the card arrives.
+        constexpr int WarmPresentationDelayMs = 700;
+        // How many times the warm-up is re-armed while the launcher keeps refusing to be out of the
+        // way.  At the retry interval this is a bounded stretch of an idle launcher, after which the
+        // process accepts that the first answer pays its own way, as it always did.
+        constexpr int WarmRetryDelayMs = 300;
+        // Bounded by design: at the retry interval this is a bounded stretch of a launcher that keeps
+        // being open, after which the process accepts that the first answer pays its own way, as it
+        // always did.
+        constexpr std::int32_t MaxWarmRowAttempts = 60;
+        // The card row of the surface is a star row, and with the launcher shut the window is exactly
+        // the height of the pill, so the star row measures to nothing and a list inside it realises no
+        // containers at all.  The warm-up therefore has to hand the surface the height the card would
+        // have, and 62 dp is the pill (56) plus the margin the card sits below it with (6).
+        constexpr int WarmSurfaceChromeDp = 62;
         // The shortest gap two render passes may sit at.  The daemon answers a keystroke with a
         // streaming frame and a final frame, and at about 5 ms a row both of them land inside one
         // frame used to be laid out, measured and painted twice -- which is what read as typing lag.
@@ -177,7 +243,7 @@ namespace winrt::OmniRepere::implementation
         // given its width.  A reading taken before that pass is the stale one, so the ask is for one
         // more reading shortly after it -- and repeated asks collapse into one, because the newest
         // reading is the only one that can be right.
-        constexpr int PreviewMeasureDelayMs = 50;
+        constexpr int PreviewMeasureDelayMs = RenderCoalesceMs;
 
         // Fed to the policy as the hysteresis band: a fold smaller than one row is the status row
         // appearing or one dp of batch arithmetic, not a change of size.
@@ -187,12 +253,55 @@ namespace winrt::OmniRepere::implementation
         constexpr std::size_t MaxTopK = 1000;
         constexpr int LauncherVerticalOffsetPercent = launcher::kAnchorOffsetPercent;
         constexpr std::size_t MaxQueryLength = 4096;
-        // 18.2: the preview settles for this long before it asks the daemon for a cached bitmap,
-        // so scrolling or arrowing past rows costs no IPC and no decode.
-        constexpr int PreviewEnrichDelayMs = 100;
+        // 18.2: a row that becomes selected asks the daemon for a cached bitmap at once; the only
+        // pause left in front of the preview column is the hover branch, which the operator tunes.
+        constexpr int PreviewEnrichDelayMs = 0;
         // 73: the inspector must not turn into a memory leak, so the bitmap is decoded at the
-        // displayed size instead of at the source resolution of a 24-megapixel photo.
-        constexpr int PreviewDecodePixelWidth = 480;
+        // displayed size instead of at the source resolution of a 24-megapixel photo.  The daemon
+        // caps its preview surface at 256 px on the long edge, so decoding at that width is the
+        // largest size that costs nothing: anything wider is an upsample the compositor discards.
+        constexpr int PreviewDecodePixelWidth = 256;
+        // Ceiling for the cache-miss path that decodes a source file directly.  Comfortably above a
+        // camera original and low enough that a disk image or a scanned flat file cannot turn a
+        // scroll past into a hundred-megabyte read on the preview worker.
+        constexpr std::uint64_t MaxPreviewFallbackSourceBytes = 32ull << 20;
+        // The prefetch window is a hard bound rather than a heuristic, and two numbers bound it: one
+        // pass looks at at most MaxPreviewViewportRows rows, and the speculative queue holds at most
+        // MaxPreviewNeighborhood requests, so neither an arrow key nor a settle can turn into a sweep
+        // of the answer.  The window is the viewport rather than one row because every request inside
+        // it is a bounded 256 px cached read on the speculative worker: the cost lands where the person
+        // is not waiting, and it buys the pictures they can already see.  Rows are offered nearest the
+        // Active Result first so the cap always spends itself on the rows closest to a keystroke, and
+        // the lane split below is what makes widening it free -- none of these requests can delay the
+        // row actually being looked at.
+        constexpr std::size_t MaxPreviewNeighborhood = 24;
+        constexpr int MaxPreviewNeighbourOffsets = 5;
+        // How far one viewport warm looks, counted in rows.  A card at 150% DPI shows around fifteen;
+        // the remainder is the edge of a list the person is about to scroll.
+        constexpr std::size_t MaxPreviewViewportRows = 24;
+
+        // The stamp a cached preview is keyed by.  Both halves of the identity are required: half an
+        // identity cannot prove that the surface in the cache still describes the file on disk, so a
+        // missing half answers 0 and every cache path declines rather than guesses.
+        std::uint64_t PreviewMetaStamp(std::optional<std::uint64_t> const& size,
+            std::optional<std::uint64_t> const& modifiedMs)
+        {
+            if (!size.has_value() || !modifiedMs.has_value()) {
+                return 0;
+            }
+            const std::uint64_t milliseconds = *modifiedMs;
+            return insights::PreviewCacheStamp(*size, milliseconds & 0xFFFFFFFFull,
+                milliseconds >> 32);
+        }
+
+        insights::PreviewCacheKey PreviewCacheKeyFor(std::wstring const& path, std::uint64_t stamp)
+        {
+            insights::PreviewCacheKey key;
+            key.path = insights::PreviewCachePathKey(path);
+            key.stamp = stamp;
+            key.decodeWidth = static_cast<std::uint32_t>(PreviewDecodePixelWidth);
+            return key;
+        }
 
         std::wstring NormalizeLower(std::wstring value)
         {
@@ -457,6 +566,35 @@ namespace winrt::OmniRepere::implementation
             return path.substr(0, headLength) + Ellipsis + path.substr(tailStart);
         }
 
+        // Walks a laid-out subtree and counts the row containers it really holds.  Diagnostics only,
+        // and it exists because ListView::ContainerFromIndex answers null for every index on this
+        // WinAppSDK build: it cannot tell "the list realised all fifty rows" apart from "the list
+        // virtualised them and each one is heavy", and those two diagnoses need opposite fixes.  The
+        // depth bound is the guard on a recursive walk over a tree this file does not own.
+        std::uint64_t CountRowContainers(DependencyObject const& root, std::uint32_t depth)
+        {
+            constexpr std::uint32_t MaxTreeWalkDepth = 48;
+            if (depth > MaxTreeWalkDepth) {
+                return 0;
+            }
+            std::uint64_t found = 0;
+            // C++/WinRT projects this API as a count plus an indexer; GetChildren itself is one of the
+            // WinUI 3 statics the projection leaves out, so the walk asks for them the way it exists.
+            const std::int32_t count = Media::VisualTreeHelper::GetChildrenCount(root);
+            for (std::int32_t index = 0; index < count; ++index) {
+                const DependencyObject child = Media::VisualTreeHelper::GetChild(root, index);
+                if (child == nullptr) {
+                    continue;
+                }
+                if (child.try_as<ListViewItem>() != nullptr) {
+                    ++found;
+                    continue;
+                }
+                found += CountRowContainers(child, depth + 1);
+            }
+            return found;
+        }
+
         int EaseOutCubic(int progressMilli)
         {
             const int clamped = progressMilli < 0 ? 0 : (progressMilli > 1000 ? 1000 : progressMilli);
@@ -522,69 +660,197 @@ namespace winrt::OmniRepere::implementation
 
 
 
-        // The silhouette is a 1-bit window region, so getting its curves right is the difference
-        // between an edge that reads as clean and one that reads as a staircase.
-        //
-        // CreateRoundRectRgn is not usable for this.  Measured on this machine its two arcs are
-        // neither mirror images nor the radius they were asked for: the lower cap sat two rows below
-        // the mirror of the upper one, and the arc came in about 1.5 px inside the radius a pill of
-        // that height implies, which puts the cut straight through the antialiased arc XAML draws.
-        //
-        // So the boundary is computed from the definition instead: a rounded rectangle is a rect
-        // whose four corners are quarter discs of radius r about four corner centres.  A pixel row is
-        // kept where its centre lies inside that curve, evaluated from one shared expression on both
-        // sides, which makes the shape mirror-symmetric top to bottom and left to right by
-        // construction and provably concentric with the arc XAML draws.  A capsule is the case
-        // r = height / 2, so the pill and the card are one function with different radii and cannot
-        // drift apart.  Bounded work: one pass over the client rows, on show, resize and DPI change.
-        HRGN CreateRoundedRegion(int width, int height, int radius)
+        // The box list that describes the silhouette lives in insights/LauncherGeometry.h: pure,
+        // bounded, and driven by LogicProbe without a window, so the centre-of-pixel edge expression
+        // and the run-length merge that keeps the box count near a hundred instead of seven hundred
+        // are both under test.  What stays here is the part that needs a window -- handing those
+        // boxes to GDI and getting the window manager to accept them.
+        constexpr std::size_t MaxRegionBufferBytes =
+            sizeof(RGNDATAHEADER) + omni::insights::MaxLauncherSpans * sizeof(RECT);
+
+        // One ExtCreateRegion hands GDI the whole box array at once; the old path paid for a
+        // CombineRgn per row, and every union made GDI rebuild and re-sort its own copy.  Passing a
+        // null DC is the documented way to skip clipping (Chromium's Region::Set does the same).
+        // Should the driver refuse it, fall back to unioning the same short span list rather than
+        // recomputing the geometry a second time.
+        // LauncherSpan deliberately carries plain ints so insights/ stays free of the window
+        // headers; LONG is the same 32-bit signed width, so the conversion is lossless.
+        RECT ToRect(omni::insights::LauncherSpan const& span)
         {
-            if (width <= 0 || height <= 0) {
+            return RECT{ static_cast<LONG>(span.left), static_cast<LONG>(span.top),
+                static_cast<LONG>(span.right), static_cast<LONG>(span.bottom) };
+        }
+
+        HRGN CreateRegionFromSpans(std::vector<omni::insights::LauncherSpan> const& spans)
+        {
+            if (spans.empty() || spans.size() > omni::insights::MaxLauncherSpans) {
                 return nullptr;
             }
-            int r = radius > 0 ? radius : 0;
-            const int half = std::min(width, height) / 2;
-            if (r > half) {
-                r = half;
-            }
-            if (r == 0) {
-                return CreateRectRgn(0, 0, width, height);
-            }
-            HRGN region = CreateRectRgn(0, 0, 0, 0);
-            HRGN row = CreateRectRgn(0, 0, 0, 0);
-            if (region == nullptr || row == nullptr) {
-                if (region != nullptr) {
-                    DeleteObject(region);
-                }
-                if (row != nullptr) {
-                    DeleteObject(row);
-                }
+            const std::size_t spanBytes = spans.size() * sizeof(RECT);
+            const std::size_t bytes = sizeof(RGNDATAHEADER) + spanBytes;
+            if (bytes > MaxRegionBufferBytes) {
                 return nullptr;
             }
-            const double radiusD = static_cast<double>(r);
-            const double radiusSquared = radiusD * radiusD;
-            const double band = static_cast<double>(height) - 2.0 * radiusD;
-            for (int y = 0; y < height; ++y) {
-                const double centre = y + 0.5;
-                // How far this row's centre sits outside the band where the two caps stop
-                // overlapping.  Zero inside that band, so a straight body stays full width and
-                // neither cap can shift relative to the other.
-                const double outside = centre < radiusD ? radiusD - centre
-                    : (centre > radiusD + band ? centre - radiusD - band : 0.0);
-                const double inside = radiusSquared - outside * outside;
-                const double edge = inside > 0.0 ? radiusD - std::sqrt(inside) : radiusD;
-                // Centre-of-pixel inclusion, from one shared expression on both sides.
-                int left = static_cast<int>(std::ceil(edge - 0.5));
-                int right = static_cast<int>(std::floor(static_cast<double>(width) - edge - 0.5)) + 1;
-                left = std::max(0, std::min(width, left));
-                right = std::max(left, std::min(width, right));
-                if (right <= left || SetRectRgn(row, left, y, right, y + 1) == FALSE) {
+            std::vector<std::uint8_t> storage(bytes, 0);
+            auto* const data = reinterpret_cast<RGNDATA*>(storage.data());
+            data->rdh.dwSize = sizeof(RGNDATAHEADER);
+            data->rdh.iType = RDH_RECTANGLES;
+            data->rdh.nCount = static_cast<DWORD>(spans.size());
+            data->rdh.nRgnSize = static_cast<DWORD>(spanBytes);
+            RECT bounds = ToRect(spans.front());
+            for (omni::insights::LauncherSpan const& span : spans) {
+                RECT const box = ToRect(span);
+                bounds.left = std::min(bounds.left, box.left);
+                bounds.top = std::min(bounds.top, box.top);
+                bounds.right = std::max(bounds.right, box.right);
+                bounds.bottom = std::max(bounds.bottom, box.bottom);
+            }
+            data->rdh.rcBound = bounds;
+            auto* const destination = reinterpret_cast<RECT*>(data->Buffer);
+            for (std::size_t index = 0; index < spans.size(); ++index) {
+                destination[index] = ToRect(spans[index]);
+            }
+            if (HRGN const direct = ExtCreateRegion(nullptr, static_cast<DWORD>(bytes), data)) {
+                return direct;
+            }
+            RECT const firstBox = ToRect(spans.front());
+            HRGN combined = CreateRectRgnIndirect(&firstBox);
+            if (combined == nullptr) {
+                return nullptr;
+            }
+            for (std::size_t index = 1; index < spans.size(); ++index) {
+                RECT const box = ToRect(spans[index]);
+                HRGN const piece = CreateRectRgnIndirect(&box);
+                if (piece == nullptr) {
+                    DeleteObject(combined);
+                    return nullptr;
+                }
+                CombineRgn(combined, combined, piece, RGN_OR);
+                DeleteObject(piece);
+            }
+            return combined;
+        }
+
+        // The cut is a pure function of the client rect and the DPI, yet the reveal animation, every
+        // preview height change and each show/hide asks for it again.  Remembering the last shape
+        // turns the common "describe the window that has not changed" call into a comparison.
+        struct LauncherRegionMemo
+        {
+            bool applied{};
+            int left{};
+            int top{};
+            int width{};
+            int height{};
+            // The height the silhouette was actually cut for, which during a reveal is shorter than
+            // the client.  The memo has to carry it: two calls describing one rectangle at two
+            // different points of the ramp ask for two genuinely different shapes.
+            int shape{};
+            UINT dpi{};
+        };
+
+        // What the preview ledger charges for a cached surface.  A WriteableBitmap knows its own
+        // dimensions, so the byte cost is derived from the value instead of being bookkept beside it,
+        // which leaves no second number that could drift away from the truth.
+        std::size_t PreviewSurfaceBytes(Media::ImageSource const& source)
+        {
+            if (auto const bitmap = source.try_as<Media::Imaging::WriteableBitmap>()) {
+                return omni::insights::PreviewDecodedBytes(
+                    static_cast<std::uint32_t>(bitmap.PixelWidth()),
+                    static_cast<std::uint32_t>(bitmap.PixelHeight()));
+            }
+            return 0;
+        }
+
+        // Finds the ScrollViewer the list scrolls through.  Needed because a row container is not
+        // always reachable on this build (see CountRowContainers), and the scroll viewer is the one
+        // element that always reports where the content actually sits.  Depth-bounded for the same
+        // reason as the container count: this walks a tree the file does not own.
+        ScrollViewer FindListScrollViewer(DependencyObject const& root, std::uint32_t depth)
+        {
+            constexpr std::uint32_t MaxScrollViewerWalkDepth = 24;
+            if (depth > MaxScrollViewerWalkDepth) {
+                return nullptr;
+            }
+            const std::int32_t count = Media::VisualTreeHelper::GetChildrenCount(root);
+            for (std::int32_t index = 0; index < count; ++index) {
+                const DependencyObject child = Media::VisualTreeHelper::GetChild(root, index);
+                if (child == nullptr) {
                     continue;
                 }
-                CombineRgn(region, region, row, RGN_OR);
+                if (auto const viewer = child.try_as<ScrollViewer>()) {
+                    return viewer;
+                }
+                if (auto const found = FindListScrollViewer(child, depth + 1)) {
+                    return found;
+                }
             }
-            DeleteObject(row);
-            return region;
+            return nullptr;
+        }
+
+        // Whether the row at `index` is already inside the list viewport.  `ScrollIntoView` costs
+        // about 19 ms here whatever it is asked to do -- it is a realization-and-scroll request, not
+        // a no-op when the row happens to be on screen already -- and every arrow key plus every
+        // streamed batch used to pay it, which is the fixed floor under `filter.switch`.  A realized
+        // container answers the question in microseconds; a row the list has virtualized away has no
+        // container, and that is exactly the case which still needs the scroll.  The geometry, not
+        // the mere existence of a container, is the guard: ItemsStacks keeps a few rows alive outside
+        // the viewport, and those read as off screen here the same way the user sees them.
+        bool RowAlreadyInViewport(ListView const& list, int index)
+        {
+            if (index < 0) {
+                return true;
+            }
+            if (const auto element = list.ContainerFromIndex(static_cast<std::uint32_t>(index))
+                    .try_as<FrameworkElement>()) {
+                auto const transform = element.TransformToVisual(list);
+                if (!transform) {
+                    return false;
+                }
+                const double top = transform.TransformPoint(
+                    Windows::Foundation::Point{ 0.0f, 0.0f }).Y;
+                const double bottom = transform.TransformPoint(
+                    Windows::Foundation::Point{ 0.0f, static_cast<float>(element.ActualHeight()) }).Y;
+                // One pixel of slack on each edge, because the viewport asked about is the list's own box
+                // and a row that ends exactly on its border is drawn in full.
+                return top >= -1.0 && bottom <= list.ActualHeight() + 1.0;
+            }
+            // ContainerFromIndex answers null for every index on this WinAppSDK build, which used to
+            // make the answer above unreachable and charge a real ScrollIntoView to every render pass:
+            // about 4 ms of fixed floor for a row that was on screen the whole time.  With no container
+            // to measure, ask the list's own ScrollViewer.  The rows are one fixed height -- the
+            // container style sets MinHeight to the density's row height and nothing in the template
+            // stretches it -- so the extent divided by the item count recovers that height from the
+            // list itself instead of a second constant that could drift away from the XAML.
+            auto const viewer = FindListScrollViewer(list, 0);
+            if (!viewer) {
+                return false;
+            }
+            // Nothing scrollable means the whole list is drawn: every row is already in view.
+            const std::uint32_t items = list.Items().Size();
+            if (viewer.ScrollableHeight() <= 1.0 || viewer.ExtentHeight() <= 0.0 || items == 0) {
+                return true;
+            }
+            const double rowHeight = viewer.ExtentHeight() / static_cast<double>(items);
+            if (rowHeight <= 1.0) {
+                return false;
+            }
+            const double top = static_cast<double>(index) * rowHeight - viewer.VerticalOffset();
+            const double bottom = top + rowHeight;
+            return top >= -1.0 && bottom <= viewer.ViewportHeight() + 1.0;
+        }
+
+        // Scroll only a row that is genuinely out of sight, and charge the scroll separately so the
+        // cost of a render pass can be attributed instead of being read off `render.rows`.
+        void ScrollRowIntoView(ListView const& list, int index)
+        {
+            if (index < 0 || RowAlreadyInViewport(list, index)) {
+                return;
+            }
+            const auto scrolledAt = std::chrono::steady_clock::now();
+            list.ScrollIntoView(list.Items().GetAt(static_cast<std::uint32_t>(index)));
+            omni::diag::LatencyLog::Instance().Phase("rows.scroll",
+                std::chrono::steady_clock::now() - scrolledAt,
+                static_cast<std::uint64_t>(index + 1));
         }
 
         // The cut is what the eye reads as the launcher's outline, so it is generated from the same
@@ -596,8 +862,21 @@ namespace winrt::OmniRepere::implementation
         // the pill and the card stroke themselves in their own fill colour.  That puts the cut on
         // solid colour instead of across a half-covered antialiased arc, which is the whole
         // difference between a clean edge and a visible staircase.
-        void ApplyLauncherWindowRegion(HWND window)
+        void ApplyLauncherWindowRegion(HWND window, LauncherRegionMemo& memo, int clipHeightPx)
         {
+            // The region is rebuilt from scratch, so how much it costs per resize step is a number
+            // worth having: the reveal animation calls this on every tick.
+            struct RegionTimer
+            {
+                std::chrono::steady_clock::time_point started{};
+                int height{};
+                ~RegionTimer()
+                {
+                    omni::diag::LatencyLog::Instance().Phase("window.region",
+                        std::chrono::steady_clock::now() - started,
+                        static_cast<std::uint64_t>(height));
+                }
+            } regionTimer{ std::chrono::steady_clock::now(), 0 };
             RECT client{};
             if (window == nullptr || !ClientRectInWindowCoords(window, client)) {
                 return;
@@ -605,49 +884,86 @@ namespace winrt::OmniRepere::implementation
             const int width = client.right - client.left;
             const int height = client.bottom - client.top;
             const UINT dpi = GetDpiForWindow(window);
+            regionTimer.height = height;
             if (dpi == 0) {
                 return;
             }
             const int inset = dpi >= 192 ? 2 : 1;
+            // A reveal commits its rectangle once and lets the clip crawl down it, which keeps the
+            // animation inside SetWindowRgn -- the cheaper of the two window calls and the only one
+            // that does not make XAML lay the whole tree out again.  So the shape below is the one
+            // the clip has reached, not the one the rectangle will end at.  A clip at or past the
+            // bottom edge is by definition the full shape, which is why 0 and `height` agree.
+            const int shapeHeight = clipHeightPx > 0 && clipHeightPx < height
+                ? std::max(clipHeightPx, inset * 2 + 1)
+                : height;
+            // The rectangle, the clip and the DPI are the whole input to the shape, so a call that
+            // describes the window the previous call already cut owes nothing.  Most of them are
+            // exactly that: the recorder counted four rebuilds in a row at one identical size while
+            // the launcher was merely being shown, at 7-13 ms apiece on the UI thread.
+            if (memo.applied && memo.left == client.left && memo.top == client.top
+                && memo.width == width && memo.height == height && memo.shape == shapeHeight
+                && memo.dpi == dpi) {
+                return;
+            }
             if (width <= inset * 2 || height <= inset * 2) {
                 // Too small to afford the rim: keep the whole client.  A launcher clipped flush is
                 // still a launcher, whereas an empty region hides everything.
                 SetWindowRgn(window, nullptr, TRUE);
+                memo = LauncherRegionMemo{ true, client.left, client.top, width, height, height,
+                    dpi };
                 return;
             }
             const int pillHeight = MulDiv(insights::launcher::kPillHeightDp, dpi, 96);
             const int cardTop = MulDiv(insights::launcher::kPillHeightDp
                 + insights::launcher::kSlitDp, dpi, 96);
-            HRGN region = CreateRoundedRegion(width - 2 * inset,
-                std::min(height, pillHeight) - inset,
-                MulDiv(insights::launcher::kPillRadiusDp, dpi, 96));
+            // Each piece is placed as it is emitted, because a region is offset as a whole and these
+            // two need different placements: the rim and the slit stay exactly the two numbers the dp
+            // table says they are.  They are disjoint in y -- the card begins below the slit, the slit
+            // below the pill -- so the spans arrive in scan order and go into one region without a
+            // union, which is what the single region call below depends on.
+            std::vector<omni::insights::LauncherSpan> spans;
+            spans.reserve(static_cast<std::size_t>(shapeHeight) + 2);
+            omni::insights::AppendRoundedLauncherSpans(
+                width - 2 * inset, std::min(shapeHeight, pillHeight) - inset,
+                MulDiv(insights::launcher::kPillRadiusDp, dpi, 96), inset, inset, spans);
+            if (shapeHeight > cardTop) {
+                omni::insights::AppendRoundedLauncherSpans(
+                    width - 2 * inset, shapeHeight - cardTop - inset,
+                    MulDiv(insights::launcher::kCardRadiusDp, dpi, 96), inset, cardTop, spans);
+            }
+            // Making the geometry and getting the window manager to accept it are two different
+            // costs, and the single number this used to report blamed whichever one the reader
+            // already suspected.  They are timed apart from here on.
+            const auto builtAt = std::chrono::steady_clock::now();
+            HRGN region = CreateRegionFromSpans(spans);
+            omni::diag::LatencyLog::Instance().Phase("window.region.build",
+                std::chrono::steady_clock::now() - builtAt,
+                static_cast<std::uint64_t>(spans.size()));
             if (region == nullptr) {
                 return;
-            }
-            // Each piece is built at the origin and moved onto the client in its own step, so the
-            // rim and the slit stay exactly the two numbers the dp table says they are.
-            if (OffsetRgn(region, inset, inset) == ERROR) {
-                DeleteObject(region);
-                return;
-            }
-            if (height > cardTop) {
-                HRGN const card = CreateRoundedRegion(width - 2 * inset,
-                    height - cardTop - inset,
-                    MulDiv(insights::launcher::kCardRadiusDp, dpi, 96));
-                if (card != nullptr) {
-                    OffsetRgn(card, inset, cardTop);
-                    CombineRgn(region, region, card, RGN_OR);
-                    DeleteObject(card);
-                }
             }
             if (OffsetRgn(region, client.left, client.top) == ERROR) {
                 DeleteObject(region);
                 return;
             }
-            // On success SetWindowRgn owns the region; on failure the caller keeps it.
-            if (SetWindowRgn(window, region, TRUE) == 0) {
+            // On success SetWindowRgn owns the region; on failure the caller keeps it.  The memo is
+            // only written once the window actually carries the shape, so any failure here is retried
+            // by the next call rather than remembered as done.
+            //
+            // bErase=TRUE asks the window manager to repaint the whole window synchronously before it
+            // returns, and the recorder billed that to this call: 4-5.5 ms of every geometry commit,
+            // paid again on every tick of a reveal.  There is nothing it needs to repaint.  The window
+            // is already the size this silhouette is cut from, XAML holds the whole client at that
+            // size, and DWM keeps the whole surface, so widening the clip reveals pixels that are
+            // already correct and narrowing it hides pixels nobody asked about.  Asking the window
+            // manager to skip the erase is therefore not a trade of smoothness for speed: the same
+            // pixels are on screen either way, and one fewer full-window repaint per commit.
+            if (SetWindowRgn(window, region, FALSE) == 0) {
                 DeleteObject(region);
+                return;
             }
+            memo = LauncherRegionMemo{ true, client.left, client.top, width, height, shapeHeight, dpi };
         }
         // Both shapes of the launcher come out of here, which is why they cannot disagree.  Width is
         // a property of the preview switch and never of the shape, so opening or folding the card
@@ -822,6 +1138,23 @@ namespace winrt::OmniRepere::implementation
             return ordered;
         }
 
+        // Splits one function's time into named laps.  LatencyLog can already say how long a whole
+        // render pass took; what it could not say was where inside a function the time went, which is
+        // how a row pass ended up costing 8 ms with 0.4 ms of it named.  Each lap bills the interval
+        // since the last one, so the laps of a function add up to the function rather than
+        // overlapping it -- the mistake the first version of the layout probes made.
+        struct LapTimer
+        {
+            std::chrono::steady_clock::time_point at{ std::chrono::steady_clock::now() };
+
+            void Lap(char const* name, std::uint64_t detail)
+            {
+                const auto now = std::chrono::steady_clock::now();
+                omni::diag::LatencyLog::Instance().Phase(name, now - at, detail);
+                at = now;
+            }
+        };
+
         // Puts a flag back the way it was found on scope exit.  The geometry pass has exactly one mode
         // that is meant to last one decision, and a fold that never reached the policy -- or a layout
         // read that threw on the way there -- must not leave it stuck there.
@@ -841,6 +1174,30 @@ namespace winrt::OmniRepere::implementation
             bool& target;
             bool value;
         };
+
+        // Hands a deferred obligation back on scope exit, whichever way the scope was left.  A render
+        // pass that batches its geometry commit cannot afford to lose that commit to an exception on
+        // the way out: a launcher that stops resizing is a worse failure than one that resizes twice.
+        template <class Action>
+        class DeferredAction
+        {
+        public:
+            explicit DeferredAction(Action action) : action_(std::move(action))
+            {
+            }
+            DeferredAction(DeferredAction const&) = delete;
+            DeferredAction& operator=(DeferredAction const&) = delete;
+            ~DeferredAction()
+            {
+                action_();
+            }
+
+        private:
+            Action action_;
+        };
+
+        template <class Action>
+        DeferredAction(Action) -> DeferredAction<Action>;
 
     }
 
@@ -938,10 +1295,34 @@ namespace winrt::OmniRepere::implementation
         bool reducedMotion{};
         insights::GuiTheme theme = insights::GuiTheme::System;
         insights::GuiDensity density = insights::GuiDensity::Standard;
-        // The type tab currently projected over `hits`.  UI-thread-only like the render state above
-        // it: a tab switch re-renders the batch that is already here, it never joins the request the
-        // worker sends, and so the tab counts do not move when the tab does.
+        // The type tab the person selected.  UI-thread-only like the render state above it: this
+        // thread reads it when it builds the filters for a request and when it projects the batch
+        // it already has, and the worker never touches it.
         std::uint32_t typeFilter{};
+        // The six tab counts are the histogram of the last batch answered WITHOUT an extension
+        // filter.  Tabs 1..4 narrow the daemon answer now, so a filtered batch cannot describe the
+        // other five tabs and has to leave the histogram alone.  typeFilterCountsQuery is the query
+        // text that histogram belongs to -- blank means never counted -- and a tab whose counts
+        // belong to another query shows its bare name rather than a stale number.
+        std::array<std::size_t, omni::insights::TypeFilterCount> typeFilterCounts{};
+        std::wstring typeFilterCountsQuery;
+        // The unfiltered batch behind those six numbers, kept so a tab click can paint the slice it
+        // is about to ask for instead of waiting for the answer.  UI-thread-only, and only read when
+        // unfilteredHitsQuery still matches the text on screen.  Bounded by the answer it came from:
+        // it is a copy of at most one generation batch, never a growing history.
+        std::vector<SearchResult> unfilteredHits;
+        std::wstring unfilteredHitsQuery;
+        // Whether that batch is provably the whole answer -- it finished short of the top-K cap, so
+        // no matching file can exist outside it.  Only then is the slice a tab paints the same list
+        // the daemon would answer with, rather than an early look at it.
+        bool unfilteredHitsComplete = false;
+        // The query text of the generation on screen.  pendingQuery is the job queue and the worker
+        // empties it as soon as it picks a job up, so the render path needs its own copy.  Both
+        // fields here belong to a generation, so the mutex guards them.
+        std::wstring generationQuery;
+        // Whether the generation on screen asked for one type tab extension set; RenderResults
+        // reads it to decide whether the batch may refresh the histogram.
+        bool generationUsesExtensionFilter = false;
         std::uint32_t hoverDelayMs = insights::DefaultHoverDelayMs;
         std::size_t topK = DefaultTopK;
         std::wstring pendingAnnouncement;
@@ -1027,12 +1408,39 @@ namespace winrt::OmniRepere::implementation
         Microsoft::UI::Dispatching::DispatcherQueueTimer refitTimer{ nullptr };
         // Re-arms the render coalescer when a frame arrives inside RenderCoalesceMs of the last pass.
         Microsoft::UI::Dispatching::DispatcherQueueTimer renderTimer{ nullptr };
+        // Diagnostic heartbeat.  A queue-wait number alone cannot say whether the UI thread was inside
+        // something for those milliseconds or merely did not dispatch, and those two need opposite
+        // fixes; a beat that names its own gap answers it without wrapping the code being measured.
+        Microsoft::UI::Dispatching::DispatcherQueueTimer beatTimer{ nullptr };
+        std::chrono::steady_clock::time_point lastBeat{};
+        // Posted and not yet run.  Posted by any thread, read by the one that runs it.
+        std::atomic<int> queuedCallbacks{};
         // One deferred re-read of the inspector column's demand, re-armed by every change to what the
         // column holds.  Non-repeating and stopped before it fires by the next change.
         Microsoft::UI::Dispatching::DispatcherQueueTimer previewMeasureTimer{ nullptr };
+        // Fires when a burst of fold requests has quietened down, to hand the last one to the window.
+        // Non-repeating and re-armed by every parked fold; parkedSince bounds it by GeometryHoldMaxMs.
+        Microsoft::UI::Dispatching::DispatcherQueueTimer geometryHoldTimer{ nullptr };
+        // The fold the hold is standing on, in dp, or 0 for none, plus the moment the hold began.
+        // UI-thread-only, like every other number in the geometry pass.
+        int parkedHeightDp{};
+        std::chrono::steady_clock::time_point parkedSince{};
+        // True only while the hold's own commit is running, so a commit is never parked by itself.
+        bool flushingParkedHeight{ false };
+        // Down for the duration of one render pass so the pass commits one geometry, not four.  Pending
+        // records that something asked while it was down; animate is sticky, because a ramp that was
+        // asked for once must not be quietly downgraded by a second caller inside the same frame.
+        bool geometryBatching{ false };
+        bool geometryBatchPending{ false };
+        bool geometryBatchAnimate{ false };
         // Guide 6.1: the card body the inspector column is asking for, in dp; 0 with the preview
         // closed.  UI-thread-only -- it is measured off the panel on screen and spent by the geometry
         // pass, and nothing off the UI thread has any use for it.
+        // The silhouette the window currently carries.  UI-thread-only, like the region itself.
+        LauncherRegionMemo regionMemo;
+        // How far down the committed rectangle the reveal has clipped the silhouette, in physical
+        // pixels; 0 whenever the window is wearing its full shape.  UI-thread-only, like the memo.
+        int revealClipPx{};
         int previewBodyDp = 0;
         bool measuringPreviewBody = false;
         // One-shot: the next height decision folds with no slack band.  Only the release of a preview
@@ -1054,19 +1462,113 @@ namespace winrt::OmniRepere::implementation
         SearchResult previewHit;
         omni::insights::QuickLookContent previewContent;
         std::wstring previewPath;
-        std::deque<std::pair<std::uint64_t, std::wstring>> previewRequests;
+        // One entry per outstanding daemon preview request.  `neighbor` marks the prefetch half of
+        // the window: its answer fills the cache and is never shown, so a prefetched row cannot
+        // reparent the inspector away from the row the person is actually looking at.
+        struct PreviewRequest
+        {
+            std::uint64_t generation{};
+            std::wstring path;
+            // The hit the request was made for.  Only the prefetch rows need it -- the selected row
+            // resolves through previewHit again on arrival, which is what keeps a stale snapshot from
+            // describing the column.
+            SearchResult hit;
+            bool neighbor{};
+        };
+        std::deque<PreviewRequest> previewRequests;
+        // The speculative half of the same bounded budget: the active row and the rows around it no
+        // longer share a queue, because sharing one meant a neighbour request that took 214 ms on the
+        // daemon held the row the person is looking at behind it.  Both queues are bounded (one entry
+        // and MaxPreviewNeighborhood), so the second lane costs one thread and no new peak.
+        std::deque<PreviewRequest> previewSpeculative;
         std::optional<std::thread> previewWorker;
+        std::optional<std::thread> previewSpeculativeWorker;
+        // One-shot, and set when the warm-up is *attempted* rather than when it succeeds: a card
+        // that was already open when the timer fired must not be re-warmed behind the user.
+        bool rowsWarmed{};
+        std::int32_t warmAttempts{};
+        // What the slices borrowed from the launcher between two ticks.  Slices are separate
+        // dispatcher callbacks, so the geometry that makes an empty list measurable has to live
+        // in the window rather than on a stack frame; it is handed back whole the moment the
+        // warm-up finishes or breaks off.  UI-thread-only, like the warm-up itself.
+        std::int32_t warmRowsDone{};
+        bool warmGeometryLive{};
+        Microsoft::UI::Xaml::Visibility warmHostVisibility{
+            Microsoft::UI::Xaml::Visibility::Collapsed };
+        Microsoft::UI::Xaml::Visibility warmListVisibility{
+            Microsoft::UI::Xaml::Visibility::Collapsed };
+        double warmListMaxHeight{ std::numeric_limits<double>::quiet_NaN() };
+        // The mutation counter and the value it held when the warm-up first touched the list.  Two
+        // slices are two dispatcher callbacks, so an answer can land between them, and the only
+        // question the warm-up has to answer about the list is whether that happened.  Counting
+        // rows does not answer it -- an answer can hold exactly as many rows as the warm-up.
+        std::uint64_t listMutations{};
+        std::uint64_t warmListEpoch{};
+        Microsoft::UI::Dispatching::DispatcherQueueTimer warmTimer{ nullptr };
         Microsoft::UI::Dispatching::DispatcherQueueTimer previewTimer{ nullptr };
+        // Guide 73: the decoded surface the inspector is showing, kept so that closing and reopening
+        // the column on the row the person is looking at costs a lookup rather than a file read.
+        // Declared per AGENTS 37 --
+        //   purpose   : replay a reopened preview without the daemon round trip and without a decode;
+        //   key       : the SOURCE file (normalised path + (size, mtime) stamp) and the decode width,
+        //               because a 256 px surface may not stand in for another size;
+        //   max bytes : insights::MaxPreviewCacheBytes;
+        //   max entries: insights::MaxPreviewCacheEntries;
+        //   eviction  : MRU, and the front entry (the row on screen) is never evicted;
+        //   invalidation: the SOURCE (size, mtime) stamp the key carries.  The preview file the value
+        //               names is never probed: the daemon rewrites it in place, so its own mtime says
+        //               nothing, and a synchronous stat here is the exact stall the cache removes.
+        // UI-thread-only, exactly like the preview state above it.
+        struct PreviewValue
+        {
+            // The painted surface.  It is a WriteableBitmap that the window fills itself from a
+            // decoded PreviewSurface; it used to be a BitmapImage pointed at the daemon's cache file,
+            // which made every picture cost a second file open and a XAML-side decode.  Both derive
+            // from ImageSource, which is what the Image element actually wants.
+            Microsoft::UI::Xaml::Media::ImageSource bitmap{ nullptr };
+            // The preview file this surface was decoded from.  Empty until the daemon has named one.
+            // The cache key is NOT this path: the key names the SOURCE file, the only identity whose
+            // size and mtime actually change when the picture changes.
+            std::wstring source;
+        };
+        using PreviewCacheMap = omni::insights::PreviewCache<PreviewValue>;
+        using PreviewCacheEntries = std::vector<typename PreviewCacheMap::Entry>;
+        PreviewCacheMap previewCache{ omni::insights::MaxPreviewCacheBytes,
+            omni::insights::MaxPreviewCacheEntries };
+        // The preview file the Image element holds right now.  Applying that same file again is a
+        // no-op, which is what makes the redundant repaint after a worker returns cost nothing.
+        std::wstring previewShownSource;
+        // The picture the worker has been asked for and has not answered yet.  It is what lets a row
+        // that wants a picture keep the one already on screen instead of folding to text and growing
+        // back a moment later: the card resizes once, when the new surface arrives, not twice.
+        bool previewImagePending{};
+        // The preview trace for the current Active Result; 0 means none is open.  A preview is timed
+        // from the keystroke to the frame the picture reaches the screen, which is a different end
+        // point from the one the list uses, so it needs a trace of its own.
+        std::uint64_t previewTraceId{};
+        // The keystroke that moved the Active Result, recorded only while a diagnostics session is
+        // live.  A preview is owed an answer about the wait a person feels, which starts on the arrow
+        // key and not on the call that finally tells the column a new row is active; the list repaint
+        // inside MoveActiveResult sits in between and has never been named.
+        std::chrono::steady_clock::time_point navKeyAt{};
         // Presentation-only file metadata.  metaRequests is the single bounded hand-off to the
         // stat worker; metaCache is UI-thread-only and the worker only ever returns values.
         omni::insights::FileMetaCache metaCache;
         std::deque<std::wstring> metaRequests;
+        // What the stat worker has answered and the UI thread has not folded in yet, plus the flag
+        // saying a merge pass is already queued.  Both under `mutex`; the pair is what turns one
+        // dispatcher item into the whole batch instead of one item per stat.
+        std::deque<std::pair<std::wstring, omni::insights::FileMeta>> metaResults;
+        bool metaApplyScheduled{};
         std::optional<std::thread> metaWorker;
         // Doc 57.3 leading file-type icon.  iconRequests is the bounded hand-off to the shell
         // worker; iconCache is UI-thread-only and holds one painted surface per family, the null
         // surface being the record that the shell has no icon for that family.
         std::deque<std::wstring> iconRequests;
         std::deque<std::pair<std::wstring, Microsoft::UI::Xaml::Media::ImageSource>> iconCache;
+        // As for metaResults: resolved frames waiting for one merged paint pass on the UI thread.
+        std::deque<std::pair<std::wstring, platform::ShellIconFrame>> iconResults;
+        bool iconApplyScheduled{};
         std::optional<std::thread> iconWorker;
 
         ~Implementation()
@@ -1084,6 +1586,9 @@ namespace winrt::OmniRepere::implementation
             }
             if (previewWorker) {
                 previewWorker->join();
+            }
+            if (previewSpeculativeWorker) {
+                previewSpeculativeWorker->join();
             }
             if (metaWorker) {
                 metaWorker->join();
@@ -1105,6 +1610,7 @@ namespace winrt::OmniRepere::implementation
                 Shell_NotifyIconW(NIM_DELETE, &trayIcon);
             }
             settingsWindow = nullptr;
+            beatTimer = nullptr;
             busyTimer = nullptr;
             hoverTimer = nullptr;
             collapseTimer = nullptr;
@@ -1115,6 +1621,7 @@ namespace winrt::OmniRepere::implementation
             refineTimer = nullptr;
             previewTimer = nullptr;
             previewMeasureTimer = nullptr;
+            geometryHoldTimer = nullptr;
 
         }
     };
@@ -1193,6 +1700,15 @@ namespace winrt::OmniRepere::implementation
             [this] { ScheduleRender(); });
         implementation->previewMeasureTimer = CreateTimer(PreviewMeasureDelayMs, false,
             [this] { UpdatePreviewBodyDp(); });
+        implementation->geometryHoldTimer = CreateTimer(GeometryHoldMs, false,
+            [this] { FlushParkedLauncherHeight(); });
+        // Diagnostics only, and deliberately outside the slow-callback gate: a beat that never
+        // recorded a gap proves the thread was alive and idle while a callback sat queued.
+        implementation->beatTimer = CreateTimer(UiBeatIntervalMs, true, [this] { RecordUiBeat(); });
+        implementation->lastBeat = std::chrono::steady_clock::now();
+        if (omni::diag::LatencyLog::Instance().Enabled() && implementation->beatTimer != nullptr) {
+            implementation->beatTimer.Start();
+        }
         // The preview box band belongs to the launcher design table, because the height arithmetic
         // that decides how tall the card has to be reads the same two numbers.
         if (auto box = PreviewBox()) {
@@ -1340,6 +1856,14 @@ namespace winrt::OmniRepere::implementation
         if (const auto rootBrush = RootGrid().Background()) {
             implementation->cardBackground = rootBrush;
         }
+        // The first decode this worker performs costs 8-9 ms on this machine -- activating the
+        // codec DLL, creating WIC's factory and instantiating a JPEG decoder -- and it was paid by
+        // whichever picture the user asked for first, while the column sat empty.  The worker lives
+        // for the window, so it starts with the window and warms the codec before it is needed.
+        implementation->previewWorker = std::thread{ [this] { PreviewWorker(false); } };
+        implementation->warmTimer = CreateTimer(WarmPresentationDelayMs, true,
+            [this] { WarmResultRows(); });
+        implementation->warmTimer.Start();
         AdjustWindowBounds(LauncherIdleHeightDp);
         HideLauncher();
 
@@ -1353,9 +1877,13 @@ namespace winrt::OmniRepere::implementation
         auto timer = DispatcherQueue().CreateTimer();
         timer.Interval(std::chrono::milliseconds{ intervalMs > 0 ? intervalMs : 1 });
         timer.IsRepeating(repeating);
-        timer.Tick([weak = get_weak(), action = std::move(action)](auto const&, auto const&)
+        timer.Tick([weak = get_weak(), action = std::move(action),
+            intervalMs](auto const&, auto const&)
         {
             if (action && weak.get()) {
+                // The interval names which timer it was; the cost names what its action spent.
+                const omni::diag::ScopedSlowPhase tickCost("ui.timer", SlowCallbackUs,
+                    static_cast<std::uint64_t>(intervalMs));
                 action();
             }
         });
@@ -1367,9 +1895,23 @@ namespace winrt::OmniRepere::implementation
         if (!implementation || !action) {
             return;
         }
-        implementation->dispatcher.TryEnqueue([weak = get_weak(), action = std::move(action)]
+        // Nothing between here and `action()` is measured, so the wait a queued callback spends
+        // behind an occupied dispatcher was invisible: a frame that took 3 ms to run but 30 ms to
+        // start looked like a 3 ms frame.  The enqueue instant is captured outside the lambda so the
+        // phase names the queue, not the work.
+        const auto postedAt = std::chrono::steady_clock::now();
+        const auto queued = static_cast<std::uint64_t>(
+            implementation->queuedCallbacks.fetch_add(1, std::memory_order_relaxed) + 1);
+        implementation->dispatcher.TryEnqueue([weak = get_weak(), action = std::move(action),
+            postedAt, queued, this]
         {
             if (const auto window = weak.get()) {
+                implementation->queuedCallbacks.fetch_sub(1, std::memory_order_relaxed);
+                // detail is how many were in front of it -- a long wait with none queued is a blocked
+                // thread, a long wait with ten queued is a queue.
+                omni::diag::LatencyLog::Instance().Phase("ui.queue",
+                    std::chrono::steady_clock::now() - postedAt, queued);
+                const omni::diag::ScopedSlowPhase runCost("ui.run", SlowCallbackUs);
                 action();
             }
         });
@@ -1455,6 +1997,7 @@ namespace winrt::OmniRepere::implementation
             implementation->lastRenderAt = now;
         }
         // Outside the lock: a render pass reads the rows, and reads the same mutex to do it.
+        const omni::diag::ScopedSlowPhase pumpCost("ui.pump", SlowCallbackUs);
         action();
     }
 
@@ -1618,6 +2161,10 @@ namespace winrt::OmniRepere::implementation
     {
         auto* self = reinterpret_cast<MainWindow*>(referenceData);
         (void)subclassId;
+        // Scoped over the whole procedure because the expensive half of a resize, an input item or a
+        // paint is the framework's own code below this point, not the handful of lines above it.
+        const omni::diag::ScopedSlowPhase messageCost("win.msg", SlowWindowMessageUs,
+            static_cast<std::uint64_t>(message));
         if (self != nullptr) {
             // 82: owner-draw entries and dynamic shell submenus only work while the
             // menu-related messages go back to the platform layer, which owns the
@@ -1872,6 +2419,12 @@ namespace winrt::OmniRepere::implementation
         // Guide 6.1: turning the switch on builds the preview for the Active Result that is already
         // selected, and turning it off releases the bitmap the column was holding.
         UpdatePreview();
+        // The column just opened, so every picture in the card is about to be pointed at, and only the
+        // Active Result has been asked for.  The speculative lane and its queue cap are the bound; a
+        // column that is switched off again never spends them.
+        if (enabled) {
+            WarmPreviewViewport();
+        }
     }
 
     // Guide 2.6: compact and expanded are one surface with a different number of visible rows, not
@@ -1942,8 +2495,8 @@ namespace winrt::OmniRepere::implementation
             : clicked == VideoFilter() ? 3u
             : clicked == AudioFilter() ? 4u
             : 5u;
-        // A click is the same projection the keyboard performs.  The six tabs are six states of one
-        // batch, so the list repaints and the daemon is not asked the same question twice.
+        // A click narrows the answer the same way the keyboard does: the tab goes out as the
+        // filter of a fresh generation, and the reply replaces the list.
         ApplyTypeFilter(filterIndex);
         SearchBox().Focus(FocusState::Keyboard);
     }
@@ -2044,6 +2597,9 @@ namespace winrt::OmniRepere::implementation
             if (ResultList().Items().Size() != 0 && !IsDetailsPaneFocused()
                 && !IsResultListFocused()) {
                 arguments.Handled(true);
+                if (omni::diag::LatencyLog::Instance().Enabled()) {
+                    implementation->navKeyAt = std::chrono::steady_clock::now();
+                }
                 MoveActiveResult(arguments.Key() == Windows::System::VirtualKey::Down);
             }
             return;
@@ -2256,6 +2812,13 @@ namespace winrt::OmniRepere::implementation
         if (!implementation || !args.Item().try_as<winrt::OmniRepere::ResultItem>()) {
             return;
         }
+        // Timestamped, because this event is the only place the list tells us it is building a row.
+        // A render pass whose gap between two dispatch callbacks is full of these timestamps is a pass
+        // spending its time realising and rebinding containers, which is a different fix from a slow
+        // daemon or a slow row template.
+        omni::diag::LatencyLog::Instance().Phase("xaml.container",
+            std::chrono::steady_clock::duration::zero(),
+            static_cast<std::uint64_t>(args.ItemIndex()) + 1);
         // The event says which row changed hands and hands over no container for it, and asking
         // the generator for one mid-pass is where a row used to pick up another row's name.  All
         // this can honestly do is say that a pass is owed; SyncRowNames runs it once the list has
@@ -2417,12 +2980,23 @@ namespace winrt::OmniRepere::implementation
 
     void MainWindow::SelectFilter(std::uint32_t filterIndex)
     {
-        AllFilter().IsChecked(filterIndex == 0);
-        DocumentFilter().IsChecked(filterIndex == 1);
-        ImageFilter().IsChecked(filterIndex == 2);
-        VideoFilter().IsChecked(filterIndex == 3);
-        AudioFilter().IsChecked(filterIndex == 4);
-        OtherFilter().IsChecked(filterIndex == 5);
+        // Writing a check state that is already there is not free: each ToggleButton answers an
+        // IsChecked change by driving its visual-state group, and a tab switch used to write all six
+        // whether or not they moved.  Two of them ever change; only those two are written now.
+        const auto check = [filterIndex](auto const& tab, std::uint32_t index)
+        {
+            const bool wanted = filterIndex == index;
+            const auto held = tab.IsChecked();
+            if (!held || held.GetBoolean() != wanted) {
+                tab.IsChecked(wanted);
+            }
+        };
+        check(AllFilter(), 0);
+        check(DocumentFilter(), 1);
+        check(ImageFilter(), 2);
+        check(VideoFilter(), 3);
+        check(AudioFilter(), 4);
+        check(OtherFilter(), 5);
         // The selected look is the template's business alone.  TypeFilterTabStyle answers Checked,
         // CheckedPointerOver and CheckedPressed with the accent underline and accent text from the
         // card's theme dictionaries, so the code here only moves the check state: a local Foreground
@@ -2436,51 +3010,178 @@ namespace winrt::OmniRepere::implementation
         if (!implementation) {
             return;
         }
+        omni::diag::ScopedPhase const switchPhase("filter.switch");
         const std::uint32_t selected = omni::insights::NormalizeTypeFilterIndex(filterIndex);
+        // A tab click is a user-perceived interaction, so it gets its own trace rather than hiding
+        // inside whatever search happened to be in flight: the number that matters is "keystroke to
+        // repainted card", and nothing else on the books measures that.
+        const std::uint64_t filterTrace = omni::diag::LatencyLog::Instance().BeginTrace(
+            omni::diag::TraceKind::Filter);
         implementation->typeFilter = selected;
-        SelectFilter(selected);
-        // The tabs are one projection of the batch that is already on screen, so switching one
-        // re-renders those rows instead of asking the daemon the same question a second time.  That
-        // is what keeps the picture honest: the selected tab still reads the whole total while only
-        // its own rows are on the list.
-        std::vector<SearchResult> hits;
-        std::uint64_t generation = 0;
+        {
+            omni::diag::ScopedPhase const phase("filter.tabs");
+            SelectFilter(selected);
+        }
+        // A type tab is a real narrowing of the answer, not a slice of whatever the last top-K
+        // batch happened to contain: the tab goes out as an extension filter on a fresh
+        // generation.  Projecting a cached batch is what made one tab look empty at one query and
+        // full at the next.  The lexical pass answers immediately and the semantic refine follows
+        // on the settle pause, the same two-phase dispatch a keystroke uses.
+        const std::wstring query = SearchBox().Text().c_str();
+        {
+            omni::diag::ScopedPhase const phase("filter.labels");
+            RefreshTypeFilterLabels(query);
+        }
+        std::uint32_t candidates = 0;
         {
             std::lock_guard lock{ implementation->mutex };
-            hits = implementation->hits;
-            generation = implementation->searchGeneration;
+            if (implementation->unfilteredHitsQuery == query) {
+                candidates = static_cast<std::uint32_t>(implementation->unfilteredHits.size());
+            }
         }
-        RenderResults(generation, std::wstring{}, std::move(hits), true, 0);
+        omni::diag::LatencyLog::Instance().FilterMetadata(filterTrace, selected, candidates);
+        // Two refinements keep the click instant without changing what a tab means.  When the batch
+        // on screen already IS the whole answer for this tab, asking again only adds the latency the
+        // click is felt as -- and the fresh generation would blank the preview for no reason -- so
+        // the local answer is painted and the daemon is not asked at all.  Otherwise the request goes
+        // out first and the slice already on screen is painted from it afterwards, so a click is never
+        // answered by an unchanged screen.  The order matters: DispatchSearch blanks the preview and
+        // the repaint refills it inside the same call stack, so the inspector never shows a frame of
+        // nothing between the click and the answer.
+        if (TypeFilterAnswerIsLocal(query)) {
+            if (!PaintTypeFilterProjection(query, filterTrace)) {
+                omni::diag::LatencyLog::Instance().RenderDone(filterTrace, 0, true);
+            }
+            return;
+        }
+        DispatchSearch(query);
+        if (!PaintTypeFilterProjection(query, filterTrace)) {
+            omni::diag::LatencyLog::Instance().RenderDone(filterTrace, 0, true);
+        }
     }
 
-    void MainWindow::UpdateTypeFilterCounts(std::vector<SearchResult> const& hits)
+    void MainWindow::NoteTypeFilterCounts(std::vector<SearchResult> const& hits,
+        std::wstring const& query)
     {
-        // The counts are a histogram of the batch the daemon answered, not of the slice on screen, so
-        // they stay put while the person steps through the tabs and the five named numbers add up to
-        // the first one.  Exact numbers: a rounded "20+" would break that sum.
+        // The six numbers are the histogram of an unfiltered batch: they describe the query, not
+        // the tab underlined, so the five named counts add up to the first one and stepping
+        // through the tabs never moves a number.  Exact numbers -- a rounded "20+" breaks the sum.
         std::vector<std::uint32_t> indexes;
         indexes.reserve(hits.size());
         for (SearchResult const& hit : hits) {
             indexes.push_back(omni::insights::TypeFilterIndexForHit(hit.kind, hit.path));
         }
-        const std::array<std::size_t, omni::insights::TypeFilterCount> counts
-            = omni::insights::TypeFilterHistogram(indexes);
+        implementation->typeFilterCounts = omni::insights::TypeFilterHistogram(indexes);
+        // A batch only speaks for the text it answered, and a blank query never produces one, so a
+        // blank slot is the honest "no counts yet".
+        implementation->typeFilterCountsQuery
+            = omni::insights::IsBlankQuery(query) ? std::wstring{} : query;
+        RefreshTypeFilterLabels(query);
+    }
 
-        AllFilter().Content(winrt::box_value(omni::insights::TypeFilterTabLabel(0u, counts[0])));
-        DocumentFilter().Content(winrt::box_value(omni::insights::TypeFilterTabLabel(1u, counts[1])));
-        ImageFilter().Content(winrt::box_value(omni::insights::TypeFilterTabLabel(2u, counts[2])));
-        VideoFilter().Content(winrt::box_value(omni::insights::TypeFilterTabLabel(3u, counts[3])));
-        AudioFilter().Content(winrt::box_value(omni::insights::TypeFilterTabLabel(4u, counts[4])));
-        OtherFilter().Content(winrt::box_value(omni::insights::TypeFilterTabLabel(5u, counts[5])));
+    void MainWindow::RefreshTypeFilterLabels(std::wstring const& query)
+    {
+        // The histogram belongs to one query text and to the unfiltered batch of that text.  Once
+        // the text changes the tabs fall back to their bare names rather than quoting a number
+        // that no longer holds, which is the honest version of a stale count.
+        const bool haveCounts = !implementation->typeFilterCountsQuery.empty()
+            && implementation->typeFilterCountsQuery == query;
+        const auto label = [this, haveCounts](std::uint32_t const index) -> std::wstring
+        {
+            // Normalized before it indexes the array: the tab count is a compile-time constant, so
+            // a stray index must wrap onto a real tab rather than read past the end of it.
+            return haveCounts
+                ? omni::insights::TypeFilterTabLabel(index, implementation->typeFilterCounts[
+                    omni::insights::NormalizeTypeFilterIndex(index)])
+                : omni::insights::TypeFilterTabName(index);
+        };
+        // Every render re-asks for the six labels, and every render used to write all six: each
+        // write boxes a string and invalidates the tab strip's layout on the way.  A label only
+        // costs anything when the text under it actually moved, which between two keystrokes of one
+        // query it never does.
+        const auto assign = [](auto const& tab, std::wstring const& text)
+        {
+            const auto held = tab.Content().try_as<winrt::hstring>();
+            if (const std::wstring now = held ? std::wstring{ held.value() } : std::wstring{};
+                now != text) {
+                tab.Content(winrt::box_value(text));
+            }
+        };
+        assign(AllFilter(), label(0u));
+        assign(DocumentFilter(), label(1u));
+        assign(ImageFilter(), label(2u));
+        assign(VideoFilter(), label(3u));
+        assign(AudioFilter(), label(4u));
+        assign(OtherFilter(), label(5u));
+    }
+
+    // Whether the tab underlined already has its whole answer on screen, so that asking the daemon
+    // would only spend the time the user feels as lag.  Three things have to hold: the batch on hand
+    // answered THIS text; it came back final and short of the top-K cap, so no matching file can
+    // exist outside it; and, for a tab the daemon narrows with an extension set, no semantic leg is
+    // switched on -- a second ANN pass carries its own top-K and can name files the unfiltered pass
+    // never reached.  全部 and 其他 need no third condition because the daemon is sent no extension
+    // set for them at all, which makes its answer exactly this batch.
+    bool MainWindow::TypeFilterAnswerIsLocal(std::wstring const& query)
+    {
+        if (!implementation || implementation->unfilteredHits.empty()
+            || implementation->unfilteredHitsQuery != query
+            || !implementation->unfilteredHitsComplete) {
+            return false;
+        }
+        if (omni::insights::TypeFilterExtensions(implementation->typeFilter).empty()) {
+            return true;
+        }
+        bool semantic = true;
+        {
+            std::lock_guard lock{ implementation->mutex };
+            semantic = implementation->pendingOptions.semantic;
+        }
+        return !semantic;
+    }
+
+    // Paints the selected tab out of the batch that is already held.  It goes through RenderResults
+    // rather than a copy of its logic, so the pooled rows, the tab histogram, the geometry pass and
+    // the preview projection behave identically to a daemon frame -- including refusing a generation
+    // this window no longer owns.
+    bool MainWindow::PaintTypeFilterProjection(std::wstring const& query, std::uint64_t traceId)
+    {
+        if (!implementation || implementation->unfilteredHits.empty()
+            || implementation->unfilteredHitsQuery != query) {
+            return false;
+        }
+        std::uint64_t generation = 0;
+        {
+            std::lock_guard lock{ implementation->mutex };
+            generation = implementation->searchGeneration;
+        }
+        // The caller owns the trace: a projection painted for a tab click is timed as that click,
+        // and a projection painted for anything else passes the no-trace value 0, which the
+        // LatencyLog ignores.
+        RenderResults(generation, std::wstring{}, implementation->unfilteredHits,
+            implementation->unfilteredHitsComplete, traceId);
+        if (!implementation->unfilteredHitsComplete && implementation->busyTimer) {
+            // The slice on screen is provisional: RenderResults cleared the busy hint as part of
+            // painting it, and the answer that will confirm or replace it has not yet had its chance
+            // to be slow.
+            implementation->busyTimer.Start();
+        }
+        return true;
     }
 
     SearchFilters MainWindow::CurrentFilters()
     {
         SearchFilters filters;
-        // The type tabs deliberately contribute nothing here.  A backend extension filter cannot say
-        // what the catch-all tab is -- it is every kind and extension the other tabs do not claim --
-        // and one query per tab would make the counts describe a different batch than the one on
-        // screen.  They are a projection instead, applied in RenderResults.
+        // Tabs 1..4 go out as one extension set: same-field extension predicates OR, so a tab sees
+        // the whole type -- jpg OR png OR webp is one tab -- rather than the slice of the previous
+        // batch that happened to be a picture.  The two remaining tabs send nothing: the all tab
+        // wants every row, and the catch-all is defined as whatever the four named sets do not
+        // claim, which an extension filter cannot express because negation is prefix-only.  That
+        // tab stays the client-side complement it has always been, applied in RenderResults.
+        for (wchar_t const* const extension : omni::insights::TypeFilterExtensions(
+                 implementation->typeFilter)) {
+            filters.extensions.emplace_back(extension);
+        }
         return filters;
     }
 
@@ -2552,6 +3253,7 @@ namespace winrt::OmniRepere::implementation
             {
                 std::lock_guard lock{ implementation->mutex };
                 implementation->pendingQuery.clear();
+                implementation->generationQuery.clear();
                 ++implementation->searchGeneration;
                 implementation->hits.clear();
                 ResetVisibleOrderLocked();
@@ -2571,10 +3273,13 @@ namespace winrt::OmniRepere::implementation
         {
             std::lock_guard lock{ implementation->mutex };
             implementation->pendingQuery = query;
+            implementation->generationQuery = query;
             implementation->submittedOptions = options;
             implementation->pendingTraceId = traceId;
             if (newGeneration) {
                 implementation->pendingFilters = CurrentFilters();
+                implementation->generationUsesExtensionFilter
+                    = !implementation->pendingFilters.extensions.empty();
                 ++implementation->searchGeneration;
                 ResetVisibleOrderLocked();
                 const std::uint64_t superseded = implementation->inFlightRequestId;
@@ -2672,6 +3377,7 @@ namespace winrt::OmniRepere::implementation
                 reply = client.StreamSearchFiltered(request,
                 [this, generation, traceId](SearchReply const& batch)
             {
+                omni::diag::LatencyLog::Instance().CountFrame(traceId);
                 omni::diag::LatencyLog::Instance().FirstFrame(traceId,
                     static_cast<std::uint32_t>(batch.hits.size()));
                 bool current = false;
@@ -2729,6 +3435,9 @@ namespace winrt::OmniRepere::implementation
                     implementation->inFlightRequestId = 0;
                 }
             }
+            if (!reply.error.empty()) {
+                omni::diag::LatencyLog::Instance().MarkFailure(traceId, reply.error);
+            }
             bool current = false;
             std::vector<SearchResult> hits;
             {
@@ -2743,31 +3452,67 @@ namespace winrt::OmniRepere::implementation
                     hits = implementation->hits;
                 }
             }
+            // 8.5 puts the ANN leg behind the settle pause so a refine can never
+            // delay a batch the person is already reading.  That premise fails for
+            // a lexical pass that answered with NOTHING: there is no batch to
+            // protect, and for a semantic question -- a photo found by a word that
+            // appears nowhere in its filename -- the refine is not an enrichment
+            // but the whole answer, so the settle pause turns into dead air and it
+            // is the one part of "search feels slow" that no cache removes.  Ask
+            // for the refine the moment the empty lexical answer is known, on the
+            // same generation; RequestSemanticRefine still declines when the box
+            // has moved on or semantics are off, and the pass it dispatches carries
+            // semantic=true, so this hook cannot re-arm itself.
+            const std::optional<std::size_t> settledQueryBytes =
+                omni::insights::Utf8Length(query);
+            const bool refineAfterEmpty = current && !request.options.semantic
+                && reply.error.empty() && hits.empty()
+                && settledQueryBytes.has_value() && *settledQueryBytes <= MaxQueryLength;
             if (current) {
                 omni::diag::LatencyLog::Instance().FinalFrame(traceId,
                     static_cast<std::uint32_t>(hits.size()));
-                PostRender([this, generation, traceId,
+                PostRender([this, generation, traceId, refineAfterEmpty,
                     error = std::move(reply.error), hits = std::move(hits)]
                 {
-                    RenderResults(generation, error, std::move(hits), true, traceId);
+                    RenderResults(generation, error, std::move(hits), true, traceId, refineAfterEmpty);
+                    if (refineAfterEmpty) {
+                        if (implementation && implementation->refineTimer) {
+                            implementation->refineTimer.Stop();
+                        }
+                        RequestSemanticRefine();
+                    }
                 }, true);
             }
         }
     }
 
     void MainWindow::RenderResults(std::uint64_t generation, std::wstring const& error,
-        std::vector<SearchResult> hits, bool final, std::uint64_t traceId)
+        std::vector<SearchResult> hits, bool final, std::uint64_t traceId, bool refineFollows)
     {
         if (!implementation) {
             return;
         }
+        std::wstring batchQuery;
+        bool filteredBatch = false;
         {
             std::lock_guard lock{ implementation->mutex };
             if (generation != implementation->searchGeneration) {
                 return;
             }
+            batchQuery = implementation->generationQuery;
+            filteredBatch = implementation->generationUsesExtensionFilter;
         }
         omni::diag::LatencyLog::Instance().RenderStart(traceId);
+        // A repaint is where the frame is either kept or lost, and it is a chain of passes rather
+        // than one number, so each pass is timed separately.  The clock reads are cheap and the
+        // writes only happen when the recorder is switched on.
+        std::chrono::steady_clock::time_point phaseMark = std::chrono::steady_clock::now();
+        auto const phase = [&](char const* name, std::uint64_t detail)
+        {
+            const auto now = std::chrono::steady_clock::now();
+            omni::diag::LatencyLog::Instance().Phase(name, now - phaseMark, detail);
+            phaseMark = now;
+        };
         // Whether folding the card is allowed at all while this answer is on screen.
         implementation->lastBatchFinal = final;
         if (implementation->busyTimer) {
@@ -2779,16 +3524,26 @@ namespace winrt::OmniRepere::implementation
                 std::lock_guard lock{ implementation->mutex };
                 if (generation == implementation->searchGeneration) {
                     implementation->hits.clear();
+                    // A failed answer describes nothing, so it must not be what a later tab click
+                    // paints from.
+                    implementation->unfilteredHits.clear();
+                    implementation->unfilteredHitsQuery.clear();
+                    implementation->unfilteredHitsComplete = false;
                 }
             }
             ResetRendered();
-            const std::wstring message = error == L"daemon is unavailable"
+            const std::wstring message = omni::ipc::IsDaemonTransportFailure(error)
                 ? std::wstring{ L"正在重新连接索引服务\x2026" }
                 : L"搜索失败：" + error;
             ShowStatus(winrt::hstring{ message });
             SetStatusPanelVisible(true);
             FilterPanel().Visibility(Visibility::Visible);
-            UpdateTypeFilterCounts({});
+            if (filteredBatch) {
+                RefreshTypeFilterLabels(batchQuery);
+            }
+            else {
+                NoteTypeFilterCounts({}, batchQuery);
+            }
             SetNoMatchVisible(final);
             UpdateResultGeometry(false);
             UpdateDetailsPanel();
@@ -2796,12 +3551,33 @@ namespace winrt::OmniRepere::implementation
             return;
         }
         // Counted here, before the projection and before the render cap: the six numbers describe
-        // the batch this answer is, so they read the same whatever tab is underlined.
-        UpdateTypeFilterCounts(hits);
+        // an unfiltered batch, because only such a batch can speak for all six tabs.  An answer
+        // that already carries a type tab extension set leaves them as they were -- recounting it
+        // would report five zeros and one total -- and the labels fall back to bare names whenever
+        // the histogram no longer belongs to this text.
+        if (filteredBatch) {
+            RefreshTypeFilterLabels(batchQuery);
+        }
+        else {
+            NoteTypeFilterCounts(hits, batchQuery);
+            // Keep the whole batch for the six tabs to be projected from -- recorded before the
+            // projection and before the render cap have had their say, because a tab has to be able
+            // to answer for rows the cap trimmed.  An answer that finished short of the cap cannot
+            // have a matching file outside it, and that is what later lets a tab paint from here
+            // instead of waiting for the pipe.
+            std::lock_guard lock{ implementation->mutex };
+            if (generation == implementation->searchGeneration) {
+                implementation->unfilteredHitsQuery = batchQuery;
+                implementation->unfilteredHits = hits;
+                implementation->unfilteredHitsComplete
+                    = final && hits.size() < implementation->topK;
+            }
+        }
         // The type tabs are a projection over this batch: the counts above read the whole batch and
         // the list below shows the selected slice, which is why the tab that is underlined reports a
         // total larger than the rows on screen.  Projecting before the cap also means the cap trims
         // what the person can reach rather than what was counted.
+        phase("render.counts", hits.size());
         if (implementation->typeFilter != omni::insights::TypeFilterAll) {
             std::vector<SearchResult> slice;
             slice.reserve(hits.size());
@@ -2816,6 +3592,7 @@ namespace winrt::OmniRepere::implementation
         if (hits.size() > MaxRenderedResults) {
             hits.resize(MaxRenderedResults);
         }
+        phase("render.project", hits.size());
         // 33: streaming batches reuse the bound ResultItem instances instead of
         // rebuilding every row, so a late batch costs one pass over the changed
         // tail rather than a full visual-tree rebuild.
@@ -2842,6 +3619,7 @@ namespace winrt::OmniRepere::implementation
         }
         implementation->rendered = std::move(next);
         // Everything that answers "which row is this?" reads the list, so it reads this.
+        phase("render.items", implementation->rendered.size());
         implementation->listedHits = std::move(hits);
         // The copies an open group showed were derived from the batch that has just been replaced,
         // so they go with it: a streamed batch that no longer answers with the parent must not keep
@@ -2870,15 +3648,29 @@ namespace winrt::OmniRepere::implementation
             implementation->pendingChevronId = 0;
         }
         ApplyExpansionState();
+        phase("render.expand", implementation->copyGroups.size());
         // Turning the parents plus whatever the expansion produced into the rows the list actually
         // holds, and moving only the tail the batch changed.  The Active Result comes back by row
         // identity, which is the only thing that survives a batch that inserted copies above it.
-        const int restoredIndex = SyncRowSlots();
-        if (restoredIndex >= 0) {
-            ResultList().ScrollIntoView(ResultList().Items().GetAt(
-                static_cast<std::uint32_t>(restoredIndex)));
-        }
-        const bool showNoMatch = final && implementation->listedHits.empty();
+        //
+        // The scroll gets its own name because render.rows used to cover both calls with only
+        // rows.mutate inside them: 8.4 ms measured, 0.4 ms of it accounted for.  Which of the two
+        // calls spends the rest is the difference between a row-synchronisation problem and a
+        // scroll-into-view problem, and the two need opposite fixes.
+        const auto syncAt = std::chrono::steady_clock::now();
+        const int activeRow = SyncRowSlots();
+        phase("rows.slots", implementation->rows.size());
+        ScrollRowIntoView(ResultList(), activeRow);
+        phase("rows.intoview", static_cast<std::uint64_t>(activeRow + 1));
+        phase("render.rows", implementation->rows.size());
+        // Guide 2.4.2: an intermediate zero result must not be presented as the answer.  A lexical pass
+        // that found nothing for a photo word is not "no match", it is the half of the answer that the
+        // semantic leg exists to supply, and the refine for it has already been dispatched on this same
+        // generation.  Saying so here keeps "没有找到匹配内容" off the card for the tens of milliseconds the
+        // ANN leg needs instead of flashing it over every semantic hit -- and with the notice hidden the
+        // geometry pass has nothing to add, so the card holds the height it already committed to rather
+        // than opening a no-match row it would have to fold again a frame later.
+        const bool showNoMatch = final && implementation->listedHits.empty() && !refineFollows;
         // A finished answer replaces the failure that explained why there was none, so a notice is
         // consumed here instead of sticking under every later query.  Shell failures do not re-render,
         // so those stay until the next answer, which is the behaviour the person expects.
@@ -2894,20 +3686,85 @@ namespace winrt::OmniRepere::implementation
         ResultsHost().Visibility(implementation->listedHits.empty() && !showNoMatch
             ? Visibility::Collapsed
             : Visibility::Visible);
+        // One geometry commit for the whole pass.  The scope opens before anything in the card can ask
+        // for a height and commits from the state the pass finishes in, which is the only state a person
+        // can ever see -- the UI thread has been inside this function the entire time.
+        const DeferredAction batchScope{ [this]
+            {
+                if (!implementation) {
+                    return;
+                }
+                const bool animate = implementation->geometryBatchAnimate;
+                const bool pending = implementation->geometryBatchPending;
+                implementation->geometryBatching = false;
+                implementation->geometryBatchPending = false;
+                implementation->geometryBatchAnimate = false;
+                if (pending) {
+                    UpdateResultGeometry(animate);
+                }
+            } };
+        implementation->geometryBatching = true;
         UpdateDetailsPanel();
+        phase("render.details", 0);
         // Semantic refine keeps the generation and enriches the same list, so the preview has to
         // follow the refreshed hits instead of describing a stale row.
         UpdatePreview();
+        phase("render.preview", 0);
         // The inspector has its content now, so this is the moment to ask it how tall it needs, and
         // the geometry pass spends that answer.  Asking after the geometry pass is what made the
         // preview clip inside a card the preview could have afforded.
         UpdatePreviewBodyDp();
-        UpdateResultGeometry(true);
+        phase("render.body", 0);
+        // Guide 2.4.6 point 2: a streaming or refined answer keeps the height it has and changes the
+        // rows inside it.  The opening ramp belongs to the card that is not on screen yet; re-ramping it
+        // for every later frame is what read as the card breathing, and each of its frames pays a
+        // full-window silhouette.
+        const bool firstReveal = implementation->targetHeightDp <= LauncherIdleHeightDp;
+        UpdateResultGeometry(firstReveal);
+        phase("render.geometry", 0);
+        // Diagnostics only, and the reason it is honest: XAML arranges the tree it was just told
+        // about on the next layout opportunity, after this function has returned, so no phase
+        // wrapped around this call can see it.  Asking for the layout here charges the same work to
+        // a name, and the later pass finds the tree already arranged and costs nothing extra.
+        if (omni::diag::LatencyLog::Instance().Enabled()) {
+            const auto probeRows = static_cast<std::uint64_t>(implementation->rows.size());
+            // Each forced layout gets its own scope now: they sit one after another, so an outer scope
+            // charged the list's arrange to nothing and the root's to both, and the two numbers could
+            // not be added up.
+            {
+                const omni::diag::ScopedPhase listLayout("list.layout", probeRows);
+                ResultList().UpdateLayout();
+            }
+            {
+                const omni::diag::ScopedPhase forcedLayout("xaml.layout", probeRows);
+                RootGrid().UpdateLayout();
+            }
+            // The one number that separates "the list is laying out every row" from "the rows are
+            // virtualised and each one is expensive": a container count near the row total is a list
+            // that realises everything, a count near the viewport is a DataTemplate too heavy for the
+            // rows it does realise.  Those two need opposite fixes, and Extent against Viewport says
+            // which of them the card is in.
+            const auto list = ResultList();
+            omni::diag::LatencyLog::Instance().Phase("xaml.viewport",
+                std::chrono::steady_clock::duration::zero(),
+                static_cast<std::uint64_t>(std::max(0.0, list.ActualHeight())));
+            std::uint64_t realized = 0;
+            {
+                const omni::diag::ScopedPhase walk("xaml.walk", probeRows);
+                realized = CountRowContainers(list, 0);
+            }
+            omni::diag::LatencyLog::Instance().Phase("xaml.realized",
+                std::chrono::steady_clock::duration::zero(), realized);
+        }
         omni::diag::LatencyLog::Instance().RenderDone(traceId,
             static_cast<std::uint32_t>(implementation->listedHits.size()), final);
         if (!final) {
             return;
         }
+        // The answer has stopped changing, so the viewport is worth warming: a picture the person can
+        // already see should not pay its first daemon round trip at the moment they point at it.  A
+        // streamed frame is not settled yet, which is why this sits after the early return.
+        WarmPreviewViewport();
         const std::size_t total = implementation->listedHits.size();
         const std::wstring announcement = total == 0
             ? std::wstring{ L"没有找到匹配内容" }
@@ -3142,37 +3999,73 @@ namespace winrt::OmniRepere::implementation
                 implementation->metaRequests.pop_front();
             }
             const omni::insights::FileMeta meta = omni::insights::QueryFileMeta(path);
-            PostToUi([this, path, meta]
+            // One dispatcher item folds in every stat that landed while it was busy.  One item per
+            // path put up to 32 queued callbacks ahead of the preview and the render pass, and each
+            // of them re-read every realized row, so the queue a picture waited behind was mostly
+            // metadata bookkeeping.
+            bool schedule = false;
             {
-                ApplyFileMeta(path, meta);
-            });
+                std::lock_guard lock{ implementation->mutex };
+                if (implementation->exitRequested) {
+                    return;
+                }
+                if (implementation->metaResults.size() < MaxMetaRequestsQueued) {
+                    implementation->metaResults.emplace_back(path, meta);
+                }
+                schedule = !implementation->metaApplyScheduled;
+                implementation->metaApplyScheduled = schedule;
+            }
+            if (schedule) {
+                PostToUi([this]
+                {
+                    ApplyFileMetas();
+                });
+            }
         }
     }
 
-    void MainWindow::ApplyFileMeta(
-        std::wstring const& path,
-        omni::insights::FileMeta const& meta)
+    void MainWindow::ApplyFileMetas()
     {
         if (!implementation) {
             return;
         }
+        // The flag and the queue change hands under one lock: a stat that lands while this pass is
+        // running schedules the next one rather than arriving in the gap and never being seen.
+        std::deque<std::pair<std::wstring, insights::FileMeta>> arrived;
         {
             std::lock_guard lock{ implementation->mutex };
             if (implementation->exitRequested) {
                 return;
             }
-            // A refusal is cached too, so a deleted or offline file is not re-probed per keystroke.
-            implementation->metaCache.Put(path, meta);
+            implementation->metaApplyScheduled = false;
+            arrived.swap(implementation->metaResults);
         }
-        const winrt::hstring target{ path };
+        if (arrived.empty()) {
+            return;
+        }
+        std::unordered_map<std::wstring, insights::FileMeta const*> metaByPath;
+        metaByPath.reserve(arrived.size() * 2);
+        for (std::pair<std::wstring, insights::FileMeta>& entry : arrived) {
+            // A refusal is cached too, so a deleted or offline file is not re-probed per keystroke.
+            implementation->metaCache.Put(entry.first, entry.second);
+            metaByPath.insert_or_assign(entry.first, &entry.second);
+        }
         // Rows are pooled across streaming batches, so the cell may already carry a value from an
         // earlier pass or from the daemon.  Only an empty cell is filled, never overwritten.
         // The pass runs over the rows rather than the batch because a copy row is a row the person
         // reads 修改时间 and 大小 from, and it is not in the batch.
+        // Hashing the paths that answers came back for turns that one sweep from O(rows x stats)
+        // into O(rows + stats): 32 arrivals used to re-read every cell once each, and a row's Path
+        // is a WinRT property get -- a freshly allocated string every single time.
         for (winrt::OmniRepere::ResultItem const& item : implementation->rows) {
-            if (item == nullptr || item.Path() != target) {
+            if (item == nullptr) {
                 continue;
             }
+            const auto found = metaByPath.find(std::wstring{ item.Path() });
+            if (found == metaByPath.end()) {
+                continue;
+            }
+            insights::FileMeta const& meta = *found->second;
             if (item.ModifiedText().empty()) {
                 item.ModifiedText(winrt::hstring{ meta.modifiedMs
                     ? FormatTime(*meta.modifiedMs)
@@ -3184,9 +4077,30 @@ namespace winrt::OmniRepere::implementation
                     : std::wstring{} });
             }
         }
+        // Exactly one row is described by the details column, so one lookup decides whether any
+        // part of this batch concerns it.
         const winrt::OmniRepere::ResultItem selected = SelectedItem();
-        if (selected != nullptr && selected.Path() == target) {
+        if (selected != nullptr && metaByPath.contains(std::wstring{ selected.Path() })) {
             UpdateDetailsPanel();
+        }
+        // The stamp a cached preview is keyed by is a (size, mtime) pair, and for most files the only
+        // place it exists is the presentation cache this call has just filled.  When the file whose
+        // stat just landed is the one the inspector is already painting, give the preview one more
+        // pass so the surface on screen is recorded now rather than decoded again on the next reopen.
+        std::optional<std::uint64_t> previewPass;
+        {
+            std::lock_guard lock{ implementation->mutex };
+            if (implementation->previewActive && !implementation->previewShownSource.empty()) {
+                for (std::pair<std::wstring, insights::FileMeta> const& entry : arrived) {
+                    if (entry.first == implementation->previewPath) {
+                        previewPass = implementation->previewGeneration;
+                        break;
+                    }
+                }
+            }
+        }
+        if (previewPass) {
+            ApplyPreview(*previewPass);
         }
     }
 
@@ -3239,80 +4153,118 @@ namespace winrt::OmniRepere::implementation
             // handed back to the UI thread is bounded.
             platform::ShellIconFrame frame;
             platform::TryLoadShellIcon(key, frame);
-            PostToUi([this, key, frame]
+            // As for the stat worker: the frames resolved while the dispatcher was busy are folded
+            // into one paint pass, because the row sweep below costs the same for one family or ten.
+            bool schedule = false;
             {
-                ApplyShellIcon(key, frame);
-            });
+                std::lock_guard lock{ implementation->mutex };
+                if (implementation->exitRequested) {
+                    return;
+                }
+                if (implementation->iconResults.size() < MaxShellIconRequestsQueued) {
+                    implementation->iconResults.emplace_back(std::move(key), std::move(frame));
+                }
+                schedule = !implementation->iconApplyScheduled;
+                implementation->iconApplyScheduled = schedule;
+            }
+            if (schedule) {
+                PostToUi([this]
+                {
+                    ApplyShellIcons();
+                });
+            }
         }
     }
 
-    void MainWindow::ApplyShellIcon(
-        std::wstring const& key,
-        platform::ShellIconFrame const& frame)
+    void MainWindow::ApplyShellIcons()
     {
         if (!implementation) {
             return;
         }
+        std::deque<std::pair<std::wstring, platform::ShellIconFrame>> arrived;
         {
             std::lock_guard lock{ implementation->mutex };
             if (implementation->exitRequested) {
                 return;
             }
+            // See ApplyFileMetas: flag and queue swap places inside the same lock.
+            implementation->iconApplyScheduled = false;
+            arrived.swap(implementation->iconResults);
+        }
+        if (arrived.empty()) {
+            return;
         }
         // The surface is built here, on the UI thread.  WriteableBitmap is the one WinUI 3 image
         // source a decoded frame can be handed to synchronously -- SoftwareBitmapSource only
         // accepts a SoftwareBitmap through an async action, which would leave the icon column blank
         // until that action happened to complete and would race the pass that verifies the row.
-        Media::ImageSource painted{ nullptr };
-        if (!frame.IsEmpty()) {
-            try {
-                Media::Imaging::WriteableBitmap surface{ static_cast<std::int32_t>(frame.width),
-                    static_cast<std::int32_t>(frame.height) };
-                const auto buffer = surface.PixelBuffer();
-                const winrt::Windows::Foundation::IInspectable holder{ buffer };
-                winrt::com_ptr<::Windows::Storage::Streams::IBufferByteAccess> accessor;
-                winrt::check_hresult(holder.as(
-                    __uuidof(::Windows::Storage::Streams::IBufferByteAccess), accessor.put_void()));
-                std::uint8_t* destination = nullptr;
-                winrt::check_hresult(accessor->Buffer(&destination));
-                if (platform::CopyShellIconFramePremultiplied(frame, destination, buffer.Capacity())) {
-                    surface.Invalidate();
-                    painted = surface;
+        std::unordered_map<std::wstring, Media::ImageSource> paintedByKey;
+        paintedByKey.reserve(arrived.size() * 2);
+        for (std::pair<std::wstring, platform::ShellIconFrame>& entry : arrived) {
+            platform::ShellIconFrame const& frame = entry.second;
+            Media::ImageSource painted{ nullptr };
+            if (!frame.IsEmpty()) {
+                try {
+                    Media::Imaging::WriteableBitmap surface{ static_cast<std::int32_t>(frame.width),
+                        static_cast<std::int32_t>(frame.height) };
+                    const auto buffer = surface.PixelBuffer();
+                    const winrt::Windows::Foundation::IInspectable holder{ buffer };
+                    winrt::com_ptr<::Windows::Storage::Streams::IBufferByteAccess> accessor;
+                    winrt::check_hresult(holder.as(
+                        __uuidof(::Windows::Storage::Streams::IBufferByteAccess),
+                        accessor.put_void()));
+                    std::uint8_t* destination = nullptr;
+                    winrt::check_hresult(accessor->Buffer(&destination));
+                    const bool copied = platform::CopyShellIconFramePremultiplied(
+                        frame, destination, buffer.Capacity());
+                    if (copied) {
+                        surface.Invalidate();
+                        painted = surface;
+                    }
+                }
+                catch (...) {
+                    // A surface the image pipeline refuses is not a reason to lose the leading icon:
+                    // the row keeps the coloured chip it was already drawing.
+                    painted = nullptr;
                 }
             }
-            catch (...) {
-                // A surface the image pipeline refuses is not a reason to lose the leading icon:
-                // the row keeps the coloured chip it was already drawing.
-                painted = nullptr;
+            bool replaced = false;
+            for (std::pair<std::wstring, Media::ImageSource>& cached : implementation->iconCache) {
+                if (cached.first == entry.first) {
+                    cached.second = painted;
+                    replaced = true;
+                    break;
+                }
             }
-        }
-        bool replaced = false;
-        for (std::pair<std::wstring, Media::ImageSource>& entry : implementation->iconCache) {
-            if (entry.first == key) {
-                entry.second = painted;
-                replaced = true;
-                break;
+            if (!replaced) {
+                while (implementation->iconCache.size() >= MaxShellIconCacheEntries) {
+                    implementation->iconCache.pop_front();
+                }
+                implementation->iconCache.emplace_back(entry.first, painted);
             }
+            paintedByKey.insert_or_assign(entry.first, painted);
         }
-        if (!replaced) {
-            while (implementation->iconCache.size() >= MaxShellIconCacheEntries) {
-                implementation->iconCache.pop_front();
-            }
-            implementation->iconCache.emplace_back(key, painted);
-        }
-        // Hand the frame to the rows that are already on screen, including the rows that asked
+        // Hand the frames to the rows that are already on screen, including the rows that asked
         // before the cache existed and are still drawing a chip.  Rows are pooled across streaming
         // batches, so this is also what repaints a recycled row with the family it now shows --
         // including the copy rows, which are drawn from the same family and are not in the batch.
+        // One sweep serves the whole batch and each row reads its Path and folds the family key
+        // once rather than once per arrival: 50 rows against 32 families is the difference between
+        // 1600 property gets and 50, every one of them inside a dispatcher item of its own before.
         for (winrt::OmniRepere::ResultItem const& item : implementation->rows) {
             if (item == nullptr) {
                 continue;
             }
             const std::wstring path{ item.Path() };
             std::wstring itemKey;
-            if (!platform::NormalizeShellIconKey(path, itemKey) || itemKey != key) {
+            if (!platform::NormalizeShellIconKey(path, itemKey)) {
                 continue;
             }
+            const auto found = paintedByKey.find(itemKey);
+            if (found == paintedByKey.end()) {
+                continue;
+            }
+            const Media::ImageSource painted = found->second;
             if (painted != item.Icon()) {
                 item.Icon(painted);
             }
@@ -3551,7 +4503,7 @@ namespace winrt::OmniRepere::implementation
         int index = ResultList().SelectedIndex();
         index = index < 0 ? 0 : std::min(index + 1, count - 1);
         ResultList().SelectedIndex(index);
-        ResultList().ScrollIntoView(ResultList().Items().GetAt(static_cast<std::uint32_t>(index)));
+        ScrollRowIntoView(ResultList(), index);
     }
 
     void MainWindow::SelectPrevious()
@@ -3564,7 +4516,7 @@ namespace winrt::OmniRepere::implementation
         int index = ResultList().SelectedIndex();
         index = index < 0 ? 0 : std::max(index - 1, 0);
         ResultList().SelectedIndex(index);
-        ResultList().ScrollIntoView(ResultList().Items().GetAt(static_cast<std::uint32_t>(index)));
+        ScrollRowIntoView(ResultList(), index);
     }
 
     // Guide 5/11: PageDown/PageUp move the Active Result by one screenful of rows -- the same page
@@ -3584,7 +4536,7 @@ namespace winrt::OmniRepere::implementation
             ? std::min(index < 0 ? 0 : index + page, count - 1)
             : std::max(index < 0 ? 0 : index - page, 0);
         ResultList().SelectedIndex(next);
-        ResultList().ScrollIntoView(ResultList().Items().GetAt(static_cast<std::uint32_t>(next)));
+        ScrollRowIntoView(ResultList(), next);
     }
 
     bool MainWindow::ToggleSelectedDuplicate(bool expand)
@@ -3771,6 +4723,16 @@ namespace winrt::OmniRepere::implementation
         if (!implementation) {
             return;
         }
+        // The wait between the arrow key and this call is the part of a preview nobody could see: it
+        // is the list repaint that moving the Active Result costs, and it is spent before the column
+        // even learns there is something to show.  Consumed unconditionally, so a preview armed by any
+        // other road -- the switch, a fresh answer -- never inherits an older keystroke.
+        if (implementation->navKeyAt.time_since_epoch().count() != 0) {
+            omni::diag::LatencyLog::Instance().Phase("preview.arm",
+                std::chrono::steady_clock::now() - implementation->navKeyAt,
+                static_cast<std::uint64_t>(ResultList().SelectedIndex() + 1));
+            implementation->navKeyAt = std::chrono::steady_clock::time_point{};
+        }
         // Guide 6.1: with the switch off the right column is not built at all; with it on the
         // preview is a projection of the Active Result rather than a surface, so it cannot be
         // opened, dismissed, or left behind describing an object the list no longer holds.
@@ -3786,6 +4748,16 @@ namespace winrt::OmniRepere::implementation
             generation = ++implementation->previewGeneration;
             implementation->previewActive = true;
         }
+        // The question a preview owes is "keystroke to picture on screen", which ends at a later and
+        // different moment than the list's answer does, so the Active Result carries a trace of its own.
+        // The row the person just arrowed past no longer owes a picture, so its trace closes as
+        // abandoned rather than being left open to be mistaken for a slow one.
+        auto& previewLog = omni::diag::LatencyLog::Instance();
+        if (implementation->previewTraceId != 0) {
+            previewLog.AbandonTrace(implementation->previewTraceId);
+            implementation->previewTraceId = 0;
+        }
+        implementation->previewTraceId = previewLog.BeginTrace(omni::diag::TraceKind::Preview);
         PreparePreview(generation, implementation->previewFromHover);
     }
 
@@ -3809,9 +4781,19 @@ namespace winrt::OmniRepere::implementation
             implementation->previewTimer.Stop();
         }
         if (auto image = DetailsPreviewImage()) {
-            // 73: dropping the source releases the decoded bitmap immediately.
+            // 73: dropping the source releases the surface from the visual tree.  The cache next to it
+            // keeps the pixels for a declared budget, so the next reopen is a lookup, not a decode --
+            // which is what lets this stay immediate without being expensive the second time.
             image.Source(nullptr);
             image.Visibility(Visibility::Collapsed);
+        }
+        implementation->previewShownSource.clear();
+        // Nothing is owed and nothing is on credit.  A request already in flight is refused by the
+        // generation, so the flag that lets the card hold on to its picture has to go with it.
+        implementation->previewImagePending = false;
+        if (implementation->previewTraceId != 0) {
+            omni::diag::LatencyLog::Instance().AbandonTrace(implementation->previewTraceId);
+            implementation->previewTraceId = 0;
         }
         if (auto text = DetailsPreviewScroll()) {
             text.Visibility(Visibility::Visible);
@@ -3860,19 +4842,56 @@ namespace winrt::OmniRepere::implementation
                     && !implementation->previewPath.empty();
             }
         }
+        // 73: the surface for this row may already be in the cache -- reopening the column on the row
+        // the person was just looking at is the ordinary case -- and then it paints from this very
+        // call, so both the settle pause and the daemon round trip are skipped.
+        const bool replayed = wantsImage && ReuseCachedPreview(generation);
+        // A replay skips the daemon round trip, and with it the prefetch the round trip normally
+        // carries.  The neighbours still owe the next arrow key an answer, so the window is asked
+        // for here instead of being silently dropped along with the request.
+        if (replayed) {
+            RequestPreviewNeighborhood(generation, index);
+        }
         // Guide 10.4/12: hover must not start a full media decode, so the hover delay is a tunable and
         // an off switch at once -- off means a pointer that walks the list decorates rows but never
         // decodes them.  A keyboard move is a deliberate selection and keeps the short enrich delay.
         const bool hoverRefreshDisabled = fromHover && implementation->previewHoverDelayMs == 0;
+        // Whether this row still owes a picture.  It is set here, where the two reasons not to ask the
+        // daemon are both known, and cleared by whichever answer arrives, so it cannot outlive the
+        // request that armed it.  Like the rest of the preview state it is UI-thread-only: ApplyPreview
+        // and PresentPreview are both reached through the dispatcher.
+        implementation->previewImagePending = wantsImage && !replayed && !hoverRefreshDisabled;
         if (implementation->previewTimer) {
             implementation->previewTimer.Stop();
-            if (wantsImage && !hoverRefreshDisabled) {
+            if (wantsImage && !replayed && !hoverRefreshDisabled) {
                 const std::uint32_t delayMs = fromHover && implementation->previewHoverDelayMs > 0
                     ? implementation->previewHoverDelayMs
                     : static_cast<std::uint32_t>(PreviewEnrichDelayMs);
-                implementation->previewTimer.Interval(std::chrono::milliseconds{
-                    delayMs == 0 ? 1 : static_cast<int>(delayMs) });
-                implementation->previewTimer.Start();
+                // A zero delay means "as soon as this row can be answered", and a
+                // DispatcherQueueTimer cannot say that: 1 ms is rounded up to the next queue tick,
+                // which the recorder showed as 15-30 ms on an otherwise idle desktop.  The keyboard
+                // move is this case, so it hands the path to the worker on this call stack.
+                if (delayMs == 0) {
+                    std::wstring path;
+                    {
+                        std::lock_guard lock{ implementation->mutex };
+                        path = implementation->previewPath;
+                    }
+                    RequestPreviewImage(generation, path);
+                }
+                else {
+                    // The settle pause and the fetch run beside each other instead of in series.  The
+                    // hovered row and its neighbours go to the worker now, as neighbours, so by the
+                    // time the pause expires the picture is already finished pixels waiting in the
+                    // cache and RequestPreviewImage answers without leaving the process.  Guide 10.4/12
+                    // keeps hover away from a full media decode and this does not break it: the thing
+                    // being fetched is the same bounded 256px cached thumbnail Guide 6.1 already
+                    // sanctions for neighbours, asked one row wider.
+                    RequestPreviewNeighborhood(generation, index, /*includeActive=*/true);
+                    implementation->previewTimer.Interval(std::chrono::milliseconds{
+                        static_cast<int>(delayMs) });
+                    implementation->previewTimer.Start();
+                }
             }
         }
         ApplyPreview(generation);
@@ -3884,38 +4903,64 @@ namespace winrt::OmniRepere::implementation
             return;
         }
         std::wstring imagePath;
+        SearchResult hit;
         {
             std::lock_guard lock{ implementation->mutex };
             if (!implementation->previewActive || generation != implementation->previewGeneration) {
                 return;
             }
             imagePath = implementation->previewContent.imagePath;
+            hit = implementation->previewHit;
         }
         auto image = DetailsPreviewImage();
         if (!image) {
             return;
         }
-        bool showImage = false;
-        if (!imagePath.empty()) {
-            const std::optional<std::wstring> uri = omni::insights::LocalFileUri(imagePath);
-            if (uri) {
-                try {
-                    Microsoft::UI::Xaml::Media::Imaging::BitmapImage bitmap;
-                    bitmap.DecodePixelWidth(PreviewDecodePixelWidth);
-                    bitmap.UriSource(winrt::Windows::Foundation::Uri{ winrt::hstring{ *uri } });
-                    image.Source(bitmap);
-                    showImage = true;
-                }
-                catch (...) {
-                    // A bitmap the image pipeline refuses is not a reason to show nothing: the
-                    // column falls back to the evidence text the daemon already returned.
-                    showImage = false;
+        const auto shown = image.Source();
+        const bool painted = shown != nullptr && image.Visibility() == Visibility::Visible;
+        // Re-applying the surface that is already up would hand the compositor a second surface for
+        // one picture and then re-ask the column how tall it wants to be -- which is the flicker a
+        // returning worker used to cause every time it answered a preview the person was still
+        // looking at.  Applying what is already up is therefore a no-op, and the record it renews
+        // costs one hash lookup: the identity a surface is keyed by can arrive from the metadata
+        // worker after the decode did, and this is what lets a late stamp still name the pixels.
+        const bool alreadyShowing = !imagePath.empty()
+            && imagePath == implementation->previewShownSource && painted;
+        bool showImage = alreadyShowing;
+        // The width of the surface this call put on screen, or 0 for a call that painted nothing.
+        // It doubles as "a picture reached the visual tree in this pass", which is what closes the
+        // preview trace at the bottom of the method.
+        std::uint32_t paintedWidth = 0;
+        if (!alreadyShowing) {
+            // A surface that exists is painted here and nowhere else.  Building a BitmapImage over
+            // the file's URI used to be the fallback, and it put an asynchronous decode inside the
+            // frame the row was selected in: the card measured itself against nothing, presented a
+            // second time when the pixels landed, and every reopen of a row paid for the whole
+            // decode again because nothing on this plane could prove the old surface was still it.
+            // A row with no surface yet is therefore a row to wait for, not a row to decode.
+            Media::ImageSource surface = CachedPreviewBitmap(hit, imagePath);
+            if (surface != nullptr) {
+                image.Source(surface);
+                implementation->previewShownSource = imagePath;
+                showImage = true;
+                if (auto const bitmap = surface.try_as<Media::Imaging::WriteableBitmap>()) {
+                    const int edge = bitmap.PixelWidth();
+                    paintedWidth = edge > 0 ? static_cast<std::uint32_t>(edge) : 0u;
                 }
             }
+        }
+        // A row that wants a picture it does not have yet keeps the one that is up while the worker
+        // is on its way.  Folding down to the evidence text and back up again is what made the card
+        // breathe on every arrow key; holding the surface costs one stale picture for the few
+        // milliseconds a decode takes, and the worker always answers -- with pixels or with the
+        // row's own text.
+        if (!showImage && painted && implementation->previewImagePending) {
+            showImage = true;
         }
         image.Visibility(showImage ? Visibility::Visible : Visibility::Collapsed);
         if (!showImage) {
             image.Source(nullptr);
+            implementation->previewShownSource.clear();
         }
         // One box, one content: the text half yields to the image and comes back for every hit the
         // image pipeline declined.
@@ -3923,14 +4968,62 @@ namespace winrt::OmniRepere::implementation
             text.Visibility(showImage ? Visibility::Collapsed : Visibility::Visible);
         }
         // A bitmap and a snippet ask for different bands, and this is the first moment the column
-        // knows which of the two it holds: the decode finished on a worker, so no earlier reader
-        // could have told.  Without this the image half of the box never grows past its floor.
-        RequestPreviewMeasurement();
+        // knows which of the two it holds.  Without this the image half of the box never grows past
+        // its floor.  A repaint of what is already on screen asks for nothing the column has not
+        // already answered, so it owes no measurement -- which is what stops the card breathing on
+        // a no-op.
+        if (!alreadyShowing) {
+            RequestPreviewMeasurement();
+        }
+        // The trace for one preview ends at the frame the surface reaches the screen, which the image
+        // element reports.  A preview that settles on text has no such frame, so it closes here as a
+        // preview without a picture rather than being left open until the next row.
+        if (implementation->previewTraceId != 0) {
+            auto& log = omni::diag::LatencyLog::Instance();
+            log.PreviewMetadata(implementation->previewTraceId, generation, showImage ? 1u : 0u);
+            if (paintedWidth != 0) {
+                // The surface entering the visual tree is the last moment on this plane that a
+                // preview trace can honestly name: the compositor frame lands one tick later and
+                // nobody is told when that happens.  The image element's own Opened event claimed
+                // that moment, but it does not fire for a WriteableBitmap handed over already
+                // decoded -- which is the only way this column paints -- so all twenty-odd previews
+                // of a recording session closed as "no picture" and the one number the column
+                // exists to answer never reached the log.  Metadata first, then the close: marking
+                // presented completes the trace, and a completed trace keeps nobody's kind.
+                log.MarkPresented(implementation->previewTraceId, paintedWidth);
+                implementation->previewTraceId = 0;
+            }
+            else if (!showImage && !implementation->previewImagePending) {
+                log.AbandonTrace(implementation->previewTraceId);
+                implementation->previewTraceId = 0;
+            }
+        }
     }
 
     void MainWindow::RequestPreviewImage(std::uint64_t generation, std::wstring const& path)
     {
         if (!implementation || path.empty()) {
+            return;
+        }
+        // The row's own hit travels with the request.  A finished surface is only worth caching when
+        // something can name the file identity it was decoded from, and by the time the answer lands
+        // the column may describe another row -- so the identity has to leave with the request rather
+        // than be looked up again on arrival.  Read before the lock: the row tables belong to the UI
+        // thread and the mutex does not describe them.
+        SearchResult armedHit;
+        if (const std::optional<SearchResult> slot = SlotHit(ResultList().SelectedIndex());
+            slot.has_value() && slot->path == path) {
+            armedHit = *slot;
+        }
+        // A hover prefetch may well have delivered this very row while the settle pause ran.  When it
+        // did the column already holds finished pixels, so the pipe round trip, the JPEG decode and
+        // the second present all disappear and the picture arrives on this call stack -- which is the
+        // whole reason the prefetch exists.  ReuseCachedPreview re-checks the generation and the armed
+        // path under the lock, so a row that moved on in the meantime simply declines.
+        if (armedHit.path == path && ReuseCachedPreview(generation)) {
+            implementation->previewImagePending = false;
+            ApplyPreview(generation);
+            RequestPreviewNeighborhood(generation, ResultList().SelectedIndex());
             return;
         }
         {
@@ -3939,63 +5032,572 @@ namespace winrt::OmniRepere::implementation
                 || generation != implementation->previewGeneration) {
                 return;
             }
-            // One bounded slot, newest wins: a worker still busy with the previous row picks up
-            // the replacement instead of growing a queue.
-            implementation->previewRequests.assign(1u, std::make_pair(generation, path));
+            // One bounded window, newest wins: a worker still busy with the previous row picks up
+            // the replacement instead of growing a queue, and the row the person asked for goes in
+            // first so it never queues behind its own neighbours.
+            Implementation::PreviewRequest request;
+            request.generation = generation;
+            request.path = path;
+            request.hit = armedHit;
+            implementation->previewRequests.assign(1u, std::move(request));
             if (!implementation->previewWorker) {
-                implementation->previewWorker = std::thread{ [this] { PreviewWorker(); } };
+                implementation->previewWorker = std::thread{ [this] { PreviewWorker(false); } };
             }
         }
         implementation->signal.notify_all();
+        // Everything the next arrow key is likely to ask for is asked for now, while this row is
+        // still the one being decoded.
+        RequestPreviewNeighborhood(generation, ResultList().SelectedIndex());
     }
 
-    void MainWindow::PreviewWorker()
+    // Guide 6.1 prefetch.  Per AGENTS 37 the window is declared rather than guessed -- purpose (do
+    // the next rows decode before they are asked for), key (the row path and its identity stamp),
+    // max size (MaxPreviewNeighborhood requests, replaced wholesale on every move), eviction (the
+    // generation invalidates the whole window the moment the Active Result leaves it), and
+    // invalidation (a row the bounded preview cache already holds is never requested again).
+    void MainWindow::RequestPreviewSlots(std::uint64_t generation,
+        std::vector<int> const& slots)
     {
+        if (!implementation || slots.empty()) {
+            return;
+        }
+        std::vector<Implementation::PreviewRequest> window;
+        for (const int index : slots) {
+            const std::optional<SearchResult> slot = SlotHit(index);
+            if (!slot.has_value() || slot->path.empty()
+                || !omni::insights::KindWantsPreviewImage(slot->kind, slot->path)) {
+                continue;
+            }
+            // A surface the cache already holds needs neither a round trip nor a decode, and
+            // asking for it twice would charge the budget for a second copy of the same pixels.
+            const std::uint64_t stamp = PreviewStampFor(*slot);
+            if (stamp != 0
+                && implementation->previewCache.Find(PreviewCacheKeyFor(slot->path, stamp))
+                    != nullptr) {
+                continue;
+            }
+            Implementation::PreviewRequest request;
+            request.generation = generation;
+            request.path = slot->path;
+            request.hit = *slot;
+            request.neighbor = true;
+            window.push_back(std::move(request));
+        }
+        if (window.empty()) {
+            return;
+        }
+        bool queued = false;
+        {
+            std::lock_guard lock{ implementation->mutex };
+            if (implementation->exitRequested || !implementation->previewActive
+                || generation != implementation->previewGeneration) {
+                return;
+            }
+            for (Implementation::PreviewRequest& candidate : window) {
+                if (implementation->previewSpeculative.size() >= MaxPreviewNeighborhood) {
+                    break;
+                }
+                bool alreadyQueued = false;
+                for (Implementation::PreviewRequest const& waiting
+                    : implementation->previewSpeculative) {
+                    if (waiting.path == candidate.path) {
+                        alreadyQueued = true;
+                        break;
+                    }
+                }
+                if (alreadyQueued) {
+                    continue;
+                }
+                implementation->previewSpeculative.push_back(std::move(candidate));
+                queued = true;
+            }
+            if (!implementation->previewSpeculativeWorker
+                && !implementation->previewSpeculative.empty()) {
+                implementation->previewSpeculativeWorker =
+                    std::thread{ [this] { PreviewWorker(true); } };
+            }
+        }
+        if (queued) {
+            implementation->signal.notify_all();
+        }
+    }
+
+    void MainWindow::RequestPreviewNeighborhood(std::uint64_t generation, int slotIndex,
+        bool includeActive)
+    {
+        // Nearest first, both sides at once, which is what the bounded queue wants to be handed.
+        std::vector<int> slots;
+        slots.reserve(static_cast<std::size_t>(1 + 2 * MaxPreviewNeighbourOffsets));
+        if (includeActive) {
+            slots.push_back(slotIndex);
+        }
+        for (int offset = 1; offset <= MaxPreviewNeighbourOffsets; ++offset) {
+            slots.push_back(slotIndex - offset);
+            slots.push_back(slotIndex + offset);
+        }
+        RequestPreviewSlots(generation, slots);
+    }
+
+    // Warms every row the viewport can show, not only the rows around the Active Result.  Declared
+    // per AGENTS 37: purpose (a picture the person can already see must not pay its first daemon
+    // round trip at the moment they point at it), key (the row path and its identity stamp -- the
+    // same key the preview cache uses), max size (at most MaxPreviewViewportRows rows are looked at
+    // and at most MaxPreviewNeighborhood requests are queued, all of them on the lane that cannot
+    // delay the active row), eviction (the generation invalidates every queued request the moment the
+    // Active Result leaves the window), and invalidation (a row whose surface the cache already holds
+    // is never asked for again).  The active row is deliberately absent: its own lane already owns
+    // it, and asking twice would decode the same picture on both workers.
+    void MainWindow::WarmPreviewViewport()
+    {
+        if (!implementation) {
+            return;
+        }
+        std::uint64_t generation = 0;
+        {
+            std::lock_guard lock{ implementation->mutex };
+            if (implementation->exitRequested || !implementation->previewActive) {
+                return;
+            }
+            generation = implementation->previewGeneration;
+        }
+        const auto list = ResultList();
+        const int items = static_cast<int>(list.Items().Size());
+        if (items <= 0) {
+            return;
+        }
+        std::vector<int> ordered;
+        ordered.reserve(MaxPreviewViewportRows);
+        const auto append = [&ordered, items](int index)
+        {
+            if (index < 0 || index >= items
+                || ordered.size() >= MaxPreviewViewportRows) {
+                return;
+            }
+            for (const int existing : ordered) {
+                if (existing == index) {
+                    return;
+                }
+            }
+            ordered.push_back(index);
+        };
+        // The rows a keystroke reaches next are filled in before the rows a scroll reaches, because
+        // the queue is bounded and the cap should be spent on the nearer ones.
+        const int active = list.SelectedIndex();
+        for (int offset = 1; offset <= MaxPreviewNeighbourOffsets; ++offset) {
+            append(active - offset);
+            append(active + offset);
+        }
+        // Then the block actually on screen.  Every row in it used to pay a cold round trip the first
+        // time a pointer crossed it, which is precisely the latency a person reads as a slow preview.
+        // The rows are one fixed height, so the extent over the item count recovers it from the list
+        // itself rather than from a second constant that could drift away from the XAML.
+        if (auto const viewer = FindListScrollViewer(list, 0)) {
+            const double extent = viewer.ExtentHeight();
+            if (extent > 0.0) {
+                const double rowHeight = extent / static_cast<double>(items);
+                if (rowHeight > 1.0) {
+                    const double scrolled = viewer.VerticalOffset();
+                    const int first = static_cast<int>(std::floor(scrolled / rowHeight)) - 1;
+                    const int last = static_cast<int>(std::ceil(
+                        (scrolled + viewer.ViewportHeight()) / rowHeight));
+                    for (int index = first; index <= last; ++index) {
+                        append(index);
+                    }
+                }
+            }
+        }
+        if (ordered.empty()) {
+            return;
+        }
+        omni::diag::LatencyLog::Instance().Phase("preview.warmvp",
+            std::chrono::steady_clock::duration::zero(),
+            static_cast<std::uint64_t>(ordered.size()));
+        RequestPreviewSlots(generation, ordered);
+    }
+
+
+    void MainWindow::PreviewWorker(bool speculative)
+    {
+        // Two lanes on purpose.  A prefetch the person has already moved away from still has to finish
+        // its pipe round trip before the queue can advance, and that round trip is not always cheap --
+        // a 214 ms spike behind a neighbour row used to hold up the row actually being looked at,
+        // which is the one thing a preview column cannot do.  The active row now has its own worker and
+        // therefore its own pooled connection, so speculative I/O is allowed to be slow without ever
+        // becoming somebody's latency.
         SearchClient client;
+        // Recorded, and recorded with its outcome: a warm-up that silently failed is how the
+        // first picture ends up paying the eight milliseconds anyway, and the elapsed time on
+        // its own cannot tell the two apart.
+        {
+            // Scoped on purpose: a phase that stays open for the life of the worker thread is a phase
+            // that is never written, and the first attempt at this warm-up disappeared from the log
+            // exactly that way.
+            omni::diag::ScopedPhase warm("preview.warm", 0);
+            warm.Detail(static_cast<std::uint64_t>(omni::insights::WarmPreviewDecoder()));
+        }
+        // Bound to one queue for the life of the thread: a lane that could steal from the other would
+        // reproduce the head-of-line block this split exists to remove.  The deque object itself never
+        // moves, so taking the reference outside the lock is safe; every access to its contents is
+        // under the mutex below.
+        std::deque<Implementation::PreviewRequest>& queue = speculative
+            ? implementation->previewSpeculative
+            : implementation->previewRequests;
         while (true) {
-            std::uint64_t generation = 0;
-            std::wstring path;
+            Implementation::PreviewRequest request;
             {
                 std::unique_lock lock{ implementation->mutex };
-                implementation->signal.wait(lock, [this]
+                implementation->signal.wait(lock, [this, &queue]
                 {
-                    return implementation->exitRequested || !implementation->previewRequests.empty();
+                    return implementation->exitRequested || !queue.empty();
                 });
                 if (implementation->exitRequested) {
                     return;
                 }
-                generation = implementation->previewRequests.front().first;
-                path = implementation->previewRequests.front().second;
-                implementation->previewRequests.pop_front();
+                request = std::move(queue.front());
+                queue.pop_front();
+                // A window the person has already moved off is dropped rather than answered: a
+                // picture for a row nobody is looking at is I/O, CPU and cache budget spent on
+                // nothing, and dropping it is what keeps a fast arrow through the list cheap.
+                if (!implementation->previewActive
+                    || request.generation != implementation->previewGeneration) {
+                    continue;
+                }
             }
             std::wstring preview;
             std::wstring error;
+            // Timed around the round trip and nothing else.  The scope used to stay open across the stat
+            // and the decode below it, which charged their cost to the daemon and made the pipe look slow
+            // on a machine that was really busy in WIC.
+            const auto ipcAt = std::chrono::steady_clock::now();
             try {
-                preview = client.RequestPhotoPreview(path, error);
+                preview = client.RequestPhotoPreview(request.path, error);
             }
             catch (...) {
                 // The column already renders the evidence text, so a missing bitmap degrades to
                 // that text instead of an error dialog.
                 preview.clear();
             }
+            const auto ipcCost = std::chrono::steady_clock::now() - ipcAt;
+            const auto statAt = std::chrono::steady_clock::now();
             const bool exists = !preview.empty()
                 && GetFileAttributesW(preview.c_str()) != INVALID_FILE_ATTRIBUTES;
-            PostToUi([this, generation, preview = std::move(preview), exists]
-            {
-                {
-                    std::lock_guard lock{ implementation->mutex };
-                    if (implementation->exitRequested || !implementation->previewActive
-                        || generation != implementation->previewGeneration) {
-                        return;
-                    }
-                    if (exists) {
-                        implementation->previewContent = omni::insights::BuildQuickLook(
-                            implementation->previewHit, preview, true);
+            omni::diag::LatencyLog::Instance().Phase("preview.ipc", ipcCost, exists ? 1u : 0u);
+            omni::diag::LatencyLog::Instance().Phase("preview.stat",
+                std::chrono::steady_clock::now() - statAt, exists ? 1u : 0u);
+            const std::uint64_t generation = request.generation;
+            const bool neighbor = request.neighbor;
+            std::wstring path = std::move(request.path);
+            SearchResult hit = std::move(request.hit);
+            if (!exists) {
+                // A cache miss is not the same answer as "there is no picture".  queryd opens the
+                // preview plane read-only, so anything the ingest plane has not reached yet has no
+                // cached frame to hand over, and the column used to go blank in front of a picture
+                // that is sitting on disk.  So the display layer decodes the source itself: the
+                // same target width, the same WIC downscale grid, the same bounded surface, still
+                // on this thread -- and nothing is written back, because populating the on-disk
+                // cache stays the ingest plane's authority.  This is presentation, not state.
+                //
+                // A neighbour pays the same cost when it can.  Its answer is kept by the memory
+                // cache and never shown, so decoding here is precisely what makes the next arrow
+                // key free for a file the thumbnail plane has not produced yet.
+                omni::insights::PreviewSurface fallback;
+                bool fallbackDecoded = false;
+                std::optional<std::uint64_t> declared = hit.indexedSize;
+                if (!declared) {
+                    WIN32_FILE_ATTRIBUTE_DATA data{};
+                    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data) != FALSE) {
+                        declared = (static_cast<std::uint64_t>(data.nFileSizeHigh) << 32)
+                            | data.nFileSizeLow;
                     }
                 }
-                ApplyPreview(generation);
+                if (declared && *declared <= MaxPreviewFallbackSourceBytes) {
+                    omni::diag::ScopedPhase phase("preview.source");
+                    fallbackDecoded = omni::insights::DecodePreviewSurface(path.c_str(),
+                        static_cast<std::uint32_t>(PreviewDecodePixelWidth), fallback);
+                    phase.Detail(fallbackDecoded ? 1u : 0u);
+                    if (!fallbackDecoded) {
+                        fallback = omni::insights::PreviewSurface{};
+                    }
+                }
+                // "No picture" is still an answer the UI thread needs: the row may be holding the
+                // previous picture while it waits for this worker, and only the answer releases it.
+                // A neighbour with nothing to hand over asks for nothing.
+                if (!neighbor || fallbackDecoded) {
+                    // For a fallback the row's file *is* the image source, which is what
+                    // RememberPreview keys by and what the inspector names as imagePath.  A declined
+                    // or failed decode hands over an empty source: the same blank as before.
+                    PostToUi([this, generation, source = std::move(path), hit = std::move(hit),
+                        neighbor, surface = std::move(fallback)]
+                    {
+                        PresentPreview(generation, source, hit,
+                            surface.IsEmpty() ? std::wstring{} : source, surface, neighbor);
+                    });
+                }
+                continue;
+            }
+            // The decode happens here rather than on the element.  One surface at a time, at the
+            // width the cache is keyed by, sized from the codec's own report and capped by
+            // MaxPreviewSurfaceBytes; the JPEG decoder answers at 1/2, 1/4 or 1/8 of its grid, so
+            // a 24-megapixel photograph costs a fraction of its pixels rather than all of them.
+            // What the UI thread is handed is finished pixels whose size it can lay out with in
+            // the same frame -- no second present, and no decode inside a keystroke.
+            omni::insights::PreviewSurface surface;
+            {
+                omni::diag::ScopedPhase phase("preview.surface");
+                const bool decoded = omni::insights::DecodePreviewSurface(preview.c_str(),
+                    static_cast<std::uint32_t>(PreviewDecodePixelWidth), surface);
+                phase.Detail(decoded ? 1u : 0u);
+                if (!decoded) {
+                    surface = omni::insights::PreviewSurface{};
+                }
+            }
+            PostToUi([this, generation, path = std::move(path), hit = std::move(hit),
+                source = std::move(preview), neighbor, surface = std::move(surface)]
+            {
+                PresentPreview(generation, path, hit, source, surface, neighbor);
             });
         }
+    }
+
+    // Builds the surface the inspector shows.  WriteableBitmap is the one image source a worker can
+    // hand finished pixels to synchronously -- SoftwareBitmapSource only accepts a SoftwareBitmap
+    // through an asynchronous action, which is exactly the second present the preview column cannot
+    // afford -- and its backbuffer is already premultiplied BGRA, which is what the decoder emits.
+    // The cost on the UI thread is one construction and one memcpy of a declared size.
+    Microsoft::UI::Xaml::Media::ImageSource MainWindow::PaintPreviewSurface(
+        omni::insights::PreviewSurface const& surface)
+    {
+        if (!implementation || surface.IsEmpty()
+            || surface.width > omni::insights::MaxPreviewSurfaceEdge
+            || surface.height > omni::insights::MaxPreviewSurfaceEdge) {
+            return nullptr;
+        }
+        try {
+            Media::Imaging::WriteableBitmap bitmap{ static_cast<std::int32_t>(surface.width),
+                static_cast<std::int32_t>(surface.height) };
+            const auto buffer = bitmap.PixelBuffer();
+            const winrt::Windows::Foundation::IInspectable holder{ buffer };
+            winrt::com_ptr<::Windows::Storage::Streams::IBufferByteAccess> accessor;
+            winrt::check_hresult(holder.as(
+                __uuidof(::Windows::Storage::Streams::IBufferByteAccess), accessor.put_void()));
+            std::uint8_t* destination = nullptr;
+            winrt::check_hresult(accessor->Buffer(&destination));
+            if (!omni::insights::CopyPreviewSurfaceTo(surface, destination, buffer.Capacity())) {
+                return nullptr;
+            }
+            bitmap.Invalidate();
+            return bitmap;
+        }
+        catch (...) {
+            // A surface the image pipeline refuses is not a reason to show nothing: the column
+            // keeps the evidence text the daemon already returned.
+            return nullptr;
+        }
+    }
+
+    // The answer to one preview request, on the UI thread, with pixels already decoded.  Both kinds
+    // of answer land here: a neighbour the person never reached pays for the next arrow key and
+    // nothing else, while the row on screen gets painted.  A neighbour whose pixels arrived after
+    // the person moved onto it is promoted by the identity check below rather than decoded twice.
+    void MainWindow::PresentPreview(std::uint64_t generation, std::wstring const& path,
+        SearchResult const& hit, std::wstring const& source,
+        omni::insights::PreviewSurface const& surface, bool neighbor)
+    {
+        if (!implementation) {
+            return;
+        }
+        Media::ImageSource painted{ nullptr };
+        if (!surface.IsEmpty()) {
+            omni::diag::ScopedPhase paint("preview.paint");
+            painted = PaintPreviewSurface(surface);
+            paint.Detail(surface.width);
+        }
+        SearchResult keyed;
+        bool hasKey = false;
+        bool repaint = false;
+        {
+            std::lock_guard lock{ implementation->mutex };
+            if (implementation->exitRequested) {
+                return;
+            }
+            const bool current = implementation->previewActive
+                && generation == implementation->previewGeneration;
+            if (painted != nullptr) {
+                // Pixels for this path are worth keeping whichever row asked for them and whether
+                // the person is still looking at it: the cache is keyed by (path, identity stamp,
+                // decode width) and none of those move with the generation.  That is what lets a
+                // decode the current row no longer wants still pay for the next arrow key.  The row
+                // the column describes right now wins on identity, because its hit carries the
+                // freshest size and mtime and the key has to name the file the pixels came from.
+                if (current && implementation->previewPath == path) {
+                    keyed = implementation->previewHit;
+                    hasKey = true;
+                }
+                else if (!hit.path.empty() && hit.path == path) {
+                    keyed = hit;
+                    hasKey = true;
+                }
+            }
+            if (!current) {
+                return;
+            }
+            // The request has been answered either way, so the row no longer owes anything to the
+            // worker and stops holding the previous picture on its behalf.
+            implementation->previewImagePending = false;
+            if (painted != nullptr && implementation->previewPath == path) {
+                // Only the row the column actually describes may replace what the column shows.  A
+                // neighbour that raced ahead of an arrow key is worth its pixels, which the cache below
+                // keeps, but its QuickLook text belongs to a different file and putting it here used to
+                // make the inspector describe a row the person is not looking at.
+                implementation->previewContent = omni::insights::BuildQuickLook(
+                    implementation->previewHit, source, true);
+            }
+            repaint = !neighbor;
+        }
+        if (hasKey) {
+            RememberPreview(keyed, source, painted,
+                omni::insights::PreviewDecodedBytes(surface.width, surface.height));
+        }
+        if (repaint) {
+            ApplyPreview(generation);
+        }
+    }
+
+    // The identity a cached surface is keyed by.  The presentation cache is asked first because it is
+    // both the fresher of the two and free, and the batch fields are the fallback; neither present
+    // means nothing on hand proves that a surface still describes the file, so this answers 0 and
+    // every cache path declines.  It deliberately never stats: this runs on the UI thread, in the
+    // same frame the row was selected, and a synchronous stat on a spinning disk or a NAS share is
+    // exactly the stall the whole preview path exists to avoid.
+    std::uint64_t MainWindow::PreviewStampFor(SearchResult const& hit)
+    {
+        std::optional<std::uint64_t> size;
+        std::optional<std::uint64_t> modified;
+        omni::insights::FileMeta meta;
+        if (implementation->metaCache.Get(hit.path, meta)) {
+            size = meta.sizeBytes;
+            modified = meta.modifiedMs;
+        }
+        if (!size.has_value()) {
+            size = hit.indexedSize;
+        }
+        if (!modified.has_value()) {
+            modified = hit.indexedMtimeMs;
+        }
+        return PreviewMetaStamp(size, modified);
+    }
+
+    // Replays the surface the cache holds for the armed preview.  Called before the settle pause is
+    // armed, which is the entire point: a preview the person came back to should already be there in
+    // the frame the row was selected in, not 100 ms and one pipe round trip later.
+    bool MainWindow::ReuseCachedPreview(std::uint64_t generation)
+    {
+        // detail 1 means the column painted from the cache and the person waited for nothing; 0
+        // means this row still costs a daemon round trip and a decode.
+        omni::diag::ScopedPhase replay("preview.replay");
+        if (!implementation) {
+            return false;
+        }
+        SearchResult hit;
+        std::wstring path;
+        {
+            std::lock_guard lock{ implementation->mutex };
+            if (!implementation->previewActive || generation != implementation->previewGeneration) {
+                return false;
+            }
+            hit = implementation->previewHit;
+            path = implementation->previewPath;
+        }
+        if (path.empty()) {
+            return false;
+        }
+        const std::uint64_t stamp = PreviewStampFor(hit);
+        if (stamp == 0) {
+            return false;
+        }
+        auto* const entry = implementation->previewCache.Find(PreviewCacheKeyFor(path, stamp));
+        if (entry == nullptr || entry->value.bitmap == nullptr || entry->value.source.empty()) {
+            return false;
+        }
+        const std::wstring source = entry->value.source;
+        {
+            std::lock_guard lock{ implementation->mutex };
+            // The lookup above ran without the lock, so confirm the row is still the one the
+            // preview describes before letting its picture describe the column.
+            if (!implementation->previewActive || generation != implementation->previewGeneration
+                || implementation->previewPath != path) {
+                return false;
+            }
+            implementation->previewContent = omni::insights::BuildQuickLook(hit, source, true);
+        }
+        replay.Detail(1);
+        return true;
+    }
+
+    Microsoft::UI::Xaml::Media::ImageSource MainWindow::CachedPreviewBitmap(
+        SearchResult const& hit, std::wstring const& source)
+    {
+        if (!implementation || source.empty()) {
+            return nullptr;
+        }
+        const std::uint64_t stamp = PreviewStampFor(hit);
+        if (stamp == 0) {
+            return nullptr;
+        }
+        auto* const entry = implementation->previewCache.Find(PreviewCacheKeyFor(hit.path, stamp));
+        if (entry == nullptr || entry->value.source != source) {
+            return nullptr;
+        }
+        return entry->value.bitmap;
+    }
+
+    // Records the surface the inspector just adopted, against the budget the ledger declares.  A
+    // surface built by the worker arrives with its size already known, so it is charged for what it
+    // actually is; 0 means the caller could not say and the declared reservation stands until the
+    // next Reconcile, which reads the size off the bitmap itself.
+    void MainWindow::RememberPreview(SearchResult const& hit, std::wstring const& source,
+        Media::ImageSource const& bitmap, std::size_t bytes)
+    {
+        // detail 0 = nothing proved the identity so nothing was recorded, 1 = a new entry, 2 = the
+        // entry that identity already had.  The cost beside it is Reconcile, the only loop here.
+        omni::diag::ScopedPhase record("preview.record");
+        if (!implementation || bitmap == nullptr || source.empty()) {
+            return;
+        }
+        const std::uint64_t stamp = PreviewStampFor(hit);
+        if (stamp == 0) {
+            return;
+        }
+        // The key names the SOURCE file, not the preview file: the daemon reuses one output path per
+        // source and rewrites it in place, so a key built from the preview file either never matches
+        // the lookup above or matches a surface that no longer describes the picture.
+        const omni::insights::PreviewCacheKey key = PreviewCacheKeyFor(hit.path, stamp);
+        // What is evicted is dropped, not parked: a released surface costs its owner nothing beyond
+        // the pixels, and the ledger already stopped counting them.
+        Implementation::PreviewCacheEntries evicted;
+        implementation->previewCache.Reconcile(
+            [](Implementation::PreviewCacheMap::Entry const& entry)
+            {
+                return PreviewSurfaceBytes(entry.value.bitmap);
+            }, evicted);
+        if (auto* const entry = implementation->previewCache.Find(key)) {
+            if (entry->value.source == source) {
+                entry->value.bitmap = bitmap;
+                record.Detail(2);
+                return;
+            }
+            // The key folds NTFS case and the extended-length prefix away, so two spellings of one
+            // path land on one key.  The record keeps the spelling that is on screen now, which is
+            // what the next reopen will be handed back.
+            implementation->previewCache.Erase(key);
+        }
+        Implementation::PreviewValue value;
+        value.bitmap = bitmap;
+        value.source = source;
+        implementation->previewCache.Insert(key,
+            bytes == 0 ? omni::insights::PreviewCacheReservationBytes : bytes,
+            std::move(value), evicted);
+        record.Detail(1);
     }
 
     // Which list position a pointer event came from, or -1 when it did not come from a row at all.
@@ -4144,6 +5746,10 @@ namespace winrt::OmniRepere::implementation
         }
         implementation->listScrolling = scrolling;
         if (!scrolling) {
+            // The wheel stopped, so whatever is on screen now is what the person chose to look at.
+            // Same bounded speculative lane, so scrolling through a photo answer costs no foreground
+            // time and still cannot delay the row under the pointer.
+            WarmPreviewViewport();
             return;
         }
         AbortDuplicateHover();
@@ -4208,6 +5814,14 @@ namespace winrt::OmniRepere::implementation
         if (!implementation) {
             return -1;
         }
+        // One of the two places the result list changes hands.  The row warm-up watches this so that
+        // an answer that landed between two of its slices is recognised as somebody else's rows.
+        ++implementation->listMutations;
+        // The row pass in four named parts.  Its total was on the record and its inside was not, so
+        // every number this function spends now says which of the four scans spent it: building the
+        // next tables, decorating the duplicate tree, diffing against the live list, and restoring
+        // the Active Result.  A lap costs one steady_clock read and one conditional log line.
+        LapTimer laps;
         const auto items = ResultList().Items();
         const int previousSelection = ResultList().SelectedIndex();
         winrt::OmniRepere::ResultItem previousItem{ nullptr };
@@ -4243,6 +5857,7 @@ namespace winrt::OmniRepere::implementation
                 nextSlots.push_back(RowSlot{ -1, -1 });
             }
         }
+        laps.Lap("rows.build", nextRows.size());
 
         // 05_exact_duplicates_expanded.png draws one stem running through the copies with one tick
         // leaving it at the centre of each copy: the stem begins at the bottom edge of the parent,
@@ -4273,9 +5888,18 @@ namespace winrt::OmniRepere::implementation
             if (nextRows[slot].TreeConnectorVisibility() != Visibility::Visible) {
                 nextRows[slot].TreeConnectorVisibility(Visibility::Visible);
             }
-            nextRows[slot].TreeStemMargin(ThicknessHelper::FromLengths(
-                launcher::kDuplicateTreeStemXDp, 0.0, 0.0, bottom));
+            // Writing the margin unconditionally raises a property-changed on every reused copy row
+            // on every render, and the binding re-reads the template for it.  The stem rarely moves
+            // between two batches, so the write is now the exception rather than the rule.
+            const Thickness stem = ThicknessHelper::FromLengths(
+                launcher::kDuplicateTreeStemXDp, 0.0, 0.0, bottom);
+            const Thickness held = nextRows[slot].TreeStemMargin();
+            if (held.Left != stem.Left || held.Top != stem.Top || held.Right != stem.Right
+                || held.Bottom != stem.Bottom) {
+                nextRows[slot].TreeStemMargin(stem);
+            }
         }
+        laps.Lap("rows.decor", nextRows.size());
 
         // Diff the instances, then move only what differs: both scans walk the stretch that is the
         // same object in both tables and stop at the first row that is not, so prefix and suffix
@@ -4298,18 +5922,23 @@ namespace winrt::OmniRepere::implementation
                 == nextRows[nextRows.size() - 1u - suffix]) {
             ++suffix;
         }
+        laps.Lap("rows.diff", prefix + suffix);
         const std::size_t removeCount = items.Size() - prefix - suffix;
         const std::size_t insertEnd = nextRows.size() - suffix;
         std::swap(implementation->rows, nextRows);
         std::swap(implementation->rowSlots, nextSlots);
         // Removing at the same index repeatedly is what drops the stretch: each removal pulls the
         // tail one place up, so the row after the stretch arrives exactly where the next one goes.
+        const auto mutatedAt = std::chrono::steady_clock::now();
         for (std::size_t removed = 0; removed < removeCount; ++removed) {
             items.RemoveAt(static_cast<std::uint32_t>(prefix));
         }
         for (std::size_t index = prefix; index < insertEnd; ++index) {
             items.InsertAt(static_cast<std::uint32_t>(index), implementation->rows[index]);
         }
+        omni::diag::LatencyLog::Instance().Phase("rows.mutate",
+            std::chrono::steady_clock::now() - mutatedAt,
+            static_cast<std::uint64_t>(removeCount + (insertEnd > prefix ? insertEnd - prefix : 0)));
 
         // A reused row item is the ordinary case in a streamed batch: the container never changes
         // hands, so no event fires, and only a pass over the realized rows can notice that the
@@ -4334,6 +5963,7 @@ namespace winrt::OmniRepere::implementation
             ResultList().SelectedIndex(0);
             restored = 0;
         }
+        laps.Lap("rows.keep", static_cast<std::uint64_t>(restored + 1));
         return restored;
     }
 
@@ -4342,6 +5972,8 @@ namespace winrt::OmniRepere::implementation
         if (!implementation) {
             return;
         }
+        // See SyncRowSlots: emptying the list is a change of hands like any other.
+        ++implementation->listMutations;
         ResultList().Items().Clear();
         ResultList().SelectedIndex(-1);
         implementation->rendered.clear();
@@ -4355,6 +5987,204 @@ namespace winrt::OmniRepere::implementation
         implementation->hoverCandidateId = 0;
         implementation->pendingChevronId = 0;
         AbortDuplicateHover();
+    }
+
+    // Moves the cost of the first answer out of the first answer.
+    //
+    // The recorder put the first populated render of a session at 10-17 ms inside the list's layout
+    // where every later render of the same fifty rows costs 3 ms.  What the first one pays for is
+    // the row template, and the template is the same whatever the rows say, so a bounded number of
+    // empty rows realises it just as well as fifty real ones do.  Two guards keep the warm-up
+    // honest: it runs while the window is hidden, and it runs only while nothing else owns the list.
+    //
+    // It runs in slices because a guard can only be checked between slices.  Twelve containers and
+    // the layout that realises them measured 58 ms on the UI thread, and a hotkey that arrives at
+    // millisecond five waits for all of it; four rows a tick puts one slice of UI thread between the
+    // key and the card, and the ticks in between are ordinary dispatcher turns in which that key is
+    // taken and that card is drawn.
+    void MainWindow::WarmResultRows()
+    {
+        if (!implementation) {
+            return;
+        }
+        if (implementation->rowsWarmed) {
+            if (implementation->warmTimer) {
+                implementation->warmTimer.Stop();
+            }
+            return;
+        }
+        // Every tick counts as an attempt whether it advanced the warm-up or not, so one budget
+        // bounds two different waits: a launcher that stays open far longer than it is ever shut,
+        // and a slice that throws before it can report itself.
+        ++implementation->warmAttempts;
+        // Two facts have to hold and both are about not disturbing somebody: the window has to be
+        // out of the way, and the list has to be the warm-up's.  The results host deliberately is not
+        // one of them -- it stays open after the first card, so conditioning on it made every attempt
+        // after the first show give up, which is the bug the recorder showed as a warm-up that never
+        // appears in the log.  Its visibility is saved and handed back, so opening it here is a
+        // statement about layout and not about the launcher.
+        const bool mine = implementation->warmGeometryLive
+            ? implementation->listMutations == implementation->warmListEpoch
+            : ResultList().Items().Size() == 0;
+        const bool blocked = implementation->windowHandle == nullptr
+            || IsWindowVisible(implementation->windowHandle)
+            || !mine;
+        if (blocked) {
+            // Checked on every tick and not only at the start, because the whole reason to slice is
+            // that the card can arrive in the middle.  Whatever was borrowed goes back before the
+            // wait begins.
+            ReleaseWarmRowsGeometry();
+            if (implementation->warmTimer) {
+                // A blocked tick puts the patient interval back.  Slices re-arm at a frame, and a
+                // warm-up that kept that period while watching an open card would spend its entire
+                // budget before the launcher was shut again.  The first wait stays the long one,
+                // from the delay the timer was created with, so start-up is never competed with.
+                implementation->warmTimer.Interval(std::chrono::milliseconds{ WarmRetryDelayMs });
+                if (implementation->warmAttempts >= MaxWarmRowAttempts) {
+                    implementation->rowsWarmed = true;
+                    implementation->warmTimer.Stop();
+                }
+            }
+            return;
+        }
+        const std::int32_t sliceEnd = std::min(
+            WarmRowCount, implementation->warmRowsDone + WarmRowSlice);
+        const int rowHeightDp = implementation->density == insights::GuiDensity::Compact
+            ? CompactResultRowHeightDp
+            : ResultRowHeightDp;
+        try {
+            const auto list = ResultList();
+            const auto surface = LauncherSurface();
+            const auto items = list.Items();
+            if (!implementation->warmGeometryLive) {
+                // Saved on the first slice, from a launcher the warm-up has not spoken for yet.  It
+                // lives in the window rather than on a stack frame because two slices are two
+                // dispatcher callbacks, which is the only reason the fields exist.
+                implementation->warmHostVisibility = ResultsHost().Visibility();
+                implementation->warmListVisibility = list.Visibility();
+                implementation->warmListMaxHeight = list.MaxHeight();
+                implementation->warmListEpoch = implementation->listMutations;
+                implementation->warmGeometryLive = true;
+                ResultsHost().Visibility(Visibility::Visible);
+                list.Visibility(Visibility::Visible);
+            }
+            // Re-stated on every slice.  The list is not merely short while the card is shut: the
+            // geometry pass collapses it outright and sets its maximum to zero for an empty answer,
+            // and a collapsed element is never measured -- which is why the first attempts reported
+            // twelve items, a surface of the right height, and a list of zero.  The window itself is
+            // left alone and the preview column is told not to answer for its own size, because the
+            // card is not really open and none of this may ask the window to grow.
+            surface.Height(static_cast<double>(WarmSurfaceChromeDp + WarmRowCount * rowHeightDp));
+            list.MaxHeight(static_cast<double>(sliceEnd * rowHeightDp));
+            list.Height(static_cast<double>(sliceEnd * rowHeightDp));
+            const RestoreFlag measuring{ implementation->measuringPreviewBody };
+            implementation->measuringPreviewBody = true;
+            omni::diag::ScopedPhase warm("rows.warm", 0);
+            for (std::int32_t index = implementation->warmRowsDone; index < sliceEnd; ++index) {
+                try {
+                    items.Append(make<implementation::ResultItem>());
+                }
+                catch (...) {
+                    break;
+                }
+            }
+            // Read back rather than trusting sliceEnd.  The count is what the launcher later trusts
+            // about how many rows are its own, so an Append that gave up part-way has to show in it.
+            implementation->warmRowsDone = static_cast<std::int32_t>(items.Size());
+            list.UpdateLayout();
+            // The number this reports is how many row containers the layout actually made.  It is the
+            // whole point of the phase: a warm-up that realised zero rows warmed nothing, and without
+            // the count that failure is indistinguishable from a warm-up that worked.
+            warm.Detail(CountRowContainers(list, 0));
+            // Three heights and two counts, at zero cost.  Which of them is zero is the diagnosis:
+            // a root that kept the height of the last card was never re-measured, which means a
+            // hidden window does not lay out and no amount of handing it geometry will help; a root
+            // that did re-measure but a surface that did not take the height is a layout question
+            // about how the island arranges its root element.
+            auto& log = omni::diag::LatencyLog::Instance();
+            const auto dp = [](double const value) {
+                return static_cast<std::uint64_t>(std::max(0.0, value));
+            };
+            log.Phase("rows.warm.root", std::chrono::microseconds{ 0 }, dp(RootGrid().ActualHeight()));
+            log.Phase("rows.warm.surf", std::chrono::microseconds{ 0 }, dp(surface.ActualHeight()));
+            log.Phase("rows.warm.list", std::chrono::microseconds{ 0 }, dp(list.ActualHeight()));
+            log.Phase("rows.warm.items", std::chrono::microseconds{ 0 }, items.Size());
+            log.Phase("rows.warm.load", std::chrono::microseconds{ 0 }, list.IsLoaded() ? 1ULL : 0ULL);
+        }
+        catch (...) {
+            // A warm-up that failed is a warm-up that did not happen.  The path it exercises is the
+            // one the first real answer uses, and that one reports its own failures; the attempt
+            // budget is what keeps a slice that fails every time from becoming a permanent timer.
+        }
+        if (implementation->warmRowsDone >= WarmRowCount) {
+            FinishWarmRows();
+            return;
+        }
+        if (implementation->warmTimer) {
+            implementation->warmTimer.Interval(std::chrono::milliseconds{ WarmSliceDelayMs });
+        }
+    }
+
+    // Hands back what the warm-up borrowed.
+    //
+    // The three heights go back always: nothing else in the launcher writes them, and leaving them
+    // borrowed would keep an empty list measurable for the rest of the session.  The rows, the host
+    // and the list's own visibility and maximum go back only while the list is still the warm-up's,
+    // which the mutation counter decides -- an answer that landed between two slices owns all of
+    // those now, and clearing any of them to tidy up after a warm-up would throw away rows the
+    // person is reading.
+    void MainWindow::ReleaseWarmRowsGeometry()
+    {
+        if (!implementation || !implementation->warmGeometryLive) {
+            return;
+        }
+        implementation->warmGeometryLive = false;
+        // Read the borrowed state into locals and drop the live flag before anything that can throw,
+        // so a property that refuses its value cannot leave the warm-up believing it still holds the
+        // launcher.
+        const auto borrowed = static_cast<std::uint32_t>(
+            std::max<std::int32_t>(0, implementation->warmRowsDone));
+        const bool ours = implementation->warmListEpoch == implementation->listMutations;
+        const auto hostVisibility = implementation->warmHostVisibility;
+        const auto listVisibility = implementation->warmListVisibility;
+        const auto listMaxHeight = implementation->warmListMaxHeight;
+        implementation->warmRowsDone = 0;
+        implementation->warmHostVisibility = Microsoft::UI::Xaml::Visibility::Collapsed;
+        implementation->warmListVisibility = Microsoft::UI::Xaml::Visibility::Collapsed;
+        implementation->warmListMaxHeight = std::numeric_limits<double>::quiet_NaN();
+        try {
+            const auto list = ResultList();
+            if (ours) {
+                if (list.Items().Size() == borrowed) {
+                    list.Items().Clear();
+                }
+                list.SelectedIndex(-1);
+                list.MaxHeight(listMaxHeight);
+                list.Visibility(listVisibility);
+                ResultsHost().Visibility(hostVisibility);
+            }
+            list.Height(std::numeric_limits<double>::quiet_NaN());
+            LauncherSurface().Height(std::numeric_limits<double>::quiet_NaN());
+        }
+        catch (...) {
+            // The borrowed values left the fields either way and the next render commits the shape it
+            // wants.  A warm-up that could not put its own change back left the launcher where the
+            // answer already had it.
+        }
+    }
+
+    // The template has been paid for.  The warm-up does not run again this session, and the launcher
+    // gets its card back at once.
+    void MainWindow::FinishWarmRows()
+    {
+        if (!implementation) {
+            return;
+        }
+        implementation->rowsWarmed = true;
+        if (implementation->warmTimer) {
+            implementation->warmTimer.Stop();
+        }
+        ReleaseWarmRowsGeometry();
     }
 
     // The tallest card the surface may commit to right now.  Guide 2.6 makes the ceiling a property
@@ -4465,6 +6295,22 @@ namespace winrt::OmniRepere::implementation
             return;
         }
         implementation->previewMeasureTimer.Stop();
+        // A visible bitmap is the one demand that is a constant rather than a measurement: the box
+        // asks for the top of its band whatever the image, and the chrome the demand is charged on
+        // is a sum of paddings and fixed rows -- never of the card.  Once the panel has been laid
+        // out that is everything the read needs, so taking it here instead of one timer later drops
+        // the whole deferred measurement out of the path that opens an image preview most often.
+        // Text keeps waiting: its demand is the scroll extent, which only a layout pass produces.
+        if (implementation->previewEnabled) {
+            if (const auto panel = DetailsPanel(); panel
+                && panel.Visibility() == Visibility::Visible && panel.ActualHeight() > 0.0) {
+                if (const auto image = DetailsPreviewImage();
+                    image && image.Visibility() == Visibility::Visible) {
+                    UpdatePreviewBodyDp();
+                    return;
+                }
+            }
+        }
         implementation->previewMeasureTimer.Start();
     }
 
@@ -4495,11 +6341,22 @@ namespace winrt::OmniRepere::implementation
                 // A bitmap spreads into whatever it is given, so there is nothing to measure.  The box
                 // asks for the top of its band and the work area decides what it gets.
                 wantedDp = launcher::kPreviewBoxMaxDp;
-            } else if (const double extent = scroll.ExtentHeight(); extent > 0.0) {
+            }
+            else {
+                // Reading the extent is XAML being asked for the laid-out height of the snippet, which
+                // is the one measurement in this pass that can drag a layout behind it.  It is timed so
+                // the cost gets a name instead of hiding inside render.body.
+                double extent = 0.0;
+                {
+                    const omni::diag::ScopedPhase measure("preview.measure");
+                    extent = scroll.ExtentHeight();
+                }
                 // The scroll extent is the snippet laid out at the width it has, so it moves with the
                 // column width and never with the card height.  The box's own 12 dp padding, both
                 // faces, is what turns a text height into a box height.
-                wantedDp = static_cast<int>(extent + 24.0 + 0.5);
+                if (extent > 0.0) {
+                    wantedDp = static_cast<int>(extent + 24.0 + 0.5);
+                }
             }
             demandDp = launcher::PreviewBodyDemandDp(
                 static_cast<int>(std::max(0.0, list.MaxHeight())),
@@ -4523,6 +6380,16 @@ namespace winrt::OmniRepere::implementation
     void MainWindow::UpdateResultGeometry(bool animate)
     {
         if (!implementation) {
+            return;
+        }
+        // Guide 2.4.6 point 3: one call site, one geometry snapshot, at most one commit per tick.  A
+        // render pass asks for geometry more than once -- the inspector column measures itself and the
+        // tail of the pass spends that measurement -- and no message is pumped between the two, so the
+        // first answer was never on screen when the second replaced it.  Inside a pass the ask is noted
+        // and the pass commits once, from the state it actually finishes in.
+        if (implementation->geometryBatching) {
+            implementation->geometryBatchPending = true;
+            implementation->geometryBatchAnimate = implementation->geometryBatchAnimate || animate;
             return;
         }
         // Counted over the rows rather than the batch: an open group puts copies on the card, and a
@@ -4652,7 +6519,8 @@ namespace winrt::OmniRepere::implementation
         if (!implementation || implementation->windowHandle == nullptr) {
             return;
         }
-        ApplyLauncherWindowRegion(implementation->windowHandle);
+        ApplyLauncherWindowRegion(implementation->windowHandle, implementation->regionMemo,
+            implementation->revealClipPx);
     }
 
     // Guide 3.2 gives the preview switch the width and the shape the height, so opening the
@@ -4759,11 +6627,32 @@ namespace winrt::OmniRepere::implementation
         // nothing still re-arranges the tree and re-presents the window, so it is skipped outright.
         if (haveRect && current.right - current.left == width && current.bottom - current.top == height
             && current.left == left && current.top == top) {
+            // Nothing to move, but the silhouette is no longer keyed on the rectangle alone: a
+            // reveal can finish with its clip released at a height the window already holds.  The
+            // memo makes the extra ask a comparison when it really is unchanged.
+            ApplyLauncherRegion();
             return;
         }
-        SetWindowPos(implementation->windowHandle, HWND_TOPMOST, left, top, width, height,
-            haveRect ? SWP_NOACTIVATE : (SWP_NOMOVE | SWP_NOACTIVATE));
+        // The launcher is topmost from the moment it is placed and stays that way for the session,
+        // so almost every resize here asks the window manager for a Z-order it already holds.
+        // Naming the order only when the extended style does not already carry it takes the whole
+        // Z pass out of the common case and changes nothing a person can see.
+        const bool alreadyTopmost =
+            (GetWindowLongPtrW(implementation->windowHandle, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+        const UINT flags = SWP_NOACTIVATE | (haveRect ? 0u : SWP_NOMOVE)
+            | (alreadyTopmost ? SWP_NOZORDER : 0u);
+        const auto windowAt = std::chrono::steady_clock::now();
+        SetWindowPos(implementation->windowHandle, HWND_TOPMOST, left, top, width, height, flags);
+        // Move and clip are two separate bills from the window manager, and only one of them is
+        // proportional to the shape.  Naming the move lets the cost of a reveal tick be attributed
+        // instead of being read off a single number that hides both.
+        omni::diag::LatencyLog::Instance().Phase("window.setpos",
+            std::chrono::steady_clock::now() - windowAt,
+            static_cast<std::uint64_t>(height));
         ApplyLauncherRegion();
+        omni::diag::LatencyLog::Instance().Phase("window.resize",
+            std::chrono::steady_clock::now() - windowAt,
+            static_cast<std::uint64_t>(height));
     }
 
     void MainWindow::AdvanceReveal()
@@ -4771,6 +6660,8 @@ namespace winrt::OmniRepere::implementation
         if (!implementation || implementation->revealTimer == nullptr) {
             return;
         }
+        const UINT dpi = GetDpiForWindow(implementation->windowHandle);
+        const int scale = dpi == 0 ? 96 : static_cast<int>(dpi);
         const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - implementation->revealStarted).count();
         if (elapsedMs <= 0) {
@@ -4780,11 +6671,37 @@ namespace winrt::OmniRepere::implementation
         const int progress = scaled >= 1000 ? 1000 : static_cast<int>(scaled);
         if (progress >= 1000 || implementation->targetHeightDp <= implementation->revealFromDp) {
             implementation->revealTimer.Stop();
+            implementation->revealClipPx = 0;
+            ApplyWindowHeight(implementation->targetHeightDp);
+            // The rectangle normally reached the target before the ramp started, so the commit above
+            // changes nothing and never reaches the silhouette.  The last frame of a reveal is the
+            // one that has to be exact, so the full shape is asked for by name.
+            ApplyLauncherRegion();
+            return;
+        }
+        // The window already carries the target height -- AdjustWindowBounds put it there when it
+        // armed the timer -- so an ordinary tick moves the clip and nothing else.  That is one
+        // SetWindowRgn per frame in place of a resize that re-lays out the tree every time.
+        if (implementation->currentHeightDp != implementation->targetHeightDp) {
+            // Unless something else moved the window underneath the ramp.  Then the rectangle goes
+            // back to the target first with the clip held where the reveal began, which makes the
+            // catch-up invisible, and the following ticks carry on from the eased position.
+            implementation->revealClipPx = MulDiv(implementation->revealFromDp, scale, 96);
             ApplyWindowHeight(implementation->targetHeightDp);
             return;
         }
         const int delta = implementation->targetHeightDp - implementation->revealFromDp;
-        ApplyWindowHeight(implementation->revealFromDp + MulDiv(delta, EaseOutCubic(progress), 1000));
+        const int eased = implementation->revealFromDp
+            + MulDiv(delta, EaseOutCubic(progress), 1000);
+        // Guide v1.4.2 2.4.5 ignores a height step under one or two physical pixels.  The clip is
+        // charged the same rule: below a pixel the two frames are the same pixels, and asking for a
+        // region that redraws the client is not free even when it is the cheap half.
+        const int clipPx = MulDiv(eased, scale, 96);
+        if (clipPx == implementation->revealClipPx) {
+            return;
+        }
+        implementation->revealClipPx = clipPx;
+        ApplyLauncherRegion();
     }
 
     void MainWindow::SetStatusPanelVisible(bool visible)
@@ -4944,7 +6861,16 @@ namespace winrt::OmniRepere::implementation
                 // A failed control command surfaces through the next status poll.
             }
         }
-        PostToUi([this] { RefreshStatus(); });
+        // Only a drain that actually did something owes the UI a status refresh.
+        // RefreshStatus() bumps statusGeneration, which is exactly the predicate
+        // StatusWorker waits on, so an unconditional post here made every pass
+        // schedule the next one: the worker polled GetIndexStatus as fast as the
+        // pipe could answer, for the whole life of the process - hidden launcher
+        // included - and every poll is a forwarded ingest-plane round trip whose
+        // handler scans the durable heavy queue.
+        if (!cancels.empty() || !controls.empty()) {
+            PostToUi([this] { RefreshStatus(); });
+        }
     }
 
     std::optional<std::wstring> MainWindow::SelectedPath()
@@ -5233,41 +7159,30 @@ namespace winrt::OmniRepere::implementation
             }
         }
 
-        // 27/35: one short truthful sentence; the numbers stay stable so the layout never
-        // jumps while the daemon reports progress.
-        std::wstring text;
-        if (unavailable) {
-            text = L"正在重新连接索引服务\x2026";
-        }
-        else if (status.roots.empty()) {
-            text = L"尚未配置扫描位置，请在设置中添加";
-        }
-        else {
-            if (status.paused) {
-                text = L"索引已暂停";
-            }
-            else if (status.pendingChanges != 0 || status.heavyPending != 0) {
-                text = L"正在后台索引";
-            }
-            else if (status.contentDocs < status.objectDocs) {
-                text = L"当前索引仍在完善，文档内容/图片理解尚未全部完成";
-            }
-            else {
-                text = L"索引已就绪";
-            }
-            text += L" \xB7 文件 " + std::to_wstring(status.objectDocs)
-                + L" \xB7 内容 " + std::to_wstring(status.contentDocs);
-        }
-        if (offlineCount != 0) {
-            if (offlineLeaf.empty()) {
-                text += L" \xB7 " + std::to_wstring(offlineCount) + L" 个源当前离线，已有结果仍可用";
-            }
-            else {
-                text += L" \xB7 \x201C" + offlineLeaf + L"\x201D 当前离线，已有结果仍可用";
-            }
-        }
-        if (!implementation->hotkeyStatus.empty()) {
-            text += L" \xB7 " + implementation->hotkeyStatus;
+        // 27/35: the row carries only what changes the meaning of the rows on screen.  A healthy
+        // index is not a message, yet the ready sentence used to occupy the row above the results on
+        // every refresh; LaunchStatusLine now returns empty for it and the row goes away, because the
+        // state board for that sentence is the Advanced Surface (insights::StatusLine).  Layout stays
+        // stable because the numbers only ever appeared with a state that needed them.
+        insights::LaunchStatusInput input;
+        input.daemonUnavailable = unavailable;
+        input.noRoots = status.roots.empty();
+        input.paused = status.paused;
+        input.pendingWork = status.pendingChanges != 0 || status.heavyPending != 0;
+        input.contentIncomplete = status.contentDocs < status.objectDocs;
+        input.objectDocs = status.objectDocs;
+        input.contentDocs = status.contentDocs;
+        input.offlineCount = offlineCount;
+        input.offlineLeaf = offlineLeaf;
+        input.hotkeyNotice = implementation->hotkeyStatus;
+        const std::wstring text = insights::LaunchStatusLine(input);
+        if (text.empty()) {
+            // Nothing left to say, so the band is taken away instead of showing an empty strip; the
+            // busy hint alone decides whether the row still has a reason to exist, which is the same
+            // rule the search completion path applies.
+            StatusText().Text(L"");
+            SetStatusPanelVisible(BusyText().Visibility() == Visibility::Visible);
+            return;
         }
         ShowStatus(winrt::hstring{ text });
     }
@@ -5301,6 +7216,12 @@ namespace winrt::OmniRepere::implementation
         SetNoMatchVisible(false);
         ResultsHost().Visibility(Visibility::Collapsed);
         FilterPanel().Visibility(Visibility::Collapsed);
+        // The histogram belonged to the text that is now gone; a later query that happens to reuse
+        // that text still has to earn its numbers from a fresh batch.
+        implementation->typeFilterCountsQuery.clear();
+        implementation->unfilteredHits.clear();
+        implementation->unfilteredHitsQuery.clear();
+        implementation->unfilteredHitsComplete = false;
         SetStatusPanelVisible(false);
         AdjustWindowBounds(LauncherIdleHeightDp, false);
         UpdateDetailsPanel();
@@ -5486,6 +7407,35 @@ namespace winrt::OmniRepere::implementation
         }
     }
 
+    // Records how long the UI thread actually went between two beats.  Absent beats mean the thread
+    // was inside something; beats with a queued callback outstanding mean the dispatcher had work and
+    // did not take it.  Only a gap is written, so an idle launcher logs nothing.
+    void MainWindow::RecordUiBeat()
+    {
+        if (!implementation || !omni::diag::LatencyLog::Instance().Enabled()) {
+            return;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        const auto gapMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            now - implementation->lastBeat).count();
+        implementation->lastBeat = now;
+        if (gapMs >= UiBeatReportMs) {
+            auto& log = omni::diag::LatencyLog::Instance();
+            log.Phase("ui.beat",
+                std::chrono::milliseconds{ gapMs },
+                static_cast<std::uint64_t>(std::max(0,
+                    implementation->queuedCallbacks.load(std::memory_order_relaxed))));
+            // Which kind of gap this was.  Windows coalesces the timers of a window that is neither
+            // in the foreground nor visible, and a beat that is late for that reason is not a UI
+            // thread that was stuck -- the distinction is the difference between a bug worth chasing
+            // and the operating system doing what it does.  bit0 in the foreground, bit1 visible.
+            const auto handle = implementation->windowHandle;
+            log.Phase("ui.beat.fg", std::chrono::milliseconds{ gapMs },
+                (handle != nullptr && GetForegroundWindow() == handle ? 1ULL : 0ULL)
+                | (handle != nullptr && IsWindowVisible(handle) ? 2ULL : 0ULL));
+        }
+    }
+
     void MainWindow::RefitLauncherHeight()
     {
         if (!implementation) {
@@ -5501,6 +7451,8 @@ namespace winrt::OmniRepere::implementation
         AdjustWindowBounds(pending, false);
     }
 
+    // The launcher's one height request (guide 2.4.3 names WindowHost as the only writer).  Bookkeeping
+    // happens here; the window manager is billed only by CommitLauncherBounds below.
     void MainWindow::AdjustWindowBounds(int heightDp, bool animate)
     {
         if (!implementation || implementation->windowHandle == nullptr) {
@@ -5510,6 +7462,82 @@ namespace winrt::OmniRepere::implementation
         // Anything taller than the pill is a card, and only a card may wear the card chrome, so the
         // shape follows the height instead of being tracked separately.
         SetLauncherChrome(target > LauncherIdleHeightDp);
+        // Guide 2.4.6: during a burst of typing or filter switching the content moves and the native
+        // window does not.  A fold that is not a shape change waits out GeometryHoldMs, because every
+        // commit is a SetWindowPos plus a full-window SetWindowRgn -- tens of milliseconds of UI thread
+        // that used to be paid again for every frame of a burst.  Three things are never parked: growth
+        // (2.4.5 forbids a card hiding rows it already has), entering or leaving the pill (the design
+        // authority mandates those immediately), and a preview demand the user has just withdrawn.
+        const bool shapeChange = target <= LauncherIdleHeightDp
+            || implementation->currentHeightDp <= LauncherIdleHeightDp;
+        const bool growing = target > implementation->currentHeightDp;
+        const bool revealRunning = implementation->revealTimer != nullptr
+            && implementation->revealTimer.IsRunning();
+        if (!animate && !shapeChange && (!growing || !revealRunning)
+            && !implementation->releasingPreviewBody && !implementation->flushingParkedHeight
+            && implementation->geometryHoldTimer != nullptr) {
+            const bool firstFold = implementation->parkedHeightDp == 0;
+            implementation->parkedHeightDp = target;
+            const auto now = std::chrono::steady_clock::now();
+            if (firstFold) {
+                implementation->parkedSince = now;
+            }
+            const auto ageMs = static_cast<int>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    now - implementation->parkedSince).count());
+            const int remainingMs = GeometryHoldMaxMs - ageMs;
+            implementation->geometryHoldTimer.Stop();
+            if (remainingMs <= 0) {
+                FlushParkedLauncherHeight();
+                return;
+            }
+            // Re-armed against the age, not the full pause: a burst that never stops must still commit
+            // the card it now owes, so the wait shrinks towards zero as the park gets older.
+            implementation->geometryHoldTimer.Interval(std::chrono::milliseconds{
+                std::min(growing ? GeometryMergeMs : GeometryHoldMs, remainingMs) });
+            implementation->geometryHoldTimer.Start();
+            return;
+        }
+        // Whatever this commit is, it supersedes the fold the hold was still sitting on.
+        implementation->parkedHeightDp = 0;
+        if (implementation->geometryHoldTimer != nullptr) {
+            implementation->geometryHoldTimer.Stop();
+        }
+        CommitLauncherBounds(target, animate);
+    }
+
+    // The parked fold, finally committed.  It goes straight to the window instead of asking
+    // insights::DecideLauncherHeight again: the policy reads targetHeightDp as "the height already
+    // committed", and by the time the hold expires that number IS the parked fold, so a second decision
+    // would conclude that the card already has what it is being asked for and do nothing.
+    void MainWindow::FlushParkedLauncherHeight()
+    {
+        if (!implementation) {
+            return;
+        }
+        const int parked = implementation->parkedHeightDp;
+        implementation->parkedHeightDp = 0;
+        if (parked <= 0) {
+            return;
+        }
+        if (implementation->geometryHoldTimer != nullptr) {
+            implementation->geometryHoldTimer.Stop();
+        }
+        const RestoreFlag restore{ implementation->flushingParkedHeight };
+        implementation->flushingParkedHeight = true;
+        CommitLauncherBounds(parked, false);
+    }
+
+    void MainWindow::CommitLauncherBounds(int target, bool animate)
+    {
+        if (!implementation || implementation->windowHandle == nullptr) {
+            return;
+        }
+        // The committed height and the height someone has asked for are now two different facts: a
+        // merged geometry request is parked for a frame, and during that frame the policy must still
+        // believe the card is the height the window actually is.  Recording a parked ask as though it
+        // were committed made DecideLauncherHeight answer "it already has that" and swallow the
+        // growth, so the number is written here, by the only function that puts it on screen.
         implementation->targetHeightDp = target;
         // A reveal that is already running keeps its clock and simply re-aims at the new height.
         // Restarting the ramp from wherever the first one had got to is a visible re-acceleration,
@@ -5532,12 +7560,21 @@ namespace winrt::OmniRepere::implementation
                 implementation->revealTimer.Stop();
             }
             implementation->revealFromDp = target;
+            implementation->revealClipPx = 0;
             ApplyWindowHeight(target);
             return;
         }
         implementation->revealFromDp = implementation->currentHeightDp;
         implementation->revealStarted = std::chrono::steady_clock::now();
+        const UINT dpi = GetDpiForWindow(implementation->windowHandle);
+        implementation->revealClipPx = MulDiv(implementation->revealFromDp,
+            dpi == 0 ? 96 : static_cast<int>(dpi), 96);
+        // One rectangle for the whole ramp.  The card opens to its target height in a single window
+        // call and the clip does the moving afterwards, so the animation pays one layout pass
+        // instead of one per frame; at the first frame the clip is exactly where the window was, so
+        // the taller rectangle costs nothing a person can see.
         implementation->revealTimer.Stop();
+        ApplyWindowHeight(target);
         implementation->revealTimer.Start();
     }
 
@@ -5596,6 +7633,7 @@ namespace winrt::OmniRepere::implementation
         if (implementation->revealTimer) {
             implementation->revealTimer.Stop();
         }
+        implementation->revealClipPx = 0;
         if (implementation->refitTimer) {
             implementation->refitTimer.Stop();
         }

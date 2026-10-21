@@ -1,9 +1,13 @@
 #pragma once
 
-// The six type tabs under the query box.  They are a projection of the batch the daemon already
-// answered, not one query per tab: a row belongs to exactly one named tab, so the tab counts
-// always sum to 全部 and switching tabs never changes them.  A backend extension filter cannot
-// express 其他 at all, which is the other half of why the classification lives here.
+// The six type tabs under the query box.  Tabs 1..4 (document / image / video / audio) also
+// travel to the daemon as one extension set -- same-field extension predicates OR -- so a tab
+// shows its whole type rather than whatever slice the previous top-K batch happened to hold.
+// The classification still lives here because a row belongs to exactly one named tab, and
+// because the backend cannot express the catch-all: that tab is every kind and extension the
+// four named sets do not claim, and negation is prefix-only.  The counts are therefore the
+// histogram of the last unfiltered batch, the only batch that can speak for all six tabs, so
+// stepping through the tabs never moves a number.
 // Everything in this header is pure and free of the IPC row type so LogicProbe can drive it
 // without a window.
 #include <array>
@@ -46,6 +50,13 @@ namespace omni::insights
             L"全部", L"文档", L"图片", L"视频", L"音频", L"其他",
         };
         return names[NormalizeTypeFilterIndex(filterIndex)];
+    }
+
+    // The bare tab name, for the moment a count would be a lie: while a type tab narrows the
+    // answer, or the histogram belongs to a different query, the other tabs have no honest number.
+    inline std::wstring TypeFilterTabName(std::uint32_t filterIndex)
+    {
+        return std::wstring{ TypeFilterName(filterIndex) };
     }
 
     inline std::span<wchar_t const* const> TypeFilterExtensions(std::uint32_t filterIndex)

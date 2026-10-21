@@ -30,6 +30,25 @@ namespace omni::ipc
 
         inline constexpr std::uint32_t PipeTimeoutMs = 10000;
 
+        // interprocess keeps exactly one listening pipe instance and creates the
+        // replacement only after the previous accept() has returned, so CreateFileW
+        // can transiently answer ERROR_PIPE_BUSY / ERROR_FILE_NOT_FOUND.  A small
+        // bounded budget absorbs that window; the worst case stall is
+        // PipeConnectAttempts * PipeConnectStepMs, far below PipeTimeoutMs
+        // (AGENTS.md 1: bounded retries).
+        inline constexpr std::uint32_t PipeConnectAttempts = 8;
+
+        inline constexpr std::uint32_t PipeConnectStepMs = 8;
+
+        bool IsTransientConnectError(DWORD error)
+        {
+            // ERROR_ACCESS_DENIED or a malformed name are permanent: retrying those
+            // would only hide a real configuration fault behind a delay.
+            return error == ERROR_PIPE_BUSY
+                || error == ERROR_FILE_NOT_FOUND
+                || error == ERROR_SHARING_VIOLATION;
+        }
+
         std::wstring Endpoint()
         {
             std::size_t length = GetEnvironmentVariableW(L"PS_GUI_ENDPOINT", nullptr, 0);
@@ -145,16 +164,31 @@ namespace omni::ipc
 
             explicit Pipe(std::wstring const& endpoint)
             {
-                handle = CreateFileW(endpoint.c_str(), GENERIC_READ | GENERIC_WRITE,
-                    0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
-                if (handle == INVALID_HANDLE_VALUE) {
-                    throw std::runtime_error{ "daemon is unavailable" };
+                for (std::uint32_t attempt = 0; attempt < PipeConnectAttempts; ++attempt) {
+                    handle = CreateFileW(endpoint.c_str(), GENERIC_READ | GENERIC_WRITE,
+                        0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+                    if (handle != INVALID_HANDLE_VALUE) {
+                        DWORD mode = PIPE_READMODE_BYTE;
+                        if (SetNamedPipeHandleState(handle, &mode, nullptr, nullptr)) {
+                            return;
+                        }
+                        Close();
+                        break;
+                    }
+                    const DWORD error = GetLastError();
+                    if (!IsTransientConnectError(error)) {
+                        break;
+                    }
+                    // WaitNamedPipeW returns the moment an instance is free, which is
+                    // exactly the ERROR_PIPE_BUSY window.  ERROR_FILE_NOT_FOUND means
+                    // no instance exists yet at all, so only a sleep helps.
+                    if (error == ERROR_PIPE_BUSY) {
+                        WaitNamedPipeW(endpoint.c_str(), PipeConnectStepMs);
+                    } else {
+                        Sleep(PipeConnectStepMs);
+                    }
                 }
-                DWORD mode = PIPE_READMODE_BYTE;
-                if (!SetNamedPipeHandleState(handle, &mode, nullptr, nullptr)) {
-                    Close();
-                    throw std::runtime_error{ "named pipe configuration failed" };
-                }
+                throw std::runtime_error{ "daemon is unavailable" };
             }
 
             ~Pipe()
@@ -240,6 +274,107 @@ namespace omni::ipc
 
             HANDLE handle = INVALID_HANDLE_VALUE;
         };
+
+        /// One cached connection per calling thread.
+        ///
+        /// The daemon serves every framed request on a single connection until the
+        /// client hangs up (ps-ipc `handle_stream` loops on `read_frame`), whereas a
+        /// fresh CreateFileW costs a pipe-instance handshake plus a daemon-side
+        /// thread spawn - measured 1.5-2.5ms even for a reply that is one stat()
+        /// plus 256 bytes.  Reusing one handle per thread turns a request back into
+        /// a pure write+read, which is what makes hover preview feel instant.
+        ///
+        /// Correctness: each thread owns its handle exclusively and every request is
+        /// strictly synchronous (write one frame, read that frame's reply, and every
+        /// reply id is compared against the request id), so there is no frame
+        /// interleaving to guard against.  A transport failure discards the cached
+        /// handle because the stream position is then unknown; keeping it would
+        /// desynchronise the next request on this thread.
+        class PooledPipe
+        {
+        public:
+            PooledPipe()
+            {
+                slot = &Slot();
+                if (!*slot) {
+                    *slot = std::make_unique<Pipe>();
+                }
+                pipe = slot->get();
+            }
+
+            ~PooledPipe()
+            {
+                if (slot && *slot && !alive) {
+                    slot->reset();
+                }
+            }
+
+            PooledPipe(PooledPipe const&) = delete;
+            PooledPipe& operator=(PooledPipe const&) = delete;
+
+            Pipe& operator*() const { return *pipe; }
+
+            Pipe* operator->() const { return pipe; }
+
+            /// Drops the cached handle.  Only transport failures call this; a reply
+            /// the GUI legitimately refuses still sits on a frame boundary and stays
+            /// reusable.
+            void Discard()
+            {
+                alive = false;
+                pipe = nullptr;
+                if (slot) {
+                    slot->reset();
+                }
+            }
+
+        private:
+            static std::unique_ptr<Pipe>& Slot()
+            {
+                thread_local std::unique_ptr<Pipe> slot;
+                return slot;
+            }
+
+            std::unique_ptr<Pipe>* slot = nullptr;
+            Pipe* pipe = nullptr;
+            bool alive = true;
+        };
+
+        // The frame codec below owns the header layout; declared here so the pooled
+        // transport can validate the declared length before it allocates.
+        void ReadHeader(Pipe& pipe, std::uint16_t& messageType, std::uint64_t& requestId,
+            std::uint32_t& payloadLength);
+
+        void Transmit(PooledPipe& pipe, std::vector<std::uint8_t> const& frame)
+        {
+            try {
+                pipe->Write(frame);
+            }
+            catch (...) {
+                pipe.Discard();
+                throw;
+            }
+        }
+
+        /// Reads exactly one reply frame into `payload`.  Allocation stays bounded by
+        /// the length check inside ReadHeader (<= MaxPayloadLength) and only a
+        /// transport failure poisons the connection: protocol validation runs after
+        /// the whole frame has been consumed, so refusing a bad reply costs no
+        /// reconnect.
+        void ReceiveFrame(PooledPipe& pipe, std::uint16_t& messageType,
+            std::uint64_t& requestId, std::vector<std::uint8_t>& payload)
+        {
+            try {
+                std::uint32_t payloadLength = 0;
+                ReadHeader(*pipe, messageType, requestId, payloadLength);
+                payload.resize(payloadLength);
+                pipe->Read(payload.data(), payload.size());
+            }
+            catch (...) {
+                pipe.Discard();
+                throw;
+            }
+        }
 
         std::vector<std::uint8_t> EncodeSearchFiltered(SearchRequest const& request)
         {
@@ -365,17 +500,15 @@ namespace omni::ipc
         ControlReply RequestControl(std::uint16_t requestType, std::vector<std::uint8_t> const& payload)
         {
             const std::uint64_t requestId = RequestSequence.fetch_add(1, std::memory_order_relaxed);
-            Pipe pipe;
-            pipe.Write(BuildFrame(requestType, requestId, payload));
+            PooledPipe pipe;
+            Transmit(pipe, BuildFrame(requestType, requestId, payload));
             std::uint16_t messageType = 0;
             std::uint64_t replyId = 0;
-            std::uint32_t payloadLength = 0;
-            ReadHeader(pipe, messageType, replyId, payloadLength);
+            std::vector<std::uint8_t> response;
+            ReceiveFrame(pipe, messageType, replyId, response);
             if (replyId != requestId) {
                 throw std::runtime_error{ "stale IPC response" };
             }
-            std::vector<std::uint8_t> response(payloadLength);
-            pipe.Read(response.data(), response.size());
             if (messageType == ErrorMessageType) {
                 ByteReader reader{ response };
                 if (reader.Varint() != ResponseError) {
@@ -1028,6 +1161,32 @@ namespace omni::ipc
 
     using namespace wire;
 
+    bool IsDaemonTransportFailure(std::wstring const& message)
+    {
+        // Everything on this list means "the byte pipe itself broke", so the launcher
+        // keeps showing the reconnect hint instead of a scary per-keystroke failure.
+        // A pooled connection dies here too, which is why "daemon closed the
+        // connection" and the read/write errors belong next to the old
+        // connect-only text.
+        static const std::wstring texts[] = {
+            L"daemon is unavailable",
+            L"daemon closed the connection",
+            L"daemon did not accept the request",
+            L"named pipe configuration failed",
+            L"IPC synchronization failed",
+            L"IPC read failed",
+            L"IPC write failed",
+            L"IPC read timed out",
+            L"IPC write timed out",
+        };
+        for (std::wstring const& text : texts) {
+            if (message == text) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     SearchClient::SearchClient() = default;
     SearchClient::~SearchClient() = default;
 
@@ -1038,20 +1197,18 @@ namespace omni::ipc
             std::vector<std::uint8_t> payload = EncodeSearchFiltered(request);
             const std::uint64_t requestId = 0x8000000000000000ull
                 | RequestSequence.fetch_add(1, std::memory_order_relaxed);
-            Pipe pipe;
-            pipe.Write(BuildFrame(SearchFilteredMessageType, requestId, payload));
+            PooledPipe pipe;
+            Transmit(pipe, BuildFrame(SearchFilteredMessageType, requestId, payload));
             std::uint16_t messageType = 0;
             std::uint64_t replyId = 0;
-            std::uint32_t payloadLength = 0;
-            ReadHeader(pipe, messageType, replyId, payloadLength);
+            std::vector<std::uint8_t> response;
+            ReceiveFrame(pipe, messageType, replyId, response);
             if (replyId != requestId) {
                 throw std::runtime_error{ "stale IPC response" };
             }
             if (messageType != SearchReplyMessageType && messageType != ErrorMessageType) {
                 throw std::runtime_error{ "unexpected IPC response type" };
             }
-            std::vector<std::uint8_t> response(payloadLength);
-            pipe.Read(response.data(), response.size());
             ByteReader reader{ response };
             if (messageType == ErrorMessageType) {
                 if (reader.Varint() != ResponseError) {
@@ -1108,20 +1265,20 @@ namespace omni::ipc
             // MSG_CANCEL_SEARCH is addressed by this id, so callers must see it on
             // every batch and on the final reply.
             reply.requestId = requestId;
-            Pipe pipe;
-            pipe.Write(BuildFrame(StreamSearchFilteredMessageType, requestId, payload));
+            PooledPipe pipe;
+            Transmit(pipe, BuildFrame(StreamSearchFilteredMessageType, requestId, payload));
 
+            // One buffer for the whole burst: every frame is decoded before the next
+            // one is read, so the capacity is reused instead of re-allocated.
+            std::vector<std::uint8_t> response;
             for (std::size_t frameIndex = 0; frameIndex < MaxStreamFrames; ++frameIndex) {
                 std::uint16_t messageType = 0;
                 std::uint64_t replyId = 0;
-                std::uint32_t payloadLength = 0;
-                ReadHeader(pipe, messageType, replyId, payloadLength);
+                ReceiveFrame(pipe, messageType, replyId, response);
                 if (replyId != requestId) {
                     throw std::runtime_error{ "stale IPC response" };
                 }
                 if (messageType == ErrorMessageType) {
-                    std::vector<std::uint8_t> response(payloadLength);
-                    pipe.Read(response.data(), response.size());
                     ByteReader reader{ response };
                     if (reader.Varint() != ResponseError) {
                         throw std::runtime_error{ "unexpected IPC error response" };
@@ -1133,8 +1290,6 @@ namespace omni::ipc
                     throw std::runtime_error{ "unexpected IPC stream response" };
                 }
 
-                std::vector<std::uint8_t> response(payloadLength);
-                pipe.Read(response.data(), response.size());
                 ByteReader reader{ response };
                 if (reader.Byte() != 5) {
                     throw std::runtime_error{ "unexpected IPC stream payload" };

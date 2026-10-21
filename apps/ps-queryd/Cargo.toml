@@ -12,6 +12,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 ps-config.workspace = true
 ps-engine.workspace = true
+ps-exec.workspace = true
 ps-ipc.workspace = true
 ps-log.workspace = true
 tracing.workspace = true

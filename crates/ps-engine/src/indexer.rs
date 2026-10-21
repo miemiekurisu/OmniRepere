@@ -179,6 +179,14 @@ const PICO_CLASSES: usize = ps_model::det::PICO_DET_LABELS.len();
 pub const DIFF_CHUNK_ROWS: usize = 65_536;
 use crate::{MIN_SPEECH_WINDOW_SAMPLES, SPEECH_DECODE_CAP_SAMPLES, SPEECH_WINDOW_SAMPLES_CAP};
 
+/// Attempts one heavy job gets before its durable pending row is released.
+/// A container the pipeline cannot read does not become readable by retrying,
+/// and holding the single heavy lane hostage froze the whole backlog
+/// (doc 1 bounded retries, doc 30 no invisible failure loops).
+const HEAVY_FAILURE_LIMIT: u32 = 3;
+/// Hard element cap for the in-memory failure ledger (doc 37).
+const HEAVY_FAILURE_LEDGER_MAX: usize = 4096;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PendingKind {
     /// Create/modify: re-stat and upsert.
@@ -507,6 +515,10 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     /// the worker's forced rescan; prevents a concurrent light upsert from
     /// consuming the bundle and re-enqueueing the same video job.
     video_heavy_running: Mutex<Option<u64>>,
+    /// Bounded in-memory heavy-lane failure counts keyed by object id. The
+    /// durable pending row stays the authority; this only bounds the retries
+    /// a doomed job may take (doc 37: declared element bound).
+    heavy_failures: Mutex<HashMap<u64, u32>>,
     /// 3D OCR fault counter: session/decode failures degrade a photo to
     /// metadata-only, this counts them (bounded visibility for status).
     ocr_errors: AtomicU64,
@@ -674,6 +686,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             upsert_lock: Mutex::new(()),
             pipeline_bundle: Mutex::new(None),
             video_heavy_running: Mutex::new(None),
+            heavy_failures: Mutex::new(HashMap::new()),
             speech,
             speech_errors: AtomicU64::new(0),
             concepts,
@@ -1525,7 +1538,13 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             return None;
         }
         let want_frames = self.video_frames.load(Ordering::SeqCst) && self.frames_backend.is_some();
-        let want_subtitles = self.config.subtitle_index && self.subtitle_backend.is_some();
+        // A sidecar `.srt` wins downstream regardless, so asking ffmpeg for
+        // the embedded lane anyway is pure risk: against a container with no
+        // subtitle stream the whole command is rejected and the keyframe and
+        // audio lanes are lost with it.
+        let want_subtitles = self.config.subtitle_index
+            && self.subtitle_backend.is_some()
+            && !sidecar_subtitle_exists(path);
         let want_audio =
             self.config.speech_index && self.speech.is_some() && self.video_track_binary.is_some();
         let max_frames = if want_frames {
@@ -1559,9 +1578,32 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             max_audio_seconds,
             want_subtitles,
         ) {
-            Ok(bundle) => Some(bundle),
+            Ok(outcome) => {
+                // A partially recovered pass is normal (a container without
+                // the optional lane) but it must never be silent: the tail of
+                // the child's stderr is the only record of what was lost.
+                if outcome.degraded {
+                    tracing::warn!(
+                        path = %path.display(),
+                        stderr = outcome.stderr_tail.as_deref().unwrap_or(""),
+                        keyframes = outcome
+                            .bundle
+                            .keyframes
+                            .as_ref()
+                            .map_or(0, |frames| frames.len()),
+                        cues = outcome.bundle.cues.as_ref().map_or(0, |cues| cues.len()),
+                        samples = outcome
+                            .bundle
+                            .track
+                            .as_ref()
+                            .map_or(0, |track| track.samples.len()),
+                        "single-pass video fan-out partially recovered"
+                    );
+                }
+                Some(outcome.bundle)
+            }
             Err(error) => {
-                tracing::debug!(
+                tracing::warn!(
                     path = %path.display(),
                     error = %error,
                     "single-pass video fan-out degraded"
@@ -1693,25 +1735,82 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             .map_err(|e| format!("heavy pending clear failed: {e}"))
     }
 
-    /// Shared completion tail for both heavy kinds: log a rescan failure, or
-    /// clear the durable pending row after a successful apply (idempotent).
+    /// Counts one heavy-lane failure for one object and returns the running
+    /// total. The ledger is a bounded in-memory memo, not truth: at the cap it
+    /// is cleared wholesale, which can only ever cost one extra retry (the
+    /// durable pending row is what keeps a job alive), never a forgotten job.
+    fn record_heavy_failure(&self, object_id: u64) -> u32 {
+        let mut ledger = self
+            .heavy_failures
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if ledger.len() >= HEAVY_FAILURE_LEDGER_MAX {
+            ledger.clear();
+        }
+        let entry = ledger.entry(object_id).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
+    fn forget_heavy_failure(&self, object_id: u64) {
+        self.heavy_failures
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(&object_id);
+    }
+
+    /// Shared completion tail for both heavy kinds.
+    ///
+    /// An `Err` used to leave the durable heavy-pending row in place behind a
+    /// `debug!` line, so one unreadable movie retried forever on the single
+    /// heavy lane: `index-status` froze and nothing behind it ever drained.
+    /// Failures are now counted and bounded; at the limit the row is released
+    /// with a `warn`, and only a reconcile (watcher event, rescan, doctor)
+    /// re-arms the job with a fresh budget.
     fn finish_heavy_job(&self, job: &crate::heavy::HeavyJob, result: Result<(), String>) {
-        if let Err(e) = result {
-            tracing::debug!(
-                root = job.root_id,
-                kind = job.kind.as_str(),
-                path = %job.path.display(),
-                error = %e,
-                "heavy rescan degraded"
-            );
-        } else if let Err(e) = self.complete_heavy_job(job.object_id) {
-            tracing::debug!(
-                root = job.root_id,
-                kind = job.kind.as_str(),
-                object = job.object_id,
-                error = %e,
-                "heavy completion state update degraded"
-            );
+        if let Err(error) = result {
+            let attempts = self.record_heavy_failure(job.object_id);
+            if attempts >= HEAVY_FAILURE_LIMIT {
+                tracing::warn!(
+                    root = job.root_id,
+                    kind = job.kind.as_str(),
+                    object = job.object_id,
+                    path = %job.path.display(),
+                    attempts,
+                    error = %error,
+                    "heavy rescan abandoned after bounded retries; awaiting reconcile"
+                );
+                self.forget_heavy_failure(job.object_id);
+                if let Err(error) = self.complete_heavy_job(job.object_id) {
+                    tracing::warn!(
+                        root = job.root_id,
+                        object = job.object_id,
+                        error = %error,
+                        "heavy abandonment state update degraded"
+                    );
+                }
+            } else {
+                tracing::warn!(
+                    root = job.root_id,
+                    kind = job.kind.as_str(),
+                    object = job.object_id,
+                    path = %job.path.display(),
+                    attempts,
+                    error = %error,
+                    "heavy rescan degraded; retrying"
+                );
+            }
+        } else {
+            self.forget_heavy_failure(job.object_id);
+            if let Err(e) = self.complete_heavy_job(job.object_id) {
+                tracing::debug!(
+                    root = job.root_id,
+                    kind = job.kind.as_str(),
+                    object = job.object_id,
+                    error = %e,
+                    "heavy completion state update degraded"
+                );
+            }
         }
     }
 
@@ -2019,7 +2118,29 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             let ext = path_extension(&plan.path);
             if ps_media::video::is_video_ext(&ext) {
                 let video = match self.meta_cache.get(meta_key) {
-                    Some(crate::decoded_meta::DecodedMeta::Video(v)) => Some(v),
+                    Some(crate::decoded_meta::DecodedMeta::Video(mut cached)) => {
+                        // 4B-3 x §52: the deferred light pass caches a probe
+                        // tail whose pHash list is empty by design, and the
+                        // heavy worker completes that evidence later. Handing
+                        // the stale row back verbatim threw the fresh keyframe
+                        // phashes away, so the identity tail stayed empty and
+                        // video near-duplicate detection never worked on the
+                        // normal async path. Merge the new evidence in and
+                        // refresh the entry so the completion is visible.
+                        let fresh = video_phashes.unwrap_or_default();
+                        if !fresh.is_empty() && cached.phashes.is_empty() {
+                            cached.phashes = fresh
+                                .iter()
+                                .copied()
+                                .take(crate::identity::VIDEO_PHASHES_MAX)
+                                .collect();
+                            self.meta_cache.put(
+                                meta_key,
+                                crate::decoded_meta::DecodedMeta::Video(cached.clone()),
+                            );
+                        }
+                        Some(cached)
+                    }
                     _ => {
                         let decoded =
                             match ps_media::video::MediaBackend::probe(backend, &plan.path) {
@@ -3925,11 +4046,26 @@ where
             crate::heavy::HeavyKind::VideoAnalyze => {
                 self.set_heavy_plane(plane.cloned());
                 self.set_video_heavy_running(Some(job.object_id));
-                let result = if let Some(bundle) = self.pipeline_bundle_for_job(&job.path) {
-                    self.set_pipeline_bundle(job.object_id, bundle);
-                    self.force_rescan(&job.path)
-                } else {
-                    self.video_heavy_rescan(&job.path)
+                // The one-pass updater rewrites the identity row wholesale and
+                // reads the previous one best-effort, so a row it cannot decode
+                // would be replaced in silence — taking the duplicate-group
+                // membership it carried with it. Read it strictly first: the
+                // failure then forwards out of the worker and keeps the durable
+                // backlog rather than destroying the only evidence of a loss.
+                let result = match crate::identity::identity_get(
+                    self.state.as_ref(),
+                    self.root_id,
+                    job.object_id,
+                ) {
+                    Err(error) => Err(format!("identity read: {error}")),
+                    Ok(_) => {
+                        if let Some(bundle) = self.pipeline_bundle_for_job(&job.path) {
+                            self.set_pipeline_bundle(job.object_id, bundle);
+                            self.force_rescan(&job.path)
+                        } else {
+                            self.video_heavy_rescan(&job.path)
+                        }
+                    }
                 };
                 self.set_video_heavy_running(None);
                 let _ = self.take_pipeline_bundle(job.object_id);
@@ -4056,7 +4192,9 @@ fn stat_file(path: &Path) -> Option<FileStat> {
     if file_type.is_dir() {
         return Some(FileStat::Directory);
     }
-    if !file_type.is_file() {
+    // An online-only cloud placeholder is not readable here: opening it
+    // makes the provider download the file, so it never becomes an upsert.
+    if !file_type.is_file() || ps_fs::is_online_only_metadata(&meta) {
         return Some(FileStat::Other);
     }
     Some(FileStat::File {
@@ -4092,6 +4230,16 @@ fn path_extension(path: &Path) -> String {
     path.extension().map_or_else(String::new, |ext| {
         ext.to_string_lossy().to_ascii_lowercase()
     })
+}
+
+/// True when the video already ships a sidecar subtitle file next to it.
+/// Bounded by construction: `sidecar_paths` returns a fixed handful (3
+/// extensions, optionally language-qualified by 9 tags), so this costs at
+/// most 30 `is_file()` probes even on a remote share.
+fn sidecar_subtitle_exists(video: &Path) -> bool {
+    ps_media::subtitle::sidecar_paths(video)
+        .iter()
+        .any(|candidate| candidate.is_file())
 }
 
 /// Streaming merge-join feed: pushes (object_id, size, mtime, path) rows,
@@ -9587,6 +9735,60 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
                 .expect("state read")
                 .is_some(),
             "completion failure must keep the durable backlog row"
+        );
+    }
+
+    #[test]
+    fn finish_heavy_job_abandons_pending_after_bounded_retries() {
+        let root = tmp_dir("heavy-finish-retries", "root");
+        let indexer = make_indexer("heavy-finish-retries", &root);
+        crate::state::heavy_pending_put(
+            indexer.state.as_ref(),
+            indexer.root_id,
+            11,
+            Path::new("broken.mkv"),
+        )
+        .expect("pending put");
+        let job = crate::heavy::HeavyJob {
+            root_id: indexer.root_id,
+            object_id: 11,
+            kind: crate::heavy::HeavyKind::VideoAnalyze,
+            path: root.join("broken.mkv"),
+            revision: 1,
+        };
+        for attempt in 1..HEAVY_FAILURE_LIMIT {
+            indexer.finish_heavy_job(&job, Err("unreadable container".into()));
+            assert!(
+                heavy_pending_exists(&indexer, 11),
+                "attempt {attempt} must keep the durable backlog for a retry"
+            );
+        }
+        indexer.finish_heavy_job(&job, Err("unreadable container".into()));
+        assert!(
+            !heavy_pending_exists(&indexer, 11),
+            "reaching the retry limit must release the single heavy lane"
+        );
+        // A reconcile that re-arms the job starts a fresh budget, and success
+        // clears the row again.
+        crate::state::heavy_pending_put(
+            indexer.state.as_ref(),
+            indexer.root_id,
+            11,
+            Path::new("broken.mkv"),
+        )
+        .expect("re-pending");
+        indexer.finish_heavy_job(&job, Ok(()));
+        assert!(
+            !heavy_pending_exists(&indexer, 11),
+            "a successful retry must clear the backlog row"
+        );
+        assert!(
+            indexer
+                .heavy_failures
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .is_empty(),
+            "completion must not leave ledger residue"
         );
     }
 

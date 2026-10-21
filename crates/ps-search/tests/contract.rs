@@ -397,6 +397,70 @@ fn filters_cut_candidates<B: SearchBackend>(open: fn(&Path) -> Result<B, Lexical
     assert_eq!(result.hits[0].object_id, ObjectId(41));
 }
 
+/// Filter-list algebra, contract-tested on every backend (AGENTS 19): exact
+/// predicates on the SAME field OR, predicates on DIFFERENT fields AND. This is
+/// the semantic a type filter tab needs (one tab = a set of extensions), and the
+/// regression that made a multi-extension tab answer with nothing but the rows
+/// vector recall happened to carry.
+fn filter_algebra_same_field_or_cross_field_and<B: SearchBackend>(
+    open: fn(&Path) -> Result<B, LexicalError>,
+) {
+    let backend = open(&unique_test_dir("s-filter-algebra")).unwrap();
+    let row = |id: u64, name: &str, extension: &str, path: &str| {
+        IndexOp::Upsert(doc(
+            id,
+            &[
+                (LexicalField::Name, name.into()),
+                (LexicalField::Extension, extension.into()),
+                (LexicalField::Path, path.into()),
+            ],
+        ))
+    };
+    backend
+        .apply_batch(&[
+            row(40, "shot.jpg", "jpg", "D:/lib/shot.jpg"),
+            row(41, "shot.png", "png", "D:/lib/shot.png"),
+            row(42, "shot.txt", "txt", "D:/lib/shot.txt"),
+            row(43, "shot.jpg", "jpg", "D:/elsewhere/shot.jpg"),
+        ])
+        .unwrap();
+    let ids = |backend: &B, filters: Vec<FieldFilter>| -> Vec<u64> {
+        let mut found: Vec<u64> = backend
+            .search(&LexicalRequest {
+                query: "shot".into(),
+                top_k: 10,
+                boosts: HashMap::new(),
+                filter_expr: None,
+                filters,
+                and_terms: false,
+                ..Default::default()
+            })
+            .unwrap()
+            .hits
+            .into_iter()
+            .map(|hit| hit.object_id.0)
+            .collect();
+        found.sort_unstable();
+        found
+    };
+    let jpg = || FieldFilter::exact(LexicalField::Extension, "jpg");
+    let png = || FieldFilter::exact(LexicalField::Extension, "png");
+    let lib = || FieldFilter::path_prefix("D:/lib");
+    // No filter: the whole library is in reach.
+    assert_eq!(ids(&backend, Vec::new()), vec![40u64, 41, 42, 43]);
+    // One value per field is unchanged by the grouping.
+    assert_eq!(ids(&backend, vec![jpg()]), vec![40, 43]);
+    // Same field, several values: the union, not the empty intersection.
+    assert_eq!(ids(&backend, vec![jpg(), png()]), vec![40, 41, 43]);
+    // A repeated value does not duplicate a row.
+    assert_eq!(ids(&backend, vec![jpg(), jpg(), png()]), vec![40, 41, 43]);
+    // Different fields still AND: the extension group is restricted by
+    // the directory, which is exactly a type tab inside one root.
+    assert_eq!(ids(&backend, vec![jpg(), png(), lib()]), vec![40, 41]);
+    // Order of the filter list must not change the answer.
+    assert_eq!(ids(&backend, vec![lib(), png(), jpg()]), vec![40, 41]);
+}
+
 /// doc §17.1 directory-prefix filter: nested files match, sibling
 /// directories do not, and the match is case-insensitive on Windows.
 fn directory_prefix_filter_contract<B: SearchBackend>(open: fn(&Path) -> Result<B, LexicalError>) {
@@ -929,6 +993,11 @@ macro_rules! contract_suite {
             #[test]
             fn filters_cut_candidates() {
                 super::filters_cut_candidates::<$backend>(<$backend>::open);
+            }
+
+            #[test]
+            fn filter_algebra_same_field_or_cross_field_and() {
+                super::filter_algebra_same_field_or_cross_field_and::<$backend>(<$backend>::open);
             }
 
             #[test]

@@ -17,7 +17,9 @@ use ps_model::TextEmbedder as _;
 use ps_model::ocr::PaddleOcr;
 use ps_model::ocr::{PaddleOcrCls, PaddleOcrDet, PaddleOcrRec};
 
-const DEFAULT_DIR: &str = "/mnt/library/OneDrive/图片";
+/// No personal cloud library is ever a default (AGENTS 15: regenerable inputs
+/// live under `_tmp`); pass the photo directory explicitly.
+const DEFAULT_DIR: &str = "_tmp/corpus/photo-ocr-bench";
 const DEFAULT_COUNT: usize = 50;
 const WARMUP: usize = 3;
 const REPEAT_SAMPLE: usize = 10;

@@ -22,6 +22,16 @@ namespace omni::diag
             return std::chrono::duration<double, std::milli>(to - from).count();
         }
 
+        // Absolute offset from the recorder origin, or -1 when the mark was never taken.
+        double SinceMs(std::chrono::steady_clock::time_point const& origin,
+            std::chrono::steady_clock::time_point const& at)
+        {
+            if (at.time_since_epoch().count() == 0) {
+                return -1.0;
+            }
+            return std::chrono::duration<double, std::milli>(at - origin).count();
+        }
+
         bool IsUsablePath(std::wstring const& path)
         {
             // An absolute file only: no wildcards, no relative path that would depend on
@@ -41,6 +51,8 @@ namespace omni::diag
 
     LatencyLog::LatencyLog()
     {
+        // Taken before anything else so every process shares one zero point.
+        origin = std::chrono::steady_clock::now();
         wchar_t buffer[MaxPathLength + 1]{};
         const DWORD length = GetEnvironmentVariableW(DiagnosticsVariable, buffer,
             static_cast<DWORD>(MaxPathLength));
@@ -84,6 +96,15 @@ namespace omni::diag
     bool LatencyLog::Enabled() const
     {
         return enabled;
+    }
+
+    double LatencyLog::OriginMs() const
+    {
+        if (origin.time_since_epoch().count() == 0) {
+            return -1.0;
+        }
+        return std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - origin).count();
     }
 
     std::uint64_t LatencyLog::BeginTrace(TraceKind kind)
@@ -171,6 +192,46 @@ namespace omni::diag
         }
     }
 
+    void LatencyLog::CountFrame(std::uint64_t id)
+    {
+        if (!enabled) {
+            return;
+        }
+        std::lock_guard lock{ mutex };
+        if (Trace* trace = FindLocked(id)) {
+            if (trace->frames < UINT32_MAX) {
+                ++trace->frames;
+            }
+        }
+    }
+
+    void LatencyLog::MarkFailure(std::uint64_t id, std::wstring const& message)
+    {
+        if (!enabled) {
+            return;
+        }
+        std::lock_guard lock{ mutex };
+        Trace* trace = FindLocked(id);
+        if (trace == nullptr || !trace->failure.empty()) {
+            return;
+        }
+        for (wchar_t const character : message) {
+            if (trace->failure.size() >= MaxFailureTextBytes) {
+                break;
+            }
+            if (character == L'\n' || character == L'\r') {
+                trace->failure.push_back(' ');
+            }
+            else if (character < 0x20 || character >= 0x7f || character == L'=') {
+                // A log line stays one line, and "error=" keeps parsing as a key=value pair.
+                trace->failure.push_back('?');
+            }
+            else {
+                trace->failure.push_back(static_cast<char>(character));
+            }
+        }
+    }
+
     void LatencyLog::RenderStart(std::uint64_t id)
     {
         if (!enabled) {
@@ -234,6 +295,80 @@ namespace omni::diag
     }
 
 
+    void LatencyLog::FilterMetadata(std::uint64_t id, std::uint32_t tab,
+        std::uint32_t candidates)
+    {
+        if (!enabled) {
+            return;
+        }
+        std::lock_guard lock{ mutex };
+        if (Trace* trace = FindLocked(id)) {
+            trace->tab = tab;
+            trace->candidates = candidates;
+        }
+    }
+
+    void LatencyLog::PreviewMetadata(std::uint64_t id, std::uint64_t generation,
+        std::uint32_t kind)
+    {
+        if (!enabled) {
+            return;
+        }
+        std::lock_guard lock{ mutex };
+        if (Trace* trace = FindLocked(id)) {
+            trace->generation = generation;
+            trace->previewKind = kind;
+        }
+    }
+
+    void LatencyLog::MarkPresented(std::uint64_t id, std::uint32_t surfaceWidth)
+    {
+        if (!enabled) {
+            return;
+        }
+        std::lock_guard lock{ mutex };
+        Trace* trace = FindLocked(id);
+        if (trace == nullptr || trace->paintedMarked) {
+            return;
+        }
+        trace->paintedMarked = true;
+        trace->previewWidth = surfaceWidth;
+        trace->painted = std::chrono::steady_clock::now();
+        CompleteLocked(id);
+    }
+
+    void LatencyLog::AbandonTrace(std::uint64_t id)
+    {
+        if (!enabled) {
+            return;
+        }
+        std::lock_guard lock{ mutex };
+        if (FindLocked(id) != nullptr) {
+            CompleteLocked(id);
+        }
+    }
+
+    void LatencyLog::Phase(char const* name, std::chrono::steady_clock::duration cost,
+        std::uint64_t detail)
+    {
+        if (!enabled || file == nullptr) {
+            return;
+        }
+        std::lock_guard lock{ mutex };
+        if (writtenBytes >= MaxLoggedBytes) {
+            return;
+        }
+        const double microSeconds = std::chrono::duration<double, std::micro>(cost).count();
+        const double endedAt = SinceMs(origin, std::chrono::steady_clock::now());
+        const int written = fprintf(static_cast<FILE*>(file),
+            "phase name=%s us=%.1f detail=%llu t=%.2f\n",
+            name == nullptr ? "unnamed" : name, microSeconds,
+            static_cast<unsigned long long>(detail), endedAt);
+        if (written > 0) {
+            writtenBytes += static_cast<unsigned long long>(written);
+        }
+    }
+
     void LatencyLog::MarkPainted(std::uint64_t id)
     {
         if (!enabled) {
@@ -257,9 +392,10 @@ namespace omni::diag
             }
             Trace const finished = open[index];
             open.erase(open.begin() + static_cast<std::ptrdiff_t>(index));
-            // A search trace already emitted its terminal line in RenderDone, so only the
-            // show and hide traces are written here; otherwise the final line doubled.
-            if (finished.kind != TraceKind::Search) {
+            // A search or filter trace already emitted its terminal line in RenderDone, so only
+            // the show, hide and preview traces are written here; otherwise the final line doubled.
+            if (finished.kind == TraceKind::Show || finished.kind == TraceKind::Hide
+                || finished.kind == TraceKind::Preview) {
                 WriteLocked(finished, true);
             }
             return;
@@ -282,26 +418,57 @@ namespace omni::diag
             const double submitToRender = ElapsedMs(trace.submitted, trace.renderDone);
             const double submitToFinal = ElapsedMs(trace.submitted, trace.finalFrame);
             written = fprintf(stream,
-                "%s id=%llu gen=%llu chars=%llu sem=%d refine=%d toWorkerMs=%.2f toSentMs=%.2f "
+                "%s id=%llu t0=%.2f tSent=%.2f tFirst=%.2f tRender=%.2f gen=%llu chars=%llu "
+                "sem=%d refine=%d toWorkerMs=%.2f toSentMs=%.2f "
                 "toFirstFrameMs=%.2f frameToRenderMs=%.2f renderMs=%.2f submitToRenderMs=%.2f "
-                "submitToFinalMs=%.2f firstRows=%u finalRows=%u rows=%u\n",
+                "submitToFinalMs=%.2f firstRows=%u finalRows=%u rows=%u frames=%u%s%s\n",
                 terminal ? "search" : "batch",
                 static_cast<unsigned long long>(trace.id),
+                SinceMs(origin, trace.submitted), SinceMs(origin, trace.requestSent),
+                SinceMs(origin, trace.firstFrame), SinceMs(origin, trace.renderDone),
                 static_cast<unsigned long long>(trace.generation),
                 static_cast<unsigned long long>(trace.queryChars),
                 trace.semantic ? 1 : 0, trace.refine ? 1 : 0,
                 toWorker, toSent, toFirstFrame, frameToRender, renderCost,
                 submitToRender, submitToFinal, trace.firstRows, trace.finalRows,
-                trace.renderedRows);
+                trace.renderedRows, trace.frames,
+                trace.failure.empty() ? "" : " error=", trace.failure.c_str());
+        }
+        else if (trace.kind == TraceKind::Filter) {
+            written = fprintf(stream,
+                "filter id=%llu t0=%.2f tRender=%.2f tab=%u candidates=%u renderMs=%.2f "
+                "submitToRenderMs=%.2f rows=%u\n",
+                static_cast<unsigned long long>(trace.id),
+                SinceMs(origin, trace.submitted), SinceMs(origin, trace.renderDone),
+                trace.tab, trace.candidates,
+                ElapsedMs(trace.renderStart, trace.renderDone),
+                ElapsedMs(trace.submitted, trace.renderDone), trace.renderedRows);
+        }
+        else if (trace.kind == TraceKind::Preview) {
+            // present=0 with presentMs=-1 is the honest shape for a row that never got a picture: the
+            // elapsed helper has no end point to subtract, and an invented number there would be the
+            // one lie in a file whose whole purpose is numbers.
+            written = fprintf(stream,
+                "preview id=%llu t0=%.2f tPresent=%.2f gen=%llu image=%d present=%d "
+                "presentMs=%.2f width=%u\n",
+                static_cast<unsigned long long>(trace.id),
+                SinceMs(origin, trace.submitted), SinceMs(origin, trace.painted),
+                static_cast<unsigned long long>(trace.generation),
+                trace.previewKind, trace.paintedMarked ? 1 : 0,
+                ElapsedMs(trace.submitted, trace.painted), trace.previewWidth);
         }
         else if (trace.kind == TraceKind::Show) {
-            written = fprintf(stream, "show id=%llu shown=%d shownMs=%.2f paintedMs=%.2f\n",
-                static_cast<unsigned long long>(trace.id), trace.shownMarked ? 1 : 0,
+            written = fprintf(stream,
+                "show id=%llu t0=%.2f tShown=%.2f shown=%d shownMs=%.2f paintedMs=%.2f\n",
+                static_cast<unsigned long long>(trace.id),
+                SinceMs(origin, trace.submitted), SinceMs(origin, trace.shown),
+                trace.shownMarked ? 1 : 0,
                 ElapsedMs(trace.submitted, trace.shown), ElapsedMs(trace.submitted, trace.painted));
         }
         else {
-            written = fprintf(stream, "hide id=%llu hiddenMs=%.2f\n",
-                static_cast<unsigned long long>(trace.id), ElapsedMs(trace.submitted, trace.shown));
+            written = fprintf(stream, "hide id=%llu t0=%.2f hiddenMs=%.2f\n",
+                static_cast<unsigned long long>(trace.id),
+                SinceMs(origin, trace.submitted), ElapsedMs(trace.submitted, trace.shown));
         }
         if (written > 0) {
             writtenBytes += static_cast<unsigned long long>(written);

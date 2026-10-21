@@ -154,7 +154,11 @@ impl<B: SearchBackend> ScanVisitor for IndexIngestVisitor<'_, B> {
         fields.insert(LexicalField::Name, file.file_name.clone());
         // single truth: the full physical path as display projection (doc §34)
         fields.insert(LexicalField::Path, file.path.to_string_lossy().into_owned());
-        fields.insert(LexicalField::Extension, file.extension.clone());
+        // The Extension field is a lowercase type token: the heavy pass
+        // normalizes it through `path_extension`, and `extension_filters`
+        // lowercases the query side, so a `jpg` lane also claims a DSLR
+        // `.JPG` light-pass row instead of silently dropping it (doc §17.1).
+        fields.insert(LexicalField::Extension, file.extension.to_ascii_lowercase());
         fields.insert(
             LexicalField::Body,
             String::new(), // content search lands with ContentIndex (1D)
@@ -231,6 +235,17 @@ impl IndexService {
     }
 
     pub fn start_with(engine: Arc<Engine>, config: IndexServiceConfig) -> Self {
+        // Config -> engine lane policy handoff. `register_root` overrides the
+        // per-root lanes with the engine's live policy, so the mapped
+        // `[index]` flags must reach the engine here or they are discarded
+        // (that is what kept L2/L2-CLIP off in every real daemon).
+        engine.set_analysis_lanes(
+            config.indexer.l2,
+            config.indexer.l2_clip,
+            config.indexer.video_frames,
+            config.indexer.video_asr_seconds,
+            config.indexer.concepts,
+        );
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
             let stop = Arc::clone(&stop);
@@ -265,8 +280,15 @@ impl IndexService {
 /// plane actually moved.
 const DUP_PUBLISH_INTERVAL: Duration = Duration::from_secs(10);
 
+/// Lexical segment governance cadence (doc §38C). Merging is pure
+/// maintenance: it runs on a far slower clock than the ingest tick and the
+/// engine caps how many merges one pass may start, so a busy scanner never
+/// competes with a rewrite storm.
+const COMPACT_INTERVAL: Duration = Duration::from_secs(10);
+
 fn maintenance_loop(engine: Arc<crate::Engine>, config: IndexServiceConfig, stop: Arc<AtomicBool>) {
     let mut dup_clock: Option<std::time::Instant> = None;
+    let mut compact_clock: Option<std::time::Instant> = None;
     // Watcher-attach retries are clocked relative to the loop start so the
     // gate is a plain integer comparison (deterministic, unit-testable).
     let loop_started = std::time::Instant::now();
@@ -282,9 +304,26 @@ fn maintenance_loop(engine: Arc<crate::Engine>, config: IndexServiceConfig, stop
             }
             tick_step(&engine);
             dup_plane_step(&engine, &mut dup_clock);
+            compact_step(&engine, &mut compact_clock);
         }
         std::thread::sleep(config.tick);
     }
+}
+
+/// Runs at most one bounded segment-governance pass per
+/// [`COMPACT_INTERVAL`]. Failures are warn-and-retry: a stale segment layout
+/// costs query latency, never correctness, and the next interval converges
+/// one merge further.
+fn compact_step(engine: &Arc<crate::Engine>, clock: &mut Option<std::time::Instant>) {
+    if clock.is_some_and(|at| at.elapsed() < COMPACT_INTERVAL) {
+        return;
+    }
+    if let Err(e) = engine.compact_planes() {
+        tracing::warn!(error = %e, "lexical segment governance deferred");
+    }
+    // Both outcomes re-arm the clock, so a persistent failure cannot turn
+    // into a merge attempt every tick.
+    *clock = Some(std::time::Instant::now());
 }
 
 /// Publishes the duplicate plane at most once per [`DUP_PUBLISH_INTERVAL`],
@@ -525,6 +564,23 @@ mod tests {
     }
 
     #[test]
+    fn compact_step_waits_a_full_interval_between_passes() {
+        let engine = make_engine("service-compact-clock");
+        let mut clock: Option<Instant> = None;
+        compact_step(&engine, &mut clock);
+        let armed = clock.expect("first pass arms the clock");
+        // Inside the interval the step is a no-op, so a 200 ms ingest tick can
+        // never turn into a merge attempt every tick.
+        compact_step(&engine, &mut clock);
+        assert_eq!(
+            clock.expect("clock stays armed"),
+            armed,
+            "the interval gate must not re-arm mid-window"
+        );
+        assert!(armed.elapsed() < COMPACT_INTERVAL);
+    }
+
+    #[test]
     fn attach_retry_backoff_doubles_then_caps_without_overflow() {
         assert_eq!(attach_retry_backoff_ms(0), ATTACH_RETRY_FIRST_MS);
         assert_eq!(attach_retry_backoff_ms(1), 5_000);
@@ -741,6 +797,36 @@ mod tests {
 
     // Watchdog = 25s of in-body poll deadlines + 30s slack; the deadlines
     // are the failure signal, the watchdog only catches a wedged thread.
+    // Regression (2026-10-20): the `[index]` lane flags used to die in
+    // `register_root`, which always takes the policy from the engine's live
+    // atomics — every real daemon therefore indexed photos without L2/CLIP
+    // while the config (and the GUI) claimed the semantic lanes were on.
+    timed_test!(start_with_seeds_engine_lane_policy_from_config, 30, {
+        let engine = make_engine("service-lane-seed");
+        let mut config = make_config(WatchMode::PollWith(Duration::from_millis(20)));
+        config.indexer.l2 = true;
+        config.indexer.l2_clip = true;
+        config.indexer.video_asr_seconds = 61;
+        config.indexer.concepts = false;
+        let mut service = IndexService::start_with(Arc::clone(&engine), config);
+        let status = engine.index_status().expect("index status");
+        service.stop();
+        assert!(status.l2, "config l2 must reach the engine policy");
+        assert!(
+            status.l2_clip,
+            "config l2_clip must reach the engine policy"
+        );
+        assert!(
+            status.video_frames,
+            "config video_frames must reach the engine policy"
+        );
+        assert_eq!(status.video_asr_seconds, 61);
+        assert!(
+            !status.concepts,
+            "config concepts must reach the engine policy"
+        );
+    });
+
     timed_test!(service_registers_and_indexes_enabled_root, 55, {
         let engine = make_engine("service-basic");
         let corpus = tmp_dir("ps-engine", "service-basic-corpus");

@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use ps_config::Config;
@@ -155,6 +155,20 @@ fn stop_child(pair: &mut ChildPair, kind: ProcessKind) {
 fn main() -> anyhow::Result<()> {
     let config = load_config()?;
     init_tracing(&config);
+    // This process fronts every client request and spawns its siblings,
+    // so it pins the OS default instead of trusting what it inherited: a
+    // de-prioritized shell or service host would otherwise hand that class
+    // to the process serving keystrokes and to both children it spawns.
+    // (indexd deliberately lowers itself again from its own config.)
+    // Not fatal -- a plane stuck at its inherited class still answers.
+    if let Err(error) = ps_exec::priority::apply(ps_exec::priority::ProcessPriority::Normal) {
+        warn!(error = %error, "keeping the inherited scheduling class");
+    } else {
+        info!(
+            in_force = ?ps_exec::priority::current().map(|force| force.token()),
+            "search scheduling class pinned"
+        );
+    }
     let config_args: Vec<_> = std::env::args_os().skip(1).collect();
     let mut children = ChildPair::default();
     children.children.insert(

@@ -97,15 +97,58 @@ pub fn is_permission_denied(err: &std::io::Error) -> bool {
     err.kind() == std::io::ErrorKind::PermissionDenied
 }
 
+/// `WinBase.h` attributes that mark an **online-only cloud placeholder**
+/// (OneDrive "Free up space", iCloud dataless files, Dropbox online-only):
+/// the bytes are not resident on this machine, so opening the file makes the
+/// storage provider download it. A background indexer must never trigger that
+/// download — bounded I/O (AGENTS 1) and the user's data plan both say so —
+/// hence every content lane skips these files. The values are inlined rather
+/// than imported from `windows-sys` so the classifier stays platform-neutral
+/// pure logic that unit-tests identically on every target.
+pub(crate) const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
+pub(crate) const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+pub(crate) const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+/// Union of the online-only flags tested by [`is_online_only_attributes`].
+pub(crate) const ONLINE_ONLY_ATTRIBUTES: u32 =
+    FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+
+/// True when raw file attributes mark a file whose data lives only with the
+/// cloud provider. Non-Windows platforms never set these bits, so the
+/// classifier is total, cheap and meaningful on every target.
+#[must_use]
+pub fn is_online_only_attributes(attributes: u32) -> bool {
+    attributes & ONLINE_ONLY_ATTRIBUTES != 0
+}
+
+/// Metadata projection of [`is_online_only_attributes`]. `symlink_metadata`
+/// reports the recall flags without reading any file content, which makes
+/// this the free pre-open gate in front of every content lane; it is always
+/// false off Windows, where no placeholder concept exists.
+#[must_use]
+pub fn is_online_only_metadata(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        is_online_only_attributes(meta.file_attributes())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
 /// Streaming sink for enumerated files; keeps memory bounded at 1M+ files.
 pub trait ScanVisitor {
     /// Return false to abort the scan early (caller treats as truncation).
     fn visit(&mut self, file: &ScannedFile) -> bool;
 }
 
+mod cloud;
 mod exclude;
 mod usn_record;
-
+pub use cloud::{
+    CloudGuard, MAX_SYNC_ROOTS, ONEDRIVE_ENV_VARS, PROFILE_ONEDRIVE_FOLDER, sync_root_candidates,
+};
 pub use exclude::{Exclusions, MAX_RULES};
 pub use usn_record::{UsnRecord, parse_usn_record};
 
@@ -297,6 +340,39 @@ fn extension_of(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn online_only_attributes_flag_every_cloud_placeholder_bit() {
+        assert!(is_online_only_attributes(FILE_ATTRIBUTE_OFFLINE));
+        assert!(is_online_only_attributes(FILE_ATTRIBUTE_RECALL_ON_OPEN));
+        assert!(is_online_only_attributes(
+            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+        ));
+        assert!(is_online_only_attributes(
+            ONLINE_ONLY_ATTRIBUTES | 0x10 // DIRECTORY alongside the flags
+        ));
+        assert!(is_online_only_attributes(
+            0x80 | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS // NORMAL + recall
+        ));
+        assert!(!is_online_only_attributes(0));
+        assert!(!is_online_only_attributes(
+            0x10 | 0x2 | 0x80 // DIRECTORY | HIDDEN | NORMAL
+        ));
+        // Adjacent-but-different bits must not be mistaken for a placeholder.
+        assert!(!is_online_only_attributes(0x0022_0800));
+        assert!(!is_online_only_attributes(
+            !ONLINE_ONLY_ATTRIBUTES // every bit except the placeholder flags
+        ));
+    }
+
+    #[test]
+    fn online_only_metadata_is_false_for_a_resident_file() {
+        let dir = tmp_root("online-only-metadata");
+        let file = dir.join("local.txt");
+        fs::write(&file, b"resident bytes").expect("write");
+        let meta = fs::symlink_metadata(&file).expect("metadata");
+        assert!(!is_online_only_metadata(&meta));
+    }
 
     fn collect(root: &Path) -> (ScanSummary, Vec<String>) {
         let mut visitor = Collector {

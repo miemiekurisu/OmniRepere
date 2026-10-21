@@ -1074,14 +1074,61 @@ fn not_query(excluded: Box<dyn Query>) -> Box<dyn Query> {
     ]))
 }
 
+/// One built filter clause: its place in the Boolean tree plus the query.
+type FilterClause = (Occur, Box<dyn Query>);
+/// Exact predicates that share a field, so they OR inside one `Must` group.
+type FilterGroup = (LexicalField, Vec<FilterClause>);
+
 fn append_filter_clauses(
     schema: &SchemaHolder,
-    root: &mut Vec<(Occur, Box<dyn Query>)>,
+    root: &mut Vec<FilterClause>,
     filters: &[FieldFilter],
 ) -> LexicalResult<()> {
+    // Filter-list algebra (contract-tested on both backends): predicates on
+    // different fields AND together, and several exact predicates on the SAME
+    // field OR. OR within a field is what a type filter means -- "jpg OR png OR
+    // webp" is a single tab -- while AND across fields keeps an extension
+    // restriction and a directory restriction independent. The old per-filter
+    // loop pushed every leaf as its own `Must` clause, so two extensions were an
+    // impossible conjunction and every multi-extension tab answered with nothing
+    // but vector-recall rows. Directory-prefix predicates, and any negated
+    // predicate, stay independent clauses (each one has to hold on its own), so
+    // they never join a group. Groups keep first-seen field order, which keeps
+    // the built query deterministic for a given filter list.
+    let mut groups: Vec<FilterGroup> = Vec::new();
     for filter in filters {
-        let (occur, query) = leaf_filter_clause(schema, filter)?;
-        root.push((occur, query));
+        let clause = leaf_filter_clause(schema, filter)?;
+        if filter.prefix || filter.negated {
+            root.push(clause);
+            continue;
+        }
+        match groups.iter_mut().find(|(field, _)| *field == filter.field) {
+            Some((_, group)) => group.push(clause),
+            None => groups.push((filter.field, vec![clause])),
+        }
+    }
+    for (_, group) in groups {
+        root.push(if group.len() == 1 {
+            // A lone predicate keeps its own occur: exactly the clause the
+            // per-filter loop used to build, so single-filter queries are
+            // unchanged. `len() == 1` guarantees the removal cannot run off the
+            // end.
+            let mut clauses = group;
+            clauses.remove(0)
+        } else {
+            // Within a field the predicates OR. `leaf_filter_clause` answers
+            // `Must` because every leaf is a conjunct on its own, so inside a
+            // group each leaf is demoted to `Should` and the group requires at
+            // least one match; the group itself then stays a single `Must
+            // conjunct of the root query.
+            let clauses: Vec<FilterClause> = group
+                .into_iter()
+                .map(|(_, query)| (Occur::Should, query as Box<dyn Query>))
+                .collect();
+            let mut union = BooleanQuery::new(clauses);
+            union.set_minimum_number_should_match(1);
+            (Occur::Must, Box::new(union) as Box<dyn Query>)
+        });
     }
     Ok(())
 }
@@ -1210,6 +1257,10 @@ fn build_document(schema: &SchemaHolder, doc_data: &SearchDoc) -> tantivy::Tanti
     document
 }
 
+/// Hard cap for one bulk point lookup ([`TantivyBackend::get_many`]): the
+/// union query carries one term per id, so the clause count is the bound and
+/// callers chunk below it (doc §25).
+pub const MAX_POINT_GET: usize = 1_024;
 impl TantivyBackend {
     fn collect_hits(
         &self,
@@ -1280,6 +1331,85 @@ impl TantivyBackend {
         Ok(hits)
     }
 
+    /// Bulk sibling of `SearchBackend::get`: one bounded union query for a
+    /// known id set instead of one query per id. The semantic lane discipline
+    /// re-checks the whole recall window on every filtered query (doc §33
+    /// hot path), where the per-id round trip was the dominant cost. Ids are
+    /// de-duplicated; ids that are not in the index simply do not appear.
+    pub fn get_many(&self, object_ids: &[ObjectId]) -> LexicalResult<Vec<SearchDoc>> {
+        let mut wanted: Vec<u64> = Vec::with_capacity(object_ids.len().min(MAX_POINT_GET));
+        let mut seen = std::collections::HashSet::new();
+        for id in object_ids {
+            if seen.insert(id.0) {
+                wanted.push(id.0);
+            }
+        }
+        if wanted.is_empty() {
+            return Ok(Vec::new());
+        }
+        if wanted.len() > MAX_POINT_GET {
+            return Err(LexicalError::BatchTooLarge(wanted.len()));
+        }
+        self.reload_reader()?;
+        let searcher = self.reader.searcher();
+        let clauses: Vec<(Occur, Box<dyn Query>)> = wanted
+            .iter()
+            .map(|id| {
+                let term = Term::from_field_u64(self.schema.object_id, *id);
+                (
+                    Occur::Should,
+                    Box::new(TermQuery::new(term, IndexRecordOption::Basic)) as Box<dyn Query>,
+                )
+            })
+            .collect();
+        let mut union = BooleanQuery::new(clauses);
+        union.set_minimum_number_should_match(1);
+        let results = searcher
+            .search(&union, &TopDocs::with_limit(wanted.len()).order_by_score())
+            .map_err(engine_error)?;
+        let mut docs = Vec::with_capacity(results.len());
+        for (_, address) in results {
+            let stored = searcher
+                .doc::<tantivy::TantivyDocument>(address)
+                .map_err(engine_error)?;
+            docs.push(self.project_stored(&stored)?);
+        }
+        Ok(docs)
+    }
+
+    /// The point-lookup projection carried by one stored document: name,
+    /// path, extension and the owning object id. Shared by `get` and `get_many`
+    /// so the two read paths can never drift apart. `body` is index-only (the
+    /// text itself lives in the TextStore), so the Body entry is projected as
+    /// the empty string by both.
+    fn project_stored(&self, stored: &tantivy::TantivyDocument) -> LexicalResult<SearchDoc> {
+        let field = |id: tantivy::schema::Field| {
+            stored
+                .get_first(id)
+                .and_then(|value| value.as_str())
+                .unwrap_or_default()
+                .to_string()
+        };
+        let object_id = stored
+            .get_first(self.schema.object_id)
+            .and_then(|value| value.as_u64())
+            .ok_or_else(|| LexicalError::Backend("missing object_id in indexed doc".into()))?;
+        Ok(SearchDoc {
+            object_id: ObjectId(object_id),
+            parent_object_id: stored
+                .get_first(self.schema.parent_id)
+                .and_then(|value| value.as_u64())
+                .map(ObjectId),
+            fields: [
+                (LexicalField::Name, field(self.schema.name)),
+                (LexicalField::Path, field(self.schema.path)),
+                (LexicalField::Extension, field(self.schema.extension)),
+                (LexicalField::Body, field(self.schema.body)),
+            ]
+            .into_iter()
+            .collect(),
+        })
+    }
     fn reload_reader(&self) -> LexicalResult<()> {
         self.reader.reload().map_err(engine_error)?;
         if !self.dir.as_os_str().is_empty() {
@@ -1643,36 +1773,7 @@ impl SearchBackend for TantivyBackend {
         let stored = searcher
             .doc::<tantivy::TantivyDocument>(address)
             .map_err(engine_error)?;
-        let field = |id: tantivy::schema::Field| {
-            stored
-                .get_first(id)
-                .and_then(|value| value.as_str())
-                .unwrap_or_default()
-                .to_string()
-        };
-        let body = field(self.schema.body);
-        Ok(Some(SearchDoc {
-            object_id,
-            parent_object_id: stored
-                .get_first(self.schema.parent_id)
-                .and_then(|value| value.as_u64())
-                .map(ObjectId),
-            fields: [
-                (LexicalField::Name, field(self.schema.name)),
-                (LexicalField::Path, field(self.schema.path)),
-                (
-                    LexicalField::Extension,
-                    stored
-                        .get_first(self.schema.extension)
-                        .and_then(|value| value.as_str())
-                        .unwrap_or_default()
-                        .to_string(),
-                ),
-                (LexicalField::Body, body),
-            ]
-            .into_iter()
-            .collect(),
-        }))
+        self.project_stored(&stored).map(Some)
     }
 
     fn reload(&self) -> LexicalResult<()> {
@@ -3221,5 +3322,143 @@ mod prefix_filter_tests {
             hits.iter().map(|hit| hit.object_id.0).collect::<Vec<_>>(),
             [92]
         );
+    }
+}
+
+#[cfg(test)]
+mod point_get_tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../_tmp/tests/ps-search/point-get")
+            .join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sample_doc(id: u64, parent: Option<ObjectId>, ext: &str) -> SearchDoc {
+        let mut fields = std::collections::HashMap::new();
+        fields.insert(LexicalField::Name, format!("photo.{ext}"));
+        fields.insert(LexicalField::Path, format!("E:/Pictures/2026/photo.{ext}"));
+        fields.insert(LexicalField::Extension, ext.to_ascii_lowercase());
+        fields.insert(LexicalField::Body, format!("body of {id}"));
+        SearchDoc {
+            object_id: ObjectId(id),
+            parent_object_id: parent,
+            fields,
+        }
+    }
+
+    fn seed(backend: &TantivyBackend, ids: &[u64]) {
+        let ops: Vec<IndexOp> = ids
+            .iter()
+            .map(|id| {
+                IndexOp::Upsert(sample_doc(
+                    *id,
+                    None,
+                    if *id % 2 == 0 { "png" } else { "JPG" },
+                ))
+            })
+            .collect();
+        backend.apply_batch(&ops).unwrap();
+    }
+
+    #[test]
+    fn get_many_empty_id_list_returns_empty() {
+        let backend = TantivyBackend::open(&scratch("empty")).unwrap();
+        seed(&backend, &[1, 2, 3]);
+        assert!(backend.get_many(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn get_many_round_trips_every_projected_field() {
+        let backend = TantivyBackend::open(&scratch("roundtrip")).unwrap();
+        seed(&backend, &[11, 12]);
+        backend
+            .apply_batch(&[IndexOp::Upsert(sample_doc(101, Some(ObjectId(7)), "mp4"))])
+            .unwrap();
+        let mut docs = backend.get_many(&[ObjectId(11), ObjectId(101)]).unwrap();
+        docs.sort_by_key(|doc| doc.object_id.0);
+        assert_eq!(docs.len(), 2);
+        assert_eq!(docs[0].parent_object_id, None);
+        assert_eq!(docs[0].fields[&LexicalField::Name], "photo.JPG");
+        assert_eq!(
+            docs[0].fields[&LexicalField::Path],
+            "E:/Pictures/2026/photo.JPG"
+        );
+        assert_eq!(docs[0].fields[&LexicalField::Extension], "jpg");
+        assert_eq!(
+            docs[0].fields[&LexicalField::Body],
+            "",
+            "body is index-only: point lookup never returns it"
+        );
+        assert_eq!(docs[1].parent_object_id, Some(ObjectId(7)));
+        assert_eq!(docs[1].fields[&LexicalField::Extension], "mp4");
+    }
+
+    #[test]
+    fn get_many_omits_ids_that_are_not_indexed() {
+        let backend = TantivyBackend::open(&scratch("ghost")).unwrap();
+        seed(&backend, &[1]);
+        let docs = backend.get_many(&[ObjectId(1), ObjectId(999_999)]).unwrap();
+        assert_eq!(
+            docs.iter().map(|doc| doc.object_id.0).collect::<Vec<_>>(),
+            vec![1u64]
+        );
+    }
+
+    #[test]
+    fn get_many_deduplicates_repeated_ids() {
+        let backend = TantivyBackend::open(&scratch("dupe")).unwrap();
+        seed(&backend, &[5, 6]);
+        let docs = backend
+            .get_many(&[
+                ObjectId(5),
+                ObjectId(5),
+                ObjectId(5),
+                ObjectId(6),
+                ObjectId(6),
+            ])
+            .unwrap();
+        assert_eq!(docs.len(), 2);
+    }
+
+    #[test]
+    fn get_many_at_cap_succeeds_and_one_more_is_rejected() {
+        let backend = TantivyBackend::open(&scratch("cap")).unwrap();
+        seed(&backend, &[1]);
+        let at_cap: Vec<ObjectId> = (0..MAX_POINT_GET as u64).map(ObjectId).collect();
+        let docs = backend.get_many(&at_cap).unwrap();
+        assert_eq!(docs.len(), 1, "only the indexed id survives the probe");
+        let above: Vec<ObjectId> = (0..=MAX_POINT_GET as u64).map(ObjectId).collect();
+        let err = backend
+            .get_many(&above)
+            .expect_err("above the cap must be rejected, not truncated");
+        assert!(
+            matches!(err, LexicalError::BatchTooLarge(n) if n == MAX_POINT_GET + 1),
+            "typed cap error expected: {err:?}"
+        );
+    }
+
+    #[test]
+    fn get_and_get_many_agree_on_the_projection() {
+        let backend = TantivyBackend::open(&scratch("drift")).unwrap();
+        seed(&backend, &[21, 22]);
+        backend
+            .apply_batch(&[IndexOp::Upsert(sample_doc(201, Some(ObjectId(3)), "png"))])
+            .unwrap();
+        for id in [21u64, 22, 201] {
+            let single = backend
+                .get(ObjectId(id))
+                .unwrap()
+                .expect("document must be indexed");
+            let bulk = backend.get_many(&[ObjectId(id)]).unwrap();
+            assert_eq!(bulk.len(), 1);
+            assert_eq!(single.object_id, bulk[0].object_id);
+            assert_eq!(single.parent_object_id, bulk[0].parent_object_id);
+            assert_eq!(single.fields, bulk[0].fields);
+        }
     }
 }

@@ -7,6 +7,7 @@
 //! consumed by the existing photo, subtitle, and speech planes.
 
 use std::io::Read;
+use std::io::Seek as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,13 +16,36 @@ use crate::frames::{FRAMES_OUTPUT_CAP, FrameJpeg, VIDEO_FRAMES_MAX};
 use crate::subtitle::{SubtitleCue, parse_srt_cued};
 use crate::track::{DecodedTrack, TRACK_MAX_SECONDS_CEILING, TRACK_SAMPLE_RATE};
 
-/// Hard disk ceiling for all pipeline scratch files.
-pub const PIPELINE_OUTPUT_CAP: usize =
-    FRAMES_OUTPUT_CAP + crate::subtitle::SUBTITLE_TEXT_BUDGET_BYTES + TRACK_OUTPUT_CAP;
+/// Hard disk ceiling for all pipeline scratch files, including the bounded
+/// ffmpeg stderr capture that makes a rejected command diagnosable.
+pub const PIPELINE_OUTPUT_CAP: usize = FRAMES_OUTPUT_CAP
+    + crate::subtitle::SUBTITLE_TEXT_BUDGET_BYTES
+    + TRACK_OUTPUT_CAP
+    + PIPELINE_STDERR_CAP;
 
 const SUBTITLE_OUTPUT_CAP: usize = crate::subtitle::SUBTITLE_TEXT_BUDGET_BYTES;
 const TRACK_OUTPUT_CAP: usize = TRACK_MAX_SECONDS_CEILING as usize * TRACK_SAMPLE_RATE as usize * 4;
+/// Minimum wall allowance for one fan-out pass.
 const PIPELINE_WALL: std::time::Duration = std::time::Duration::from_secs(30);
+/// Hard ceiling for one pass: a slow but still-progressing child (remote
+/// share) may run up to here, then whatever it wrote is salvaged.
+const PIPELINE_HARD_MAX: std::time::Duration = std::time::Duration::from_secs(300);
+/// Outputs grew by nothing for this long (once the minimum wall passed):
+/// the child is stuck, so it is killed instead of being punished for being
+/// slow. Progress resets this clock, which is why a 1.45 GB file served at
+/// 16 MB/s and one served at 60 MB/s are both allowed to finish.
+const PIPELINE_STALL: std::time::Duration = std::time::Duration::from_secs(20);
+/// Poll cadence for the child wait loop.
+const PIPELINE_TICK: std::time::Duration = std::time::Duration::from_millis(50);
+/// Bounded scratch for the child's stderr: a rejected command is diagnosable
+/// without an unbounded log sink.
+const PIPELINE_STDERR_CAP: usize = 1024 * 1024;
+/// How much of that scratch is re-read once the child is gone.
+const PIPELINE_STDERR_READ_BYTES: u64 = 2048;
+/// How much stderr travels back to the caller's log line.
+pub const PIPELINE_STDERR_TAIL_CHARS: usize = 400;
+/// Name of the bounded stderr scratch inside one lane directory.
+const STDERR_NAME: &str = "ffmpeg.stderr.log";
 const PUMP_CHUNK: usize = 64 * 1024;
 static SCRATCH_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -138,7 +162,27 @@ fn track_from_stream(bytes: Vec<u8>) -> DecodedTrack {
     }
 }
 
+/// What one fan-out pass produced, and how much of it is trustworthy.
+#[derive(Debug, Default)]
+pub struct PipelineOutcome {
+    pub bundle: VideoBundle,
+    /// The child exited non-zero or hit its deadline. Lanes that yielded no
+    /// bytes stay disengaged, so the caller can still fall back to the
+    /// per-lane path for exactly those lanes instead of seeing a false empty.
+    pub degraded: bool,
+    /// Tail of the child's stderr (bounded, single-lined) for the caller.
+    pub stderr_tail: Option<String>,
+}
+
 /// One bounded ffmpeg process generates all three requested lane feeds.
+///
+/// An optional lane the container does not actually have (`0:s:0?` against a
+/// file with no subtitle track, which is how a sidecar-`.srt` library looks)
+/// makes ffmpeg reject the WHOLE command while it sets its outputs up: no
+/// keyframes, no audio, nothing. That rejection happens before the input is
+/// read, so it costs ~150 ms even for a multi-GB file on a remote share.
+/// Because it is that cheap, a degraded multi-lane pass is retried once per
+/// lane, and whatever the lanes did produce is kept.
 #[allow(clippy::too_many_arguments)]
 pub fn extract_video_bundle(
     video: &Path,
@@ -147,12 +191,12 @@ pub fn extract_video_bundle(
     max_frames: usize,
     max_audio_seconds: u64,
     include_subtitles: bool,
-) -> Result<VideoBundle, PipelineError> {
+) -> Result<PipelineOutcome, PipelineError> {
     if max_frames == 0 && max_audio_seconds == 0 && !include_subtitles {
-        return Ok(VideoBundle::default());
+        return Ok(PipelineOutcome::default());
     }
     let work = unique_scratch(scratch_dir)?;
-    let result = extract_into_work(
+    let combined = extract_into_work(
         video,
         ffmpeg,
         &work,
@@ -160,10 +204,38 @@ pub fn extract_video_bundle(
         max_audio_seconds,
         include_subtitles,
     );
+    let lanes = usize::from(max_frames > 0)
+        + usize::from(max_audio_seconds > 0)
+        + usize::from(include_subtitles);
+    // A degraded multi-lane pass is worth retrying per lane, including a pass
+    // that produced nothing at all and therefore surfaced as Unreadable: that
+    // is exactly what a container missing one mapped stream looks like.
+    let splittable = lanes > 1
+        && match &combined {
+            Ok(outcome) => outcome.degraded,
+            Err(PipelineError::Unreadable) => true,
+            Err(_) => false,
+        };
+    let outcome = if splittable {
+        split_lanes(
+            video,
+            ffmpeg,
+            &work,
+            max_frames,
+            max_audio_seconds,
+            include_subtitles,
+        )
+    } else {
+        combined
+    };
     remove_scratch(&work);
-    result
+    outcome
 }
 
+/// One ffmpeg attempt for a chosen set of lanes.
+///
+/// Any lane that yielded nothing while the child was degraded stays
+/// disengaged, so a partial pass never masquerades as a complete one.
 fn extract_into_work(
     video: &Path,
     ffmpeg: &Path,
@@ -171,11 +243,12 @@ fn extract_into_work(
     max_frames: usize,
     max_audio_seconds: u64,
     include_subtitles: bool,
-) -> Result<VideoBundle, PipelineError> {
+) -> Result<PipelineOutcome, PipelineError> {
     let video = crate::subtitle::lexically_normalized(video);
     let frames_path = work.join("frames.jpeg");
     let subtitle_path = work.join("subtitles.srt");
     let audio_path = work.join("audio.raw");
+    let stderr_path = work.join(STDERR_NAME);
     let mut command = Command::new(ffmpeg);
     command
         .args([
@@ -241,44 +314,213 @@ fn extract_into_work(
             ])
             .arg(&audio_path);
     }
+    // stderr goes to bounded scratch, not to a pipe and not to null: an
+    // undrained pipe deadlocks the child once the OS buffer fills, and null
+    // destroys the only record of *why* a command was rejected.
+    let stderr_file = std::fs::File::create(&stderr_path).map_err(|_| PipelineError::Io)?;
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::from(stderr_file))
         .spawn()
         .map_err(|_| PipelineError::Missing)?;
-    let deadline = std::time::Instant::now() + PIPELINE_WALL;
-    let status = loop {
-        if let Ok(Some(status)) = child.try_wait() {
-            break Ok(status);
-        }
-        if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            break Err(PipelineError::Unreadable);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    };
-    if !matches!(status, Ok(status) if status.success()) {
-        return Err(PipelineError::Unreadable);
-    }
+    let status = wait_for_progress(
+        &mut child,
+        &[&frames_path, &subtitle_path, &audio_path],
+        &stderr_path,
+    );
+    let degraded = !matches!(status, Some(status) if status.success());
+    let stderr_tail = read_stderr_tail(&stderr_path);
 
     let mut bundle = VideoBundle::default();
     if max_frames > 0 {
-        bundle.keyframes = Some(frames_from_stream(
+        let keyframes = frames_from_stream(
             read_bounded_file(&frames_path, FRAMES_OUTPUT_CAP)?.unwrap_or_default(),
-        ));
+        );
+        if !degraded || !keyframes.is_empty() {
+            bundle.keyframes = Some(keyframes);
+        }
     }
     if include_subtitles {
-        bundle.subtitle_engaged = true;
-        bundle.cues = read_bounded_file(&subtitle_path, SUBTITLE_OUTPUT_CAP)?
+        let cues = read_bounded_file(&subtitle_path, SUBTITLE_OUTPUT_CAP)?
             .map(|bytes| parse_srt_cued(&bytes));
+        if !degraded || cues.as_ref().is_some_and(|cues| !cues.is_empty()) {
+            bundle.subtitle_engaged = true;
+            bundle.cues = cues;
+        }
     }
     if max_audio_seconds > 0 {
-        bundle.audio_engaged = true;
-        bundle.track = read_bounded_file(&audio_path, TRACK_OUTPUT_CAP)?.map(track_from_stream);
+        let track = read_bounded_file(&audio_path, TRACK_OUTPUT_CAP)?.map(track_from_stream);
+        if !degraded
+            || track
+                .as_ref()
+                .is_some_and(|track| !track.samples.is_empty())
+        {
+            bundle.audio_engaged = true;
+            bundle.track = track;
+        }
     }
-    Ok(bundle)
+    if degraded && bundle.is_empty() {
+        return Err(PipelineError::Unreadable);
+    }
+    Ok(PipelineOutcome {
+        bundle,
+        degraded,
+        stderr_tail,
+    })
+}
+
+/// Retries a rejected multi-lane command one lane at a time and keeps what
+/// each lane yields. A container that lacks one of the mapped streams no
+/// longer costs the other two. Bounded: at most one attempt per lane.
+fn split_lanes(
+    video: &Path,
+    ffmpeg: &Path,
+    work: &Path,
+    max_frames: usize,
+    max_audio_seconds: u64,
+    include_subtitles: bool,
+) -> Result<PipelineOutcome, PipelineError> {
+    let plans = [
+        (max_frames, 0_u64, false),
+        (0, max_audio_seconds, false),
+        (0, 0, include_subtitles),
+    ];
+    let mut merged = VideoBundle::default();
+    let mut stderr_tail: Option<String> = None;
+    let mut produced = false;
+    for (index, (frames, audio, subtitles)) in plans.into_iter().enumerate() {
+        if frames == 0 && audio == 0 && !subtitles {
+            continue;
+        }
+        // A private scratch per lane: the output names are fixed, so a lane
+        // must never re-read a leftover file written by the lane before it.
+        let lane = work.join(format!("lane-{index}"));
+        if std::fs::create_dir_all(&lane).is_err() {
+            return Err(PipelineError::Io);
+        }
+        let attempt = extract_into_work(video, ffmpeg, &lane, frames, audio, subtitles);
+        let outcome = match attempt {
+            Ok(outcome) => outcome,
+            // A lane the container does not have is absence, not damage.
+            Err(PipelineError::Unreadable) => {
+                // The rejected lane is still the best explanation on offer.
+                if stderr_tail.is_none() {
+                    stderr_tail = read_stderr_tail(&lane.join(STDERR_NAME));
+                }
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        if stderr_tail.is_none() {
+            stderr_tail = outcome.stderr_tail;
+        }
+        if !outcome.bundle.is_empty() {
+            produced = true;
+        }
+        if let Some(keyframes) = outcome.bundle.keyframes {
+            merged.keyframes = Some(keyframes);
+        }
+        if outcome.bundle.subtitle_engaged {
+            merged.subtitle_engaged = true;
+            merged.cues = outcome.bundle.cues;
+        }
+        if outcome.bundle.audio_engaged {
+            merged.audio_engaged = true;
+            merged.track = outcome.bundle.track;
+        }
+    }
+    if !produced {
+        return Err(PipelineError::Unreadable);
+    }
+    Ok(PipelineOutcome {
+        bundle: merged,
+        degraded: true,
+        stderr_tail,
+    })
+}
+
+/// Bounded child wait. The child is killed at the hard ceiling, once stderr
+/// floods past its cap, or once the outputs have been silent for
+/// [`PIPELINE_STALL`] after the minimum wall; new output bytes reset the
+/// stall clock, so slowness alone never destroys a pass.
+fn wait_for_progress(
+    child: &mut std::process::Child,
+    outputs: &[&Path],
+    stderr_path: &Path,
+) -> Option<std::process::ExitStatus> {
+    let started = std::time::Instant::now();
+    let mut last_progress = started;
+    let mut written = 0_usize;
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Some(status);
+        }
+        let now = std::time::Instant::now();
+        let elapsed = now.duration_since(started);
+        if elapsed >= PIPELINE_HARD_MAX {
+            break;
+        }
+        let produced = outputs
+            .iter()
+            .fold(0_usize, |total, path| total.saturating_add(file_size(path)));
+        if produced > written {
+            written = produced;
+            last_progress = now;
+        }
+        let stalled =
+            elapsed >= PIPELINE_WALL && now.duration_since(last_progress) >= PIPELINE_STALL;
+        if file_size(stderr_path) > PIPELINE_STDERR_CAP || stalled {
+            break;
+        }
+        std::thread::sleep(PIPELINE_TICK);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
+}
+
+/// Current size of a scratch file; absent or unreadable counts as empty.
+fn file_size(path: &Path) -> usize {
+    let bytes = std::fs::metadata(path).map_or(0, |metadata| metadata.len());
+    usize::try_from(bytes).unwrap_or(usize::MAX)
+}
+
+/// Tail of the ffmpeg stderr scratch, single-lined so one degraded pass
+/// stays one log line. `None` when the child said nothing.
+fn read_stderr_tail(path: &Path) -> Option<String> {
+    let len = std::fs::metadata(path).ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    let skip = len.saturating_sub(PIPELINE_STDERR_READ_BYTES);
+    let want = len - skip;
+    let mut file = std::fs::File::open(path).ok()?;
+    if skip > 0 && file.seek(std::io::SeekFrom::Start(skip)).is_err() {
+        return None;
+    }
+    let mut raw = Vec::with_capacity(usize::try_from(want).unwrap_or(0));
+    file.take(want).read_to_end(&mut raw).ok()?;
+    let flat: String = String::from_utf8_lossy(&raw)
+        .chars()
+        .map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch })
+        .collect();
+    let trimmed = flat.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(tail_chars(trimmed, PIPELINE_STDERR_TAIL_CHARS))
+}
+
+/// Last `max_chars` characters, always on a character boundary.
+fn tail_chars(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_owned();
+    }
+    text.char_indices()
+        .nth(count - max_chars)
+        .map_or_else(|| text.to_owned(), |(index, _)| text[index..].to_owned())
 }
 
 #[cfg(test)]
@@ -353,13 +595,17 @@ mod tests {
         };
         let scratch = scratch_dir("pipeline-real");
         let started = std::time::Instant::now();
-        let bundle = extract_video_bundle(&video, backend.binary(), &scratch, 2, 1, true)
+        let outcome = extract_video_bundle(&video, backend.binary(), &scratch, 2, 1, true)
             .expect("bounded media fan-out");
-        assert!(started.elapsed() < std::time::Duration::from_secs(30));
+        assert!(started.elapsed() < std::time::Duration::from_secs(60));
+        let bundle = outcome.bundle;
         let keyframes = bundle.keyframes.expect("frame lane engaged");
         assert!(!keyframes.is_empty() && keyframes.len() <= 2);
-        assert!(bundle.subtitle_engaged);
         assert!(bundle.audio_engaged);
+        // An embedded subtitle lane is only "engaged" when the container
+        // really has a subtitle stream; the artifact library is sidecar-only,
+        // so absence here is a valid outcome rather than a failed pass.
+        let _ = bundle.subtitle_engaged;
         let track = bundle.track.expect("audio lane engaged");
         assert!(track.samples.len() <= TRACK_SAMPLE_RATE as usize);
         assert!(!std::path::Path::new(&scratch.join("video-fanout")).exists());
@@ -431,11 +677,238 @@ mod tests {
         );
         let scratch = scratch_dir("pipeline-audio");
         let bundle = extract_video_bundle(&video, backend.binary(), &scratch, 1, 1, false)
-            .expect("audio-bearing fan-out");
+            .expect("audio-bearing fan-out")
+            .bundle;
         let track = bundle.track.expect("audio lane engaged");
         assert!(!track.samples.is_empty());
         assert!(bundle.keyframes.as_ref().is_some_and(|f| !f.is_empty()));
         let _ = std::fs::remove_dir_all(&input_dir);
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// Muxes a deterministic video + audio container with NO subtitle stream.
+    fn mux_streamless_video(dir: &Path, ffmpeg: &Path) -> PathBuf {
+        let video = dir.join("no-subs.mp4");
+        let mux = std::process::Command::new(ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=1:size=64x64:rate=5",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1",
+                "-c:v",
+                "libx264",
+                "-c:a",
+                "aac",
+                "-y",
+            ])
+            .arg(&video)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("subtitle-less fixture mux");
+        assert!(
+            mux.status.success(),
+            "fixture: {}",
+            String::from_utf8_lossy(&mux.stderr)
+        );
+        video
+    }
+
+    #[test]
+    fn subtitle_less_container_still_yields_keyframes_and_audio() {
+        let Some(backend) = crate::frames::FfmpegFrames::discover() else {
+            eprintln!("skip: ffmpeg absent");
+            return;
+        };
+        let input_dir = scratch_dir("pipeline-nosub-input");
+        std::fs::create_dir_all(&input_dir).expect("input scratch");
+        let video = mux_streamless_video(&input_dir, backend.binary());
+        let scratch = scratch_dir("pipeline-nosub");
+        // Regression (2026-10-20): the requested subtitle stream did not
+        // exist, ffmpeg rejected the whole command at output-setup time, and
+        // keyframes plus audio were discarded with it -- after which every
+        // per-lane fallback re-read the multi-GB file again.
+        let outcome = extract_video_bundle(&video, backend.binary(), &scratch, 1, 1, true)
+            .expect("a missing optional lane must not cost the other lanes");
+        assert!(outcome.degraded, "a rejected lane must be reported");
+        assert!(
+            outcome
+                .stderr_tail
+                .as_deref()
+                .is_some_and(|tail| !tail.is_empty()),
+            "the child's reason must reach the caller"
+        );
+        let bundle = outcome.bundle;
+        assert!(bundle.keyframes.as_ref().is_some_and(|f| !f.is_empty()));
+        assert!(bundle.audio_engaged);
+        assert!(
+            bundle
+                .track
+                .as_ref()
+                .is_some_and(|track| !track.samples.is_empty())
+        );
+        assert!(!bundle.subtitle_engaged, "an absent lane stays disengaged");
+        assert!(
+            !std::fs::read_dir(&scratch)
+                .expect("scratch exists")
+                .any(|entry| entry.is_ok())
+        );
+        let _ = std::fs::remove_dir_all(&input_dir);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn no_lane_requested_never_touches_scratch() {
+        let scratch = scratch_dir("pipeline-no-lanes");
+        let outcome = extract_video_bundle(
+            Path::new("_tmp/never.mp4"),
+            Path::new("definitely-not-ffmpeg"),
+            &scratch,
+            0,
+            0,
+            false,
+        )
+        .expect("an empty request short-circuits");
+        assert!(outcome.bundle.is_empty());
+        assert!(!outcome.degraded);
+        assert!(outcome.stderr_tail.is_none());
+        assert!(!scratch.exists(), "no request means no scratch dir");
+    }
+
+    #[test]
+    fn missing_binary_is_reported_as_missing() {
+        let scratch = scratch_dir("pipeline-missing-binary");
+        let error = extract_video_bundle(
+            Path::new("_tmp/never.mp4"),
+            Path::new("definitely-not-ffmpeg"),
+            &scratch,
+            1,
+            0,
+            false,
+        )
+        .expect_err("a missing tool cannot extract");
+        assert!(matches!(error, PipelineError::Missing));
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn stderr_tail_is_capped_and_single_line() {
+        let dir = scratch_dir("pipeline-stderr");
+        std::fs::create_dir_all(&dir).expect("scratch");
+        let path = dir.join(STDERR_NAME);
+        std::fs::write(&path, "first line\nsecond line with a reason\n".repeat(200))
+            .expect("write stderr scratch");
+        let tail = read_stderr_tail(&path).expect("tail");
+        assert!(tail.chars().count() <= PIPELINE_STDERR_TAIL_CHARS);
+        assert!(!tail.contains('\n') && !tail.contains('\r'));
+        std::fs::write(&path, "").expect("truncate");
+        assert!(read_stderr_tail(&path).is_none(), "silence is not a tail");
+        std::fs::write(&path, "   \n").expect("whitespace");
+        assert!(
+            read_stderr_tail(&path).is_none(),
+            "whitespace-only stderr is not a tail"
+        );
+        assert!(read_stderr_tail(Path::new("_tmp/absent.log")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tail_chars_cuts_on_character_boundaries() {
+        assert_eq!(tail_chars("abc", 3), "abc");
+        assert_eq!(tail_chars("abc", 4), "abc");
+        assert_eq!(tail_chars("abc", 2), "bc");
+        assert_eq!(tail_chars("", 0), "");
+        // A multi-byte sequence at the cut point must not panic.
+        assert_eq!(tail_chars("a\u{7167}\u{7247}", 2), "\u{7167}\u{7247}");
+    }
+
+    #[test]
+    fn temp_probe_video_only_single_lane_frames() {
+        let Some(backend) = crate::frames::FfmpegFrames::discover() else {
+            eprintln!("skip: ffmpeg absent");
+            return;
+        };
+        let dir = scratch_dir("temp-probe-input");
+        std::fs::create_dir_all(&dir).expect("input scratch");
+        let video = dir.join("clip2.mp4");
+        let mux = std::process::Command::new(backend.binary())
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=1:size=64x64:rate=5",
+                "-c:v",
+                "libx264",
+                "-y",
+            ])
+            .arg(&video)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("mux");
+        assert!(
+            mux.status.success(),
+            "mux: {}",
+            String::from_utf8_lossy(&mux.stderr)
+        );
+        let legacy = backend.keyframes(&video, 8).expect("legacy keyframes");
+        let scratch = scratch_dir("temp-probe");
+        let outcome = extract_video_bundle(&video, backend.binary(), &scratch, 8, 0, false)
+            .expect("frames-only lane");
+        let count = outcome.bundle.keyframes.as_ref().map_or(999, Vec::len);
+        let legacy_lens: Vec<usize> = legacy.iter().map(|f| f.jpeg.len()).collect();
+        let new_lens: Vec<usize> = outcome
+            .bundle
+            .keyframes
+            .as_ref()
+            .map(|frames| frames.iter().map(|f| f.jpeg.len()).collect())
+            .unwrap_or_default();
+        let hash_of = |frames: &[crate::frames::FrameJpeg]| -> Vec<u64> {
+            frames
+                .iter()
+                .filter_map(|f| {
+                    crate::frames::decode_rgb_frame(
+                        &f.jpeg,
+                        crate::photo::PHOTO_DECODE_MAX_PIXELS,
+                        crate::photo::PHOTO_DECODE_MAX_AXIS,
+                    )
+                    .ok()
+                    .and_then(|decoded| decoded.into_metrics())
+                    .and_then(|metrics| metrics.phash)
+                })
+                .collect()
+        };
+        eprintln!(
+            "PROBE legacy={} {:?} new={} {:?} hashes={:?}/{:?} degraded={} stderr={:?}",
+            legacy.len(),
+            legacy_lens,
+            count,
+            new_lens,
+            hash_of(&legacy),
+            outcome
+                .bundle
+                .keyframes
+                .as_ref()
+                .map_or_else(Vec::new, |f| hash_of(f)),
+            outcome.degraded,
+            outcome.stderr_tail
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+    #[test]
+    fn file_size_counts_absent_paths_as_zero() {
+        assert_eq!(file_size(Path::new("_tmp/absent-file")), 0);
+        let dir = scratch_dir("pipeline-size");
+        std::fs::create_dir_all(&dir).expect("scratch");
+        std::fs::write(dir.join("x"), b"12345").expect("write");
+        assert_eq!(file_size(&dir.join("x")), 5);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

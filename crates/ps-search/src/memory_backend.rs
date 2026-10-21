@@ -147,6 +147,38 @@ fn field_filter_matches(doc: &SearchDoc, filter: &FieldFilter) -> bool {
     }
 }
 
+/// The top-level filter list: predicates on different fields AND together, and
+/// several exact predicates on the SAME field OR. This is the same contract the
+/// Tantivy backend implements (AGENTS 19 keeps both honest with one contract
+/// suite), and it is what a type filter means: "jpg OR png OR webp" is one tab,
+/// where same-field AND would be an impossible conjunction answering nothing.
+/// Directory-prefix predicates and negated predicates stand on their own, each
+/// having to hold by itself. Quadratic in the filter count -- the wire caps that
+/// list -- and allocation-free, because this runs once per document on a scan.
+fn field_filters_match(doc: &SearchDoc, filters: &[FieldFilter]) -> bool {
+    for (position, filter) in filters.iter().enumerate() {
+        if filter.prefix || filter.negated {
+            if !field_filter_matches(doc, filter) {
+                return false;
+            }
+            continue;
+        }
+        let same_field =
+            |other: &FieldFilter| !other.prefix && !other.negated && other.field == filter.field;
+        // Only the first filter of a field group decides for the group; the
+        // group scan below already covered every later filter of that field.
+        if filters[..position].iter().any(same_field) {
+            continue;
+        }
+        if !filters[position..]
+            .iter()
+            .any(|member| same_field(member) && field_filter_matches(doc, member))
+        {
+            return false;
+        }
+    }
+    true
+}
 fn filter_expr_matches(doc: &SearchDoc, expression: &FilterExpr) -> bool {
     match expression {
         FilterExpr::All(children) => children.iter().all(|child| filter_expr_matches(doc, child)),
@@ -170,18 +202,17 @@ impl MemoryBackend {
                 .unwrap_or_default(),
         )
     }
-    /// Doc matches when: (a) all filters hold, and (b) some indexed field
-    /// contains the query as: exact token set, prefix, or CJK substring.
+    /// Doc matches when: (a) the filter list holds (see `field_filters_match`: OR
+    /// within a field, AND across fields), and (b) some indexed field contains
+    /// the query as: exact token set, prefix, or CJK substring.
     fn matches(doc: &SearchDoc, request: &LexicalRequest) -> Option<(f64, Vec<LexicalField>)> {
         if let Some(expression) = &request.filter_expr
             && !filter_expr_matches(doc, expression)
         {
             return None;
         }
-        for filter in &request.filters {
-            if !field_filter_matches(doc, filter) {
-                return None;
-            }
+        if !field_filters_match(doc, &request.filters) {
+            return None;
         }
         let query_lower = request.query.to_lowercase();
         if query_lower.is_empty() {
@@ -419,20 +450,8 @@ impl SearchBackend for MemoryBackend {
             .docs
             .iter()
             .filter_map(|(id, doc_data)| {
-                for filter in &request.filters {
-                    if filter.prefix {
-                        let value = doc_data.fields.get(&LexicalField::Path)?;
-                        let mut prefix = normalize_raw_path(&filter.value);
-                        prefix.push(std::path::MAIN_SEPARATOR);
-                        if !normalize_raw_path(value).starts_with(&prefix) {
-                            return None;
-                        }
-                    } else {
-                        let value = doc_data.fields.get(&filter.field)?;
-                        if value != &filter.value {
-                            return None;
-                        }
-                    }
+                if !field_filters_match(doc_data, &request.filters) {
+                    return None;
                 }
                 let mut total = 0.0f64;
                 let mut matched = Vec::new();

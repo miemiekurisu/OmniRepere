@@ -230,6 +230,7 @@
                                 Margin="0,4,0,0"
                                 SelectedIndex="1">
                                 <ComboBoxItem Content="关闭悬停刷新" Tag="off" />
+                                <ComboBoxItem Content="0.15 秒" Tag="150" />
                                 <ComboBoxItem Content="0.3 秒" Tag="300" />
                                 <ComboBoxItem Content="0.5 秒" Tag="500" />
                                 <ComboBoxItem Content="1.0 秒" Tag="1000" />

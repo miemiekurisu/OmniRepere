@@ -51,11 +51,14 @@ impl UsnRecord {
     }
 
     /// Same skip rules as `scan_tree`: directories, reparse points
-    /// (junctions/symlinks, cycle safety) and hidden entries (dot-prefix
-    /// rule included) never reach the visitor.
+    /// (junctions/symlinks, cycle safety), hidden entries (dot-prefix rule
+    /// included) and online-only cloud placeholders (whose bytes would be
+    /// downloaded by reading them) never reach the visitor.
     pub fn is_visible_file(&self) -> bool {
         !self.is_directory()
-            && self.attributes & Self::FILE_ATTRIBUTE_REPARSE_POINT == 0
+            && self.attributes
+                & (Self::FILE_ATTRIBUTE_REPARSE_POINT | crate::ONLINE_ONLY_ATTRIBUTES)
+                == 0
             && self.attributes & Self::FILE_ATTRIBUTE_HIDDEN == 0
             && !self.name.starts_with('.')
     }
@@ -223,7 +226,10 @@ pub(crate) fn emit_under_root(
         }
     }
     for record in file_records {
-        if record.attributes & UsnRecord::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        if record.attributes
+            & (UsnRecord::FILE_ATTRIBUTE_REPARSE_POINT | crate::ONLINE_ONLY_ATTRIBUTES)
+            != 0
+        {
             continue;
         }
         if record.attributes & UsnRecord::FILE_ATTRIBUTE_DIRECTORY != 0 {
@@ -535,6 +541,18 @@ mod tests {
         assert!(!parse_usn_record(&reparse).unwrap().is_visible_file());
     }
 
+    #[test]
+    fn online_only_cloud_placeholder_is_not_visible() {
+        for attrs in [
+            crate::FILE_ATTRIBUTE_OFFLINE,
+            crate::FILE_ATTRIBUTE_RECALL_ON_OPEN,
+            crate::FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+        ] {
+            let record = parse_usn_record(&build_record(1, 2, attrs, "cloud.jpg"))
+                .unwrap_or_else(|| panic!("parse online-only attrs {attrs:#x}"));
+            assert!(!record.is_visible_file());
+        }
+    }
     // ---- emit_under_root ----
 
     fn dir_map(entries: &[(u64, u64, &str, bool)]) -> HashMap<u64, DirNode> {
@@ -747,6 +765,27 @@ mod tests {
         assert_eq!(visitor.files[0].file_name, "ok.txt");
     }
 
+    #[test]
+    fn emit_online_only_cloud_placeholder_is_skipped() {
+        let dirs = dir_map(&[]);
+        let cloud = UsnRecord {
+            attributes: crate::FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+            ..file_rec(1, ROOT, "cloud.jpg")
+        };
+        let files = [cloud, file_rec(2, ROOT, "ok.txt")];
+        let mut visitor = Collector { files: Vec::new() };
+        let summary = emit_under_root(
+            &dirs,
+            files.into_iter(),
+            ROOT,
+            Path::new("/tmp/root"),
+            &limits(10, 64),
+            &mut fake_meta,
+            &mut visitor,
+        );
+        assert_eq!(summary.files_visited, 1);
+        assert_eq!(visitor.files[0].file_name, "ok.txt");
+    }
     #[test]
     fn emit_max_files_cap_truncates() {
         let dirs = dir_map(&[]);
