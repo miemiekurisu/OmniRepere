@@ -1,0 +1,7 @@
+# UAT candidate artifact SHA256 (staging Release, built 2026-10-30)
+8e848e309e88ba1fabe5399ff33bf1f2a5050c28cc5057392078dad11cc728aa  ps.exe
+f06c2f7e7c66f96a93552b23054015e9b608310feaa47996eb8899b4aaf0d6d4  personal-indexd.exe
+298d8c26d843f683c018b98c2cc9faa4c1d84a777aa3c9ec528fcc9acb5867ae  personal-queryd.exe
+759925598950df81843c4ee8185b92bb8cab5e76d1c2740b57c0f3bbda09c735  personal-searchd.exe
+9356c4b3f1861b806639841df47c3afdb0d6908f25d11787bb15d766a40846ca  OmniRepere.exe
+5efc27d64eedf82ee53ddf427e30ca0ee9d17532d147a6109a19d08d0c4758ab  config.toml
