@@ -180,6 +180,10 @@ namespace winrt::OmniRepere::implementation
         void StatusWorker();
         void RenderStatus(std::uint64_t generation, omni::ipc::IndexStatus status, bool unavailable);
         void ClearResults();
+        // Leaves the process: stops the supervisor this GUI spawned, then posts WM_QUIT back to
+        // the UI thread.  The stop runs off the UI thread because PostQuitMessage is thread-affine
+        // and a graceful daemon drain must not freeze the message loop.
+        void BeginExit();
         void ShowTrayMenu();
         // Guide 6.1: the preview half of the inspector.  It is a projection of the Active Result,
         // not a surface: the text renders from the hit already held in memory and only an image hit

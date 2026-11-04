@@ -666,4 +666,28 @@ namespace omni::gui
         bool alreadyRunning = false;
         return LaunchBackgroundService(client, alreadyRunning, failure);
     }
+
+    bool OwnsBackgroundService()
+    {
+        std::lock_guard lock{ g_stateMutex };
+        ReconcileProcessLocked();
+        return g_supervisor.handle != nullptr;
+    }
+
+    bool StopOwnedBackgroundService(omni::ipc::SearchClient& client,
+        std::chrono::milliseconds timeout)
+    {
+        {
+            std::lock_guard lock{ g_stateMutex };
+            ReconcileProcessLocked();
+            // Nothing spawned by this process: an attached daemon is not ours to stop.
+            if (g_supervisor.handle == nullptr) {
+                return true;
+            }
+        }
+        // The ownership check and the stop are deliberately not one lock: StopBackgroundService
+        // owns the gate for its whole bounded wait, and a second owner cannot appear because
+        // launching is serialized by the same gate and only happens on the UI or Settings thread.
+        return StopBackgroundService(client, timeout);
+    }
 }

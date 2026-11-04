@@ -60,4 +60,14 @@ namespace omni::gui
     // success as long as Ping goes offline inside `timeout`.
     bool StopBackgroundService(omni::ipc::SearchClient& client,
         std::chrono::milliseconds timeout);
+
+    // True when this GUI process spawned the supervisor it is tracking.  A GUI that attached
+    // to a daemon somebody else started must never shut that daemon down.
+    bool OwnsBackgroundService();
+
+    // Stops the supervisor only when this GUI spawned it.  Leaving the launcher therefore leaves
+    // no orphaned index/query planes behind, while a pre-existing daemon keeps running.  Answers
+    // true when no owned supervisor remains, including the "never owned one" case.
+    bool StopOwnedBackgroundService(omni::ipc::SearchClient& client,
+        std::chrono::milliseconds timeout);
 }

@@ -7,6 +7,7 @@
 #include "insights/TypeFilter.h"
 #include "ipc/Diagnostics.h"
 #include "ipc/CrashGuard.h"
+#include "BackgroundService.h"
 #include "insights/Insights.h"
 #include "insights/Hotkey.h"
 #include "insights/Appearance.h"
@@ -2536,7 +2537,7 @@ namespace winrt::OmniRepere::implementation
             if (self != nullptr && HIWORD(wParam) == 0 && LOWORD(wParam) == TrayExit) {
                 Shell_NotifyIconW(NIM_DELETE, &self->implementation->trayIcon);
                 self->implementation->trayAdded = false;
-                PostQuitMessage(0);
+                self->BeginExit();
                 return 0;
             }
             break;
@@ -9234,6 +9235,26 @@ namespace winrt::OmniRepere::implementation
         winrt::get_self<implementation::SettingsWindow>(settings)->BeginLoad();
     }
 
+    void MainWindow::BeginExit()
+    {
+        // In the staged product the launcher and its daemons are one program to the user: quitting
+        // the GUI must not leave personal-searchd/indexd/queryd behind.  Only the supervisor this
+        // process spawned is ours; a daemon that was already running when the GUI started is left
+        // untouched, and in that case the call returns immediately.
+        auto dispatcher = DispatcherQueue();
+        std::thread{ [dispatcher]
+        {
+            omni::ipc::SearchClient client;
+            omni::gui::StopOwnedBackgroundService(
+                client, std::chrono::milliseconds{ omni::gui::ServiceStopTimeoutMs });
+            // WM_QUIT belongs to the thread that owns the message loop; this callback runs there.
+            dispatcher.TryEnqueue([]
+            {
+                PostQuitMessage(0);
+            });
+        } }.detach();
+    }
+
     void MainWindow::ShowTrayMenu()
     {
         if (!implementation) {
@@ -9260,7 +9281,12 @@ namespace winrt::OmniRepere::implementation
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, TrayToggleIndexing, paused ? L"继续索引" : L"暂停索引");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, TrayExit, L"退出 OmniRepere GUI");
+        // The label must match what BeginExit does: an owned supervisor is stopped with the GUI,
+        // an attached one keeps running.
+        AppendMenuW(menu, MF_STRING, TrayExit,
+            omni::gui::OwnsBackgroundService() ? L"退出 OmniRepere（停止后台服务）"
+                                               : L"退出 OmniRepere（后台服务继续运行）");
+
         POINT cursor{};
         if (GetCursorPos(&cursor) == FALSE) {
             RECT windowRect{};
