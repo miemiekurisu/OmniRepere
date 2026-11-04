@@ -32,6 +32,33 @@ namespace omni::gui
             DWORD pid = 0;
         };
 
+        // The GUI and its daemons are one product to the person using them.  Graceful stop is
+        // the normal exit; this job object is the crash/kill backstop: when the last handle
+        // (this process's) closes, the kernel terminates every process spawned into the job.
+        HANDLE g_killOnCloseJob = nullptr;
+        std::mutex g_jobMutex;
+
+        HANDLE KillOnCloseJob()
+        {
+            std::lock_guard lock{ g_jobMutex };
+            if (g_killOnCloseJob != nullptr) {
+                return g_killOnCloseJob;
+            }
+            HANDLE job = CreateJobObjectW(nullptr, nullptr);
+            if (job == nullptr) {
+                return nullptr;
+            }
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if (SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits,
+                sizeof(limits)) == FALSE) {
+                CloseHandle(job);
+                return nullptr;
+            }
+            g_killOnCloseJob = job;
+            return job;
+        }
+
         std::wstring PidText(DWORD pid);
 
         // One process-wide gate.  Automatic startup and the Settings controls both go
@@ -308,17 +335,37 @@ namespace omni::gui
             STARTUPINFOW startup{};
             startup.cb = sizeof(startup);
             PROCESS_INFORMATION process{};
-            // DETACHED_PROCESS so the service outlives the GUI and inherits no console;
-            // CREATE_NEW_PROCESS_GROUP so a Ctrl+C aimed at a parent console cannot reach the
-            // indexer mid-batch.  lpCurrentDirectory is explicit because an inherited cwd
-            // makes a relative data/log path mean something different to the daemon than to
-            // the GUI that just promised to start it.
+            // DETACHED_PROCESS so the service inherits no console; CREATE_NEW_PROCESS_GROUP so
+            // a Ctrl+C aimed at a parent console cannot reach the indexer mid-batch.  The
+            // process starts suspended so it cannot spawn indexd/queryd before the job object
+            // owns it: those children inherit the job and therefore die with the GUI.
+            // lpCurrentDirectory is explicit because an inherited cwd makes a relative
+            // data/log path mean something different to the daemon than to the GUI that just
+            // promised to start it.
             if (!CreateProcessW(executable.c_str(), line.data(), nullptr, nullptr, FALSE,
-                DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP, nullptr,
+                DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED, nullptr,
                 workingDirectory.empty() ? nullptr : workingDirectory.c_str(),
                 &startup, &process)) {
                 const DWORD error = GetLastError();
                 failure = L"启动后台服务失败（Win32 错误 "
+                    + std::to_wstring(static_cast<unsigned long long>(error)) + L"）。";
+                return false;
+            }
+            // A job assignment failure is reported but not fatal: the graceful stop path is
+            // still available, and refusing to start the daemon would be worse than losing
+            // only the crash backstop.
+            if (HANDLE const job = KillOnCloseJob(); job != nullptr) {
+                if (AssignProcessToJobObject(job, process.hProcess) == FALSE) {
+                    ReportDiagnostic(L"[OmniRepere] 后台服务未能加入随 GUI 退出的作业对象（Win32 错误 "
+                        + std::to_wstring(static_cast<unsigned long long>(GetLastError())) + L"）。");
+                }
+            }
+            if (ResumeThread(process.hThread) == static_cast<DWORD>(-1)) {
+                const DWORD error = GetLastError();
+                TerminateProcess(process.hProcess, 1);
+                CloseHandle(process.hThread);
+                CloseHandle(process.hProcess);
+                failure = L"启动后台服务失败（无法恢复挂起的进程，Win32 错误 "
                     + std::to_wstring(static_cast<unsigned long long>(error)) + L"）。";
                 return false;
             }

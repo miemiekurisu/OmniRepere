@@ -1899,27 +1899,37 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
 - 状态：**已修复**（2026-11-05，随本轮提交）
 - 现象：用户关闭 staging GUI 后，`personal-searchd.exe`（PID 11456，父 PID 116004 已退出）与子进程
   `personal-indexd.exe`（71860）、`personal-queryd.exe`（103840）仍在运行；三者创建时间均为 2026-10-31 01:41。
-- 根因：托盘 Exit 分支只调用 `PostQuitMessage(0)`，没有走 `StopBackgroundService`；GUI 正常退出路径从未请求
-  supervisor 停机，因此 supervisor 及其 index/query 子进程变成孤儿。
-- 修复：
-  - `BackgroundService.h/.cpp` 新增 `OwnsBackgroundService()` 与 `StopOwnedBackgroundService()`；仅停止本 GUI
-    `LaunchBackgroundService` 所 spawn 的 supervisor，启动时已存在的 attached daemon 不动。
-  - `MainWindow::BeginExit()` 在后台线程创建独立 `SearchClient`，调用
+- 根因（两处）：
+  1. 托盘 Exit 分支只调用 `PostQuitMessage(0)`，从未请求 supervisor 停机，indexd/queryd 变成孤儿。
+  2. 窗口关闭（Alt+F4 / 系统关闭手势）此前只隐藏到托盘；用户从任务栏关闭后，GUI 仍隐藏驻留，
+     三个后台继续运行。
+- 修复（三条路径，含崩溃兜底）：
+  - 优雅停机：`BackgroundService.h/.cpp` 新增 `OwnsBackgroundService()` 与 `StopOwnedBackgroundService()`；
+    仅停止本 GUI `LaunchBackgroundService` 所 spawn 的 supervisor，启动时已存在的 attached daemon 不动。
+    `MainWindow::BeginExit()` 在后台线程创建独立 `SearchClient`，调用
     `StopOwnedBackgroundService(..., ServiceStopTimeoutMs=20s)`，完成后经 `DispatcherQueue::TryEnqueue`
-    在 UI 线程 `PostQuitMessage(0)`。
+    在 UI 线程 `PostQuitMessage(0)`；`exitStarted` 原子布尔保证 WM_CLOSE 与托盘 Exit 并发时只退出一次。
+  - 窗口关闭 = 退出程序：`ShellWindowProc` 新增 `WM_CLOSE`，移除托盘图标后调用 `BeginExit()` 并返回 0，
+    Alt+F4 / 关闭窗口不再是“隐藏到托盘”。
+  - 崩溃兜底：进程级 Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`，`KillOnCloseJob()`）；
+    supervisor 以 `CREATE_SUSPENDED` 启动，`AssignProcessToJobObject` 成功后才 `ResumeThread`，
+    indexd/queryd 继承该 job；GUI 最后一个句柄关闭时由内核终止全部进程，覆盖强杀/崩溃场景。
   - 托盘菜单文案按所有权区分：owned → “退出 OmniRepere（停止后台服务）”；
     attached → “退出 OmniRepere（后台服务继续运行）”。
-- 代码参考：`apps/ps-gui-native/BackgroundService.cpp:670-689`、`apps/ps-gui-native/MainWindow.cpp:9238-9257`、
-  `apps/ps-gui-native/MainWindow.cpp:2537-2541`。
-- 验收（2026-11-05 01:40 CST，staging，复用既有索引）：
-  - 启动后 PID：GUI 103248 / searchd 15688 / indexd 114272 / queryd 50356。
-  - 向主窗口投递 `WM_COMMAND(0x9003)`（等价托盘 Exit；不移动鼠标、不激活窗口）后 500 ms 内 GUI 退出，
-    三个后台进程全部消失。
-  - `data/logs/daemon.log` 记录 `personal-searchd compatibility launcher stopped`；
-    `indexd.log` 记录 `shutdown request accepted; draining ingest ipc server` → `personal-indexd stopped`，
-    确认是优雅停机而非强杀。
+- 代码参考：`apps/ps-gui-native/BackgroundService.cpp:41-62`、`apps/ps-gui-native/BackgroundService.cpp:343-367`、
+  `apps/ps-gui-native/MainWindow.cpp:1302`、`apps/ps-gui-native/MainWindow.cpp:2492-2505`、
+  `apps/ps-gui-native/MainWindow.cpp:9255-9276`。
+- 验收（2026-11-05，staging，复用既有索引，三组路径各自独立实测）：
+  - 托盘 Exit 等价消息（`WM_COMMAND(0x9003)`，不移动鼠标、不激活窗口）：2.4 s 内 GUI 与三个后台全部消失；
+    `indexd.log` / `queryd.log` 记录 `shutdown request accepted` → `stopped`，确认优雅停机。
+  - 强杀 GUI（`Stop-Process -Force`，模拟崩溃/任务管理器结束）：4 s 内三个后台全部消失（Job Object 兜底）。
+  - 窗口关闭（向主窗口 `PostMessage(WM_CLOSE)`，等价 Alt+F4；不激活窗口）：0.25 s 内 GUI 与三个后台全部消失，
+    日志同样为优雅停机。
   - 索引可继续复用：`object_docs=15524 content_docs=171420 pending=0 heavy=0`，模型 `ready 6/6`。
-- 口径说明：主窗口隐藏到托盘不等于退出软件；本次修复覆盖“托盘 Exit / 进程真正结束”的路径。
-  若产品要求“关闭主窗口即退出并停后台”，需要另行定义窗口关闭策略（当前为常驻启动器行为）。
-- 残余风险：若 daemon 在 20 s 内无应答，GUI 仍会退出并可能留下孤儿；进程崩溃（非正常退出）不在本次修复范围。
-  后续可用 Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）或 supervisor watchdog 兜底。
+- 口径说明：关闭窗口 / 托盘 Exit / 结束 GUI 进程都属于“退出软件”，owned 后台随之停止；
+  隐藏到托盘由 `HideLauncher()` / 焦点丢失逻辑负责，不触发退出。
+- 残余风险：
+  - `AssignProcessToJobObject` 在极少数权限/嵌套作业环境下失败（已写诊断日志），此时只剩优雅停机，
+    GUI 被强杀仍可能留下孤儿。
+  - 优雅停机 20 s 超时后 GUI 仍退出，由 Job Object 兜底强杀。
+  - 启动时已存在的 attached daemon 不属于本 GUI，退出时不会停止（托盘文案已注明）。

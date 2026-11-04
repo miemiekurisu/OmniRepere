@@ -1297,6 +1297,9 @@ namespace winrt::OmniRepere::implementation
         std::uint64_t searchGeneration = 0;
         std::uint64_t statusGeneration = 0;
         bool exitRequested = false;
+        // One exit per process: WM_CLOSE and the tray Exit can both arrive while the stop
+        // thread is still waiting for the daemon to drain.
+        std::atomic_bool exitStarted{ false };
         std::optional<std::thread> worker;
         std::optional<std::thread> statusWorker;
         bool launcherVisible = false;
@@ -2486,6 +2489,20 @@ namespace winrt::OmniRepere::implementation
             }
             return 0;
         }
+        case WM_CLOSE:
+            // The launcher is frameless, but Alt+F4 and the AppWindow close gesture still
+            // arrive here.  Closing the window is the person quitting the program, not hiding
+            // the pill, so it takes the same path as the tray Exit: owned daemons stop, then
+            // WM_QUIT ends the message loop.
+            if (self != nullptr) {
+                if (self->implementation != nullptr && self->implementation->trayAdded) {
+                    Shell_NotifyIconW(NIM_DELETE, &self->implementation->trayIcon);
+                    self->implementation->trayAdded = false;
+                }
+                self->BeginExit();
+                return 0;
+            }
+            break;
         case WM_DPICHANGED:
             // PerMonitorV2 requires the suggested rectangle: it preserves the window's
             // physical position while converting the same logical size to the new DPI.
@@ -9241,6 +9258,9 @@ namespace winrt::OmniRepere::implementation
         // the GUI must not leave personal-searchd/indexd/queryd behind.  Only the supervisor this
         // process spawned is ours; a daemon that was already running when the GUI started is left
         // untouched, and in that case the call returns immediately.
+        if (!implementation || implementation->exitStarted.exchange(true)) {
+            return;
+        }
         auto dispatcher = DispatcherQueue();
         std::thread{ [dispatcher]
         {
